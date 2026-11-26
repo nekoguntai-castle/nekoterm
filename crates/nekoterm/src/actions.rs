@@ -1367,7 +1367,7 @@ mod tests {
                 None,
                 "plain Ctrl+Q stays with the shell (XON, quoted insert)"
             );
-            assert_eq!(k.label(Action::Quit).as_deref(), Some("Ctrl+Shift+Q"));
+            assert_eq!(k.label(&Action::Quit).as_deref(), Some("Ctrl+Shift+Q"));
         }
     }
 
