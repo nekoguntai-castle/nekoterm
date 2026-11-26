@@ -1,0 +1,193 @@
+//! Turning stored settings (plus per-bookmark overrides and a theme preview) into what a
+//! terminal view needs. Pure functions, so "settings are applied to views" is testable
+//! without a window.
+
+use crate::view::{TermSettings, pick_font};
+use gpui::Font;
+use nekoterm_store::Theme;
+use nekoterm_store::model::TerminalOverrides;
+use nekoterm_store::settings::AppSettings;
+use nekoterm_store::theme::DEFAULT_DARK_ID;
+
+pub const MIN_FONT_SIZE: f32 = 6.0;
+pub const MAX_FONT_SIZE: f32 = 72.0;
+pub const DEFAULT_FONT_SIZE: f32 = 14.0;
+
+/// The font for a family name from settings: the stored default `monospace` (or a family that
+/// is not installed) means "the best installed monospace font", anything else is used as is.
+pub fn font_for_setting(family: &str, available: &[String]) -> Font {
+    let auto = pick_font(available);
+    let family = family.trim();
+    if family.is_empty() || family == "monospace" || !available.iter().any(|a| a == family) {
+        return auto;
+    }
+    let mut f = gpui::font(family.to_string());
+    f.fallbacks = auto.fallbacks;
+    f
+}
+
+pub fn clamp_font_size(size: f32) -> f32 {
+    if size.is_finite() {
+        size.clamp(MIN_FONT_SIZE, MAX_FONT_SIZE)
+    } else {
+        DEFAULT_FONT_SIZE
+    }
+}
+
+/// New size after a Ctrl+= / Ctrl+- step (whole points).
+pub fn step_font_size(current: f32, delta: f32) -> f32 {
+    clamp_font_size((current + delta).round())
+}
+
+/// Live terminal settings for one tab: the app settings with the bookmark's overrides on top.
+pub fn term_settings(
+    s: &AppSettings,
+    ov: &TerminalOverrides,
+    available: &[String],
+) -> TermSettings {
+    let family = ov
+        .font_family
+        .as_deref()
+        .filter(|f| !f.trim().is_empty())
+        .unwrap_or(&s.font_family);
+    TermSettings {
+        font: font_for_setting(family, available),
+        font_size: clamp_font_size(ov.font_size.unwrap_or(s.font_size)),
+        scrollback_lines: s.scrollback_lines,
+        cursor_style: s.cursor_style,
+        cursor_blink: s.cursor_blink,
+        copy_on_select: s.copy_on_select,
+    }
+}
+
+/// Which theme a tab shows: the preview (active tab only) beats the bookmark override, which
+/// beats the global setting.
+pub fn theme_id_for<'a>(
+    global: &'a str,
+    tab_override: Option<&'a str>,
+    preview: Option<&'a str>,
+    is_active: bool,
+) -> &'a str {
+    if is_active && let Some(p) = preview {
+        return p;
+    }
+    tab_override.filter(|t| !t.is_empty()).unwrap_or(global)
+}
+
+/// Look a theme up, falling back to the first built-in (a deleted theme must not break tabs).
+pub fn find_theme<'a>(themes: &'a [Theme], id: &str) -> &'a Theme {
+    themes
+        .iter()
+        .find(|t| t.id == id)
+        .or_else(|| themes.iter().find(|t| t.id == DEFAULT_DARK_ID))
+        .unwrap_or(&themes[0])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nekoterm_store::settings::CursorStyle;
+    use nekoterm_store::theme::builtin_themes;
+
+    fn fonts() -> Vec<String> {
+        ["DejaVu Sans Mono", "Fira Code", "Noto Sans CJK JP"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect()
+    }
+
+    #[test]
+    fn the_default_family_means_auto_pick() {
+        assert_eq!(
+            font_for_setting("monospace", &fonts()).family.as_ref(),
+            "DejaVu Sans Mono"
+        );
+        assert_eq!(
+            font_for_setting("", &fonts()).family.as_ref(),
+            "DejaVu Sans Mono"
+        );
+        assert_eq!(
+            font_for_setting("Fira Code", &fonts()).family.as_ref(),
+            "Fira Code"
+        );
+        assert_eq!(
+            font_for_setting("Missing Font", &fonts()).family.as_ref(),
+            "DejaVu Sans Mono",
+            "an uninstalled family falls back"
+        );
+        assert!(
+            font_for_setting("Fira Code", &fonts()).fallbacks.is_some(),
+            "CJK fallbacks are kept"
+        );
+    }
+
+    #[test]
+    fn font_size_steps_and_clamps() {
+        assert_eq!(step_font_size(14.0, 1.0), 15.0);
+        assert_eq!(step_font_size(14.0, -1.0), 13.0);
+        assert_eq!(step_font_size(6.0, -1.0), 6.0);
+        assert_eq!(step_font_size(72.0, 1.0), 72.0);
+        assert_eq!(clamp_font_size(f32::NAN), 14.0);
+        assert_eq!(clamp_font_size(1000.0), 72.0);
+    }
+
+    #[test]
+    fn settings_reach_the_view_settings() {
+        let s = AppSettings {
+            font_size: 17.0,
+            scrollback_lines: 2500,
+            cursor_style: CursorStyle::Beam,
+            cursor_blink: true,
+            copy_on_select: true,
+            ..AppSettings::default()
+        };
+        let t = term_settings(&s, &TerminalOverrides::default(), &fonts());
+        assert_eq!(
+            (
+                t.font_size,
+                t.scrollback_lines,
+                t.cursor_style,
+                t.cursor_blink,
+                t.copy_on_select
+            ),
+            (17.0, 2500, CursorStyle::Beam, true, true)
+        );
+    }
+
+    #[test]
+    fn bookmark_overrides_beat_settings() {
+        let s = AppSettings::default();
+        let ov = TerminalOverrides {
+            font_family: Some("Fira Code".into()),
+            font_size: Some(20.0),
+            ..Default::default()
+        };
+        let t = term_settings(&s, &ov, &fonts());
+        assert_eq!((t.font.family.as_ref(), t.font_size), ("Fira Code", 20.0));
+        let bad = TerminalOverrides {
+            font_size: Some(900.0),
+            ..Default::default()
+        };
+        assert_eq!(term_settings(&s, &bad, &fonts()).font_size, 72.0);
+    }
+
+    #[test]
+    fn theme_choice_preview_override_global() {
+        assert_eq!(theme_id_for("g", None, None, true), "g");
+        assert_eq!(theme_id_for("g", Some("o"), None, true), "o");
+        assert_eq!(theme_id_for("g", Some("o"), Some("p"), true), "p");
+        assert_eq!(
+            theme_id_for("g", Some("o"), Some("p"), false),
+            "o",
+            "preview only on the active tab"
+        );
+        assert_eq!(theme_id_for("g", Some(""), None, false), "g");
+    }
+
+    #[test]
+    fn a_missing_theme_falls_back_to_dark() {
+        let all = builtin_themes();
+        assert_eq!(find_theme(&all, "nope").id, DEFAULT_DARK_ID);
+        assert_eq!(find_theme(&all, "builtin:nord").id, "builtin:nord");
+    }
+}

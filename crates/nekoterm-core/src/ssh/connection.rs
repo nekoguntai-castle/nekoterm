@@ -1,0 +1,377 @@
+//! Establishing connections (jump chain, proxy, handshake, auth) and using them.
+
+use super::algorithms;
+use super::auth::{self, AuthCtx};
+use super::channel::SessionChannel;
+use super::error::SshError;
+use super::flow::{ChannelIo, WINDOW};
+use super::forward::{ForwardId, ForwardInfo, ForwardRegistry};
+use super::handler::{ClientHandler, Deadline, HandlerError, LossSignal};
+use super::known_hosts;
+use super::names;
+use super::options::{ConnectOptions, Endpoint, ForwardSpec};
+use super::prompter::{Hop, Progress, Prompter, Untrusted};
+use super::shell::{self, ShellEvent, ShellOptions, ShellSession};
+use super::transport::{self, BoxStream};
+use super::util::expand_tilde;
+use russh::client::{self, Handle};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::{mpsc, watch};
+
+/// An authenticated SSH connection. Cheap to share by reference; open as many
+/// shells, channels and forwards on it as needed.
+pub struct SshConnection {
+    handle: Arc<Handle<ClientHandler>>,
+    /// Earlier hops of a jump chain; they carry the transport of this connection.
+    _hops: Vec<Handle<ClientHandler>>,
+    loss: watch::Receiver<Option<SshError>>,
+    forwards: Arc<ForwardRegistry>,
+    defaults: ShellOptions,
+}
+
+fn default_known_hosts_path() -> PathBuf {
+    crate::platform::default_known_hosts()
+}
+
+/// known_hosts file for one hop: its own, else the connection-wide one, else the default.
+fn known_hosts_path(opts: &ConnectOptions, ep: &Endpoint) -> PathBuf {
+    match ep.known_hosts.as_ref().or(opts.known_hosts.as_ref()) {
+        Some(p) => expand_tilde(&p.to_string_lossy()),
+        None => default_known_hosts_path(),
+    }
+}
+
+fn client_config(opts: &ConnectOptions, known: &[russh::keys::Algorithm]) -> Arc<client::Config> {
+    Arc::new(client::Config {
+        window_size: WINDOW,
+        maximum_packet_size: 32768,
+        // Per-channel flow control is ours (see `flow`): the window is refilled when a
+        // consumer takes data, never on arrival.
+        manual_window_adjust: true,
+        preferred: algorithms::preferred(opts.legacy_algorithms, known),
+        keepalive_interval: opts
+            .keepalive_interval_secs
+            .filter(|s| *s > 0)
+            .map(Duration::from_secs),
+        keepalive_max: opts.keepalive_max.max(1) as usize,
+        inactivity_timeout: None,
+        ..client::Config::default()
+    })
+}
+
+/// Syntax check of every endpoint, whatever produced the options (CLI, config, bookmarks).
+fn validate(opts: &ConnectOptions) -> Result<(), SshError> {
+    for ep in opts.jumps.iter().chain(std::iter::once(&opts.target)) {
+        names::check_host(&ep.host)?;
+        names::check_user(&ep.user)?;
+        if let Some(a) = &ep.host_key_alias {
+            names::check_host(a)?;
+        }
+    }
+    Ok(())
+}
+
+impl SshConnection {
+    /// Connect through the jump chain (if any), verify host keys and authenticate.
+    ///
+    /// Every hop is verified against known_hosts (with its own file, policy and alias when the
+    /// endpoint sets them) *before* any credential is offered to it.
+    pub async fn connect(
+        opts: &ConnectOptions,
+        prompter: Arc<dyn Prompter>,
+    ) -> Result<SshConnection, SshError> {
+        if opts.target.host.is_empty() {
+            return Err(SshError::Config("no host given".into()));
+        }
+        validate(opts)?;
+        let timeout = Duration::from_secs(opts.connect_timeout_secs.max(1));
+        let (loss_sig, loss_rx) = LossSignal::new();
+        let forwards = ForwardRegistry::new();
+
+        let hops: Vec<&Endpoint> = opts
+            .jumps
+            .iter()
+            .chain(std::iter::once(&opts.target))
+            .collect();
+        let total = hops.len();
+        let mut handles: Vec<Handle<ClientHandler>> = Vec::new();
+        let mut stream: Option<BoxStream> = None;
+
+        for (i, ep) in hops.iter().enumerate() {
+            let is_last = i + 1 == total;
+            let wrap = |e: SshError| -> SshError {
+                if is_last {
+                    e
+                } else {
+                    SshError::Jump {
+                        hop: i,
+                        host: ep.host.clone(),
+                        source: Box::new(e),
+                    }
+                }
+            };
+            let known_path = known_hosts_path(opts, ep);
+            let hop = Hop {
+                host: ep.host.clone(),
+                port: ep.port,
+                user: ep.user.clone(),
+                index: i,
+                total,
+            };
+            prompter.progress(Progress::Connecting {
+                host: ep.host.clone(),
+                port: ep.port,
+                hop: i,
+                hops: total,
+            });
+            let deadline = Deadline::new(timeout);
+            let mut proxy_stderr = None;
+            let transport: BoxStream = match stream.take() {
+                Some(s) => s,
+                None => {
+                    let o = deadline
+                        .run(
+                            "connecting",
+                            transport::open(
+                                opts.proxy.as_ref(),
+                                &prompter,
+                                &ep.host,
+                                ep.port,
+                                &ep.user,
+                            ),
+                        )
+                        .await
+                        .and_then(|r| r)
+                        .map_err(wrap)?;
+                    proxy_stderr = o.stderr;
+                    o.stream
+                }
+            };
+            let (key_host, key_port) = match &ep.host_key_alias {
+                Some(a) => (a.clone(), 22),
+                None => (ep.host.clone(), ep.port),
+            };
+            let known = known_hosts::known_algorithms(&known_path, &key_host, key_port);
+            let handler = ClientHandler {
+                prompter: prompter.clone(),
+                hop: hop.clone(),
+                key_host,
+                key_port,
+                known_hosts: known_path,
+                policy: ep
+                    .strict_host_key_checking
+                    .unwrap_or(opts.strict_host_key_checking),
+                hash_known_hosts: ep.hash_known_hosts.unwrap_or(opts.hash_known_hosts),
+                deadline: deadline.clone(),
+                loss: loss_sig.clone(),
+                forwards: is_last.then(|| forwards.clone()),
+                banner_bytes: 0,
+                banners: 0,
+            };
+            prompter.progress(Progress::Handshake {
+                host: ep.host.clone(),
+            });
+            let mut handle = deadline
+                .run(
+                    "SSH handshake",
+                    client::connect_stream(client_config(opts, &known), transport, handler),
+                )
+                .await
+                .map_err(wrap)?
+                .map_err(|e: HandlerError| {
+                    let e: SshError = e.into();
+                    let tail = proxy_stderr
+                        .as_ref()
+                        .and_then(|t| {
+                            t.lock()
+                                .ok()
+                                .map(|g| Untrusted::line(g.trim(), 400).as_str().to_string())
+                        })
+                        .filter(|t| !t.is_empty());
+                    wrap(match (e, tail) {
+                        (
+                            SshError::ConnectionLost(m) | SshError::Protocol(m) | SshError::Io(m),
+                            Some(t),
+                        ) => SshError::Proxy(format!("{m}; ProxyCommand said: {t}")),
+                        (e, _) => e,
+                    })
+                })?;
+            let ctx = AuthCtx {
+                ep,
+                prompter: prompter.as_ref(),
+                net_timeout: timeout,
+                hop,
+                legacy: opts.legacy_algorithms,
+            };
+            auth::authenticate(&mut handle, &ctx).await.map_err(wrap)?;
+            if is_last {
+                let handle = Arc::new(handle);
+                forwards.watch(loss_rx.clone());
+                let conn = SshConnection {
+                    handle,
+                    _hops: handles,
+                    loss: loss_rx,
+                    forwards,
+                    defaults: ShellOptions {
+                        pty: true,
+                        term: opts.term.clone(),
+                        cols: opts.cols,
+                        rows: opts.rows,
+                        env: opts.env.clone(),
+                        command: opts.startup_command.clone(),
+                    },
+                };
+                prompter.progress(Progress::Connected);
+                for spec in &opts.forwards {
+                    if let Err(e) = conn.add_forward(spec.clone()).await {
+                        conn.forwards.record_failure(spec.clone(), &e);
+                    }
+                }
+                return Ok(conn);
+            }
+            // Tunnel to the next hop through this one.
+            let next = hops[i + 1];
+            let ch = Deadline::new(timeout)
+                .run(
+                    "opening jump tunnel",
+                    handle.channel_open_direct_tcpip(
+                        next.host.clone(),
+                        u32::from(next.port),
+                        "127.0.0.1",
+                        0,
+                    ),
+                )
+                .await
+                .map_err(wrap)?
+                .map_err(|e| wrap(e.into()))?;
+            let (read, write) = ch.split();
+            stream = Some(Box::new(ChannelIo::new(read, write, None)));
+            handles.push(handle);
+        }
+        Err(SshError::Config("empty connection chain".into()))
+    }
+
+    /// Defaults for [`SshConnection::open_shell`] taken from the connect options.
+    pub fn shell_defaults(&self) -> ShellOptions {
+        self.defaults.clone()
+    }
+
+    /// Open a shell channel (a second, third, ... one on the same connection is fine).
+    pub async fn open_shell(
+        &self,
+        opts: &ShellOptions,
+    ) -> Result<(ShellSession, mpsc::Receiver<ShellEvent>), SshError> {
+        let ch = self
+            .handle
+            .channel_open_session()
+            .await
+            .map_err(SshError::from)?;
+        shell::start(ch, opts, self.loss.clone()).await
+    }
+
+    /// Like [`open_shell`](Self::open_shell), but the shell keeps the connection alive: it is
+    /// released when the last shell/owner is dropped.
+    pub async fn open_shell_owned(
+        self: &Arc<Self>,
+        opts: &ShellOptions,
+    ) -> Result<(ShellSession, mpsc::Receiver<ShellEvent>), SshError> {
+        let (s, rx) = self.open_shell(opts).await?;
+        Ok((s.with_owner(self.clone()), rx))
+    }
+
+    /// A session channel for subsystems such as SFTP. It does not keep the connection alive;
+    /// see [`open_session_channel_owned`](Self::open_session_channel_owned).
+    pub async fn open_session_channel(&self) -> Result<SessionChannel, SshError> {
+        let ch = self
+            .handle
+            .channel_open_session()
+            .await
+            .map_err(SshError::from)?;
+        Ok(SessionChannel::new(ch, None))
+    }
+
+    /// Like [`open_session_channel`](Self::open_session_channel), but the channel (and the stream
+    /// made from it) keeps the connection alive, as `open_shell_owned` does for shells.
+    pub async fn open_session_channel_owned(self: &Arc<Self>) -> Result<SessionChannel, SshError> {
+        let ch = self
+            .handle
+            .channel_open_session()
+            .await
+            .map_err(SshError::from)?;
+        Ok(SessionChannel::new(ch, Some(self.clone())))
+    }
+
+    /// A TCP connection to `host:port` made by the server (direct-tcpip), as a byte stream.
+    pub async fn open_direct_tcpip(&self, host: &str, port: u16) -> Result<ChannelIo, SshError> {
+        let ch = self
+            .handle
+            .channel_open_direct_tcpip(host.to_string(), u32::from(port), "127.0.0.1", 0)
+            .await
+            .map_err(SshError::from)?;
+        let (read, write) = ch.split();
+        Ok(ChannelIo::new(read, write, None))
+    }
+
+    pub async fn add_forward(&self, spec: ForwardSpec) -> Result<ForwardId, SshError> {
+        self.forwards.add(&self.handle, spec).await
+    }
+
+    pub async fn remove_forward(&self, id: ForwardId) -> Result<(), SshError> {
+        self.forwards.remove(&self.handle, id).await
+    }
+
+    pub fn forwards(&self) -> Vec<ForwardInfo> {
+        self.forwards.list()
+    }
+
+    /// True once the transport is gone.
+    pub fn is_closed(&self) -> bool {
+        self.handle.is_closed() || self.loss.borrow().is_some()
+    }
+
+    /// Why the connection was lost, if it was.
+    pub fn loss(&self) -> Option<SshError> {
+        self.loss.borrow().clone()
+    }
+
+    /// Resolves when the connection is lost.
+    pub async fn lost(&self) -> SshError {
+        let mut rx = self.loss.clone();
+        loop {
+            if let Some(e) = rx.borrow().clone() {
+                return e;
+            }
+            if rx.changed().await.is_err() {
+                return rx
+                    .borrow()
+                    .clone()
+                    .unwrap_or_else(|| SshError::ConnectionLost("connection closed".into()));
+            }
+        }
+    }
+
+    /// Send an SSH keepalive now; an error means the connection is dead.
+    pub async fn ping(&self) -> Result<(), SshError> {
+        self.handle
+            .send_keepalive(false)
+            .await
+            .map_err(SshError::from)
+    }
+
+    /// Disconnect politely and stop all forwards.
+    pub async fn disconnect(&self) {
+        self.forwards.shutdown();
+        let _ = self
+            .handle
+            .disconnect(russh::Disconnect::ByApplication, "", "en")
+            .await;
+    }
+}
+
+impl Drop for SshConnection {
+    fn drop(&mut self) {
+        self.forwards.shutdown();
+    }
+}

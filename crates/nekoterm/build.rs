@@ -1,0 +1,62 @@
+//! Embeds the application manifest (`windows/nekoterm.manifest`) into the Windows
+//! executable: Common Controls v6 (without it the exe fails at load with "entry
+//! point TaskDialogIndirect not found"), per-monitor-v2 DPI awareness, UTF-8 as the
+//! ANSI code page and long-path awareness.
+//!
+//! A manifest file next to the exe did not work in the field, so the manifest goes
+//! into the exe's `.rsrc` as resource RT_MANIFEST id 1. The resource is written as a
+//! binary `.res` file (`windows/manifest_res.rs`, shared with the unit tests: the format is
+//! documented and trivial) and handed to the linker as an input file. That works with
+//! `link.exe` and `lld-link` (target env `msvc`), from any host, with no `rc.exe` /
+//! `llvm-rc`, `libxml2`, or extra crates. GNU targets (`x86_64-pc-windows-gnu`) use `ld`,
+//! which does not take a `.res`: nothing is embedded there and a warning says so.
+//! Only acts when the *target* is Windows (`CARGO_CFG_TARGET_OS`, never the host).
+
+use std::path::PathBuf;
+
+#[path = "windows/manifest_res.rs"]
+mod manifest_res;
+
+fn main() {
+    println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=windows/manifest_res.rs");
+    println!("cargo:rustc-check-cfg=cfg(nekoterm_gui_subsystem)");
+    println!("cargo:rerun-if-changed=windows/nekoterm.manifest");
+    let os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    let env = std::env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
+    let decision = manifest_res::embed_for(&os, &env);
+    if decision != manifest_res::Embed::NotWindows {
+        // GUI subsystem (no console window) for release PROFILES, whatever the linker. `main.rs`
+        // cannot test the profile with `debug_assertions`: a release build that turns debug assertions
+        // on (the cross-build workaround for gpui's fxc.exe step) must still be a GUI exe.
+        if std::env::var("PROFILE").as_deref() == Ok("release") {
+            println!("cargo:rustc-cfg=nekoterm_gui_subsystem");
+        }
+    }
+    match decision {
+        manifest_res::Embed::NotWindows => return,
+        manifest_res::Embed::UnsupportedLinker(env) => {
+            println!(
+                "cargo:warning=target env {env:?}: the application manifest is not embedded (only the msvc linkers take the .res file); \
+                 the exe will fail to start with \"entry point TaskDialogIndirect not found\" unless a manifest is added another way"
+            );
+            return;
+        }
+        manifest_res::Embed::Res => {}
+    }
+    let dir = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap_or_default());
+    let manifest = match std::fs::read(dir.join("windows/nekoterm.manifest")) {
+        Ok(m) => m,
+        Err(e) => {
+            println!("cargo:warning=cannot read windows/nekoterm.manifest: {e}");
+            std::process::exit(1);
+        }
+    };
+    let out = PathBuf::from(std::env::var_os("OUT_DIR").unwrap_or_default())
+        .join("nekoterm-manifest.res");
+    if let Err(e) = std::fs::write(&out, manifest_res::manifest_res(&manifest)) {
+        println!("cargo:warning=cannot write {}: {e}", out.display());
+        std::process::exit(1);
+    }
+    println!("cargo:rustc-link-arg-bins={}", out.display());
+}

@@ -1,0 +1,130 @@
+diff -ruN a/src/channels/mod.rs b/src/channels/mod.rs
+--- a/src/channels/mod.rs	2026-11-25 18:18:25.345944558 -1000
++++ b/src/channels/mod.rs	2026-11-25 18:19:54.584750457 -1000
+@@ -106,6 +106,11 @@
+     WindowAdjusted {
+         new_size: u32,
+     },
++    /// (client, NekoTerm patch) the application consumed `bytes` of received data;
++    /// only meaningful with `client::Config::manual_window_adjust`.
++    WindowConsumed {
++        bytes: u32,
++    },
+     /// (server only)
+     Success,
+     /// (server only)
+@@ -182,6 +187,14 @@
+     pub(crate) window_size: WindowSizeRef,
+ }
+ 
++impl<S: From<(ChannelId, ChannelMsg)> + Send + Sync + 'static> ChannelWriteHalf<S> {
++    /// NekoTerm patch: tell the session that `bytes` of received data were consumed so
++    /// the peer's window can grow (see `client::Config::manual_window_adjust`).
++    pub async fn window_consumed(&self, bytes: u32) -> Result<(), Error> {
++        self.send_msg(ChannelMsg::WindowConsumed { bytes }).await
++    }
++}
++
+ impl<S: From<(ChannelId, ChannelMsg)>> std::fmt::Debug for ChannelWriteHalf<S> {
+     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+         f.debug_struct("ChannelWriteHalf")
+diff -ruN a/src/client/encrypted.rs b/src/client/encrypted.rs
+--- a/src/client/encrypted.rs	2026-11-25 18:18:25.345944558 -1000
++++ b/src/client/encrypted.rs	2026-11-25 18:18:53.522830558 -1000
+@@ -615,7 +615,11 @@
+                 }
+                 let target = self.common.config.window_size;
+                 #[allow(clippy::collapsible_if)]
+-                if let Some(ref mut enc) = self.common.encrypted {
++                if self.common.config.manual_window_adjust {
++                    if let Some(ref mut enc) = self.common.encrypted {
++                        enc.debit_window(channel_num, &data);
++                    }
++                } else if let Some(ref mut enc) = self.common.encrypted {
+                     if enc.adjust_window_size(channel_num, &data, target)? {
+                         let next_window =
+                             client.adjust_window(channel_num, self.target_window_size);
+@@ -642,7 +646,11 @@
+                 }
+                 let target = self.common.config.window_size;
+                 #[allow(clippy::collapsible_if)]
+-                if let Some(ref mut enc) = self.common.encrypted {
++                if self.common.config.manual_window_adjust {
++                    if let Some(ref mut enc) = self.common.encrypted {
++                        enc.debit_window(channel_num, &data);
++                    }
++                } else if let Some(ref mut enc) = self.common.encrypted {
+                     if enc.adjust_window_size(channel_num, &data, target)? {
+                         let next_window =
+                             client.adjust_window(channel_num, self.target_window_size);
+diff -ruN a/src/client/mod.rs b/src/client/mod.rs
+--- a/src/client/mod.rs	2026-11-25 18:18:25.345944558 -1000
++++ b/src/client/mod.rs	2026-11-25 18:18:53.522830558 -1000
+@@ -1780,6 +1780,12 @@
+             Msg::Channel(id, ChannelMsg::AgentForward { want_reply }) => {
+                 self.agent_forward(id, want_reply)?
+             }
++            Msg::Channel(id, ChannelMsg::WindowConsumed { bytes }) => {
++                let target = self.common.config.window_size;
++                if let Some(ref mut enc) = self.common.encrypted {
++                    enc.credit_window(id, bytes, target)?;
++                }
++            }
+             Msg::Channel(id, ChannelMsg::Close) => self.close(id)?,
+             Msg::Rekey => self.initiate_rekey()?,
+             Msg::AwaitExtensionInfo {
+@@ -2771,6 +2777,11 @@
+     pub maximum_packet_size: u32,
+     /// Buffer size for each channel (a number of unprocessed messages to store before propagating backpressure to the TCP stream)
+     pub channel_buffer_size: usize,
++    /// NekoTerm patch: when true, the client does not send CHANNEL_WINDOW_ADJUST
++    /// when data arrives. The window only grows when the application reports
++    /// consumed bytes with `ChannelWriteHalf::window_consumed`, so a channel whose
++    /// consumer stops reading stops its own remote sender instead of being refilled.
++    pub manual_window_adjust: bool,
+     /// Lists of preferred algorithms.
+     pub preferred: negotiation::Preferred,
+     /// Time after which the connection is garbage-collected.
+@@ -2800,6 +2811,7 @@
+             window_size: 2097152,
+             maximum_packet_size: 32768,
+             channel_buffer_size: 100,
++            manual_window_adjust: false,
+             preferred: Default::default(),
+             inactivity_timeout: None,
+             keepalive_interval: None,
+diff -ruN a/src/session.rs b/src/session.rs
+--- a/src/session.rs	2026-11-25 18:18:25.349944685 -1000
++++ b/src/session.rs	2026-11-25 18:18:53.522830558 -1000
+@@ -318,6 +318,31 @@
+         }
+     }
+ 
++    /// NekoTerm patch: account for received data without sending a window adjust.
++    pub fn debit_window(&mut self, channel: ChannelId, data: &[u8]) {
++        if let Some(channel) = self.channels.get_mut(&channel) {
++            if data.len() as u32 <= channel.sender_window_size {
++                channel.sender_window_size -= data.len() as u32;
++            }
++        }
++    }
++
++    /// NekoTerm patch: the application consumed `bytes`; give that much window back to the peer.
++    pub fn credit_window(&mut self, channel: ChannelId, bytes: u32, target: u32) -> Result<(), crate::Error> {
++        if let Some(channel) = self.channels.get_mut(&channel) {
++            let add = bytes.min(target.saturating_sub(channel.sender_window_size));
++            if add > 0 {
++                push_packet!(self.write, {
++                    self.write.push(msg::CHANNEL_WINDOW_ADJUST);
++                    channel.recipient_channel.encode(&mut self.write)?;
++                    add.encode(&mut self.write)?;
++                });
++                channel.sender_window_size += add;
++            }
++        }
++        Ok(())
++    }
++
+     pub fn adjust_window_size(
+         &mut self,
+         channel: ChannelId,

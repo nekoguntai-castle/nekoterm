@@ -1,0 +1,1924 @@
+//! Versioned JSON export/import (settings sync, backups, moving machines).
+//!
+//! One document holds groups, bookmarks, user themes and the portable
+//! settings. Secrets are excluded unless the caller supplies a passphrase, in
+//! which case they are added as an encrypted section (Argon2id +
+//! XChaCha20-Poly1305, same primitives as the vault). Imports merge by id with a
+//! chosen strategy and can be run as a dry run that reports exactly what a real
+//! run would do.
+
+use std::collections::{HashMap, HashSet};
+
+use base64::engine::general_purpose::STANDARD as B64;
+use base64::Engine;
+use rusqlite::Connection;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+
+use crate::binding::SecretRead;
+use crate::bookmarks::{
+    get_group_raw, get_raw, group_exists, insert_group_raw, insert_raw, update_group_raw,
+    update_raw,
+};
+use crate::crypto::{self, KdfParams};
+use crate::error::{Error, Result};
+use crate::model::{Bookmark, Extra, Group, JumpHost, Risk, Session};
+use crate::secrets::{
+    describe_destination, describe_session_destination, secret_keys_for_bookmark,
+    unbound_secret_keys, BackendKind, BackendState, SecretKey, SecretStore, SecretString,
+};
+use crate::store::Store;
+use crate::theme::{builtin_theme, insert_theme, Theme};
+use crate::util::{new_id, now_ms};
+
+pub const FORMAT: &str = "nekoterm-export";
+/// Version 2 records, with every exported secret, the destination it is bound to (the entry's
+/// `dest`, authenticated with the entry). Version 1 files are still read, but their secrets carry
+/// no destination and are therefore not imported.
+pub const FORMAT_VERSION: u32 = 2;
+
+const EXPORT_VERIFIER: &[u8] = b"nekoterm-export-verifier-v1";
+const EXPORT_VERIFIER_AAD: &[u8] = b"nekoterm-export-verifier";
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EncEntry {
+    pub owner: String,
+    pub slot: String,
+    pub nonce: String,
+    pub ct: String,
+    /// The destination the secret was bound to when it was exported (`binding.rs`). Part of the
+    /// authenticated data of the entry. Absent in version 1 files and for secrets that are not bound.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dest: Option<String>,
+}
+
+/// An entry's associated data: its place, plus its destination when it has one.
+fn entry_aad(owner: &str, slot: &str, dest: Option<&str>) -> Vec<u8> {
+    let mut v = crypto::secret_aad(owner, slot);
+    if let Some(d) = dest {
+        v.extend_from_slice(b"dest");
+        v.extend_from_slice(&(d.len() as u32).to_le_bytes());
+        v.extend_from_slice(d.as_bytes());
+    }
+    v
+}
+
+/// One secret read from a document: where it goes, its value, the destination the file says it
+/// was bound to.
+type Imported = (SecretKey, SecretString, Option<String>);
+
+/// Secrets section: everything is base64; nothing here is plaintext.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EncryptedSecrets {
+    pub cipher: String,
+    pub kdf: KdfParams,
+    pub salt: String,
+    pub verifier_nonce: String,
+    pub verifier_ct: String,
+    pub entries: Vec<EncEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ExportDoc {
+    pub format: String,
+    pub version: u32,
+    pub exported_at: i64,
+    pub app: String,
+    #[serde(default)]
+    pub groups: Vec<Group>,
+    #[serde(default)]
+    pub bookmarks: Vec<Bookmark>,
+    #[serde(default)]
+    pub themes: Vec<Theme>,
+    #[serde(default)]
+    pub settings: Map<String, Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secrets: Option<EncryptedSecrets>,
+    #[serde(flatten)]
+    pub extra: Extra,
+}
+
+impl ExportDoc {
+    pub fn empty() -> ExportDoc {
+        ExportDoc {
+            format: FORMAT.into(),
+            version: FORMAT_VERSION,
+            exported_at: now_ms(),
+            app: format!("nekoterm-store {}", env!("CARGO_PKG_VERSION")),
+            groups: vec![],
+            bookmarks: vec![],
+            themes: vec![],
+            settings: Map::new(),
+            secrets: None,
+            extra: Extra::new(),
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct ExportOptions<'a> {
+    /// Include secrets, encrypted under this passphrase, read from this store.
+    pub secrets: Option<(&'a dyn SecretStore, &'a str)>,
+    pub kdf: KdfParams,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MergeStrategy {
+    /// Keep what is already here when ids collide.
+    Skip,
+    /// Replace the local item with the imported one.
+    Overwrite,
+    /// Import the colliding item as a new item with a fresh id.
+    Duplicate,
+}
+
+pub struct ImportOptions<'a> {
+    pub strategy: MergeStrategy,
+    /// Compute the report but change nothing.
+    pub dry_run: bool,
+    /// Passphrase for the document's encrypted secrets section, if present.
+    pub passphrase: Option<&'a str>,
+    /// Where imported secrets are written.
+    pub secrets: Option<&'a dyn SecretStore>,
+    pub include_settings: bool,
+    /// The report of the dry run the user confirmed. A real run whose effects differ from it (see
+    /// [`ImportReport::same_effect`]) rolls back with [`Error::ImportChanged`] instead of applying
+    /// something that was not shown.
+    pub expect: Option<&'a ImportReport>,
+}
+
+impl Default for ImportOptions<'_> {
+    fn default() -> Self {
+        ImportOptions {
+            strategy: MergeStrategy::Skip,
+            dry_run: false,
+            passphrase: None,
+            secrets: None,
+            include_settings: true,
+            expect: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Action {
+    Created,
+    Updated,
+    Skipped,
+    Duplicated,
+    Invalid,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Change {
+    pub kind: &'static str,
+    pub id: String,
+    pub name: String,
+    pub action: Action,
+}
+
+/// An imported bookmark that runs or types something (see [`Risk`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RiskyBookmark {
+    pub id: String,
+    pub title: String,
+    pub what: Risk,
+}
+
+/// A bookmark (or one of its inline jump hosts) that points somewhere else after an Overwrite.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostChange {
+    pub id: String,
+    pub title: String,
+    /// `user@host:port`, or `jump host user@host:port`.
+    pub old: String,
+    pub new: String,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Counts {
+    pub created: usize,
+    pub updated: usize,
+    pub skipped: usize,
+    pub duplicated: usize,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ImportReport {
+    pub dry_run: bool,
+    pub groups: Counts,
+    pub bookmarks: Counts,
+    pub themes: Counts,
+    pub settings: Counts,
+    pub secrets_imported: usize,
+    /// Imported bookmarks that run or type something (one entry per bookmark and kind of
+    /// thing). The caller must show these and ask for an extra confirmation when non-empty.
+    pub risky: Vec<RiskyBookmark>,
+    /// Bookmarks whose destination changes under Overwrite (old and new shown). Their saved
+    /// secrets for the old destination are dropped, not sent to the new one.
+    pub host_changes: Vec<HostChange>,
+    /// Saved secrets that existed and were dropped because their destination changed.
+    pub secrets_dropped: Vec<SecretKey>,
+    /// Per-item detail, in document order.
+    pub changes: Vec<Change>,
+    /// Anything skipped, dropped or approximated, in plain words.
+    pub warnings: Vec<String>,
+}
+
+impl ImportReport {
+    fn counts(&mut self, kind: &'static str) -> &mut Counts {
+        match kind {
+            "group" => &mut self.groups,
+            "bookmark" => &mut self.bookmarks,
+            "theme" => &mut self.themes,
+            _ => &mut self.settings,
+        }
+    }
+    fn record(&mut self, kind: &'static str, id: &str, name: &str, action: Action) {
+        let c = self.counts(kind);
+        match action {
+            Action::Created => c.created += 1,
+            Action::Updated => c.updated += 1,
+            Action::Skipped | Action::Invalid => c.skipped += 1,
+            Action::Duplicated => c.duplicated += 1,
+        }
+        self.changes.push(Change {
+            kind,
+            id: id.into(),
+            name: name.into(),
+            action,
+        });
+    }
+    /// The report without ids: `(kind, name, action)` per item. Use this to
+    /// compare a dry run with the real run: under `Duplicate` the new ids are
+    /// generated at run time and differ between the two.
+    pub fn comparable(&self) -> Vec<(&'static str, String, Action)> {
+        self.changes
+            .iter()
+            .map(|c| (c.kind, c.name.clone(), c.action))
+            .collect()
+    }
+
+    /// Do two reports describe the same effects? Compares everything a user is shown and confirms:
+    /// per-item results (without generated ids), counts, secrets, the risky and host-change lists
+    /// and the warnings; not the dry-run flag.
+    pub fn same_effect(&self, other: &ImportReport) -> bool {
+        let risky = |r: &ImportReport| {
+            r.risky
+                .iter()
+                .map(|x| (x.title.clone(), x.what))
+                .collect::<Vec<_>>()
+        };
+        let moves = |r: &ImportReport| {
+            r.host_changes
+                .iter()
+                .map(|x| (x.title.clone(), x.old.clone(), x.new.clone()))
+                .collect::<Vec<_>>()
+        };
+        self.comparable() == other.comparable()
+            && self.secrets_imported == other.secrets_imported
+            && self.secrets_dropped == other.secrets_dropped
+            && risky(self) == risky(other)
+            && moves(self) == moves(other)
+            && self.warnings == other.warnings
+    }
+
+    /// True when the import adds something the user should confirm explicitly.
+    pub fn needs_confirmation(&self) -> bool {
+        !self.risky.is_empty() || !self.host_changes.is_empty()
+    }
+
+    pub fn total_changes(&self) -> usize {
+        [self.groups, self.bookmarks, self.themes, self.settings]
+            .iter()
+            .map(|c| c.created + c.updated + c.duplicated)
+            .sum()
+    }
+}
+
+/// `name (copy)`, or `name (copy 2)`, `name (copy 3)`, ... : the first one no row of `table`
+/// carries yet. Used for the copies an import with Duplicate makes, so they can be told apart.
+fn copy_name(tx: &Connection, table: &str, column: &str, name: &str) -> Result<String> {
+    let taken = |candidate: &str| -> Result<bool> {
+        let n: i64 = tx.query_row(
+            &format!("SELECT COUNT(*) FROM {table} WHERE {column} = ?1"),
+            [candidate],
+            |r| r.get(0),
+        )?;
+        Ok(n > 0)
+    };
+    let first = format!("{name} (copy)");
+    if !taken(&first)? {
+        return Ok(first);
+    }
+    for n in 2..10_000 {
+        let c = format!("{name} (copy {n})");
+        if !taken(&c)? {
+            return Ok(c);
+        }
+    }
+    Ok(format!("{name} (copy {})", new_id()))
+}
+
+// ---------------------------------------------------------------------------
+// Secret enumeration and encryption
+// ---------------------------------------------------------------------------
+
+fn encrypt_secrets(
+    items: &[Imported],
+    passphrase: &str,
+    kdf: KdfParams,
+) -> Result<EncryptedSecrets> {
+    if passphrase.is_empty() {
+        return Err(Error::Invalid("export passphrase must not be empty".into()));
+    }
+    let salt = crypto::new_salt()?;
+    let key = crypto::derive_key(passphrase, &salt, kdf)?;
+    let (vn, vc) = crypto::seal(&key, EXPORT_VERIFIER_AAD, EXPORT_VERIFIER)?;
+    let mut entries = Vec::new();
+    for (k, v, dest) in items {
+        let (n, c) = crypto::seal(
+            &key,
+            &entry_aad(&k.owner, &k.slot, dest.as_deref()),
+            v.expose().as_bytes(),
+        )?;
+        entries.push(EncEntry {
+            owner: k.owner.clone(),
+            slot: k.slot.clone(),
+            nonce: B64.encode(n),
+            ct: B64.encode(c),
+            dest: dest.clone(),
+        });
+    }
+    Ok(EncryptedSecrets {
+        cipher: "xchacha20poly1305".into(),
+        kdf,
+        salt: B64.encode(salt),
+        verifier_nonce: B64.encode(vn),
+        verifier_ct: B64.encode(vc),
+        entries,
+    })
+}
+
+fn decrypt_secrets(enc: &EncryptedSecrets, passphrase: &str) -> Result<Vec<Imported>> {
+    if enc.cipher != "xchacha20poly1305" {
+        return Err(Error::BadExport(format!(
+            "unsupported secrets cipher {:?}",
+            enc.cipher
+        )));
+    }
+    let dec = |s: &str| {
+        B64.decode(s)
+            .map_err(|_| Error::BadExport("secrets section is not valid base64".into()))
+    };
+    let key = crypto::derive_key(passphrase, &dec(&enc.salt)?, enc.kdf)?;
+    match crypto::open(
+        &key,
+        EXPORT_VERIFIER_AAD,
+        &dec(&enc.verifier_nonce)?,
+        &dec(&enc.verifier_ct)?,
+    ) {
+        Ok(p) if p.as_slice() == EXPORT_VERIFIER => {}
+        _ => return Err(Error::WrongPassword),
+    }
+    let mut out = Vec::new();
+    for e in &enc.entries {
+        let plain = crypto::open(
+            &key,
+            &entry_aad(&e.owner, &e.slot, e.dest.as_deref()),
+            &dec(&e.nonce)?,
+            &dec(&e.ct)?,
+        )?;
+        let text = std::str::from_utf8(&plain).map_err(|_| Error::Tampered)?;
+        out.push((
+            SecretKey::new(&e.owner, &e.slot),
+            SecretString::new(text),
+            e.dest.clone(),
+        ));
+    }
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// Export
+// ---------------------------------------------------------------------------
+
+impl Store {
+    pub fn export(&self, opts: &ExportOptions<'_>) -> Result<ExportDoc> {
+        Ok(self.export_with_report(opts)?.0)
+    }
+
+    /// As [`Store::export`], also returning the saved secrets that were **left out** because
+    /// nothing proves which destination they belong to ([`SecretRead::Unbound`] and
+    /// [`SecretRead::Unrecorded`]): an export carries only secrets whose binding checks out,
+    /// each with the destination it is bound to.
+    pub fn export_with_report(
+        &self,
+        opts: &ExportOptions<'_>,
+    ) -> Result<(ExportDoc, Vec<SecretKey>)> {
+        crate::secrets::warm_resolver();
+        let mut skipped = Vec::new();
+        let mut doc = ExportDoc::empty();
+        doc.groups = self.list_groups()?;
+        doc.bookmarks = self.list_bookmarks()?;
+        doc.themes = self.list_user_themes()?;
+        doc.settings = self.settings_map()?;
+        // Only the allow-list leaves the machine.
+        doc.settings
+            .retain(|k, _| crate::settings::PORTABLE_SETTINGS.contains(&k.as_str()));
+        if let Some((store, passphrase)) = opts.secrets {
+            match store.state()? {
+                BackendState::Ready => {}
+                BackendState::Locked => return Err(Error::VaultLocked),
+                BackendState::NotInitialised => return Err(Error::VaultNotInitialised),
+            }
+            let mut items = Vec::new();
+            for b in &doc.bookmarks {
+                for key in secret_keys_for_bookmark(b) {
+                    match self.read_secret(store, &key, Some(b))? {
+                        SecretRead::Value(v) => {
+                            let dest = crate::binding::binding_for(b, &key);
+                            items.push((key, v, dest));
+                        }
+                        SecretRead::Absent => {}
+                        SecretRead::Unbound | SecretRead::Unrecorded => skipped.push(key),
+                    }
+                }
+            }
+            doc.secrets = Some(encrypt_secrets(&items, passphrase, opts.kdf)?);
+        }
+        Ok((doc, skipped))
+    }
+
+    pub fn export_json(&self, opts: &ExportOptions<'_>) -> Result<String> {
+        Ok(serde_json::to_string_pretty(&self.export(opts)?)?)
+    }
+
+    // ---- import ------------------------------------------------------------
+
+    pub fn import_json(&self, json: &str, opts: &ImportOptions<'_>) -> Result<ImportReport> {
+        let doc: ExportDoc = serde_json::from_str(json)
+            .map_err(|e| Error::BadExport(format!("not a NekoTerm export: {e}")))?;
+        self.import(&doc, opts)
+    }
+
+    pub fn import(&self, doc: &ExportDoc, opts: &ImportOptions<'_>) -> Result<ImportReport> {
+        crate::secrets::warm_resolver();
+        if doc.format != FORMAT {
+            return Err(Error::BadExport(format!(
+                "format {:?} is not {FORMAT:?}",
+                doc.format
+            )));
+        }
+        if doc.version > FORMAT_VERSION {
+            return Err(Error::BadExport(format!(
+                "export version {} is newer than this build understands ({FORMAT_VERSION})",
+                doc.version
+            )));
+        }
+        let mut warnings = Vec::new();
+        let secrets = match (&doc.secrets, opts.passphrase) {
+            (Some(enc), Some(p)) => decrypt_secrets(enc, p)?,
+            (Some(_), None) => {
+                warnings.push("the document contains encrypted secrets but no passphrase was given: secrets not imported".into());
+                Vec::new()
+            }
+            (None, _) => Vec::new(),
+        };
+        // Atomicity: the database changes and the secrets are one unit. For the
+        // in-database vault the secrets are written inside the same SQL
+        // transaction. For other backends (the OS keychain) they are written
+        // *before the commit*, remembering each previous value; if any write fails,
+        // or the commit does, the database transaction is rolled back and the
+        // keychain entries already written are restored or deleted, and the error
+        // is returned. A dry run does the same checks and the same database work,
+        // writes no secret, and rolls back.
+        // The same pre-flight for dry and real runs, so a dry run predicts failures.
+        if !secrets.is_empty() {
+            if let Some(s) = opts.secrets {
+                match s.state()? {
+                    BackendState::Ready => {}
+                    BackendState::Locked => return Err(Error::VaultLocked),
+                    BackendState::NotInitialised => return Err(Error::VaultNotInitialised),
+                }
+                match s.in_database_vault() {
+                    Some(v) if !v.same_store(self) => {
+                        return Err(Error::Invalid(
+                            "the secret vault belongs to a different database handle".into(),
+                        ))
+                    }
+                    None if s.kind() == BackendKind::Vault => {
+                        return Err(Error::Invalid(
+                            "a vault must be the one in this database to take part in an import"
+                                .into(),
+                        ))
+                    }
+                    _ => {}
+                }
+            }
+        }
+        // The key that signs the bindings of the secrets written below; created now (outside the
+        // transaction) so a real run can use it inside one. A dry run writes nothing.
+        let mac_key = match (secrets.is_empty(), opts.secrets) {
+            (false, Some(store)) if !opts.dry_run => {
+                crate::binding::binding_key(self, store, true)?
+            }
+            _ => None,
+        };
+        let mut report = ImportReport {
+            dry_run: opts.dry_run,
+            warnings,
+            ..Default::default()
+        };
+        let mut plan = Plan::default();
+        let mut refused = 0usize;
+        let mut imported = 0usize;
+        let mut dropped = 0usize;
+        let mut undo: Vec<(SecretKey, Option<SecretString>)> = Vec::new();
+        let result = {
+            let run = |tx: &rusqlite::Transaction<'_>| -> Result<()> {
+                apply(tx, doc, opts, &mut report, &mut plan)?;
+                // Secrets bound to a destination the import changed: drop them from an external
+                // store too (vault rows were already deleted inside `apply`).
+                for k in &plan.unbound {
+                    if secrets.iter().any(|(sk, _, _)| sk == k) {
+                        continue; // the document brings its own value
+                    }
+                    // The binding is already gone (inside `apply`), so a copy that stays behind in an
+                    // external store is never used; deleting it is housekeeping and reported.
+                    let Some(store) = opts.secrets.filter(|s| s.in_database_vault().is_none())
+                    else {
+                        continue;
+                    };
+                    match store.get(k) {
+                        Ok(Some(prev)) => {
+                            if !opts.dry_run {
+                                match store.delete(k) {
+                                    Ok(_) => undo.push((k.clone(), Some(prev))),
+                                    Err(e) => report.warnings.push(format!(
+                                        "could not remove an old saved secret ({}) from the {:?} store: {e}; it will not be used",
+                                        k.slot, store.kind()
+                                    )),
+                                }
+                            }
+                            report.secrets_dropped.push(k.clone());
+                        }
+                        Ok(None) => {}
+                        Err(e) => report.warnings.push(format!("could not check the {:?} store for old secrets: {e}; they will not be used", store.kind())),
+                    }
+                }
+                for (k, v, file_dest) in &secrets {
+                    // Only secrets of bookmarks that were really written.
+                    let owner = plan.bookmark_ids.get(&k.owner).cloned();
+                    let (Some(owner), Some(store)) = (owner, opts.secrets) else {
+                        dropped += 1;
+                        continue;
+                    };
+                    let key = SecretKey::new(owner, &k.slot);
+                    // A bound secret is accepted only for the destination the file says it was
+                    // saved for: the bookmark in the file may point somewhere else than the
+                    // secret was given for (an edited file, or a bookmark moved before the
+                    // export), and then the secret must not come with it.
+                    if let Some(b) = get_raw(tx, &key.owner)? {
+                        if let Some(want) = crate::binding::binding_for(&b, &key) {
+                            if file_dest.as_deref() != Some(want.as_str()) {
+                                refused += 1;
+                                continue;
+                            }
+                        }
+                    }
+                    let vault = store.in_database_vault();
+                    if !opts.dry_run {
+                        match vault {
+                            Some(vt) => vt.set_on(tx, &key, v)?,
+                            None => {
+                                let prev = store.get(&key)?;
+                                store.set(&key, v)?;
+                                undo.push((key.clone(), prev));
+                            }
+                        }
+                        if let (Some(b), Some(mk)) = (get_raw(tx, &key.owner)?, mac_key.as_ref()) {
+                            crate::binding::bind_on(tx, &b, &key, v, mk)?;
+                        }
+                    }
+                    imported += 1;
+                }
+                // Finalise the report inside the transaction, so a real run can be checked against
+                // the preview and rolled back when it would do something different.
+                report.secrets_imported = imported;
+                if refused > 0 {
+                    report.warnings.push(format!(
+                        "{refused} secret(s) not imported: the file does not say they belong to the address their bookmark has (or comes from an older version that did not record it); enter them again"
+                    ));
+                }
+                if dropped > 0 {
+                    report.warnings.push(format!(
+                        "{dropped} secret(s) not imported (their bookmark was skipped, or no secret store was supplied)"
+                    ));
+                }
+                if !report.secrets_dropped.is_empty() {
+                    let mut owners: Vec<&str> = report
+                        .secrets_dropped
+                        .iter()
+                        .map(|k| k.owner.as_str())
+                        .collect();
+                    owners.dedup();
+                    report.warnings.push(format!(
+                        "{} saved secret(s) of {} bookmark(s) were dropped because the bookmark now points somewhere else; enter them again",
+                        report.secrets_dropped.len(),
+                        owners.len()
+                    ));
+                }
+                if let Some(expected) = opts.expect {
+                    if !expected.same_effect(&report) {
+                        return Err(Error::ImportChanged);
+                    }
+                }
+                Ok(())
+            };
+            if opts.dry_run {
+                self.with_tx_rollback(run)
+            } else {
+                self.with_tx(run)
+            }
+        };
+        if let Err(e) = result {
+            // The database side rolled back; put the external store back as it was.
+            if let Some(store) = opts.secrets {
+                for (k, prev) in undo.into_iter().rev() {
+                    let _ = match prev {
+                        Some(p) => store.set(&k, &p),
+                        None => store.delete(&k).map(|_| ()),
+                    };
+                }
+            }
+            return Err(e);
+        }
+        if !opts.dry_run && !plan.settings_changed.is_empty() {
+            self.notify(&crate::settings::SettingsChange {
+                keys: plan.settings_changed.clone(),
+            });
+        }
+        Ok(report)
+    }
+}
+
+#[derive(Default)]
+struct Plan {
+    /// document bookmark id -> id it has in the database (only written ones).
+    bookmark_ids: HashMap<String, String>,
+    settings_changed: Vec<String>,
+    /// Keys whose destination changed (the vault rows are already deleted).
+    unbound: Vec<SecretKey>,
+}
+
+// ---------------------------------------------------------------------------
+// Scrubbing untrusted unknown keys
+// ---------------------------------------------------------------------------
+
+/// Field-name fragments that mark credentials (compared lower-case).
+const SECRET_PATTERNS: &[&str] = &[
+    "password",
+    "passwd",
+    "passphrase",
+    "privatekey",
+    "private_key",
+    "certificate",
+    "token",
+    "secret",
+    "credential",
+    "apikey",
+    "api_key",
+    "authheader",
+    "interactive",
+];
+
+/// Does this key name look like a credential?
+pub fn looks_secret(name: &str) -> bool {
+    let n = name.to_lowercase();
+    SECRET_PATTERNS.iter().any(|p| n.contains(p))
+}
+
+/// Remove credential-looking keys, at any depth, from a value that came from a document.
+/// Each dropped key is named (with its path) in `warnings`; values are never copied.
+pub fn scrub(v: &mut Value, label: &str, path: &str, warnings: &mut Vec<String>) {
+    match v {
+        Value::Object(m) => scrub_map(m, label, path, warnings),
+        Value::Array(a) => {
+            for child in a.iter_mut() {
+                scrub(child, label, path, warnings);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// [`scrub`] for a map (every `extra` of a persisted struct).
+pub fn scrub_map(m: &mut Map<String, Value>, label: &str, path: &str, warnings: &mut Vec<String>) {
+    let bad: Vec<String> = m.keys().filter(|k| looks_secret(k)).cloned().collect();
+    for k in bad {
+        m.remove(&k);
+        let at = if path.is_empty() {
+            k.clone()
+        } else {
+            format!("{path}.{k}")
+        };
+        warnings.push(format!(
+            "{label}: field \"{at}\" looks like a credential; dropped, not stored"
+        ));
+    }
+    for (k, child) in m.iter_mut() {
+        let p = if path.is_empty() {
+            k.clone()
+        } else {
+            format!("{path}.{k}")
+        };
+        scrub(child, label, &p, warnings);
+    }
+}
+
+fn scrub_bookmark(b: &mut Bookmark, warnings: &mut Vec<String>) {
+    let label = format!("bookmark {:?}", b.title);
+    scrub_map(&mut b.extra, &label, "", warnings);
+    scrub_map(&mut b.terminal.extra, &label, "terminal", warnings);
+    match &mut b.session {
+        Session::Ssh(s) => {
+            scrub_map(&mut s.extra, &label, "session", warnings);
+            for j in &mut s.jump_chain {
+                if let JumpHost::Inline(h) = j {
+                    scrub_map(&mut h.extra, &label, "session.jump_chain", warnings);
+                }
+            }
+        }
+        Session::Local(l) => scrub_map(&mut l.extra, &label, "session", warnings),
+        Session::Unknown(v) => scrub(v, &label, "session", warnings),
+    }
+}
+
+fn apply(
+    tx: &Connection,
+    doc: &ExportDoc,
+    opts: &ImportOptions<'_>,
+    report: &mut ImportReport,
+    plan: &mut Plan,
+) -> Result<()> {
+    let strat = opts.strategy;
+
+    // ---- groups (parents first) -------------------------------------------
+    let doc_group_ids: HashSet<&str> = doc.groups.iter().map(|g| g.id.as_str()).collect();
+    let mut pending: Vec<&Group> = doc.groups.iter().collect();
+    let mut gmap: HashMap<String, String> = HashMap::new();
+    while !pending.is_empty() {
+        let before = pending.len();
+        let mut next = Vec::new();
+        for g in pending {
+            let parent_ready = match &g.parent_id {
+                None => true,
+                Some(p) => {
+                    !doc_group_ids.contains(p.as_str()) || gmap.contains_key(p) || p == &g.id
+                }
+            };
+            if !parent_ready {
+                next.push(g);
+                continue;
+            }
+            let mut g2 = g.clone();
+            scrub_map(
+                &mut g2.extra,
+                &format!("group {:?}", g.name),
+                "",
+                &mut report.warnings,
+            );
+            let now = now_ms();
+            if g2.created_at == 0 {
+                g2.created_at = now;
+            }
+            if g2.updated_at == 0 {
+                g2.updated_at = now;
+            }
+            g2.parent_id = match &g.parent_id {
+                None => None,
+                Some(p) if p == &g.id => {
+                    report.warnings.push(format!(
+                        "group {:?} listed itself as its parent; moved to top level",
+                        g.name
+                    ));
+                    None
+                }
+                Some(p) => match gmap.get(p) {
+                    Some(m) => Some(m.clone()),
+                    None if group_exists(tx, p)? => Some(p.clone()),
+                    None => {
+                        report.warnings.push(format!(
+                            "group {:?}: parent {p} not found; moved to top level",
+                            g.name
+                        ));
+                        None
+                    }
+                },
+            };
+            let existing = get_group_raw(tx, &g.id)?;
+            match (existing.is_some(), strat) {
+                (false, _) => {
+                    insert_group_raw(tx, &g2)?;
+                    gmap.insert(g.id.clone(), g.id.clone());
+                    report.record("group", &g.id, &g.name, Action::Created);
+                }
+                (true, MergeStrategy::Skip) => {
+                    gmap.insert(g.id.clone(), g.id.clone());
+                    report.record("group", &g.id, &g.name, Action::Skipped);
+                }
+                (true, MergeStrategy::Overwrite) => {
+                    update_group_raw(tx, &g2)?;
+                    gmap.insert(g.id.clone(), g.id.clone());
+                    report.record("group", &g.id, &g.name, Action::Updated);
+                }
+                (true, MergeStrategy::Duplicate) => {
+                    g2.id = new_id();
+                    g2.name = copy_name(tx, "groups", "name", &g.name)?;
+                    insert_group_raw(tx, &g2)?;
+                    gmap.insert(g.id.clone(), g2.id.clone());
+                    report.record("group", &g2.id, &g.name, Action::Duplicated);
+                }
+            }
+        }
+        if next.len() == before {
+            return Err(Error::BadExport("groups form a parent cycle".into()));
+        }
+        pending = next;
+    }
+    // Overwrite can re-parent existing groups; make sure no cycle resulted.
+    if strat == MergeStrategy::Overwrite {
+        let mut parent: HashMap<String, Option<String>> = HashMap::new();
+        let mut st = tx.prepare("SELECT id, parent_id FROM groups")?;
+        for r in st.query_map([], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+        })? {
+            let (id, p) = r?;
+            parent.insert(id, p);
+        }
+        for start in parent.keys() {
+            let mut cur = parent.get(start).cloned().flatten();
+            let mut steps = 0;
+            while let Some(c) = cur {
+                if &c == start || steps > parent.len() {
+                    return Err(Error::Cycle);
+                }
+                cur = parent.get(&c).cloned().flatten();
+                steps += 1;
+            }
+        }
+    }
+
+    // ---- bookmarks ----------------------------------------------------------
+    // Pass 1: decide final ids so references between bookmarks can be remapped.
+    let mut final_id: HashMap<String, String> = HashMap::new();
+    let mut action: HashMap<usize, Action> = HashMap::new();
+    for (i, b) in doc.bookmarks.iter().enumerate() {
+        let exists = get_raw(tx, &b.id)?.is_some();
+        let (id, a) = match (exists, strat) {
+            (false, _) => (b.id.clone(), Action::Created),
+            (true, MergeStrategy::Skip) => (b.id.clone(), Action::Skipped),
+            (true, MergeStrategy::Overwrite) => (b.id.clone(), Action::Updated),
+            (true, MergeStrategy::Duplicate) => (new_id(), Action::Duplicated),
+        };
+        final_id.insert(b.id.clone(), id);
+        action.insert(i, a);
+    }
+    // Pass 2: write.
+    for (i, b) in doc.bookmarks.iter().enumerate() {
+        let a = action[&i];
+        if a == Action::Skipped {
+            report.record("bookmark", &b.id, &b.title, Action::Skipped);
+            continue;
+        }
+        let mut nb = b.clone();
+        scrub_bookmark(&mut nb, &mut report.warnings);
+        let now = now_ms();
+        if nb.created_at == 0 {
+            nb.created_at = now;
+        }
+        if nb.updated_at == 0 {
+            nb.updated_at = now;
+        }
+        nb.id = final_id[&b.id].clone();
+        nb.group_id = match &b.group_id {
+            None => None,
+            Some(g) => match gmap.get(g) {
+                Some(m) => Some(m.clone()),
+                None if group_exists(tx, g)? => Some(g.clone()),
+                None => {
+                    report.warnings.push(format!(
+                        "bookmark {:?}: group {g} not found; placed at top level",
+                        b.title
+                    ));
+                    None
+                }
+            },
+        };
+        if let Session::Ssh(s) = &mut nb.session {
+            for j in &mut s.jump_chain {
+                if let JumpHost::Bookmark { bookmark_id } = j {
+                    if let Some(m) = final_id.get(bookmark_id.as_str()) {
+                        *bookmark_id = m.clone();
+                    }
+                }
+            }
+        }
+        if a == Action::Duplicated {
+            // A copy is told apart from its original: "title (copy)", "title (copy 2)", ...
+            nb.title = copy_name(tx, "bookmarks", "title", &b.title)?;
+            // A copy has not been used: it must not appear in "Recent" with the original's history.
+            nb.last_used_at = None;
+            nb.use_count = 0;
+        }
+        let mut old_bookmark = None;
+        let res = if a == Action::Updated {
+            old_bookmark = get_raw(tx, &nb.id)?;
+            update_raw(tx, &nb)
+        } else {
+            insert_raw(tx, &nb)
+        };
+        match res {
+            Ok(()) => {
+                if let Some(old) = &old_bookmark {
+                    unbind_changed_destination(tx, old, &nb, plan, report)?;
+                }
+                plan.bookmark_ids.insert(b.id.clone(), nb.id.clone());
+                report.record("bookmark", &nb.id, &nb.title, a);
+                for what in nb.risks() {
+                    report.risky.push(RiskyBookmark {
+                        id: nb.id.clone(),
+                        title: nb.title.clone(),
+                        what,
+                    });
+                }
+            }
+            Err(Error::Invalid(why)) => {
+                report
+                    .warnings
+                    .push(format!("bookmark {:?} skipped: {why}", b.title));
+                report.record("bookmark", &b.id, &b.title, Action::Invalid);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+
+    // ---- themes -------------------------------------------------------------
+    for t in &doc.themes {
+        if t.is_builtin() || builtin_theme(&t.id).is_some() {
+            report.warnings.push(format!(
+                "theme {:?} uses a reserved built-in id; skipped",
+                t.name
+            ));
+            report.record("theme", &t.id, &t.name, Action::Skipped);
+            continue;
+        }
+        let exists = tx
+            .query_row("SELECT 1 FROM themes WHERE id = ?1", [&t.id], |_| Ok(()))
+            .map(|_| true)
+            .or_else(|e| {
+                if matches!(e, rusqlite::Error::QueryReturnedNoRows) {
+                    Ok(false)
+                } else {
+                    Err(e)
+                }
+            })?;
+        let mut nt = t.clone();
+        scrub_map(
+            &mut nt.extra,
+            &format!("theme {:?}", t.name),
+            "",
+            &mut report.warnings,
+        );
+        match (exists, strat) {
+            (false, _) => {
+                insert_theme(tx, &nt, false)?;
+                report.record("theme", &t.id, &t.name, Action::Created);
+            }
+            (true, MergeStrategy::Skip) => report.record("theme", &t.id, &t.name, Action::Skipped),
+            (true, MergeStrategy::Overwrite) => {
+                insert_theme(tx, &nt, true)?;
+                report.record("theme", &t.id, &t.name, Action::Updated);
+            }
+            (true, MergeStrategy::Duplicate) => {
+                nt.id = new_id();
+                nt.name = copy_name(tx, "themes", "name", &t.name)?;
+                insert_theme(tx, &nt, false)?;
+                report.record("theme", &nt.id, &t.name, Action::Duplicated);
+            }
+        }
+    }
+
+    // ---- settings -----------------------------------------------------------
+    if opts.include_settings {
+        let now = now_ms();
+        // Values are validated through the typed settings path before anything is written.
+        let current = crate::settings::settings_map_on(tx)?;
+        let base = crate::settings::AppSettings::from_map(current.clone());
+        let base_map = match serde_json::to_value(&base)? {
+            Value::Object(m) => m,
+            _ => Map::new(),
+        };
+        for (k, v) in &doc.settings {
+            if !crate::settings::PORTABLE_SETTINGS.contains(&k.as_str()) {
+                report.warnings.push(format!(
+                    "setting {k:?} is not portable (it stays on this machine) and was not imported"
+                ));
+                report.record("setting", k, k, Action::Skipped);
+                continue;
+            }
+            let mut probe = base_map.clone();
+            probe.insert(k.clone(), v.clone());
+            let valid =
+                serde_json::from_value::<crate::settings::AppSettings>(Value::Object(probe))
+                    .map_err(|e| e.to_string())
+                    .and_then(|s| s.validate());
+            if let Err(why) = valid {
+                report
+                    .warnings
+                    .push(format!("setting {k:?} skipped: invalid value ({why})"));
+                report.record("setting", k, k, Action::Invalid);
+                continue;
+            }
+            let existing = current.get(k);
+            let write = match (existing, strat) {
+                (None, _) => Some(Action::Created),
+                // Settings have no identity: Duplicate behaves like Skip.
+                (Some(_), MergeStrategy::Skip | MergeStrategy::Duplicate) => {
+                    report.record("setting", k, k, Action::Skipped);
+                    None
+                }
+                (Some(old), MergeStrategy::Overwrite) => {
+                    if old == v {
+                        report.record("setting", k, k, Action::Skipped);
+                        None
+                    } else {
+                        Some(Action::Updated)
+                    }
+                }
+            };
+            if let Some(a) = write {
+                tx.execute(
+                    "INSERT INTO settings(key, value, updated_at) VALUES (?1,?2,?3)
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                    rusqlite::params![k, serde_json::to_string(v)?, now],
+                )?;
+                plan.settings_changed.push(k.clone());
+                report.record("setting", k, k, a);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// An Overwrite changed where a bookmark (or an inline hop) points: report it, and delete the
+/// saved secrets bound to the old destination so they cannot be sent to the new one.
+fn unbind_changed_destination(
+    tx: &Connection,
+    old: &Bookmark,
+    new: &Bookmark,
+    plan: &mut Plan,
+    report: &mut ImportReport,
+) -> Result<()> {
+    let (od, nd) = (
+        describe_session_destination(&old.session),
+        describe_session_destination(&new.session),
+    );
+    let moved = |a: &str, b: &str| a.to_lowercase() != b.to_lowercase();
+    if moved(&od, &nd) {
+        report.host_changes.push(HostChange {
+            id: new.id.clone(),
+            title: new.title.clone(),
+            old: od,
+            new: nd,
+        });
+    }
+    if let (Session::Ssh(o), Session::Ssh(n)) = (&old.session, &new.session) {
+        for j in &o.jump_chain {
+            let JumpHost::Inline(oh) = j else { continue };
+            let nh = n.jump_chain.iter().find_map(|x| match x {
+                JumpHost::Inline(h) if h.id == oh.id => Some(h),
+                _ => None,
+            });
+            if let Some(nh) = nh {
+                let (od, nd) = (
+                    describe_destination(&oh.host, oh.port, &oh.username),
+                    describe_destination(&nh.host, nh.port, &nh.username),
+                );
+                if moved(&od, &nd) {
+                    report.host_changes.push(HostChange {
+                        id: new.id.clone(),
+                        title: new.title.clone(),
+                        old: format!("jump host {od}"),
+                        new: format!("jump host {nd}"),
+                    });
+                }
+            }
+        }
+    }
+    for k in unbound_secret_keys(old, new) {
+        let held: Option<i64> = crate::theme::optional(tx.query_row(
+            "SELECT 1 FROM vault_secrets WHERE owner = ?1 AND slot = ?2",
+            rusqlite::params![k.owner, k.slot],
+            |r| r.get(0),
+        ))?;
+        if held.is_some() {
+            tx.execute(
+                "DELETE FROM vault_secrets WHERE owner = ?1 AND slot = ?2",
+                rusqlite::params![k.owner, k.slot],
+            )?;
+            report.secrets_dropped.push(k.clone());
+        }
+        crate::binding::forget_binding(tx, &k)?;
+        plan.unbound.push(k);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{AuthMethod, InlineHost, PortForward, Proxy};
+    use crate::vault::Vault;
+
+    const WEAK: KdfParams = KdfParams::weak_for_tests();
+
+    fn opts_export<'a>() -> ExportOptions<'a> {
+        ExportOptions {
+            secrets: None,
+            kdf: WEAK,
+        }
+    }
+
+    fn vault_for(s: &Store) -> Vault {
+        let v = s.vault().with_params(WEAK);
+        v.init("master").unwrap();
+        v
+    }
+
+    /// A store with a bit of everything.
+    fn seeded() -> (Store, Vault, String) {
+        let s = Store::open_in_memory().unwrap();
+        let v = vault_for(&s);
+        let g = s.create_group("Work", None).unwrap();
+        let sub = s.create_group("Prod", Some(&g.id)).unwrap();
+        let jump = {
+            let mut b = Bookmark::ssh("bastion", "bastion.example.com", "ops");
+            b.group_id = Some(g.id.clone());
+            s.create_bookmark(b).unwrap()
+        };
+        let mut b = Bookmark::ssh("web", "web.example.com", "deploy");
+        b.group_id = Some(sub.id.clone());
+        b.tags = vec!["prod".into()];
+        if let Session::Ssh(x) = &mut b.session {
+            x.jump_chain = vec![
+                JumpHost::Bookmark {
+                    bookmark_id: jump.id.clone(),
+                },
+                JumpHost::Inline(InlineHost {
+                    id: "hop-a".into(),
+                    host: "inner".into(),
+                    port: 22,
+                    username: "u".into(),
+                    auth_order: vec![AuthMethod::Password],
+                    key_path: None,
+                    use_agent: false,
+                    extra: Extra::new(),
+                }),
+            ];
+            x.proxy = Some(Proxy::Socks5 {
+                host: "p".into(),
+                port: 1080,
+                username: Some("pu".into()),
+            });
+            x.forwards = vec![PortForward::Local {
+                name: "db".into(),
+                bind_host: None,
+                bind_port: 5432,
+                dest_host: "db".into(),
+                dest_port: 5432,
+            }];
+        }
+        b.extra.insert("future".into(), serde_json::json!(42));
+        let b = s.create_bookmark(b).unwrap();
+        s.save_secret(
+            &v,
+            &SecretKey::password(&b.id),
+            &"web-password".into(),
+            None,
+        )
+        .unwrap();
+        s.save_secret(&v, &SecretKey::passphrase(&b.id), &"key-pass".into(), None)
+            .unwrap();
+        s.save_secret(
+            &v,
+            &SecretKey::proxy_password(&b.id),
+            &"proxy-pass".into(),
+            None,
+        )
+        .unwrap();
+        s.save_secret(
+            &v,
+            &SecretKey::new(&b.id, crate::secrets::slots::hop_password("hop-a")),
+            &"hop-pass".into(),
+            None,
+        )
+        .unwrap();
+        let t = s.duplicate_theme("builtin:nord", "My Nord").unwrap();
+        s.update_settings(|c| {
+            c.font_size = 17.0;
+            c.theme_id = t.id.clone();
+        })
+        .unwrap();
+        (s, v, b.id)
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn snapshot(s: &Store) -> (Vec<Group>, Vec<Bookmark>, Vec<Theme>, Map<String, Value>) {
+        (
+            s.list_groups().unwrap(),
+            s.list_bookmarks().unwrap(),
+            s.list_user_themes().unwrap(),
+            s.settings_map().unwrap(),
+        )
+    }
+
+    #[test]
+    fn export_has_no_secrets_by_default() {
+        let (s, _v, _id) = seeded();
+        let json = s.export_json(&opts_export()).unwrap();
+        for needle in ["web-password", "key-pass", "proxy-pass", "hop-pass"] {
+            assert!(!json.contains(needle), "{needle} leaked");
+        }
+        let doc: ExportDoc = serde_json::from_str(&json).unwrap();
+        assert!(doc.secrets.is_none());
+        assert_eq!(doc.format, FORMAT);
+        assert_eq!(doc.version, FORMAT_VERSION);
+        assert_eq!(doc.bookmarks.len(), 2);
+        assert_eq!(doc.groups.len(), 2);
+    }
+
+    #[test]
+    fn full_round_trip_into_empty_store() {
+        let (s, v, id) = seeded();
+        let json = s
+            .export_json(&ExportOptions {
+                secrets: Some((&v, "sync passphrase")),
+                kdf: WEAK,
+            })
+            .unwrap();
+        for needle in [
+            "web-password",
+            "key-pass",
+            "proxy-pass",
+            "hop-pass",
+            "sync passphrase",
+        ] {
+            assert!(!json.contains(needle), "{needle} appears in plaintext");
+        }
+        let t = Store::open_in_memory().unwrap();
+        let tv = vault_for(&t);
+        let r = t
+            .import_json(
+                &json,
+                &ImportOptions {
+                    passphrase: Some("sync passphrase"),
+                    secrets: Some(&tv),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(r.bookmarks.created, 2);
+        assert_eq!(r.groups.created, 2);
+        assert_eq!(r.themes.created, 1);
+        assert_eq!(r.secrets_imported, 4);
+        assert_eq!(snapshot(&s), snapshot(&t));
+        assert_eq!(
+            tv.get(&SecretKey::password(&id)).unwrap().unwrap().expose(),
+            "web-password"
+        );
+        assert_eq!(
+            tv.get(&SecretKey::new(
+                &id,
+                crate::secrets::slots::hop_password("hop-a")
+            ))
+            .unwrap()
+            .unwrap()
+            .expose(),
+            "hop-pass"
+        );
+        // Unknown field survived the whole trip.
+        assert_eq!(
+            t.get_bookmark(&id).unwrap().extra["future"],
+            serde_json::json!(42)
+        );
+    }
+
+    #[test]
+    fn wrong_or_missing_passphrase() {
+        let (s, v, _id) = seeded();
+        let json = s
+            .export_json(&ExportOptions {
+                secrets: Some((&v, "right")),
+                kdf: WEAK,
+            })
+            .unwrap();
+        let t = Store::open_in_memory().unwrap();
+        let tv = vault_for(&t);
+        let wrong = t.import_json(
+            &json,
+            &ImportOptions {
+                passphrase: Some("wrong"),
+                secrets: Some(&tv),
+                ..Default::default()
+            },
+        );
+        assert!(matches!(wrong, Err(Error::WrongPassword)));
+        assert_eq!(
+            t.count_bookmarks().unwrap(),
+            0,
+            "nothing imported on a wrong passphrase"
+        );
+        let none = t
+            .import_json(
+                &json,
+                &ImportOptions {
+                    secrets: Some(&tv),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(none.bookmarks.created, 2);
+        assert_eq!(none.secrets_imported, 0);
+        assert!(none.warnings.iter().any(|w| w.contains("no passphrase")));
+        assert!(tv.list_keys().unwrap().is_empty());
+    }
+
+    #[test]
+    fn tampered_secrets_section_is_rejected() {
+        let (s, v, _id) = seeded();
+        let mut doc = s
+            .export(&ExportOptions {
+                secrets: Some((&v, "pw")),
+                kdf: WEAK,
+            })
+            .unwrap();
+        let enc = doc.secrets.as_mut().unwrap();
+        let mut raw = B64.decode(&enc.entries[0].ct).unwrap();
+        raw[0] ^= 1;
+        enc.entries[0].ct = B64.encode(raw);
+        let t = Store::open_in_memory().unwrap();
+        let r = t.import(
+            &doc,
+            &ImportOptions {
+                passphrase: Some("pw"),
+                ..Default::default()
+            },
+        );
+        assert!(matches!(r, Err(Error::Tampered)));
+        assert_eq!(t.count_bookmarks().unwrap(), 0);
+    }
+
+    #[test]
+    fn export_of_locked_vault_is_refused() {
+        let (s, v, _id) = seeded();
+        v.lock();
+        let r = s.export(&ExportOptions {
+            secrets: Some((&v, "pw")),
+            kdf: WEAK,
+        });
+        assert!(matches!(r, Err(Error::VaultLocked)));
+    }
+
+    #[test]
+    fn dry_run_changes_nothing_and_matches_real_run() {
+        let (s, _v, _id) = seeded();
+        let doc = s.export(&opts_export()).unwrap();
+        let t = Store::open_in_memory().unwrap();
+        let fired = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let f2 = fired.clone();
+        t.subscribe_settings(move |_| {
+            f2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        });
+        let dry = t
+            .import(
+                &doc,
+                &ImportOptions {
+                    dry_run: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(dry.dry_run);
+        assert_eq!(t.count_bookmarks().unwrap(), 0);
+        assert!(t.list_groups().unwrap().is_empty());
+        assert!(t.list_user_themes().unwrap().is_empty());
+        assert!(t.settings_map().unwrap().is_empty());
+        assert_eq!(fired.load(std::sync::atomic::Ordering::SeqCst), 0);
+        let real = t.import(&doc, &ImportOptions::default()).unwrap();
+        assert_eq!(fired.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(dry.changes, real.changes);
+        assert_eq!(dry.bookmarks, real.bookmarks);
+        assert_eq!(dry.total_changes(), real.total_changes());
+        assert!(real.total_changes() > 0);
+    }
+
+    #[test]
+    fn strategy_skip() {
+        let (s, _v, id) = seeded();
+        let mut doc = s.export(&opts_export()).unwrap();
+        doc.bookmarks.iter_mut().find(|b| b.id == id).unwrap().title = "changed remotely".into();
+        doc.settings
+            .insert("font_size".into(), serde_json::json!(30.0));
+        doc.settings
+            .insert("cursor_blink".into(), serde_json::json!(true));
+        let r = s
+            .import(
+                &doc,
+                &ImportOptions {
+                    strategy: MergeStrategy::Skip,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(r.bookmarks.skipped, 2);
+        assert_eq!(
+            r.bookmarks.created + r.bookmarks.updated + r.bookmarks.duplicated,
+            0
+        );
+        assert_eq!(s.get_bookmark(&id).unwrap().title, "web");
+        assert_eq!(s.settings().unwrap().font_size, 17.0);
+        assert_eq!(r.settings.created, 1);
+        assert!(s.settings().unwrap().cursor_blink);
+    }
+
+    #[test]
+    fn strategy_overwrite() {
+        let (s, _v, id) = seeded();
+        let mut doc = s.export(&opts_export()).unwrap();
+        doc.bookmarks.iter_mut().find(|b| b.id == id).unwrap().title = "changed remotely".into();
+        doc.groups[0].name = "Renamed group".into();
+        doc.settings
+            .insert("font_size".into(), serde_json::json!(30.0));
+        let r = s
+            .import(
+                &doc,
+                &ImportOptions {
+                    strategy: MergeStrategy::Overwrite,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(r.bookmarks.updated, 2);
+        assert_eq!(r.groups.updated, 2);
+        assert_eq!(s.get_bookmark(&id).unwrap().title, "changed remotely");
+        assert!(s
+            .list_groups()
+            .unwrap()
+            .iter()
+            .any(|g| g.name == "Renamed group"));
+        assert_eq!(s.settings().unwrap().font_size, 30.0);
+        assert_eq!(r.settings.updated, 1);
+        assert_eq!(s.count_bookmarks().unwrap(), 2);
+    }
+
+    #[test]
+    fn strategy_duplicate_remaps_references() {
+        let (s, v, id) = seeded();
+        let doc = s
+            .export(&ExportOptions {
+                secrets: Some((&v, "pw")),
+                kdf: WEAK,
+            })
+            .unwrap();
+        let r = s
+            .import(
+                &doc,
+                &ImportOptions {
+                    strategy: MergeStrategy::Duplicate,
+                    passphrase: Some("pw"),
+                    secrets: Some(&v),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(r.bookmarks.duplicated, 2);
+        assert_eq!(r.groups.duplicated, 2);
+        assert_eq!(r.themes.duplicated, 1);
+        assert_eq!(s.count_bookmarks().unwrap(), 4);
+        assert_eq!(s.list_groups().unwrap().len(), 4);
+        // The copy of "web" points at the copy of "bastion" and at the copied group.
+        let all = s.list_bookmarks().unwrap();
+        let copy_web = all
+            .iter()
+            .find(|b| b.title == "web (copy)" && b.id != id)
+            .unwrap();
+        let orig_bastion_id = match &s.get_bookmark(&id).unwrap().session {
+            Session::Ssh(x) => match &x.jump_chain[0] {
+                JumpHost::Bookmark { bookmark_id } => bookmark_id.clone(),
+                _ => panic!(),
+            },
+            _ => panic!(),
+        };
+        // The copy is the "bastion" that is NOT the original. (The old lookup
+        // could match the original, depending on row order: a test bug.)
+        let copy_bastion = all
+            .iter()
+            .find(|b| b.title == "bastion (copy)" && b.id != orig_bastion_id)
+            .unwrap();
+        assert_ne!(copy_bastion.id, orig_bastion_id);
+        match &copy_web.session {
+            Session::Ssh(x) => match &x.jump_chain[0] {
+                JumpHost::Bookmark { bookmark_id } => assert_eq!(bookmark_id, &copy_bastion.id),
+                _ => panic!(),
+            },
+            _ => panic!(),
+        }
+        let g_copy = s.get_group(copy_web.group_id.as_deref().unwrap()).unwrap();
+        assert_eq!(g_copy.name, "Prod (copy)");
+        assert!(g_copy.parent_id.is_some());
+        // Secrets followed the copy.
+        assert_eq!(
+            v.get(&SecretKey::password(&copy_web.id))
+                .unwrap()
+                .unwrap()
+                .expose(),
+            "web-password"
+        );
+        assert_eq!(r.secrets_imported, 4);
+    }
+
+    #[test]
+    fn skipped_bookmark_does_not_get_secrets_overwritten() {
+        let (s, v, id) = seeded();
+        let doc = s
+            .export(&ExportOptions {
+                secrets: Some((&v, "pw")),
+                kdf: WEAK,
+            })
+            .unwrap();
+        v.set(&SecretKey::password(&id), &"locally-changed".into())
+            .unwrap();
+        let r = s
+            .import(
+                &doc,
+                &ImportOptions {
+                    passphrase: Some("pw"),
+                    secrets: Some(&v),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(r.secrets_imported, 0);
+        assert!(r.warnings.iter().any(|w| w.contains("not imported")));
+        assert_eq!(
+            v.get(&SecretKey::password(&id)).unwrap().unwrap().expose(),
+            "locally-changed"
+        );
+    }
+
+    #[test]
+    fn locked_vault_blocks_secret_import_before_any_change() {
+        let (s, v, _id) = seeded();
+        let doc = s
+            .export(&ExportOptions {
+                secrets: Some((&v, "pw")),
+                kdf: WEAK,
+            })
+            .unwrap();
+        let t = Store::open_in_memory().unwrap();
+        let tv = vault_for(&t);
+        tv.lock();
+        let r = t.import(
+            &doc,
+            &ImportOptions {
+                passphrase: Some("pw"),
+                secrets: Some(&tv),
+                ..Default::default()
+            },
+        );
+        assert!(matches!(r, Err(Error::VaultLocked)));
+        assert_eq!(t.count_bookmarks().unwrap(), 0);
+    }
+
+    #[test]
+    fn invalid_items_are_reported_not_fatal() {
+        let t = Store::open_in_memory().unwrap();
+        let mut doc = ExportDoc::empty();
+        doc.bookmarks.push(Bookmark::ssh("good", "h", "u"));
+        let mut bad = Bookmark::ssh("bad", "h", "u");
+        bad.title = "".into();
+        doc.bookmarks.push(bad);
+        let mut orphan = Bookmark::ssh("orphan", "h", "u");
+        orphan.group_id = Some("not-there".into());
+        doc.bookmarks.push(orphan);
+        let r = t.import(&doc, &ImportOptions::default()).unwrap();
+        assert_eq!(r.bookmarks.created, 2);
+        assert_eq!(r.bookmarks.skipped, 1);
+        assert!(r.warnings.iter().any(|w| w.contains("not-there")));
+        assert!(r.changes.iter().any(|c| c.action == Action::Invalid));
+    }
+
+    #[test]
+    fn rejects_foreign_or_future_documents() {
+        let t = Store::open_in_memory().unwrap();
+        assert!(matches!(
+            t.import_json("{}", &ImportOptions::default()),
+            Err(Error::BadExport(_))
+        ));
+        assert!(matches!(
+            t.import_json("[1,2]", &ImportOptions::default()),
+            Err(Error::BadExport(_))
+        ));
+        let mut doc = ExportDoc::empty();
+        doc.format = "something-else".into();
+        assert!(matches!(
+            t.import(&doc, &ImportOptions::default()),
+            Err(Error::BadExport(_))
+        ));
+        let mut doc = ExportDoc::empty();
+        doc.version = FORMAT_VERSION + 1;
+        assert!(matches!(
+            t.import(&doc, &ImportOptions::default()),
+            Err(Error::BadExport(_))
+        ));
+    }
+
+    #[test]
+    fn group_cycle_in_document_is_rejected_atomically() {
+        let t = Store::open_in_memory().unwrap();
+        let mut doc = ExportDoc::empty();
+        let mk = |id: &str, parent: &str| Group {
+            id: id.into(),
+            name: id.into(),
+            parent_id: Some(parent.into()),
+            color: None,
+            sort_order: 0,
+            created_at: 1,
+            updated_at: 1,
+            extra: Extra::new(),
+        };
+        doc.groups = vec![mk("a", "b"), mk("b", "a")];
+        doc.bookmarks.push(Bookmark::ssh("x", "h", "u"));
+        assert!(t.import(&doc, &ImportOptions::default()).is_err());
+        assert_eq!(t.count_bookmarks().unwrap(), 0);
+    }
+
+    #[test]
+    fn unknown_top_level_and_future_item_fields_survive() {
+        let (s, _v, _id) = seeded();
+        let mut v: Value = serde_json::from_str(&s.export_json(&opts_export()).unwrap()).unwrap();
+        v["future_section"] = serde_json::json!({"x": 1});
+        v["bookmarks"][0]["mystery"] = serde_json::json!("m");
+        let t = Store::open_in_memory().unwrap();
+        t.import_json(&v.to_string(), &ImportOptions::default())
+            .unwrap();
+        let again: Value = serde_json::from_str(&t.export_json(&opts_export()).unwrap()).unwrap();
+        assert!(again["bookmarks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|b| b["mystery"] == serde_json::json!("m")));
+    }
+
+    #[test]
+    fn builtin_theme_ids_in_documents_are_ignored() {
+        let t = Store::open_in_memory().unwrap();
+        let mut doc = ExportDoc::empty();
+        let mut th = crate::theme::builtin_theme("builtin:nord").unwrap();
+        th.name = "evil".into();
+        doc.themes.push(th);
+        let r = t.import(&doc, &ImportOptions::default()).unwrap();
+        assert_eq!(r.themes.skipped, 1);
+        assert!(t.list_user_themes().unwrap().is_empty());
+    }
+
+    fn jump_refs(b: &Bookmark) -> Vec<String> {
+        match &b.session {
+            Session::Ssh(x) => x
+                .jump_chain
+                .iter()
+                .filter_map(|j| match j {
+                    JumpHost::Bookmark { bookmark_id } => Some(bookmark_id.clone()),
+                    _ => None,
+                })
+                .collect(),
+            _ => vec![],
+        }
+    }
+
+    /// Bookmarks a -> b -> c -> a (forward and backward references, a chain of
+    /// three, and a cycle) with fixed ids.
+    fn chain_doc() -> ExportDoc {
+        let mk = |id: &str, to: &str| {
+            let mut b = Bookmark::ssh(id, format!("{id}.example.com"), "u");
+            b.id = id.to_string();
+            if let Session::Ssh(x) = &mut b.session {
+                x.jump_chain = vec![JumpHost::Bookmark {
+                    bookmark_id: to.to_string(),
+                }];
+            }
+            b
+        };
+        let mut doc = ExportDoc::empty();
+        doc.bookmarks = vec![mk("a", "b"), mk("b", "c"), mk("c", "a")];
+        doc
+    }
+
+    #[test]
+    fn duplicate_remaps_forward_backward_and_cyclic_references() {
+        // Fresh random ids every iteration: must hold on every run.
+        for _ in 0..25 {
+            let t = Store::open_in_memory().unwrap();
+            let doc = chain_doc();
+            t.import(&doc, &ImportOptions::default()).unwrap();
+            let r = t
+                .import(
+                    &doc,
+                    &ImportOptions {
+                        strategy: MergeStrategy::Duplicate,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            assert_eq!(r.bookmarks.duplicated, 3);
+            let all = t.list_bookmarks().unwrap();
+            let copies: Vec<&Bookmark> = all
+                .iter()
+                .filter(|b| !["a", "b", "c"].contains(&b.id.as_str()))
+                .collect();
+            assert_eq!(copies.len(), 3);
+            let copy_of = |title: &str| {
+                copies
+                    .iter()
+                    .find(|b| b.title == format!("{title} (copy)"))
+                    .unwrap()
+            };
+            assert_eq!(jump_refs(copy_of("a")), vec![copy_of("b").id.clone()]);
+            assert_eq!(jump_refs(copy_of("b")), vec![copy_of("c").id.clone()]);
+            assert_eq!(jump_refs(copy_of("c")), vec![copy_of("a").id.clone()]);
+            for (id, to) in [("a", "b"), ("b", "c"), ("c", "a")] {
+                assert_eq!(
+                    jump_refs(&t.get_bookmark(id).unwrap()),
+                    vec![to.to_string()]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn skipped_or_absent_targets_keep_literal_references() {
+        // Existing: only "b". Document: a -> b, b -> c, c -> a, plus d -> "missing".
+        let t = Store::open_in_memory().unwrap();
+        let mut b = Bookmark::ssh("b", "b.example.com", "u");
+        b.id = "b".into();
+        t.create_bookmark(b).unwrap();
+        let mut doc = chain_doc();
+        let mut d = Bookmark::ssh("d", "d.example.com", "u");
+        d.id = "d".into();
+        if let Session::Ssh(x) = &mut d.session {
+            x.jump_chain = vec![JumpHost::Bookmark {
+                bookmark_id: "missing".into(),
+            }];
+        }
+        doc.bookmarks.push(d);
+
+        let dry = t
+            .import(
+                &doc,
+                &ImportOptions {
+                    strategy: MergeStrategy::Skip,
+                    dry_run: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!((dry.bookmarks.created, dry.bookmarks.skipped), (3, 1));
+        let r = t
+            .import(
+                &doc,
+                &ImportOptions {
+                    strategy: MergeStrategy::Skip,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!((r.bookmarks.created, r.bookmarks.skipped), (3, 1));
+        assert_eq!(jump_refs(&t.get_bookmark("a").unwrap()), vec!["b"]);
+        assert_eq!(jump_refs(&t.get_bookmark("c").unwrap()), vec!["a"]);
+        assert_eq!(jump_refs(&t.get_bookmark("d").unwrap()), vec!["missing"]);
+        assert!(
+            jump_refs(&t.get_bookmark("b").unwrap()).is_empty(),
+            "skipped bookmark keeps its local content"
+        );
+
+        // Everything now exists. Duplicate: d keeps its dangling reference, the rest remap among copies.
+        t.import(
+            &doc,
+            &ImportOptions {
+                strategy: MergeStrategy::Duplicate,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let all = t.list_bookmarks().unwrap();
+        let copy = |title: &str| {
+            all.iter()
+                .find(|x| {
+                    x.title == format!("{title} (copy)")
+                        && !["a", "b", "c", "d"].contains(&x.id.as_str())
+                })
+                .unwrap()
+        };
+        assert_eq!(jump_refs(copy("d")), vec!["missing"]);
+        assert_eq!(jump_refs(copy("a")), vec![copy("b").id.clone()]);
+        assert_eq!(jump_refs(copy("b")), vec![copy("c").id.clone()]);
+    }
+
+    #[test]
+    fn overwrite_keeps_ids_and_references() {
+        let t = Store::open_in_memory().unwrap();
+        let doc = chain_doc();
+        t.import(&doc, &ImportOptions::default()).unwrap();
+        let r = t
+            .import(
+                &doc,
+                &ImportOptions {
+                    strategy: MergeStrategy::Overwrite,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(r.bookmarks.updated, 3);
+        assert_eq!(t.count_bookmarks().unwrap(), 3);
+        for (id, to) in [("a", "b"), ("b", "c"), ("c", "a")] {
+            assert_eq!(
+                jump_refs(&t.get_bookmark(id).unwrap()),
+                vec![to.to_string()]
+            );
+        }
+    }
+
+    #[test]
+    fn duplicate_groups_remap_regardless_of_document_order() {
+        // Children listed before parents, three levels, all colliding.
+        let mk = |id: &str, parent: Option<&str>| Group {
+            id: id.into(),
+            name: id.into(),
+            parent_id: parent.map(str::to_string),
+            color: None,
+            sort_order: 0,
+            created_at: 1,
+            updated_at: 1,
+            extra: Extra::new(),
+        };
+        let mut doc = ExportDoc::empty();
+        doc.groups = vec![mk("g3", Some("g2")), mk("g2", Some("g1")), mk("g1", None)];
+        let mut b = Bookmark::ssh("in-g3", "h", "u");
+        b.id = "bm".into();
+        b.group_id = Some("g3".into());
+        doc.bookmarks.push(b);
+        for _ in 0..10 {
+            let t = Store::open_in_memory().unwrap();
+            t.import(&doc, &ImportOptions::default()).unwrap();
+            t.import(
+                &doc,
+                &ImportOptions {
+                    strategy: MergeStrategy::Duplicate,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let groups = t.list_groups().unwrap();
+            let copies: Vec<&Group> = groups
+                .iter()
+                .filter(|g| !["g1", "g2", "g3"].contains(&g.id.as_str()))
+                .collect();
+            assert_eq!(copies.len(), 3);
+            let by_name = |n: &str| {
+                copies
+                    .iter()
+                    .find(|g| g.name == format!("{n} (copy)"))
+                    .unwrap()
+            };
+            assert_eq!(by_name("g1").parent_id, None);
+            assert_eq!(
+                by_name("g2").parent_id.as_deref(),
+                Some(by_name("g1").id.as_str())
+            );
+            assert_eq!(
+                by_name("g3").parent_id.as_deref(),
+                Some(by_name("g2").id.as_str())
+            );
+            let bm_copy = t
+                .list_bookmarks()
+                .unwrap()
+                .into_iter()
+                .find(|b| b.id != "bm")
+                .unwrap();
+            assert_eq!(bm_copy.group_id.as_deref(), Some(by_name("g3").id.as_str()));
+            assert_eq!(t.get_group("g3").unwrap().parent_id.as_deref(), Some("g2"));
+        }
+    }
+}

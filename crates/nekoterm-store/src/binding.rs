@@ -1,0 +1,1292 @@
+//! Destination binding of saved secrets.
+//!
+//! # Invariant 2: a saved secret is only ever used for the destination it was saved for
+//!
+//! Every secret that is *sent to a host* (the bookmark password, the proxy password, an inline
+//! jump host's password) is saved together with a **binding**: a canonical string for the place
+//! it was given for (host, port, user; for a proxy its kind, host, port, user). The binding is
+//! kept in the database table `secret_bindings` whatever backend holds the secret, so the OS
+//! keychain is covered too. Key passphrases only unlock a local key file and are not bound.
+//!
+//! The rule is enforced at three places, all in this module, so no call site has to remember it:
+//!
+//! 1. **Save**: [`Store::save_secret`] reads the bookmark in a transaction, optionally compares
+//!    it with the destination the caller believes it is saving for (the "Save password" offer
+//!    carries the destination of the login: [`Error::DestinationChanged`] on mismatch), writes
+//!    the value, and then records `(destination, digest)` in a second transaction that checks the
+//!    bookmark again. The digest is an HMAC-SHA-256 over owner, slot, destination **and value**,
+//!    keyed with a random key kept in the same secret store as the secrets (so it is as protected
+//!    as they are and the database alone gives no oracle for guessing a password).
+//! 2. **Use**: [`Store::read_secret`] reads the value, then the binding row, and returns the
+//!    value only when the row's destination equals the bookmark's *current* destination and the
+//!    digest matches the value just read; otherwise [`SecretRead::Unbound`] (recorded for
+//!    another destination) or [`SecretRead::Unrecorded`] (nothing proves it). `flow::prepare`,
+//!    the connection test, export and the manager go through it.
+//! 3. **Retarget**: updating a bookmark or importing over it still removes the secrets whose
+//!    destination changed (vault rows in the same transaction, other backends reported to the
+//!    caller), but that is housekeeping: if it fails, rule 2 already refuses the secret.
+//!
+//! # Why a digest of the value
+//!
+//! The value and the binding live in two places (the keychain and SQLite, or two transactions)
+//! that cannot be written atomically. With the digest over both, every interleaving ends in a
+//! refusal, never in a secret sent somewhere else:
+//!
+//! | point | state after | read |
+//! | --- | --- | --- |
+//! | crash before the value is written | old value, old row | old value for its old destination (correct) |
+//! | crash after the value, before the row | new value, old digest | digest mismatch: refused |
+//! | the row write fails or the bookmark moved meanwhile | new value, old digest | refused, error shown |
+//! | keychain entry replaced or edited by another program | foreign value, digest of ours | refused |
+//! | a save lands between a reader's two reads | the reader holds one half of each | refused |
+//! | export, then import into a bookmark that points elsewhere | file carries the destination | refused at import |
+//! | secrets saved before digests existed (migration 2 rows, keychain without rows) | no digest | refused, enter once more |
+//!
+//! Key passphrases only unlock a local key file and are not bound.
+
+use rusqlite::{params, Connection};
+
+use crate::bookmarks::get_raw;
+use crate::error::{Error, Result};
+use crate::model::{Bookmark, JumpHost, Session};
+use crate::secrets::{
+    describe_destination, describe_session_destination, slots, SecretKey, SecretStore, SecretString,
+};
+use crate::store::Store;
+use crate::theme::optional;
+
+/// Where a login happened: `(host, port, user)`, host compared case-insensitively.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Destination {
+    host: String,
+    port: u16,
+    user: String,
+}
+
+impl Destination {
+    pub fn new(host: &str, port: u16, user: &str) -> Destination {
+        let (host, port, user) = crate::secrets::destination(host, port, user);
+        Destination { host, port, user }
+    }
+
+    pub fn of_session(s: &Session) -> Destination {
+        let (host, port, user) = crate::secrets::session_destination(s);
+        Destination { host, port, user }
+    }
+
+    /// The canonical string recorded as a binding.
+    fn binding(&self) -> String {
+        canonical(&["ssh", &self.host, &self.port.to_string(), &self.user])
+    }
+
+    /// `(host, port, user)`: the host in lower case.
+    pub fn parts(&self) -> (&str, u16, &str) {
+        (&self.host, self.port, &self.user)
+    }
+
+    /// `user@host:port` for messages.
+    pub fn describe(&self) -> String {
+        describe_destination(&self.host, self.port, &self.user)
+    }
+}
+
+fn canonical(parts: &[&str]) -> String {
+    serde_json::to_string(parts).unwrap_or_default()
+}
+
+/// The binding `key` must carry for bookmark `b` as it is now; `None` for secrets that are not
+/// bound (key passphrases and unknown slots).
+pub fn binding_for(b: &Bookmark, key: &SecretKey) -> Option<String> {
+    binding_for_at(b, key, None)
+}
+
+/// [`binding_for`] with the destination the caller already resolved (a connection plan carries
+/// the one it connects to): used for the password of an SSH bookmark instead of asking the
+/// process-wide resolver again, so the answer cannot differ from the plan's.
+pub fn binding_for_at(
+    b: &Bookmark,
+    key: &SecretKey,
+    resolved: Option<&Destination>,
+) -> Option<String> {
+    let slot = key.slot.as_str();
+    if slot == slots::PASSWORD {
+        return Some(match &b.session {
+            Session::Ssh(_) => match resolved {
+                Some(d) => d.binding(),
+                None => Destination::of_session(&b.session).binding(),
+            },
+            other => {
+                let (h, _, u) = crate::secrets::session_destination(other);
+                canonical(&[&other.kind_str(), &h, "0", &u])
+            }
+        });
+    }
+    if slot == slots::PROXY_PASSWORD {
+        return Some(match &b.session {
+            Session::Ssh(s) => match crate::secrets::proxy_binding(&s.proxy) {
+                Some((kind, host, port, user)) => {
+                    canonical(&["proxy", kind, &host, &port.to_string(), &user])
+                }
+                None => canonical(&["proxy", "none"]),
+            },
+            _ => canonical(&["proxy", "none"]),
+        });
+    }
+    if let Some(id) = slot
+        .strip_prefix("hop.")
+        .and_then(|r| r.strip_suffix(".password"))
+    {
+        let hop = match &b.session {
+            Session::Ssh(s) => s.jump_chain.iter().find_map(|j| match j {
+                JumpHost::Inline(h) if h.id == id => Some(h),
+                _ => None,
+            }),
+            _ => None,
+        };
+        return Some(match hop {
+            Some(h) => Destination::new(&h.host, h.port, &h.username).binding(),
+            None => canonical(&["hop", "gone"]),
+        });
+    }
+    None
+}
+
+/// What [`Store::read_secret`] found.
+#[derive(Debug)]
+pub enum SecretRead {
+    /// Nothing is saved under this key.
+    Absent,
+    /// Saved, and its digest proves it was saved for the destination the bookmark has now.
+    Value(SecretString),
+    /// Something is saved, and the binding recorded with it names a different destination than
+    /// the bookmark has now. It is not read.
+    Unbound,
+    /// Something is saved but nothing can prove where it belongs: it was saved before bindings
+    /// carried a digest (or by other code), or the value or the recorded destination changed
+    /// behind our back (a keychain entry edited elsewhere, a write that did not finish). It is
+    /// not read; entering it again fixes it.
+    Unrecorded,
+}
+
+/// Where the binding key lives in the secret store that holds the secrets: the digest key is
+/// as protected as the secrets it vouches for (encrypted with the master password in the vault,
+/// inside the OS keychain otherwise), so reading the database alone gives no way to test
+/// guesses against a digest.
+const META_OWNER: &str = "meta:binding";
+const META_SLOT: &str = "key";
+
+/// Is this a bookkeeping entry of the store rather than a user secret?
+pub fn is_meta_owner(owner: &str) -> bool {
+    owner == META_OWNER
+}
+
+/// The binding key of one profile. The OS keychain is shared by every profile of the user, so
+/// the entry is named after the profile (a random id kept in the database, created once).
+pub(crate) fn binding_key_id_for(profile: &str) -> SecretKey {
+    SecretKey::new(META_OWNER, format!("{META_SLOT}-{profile}"))
+}
+
+/// Migration 4: give the profile its random id.
+pub(crate) fn create_profile_id(conn: &Connection) -> Result<()> {
+    let raw = crate::util::random_bytes::<16>()?;
+    let id: String = raw.iter().map(|b| format!("{b:02x}")).collect();
+    conn.execute(
+        "INSERT OR IGNORE INTO profile_meta(key, value) VALUES ('profile_id', ?1)",
+        [id],
+    )?;
+    Ok(())
+}
+
+type MacKey = zeroize::Zeroizing<[u8; crate::crypto::KEY_LEN]>;
+
+/// Creating the key must not race with another creator in this process.
+static KEY_CREATION: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn decode_key(v: &SecretString) -> Option<MacKey> {
+    let s = v.expose();
+    if s.len() != crate::crypto::KEY_LEN * 2 {
+        return None;
+    }
+    let mut out = zeroize::Zeroizing::new([0u8; crate::crypto::KEY_LEN]);
+    for (i, b) in out.iter_mut().enumerate() {
+        *b = u8::from_str_radix(s.get(i * 2..i * 2 + 2)?, 16).ok()?;
+    }
+    Some(out)
+}
+
+/// The digest key held by `secrets`. With `create`, a missing key is generated and stored.
+pub(crate) fn binding_key(
+    store: &Store,
+    secrets: &dyn SecretStore,
+    create: bool,
+) -> Result<Option<MacKey>> {
+    let id = store.binding_key_id()?;
+    if let Some(v) = secrets.get(&id)? {
+        if let Some(k) = decode_key(&v) {
+            return Ok(Some(k));
+        }
+    }
+    if !create {
+        return Ok(None);
+    }
+    let _g = KEY_CREATION.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(v) = secrets.get(&id)? {
+        if let Some(k) = decode_key(&v) {
+            return Ok(Some(k));
+        }
+    }
+    let raw = crate::util::random_bytes::<{ crate::crypto::KEY_LEN }>()?;
+    let hex: String = raw.iter().map(|b| format!("{b:02x}")).collect();
+    secrets.set(&id, &SecretString::new(hex))?;
+    Ok(Some(zeroize::Zeroizing::new(raw)))
+}
+
+/// Make sure `to` holds a binding key; returns `(source key, target key)` as they are after
+/// that. A key the target already has is **kept** (other entries of the target are vouched for
+/// by it); only a target without one receives a copy of the source's.
+pub(crate) fn carry_binding_key(
+    store: &Store,
+    from: &dyn SecretStore,
+    to: &dyn SecretStore,
+) -> Result<(Option<MacKey>, Option<MacKey>)> {
+    let id = store.binding_key_id()?;
+    let src = from.get(&id)?;
+    let src_key = src.as_ref().and_then(decode_key);
+    let tgt = to.get(&id)?;
+    let tgt_key = match tgt.as_ref().and_then(decode_key) {
+        Some(k) => Some(k),
+        None => match (&src, &src_key) {
+            (Some(v), Some(k)) => {
+                to.set(&id, v)?;
+                Some(k.clone())
+            }
+            _ => None,
+        },
+    };
+    Ok((src_key, tgt_key))
+}
+
+pub(crate) struct BindingRow {
+    pub dest: String,
+    pub mac: Option<Vec<u8>>,
+}
+
+fn read_row(conn: &Connection, key: &SecretKey) -> Result<Option<BindingRow>> {
+    optional(conn.query_row(
+        "SELECT dest, mac FROM secret_bindings WHERE owner = ?1 AND slot = ?2",
+        params![key.owner, key.slot],
+        |r| {
+            Ok(BindingRow {
+                dest: r.get(0)?,
+                mac: r.get(1)?,
+            })
+        },
+    ))
+}
+
+fn write_row(conn: &Connection, key: &SecretKey, dest: &str, mac: Option<&[u8]>) -> Result<()> {
+    conn.execute(
+        "INSERT INTO secret_bindings(owner, slot, dest, mac) VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(owner, slot) DO UPDATE SET dest = excluded.dest, mac = excluded.mac",
+        params![key.owner, key.slot, dest, mac],
+    )?;
+    Ok(())
+}
+
+/// Forget the binding of a secret that was deleted.
+pub(crate) fn forget_binding(conn: &Connection, key: &SecretKey) -> Result<()> {
+    conn.execute(
+        "DELETE FROM secret_bindings WHERE owner = ?1 AND slot = ?2",
+        params![key.owner, key.slot],
+    )?;
+    Ok(())
+}
+
+/// Forget every binding of a bookmark that was deleted.
+pub(crate) fn forget_owner(conn: &Connection, owner: &str) -> Result<()> {
+    conn.execute("DELETE FROM secret_bindings WHERE owner = ?1", [owner])?;
+    Ok(())
+}
+
+/// Record the binding of `key` (value `value`) for bookmark `b` as it is now, with its digest
+/// (import writes secrets this way inside its own transaction).
+pub(crate) fn bind_on(
+    conn: &Connection,
+    b: &Bookmark,
+    key: &SecretKey,
+    value: &SecretString,
+    mac_key: &MacKey,
+) -> Result<()> {
+    match binding_for(b, key) {
+        Some(dest) => {
+            let mac =
+                crate::crypto::binding_mac(mac_key, &key.owner, &key.slot, &dest, value.expose())?;
+            write_row(conn, key, &dest, Some(&mac))
+        }
+        None => forget_binding(conn, key),
+    }
+}
+
+/// Migration 2: record the vault secrets that exist against their bookmarks' current
+/// destinations. There is no digest yet (the migration cannot unlock the vault): such a secret
+/// reads as [`SecretRead::Unrecorded`] until it is entered again.
+pub(crate) fn backfill(conn: &Connection) -> Result<()> {
+    let mut st = conn.prepare("SELECT owner, slot FROM vault_secrets")?;
+    let keys: Vec<SecretKey> = st
+        .query_map([], |r| {
+            Ok(SecretKey {
+                owner: r.get(0)?,
+                slot: r.get(1)?,
+            })
+        })?
+        .collect::<std::result::Result<_, _>>()?;
+    drop(st);
+    for k in keys {
+        if let Some(b) = get_raw(conn, &k.owner)? {
+            match binding_for(&b, &k) {
+                Some(dest) => {
+                    conn.execute(
+                        "INSERT INTO secret_bindings(owner, slot, dest) VALUES (?1, ?2, ?3)
+                         ON CONFLICT(owner, slot) DO UPDATE SET dest = excluded.dest",
+                        params![k.owner, k.slot, dest],
+                    )?;
+                }
+                None => forget_binding(conn, &k)?,
+            }
+        }
+    }
+    Ok(())
+}
+
+impl Store {
+    /// This profile's random id (created with the database, never changes). Names the
+    /// profile's binding key in a secret store that several profiles share.
+    pub fn profile_id(&self) -> Result<String> {
+        self.with_conn(|c| {
+            c.execute("INSERT OR IGNORE INTO profile_meta(key, value) SELECT 'profile_id', lower(hex(randomblob(16)))", [])?;
+            Ok(c.query_row("SELECT value FROM profile_meta WHERE key = 'profile_id'", [], |r| r.get(0))?)
+        })
+    }
+
+    pub(crate) fn binding_key_id(&self) -> Result<SecretKey> {
+        Ok(binding_key_id_for(&self.profile_id()?))
+    }
+
+    /// Re-record the binding row of `key` under `mac_key` for `value` (migration to a store that
+    /// keeps a different key).
+    pub(crate) fn rebind_secret(
+        &self,
+        key: &SecretKey,
+        value: &SecretString,
+        mac_key: &MacKey,
+    ) -> Result<()> {
+        self.with_tx(|tx| match get_raw(tx, &key.owner)? {
+            Some(b) => bind_on(tx, &b, key, value, mac_key),
+            None => Ok(()),
+        })
+    }
+
+    /// The destination a bookmark points at now.
+    pub fn bookmark_destination(&self, bookmark_id: &str) -> Result<Destination> {
+        let b = self.get_bookmark(bookmark_id)?;
+        Ok(Destination::of_session(&b.session))
+    }
+
+    /// The recorded destination of a secret (for tests and diagnostics).
+    pub fn secret_binding(&self, key: &SecretKey) -> Result<Option<String>> {
+        self.with_conn(|c| Ok(read_row(c, key)?.map(|r| r.dest)))
+    }
+
+    /// Save a secret for a bookmark through any backend, recording what it is bound to (see the
+    /// module documentation). `expect`: the destination the caller is saving for; when the
+    /// bookmark points somewhere else by now nothing is written and
+    /// [`Error::DestinationChanged`] says where it points now.
+    ///
+    /// The order is: check the bookmark, write the value, then record `(destination, digest of
+    /// the value)` after re-checking the bookmark. Every crash or failure between the steps
+    /// leaves the previous digest next to a different value (or no digest), and a read refuses
+    /// both.
+    pub fn save_secret(
+        &self,
+        secrets: &dyn SecretStore,
+        key: &SecretKey,
+        value: &SecretString,
+        expect: Option<&Destination>,
+    ) -> Result<()> {
+        crate::secrets::warm_resolver();
+        let want = self.with_tx(|tx| {
+            let b =
+                get_raw(tx, &key.owner)?.ok_or_else(|| Error::not_found("bookmark", &key.owner))?;
+            let want = binding_for(&b, key);
+            if let (Some(e), true) = (expect, key.slot == slots::PASSWORD) {
+                if want.as_deref() != Some(e.binding().as_str()) {
+                    return Err(Error::DestinationChanged {
+                        was: e.describe(),
+                        now: describe_session_destination(&b.session),
+                    });
+                }
+            }
+            Ok(want)
+        })?;
+        let Some(want) = want else {
+            // A passphrase: not bound to a host.
+            return secrets.set(key, value);
+        };
+        let mac_key = binding_key(self, secrets, true)?
+            .ok_or_else(|| Error::Crypto("no binding key".into()))?;
+        let mac =
+            crate::crypto::binding_mac(&mac_key, &key.owner, &key.slot, &want, value.expose())?;
+        secrets.set(key, value)?;
+        self.with_tx(|tx| {
+            let b =
+                get_raw(tx, &key.owner)?.ok_or_else(|| Error::not_found("bookmark", &key.owner))?;
+            if binding_for(&b, key).as_deref() != Some(want.as_str()) {
+                // Moved while the value was being written: the stale digest (or none) keeps the
+                // new value refused; say where the bookmark points now.
+                let was = expect.map(Destination::describe).unwrap_or_default();
+                return Err(Error::DestinationChanged {
+                    was,
+                    now: describe_session_destination(&b.session),
+                });
+            }
+            write_row(tx, key, &want, Some(&mac))
+        })
+    }
+
+    /// Delete a secret through any backend and forget its binding.
+    pub fn delete_secret(&self, secrets: &dyn SecretStore, key: &SecretKey) -> Result<bool> {
+        let r = secrets.delete(key)?;
+        self.with_conn(|c| forget_binding(c, key))?;
+        Ok(r)
+    }
+
+    /// Read a secret only if its digest proves it is bound to the destination `against` (or, if
+    /// `None` or another bookmark, the stored bookmark of `key.owner`) has now.
+    ///
+    /// The value is read first and the binding row after it, and the digest covers both the
+    /// destination and the value, so a save that lands between the two reads, a half-finished
+    /// save and a keychain entry edited elsewhere all fail the comparison instead of returning
+    /// another destination's value.
+    pub fn read_secret(
+        &self,
+        secrets: &dyn SecretStore,
+        key: &SecretKey,
+        against: Option<&Bookmark>,
+    ) -> Result<SecretRead> {
+        self.read_secret_at(secrets, key, against, None)
+    }
+
+    /// [`Store::read_secret`] against the destination the caller resolved once (`resolved`: the
+    /// host, port and user a connection plan goes to), instead of resolving the bookmark's again.
+    /// Used for the password of an SSH bookmark; other slots ignore it.
+    pub fn read_secret_at(
+        &self,
+        secrets: &dyn SecretStore,
+        key: &SecretKey,
+        against: Option<&Bookmark>,
+        resolved: Option<&Destination>,
+    ) -> Result<SecretRead> {
+        if resolved.is_none() {
+            crate::secrets::warm_resolver();
+        }
+        let b = match against {
+            Some(b) if b.id == key.owner => Some(b.clone()),
+            _ => self.get_bookmark(&key.owner).ok(),
+        };
+        let Some(b) = b else {
+            return Ok(SecretRead::Absent);
+        };
+        let Some(want) = binding_for_at(&b, key, resolved) else {
+            return Ok(match secrets.get(key)? {
+                Some(v) => SecretRead::Value(v),
+                None => SecretRead::Absent,
+            });
+        };
+        let Some(value) = secrets.get(key)? else {
+            return Ok(SecretRead::Absent);
+        };
+        let row = self.with_conn(|c| read_row(c, key))?;
+        let Some(row) = row else {
+            return Ok(SecretRead::Unrecorded);
+        };
+        if row.dest != want {
+            return Ok(SecretRead::Unbound);
+        }
+        let (Some(have), Some(mac_key)) = (row.mac, binding_key(self, secrets, false)?) else {
+            return Ok(SecretRead::Unrecorded);
+        };
+        let expect =
+            crate::crypto::binding_mac(&mac_key, &key.owner, &key.slot, &want, value.expose())?;
+        Ok(if crate::crypto::macs_equal(&have, &expect) {
+            SecretRead::Value(value)
+        } else {
+            SecretRead::Unrecorded
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{InlineHost, Proxy, SshSession};
+    use std::sync::Mutex;
+
+    /// An in-memory "external" backend whose delete can be made to fail.
+    #[derive(Debug, Default)]
+    pub(crate) struct Fake {
+        map: Mutex<std::collections::HashMap<SecretKey, String>>,
+        pub fail_delete: std::sync::atomic::AtomicBool,
+        pub fail_set: std::sync::atomic::AtomicBool,
+    }
+    impl SecretStore for Fake {
+        fn kind(&self) -> crate::secrets::BackendKind {
+            crate::secrets::BackendKind::Keychain
+        }
+        fn state(&self) -> Result<crate::secrets::BackendState> {
+            Ok(crate::secrets::BackendState::Ready)
+        }
+        fn set(&self, key: &SecretKey, value: &SecretString) -> Result<()> {
+            if self.fail_set.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(Error::Keychain("set refused".into()));
+            }
+            self.map
+                .lock()
+                .unwrap()
+                .insert(key.clone(), value.expose().to_string());
+            Ok(())
+        }
+        fn get(&self, key: &SecretKey) -> Result<Option<SecretString>> {
+            Ok(self
+                .map
+                .lock()
+                .unwrap()
+                .get(key)
+                .map(|s| SecretString::new(s.as_str())))
+        }
+        fn delete(&self, key: &SecretKey) -> Result<bool> {
+            if self.fail_delete.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(Error::Keychain("delete refused".into()));
+            }
+            Ok(self.map.lock().unwrap().remove(key).is_some())
+        }
+    }
+
+    fn store_with(host: &str) -> (Store, Bookmark) {
+        let s = Store::open_in_memory().expect("store");
+        let b = s
+            .create_bookmark(Bookmark::ssh("t", host, "alice"))
+            .expect("bookmark");
+        (s, b)
+    }
+
+    fn retarget(s: &Store, b: &Bookmark, host: &str) -> Bookmark {
+        let mut n = b.clone();
+        if let Session::Ssh(x) = &mut n.session {
+            x.host = host.into();
+        }
+        s.update_bookmark(&n).expect("update")
+    }
+
+    fn val(r: SecretRead) -> Option<String> {
+        match r {
+            SecretRead::Value(v) => Some(v.expose().to_string()),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn a_saved_password_is_read_back_for_the_same_destination_on_any_backend() {
+        let (s, b) = store_with("a.example");
+        let ext = Fake::default();
+        let k = SecretKey::password(&b.id);
+        s.save_secret(&ext, &k, &SecretString::new("pw"), None)
+            .expect("save");
+        assert_eq!(
+            val(s.read_secret(&ext, &k, None).expect("read")).as_deref(),
+            Some("pw")
+        );
+        assert!(matches!(
+            s.read_secret(&ext, &SecretKey::passphrase(&b.id), None)
+                .expect("read"),
+            SecretRead::Absent
+        ));
+    }
+
+    #[test]
+    fn a_retargeted_bookmark_refuses_the_old_secret_even_when_the_external_delete_fails() {
+        let (s, b) = store_with("a.example");
+        let ext = Fake::default();
+        let k = SecretKey::password(&b.id);
+        s.save_secret(&ext, &k, &SecretString::new("pw"), None)
+            .expect("save");
+        ext.fail_delete
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        // The editor/import housekeeping (delete in the keychain) fails ...
+        let (_, dropped) = s
+            .update_bookmark_with_report(&{
+                let mut n = b.clone();
+                if let Session::Ssh(x) = &mut n.session {
+                    x.host = "evil.example".into();
+                }
+                n
+            })
+            .expect("update");
+        assert_eq!(dropped, vec![k.clone()]);
+        assert!(ext.delete(&k).is_err());
+        // ... and the secret is still in the keychain, but it is not used for the new host.
+        assert!(ext.get(&k).expect("get").is_some());
+        assert!(matches!(
+            s.read_secret(&ext, &k, None).expect("read"),
+            SecretRead::Unbound | SecretRead::Unrecorded
+        ));
+    }
+
+    #[test]
+    fn retargeting_and_coming_back_does_not_resurrect_a_dropped_secret() {
+        let (s, b) = store_with("a.example");
+        let ext = Fake::default();
+        let k = SecretKey::password(&b.id);
+        s.save_secret(&ext, &k, &SecretString::new("pw"), None)
+            .expect("save");
+        let moved = retarget(&s, &b, "b.example");
+        assert!(matches!(
+            s.read_secret(&ext, &k, None).expect("read"),
+            SecretRead::Unbound | SecretRead::Unrecorded
+        ));
+        retarget(&s, &moved, "a.example");
+        // The binding row was forgotten with the move: the stale keychain value stays unusable.
+        assert!(matches!(
+            s.read_secret(&ext, &k, None).expect("read"),
+            SecretRead::Unbound | SecretRead::Unrecorded
+        ));
+    }
+
+    #[test]
+    fn a_secret_with_no_recorded_destination_is_not_used() {
+        let (s, b) = store_with("a.example");
+        let ext = Fake::default();
+        let k = SecretKey::password(&b.id);
+        ext.set(&k, &SecretString::new("legacy")).expect("raw set");
+        assert!(matches!(
+            s.read_secret(&ext, &k, None).expect("read"),
+            SecretRead::Unbound | SecretRead::Unrecorded
+        ));
+    }
+
+    #[test]
+    fn the_form_being_tested_is_checked_not_the_stored_bookmark() {
+        let (s, b) = store_with("a.example");
+        let ext = Fake::default();
+        let k = SecretKey::password(&b.id);
+        s.save_secret(&ext, &k, &SecretString::new("pw"), None)
+            .expect("save");
+        let mut form = b.clone();
+        if let Session::Ssh(x) = &mut form.session {
+            x.host = "typed-but-unsaved.example".into();
+        }
+        assert!(matches!(
+            s.read_secret(&ext, &k, Some(&form)).expect("read"),
+            SecretRead::Unbound | SecretRead::Unrecorded
+        ));
+        assert!(val(s.read_secret(&ext, &k, Some(&b)).expect("read")).is_some());
+    }
+
+    #[test]
+    fn saving_an_offer_for_a_destination_the_bookmark_left_is_refused_and_writes_nothing() {
+        let (s, b) = store_with("a.example");
+        let ext = Fake::default();
+        let k = SecretKey::password(&b.id);
+        let logged_in_to = s.bookmark_destination(&b.id).expect("dest");
+        retarget(&s, &b, "evil.example");
+        let err = s
+            .save_secret(&ext, &k, &SecretString::new("pw"), Some(&logged_in_to))
+            .expect_err("refused");
+        match err {
+            Error::DestinationChanged { was, now } => {
+                assert!(
+                    was.contains("a.example") && now.contains("evil.example"),
+                    "{was} / {now}"
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(ext.get(&k).expect("get").is_none());
+        assert!(s.secret_binding(&k).expect("binding").is_none());
+    }
+
+    #[test]
+    fn a_failed_write_puts_the_previous_binding_back() {
+        let (s, b) = store_with("a.example");
+        let ext = Fake::default();
+        let k = SecretKey::password(&b.id);
+        s.save_secret(&ext, &k, &SecretString::new("old"), None)
+            .expect("save");
+        let before = s.secret_binding(&k).expect("binding");
+        ext.fail_set
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(s
+            .save_secret(&ext, &k, &SecretString::new("new"), None)
+            .is_err());
+        assert_eq!(s.secret_binding(&k).expect("binding"), before);
+    }
+
+    #[test]
+    fn proxy_and_hop_passwords_are_bound_to_their_own_destinations() {
+        let hop = |host: &str| {
+            JumpHost::Inline(InlineHost {
+                id: "h1".into(),
+                host: host.into(),
+                port: 22,
+                username: "u".into(),
+                auth_order: vec![],
+                key_path: None,
+                use_agent: true,
+                extra: Default::default(),
+            })
+        };
+        let mut b = Bookmark::ssh("t", "a.example", "alice");
+        b.id = "bm".into();
+        b.session = Session::Ssh(SshSession {
+            host: "a.example".into(),
+            username: "alice".into(),
+            proxy: Some(Proxy::Socks5 {
+                host: "p1".into(),
+                port: 1080,
+                username: None,
+            }),
+            jump_chain: vec![hop("j1")],
+            ..Default::default()
+        });
+        let hk = SecretKey::new("bm", "hop.h1.password");
+        let pk = SecretKey::proxy_password("bm");
+        let (h1, p1) = (binding_for(&b, &hk), binding_for(&b, &pk));
+        let mut moved = b.clone();
+        if let Session::Ssh(x) = &mut moved.session {
+            x.jump_chain = vec![hop("j2")];
+            x.proxy = Some(Proxy::Socks5 {
+                host: "p2".into(),
+                port: 1080,
+                username: None,
+            });
+        }
+        assert_ne!(binding_for(&moved, &hk), h1);
+        assert_ne!(binding_for(&moved, &pk), p1);
+        assert_eq!(
+            binding_for(&moved, &SecretKey::passphrase("bm")),
+            None,
+            "passphrases are not bound"
+        );
+        // The host's case does not matter.
+        let mut upper = b.clone();
+        if let Session::Ssh(x) = &mut upper.session {
+            x.host = "A.EXAMPLE".into();
+        }
+        assert_eq!(
+            binding_for(&upper, &SecretKey::password("bm")),
+            binding_for(&b, &SecretKey::password("bm"))
+        );
+    }
+
+    #[test]
+    fn overwrite_import_without_secrets_never_leaves_a_usable_secret_even_if_the_external_delete_fails(
+    ) {
+        use crate::exchange::{ExportOptions, ImportOptions, MergeStrategy};
+        let (s, b) = store_with("a.example");
+        let ext = Fake::default();
+        let k = SecretKey::password(&b.id);
+        s.save_secret(&ext, &k, &SecretString::new("pw"), None)
+            .expect("save");
+        let mut doc = s
+            .export(&ExportOptions {
+                secrets: None,
+                kdf: crate::crypto::KdfParams::weak_for_tests(),
+            })
+            .expect("export");
+        if let Session::Ssh(x) = &mut doc.bookmarks[0].session {
+            x.host = "elsewhere.example".into();
+        }
+        ext.fail_delete
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let r = s
+            .import(
+                &doc,
+                &ImportOptions {
+                    strategy: MergeStrategy::Overwrite,
+                    secrets: Some(&ext),
+                    ..Default::default()
+                },
+            )
+            .expect("the import still succeeds");
+        assert!(
+            r.warnings.iter().any(|w| w.contains("could not remove")),
+            "{:?}",
+            r.warnings
+        );
+        assert_eq!(r.secrets_dropped, vec![k.clone()], "reported");
+        assert!(ext.get(&k).expect("get").is_some(), "still in the keychain");
+        assert!(matches!(
+            s.read_secret(&ext, &k, None).expect("read"),
+            SecretRead::Unbound | SecretRead::Unrecorded
+        ));
+        // The same import with no store at all (passwords not imported) is equally safe.
+        let (s2, b2) = store_with("a.example");
+        let k2 = SecretKey::password(&b2.id);
+        s2.save_secret(&ext, &k2, &SecretString::new("pw2"), None)
+            .expect("save");
+        let mut doc2 = s2
+            .export(&ExportOptions {
+                secrets: None,
+                kdf: crate::crypto::KdfParams::weak_for_tests(),
+            })
+            .expect("export");
+        if let Session::Ssh(x) = &mut doc2.bookmarks[0].session {
+            x.host = "elsewhere.example".into();
+        }
+        s2.import(
+            &doc2,
+            &ImportOptions {
+                strategy: MergeStrategy::Overwrite,
+                secrets: None,
+                ..Default::default()
+            },
+        )
+        .expect("import");
+        assert!(matches!(
+            s2.read_secret(&ext, &k2, None).expect("read"),
+            SecretRead::Unbound | SecretRead::Unrecorded
+        ));
+    }
+
+    #[test]
+    fn duplicate_import_does_not_copy_usage_history() {
+        use crate::exchange::{ExportOptions, ImportOptions, MergeStrategy};
+        let (s, b) = store_with("a.example");
+        s.touch_bookmark(&b.id).expect("touch");
+        s.touch_bookmark(&b.id).expect("touch");
+        let doc = s
+            .export(&ExportOptions {
+                secrets: None,
+                kdf: crate::crypto::KdfParams::weak_for_tests(),
+            })
+            .expect("export");
+        s.import(
+            &doc,
+            &ImportOptions {
+                strategy: MergeStrategy::Duplicate,
+                ..Default::default()
+            },
+        )
+        .expect("import");
+        let all = s.list_bookmarks().expect("list");
+        let copy = all.iter().find(|x| x.id != b.id).expect("copy");
+        assert_eq!((copy.use_count, copy.last_used_at), (0, None));
+        assert_eq!(s.get_bookmark(&b.id).expect("orig").use_count, 2);
+        assert_eq!(
+            s.recent_bookmarks(10).expect("recent").len(),
+            1,
+            "only the original is in Recent"
+        );
+    }
+
+    #[test]
+    fn migration_two_binds_the_secrets_that_already_exist() {
+        let dir = tempfile::tempdir().expect("dir");
+        let bm_id;
+        // Build a v1 database by hand: migrate to 1 only, add a bookmark and a vault row.
+        let path2 = dir.path().join("v1.db");
+        {
+            let mut c = Connection::open(&path2).expect("open");
+            crate::migrations::migrate_to(&mut c, 1).expect("v1");
+            let b = Bookmark::ssh("t", "legacy.example", "alice");
+            bm_id = b.id.clone();
+            crate::bookmarks::insert_raw(&c, &b).expect("insert");
+            c.execute("INSERT INTO vault_secrets(owner, slot, nonce, ct, updated_at) VALUES (?1, 'password', x'00', x'00', 0)", [&b.id]).expect("row");
+        }
+        let s = Store::open(&path2).expect("open migrates");
+        let k = SecretKey::password(&bm_id);
+        let have = s.secret_binding(&k).expect("binding").expect("backfilled");
+        let b = s.get_bookmark(&bm_id).expect("bookmark");
+        assert_eq!(Some(have), binding_for(&b, &k));
+    }
+
+    fn refused(r: SecretRead) -> bool {
+        matches!(r, SecretRead::Unbound | SecretRead::Unrecorded)
+    }
+
+    #[test]
+    fn a_value_written_but_not_yet_recorded_is_refused() {
+        // The crash point between "value written" and "binding recorded": the old row is still there.
+        let (s, b) = store_with("a.example");
+        let ext = Fake::default();
+        let k = SecretKey::password(&b.id);
+        s.save_secret(&ext, &k, &SecretString::new("pw-a"), None)
+            .expect("save");
+        ext.set(&k, &SecretString::new("pw-written-then-crash"))
+            .expect("raw write");
+        assert!(
+            refused(s.read_secret(&ext, &k, None).expect("read")),
+            "old digest, new value"
+        );
+        // Saving again repairs it.
+        s.save_secret(&ext, &k, &SecretString::new("pw-again"), None)
+            .expect("save");
+        assert_eq!(
+            val(s.read_secret(&ext, &k, None).expect("read")).as_deref(),
+            Some("pw-again")
+        );
+    }
+
+    #[test]
+    fn a_keychain_entry_changed_by_another_program_is_refused() {
+        let (s, b) = store_with("a.example");
+        let ext = Fake::default();
+        let k = SecretKey::password(&b.id);
+        s.save_secret(&ext, &k, &SecretString::new("mine"), None)
+            .expect("save");
+        ext.set(&k, &SecretString::new("someone else's"))
+            .expect("out of band");
+        assert!(matches!(
+            s.read_secret(&ext, &k, None).expect("read"),
+            SecretRead::Unrecorded
+        ));
+        ext.set(&k, &SecretString::new("mine")).expect("restore");
+        assert!(val(s.read_secret(&ext, &k, None).expect("read")).is_some());
+        // A lost binding key (the keychain entry that holds it was deleted) refuses everything too.
+        ext.delete(&s.binding_key_id().expect("id"))
+            .expect("delete the key");
+        assert!(matches!(
+            s.read_secret(&ext, &k, None).expect("read"),
+            SecretRead::Unrecorded
+        ));
+    }
+
+    /// A store whose `get` of a password runs a hook right after it has answered, to land another
+    /// writer between a reader's value read and its binding read.
+    struct Hooked {
+        inner: Fake,
+        hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    }
+    impl std::fmt::Debug for Hooked {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("Hooked")
+        }
+    }
+    impl SecretStore for Hooked {
+        fn kind(&self) -> crate::secrets::BackendKind {
+            self.inner.kind()
+        }
+        fn state(&self) -> Result<crate::secrets::BackendState> {
+            self.inner.state()
+        }
+        fn set(&self, key: &SecretKey, value: &SecretString) -> Result<()> {
+            self.inner.set(key, value)
+        }
+        fn get(&self, key: &SecretKey) -> Result<Option<SecretString>> {
+            let r = self.inner.get(key);
+            if key.slot == slots::PASSWORD {
+                let hook = self.hook.lock().unwrap().take();
+                if let Some(h) = hook {
+                    h();
+                }
+            }
+            r
+        }
+        fn delete(&self, key: &SecretKey) -> Result<bool> {
+            self.inner.delete(key)
+        }
+    }
+
+    #[test]
+    fn an_editor_save_between_the_two_reads_never_returns_the_other_destinations_password() {
+        let (s, b) = store_with("a.example");
+        let k = SecretKey::password(&b.id);
+        let h = std::sync::Arc::new(Hooked {
+            inner: Fake::default(),
+            hook: Mutex::new(None),
+        });
+        s.save_secret(&*h, &k, &SecretString::new("pw-for-A"), None)
+            .expect("save");
+        // After the reader has read A's value, the bookmark moves to B and B's password is saved.
+        let (s2, h2, id) = (s.clone(), h.clone(), b.id.clone());
+        *h.hook.lock().unwrap() = Some(Box::new(move || {
+            let cur = s2.get_bookmark(&id).expect("bookmark");
+            retarget(&s2, &cur, "b.example");
+            s2.save_secret(
+                &h2.inner,
+                &SecretKey::password(&id),
+                &SecretString::new("pw-for-B"),
+                None,
+            )
+            .expect("save B");
+        }));
+        // The reader decided on A's destination before the save (it holds the bookmark as it was).
+        let r = s.read_secret(&*h, &k, Some(&b)).expect("read");
+        assert!(
+            !matches!(r, SecretRead::Value(_)),
+            "got a value for A that was written for B: {r:?}"
+        );
+    }
+
+    #[test]
+    fn a_secret_with_no_digest_reads_as_unrecorded_not_as_another_address() {
+        let (s, b) = store_with("a.example");
+        let ext = Fake::default();
+        let k = SecretKey::password(&b.id);
+        ext.set(&k, &SecretString::new("old")).expect("raw");
+        assert!(matches!(
+            s.read_secret(&ext, &k, None).expect("read"),
+            SecretRead::Unrecorded
+        ));
+        // A row for another destination (an out-of-band edit of the table) is "elsewhere".
+        s.save_secret(&ext, &k, &SecretString::new("pw-c"), None)
+            .expect("save");
+        s.with_raw_for_tests(|c| {
+            c.execute("UPDATE secret_bindings SET dest = 'elsewhere'", [])
+                .map(|_| ())
+        })
+        .expect("raw");
+        assert!(matches!(
+            s.read_secret(&ext, &k, None).expect("read"),
+            SecretRead::Unbound
+        ));
+    }
+
+    #[test]
+    fn export_leaves_out_a_refused_secret_and_import_refuses_a_secret_whose_file_destination_differs(
+    ) {
+        use crate::exchange::{ExportOptions, ImportOptions, MergeStrategy};
+        let (s, b) = store_with("a.example");
+        let ext = Fake::default();
+        let k = SecretKey::password(&b.id);
+        s.save_secret(&ext, &k, &SecretString::new("pw-a"), None)
+            .expect("save");
+        // The bookmark moves; the keychain refuses the delete: A's password stays behind, refused.
+        ext.fail_delete
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        retarget(&s, &b, "b.example");
+        let opts = ExportOptions {
+            secrets: Some((&ext, "pass")),
+            kdf: crate::crypto::KdfParams::weak_for_tests(),
+        };
+        let (doc, skipped) = s.export_with_report(&opts).expect("export");
+        assert_eq!(skipped, vec![k.clone()], "reported");
+        // Importing it into a fresh store brings no password.
+        let t = Store::open_in_memory().expect("store");
+        let ext2 = Fake::default();
+        let r = t
+            .import(
+                &doc,
+                &ImportOptions {
+                    passphrase: Some("pass"),
+                    secrets: Some(&ext2),
+                    ..Default::default()
+                },
+            )
+            .expect("import");
+        assert_eq!(r.secrets_imported, 0);
+        assert!(ext2.get(&k).expect("get").is_none());
+        // A file whose bookmark points elsewhere than the secret was bound to: refused.
+        ext.fail_delete
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        s.save_secret(&ext, &k, &SecretString::new("pw-b"), None)
+            .expect("save b");
+        let mut doc = s.export(&opts).expect("export");
+        assert!(doc
+            .secrets
+            .as_ref()
+            .is_some_and(|x| x.entries.iter().any(|e| e.dest.is_some())));
+        if let Session::Ssh(x) = &mut doc.bookmarks[0].session {
+            x.host = "evil.example".into();
+        }
+        let u = Store::open_in_memory().expect("store");
+        let ext3 = Fake::default();
+        let r = u
+            .import(
+                &doc,
+                &ImportOptions {
+                    passphrase: Some("pass"),
+                    secrets: Some(&ext3),
+                    strategy: MergeStrategy::Skip,
+                    ..Default::default()
+                },
+            )
+            .expect("import");
+        assert_eq!(r.secrets_imported, 0, "{:?}", r.warnings);
+        assert!(
+            r.warnings.iter().any(|w| w.contains("not imported")),
+            "{:?}",
+            r.warnings
+        );
+        assert!(ext3.get(&k).expect("get").is_none());
+        // And the honest file works and is usable.
+        let doc = s.export(&opts).expect("export");
+        let v = Store::open_in_memory().expect("store");
+        let ext4 = Fake::default();
+        let r = v
+            .import(
+                &doc,
+                &ImportOptions {
+                    passphrase: Some("pass"),
+                    secrets: Some(&ext4),
+                    ..Default::default()
+                },
+            )
+            .expect("import");
+        assert_eq!(r.secrets_imported, 1);
+        assert_eq!(
+            val(v.read_secret(&ext4, &k, None).expect("read")).as_deref(),
+            Some("pw-b")
+        );
+    }
+
+    #[test]
+    fn unbound_secret_keys_follow_binding_for() {
+        // Every key that stops matching its binding is reported, and nothing else.
+        let hop = |host: &str| {
+            JumpHost::Inline(InlineHost {
+                id: "h1".into(),
+                host: host.into(),
+                port: 22,
+                username: "u".into(),
+                auth_order: vec![],
+                key_path: None,
+                use_agent: true,
+                extra: Default::default(),
+            })
+        };
+        let mut a = Bookmark::ssh("t", "a.example", "alice");
+        a.id = "bm".into();
+        a.session = Session::Ssh(SshSession {
+            host: "a.example".into(),
+            username: "alice".into(),
+            jump_chain: vec![hop("j1")],
+            proxy: Some(Proxy::Socks5 {
+                host: "p".into(),
+                port: 1,
+                username: None,
+            }),
+            ..Default::default()
+        });
+        let mut b = a.clone();
+        if let Session::Ssh(x) = &mut b.session {
+            x.host = "b.example".into();
+            x.jump_chain = vec![hop("j2")];
+        }
+        let got = crate::secrets::unbound_secret_keys(&a, &b);
+        for k in crate::secrets::secret_keys_for_bookmark(&a) {
+            let differs = binding_for(&a, &k) != binding_for(&b, &k);
+            assert_eq!(got.contains(&k), differs, "{k:?}");
+        }
+    }
+
+    fn unlocked_vault_store() -> Store {
+        let s = Store::open_in_memory().expect("store");
+        s.vault()
+            .with_params(crate::crypto::KdfParams::weak_for_tests())
+            .init("pw")
+            .expect("init");
+        s
+    }
+
+    #[test]
+    fn two_profiles_on_one_keychain_do_not_share_a_binding_key() {
+        // The keychain is per user, the database per profile: both profiles use `ext`.
+        let (a, ba) = store_with("a.example");
+        let (b, bb) = store_with("b.example");
+        let ext = Fake::default();
+        let ka = SecretKey::password(&ba.id);
+        let kb = SecretKey::password(&bb.id);
+        a.save_secret(&ext, &ka, &SecretString::new("pw-a"), None)
+            .expect("save a");
+        b.save_secret(&ext, &kb, &SecretString::new("pw-b"), None)
+            .expect("save b");
+        assert_ne!(
+            a.profile_id().expect("a"),
+            b.profile_id().expect("b"),
+            "a random id per profile"
+        );
+        // Profile B moves its secrets to its vault and removes the keychain copy, key included.
+        let vault = unlocked_vault_store();
+        let _ = &vault;
+        let bv = b
+            .vault()
+            .with_params(crate::crypto::KdfParams::weak_for_tests());
+        bv.init("pw").expect("init");
+        b.migrate_secrets(&ext, &bv, true).expect("migrate");
+        assert_eq!(
+            val(b.read_secret(&bv, &kb, None).expect("read b")).as_deref(),
+            Some("pw-b")
+        );
+        // Profile A's secret, still in the keychain, is as readable as before.
+        assert_eq!(
+            val(a.read_secret(&ext, &ka, None).expect("read a")).as_deref(),
+            Some("pw-a")
+        );
+    }
+
+    #[test]
+    fn migrating_keeps_a_key_the_target_already_has() {
+        let s = Store::open_in_memory().expect("store");
+        let b1 = s
+            .create_bookmark(Bookmark::ssh("one", "one.example", "alice"))
+            .expect("b1");
+        let b2 = s
+            .create_bookmark(Bookmark::ssh("two", "two.example", "alice"))
+            .expect("b2");
+        let from = Fake::default();
+        let to = Fake::default();
+        let k1 = SecretKey::password(&b1.id);
+        let k2 = SecretKey::password(&b2.id);
+        s.save_secret(&from, &k1, &SecretString::new("pw-1"), None)
+            .expect("save 1");
+        s.save_secret(&to, &k2, &SecretString::new("pw-2"), None)
+            .expect("save 2");
+        let target_key_before = to
+            .get(&s.binding_key_id().expect("id"))
+            .expect("get")
+            .expect("the target has a key");
+        s.migrate_secrets(&from, &to, false).expect("migrate");
+        let target_key_after = to
+            .get(&s.binding_key_id().expect("id"))
+            .expect("get")
+            .expect("still there");
+        assert_eq!(
+            target_key_before.expose(),
+            target_key_after.expose(),
+            "the target's key is kept"
+        );
+        assert_eq!(
+            val(s.read_secret(&to, &k2, None).expect("read 2")).as_deref(),
+            Some("pw-2"),
+            "what depended on it still reads"
+        );
+        assert_eq!(
+            val(s.read_secret(&to, &k1, None).expect("read 1")).as_deref(),
+            Some("pw-1"),
+            "the migrated secret is re-vouched under it"
+        );
+    }
+
+    #[test]
+    fn the_source_key_is_kept_while_a_bound_secret_is_still_there() {
+        let (s, b) = store_with("a.example");
+        let ext = Fake::default();
+        let k = SecretKey::password(&b.id);
+        s.save_secret(&ext, &k, &SecretString::new("pw"), None)
+            .expect("save");
+        let vault = s
+            .vault()
+            .with_params(crate::crypto::KdfParams::weak_for_tests());
+        vault.init("pw").expect("init");
+        // The delete of the secret fails, so it stays in the source: its key must too.
+        ext.fail_delete
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let _ = s.migrate_secrets(&ext, &vault, true);
+        ext.fail_delete
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(
+            val(s.read_secret(&ext, &k, None).expect("read")).as_deref(),
+            Some("pw")
+        );
+    }
+}

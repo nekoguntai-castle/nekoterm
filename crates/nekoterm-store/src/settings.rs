@@ -1,0 +1,471 @@
+//! Typed application settings over a key/value table, with change notification.
+//!
+//! Every field of [`AppSettings`] is one row (`key` -> JSON value). Missing rows
+//! mean "default", so adding a field never needs a migration. Keys the current
+//! build does not know are kept in [`AppSettings::extra`] and survive round trips.
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+
+use crate::error::Result;
+use crate::store::Store;
+use crate::util::now_ms;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum CursorStyle {
+    #[default]
+    Block,
+    Beam,
+    Underline,
+}
+
+/// Which backend holds saved passwords. `Auto` prefers the OS keychain and
+/// falls back to the encrypted vault.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SecretBackendChoice {
+    #[default]
+    Auto,
+    Keychain,
+    Vault,
+}
+
+/// Idle minutes before the vault locks unless the user chose otherwise (a vault holds passwords).
+pub const DEFAULT_AUTO_LOCK_MINUTES: u32 = 15;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppSettings {
+    pub font_family: String,
+    pub font_size: f32,
+    pub theme_id: String,
+    pub scrollback_lines: u32,
+    pub cursor_style: CursorStyle,
+    pub cursor_blink: bool,
+    pub copy_on_select: bool,
+    pub confirm_on_close: bool,
+    pub default_shell: Option<String>,
+    pub default_shell_args: Vec<String>,
+    /// action name -> key chord (e.g. `"new_tab": "ctrl-shift-t"`).
+    pub keybindings: BTreeMap<String, String>,
+    pub secret_backend: SecretBackendChoice,
+    /// Minutes of inactivity after which the password vault locks (default 15); 0 = never. Machine-local and
+    /// never portable: an imported file must not be able to switch auto-lock off.
+    pub auto_lock_minutes: u32,
+    /// The concrete backend `Auto` settled on, decided once per machine (see
+    /// [`Store::secret_store`]). Machine-local: never exported or imported.
+    pub secret_backend_resolved: Option<crate::secrets::BackendKind>,
+    pub history_enabled: bool,
+    pub history_max_connections: u32,
+    pub history_max_quick_connect: u32,
+    /// Settings written by newer versions (or plugins); preserved verbatim.
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        AppSettings {
+            font_family: "monospace".into(),
+            font_size: 14.0,
+            theme_id: crate::theme::DEFAULT_DARK_ID.into(),
+            scrollback_lines: 10_000,
+            cursor_style: CursorStyle::Block,
+            cursor_blink: false,
+            copy_on_select: false,
+            confirm_on_close: true,
+            default_shell: None,
+            default_shell_args: Vec::new(),
+            keybindings: BTreeMap::new(),
+            secret_backend: SecretBackendChoice::Auto,
+            auto_lock_minutes: DEFAULT_AUTO_LOCK_MINUTES,
+            secret_backend_resolved: None,
+            history_enabled: true,
+            history_max_connections: 100,
+            history_max_quick_connect: 50,
+            extra: Map::new(),
+        }
+    }
+}
+
+/// The settings an export carries and an import may change: appearance and behaviour the user
+/// would want on another machine. **Everything else stays on this machine** (an allow-list, so a
+/// setting added later is private until someone decides otherwise): the secret backend choice and
+/// its resolution, the default shell and its arguments, auto-lock, every `extra` key (UI state
+/// such as sidebar size, keys a newer build wrote), and anything a document invents.
+pub const PORTABLE_SETTINGS: &[&str] = &[
+    "font_family",
+    "font_size",
+    "theme_id",
+    "scrollback_lines",
+    "cursor_style",
+    "cursor_blink",
+    "copy_on_select",
+    "confirm_on_close",
+    "keybindings",
+    "history_enabled",
+    "history_max_connections",
+    "history_max_quick_connect",
+];
+
+impl AppSettings {
+    /// Sanity limits for values that arrive from files.
+    pub fn validate(&self) -> std::result::Result<(), String> {
+        let bad = |what: &str| Err(format!("{what} is out of range"));
+        if !(1.0..=200.0).contains(&self.font_size) {
+            return bad("font_size");
+        }
+        if self.scrollback_lines > 10_000_000 {
+            return bad("scrollback_lines");
+        }
+        if self.auto_lock_minutes > 100_000 {
+            return bad("auto_lock_minutes");
+        }
+        if self.history_max_connections > 100_000 || self.history_max_quick_connect > 100_000 {
+            return bad("history caps");
+        }
+        if self.font_family.len() > 512 || self.theme_id.len() > 256 {
+            return bad("text length");
+        }
+        Ok(())
+    }
+
+    pub(crate) fn to_map(&self) -> Result<Map<String, Value>> {
+        match serde_json::to_value(self)? {
+            Value::Object(m) => Ok(m),
+            _ => Ok(Map::new()),
+        }
+    }
+
+    pub(crate) fn from_map(map: Map<String, Value>) -> AppSettings {
+        match serde_json::from_value::<AppSettings>(Value::Object(map.clone())) {
+            Ok(s) => s,
+            Err(_) => {
+                // A row has a value of the wrong shape (hand edit, old build).
+                // Keep every row that still parses and fall back to defaults
+                // for the rest, instead of refusing to start.
+                let mut good = Map::new();
+                for (k, v) in map {
+                    let mut probe = Map::new();
+                    probe.insert(k.clone(), v.clone());
+                    if serde_json::from_value::<AppSettings>(Value::Object(probe)).is_ok() {
+                        good.insert(k, v);
+                    }
+                }
+                serde_json::from_value(Value::Object(good)).unwrap_or_default()
+            }
+        }
+    }
+}
+
+pub(crate) fn settings_map_on(c: &rusqlite::Connection) -> Result<Map<String, Value>> {
+    let mut stmt = c.prepare("SELECT key, value FROM settings")?;
+    let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+    let mut map = Map::new();
+    for row in rows {
+        let (k, v) = row?;
+        // A row that is not valid JSON is ignored (treated as default).
+        if let Ok(v) = serde_json::from_str::<Value>(&v) {
+            map.insert(k, v);
+        }
+    }
+    Ok(map)
+}
+
+/// Which keys changed in one settings write.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SettingsChange {
+    pub keys: Vec<String>,
+}
+
+impl SettingsChange {
+    pub fn contains(&self, key: &str) -> bool {
+        self.keys.iter().any(|k| k == key)
+    }
+}
+
+/// Token returned by [`Store::subscribe_settings`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SubscriptionId(u64);
+
+impl Store {
+    pub(crate) fn settings_map(&self) -> Result<Map<String, Value>> {
+        self.with_conn(settings_map_on)
+    }
+
+    /// Load all settings, defaults filled in.
+    pub fn settings(&self) -> Result<AppSettings> {
+        Ok(AppSettings::from_map(self.settings_map()?))
+    }
+
+    /// Modify settings atomically. Only changed keys are written; subscribers
+    /// are notified (after the commit, outside the database lock). Returns the
+    /// changed keys.
+    pub fn update_settings(&self, f: impl FnOnce(&mut AppSettings)) -> Result<Vec<String>> {
+        let mut changed = Vec::new();
+        self.with_tx(|tx| {
+            // Read inside the write transaction so a concurrent writer is never overwritten.
+            let mut s = AppSettings::from_map(settings_map_on(tx)?);
+            let before = s.to_map()?;
+            f(&mut s);
+            let after = s.to_map()?;
+            let now = now_ms();
+            for (k, v) in &after {
+                if before.get(k) != Some(v) {
+                    tx.execute(
+                        "INSERT INTO settings(key, value, updated_at) VALUES (?1, ?2, ?3)
+                         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                        rusqlite::params![k, serde_json::to_string(v)?, now],
+                    )?;
+                    changed.push(k.clone());
+                }
+            }
+            for k in before.keys() {
+                if !after.contains_key(k) {
+                    tx.execute("DELETE FROM settings WHERE key = ?1", [k])?;
+                    changed.push(k.clone());
+                }
+            }
+            Ok(())
+        })?;
+        if !changed.is_empty() {
+            self.notify(&SettingsChange {
+                keys: changed.clone(),
+            });
+        }
+        Ok(changed)
+    }
+
+    /// Set one key by name (for keys not modelled by [`AppSettings`], or for
+    /// generic UI code). Unknown keys land in `extra`.
+    pub fn set_setting_raw(&self, key: &str, value: Value) -> Result<()> {
+        self.update_settings(|s| {
+            let mut m = s.to_map().unwrap_or_default();
+            m.insert(key.to_string(), value.clone());
+            *s = AppSettings::from_map(m);
+        })?;
+        Ok(())
+    }
+
+    /// Reset one key to its default (removes the row).
+    pub fn reset_setting(&self, key: &str) -> Result<()> {
+        let existed =
+            self.with_tx(|tx| Ok(tx.execute("DELETE FROM settings WHERE key = ?1", [key])? > 0))?;
+        if existed {
+            self.notify(&SettingsChange {
+                keys: vec![key.to_string()],
+            });
+        }
+        Ok(())
+    }
+
+    /// Register a callback invoked after every settings change, on the thread
+    /// that made the change. Keep it short; do not call back into settings
+    /// writes from inside it.
+    pub fn subscribe_settings(
+        &self,
+        cb: impl Fn(&SettingsChange) + Send + Sync + 'static,
+    ) -> SubscriptionId {
+        let mut next = self
+            .inner
+            .next_listener
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let id = *next;
+        *next += 1;
+        self.inner
+            .listeners
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((id, std::sync::Arc::new(cb)));
+        SubscriptionId(id)
+    }
+
+    pub fn unsubscribe_settings(&self, id: SubscriptionId) {
+        self.inner
+            .listeners
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(i, _)| *i != id.0);
+    }
+
+    pub(crate) fn notify(&self, change: &SettingsChange) {
+        // Snapshot the listeners so a callback may (un)subscribe without deadlock.
+        let snapshot: Vec<_> = self
+            .inner
+            .listeners
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|(_, l)| l.clone())
+            .collect();
+        for l in snapshot {
+            l(change);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn defaults_when_empty() {
+        let s = Store::open_in_memory().unwrap();
+        assert_eq!(s.settings().unwrap(), AppSettings::default());
+    }
+
+    #[test]
+    fn update_persists_and_reports_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let s = Store::open_in_dir(dir.path()).unwrap();
+            let changed = s
+                .update_settings(|c| {
+                    c.font_size = 18.5;
+                    c.cursor_style = CursorStyle::Beam;
+                    c.keybindings.insert("new_tab".into(), "ctrl-t".into());
+                })
+                .unwrap();
+            assert_eq!(changed.len(), 3);
+            assert!(changed.contains(&"font_size".to_string()));
+            // No-op update changes nothing.
+            assert!(s.update_settings(|_| {}).unwrap().is_empty());
+        }
+        let s = Store::open_in_dir(dir.path()).unwrap();
+        let c = s.settings().unwrap();
+        assert_eq!(c.font_size, 18.5);
+        assert_eq!(c.cursor_style, CursorStyle::Beam);
+        assert_eq!(c.keybindings["new_tab"], "ctrl-t");
+        assert_eq!(c.scrollback_lines, 10_000);
+    }
+
+    #[test]
+    fn subscribers_are_notified_and_can_unsubscribe() {
+        let s = Store::open_in_memory().unwrap();
+        let seen = Arc::new(Mutex::new(Vec::<Vec<String>>::new()));
+        let seen2 = seen.clone();
+        let id = s.subscribe_settings(move |c| seen2.lock().unwrap().push(c.keys.clone()));
+        s.update_settings(|c| c.copy_on_select = true).unwrap();
+        s.update_settings(|c| c.copy_on_select = true).unwrap(); // no change
+        assert_eq!(
+            seen.lock().unwrap().as_slice(),
+            &[vec!["copy_on_select".to_string()]]
+        );
+        s.unsubscribe_settings(id);
+        s.update_settings(|c| c.copy_on_select = false).unwrap();
+        assert_eq!(seen.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn notification_from_other_thread_and_callback_may_read() {
+        let s = Store::open_in_memory().unwrap();
+        let n = Arc::new(AtomicUsize::new(0));
+        let n2 = n.clone();
+        let s2 = s.clone();
+        s.subscribe_settings(move |_| {
+            // Reading inside the callback must not deadlock.
+            let _ = s2.settings().unwrap();
+            n2.fetch_add(1, Ordering::SeqCst);
+        });
+        let s3 = s.clone();
+        std::thread::spawn(move || s3.update_settings(|c| c.font_size = 20.0).unwrap())
+            .join()
+            .unwrap();
+        assert_eq!(n.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn unknown_keys_survive() {
+        let s = Store::open_in_memory().unwrap();
+        s.set_setting_raw("future_flag", serde_json::json!({"a": [1, 2]}))
+            .unwrap();
+        s.update_settings(|c| c.font_size = 9.0).unwrap();
+        let c = s.settings().unwrap();
+        assert_eq!(c.extra["future_flag"], serde_json::json!({"a": [1, 2]}));
+        s.set_setting_raw("font_size", serde_json::json!(11.0))
+            .unwrap();
+        assert_eq!(s.settings().unwrap().font_size, 11.0);
+    }
+
+    #[test]
+    fn corrupt_row_falls_back_to_default_for_that_key_only() {
+        let s = Store::open_in_memory().unwrap();
+        s.update_settings(|c| c.scrollback_lines = 777).unwrap();
+        s.with_conn(|c| {
+            c.execute(
+                "INSERT OR REPLACE INTO settings VALUES ('font_size', '\"huge\"', 0)",
+                [],
+            )?;
+            c.execute(
+                "INSERT OR REPLACE INTO settings VALUES ('cursor_blink', 'not json', 0)",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let c = s.settings().unwrap();
+        assert_eq!(c.scrollback_lines, 777);
+        assert_eq!(c.font_size, 14.0);
+        assert!(!c.cursor_blink);
+    }
+
+    #[test]
+    fn reset_restores_default() {
+        let s = Store::open_in_memory().unwrap();
+        s.update_settings(|c| c.scrollback_lines = 5).unwrap();
+        s.reset_setting("scrollback_lines").unwrap();
+        assert_eq!(s.settings().unwrap().scrollback_lines, 10_000);
+    }
+
+    #[test]
+    fn portable_keys_are_real_settings_and_exclude_machine_ones() {
+        let defaults = AppSettings::default().to_map().unwrap();
+        for k in PORTABLE_SETTINGS {
+            assert!(defaults.contains_key(*k), "{k} is not a setting");
+        }
+        for k in [
+            "secret_backend",
+            "secret_backend_resolved",
+            "default_shell",
+            "default_shell_args",
+            "auto_lock_minutes",
+        ] {
+            assert!(
+                !PORTABLE_SETTINGS.contains(&k),
+                "{k} must stay on this machine"
+            );
+        }
+    }
+
+    #[test]
+    fn auto_lock_is_typed_and_persists() {
+        let d = tempfile::tempdir().unwrap();
+        {
+            let s = Store::open_in_dir(d.path()).unwrap();
+            assert_eq!(
+                s.settings().unwrap().auto_lock_minutes,
+                DEFAULT_AUTO_LOCK_MINUTES
+            );
+            s.update_settings(|c| c.auto_lock_minutes = 15).unwrap();
+        }
+        let s = Store::open_in_dir(d.path()).unwrap();
+        assert_eq!(s.settings().unwrap().auto_lock_minutes, 15);
+        s.update_settings(|c| c.auto_lock_minutes = 0).unwrap();
+        assert_eq!(
+            s.settings().unwrap().auto_lock_minutes,
+            0,
+            "never is still a choice"
+        );
+        assert!(!s
+            .settings()
+            .unwrap()
+            .extra
+            .contains_key("auto_lock_minutes"));
+    }
+}

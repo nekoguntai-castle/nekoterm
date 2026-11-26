@@ -1,0 +1,688 @@
+//! Secret storage abstraction: the `SecretStore` trait, key naming, the
+//! zeroising `SecretString`, backend resolution and migration between
+//! backends. Backends: [`crate::vault::Vault`] and [`crate::keychain::Keychain`].
+
+use std::fmt;
+use std::sync::Arc;
+
+use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
+
+use crate::error::{Error, Result};
+use crate::model::{Bookmark, JumpHost, Session};
+use crate::settings::SecretBackendChoice;
+use crate::store::Store;
+
+/// A secret text value. Zeroised on drop; `Debug` never prints it; there is no
+/// `Display` or `Serialize`. Call [`SecretString::expose`] at the point of use.
+#[derive(Clone)]
+pub struct SecretString(Zeroizing<String>);
+
+impl SecretString {
+    pub fn new(s: impl Into<String>) -> Self {
+        SecretString(Zeroizing::new(s.into()))
+    }
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+impl fmt::Debug for SecretString {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("SecretString([REDACTED])")
+    }
+}
+impl From<String> for SecretString {
+    fn from(s: String) -> Self {
+        SecretString::new(s)
+    }
+}
+impl From<&str> for SecretString {
+    fn from(s: &str) -> Self {
+        SecretString::new(s)
+    }
+}
+impl PartialEq for SecretString {
+    fn eq(&self, other: &Self) -> bool {
+        // Not constant-time; only used in tests and for change detection.
+        self.0.as_bytes() == other.0.as_bytes()
+    }
+}
+
+/// Where a secret lives: an owner (bookmark id, `sync`, ...) and a slot name.
+/// Names are not secret and are visible in the vault table.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct SecretKey {
+    pub owner: String,
+    pub slot: String,
+}
+
+/// Slot names used for bookmarks.
+pub mod slots {
+    pub const PASSWORD: &str = "password";
+    pub const PASSPHRASE: &str = "passphrase";
+    pub const PROXY_PASSWORD: &str = "proxy.password";
+    /// Inline jump hosts are keyed by their stable `id`, not by position, so
+    /// reordering or removing hops never hands a password to another host.
+    pub fn hop_password(hop_id: &str) -> String {
+        format!("hop.{hop_id}.password")
+    }
+    pub fn hop_passphrase(hop_id: &str) -> String {
+        format!("hop.{hop_id}.passphrase")
+    }
+}
+
+impl SecretKey {
+    pub fn new(owner: impl Into<String>, slot: impl Into<String>) -> Self {
+        SecretKey {
+            owner: owner.into(),
+            slot: slot.into(),
+        }
+    }
+    pub fn password(bookmark_id: &str) -> Self {
+        Self::new(bookmark_id, slots::PASSWORD)
+    }
+    pub fn passphrase(bookmark_id: &str) -> Self {
+        Self::new(bookmark_id, slots::PASSPHRASE)
+    }
+    pub fn proxy_password(bookmark_id: &str) -> Self {
+        Self::new(bookmark_id, slots::PROXY_PASSWORD)
+    }
+}
+
+/// The inline jump-host ids of an SSH bookmark.
+pub(crate) fn inline_hop_ids(b: &Bookmark) -> Vec<String> {
+    match &b.session {
+        Session::Ssh(s) => s
+            .jump_chain
+            .iter()
+            .filter_map(|j| match j {
+                JumpHost::Inline(h) => Some(h.id.clone()),
+                JumpHost::Bookmark { .. } => None,
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Every secret key this bookmark can have, given its current content.
+pub fn secret_keys_for_bookmark(b: &Bookmark) -> Vec<SecretKey> {
+    let mut v = vec![SecretKey::password(&b.id), SecretKey::passphrase(&b.id)];
+    if matches!(&b.session, Session::Ssh(s) if s.proxy.as_ref().is_some_and(|p| p.endpoint().is_some()))
+    {
+        v.push(SecretKey::proxy_password(&b.id));
+    }
+    for hop in inline_hop_ids(b) {
+        v.push(SecretKey::new(&b.id, slots::hop_password(&hop)));
+        v.push(SecretKey::new(&b.id, slots::hop_passphrase(&hop)));
+    }
+    v
+}
+
+/// `(host, port, user)` a saved password is bound to. Host names compare case-insensitively.
+pub(crate) fn destination(host: &str, port: u16, user: &str) -> (String, u16, String) {
+    (host.trim().to_lowercase(), port, user.trim().to_string())
+}
+
+/// Turns the `(host, port, user)` written in an SSH bookmark into the one it really connects to
+/// (the application installs it: ssh_config aliases, `HostName`, `User`, `Port`). The binding of
+/// saved secrets is computed on the result, so what a saved password is bound to is where the
+/// connection goes, not the alias that names it.
+pub type DestinationResolver = dyn Fn(&str, u16, &str) -> (String, u16, String) + Send + Sync;
+
+static RESOLVER: std::sync::RwLock<Option<Arc<DestinationResolver>>> = std::sync::RwLock::new(None);
+
+/// Install (or remove, with `None`) the process-wide destination resolver. Without one the
+/// bookmark's own host, port and user are the destination.
+pub fn set_destination_resolver(f: Option<Arc<DestinationResolver>>) {
+    *RESOLVER.write().unwrap_or_else(|e| e.into_inner()) = f;
+}
+
+thread_local! {
+    /// True while this thread holds the store's connection mutex (set by `Store::lock`).
+    pub(crate) static LOCK_HELD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Is the calling thread inside a database transaction of the store (holding its connection
+/// mutex)? A destination resolver is called from there; it must not read or parse files then
+/// (every other thread's store access waits behind it).
+pub fn store_lock_held() -> bool {
+    LOCK_HELD.with(std::cell::Cell::get)
+}
+
+/// Let the resolver refresh whatever it caches (an ssh_config parse) **now**, on this thread,
+/// before the store's mutex is taken for an operation that resolves many destinations.
+pub(crate) fn warm_resolver() {
+    if !store_lock_held() {
+        let _ = resolve_destination("nekoterm-warm.invalid", 22, "");
+    }
+}
+
+fn resolve_destination(host: &str, port: u16, user: &str) -> (String, u16, String) {
+    let r = RESOLVER.read().unwrap_or_else(|e| e.into_inner()).clone();
+    match r {
+        Some(f) => f(host, port, user),
+        None => (host.to_string(), port, user.to_string()),
+    }
+}
+
+pub(crate) fn session_destination(s: &Session) -> (String, u16, String) {
+    match s {
+        Session::Ssh(x) => {
+            let (h, p, u) = resolve_destination(&x.host, x.port, &x.username);
+            destination(&h, p, &u)
+        }
+        other => destination(other.host(), 0, other.username()),
+    }
+}
+
+/// `user@host:port` for messages.
+pub fn describe_destination(host: &str, port: u16, user: &str) -> String {
+    let user = user.trim();
+    let at = if user.is_empty() {
+        String::new()
+    } else {
+        format!("{user}@")
+    };
+    format!("{at}{}:{port}", host.trim())
+}
+
+/// `user@host:port` of a bookmark's session (no port for sessions without one).
+pub fn describe_session_destination(s: &Session) -> String {
+    match s {
+        Session::Ssh(x) => {
+            let (h, p, u) = resolve_destination(&x.host, x.port, &x.username);
+            describe_destination(&h, p, &u)
+        }
+        other => {
+            let u = other.username();
+            if u.is_empty() {
+                other.host().to_string()
+            } else {
+                format!("{u}@{}", other.host())
+            }
+        }
+    }
+}
+
+pub(crate) type ProxyBinding = (&'static str, String, u16, String);
+
+pub(crate) fn proxy_binding(p: &Option<crate::model::Proxy>) -> Option<ProxyBinding> {
+    let p = p.as_ref()?;
+    let (host, port, user) = p.endpoint()?;
+    let kind = if matches!(p, crate::model::Proxy::Socks5 { .. }) {
+        "socks5"
+    } else {
+        "http"
+    };
+    Some((
+        kind,
+        host.trim().to_lowercase(),
+        port,
+        user.unwrap_or("").to_string(),
+    ))
+}
+
+/// Saved secrets are bound to the place they were given for. These are the keys of `old`
+/// that must NOT survive turning it into `new`, because the secret would otherwise be sent to
+/// a different destination:
+/// * the bookmark password when (host, port, user) changes (or the type changes away from SSH);
+/// * the proxy password when the proxy's (kind, host, port, user) changes or the proxy goes;
+/// * an inline hop's password when that hop's (host, port, user) changes, and both of its
+///   secrets when the hop is removed.
+///
+/// Key passphrases stay: they only unlock a local key file and are never sent to a host.
+/// Used by the editor save, by import with Overwrite, and to decide whether a form being
+/// tested may use the stored secrets at all.
+pub fn unbound_secret_keys(old: &Bookmark, new: &Bookmark) -> Vec<SecretKey> {
+    // One rule, in `binding::binding_for`: a bound secret survives only while the destination it
+    // would be bound to is unchanged. The two secrets of a hop that no longer exists go, and so
+    // does everything when the bookmark stops being an SSH one.
+    let leaving = matches!(old.session, Session::Ssh(_)) && !matches!(new.session, Session::Ssh(_));
+    let new_hops = inline_hop_ids(new);
+    secret_keys_for_bookmark(old)
+        .into_iter()
+        .filter(|k| {
+            if leaving {
+                return true;
+            }
+            if let Some(hop) = k
+                .slot
+                .strip_prefix("hop.")
+                .and_then(|r| r.strip_suffix(".passphrase"))
+            {
+                return !new_hops.iter().any(|h| h == hop);
+            }
+            match crate::binding::binding_for(old, k) {
+                Some(was) => crate::binding::binding_for(new, k).as_deref() != Some(was.as_str()),
+                None => false,
+            }
+        })
+        .collect()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BackendKind {
+    Keychain,
+    Vault,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackendState {
+    Ready,
+    /// Vault exists but the master password has not been entered (or the key
+    /// this handle held no longer matches the vault).
+    Locked,
+    /// Vault has not been created yet.
+    NotInitialised,
+}
+
+pub trait SecretStore: Send + Sync + fmt::Debug {
+    fn kind(&self) -> BackendKind;
+    /// Errors (for example a busy database) are reported, never mapped to a state.
+    fn state(&self) -> Result<BackendState>;
+    fn set(&self, key: &SecretKey, value: &SecretString) -> Result<()>;
+    fn get(&self, key: &SecretKey) -> Result<Option<SecretString>>;
+    /// Returns whether something was deleted.
+    fn delete(&self, key: &SecretKey) -> Result<bool>;
+    /// Delete several keys (for example the `secret_keys` returned by a bookmark deletion).
+    fn delete_keys(&self, keys: &[SecretKey]) -> Result<()> {
+        for k in keys {
+            self.delete(k)?;
+        }
+        Ok(())
+    }
+    /// The in-database vault behind this store, if any. Imports use it to write
+    /// secrets inside the same SQL transaction as the rest of the import.
+    fn in_database_vault(&self) -> Option<&crate::vault::Vault> {
+        None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Backend resolution
+// ---------------------------------------------------------------------------
+
+/// A handle returned by [`Store::secret_store`]. Every call first checks that
+/// the store's configured backend is still the one it was created for, and
+/// fails with [`Error::BackendChanged`] otherwise, so a long-lived `Arc` can
+/// never quietly write to the wrong backend after a settings change.
+struct Resolved {
+    store: Store,
+    own: BackendKind,
+    inner: Arc<dyn SecretStore>,
+}
+
+impl fmt::Debug for Resolved {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ResolvedSecretStore")
+            .field("backend", &self.own)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Resolved {
+    fn check(&self) -> Result<()> {
+        let (choice, resolved) = self.store.backend_pointers()?;
+        let current = match choice {
+            SecretBackendChoice::Vault => BackendKind::Vault,
+            SecretBackendChoice::Keychain => BackendKind::Keychain,
+            SecretBackendChoice::Auto => resolved.unwrap_or(self.own),
+        };
+        if current == self.own {
+            Ok(())
+        } else {
+            Err(Error::BackendChanged)
+        }
+    }
+}
+
+impl SecretStore for Resolved {
+    fn kind(&self) -> BackendKind {
+        self.own
+    }
+    fn state(&self) -> Result<BackendState> {
+        self.check()?;
+        self.inner.state()
+    }
+    fn set(&self, key: &SecretKey, value: &SecretString) -> Result<()> {
+        self.check()?;
+        self.inner.set(key, value)
+    }
+    fn get(&self, key: &SecretKey) -> Result<Option<SecretString>> {
+        self.check()?;
+        self.inner.get(key)
+    }
+    fn delete(&self, key: &SecretKey) -> Result<bool> {
+        self.check()?;
+        self.inner.delete(key)
+    }
+    fn in_database_vault(&self) -> Option<&crate::vault::Vault> {
+        self.inner.in_database_vault()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct MigrationReport {
+    pub copied: usize,
+    pub deleted_from_source: usize,
+}
+
+impl Store {
+    /// Resolve the configured backend (setting `secret_backend`) to a concrete
+    /// one and return a handle for it.
+    ///
+    /// * `Vault`: the in-database vault (may be locked or not yet created).
+    /// * `Keychain`: the OS keychain; an error if its probe fails the first time.
+    /// * `Auto`: decided **once**: the first resolution probes the keychain and
+    ///   persists the concrete choice in the machine-local setting
+    ///   `secret_backend_resolved` (never exported or imported). Afterwards the
+    ///   persisted backend is used without re-probing, so a transient keychain
+    ///   failure cannot silently send new secrets to the vault and later reads to
+    ///   the keychain: if the persisted backend is unavailable, operations fail
+    ///   loudly. To switch, choose `Keychain` or `Vault` explicitly and run
+    ///   [`Store::migrate_secrets`].
+    ///
+    /// Note: the `keyring` crate caches its one-time initialisation result for
+    /// the lifetime of the process, so a keychain that failed to initialise
+    /// stays failed until the application restarts.
+    ///
+    /// The probe talks to the OS and may block or prompt: call from a background thread.
+    pub fn secret_store(&self) -> Result<Arc<dyn SecretStore>> {
+        self.secret_store_with_probe(&crate::keychain::Keychain::probe)
+    }
+
+    /// As [`Store::secret_store`] with a custom keychain probe (for tests).
+    pub fn secret_store_with_probe(
+        &self,
+        probe: &dyn Fn() -> Result<()>,
+    ) -> Result<Arc<dyn SecretStore>> {
+        let s = self.settings()?;
+        let resolved = match s.secret_backend {
+            SecretBackendChoice::Vault => BackendKind::Vault,
+            SecretBackendChoice::Keychain => {
+                if s.secret_backend_resolved != Some(BackendKind::Keychain) {
+                    probe()?;
+                }
+                BackendKind::Keychain
+            }
+            SecretBackendChoice::Auto => match s.secret_backend_resolved {
+                Some(k) => k,
+                None => {
+                    if probe().is_ok() {
+                        BackendKind::Keychain
+                    } else {
+                        BackendKind::Vault
+                    }
+                }
+            },
+        };
+        if s.secret_backend_resolved != Some(resolved) {
+            self.update_settings(|c| c.secret_backend_resolved = Some(resolved))?;
+        }
+        let inner: Arc<dyn SecretStore> = match resolved {
+            BackendKind::Keychain => Arc::new(crate::keychain::Keychain::new()),
+            BackendKind::Vault => Arc::new(self.vault()),
+        };
+        Ok(Arc::new(Resolved {
+            store: self.clone(),
+            own: resolved,
+            inner,
+        }))
+    }
+
+    /// The configured choice and the persisted resolution, read cheaply.
+    pub(crate) fn backend_pointers(&self) -> Result<(SecretBackendChoice, Option<BackendKind>)> {
+        self.with_conn(|c| {
+            let read = |key: &str| -> Result<Option<serde_json::Value>> {
+                let raw: Option<String> = crate::theme::optional(c.query_row(
+                    "SELECT value FROM settings WHERE key = ?1",
+                    [key],
+                    |r| r.get(0),
+                ))?;
+                Ok(raw.and_then(|r| serde_json::from_str(&r).ok()))
+            };
+            let choice = read("secret_backend")?
+                .and_then(|v| serde_json::from_value(v).ok())
+                .unwrap_or_default();
+            let resolved =
+                read("secret_backend_resolved")?.and_then(|v| serde_json::from_value(v).ok());
+            Ok((choice, resolved))
+        })
+    }
+
+    /// Copy every secret of every bookmark from `from`
+    /// to `to`; with `delete_source`, remove them from `from` afterwards, only
+    /// once all copies succeeded. Use after changing `secret_backend`.
+    pub fn migrate_secrets(
+        &self,
+        from: &dyn SecretStore,
+        to: &dyn SecretStore,
+        delete_source: bool,
+    ) -> Result<MigrationReport> {
+        for s in [from, to] {
+            if s.state()? != BackendState::Ready {
+                return Err(Error::VaultLocked);
+            }
+        }
+        let mut keys: Vec<SecretKey> = Vec::new();
+        for b in self.list_bookmarks()? {
+            keys.extend(secret_keys_for_bookmark(&b));
+        }
+        let mut copied = Vec::new();
+        // The digest key travels with the secrets when the target has none. A key the target
+        // already has is kept (it vouches for entries there); the migrated secrets are then
+        // re-vouched under it, but only those whose digest was proven under the source's key.
+        let (src_key, tgt_key) = crate::binding::carry_binding_key(self, from, to)?;
+        let same_key = match (&src_key, &tgt_key) {
+            (Some(a), Some(b)) => a[..] == b[..],
+            _ => false,
+        };
+        let mut bound_keys: Vec<SecretKey> = Vec::new();
+        for k in keys {
+            if let Some(v) = from.get(&k)? {
+                let proven = !same_key
+                    && matches!(
+                        self.read_secret(from, &k, None)?,
+                        crate::binding::SecretRead::Value(_)
+                    );
+                to.set(&k, &v)?;
+                if proven {
+                    if let Some(tk) = &tgt_key {
+                        self.rebind_secret(&k, &v, tk)?;
+                    }
+                }
+                if k.slot != slots::PASSPHRASE {
+                    bound_keys.push(k.clone());
+                }
+                copied.push(k);
+            }
+        }
+        let mut report = MigrationReport {
+            copied: copied.len(),
+            deleted_from_source: 0,
+        };
+        if delete_source {
+            for k in &copied {
+                if from.delete(k)? {
+                    report.deleted_from_source += 1;
+                }
+            }
+            // The source's key goes only when nothing bound is left there that it vouches for,
+            // and only when the source is not the same kind of store as the target (the same
+            // keychain would lose the key the target now relies on).
+            let mut left = false;
+            for k in &bound_keys {
+                if from.get(k)?.is_some() {
+                    left = true;
+                }
+            }
+            if !left && from.kind() != to.kind() {
+                from.delete(&self.binding_key_id()?)?;
+            }
+        }
+        Ok(report)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn debug_never_shows_the_secret() {
+        let s = SecretString::new("hunter2-very-secret");
+        assert!(!format!("{s:?}").contains("hunter2"));
+        assert!(!format!("{:#?}", Some(&s)).contains("hunter2"));
+        assert_eq!(s.expose(), "hunter2-very-secret");
+    }
+
+    #[test]
+    fn keys_for_bookmark_follow_hop_ids_not_positions() {
+        use crate::model::{InlineHost, SshSession};
+        let hop = |id: &str| {
+            JumpHost::Inline(InlineHost {
+                id: id.into(),
+                host: "h".into(),
+                port: 22,
+                username: String::new(),
+                auth_order: vec![],
+                key_path: None,
+                use_agent: true,
+                extra: Default::default(),
+            })
+        };
+        let mut b = Bookmark::ssh("t", "h", "u");
+        b.id = "b".into();
+        b.session = Session::Ssh(SshSession {
+            host: "h".into(),
+            jump_chain: vec![
+                hop("x1"),
+                JumpHost::Bookmark {
+                    bookmark_id: "o".into(),
+                },
+                hop("x2"),
+            ],
+            ..Default::default()
+        });
+        let keys: Vec<String> = secret_keys_for_bookmark(&b)
+            .into_iter()
+            .map(|k| k.slot)
+            .collect();
+        assert!(keys.contains(&"hop.x1.password".to_string()));
+        assert!(keys.contains(&"hop.x2.passphrase".to_string()));
+        assert!(!keys.iter().any(|k| k == "hop.0.password"));
+        b.session = Session::Ssh(SshSession {
+            host: "h".into(),
+            jump_chain: vec![hop("x2"), hop("x1")],
+            ..Default::default()
+        });
+        let reordered: Vec<String> = secret_keys_for_bookmark(&b)
+            .into_iter()
+            .map(|k| k.slot)
+            .collect();
+        assert!(
+            reordered.contains(&"hop.x1.password".to_string()),
+            "same ids after reordering"
+        );
+    }
+
+    fn ssh_with(f: impl FnOnce(&mut crate::model::SshSession)) -> Bookmark {
+        let mut b = Bookmark::ssh("t", "Host.Example", "alice");
+        b.id = "b".into();
+        if let Session::Ssh(s) = &mut b.session {
+            f(s);
+        }
+        b
+    }
+
+    #[test]
+    fn secrets_are_bound_to_their_destination() {
+        use crate::model::{InlineHost, Proxy};
+        let hop = |id: &str, host: &str, port: u16| {
+            JumpHost::Inline(InlineHost {
+                id: id.into(),
+                host: host.into(),
+                port,
+                username: "u".into(),
+                auth_order: vec![],
+                key_path: None,
+                use_agent: true,
+                extra: Default::default(),
+            })
+        };
+        let socks = |host: &str| {
+            Some(Proxy::Socks5 {
+                host: host.into(),
+                port: 1080,
+                username: Some("pu".into()),
+            })
+        };
+        let old = ssh_with(|s| {
+            s.proxy = socks("p1");
+            s.jump_chain = vec![hop("h1", "a", 22), hop("h2", "b", 22)];
+        });
+        // Nothing relevant changed (host case and a title edit do not count).
+        let mut same = old.clone();
+        same.title = "renamed".into();
+        if let Session::Ssh(s) = &mut same.session {
+            s.host = "HOST.example".into();
+        }
+        assert!(unbound_secret_keys(&old, &same).is_empty());
+        // Host, port or user: the bookmark password goes, the passphrase stays.
+        for edit in [0, 1, 2] {
+            let mut n = old.clone();
+            if let Session::Ssh(s) = &mut n.session {
+                match edit {
+                    0 => s.host = "evil.example".into(),
+                    1 => s.port = 2222,
+                    _ => s.username = "root".into(),
+                }
+            }
+            assert_eq!(
+                unbound_secret_keys(&old, &n),
+                vec![SecretKey::password("b")],
+                "edit {edit}"
+            );
+        }
+        // Proxy moved or removed or turned into a command.
+        for p in [
+            socks("p2"),
+            None,
+            Some(Proxy::Command {
+                command: "nc".into(),
+            }),
+        ] {
+            let mut n = old.clone();
+            if let Session::Ssh(s) = &mut n.session {
+                s.proxy = p;
+            }
+            assert_eq!(
+                unbound_secret_keys(&old, &n),
+                vec![SecretKey::proxy_password("b")]
+            );
+        }
+        // Hop h1 retargeted (same id!), h2 removed.
+        let mut n = old.clone();
+        if let Session::Ssh(s) = &mut n.session {
+            s.jump_chain = vec![hop("h1", "elsewhere", 22)];
+        }
+        let got = unbound_secret_keys(&old, &n);
+        assert!(got.contains(&SecretKey::new("b", "hop.h1.password")));
+        assert!(!got.contains(&SecretKey::new("b", "hop.h1.passphrase")));
+        assert!(
+            got.contains(&SecretKey::new("b", "hop.h2.password"))
+                && got.contains(&SecretKey::new("b", "hop.h2.passphrase"))
+        );
+        // Leaving SSH drops everything.
+        let mut l = old.clone();
+        l.session = Session::Local(Default::default());
+        assert_eq!(
+            unbound_secret_keys(&old, &l),
+            secret_keys_for_bookmark(&old)
+        );
+    }
+}

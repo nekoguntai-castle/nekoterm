@@ -1,0 +1,41 @@
+//! `nekoterm-store`: NekoTerm's persistent data, with no UI dependency.
+//!
+//! * [`Store`]: SQLite (WAL) with forward-only migrations; `Send + Sync`,
+//!   cheap to clone, blocking and synchronous (no async runtime).
+//! * Bookmarks and groups ([`model`], [`Store::create_bookmark`], [`Store::tree`], ...).
+//! * Secrets ([`secrets::SecretStore`]) via the OS keychain or an encrypted
+//!   in-database [`vault::Vault`]; secrets never appear in bookmark rows.
+//! * Settings with change notification, themes (including iTerm2 import),
+//!   connection history.
+//! * Versioned JSON export/import.
+//!
+//! See the crate README for the schema, threat model and export format.
+
+#![cfg_attr(test, recursion_limit = "512")]
+
+pub mod binding;
+pub mod bookmarks;
+pub mod crypto;
+pub mod error;
+pub mod exchange;
+pub mod history;
+pub mod itermcolors;
+pub mod keychain;
+pub mod lease;
+pub mod migrations;
+pub mod model;
+pub mod secrets;
+pub mod settings;
+pub mod store;
+pub mod theme;
+pub mod util;
+pub mod vault;
+
+pub use binding::{Destination, SecretRead};
+pub use error::{Error, Result};
+pub use model::{Bookmark, BookmarkSummary, DeleteMode, Group, Session, SessionKind};
+pub use secrets::{SecretKey, SecretStore, SecretString};
+pub use settings::AppSettings;
+pub use store::{default_data_dir, default_export_dir, Store};
+pub use theme::{Color, Theme};
+pub use vault::Vault;

@@ -1,0 +1,1994 @@
+//! The Settings dialog (Ctrl+,): General, Terminal, Themes, Keybindings, Secrets.
+//! Every change is written straight to the store (debounced for typed values); the root
+//! listens to the store's settings subscription and applies it live to all terminals.
+
+use crate::actions::{ACTIONS, Action, BindError, Chord, Keymap, info};
+use crate::app::{
+    AppRequest, ConfirmSpec, DialogKind, KeymapGlobal, PromptSpec, SettingsSection, with_store,
+};
+use crate::ui::modal::{ModalKey, dialog_key, modal_frame};
+use crate::ui::number::{NumberEvent, NumberField};
+use crate::ui::palette::{self, Palette, contrast, hsla};
+use crate::ui::scroll::scroll_container;
+use crate::ui::select::{Select, SelectEvent, SelectOption};
+use crate::ui::text_field::{FieldEvent, TextField};
+use crate::ui::toast::ToastLevel;
+use crate::ui::widgets::{
+    ButtonKind, button, checkbox, form_row, message, section_title, segment, segmented,
+};
+use gpui::{
+    AnyElement, App, AppContext, ClickEvent, Context, Entity, EventEmitter, FocusHandle, Focusable,
+    InteractiveElement, IntoElement, KeyDownEvent, ParentElement, PathPromptOptions, Render,
+    ScrollHandle, StatefulInteractiveElement, Styled, Subscription, Task, Window, div, px,
+};
+use nekoterm_store::settings::{AppSettings, CursorStyle, SecretBackendChoice};
+use nekoterm_store::{Color, Theme};
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+// ===================================================================== pure logic
+
+pub const SECTIONS: &[(SettingsSection, &str)] = &[
+    (SettingsSection::General, "General"),
+    (SettingsSection::Terminal, "Terminal"),
+    (SettingsSection::Themes, "Themes"),
+    (SettingsSection::Keybindings, "Keybindings"),
+    (SettingsSection::Secrets, "Secrets"),
+];
+
+/// Move the section selection (clamped, no wrap).
+pub fn step_section(cur: SettingsSection, delta: isize) -> SettingsSection {
+    let i = SECTIONS.iter().position(|(s, _)| *s == cur).unwrap_or(0) as isize;
+    let n = (i + delta).clamp(0, SECTIONS.len() as isize - 1) as usize;
+    SECTIONS[n].0
+}
+
+const MONO_HINTS: &[&str] = &[
+    "mono", "code", "courier", "console", "terminal", "fixed", "hack", "menlo", "consolas",
+    "iosevka", "fira",
+];
+
+pub fn looks_monospace(name: &str) -> bool {
+    let n = name.to_lowercase();
+    MONO_HINTS.iter().any(|h| n.contains(h))
+}
+
+/// All installed families, de-duplicated; monospace-looking names first, each group sorted
+/// case-insensitively. gpui cannot tell which fonts are really monospace.
+pub fn order_fonts(names: &[String]) -> Vec<String> {
+    let mut all: Vec<String> = names
+        .iter()
+        .filter(|n| !n.trim().is_empty())
+        .cloned()
+        .collect();
+    all.sort_by_key(|n| n.to_lowercase());
+    all.dedup();
+    let (mut mono, rest): (Vec<String>, Vec<String>) =
+        all.into_iter().partition(|n| looks_monospace(n));
+    mono.extend(rest);
+    mono
+}
+
+/// Warning text for a typed font family that is not installed (it is still accepted).
+pub fn font_warning(name: &str, installed: &[String]) -> Option<String> {
+    let n = name.trim();
+    if n.is_empty() {
+        return Some("Enter a font family name.".into());
+    }
+    if installed.iter().any(|i| i == n) {
+        None
+    } else {
+        Some(format!(
+            "\"{n}\" is not installed; the terminal falls back to another font."
+        ))
+    }
+}
+
+/// Split a command line the way a shell would for simple cases: whitespace separates,
+/// single and double quotes group, backslash escapes outside single quotes.
+pub fn split_shell_args(s: &str) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut have = false;
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' => {
+                have = true;
+                loop {
+                    match chars.next() {
+                        Some('\'') => break,
+                        Some(ch) => cur.push(ch),
+                        None => return Err("unclosed single quote".into()),
+                    }
+                }
+            }
+            '"' => {
+                have = true;
+                loop {
+                    match chars.next() {
+                        Some('"') => break,
+                        Some('\\') => match chars.next() {
+                            Some(e @ ('"' | '\\')) => cur.push(e),
+                            Some(e) => {
+                                cur.push('\\');
+                                cur.push(e);
+                            }
+                            None => return Err("unclosed double quote".into()),
+                        },
+                        Some(ch) => cur.push(ch),
+                        None => return Err("unclosed double quote".into()),
+                    }
+                }
+            }
+            '\\' => match chars.next() {
+                Some(e) => {
+                    have = true;
+                    cur.push(e);
+                }
+                None => return Err("trailing backslash".into()),
+            },
+            c if c.is_whitespace() => {
+                if have {
+                    out.push(std::mem::take(&mut cur));
+                    have = false;
+                }
+            }
+            c => {
+                have = true;
+                cur.push(c);
+            }
+        }
+    }
+    if have {
+        out.push(cur);
+    }
+    Ok(out)
+}
+
+/// The inverse of [`split_shell_args`] for display.
+pub fn join_shell_args(args: &[String]) -> String {
+    args.iter()
+        .map(|a| {
+            if !a.is_empty()
+                && !a
+                    .chars()
+                    .any(|c| c.is_whitespace() || matches!(c, '\'' | '"' | '\\'))
+            {
+                a.clone()
+            } else {
+                format!("'{}'", a.replace('\'', "'\\''"))
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// `None` when fine; empty means "use the default shell".
+pub fn shell_problem(path: &str) -> Option<String> {
+    let p = path.trim();
+    if p.is_empty() {
+        return None;
+    }
+    if Path::new(p).is_file() {
+        None
+    } else {
+        Some("No such file.".into())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImportKind {
+    Itermcolors,
+    Text,
+    Json,
+}
+
+/// Decide how to read a theme file: by extension first, then by content.
+pub fn theme_import_kind(path: &Path, head: &[u8]) -> ImportKind {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_lowercase)
+        .unwrap_or_default();
+    match ext.as_str() {
+        "itermcolors" => return ImportKind::Itermcolors,
+        "json" => return ImportKind::Json,
+        "nekotheme" | "txt" => return ImportKind::Text,
+        _ => {}
+    }
+    let trimmed: Vec<u8> = head
+        .iter()
+        .copied()
+        .skip_while(|b| b.is_ascii_whitespace())
+        .take(8)
+        .collect();
+    if trimmed.starts_with(b"<?xml")
+        || trimmed.starts_with(b"<plist")
+        || trimmed.starts_with(b"bplist")
+    {
+        ImportKind::Itermcolors
+    } else if trimmed.starts_with(b"{") {
+        ImportKind::Json
+    } else {
+        ImportKind::Text
+    }
+}
+
+pub fn parse_theme_bytes(path: &Path, data: &[u8]) -> Result<Theme, String> {
+    let name = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("Imported theme");
+    match theme_import_kind(path, data) {
+        ImportKind::Itermcolors => {
+            nekoterm_store::itermcolors::parse_itermcolors(data, name).map_err(|e| e.to_string())
+        }
+        ImportKind::Json => {
+            let mut t: Theme =
+                serde_json::from_slice(data).map_err(|e| format!("not a NekoTerm theme: {e}"))?;
+            t.id = String::new(); // a fresh id is assigned on creation
+            Ok(t)
+        }
+        ImportKind::Text => {
+            let s = std::str::from_utf8(data).map_err(|_| "the file is not text".to_string())?;
+            let mut t = Theme::from_text(s).map_err(|e| e.to_string())?;
+            if t.name == "Imported theme" {
+                t.name = name.to_string();
+            }
+            Ok(t)
+        }
+    }
+}
+
+pub fn import_theme_file(path: &Path) -> Result<Theme, String> {
+    let data = std::fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    parse_theme_bytes(path, &data)
+}
+
+/// What the Themes pane draws for one theme.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ThemePreviewModel {
+    pub background: Color,
+    pub foreground: Color,
+    pub ansi: [Color; 16],
+    pub contrast: f32,
+    pub warning: Option<String>,
+}
+
+pub fn theme_preview_model(t: &Theme) -> ThemePreviewModel {
+    let c = contrast(t.foreground, t.background);
+    ThemePreviewModel {
+        background: t.background,
+        foreground: t.foreground,
+        ansi: t.ansi,
+        contrast: c,
+        warning: (c < 4.5).then(|| {
+            format!(
+                "Low contrast: text on background is {c:.1}:1 (4.5:1 or more reads comfortably)."
+            )
+        }),
+    }
+}
+
+/// Result of looking at a key press while capturing a shortcut.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Capture {
+    /// A modifier on its own: keep waiting.
+    Ignore,
+    Cancel,
+    Unbind,
+    Chord(Chord),
+}
+
+pub fn chord_from_keystroke(key: &str, ctrl: bool, alt: bool, shift: bool) -> Capture {
+    let k = key.to_lowercase();
+    if matches!(
+        k.as_str(),
+        "control" | "ctrl" | "shift" | "alt" | "meta" | "super" | "platform" | "function" | ""
+    ) {
+        return Capture::Ignore;
+    }
+    if !ctrl && !alt && !shift {
+        match k.as_str() {
+            "escape" => return Capture::Cancel,
+            "backspace" | "delete" => return Capture::Unbind,
+            _ => {}
+        }
+    }
+    Capture::Chord(Chord::from_key(&k, ctrl, alt, shift))
+}
+
+// ======================================================================= dialog
+
+type Write = Arc<dyn Fn(&mut AppSettings) + Send + Sync>;
+
+struct PendingConflict {
+    action: Action,
+    chord: String,
+    other: Action,
+}
+
+pub struct SettingsDialog {
+    section: SettingsSection,
+    s: AppSettings,
+    focus: FocusHandle,
+    scroll: ScrollHandle,
+    fonts: Vec<String>,
+    pending: HashMap<&'static str, Write>,
+    flush_task: Option<Task<()>>,
+    // widgets
+    font: Entity<Select>,
+    font_text: Entity<TextField>,
+    font_warn: Option<String>,
+    theme: Entity<Select>,
+    size: Entity<NumberField>,
+    scrollback: Entity<NumberField>,
+    hist_conn: Entity<NumberField>,
+    hist_quick: Entity<NumberField>,
+    auto_lock: Entity<NumberField>,
+    shell: Entity<TextField>,
+    shell_err: Option<String>,
+    shell_args: Entity<TextField>,
+    args_err: Option<String>,
+    import_path: Entity<TextField>,
+    export_path: Entity<TextField>,
+    themes_msg: Option<(bool, String)>,
+    selected_theme: String,
+    // keybindings
+    keymap: Keymap,
+    capture: Option<Action>,
+    conflict: Option<PendingConflict>,
+    /// A chord that terminal programs rely on, waiting for "Bind anyway".
+    pending_warn: Option<(Action, String)>,
+    key_msg: Option<String>,
+    _subs: Vec<Subscription>,
+}
+
+impl EventEmitter<AppRequest> for SettingsDialog {}
+
+impl Focusable for SettingsDialog {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+fn theme_options(cx: &App) -> Vec<SelectOption> {
+    crate::app::themes(cx)
+        .iter()
+        .map(|t| SelectOption::new(t.id.clone(), t.name.clone()))
+        .collect()
+}
+
+impl SettingsDialog {
+    pub fn new(
+        section: SettingsSection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> SettingsDialog {
+        let s: AppSettings = (*crate::app::settings(cx)).clone();
+        let p = palette::current(cx);
+        let fonts = order_fonts(&window.text_system().all_font_names());
+        let mut subs: Vec<Subscription> = Vec::new();
+
+        let font = cx.new(|cx| {
+            Select::new(
+                fonts
+                    .iter()
+                    .map(|f| SelectOption::new(f.clone(), f.clone()))
+                    .collect(),
+                Some(s.font_family.clone()),
+                p,
+                cx,
+            )
+        });
+        let font_text = cx.new(|cx| {
+            TextField::new("settings-font-text", cx)
+                .placeholder("or type a family name")
+                .with_text(&s.font_family)
+        });
+        let theme = cx.new(|cx| Select::new(theme_options(cx), Some(s.theme_id.clone()), p, cx));
+        let size = cx.new(|cx| {
+            NumberField::new(
+                "settings-size",
+                f64::from(s.font_size),
+                6.0,
+                72.0,
+                1.0,
+                true,
+                cx,
+            )
+        });
+        let scrollback = cx.new(|cx| {
+            NumberField::new(
+                "settings-scrollback",
+                f64::from(s.scrollback_lines),
+                0.0,
+                1_000_000.0,
+                1000.0,
+                true,
+                cx,
+            )
+        });
+        let hist_conn = cx.new(|cx| {
+            NumberField::new(
+                "settings-hist-conn",
+                f64::from(s.history_max_connections),
+                0.0,
+                100_000.0,
+                10.0,
+                true,
+                cx,
+            )
+        });
+        let hist_quick = cx.new(|cx| {
+            NumberField::new(
+                "settings-hist-quick",
+                f64::from(s.history_max_quick_connect),
+                0.0,
+                100_000.0,
+                10.0,
+                true,
+                cx,
+            )
+        });
+        let al = f64::from(s.auto_lock_minutes);
+        let auto_lock =
+            cx.new(|cx| NumberField::new("settings-autolock", al, 0.0, 1440.0, 1.0, true, cx));
+        let shell = cx.new(|cx| {
+            TextField::new("settings-shell", cx)
+                .placeholder("default: $SHELL")
+                .with_text(s.default_shell.as_deref().unwrap_or(""))
+        });
+        let shell_args = cx.new(|cx| {
+            TextField::new("settings-shell-args", cx)
+                .placeholder("arguments")
+                .with_text(&join_shell_args(&s.default_shell_args))
+        });
+        let import_path = cx.new(|cx| {
+            TextField::new("settings-import-path", cx)
+                .placeholder("path to .itermcolors / .nekotheme / .json")
+        });
+        let export_path =
+            cx.new(|cx| TextField::new("settings-export-path", cx).placeholder("file to write"));
+
+        // Selects.
+        subs.push(cx.subscribe(&font, |this, _e, ev: &SelectEvent, cx| {
+            let SelectEvent::Changed(name) = ev;
+            this.set_font(name.clone(), cx);
+        }));
+        subs.push(cx.subscribe(&theme, |this, _e, ev: &SelectEvent, cx| {
+            let SelectEvent::Changed(id) = ev;
+            // Choosing only previews; "Apply theme" saves it and closing the dialog reverts it.
+            this.preview_theme(id.clone(), cx);
+        }));
+        subs.push(
+            cx.subscribe(&font_text, |this, f, ev: &FieldEvent, cx| match ev {
+                FieldEvent::Submit => {
+                    let name = f.read(cx).text().trim().to_string();
+                    this.font_warn = font_warning(&name, &this.fonts);
+                    if !name.is_empty() {
+                        this.set_font(name, cx);
+                    }
+                    cx.notify();
+                }
+                FieldEvent::Cancel => this.close(cx),
+                FieldEvent::Changed => {
+                    let name = f.read(cx).text().to_string();
+                    this.font_warn = font_warning(&name, &this.fonts);
+                    cx.notify();
+                }
+            }),
+        );
+        // Numbers: write when valid.
+        macro_rules! num {
+            ($field:ident, $apply:expr) => {{
+                let ent = self_ent(&$field);
+                subs.push(
+                    cx.subscribe(&ent, |this, n, ev: &NumberEvent, cx| match ev {
+                        NumberEvent::Changed => {
+                            if let Some(v) = n.read(cx).value(cx) {
+                                let f: fn(&mut Self, f64, &mut Context<Self>) = $apply;
+                                f(this, v, cx);
+                            }
+                        }
+                        NumberEvent::Submit => this.flush(cx),
+                        NumberEvent::Cancel => this.close(cx),
+                    }),
+                );
+            }};
+        }
+        fn self_ent<T: 'static>(e: &Entity<T>) -> Entity<T> {
+            e.clone()
+        }
+        num!(size, |t, v, cx| t.queue(
+            "font_size",
+            move |s| s.font_size = v as f32,
+            cx
+        ));
+        num!(scrollback, |t, v, cx| t.queue(
+            "scrollback_lines",
+            move |s| s.scrollback_lines = v as u32,
+            cx
+        ));
+        num!(hist_conn, |t, v, cx| t.queue(
+            "history_max_connections",
+            move |s| s.history_max_connections = v as u32,
+            cx
+        ));
+        num!(hist_quick, |t, v, cx| t.queue(
+            "history_max_quick_connect",
+            move |s| s.history_max_quick_connect = v as u32,
+            cx
+        ));
+        num!(auto_lock, |t, v, cx| t.queue(
+            "auto_lock",
+            move |s| s.auto_lock_minutes = v as u32,
+            cx
+        ));
+        // Text fields.
+        subs.push(
+            cx.subscribe(&shell, |this, f, ev: &FieldEvent, cx| match ev {
+                FieldEvent::Changed => {
+                    let t = f.read(cx).text().trim().to_string();
+                    this.shell_err = shell_problem(&t);
+                    if this.shell_err.is_none() {
+                        this.queue(
+                            "default_shell",
+                            move |s| s.default_shell = (!t.is_empty()).then(|| t.clone()),
+                            cx,
+                        );
+                    }
+                    cx.notify();
+                }
+                FieldEvent::Submit => this.flush(cx),
+                FieldEvent::Cancel => this.close(cx),
+            }),
+        );
+        subs.push(
+            cx.subscribe(&shell_args, |this, f, ev: &FieldEvent, cx| match ev {
+                FieldEvent::Changed => {
+                    let t = f.read(cx).text().to_string();
+                    match split_shell_args(&t) {
+                        Ok(a) => {
+                            this.args_err = None;
+                            this.queue(
+                                "default_shell_args",
+                                move |s| s.default_shell_args = a.clone(),
+                                cx,
+                            );
+                        }
+                        Err(e) => this.args_err = Some(e),
+                    }
+                    cx.notify();
+                }
+                FieldEvent::Submit => this.flush(cx),
+                FieldEvent::Cancel => this.close(cx),
+            }),
+        );
+        subs.push(
+            cx.subscribe(&import_path, |this, f, ev: &FieldEvent, cx| match ev {
+                FieldEvent::Submit => {
+                    let p = f.read(cx).text().trim().to_string();
+                    this.import_from(p.into(), cx);
+                }
+                FieldEvent::Cancel => this.close(cx),
+                FieldEvent::Changed => {}
+            }),
+        );
+        subs.push(
+            cx.subscribe(&export_path, |this, _f, ev: &FieldEvent, cx| match ev {
+                FieldEvent::Submit => this.export_selected(cx),
+                FieldEvent::Cancel => this.close(cx),
+                FieldEvent::Changed => {}
+            }),
+        );
+
+        let keymap = cx
+            .try_global::<KeymapGlobal>()
+            .map(|k| k.0.clone())
+            .unwrap_or_else(|| Keymap::from_overrides(&s.keybindings));
+        let selected_theme = s.theme_id.clone();
+        let focus = cx.focus_handle();
+        window.focus(&focus);
+        SettingsDialog {
+            section,
+            s,
+            focus,
+            scroll: ScrollHandle::new(),
+            fonts,
+            pending: HashMap::new(),
+            flush_task: None,
+            font,
+            font_text,
+            font_warn: None,
+            theme,
+            size,
+            scrollback,
+            hist_conn,
+            hist_quick,
+            auto_lock,
+            shell,
+            shell_err: None,
+            shell_args,
+            args_err: None,
+            import_path,
+            export_path,
+            themes_msg: None,
+            selected_theme,
+            keymap,
+            capture: None,
+            conflict: None,
+            pending_warn: None,
+            key_msg: None,
+            _subs: subs,
+        }
+    }
+
+    // ------------------------------------------------------------- writing
+
+    /// Apply to the local copy now and to the store after a short pause (a burst of typing
+    /// becomes one write; a newer value for the same key replaces the older one).
+    fn queue(
+        &mut self,
+        key: &'static str,
+        f: impl Fn(&mut AppSettings) + Send + Sync + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        let w: Write = Arc::new(f);
+        w(&mut self.s);
+        self.pending.insert(key, w);
+        self.flush_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(300))
+                .await;
+            let _ = this.update(cx, |d, cx| d.flush(cx));
+        }));
+        cx.notify();
+    }
+
+    fn flush(&mut self, cx: &mut Context<Self>) {
+        self.flush_task = None;
+        if self.pending.is_empty() {
+            return;
+        }
+        let writes: Vec<Write> = self.pending.drain().map(|(_, w)| w).collect();
+        with_store(
+            cx,
+            move |svc| {
+                svc.store()
+                    .update_settings(|s| writes.iter().for_each(|w| w(s)))
+                    .map(|_| ())
+            },
+            |_this, r, cx| {
+                if let Some(Err(e)) = r {
+                    cx.emit(AppRequest::Toast(
+                        ToastLevel::Error,
+                        format!(
+                            "Could not save settings: {}",
+                            crate::app::describe_store_error(&e)
+                        ),
+                    ));
+                }
+            },
+        );
+    }
+
+    fn close(&mut self, cx: &mut Context<Self>) {
+        self.flush(cx);
+        // A theme that was only previewed goes back to the saved one (the root also clears it
+        // when the last dialog goes, for every other way of closing).
+        cx.emit(AppRequest::ThemePreview(None));
+        cx.emit(AppRequest::CloseDialog);
+    }
+
+    fn toast(&self, level: ToastLevel, text: impl Into<String>, cx: &mut Context<Self>) {
+        cx.emit(AppRequest::Toast(level, text.into()));
+    }
+
+    fn set_font(&mut self, name: String, cx: &mut Context<Self>) {
+        self.queue("font_family", move |s| s.font_family = name.clone(), cx);
+        self.flush(cx);
+    }
+
+    /// Show a theme on the active terminal without saving it.
+    fn preview_theme(&mut self, id: String, cx: &mut Context<Self>) {
+        self.selected_theme = id.clone();
+        cx.emit(AppRequest::ThemePreview(Some(id)));
+        cx.notify();
+    }
+
+    /// Save the theme (the preview stays until the saved setting arrives, so nothing flickers).
+    fn apply_theme(&mut self, id: String, cx: &mut Context<Self>) {
+        let id2 = id.clone();
+        self.queue("theme_id", move |s| s.theme_id = id2.clone(), cx);
+        self.flush(cx);
+        self.selected_theme = id.clone();
+        cx.emit(AppRequest::ThemePreview(Some(id)));
+    }
+
+    // --------------------------------------------------------------- themes
+
+    fn theme_by_id(&self, id: &str, cx: &App) -> Option<Theme> {
+        crate::app::themes(cx).iter().find(|t| t.id == id).cloned()
+    }
+
+    fn import_from(&mut self, path: std::path::PathBuf, cx: &mut Context<Self>) {
+        if path.as_os_str().is_empty() {
+            self.themes_msg = Some((false, "Enter the path of a theme file.".into()));
+            cx.notify();
+            return;
+        }
+        with_store(
+            cx,
+            move |svc| {
+                let t = import_theme_file(&path)?;
+                svc.store()
+                    .create_theme(t)
+                    .map_err(|e| crate::app::describe_store_error(&e))
+            },
+            |this, r, cx| match r {
+                Some(Ok(t)) => {
+                    this.themes_msg = Some((true, format!("Imported \"{}\".", t.name)));
+                    this.selected_theme = t.id.clone();
+                    cx.emit(AppRequest::ThemesChanged);
+                    this.toast(
+                        ToastLevel::Success,
+                        format!("Theme \"{}\" imported", t.name),
+                        cx,
+                    );
+                    cx.notify();
+                }
+                Some(Err(e)) => {
+                    this.themes_msg = Some((false, e));
+                    cx.notify();
+                }
+                None => {}
+            },
+        );
+    }
+
+    fn browse_import(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Import theme".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let msg = match rx.await {
+                Ok(Ok(Some(paths))) => {
+                    if let Some(p) = paths.into_iter().next() {
+                        let _ = this.update(cx, |d, cx| {
+                            let s = p.to_string_lossy().to_string();
+                            d.import_path.update(cx, |f, cx| f.set_text(&s, cx));
+                            d.import_from(p, cx);
+                        });
+                    }
+                    return;
+                }
+                Ok(Ok(None)) => return,
+                Ok(Err(e)) => {
+                    format!("The system file picker is not available ({e}). Type the path instead.")
+                }
+                Err(_) => "The file picker closed unexpectedly. Type the path instead.".to_string(),
+            };
+            let _ = this.update(cx, |d, cx| {
+                d.themes_msg = Some((false, msg));
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn export_selected(&mut self, cx: &mut Context<Self>) {
+        let path = self.export_path.read(cx).text().trim().to_string();
+        let Some(t) = self.theme_by_id(&self.selected_theme.clone(), cx) else {
+            return;
+        };
+        if path.is_empty() {
+            self.themes_msg = Some((false, "Enter a file path to write the theme to.".into()));
+            cx.notify();
+            return;
+        }
+        let text = t.to_text();
+        let p2 = path.clone();
+        crate::app::bg(
+            cx,
+            move || std::fs::write(&p2, text).map_err(|e| format!("cannot write {p2}: {e}")),
+            move |this, r, cx| {
+                this.themes_msg = Some(match r {
+                    Ok(()) => (true, format!("Wrote {path}")),
+                    Err(e) => (false, e),
+                });
+                cx.notify();
+            },
+        );
+    }
+
+    fn duplicate_selected(&mut self, cx: &mut Context<Self>) {
+        let Some(t) = self.theme_by_id(&self.selected_theme.clone(), cx) else {
+            return;
+        };
+        let me = cx.entity();
+        let id = t.id.clone();
+        cx.emit(AppRequest::Open(DialogKind::Prompt(PromptSpec {
+            title: "Duplicate theme".into(),
+            label: "Name of the copy".into(),
+            initial: format!("{} copy", t.name),
+            confirm_label: "Duplicate".into(),
+            then: std::rc::Rc::new(move |name, _w, cx| {
+                let id = id.clone();
+                me.update(cx, |d, cx| {
+                    with_store(
+                        cx,
+                        move |svc| {
+                            svc.store()
+                                .duplicate_theme(&id, &name)
+                                .map_err(|e| crate::app::describe_store_error(&e))
+                        },
+                        |this, r, cx| {
+                            this.theme_op_done(r.map(|r| r.map(|t| t.id)), "Theme duplicated.", cx)
+                        },
+                    );
+                    let _ = d;
+                });
+            }),
+        })));
+    }
+
+    fn rename_selected(&mut self, cx: &mut Context<Self>) {
+        let Some(t) = self.theme_by_id(&self.selected_theme.clone(), cx) else {
+            return;
+        };
+        if t.is_builtin() {
+            return;
+        }
+        let me = cx.entity();
+        cx.emit(AppRequest::Open(DialogKind::Prompt(PromptSpec {
+            title: "Rename theme".into(),
+            label: "New name".into(),
+            initial: t.name.clone(),
+            confirm_label: "Rename".into(),
+            then: std::rc::Rc::new(move |name, _w, cx| {
+                let mut t = t.clone();
+                me.update(cx, |_d, cx| {
+                    with_store(
+                        cx,
+                        move |svc| {
+                            t.name = name;
+                            svc.store()
+                                .update_theme(&t)
+                                .map(|_| t.id.clone())
+                                .map_err(|e| crate::app::describe_store_error(&e))
+                        },
+                        |this, r, cx| this.theme_op_done(r, "Theme renamed.", cx),
+                    );
+                });
+            }),
+        })));
+    }
+
+    fn delete_selected(&mut self, cx: &mut Context<Self>) {
+        let Some(t) = self.theme_by_id(&self.selected_theme.clone(), cx) else {
+            return;
+        };
+        if t.is_builtin() {
+            return;
+        }
+        let me = cx.entity();
+        let id = t.id.clone();
+        cx.emit(AppRequest::Open(DialogKind::Confirm(ConfirmSpec {
+            title: "Delete theme".into(),
+            message: format!(
+                "Delete the theme \"{}\"? Bookmarks that use it fall back to the default theme.",
+                t.name
+            ),
+            confirm_label: "Delete".into(),
+            danger: true,
+            then: std::rc::Rc::new(move |_w, cx| {
+                let id = id.clone();
+                me.update(cx, |_d, cx| {
+                    with_store(
+                        cx,
+                        move |svc| {
+                            svc.store()
+                                .delete_theme(&id)
+                                .map(|_| String::new())
+                                .map_err(|e| crate::app::describe_store_error(&e))
+                        },
+                        |this, r, cx| {
+                            this.selected_theme =
+                                nekoterm_store::theme::DEFAULT_DARK_ID.to_string();
+                            this.theme_op_done(r, "Theme deleted.", cx)
+                        },
+                    );
+                });
+            }),
+        })));
+    }
+
+    fn theme_op_done(
+        &mut self,
+        r: Option<Result<String, String>>,
+        ok: &str,
+        cx: &mut Context<Self>,
+    ) {
+        match r {
+            Some(Ok(id)) => {
+                if !id.is_empty() {
+                    self.selected_theme = id;
+                }
+                self.themes_msg = Some((true, ok.to_string()));
+                cx.emit(AppRequest::ThemesChanged);
+                self.toast(ToastLevel::Success, ok, cx);
+            }
+            Some(Err(e)) => self.themes_msg = Some((false, e)),
+            None => {}
+        }
+        cx.notify();
+    }
+
+    // ----------------------------------------------------------- keybindings
+
+    fn persist_keymap(&mut self, cx: &mut Context<Self>) {
+        let o = self.keymap.overrides();
+        self.queue("keybindings", move |s| s.keybindings = o.clone(), cx);
+        self.flush(cx);
+    }
+
+    fn capture_key(&mut self, action: Action, ev: &KeyDownEvent, cx: &mut Context<Self>) {
+        let m = ev.keystroke.modifiers;
+        match chord_from_keystroke(&ev.keystroke.key, m.control, m.alt, m.shift) {
+            Capture::Ignore => {}
+            Capture::Cancel => {
+                self.capture = None;
+                self.key_msg = None;
+            }
+            Capture::Unbind => {
+                self.capture = None;
+                match self.keymap.unbind(action) {
+                    Ok(()) => {
+                        self.key_msg = Some(format!("\"{}\" is now unbound.", info(action).title));
+                        self.persist_keymap(cx);
+                    }
+                    Err(e) => self.key_msg = Some(e.to_string()),
+                }
+            }
+            Capture::Chord(c) => {
+                let s = c.to_string_canonical();
+                match self.keymap.rebind(action, &s) {
+                    Ok(_) => {
+                        self.capture = None;
+                        self.conflict = None;
+                        self.key_msg =
+                            Some(format!("\"{}\" is now {}.", info(action).title, c.pretty()));
+                        self.persist_keymap(cx);
+                    }
+                    Err(BindError::TerminalNeeds(why)) => {
+                        // Valid, but a program in the terminal wants this key: ask first.
+                        self.capture = None;
+                        self.key_msg = Some(format!(
+                            "{} may break programs in the terminal: {why}.",
+                            c.pretty()
+                        ));
+                        self.pending_warn = Some((action, s));
+                    }
+                    Err(BindError::Conflict(other)) => {
+                        self.capture = None;
+                        self.key_msg =
+                            Some(BindError::Conflict(other).to_string().replace(
+                                "already used",
+                                &format!("{} is already used", c.pretty()),
+                            ));
+                        self.conflict = Some(PendingConflict {
+                            action,
+                            chord: s,
+                            other,
+                        });
+                    }
+                    Err(e) => self.key_msg = Some(format!("{}: {e}", c.pretty())),
+                }
+            }
+        }
+        self.show_key_message(cx);
+    }
+
+    /// The key message sits at the top of the list: scroll there so it cannot go unseen.
+    fn show_key_message(&mut self, cx: &mut Context<Self>) {
+        if self.key_msg.is_some() {
+            self.scroll.set_offset(gpui::point(px(0.0), px(0.0)));
+        }
+        cx.notify();
+    }
+
+    /// The user accepted the warning about a chord terminal programs use.
+    fn bind_anyway(&mut self, cx: &mut Context<Self>) {
+        if let Some((action, chord)) = self.pending_warn.take() {
+            match self.keymap.rebind_confirmed(action, &chord) {
+                Ok(_) => {
+                    self.key_msg = Some(format!(
+                        "\"{}\" is now {}.",
+                        info(action).title,
+                        Chord::parse(&chord).map_or(chord.clone(), |c| c.pretty())
+                    ));
+                    self.persist_keymap(cx);
+                }
+                Err(BindError::Conflict(other)) => {
+                    self.conflict = Some(PendingConflict {
+                        action,
+                        chord,
+                        other,
+                    });
+                    self.key_msg = Some(BindError::Conflict(other).to_string());
+                }
+                Err(e) => self.key_msg = Some(e.to_string()),
+            }
+        }
+        cx.notify();
+    }
+
+    fn replace_conflict(&mut self, cx: &mut Context<Self>) {
+        if let Some(c) = self.conflict.take() {
+            if let Err(e) = self.keymap.unbind(c.other) {
+                // The other action must keep its shortcut (settings, palette): keep the old binding.
+                self.key_msg = Some(e.to_string());
+                cx.notify();
+                return;
+            }
+            match self.keymap.rebind_confirmed(c.action, &c.chord) {
+                Ok(_) => {
+                    self.key_msg = Some(format!(
+                        "\"{}\" now uses it; \"{}\" is unbound.",
+                        info(c.action).title,
+                        info(c.other).title
+                    ));
+                    self.persist_keymap(cx);
+                }
+                Err(e) => self.key_msg = Some(e.to_string()),
+            }
+        }
+        cx.notify();
+    }
+
+    // ---------------------------------------------------------------- render
+
+    fn push_palettes(&mut self, p: Palette, cx: &mut Context<Self>) {
+        for s in [&self.font, &self.theme] {
+            s.update(cx, |s, _| s.set_palette(p));
+        }
+        for n in [
+            &self.size,
+            &self.scrollback,
+            &self.hist_conn,
+            &self.hist_quick,
+            &self.auto_lock,
+        ] {
+            n.update(cx, |n, cx| n.set_palette(p, cx));
+        }
+        for f in [
+            &self.font_text,
+            &self.shell,
+            &self.shell_args,
+            &self.import_path,
+            &self.export_path,
+        ] {
+            f.update(cx, |f, _| f.set_palette(p));
+        }
+        let opts = theme_options(cx);
+        let cur = self.theme.read(cx).selected().map(str::to_string);
+        self.theme.update(cx, |s, cx| {
+            s.set_options(opts, cx);
+            if let Some(c) = cur.as_deref() {
+                s.set_selected(Some(c), cx);
+            }
+        });
+    }
+
+    fn render_general(&mut self, p: &Palette, cx: &mut Context<Self>) -> Div {
+        let s = &self.s;
+        let confirm = s.confirm_on_close;
+        let hist = s.history_enabled;
+        div()
+            .flex()
+            .flex_col()
+            .child(section_title("General", p))
+            .child(checkbox(
+                "confirm-close",
+                "Ask before closing a window with open sessions",
+                confirm,
+                true,
+                p,
+                cx.listener(move |this, _e, _w, cx| {
+                    this.queue(
+                        "confirm_on_close",
+                        move |s| s.confirm_on_close = !confirm,
+                        cx,
+                    )
+                }),
+            ))
+            .child(section_title("History", p))
+            .child(checkbox(
+                "history-enabled",
+                "Remember connections and quick-connect entries",
+                hist,
+                true,
+                p,
+                cx.listener(move |this, _e, _w, cx| {
+                    this.queue("history_enabled", move |s| s.history_enabled = !hist, cx)
+                }),
+            ))
+            .child(form_row(
+                "Connections kept",
+                None,
+                self.hist_conn.clone(),
+                p,
+            ))
+            .child(form_row(
+                "Quick-connect entries kept",
+                None,
+                self.hist_quick.clone(),
+                p,
+            ))
+            .child(
+                div()
+                    .flex()
+                    .gap(px(8.0))
+                    .py(px(4.0))
+                    .child(button(
+                        "clear-conn",
+                        "Clear connection history",
+                        ButtonKind::Secondary,
+                        true,
+                        p,
+                        cx.listener(|this, _e, _w, cx| this.clear_history(false, cx)),
+                    ))
+                    .child(button(
+                        "clear-quick",
+                        "Clear quick-connect history",
+                        ButtonKind::Secondary,
+                        true,
+                        p,
+                        cx.listener(|this, _e, _w, cx| this.clear_history(true, cx)),
+                    )),
+            )
+    }
+
+    fn clear_history(&mut self, quick: bool, cx: &mut Context<Self>) {
+        with_store(
+            cx,
+            move |svc| {
+                if quick {
+                    svc.store().clear_quick_connect_history()
+                } else {
+                    svc.store().clear_connection_history()
+                }
+            },
+            move |this, r, cx| match r {
+                Some(Ok(())) => this.toast(
+                    ToastLevel::Success,
+                    if quick {
+                        "Quick-connect history cleared"
+                    } else {
+                        "Connection history cleared"
+                    },
+                    cx,
+                ),
+                Some(Err(e)) => {
+                    this.toast(ToastLevel::Error, crate::app::describe_store_error(&e), cx)
+                }
+                None => {}
+            },
+        );
+    }
+
+    fn render_terminal(&mut self, p: &Palette, cx: &mut Context<Self>) -> Div {
+        let cs = self.s.cursor_style;
+        let blink = self.s.cursor_blink;
+        let cos = self.s.copy_on_select;
+        let seg =
+            |id: &'static str, label: &'static str, v: CursorStyle, cx: &mut Context<Self>| {
+                segment(
+                    id,
+                    label,
+                    cs == v,
+                    p,
+                    cx.listener(move |this, _e, _w, cx| {
+                        this.queue("cursor_style", move |s| s.cursor_style = v, cx)
+                    }),
+                )
+            };
+        let segs: Vec<AnyElement> = vec![
+            seg("cur-block", "Block", CursorStyle::Block, cx),
+            seg("cur-beam", "Beam", CursorStyle::Beam, cx),
+            seg("cur-underline", "Underline", CursorStyle::Underline, cx),
+        ];
+        // The family list is 220 px wide: the field under it is the same width, not the rest of the row.
+        let mut font_col = div()
+            .flex()
+            .flex_col()
+            .gap(px(4.0))
+            .child(self.font.clone())
+            .child(div().w(px(220.0)).child(self.font_text.clone()));
+        if let Some(w) = &self.font_warn {
+            font_col = font_col.child(message(w.clone(), p.warn));
+        }
+        let mut shell_col = div()
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .child(self.shell.clone());
+        if let Some(e) = &self.shell_err {
+            shell_col = shell_col.child(message(e.clone(), p.danger));
+        }
+        let mut args_col = div()
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .child(self.shell_args.clone());
+        if let Some(e) = &self.args_err {
+            args_col = args_col.child(message(e.clone(), p.danger));
+        }
+        div()
+            .flex()
+            .flex_col()
+            .child(section_title("Font", p))
+            .child(form_row(
+                "Font family",
+                Some("installed fonts; monospace-looking names first".into()),
+                font_col,
+                p,
+            ))
+            .child(form_row("Font size", None, self.size.clone(), p))
+            .child(section_title("Appearance", p))
+            .child(form_row(
+                "Theme",
+                Some("previewed on the active terminal until you press Apply".into()),
+                self.theme.clone(),
+                p,
+            ))
+            .child(div().flex().justify_end().child(button(
+                "theme-apply-general",
+                "Apply theme",
+                ButtonKind::Secondary,
+                self.selected_theme != self.s.theme_id,
+                p,
+                cx.listener(|this, _e, _w, cx| {
+                    let id = this.selected_theme.clone();
+                    this.apply_theme(id, cx);
+                }),
+            )))
+            .child(form_row(
+                "Cursor",
+                None,
+                segmented("cursor-style", p, segs),
+                p,
+            ))
+            .child(checkbox(
+                "cursor-blink",
+                "Blinking cursor",
+                blink,
+                true,
+                p,
+                cx.listener(move |this, _e, _w, cx| {
+                    this.queue("cursor_blink", move |s| s.cursor_blink = !blink, cx)
+                }),
+            ))
+            .child(section_title("Behaviour", p))
+            .child(form_row(
+                "Scrollback lines",
+                Some("0 to 1,000,000".into()),
+                self.scrollback.clone(),
+                p,
+            ))
+            .child(checkbox(
+                "copy-on-select",
+                "Copy selection to the clipboard automatically",
+                cos,
+                true,
+                p,
+                cx.listener(move |this, _e, _w, cx| {
+                    this.queue("copy_on_select", move |s| s.copy_on_select = !cos, cx)
+                }),
+            ))
+            .child(section_title("Local shell (this machine only)", p))
+            .child(form_row(
+                "Shell",
+                Some("empty uses the system default".into()),
+                shell_col,
+                p,
+            ))
+            .child(form_row("Shell arguments", None, args_col, p))
+    }
+
+    fn render_themes(&mut self, p: &Palette, cx: &mut Context<Self>) -> Div {
+        let themes = crate::app::themes(cx);
+        let active = self.s.theme_id.clone();
+        let mut list = div()
+            .flex()
+            .flex_col()
+            .w(px(190.0))
+            .flex_none()
+            .gap(px(1.0));
+        for t in themes.iter() {
+            let id = t.id.clone();
+            let sel = id == self.selected_theme;
+            let label = format!(
+                "{}{}",
+                t.name,
+                if t.id == active { "  (active)" } else { "" }
+            );
+            let row = div()
+                .id(gpui::ElementId::Name(format!("theme-{}", t.id).into()))
+                .px(px(8.0))
+                .py(px(3.0))
+                .rounded(px(3.0))
+                .text_size(px(13.0))
+                .bg(hsla(if sel { p.selected } else { p.raised }))
+                .text_color(hsla(if sel { p.selected_text } else { p.text }))
+                .tab_index(0)
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _e, _w, cx| this.preview_theme(id.clone(), cx)))
+                .child(label);
+            list = list.child(crate::ui::widgets::focus_ring(row, p));
+        }
+        let cur = themes.iter().find(|t| t.id == self.selected_theme).cloned();
+        let mut right = div().flex().flex_col().flex_1().min_w(px(0.0)).gap(px(8.0));
+        if let Some(t) = cur {
+            let m = theme_preview_model(&t);
+            let builtin = t.is_builtin();
+            let mut strip = div().flex().flex_row().gap(px(2.0));
+            strip = strip.child(
+                div()
+                    .size(px(18.0))
+                    .bg(hsla(m.background))
+                    .border_1()
+                    .border_color(hsla(p.border)),
+            );
+            strip = strip.child(
+                div()
+                    .size(px(18.0))
+                    .bg(hsla(m.foreground))
+                    .border_1()
+                    .border_color(hsla(p.border)),
+            );
+            for c in m.ansi {
+                strip = strip.child(div().size(px(18.0)).bg(hsla(c)));
+            }
+            let a = |i: usize| hsla(m.ansi[i]);
+            let sample = div()
+                .p(px(10.0))
+                .rounded(px(4.0))
+                .bg(hsla(m.background))
+                .text_color(hsla(m.foreground))
+                .text_size(px(13.0))
+                .font_family("monospace")
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .flex()
+                        .gap(px(6.0))
+                        .child(div().text_color(a(2)).child("user@host"))
+                        .child(div().text_color(a(4)).child("~/src"))
+                        .child("$ ls --color"),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .gap(px(8.0))
+                        .child(div().text_color(a(4)).child("docs"))
+                        .child(div().text_color(a(2)).child("run.sh"))
+                        .child(div().text_color(a(1)).child("error.log"))
+                        .child(div().text_color(a(3)).child("notes.txt")),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .gap(px(6.0))
+                        .child(div().text_color(a(5)).child("magenta"))
+                        .child(div().text_color(a(6)).child("cyan"))
+                        .child("plain text"),
+                );
+            right = right
+                .child(div().text_size(px(14.0)).child(t.name.clone()))
+                .child(strip)
+                .child(sample);
+            if let Some(w) = m.warning {
+                right = right.child(message(w, p.warn));
+            }
+            let can_edit = !builtin;
+            right = right.child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(8.0))
+                    .child(button(
+                        "theme-apply",
+                        "Apply",
+                        ButtonKind::Primary,
+                        true,
+                        p,
+                        cx.listener(|this, _e, _w, cx| {
+                            let id = this.selected_theme.clone();
+                            this.apply_theme(id, cx);
+                        }),
+                    ))
+                    .child(button(
+                        "theme-dup",
+                        "Duplicate",
+                        ButtonKind::Secondary,
+                        true,
+                        p,
+                        cx.listener(|this, _e, _w, cx| this.duplicate_selected(cx)),
+                    ))
+                    .child(button(
+                        "theme-rename",
+                        "Rename",
+                        ButtonKind::Secondary,
+                        can_edit,
+                        p,
+                        cx.listener(|this, _e, _w, cx| this.rename_selected(cx)),
+                    ))
+                    .child(button(
+                        "theme-delete",
+                        "Delete",
+                        ButtonKind::Danger,
+                        can_edit,
+                        p,
+                        cx.listener(|this, _e, _w, cx| this.delete_selected(cx)),
+                    )),
+            );
+            if builtin {
+                right = right.child(
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(hsla(p.text_dim))
+                        .child("Built-in themes are read-only; duplicate one to edit its name."),
+                );
+            }
+            right = right
+                .child(section_title("Import", p))
+                .child(
+                    div()
+                        .flex()
+                        .gap(px(6.0))
+                        .child(div().flex_1().child(self.import_path.clone()))
+                        .child(button(
+                            "theme-browse",
+                            "Browse...",
+                            ButtonKind::Secondary,
+                            true,
+                            p,
+                            cx.listener(|this, _e, _w, cx| this.browse_import(cx)),
+                        ))
+                        .child(button(
+                            "theme-import",
+                            "Import",
+                            ButtonKind::Secondary,
+                            true,
+                            p,
+                            cx.listener(|this, _e, _w, cx| {
+                                let p = this.import_path.read(cx).text().trim().to_string();
+                                this.import_from(p.into(), cx);
+                            }),
+                        )),
+                )
+                .child(section_title("Export the selected theme", p))
+                .child(
+                    div()
+                        .flex()
+                        .gap(px(6.0))
+                        .child(div().flex_1().child(self.export_path.clone()))
+                        .child(button(
+                            "theme-export",
+                            "Export",
+                            ButtonKind::Secondary,
+                            true,
+                            p,
+                            cx.listener(|this, _e, _w, cx| this.export_selected(cx)),
+                        )),
+                );
+        }
+        if let Some((ok, m)) = &self.themes_msg {
+            right = right.child(message(m.clone(), if *ok { p.ok } else { p.danger }));
+        }
+        div()
+            .flex()
+            .flex_row()
+            .gap(px(14.0))
+            .child(list)
+            .child(right)
+    }
+
+    fn render_keys(&mut self, p: &Palette, cx: &mut Context<Self>) -> Div {
+        let mut col = div().flex().flex_col().gap(px(1.0));
+        col = col.child(div().text_size(px(12.0)).text_color(hsla(p.text_dim)).pb(px(6.0)).child("Choose Change, then press the new key combination. Esc cancels; Backspace or Delete unbinds."));
+        for c in self.keymap.conflicts() {
+            col = col.child(message(
+                format!(
+                    "Conflict: \"{}\" and \"{}\" both use {}.",
+                    info(c.0).title,
+                    info(c.1).title,
+                    c.2.pretty()
+                ),
+                p.danger,
+            ));
+        }
+        if let Some(m) = &self.key_msg {
+            col = col.child(message(
+                m.clone(),
+                if self.conflict.is_some() {
+                    p.warn
+                } else {
+                    p.text_dim
+                },
+            ));
+        }
+        if self.pending_warn.is_some() {
+            col = col.child(
+                div()
+                    .flex()
+                    .gap(px(8.0))
+                    .py(px(4.0))
+                    .child(button(
+                        "key-anyway",
+                        "Bind anyway",
+                        ButtonKind::Danger,
+                        true,
+                        p,
+                        cx.listener(|this, _e, _w, cx| this.bind_anyway(cx)),
+                    ))
+                    .child(button(
+                        "key-cancel-warn",
+                        "Cancel",
+                        ButtonKind::Secondary,
+                        true,
+                        p,
+                        cx.listener(|this, _e, _w, cx| {
+                            this.pending_warn = None;
+                            this.key_msg = None;
+                            cx.notify();
+                        }),
+                    )),
+            );
+        }
+        if let Some(c) = &self.conflict {
+            let other = info(c.other).title;
+            col = col.child(
+                div()
+                    .flex()
+                    .gap(px(8.0))
+                    .py(px(4.0))
+                    .child(button(
+                        "key-replace",
+                        format!("Replace (unbinds \"{other}\")"),
+                        ButtonKind::Primary,
+                        true,
+                        p,
+                        cx.listener(|this, _e, _w, cx| this.replace_conflict(cx)),
+                    ))
+                    .child(button(
+                        "key-keep",
+                        "Keep old",
+                        ButtonKind::Secondary,
+                        true,
+                        p,
+                        cx.listener(|this, _e, _w, cx| {
+                            this.conflict = None;
+                            this.key_msg = None;
+                            cx.notify();
+                        }),
+                    )),
+            );
+        }
+        for i in ACTIONS {
+            let a = i.action;
+            let capturing = self.capture == Some(a);
+            let label = if capturing {
+                "Press keys...".to_string()
+            } else {
+                self.keymap.label(a).unwrap_or_else(|| "unbound".into())
+            };
+            let changed = self.keymap.overrides().contains_key(i.id);
+            col = col.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .py(px(2.0))
+                    .child(div().flex_1().child(i.title))
+                    .child(
+                        div()
+                            .w(px(150.0))
+                            .text_color(hsla(if capturing { p.accent } else { p.text }))
+                            .child(label),
+                    )
+                    .child(button(
+                        gpui::ElementId::Name(format!("key-change-{}", i.id).into()),
+                        if capturing { "Cancel" } else { "Change" },
+                        ButtonKind::Secondary,
+                        true,
+                        p,
+                        cx.listener(move |this, _e, _w, cx| {
+                            this.capture = if this.capture == Some(a) {
+                                None
+                            } else {
+                                Some(a)
+                            };
+                            this.conflict = None;
+                            this.pending_warn = None;
+                            this.key_msg = None;
+                            cx.notify();
+                        }),
+                    ))
+                    .child(button(
+                        gpui::ElementId::Name(format!("key-reset-{}", i.id).into()),
+                        "Reset",
+                        ButtonKind::Ghost,
+                        changed,
+                        p,
+                        cx.listener(move |this, _e, _w, cx| {
+                            this.keymap.reset(a);
+                            this.key_msg = None;
+                            this.persist_keymap(cx);
+                        }),
+                    )),
+            );
+        }
+        col
+    }
+
+    fn render_secrets(&mut self, p: &Palette, cx: &mut Context<Self>) -> Div {
+        let cur = self.s.secret_backend;
+        let seg = |id: &'static str,
+                   label: &'static str,
+                   v: SecretBackendChoice,
+                   cx: &mut Context<Self>| {
+            segment(id, label, cur == v, p, cx.listener(move |this, _e, _w, cx| {
+                if crate::app::is_temporary(cx) {
+                    // The temporary profile keeps its secrets in memory only; never the OS keychain.
+                    this.toast(ToastLevel::Warning, "The temporary profile always uses the in-memory vault; the storage cannot be changed.", cx);
+                    return;
+                }
+                this.queue("secret_backend", move |s| s.secret_backend = v, cx);
+                this.flush(cx);
+                this.toast(ToastLevel::Warning, "Existing saved passwords are not moved to the new storage automatically.", cx);
+            }))
+        };
+        let segs = vec![
+            seg("sb-auto", "Automatic", SecretBackendChoice::Auto, cx),
+            seg(
+                "sb-keychain",
+                "System keychain",
+                SecretBackendChoice::Keychain,
+                cx,
+            ),
+            seg(
+                "sb-vault",
+                "Encrypted vault",
+                SecretBackendChoice::Vault,
+                cx,
+            ),
+        ];
+        div()
+            .flex()
+            .flex_col()
+            .child(section_title("Saved passwords", p))
+            .child(form_row("Storage", Some("Automatic prefers the system keychain and falls back to the vault".into()), segmented("secret-backend", p, segs), p))
+            .child(message("Changing the storage does not move existing saved passwords; open the saved-passwords manager to review them.", p.warn))
+            .child(form_row("Auto-lock the vault after", Some("minutes idle; 0 = never".into()), self.auto_lock.clone(), p))
+            .child(div().py(px(8.0)).child(button("open-secrets", "Open saved passwords...", ButtonKind::Secondary, true, p, cx.listener(|_this, _e, _w, cx| cx.emit(AppRequest::Open(DialogKind::SecretsManager))))))
+    }
+
+    fn on_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(a) = self.capture {
+            self.capture_key(a, ev, cx);
+            cx.stop_propagation();
+            return;
+        }
+        if dialog_key(ev, window, cx) == Some(ModalKey::Cancel) {
+            self.close(cx);
+            cx.stop_propagation();
+        }
+    }
+}
+
+use gpui::Div;
+
+impl Render for SettingsDialog {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = palette::current(cx);
+        self.push_palettes(p, cx);
+        let mut nav = div()
+            .flex()
+            .flex_col()
+            .w(px(130.0))
+            .flex_none()
+            .gap(px(2.0));
+        for (sec, name) in SECTIONS {
+            let sec = *sec;
+            let on = sec == self.section;
+            let item = div()
+                .id(gpui::ElementId::Name(format!("sec-{name}").into()))
+                .px(px(10.0))
+                .py(px(5.0))
+                .rounded(px(4.0))
+                .border_1()
+                .border_color(hsla(p.raised))
+                .bg(hsla(if on { p.selected } else { p.raised }))
+                .text_color(hsla(if on { p.selected_text } else { p.text }))
+                .tab_index(0)
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _e, _w, cx| {
+                    this.section = sec;
+                    cx.notify();
+                }))
+                .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, window, cx| {
+                    let d = match ev.keystroke.key.as_str() {
+                        "up" => -1,
+                        "down" => 1,
+                        _ => return,
+                    };
+                    this.section = step_section(this.section, d);
+                    cx.stop_propagation();
+                    cx.notify();
+                    let _ = window;
+                }))
+                .child(*name);
+            nav = nav.child(crate::ui::widgets::focus_ring(item, &p));
+        }
+        let pane = match self.section {
+            SettingsSection::General => self.render_general(&p, cx),
+            SettingsSection::Terminal => self.render_terminal(&p, cx),
+            SettingsSection::Themes => self.render_themes(&p, cx),
+            SettingsSection::Keybindings => self.render_keys(&p, cx),
+            SettingsSection::Secrets => self.render_secrets(&p, cx),
+        };
+        let right = scroll_container("settings-pane", &self.scroll, &p)
+            .flex_1()
+            .min_w(px(0.0))
+            .h_full()
+            .pr(px(8.0))
+            .child(pane);
+        let body = div()
+            .flex()
+            .flex_row()
+            .gap(px(14.0))
+            .h(px(440.0))
+            .child(nav)
+            .child(right)
+            .into_any_element();
+        let footer = button(
+            "settings-close",
+            "Close",
+            ButtonKind::Primary,
+            true,
+            &p,
+            cx.listener(|this, _e: &ClickEvent, _w, cx| this.close(cx)),
+        )
+        .into_any_element();
+        div()
+            .id("settings-dialog")
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(Self::on_key))
+            .child(modal_frame(&p, "Settings", 780.0, body, Some(footer)))
+    }
+}
+
+// ======================================================================== tests
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn s(v: &[&str]) -> Vec<String> {
+        v.iter().map(|x| x.to_string()).collect()
+    }
+
+    #[test]
+    fn fonts_are_ordered_monospace_first_and_deduplicated() {
+        let o = order_fonts(&s(&[
+            "Zapfino",
+            "DejaVu Sans",
+            "dejavu sans mono",
+            "Arial",
+            "JetBrains Mono",
+            "Arial",
+            "Fira Code",
+            "",
+        ]));
+        assert_eq!(
+            o,
+            s(&[
+                "dejavu sans mono",
+                "Fira Code",
+                "JetBrains Mono",
+                "Arial",
+                "DejaVu Sans",
+                "Zapfino"
+            ])
+        );
+        assert!(order_fonts(&[]).is_empty());
+    }
+
+    #[test]
+    fn font_names_are_checked_against_the_installed_list() {
+        let inst = s(&["DejaVu Sans Mono"]);
+        assert_eq!(font_warning("DejaVu Sans Mono", &inst), None);
+        assert!(
+            font_warning("Nope", &inst)
+                .expect("warn")
+                .contains("not installed")
+        );
+        assert!(font_warning("  ", &inst).is_some());
+    }
+
+    #[test]
+    fn shell_args_split_like_a_shell() {
+        assert_eq!(
+            split_shell_args("-l  -c 'echo hi there'").expect("ok"),
+            s(&["-l", "-c", "echo hi there"])
+        );
+        assert_eq!(
+            split_shell_args(r#"a "b c" d\ e"#).expect("ok"),
+            s(&["a", "b c", "d e"])
+        );
+        assert_eq!(
+            split_shell_args(r#""say \"x\"""#).expect("ok"),
+            s(&[r#"say "x""#])
+        );
+        assert_eq!(split_shell_args("''").expect("ok"), s(&[""]));
+        assert_eq!(split_shell_args("   ").expect("ok"), Vec::<String>::new());
+        assert!(split_shell_args("'open").is_err());
+        assert!(split_shell_args("\"open").is_err());
+        assert!(split_shell_args("x\\").is_err());
+    }
+
+    #[test]
+    fn shell_args_round_trip_through_join() {
+        let a = s(&["-l", "it's", "two words", ""]);
+        assert_eq!(split_shell_args(&join_shell_args(&a)).expect("ok"), a);
+        assert_eq!(join_shell_args(&[]), "");
+    }
+
+    #[test]
+    fn shell_path_validation() {
+        assert_eq!(shell_problem(""), None);
+        assert!(shell_problem("/definitely/not/here").is_some());
+        let exe = std::env::current_exe().expect("exe");
+        assert_eq!(shell_problem(&exe.to_string_lossy()), None);
+    }
+
+    #[test]
+    fn theme_files_are_dispatched_by_extension_then_content() {
+        let k = |p: &str, h: &[u8]| theme_import_kind(Path::new(p), h);
+        assert_eq!(k("a.itermcolors", b""), ImportKind::Itermcolors);
+        assert_eq!(k("a.JSON", b""), ImportKind::Json);
+        assert_eq!(k("a.nekotheme", b""), ImportKind::Text);
+        assert_eq!(k("a.txt", b"<?xml"), ImportKind::Text, "the extension wins");
+        assert_eq!(k("noext", b"  <?xml version"), ImportKind::Itermcolors);
+        assert_eq!(k("noext", b"bplist00"), ImportKind::Itermcolors);
+        assert_eq!(k("noext", b"{\"id\":1}"), ImportKind::Json);
+        assert_eq!(k("noext", b"# nekoterm theme v1"), ImportKind::Text);
+    }
+
+    #[test]
+    fn text_theme_round_trips_through_import() {
+        let t = nekoterm_store::theme::builtin_themes().remove(1);
+        let back =
+            parse_theme_bytes(Path::new("x.nekotheme"), t.to_text().as_bytes()).expect("parse");
+        assert_eq!(back.ansi, t.ansi);
+        assert_eq!(back.name, t.name);
+        assert!(parse_theme_bytes(Path::new("x.txt"), b"name = x").is_err());
+        assert!(parse_theme_bytes(Path::new("x.json"), b"{nope").is_err());
+    }
+
+    #[test]
+    fn json_theme_import_clears_the_id() {
+        let t = nekoterm_store::theme::builtin_themes().remove(2);
+        let json = serde_json::to_vec(&t).expect("json");
+        let back = parse_theme_bytes(Path::new("t.json"), &json).expect("parse");
+        assert!(back.id.is_empty(), "the store assigns a fresh id");
+        assert_eq!(back.foreground, t.foreground);
+    }
+
+    #[test]
+    fn itermcolors_fixture_imports() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../nekoterm-store/tests/fixtures");
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            return;
+        };
+        let mut n = 0;
+        for e in rd.flatten() {
+            if e.path().extension().and_then(|x| x.to_str()) == Some("itermcolors") {
+                let t = import_theme_file(&e.path()).expect("import fixture");
+                assert!(!t.name.is_empty());
+                n += 1;
+            }
+        }
+        assert!(n > 0, "fixtures present");
+    }
+
+    #[test]
+    fn preview_model_warns_on_low_contrast_only() {
+        for t in nekoterm_store::theme::builtin_themes() {
+            let m = theme_preview_model(&t);
+            assert_eq!(m.warning.is_some(), m.contrast < 4.5, "{}", t.name);
+        }
+        let mut t = nekoterm_store::theme::builtin_themes().remove(0);
+        t.foreground = Color::hex(0x202020);
+        t.background = Color::hex(0x1e1e1e);
+        let m = theme_preview_model(&t);
+        assert!(m.warning.expect("low contrast").contains("Low contrast"));
+        assert_eq!(m.ansi, t.ansi);
+    }
+
+    #[test]
+    fn chord_capture() {
+        use Capture::*;
+        assert_eq!(chord_from_keystroke("control", true, false, false), Ignore);
+        assert_eq!(chord_from_keystroke("shift", false, false, true), Ignore);
+        assert_eq!(chord_from_keystroke("escape", false, false, false), Cancel);
+        assert_eq!(
+            chord_from_keystroke("backspace", false, false, false),
+            Unbind
+        );
+        assert_eq!(chord_from_keystroke("delete", false, false, false), Unbind);
+        assert_eq!(
+            chord_from_keystroke("T", true, false, true),
+            Chord(crate::actions::Chord::parse("ctrl-shift-t").expect("p"))
+        );
+        assert_eq!(
+            chord_from_keystroke("escape", true, false, false),
+            Chord(crate::actions::Chord::parse("ctrl-escape").expect("p"))
+        );
+        assert_eq!(
+            chord_from_keystroke("tab", true, false, false).clone(),
+            Chord(crate::actions::Chord::parse("ctrl-tab").expect("p"))
+        );
+    }
+
+    #[test]
+    fn captured_chords_validate_against_the_keymap() {
+        let km = Keymap::from_overrides(&Default::default());
+        let Capture::Chord(c) = chord_from_keystroke("w", true, false, true) else {
+            panic!("chord")
+        };
+        assert_eq!(
+            km.validate(Action::NewTab, &c.to_string_canonical()),
+            Err(BindError::Conflict(Action::CloseTab))
+        );
+        let Capture::Chord(c) = chord_from_keystroke("c", true, false, false) else {
+            panic!("chord")
+        };
+        assert_eq!(
+            km.validate(Action::NewTab, &c.to_string_canonical()),
+            Err(BindError::ReservedByTerminal)
+        );
+    }
+
+    #[test]
+    fn section_navigation_clamps() {
+        assert_eq!(
+            step_section(SettingsSection::General, -1),
+            SettingsSection::General
+        );
+        assert_eq!(
+            step_section(SettingsSection::General, 1),
+            SettingsSection::Terminal
+        );
+        assert_eq!(
+            step_section(SettingsSection::Keybindings, 1),
+            SettingsSection::Secrets
+        );
+        assert_eq!(
+            step_section(SettingsSection::Secrets, 1),
+            SettingsSection::Secrets
+        );
+    }
+}

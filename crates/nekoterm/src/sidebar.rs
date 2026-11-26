@@ -1,0 +1,2260 @@
+//! The bookmark sidebar: search box, a virtualised tree of groups and bookmarks, a
+//! "Recent" section, a context menu, drag and drop, and the small dialogs that go with
+//! them. Every store call runs on a background thread (`app::with_store`); the UI thread
+//! only flattens an already loaded tree.
+//!
+#![allow(clippy::type_complexity, clippy::too_many_arguments)]
+
+use crate::app::{
+    AppRequest, ConfirmSpec, DialogKind, EditTarget, PromptSpec, Services, describe_store_error,
+    extra_strings, services, settings, ui_keys, with_store,
+};
+use crate::ui::list::{scroll_to, virtual_list};
+use crate::ui::menu::{ContextMenu, MenuEvent, MenuItem};
+use crate::ui::modal::{ModalKey, dialog_key, modal_frame};
+use crate::ui::palette::{self, Palette, hsla};
+use crate::ui::select::{Select, SelectOption};
+use crate::ui::text_field::{FieldEvent, TextField};
+use crate::ui::toast::ToastLevel;
+use crate::ui::tooltip::with_tooltip;
+use crate::ui::tree::{
+    DropTarget, FlatRow, RowKind, TreeAction, TreeNode, drop_target, flatten, tree_key,
+};
+use crate::ui::widgets::{ButtonKind, button};
+use gpui::{
+    AnyElement, AppContext, Bounds, Context, DragMoveEvent, Entity, EventEmitter, FocusHandle,
+    Focusable, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, ParentElement, Pixels,
+    Point, Render, StatefulInteractiveElement, Styled, Subscription, UniformListScrollHandle,
+    Window, canvas, div, px,
+};
+use nekoterm_store::model::{GroupNode, Tree};
+use nekoterm_store::{BookmarkSummary, DeleteMode, Error as StoreError};
+use std::cell::Cell;
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::Duration;
+
+const ROW_HEIGHT: f32 = 26.0;
+pub const RECENT_KEY: &str = "__recent__";
+const RECENT_PREFIX: &str = "recent:";
+const RECENT_LIMIT: usize = 5;
+/// Search result cap (the store caps by `limit`).
+const SEARCH_LIMIT: usize = 500;
+const EXPANDED_SAVE_DELAY: Duration = Duration::from_millis(400);
+
+// ====================================================================== pure logic
+
+/// What a tree key stands for.
+#[derive(Clone, Debug, PartialEq)]
+pub enum NodeInfo {
+    Group {
+        name: String,
+        parent: Option<String>,
+        color: Option<String>,
+    },
+    Bookmark(BookmarkSummary),
+}
+
+/// Kinds the app can open. Any other kind is an `Unknown` session: listed, read-only, never opened.
+pub fn kind_available(kind: &str) -> bool {
+    matches!(kind, "ssh" | "local")
+}
+
+pub fn kind_glyph(kind: &str) -> &'static str {
+    match kind {
+        "ssh" => "@",
+        "local" => "$",
+        _ => "?",
+    }
+}
+
+pub fn is_recent_key(key: &str) -> bool {
+    key == RECENT_KEY || key.starts_with(RECENT_PREFIX)
+}
+
+/// The bookmark id a row key stands for (recent rows carry a prefix).
+pub fn bookmark_id_of(key: &str) -> &str {
+    key.strip_prefix(RECENT_PREFIX).unwrap_or(key)
+}
+
+/// Turn the store's tree into tree-widget nodes plus a key -> info index. Groups come
+/// first, then bookmarks, matching what the store sorted.
+pub fn build_nodes(tree: &Tree) -> (Vec<TreeNode>, HashMap<String, NodeInfo>) {
+    let mut index = HashMap::new();
+    fn group(g: &GroupNode, index: &mut HashMap<String, NodeInfo>) -> TreeNode {
+        index.insert(
+            g.group.id.clone(),
+            NodeInfo::Group {
+                name: g.group.name.clone(),
+                parent: g.group.parent_id.clone(),
+                color: g.group.color.clone(),
+            },
+        );
+        let mut children: Vec<TreeNode> = g.groups.iter().map(|c| group(c, index)).collect();
+        for b in &g.bookmarks {
+            index.insert(b.id.clone(), NodeInfo::Bookmark(b.clone()));
+            children.push(TreeNode::item(&b.id));
+        }
+        TreeNode {
+            key: g.group.id.clone(),
+            is_group: true,
+            children,
+        }
+    }
+    let mut nodes: Vec<TreeNode> = tree.groups.iter().map(|g| group(g, &mut index)).collect();
+    for b in &tree.bookmarks {
+        index.insert(b.id.clone(), NodeInfo::Bookmark(b.clone()));
+        nodes.push(TreeNode::item(&b.id));
+    }
+    (nodes, index)
+}
+
+/// The "Recent" pseudo group: bookmarks that have actually been used, most recent first.
+pub fn recent_node(recent: &[BookmarkSummary]) -> Option<TreeNode> {
+    let used: Vec<&BookmarkSummary> = recent
+        .iter()
+        .filter(|b| b.last_used_at.is_some())
+        .take(RECENT_LIMIT)
+        .collect();
+    if used.is_empty() {
+        return None;
+    }
+    Some(TreeNode {
+        key: RECENT_KEY.into(),
+        is_group: true,
+        children: used
+            .iter()
+            .map(|b| TreeNode::item(&format!("{RECENT_PREFIX}{}", b.id)))
+            .collect(),
+    })
+}
+
+/// The recent section shows only without a search query.
+pub fn show_recent(recent: &Option<TreeNode>, has_query: bool) -> bool {
+    recent.is_some() && !has_query
+}
+
+pub fn filter_set(ids: &[String]) -> HashSet<String> {
+    ids.iter().cloned().collect()
+}
+
+/// Flatten recent section (if shown) and tree into the visible rows.
+pub fn rebuild_rows(
+    nodes: &[TreeNode],
+    recent: Option<&TreeNode>,
+    expanded: &HashSet<String>,
+    filter: Option<&HashSet<String>>,
+) -> Vec<FlatRow> {
+    let mut rows = Vec::new();
+    if let (Some(r), None) = (recent, filter) {
+        rows.extend(flatten(std::slice::from_ref(r), expanded, None));
+    }
+    rows.extend(flatten(nodes, expanded, filter));
+    rows
+}
+
+/// Index of the previously selected key after rows changed.
+pub fn restore_selection(rows: &[FlatRow], key: Option<&str>) -> Option<usize> {
+    let k = key?;
+    rows.iter().position(|r| r.key == k)
+}
+
+/// (group id, label indented by depth) in tree order; `exclude` removes a group and its subtree.
+pub fn group_labels(tree: &Tree, exclude: Option<&str>) -> Vec<(String, String)> {
+    fn walk(
+        nodes: &[GroupNode],
+        depth: usize,
+        exclude: Option<&str>,
+        out: &mut Vec<(String, String)>,
+    ) {
+        for g in nodes {
+            if Some(g.group.id.as_str()) == exclude {
+                continue;
+            }
+            out.push((
+                g.group.id.clone(),
+                format!("{}{}", "\u{00a0}\u{00a0}".repeat(depth), g.group.name),
+            ));
+            walk(&g.groups, depth + 1, exclude, out);
+        }
+    }
+    let mut out = Vec::new();
+    walk(&tree.groups, 0, exclude, &mut out);
+    out
+}
+
+fn find_group<'a>(nodes: &'a [GroupNode], id: &str) -> Option<&'a GroupNode> {
+    for g in nodes {
+        if g.group.id == id {
+            return Some(g);
+        }
+        if let Some(f) = find_group(&g.groups, id) {
+            return Some(f);
+        }
+    }
+    None
+}
+
+/// Ids of the sibling groups (`group == true`) or bookmarks under `parent`, in display order.
+pub fn sibling_order(tree: &Tree, parent: Option<&str>, group: bool) -> Vec<String> {
+    match parent {
+        None => {
+            if group {
+                tree.groups.iter().map(|g| g.group.id.clone()).collect()
+            } else {
+                tree.bookmarks.iter().map(|b| b.id.clone()).collect()
+            }
+        }
+        Some(p) => match find_group(&tree.groups, p) {
+            Some(g) if group => g.groups.iter().map(|c| c.group.id.clone()).collect(),
+            Some(g) => g.bookmarks.iter().map(|b| b.id.clone()).collect(),
+            None => Vec::new(),
+        },
+    }
+}
+
+/// `order` with `id` moved by `delta` places; `None` when it cannot move that way.
+pub fn move_in_order(order: &[String], id: &str, delta: isize) -> Option<Vec<String>> {
+    let i = order.iter().position(|x| x == id)? as isize;
+    let j = i + delta;
+    if j < 0 || j >= order.len() as isize {
+        return None;
+    }
+    let mut v = order.to_vec();
+    v.swap(i as usize, j as usize);
+    Some(v)
+}
+
+/// The group a "new bookmark" should land in, given the selected row.
+pub fn new_item_group(info: Option<&NodeInfo>, key: Option<&str>) -> Option<String> {
+    match info {
+        Some(NodeInfo::Group { .. }) => key.map(str::to_string),
+        Some(NodeInfo::Bookmark(b)) => b.group_id.clone(),
+        None => None,
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Dragged {
+    Bookmark(String),
+    Group(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DropPlan {
+    Bookmark {
+        id: String,
+        parent: Option<String>,
+        order: Vec<String>,
+        needs_move: bool,
+    },
+    Group {
+        id: String,
+        parent: Option<String>,
+        position: Option<usize>,
+    },
+}
+
+/// What to write to the store for a drop. A bookmark dropped before a *group* row (or a
+/// group before a bookmark) just goes to the end of its kind in the target parent.
+pub fn plan_drop(
+    tree: &Tree,
+    dragged: &Dragged,
+    target: &DropTarget,
+    current_parent: Option<&str>,
+) -> DropPlan {
+    let parent = target.parent.as_deref();
+    match dragged {
+        Dragged::Bookmark(id) => {
+            let mut order: Vec<String> = sibling_order(tree, parent, false)
+                .into_iter()
+                .filter(|b| b != id)
+                .collect();
+            let at = target
+                .before
+                .as_ref()
+                .and_then(|b| order.iter().position(|x| x == b));
+            match at {
+                Some(i) => order.insert(i, id.clone()),
+                None => order.push(id.clone()),
+            }
+            DropPlan::Bookmark {
+                id: id.clone(),
+                parent: target.parent.clone(),
+                order,
+                needs_move: current_parent != parent,
+            }
+        }
+        Dragged::Group(id) => {
+            let siblings: Vec<String> = sibling_order(tree, parent, true)
+                .into_iter()
+                .filter(|g| g != id)
+                .collect();
+            let position = target
+                .before
+                .as_ref()
+                .and_then(|b| siblings.iter().position(|x| x == b));
+            DropPlan::Group {
+                id: id.clone(),
+                parent: target.parent.clone(),
+                position,
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Zone {
+    Before,
+    After,
+    Inside,
+}
+
+/// The visual zone matching `tree::drop_target`'s rules.
+pub fn zone_for(y_fraction: f32, is_group: bool) -> Zone {
+    let y = y_fraction.clamp(0.0, 1.0);
+    if y < 0.25 || (!is_group && y < 0.5) {
+        Zone::Before
+    } else if y > 0.75 || !is_group {
+        Zone::After
+    } else {
+        Zone::Inside
+    }
+}
+
+/// Row index and fraction inside the row for a pointer y, given the list top and scroll offset.
+pub fn row_at(
+    pointer_y: f32,
+    list_top: f32,
+    scroll_offset_y: f32,
+    row_height: f32,
+    rows: usize,
+) -> Option<(usize, f32)> {
+    let rel = pointer_y - list_top - scroll_offset_y;
+    if rel < 0.0 {
+        return None;
+    }
+    let ix = (rel / row_height) as usize;
+    if ix >= rows {
+        return None;
+    }
+    Some((ix, (rel / row_height).fract()))
+}
+
+pub fn duplicate_title(title: &str) -> String {
+    format!("{title} (copy)")
+}
+
+// ==================================================================== the view
+
+struct Loaded {
+    tree: Arc<Tree>,
+    nodes: Arc<Vec<TreeNode>>,
+    index: Arc<HashMap<String, NodeInfo>>,
+    recent: Option<TreeNode>,
+}
+
+#[derive(Clone)]
+enum MenuTarget {
+    Bookmark(String),
+    Group(String),
+}
+
+#[derive(Clone)]
+struct DragPayload {
+    key: String,
+    label: String,
+}
+
+struct DragGhost {
+    label: String,
+    palette: Palette,
+}
+
+impl Render for DragGhost {
+    fn render(&mut self, _w: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px(px(8.0))
+            .py(px(3.0))
+            .rounded(px(4.0))
+            .bg(hsla(self.palette.accent))
+            .text_color(hsla(self.palette.accent_text))
+            .text_size(px(12.0))
+            .child(self.label.clone())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct DropHint {
+    index: usize,
+    zone: Zone,
+    target: DropTarget,
+}
+
+pub struct Sidebar {
+    focus: FocusHandle,
+    search: Entity<TextField>,
+    _search_sub: Subscription,
+    loaded: Option<Loaded>,
+    load_gen: u64,
+    expanded: HashSet<String>,
+    expanded_initialised: bool,
+    expanded_save_gen: u64,
+    query: String,
+    search_gen: u64,
+    filter: Option<HashSet<String>>,
+    rows: Arc<Vec<FlatRow>>,
+    selected_key: Option<String>,
+    scroll: UniformListScrollHandle,
+    list_bounds: Rc<Cell<Bounds<Pixels>>>,
+    menu: Option<(Entity<ContextMenu>, MenuTarget, Subscription)>,
+    hint: Option<DropHint>,
+}
+
+impl EventEmitter<AppRequest> for Sidebar {}
+
+impl Focusable for Sidebar {
+    fn focus_handle(&self, _cx: &gpui::App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+impl Sidebar {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Sidebar {
+        let search =
+            cx.new(|cx| TextField::new("sidebar-search", cx).placeholder("Search bookmarks"));
+        let sub = cx.subscribe_in(
+            &search,
+            window,
+            |this, _f, ev: &FieldEvent, window, cx| match ev {
+                FieldEvent::Changed => this.query_changed(cx),
+                FieldEvent::Cancel => {
+                    this.search.update(cx, |f, cx| f.clear(cx));
+                    this.query_changed(cx);
+                    window.focus(&this.focus);
+                }
+                FieldEvent::Submit => this.focus_list_first(window, cx),
+            },
+        );
+        let mut s = Sidebar {
+            focus: cx.focus_handle().tab_stop(true),
+            search,
+            _search_sub: sub,
+            loaded: None,
+            load_gen: 0,
+            expanded: HashSet::new(),
+            expanded_initialised: false,
+            expanded_save_gen: 0,
+            query: String::new(),
+            search_gen: 0,
+            filter: None,
+            rows: Arc::new(Vec::new()),
+            selected_key: None,
+            scroll: UniformListScrollHandle::new(),
+            list_bounds: Rc::new(Cell::new(Bounds::default())),
+            menu: None,
+            hint: None,
+        };
+        if services(cx).is_some() {
+            s.reload(cx);
+        }
+        s
+    }
+
+    pub fn menu_open(&self) -> bool {
+        self.menu.is_some()
+    }
+
+    pub fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.search.update(cx, |f, cx| {
+            f.select_all(cx);
+            f.focus(window);
+        });
+    }
+
+    /// The keyboard is inside the sidebar (the list or the search box).
+    pub fn has_focus(&self, window: &Window, cx: &gpui::App) -> bool {
+        self.focus.contains_focused(window, cx)
+            || self
+                .search
+                .read(cx)
+                .focus_handle(cx)
+                .contains_focused(window, cx)
+    }
+
+    fn focus_list_first(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.selected_key.is_none() {
+            self.selected_key = self.rows.first().map(|r| r.key.clone());
+        }
+        window.focus(&self.focus);
+        cx.notify();
+    }
+
+    // ------------------------------------------------------------------ loading
+
+    /// Reload groups and bookmarks (background), keeping selection and scroll.
+    pub fn reload(&mut self, cx: &mut Context<Self>) {
+        crate::stats::trace("sidebar-reload-start");
+        self.load_gen += 1;
+        let g = self.load_gen;
+        with_store(
+            cx,
+            |svc| -> Result<_, StoreError> {
+                let tree = svc.store().tree()?;
+                let recent = svc.store().recent_bookmarks(RECENT_LIMIT)?;
+                let (nodes, index) = build_nodes(&tree);
+                Ok((tree, nodes, index, recent_node(&recent)))
+            },
+            move |this, r, cx| {
+                if g != this.load_gen {
+                    return;
+                }
+                match r {
+                    Some(Ok((tree, nodes, index, recent))) => {
+                        if !this.expanded_initialised {
+                            this.expanded_initialised = true;
+                            let s = settings(cx);
+                            if s.extra.contains_key(ui_keys::EXPANDED_GROUPS) {
+                                this.expanded = extra_strings(&s, ui_keys::EXPANDED_GROUPS)
+                                    .into_iter()
+                                    .collect();
+                            } else {
+                                this.expanded.insert(RECENT_KEY.into());
+                            }
+                        }
+                        this.loaded = Some(Loaded {
+                            tree: Arc::new(tree),
+                            nodes: Arc::new(nodes),
+                            index: Arc::new(index),
+                            recent,
+                        });
+                        this.rebuild(cx);
+                        if !this.query.is_empty() {
+                            this.run_search(cx);
+                        }
+                    }
+                    Some(Err(e)) => cx.emit(AppRequest::Toast(
+                        ToastLevel::Error,
+                        describe_store_error(&e),
+                    )),
+                    None => {}
+                }
+            },
+        );
+    }
+
+    fn rebuild(&mut self, cx: &mut Context<Self>) {
+        let Some(l) = &self.loaded else { return };
+        let recent = if show_recent(&l.recent, !self.query.is_empty()) {
+            l.recent.as_ref()
+        } else {
+            None
+        };
+        let rows = rebuild_rows(&l.nodes, recent, &self.expanded, self.filter.as_ref());
+        if let Some(i) = restore_selection(&rows, self.selected_key.as_deref()) {
+            let _ = i;
+        } else {
+            self.selected_key = None;
+        }
+        crate::stats::trace(&format!("sidebar-rows-ready {}", rows.len()));
+        self.rows = Arc::new(rows);
+        cx.notify();
+    }
+
+    fn query_changed(&mut self, cx: &mut Context<Self>) {
+        let q = self.search.read(cx).text().trim().to_string();
+        if q == self.query {
+            return;
+        }
+        self.query = q;
+        if self.query.is_empty() {
+            self.search_gen += 1;
+            self.filter = None;
+            self.rebuild(cx);
+        } else {
+            self.run_search(cx);
+        }
+    }
+
+    fn run_search(&mut self, cx: &mut Context<Self>) {
+        crate::stats::trace(&format!("search-start {}", self.query));
+        self.search_gen += 1;
+        let g = self.search_gen;
+        let q = self.query.clone();
+        with_store(
+            cx,
+            move |svc| svc.store().search_bookmarks(&q, Some(SEARCH_LIMIT)),
+            move |this, r, cx| {
+                if g != this.search_gen {
+                    return;
+                }
+                match r {
+                    Some(Ok(hits)) => {
+                        let ids: Vec<String> = hits.into_iter().map(|b| b.id).collect();
+                        this.filter = Some(filter_set(&ids));
+                        this.rebuild(cx);
+                    }
+                    Some(Err(e)) => cx.emit(AppRequest::Toast(
+                        ToastLevel::Error,
+                        describe_store_error(&e),
+                    )),
+                    None => {}
+                }
+            },
+        );
+    }
+
+    fn save_expanded_later(&mut self, cx: &mut Context<Self>) {
+        self.expanded_save_gen += 1;
+        let g = self.expanded_save_gen;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(EXPANDED_SAVE_DELAY).await;
+            let _ = this.update(cx, |this, cx| {
+                if g != this.expanded_save_gen {
+                    return;
+                }
+                let mut keys: Vec<String> = this.expanded.iter().cloned().collect();
+                keys.sort();
+                with_store(
+                    cx,
+                    move |svc| {
+                        svc.store()
+                            .set_setting_raw(ui_keys::EXPANDED_GROUPS, serde_json::json!(keys))
+                    },
+                    |_this: &mut Sidebar, _r, _cx| {},
+                );
+            });
+        })
+        .detach();
+    }
+
+    // ------------------------------------------------------------- helpers
+
+    fn info(&self, key: &str) -> Option<&NodeInfo> {
+        if key == RECENT_KEY {
+            return None;
+        }
+        self.loaded.as_ref()?.index.get(bookmark_id_of(key))
+    }
+
+    fn selected_index(&self) -> Option<usize> {
+        restore_selection(&self.rows, self.selected_key.as_deref())
+    }
+
+    fn select_index(&mut self, i: usize, cx: &mut Context<Self>) {
+        if let Some(r) = self.rows.get(i) {
+            self.selected_key = Some(r.key.clone());
+            scroll_to(&self.scroll, i);
+            cx.notify();
+        }
+    }
+
+    fn toggle(&mut self, key: &str, open: Option<bool>, cx: &mut Context<Self>) {
+        crate::stats::trace("sidebar-toggle");
+        let is_open = self.expanded.contains(key);
+        let want = open.unwrap_or(!is_open);
+        if want {
+            self.expanded.insert(key.to_string());
+        } else {
+            self.expanded.remove(key);
+        }
+        self.rebuild(cx);
+        self.save_expanded_later(cx);
+    }
+
+    fn toast(&self, cx: &mut Context<Self>, level: ToastLevel, msg: impl Into<String>) {
+        cx.emit(AppRequest::Toast(level, msg.into()));
+    }
+
+    /// Run a store job; errors become toasts, success calls `ok`.
+    fn store_op<T: Send + 'static>(
+        &mut self,
+        cx: &mut Context<Self>,
+        work: impl FnOnce(&Services) -> Result<T, StoreError> + Send + 'static,
+        ok: impl FnOnce(&mut Self, T, &mut Context<Self>) + 'static,
+    ) {
+        with_store(cx, work, move |this, r, cx| match r {
+            Some(Ok(v)) => ok(this, v, cx),
+            Some(Err(e)) => cx.emit(AppRequest::Toast(
+                ToastLevel::Error,
+                describe_store_error(&e),
+            )),
+            None => {}
+        });
+    }
+
+    fn changed(&mut self, cx: &mut Context<Self>) {
+        cx.emit(AppRequest::BookmarksChanged);
+        self.reload(cx);
+    }
+
+    // --------------------------------------------------------------- activation
+
+    fn activate(&mut self, key: &str, new_tab: bool, cx: &mut Context<Self>) {
+        match self.info(key).cloned() {
+            Some(NodeInfo::Bookmark(b)) => {
+                if kind_available(&b.kind) {
+                    cx.emit(AppRequest::Connect {
+                        bookmark_id: b.id,
+                        new_tab,
+                    });
+                } else {
+                    self.toast(
+                        cx,
+                        ToastLevel::Info,
+                        format!("{} sessions are not supported by this version.", b.kind),
+                    );
+                }
+            }
+            Some(NodeInfo::Group { .. }) => self.toggle(key, None, cx),
+            None if key == RECENT_KEY => self.toggle(key, None, cx),
+            None => {}
+        }
+    }
+
+    fn row_clicked(
+        &mut self,
+        key: String,
+        clicks: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        window.focus(&self.focus);
+        self.selected_key = Some(key.clone());
+        let is_group = self
+            .rows
+            .iter()
+            .find(|r| r.key == key)
+            .is_some_and(FlatRow::is_group);
+        if is_group {
+            if clicks == 1 {
+                self.toggle(&key, None, cx);
+            }
+        } else if clicks >= 2 {
+            self.activate(&key, true, cx);
+        }
+        cx.notify();
+    }
+
+    fn on_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let ks = &ev.keystroke;
+        let m = ks.modifiers;
+        if m.control && !m.shift && !m.alt || m.platform {
+            return;
+        }
+        let key = ks.key.as_str();
+        if (m.shift && key == "f10") || key == "menu" {
+            if let Some(i) = self.selected_index() {
+                let p = self.keyboard_anchor(i);
+                self.open_menu_for(i, p, window, cx);
+            }
+            cx.stop_propagation();
+            return;
+        }
+        let sel = self.selected_key.clone();
+        let stop = match key {
+            "f2" => {
+                if let Some(NodeInfo::Group { .. }) = sel.as_deref().and_then(|k| self.info(k)) {
+                    self.rename_group_prompt(sel.clone().unwrap_or_default(), cx);
+                }
+                true
+            }
+            "delete" => {
+                if let Some(k) = sel.clone() {
+                    self.delete_prompt(&k, cx);
+                }
+                true
+            }
+            "escape" if !self.query.is_empty() => {
+                self.search.update(cx, |f, cx| f.clear(cx));
+                self.query_changed(cx);
+                true
+            }
+            "/" => {
+                self.focus_search(window, cx);
+                true
+            }
+            _ => {
+                let k = if ks.key_char.as_deref() == Some("*") {
+                    "*"
+                } else {
+                    key
+                };
+                let action = tree_key(&self.rows, self.selected_index(), k);
+                match action {
+                    TreeAction::None => false,
+                    TreeAction::Select(i) => {
+                        self.select_index(i, cx);
+                        true
+                    }
+                    TreeAction::Expand(k) => {
+                        self.toggle(&k, Some(true), cx);
+                        true
+                    }
+                    TreeAction::Collapse(k) => {
+                        self.toggle(&k, Some(false), cx);
+                        true
+                    }
+                    TreeAction::Toggle(k) => {
+                        self.toggle(&k, None, cx);
+                        true
+                    }
+                    TreeAction::Activate(k) => {
+                        self.activate(&k, true, cx);
+                        true
+                    }
+                }
+            }
+        };
+        if stop {
+            cx.stop_propagation();
+        }
+    }
+
+    // --------------------------------------------------------------- context menu
+
+    fn keyboard_anchor(&self, row: usize) -> Point<Pixels> {
+        let b = self.list_bounds.get();
+        let off = f32::from(self.scroll.0.borrow().base_handle.offset().y);
+        let y = f32::from(b.origin.y) + row as f32 * ROW_HEIGHT + off + ROW_HEIGHT;
+        gpui::point(b.origin.x + px(24.0), px(y))
+    }
+
+    fn open_menu_for(
+        &mut self,
+        row: usize,
+        at: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(r) = self.rows.get(row) else { return };
+        let key = r.key.clone();
+        self.selected_key = Some(key.clone());
+        let (items, target) = match self.info(&key).cloned() {
+            Some(NodeInfo::Bookmark(b)) => {
+                let ok = kind_available(&b.kind);
+                (
+                    vec![
+                        MenuItem::new("connect", "Connect").enabled(ok),
+                        MenuItem::new("connect_tab", "Connect in new tab").enabled(ok),
+                        MenuItem::new("edit", "Edit...").separator(),
+                        MenuItem::new("duplicate", "Duplicate"),
+                        MenuItem::new("move_to", "Move to group..."),
+                        MenuItem::new("up", "Move up"),
+                        MenuItem::new("down", "Move down"),
+                        MenuItem::new("delete", "Delete...").danger().separator(),
+                    ],
+                    MenuTarget::Bookmark(b.id),
+                )
+            }
+            Some(NodeInfo::Group { .. }) => (
+                vec![
+                    MenuItem::new("new_bookmark", "New bookmark here..."),
+                    MenuItem::new("new_group", "New subgroup..."),
+                    MenuItem::new("rename", "Rename...").separator(),
+                    MenuItem::new("move_to", "Move to group..."),
+                    MenuItem::new("up", "Move up"),
+                    MenuItem::new("down", "Move down"),
+                    MenuItem::new("delete", "Delete...").danger().separator(),
+                ],
+                MenuTarget::Group(key),
+            ),
+            None => return,
+        };
+        let p = palette::current(cx);
+        let menu = cx.new(|cx| ContextMenu::new(items, at, p, cx));
+        let sub = cx.subscribe_in(
+            &menu,
+            window,
+            move |this, _m, ev: &MenuEvent, window, cx| {
+                let target = this.menu.as_ref().map(|m| m.1.clone());
+                this.menu = None;
+                window.focus(&this.focus);
+                if let (MenuEvent::Chosen(id), Some(t)) = (ev, target) {
+                    this.menu_chosen(id, t, window, cx);
+                }
+                cx.notify();
+            },
+        );
+        self.menu = Some((menu, target, sub));
+        cx.notify();
+    }
+
+    fn menu_chosen(
+        &mut self,
+        id: &str,
+        target: MenuTarget,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match (id, target) {
+            ("connect", MenuTarget::Bookmark(b)) => cx.emit(AppRequest::Connect {
+                bookmark_id: b,
+                new_tab: false,
+            }),
+            ("connect_tab", MenuTarget::Bookmark(b)) => cx.emit(AppRequest::Connect {
+                bookmark_id: b,
+                new_tab: true,
+            }),
+            ("edit", MenuTarget::Bookmark(b)) => cx.emit(AppRequest::Open(DialogKind::Editor(
+                EditTarget::Existing(b),
+            ))),
+            ("duplicate", MenuTarget::Bookmark(b)) => self.duplicate(b, cx),
+            ("new_bookmark", MenuTarget::Group(g)) => {
+                cx.emit(AppRequest::Open(DialogKind::Editor(EditTarget::New {
+                    group_id: Some(g),
+                    prefill: None,
+                })));
+            }
+            ("new_group", MenuTarget::Group(g)) => self.new_group_prompt(Some(g), cx),
+            ("rename", MenuTarget::Group(g)) => self.rename_group_prompt(g, cx),
+            ("move_to", t) => self.move_to_dialog(t, cx),
+            ("up", t) => self.move_step(t, -1, cx),
+            ("down", t) => self.move_step(t, 1, cx),
+            ("delete", MenuTarget::Bookmark(b)) => self.delete_prompt(&b, cx),
+            ("delete", MenuTarget::Group(g)) => self.delete_prompt(&g, cx),
+            _ => {}
+        }
+    }
+
+    // --------------------------------------------------------------- operations
+
+    pub fn new_bookmark_in_selection(&mut self, cx: &mut Context<Self>) {
+        let key = self.selected_key.clone();
+        let group = new_item_group(key.as_deref().and_then(|k| self.info(k)), key.as_deref());
+        cx.emit(AppRequest::Open(DialogKind::Editor(EditTarget::New {
+            group_id: group,
+            prefill: None,
+        })));
+    }
+
+    /// Ask for a name and create a group (under `parent`, or the selected group).
+    pub fn new_group_prompt(&mut self, parent: Option<String>, cx: &mut Context<Self>) {
+        let me = cx.entity();
+        let spec = PromptSpec {
+            title: if parent.is_some() {
+                "New subgroup".into()
+            } else {
+                "New group".into()
+            },
+            label: "Group name".into(),
+            initial: String::new(),
+            confirm_label: "Create".into(),
+            then: Rc::new(move |name, _w, cx| {
+                let parent = parent.clone();
+                me.update(cx, |s, cx| {
+                    let p2 = parent.clone();
+                    s.store_op(
+                        cx,
+                        move |svc| svc.store().create_group(&name, p2.as_deref()),
+                        move |s, _g, cx| {
+                            if let Some(p) = parent {
+                                s.expanded.insert(p);
+                                s.save_expanded_later(cx);
+                            }
+                            s.changed(cx);
+                        },
+                    );
+                });
+            }),
+        };
+        cx.emit(AppRequest::Open(DialogKind::Prompt(spec)));
+    }
+
+    fn rename_group_prompt(&mut self, id: String, cx: &mut Context<Self>) {
+        let Some(NodeInfo::Group { name, .. }) = self.info(&id).cloned() else {
+            return;
+        };
+        let me = cx.entity();
+        let spec = PromptSpec {
+            title: "Rename group".into(),
+            label: "Group name".into(),
+            initial: name,
+            confirm_label: "Rename".into(),
+            then: Rc::new(move |new_name, _w, cx| {
+                let id = id.clone();
+                me.update(cx, |s, cx| {
+                    s.store_op(
+                        cx,
+                        move |svc| svc.store().rename_group(&id, &new_name),
+                        |s, _, cx| s.changed(cx),
+                    );
+                });
+            }),
+        };
+        cx.emit(AppRequest::Open(DialogKind::Prompt(spec)));
+    }
+
+    fn duplicate(&mut self, id: String, cx: &mut Context<Self>) {
+        self.store_op(
+            cx,
+            move |svc| {
+                let mut b = svc.store().get_bookmark(&id)?;
+                b.id = nekoterm_store::util::new_id();
+                b.title = duplicate_title(&b.title);
+                b.use_count = 0;
+                b.last_used_at = None;
+                let now = nekoterm_store::util::now_ms();
+                b.created_at = now;
+                b.updated_at = now;
+                svc.store().create_bookmark(b)
+            },
+            |s, b, cx| {
+                s.selected_key = Some(b.id.clone());
+                s.toast(
+                    cx,
+                    ToastLevel::Info,
+                    format!(
+                        "Duplicated as \"{}\". Saved passwords are not copied.",
+                        b.title
+                    ),
+                );
+                s.changed(cx);
+            },
+        );
+    }
+
+    fn delete_prompt(&mut self, key: &str, cx: &mut Context<Self>) {
+        let me = cx.entity();
+        match self.info(key).cloned() {
+            Some(NodeInfo::Bookmark(b)) => {
+                let id = b.id.clone();
+                let spec = ConfirmSpec {
+                    title: "Delete bookmark".into(),
+                    message: format!(
+                        "Delete \"{}\" and its saved passwords? This cannot be undone.",
+                        b.title
+                    ),
+                    confirm_label: "Delete".into(),
+                    danger: true,
+                    then: Rc::new(move |_w, cx| {
+                        let id = id.clone();
+                        me.update(cx, |s, cx| s.delete_bookmark(id, cx));
+                    }),
+                };
+                cx.emit(AppRequest::Open(DialogKind::Confirm(spec)));
+            }
+            Some(NodeInfo::Group { name, .. }) => {
+                let id = key.to_string();
+                let on_choice: Rc<dyn Fn(DeleteModeChoice, &mut Window, &mut gpui::App)> =
+                    Rc::new(move |mode, _w, cx| {
+                        let id = id.clone();
+                        me.update(cx, |s, cx| s.delete_group(id, mode, cx));
+                    });
+                let p = palette::current(cx);
+                let owner = cx.entity().downgrade();
+                let dlg = cx.new(|cx| GroupDeleteDialog {
+                    name,
+                    on_choice,
+                    focus: cx.focus_handle(),
+                    palette: p,
+                    owner,
+                });
+                let focus = dlg.read(cx).focus.clone();
+                cx.emit(AppRequest::Open(DialogKind::Custom {
+                    view: dlg.into(),
+                    focus,
+                }));
+            }
+            None => {}
+        }
+    }
+
+    fn delete_bookmark(&mut self, id: String, cx: &mut Context<Self>) {
+        self.store_op(
+            cx,
+            move |svc| {
+                let report = svc.store().delete_bookmark(&id)?;
+                let warn = purge_keychain(svc, &report.secret_keys);
+                Ok((report.dangling.len(), warn))
+            },
+            |s, (dangling, warn), cx| {
+                if dangling > 0 {
+                    s.toast(cx, ToastLevel::Warning, format!("{dangling} bookmark(s) used it as a jump host and now point at a missing bookmark."));
+                }
+                if let Some(w) = warn {
+                    s.toast(cx, ToastLevel::Warning, w);
+                }
+                s.changed(cx);
+            },
+        );
+    }
+
+    fn delete_group(&mut self, id: String, mode: DeleteModeChoice, cx: &mut Context<Self>) {
+        let m = match mode {
+            DeleteModeChoice::Everything => DeleteMode::DeleteChildren,
+            DeleteModeChoice::KeepContents => DeleteMode::Reparent,
+        };
+        self.store_op(
+            cx,
+            move |svc| {
+                let report = svc.store().delete_group(&id, m)?;
+                let warn = purge_keychain(svc, &report.secret_keys);
+                Ok((report.dangling.len(), warn))
+            },
+            |s, (dangling, warn), cx| {
+                if dangling > 0 {
+                    s.toast(
+                        cx,
+                        ToastLevel::Warning,
+                        format!("{dangling} bookmark(s) used a deleted bookmark as a jump host."),
+                    );
+                }
+                if let Some(w) = warn {
+                    s.toast(cx, ToastLevel::Warning, w);
+                }
+                s.changed(cx);
+            },
+        );
+    }
+
+    /// Move a bookmark or group one place up (-1) or down (+1) among its siblings.
+    fn move_step(&mut self, t: MenuTarget, delta: isize, cx: &mut Context<Self>) {
+        let Some(l) = &self.loaded else { return };
+        let tree = l.tree.clone();
+        match t {
+            MenuTarget::Bookmark(id) => {
+                let parent = match l.index.get(&id) {
+                    Some(NodeInfo::Bookmark(b)) => b.group_id.clone(),
+                    _ => return,
+                };
+                let order = sibling_order(&tree, parent.as_deref(), false);
+                match move_in_order(&order, &id, delta) {
+                    Some(new) => self.store_op(
+                        cx,
+                        move |svc| svc.store().reorder_bookmarks(parent.as_deref(), &new),
+                        |s, _, cx| s.changed(cx),
+                    ),
+                    None => self.toast(
+                        cx,
+                        ToastLevel::Info,
+                        "It is already at the end of its group.",
+                    ),
+                }
+            }
+            MenuTarget::Group(id) => {
+                let parent = match l.index.get(&id) {
+                    Some(NodeInfo::Group { parent, .. }) => parent.clone(),
+                    _ => return,
+                };
+                let order = sibling_order(&tree, parent.as_deref(), true);
+                match move_in_order(&order, &id, delta) {
+                    Some(new) => self.store_op(
+                        cx,
+                        move |svc| svc.store().reorder_groups(parent.as_deref(), &new),
+                        |s, _, cx| s.changed(cx),
+                    ),
+                    None => self.toast(
+                        cx,
+                        ToastLevel::Info,
+                        "It is already at the end of its level.",
+                    ),
+                }
+            }
+        }
+    }
+
+    fn move_to_dialog(&mut self, t: MenuTarget, cx: &mut Context<Self>) {
+        let Some(l) = &self.loaded else { return };
+        let (exclude, current, title) = match &t {
+            MenuTarget::Bookmark(id) => match l.index.get(id) {
+                Some(NodeInfo::Bookmark(b)) => {
+                    (None, b.group_id.clone(), format!("Move \"{}\"", b.title))
+                }
+                _ => return,
+            },
+            MenuTarget::Group(id) => match l.index.get(id) {
+                Some(NodeInfo::Group { name, parent, .. }) => (
+                    Some(id.clone()),
+                    parent.clone(),
+                    format!("Move group \"{name}\""),
+                ),
+                _ => return,
+            },
+        };
+        let mut options = vec![SelectOption::new("", "(top level)")];
+        options.extend(
+            group_labels(&l.tree, exclude.as_deref())
+                .into_iter()
+                .map(|(id, label)| SelectOption::new(id, label)),
+        );
+        let me = cx.entity();
+        let on_pick: Rc<dyn Fn(Option<String>, &mut Window, &mut gpui::App)> =
+            Rc::new(move |group, _w, cx| {
+                let t = t.clone();
+                me.update(cx, |s, cx| match t {
+                    MenuTarget::Bookmark(id) => {
+                        s.store_op(
+                            cx,
+                            move |svc| svc.store().bulk_move(&[id], group.as_deref()),
+                            |s, _, cx| s.changed(cx),
+                        );
+                    }
+                    MenuTarget::Group(id) => {
+                        s.store_op(
+                            cx,
+                            move |svc| svc.store().move_group(&id, group.as_deref(), None),
+                            |s, _, cx| s.changed(cx),
+                        );
+                    }
+                });
+            });
+        let p = palette::current(cx);
+        let sel = current.unwrap_or_default();
+        let owner = cx.entity().downgrade();
+        let dlg = cx.new(|cx| {
+            let select = cx.new(|cx| Select::new(options, Some(sel), p, cx));
+            MoveDialog {
+                title,
+                select,
+                on_pick,
+                focus: cx.focus_handle(),
+                palette: p,
+                owner,
+            }
+        });
+        let focus = dlg.read(cx).focus.clone();
+        cx.emit(AppRequest::Open(DialogKind::Custom {
+            view: dlg.into(),
+            focus,
+        }));
+    }
+
+    // --------------------------------------------------------------- drag and drop
+
+    fn drag_moved(&mut self, pointer: Point<Pixels>, dragged_key: &str, cx: &mut Context<Self>) {
+        let b = self.list_bounds.get();
+        let off = f32::from(self.scroll.0.borrow().base_handle.offset().y);
+        let hit = row_at(
+            f32::from(pointer.y),
+            f32::from(b.origin.y),
+            off,
+            ROW_HEIGHT,
+            self.rows.len(),
+        );
+        let new = hit.and_then(|(ix, frac)| {
+            let row = self.rows.get(ix)?;
+            if self.filter.is_some() || is_recent_key(&row.key) || is_recent_key(dragged_key) {
+                return None;
+            }
+            let target = drop_target(&self.rows, ix, frac, dragged_key)?;
+            Some(DropHint {
+                index: ix,
+                zone: zone_for(frac, row.is_group()),
+                target,
+            })
+        });
+        if new != self.hint {
+            self.hint = new;
+            cx.notify();
+        }
+    }
+
+    fn dropped(&mut self, payload: &DragPayload, cx: &mut Context<Self>) {
+        let Some(hint) = self.hint.take() else { return };
+        cx.notify();
+        let Some(l) = &self.loaded else { return };
+        let dragged = match l.index.get(&payload.key) {
+            Some(NodeInfo::Bookmark(_)) => Dragged::Bookmark(payload.key.clone()),
+            Some(NodeInfo::Group { .. }) => Dragged::Group(payload.key.clone()),
+            None => return,
+        };
+        let current_parent = match l.index.get(&payload.key) {
+            Some(NodeInfo::Bookmark(b)) => b.group_id.clone(),
+            Some(NodeInfo::Group { parent, .. }) => parent.clone(),
+            None => None,
+        };
+        let plan = plan_drop(&l.tree, &dragged, &hint.target, current_parent.as_deref());
+        if let Some(p) = &hint.target.parent {
+            self.expanded.insert(p.clone());
+            self.save_expanded_later(cx);
+        }
+        self.store_op(
+            cx,
+            move |svc| match plan {
+                DropPlan::Bookmark {
+                    id,
+                    parent,
+                    order,
+                    needs_move,
+                } => {
+                    if needs_move {
+                        svc.store()
+                            .bulk_move(std::slice::from_ref(&id), parent.as_deref())?;
+                    }
+                    svc.store().reorder_bookmarks(parent.as_deref(), &order)
+                }
+                DropPlan::Group {
+                    id,
+                    parent,
+                    position,
+                } => svc.store().move_group(&id, parent.as_deref(), position),
+            },
+            |s, _, cx| s.changed(cx),
+        );
+    }
+}
+
+/// Keychain secrets are not removed by the store (it cannot enumerate them): delete the
+/// keys the report names. Returns a warning when that failed.
+fn purge_keychain(svc: &Services, keys: &[nekoterm_store::SecretKey]) -> Option<String> {
+    let s = svc.store().settings().ok()?;
+    let keychain = matches!(
+        s.secret_backend_resolved,
+        Some(nekoterm_store::secrets::BackendKind::Keychain)
+    );
+    if !keychain || keys.is_empty() {
+        return None;
+    }
+    match svc.secret_store().and_then(|ss| ss.delete_keys(keys)) {
+        Ok(()) => None,
+        Err(e) => Some(format!(
+            "Deleted, but saved passwords could not be removed from the keychain: {}",
+            describe_store_error(&e)
+        )),
+    }
+}
+
+// ====================================================================== rendering
+
+impl Sidebar {
+    fn row_element(
+        ix: usize,
+        row: &FlatRow,
+        info: Option<&NodeInfo>,
+        selected: bool,
+        list_focused: bool,
+        hint: Option<&DropHint>,
+        dragging: bool,
+        p: Palette,
+        me: &Entity<Sidebar>,
+    ) -> AnyElement {
+        let key = row.key.clone();
+        let is_recent_row = is_recent_key(&row.key);
+        let (label, sub, glyph, color, available, kind) = match (row.key.as_str(), info) {
+            (RECENT_KEY, _) => (
+                "Recent".to_string(),
+                String::new(),
+                "",
+                None,
+                true,
+                String::new(),
+            ),
+            (_, Some(NodeInfo::Group { name, color, .. })) => (
+                name.clone(),
+                String::new(),
+                "",
+                color.clone(),
+                true,
+                String::new(),
+            ),
+            (_, Some(NodeInfo::Bookmark(b))) => {
+                let sub = match (b.username.is_empty(), b.host.is_empty()) {
+                    (true, true) => String::new(),
+                    (true, false) => b.host.clone(),
+                    (false, _) => format!("{}@{}", b.username, b.host),
+                };
+                (
+                    b.title.clone(),
+                    sub,
+                    kind_glyph(&b.kind),
+                    b.color.clone(),
+                    kind_available(&b.kind),
+                    b.kind.clone(),
+                )
+            }
+            _ => (
+                row.key.clone(),
+                String::new(),
+                "?",
+                None,
+                true,
+                String::new(),
+            ),
+        };
+        // Titles, group names, hosts and users can come from an imported file: sanitised and capped.
+        let label = crate::ui::display::title_text(&label, "(untitled)");
+        let sub = crate::ui::display::display_text(&sub, 100);
+        let bg = if selected {
+            if list_focused {
+                hsla(p.selected)
+            } else {
+                hsla(p.hover)
+            }
+        } else {
+            gpui::transparent_black()
+        };
+        let text_color = if selected && list_focused {
+            p.selected_text
+        } else if available {
+            p.text
+        } else {
+            p.text_dim
+        };
+        let mut el = div()
+            .id(("sb-row", ix))
+            .h(px(ROW_HEIGHT))
+            .w_full()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(5.0))
+            .pl(px(6.0 + f32::from(row.depth) * 14.0))
+            .pr(px(6.0))
+            .bg(bg)
+            .text_size(px(13.0))
+            .text_color(hsla(text_color))
+            .cursor_pointer()
+            .hover(move |s| if selected { s } else { s.bg(hsla(p.hover)) });
+        // Drag-and-drop feedback.
+        if let (true, Some(h)) = (dragging, hint)
+            && h.index == ix
+        {
+            el = match h.zone {
+                Zone::Before => el.border_t_2().border_color(hsla(p.accent)),
+                Zone::After => el.border_b_2().border_color(hsla(p.accent)),
+                Zone::Inside => el.bg(hsla(p.accent).opacity(0.3)),
+            };
+        }
+        match row.kind {
+            RowKind::Group {
+                expanded,
+                child_count,
+            } => {
+                let chev = if child_count == 0 {
+                    "\u{00b7}"
+                } else if expanded {
+                    "\u{25be}"
+                } else {
+                    "\u{25b8}"
+                };
+                el = el.child(div().w(px(12.0)).text_color(hsla(p.text_dim)).child(chev));
+                if let Some(c) = color
+                    .as_deref()
+                    .and_then(|c| nekoterm_store::Color::parse(c).ok())
+                {
+                    el = el.child(div().size(px(8.0)).rounded(px(4.0)).bg(hsla(c)));
+                }
+                el = el.child(div().flex_1().truncate().child(label.clone()));
+                if child_count > 0 {
+                    el = el.child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(hsla(p.text_dim))
+                            .child(format!("{child_count}")),
+                    );
+                }
+            }
+            RowKind::Item => {
+                el = el.child(
+                    div()
+                        .w(px(12.0))
+                        .text_color(hsla(if available { p.accent } else { p.text_dim }))
+                        .child(glyph),
+                );
+                if let Some(c) = color
+                    .as_deref()
+                    .and_then(|c| nekoterm_store::Color::parse(c).ok())
+                {
+                    el = el.child(div().size(px(8.0)).rounded(px(4.0)).bg(hsla(c)));
+                }
+                el = el.child(
+                    div()
+                        .flex_none()
+                        .max_w(px(150.0))
+                        .truncate()
+                        .child(label.clone()),
+                );
+                if !sub.is_empty() {
+                    el = el.child(
+                        div()
+                            .flex_1()
+                            .truncate()
+                            .text_size(px(11.0))
+                            .text_color(hsla(if selected && list_focused {
+                                p.selected_text
+                            } else {
+                                p.text_dim
+                            }))
+                            .child(sub),
+                    );
+                }
+            }
+        }
+        let m1 = me.clone();
+        let k1 = key.clone();
+        let mut el = el.on_click(move |ev, window, cx| {
+            let (k, n) = (k1.clone(), ev.click_count());
+            m1.update(cx, |s, cx| s.row_clicked(k, n, window, cx));
+        });
+        let m2 = me.clone();
+        el = el.on_mouse_down(MouseButton::Right, move |ev, window, cx| {
+            let pos = ev.position;
+            m2.update(cx, |s, cx| {
+                window.focus(&s.focus);
+                s.open_menu_for(ix, pos, window, cx);
+            });
+            cx.stop_propagation();
+        });
+        if !is_recent_row {
+            let m3 = me.clone();
+            let payload = DragPayload {
+                key: key.clone(),
+                label: label.clone(),
+            };
+            el = el.on_drag(payload, move |pl, _pos, _w, cx| {
+                m3.update(cx, |s, _| s.hint = None);
+                let (label, pal) = (pl.label.clone(), p);
+                cx.new(|_| DragGhost {
+                    label,
+                    palette: pal,
+                })
+            });
+        }
+        let el: AnyElement = if available || kind.is_empty() {
+            el.into_any_element()
+        } else {
+            with_tooltip(
+                el,
+                format!("{kind} sessions are not supported by this version"),
+                p,
+            )
+            .into_any_element()
+        };
+        el
+    }
+
+    fn render_empty(&self, p: Palette, cx: &mut Context<Self>) -> AnyElement {
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .p(px(14.0))
+            .text_color(hsla(p.text))
+            .child(div().text_size(px(14.0)).child("No bookmarks yet"))
+            .child(
+                div()
+                    .text_size(px(12.0))
+                    .text_color(hsla(p.text_dim))
+                    .child("Save the hosts you connect to so they are one double-click away."),
+            )
+            .child(button(
+                "sb-empty-new",
+                "New bookmark",
+                ButtonKind::Primary,
+                true,
+                &p,
+                cx.listener(|s, _e, _w, cx| s.new_bookmark_in_selection(cx)),
+            ))
+            .child(button(
+                "sb-empty-import",
+                "Import...",
+                ButtonKind::Secondary,
+                true,
+                &p,
+                cx.listener(|_s, _e, _w, cx| cx.emit(AppRequest::Open(DialogKind::ImportExport))),
+            ))
+            .child(
+                div()
+                    .text_size(px(12.0))
+                    .text_color(hsla(p.text_dim))
+                    .child("Tip: Ctrl+Shift+N connects to any host without saving it."),
+            )
+            .into_any_element()
+    }
+}
+
+impl Render for Sidebar {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        crate::stats::trace("sidebar-render");
+        let p = palette::current(cx);
+        self.search.update(cx, |f, _| f.set_palette(p));
+        let me = cx.entity();
+        let focused = self.focus.is_focused(window);
+
+        let header = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(4.0))
+            .p(px(6.0))
+            .child(div().flex_1().min_w(px(0.0)).child(self.search.clone()))
+            .child(with_tooltip(
+                button(
+                    "sb-new-bookmark",
+                    "+",
+                    ButtonKind::Secondary,
+                    true,
+                    &p,
+                    cx.listener(|s, _e, _w, cx| s.new_bookmark_in_selection(cx)),
+                ),
+                "New bookmark",
+                p,
+            ))
+            .child(with_tooltip(
+                button(
+                    "sb-new-group",
+                    "\u{25a3}",
+                    ButtonKind::Secondary,
+                    true,
+                    &p,
+                    cx.listener(|s, _e, _w, cx| s.new_group_prompt(None, cx)),
+                ),
+                "New group",
+                p,
+            ));
+
+        let body: AnyElement = match &self.loaded {
+            None => {
+                let msg = "Loading...";
+                div()
+                    .p(px(14.0))
+                    .text_color(hsla(p.text_dim))
+                    .child(msg)
+                    .into_any_element()
+            }
+            // The first-run welcome only when there are no bookmarks at all, not when a search found none.
+            Some(l) if l.nodes.is_empty() && l.recent.is_none() && self.query.is_empty() => {
+                self.render_empty(p, cx)
+            }
+            Some(_) if self.rows.is_empty() => div()
+                .p(px(14.0))
+                .text_color(hsla(p.text_dim))
+                .child(if !self.query.is_empty() {
+                    format!(
+                        "No matches for \"{}\"",
+                        crate::ui::display::title_text(&self.query, "")
+                    )
+                } else {
+                    "Nothing to show".to_string()
+                })
+                .into_any_element(),
+            Some(l) => {
+                let rows = self.rows.clone();
+                let index = l.index.clone();
+                let selected = self.selected_key.clone();
+                let hint = self.hint.clone();
+                let me2 = me.clone();
+                let dragging = cx.has_active_drag();
+                let list = virtual_list(
+                    "sb-list",
+                    rows.len(),
+                    &self.scroll,
+                    &p,
+                    move |range, _w, _cx| {
+                        range
+                            .filter_map(|ix| {
+                                let r = rows.get(ix)?;
+                                let info = if r.key == RECENT_KEY {
+                                    None
+                                } else {
+                                    index.get(bookmark_id_of(&r.key))
+                                };
+                                let sel = selected.as_deref() == Some(r.key.as_str());
+                                Some(Sidebar::row_element(
+                                    ix,
+                                    r,
+                                    info,
+                                    sel,
+                                    focused,
+                                    hint.as_ref(),
+                                    dragging,
+                                    p,
+                                    &me2,
+                                ))
+                            })
+                            .collect()
+                    },
+                );
+                let bounds_cell = self.list_bounds.clone();
+                let me_move = me.clone();
+                let me_drop = me.clone();
+                div()
+                    .id("sb-list-area")
+                    .relative()
+                    .size_full()
+                    .on_drag_move::<DragPayload>(move |ev: &DragMoveEvent<DragPayload>, _w, cx| {
+                        let key = ev.drag(cx).key.clone();
+                        let pos = ev.event.position;
+                        me_move.update(cx, |s, cx| s.drag_moved(pos, &key, cx));
+                    })
+                    .on_drop::<DragPayload>(move |pl, _w, cx| {
+                        let pl = pl.clone();
+                        me_drop.update(cx, |s, cx| s.dropped(&pl, cx));
+                    })
+                    .child(list)
+                    .child(
+                        canvas(
+                            move |b, _w, _cx| bounds_cell.set(b),
+                            |_, _, _, _| crate::stats::trace("sidebar-paint"),
+                        )
+                        .absolute()
+                        .size_full(),
+                    )
+                    .into_any_element()
+            }
+        };
+
+        let mut root = div()
+            .id("sidebar")
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(hsla(p.panel))
+            .text_color(hsla(p.text))
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                if ev.keystroke.key == "down"
+                    && this.search.read(cx).focus_handle(cx).is_focused(window)
+                {
+                    this.focus_list_first(window, cx);
+                    cx.stop_propagation();
+                }
+            }))
+            .child(header)
+            .child({
+                let mut b = div()
+                    .id("sb-body")
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .border_1()
+                    .border_color(hsla(if focused { p.focus_ring } else { p.panel }))
+                    .track_focus(&self.focus)
+                    .key_context("Sidebar")
+                    .on_key_down(cx.listener(Self::on_key));
+                b = b.child(body);
+                b
+            });
+        if let Some((m, _, _)) = &self.menu {
+            m.update(cx, |m, _| m.set_palette(p));
+            root = root.child(m.clone());
+        }
+        root
+    }
+}
+
+// ======================================================================= dialogs
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeleteModeChoice {
+    Everything,
+    KeepContents,
+}
+
+struct GroupDeleteDialog {
+    name: String,
+    on_choice: Rc<dyn Fn(DeleteModeChoice, &mut Window, &mut gpui::App)>,
+    focus: FocusHandle,
+    palette: Palette,
+    owner: gpui::WeakEntity<Sidebar>,
+}
+
+impl Focusable for GroupDeleteDialog {
+    fn focus_handle(&self, _cx: &gpui::App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+impl GroupDeleteDialog {
+    fn choose(&mut self, c: DeleteModeChoice, window: &mut Window, cx: &mut Context<Self>) {
+        let f = self.on_choice.clone();
+        close_dialog(&self.owner, cx);
+        window.defer(cx, move |w, cx| f(c, w, cx));
+    }
+}
+
+impl Render for GroupDeleteDialog {
+    fn render(&mut self, _w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = palette::current(cx);
+        self.palette = p;
+        let body =
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .child(format!(
+                    "What should happen to what is inside \"{}\"?",
+                    self.name
+                ))
+                .child(div().text_color(hsla(p.text_dim)).child(
+                    "Deleting everything also removes the saved passwords of those bookmarks.",
+                ))
+                .into_any_element();
+        let footer = div()
+            .flex()
+            .gap(px(8.0))
+            .child(button(
+                "gd-cancel",
+                "Cancel",
+                ButtonKind::Secondary,
+                true,
+                &p,
+                cx.listener(|t, _e, _w, cx| close_dialog(&t.owner, cx)),
+            ))
+            .child(button(
+                "gd-keep",
+                "Keep contents (move up one level)",
+                ButtonKind::Secondary,
+                true,
+                &p,
+                cx.listener(|t, _e, w, cx| t.choose(DeleteModeChoice::KeepContents, w, cx)),
+            ))
+            .child(button(
+                "gd-all",
+                "Delete everything",
+                ButtonKind::Danger,
+                true,
+                &p,
+                cx.listener(|t, _e, w, cx| t.choose(DeleteModeChoice::Everything, w, cx)),
+            ))
+            .into_any_element();
+        div()
+            .id("group-delete-dialog")
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(|t, ev: &KeyDownEvent, w, cx| {
+                if dialog_key(ev, w, cx) == Some(ModalKey::Cancel) {
+                    close_dialog(&t.owner, cx);
+                    cx.stop_propagation();
+                }
+            }))
+            .child(modal_frame(&p, "Delete group", 520.0, body, Some(footer)))
+    }
+}
+
+struct MoveDialog {
+    title: String,
+    select: Entity<Select>,
+    on_pick: Rc<dyn Fn(Option<String>, &mut Window, &mut gpui::App)>,
+    focus: FocusHandle,
+    palette: Palette,
+    owner: gpui::WeakEntity<Sidebar>,
+}
+
+impl Focusable for MoveDialog {
+    fn focus_handle(&self, _cx: &gpui::App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+impl MoveDialog {
+    fn accept(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let chosen = self
+            .select
+            .read(cx)
+            .selected()
+            .map(str::to_string)
+            .filter(|s| !s.is_empty());
+        let f = self.on_pick.clone();
+        close_dialog(&self.owner, cx);
+        window.defer(cx, move |w, cx| f(chosen, w, cx));
+    }
+}
+
+impl Render for MoveDialog {
+    fn render(&mut self, _w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = palette::current(cx);
+        self.palette = p;
+        self.select.update(cx, |s, _| s.set_palette(p));
+        let body = div()
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .child("Move to group")
+            .child(self.select.clone())
+            .into_any_element();
+        let footer = div()
+            .flex()
+            .gap(px(8.0))
+            .child(button(
+                "mv-cancel",
+                "Cancel",
+                ButtonKind::Secondary,
+                true,
+                &p,
+                cx.listener(|t, _e, _w, cx| close_dialog(&t.owner, cx)),
+            ))
+            .child(button(
+                "mv-ok",
+                "Move",
+                ButtonKind::Primary,
+                true,
+                &p,
+                cx.listener(|t, _e, w, cx| t.accept(w, cx)),
+            ))
+            .into_any_element();
+        div()
+            .id("move-dialog")
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(|t, ev: &KeyDownEvent, w, cx| {
+                if dialog_key(ev, w, cx) == Some(ModalKey::Cancel) {
+                    close_dialog(&t.owner, cx);
+                    cx.stop_propagation();
+                }
+            }))
+            .child(modal_frame(
+                &p,
+                self.title.clone(),
+                420.0,
+                body,
+                Some(footer),
+            ))
+    }
+}
+
+/// Custom dialogs cannot be subscribed to by the root (the view is type-erased): they ask
+/// the sidebar to emit `CloseDialogOf` with their own identity, so the root closes that dialog
+/// and never another one that happens to be on top.
+fn close_dialog<V: 'static>(owner: &gpui::WeakEntity<Sidebar>, cx: &mut Context<V>) {
+    let id = cx.entity_id();
+    let _ = owner.update(cx, |_, cx| cx.emit(AppRequest::CloseDialogOf(id)));
+}
+
+// ========================================================================== tests
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nekoterm_store::bookmarks::build_tree;
+    use nekoterm_store::model::Group;
+
+    fn grp(id: &str, parent: Option<&str>, order: i64) -> Group {
+        Group {
+            id: id.into(),
+            name: format!("name-{id}"),
+            parent_id: parent.map(str::to_string),
+            color: None,
+            sort_order: order,
+            created_at: 0,
+            updated_at: 0,
+            extra: Default::default(),
+        }
+    }
+
+    fn bm(id: &str, group: Option<&str>, order: i64, used: Option<i64>) -> BookmarkSummary {
+        BookmarkSummary {
+            id: id.into(),
+            title: format!("title-{id}"),
+            group_id: group.map(str::to_string),
+            kind: "ssh".into(),
+            host: "h".into(),
+            username: "u".into(),
+            tags: vec![],
+            color: None,
+            sort_order: order,
+            last_used_at: used,
+            use_count: 0,
+        }
+    }
+
+    fn sample() -> Tree {
+        build_tree(
+            vec![
+                grp("g1", None, 0),
+                grp("g2", None, 1),
+                grp("g1a", Some("g1"), 0),
+            ],
+            vec![
+                bm("b1", Some("g1"), 0, None),
+                bm("b2", Some("g1"), 1, Some(5)),
+                bm("b3", Some("g1a"), 0, None),
+                bm("b4", None, 0, None),
+            ],
+        )
+    }
+
+    fn keys(rows: &[FlatRow]) -> Vec<&str> {
+        rows.iter().map(|r| r.key.as_str()).collect()
+    }
+
+    #[test]
+    fn nodes_and_index_cover_everything() {
+        let (nodes, index) = build_nodes(&sample());
+        assert_eq!(index.len(), 7);
+        let rows = rebuild_rows(
+            &nodes,
+            None,
+            &["g1".to_string(), "g1a".to_string()].into_iter().collect(),
+            None,
+        );
+        // Groups first, then bookmarks, depth-first.
+        assert_eq!(keys(&rows), vec!["g1", "g1a", "b3", "b1", "b2", "g2", "b4"]);
+        let collapsed = rebuild_rows(&nodes, None, &HashSet::new(), None);
+        assert_eq!(keys(&collapsed), vec!["g1", "g2", "b4"]);
+    }
+
+    #[test]
+    fn filter_shows_matches_with_their_ancestors() {
+        let (nodes, _) = build_nodes(&sample());
+        let f = filter_set(&["b3".to_string()]);
+        let rows = rebuild_rows(&nodes, None, &HashSet::new(), Some(&f));
+        assert_eq!(
+            keys(&rows),
+            vec!["g1", "g1a", "b3"],
+            "ancestors forced open, others hidden"
+        );
+        let none = rebuild_rows(&nodes, None, &HashSet::new(), Some(&filter_set(&[])));
+        assert!(none.is_empty());
+    }
+
+    #[test]
+    fn recent_section_rules() {
+        let used = vec![bm("b2", Some("g1"), 1, Some(5)), bm("b9", None, 0, None)];
+        let r = recent_node(&used);
+        assert_eq!(
+            r.as_ref().map(|n| n.children.len()),
+            Some(1),
+            "unused bookmarks are not recent"
+        );
+        assert!(recent_node(&[bm("x", None, 0, None)]).is_none());
+        assert!(show_recent(&r, false));
+        assert!(!show_recent(&r, true));
+        let (nodes, _) = build_nodes(&sample());
+        let open: HashSet<String> = [RECENT_KEY.to_string()].into_iter().collect();
+        let rows = rebuild_rows(&nodes, r.as_ref(), &open, None);
+        assert_eq!(keys(&rows)[..2], [RECENT_KEY, "recent:b2"]);
+        assert_eq!(bookmark_id_of("recent:b2"), "b2");
+        assert_eq!(bookmark_id_of("b2"), "b2");
+        assert!(is_recent_key("recent:b2") && is_recent_key(RECENT_KEY) && !is_recent_key("b2"));
+        // While searching the recent section disappears.
+        let rows = rebuild_rows(
+            &nodes,
+            r.as_ref(),
+            &open,
+            Some(&filter_set(&["b4".to_string()])),
+        );
+        assert_eq!(keys(&rows), vec!["b4"]);
+    }
+
+    #[test]
+    fn selection_survives_a_rebuild_by_key() {
+        let (nodes, _) = build_nodes(&sample());
+        let open: HashSet<String> = ["g1".to_string()].into_iter().collect();
+        let rows = rebuild_rows(&nodes, None, &open, None);
+        assert_eq!(
+            restore_selection(&rows, Some("b2")),
+            Some(rows.iter().position(|r| r.key == "b2").unwrap())
+        );
+        let collapsed = rebuild_rows(&nodes, None, &HashSet::new(), None);
+        assert_eq!(
+            restore_selection(&collapsed, Some("b2")),
+            None,
+            "hidden row is not selected"
+        );
+        assert_eq!(restore_selection(&rows, None), None);
+    }
+
+    #[test]
+    fn group_labels_are_indented_and_can_exclude_a_subtree() {
+        let t = sample();
+        let all = group_labels(&t, None);
+        assert_eq!(
+            all.iter().map(|(i, _)| i.as_str()).collect::<Vec<_>>(),
+            vec!["g1", "g1a", "g2"]
+        );
+        assert!(all[1].1.starts_with('\u{00a0}'));
+        assert!(!all[0].1.starts_with('\u{00a0}'));
+        let ex = group_labels(&t, Some("g1"));
+        assert_eq!(
+            ex.iter().map(|(i, _)| i.as_str()).collect::<Vec<_>>(),
+            vec!["g2"]
+        );
+    }
+
+    #[test]
+    fn moving_up_and_down_swaps_neighbours() {
+        let t = sample();
+        let order = sibling_order(&t, Some("g1"), false);
+        assert_eq!(order, vec!["b1", "b2"]);
+        assert_eq!(
+            move_in_order(&order, "b2", -1),
+            Some(vec!["b2".into(), "b1".into()])
+        );
+        assert_eq!(move_in_order(&order, "b1", -1), None);
+        assert_eq!(move_in_order(&order, "b2", 1), None);
+        assert_eq!(move_in_order(&order, "zz", 1), None);
+        assert_eq!(sibling_order(&t, None, true), vec!["g1", "g2"]);
+        assert_eq!(sibling_order(&t, None, false), vec!["b4"]);
+        assert_eq!(sibling_order(&t, Some("g1"), true), vec!["g1a"]);
+    }
+
+    #[test]
+    fn new_items_go_into_the_selected_group() {
+        let (_, index) = build_nodes(&sample());
+        assert_eq!(
+            new_item_group(index.get("g1"), Some("g1")),
+            Some("g1".into())
+        );
+        assert_eq!(
+            new_item_group(index.get("b3"), Some("b3")),
+            Some("g1a".into())
+        );
+        assert_eq!(new_item_group(index.get("b4"), Some("b4")), None);
+        assert_eq!(new_item_group(None, None), None);
+    }
+
+    #[test]
+    fn drop_plans() {
+        let t = sample();
+        // b4 (top level) dropped before b2 inside g1: moves and lands between b1 and b2.
+        let plan = plan_drop(
+            &t,
+            &Dragged::Bookmark("b4".into()),
+            &DropTarget {
+                parent: Some("g1".into()),
+                before: Some("b2".into()),
+            },
+            None,
+        );
+        assert_eq!(
+            plan,
+            DropPlan::Bookmark {
+                id: "b4".into(),
+                parent: Some("g1".into()),
+                order: vec!["b1".into(), "b4".into(), "b2".into()],
+                needs_move: true
+            }
+        );
+        // Reorder inside the same group: no move needed.
+        let plan = plan_drop(
+            &t,
+            &Dragged::Bookmark("b1".into()),
+            &DropTarget {
+                parent: Some("g1".into()),
+                before: None,
+            },
+            Some("g1"),
+        );
+        assert_eq!(
+            plan,
+            DropPlan::Bookmark {
+                id: "b1".into(),
+                parent: Some("g1".into()),
+                order: vec!["b2".into(), "b1".into()],
+                needs_move: false
+            }
+        );
+        // Before a group row = append for a bookmark.
+        let plan = plan_drop(
+            &t,
+            &Dragged::Bookmark("b4".into()),
+            &DropTarget {
+                parent: None,
+                before: Some("g2".into()),
+            },
+            None,
+        );
+        assert_eq!(
+            plan,
+            DropPlan::Bookmark {
+                id: "b4".into(),
+                parent: None,
+                order: vec!["b4".into()],
+                needs_move: false
+            }
+        );
+        // Groups: position among the target's groups.
+        let plan = plan_drop(
+            &t,
+            &Dragged::Group("g2".into()),
+            &DropTarget {
+                parent: None,
+                before: Some("g1".into()),
+            },
+            None,
+        );
+        assert_eq!(
+            plan,
+            DropPlan::Group {
+                id: "g2".into(),
+                parent: None,
+                position: Some(0)
+            }
+        );
+        let plan = plan_drop(
+            &t,
+            &Dragged::Group("g2".into()),
+            &DropTarget {
+                parent: Some("g1".into()),
+                before: None,
+            },
+            None,
+        );
+        assert_eq!(
+            plan,
+            DropPlan::Group {
+                id: "g2".into(),
+                parent: Some("g1".into()),
+                position: None
+            }
+        );
+    }
+
+    #[test]
+    fn pointer_to_row_and_zone() {
+        assert_eq!(row_at(100.0, 80.0, 0.0, 26.0, 10), Some((0, 20.0 / 26.0)));
+        let (ix, frac) = row_at(80.0 + 26.0 * 3.0 + 13.0, 80.0, 0.0, 26.0, 10).unwrap();
+        assert_eq!(ix, 3);
+        assert!((frac - 0.5).abs() < 1e-3);
+        // Scrolled down by 52 px (offset is negative): the same pointer is two rows further.
+        assert_eq!(row_at(100.0, 80.0, -52.0, 26.0, 10).map(|r| r.0), Some(2));
+        assert_eq!(row_at(70.0, 80.0, 0.0, 26.0, 10), None);
+        assert_eq!(row_at(80.0 + 26.0 * 10.0 + 1.0, 80.0, 0.0, 26.0, 10), None);
+        assert_eq!(zone_for(0.1, true), Zone::Before);
+        assert_eq!(zone_for(0.5, true), Zone::Inside);
+        assert_eq!(zone_for(0.9, true), Zone::After);
+        assert_eq!(zone_for(0.4, false), Zone::Before);
+        assert_eq!(zone_for(0.6, false), Zone::After);
+    }
+
+    #[test]
+    fn kinds_and_titles() {
+        assert!(kind_available("ssh") && kind_available("local"));
+        for k in ["telnet", "serial", "rdp", "vnc", "spice", "ftp", "weird"] {
+            assert!(!kind_available(k), "{k}");
+            assert_eq!(kind_glyph(k), "?", "{k}");
+        }
+        assert_eq!(kind_glyph("ssh"), "@");
+        assert_eq!(duplicate_title("web"), "web (copy)");
+    }
+
+    #[test]
+    fn five_thousand_bookmarks_in_two_hundred_groups() {
+        let groups: Vec<Group> = (0..200).map(|g| grp(&format!("g{g}"), None, g)).collect();
+        let marks: Vec<BookmarkSummary> = (0..5000)
+            .map(|i| {
+                bm(
+                    &format!("b{i}"),
+                    Some(&format!("g{}", i % 200)),
+                    i as i64,
+                    None,
+                )
+            })
+            .collect();
+        let t0 = std::time::Instant::now();
+        let tree = build_tree(groups, marks);
+        let t1 = std::time::Instant::now();
+        let (nodes, index) = build_nodes(&tree);
+        let t2 = std::time::Instant::now();
+        assert_eq!(index.len(), 5200);
+        let collapsed = rebuild_rows(&nodes, None, &HashSet::new(), None);
+        assert_eq!(collapsed.len(), 200);
+        let all: HashSet<String> = (0..200).map(|g| format!("g{g}")).collect();
+        let t3 = std::time::Instant::now();
+        let open = rebuild_rows(&nodes, None, &all, None);
+        let t4 = std::time::Instant::now();
+        assert_eq!(open.len(), 5200);
+        let hits: Vec<String> = (0..5000).step_by(7).map(|i| format!("b{i}")).collect();
+        let f = filter_set(&hits);
+        let filtered = rebuild_rows(&nodes, None, &HashSet::new(), Some(&f));
+        let t5 = std::time::Instant::now();
+        assert!(filtered.len() > hits.len());
+        eprintln!(
+            "sidebar 5000/200 (debug build): build_tree {:?}, build_nodes {:?}, flatten collapsed {:?}, flatten all open (5200 rows) {:?}, filtered flatten {:?}",
+            t1 - t0,
+            t2 - t1,
+            t3 - t2,
+            t4 - t3,
+            t5 - t4
+        );
+    }
+}

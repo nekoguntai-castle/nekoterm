@@ -1,0 +1,1630 @@
+//! The terminal view: draws the emulator's visible grid and turns keyboard,
+//! mouse, IME and clipboard input into session bytes.
+
+use crate::keys::{Mods, key_to_bytes};
+use crate::mouse::{self, Button, Kind, Report, Wheel};
+use crate::pacer::Pacer;
+use crate::runs::{BgSpan, CellView, Underline, bg_spans, text_segments};
+use crate::session::{Connected, LocalSession, SessionEnd};
+use crate::snapshot::{Snapshot, grid_point, selection_cols};
+use crate::stats;
+use crate::terminal::{EmuOptions, Terminal};
+use crate::theme::{Theme, hsla};
+use alacritty_terminal::grid::Scroll;
+use alacritty_terminal::index::{Point as GridPoint, Side};
+use alacritty_terminal::selection::{Selection, SelectionType};
+use alacritty_terminal::term::TermMode;
+use alacritty_terminal::vte::ansi::CursorShape;
+use futures::StreamExt;
+use gpui::{
+    App, Bounds, ClipboardItem, Context, ElementInputHandler, Entity, EntityInputHandler,
+    EventEmitter, FocusHandle, Focusable, Font, FontFallbacks, FontStyle, FontWeight,
+    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, ParentElement, Pixels, Point, Render, ScrollDelta, ScrollWheelEvent, ShapedLine,
+    Size, StrikethroughStyle, Styled, TextRun, UTF16Selection, UnderlineStyle, Window, canvas, div,
+    fill, outline, point, px, size,
+};
+use std::ops::Range;
+use std::sync::Arc;
+use std::time::Instant;
+use unicode_width::UnicodeWidthChar;
+
+pub(crate) const PADDING: f32 = 4.0;
+pub(crate) const FONT_SIZE: f32 = 14.0;
+/// Half a blink period: the cursor is on for this long, then off for this long.
+pub const BLINK_HALF: std::time::Duration = std::time::Duration::from_millis(530);
+/// The cursor stops blinking (and stays solid) after this long without typing or output, like
+/// VTE's `gtk-cursor-blink-timeout`. gpui 0.2.2 repaints the whole window for every frame (there
+/// is no damage region to restrict a repaint to the cursor cell), so on software rendering each
+/// blink frame costs about 50 ms of CPU; an idle focused terminal therefore stops after this
+/// long instead of spending that for ever. Typing or output starts it again.
+pub const BLINK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Has the blink timer run long enough without activity to stop?
+pub fn blink_timed_out(since_activity: std::time::Duration) -> bool {
+    since_activity >= BLINK_TIMEOUT
+}
+
+/// Everything a terminal view takes from the application settings; changed live through
+/// [`TerminalView::apply`].
+#[derive(Clone, Debug)]
+pub struct TermSettings {
+    pub font: Font,
+    pub font_size: f32,
+    pub scrollback_lines: u32,
+    pub cursor_style: nekoterm_store::settings::CursorStyle,
+    pub cursor_blink: bool,
+    pub copy_on_select: bool,
+}
+
+impl Default for TermSettings {
+    fn default() -> Self {
+        TermSettings {
+            font: gpui::font("monospace"),
+            font_size: FONT_SIZE,
+            scrollback_lines: crate::terminal::SCROLLBACK_LINES as u32,
+            cursor_style: nekoterm_store::settings::CursorStyle::Block,
+            cursor_blink: false,
+            copy_on_select: false,
+        }
+    }
+}
+
+impl TermSettings {
+    fn emu(&self) -> EmuOptions {
+        use alacritty_terminal::vte::ansi::CursorShape;
+        use nekoterm_store::settings::CursorStyle as S;
+        EmuOptions {
+            scrollback_lines: self.scrollback_lines as usize,
+            cursor_shape: match self.cursor_style {
+                S::Block => CursorShape::Block,
+                S::Beam => CursorShape::Beam,
+                S::Underline => CursorShape::Underline,
+            },
+        }
+    }
+}
+
+/// Should the cursor blink timer exist right now? Every condition must hold, so an
+/// unfocused window, a background tab, a finished session or a hidden cursor costs no wake-ups.
+pub fn blink_wanted(
+    enabled: bool,
+    focused: bool,
+    window_active: bool,
+    cursor_visible: bool,
+    ended: bool,
+) -> bool {
+    enabled && focused && window_active && cursor_visible && !ended
+}
+
+/// The on/off phase of a blinking cursor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BlinkPhase {
+    on: bool,
+}
+
+impl Default for BlinkPhase {
+    fn default() -> Self {
+        BlinkPhase { on: true }
+    }
+}
+
+impl BlinkPhase {
+    pub fn toggle(&mut self) {
+        self.on = !self.on;
+    }
+    /// Typing or output: solid again.
+    pub fn reset(&mut self) {
+        self.on = true;
+    }
+    /// Draw the cursor? Always when no timer runs (`blinking` false), else per phase.
+    pub fn visible(&self, blinking: bool) -> bool {
+        !blinking || self.on
+    }
+}
+
+/// Columns and rows of a grid filling the content area for the given cell size (pure part of
+/// [`estimate_grid_for`]).
+pub fn grid_for(cw: f32, lh: f32, content_w: f32, content_h: f32) -> (u16, u16) {
+    let pad = PADDING * 2.0;
+    let cols = ((content_w - pad) / cw.max(1.0)).floor().clamp(20.0, 500.0);
+    let rows = ((content_h - pad) / lh.max(1.0)).floor().clamp(5.0, 200.0);
+    (cols as u16, rows as u16)
+}
+
+/// Columns and rows a terminal filling `content` would have in this font and size.
+pub fn estimate_grid_for(
+    window: &Window,
+    font: &Font,
+    font_size: f32,
+    content: Size<Pixels>,
+) -> (u16, u16) {
+    let m = Metrics::measure(window, font, font_size);
+    grid_for(
+        f32::from(m.cw),
+        f32::from(m.lh),
+        f32::from(content.width),
+        f32::from(content.height),
+    )
+}
+/// Families tried in order; the first one the system has wins.
+const FONT_CANDIDATES: &[&str] = &[
+    "JetBrains Mono",
+    "DejaVu Sans Mono",
+    "Menlo",
+    "Consolas",
+    "Liberation Mono",
+    "Noto Sans Mono",
+    "Cascadia Mono",
+    "Courier New",
+];
+/// Used for glyphs the main font lacks (CJK and friends).
+const FALLBACK_FONTS: &[&str] = &[
+    "Noto Sans Mono CJK JP",
+    "Noto Sans CJK JP",
+    "Droid Sans Fallback",
+    "PingFang SC",
+    "Hiragino Sans",
+    "Microsoft YaHei",
+    "DejaVu Sans",
+];
+
+/// Pick the terminal font from what the system actually has.
+pub fn pick_font(available: &[String]) -> Font {
+    let has = |n: &str| available.iter().any(|a| a == n);
+    let family = FONT_CANDIDATES
+        .iter()
+        .find(|n| has(n))
+        .copied()
+        .unwrap_or("monospace");
+    let fallbacks: Vec<String> = FALLBACK_FONTS
+        .iter()
+        .filter(|n| has(n))
+        .map(|n| (*n).to_string())
+        .collect();
+    let mut f = gpui::font(family);
+    if !fallbacks.is_empty() {
+        f.fallbacks = Some(FontFallbacks(Arc::new(fallbacks)));
+    }
+    f
+}
+
+pub enum ViewEvent {
+    TitleChanged,
+    /// The session is over (emitted once), with the reason.
+    Ended(SessionEnd),
+}
+
+/// Size of one cell in the terminal font.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Metrics {
+    pub cw: Pixels,
+    pub lh: Pixels,
+}
+
+impl Metrics {
+    pub fn measure(window: &Window, font: &Font, font_size: f32) -> Metrics {
+        let ts = window.text_system();
+        let size = px(font_size);
+        let id = ts.resolve_font(font);
+        let cw = ts
+            .advance(id, size, 'm')
+            .map(|s| s.width)
+            .unwrap_or(size * 0.6);
+        let lh = (ts.ascent(id, size) + ts.descent(id, size).abs()).ceil();
+        Metrics { cw, lh }
+    }
+}
+
+/// Where the grid sits in the window, derived from the view's bounds and the
+/// cell metrics. It is a pure function of those two, so it cannot go stale:
+/// whenever the bounds change (paint, window resize, a hidden tab being
+/// resized) the layout is recomputed from them, never cached on its own.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GridLayout {
+    pub origin: Point<Pixels>,
+    pub cw: Pixels,
+    pub lh: Pixels,
+    pub cols: usize,
+    pub rows: usize,
+}
+
+impl GridLayout {
+    pub fn compute(bounds: Bounds<Pixels>, m: Metrics) -> GridLayout {
+        let pad = px(PADDING);
+        let cols = (f32::from(bounds.size.width - pad * 2.0) / f32::from(m.cw))
+            .floor()
+            .max(1.0) as usize;
+        let rows = (f32::from(bounds.size.height - pad * 2.0) / f32::from(m.lh))
+            .floor()
+            .max(1.0) as usize;
+        GridLayout {
+            origin: point(bounds.origin.x + pad, bounds.origin.y + pad),
+            cw: m.cw,
+            lh: m.lh,
+            cols: cols.min(usize::from(u16::MAX)),
+            rows: rows.min(usize::from(u16::MAX)),
+        }
+    }
+
+    /// The cell under a window position (clamped to the grid) and the half of
+    /// the cell the position is in.
+    pub fn cell_at(&self, pos: Point<Pixels>) -> (usize, usize, Side) {
+        let x = f32::from(pos.x - self.origin.x);
+        let y = f32::from(pos.y - self.origin.y);
+        let cw = f32::from(self.cw);
+        let col = (x / cw).floor().clamp(0.0, (self.cols.max(1) - 1) as f32) as usize;
+        let row = (y / f32::from(self.lh))
+            .floor()
+            .clamp(0.0, (self.rows.max(1) - 1) as f32) as usize;
+        let side = if (x - col as f32 * cw) < cw / 2.0 {
+            Side::Left
+        } else {
+            Side::Right
+        };
+        (col, row, side)
+    }
+
+    /// The grid point (scrollback aware) and cell side for a selection at `pos`.
+    pub fn selection_point(&self, pos: Point<Pixels>, display_offset: usize) -> (GridPoint, Side) {
+        let (col, row, side) = self.cell_at(pos);
+        (grid_point(col, row, display_offset), side)
+    }
+}
+
+/// The title to show: what the shell last set, or the tab's default after a reset.
+/// The title is text chosen by whatever runs in the terminal (OSC 0/2), so it is sanitised and
+/// capped before it can reach the tab strip, the window title or a confirmation dialog.
+pub fn resolve_title(stored: Option<String>, default: &str) -> String {
+    match stored {
+        Some(t) => crate::ui::display::title_text(&t, default),
+        None => default.to_string(),
+    }
+}
+
+/// The status line of a local tab whose shell ended without closing the tab.
+pub fn status_line(end: &SessionEnd) -> String {
+    match end {
+        SessionEnd::Exited(n) => format!(
+            "[process exited with status {}]",
+            nekoterm_core::stream::exit_status_text(*n)
+        ),
+        SessionEnd::Signaled(s) => format!("[killed by signal {s}]"),
+        other => format!("[{}]", other.describe()),
+    }
+}
+
+/// Cached shaped text of one row, valid while the row's generation is unchanged.
+#[derive(Default)]
+struct RowShape {
+    generation: u64,
+    bg: Vec<BgSpan>,
+    segs: Vec<(usize, ShapedLine)>,
+}
+
+/// Everything painting keeps between frames.
+#[derive(Default)]
+struct Frame {
+    snap: Snapshot,
+    shapes: Vec<RowShape>,
+}
+
+/// How a local tab starts its shell: builds the spawn spec for a grid size, and optionally
+/// types a startup command once the shell is up.
+#[derive(Clone)]
+pub struct LocalLaunch {
+    pub spec: Arc<dyn Fn(u16, u16) -> nekoterm_core::SpawnSpec + Send + Sync>,
+    pub post_input: Option<String>,
+}
+
+pub struct TerminalView {
+    terminal: Option<Terminal>,
+    error: Option<String>,
+    focus: FocusHandle,
+    theme: Arc<Theme>,
+    font: Font,
+    font_size: f32,
+    settings: TermSettings,
+    metrics: Option<Metrics>,
+    /// The area the grid is drawn in (window coordinates). Set by paint, and by
+    /// the window for tabs that are not shown.
+    bounds: Option<Bounds<Pixels>>,
+    frame: Frame,
+    scroll_acc: f32,
+    /// The mouse button whose press was reported to the application.
+    reported: Option<Button>,
+    /// Last cell a motion report was sent for.
+    last_cell: Option<(usize, usize)>,
+    /// IME composition (preedit) text, drawn at the cursor.
+    marked: Option<String>,
+    default_title: String,
+    pub title: String,
+    ended: Option<SessionEnd>,
+    ended_sent: bool,
+    /// A local shell that Enter can start again after it ended.
+    restartable: bool,
+    /// How to start the local shell (default shell when `None`); used again on restart.
+    local_launch: Option<LocalLaunch>,
+    _wake_task: Option<gpui::Task<()>>,
+    blink: BlinkPhase,
+    blink_task: Option<gpui::Task<()>>,
+    /// Output or typing happened: restart the blink timer at the next sync so the cursor stays solid.
+    blink_restart: bool,
+    /// The blink timer stopped after `BLINK_TIMEOUT` of inactivity; the cursor stays solid until
+    /// the next key press or output.
+    blink_expired: bool,
+    _subs: Vec<gpui::Subscription>,
+}
+
+impl EventEmitter<ViewEvent> for TerminalView {}
+
+impl Focusable for TerminalView {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+impl TerminalView {
+    fn blank(
+        settings: TermSettings,
+        theme: Arc<Theme>,
+        title: String,
+        restartable: bool,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        TerminalView {
+            font: settings.font.clone(),
+            font_size: settings.font_size,
+            settings,
+            terminal: None,
+            error: None,
+            focus: cx.focus_handle(),
+            theme,
+            metrics: None,
+            bounds: None,
+            frame: Frame::default(),
+            scroll_acc: 0.0,
+            reported: None,
+            last_cell: None,
+            marked: None,
+            default_title: title.clone(),
+            title,
+            ended: None,
+            ended_sent: false,
+            restartable,
+            _wake_task: None,
+            blink: BlinkPhase::default(),
+            blink_task: None,
+            blink_restart: false,
+            blink_expired: false,
+            local_launch: None,
+            _subs: Vec::new(),
+        }
+    }
+
+    /// A local tab started from `launch` (custom shell, arguments, directory, environment).
+    pub fn new_launch(
+        settings: TermSettings,
+        theme: Arc<Theme>,
+        title: String,
+        launch: LocalLaunch,
+        cols: u16,
+        rows: u16,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut view = Self::blank(settings, theme.clone(), title, true, cx);
+        view.local_launch = Some(launch);
+        let emu = view.settings.emu();
+        let started = view
+            .spawn_local(cols, rows)
+            .and_then(|c| Terminal::start_with(c, cols, rows, theme, emu));
+        view.install(started, cx);
+        view
+    }
+
+    fn spawn_local(&self, cols: u16, rows: u16) -> Result<Connected, String> {
+        match &self.local_launch {
+            Some(l) => {
+                let c = LocalSession::spawn_spec((l.spec)(cols, rows))?;
+                if let Some(p) = &l.post_input {
+                    c.session.write(p.as_bytes());
+                }
+                Ok(c)
+            }
+            None => LocalSession::spawn(cols, rows),
+        }
+    }
+
+    /// A view on an already connected session (SSH), started at `cols` x `rows`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_connected_with(
+        settings: TermSettings,
+        theme: Arc<Theme>,
+        title: String,
+        connected: Connected,
+        cols: u16,
+        rows: u16,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut view = Self::blank(settings, theme.clone(), title, false, cx);
+        let emu = view.settings.emu();
+        let started = Terminal::start_with(connected, cols, rows, theme, emu);
+        view.install(started, cx);
+        view
+    }
+
+    /// Change font, size, theme, scrollback, cursor and copy-on-select of a running view.
+    pub fn apply(
+        &mut self,
+        settings: &TermSettings,
+        theme: Arc<Theme>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let font_changed = settings.font != self.font || settings.font_size != self.font_size;
+        let theme_changed = *theme != *self.theme;
+        let emu_changed = settings.emu() != self.settings.emu();
+        self.font = settings.font.clone();
+        self.font_size = settings.font_size;
+        self.settings = settings.clone();
+        if theme_changed {
+            self.theme = theme.clone();
+            if let Some(t) = &self.terminal {
+                t.set_theme(theme);
+            }
+        }
+        if emu_changed && let Some(t) = &self.terminal {
+            t.set_options(settings.emu());
+        }
+        if font_changed {
+            self.metrics = None;
+            self.ensure_metrics(window);
+            self.apply_size();
+        }
+        if font_changed || theme_changed {
+            // Colours and glyph shapes are resolved when a row is snapshotted: start over.
+            self.frame = Frame::default();
+        }
+        self.blink_restart = true;
+        self.sync_blink(window, cx);
+        cx.notify();
+    }
+
+    /// Start or stop the blink timer to match [`blink_wanted`]. Called on focus and window
+    /// activation changes, on settings changes and after every paint (which knows whether
+    /// the cursor is visible).
+    fn sync_blink(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let wanted = blink_wanted(
+            self.settings.cursor_blink,
+            self.focus.is_focused(window),
+            window.is_window_active(),
+            self.frame.snap.cursor.is_some(),
+            self.ended.is_some(),
+        );
+        if !wanted {
+            // Losing focus (or the cursor) re-arms the timeout for the next time.
+            self.blink_expired = false;
+            if self.blink_task.take().is_some() {
+                self.blink.reset();
+                self.blink_restart = false;
+                cx.notify();
+            }
+            return;
+        }
+        if (self.blink_task.is_some() || self.blink_expired) && !self.blink_restart {
+            return;
+        }
+        self.blink_restart = false;
+        self.blink_expired = false;
+        self.blink.reset();
+        let started = Instant::now();
+        self.blink_task = Some(cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor().timer(BLINK_HALF).await;
+                let go = this
+                    .update_in(cx, |v, window, cx| {
+                        let still = blink_wanted(
+                            v.settings.cursor_blink,
+                            v.focus.is_focused(window),
+                            window.is_window_active(),
+                            v.frame.snap.cursor.is_some(),
+                            v.ended.is_some(),
+                        );
+                        if still && blink_timed_out(started.elapsed()) {
+                            // Idle for a while: leave the cursor solid and stop waking up.
+                            v.blink.reset();
+                            v.blink_task = None;
+                            v.blink_expired = true;
+                            cx.notify();
+                            return false;
+                        }
+                        if still {
+                            v.blink.toggle();
+                            cx.notify();
+                        } else {
+                            v.blink.reset();
+                            v.blink_task = None;
+                        }
+                        still
+                    })
+                    .unwrap_or(false);
+                if !go {
+                    break;
+                }
+            }
+        }));
+    }
+
+    fn install(
+        &mut self,
+        started: Result<(Terminal, futures::channel::mpsc::UnboundedReceiver<()>), String>,
+        cx: &mut Context<Self>,
+    ) {
+        match started {
+            Ok((terminal, mut wake_rx)) => {
+                let shared = terminal.shared.clone();
+                self.terminal = Some(terminal);
+                self._wake_task = Some(cx.spawn(async move |this, cx| {
+                    let mut pacer = Pacer::new();
+                    while wake_rx.next().await.is_some() {
+                        // A wake-up after an idle gap repaints at once; one that follows a
+                        // recent repaint (or, in a flood, a longer interval) waits it out.
+                        let wait = pacer.delay(Instant::now());
+                        if !wait.is_zero() {
+                            cx.background_executor().timer(wait).await;
+                        }
+                        pacer.painted(
+                            Instant::now(),
+                            shared.bytes.load(std::sync::atomic::Ordering::Relaxed),
+                        );
+                        if this.update(cx, |v, cx| v.on_wake(cx)).is_err() {
+                            break;
+                        }
+                    }
+                }));
+            }
+            Err(e) => self.error = Some(e),
+        }
+    }
+
+    /// A live session is attached (not ended, not failed to start).
+    pub fn is_running(&self) -> bool {
+        self.terminal.is_some() && self.ended.is_none()
+    }
+
+    pub fn terminal(&self) -> Option<&Terminal> {
+        self.terminal.as_ref()
+    }
+
+    /// Write raw bytes to the session (used by the self-test).
+    pub fn send(&self, data: &[u8]) {
+        if let Some(t) = &self.terminal {
+            t.session.write(data);
+        }
+    }
+
+    /// The grid layout, derived from the current bounds and metrics.
+    pub fn layout(&self) -> Option<GridLayout> {
+        Some(GridLayout::compute(self.bounds?, self.metrics?))
+    }
+
+    /// Measure the cell size now if it has not been done yet.
+    pub fn ensure_metrics(&mut self, window: &Window) -> Metrics {
+        let (font, size) = (&self.font, self.font_size);
+        *self
+            .metrics
+            .get_or_insert_with(|| Metrics::measure(window, font, size))
+    }
+
+    /// The area the view occupies changed (painted, or the window was resized
+    /// while the tab was hidden): recompute the layout and bring the emulator
+    /// and the session to the matching size.
+    pub fn set_bounds(&mut self, bounds: Bounds<Pixels>, window: &Window) {
+        self.ensure_metrics(window);
+        self.bounds = Some(bounds);
+        self.apply_size();
+    }
+
+    /// Resize to a content area of `size` (the window less the tab bar) without waiting for a paint.
+    pub fn set_viewport(&mut self, size: Size<Pixels>, window: &Window) {
+        let origin = self.bounds.map_or(point(px(0.0), px(0.0)), |b| b.origin);
+        self.set_bounds(Bounds::new(origin, size), window);
+    }
+
+    fn apply_size(&mut self) {
+        let Some(l) = self.layout() else { return };
+        if let Some(t) = self.terminal.as_mut() {
+            t.resize(l.cols as u16, l.rows as u16);
+        }
+    }
+
+    fn on_wake(&mut self, cx: &mut Context<Self>) {
+        let Some(t) = &self.terminal else { return };
+        use std::sync::atomic::Ordering::SeqCst;
+        // Clear before looking so a change racing with this wake-up re-arms it.
+        t.shared.notify.clear();
+        if self.blink_task.is_some() || self.blink_expired {
+            self.blink_restart = true;
+        }
+        if t.shared.title_dirty.swap(false, SeqCst) {
+            self.title = resolve_title(t.shared.title(), &self.default_title);
+            cx.emit(ViewEvent::TitleChanged);
+        }
+        if t.shared.exited.load(SeqCst) && !self.ended_sent {
+            self.ended_sent = true;
+            let end = t
+                .shared
+                .end
+                .lock()
+                .ok()
+                .and_then(|e| e.clone())
+                .unwrap_or(SessionEnd::ClosedByRemote);
+            self.ended = Some(end.clone());
+            cx.emit(ViewEvent::Ended(end));
+        }
+        cx.notify();
+    }
+
+    /// Start the shell again in this tab (local tabs whose shell ended).
+    fn restart(&mut self, cx: &mut Context<Self>) {
+        if !self.restartable {
+            return;
+        }
+        let (cols, rows) = self.terminal.as_ref().map_or((80, 24), Terminal::size);
+        self.terminal = None;
+        self._wake_task = None;
+        self.frame = Frame::default();
+        self.ended = None;
+        self.ended_sent = false;
+        self.marked = None;
+        self.title = self.default_title.clone();
+        let theme = self.theme.clone();
+        let emu = self.settings.emu();
+        let started = self
+            .spawn_local(cols, rows)
+            .and_then(|c| Terminal::start_with(c, cols, rows, theme, emu));
+        self.install(started, cx);
+        cx.emit(ViewEvent::TitleChanged);
+        cx.notify();
+    }
+
+    fn mods(ks: &gpui::Keystroke) -> Mods {
+        Mods {
+            ctrl: ks.modifiers.control,
+            alt: ks.modifiers.alt,
+            shift: ks.modifiers.shift,
+        }
+    }
+
+    fn mode(&self) -> TermMode {
+        self.terminal
+            .as_ref()
+            .map_or(TermMode::NONE, |t| *t.term.lock().mode())
+    }
+
+    fn scroll_to_bottom(&mut self, cx: &mut Context<Self>) {
+        let Some(t) = &self.terminal else { return };
+        let mut term = t.term.lock();
+        if term.grid().display_offset() != 0 {
+            term.scroll_display(Scroll::Bottom);
+            cx.notify();
+        }
+    }
+
+    /// Text the user committed (IME, dead keys): to the shell, like typing it.
+    fn commit_text(&mut self, text: &str, cx: &mut Context<Self>) {
+        if text.is_empty() || self.ended.is_some() || !crate::ui::focus::terminal_accepts_input(cx)
+        {
+            return;
+        }
+        if let Some(t) = &self.terminal {
+            t.session.write(text.as_bytes());
+        }
+        self.scroll_to_bottom(cx);
+        if let Some(t) = &self.terminal
+            && t.term.lock().selection.take().is_some()
+        {
+            cx.notify();
+        }
+    }
+
+    fn on_key_down(&mut self, ev: &KeyDownEvent, _w: &mut Window, cx: &mut Context<Self>) {
+        // Focus invariant (ui/focus.rs rule 3): a terminal never handles a key while a dialog,
+        // menu, palette or prompt owns the keyboard, whatever gpui focus says at this instant.
+        if !crate::ui::focus::terminal_accepts_input(cx) {
+            return;
+        }
+        if self.blink_task.is_some() || self.blink_expired {
+            // Solid cursor right after a key press; the next paint restarts the period.
+            self.blink.reset();
+            self.blink_restart = true;
+        }
+        let ks = &ev.keystroke;
+        let m = Self::mods(ks);
+        if ks.modifiers.platform {
+            return;
+        }
+        if self.ended.is_some() {
+            if self.restartable && ks.key == "enter" && !m.ctrl && !m.alt && !m.shift {
+                self.restart(cx);
+                cx.stop_propagation();
+            }
+            return;
+        }
+        if m.ctrl && m.shift && !m.alt {
+            match ks.key.as_str() {
+                "c" => return self.copy(cx),
+                "v" => return self.paste(cx),
+                _ => {}
+            }
+        }
+        if m.shift && !m.ctrl && !m.alt {
+            let page = match ks.key.as_str() {
+                "pageup" => Some(Scroll::PageUp),
+                "pagedown" => Some(Scroll::PageDown),
+                "insert" => return self.paste(cx),
+                _ => None,
+            };
+            if let (Some(s), Some(t)) = (page, &self.terminal) {
+                t.term.lock().scroll_display(s);
+                cx.notify();
+                return;
+            }
+        }
+        let mode = self.mode();
+        let Some(t) = &self.terminal else { return };
+        if let Some(bytes) = key_to_bytes(
+            &ks.key,
+            ks.key_char.as_deref(),
+            m,
+            mode.contains(TermMode::APP_CURSOR),
+            mode.contains(TermMode::APP_KEYPAD),
+        ) {
+            t.session.write(&bytes);
+            let mut term = t.term.lock();
+            if term.grid().display_offset() != 0 {
+                term.scroll_display(Scroll::Bottom);
+                cx.notify();
+            }
+            if term.selection.take().is_some() {
+                cx.notify();
+            }
+            cx.stop_propagation();
+        }
+    }
+
+    fn copy(&mut self, cx: &mut Context<Self>) {
+        let Some(t) = &self.terminal else { return };
+        let text = t.term.lock().selection_to_string();
+        if let Some(text) = text.filter(|s| !s.is_empty()) {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+        }
+    }
+
+    fn paste(&mut self, cx: &mut Context<Self>) {
+        let Some(t) = &self.terminal else { return };
+        let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) else {
+            return;
+        };
+        let bracketed = t.term.lock().mode().contains(TermMode::BRACKETED_PASTE);
+        t.session.write(&paste_bytes(&text, bracketed));
+        self.scroll_to_bottom(cx);
+    }
+
+    /// Send one mouse report to the application. Returns whether anything was sent.
+    fn send_report(&mut self, kind: Kind, pos: Point<Pixels>, m: &gpui::Modifiers) -> bool {
+        let (Some(l), Some(t)) = (self.layout(), &self.terminal) else {
+            return false;
+        };
+        let (col, row, _) = l.cell_at(pos);
+        let mode = *t.term.lock().mode();
+        let r = Report {
+            kind,
+            col,
+            row,
+            ctrl: m.control,
+            alt: m.alt,
+            shift: m.shift,
+        };
+        match mouse::encode(mode, r) {
+            Some(bytes) => {
+                t.session.write(&bytes);
+                self.last_cell = Some((col, row));
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn on_scroll(&mut self, ev: &ScrollWheelEvent, _w: &mut Window, cx: &mut Context<Self>) {
+        let Some(layout) = self.layout() else { return };
+        if self.terminal.is_none() {
+            return;
+        }
+        let lines = match ev.delta {
+            ScrollDelta::Lines(p) => p.y * 3.0,
+            ScrollDelta::Pixels(p) => f32::from(p.y) / f32::from(layout.lh),
+        };
+        self.scroll_acc += lines;
+        let n = self.scroll_acc.trunc();
+        self.scroll_acc -= n;
+        if n == 0.0 {
+            return;
+        }
+        let count = n.abs() as usize;
+        let up = n > 0.0;
+        let mode = self.mode();
+        match mouse::wheel_action(mode, ev.modifiers.shift) {
+            Wheel::Report => {
+                let kind = if up { Kind::WheelUp } else { Kind::WheelDown };
+                for _ in 0..count {
+                    self.send_report(kind, ev.position, &ev.modifiers);
+                }
+            }
+            Wheel::Arrows { app_cursor } => {
+                if let Some(t) = &self.terminal {
+                    let seq = mouse::wheel_arrow(up, app_cursor);
+                    for _ in 0..count {
+                        t.session.write(seq);
+                    }
+                }
+            }
+            Wheel::Scrollback => {
+                if let Some(t) = &self.terminal {
+                    t.term.lock().scroll_display(Scroll::Delta(n as i32));
+                    cx.notify();
+                }
+            }
+        }
+    }
+
+    fn report_button(b: MouseButton) -> Option<Button> {
+        match b {
+            MouseButton::Left => Some(Button::Left),
+            MouseButton::Middle => Some(Button::Middle),
+            MouseButton::Right => Some(Button::Right),
+            _ => None,
+        }
+    }
+
+    fn on_mouse_down(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if !crate::ui::focus::terminal_accepts_click(cx) {
+            return;
+        }
+        // A click on the terminal: the user's own, within-layer focus move (ui/focus.rs rule 2).
+        window.focus(&self.focus);
+        let mode = self.mode();
+        if mouse::reporting(mode, ev.modifiers.shift) {
+            if let Some(b) = Self::report_button(ev.button)
+                && self.send_report(Kind::Press(b), ev.position, &ev.modifiers)
+            {
+                self.reported = Some(b);
+            }
+            return;
+        }
+        if ev.button != MouseButton::Left {
+            return;
+        }
+        let (Some(l), Some(t)) = (self.layout(), &self.terminal) else {
+            return;
+        };
+        let ty = match ev.click_count {
+            1 => SelectionType::Simple,
+            2 => SelectionType::Semantic,
+            _ => SelectionType::Lines,
+        };
+        let mut term = t.term.lock();
+        let (p, side) = l.selection_point(ev.position, term.grid().display_offset());
+        term.selection = Some(Selection::new(ty, p, side));
+        cx.notify();
+    }
+
+    fn on_mouse_move(&mut self, ev: &MouseMoveEvent, _w: &mut Window, cx: &mut Context<Self>) {
+        let mode = self.mode();
+        if mouse::reporting(mode, ev.modifiers.shift) {
+            let Some(l) = self.layout() else { return };
+            let (col, row, _) = l.cell_at(ev.position);
+            if self.last_cell == Some((col, row)) {
+                return;
+            }
+            let kind = match ev.pressed_button.and_then(Self::report_button) {
+                // A drag is only reported for a button whose press the application saw.
+                Some(b) if self.reported == Some(b) => Kind::Drag(b),
+                Some(_) => return,
+                None => Kind::Move,
+            };
+            self.send_report(kind, ev.position, &ev.modifiers);
+            return;
+        }
+        if ev.pressed_button != Some(MouseButton::Left) {
+            return;
+        }
+        let (Some(l), Some(t)) = (self.layout(), &self.terminal) else {
+            return;
+        };
+        let mut term = t.term.lock();
+        let (p, side) = l.selection_point(ev.position, term.grid().display_offset());
+        if let Some(sel) = term.selection.as_mut() {
+            sel.update(p, side);
+            cx.notify();
+        }
+    }
+
+    fn on_mouse_up(&mut self, ev: &MouseUpEvent, _w: &mut Window, cx: &mut Context<Self>) {
+        // Release goes to the application whenever it saw the press, even if Shift changed since.
+        if let Some(b) = Self::report_button(ev.button)
+            && self.reported == Some(b)
+        {
+            self.reported = None;
+            self.send_report(Kind::Release(b), ev.position, &ev.modifiers);
+            return;
+        }
+        if ev.button != MouseButton::Left {
+            return;
+        }
+        let Some(t) = &self.terminal else { return };
+        let mut term = t.term.lock();
+        if term.selection.as_ref().is_some_and(|s| s.is_empty()) {
+            term.selection = None;
+            cx.notify();
+            return;
+        }
+        let copy = self.settings.copy_on_select && term.selection.is_some();
+        drop(term);
+        if copy {
+            self.copy(cx);
+        }
+    }
+}
+
+/// Bytes to send for pasted text. Bracketed paste strips ESC so the pasted
+/// text cannot terminate the bracket early; plain paste converts newlines to CR.
+pub fn paste_bytes(text: &str, bracketed: bool) -> Vec<u8> {
+    if bracketed {
+        let mut v = b"\x1b[200~".to_vec();
+        v.extend(text.replace('\x1b', "").as_bytes());
+        v.extend(b"\x1b[201~");
+        v
+    } else {
+        text.replace("\r\n", "\r").replace('\n', "\r").into_bytes()
+    }
+}
+
+/// Length of a UTF-16 string in code units, for the IME ranges the platform speaks in.
+fn utf16_len(s: &str) -> usize {
+    s.encode_utf16().count()
+}
+
+/// Terminal columns a piece of text covers.
+pub fn display_cols(s: &str) -> usize {
+    s.chars().map(|c| c.width().unwrap_or(0)).sum()
+}
+
+/// IME support. The terminal has no editable document: the only text it knows
+/// is the composition (preedit) the input method is building, which is drawn
+/// at the cursor and sent to the shell once committed.
+impl EntityInputHandler for TerminalView {
+    fn text_for_range(
+        &mut self,
+        range: Range<usize>,
+        adjusted_range: &mut Option<Range<usize>>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<String> {
+        let marked = self.marked.as_deref().unwrap_or("");
+        let units: Vec<u16> = marked.encode_utf16().collect();
+        let end = range.end.min(units.len());
+        let start = range.start.min(end);
+        *adjusted_range = Some(start..end);
+        Some(String::from_utf16_lossy(&units[start..end]))
+    }
+
+    fn selected_text_range(
+        &mut self,
+        _ignore_disabled_input: bool,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
+        let end = self.marked.as_deref().map_or(0, utf16_len);
+        Some(UTF16Selection {
+            range: end..end,
+            reversed: false,
+        })
+    }
+
+    fn marked_text_range(
+        &self,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Range<usize>> {
+        self.marked.as_deref().map(|m| 0..utf16_len(m))
+    }
+
+    fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        // The platform accepts the composition as typed.
+        if let Some(m) = self.marked.take() {
+            self.commit_text(&m, cx);
+        }
+        cx.notify();
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        _range: Option<Range<usize>>,
+        text: &str,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.marked = None;
+        self.commit_text(text, cx);
+        cx.notify();
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        _range: Option<Range<usize>>,
+        new_text: &str,
+        _new_selected_range: Option<Range<usize>>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.marked = (!new_text.is_empty() && crate::ui::focus::terminal_accepts_input(cx))
+            .then(|| new_text.to_string());
+        cx.notify();
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        _range_utf16: Range<usize>,
+        _element_bounds: Bounds<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
+        // The candidate window goes under the cursor cell.
+        let l = self.layout()?;
+        let c = self.frame.snap.cursor?;
+        Some(Bounds::new(
+            point(
+                l.origin.x + l.cw * c.col as f32,
+                l.origin.y + l.lh * c.row as f32,
+            ),
+            size(l.cw * c.cols as f32, l.lh),
+        ))
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        _point: Point<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<usize> {
+        None
+    }
+}
+
+impl Render for TerminalView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self._subs.is_empty() {
+            let focus = self.focus.clone();
+            self._subs
+                .push(cx.on_focus_in(&focus, window, |v, window, cx| v.sync_blink(window, cx)));
+            self._subs.push(
+                cx.on_focus_out(&focus, window, |v, _e, window, cx| v.sync_blink(window, cx)),
+            );
+            self._subs.push(
+                cx.observe_window_activation(window, |v, window, cx| v.sync_blink(window, cx)),
+            );
+        }
+        let bg = hsla(self.theme.background);
+        if let Some(err) = &self.error {
+            return div()
+                .id("terminal-error")
+                .size_full()
+                .bg(bg)
+                .p_4()
+                .text_color(hsla(self.theme.ansi[9]))
+                .track_focus(&self.focus)
+                .child(format!("Failed to start terminal session: {err}"))
+                .into_any_element();
+        }
+        let entity = cx.entity();
+        let prepaint_entity = entity.clone();
+        let banner = self.ended.as_ref().filter(|_| self.restartable).map(|end| {
+            let color = if end.is_clean() {
+                self.theme.tab_text_dim
+            } else {
+                self.theme.ansi[11]
+            };
+            let msg = format!(
+                "{}  Press Enter to restart, Ctrl+Shift+W to close the tab.",
+                status_line(end)
+            );
+            crate::banner::end_banner_sized(
+                &self.theme,
+                self.font.family.clone(),
+                self.font_size,
+                msg,
+                color,
+            )
+        });
+        let mut root = div()
+            .id("terminal")
+            .relative()
+            .size_full()
+            .bg(bg)
+            .track_focus(&self.focus)
+            .key_context("Terminal")
+            .on_key_down(cx.listener(Self::on_key_down))
+            .on_scroll_wheel(cx.listener(Self::on_scroll))
+            .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
+            .on_mouse_down(MouseButton::Middle, cx.listener(Self::on_mouse_down))
+            .on_mouse_down(MouseButton::Right, cx.listener(Self::on_mouse_down))
+            .on_mouse_move(cx.listener(Self::on_mouse_move))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
+            .on_mouse_up(MouseButton::Middle, cx.listener(Self::on_mouse_up))
+            .on_mouse_up(MouseButton::Right, cx.listener(Self::on_mouse_up))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
+            .on_mouse_up_out(MouseButton::Middle, cx.listener(Self::on_mouse_up))
+            .on_mouse_up_out(MouseButton::Right, cx.listener(Self::on_mouse_up))
+            .child(
+                canvas(
+                    move |bounds, window, cx| {
+                        // The layout follows the real size of the element before anything is drawn.
+                        prepaint_entity.update(cx, |v, _| v.set_bounds(bounds, window));
+                    },
+                    move |bounds, _, window, cx| paint_grid(&entity, bounds, window, cx),
+                )
+                .size_full(),
+            );
+        if let Some(b) = banner {
+            root = root.child(b);
+        }
+        root.into_any_element()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Painting
+// ---------------------------------------------------------------------------
+
+/// Shape the text of one row (and its background spans) for painting.
+fn shape_row(
+    ts: &gpui::WindowTextSystem,
+    font: &Font,
+    font_size: f32,
+    theme: &Theme,
+    cw: Pixels,
+    row: &crate::snapshot::RowView,
+) -> RowShape {
+    let font_size = px(font_size);
+    let mut segs = Vec::new();
+    for seg in text_segments(&row.cells, &row.zw) {
+        let mut f = font.clone();
+        if seg.style.bold {
+            f.weight = FontWeight::BOLD;
+        }
+        if seg.style.italic {
+            f.style = FontStyle::Italic;
+        }
+        let color = hsla(seg.style.fg);
+        let underline = (seg.style.underline != Underline::None).then(|| UnderlineStyle {
+            thickness: px(1.0),
+            color: Some(seg.style.underline_color.map_or(color, hsla)),
+            wavy: seg.style.underline == Underline::Curly,
+        });
+        let strikethrough = seg.style.strike.then(|| StrikethroughStyle {
+            thickness: px(1.0),
+            color: Some(color),
+        });
+        let run = TextRun {
+            len: seg.text.len(),
+            font: f,
+            color,
+            background_color: None,
+            underline,
+            strikethrough,
+        };
+        let force = (!seg.natural).then(|| cw * f32::from(seg.glyph_cols));
+        segs.push((
+            seg.col,
+            ts.shape_line(seg.text.into(), font_size, &[run], force),
+        ));
+    }
+    RowShape {
+        generation: row.generation,
+        bg: bg_spans(&row.cells, theme.background),
+        segs,
+    }
+}
+
+fn cell_text(c: &CellView, pool: &[char]) -> String {
+    let mut s = String::new();
+    s.push(c.ch);
+    s.extend(c.zerowidth(pool));
+    s
+}
+
+fn paint_grid(
+    view: &Entity<TerminalView>,
+    bounds: Bounds<Pixels>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    stats::note_paint();
+    let (font, font_size, theme, focus, term, layout, marked, mut frame, blinking, blink_on) = view
+        .update(cx, |v, _| {
+            (
+                v.font.clone(),
+                v.font_size,
+                v.theme.clone(),
+                v.focus.clone(),
+                v.terminal.as_ref().map(|t| t.term.clone()),
+                v.layout(),
+                v.marked.clone(),
+                std::mem::take(&mut v.frame),
+                v.blink_task.is_some(),
+                v.blink.visible(true),
+            )
+        });
+    window.paint_quad(fill(bounds, hsla(theme.background)));
+    let (Some(term), Some(layout)) = (term, layout) else {
+        view.update(cx, |v, _| v.frame = frame);
+        return;
+    };
+    let focused = focus.is_focused(window);
+    if crate::ui::focus::terminal_accepts_input(cx) {
+        window.handle_input(&focus, ElementInputHandler::new(bounds, view.clone()), cx);
+    }
+
+    // Copy what changed out of the emulator, then draw without the lock.
+    {
+        let mut t = term.lock();
+        let (cols, rows) = {
+            use alacritty_terminal::grid::Dimensions;
+            (t.columns(), t.screen_lines())
+        };
+        frame.snap.update(&mut t, &theme, cols, rows);
+    }
+    let ts = window.text_system().clone();
+    let (cw, lh, origin) = (layout.cw, layout.lh, layout.origin);
+    frame
+        .shapes
+        .resize_with(frame.snap.rows.len(), RowShape::default);
+    for (row, shape) in frame.snap.rows.iter().zip(frame.shapes.iter_mut()) {
+        if shape.generation != row.generation {
+            *shape = shape_row(&ts, &font, font_size, &theme, cw, row);
+        }
+    }
+
+    for (r, (row, shape)) in frame.snap.rows.iter().zip(&frame.shapes).enumerate() {
+        let y = origin.y + lh * r as f32;
+        for span in &shape.bg {
+            let b = Bounds::new(
+                point(origin.x + cw * span.col as f32, y),
+                size(cw * span.cols as f32, lh),
+            );
+            window.paint_quad(fill(b, hsla(span.color)));
+        }
+        if let Some(sel) = &frame.snap.selection
+            && let Some(cols) = selection_cols(sel, r, frame.snap.display_offset, &row.cells)
+        {
+            let b = Bounds::new(
+                point(origin.x + cw * *cols.start() as f32, y),
+                size(cw * (cols.end() - cols.start() + 1) as f32, lh),
+            );
+            window.paint_quad(fill(b, hsla(theme.selection)));
+        }
+        for (col, line) in &shape.segs {
+            let _ = line.paint(point(origin.x + cw * *col as f32, y), lh, window, cx);
+        }
+    }
+
+    let cursor_shown = !blinking || blink_on;
+    if let Some(c) = frame.snap.cursor.filter(|_| cursor_shown) {
+        let x = origin.x + cw * c.col as f32;
+        let y = origin.y + lh * c.row as f32;
+        let full = Bounds::new(point(x, y), size(cw * c.cols as f32, lh));
+        let color = hsla(theme.cursor);
+        match (c.shape, focused) {
+            (CursorShape::Block, true) => {
+                // The whole cell, including the spacer of a wide character, then the glyph in the background colour.
+                window.paint_quad(fill(full, color));
+                if let Some(row) = frame.snap.rows.get(c.row)
+                    && let Some(cell) = row.cells.get(c.col)
+                    && !(cell.ch == ' ' && cell.zw_len == 0)
+                {
+                    let mut f = font.clone();
+                    if cell.style.bold {
+                        f.weight = FontWeight::BOLD;
+                    }
+                    if cell.style.italic {
+                        f.style = FontStyle::Italic;
+                    }
+                    let text = cell_text(cell, &row.zw);
+                    let run = TextRun {
+                        len: text.len(),
+                        font: f,
+                        color: hsla(theme.cursor_text.unwrap_or(theme.background)),
+                        background_color: None,
+                        underline: None,
+                        strikethrough: None,
+                    };
+                    let force = (cell.zw_len == 0).then(|| cw * f32::from(cell.width.max(1)));
+                    let line = ts.shape_line(text.into(), px(font_size), &[run], force);
+                    let _ = line.paint(point(x, y), lh, window, cx);
+                }
+            }
+            (CursorShape::Block | CursorShape::HollowBlock, false)
+            | (CursorShape::HollowBlock, true) => {
+                window.paint_quad(outline(full, color, gpui::BorderStyle::default()));
+            }
+            (CursorShape::Underline, _) => {
+                let b = Bounds::new(
+                    point(x, y + lh - px(2.0)),
+                    size(cw * c.cols as f32, px(2.0)),
+                );
+                window.paint_quad(fill(b, color));
+            }
+            (CursorShape::Beam, _) => {
+                window.paint_quad(fill(Bounds::new(point(x, y), size(px(2.0), lh)), color));
+            }
+            _ => {}
+        }
+
+        // IME composition, drawn over the cursor cell onwards.
+        if let Some(text) = marked.as_deref().filter(|m| !m.is_empty()) {
+            let width = display_cols(text).max(1);
+            let start = c.col.min(layout.cols.saturating_sub(width));
+            let px_x = origin.x + cw * start as f32;
+            let area = Bounds::new(point(px_x, y), size(cw * width as f32, lh));
+            window.paint_quad(fill(area, hsla(theme.selection)));
+            let fg = hsla(theme.foreground);
+            let run = TextRun {
+                len: text.len(),
+                font: font.clone(),
+                color: fg,
+                background_color: None,
+                underline: Some(UnderlineStyle {
+                    thickness: px(1.0),
+                    color: Some(fg),
+                    wavy: false,
+                }),
+                strikethrough: None,
+            };
+            let force = (width == text.chars().count()).then_some(cw);
+            let line = ts.shape_line(text.to_string().into(), px(font_size), &[run], force);
+            let _ = line.paint(point(px_x, y), lh, window, cx);
+        }
+    }
+    view.update(cx, |v, cx| {
+        v.frame = frame;
+        // The frame knows whether the cursor is visible now: start or stop the blink timer.
+        v.sync_blink(window, cx);
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn metrics() -> Metrics {
+        Metrics {
+            cw: px(8.0),
+            lh: px(16.0),
+        }
+    }
+
+    fn layout(w: f32, h: f32) -> GridLayout {
+        GridLayout::compute(
+            Bounds::new(point(px(10.0), px(30.0)), size(px(w), px(h))),
+            metrics(),
+        )
+    }
+
+    #[test]
+    fn bracketed_paste_wraps_and_strips_escape() {
+        assert_eq!(
+            paste_bytes("a\x1b[201~b", true),
+            b"\x1b[200~a[201~b\x1b[201~"
+        );
+    }
+
+    #[test]
+    fn plain_paste_uses_cr() {
+        assert_eq!(paste_bytes("a\nb\r\nc", false), b"a\rb\rc");
+    }
+
+    #[test]
+    fn font_pick_prefers_first_available() {
+        let f = pick_font(&["Liberation Mono".into(), "DejaVu Sans Mono".into()]);
+        assert_eq!(f.family.as_ref(), "DejaVu Sans Mono");
+        let f = pick_font(&[]);
+        assert_eq!(f.family.as_ref(), "monospace");
+        let f = pick_font(&["Courier New".into(), "Cascadia Mono".into()]);
+        assert_eq!(
+            f.family.as_ref(),
+            "Cascadia Mono",
+            "Cascadia Mono comes before Courier New"
+        );
+    }
+
+    #[test]
+    fn layout_is_a_function_of_bounds_and_metrics() {
+        // 804 x 424 with 4 px padding each side: 796 / 8 = 99 columns, 416 / 16 = 26 rows.
+        let l = layout(804.0, 424.0);
+        assert_eq!((l.cols, l.rows), (99, 26));
+        assert_eq!((l.origin.x, l.origin.y), (px(14.0), px(34.0)));
+        // A different size gives a different layout from the same inputs: nothing is remembered.
+        let smaller = layout(404.0, 224.0);
+        assert_eq!((smaller.cols, smaller.rows), (49, 13));
+        assert_eq!(layout(804.0, 424.0), l);
+        // Degenerate sizes still give a usable grid.
+        let tiny = layout(1.0, 1.0);
+        assert_eq!((tiny.cols, tiny.rows), (1, 1));
+    }
+
+    #[test]
+    fn positions_map_to_cells_and_halves() {
+        let l = layout(804.0, 424.0);
+        // origin is (14, 34); cell (3, 2) starts at (14 + 24, 34 + 32) = (38, 66).
+        assert_eq!(
+            l.cell_at(point(px(38.0 + 1.0), px(66.0 + 1.0))),
+            (3, 2, Side::Left)
+        );
+        assert_eq!(
+            l.cell_at(point(px(38.0 + 5.0), px(66.0 + 15.0))),
+            (3, 2, Side::Right)
+        );
+        // Outside the grid clamps to the nearest cell.
+        assert_eq!(l.cell_at(point(px(-50.0), px(-50.0))).0, 0);
+        assert_eq!(l.cell_at(point(px(-50.0), px(-50.0))).1, 0);
+        assert_eq!(
+            (
+                l.cell_at(point(px(9999.0), px(9999.0))).0,
+                l.cell_at(point(px(9999.0), px(9999.0))).1
+            ),
+            (98, 25)
+        );
+    }
+
+    #[test]
+    fn selection_points_follow_the_scrollback_offset() {
+        let l = layout(804.0, 424.0);
+        let pos = point(px(38.0 + 1.0), px(66.0 + 1.0)); // cell (3, 2)
+        let (p, _) = l.selection_point(pos, 0);
+        assert_eq!((p.line.0, p.column.0), (2, 3));
+        // Scrolled back 10 lines: the same screen cell is 10 lines up in the grid.
+        let (p, _) = l.selection_point(pos, 10);
+        assert_eq!((p.line.0, p.column.0), (-8, 3));
+    }
+
+    #[test]
+    fn a_title_reset_goes_back_to_the_default() {
+        assert_eq!(resolve_title(Some("vim".into()), "bash"), "vim");
+        assert_eq!(resolve_title(None, "bash"), "bash");
+        // An OSC title is untrusted: no control or bidi characters, one line, capped.
+        assert_eq!(
+            resolve_title(Some("a\u{202e}b\nc\x1b".into()), "bash"),
+            "ab c"
+        );
+        assert_eq!(resolve_title(Some("\u{202e}\n".into()), "bash"), "bash");
+        assert_eq!(
+            resolve_title(Some("x".repeat(10_000)), "bash")
+                .chars()
+                .count(),
+            crate::ui::display::TITLE_MAX
+        );
+    }
+
+    #[test]
+    fn status_lines_name_the_status_or_the_signal() {
+        assert_eq!(
+            status_line(&SessionEnd::Exited(127)),
+            "[process exited with status 127]"
+        );
+        assert_eq!(
+            status_line(&SessionEnd::Exited(-1)),
+            "[process exited with status -1]"
+        );
+        assert_eq!(
+            status_line(&SessionEnd::Exited(-2146232797)),
+            "[process exited with status -2146232797 (0x80131623, .NET fail-fast)]"
+        );
+        assert_eq!(
+            status_line(&SessionEnd::Signaled("SEGV".into())),
+            "[killed by signal SEGV]"
+        );
+    }
+
+    #[test]
+    fn blink_stops_after_the_idle_timeout() {
+        assert!(!blink_timed_out(std::time::Duration::from_secs(9)));
+        assert!(blink_timed_out(BLINK_TIMEOUT));
+        assert!(blink_timed_out(std::time::Duration::from_secs(3600)));
+    }
+
+    #[test]
+    fn blink_needs_every_condition() {
+        assert!(blink_wanted(true, true, true, true, false));
+        assert!(!blink_wanted(false, true, true, true, false), "setting off");
+        assert!(
+            !blink_wanted(true, false, true, true, false),
+            "view not focused"
+        );
+        assert!(
+            !blink_wanted(true, true, false, true, false),
+            "window inactive"
+        );
+        assert!(
+            !blink_wanted(true, true, true, false, false),
+            "cursor hidden"
+        );
+        assert!(!blink_wanted(true, true, true, true, true), "session ended");
+    }
+
+    #[test]
+    fn blink_phase_toggles_and_resets() {
+        let mut p = BlinkPhase::default();
+        assert!(p.visible(true));
+        p.toggle();
+        assert!(!p.visible(true));
+        assert!(
+            p.visible(false),
+            "without a timer the cursor is always drawn"
+        );
+        p.reset();
+        assert!(p.visible(true));
+    }
+
+    #[test]
+    fn grid_estimate_follows_size_and_clamps() {
+        // 804 x 424 content, 4 px padding: 796 / 8 = 99, 416 / 16 = 26.
+        assert_eq!(grid_for(8.0, 16.0, 804.0, 424.0), (99, 26));
+        // A larger cell gives a smaller grid.
+        assert_eq!(grid_for(16.0, 32.0, 804.0, 424.0), (49, 13));
+        assert_eq!(grid_for(8.0, 16.0, 10.0, 10.0), (20, 5));
+        assert_eq!(grid_for(1.0, 1.0, 9999.0, 9999.0), (500, 200));
+        assert_eq!(
+            grid_for(0.0, 0.0, 100.0, 100.0),
+            (92, 92),
+            "zero cell size does not divide by zero"
+        );
+    }
+
+    #[test]
+    fn settings_map_to_emulator_options() {
+        use alacritty_terminal::vte::ansi::CursorShape;
+        use nekoterm_store::settings::CursorStyle as S;
+        let mut s = TermSettings::default();
+        assert_eq!(s.emu().cursor_shape, CursorShape::Block);
+        s.cursor_style = S::Beam;
+        s.scrollback_lines = 123;
+        assert_eq!(
+            s.emu(),
+            EmuOptions {
+                scrollback_lines: 123,
+                cursor_shape: CursorShape::Beam
+            }
+        );
+        s.cursor_style = S::Underline;
+        assert_eq!(s.emu().cursor_shape, CursorShape::Underline);
+        // The scrollback is capped.
+        assert_eq!(
+            EmuOptions {
+                scrollback_lines: usize::MAX,
+                cursor_shape: CursorShape::Block
+            }
+            .config()
+            .scrolling_history,
+            1_000_000
+        );
+    }
+
+    #[test]
+    fn composition_width_counts_columns() {
+        assert_eq!(display_cols("abc"), 3);
+        assert_eq!(display_cols("\u{65e5}\u{672c}"), 4);
+        assert_eq!(display_cols("e\u{301}"), 1);
+        assert_eq!(utf16_len("a\u{1f600}"), 3);
+    }
+}

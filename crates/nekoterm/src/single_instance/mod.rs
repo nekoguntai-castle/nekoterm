@@ -1,0 +1,552 @@
+//! One running NekoTerm per profile.
+//!
+//! A profile is a data folder (`NEKOTERM_DATA_DIR`, or the platform default). Two processes on
+//! one profile would write the same database and the same vault, and the second one's idea of
+//! "the vault is locked" would not be the first one's, which breaks the lock and binding
+//! invariants (`nekoterm-store/src/lease.rs`, `binding.rs`). So:
+//!
+//! * the first launch takes an exclusive lock on `<data dir>/nekoterm.lock` (held for the life of
+//!   the process, released by the OS when it dies, so a crash never leaves a stale lock) and
+//!   listens for hand-over requests;
+//! * a later launch for the same profile does not open the database: it connects to the running
+//!   instance, hands over what it was asked to do (raise the window; open the `ssh` tab named on
+//!   its command line) and exits with status 0;
+//! * if the running instance cannot be reached (it is starting up for more than a few seconds,
+//!   or it could not listen), the later launch refuses with a message and status 1. It never
+//!   falls through to opening the database.
+//!
+//! A launch that cannot take the lock at all (the data folder cannot be created: the profile is
+//! unusable anyway and the app shows its error screen) proceeds without the guard.
+//!
+//! The hand-over channel is one backend module per OS: `unix.rs` (a Unix domain socket, mode
+//! 0600, in the data folder or, when the path would be too long for a socket, in the runtime
+//! directory) and `windows.rs` (a loopback TCP port with a random token in a file only the user
+//! can read; compiled for Windows, not run: see `docs/windows-arm64.md`). The request is one JSON line, the
+//! answer is `ok` or a sentence.
+
+use crate::ssh_view::SshArgs;
+use futures::channel::mpsc;
+use serde::{Deserialize, Serialize};
+use std::fs::{File, TryLockError};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+#[cfg(unix)]
+mod unix;
+#[cfg(unix)]
+use unix as backend;
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+use windows as backend;
+
+/// What a later launch asks the running instance to do.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Request {
+    /// `nekoterm ssh ...` tabs to open.
+    pub ssh: Vec<SshReq>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SshReq {
+    pub target: String,
+    pub port: Option<u16>,
+    pub user: Option<String>,
+    pub identity_files: Vec<PathBuf>,
+}
+
+impl From<&SshArgs> for SshReq {
+    fn from(a: &SshArgs) -> SshReq {
+        SshReq {
+            target: a.target.clone(),
+            port: a.port,
+            user: a.user.clone(),
+            identity_files: a.identity_files.clone(),
+        }
+    }
+}
+
+impl From<SshReq> for SshArgs {
+    fn from(a: SshReq) -> SshArgs {
+        SshArgs {
+            target: a.target,
+            port: a.port,
+            user: a.user,
+            identity_files: a.identity_files,
+        }
+    }
+}
+
+/// The wire form: a version, the token the listener published, and the request.
+#[derive(Serialize, Deserialize)]
+struct Wire {
+    v: u32,
+    token: String,
+    request: Request,
+}
+
+const WIRE_VERSION: u32 = 1;
+const MAX_LINE: u64 = 64 * 1024;
+/// How long a later launch keeps trying to reach a first instance that holds the lock but is not
+/// listening yet (it is still starting).
+const HANDOVER_WAIT: Duration = Duration::from_secs(4);
+const IO_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// At most this many `ssh` targets are opened for one hand-over request; the rest are refused
+/// (and the later launch is told). A script or a bad command line cannot open hundreds of tabs.
+pub const MAX_TARGETS_PER_REQUEST: usize = 8;
+
+/// The listener thread of a running instance and what it needs to be stopped.
+struct Server {
+    stop: Arc<AtomicBool>,
+    thread: std::thread::JoinHandle<()>,
+    data_dir: PathBuf,
+}
+
+/// Held by the running instance for its whole life. Dropping it stops the listener thread, removes
+/// the socket (or the hand-over file) and then releases the profile lock.
+pub struct Guard {
+    /// Requests from later launches, for the UI to act on.
+    pub requests: Option<mpsc::UnboundedReceiver<Request>>,
+    server: Option<Server>,
+    /// Declared last: released after the listener is gone.
+    _lock: File,
+}
+
+impl Drop for Guard {
+    fn drop(&mut self) {
+        let Some(server) = self.server.take() else {
+            return;
+        };
+        server.stop.store(true, Ordering::SeqCst);
+        // `accept` blocks: a connection of our own wakes it, it sees the flag and returns. If the
+        // wake-up cannot be made, the thread is left to end with the process rather than waited for.
+        if backend::wake(&server.data_dir).is_ok() {
+            let _ = server.thread.join();
+        }
+    }
+}
+
+pub enum Outcome {
+    /// This process is the instance of the profile.
+    Primary(Guard),
+    /// Another instance has the profile and has taken the request (with a note when part of it
+    /// was refused).
+    HandedOver(Option<String>),
+    /// Another instance has the profile and could not be reached.
+    Refused(String),
+    /// No lock could be taken (the folder is unusable); go on without the guard.
+    Unguarded(String),
+}
+
+/// Open the lock file with close-on-exec set (the standard library does it: a program started by
+/// this process never inherits the lock; see the note on `the_lock_is_released_when_the_instance_ends`
+/// for the short window between a `fork` and its `exec`).
+fn open_lock(path: &Path) -> std::io::Result<File> {
+    std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+}
+
+/// Take the profile or hand over to the instance that has it.
+pub fn acquire(data_dir: &Path, request: &Request) -> Outcome {
+    if let Err(e) = std::fs::create_dir_all(data_dir) {
+        return Outcome::Unguarded(format!("cannot create {}: {e}", data_dir.display()));
+    }
+    let lock_path = data_dir.join("nekoterm.lock");
+    let file = match open_lock(&lock_path) {
+        Ok(f) => f,
+        Err(e) => return Outcome::Unguarded(format!("cannot open {}: {e}", lock_path.display())),
+    };
+    match file.try_lock() {
+        Ok(()) => take(data_dir, file),
+        Err(TryLockError::WouldBlock) => hand_over(data_dir, request, file),
+        Err(TryLockError::Error(e)) => {
+            Outcome::Unguarded(format!("cannot lock {}: {e}", lock_path.display()))
+        }
+    }
+}
+
+/// The lock is ours: write the pid and start listening.
+fn take(data_dir: &Path, file: File) -> Outcome {
+    let _ = file.set_len(0);
+    let mut f = &file;
+    let _ = writeln!(f, "{}", std::process::id());
+    Outcome::Primary(become_primary(data_dir, file))
+}
+
+fn become_primary(data_dir: &Path, lock: File) -> Guard {
+    let (tx, rx) = mpsc::unbounded();
+    match backend::listen(data_dir) {
+        Ok((listener, token)) => {
+            let stop = Arc::new(AtomicBool::new(false));
+            let flag = stop.clone();
+            let spawned = std::thread::Builder::new()
+                .name("handover".into())
+                .spawn(move || serve(listener, token, tx, flag));
+            match spawned {
+                Ok(thread) => Guard {
+                    _lock: lock,
+                    requests: Some(rx),
+                    server: Some(Server {
+                        stop,
+                        thread,
+                        data_dir: data_dir.to_path_buf(),
+                    }),
+                },
+                Err(e) => {
+                    eprintln!("nekoterm: cannot start the hand-over thread: {e}");
+                    Guard {
+                        _lock: lock,
+                        requests: None,
+                        server: None,
+                    }
+                }
+            }
+        }
+        Err(e) => {
+            // The lock is held, so a later launch still refuses (and says why) instead of opening the database.
+            eprintln!("nekoterm: cannot listen for later launches: {e}");
+            Guard {
+                _lock: lock,
+                requests: None,
+                server: None,
+            }
+        }
+    }
+}
+
+fn serve(
+    listener: backend::Listener,
+    token: String,
+    tx: mpsc::UnboundedSender<Request>,
+    stop: Arc<AtomicBool>,
+) {
+    loop {
+        let accepted = listener.accept();
+        if stop.load(Ordering::SeqCst) {
+            return;
+        }
+        let mut conn = match accepted {
+            Ok(c) => c,
+            Err(_) => {
+                std::thread::sleep(Duration::from_millis(100));
+                continue;
+            }
+        };
+        let _ = backend::set_timeouts(&conn, IO_TIMEOUT);
+        let answer = match read_line(&mut conn)
+            .and_then(|l| serde_json::from_str::<Wire>(&l).map_err(|e| e.to_string()))
+        {
+            Ok(w) if w.v == WIRE_VERSION && token_ok(&w.token, &token) => handle(w.request, &tx),
+            Ok(_) => "not accepted".to_string(),
+            Err(e) => format!("bad request: {e}"),
+        };
+        let _ = writeln!(conn, "{answer}");
+    }
+}
+
+/// Pass a request on, within the cap. The answer starts with `ok` when it was taken (with a note
+/// when part of it was refused).
+fn handle(mut request: Request, tx: &mpsc::UnboundedSender<Request>) -> String {
+    let asked = request.ssh.len();
+    request.ssh.truncate(MAX_TARGETS_PER_REQUEST);
+    let note = (asked > MAX_TARGETS_PER_REQUEST).then(|| {
+        format!("ok: only the first {MAX_TARGETS_PER_REQUEST} of {asked} targets were opened; the rest were refused (the limit for one request)")
+    });
+    match tx.unbounded_send(request) {
+        Ok(()) => note.unwrap_or_else(|| "ok".to_string()),
+        Err(_) => "the window is closing".to_string(),
+    }
+}
+
+/// The proof that a listener knows the profile's token without sending the token: a keyed hash
+/// of a nonce the client chose (used by the Windows backend, whose port any program may open).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn challenge_response(token: &str, nonce: &str) -> String {
+    use hmac::{Hmac, KeyInit, Mac};
+    // HMAC accepts a key of any length; the empty answer (which never matches) is for form's sake.
+    let Ok(mut m) = <Hmac<sha2::Sha256> as KeyInit>::new_from_slice(token.as_bytes()) else {
+        return String::new();
+    };
+    m.update(b"nekoterm-handoff-v1");
+    m.update(nonce.as_bytes());
+    m.finalize()
+        .into_bytes()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+fn token_ok(given: &str, want: &str) -> bool {
+    given.len() == want.len()
+        && given
+            .bytes()
+            .zip(want.bytes())
+            .fold(0u8, |a, (x, y)| a | (x ^ y))
+            == 0
+}
+
+fn read_line(r: &mut impl Read) -> Result<String, String> {
+    let mut line = String::new();
+    BufReader::new(r.take(MAX_LINE))
+        .read_line(&mut line)
+        .map_err(|e| e.to_string())?;
+    if line.is_empty() {
+        return Err("empty".into());
+    }
+    Ok(line)
+}
+
+/// A later launch: give the request to the running instance. While that fails the lock is tried
+/// again, so a lock that was only held by a child process in the instant between `fork` and
+/// `exec` (or by an instance that is just going away) is taken over instead of refused.
+fn hand_over(data_dir: &Path, request: &Request, file: File) -> Outcome {
+    let deadline = Instant::now() + HANDOVER_WAIT;
+    let mut last: String;
+    loop {
+        match backend::connect(data_dir) {
+            Ok((mut conn, token)) => {
+                let _ = backend::set_timeouts(&conn, IO_TIMEOUT);
+                let wire = Wire {
+                    v: WIRE_VERSION,
+                    token,
+                    request: request.clone(),
+                };
+                let sent = serde_json::to_string(&wire)
+                    .map_err(|e| e.to_string())
+                    .and_then(|j| writeln!(conn, "{j}").map_err(|e| e.to_string()));
+                match sent.and_then(|()| read_line(&mut conn)) {
+                    Ok(a) if a.trim() == "ok" => return Outcome::HandedOver(None),
+                    Ok(a) if a.trim().starts_with("ok:") => {
+                        return Outcome::HandedOver(
+                            a.trim().strip_prefix("ok:").map(|n| n.trim().to_string()),
+                        );
+                    }
+                    Ok(a) => last = a.trim().to_string(),
+                    Err(e) => last = e,
+                }
+            }
+            Err(e) => last = e.to_string(),
+        }
+        if file.try_lock().is_ok() {
+            return take(data_dir, file);
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    Outcome::Refused(format!(
+        "NekoTerm is already running for this profile (data folder {}), and that instance did not take the request ({last}). Switch to its window, or close it and start NekoTerm again. Nothing was opened.",
+        data_dir.display()
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures::StreamExt;
+
+    #[test]
+    fn a_second_launch_hands_over_and_a_third_after_exit_becomes_primary() {
+        let dir = tempfile::tempdir().expect("dir");
+        let Outcome::Primary(mut first) = acquire(dir.path(), &Request::default()) else {
+            panic!("the first launch is the instance")
+        };
+        let ask = Request {
+            ssh: vec![SshReq {
+                target: "alice@host.example:2222".into(),
+                ..Default::default()
+            }],
+        };
+        assert!(matches!(
+            acquire(dir.path(), &ask),
+            Outcome::HandedOver(None)
+        ));
+        let got = futures::executor::block_on(first.requests.as_mut().expect("listening").next())
+            .expect("a request");
+        assert_eq!(got, ask);
+        // A different profile is independent.
+        let other = tempfile::tempdir().expect("dir");
+        assert!(matches!(
+            acquire(other.path(), &Request::default()),
+            Outcome::Primary(_)
+        ));
+    }
+
+    /// Acquire as a launch would, retrying for up to 2 s while the lock is held. A forked child of a
+    /// parallel test (a pty spawn) holds a duplicate of the flock descriptor from `fork` until it
+    /// execs (close-on-exec only acts then), and the lock lives as long as any duplicate does.
+    fn acquire_within_2s(dir: &Path) -> Outcome {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let o = acquire(dir, &Request::default());
+            if matches!(o, Outcome::Primary(_)) || Instant::now() >= deadline {
+                return o;
+            }
+            drop(o);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn the_lock_is_released_when_the_instance_ends() {
+        let dir = tempfile::tempdir().expect("dir");
+        {
+            let Outcome::Primary(_g) = acquire(dir.path(), &Request::default()) else {
+                panic!("primary")
+            };
+        }
+        assert!(
+            matches!(acquire_within_2s(dir.path()), Outcome::Primary(_)),
+            "a finished instance leaves nothing behind"
+        );
+    }
+
+    #[test]
+    fn dropping_the_guard_ends_the_listener_and_removes_the_socket() {
+        let dir = tempfile::tempdir().expect("dir");
+        let Outcome::Primary(g) = acquire(dir.path(), &Request::default()) else {
+            panic!("primary")
+        };
+        assert!(
+            backend::connect(dir.path()).is_ok(),
+            "listening while the guard lives"
+        );
+        let started = Instant::now();
+        drop(g);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "the listener thread ended instead of being waited for"
+        );
+        assert!(
+            backend::connect(dir.path()).is_err(),
+            "nothing listens after the guard is gone"
+        );
+    }
+
+    #[test]
+    fn a_request_for_many_targets_opens_only_the_first_few_and_says_so() {
+        let dir = tempfile::tempdir().expect("dir");
+        let Outcome::Primary(mut first) = acquire(dir.path(), &Request::default()) else {
+            panic!("primary")
+        };
+        let many = Request {
+            ssh: (0..12)
+                .map(|i| SshReq {
+                    target: format!("h{i}"),
+                    ..Default::default()
+                })
+                .collect(),
+        };
+        let Outcome::HandedOver(note) = acquire(dir.path(), &many) else {
+            panic!("handed over")
+        };
+        let note = note.expect("a note about the refused targets");
+        assert!(note.contains("first 8 of 12"), "{note}");
+        let got = futures::executor::block_on(first.requests.as_mut().expect("listening").next())
+            .expect("a request");
+        assert_eq!(got.ssh.len(), MAX_TARGETS_PER_REQUEST);
+        assert_eq!(got.ssh[7].target, "h7");
+    }
+
+    #[test]
+    fn a_lock_released_while_a_later_launch_waits_is_taken_over() {
+        let dir = tempfile::tempdir().expect("dir");
+        // A holder with no listener: what a child process holding a duplicate of the descriptor looks like.
+        let holder = open_lock(&dir.path().join("nekoterm.lock")).expect("lock file");
+        holder.try_lock().expect("lock");
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            drop(holder);
+        });
+        let started = Instant::now();
+        assert!(
+            matches!(
+                acquire(dir.path(), &Request::default()),
+                Outcome::Primary(_)
+            ),
+            "taken over once the lock is free"
+        );
+        assert!(started.elapsed() < Duration::from_secs(3));
+        let _ = release.join();
+    }
+
+    #[test]
+    fn the_challenge_proves_knowledge_of_the_token_without_revealing_it() {
+        let a = challenge_response("token-one", "nonce");
+        assert_eq!(a, challenge_response("token-one", "nonce"));
+        assert_ne!(a, challenge_response("token-two", "nonce"));
+        assert_ne!(a, challenge_response("token-one", "other nonce"));
+        assert!(!a.contains("token-one") && a.len() == 64);
+    }
+
+    #[test]
+    fn a_holder_that_cannot_be_reached_is_refused_not_overridden() {
+        let dir = tempfile::tempdir().expect("dir");
+        // Hold the lock the way a first instance does, but listen nowhere.
+        let f = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(dir.path().join("nekoterm.lock"))
+            .expect("lock file");
+        f.try_lock().expect("lock");
+        let started = Instant::now();
+        let Outcome::Refused(msg) = acquire(dir.path(), &Request::default()) else {
+            panic!("refused")
+        };
+        assert!(
+            msg.contains("already running") && msg.contains("Nothing was opened"),
+            "{msg}"
+        );
+        assert!(
+            started.elapsed() >= HANDOVER_WAIT - Duration::from_millis(200),
+            "it waited for a starting instance first"
+        );
+    }
+
+    #[test]
+    fn an_unusable_folder_goes_unguarded() {
+        let dir = tempfile::tempdir().expect("dir");
+        let file = dir.path().join("afile");
+        std::fs::write(&file, b"x").expect("file");
+        assert!(matches!(
+            acquire(&file.join("sub"), &Request::default()),
+            Outcome::Unguarded(_)
+        ));
+    }
+
+    #[test]
+    fn requests_round_trip_through_ssh_args() {
+        let a = SshArgs {
+            target: "h".into(),
+            port: Some(2),
+            user: Some("u".into()),
+            identity_files: vec!["k".into()],
+        };
+        let back: SshArgs = SshReq::from(&a).into();
+        assert_eq!(
+            (
+                back.target.as_str(),
+                back.port,
+                back.user.as_deref(),
+                back.identity_files.len()
+            ),
+            ("h", Some(2), Some("u"), 1)
+        );
+    }
+
+    #[test]
+    fn tokens_compare_whole() {
+        assert!(token_ok("abc", "abc") && !token_ok("abc", "abd") && !token_ok("ab", "abc"));
+    }
+}

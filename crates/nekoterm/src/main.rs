@@ -1,0 +1,218 @@
+//! NekoTerm: a native terminal client.
+
+// Release builds on Windows are GUI-subsystem executables (no console window).
+// Debug builds keep the console so `println!`/panics are visible. (`nekoterm_gui_subsystem` is set
+// by build.rs for Windows targets when the cargo PROFILE is release.)
+#![cfg_attr(nekoterm_gui_subsystem, windows_subsystem = "windows")]
+
+// The `.res` builder shared with build.rs; included here only so its unit tests run.
+#[cfg(test)]
+#[path = "../windows/manifest_res.rs"]
+mod manifest_res;
+
+mod actions;
+mod alloc_tuning;
+mod app;
+mod appearance;
+mod banner;
+mod confirm;
+mod connect;
+mod dialogs;
+mod editor;
+mod import_export;
+mod keys;
+mod mouse;
+mod pacer;
+mod palette_view;
+mod quick_connect;
+mod root;
+mod runs;
+mod secrets_ui;
+mod selftest;
+mod session;
+mod settings_ui;
+mod sidebar;
+mod single_instance;
+mod snapshot;
+mod ssh_session;
+mod ssh_view;
+mod stats;
+mod terminal;
+mod theme;
+mod ui;
+mod view;
+
+use gpui::{AppContext, Application, Bounds, WindowBounds, WindowOptions, px, size};
+use std::path::PathBuf;
+
+fn usage() {
+    eprintln!("usage: nekoterm [--selftest <output-dir>]");
+    eprintln!(
+        "       nekoterm ssh [-p port] [-l user] [-i identity-file] <[user@]host[:port] | config-alias>"
+    );
+}
+
+/// `nekoterm ssh ...`: everything after `ssh` describes one SSH tab.
+fn parse_ssh(args: &mut impl Iterator<Item = String>) -> Result<ssh_view::SshArgs, String> {
+    let mut out = ssh_view::SshArgs::default();
+    while let Some(a) = args.next() {
+        let mut value = |name: &str| args.next().ok_or_else(|| format!("{name} needs a value"));
+        match a.as_str() {
+            "-p" => out.port = Some(value("-p")?.parse().map_err(|_| "bad port".to_string())?),
+            "-l" => out.user = Some(value("-l")?),
+            "-i" => out.identity_files.push(PathBuf::from(value("-i")?)),
+            o if o.starts_with('-') => return Err(format!("unknown ssh option {o}")),
+            t if out.target.is_empty() => out.target = t.to_string(),
+            _ => return Err("only one host may be given".into()),
+        }
+    }
+    if out.target.is_empty() {
+        return Err("no host given".into());
+    }
+    Ok(out)
+}
+
+fn main() -> std::process::ExitCode {
+    alloc_tuning::tune();
+    stats::mark_process_start();
+    let mut selftest_dir: Option<PathBuf> = None;
+    let mut initial: Vec<root::Initial> = Vec::new();
+    let mut args = std::env::args().skip(1);
+    while let Some(a) = args.next() {
+        match a.as_str() {
+            "ssh" => match parse_ssh(&mut args) {
+                Ok(a) => initial.push(root::Initial::Ssh(a)),
+                Err(e) => {
+                    eprintln!("nekoterm: ssh: {e}");
+                    usage();
+                    return std::process::ExitCode::from(2);
+                }
+            },
+            "--selftest" => match args.next() {
+                Some(d) => selftest_dir = Some(PathBuf::from(d)),
+                None => {
+                    usage();
+                    return std::process::ExitCode::from(2);
+                }
+            },
+            "-h" | "--help" => {
+                usage();
+                return std::process::ExitCode::SUCCESS;
+            }
+            other => {
+                eprintln!("nekoterm: unknown argument {other}");
+                usage();
+                return std::process::ExitCode::from(2);
+            }
+        }
+    }
+
+    // Saved secrets are bound to where a connection really goes, which ssh_config decides.
+    nekoterm_store::secrets::set_destination_resolver(Some(std::sync::Arc::new(
+        connect::resolved_destination,
+    )));
+
+    // One running instance per profile: a second launch hands its request over and exits instead
+    // of opening the same database and vault. (The self-test uses its own throwaway profile.)
+    let mut requests = None;
+    let mut _guard = None;
+    if selftest_dir.is_none() {
+        let dir = nekoterm_store::default_data_dir();
+        let ask = single_instance::Request {
+            ssh: initial
+                .iter()
+                .map(|i| match i {
+                    root::Initial::Ssh(a) => {
+                        let mut r = single_instance::SshReq::from(a);
+                        // The running instance has another working directory: hand over absolute key paths.
+                        r.identity_files = r
+                            .identity_files
+                            .iter()
+                            .map(|p| std::path::absolute(p).unwrap_or_else(|_| p.clone()))
+                            .collect();
+                        r
+                    }
+                })
+                .collect(),
+        };
+        match dir.map(|d| single_instance::acquire(&d, &ask)) {
+            Ok(single_instance::Outcome::Primary(mut g)) => {
+                requests = g.requests.take();
+                _guard = Some(g);
+            }
+            Ok(single_instance::Outcome::HandedOver(note)) => {
+                eprintln!(
+                    "nekoterm: already running for this profile; the request was handed to that window."
+                );
+                if let Some(n) = note {
+                    eprintln!("nekoterm: {n}");
+                }
+                return std::process::ExitCode::SUCCESS;
+            }
+            Ok(single_instance::Outcome::Refused(why)) => {
+                eprintln!("nekoterm: {why}");
+                return std::process::ExitCode::FAILURE;
+            }
+            Ok(single_instance::Outcome::Unguarded(why)) => {
+                eprintln!("nekoterm: not guarding against a second instance: {why}")
+            }
+            Err(e) => eprintln!("nekoterm: not guarding against a second instance: {e}"),
+        }
+    }
+
+    // Open the store while gpui starts and the window is created (see `root::prefetch_store`).
+    root::prefetch_store();
+    let failed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let failed_in = failed.clone();
+    Application::new().run(move |cx| {
+        let bounds = Bounds::centered(None, size(px(1000.0), px(640.0)), cx);
+        let opened = cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                ..Default::default()
+            },
+            move |window, cx| cx.new(|cx| root::Root::new(window, cx, initial)),
+        );
+        let root = match opened {
+            Ok(w) => w,
+            Err(e) => {
+                eprintln!("nekoterm: could not open a window: {e}");
+                failed_in.store(true, std::sync::atomic::Ordering::SeqCst);
+                cx.quit();
+                return;
+            }
+        };
+        cx.on_window_closed(|cx| {
+            if cx.windows().is_empty() {
+                cx.quit();
+            }
+        })
+        .detach();
+        cx.activate(true);
+        if let Some(mut rx) = requests {
+            use futures::StreamExt;
+            cx.spawn(async move |cx| {
+                while let Some(req) = rx.next().await {
+                    if root
+                        .update(cx, |root, window, cx| root.on_handoff(req, window, cx))
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
+        if let Some(dir) = selftest_dir.clone() {
+            let entity = root.entity(cx).ok();
+            if let Some(entity) = entity {
+                selftest::start(entity, dir, failed_in.clone(), cx);
+            }
+        }
+    });
+    if failed.load(std::sync::atomic::Ordering::SeqCst) {
+        std::process::ExitCode::FAILURE
+    } else {
+        std::process::ExitCode::SUCCESS
+    }
+}

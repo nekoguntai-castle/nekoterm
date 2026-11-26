@@ -1,0 +1,1643 @@
+//! An SSH tab: connection progress, in-window prompts (password, passphrase,
+//! keyboard-interactive, host key confirmation), the terminal once connected,
+//! and the "press Enter to reconnect" state after the connection ends.
+//!
+//! Typed answers live in the shared [`TextField`] widget (masked for secrets, zeroised
+//! when taken); nothing secret is logged or written to disk. Saved passwords from a
+//! bookmark are supplied by the [`SavedSecretsPrompter`] so only missing answers are asked.
+
+use crate::connect::{
+    SavedSecrets, SavedSecretsPrompter, SharedCapture, TypedCapture, forward_failures,
+};
+use crate::session::SessionEnd;
+use crate::ssh_session;
+use crate::theme::Theme;
+use crate::ui::palette::{self, Palette, hsla};
+use crate::ui::text_field::{FieldEvent, TextField};
+use crate::ui::widgets::badge;
+use crate::view::{TermSettings, TerminalView, ViewEvent, estimate_grid_for};
+use futures::StreamExt;
+use futures::channel::{mpsc, oneshot};
+use futures::future::BoxFuture;
+use gpui::AppContext as _;
+use gpui::{
+    AnyElement, App, Context, Entity, EventEmitter, FocusHandle, Focusable, InteractiveElement,
+    IntoElement, KeyDownEvent, ParentElement, Render, StatefulInteractiveElement, Styled,
+    Subscription, Task, Window, div, px,
+};
+use nekoterm_core::ssh::{
+    ChangedHostKey, ConnectOptions, KbdIntRequest, PassphraseRequest, PasswordRequest, Progress,
+    Prompter, Secret, SshConfig, SshConnection, SshError, UnknownHost, parse_target, runtime,
+};
+use nekoterm_store::Destination;
+use nekoterm_store::lease::Leased;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+/// What the user asked for on the command line or in quick connect.
+#[derive(Clone, Debug, Default)]
+pub struct SshArgs {
+    /// `[user@]host[:port]` or an ssh_config alias.
+    pub target: String,
+    pub port: Option<u16>,
+    pub user: Option<String>,
+    pub identity_files: Vec<PathBuf>,
+}
+
+/// Why a target with a password in it is refused (the text never repeats the password).
+pub const PASSWORD_IN_TARGET: &str = "A password cannot be part of the address: it would show up in the window title, the tab and the log, and be sent as the user name. Type user@host; NekoTerm asks for the password securely when the server needs it.";
+
+/// Does the user part of a target (`user[:pass]@host`) or an explicit user name carry a password?
+/// SSH user names never contain `:`, so one that does is a `user:password@host` mistake.
+pub fn user_has_password(user: &str) -> bool {
+    user.contains(':')
+}
+
+/// The text a refused target is shown as when the user is asked to correct it: the same target
+/// without the `:password` part, so a typed password is not echoed back into the bar.
+pub fn strip_target_password(target: &str) -> String {
+    let t = target.trim();
+    match t.rsplit_once('@') {
+        Some((userinfo, host)) => match userinfo.split_once(':') {
+            Some((user, _)) => format!("{user}@{host}"),
+            None => t.to_string(),
+        },
+        None => t.to_string(),
+    }
+}
+
+/// Resolve the target through `~/.ssh/config` into connection options, and a label for the tab.
+pub fn resolve(args: &SshArgs) -> Result<(ConnectOptions, String), String> {
+    let (u, host, p) = parse_target(args.target.trim());
+    if host.is_empty() {
+        return Err("no host given".into());
+    }
+    if u.as_deref().is_some_and(user_has_password)
+        || args.user.as_deref().is_some_and(user_has_password)
+    {
+        return Err(PASSWORD_IN_TARGET.into());
+    }
+    let user = args.user.clone().or(u);
+    let port = args.port.or(p);
+    let cfg = SshConfig::load_default_cached().map_err(|e| e.to_string())?;
+    let r = cfg
+        .resolve(&host, user.as_deref(), port)
+        .map_err(|e| e.to_string())?;
+    let mut opts = r.options;
+    if !args.identity_files.is_empty() {
+        opts.target.identity_files = args.identity_files.clone();
+    }
+    let label = format!("{}@{}", opts.target.user, host);
+    Ok((opts, label))
+}
+
+/// Everything an SSH tab needs to connect (again): options, what to type after login, and
+/// the bookmark it belongs to. **No secrets**: saved passwords and passphrases are handed to
+/// one connection attempt ([`SshView::restart`]) and dropped (zeroised) when it ends, so
+/// locking the vault leaves nothing behind in an open tab. A reconnect of a bookmark tab
+/// goes back through the root, which loads the secrets again (asking for an unlock if needed).
+#[derive(Clone)]
+pub struct SshStart {
+    pub opts: ConnectOptions,
+    pub label: String,
+    /// Typed into the shell after login (start directory, startup command).
+    pub post_login: Option<String>,
+    pub bookmark_id: Option<String>,
+    /// Where the bookmark pointed when this attempt was planned (host, port, user of its
+    /// session). A password typed for this login is offered for exactly this destination.
+    pub destination: Option<Destination>,
+    /// Lines shown in the tab (fields that cannot be honoured yet, secret problems).
+    pub notices: Vec<String>,
+}
+
+impl SshStart {
+    pub fn from_args(args: &SshArgs) -> Result<SshStart, String> {
+        let (opts, label) = resolve(args)?;
+        Ok(SshStart {
+            opts,
+            label,
+            post_login: None,
+            bookmark_id: None,
+            destination: None,
+            notices: Vec::new(),
+        })
+    }
+}
+
+// --------------------------------------------------------------- plumbing
+
+enum PromptReq {
+    Password {
+        req: PasswordRequest,
+        reply: oneshot::Sender<Option<Secret>>,
+    },
+    Passphrase {
+        req: PassphraseRequest,
+        reply: oneshot::Sender<Option<Secret>>,
+    },
+    Kbd {
+        req: KbdIntRequest,
+        reply: oneshot::Sender<Option<Vec<Secret>>>,
+    },
+    Unknown {
+        info: UnknownHost,
+        reply: oneshot::Sender<bool>,
+    },
+    Changed {
+        info: ChangedHostKey,
+        reply: oneshot::Sender<bool>,
+    },
+}
+
+enum UiMsg {
+    Progress(Progress),
+    Prompt(PromptReq),
+    Connected(
+        Result<crate::session::Connected, SshError>,
+        u16,
+        u16,
+        Vec<String>,
+    ),
+}
+
+/// The core's `Prompter`, answered by the tab's overlay.
+struct GuiPrompter {
+    tx: mpsc::UnboundedSender<UiMsg>,
+}
+
+impl GuiPrompter {
+    fn ask<T: Send + 'static>(
+        &self,
+        make: impl FnOnce(oneshot::Sender<T>) -> PromptReq,
+        cancelled: T,
+    ) -> BoxFuture<'static, T> {
+        let (reply, rx) = oneshot::channel();
+        let sent = self.tx.unbounded_send(UiMsg::Prompt(make(reply))).is_ok();
+        Box::pin(async move {
+            if !sent {
+                return cancelled;
+            }
+            rx.await.unwrap_or(cancelled)
+        })
+    }
+}
+
+impl Prompter for GuiPrompter {
+    fn password(&self, req: PasswordRequest) -> BoxFuture<'_, Option<Secret>> {
+        self.ask(|reply| PromptReq::Password { req, reply }, None)
+    }
+    fn key_passphrase(&self, req: PassphraseRequest) -> BoxFuture<'_, Option<Secret>> {
+        self.ask(|reply| PromptReq::Passphrase { req, reply }, None)
+    }
+    fn keyboard_interactive(&self, req: KbdIntRequest) -> BoxFuture<'_, Option<Vec<Secret>>> {
+        self.ask(|reply| PromptReq::Kbd { req, reply }, None)
+    }
+    fn confirm_unknown_host(&self, info: UnknownHost) -> BoxFuture<'_, bool> {
+        self.ask(|reply| PromptReq::Unknown { info, reply }, false)
+    }
+    fn confirm_changed_host_key(&self, info: ChangedHostKey) -> BoxFuture<'_, bool> {
+        self.ask(|reply| PromptReq::Changed { info, reply }, false)
+    }
+    fn progress(&self, p: Progress) {
+        let _ = self.tx.unbounded_send(UiMsg::Progress(p));
+    }
+}
+
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// One question being asked. The answers are `TextField`s (masked for secrets).
+struct Prompt {
+    req: Option<PromptReq>,
+    fields: Vec<Entity<TextField>>,
+    cur: usize,
+    /// A line under the field (the answer was neither yes nor no, ...).
+    note: Option<String>,
+    _subs: Vec<Subscription>,
+}
+
+impl Prompt {
+    /// A host-key question: refusing is never an accident (no Esc, no empty Enter).
+    fn is_host_key(&self) -> bool {
+        matches!(
+            self.req,
+            Some(PromptReq::Unknown { .. } | PromptReq::Changed { .. })
+        )
+    }
+}
+
+/// What the answer to a host-key question means: `Some(true)` trust, `Some(false)` refuse, `None`
+/// not an answer yet. Refusing takes a deliberate "no" (or the Refuse button); an empty or odd line
+/// leaves the question open.
+pub fn host_key_answer(text: &str) -> Option<bool> {
+    match text.trim().to_ascii_lowercase().as_str() {
+        "yes" => Some(true),
+        "no" => Some(false),
+        _ => None,
+    }
+}
+
+fn field_masked(req: &PromptReq, i: usize) -> bool {
+    match req {
+        PromptReq::Password { .. } | PromptReq::Passphrase { .. } => true,
+        PromptReq::Kbd { req, .. } => req.prompts.get(i).is_some_and(|p| !p.echo),
+        _ => false,
+    }
+}
+
+impl Prompt {
+    /// Answer and consume. `ok` false means cancel / refuse.
+    fn finish(&mut self, ok: bool, cx: &mut App) {
+        let Some(req) = self.req.take() else { return };
+        let mut texts: Vec<String> = Vec::new();
+        for f in &self.fields {
+            texts.push(f.update(cx, |f, cx| f.take_text(cx)));
+        }
+        let mut secrets = || -> Vec<Secret> { texts.drain(..).map(Secret::new).collect() };
+        match req {
+            PromptReq::Password { reply, .. } | PromptReq::Passphrase { reply, .. } => {
+                let _ = reply.send(ok.then(|| {
+                    secrets()
+                        .into_iter()
+                        .next()
+                        .unwrap_or_else(|| Secret::new(""))
+                }));
+            }
+            PromptReq::Kbd { reply, .. } => {
+                let _ = reply.send(ok.then(secrets));
+            }
+            PromptReq::Unknown { reply, .. } | PromptReq::Changed { reply, .. } => {
+                let yes = ok
+                    && texts
+                        .first()
+                        .is_some_and(|t| t.trim().eq_ignore_ascii_case("yes"));
+                let _ = reply.send(yes);
+            }
+        }
+    }
+}
+
+/// Lifecycle of the tab (one value, not a pile of flags).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum State {
+    Connecting,
+    Authenticating,
+    Running,
+    /// The session ended and the tab stays (non-zero exit, signal, lost connection).
+    Ended(SessionEnd),
+    /// Could not connect (host unreachable, auth failed, host key refused, ...).
+    Failed(String),
+    /// Ended cleanly; the tab is about to close.
+    Closed,
+}
+
+pub enum SshEvent {
+    TitleChanged,
+    /// Clean exit: close the tab.
+    Close,
+    /// Login succeeded (for last-used, use count and history).
+    Established,
+    /// The user pressed "Save password" in the tab's notice bar for the password that worked at
+    /// `dest`. The offer stays in the tab until the root reports the outcome with
+    /// [`SshView::offer_result`].
+    SavePassword {
+        secret: Secret,
+        dest: Destination,
+    },
+    /// The tab wants its keyboard handle focused (a prompt appeared, it connected, ...). The
+    /// root grants it only when this tab is the active one and nothing above it owns the keyboard.
+    WantsFocus,
+    /// The user asked to reconnect (Enter on a dead tab). The root reloads the secrets.
+    ReconnectRequested,
+    /// The user clicked the tab's prompt while the keyboard was elsewhere (the sidebar, say):
+    /// an explicit move, honoured by the root at once (unlike `WantsFocus`).
+    ClaimKeyboard,
+    /// Something for a toast (a saved password was refused, forwards failed, ...).
+    Notice(String),
+    /// The tab's "save password" offer is gone (answered, dismissed, expired, withdrawn, the vault
+    /// locked or a new attempt started): whatever waited for an unlock on its behalf has no purpose.
+    OfferGone,
+}
+
+/// Where a line of the connection log came from. Server text is never drawn like our own.
+enum LogKind {
+    Ours,
+    /// Text the server sent (banner), with the hop it came from.
+    Server(String),
+    /// A local warning (known_hosts trouble, ...).
+    Warning,
+}
+
+struct LogLine {
+    text: String,
+    kind: LogKind,
+}
+
+/// The log keeps this many lines (oldest dropped) and the tab draws only the newest few, so a
+/// server that floods banners cannot make the UI thread build thousands of elements.
+const MAX_LOG_LINES: usize = 200;
+const VISIBLE_LOG_LINES: usize = 40;
+const BANNER_LINES_PER_MESSAGE: usize = 40;
+
+pub struct SshView {
+    start: SshStart,
+    settings: TermSettings,
+    theme: Arc<Theme>,
+    state: State,
+    log: std::collections::VecDeque<LogLine>,
+    prompt: Option<Prompt>,
+    term: Option<Entity<TerminalView>>,
+    _term_sub: Option<Subscription>,
+    /// Shown over the top of the terminal until dismissed.
+    notices: Vec<String>,
+    capture: SharedCapture,
+    focus: FocusHandle,
+    _pump: Option<Task<()>>,
+    _connect: Option<AbortOnDrop>,
+    /// Secrets for the very first attempt only (taken by `start_connect`; never kept).
+    first_saved: Option<SavedSecrets>,
+    /// The method of the latest authentication attempt the core announced.
+    last_method: Option<&'static str>,
+    /// "Save this password?" notice, shown inside the tab after a login with a typed password.
+    offer: Option<SaveOffer>,
+}
+
+/// How long the "save password?" notice stays (the secret is dropped when it goes).
+const OFFER_LIFETIME_SECS: u64 = 120;
+
+/// The countdown of an offer. `NEKOTERM_OFFER_SECONDS` shortens it for the end-to-end scripts.
+fn offer_lifetime() -> std::time::Duration {
+    let secs = std::env::var("NEKOTERM_OFFER_SECONDS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(OFFER_LIFETIME_SECS);
+    std::time::Duration::from_secs(secs)
+}
+
+/// A typed password that logged in, waiting for the user's decision. It is a non-modal bar
+/// with explicit buttons: it never takes focus and Enter does nothing to it, so a command typed
+/// right after login cannot confirm it by accident.
+///
+/// The offer lives until the password is **saved**, the user says "Not now", the bookmark moves
+/// to another destination, the vault locks (the secret is a lease, `nekoterm_store::lease`) or the
+/// tab closes. A save that cannot happen yet (vault locked or not created) leaves it in place,
+/// in the `Saving` state, while the unlock dialog is open; the timeout does not run then.
+struct SaveOffer {
+    secret: Arc<Leased<Secret>>,
+    /// The destination the password logged in to.
+    dest: Destination,
+    state: OfferState,
+    _timer: Task<()>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OfferState {
+    Showing,
+    /// A save is under way: the countdown is paused.
+    Saving,
+    /// The save waits for the Unlock dialog: the countdown stays paused.
+    WaitingForUnlock,
+}
+
+/// The root's answer to [`SshEvent::SavePassword`].
+#[derive(Clone, Debug)]
+pub enum OfferResult {
+    Saved,
+    /// The vault must be unlocked (or created) first: keep the offer, pause the countdown.
+    WaitingForUnlock,
+    /// The save did not happen; the offer stays so the user can try again.
+    Failed,
+    /// The bookmark does not point where the login went: the offer is withdrawn.
+    Moved,
+    /// The unlock dialog was cancelled: back to a plain offer.
+    UnlockCancelled,
+}
+
+/// What a timer firing does to an offer.
+pub fn offer_expires(saving: bool) -> bool {
+    !saving
+}
+
+impl EventEmitter<SshEvent> for SshView {}
+
+impl Focusable for SshView {
+    fn focus_handle(&self, cx: &App) -> FocusHandle {
+        if let Some(p) = &self.prompt
+            && let Some(f) = p.fields.get(p.cur)
+        {
+            return f.read(cx).focus_handle(cx);
+        }
+        match &self.term {
+            Some(t) => t.read(cx).focus_handle(cx),
+            None => self.focus.clone(),
+        }
+    }
+}
+
+impl SshView {
+    pub fn new(
+        start: SshStart,
+        saved: SavedSecrets,
+        settings: TermSettings,
+        theme: Arc<Theme>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> SshView {
+        let notices = start
+            .notices
+            .iter()
+            .map(|n| crate::ui::display::message_text(n))
+            .collect();
+        let mut v = SshView {
+            start,
+            settings,
+            theme,
+            state: State::Connecting,
+            log: std::collections::VecDeque::new(),
+            prompt: None,
+            term: None,
+            _term_sub: None,
+            notices,
+            capture: Arc::new(Mutex::new(TypedCapture::default())),
+            focus: cx.focus_handle(),
+            _pump: None,
+            _connect: None,
+            first_saved: Some(saved),
+            last_method: None,
+            offer: None,
+        };
+        let first = v.first_saved.take().unwrap_or_default();
+        v.start_connect(first, window, cx);
+        v
+    }
+
+    /// A modal prompt (password, passphrase, host key, keyboard-interactive) is showing in this
+    /// tab and owns the keyboard.
+    pub fn has_prompt(&self) -> bool {
+        self.prompt.is_some()
+    }
+
+    pub fn bookmark_id(&self) -> Option<&str> {
+        self.start.bookmark_id.as_deref()
+    }
+
+    pub fn is_failed_or_ended(&self) -> bool {
+        matches!(self.state, State::Failed(_) | State::Ended(_))
+    }
+
+    /// Ask the root to connect again. The root loads the saved secrets (asking for an unlock
+    /// when the vault is locked) and calls [`SshView::restart`]; the tab keeps none.
+    pub fn request_reconnect(&mut self, cx: &mut Context<Self>) {
+        cx.emit(SshEvent::ReconnectRequested);
+    }
+
+    /// Connect again with `start` (re-planned from the bookmark by the root) and the secrets
+    /// for this one attempt, which are dropped when the attempt ends.
+    pub fn restart(
+        &mut self,
+        start: SshStart,
+        saved: SavedSecrets,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.start = start;
+        self.start_connect(saved, window, cx);
+    }
+
+    /// Connect again with the same options (a quick-connect tab, which has no saved secrets).
+    pub fn restart_same(
+        &mut self,
+        saved: SavedSecrets,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.start_connect(saved, window, cx);
+    }
+
+    /// Every focus handle this tab can hold (for the root to tell "focus is in this tab").
+    pub fn handles(&self, cx: &App) -> Vec<FocusHandle> {
+        let mut v = vec![self.focus.clone()];
+        if let Some(t) = &self.term {
+            v.push(t.read(cx).focus_handle(cx));
+        }
+        if let Some(p) = &self.prompt {
+            v.extend(p.fields.iter().map(|f| f.read(cx).focus_handle(cx)));
+        }
+        v
+    }
+
+    /// Drop everything secret the tab holds besides a prompt the user is typing into
+    /// (called when the vault is locked).
+    pub fn clear_secrets(&mut self, cx: &mut Context<Self>) {
+        self.drop_offer(cx);
+        if let Ok(mut c) = self.capture.lock() {
+            drop(c.take());
+        }
+    }
+
+    /// Remove the offer (if any) and tell the root, so a queued save and the Unlock dialog opened
+    /// for it do not outlive it.
+    fn drop_offer(&mut self, cx: &mut Context<Self>) {
+        if self.offer.take().is_some() {
+            cx.emit(SshEvent::OfferGone);
+            cx.notify();
+        }
+    }
+
+    /// Is there an offer at all (alive or not)?
+    pub fn has_offer(&self) -> bool {
+        self.offer.is_some()
+    }
+
+    fn set_offer(&mut self, secret: Secret, dest: Destination, cx: &mut Context<Self>) {
+        let Some(svc) = crate::app::services(cx) else {
+            return;
+        };
+        let lease = svc.store().lease(svc.store().lock_token(), secret);
+        self.offer = Some(SaveOffer {
+            secret: lease,
+            dest,
+            state: OfferState::Showing,
+            _timer: self.offer_timer(cx),
+        });
+        cx.notify();
+    }
+
+    /// One countdown. When it fires while a save is under way the offer is kept and the countdown
+    /// starts over, so the unlock dialog never loses the offer to the clock.
+    fn offer_timer(&self, cx: &mut Context<Self>) -> Task<()> {
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(offer_lifetime()).await;
+                let Ok(done) = this.update(cx, |v, cx| {
+                    let saving = v
+                        .offer
+                        .as_ref()
+                        .is_some_and(|o| o.state != OfferState::Showing);
+                    if offer_expires(saving) {
+                        v.drop_offer(cx);
+                    }
+                    v.offer.is_none()
+                }) else {
+                    return;
+                };
+                if done {
+                    return;
+                }
+            }
+        })
+    }
+
+    /// The offer, if it is still alive (the vault has not been locked since it was made).
+    fn live_offer(&self) -> Option<&SaveOffer> {
+        self.offer.as_ref().filter(|o| o.secret.is_live())
+    }
+
+    /// Bookmark and destination of the open offer (the root withdraws it when the bookmark moves).
+    pub fn offer_target(&self) -> Option<(String, Destination)> {
+        let o = self.live_offer()?;
+        Some((self.start.bookmark_id.clone()?, o.dest.clone()))
+    }
+
+    /// Ask the root to save the offered password. Safe to call again after an unlock.
+    pub fn accept_offer(&mut self, cx: &mut Context<Self>) {
+        let Some(o) = self.offer.as_mut() else { return };
+        let Some(secret) = o.secret.with(|s| s.clone()) else {
+            self.drop_offer(cx);
+            return;
+        };
+        o.state = OfferState::Saving;
+        let dest = o.dest.clone();
+        cx.emit(SshEvent::SavePassword { secret, dest });
+        cx.notify();
+    }
+
+    pub fn offer_result(&mut self, r: OfferResult, cx: &mut Context<Self>) {
+        match r {
+            OfferResult::Saved | OfferResult::Moved => self.drop_offer(cx),
+            OfferResult::WaitingForUnlock => {
+                if let Some(o) = self.offer.as_mut() {
+                    o.state = OfferState::WaitingForUnlock;
+                }
+            }
+            OfferResult::Failed | OfferResult::UnlockCancelled => {
+                // Back to a plain offer with a full countdown: the clock was paused while the save
+                // or the unlock dialog was open, and it must not resume in the middle of a cycle.
+                let timer = self.offer_timer(cx);
+                if let Some(o) = self.offer.as_mut() {
+                    o.state = OfferState::Showing;
+                    o._timer = timer;
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn dismiss_offer(&mut self, cx: &mut Context<Self>) {
+        self.drop_offer(cx);
+    }
+
+    /// New font, theme, scrollback and cursor settings for this tab.
+    pub fn apply(
+        &mut self,
+        settings: &TermSettings,
+        theme: Arc<Theme>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.settings = settings.clone();
+        self.theme = theme.clone();
+        if let Some(t) = &self.term {
+            let s = settings.clone();
+            t.update(cx, |t, cx| t.apply(&s, theme, window, cx));
+        }
+        cx.notify();
+    }
+
+    fn push_log(&mut self, l: LogLine) {
+        if self.log.len() >= MAX_LOG_LINES {
+            self.log.pop_front();
+        }
+        self.log.push_back(l);
+    }
+
+    fn log_ours(&mut self, text: impl Into<String>) {
+        self.push_log(LogLine {
+            text: text.into(),
+            kind: LogKind::Ours,
+        });
+    }
+
+    pub fn terminal_view(&self) -> Option<Entity<TerminalView>> {
+        self.term.clone()
+    }
+
+    pub fn title(&self, cx: &App) -> String {
+        use crate::ui::display::title_text;
+        match &self.term {
+            Some(t) => t.read(cx).title.clone(),
+            None => title_text(&self.start.label, "ssh"),
+        }
+    }
+
+    fn content_size(window: &Window, cx: &App) -> gpui::Size<gpui::Pixels> {
+        cx.try_global::<crate::app::ContentArea>()
+            .map(|c| c.0)
+            .unwrap_or_else(|| {
+                let vp = window.viewport_size();
+                gpui::size(
+                    vp.width,
+                    (vp.height - px(crate::ui::tabs::TAB_BAR_HEIGHT)).max(px(1.0)),
+                )
+            })
+    }
+
+    fn start_connect(&mut self, saved: SavedSecrets, window: &mut Window, cx: &mut Context<Self>) {
+        // Dropping the previous terminal/connection releases everything it held.
+        self.term = None;
+        self._term_sub = None;
+        if let Some(mut p) = self.prompt.take() {
+            p.finish(false, cx);
+        }
+        self.log.clear();
+        self.state = State::Connecting;
+        self.last_method = None;
+        self.drop_offer(cx);
+        if let Ok(mut c) = self.capture.lock() {
+            drop(c.take());
+        }
+        self.notices = self
+            .start
+            .notices
+            .iter()
+            .map(|n| crate::ui::display::message_text(n))
+            .collect();
+        let content = Self::content_size(window, cx);
+        let (cols, rows) = estimate_grid_for(
+            window,
+            &self.settings.font,
+            self.settings.font_size,
+            content,
+        );
+        let mut opts = self.start.opts.clone();
+        opts.cols = cols;
+        opts.rows = rows;
+        let post_login = self.start.post_login.clone();
+        let (tx, mut rx) = mpsc::unbounded::<UiMsg>();
+        let inner: Arc<dyn Prompter> = Arc::new(GuiPrompter { tx: tx.clone() });
+        let prompter = Arc::new(SavedSecretsPrompter::new(
+            inner,
+            saved,
+            self.capture.clone(),
+        ));
+        let spawned = runtime::spawn(async move {
+            let r = async {
+                let conn = Arc::new(SshConnection::connect(&opts, prompter).await?);
+                // Startup forwards were applied by the core; report the ones that failed.
+                let failures = forward_failures(&conn.forwards());
+                let c = ssh_session::open(&conn, cols, rows).await?;
+                if let Some(p) = &post_login {
+                    c.session.write(p.as_bytes());
+                }
+                Ok::<_, SshError>((c, failures))
+            }
+            .await;
+            let msg = match r {
+                Ok((c, f)) => UiMsg::Connected(Ok(c), cols, rows, f),
+                Err(e) => UiMsg::Connected(Err(e), cols, rows, Vec::new()),
+            };
+            let _ = tx.unbounded_send(msg);
+        });
+        match spawned {
+            Ok(h) => self._connect = Some(AbortOnDrop(h)),
+            Err(e) => self.state = State::Failed(e.to_string()),
+        }
+        self._pump = Some(cx.spawn_in(window, async move |this, cx| {
+            while let Some(m) = rx.next().await {
+                if this
+                    .update_in(cx, |v, window, cx| v.on_msg(m, window, cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        }));
+        cx.emit(SshEvent::WantsFocus);
+        cx.notify();
+    }
+
+    fn make_prompt(&mut self, req: PromptReq, window: &mut Window, cx: &mut Context<Self>) {
+        let n = match &req {
+            PromptReq::Kbd { req, .. } => req.prompts.len().max(1),
+            _ => 1,
+        };
+        let mut fields = Vec::new();
+        let mut subs = Vec::new();
+        for i in 0..n {
+            let masked = field_masked(&req, i);
+            let f = cx.new(|cx| {
+                let t = TextField::new(shared_id(i), cx);
+                if masked { t.masked() } else { t }
+            });
+            subs.push(
+                cx.subscribe_in(
+                    &f,
+                    window,
+                    move |this, _f, ev: &FieldEvent, window, cx| match ev {
+                        FieldEvent::Submit => this.submit_prompt(window, cx),
+                        // Esc. A host-key question ignores it: refusing needs "no" + Enter or the Refuse button,
+                        // so an Esc pressed by habit (the one that brought the keyboard back, say) never
+                        // refuses a host.
+                        FieldEvent::Cancel
+                            if this.prompt.as_ref().is_some_and(Prompt::is_host_key) => {}
+                        FieldEvent::Cancel => this.cancel_prompt(cx),
+                        FieldEvent::Changed => {
+                            if let Some(p) = this.prompt.as_mut() {
+                                p.note = None;
+                            }
+                        }
+                    },
+                ),
+            );
+            fields.push(f);
+        }
+        self.prompt = Some(Prompt {
+            req: Some(req),
+            fields,
+            cur: 0,
+            note: None,
+            _subs: subs,
+        });
+        // Ask for the keyboard; the root gives it to the prompt's field only if this is the
+        // active tab and no dialog is open. A prompt in a background tab shows a marker on the tab.
+        cx.emit(SshEvent::WantsFocus);
+        cx.emit(SshEvent::TitleChanged);
+        cx.notify();
+    }
+
+    fn submit_prompt(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        let Some(p) = self.prompt.as_mut() else {
+            return;
+        };
+        if p.is_host_key() {
+            let text = p
+                .fields
+                .first()
+                .map(|f| f.read(cx).text().to_string())
+                .unwrap_or_default();
+            if host_key_answer(&text).is_none() {
+                p.note = Some(
+                    "Type yes to trust this host, or no (or press Refuse) to refuse it.".into(),
+                );
+                cx.notify();
+                return;
+            }
+        }
+        let more =
+            matches!(&p.req, Some(PromptReq::Kbd { req, .. }) if p.cur + 1 < req.prompts.len());
+        if more {
+            p.cur += 1;
+            cx.emit(SshEvent::WantsFocus);
+        } else {
+            p.finish(true, cx);
+            self.prompt = None;
+            cx.emit(SshEvent::WantsFocus);
+        }
+        cx.emit(SshEvent::TitleChanged);
+        cx.notify();
+    }
+
+    fn cancel_prompt(&mut self, cx: &mut Context<Self>) {
+        if let Some(mut p) = self.prompt.take() {
+            p.finish(false, cx);
+        }
+        cx.emit(SshEvent::WantsFocus);
+        cx.emit(SshEvent::TitleChanged);
+        cx.notify();
+    }
+
+    fn on_msg(&mut self, m: UiMsg, window: &mut Window, cx: &mut Context<Self>) {
+        match m {
+            UiMsg::Progress(p) => {
+                match p {
+                    Progress::Connecting {
+                        host,
+                        port,
+                        hop,
+                        hops,
+                    } => {
+                        self.log_ours(if hops > 1 {
+                            format!("Connecting to {host}:{port} (hop {} of {hops})...", hop + 1)
+                        } else {
+                            format!("Connecting to {host}:{port}...")
+                        });
+                        self.state = State::Connecting;
+                    }
+                    Progress::Handshake { host } => {
+                        self.log_ours(format!("Negotiating encryption with {host}..."))
+                    }
+                    Progress::Authenticating { user, method } => {
+                        self.last_method = Some(method);
+                        self.log_ours(format!("Authenticating as {user} ({method})..."));
+                        self.state = State::Authenticating;
+                    }
+                    // Server-controlled text: capped, labelled with its source, drawn apart from our own lines.
+                    Progress::Banner { hop, text } => {
+                        let label = hop.describe();
+                        for l in text.lines().take(BANNER_LINES_PER_MESSAGE) {
+                            self.push_log(LogLine {
+                                text: l.to_string(),
+                                kind: LogKind::Server(label.clone()),
+                            });
+                        }
+                    }
+                    Progress::Warning(w) => self.push_log(LogLine {
+                        text: w,
+                        kind: LogKind::Warning,
+                    }),
+                    Progress::Connected => self.log_ours("Connected."),
+                }
+                cx.notify();
+            }
+            UiMsg::Prompt(req) => self.make_prompt(req, window, cx),
+            UiMsg::Connected(Ok(connected), cols, rows, failures) => {
+                if let Some(mut p) = self.prompt.take() {
+                    p.finish(false, cx);
+                }
+                let (settings, theme, title) = (
+                    self.settings.clone(),
+                    self.theme.clone(),
+                    self.start.label.clone(),
+                );
+                let view = cx.new(|cx| {
+                    TerminalView::from_connected_with(
+                        settings, theme, title, connected, cols, rows, cx,
+                    )
+                });
+                self._term_sub =
+                    Some(
+                        cx.subscribe_in(&view, window, |this, _v, ev, _window, cx| match ev {
+                            ViewEvent::TitleChanged => cx.emit(SshEvent::TitleChanged),
+                            ViewEvent::Ended(end) => this.on_end(end.clone(), cx),
+                        }),
+                    );
+                self.term = Some(view);
+                self.state = State::Running;
+                for f in failures {
+                    let f = crate::ui::display::message_text(&f);
+                    self.notices.push(f.clone());
+                    cx.emit(SshEvent::Notice(f));
+                }
+                let typed = self
+                    .capture
+                    .lock()
+                    .map(|mut c| c.take())
+                    .unwrap_or_default();
+                if typed.saved_password_refused {
+                    let n =
+                        "The saved password was refused by the server; the one you typed was used."
+                            .to_string();
+                    self.notices.push(n.clone());
+                    cx.emit(SshEvent::Notice(n));
+                }
+                // Offer to save only the password of the attempt that logged in: the latest method
+                // the core announced must be "password" (a wrong password followed by a key or agent
+                // login is never offered), and the capture holds the last answer typed.
+                if should_offer_save(
+                    self.start.bookmark_id.is_some(),
+                    self.last_method,
+                    typed.password.is_some(),
+                ) && let Some(pw) = typed.password
+                    && let Some(dest) = self.start.destination.clone()
+                {
+                    self.set_offer(pw, dest, cx);
+                }
+                cx.emit(SshEvent::WantsFocus);
+                cx.emit(SshEvent::Established);
+                cx.emit(SshEvent::TitleChanged);
+                cx.notify();
+            }
+            UiMsg::Connected(Err(e), _, _, _) => {
+                if let Some(mut p) = self.prompt.take() {
+                    p.finish(false, cx);
+                }
+                self.state = State::Failed(match e {
+                    SshError::Cancelled => "cancelled".to_string(),
+                    other => other.to_string(),
+                });
+                if let Ok(mut c) = self.capture.lock() {
+                    drop(c.take());
+                }
+                cx.emit(SshEvent::WantsFocus);
+                cx.emit(SshEvent::TitleChanged);
+                cx.notify();
+            }
+        }
+    }
+
+    fn on_end(&mut self, end: SessionEnd, cx: &mut Context<Self>) {
+        if matches!(self.state, State::Ended(_) | State::Closed) {
+            return;
+        }
+        if end.is_clean() {
+            self.state = State::Closed;
+            cx.emit(SshEvent::Close);
+        } else {
+            self.state = State::Ended(end);
+        }
+        cx.notify();
+    }
+
+    fn cancel_connect(&mut self, cx: &mut Context<Self>) {
+        if let Some(mut p) = self.prompt.take() {
+            p.finish(false, cx);
+        }
+        self._connect = None;
+        self._pump = None;
+        self.state = State::Failed("cancelled".into());
+        cx.emit(SshEvent::WantsFocus);
+        cx.emit(SshEvent::TitleChanged);
+        cx.notify();
+    }
+
+    /// Keys for the reconnect / cancel states, ahead of the terminal. (Prompt keys are handled
+    /// by the prompt's own fields.)
+    fn on_key(&mut self, ev: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.prompt.is_some() {
+            return;
+        }
+        let ks = &ev.keystroke;
+        let m = ks.modifiers;
+        match (&self.state, ks.key.as_str()) {
+            (State::Ended(_) | State::Failed(_), "enter") if !m.control && !m.alt && !m.shift => {
+                cx.stop_propagation();
+                self.request_reconnect(cx);
+            }
+            (State::Connecting | State::Authenticating, "escape") if self.term.is_none() => {
+                cx.stop_propagation();
+                self.cancel_connect(cx);
+            }
+            _ => {}
+        }
+    }
+
+    // ------------------------------------------------------------ drawing
+
+    fn text(&self, s: impl Into<gpui::SharedString>, color: nekoterm_store::Color) -> gpui::Div {
+        div()
+            .font_family(self.settings.font.family.clone())
+            .text_size(px(self.settings.font_size))
+            .text_color(hsla(color))
+            .child(s.into())
+    }
+
+    /// The modal dialog.
+    ///
+    /// NekoTerm's own questions (password, key passphrase, host keys) carry a blue "NekoTerm"
+    /// badge, a thin border, and name the hop that is asking. A keyboard-interactive round is
+    /// the *server* talking: it gets a yellow "SERVER" badge, a thick yellow border and a
+    /// warning, every server line is prefixed with `| ` and its prompt with `> `, and the server's
+    /// name is never used as the title. Nothing the server writes can look like our own dialogs.
+    fn prompt_box(&self, p: &Prompt, pal: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        let has_keyboard = crate::ui::focus::prompt_has_keyboard(cx);
+        let mut lines: Vec<(String, nekoterm_store::Color)> = Vec::new();
+        let mut title = String::new();
+        let mut hint = String::from("Enter to confirm, Esc to cancel");
+        let mut server_hop: Option<String> = None;
+        let mut danger = false;
+        match &p.req {
+            Some(PromptReq::Password { req, .. }) => {
+                title = format!("Password for {}@{}", req.hop.user, req.hop.describe());
+                if req.attempt > 1 {
+                    lines.push((
+                        format!("Wrong password, try again ({} of 3)", req.attempt),
+                        pal.danger,
+                    ));
+                }
+            }
+            Some(PromptReq::Passphrase { req, .. }) => {
+                title = format!("Key passphrase, asked by {}", req.hop.describe());
+                lines.push((format!("Key file: {}", req.key_path.display()), pal.text));
+                if req.attempt > 1 {
+                    lines.push((
+                        format!("Wrong passphrase, try again ({} of 3)", req.attempt),
+                        pal.danger,
+                    ));
+                }
+            }
+            Some(PromptReq::Kbd { req, .. }) => {
+                server_hop = Some(req.hop.describe());
+                if !req.name.is_empty() {
+                    lines.push((format!("| {}", req.name), pal.server_text));
+                }
+                lines.extend(
+                    req.instructions
+                        .lines()
+                        .map(|l| (format!("| {l}"), pal.server_text)),
+                );
+                hint = "Enter to send your answer to the server, Esc to cancel".into();
+            }
+            Some(PromptReq::Unknown { info, .. }) => {
+                title = format!("Unknown host {}", info.hop.describe());
+                lines.push((
+                    "The authenticity of this host cannot be established.".to_string(),
+                    pal.text,
+                ));
+                lines.push((format!("{} key fingerprint:", info.key_type), pal.text));
+                lines.push((info.fingerprint.clone(), pal.accent));
+                for o in &info.other_known_types {
+                    lines.push((
+                        format!("Warning: a different key type is already known: {o}"),
+                        pal.danger,
+                    ));
+                }
+                lines.push((
+                    "No credentials were sent to this host. Type yes to trust it and remember it."
+                        .into(),
+                    pal.text,
+                ));
+                hint = "Type yes then Enter to trust this host, or no then Enter (or the Refuse button) to refuse. Esc does nothing here.".into();
+            }
+            Some(PromptReq::Changed { info, .. }) => {
+                danger = true;
+                title = format!("WARNING: HOST KEY CHANGED for {}", info.hop.describe());
+                lines.push((
+                    format!("The {} host key is not the one on record.", info.key_type),
+                    pal.danger,
+                ));
+                lines.push((
+                    "Someone may be intercepting the connection (man-in-the-middle),".into(),
+                    pal.danger,
+                ));
+                lines.push((
+                    "or the server was reinstalled. No credentials were sent.".into(),
+                    pal.danger,
+                ));
+                lines.push((
+                    format!("New fingerprint: {}", info.new_fingerprint),
+                    pal.accent,
+                ));
+                for (line, ty, fp) in &info.known {
+                    let how = if info.pattern_lines.contains(line) {
+                        " (wildcard entry, will not be edited)"
+                    } else {
+                        ""
+                    };
+                    lines.push((format!("Recorded (line {line}): {ty} {fp}{how}"), pal.text));
+                }
+                if info.pattern_lines.is_empty() {
+                    lines.push(("Type yes only if you know why the key changed; it will replace the old one.".into(), pal.text));
+                } else {
+                    lines.push(("A wildcard line cannot be replaced automatically: accepting adds a separate entry for this host.".into(), pal.warn));
+                }
+                hint = "Type yes then Enter to trust the new key, or no then Enter (or the Refuse button) to refuse. Esc does nothing here.".into();
+            }
+            None => {}
+        }
+        let label = match &p.req {
+            Some(PromptReq::Kbd { req, .. }) => format!(
+                "> {}",
+                req.prompts
+                    .get(p.cur)
+                    .map(|q| q.text.as_str())
+                    .unwrap_or("")
+            ),
+            Some(PromptReq::Password { .. }) => "Password".into(),
+            Some(PromptReq::Passphrase { .. }) => "Passphrase".into(),
+            _ => "Your answer".into(),
+        };
+        let server = server_hop.is_some();
+        let border = if danger {
+            pal.danger
+        } else if server {
+            pal.server_frame
+        } else {
+            pal.badge_blue
+        };
+        let mut col = div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .p_4()
+            .w(px(640.0))
+            .max_w_full()
+            .bg(hsla(pal.raised))
+            .border_color(hsla(border))
+            .rounded(px(6.0))
+            .shadow_lg();
+        col = if server {
+            col.border_2()
+        } else {
+            col.border_1()
+        };
+        let header = match &server_hop {
+            Some(h) => div()
+                .flex()
+                .gap_2()
+                .items_center()
+                .child(badge("SERVER", pal.server_frame, pal.server_badge_text))
+                .child(self.text(format!("{h} asks:"), pal.server_text)),
+            None => div()
+                .flex()
+                .gap_2()
+                .items_center()
+                .child(badge("NekoTerm", pal.badge_blue, pal.badge_blue_text))
+                .child(self.text(title, pal.text)),
+        };
+        col = col.child(header);
+        if server {
+            col = col.child(self.text(
+                "The text below is written by the server, not by NekoTerm.",
+                pal.text_dim,
+            ));
+        }
+        for (l, c) in lines {
+            col = col.child(self.text(l, c));
+        }
+        let field = p.fields.get(p.cur).cloned();
+        col = col.child(self.text(label, if server { pal.server_text } else { pal.text }));
+        if let Some(f) = field {
+            col = col.child(f);
+        }
+        if let Some(n) = &p.note {
+            col = col.child(self.text(n.clone(), pal.warn));
+        }
+        col = col.child(self.text(hint, pal.text_dim));
+        if p.is_host_key() {
+            col = col.child(div().flex().child(crate::ui::widgets::button(
+                "refuse-host",
+                "Refuse",
+                crate::ui::widgets::ButtonKind::Danger,
+                true,
+                pal,
+                cx.listener(|this, _e, _w, cx| this.cancel_prompt(cx)),
+            )));
+        }
+        let mut stack = div().flex().flex_col().gap_2().w(px(640.0)).max_w_full();
+        if has_keyboard {
+            stack = stack.child(col);
+        } else {
+            // The prompt is still waiting, but the keyboard is on another layer: say so on the prompt
+            // itself (the box is dimmed, a full-strength strip names the way back, and a click on either
+            // brings the keyboard back) instead of leaving a missing caret as the only sign.
+            stack = stack
+                .cursor_pointer()
+                .on_mouse_down(
+                    gpui::MouseButton::Left,
+                    cx.listener(|_this, _e, _w, cx| cx.emit(SshEvent::ClaimKeyboard)),
+                )
+                .child(col.opacity(0.6))
+                .child(
+                    div()
+                        .px_3()
+                        .py_1()
+                        .rounded(px(4.0))
+                        .bg(hsla(pal.accent))
+                        .text_color(hsla(pal.accent_text))
+                        .child(self.text(
+                            "The keyboard is not here. Press Esc or click here to answer.",
+                            pal.accent_text,
+                        )),
+                );
+        }
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .right_0()
+            .bottom_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(stack)
+            .into_any_element()
+    }
+
+    fn banner(&self) -> Option<AnyElement> {
+        let t = &self.theme;
+        let (msg, color) = match &self.state {
+            State::Ended(end) => (
+                format!(
+                    "Disconnected: {}. Press Enter to reconnect, Ctrl+Shift+W to close the tab.",
+                    end.describe()
+                ),
+                t.ansi[11],
+            ),
+            State::Failed(why) => (
+                format!(
+                    "Connection failed: {why}. Press Enter to retry, Ctrl+Shift+W to close the tab."
+                ),
+                t.ansi[9],
+            ),
+            _ => return None,
+        };
+        Some(crate::banner::end_banner_sized(
+            t,
+            self.settings.font.family.clone(),
+            self.settings.font_size,
+            msg,
+            color,
+        ))
+    }
+
+    /// The "save this password?" bar at the bottom of the tab. It is drawn over the terminal but
+    /// never takes focus, ignores Enter, and holds the password only until the user chooses.
+    fn offer_bar(&self, pal: &Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let offer = self.live_offer()?;
+        let saving = offer.state != OfferState::Showing;
+        let save_label = if offer.state == OfferState::WaitingForUnlock {
+            "Waiting for unlock..."
+        } else if saving {
+            "Saving..."
+        } else {
+            "Save password"
+        };
+        let label = format!(
+            "You logged in with a password you typed. Save it for \"{}\" so you are not asked next time? It would go to your password vault or system keychain, never into the bookmark.",
+            crate::ui::display::title_text(&self.start.label, "this bookmark")
+        );
+        let bar = div()
+            .absolute()
+            .bottom_0()
+            .left_0()
+            .right_0()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .px_3()
+            .py_2()
+            .bg(hsla(pal.raised))
+            .border_t_1()
+            .border_color(hsla(pal.accent))
+            .text_color(hsla(pal.text))
+            .text_size(px(12.0))
+            .child(div().flex_1().min_w_0().child(label))
+            .child(crate::ui::widgets::button(
+                "offer-save",
+                save_label,
+                crate::ui::widgets::ButtonKind::Primary,
+                !saving,
+                pal,
+                cx.listener(|this, _e, _w, cx| this.accept_offer(cx)),
+            ))
+            .child(crate::ui::widgets::button(
+                "offer-no",
+                "Not now",
+                crate::ui::widgets::ButtonKind::Secondary,
+                true,
+                pal,
+                cx.listener(|this, _e, _w, cx| this.dismiss_offer(cx)),
+            ));
+        Some(bar.into_any_element())
+    }
+
+    /// Notices (failed forwards, refused saved password) drawn over the top of the tab.
+    fn notice_bar(&self, pal: &Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.notices.is_empty() {
+            return None;
+        }
+        let mut col = div()
+            .absolute()
+            .top_0()
+            .right_0()
+            .max_w(px(520.0))
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .p_2();
+        for (i, n) in self.notices.iter().enumerate() {
+            col = col.child(
+                div()
+                    .id(("notice", i))
+                    .flex()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .gap_2()
+                    .px_2()
+                    .py_1()
+                    .rounded(px(4.0))
+                    .bg(hsla(pal.raised))
+                    .border_1()
+                    .border_color(hsla(pal.warn))
+                    .text_color(hsla(pal.text))
+                    .text_size(px(12.0))
+                    .child(div().flex_1().min_w_0().child(n.clone()))
+                    .child(
+                        div()
+                            .id(("notice-x", i))
+                            .cursor_pointer()
+                            .px_1()
+                            .text_color(hsla(pal.text_dim))
+                            .child("\u{00d7}")
+                            .on_click(cx.listener(move |this, _e, _w, cx| {
+                                if i < this.notices.len() {
+                                    this.notices.remove(i);
+                                }
+                                cx.notify();
+                            })),
+                    ),
+            );
+        }
+        Some(col.into_any_element())
+    }
+}
+
+/// Offer to save a typed password only when it can be the one that logged in: the tab belongs to a
+/// bookmark, the last authentication method the core announced was a password, and the user typed one.
+/// A wrong password followed by a key, agent or keyboard-interactive login is never offered.
+pub fn should_offer_save(
+    has_bookmark: bool,
+    last_method: Option<&str>,
+    typed_password: bool,
+) -> bool {
+    has_bookmark && typed_password && last_method == Some("password")
+}
+
+/// Element ids for prompt fields (static strings per index).
+fn shared_id(i: usize) -> gpui::SharedString {
+    format!("ssh-prompt-field-{i}").into()
+}
+
+impl Render for SshView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.theme.clone();
+        let pal = palette::current(cx);
+        let bgc = nekoterm_store::Color::new(t.background.r, t.background.g, t.background.b);
+        let mut root = div()
+            .id("ssh-view")
+            .relative()
+            .size_full()
+            .bg(hsla(bgc))
+            .track_focus(&self.focus)
+            .capture_key_down(cx.listener(Self::on_key));
+        match &self.term {
+            Some(term) => root = root.child(div().size_full().child(term.clone())),
+            None => {
+                let to_c = |c: alacritty_terminal::vte::ansi::Rgb| {
+                    nekoterm_store::Color::new(c.r, c.g, c.b)
+                };
+                let fg = to_c(t.foreground);
+                let dim = to_c(t.tab_text_dim);
+                let mut col = div().size_full().flex().flex_col().gap_1().p_4();
+                col = col.child(self.text(
+                    format!("NekoTerm SSH: {}", self.start.label),
+                    to_c(t.ansi[15]),
+                ));
+                // Only the newest lines are drawn. Server banner text sits under a label naming its
+                // source, each line prefixed with `| ` and in another colour than our own lines.
+                let skip = self.log.len().saturating_sub(VISIBLE_LOG_LINES);
+                if skip > 0 {
+                    col = col.child(self.text(format!("({skip} older lines not shown)"), dim));
+                }
+                let mut last_server: Option<&str> = None;
+                for l in self.log.iter().skip(skip) {
+                    match &l.kind {
+                        LogKind::Ours => {
+                            last_server = None;
+                            col = col.child(self.text(l.text.clone(), fg));
+                        }
+                        LogKind::Warning => {
+                            last_server = None;
+                            col = col
+                                .child(self.text(format!("Warning: {}", l.text), to_c(t.ansi[11])));
+                        }
+                        LogKind::Server(src) => {
+                            if last_server != Some(src.as_str()) {
+                                col = col.child(self.text(
+                                    format!("Message from the server {src} (not from NekoTerm):"),
+                                    dim,
+                                ));
+                                last_server = Some(src.as_str());
+                            }
+                            col = col.child(self.text(format!("| {}", l.text), to_c(t.ansi[3])));
+                        }
+                    }
+                }
+                if matches!(self.state, State::Connecting | State::Authenticating)
+                    && self.prompt.is_none()
+                {
+                    col = col.child(self.text("Press Esc to cancel.", dim));
+                }
+                root = root.child(col);
+            }
+        }
+        if let Some(p) = &self.prompt {
+            // Keep the answer field's colours in step with the theme.
+            for f in &p.fields {
+                f.update(cx, |f, _| f.set_palette(pal));
+            }
+            let b = self.prompt_box(p, &pal, cx);
+            root = root.child(b);
+        }
+        if let Some(b) = self.banner() {
+            root = root.child(b);
+        }
+        if let Some(n) = self.notice_bar(&pal, cx) {
+            root = root.child(n);
+        }
+        if let Some(o) = self.offer_bar(&pal, cx) {
+            root = root.child(o);
+        }
+        root
+    }
+}
+
+impl Drop for SshView {
+    fn drop(&mut self) {
+        // The prompt's own drop answers "no" through its reply channels (senders drop).
+        self.prompt = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_offer_countdown_does_not_run_while_a_save_waits_for_the_unlock_dialog() {
+        assert!(offer_expires(false));
+        assert!(!offer_expires(true));
+    }
+
+    #[test]
+    fn the_save_offer_needs_a_bookmark_a_typed_password_and_a_password_login() {
+        assert!(should_offer_save(true, Some("password"), true));
+        assert!(
+            !should_offer_save(false, Some("password"), true),
+            "quick connect has no bookmark to save into"
+        );
+        assert!(
+            !should_offer_save(true, Some("password"), false),
+            "nothing typed (the saved one worked)"
+        );
+        for m in ["publickey", "agent", "keyboard-interactive"] {
+            assert!(
+                !should_offer_save(true, Some(m), true),
+                "{m}: a wrong password must not be offered after another method succeeded"
+            );
+        }
+        assert!(!should_offer_save(true, None, true));
+    }
+
+    #[test]
+    fn target_syntax_resolves_without_a_config_file() {
+        // Point the config at a file that does not exist: plain host specs still resolve.
+        let dir = std::env::temp_dir().join("nekoterm-test-no-config");
+        // SAFETY: tests in this crate do not read this variable concurrently.
+        unsafe { std::env::set_var("NEKOTERM_SSH_CONFIG", dir.join("config")) };
+        let (o, label) = resolve(&SshArgs {
+            target: "alice@example.org:2222".into(),
+            ..SshArgs::default()
+        })
+        .expect("resolve");
+        assert_eq!(
+            (
+                o.target.host.as_str(),
+                o.target.user.as_str(),
+                o.target.port
+            ),
+            ("example.org", "alice", 2222)
+        );
+        assert_eq!(label, "alice@example.org");
+        let (o, _) = resolve(&SshArgs {
+            target: "example.org".into(),
+            port: Some(2200),
+            user: Some("bob".into()),
+            ..SshArgs::default()
+        })
+        .expect("resolve");
+        assert_eq!((o.target.user.as_str(), o.target.port), ("bob", 2200));
+        assert!(resolve(&SshArgs::default()).is_err());
+        // A hostile target typed into quick connect or passed on the command line is refused
+        // before any command could be built from it.
+        for bad in [
+            "x;touch /tmp/nekoterm-pwned;",
+            "$(id)@host",
+            "-oProxyCommand=id",
+            "a b",
+        ] {
+            assert!(
+                resolve(&SshArgs {
+                    target: bad.into(),
+                    ..SshArgs::default()
+                })
+                .is_err(),
+                "{bad:?}"
+            );
+        }
+        assert!(
+            resolve(&SshArgs {
+                target: "host".into(),
+                user: Some("a;b".into()),
+                ..SshArgs::default()
+            })
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn a_password_in_the_address_is_refused_and_never_echoed() {
+        unsafe {
+            std::env::set_var(
+                "NEKOTERM_SSH_CONFIG",
+                std::env::temp_dir()
+                    .join("nekoterm-test-no-config")
+                    .join("config"),
+            )
+        };
+        for bad in [
+            "alice:hunter2@example.org",
+            "alice:hunter2@example.org:2222",
+            "bob:@example.org",
+        ] {
+            let e = resolve(&SshArgs {
+                target: bad.into(),
+                ..SshArgs::default()
+            })
+            .expect_err(bad);
+            assert!(e.contains("password") && !e.contains("hunter2"), "{e}");
+        }
+        let e = resolve(&SshArgs {
+            target: "example.org".into(),
+            user: Some("al:ice".into()),
+            ..SshArgs::default()
+        })
+        .expect_err("explicit user");
+        assert!(e.contains("password"));
+        assert!(
+            resolve(&SshArgs {
+                target: "alice@example.org:2222".into(),
+                ..SshArgs::default()
+            })
+            .is_ok()
+        );
+        assert_eq!(
+            strip_target_password("alice:hunter2@example.org:22"),
+            "alice@example.org:22"
+        );
+        assert_eq!(
+            strip_target_password("alice@example.org"),
+            "alice@example.org"
+        );
+        assert_eq!(strip_target_password("  example.org "), "example.org");
+        assert!(!strip_target_password("a:b:c@h").contains('b'));
+    }
+
+    #[test]
+    fn a_host_key_question_is_answered_only_by_a_deliberate_yes_or_no() {
+        assert_eq!(host_key_answer("yes"), Some(true));
+        assert_eq!(host_key_answer(" YES "), Some(true));
+        assert_eq!(host_key_answer("no"), Some(false));
+        assert_eq!(host_key_answer("No"), Some(false));
+        // Nothing else decides it: an empty line (Enter pressed by habit), "y", "nope", "yes please".
+        for t in ["", "  ", "y", "n", "nope", "yes please", "maybe"] {
+            assert_eq!(host_key_answer(t), None, "{t:?}");
+        }
+    }
+}

@@ -1,0 +1,418 @@
+# NekoTerm on Windows ARM64
+
+The groundwork below was written and cross-compiled on Linux x86_64 (`cargo xwin`, targets
+`aarch64-pc-windows-msvc` and `x86_64-pc-windows-msvc`). Since 2026-11-26 it has been built natively and
+run on a Windows 11 ARM64 machine (Surface Laptop Ultra, NVIDIA N1X, build 28000); what was run and what
+was measured is in **"Verified on Windows 11 ARM64"** at the end. Anything not listed there is still
+"compiles only". The per-item notes in "Verify first" are the original expectations; where the device run
+changed or confirmed them, the result section says so.
+
+## What exists
+
+| area | where | state |
+| --- | --- | --- |
+| ConPTY session, Win32 half | `crates/nekoterm-core/src/pty/windows.rs` | compiles, UNTESTED (handles, `CreatePseudoConsole`, `CreateProcessW`, job object, `Os` impl) |
+| ConPTY session, lifecycle half | `crates/nekoterm-core/src/pty/win_pump.rs` (+ `win_pump/tests.rs`) | compiled and unit-tested on **every** OS against a fake console and process: state machine, exit/close sequences, reader/pump/waiter/writer threads, thread-start failure; never run against a real console |
+| Command line / environment block / PATHEXT lookup | `crates/nekoterm-core/src/pty/win_cmdline.rs` | pure functions, unit-tested on Linux (quoting round-trips through a reference `CommandLineToArgvW`); never used to start a real process |
+| Exit-code mapping | `State::from_windows_exit_code` in `pty/mod.rs` | unit-tested |
+| Shell discovery (pwsh 7, Windows PowerShell, cmd, WSL, Git Bash) | `crates/nekoterm-core/src/shell/` | pure rules unit-tested on Linux (UTF-16 `wsl.exe -l -q` decoding, candidate paths, relative `PATH` entries skipped, the bounded process capture); the I/O half (`shell/windows.rs`) compiles, UNTESTED |
+| Home / `.ssh` / user / default paths / tilde / agent endpoint / ProxyCommand shell | `crates/nekoterm-core/src/platform/` | pure parts unit-tested on Linux; `platform/windows.rs` compiles, UNTESTED |
+| Job object helper | `crates/nekoterm-core/src/winjob.rs` | compiles, UNTESTED; shared by the PTY and the ProxyCommand child |
+| SSH on Windows | `crates/nekoterm-core/src/ssh/` | russh with the `ring` backend (all platforms); agent over the OpenSSH named pipe or Pageant compiles, UNTESTED; known_hosts locking uses `File::try_lock` (LockFileEx), UNTESTED |
+| Application manifest | `crates/nekoterm/build.rs`, `crates/nekoterm/windows/nekoterm.manifest`, `windows/manifest_res.rs` | embedded in both cross-built MSVC executables (verified by reading the PE resource table, not by running); the `.res` byte layout has a Linux unit test; GNU targets embed nothing and the build warns |
+| GUI subsystem | `crates/nekoterm/src/main.rs` | `windows_subsystem = "windows"` in release builds only (debug keeps the console); the cross-built release exe has subsystem GUI, debug has CUI |
+| Cross-check script | `scripts/ci/cross-windows.sh` | check + clippy for both targets, fails on warnings in our crates; the licence gate is per architecture (`scripts/ci/test-cross-gate.sh` tests it); CI runs it for both targets in the `cross-windows` job (Debian 13 container, LLVM 19, cargo-xwin pinned by `scripts/ci/setup-xwin.sh`) |
+
+Not done at all: Windows packaging/installer, code signing, a Windows test script
+(`scripts/` are Linux/Xvfb only), the selftest flood on Windows (`selftest.rs` types
+POSIX commands into the shell), file ACL handling for secrets (see below), a Windows
+CI runner.
+
+## First things you will hit
+
+Probably, in roughly this order. None of these was observed; they come from reading the code and the API documentation.
+
+1. **Load failure.** "entry point TaskDialogIndirect not found" means the manifest is not in the exe (see item 1 below). A GNU-target build does not embed it at all.
+2. **GPU / shaders.** Release builds need `fxc.exe` (see "Release shaders"); a blank window or a dying process on virtual GPUs (see "Known risks").
+3. **The Store PowerShell 7 may not be found.** Its entry is an App Execution Alias, `%LOCALAPPDATA%\Microsoft\WindowsApps\pwsh.exe`, a reparse point (`IO_REPARSE_TAG_APPEXECLINK`). Discovery and `prepare()` decide existence with `Path::is_file()`; whether that returns true for such an alias is **unverified** (std's metadata call may fail on it). If `pwsh` is missing from the menu on a machine that has it from the Store, this is the first suspect; use `GetFileAttributesW` / `symlink_metadata` or accept the alias path without a file check. Whether `CreateProcessW` can start the alias with `PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE` is also unverified.
+4. **Output at the end of a session.** The exit path (record the exit, close the pseudoconsole on a helper thread, keep reading until EOF) relies on the output pipe ending after `ClosePseudoConsole`. How and when conhost flushes its last frame differs between Windows builds; that is what the helper thread and the drain bound (`Timing::exit_quiet`, 1.5 s of silence after the later of the last output and the exit; `exit_max`, 4 s) are for. If the end of a session is slow, the pipe never reached EOF.
+5. **GUI programs die with the tab** (`start notepad`, `code .`): see "Open design decision".
+6. **ProxyCommand and `%d`.** Tokens substituted into a `cmd.exe` command line must be ASCII and free of cmd metacharacters, so a non-ASCII host alias, user name or home directory (`C:\Users\José`) is refused with a message, and a home directory with a space cannot be used as `%d`.
+7. **`pwsh`/`cmd` in `PATH` with relative entries** (`.`, `bin`) are skipped by design.
+8. Antivirus / SmartScreen on an unsigned binary that loads a sideloaded DLL.
+
+## Verify first on the real machine (in this order)
+
+Each item is also listed as a `// UNTESTED on Windows:` note at the top of the file it concerns. The order goes from "does the process start" to "the rare paths", so that an early failure does not hide a later one.
+
+1. **It starts.** `nekoterm.exe` launches without "entry point TaskDialogIndirect not found"
+   (manifest), opens a window (GPU, see risks), and a local tab shows a prompt.
+   If it fails at load, inspect the manifest resource first (`strings`, or Resource Hacker).
+2. **ConPTY basics** (`pty/windows.rs`): output, input, `exit 7` -> `State::Exited(7)`, final
+   `Event::Exit` after all output, no hang at exit. `Session::conpty_source()` says which implementation
+   this session runs on.
+3. **Exit order and the output tail**: `cmd /c echo hi` keeps its last line, and so does a program that
+   prints, sleeps 300 ms and exits. After the child exits the session records the exit
+   (`state()` is `Exited(..)` from then on, `resize` fails, a later `kill()` does not change it), closes the
+   pseudoconsole on a helper thread and keeps consuming until the output pipe ends; nothing is discarded on this
+   path. Watch that the pipe really reaches EOF after the close (otherwise the session ends only after
+   `Timing::exit_quiet`: a slow exit) and tune `Timing` in `win_pump.rs` if needed.
+4. **Close and tree kill**: `kill()` -> `Closed` within 2 s; no leftover `OpenConsole.exe` /
+   `conhost.exe` / shell / grandchild (`ping -t`) processes; dropping a `Session` kills the tree
+   (job object `KILL_ON_JOB_CLOSE`); closing while the consumer has stopped reading does not
+   deadlock (the reader keeps draining and discarding; `ClosePseudoConsole` runs on its own thread, so even a
+   console that never closes still gets the final event, after the grace period and `TerminateJobObject`).
+5. **Resize** reaches the child (`mode con`, `$Host.UI.RawUI.WindowSize`); a zero size is clamped to 1 on both
+   backends (`pty::clamp_size`) and must not fail.
+6. **`conpty.dll` sideloading**: with `conpty.dll` + `OpenConsole.exe` next to the exe,
+   `Session::conpty_source()` says `Sideloaded`; without them `Kernel32`. `nekoterm_core::conpty_source()` is what
+   *new* sessions try first, not what a session ended up on. Only a failing sideloaded `CreatePseudoConsole`
+   (a mismatched pair) falls back to kernel32; a `CreateProcessW` or job failure is reported as it is, with no retry.
+7. **Backpressure**: a large `type` of a big file with a stalled consumer blocks the reader
+   (bounded memory) and resumes. A reader failure keeps draining until EOF and ends the session `Failed(..)`.
+8. **Command lines, environments, paths**: non-ASCII, spaces in the program path, `PATH`/`PATHEXT`
+   lookup taken from `spec.env` (relative `PATH` entries are skipped), working directory from `%USERPROFILE%` (the one
+   home rule, `platform::home_from_pairs`), UTF-16 units copied unchanged (also unpaired surrogates).
+   Batch files (`.bat`/`.cmd`, also with trailing dots or spaces, the CVE-2024-43402 class): arguments with
+   `" % ^ & | < > ! \` , ; = ( )`, control characters or a trailing backslash are refused; test that
+   a spaced argument reaches a `.cmd` intact. Verified on Windows 11 ARM64: the whole batch command line is wrapped
+   in one extra pair of quotes (`""x.cmd" "a b""`) because `cmd /c` strips the first and last quote of a line with
+   more than two; without it `"x.cmd" "a b"` failed with "is not recognized". A batch name ending in a dot
+   (`run.cmd.`) is refused: CreateProcess finds the file, but the `cmd /c` it starts does not (exit 1).
+9. **Exit codes**: `exit -1` -> `Exited(-1)`; a crashing program or unhandled Ctrl+C ->
+   `Terminated(0xC...)`, shown in the tab as "terminated abnormally (0x...)". GUI mapping lives in
+   `crates/nekoterm/src/session.rs` (`end_from_state`, `SessionEnd::Terminated`).
+10. **Handle inheritance** (`platform::spawn_lock`): several tabs opening while a ProxyCommand connection starts;
+    a shell that exits must still produce EOF on the output pipe. The pseudoconsole duplicates our pipe ends while it is
+    created and a child created by another thread at that moment could inherit the copies. The lock serialises our own
+    process creations (PTY spawn, ProxyCommand child, `wsl.exe` probe); a process created by other code is not covered.
+11. **Shell discovery**: PowerShell 7 from the MSI and from the Store (see "First things you will hit"), Windows PowerShell, cmd,
+    `wsl.exe -l -q` (UTF-16LE, no console flash, a stopped WSL service does not hang the UI: the wait *and* the output read share one
+    3 s deadline), Git Bash. `default_profile()` does not run `wsl.exe`.
+12. **SSH**: connect with a password and with a key; OpenSSH agent pipe (`ssh-add -l` works from
+    the same session); Pageant (`IdentityAgent pageant`); known_hosts append/replace with the lock
+    file and atomic rename (rename over an existing file while another process has it open can fail
+    on Windows); `~\.ssh\config` and `Include`, files written by Notepad (UTF-8 BOM, CRLF) are read; `%d` / `%u` expansion.
+    Agent rules: an explicit agent (ssh_config `IdentityAgent` after expansion, a bookmark's agent setting, or an
+    `SSH_AUTH_SOCK` that names a pipe) must be `\\.\pipe\...` (`//./pipe/...` is accepted and normalised, any case) or
+    `pageant`; anything else, notably `\\host\pipe\x` (it would be opened on a remote host and send NTLM
+    credentials there), is refused with an error. A failing explicit pipe is reported, never replaced by Pageant; only the
+    built-in default pipe falls back to Pageant. Every agent connect is bounded by 5 s (russh's pipe connect retries
+    `ERROR_PIPE_BUSY` forever).
+12b. **One instance per profile** (`crates/nekoterm/src/single_instance/`): the lock is `File::try_lock` on
+    `nekoterm.lock` in the data folder (LockFileEx; released when the process ends). The hand-over channel on Windows is a loopback
+    TCP port with a random token in `nekoterm.handoff` (the standard library has no named pipes), in `windows.rs`: compiled, never
+    run. A second launch should print nothing visible (the release build has no console): check that it raises the first window,
+    and that with the first instance stuck the second does exit and not open the database; a GUI error box for the "refused" case is
+    not written.
+13. **ProxyCommand through cmd.exe**: `ProxyCommand ssh.exe -W %h:%p jump`. The line is run as
+    `%ComSpec% /D /S /C "line"` with the argument passed unquoted by Rust (`raw_arg`). Values
+    substituted for `%h %n %r %u` may not contain cmd metacharacters (`& | < > ^ % " ' ! ( ) , ; =`,
+    backslash, spaces, control characters) **or any non-ASCII character** (the ANSI code page's best-fit mapping
+    turns fullwidth look-alikes into the real characters after our check); `%d` may contain `\` and `:` but no
+    spaces. The child is put in a `KILL_ON_JOB_CLOSE` job held by the transport: dropping the connection must also
+    end the real proxy process (`ssh.exe -W`) under `cmd.exe`. The job is assigned right after the spawn, so a grandchild
+    started in that instant would escape.
+14. **Long paths / UTF-8 code page**: the manifest asks for both; confirm with a path over 260
+    characters (the machine policy `LongPathsEnabled` must also be on). Turning that policy on needs an
+    administrator, and NekoTerm should run without one, so the useful result is the behaviour with it **off**:
+    see "Long paths with `LongPathsEnabled` off" below. With it on: not tested.
+15. **Secrets and permissions** (see next section).
+
+## Telnet, serial ports and session logs on Windows (nothing here has run)
+
+`src/telnet/`, `src/serial/`, `src/log/` and `src/stream/` compile for `aarch64-pc-windows-msvc` and
+`x86_64-pc-windows-msvc` (`scripts/ci/cross-windows.sh`). The telnet engine is plain `std::net` and has no
+Windows-specific code. What to expect, and check, on the real machine:
+
+* **Serial writes.** Unix opens the port with `O_NONBLOCK`, so a write that the device does not accept returns
+  at once and the 100 ms retry loop keeps `close()` responsive. Windows has no such path: a write blocks for the
+  port's write timeout (100 ms, set on the write handle). Closing is still prompt (the writer checks the session
+  between writes), but a stalled device keeps the write handle busy for up to 100 ms at a time.
+* **Shared `COMMTIMEOUTS`.** The reader and the writer are clones of one handle (`DuplicateHandle`), and the
+  timeouts belong to the handle's underlying device, not to each clone. The reader changes its read timeout
+  (20-100 ms, see `SerialSource::read_into`), and that setting applies to writes made through the other clone
+  too. If writes time out earlier or later than 100 ms on Windows, this is why.
+* **Baud change and the output buffer.** `SerialSession::set_baud_rate` does not wait for the driver's transmit
+  buffer to drain (neither does `serialport` on any OS): bytes still queued go out at the new rate.
+* **XON/XOFF.** With software flow control the driver interprets XON/XOFF in the received stream; in binary data
+  sent by us the bytes 0x11 and 0x13 are written raw and, on a driver that checks the output stream, may stall
+  the line. This is the same on every OS; it is noted here because binary transfers over serial are the case where
+  it shows.
+* **Reconnect and device identity.** `list_ports()` goes through the Windows registry/SetupAPI via `serialport`;
+  the vendor/product/serial number used to refuse a different device on reconnect comes from there. USB serial
+  adapters without a serial number look identical to each other. Enumeration happens before every reopen attempt
+  (once per `interval`) while the device is away.
+* **Log files.** The text/raw session log is created with the directory's inherited ACL; there is no 0600
+  mode, no `O_NOFOLLOW`, and no hard-link count check (only "is a regular file" is checked). A log file that a
+  different local user can already write to can be appended to by that user. Rotation renames `name.log` to
+  `name.log.1`, and **fails while another process holds a rotated file open** (an editor, a viewer, an indexer):
+  the logger then stops with an error rather than writing past its size limit.
+  Closing handles promptly and sharing modes (`FILE_SHARE_DELETE`) are the Windows engineer's to decide;
+  `std::fs::File` opens with read/write/delete sharing, which is what rotation relies on.
+* **Port names.** `COM10` and above need the `\\.\COM10` form; `serialport` adds it. `SerialSession::port_name`
+  reports what the caller passed.
+
+## Open design decision: GUI programs started from a tab
+
+Every session's shell runs in a job object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, which is how a closed or dropped
+tab leaves no process behind. The side effect: a GUI program the user started from the shell (`start notepad`, `code .`,
+`explorer .`) is a member of the job too (children inherit it) and is **killed when the tab closes**. Windows Terminal
+does not do that. The current behaviour is kept on purpose, and the choice is the Windows engineer's:
+
+* keep it (predictable, no orphans; surprising for GUI programs);
+* `JOB_OBJECT_LIMIT_BREAKAWAY_OK`: a process may leave the job only if its creator passes `CREATE_BREAKAWAY_FROM_JOB`;
+  whether the programs behind `start` / `explorer` / `code` do (unverified) decides if this changes anything on its own.
+  `JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK` makes every child of a job member break away without asking (then background
+  children such as `ping -t` survive a close too, which the tree-kill check in step 4 would flag);
+* no job at all: on close, terminate only the console process tree (enumerate descendants of the shell's pid at close
+  time and `TerminateProcess` those that still share the pseudoconsole), leaving detached GUI programs alone.
+
+Decide it with `kill()` and `Drop` in mind: both end in the same close sequence.
+
+## File permissions on Windows
+
+Unix creates `known_hosts` 0600 and its directory 0700. Windows has no mode bits, so
+`platform::restrict_dir` / `platform::restrict_file` (`platform/windows.rs`) set a protected DACL
+(inheritance from the parent blocked) with three full-control allow ACEs: the current user (process
+token), SYSTEM and BUILTIN\Administrators. That is the set the user profile carries and what
+Win32-OpenSSH accepts. On a directory the ACEs are inheritable, so files created inside carry them.
+It is applied wherever the path is, inside the profile or not.
+
+Done for `known_hosts`: a directory we create, the new file, the lock file and every temp file
+`write_atomic` creates get the DACL before content is written. A rewrite replaces an existing file
+with one carrying the protected DACL (`copy_permissions` is a no-op on Windows). Tests read the DACL
+back (`cargo test -p nekoterm-core --lib` on Windows).
+
+Details that the device run added (PR 5 review): the Win32 security calls get a `\\?\` path, so a
+known_hosts deeper than 260 characters is protected too (without it they failed with error 123 and
+known_hosts there could not be written at all); an existing **empty** known_hosts (left by a crash between
+create and restrict) is restricted like a new one; on a volume without persistent ACLs (FAT/exFAT,
+`FILE_PERSISTENT_ACLS` not set) a restrict failure is ignored, as Unix ignores chmod on such volumes. An
+existing non-empty file keeps the ACL it has; NekoTerm does not check its owner or DACL.
+
+Not done yet: the `nekoterm-store` secrets vault still has no-op `restrict_dir` / `restrict_file`
+on Windows. That is pending and not on this branch; it needs the same DACL builder, duplicated
+because the store does not depend on `nekoterm-core`.
+
+## Build prerequisites on Windows (native build)
+
+* Windows 10 1809+ (ConPTY), Windows 11 recommended.
+* Rust: `rustup default stable-aarch64-pc-windows-msvc` (Rust 1.89 or newer). For the x64 build
+  `rustup target add x86_64-pc-windows-msvc`.
+* Visual Studio 2022 Build Tools with the workload "Desktop development with C++", and in the
+  individual components: **MSVC v143 - VS 2022 C++ ARM64/ARM64EC build tools (Latest)**,
+  **Windows 11 SDK** (any recent 10.0.22xxx or newer), and **C++ Clang tools for Windows**
+  (`clang-cl`; the cross build compiles `ring` and SQLite with clang-cl, the MSVC ARM64 assembler
+  route for `ring` was not tried).
+* Git. Docker is not needed on Windows (the SSH integration tests need it and are Linux-only in practice).
+* Use the MSVC target. A `*-pc-windows-gnu` build compiles but embeds no manifest (the build prints a warning) and will not start.
+
+```
+cargo build -p nekoterm                 # debug, console kept
+cargo build --release -p nekoterm       # GUI subsystem, see shaders below
+```
+
+### Release shaders
+
+gpui 0.2.2's `build.rs` compiles its HLSL shaders with `fxc.exe` when `debug_assertions` is off (release).
+On Windows `fxc.exe` ships with the Windows SDK (`C:\Program Files (x86)\Windows Kits\10\bin\<version>\x64\fxc.exe`,
+also an `arm64` directory in recent SDKs); the build script looks it up on `PATH`, then at a fixed
+10.0.26100.0 x64 path, and honours `GPUI_FXC_PATH=<full path to fxc.exe>`. Set that variable if the build panics
+with "Failed to find fxc.exe". From Linux there is no `fxc.exe`: the cross-built release exe in `local/win-preview/`
+was built with `CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=true`, which makes gpui skip the offline shader step (and
+also turns on its DXGI debug-layer probing), so shaders are compiled when the app starts. That exe is for
+smoke-testing only, not a performance sample.
+
+### `conpty.dll` and `OpenConsole.exe`
+
+The built-in ConPTY in `kernel32.dll` works, but is the Windows version's. Microsoft's redistributable
+(MIT licence) is newer and what Windows Terminal uses. Get it from NuGet:
+
+1. Download `https://www.nuget.org/api/v2/package/Microsoft.Windows.Console.ConPTY/<version>`
+   (latest stable; a `.nupkg` is a zip file).
+2. From the zip take, for ARM64, `runtimes/win-arm64/native/conpty.dll` and
+   `build/native/runtimes/arm64/OpenConsole.exe` (for x64 the `x64` equivalents). Paths checked in
+   1.25.261109001 (nupkg SHA256 `3D77F535DF848E44225C2A8912AC844FECB23F3057732B639F3034B587496F09`); both
+   binaries are Authenticode-signed by Microsoft Corporation.
+3. Put both files **next to `nekoterm.exe`**. `conpty.dll` starts `OpenConsole.exe` from its own
+   directory, so both are required; `pty/windows.rs` only loads the sideloaded DLL when both exist, and uses
+   `kernel32` when the sideloaded `CreatePseudoConsole` fails (and only then). Which one a session got is
+   `Session::conpty_source()`.
+4. The package has **no licence file**: the nuspec only declares `MIT` and `© Microsoft Corporation`. Take the
+   MIT text from the microsoft/terminal repository and ship it with the binaries.
+
+Verified on Windows 11 ARM64 (build 28000) with 1.25.261109001: with both files next to the executable,
+`conpty_source()` is `Sideloaded` and spawn, input, exit codes, output tail, resize, kill/drop tree kill
+(`OpenConsole.exe` instead of `conhost.exe`), close with a stalled consumer and backpressure all behave as with
+kernel32. Only one file present, or an x64 `conpty.dll`: `Kernel32`, sessions work. An arm64 `conpty.dll` with an
+x64 `OpenConsole.exe` used to report `Sideloaded` and run under emulation; now both files' PE `Machine` is read and the pair
+is used only when both match the process (0xAA64 for aarch64, 0x8664 for x86_64), otherwise `Kernel32`. The reason is not
+exposed (no diagnostic channel yet). The check runs once per process (the decision and the loaded DLL are cached in a
+`OnceLock`), so replacing the files while NekoTerm runs is not noticed until restart. It guards against packaging
+mistakes, not against someone who can write to the exe directory: `OpenConsole.exe` is started later by `conpty.dll`
+from its own directory. Throughput of a 50 MB `type`: 2.2 MB/s sideloaded vs 1.8 MB/s kernel32 (median of 3);
+the cap is conhost/OpenConsole emitting about 80 bytes per write, not the reader. After `resize(0,0)` a pwsh child
+reports 1x1 on the sideloaded console.
+
+## Known risks
+
+* **GPU / drivers.** gpui renders with DirectX 11. Older Qualcomm Snapdragon X drivers and virtual GPUs
+  (Hyper-V, Parallels, VMware, the "Microsoft Basic Render Driver") had rendering bugs with Zed in 2026.
+  Nothing was seen here (no run). Test on real hardware and in a VM, with the latest GPU driver.
+  If the window is blank or the process dies at start, try WARP (software D3D11) before blaming our code.
+* **Emulation.** An x64 build runs on ARM64 under emulation; ConPTY/`OpenConsole.exe` architecture
+  must match what you ship.
+* **Antivirus / SmartScreen** on an unsigned binary that spawns shells and loads a sideloaded DLL.
+* **Console subsystem in debug builds** opens a console window next to the GUI; that is deliberate.
+* **`ring`** on `aarch64-pc-windows-msvc`: it replaces aws-lc for every platform (see below); it compiled
+  with clang-cl from Linux, an MSVC-only toolchain was not tried.
+* **SSH algorithm coverage** is unchanged by the `ring` switch (compared against the README lists).
+* **Process creation outside our code** (a library that spawns while a pseudoconsole is being created) is not
+  serialised by `platform::spawn_lock`; see item 10 above.
+
+## russh crypto backend
+
+`nekoterm-core` selects russh with `default-features = false, features = ["flate2", "rsa", "ring", "dsa", "des"]`
+for all platforms (aws-lc does not build for Windows ARM64). `third_party/russh` is a patched copy of 0.65.4
+wired by `[patch.crates-io]`; the patch applies unchanged because only the feature set changed.
+
+## Windows-only files (owned by the Windows engineer)
+
+Shared interfaces (`State`, `Event`, `SpawnOptions`, `Session`'s method set, `ShellProfile`, the
+`platform` function names) change in a PR of their own, first.
+
+* `crates/nekoterm-core/src/pty/windows.rs`
+* `crates/nekoterm-core/src/pty/win_pump.rs` and `win_pump/tests.rs` (compiled everywhere; the Windows engineer owns the behaviour, and the fake in the tests is where a real finding about ConPTY should be encoded first)
+* `crates/nekoterm-core/src/pty/win_cmdline.rs` (compiled everywhere; Windows engineer owns the behaviour)
+* `crates/nekoterm-core/src/winjob.rs`
+* `crates/nekoterm-core/src/shell/windows.rs`
+* `crates/nekoterm-core/src/platform/windows.rs`
+* `crates/nekoterm/build.rs`, `crates/nekoterm/windows/nekoterm.manifest`, `crates/nekoterm/windows/manifest_res.rs`
+* the `cfg(windows)` arms in `crates/nekoterm-core/src/ssh/auth.rs` (agent) and
+  `crates/nekoterm/src/stats.rs` (`GetProcessTimes`)
+* future: Windows packaging, installer, signing, a `scripts/windows/*.ps1` test driver, and the
+  `cfg(windows)` ACL code for secrets.
+
+## Verified on Windows 11 ARM64
+
+Machine: Surface Laptop Ultra, NVIDIA RTX Spark N1X (20 cores, Blackwell GPU, driver 32.0.16.2114), 64 GiB,
+Windows 11 Pro 26H1 build 28000. Native build with VS Build Tools 2026 (MSVC 14.52 ARM64, SDK 10.0.26100.0,
+clang-cl). Checks run 2026-11-26 through a harness binary that drives `nekoterm-core` directly (release
+profile), not through the GUI; SSH against OpenSSH on Debian 13 over the LAN. One machine, one GPU: the numbers
+are indicative, not a benchmark. Items 1-7 and the debug-app numbers come from the first runs that day (their
+raw output was not kept); items 8-15 and the other numbers from harness output kept on the machine, items 8, 9 and
+14 rerun on main after the fixes.
+
+| Item | Result |
+|---|---|
+| 1 Starts | Debug and release builds start, manifest embedded (gpui `windows-manifest` feature off, PR 1), window renders on the N1X. Release builds natively with `GPUI_FXC_PATH` set to the SDK's `bin\10.0.26100.0\arm64\fxc.exe` |
+| 2-5, 7 ConPTY | Spawn, input, `exit 7` → `Exited(7)`, output tail, resize (0×0 clamped), kill → `Closed`, drop kills the tree (no leftover conhost/OpenConsole/shell/`ping -t`), close with a stalled consumer, backpressure: all pass |
+| 6 Sideload | Works with the matched pair; see the ConPTY section for the mismatched-pair finding |
+| 8 Command lines | Rerun on main after PR 2: 0 failures. A spaced or non-ASCII argument reaches a `.cmd` intact; arguments with cmd metacharacters are refused |
+| 9 Exit codes | `exit -1` → `Exited(-1)`; access violation, fast fail, stack overflow, Ctrl+C on `ping.exe` → `Terminated(0xC...)`. `[Environment]::FailFast` in pwsh exits with 0x80131623, which is `Exited`, not `Terminated`; since PR 8 it is shown as `-2146232797 (0x80131623, .NET fail-fast)` (unit tests; the harness prints its own status line and still shows the decimal). `pwsh -c ping -t` plus Ctrl+C ends `Exited(1)`: pwsh catches the Ctrl+C and returns ping's code |
+| 10 Handle inheritance | 40 sessions with 27-33 unlocked child creations per round alongside: every session ended normally, process exit → Exit event lag max 3.6 ms, none slow |
+| 11 Shell discovery | pwsh (Store alias: `is_file()` is true), Windows PowerShell, cmd, WSL (Debian), Git Bash found and start. `default_profile()` started no `wsl.exe` or shell in 21,199 calls (the 1 ms process poller saw only four `git.exe`, which it cannot attribute; the harness counts that as a failure) |
+| 12 SSH | Key auth, known_hosts accept/decline/replace, ssh_config with BOM/CRLF and `Include`, OpenSSH agent pipe (default, explicit, `//./pipe/` form) and Pageant: pass. Password auth not run (needs a person) |
+| 13 ProxyCommand | `ssh.exe -W` through cmd.exe connects; drop and disconnect leave no `ssh.exe`/`cmd.exe`; metacharacter, non-ASCII and fullwidth host names refused |
+| 14 Long paths | Policy off: see below. Policy on: not tested (admin) |
+| 15 Permissions | known_hosts, its lock file and its directory: protected DACL with exactly user, SYSTEM, Administrators (`icacls`; outside the profile in PR 5's run, and at 300-322 character paths on main). Vault: not done |
+
+Findings from the run that became fixes: PR 1 (duplicate manifest), PR 2 (batch quoting), PR 4 (agent failure
+reason in the auth error), PR 5 (DACL, long paths, crash leftovers), PR 6 (errors escaped once), PR 7 (one path
+separator after `~`/`%d`), PR 8 (exit-status text), PR 11 (known_hosts line endings, held-open replace, hidden lock file).
+
+### Measured
+
+| Measure | Value |
+|---|---|
+| Local session, spawn → Exit event (cmd `/c`, pwsh, cmd and powershell interactive; n=40) | min 75, median 541, max 899 ms |
+| Process exit → Exit event | median 3.0 ms, max 6.9 ms |
+| Shell start to `exit` (profile spawn) | cmd 594 ms, pwsh 922 ms, powershell 967 ms, Git Bash 1251 ms, WSL Debian 1736 ms |
+| `discover()` (runs `wsl.exe -l -q`) | 103-130 ms (n=3); `default_profile()` 0.2-0.4 ms |
+| ConPTY output, 50 MB `type` | 1.8 MB/s kernel32, 2.2 MB/s sideloaded (median of 3); the limit is conhost's small writes |
+| SSH connect (TCP → shell output), key auth | median 171 ms (n=3); handshake 33 ms, auth 22 ms, shell open 107 ms |
+| SSH connect with agent auth | OpenSSH pipe median 93-101 ms, Pageant median 66 ms (n=3 each) |
+| SSH through ProxyCommand (`ssh.exe -W`) | median 409-433 ms; drop → proxy processes gone 13-16 ms |
+| SSH output, `base64` of 50 MB | 13.1-13.9 MB/s |
+| Debug app: window shown / working set | 1.64 s / 98 MB (debug build) |
+| Release app (9fd3c06): process start (`Process.Start` in the script) → visible window (`window_ms`) | 368-413 ms, median 381-386 ms (n=3, two runs of `smoke.ps1`) |
+| Release app: first terminal frame (`NEKOTERM_PERF`, `first_frame_ms`) | 423-456 ms, median 437-452 ms. Measured from the app's own start ("ms since main", `stats.rs`), so it leaves out process creation and loader time and has a different zero than `window_ms` |
+| Release app idle, 5 s after the window: working set / private bytes | 78 MiB / 126 MiB; peak working set 81 MiB (`nekoterm.exe` only, without the shell and ConPTY processes) |
+| Release app: `WM_CLOSE` → exit | 60-80 ms, exit code 0 |
+| Release app: SSH tab (`nekoterm ssh -i key user@host`) → TCP connection up | at most 0.7-1.6 s after the window (upper bound, 100 ms poll); the server sees the login |
+| Release build time (`cargo build --release -p nekoterm`, warm dependencies) | 4 min 17 s; `nekoterm.exe` 13.0 MB |
+| x64 release build on the ARM64 machine (`--target x86_64-pc-windows-msvc`, VS dev shell `-Arch amd64 -HostArch arm64`, cold) | 4 min 37 s; `nekoterm.exe` 14.9 MB; packaged with the x64 ConPTY pair, 7.08 MB zip |
+| x64 app under emulation, from the extracted x64 package (`smoke.ps1`, n=3) | window 477-496 ms (median 490); first frame 529-623 ms; idle 107 MiB working set / 154 MiB private; SSH login seen by the server; x64 `conpty.dll` loaded and `OpenConsole.exe` started from the package folder |
+
+### Long paths with `LongPathsEnabled` off
+
+The machine policy is off by default and needs an administrator to turn on; with it off, Windows ignores the
+manifest's `longPathAware`. Measured with directories of 250-400 characters:
+
+| Case | Result |
+|---|---|
+| Files through `std::fs` (config, Include, IdentityFile, known_hosts content) | Work: Rust's std adds `\\?\` itself |
+| known_hosts append (creating the directory) / replace, 312-322 characters | Work on main, with the protected DACL on the file and directory (before PR 5's fix: error 123, nothing written) |
+| Local tab with a working directory of 259 characters or more (cmd, pwsh) | Fails: `CreateProcessW failed: The directory name is invalid. (os error 267)`. 258 characters works (measured 254-261) |
+| Program or `.cmd` file whose path is over 260 characters | Fails: `The system cannot find the path specified. (os error 3)` |
+| `PATH` entry over 260 characters | Our lookup finds the program (std handles long paths), then `CreateProcessW` fails with error 3 as for a long program path; cmd's own lookup does not search it ("not recognized") |
+
+The process-creation limits are Windows' own (`CreateProcessW` does not take `\\?\` for the working directory)
+and hold whatever NekoTerm does, unless the policy is on. When CreateProcessW fails and the working directory or program path is 260 characters or longer, the error now
+ends with a hint giving the length and, if LongPathsEnabled is not 1 in the registry, naming that policy (the
+original OS error text is kept). Tested for the working directory; the program-path and `PATH` cases go through the
+same code but were not rerun with the hint.
+
+### Not run on the device
+
+`--selftest` (flood throughput, keystroke-to-frame; see "Smoke test" for why it cannot run yet); anything in the GUI beyond the window appearing and an SSH tab logging in (input, IME,
+selection, rendering speed, keystroke-to-frame); password and keyboard-interactive auth; telnet, serial, session
+logging, SFTP; long paths with the policy on; FAT/exFAT and network-share volumes for the DACL code; an x64 build on
+real x64 hardware.
+
+## Smoke test (release build)
+
+```
+pwsh -File scripts\windows\smoke.ps1 [-Exe <path>] [-Runs 3] [-SkipStartup] [-SkipSsh] [-RunSelftest]
+```
+
+Runs against a throwaway profile (`NEKOTERM_DATA_DIR` under `-ScratchDir`, default `%TEMP%\nekoterm-smoke`), writes
+`smoke-<timestamp>.json` to `<ScratchDir>\results`, exits 1 on any failure.
+
+* **Startup**: launches the exe `-Runs` times (plus one profile-creating run), polls for a visible top-level window of
+  the process, samples working set / private bytes (MiB, fields `*_mib`) 1 s and 5 s after the window appears, closes
+  with `WM_CLOSE` (kills after 6 s and reports a failure). `window_ms` is measured from `Process.Start` in the script;
+  `first_frame_ms` is the app's own "ms since main" from the `PERF first-terminal-frame` line (a missing line is a
+  failure), so the two have different zeros. `confirm_on_close` is switched off in the scratch profile's
+  `nekoterm.db` through `winsqlite3.dll` (after the first run created the settings table, polled up to 10 s, and
+  read back; the stage fails if it did not take) so `WM_CLOSE` is not held by the confirmation dialog. Started
+  processes are killed in a `finally` block and the JSON is always written.
+* **SSH**: `nekoterm ssh -i <key> user@host` with a private `NEKOTERM_KNOWN_HOSTS` (host key pinned by a first `ssh.exe -o StrictHostKeyChecking=accept-new` call; Windows' `ssh-keyscan` prints no key for the Debian 13 test server: `choose_kex: unsupported KEX method sntrup761x25519-sha512@openssh.com`) and
+  `NEKOTERM_SSH_CONFIG` (the `ssh.exe` pre-check calls pass the same private config with `-F`, so `~/.ssh/config`
+  is not read); passes when the process holds an ESTABLISHED connection to host:22 and, within 10 s, `who` on the
+  server shows one more login from this machine's address (`who` lines containing `(<ip>)`). The connect time is an
+  upper bound (100 ms poll). If pinning or the pre-count fails, the app is not launched for this stage. Defaults: `user@test-host`, key `~\.ssh\nekoterm_test`.
+* **Selftest** (`-RunSelftest`, off by default because it cannot pass yet): the first tab is created before the store
+  is read, so the `default_shell` setting is ignored for it and the typed POSIX commands go to PowerShell. The script
+  already seeds Git Bash as `default_shell` so it works once the first tab honours the setting.
+  `stats::proc_status_kib` / `thread_cpu` are Linux-only, so `peak_rss_kib` is 0 on Windows; the script adds an
+  external peak working set instead.
+
+## Packaging
+
+Per-user zip, no administrator rights for build or install. Needs the release `nekoterm.exe` (see "Release shaders") and the extracted ConPTY nupkg (see "`conpty.dll` and `OpenConsole.exe`"):
+
+```
+scripts/windows/package.ps1 -Arch arm64 -Exe <nekoterm.exe> -ConptyDir <extracted nupkg dir> -OutDir <dir>
+```
+
+It writes `NekoTerm-<version>-windows-<arch>.zip` and a `.sha256` (version from `crates/nekoterm/Cargo.toml`). It fails if the PE machine field of `nekoterm.exe`, `conpty.dll` or `OpenConsole.exe` differs from `-Arch` (this closes the mixed-pair gap above), or if either ConPTY file (and its staged copy) lacks a valid Authenticode signature whose signer's O= is exactly `Microsoft Corporation` and whose chain ends in a Microsoft root. The version is read from the `[package]` table of `crates/nekoterm/Cargo.toml` (`version.workspace = true` falls back to `[workspace.package]` in the root `Cargo.toml`). The zip holds the three binaries, `install.ps1`, `uninstall.ps1`, `README.txt` and `licenses/` (the microsoft/terminal MIT text; a NekoTerm licence only if the repo has a `LICENSE` file, which it does not yet: a warning says so).
+
+`install.ps1` stages the files in a sibling temporary folder, checks their SHA-256 against the package, writes `install-manifest.txt` (version, arch, every file), then renames the old folder aside and the new one into place (the old one is put back if that fails; files an older version had and this one lacks go with the old folder). It installs to `%LOCALAPPDATA%\Programs\NekoTerm`, adds a Start Menu shortcut in the user's own Programs folder and an HKCU uninstall entry (with `EstimatedSize` and `QuietUninstallString`). It refuses to run elevated (an elevated session may be another user's profile) unless `-AllowElevated`, refuses a target folder that holds files it did not install, a drive root or the profile folder, stops if NekoTerm is running from the install folder or a `nekoterm` process path cannot be read, and never touches the data folder. The CPU check uses `RuntimeInformation.OSArchitecture` first. Relative paths are taken from the PowerShell location.
+
+`uninstall.ps1` works only on an installed copy: without `install-manifest.txt` (the extracted zip, any other folder) it refuses. It removes exactly the listed files (no recursive delete, no links), then the folder if empty; the shortcut only if it points at this install's exe, the registry entry only if its `InstallLocation` is this folder. It keeps data unless `-RemoveUserData`, which deletes only `nekoterm.db` (+ `-wal`, `-shm`, `-journal`) and `nekoterm-export-YYYYMMDD.json` after checking that the data folder is absolute, holds `nekoterm.db`, is not a drive root, the profile folder or a parent of it, and is not a junction or link; it prints the folder first. It sets the working directory to `%TEMP%` before deleting and waits for Enter at the end with `-Interactive` or `-FromUninstallEntry` (what the Apps & features entry passes); `-Quiet` never waits. Test hooks: `-InstallDir`, `-StartMenuDir`, `-NoRegistry`, `-NoShortcut`, `-DryRun`.
+
+Checked on the ARM64 device (build 28000, Windows PowerShell 5.1 and 7): package build, mixed-pair refusal, install into a redirected folder, upgrade, uninstall with and without `-RemoveUserData`, and a start of the installed exe (window title "pwsh - NekoTerm", `conpty.dll` loaded from the install folder with an `OpenConsole.exe` child, so `Sideloaded`). Not run: the real Start Menu, the HKCU entry, an elevated refusal, the x64 package.
+
+**Licence notices are not finished.** The package carries only the microsoft/terminal MIT text. OpenConsole's third-party notices and the licences of NekoTerm's Rust dependencies are not bundled yet and must be before a public release; the owner has not decided NekoTerm's own licence and the repo has no `LICENSE`. The exe is unsigned (SmartScreen warns) and so are the scripts (Windows PowerShell 5.1 may need `-ExecutionPolicy Bypass`).

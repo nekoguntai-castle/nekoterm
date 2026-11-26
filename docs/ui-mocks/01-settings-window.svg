@@ -1,0 +1,98 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 760" width="1200" height="760" font-family="system-ui, 'Segoe UI', sans-serif" font-size="13">
+<title>NekoTerm settings window mock</title>
+<style>
+.t{fill:#d4d4d4}.d{fill:#8a8a8a}.s{font-size:11px}.h{font-size:15px;font-weight:600}.m{font-family:ui-monospace,Consolas,monospace}
+.card{fill:#252526;stroke:#3c3c3c}.fld{fill:#303030;stroke:#4a4a4a}.fldx{fill:#242424;stroke:#363636}
+.a{fill:#3b8eea}.note{fill:#e0a040;font-size:11px}.noteb{fill:none;stroke:#e0a040;stroke-dasharray:4 3}
+</style>
+<rect width="1200" height="760" fill="#1e1e1e"/>
+<!-- title bar -->
+<rect width="1200" height="32" fill="#2a2a2a"/><text x="14" y="21" class="t">Settings</text>
+<text x="1130" y="21" class="d">–      ☐      ✕</text>
+<!-- nav -->
+<rect y="32" width="200" height="728" fill="#2a2a2a"/>
+<rect x="12" y="44" width="176" height="30" rx="4" class="fld"/>
+<text x="24" y="63" class="d">Search settings</text>
+<g class="t">
+<rect x="8" y="88" width="184" height="30" rx="4" fill="#264f78"/><text x="24" y="108">Appearance</text>
+<text x="24" y="138">Terminal</text><text x="24" y="168">Profiles</text><text x="24" y="198">Connections</text>
+<text x="24" y="228">Toolbar and keys</text><text x="24" y="258">Windows and layouts</text>
+<text x="24" y="288">Logging</text><text x="24" y="318">Security</text><text x="24" y="348">Advanced</text>
+</g>
+<text x="20" y="696" class="d s">Search matches title, description and</text><text x="20" y="710" class="d s">keywords: "transparent" finds Opacity.</text>
+<!-- scope switch -->
+<text x="224" y="64" class="d s">EDITING SCOPE</text>
+<rect x="224" y="70" width="330" height="28" rx="5" class="fldx"/>
+<rect x="305" y="71" width="120" height="26" rx="4" class="a"/>
+<text x="248" y="89" class="t">Defaults</text><text x="326" y="89" fill="#ffffff">Profile: Work</text><text x="438" y="89" class="t">This connection</text>
+<text x="574" y="89" class="d s">Profile: Work inherits from Defaults. Blue dot = set here.</text>
+<!-- card 1 -->
+<rect x="224" y="110" width="576" height="262" rx="6" class="card"/>
+<text x="240" y="134" class="h t">Colours and text</text>
+<circle cx="238" cy="166" r="4" class="a"/>
+<text x="250" y="165" class="t">Colour theme</text><text x="250" y="182" class="d s">Colours for the terminal and the window around it. Applies live.</text>
+<rect x="604" y="152" width="172" height="30" rx="4" class="fld"/>
+<rect x="614" y="162" width="10" height="10" fill="#1e1e1e" stroke="#777777"/><rect x="626" y="162" width="10" height="10" fill="#cd3131"/><rect x="638" y="162" width="10" height="10" fill="#0dbc79"/><rect x="650" y="162" width="10" height="10" fill="#2472c8"/>
+<text x="668" y="172" class="t s">Dracula  ▾</text>
+<text x="728" y="198" class="a s">Reset</text>
+<line x1="240" y1="208" x2="784" y2="208" stroke="#3c3c3c"/>
+<text x="250" y="232" class="d">Font</text><text x="250" y="249" class="d s">Monospace family used in terminals. New tabs only.</text>
+<rect x="604" y="218" width="172" height="30" rx="4" class="fldx"/><text x="616" y="238" class="d m">Cascadia Mono  ▾</text>
+<text x="604" y="264" class="d s">from Defaults · </text><text x="676" y="264" class="a s">Override here</text>
+<line x1="240" y1="274" x2="784" y2="274" stroke="#3c3c3c"/>
+<text x="250" y="298" class="t">Font size</text><text x="250" y="315" class="d s">In points. Ctrl+scroll also changes it for one tab.</text>
+<line x1="604" y1="304" x2="724" y2="304" stroke="#4a4a4a" stroke-width="4"/><line x1="604" y1="304" x2="672" y2="304" stroke="#3b8eea" stroke-width="4"/><circle cx="672" cy="304" r="8" fill="#d4d4d4"/>
+<rect x="736" y="290" width="40" height="28" rx="4" class="fldx"/><text x="744" y="309" class="d">14 pt</text>
+<text x="604" y="336" class="d s">from Defaults</text>
+<text x="250" y="358" class="d s">▸ Cursor, ligatures, line height (Advanced, 4 more)</text>
+<!-- card 2 -->
+<rect x="224" y="386" width="576" height="262" rx="6" class="card"/>
+<text x="240" y="410" class="h t">Window and background</text>
+<circle cx="238" cy="440" r="4" class="a"/>
+<text x="250" y="439" class="t">Background opacity</text><text x="250" y="456" class="d s">Lower values show the desktop through the terminal. Text stays opaque.</text>
+<line x1="604" y1="446" x2="724" y2="446" stroke="#4a4a4a" stroke-width="4"/><line x1="604" y1="446" x2="690" y2="446" stroke="#3b8eea" stroke-width="4"/><circle cx="690" cy="446" r="8" fill="#d4d4d4"/>
+<rect x="736" y="432" width="40" height="28" rx="4" class="fld"/><text x="744" y="451" class="t">72 %</text>
+<text x="728" y="476" class="a s">Reset</text>
+<line x1="240" y1="486" x2="784" y2="486" stroke="#3c3c3c"/>
+<text x="250" y="510" class="d">Window backdrop</text>
+<text x="250" y="527" class="d s">Material behind the window. Disabled: Mica needs Windows 11 build 22621 or later.</text>
+<rect x="604" y="496" width="172" height="30" rx="4" class="fldx" opacity="0.6"/><text x="616" y="516" class="d">Mica  ▾</text>
+<line x1="240" y1="544" x2="784" y2="544" stroke="#3c3c3c"/>
+<text x="250" y="568" class="t">Background image</text><text x="250" y="585" class="d s">Shown behind the text. A contrast warning appears if text gets hard to read.</text>
+<rect x="560" y="554" width="150" height="30" rx="4" class="fldx"/><text x="570" y="574" class="d s">No image chosen</text>
+<rect x="718" y="554" width="58" height="30" rx="4" class="fld"/><text x="728" y="574" class="t">Browse</text>
+<line x1="240" y1="602" x2="784" y2="602" stroke="#3c3c3c"/>
+<text x="250" y="626" class="d s">▸ Advanced (fit, alignment, tile, image opacity, dim unfocused panes)</text>
+<!-- preview -->
+<text x="824" y="64" class="d s">PREVIEW (uses the values at left, no tab needed)</text>
+<rect x="824" y="70" width="352" height="302" rx="6" fill="#282a36" stroke="#4a4a4a"/>
+<g class="m" font-size="12">
+<text x="838" y="94" fill="#50fa7b">me@work</text><text x="898" y="94" fill="#f8f8f2">:</text><text x="906" y="94" fill="#bd93f9">~/src</text><text x="944" y="94" fill="#f8f8f2">$ ls -l</text>
+<text x="838" y="114" fill="#f8f8f2">drwxr-xr-x  nekoterm</text><text x="838" y="134" fill="#8be9fd">-rw-r--r--  README.md</text>
+<text x="838" y="154" fill="#f1fa8c">warning: 2 files changed</text><text x="838" y="174" fill="#ff5555">error: not a git repository</text>
+<text x="838" y="194" fill="#ff79c6">Magenta</text><text x="898" y="194" fill="#6272a4">Comment</text>
+<text x="838" y="214" fill="#50fa7b">me@work</text><rect x="898" y="204" width="8" height="14" fill="#f8f8f2"/>
+</g>
+<text x="838" y="360" class="d s">Contrast of sample text: 9.4 : 1 (ok)</text>
+<!-- notes -->
+<rect x="824" y="386" width="352" height="262" rx="6" class="noteb"/>
+<text x="838" y="408" class="note" font-weight="600">What this mock shows</text>
+<g class="note">
+<text x="838" y="430">1 Search field: one place for every page (D4 registry).</text>
+<text x="838" y="448">2 Scope switch: Defaults / Profile / This connection.</text>
+<text x="838" y="466">3 Blue dot + Reset: value set at this scope.</text>
+<text x="838" y="484">4 Greyed row "from Defaults": inherited, one click</text>
+<text x="850" y="500">to override.</text>
+<text x="838" y="518">5 Disabled row keeps a visible reason (platform).</text>
+<text x="838" y="536">6 Slider + number + unit; theme and font controls</text>
+<text x="850" y="552">show their values; no typed ids.</text>
+<text x="838" y="570">7 Advanced folded under each group.</text>
+<text x="838" y="588">8 "Applies live / new tabs only" in each caption.</text>
+<text x="838" y="606">9 Short pages: this one is two cards, no scrolling.</text>
+</g>
+<!-- footer -->
+<rect x="200" y="716" width="1000" height="44" fill="#2a2a2a"/>
+<rect x="224" y="724" width="170" height="28" rx="4" class="fld"/><text x="238" y="743" class="t">Open settings as JSON</text>
+<rect x="404" y="724" width="270" height="28" rx="4" class="fld"/><text x="418" y="743" class="t">Revert changes made since opening</text>
+<text x="700" y="743" class="d s">Saved as you go. A bad JSON value falls back to the default with a notice.</text>
+</svg>

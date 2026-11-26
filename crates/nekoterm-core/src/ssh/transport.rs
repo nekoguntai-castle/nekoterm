@@ -1,0 +1,465 @@
+//! Byte streams under SSH: plain TCP, SOCKS5, HTTP CONNECT, ProxyCommand.
+
+use super::error::SshError;
+use super::names;
+use super::options::Proxy;
+use super::prompter::{Prompter, ProxyPasswordRequest, Secret};
+use base64::Engine as _;
+use std::net::{Ipv4Addr, Ipv6Addr};
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::net::TcpStream;
+use tokio::process::{Child, ChildStdin, ChildStdout};
+use zeroize::Zeroizing;
+
+pub trait AsyncStream: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> AsyncStream for T {}
+pub type BoxStream = Box<dyn AsyncStream>;
+
+fn unreachable_err(host: &str, port: u16, e: &std::io::Error) -> SshError {
+    SshError::HostUnreachable {
+        host: host.into(),
+        port,
+        reason: e.to_string(),
+    }
+}
+
+pub(crate) async fn tcp_connect(host: &str, port: u16) -> Result<TcpStream, SshError> {
+    let s = TcpStream::connect((host, port))
+        .await
+        .map_err(|e| unreachable_err(host, port, &e))?;
+    let _ = s.set_nodelay(true);
+    Ok(s)
+}
+
+/// A fresh transport plus, for ProxyCommand, the shared tail of the command's stderr.
+pub(crate) struct Opened {
+    pub stream: BoxStream,
+    pub stderr: Option<Arc<Mutex<String>>>,
+}
+
+/// Open the first transport: direct, or through the configured proxy.
+pub(crate) async fn open(
+    proxy: Option<&Proxy>,
+    prompter: &Arc<dyn Prompter>,
+    host: &str,
+    port: u16,
+    user: &str,
+) -> Result<Opened, SshError> {
+    let plain = |stream: BoxStream| Opened {
+        stream,
+        stderr: None,
+    };
+    match proxy {
+        None => Ok(plain(Box::new(tcp_connect(host, port).await?))),
+        Some(Proxy::Socks5 {
+            host: ph,
+            port: pp,
+            username,
+            password,
+        }) => {
+            let mut s = tcp_connect(ph, *pp).await.map_err(|e| match e {
+                SshError::HostUnreachable { reason, .. } => {
+                    SshError::Proxy(format!("cannot reach SOCKS5 proxy {ph}:{pp}: {reason}"))
+                }
+                other => other,
+            })?;
+            let asked =
+                ask_proxy_password(prompter, ph, *pp, username.as_deref(), password.is_none())
+                    .await;
+            let creds = username.as_deref().map(|u| {
+                (
+                    u,
+                    password
+                        .as_ref()
+                        .or(asked.as_ref())
+                        .map(|p| p.expose())
+                        .unwrap_or(""),
+                )
+            });
+            socks5_connect(&mut s, host, port, creds).await?;
+            Ok(plain(Box::new(s)))
+        }
+        Some(Proxy::HttpConnect {
+            host: ph,
+            port: pp,
+            username,
+            password,
+        }) => {
+            let mut s = tcp_connect(ph, *pp).await.map_err(|e| match e {
+                SshError::HostUnreachable { reason, .. } => {
+                    SshError::Proxy(format!("cannot reach HTTP proxy {ph}:{pp}: {reason}"))
+                }
+                other => other,
+            })?;
+            let asked =
+                ask_proxy_password(prompter, ph, *pp, username.as_deref(), password.is_none())
+                    .await;
+            let creds = username.as_deref().map(|u| {
+                (
+                    u,
+                    password
+                        .as_ref()
+                        .or(asked.as_ref())
+                        .map(|p| p.expose())
+                        .unwrap_or(""),
+                )
+            });
+            http_connect(&mut s, host, port, creds).await?;
+            Ok(plain(Box::new(s)))
+        }
+        Some(Proxy::Command { command, name }) => {
+            let cs = spawn_command(command, host, port, user, name.as_deref())?;
+            let stderr = Some(cs.stderr_tail.clone());
+            Ok(Opened {
+                stream: Box::new(cs),
+                stderr,
+            })
+        }
+    }
+}
+
+/// Ask the prompter for the proxy password when the options carry none. The answer lives only
+/// until the proxy handshake is done.
+async fn ask_proxy_password(
+    prompter: &Arc<dyn Prompter>,
+    host: &str,
+    port: u16,
+    username: Option<&str>,
+    missing: bool,
+) -> Option<Secret> {
+    let user = username.filter(|_| missing)?;
+    prompter
+        .proxy_password(ProxyPasswordRequest {
+            proxy_host: host.into(),
+            proxy_port: port,
+            username: user.into(),
+        })
+        .await
+}
+
+fn perr(msg: impl Into<String>) -> SshError {
+    SshError::Proxy(msg.into())
+}
+
+fn io_perr(what: &str, e: std::io::Error) -> SshError {
+    SshError::Proxy(format!("{what}: {e}"))
+}
+
+/// SOCKS5 CONNECT (RFC 1928) with optional username/password (RFC 1929).
+pub(crate) async fn socks5_connect<S: AsyncRead + AsyncWrite + Unpin>(
+    s: &mut S,
+    host: &str,
+    port: u16,
+    creds: Option<(&str, &str)>,
+) -> Result<(), SshError> {
+    let hello: &[u8] = if creds.is_some() {
+        &[5, 2, 0, 2]
+    } else {
+        &[5, 1, 0]
+    };
+    s.write_all(hello)
+        .await
+        .map_err(|e| io_perr("SOCKS5 greeting", e))?;
+    let mut rep = [0u8; 2];
+    s.read_exact(&mut rep)
+        .await
+        .map_err(|e| io_perr("SOCKS5 greeting reply", e))?;
+    if rep[0] != 5 {
+        return Err(perr("not a SOCKS5 proxy"));
+    }
+    match rep[1] {
+        0 => {}
+        2 => {
+            let (u, p) =
+                creds.ok_or_else(|| perr("SOCKS5 proxy requires a username and password"))?;
+            if u.len() > 255 || p.len() > 255 {
+                return Err(perr("SOCKS5 credentials too long"));
+            }
+            let mut m = Zeroizing::new(vec![1, u.len() as u8]);
+            m.extend(u.as_bytes());
+            m.push(p.len() as u8);
+            m.extend(p.as_bytes());
+            s.write_all(&m)
+                .await
+                .map_err(|e| io_perr("SOCKS5 auth", e))?;
+            let mut r = [0u8; 2];
+            s.read_exact(&mut r)
+                .await
+                .map_err(|e| io_perr("SOCKS5 auth reply", e))?;
+            if r[1] != 0 {
+                return Err(perr("SOCKS5 proxy rejected the username/password"));
+            }
+        }
+        0xff => {
+            return Err(perr(
+                "SOCKS5 proxy accepts none of our authentication methods",
+            ));
+        }
+        m => return Err(perr(format!("SOCKS5 proxy chose unsupported method {m}"))),
+    }
+    let mut req = vec![5, 1, 0];
+    if let Ok(v4) = host.parse::<Ipv4Addr>() {
+        req.push(1);
+        req.extend(v4.octets());
+    } else if let Ok(v6) = host.parse::<Ipv6Addr>() {
+        req.push(4);
+        req.extend(v6.octets());
+    } else {
+        if host.len() > 255 {
+            return Err(perr("host name too long for SOCKS5"));
+        }
+        req.push(3);
+        req.push(host.len() as u8);
+        req.extend(host.as_bytes());
+    }
+    req.extend(port.to_be_bytes());
+    s.write_all(&req)
+        .await
+        .map_err(|e| io_perr("SOCKS5 request", e))?;
+    let mut head = [0u8; 4];
+    s.read_exact(&mut head)
+        .await
+        .map_err(|e| io_perr("SOCKS5 reply", e))?;
+    if head[1] != 0 {
+        let why = match head[1] {
+            1 => "general failure",
+            2 => "connection not allowed by ruleset",
+            3 => "network unreachable",
+            4 => "host unreachable",
+            5 => "connection refused",
+            6 => "TTL expired",
+            7 => "command not supported",
+            8 => "address type not supported",
+            _ => "unknown error",
+        };
+        return Err(perr(format!(
+            "SOCKS5 proxy could not connect to {host}:{port}: {why}"
+        )));
+    }
+    let skip = match head[3] {
+        1 => 4,
+        4 => 16,
+        3 => {
+            let mut l = [0u8; 1];
+            s.read_exact(&mut l)
+                .await
+                .map_err(|e| io_perr("SOCKS5 reply", e))?;
+            usize::from(l[0])
+        }
+        _ => return Err(perr("SOCKS5 reply has an unknown address type")),
+    };
+    let mut rest = vec![0u8; skip + 2];
+    s.read_exact(&mut rest)
+        .await
+        .map_err(|e| io_perr("SOCKS5 reply", e))?;
+    Ok(())
+}
+
+/// HTTP `CONNECT` with optional Basic proxy authentication.
+pub(crate) async fn http_connect<S: AsyncRead + AsyncWrite + Unpin>(
+    s: &mut S,
+    host: &str,
+    port: u16,
+    creds: Option<(&str, &str)>,
+) -> Result<(), SshError> {
+    if host.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(perr("invalid host name for HTTP CONNECT"));
+    }
+    let target = if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    };
+    // The request carries the credentials: keep every intermediate copy zeroised.
+    let mut req = Zeroizing::new(format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n"));
+    if let Some((u, p)) = creds {
+        let plain = Zeroizing::new(format!("{u}:{p}"));
+        let tok =
+            Zeroizing::new(base64::engine::general_purpose::STANDARD.encode(plain.as_bytes()));
+        req.push_str("Proxy-Authorization: Basic ");
+        req.push_str(&tok);
+        req.push_str("\r\n");
+    }
+    req.push_str("\r\n");
+    s.write_all(req.as_bytes())
+        .await
+        .map_err(|e| io_perr("HTTP CONNECT request", e))?;
+    // Read the response head byte by byte so no tunnel data is consumed.
+    let mut head = Vec::new();
+    let mut b = [0u8; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        if head.len() > 16 * 1024 {
+            return Err(perr("HTTP proxy response too long"));
+        }
+        let n = s
+            .read(&mut b)
+            .await
+            .map_err(|e| io_perr("HTTP CONNECT response", e))?;
+        if n == 0 {
+            return Err(perr("HTTP proxy closed the connection"));
+        }
+        head.push(b[0]);
+    }
+    let text = String::from_utf8_lossy(&head);
+    let status_line = text.lines().next().unwrap_or("");
+    let code = status_line.split_whitespace().nth(1).unwrap_or("");
+    if code == "200" {
+        Ok(())
+    } else {
+        Err(perr(format!("HTTP proxy refused CONNECT: {status_line}")))
+    }
+}
+
+/// Expand a ProxyCommand template. This is the only place where `%h %n %p %r %u %d %%`
+/// are substituted for a command line (the config reader leaves them alone), and every
+/// substituted value must be free of characters a shell would interpret.
+pub(crate) fn expand_proxy_command(
+    cmd: &str,
+    host: &str,
+    port: u16,
+    user: &str,
+    name: Option<&str>,
+) -> Result<String, SshError> {
+    let local = super::util::local_user();
+    let home = super::util::home_dir()
+        .map(|h| h.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let t = names::Tokens {
+        host,
+        alias: name.unwrap_or(host),
+        port,
+        user,
+        local_user: &local,
+        home: &home,
+    };
+    names::expand(cmd, &t, names::Context::Shell)
+}
+
+/// A child process's stdin/stdout as one duplex stream. The child is killed on drop.
+pub struct CommandStream {
+    _child: Child,
+    /// Kills the child's whole process tree when dropped (a job object on Windows).
+    _guard: crate::platform::ChildGuard,
+    stdin: ChildStdin,
+    stdout: ChildStdout,
+    stderr_tail: Arc<Mutex<String>>,
+}
+
+fn spawn_command(
+    cmd: &str,
+    host: &str,
+    port: u16,
+    user: &str,
+    name: Option<&str>,
+) -> Result<CommandStream, SshError> {
+    let line = expand_proxy_command(cmd, host, port, user, name)?;
+    let mut command = crate::platform::shell_command(&line)
+        .map_err(|e| perr(format!("cannot start ProxyCommand: {e}")))?;
+    command
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    let mut child = {
+        // One process creation at a time with the PTY's (see `platform::spawn_lock`).
+        let _spawning = crate::platform::spawn_lock();
+        command
+            .spawn()
+            .map_err(|e| perr(format!("cannot start ProxyCommand: {e}")))?
+    };
+    // Windows: a job object so that `cmd /C proxy` takes the proxy down with it. If it cannot be
+    // set up the child is dropped (killed) and the connection fails rather than leak a process.
+    let guard = crate::platform::guard_child(&child)
+        .map_err(|e| perr(format!("cannot contain ProxyCommand: {e}")))?;
+    let stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| perr("ProxyCommand has no stdin"))?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| perr("ProxyCommand has no stdout"))?;
+    let tail = Arc::new(Mutex::new(String::new()));
+    if let Some(mut err) = child.stderr.take() {
+        let tail = tail.clone();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 1024];
+            while let Ok(n) = err.read(&mut buf).await {
+                if n == 0 {
+                    break;
+                }
+                if let Ok(mut t) = tail.lock() {
+                    t.push_str(&String::from_utf8_lossy(&buf[..n]));
+                    if t.len() > 4096 {
+                        let cut = t.len() - 4096;
+                        let cut = (cut..t.len())
+                            .find(|i| t.is_char_boundary(*i))
+                            .unwrap_or(t.len());
+                        t.drain(..cut);
+                    }
+                }
+            }
+        });
+    }
+    Ok(CommandStream {
+        _child: child,
+        _guard: guard,
+        stdin,
+        stdout,
+        stderr_tail: tail,
+    })
+}
+
+impl AsyncRead for CommandStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.stdout).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for CommandStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.stdin).poll_write(cx, buf)
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.stdin).poll_flush(cx)
+    }
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.stdin).poll_shutdown(cx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn proxy_command_tokens() {
+        let e = |c: &str, h: &str, u: &str| expand_proxy_command(c, h, 22, u, None);
+        assert_eq!(
+            e("nc %h %p # %r %%", "h.example", "bob").expect("ok"),
+            "nc h.example 22 # bob %"
+        );
+        assert!(e("nc %h %p", "a;b", "bob").is_err());
+        assert!(e("nc %h %p", "-oFoo", "bob").is_err());
+        assert!(e("echo %r", "h", "$(id)").is_err());
+        // a user containing shell characters is fine when the template never uses it
+        assert!(e("nc %h %p", "h", "$(id)").is_ok());
+        // %n is the typed alias, and is checked like the rest
+        assert_eq!(
+            expand_proxy_command("echo %n", "real", 22, "u", Some("alias")).expect("ok"),
+            "echo alias"
+        );
+        assert!(expand_proxy_command("echo %n", "real", 22, "u", Some("x;touch /tmp/p")).is_err());
+    }
+}

@@ -1,0 +1,1835 @@
+//! Saved-password UI: create / unlock the master password, lock now, change it, list
+//! which bookmarks have saved secrets, delete them, and reveal one only after the master
+//! password was entered again. Every blocking call (Argon2, SQLite, keychain) runs through
+//! `app::bg`; secrets live in zeroising types and are never logged or put in toasts.
+#![allow(clippy::type_complexity)]
+
+use crate::app::{
+    AppRequest, ConfirmSpec, DialogKind, Services, bg, describe_store_error, services,
+};
+use crate::ui::list::virtual_list;
+use crate::ui::modal::{ModalKey, dialog_key, modal_frame};
+use crate::ui::palette::{self, Palette, hsla};
+use crate::ui::text_field::{FieldEvent, TextField};
+use crate::ui::toast::ToastLevel;
+use crate::ui::widgets::{ButtonKind, button, message};
+use gpui::{
+    AnyElement, AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable,
+    InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render, Styled, Subscription,
+    UniformListScrollHandle, Window, div, px,
+};
+use nekoterm_store::Error as StoreError;
+use nekoterm_store::secrets::{
+    BackendKind, BackendState, SecretKey, SecretString, secret_keys_for_bookmark,
+};
+use std::collections::BTreeMap;
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+use zeroize::Zeroizing;
+
+// ------------------------------------------------------------------ pure helpers
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Strength {
+    None,
+    Weak,
+    Fair,
+    Good,
+    Strong,
+}
+
+impl Strength {
+    pub fn label(self) -> &'static str {
+        match self {
+            Strength::None => "",
+            Strength::Weak => "Weak",
+            Strength::Fair => "Fair",
+            Strength::Good => "Good",
+            Strength::Strong => "Strong",
+        }
+    }
+
+    pub fn hint(self) -> &'static str {
+        match self {
+            Strength::None => "Choose a master password. It protects every saved password.",
+            Strength::Weak => {
+                "Too easy to guess. Use at least 12 characters, ideally a few unrelated words."
+            }
+            Strength::Fair => {
+                "Acceptable, but longer is better. Add length or mix letters, digits and symbols."
+            }
+            Strength::Good => "Good. A longer passphrase would make it stronger still.",
+            Strength::Strong => "Long and varied enough that guessing it is not practical.",
+        }
+    }
+
+    /// Filled bars out of four.
+    pub fn bars(self) -> usize {
+        match self {
+            Strength::None => 0,
+            Strength::Weak => 1,
+            Strength::Fair => 2,
+            Strength::Good => 3,
+            Strength::Strong => 4,
+        }
+    }
+}
+
+const COMMON: &[&str] = &[
+    "password",
+    "12345678",
+    "123456789",
+    "1234567890",
+    "qwertyui",
+    "qwerty123",
+    "iloveyou",
+    "11111111",
+    "abc12345",
+    "password1",
+    "letmein1",
+    "adminadmin",
+    "welcome1",
+    "passw0rd",
+    "00000000",
+    "administrator",
+];
+
+pub fn password_strength(pw: &str) -> Strength {
+    if pw.is_empty() {
+        return Strength::None;
+    }
+    let len = pw.chars().count();
+    let lower = pw.chars().any(char::is_lowercase);
+    let upper = pw.chars().any(char::is_uppercase);
+    let digit = pw.chars().any(|c| c.is_ascii_digit());
+    let other = pw.chars().any(|c| !c.is_alphanumeric());
+    let classes = [lower, upper, digit, other].iter().filter(|b| **b).count();
+    let folded = pw.to_lowercase();
+    if len < 8 || COMMON.contains(&folded.as_str()) || (classes == 1 && len < 12) {
+        return Strength::Weak;
+    }
+    if len >= 14 && classes >= 3 || len >= 20 {
+        Strength::Strong
+    } else if len >= 12 && classes >= 2 {
+        Strength::Good
+    } else {
+        Strength::Fair
+    }
+}
+
+/// What is wrong with a new master password, if anything.
+pub fn master_password_error(pw: &str, confirm: &str) -> Option<String> {
+    if pw.chars().count() < 8 {
+        return Some("The master password needs at least 8 characters.".into());
+    }
+    if pw != confirm {
+        return Some("The two entries do not match.".into());
+    }
+    None
+}
+
+/// The keychain backend has no app-level password to re-check, so revealing a saved secret needs an
+/// explicit second step instead; the vault backend re-verifies the master password.
+pub fn reveal_needs_confirmation(vault_backend: bool, already_confirmed: bool) -> bool {
+    !vault_backend && !already_confirmed
+}
+
+/// Whether the vault should lock now. `minutes == 0` means never.
+pub fn auto_lock_due(last_activity: Instant, now: Instant, minutes: u32) -> bool {
+    minutes != 0
+        && now.saturating_duration_since(last_activity)
+            >= Duration::from_secs(u64::from(minutes) * 60)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VaultInfo {
+    pub backend: BackendKind,
+    pub initialised: bool,
+    pub unlocked: bool,
+}
+
+/// BLOCKING. For the keychain `initialised` and `unlocked` are true.
+pub fn probe_vault(services: &Services) -> Result<VaultInfo, StoreError> {
+    let once = || -> Result<VaultInfo, StoreError> {
+        let s = services.secret_store()?;
+        Ok(match s.kind() {
+            BackendKind::Keychain => VaultInfo {
+                backend: BackendKind::Keychain,
+                initialised: true,
+                unlocked: true,
+            },
+            BackendKind::Vault => match s.state()? {
+                BackendState::Ready => VaultInfo {
+                    backend: BackendKind::Vault,
+                    initialised: true,
+                    unlocked: true,
+                },
+                BackendState::Locked => VaultInfo {
+                    backend: BackendKind::Vault,
+                    initialised: true,
+                    unlocked: false,
+                },
+                BackendState::NotInitialised => VaultInfo {
+                    backend: BackendKind::Vault,
+                    initialised: false,
+                    unlocked: false,
+                },
+            },
+        })
+    };
+    match once() {
+        Err(StoreError::BackendChanged) => {
+            services.forget_secret_store();
+            once()
+        }
+        r => r,
+    }
+}
+
+/// Human name of a secret slot.
+pub fn slot_kind(slot: &str) -> &'static str {
+    match slot {
+        "password" => "password",
+        "passphrase" => "key passphrase",
+        "proxy.password" => "proxy password",
+        s if s.starts_with("hop.") && s.ends_with(".password") => "jump host password",
+        s if s.starts_with("hop.") && s.ends_with(".passphrase") => "jump host passphrase",
+        _ => "secret",
+    }
+}
+
+/// One bookmark with saved secrets.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SecretRow {
+    pub owner: String,
+    pub title: String,
+    pub kinds: Vec<&'static str>,
+    pub keys: Vec<SecretKey>,
+    /// Keys whose secret will never be used as it is: saved for another address, or saved before
+    /// this version recorded where it belongs (`nekoterm_store::binding`). Entering them again
+    /// (in the bookmark editor) or deleting them fixes it.
+    pub unusable: Vec<SecretKey>,
+}
+
+impl SecretRow {
+    pub fn kinds_text(&self) -> String {
+        self.kinds.join(", ")
+    }
+
+    /// The note shown next to a row that holds secrets which will not be used.
+    pub fn unusable_note(&self) -> Option<String> {
+        match self.unusable.len() {
+            0 => None,
+            n if n == self.keys.len() => {
+                Some("not used: other address, or not verified or changed since saved".to_string())
+            }
+            n => Some(format!(
+                "{n} not used: other address, or not verified or changed since saved"
+            )),
+        }
+    }
+}
+
+/// Group stored keys by owner and name the owners. Pure.
+pub fn rows_from_keys(keys: Vec<SecretKey>, titles: &BTreeMap<String, String>) -> Vec<SecretRow> {
+    let mut by: BTreeMap<String, Vec<SecretKey>> = BTreeMap::new();
+    for k in keys {
+        by.entry(k.owner.clone()).or_default().push(k);
+    }
+    let mut rows: Vec<SecretRow> = by
+        .into_iter()
+        .map(|(owner, keys)| {
+            let title = titles
+                .get(&owner)
+                .cloned()
+                .unwrap_or_else(|| "(bookmark no longer exists)".to_string());
+            let mut kinds: Vec<&'static str> = keys.iter().map(|k| slot_kind(&k.slot)).collect();
+            kinds.dedup();
+            SecretRow {
+                owner,
+                title,
+                kinds,
+                keys,
+                unusable: Vec::new(),
+            }
+        })
+        .collect();
+    rows.sort_by(|a, b| {
+        a.title
+            .to_lowercase()
+            .cmp(&b.title.to_lowercase())
+            .then_with(|| a.owner.cmp(&b.owner))
+    });
+    rows
+}
+
+// --------------------------------------------------------------------- widgets
+
+fn masked_field<T: 'static>(
+    id: &'static str,
+    placeholder: &str,
+    cx: &mut Context<T>,
+) -> Entity<TextField> {
+    let ph = placeholder.to_string();
+    cx.new(|cx| TextField::new(id, cx).masked().placeholder(ph))
+}
+
+fn strength_meter(s: Strength, p: &Palette) -> AnyElement {
+    let color = match s {
+        Strength::None => p.border,
+        Strength::Weak => p.danger,
+        Strength::Fair => p.warn,
+        Strength::Good | Strength::Strong => p.ok,
+    };
+    let mut bars = div().flex().gap(px(3.0)).items_center();
+    for i in 0..4 {
+        bars = bars.child(
+            div()
+                .w(px(36.0))
+                .h(px(5.0))
+                .rounded(px(2.0))
+                .bg(hsla(if i < s.bars() { color } else { p.border })),
+        );
+    }
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(2.0))
+        .child(
+            div().flex().gap(px(8.0)).items_center().child(bars).child(
+                div()
+                    .text_size(px(12.0))
+                    .text_color(hsla(color))
+                    .child(s.label()),
+            ),
+        )
+        .child(
+            div()
+                .text_size(px(12.0))
+                .text_color(hsla(p.text_dim))
+                .child(s.hint()),
+        )
+        .into_any_element()
+}
+
+fn services_or_error(cx: &gpui::App) -> Result<Services, String> {
+    services(cx).ok_or_else(|| "The data store is not open.".to_string())
+}
+
+/// Keep the field subscriptions of a dialog in one place.
+fn subscribe_field<D: 'static>(
+    field: &Entity<TextField>,
+    window: &mut Window,
+    cx: &mut Context<D>,
+    on_submit: fn(&mut D, &mut Window, &mut Context<D>),
+    on_cancel: fn(&mut D, &mut Window, &mut Context<D>),
+) -> Subscription {
+    cx.subscribe_in(
+        field,
+        window,
+        move |this, _f, ev: &FieldEvent, window, cx| match ev {
+            FieldEvent::Submit => on_submit(this, window, cx),
+            FieldEvent::Cancel => on_cancel(this, window, cx),
+            FieldEvent::Changed => cx.notify(),
+        },
+    )
+}
+
+// ---------------------------------------------------------------- UnlockDialog
+
+/// Why the Unlock dialog is open: one entry per thing waiting for the vault.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UnlockPurpose {
+    /// A connection that needs the saved password of this bookmark.
+    Use(String),
+    /// A tab's "save this password" offer for this bookmark.
+    Save(String),
+}
+
+/// The sentence at the top of the Unlock / Create dialog for what is waiting. `creating`: the
+/// vault has no master password yet, so "unlock" would be the wrong word.
+pub fn purposes_text(purposes: &[UnlockPurpose], creating: bool) -> String {
+    let Some(first) = purposes.first() else {
+        return String::new();
+    };
+    let lead = if creating {
+        "Create a master password"
+    } else {
+        "Unlock the password vault"
+    };
+    let first = match first {
+        UnlockPurpose::Use(t) => format!("{lead} to use the saved password for \"{t}\""),
+        UnlockPurpose::Save(t) => format!("{lead} to save the password you just typed for \"{t}\""),
+    };
+    match purposes.len() {
+        1 => format!("{first}."),
+        n => format!(
+            "{first}, and {} more {} waiting.",
+            n - 1,
+            if n == 2 { "thing is" } else { "things are" }
+        ),
+    }
+}
+
+/// The line above the password field. When the dialog already says what is waiting for the
+/// unlock ("Unlock the password vault to use ..."), it is not said a second time.
+fn unlock_instruction(already_explained: bool) -> Option<&'static str> {
+    (!already_explained).then_some("Enter the master password to use saved passwords.")
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum UnlockPhase {
+    Probing,
+    Create,
+    Unlock,
+    Working,
+    /// Nothing to do: keychain backend or already unlocked.
+    NotNeeded(String),
+    /// The probe failed.
+    Broken(String),
+}
+
+pub struct UnlockDialog {
+    reason: String,
+    /// What is waiting (when the queue opened this dialog); takes the place of `reason`.
+    purposes: Vec<UnlockPurpose>,
+    phase: UnlockPhase,
+    error: Option<String>,
+    /// Offer "Reset vault" (forgotten password / damaged data).
+    can_reset: bool,
+    pw: Entity<TextField>,
+    confirm: Entity<TextField>,
+    focus: FocusHandle,
+    _subs: Vec<Subscription>,
+}
+
+impl EventEmitter<AppRequest> for UnlockDialog {}
+
+impl Focusable for UnlockDialog {
+    fn focus_handle(&self, _cx: &gpui::App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+impl UnlockDialog {
+    pub fn new(reason: String, window: &mut Window, cx: &mut Context<Self>) -> UnlockDialog {
+        let pw = masked_field("unlock-pw", "Master password", cx);
+        let confirm = masked_field("unlock-confirm", "Repeat the master password", cx);
+        let subs = vec![
+            subscribe_field(&pw, window, cx, Self::submit, Self::cancel),
+            subscribe_field(&confirm, window, cx, Self::submit, Self::cancel),
+        ];
+        let mut d = UnlockDialog {
+            reason,
+            purposes: Vec::new(),
+            phase: UnlockPhase::Probing,
+            error: None,
+            can_reset: false,
+            pw,
+            confirm,
+            focus: cx.focus_handle(),
+            _subs: subs,
+        };
+        d.probe(window, cx);
+        d
+    }
+
+    fn cancel(&mut self, _w: &mut Window, cx: &mut Context<Self>) {
+        cx.emit(AppRequest::CloseDialog);
+    }
+
+    /// What is waiting for this dialog now (the root keeps it in step with its queue).
+    pub fn set_purposes(&mut self, purposes: Vec<UnlockPurpose>, cx: &mut Context<Self>) {
+        if self.purposes != purposes {
+            self.purposes = purposes;
+            cx.notify();
+        }
+    }
+
+    fn probe(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let svc = match services_or_error(cx) {
+            Ok(s) => s,
+            Err(e) => {
+                self.phase = UnlockPhase::Broken(e);
+                return;
+            }
+        };
+        self.phase = UnlockPhase::Probing;
+        crate::app::bg_in(
+            window,
+            cx,
+            move || probe_vault(&svc),
+            |this, r, window, cx| {
+                match r {
+                    Ok(info) if info.backend == BackendKind::Keychain => {
+                        this.phase = UnlockPhase::NotNeeded("Your passwords are kept in the system keychain; no master password is needed.".into());
+                    }
+                    Ok(info) if info.unlocked => {
+                        this.phase =
+                            UnlockPhase::NotNeeded("The vault is already unlocked.".into());
+                        cx.emit(AppRequest::VaultUnlocked);
+                    }
+                    Ok(info) if !info.initialised => {
+                        this.phase = UnlockPhase::Create;
+                        this.pw.update(cx, |f, _| f.focus(window));
+                    }
+                    Ok(_) => {
+                        this.phase = UnlockPhase::Unlock;
+                        this.pw.update(cx, |f, _| f.focus(window));
+                    }
+                    Err(e) => {
+                        this.can_reset = matches!(e, StoreError::Tampered);
+                        this.error = Some(describe_store_error(&e));
+                        this.phase = UnlockPhase::Unlock;
+                    }
+                }
+                cx.notify();
+            },
+        );
+        cx.notify();
+    }
+
+    fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let creating = match self.phase {
+            UnlockPhase::Create => true,
+            UnlockPhase::Unlock => false,
+            _ => return,
+        };
+        let svc = match services_or_error(cx) {
+            Ok(s) => s,
+            Err(e) => {
+                self.error = Some(e);
+                cx.notify();
+                return;
+            }
+        };
+        let pw = Zeroizing::new(self.pw.read(cx).text().to_string());
+        if creating {
+            let confirm = Zeroizing::new(self.confirm.read(cx).text().to_string());
+            if let Some(e) = master_password_error(&pw, &confirm) {
+                self.error = Some(e);
+                cx.notify();
+                return;
+            }
+        } else if pw.is_empty() {
+            self.error = Some("Enter the master password.".into());
+            cx.notify();
+            return;
+        }
+        // The text now lives only in `pw` (zeroised on drop); clear the fields.
+        self.pw
+            .update(cx, |f, cx| drop(Zeroizing::new(f.take_text(cx))));
+        self.confirm
+            .update(cx, |f, cx| drop(Zeroizing::new(f.take_text(cx))));
+        self.error = None;
+        self.phase = UnlockPhase::Working;
+        crate::app::bg_in(
+            window,
+            cx,
+            move || {
+                let vault = svc.store().vault();
+                if creating {
+                    vault.init(&pw)
+                } else {
+                    vault.unlock(&pw)
+                }
+            },
+            move |this, r, window, cx| {
+                match r {
+                    Ok(()) => {
+                        cx.emit(AppRequest::VaultUnlocked);
+                        cx.emit(AppRequest::CloseDialog);
+                    }
+                    Err(e) => {
+                        this.can_reset = matches!(e, StoreError::Tampered);
+                        let already = matches!(e, StoreError::VaultAlreadyInitialised);
+                        this.error = Some(match &e {
+                            StoreError::WrongPassword => "Wrong master password.".to_string(),
+                            other => describe_store_error(other),
+                        });
+                        this.phase = if creating && !already {
+                            UnlockPhase::Create
+                        } else {
+                            UnlockPhase::Unlock
+                        };
+                        this.pw.update(cx, |f, _| f.focus(window));
+                    }
+                }
+                cx.notify();
+            },
+        );
+        cx.notify();
+    }
+
+    fn ask_reset(&mut self, cx: &mut Context<Self>) {
+        let me = cx.entity().downgrade();
+        let then: Rc<dyn Fn(&mut Window, &mut gpui::App)> = Rc::new(move |window, cx| {
+            if let Some(d) = me.upgrade() {
+                d.update(cx, |d, cx| d.reset(window, cx));
+            }
+        });
+        cx.emit(AppRequest::Open(DialogKind::Confirm(ConfirmSpec {
+            title: "Reset the password vault?".into(),
+            message: "This permanently deletes every saved password and key passphrase. Bookmarks are kept. This cannot be undone.".into(),
+            confirm_label: "Delete saved passwords".into(),
+            danger: true,
+            then,
+        })));
+    }
+
+    fn reset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Ok(svc) = services_or_error(cx) else {
+            return;
+        };
+        self.phase = UnlockPhase::Working;
+        crate::app::bg_in(
+            window,
+            cx,
+            move || svc.store().vault().reset(),
+            |this, r, window, cx| {
+                match r {
+                    Ok(()) => {
+                        this.error = None;
+                        this.can_reset = false;
+                        this.phase = UnlockPhase::Create;
+                        cx.emit(AppRequest::Toast(
+                            ToastLevel::Info,
+                            "The vault was reset. Create a new master password.".into(),
+                        ));
+                    }
+                    Err(e) => {
+                        this.error = Some(describe_store_error(&e));
+                        this.phase = UnlockPhase::Unlock;
+                    }
+                }
+                this.pw.update(cx, |f, _| f.focus(window));
+                cx.notify();
+            },
+        );
+        cx.notify();
+    }
+
+    fn on_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if dialog_key(ev, window, cx) == Some(ModalKey::Cancel) {
+            cx.emit(AppRequest::CloseDialog);
+            cx.stop_propagation();
+        }
+    }
+}
+
+impl Render for UnlockDialog {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = palette::current(cx);
+        for f in [&self.pw, &self.confirm] {
+            f.update(cx, |f, _| f.set_palette(p));
+        }
+        let busy = matches!(self.phase, UnlockPhase::Working | UnlockPhase::Probing);
+        let enabled = !busy;
+        self.pw.update(cx, |f, cx| f.set_enabled(enabled, cx));
+        self.confirm.update(cx, |f, cx| f.set_enabled(enabled, cx));
+        let (title, footer_primary): (&str, Option<&str>) = match &self.phase {
+            UnlockPhase::Create => ("Create master password", Some("Create")),
+            UnlockPhase::Unlock => ("Unlock saved passwords", Some("Unlock")),
+            _ => ("Saved passwords", None),
+        };
+        let mut body = div().flex().flex_col().gap(px(8.0));
+        // "Unlock the vault to ..." is the wrong sentence for a dialog that creates the master password:
+        // there, the explanation below the title says what the password is for.
+        let creating = matches!(self.phase, UnlockPhase::Create);
+        let why = if !self.purposes.is_empty() {
+            purposes_text(&self.purposes, creating)
+        } else if creating {
+            String::new()
+        } else {
+            self.reason.clone()
+        };
+        let has_why = !why.is_empty();
+        if has_why {
+            body = body.child(div().text_color(hsla(p.text_dim)).child(why));
+        }
+        match &self.phase {
+            UnlockPhase::Probing => body = body.child("Checking the password store..."),
+            UnlockPhase::Working => {
+                body = body.child(
+                    div()
+                        .text_color(hsla(p.accent))
+                        .child("Working... (deriving the key takes a moment)"),
+                )
+            }
+            UnlockPhase::NotNeeded(t) | UnlockPhase::Broken(t) => body = body.child(t.clone()),
+            UnlockPhase::Create => {
+                let s = password_strength(self.pw.read(cx).text());
+                body = body
+                    .child("Saved passwords are encrypted with a master password that you enter once per session.")
+                    .child(self.pw.clone())
+                    .child(self.confirm.clone())
+                    .child(strength_meter(s, &p))
+                    .child(message("There is no way to recover a forgotten master password. If you lose it, saved passwords must be deleted.", p.warn));
+            }
+            UnlockPhase::Unlock => {
+                if let Some(line) = unlock_instruction(has_why) {
+                    body = body.child(line);
+                }
+                body = body.child(self.pw.clone());
+            }
+        }
+        if matches!(
+            self.phase,
+            UnlockPhase::Unlock | UnlockPhase::Create | UnlockPhase::Working
+        ) {
+            // Reserve the error's room up front so the dialog keeps its size when a message appears.
+            body = body.child(crate::ui::widgets::message_slot(
+                self.error.as_ref().map(|e| (e.clone().into(), p.danger)),
+                3,
+            ));
+        } else if let Some(e) = &self.error {
+            body = body.child(message(e.clone(), p.danger));
+        }
+        let mut footer = div().flex().gap(px(8.0));
+        if self.can_reset && !busy {
+            footer = footer.child(button(
+                "reset",
+                "Reset vault...",
+                ButtonKind::Danger,
+                true,
+                &p,
+                cx.listener(|this, _e, _w, cx| this.ask_reset(cx)),
+            ));
+        }
+        if self.error.is_some()
+            && matches!(self.phase, UnlockPhase::Unlock | UnlockPhase::Create)
+            && !busy
+        {
+            footer = footer.child(button(
+                "retry",
+                "Try again",
+                ButtonKind::Secondary,
+                true,
+                &p,
+                cx.listener(|this, _e, window, cx| {
+                    this.error = None;
+                    this.pw.update(cx, |f, _| f.focus(window));
+                    cx.notify();
+                }),
+            ));
+        }
+        let cancel_label = if footer_primary.is_some() {
+            "Cancel"
+        } else {
+            "Close"
+        };
+        footer = footer.child(button(
+            "cancel",
+            cancel_label,
+            ButtonKind::Secondary,
+            true,
+            &p,
+            cx.listener(|_t, _e, _w, cx| cx.emit(AppRequest::CloseDialog)),
+        ));
+        if let Some(label) = footer_primary {
+            footer = footer.child(button(
+                "go",
+                label,
+                ButtonKind::Primary,
+                !busy,
+                &p,
+                cx.listener(|this, _e, window, cx| this.submit(window, cx)),
+            ));
+        }
+        div()
+            .id("unlock-dialog")
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(Self::on_key))
+            .child(modal_frame(
+                &p,
+                title,
+                460.0,
+                body.into_any_element(),
+                Some(footer.into_any_element()),
+            ))
+    }
+}
+
+// ---------------------------------------------------------- SecretsManagerDialog
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Scan {
+    Loading,
+    /// The vault is locked: nothing is listed until it is unlocked.
+    NeedUnlock,
+    NoStore,
+    Done,
+    Failed(String),
+}
+
+enum Mode {
+    Main,
+    ChangePassword,
+    /// Re-enter the master password (vault) or confirm (keychain) to reveal the secrets of `owner`.
+    Reveal {
+        owner: String,
+    },
+}
+
+/// What a reveal decrypted. The items are in a lease (`nekoterm_store::lease`, invariant 1): a
+/// lock wipes them at once and they are unreadable once the lock generation they were decrypted
+/// under has passed, so a value that arrives after a lock is never shown.
+struct Revealed {
+    owner: String,
+    items: std::sync::Arc<nekoterm_store::lease::Leased<Vec<(&'static str, SecretString)>>>,
+    shown: bool,
+}
+
+const ROW_H: f32 = 34.0;
+/// The dialog body has one fixed height, so the dialog keeps its size and never re-centres or moves its buttons when
+/// a panel (reveal, change master password: up to about 232 px) opens. The list has its natural height (its rows
+/// and nothing more, so no blank band inside the frame) and gives room back to an open panel down to `LIST_MIN_H`
+/// (two rows).
+const BODY_H: f32 = 450.0;
+const LIST_MIN_H: f32 = 72.0;
+const REVEAL_SECS: u64 = 10;
+
+/// The height of the list frame for `rows` rows: the rows and the 1 px frame, no spare room.
+fn list_height(rows: usize) -> f32 {
+    rows as f32 * ROW_H + 2.0
+}
+
+pub struct SecretsManagerDialog {
+    info: Option<VaultInfo>,
+    scan: Scan,
+    rows: Vec<SecretRow>,
+    mode: Mode,
+    status: Option<(bool, String)>,
+    busy: bool,
+    revealed: Option<Revealed>,
+    /// Keychain backend: the user has acknowledged that the OS session is the only protection.
+    reveal_confirmed: bool,
+    hide_task: Option<gpui::Task<()>>,
+    reveal_pw: Entity<TextField>,
+    old_pw: Entity<TextField>,
+    new_pw: Entity<TextField>,
+    confirm_pw: Entity<TextField>,
+    list: UniformListScrollHandle,
+    focus: FocusHandle,
+    _subs: Vec<Subscription>,
+}
+
+impl EventEmitter<AppRequest> for SecretsManagerDialog {}
+
+impl Focusable for SecretsManagerDialog {
+    fn focus_handle(&self, _cx: &gpui::App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+impl SecretsManagerDialog {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> SecretsManagerDialog {
+        let reveal_pw = masked_field("reveal-pw", "Master password", cx);
+        let old_pw = masked_field("old-pw", "Current master password", cx);
+        let new_pw = masked_field("new-pw", "New master password", cx);
+        let confirm_pw = masked_field("confirm-pw", "Repeat the new master password", cx);
+        let subs = vec![
+            subscribe_field(&reveal_pw, window, cx, Self::do_reveal, Self::back),
+            subscribe_field(&old_pw, window, cx, Self::do_change, Self::back),
+            subscribe_field(&new_pw, window, cx, Self::do_change, Self::back),
+            subscribe_field(&confirm_pw, window, cx, Self::do_change, Self::back),
+        ];
+        let mut d = SecretsManagerDialog {
+            info: None,
+            scan: Scan::Loading,
+            rows: Vec::new(),
+            mode: Mode::Main,
+            status: None,
+            busy: false,
+            revealed: None,
+            reveal_confirmed: false,
+            hide_task: None,
+            reveal_pw,
+            old_pw,
+            new_pw,
+            confirm_pw,
+            list: UniformListScrollHandle::new(),
+            focus: cx.focus_handle(),
+            _subs: subs,
+        };
+        d.refresh(cx);
+        d
+    }
+
+    /// Probe the backend and rescan the saved secrets, in the background.
+    pub fn refresh(&mut self, cx: &mut Context<Self>) {
+        let svc = match services_or_error(cx) {
+            Ok(s) => s,
+            Err(_) => {
+                self.scan = Scan::NoStore;
+                return;
+            }
+        };
+        self.scan = Scan::Loading;
+        bg(
+            cx,
+            move || -> Result<(VaultInfo, Option<Vec<SecretRow>>), StoreError> {
+                let info = probe_vault(&svc)?;
+                if !info.unlocked {
+                    return Ok((info, None));
+                }
+                let store = svc.store();
+                let titles: BTreeMap<String, String> = store
+                    .list_summaries()?
+                    .into_iter()
+                    .map(|s| (s.id, s.title))
+                    .collect();
+                let mut rows = match info.backend {
+                    BackendKind::Vault => rows_from_keys(store.vault().list_keys()?, &titles),
+                    BackendKind::Keychain => {
+                        // Keychains cannot be listed: ask for every key a bookmark can have.
+                        let secret = svc.secret_store()?;
+                        let mut keys = Vec::new();
+                        for b in store.list_bookmarks()? {
+                            for k in secret_keys_for_bookmark(&b) {
+                                if secret.get(&k)?.is_some() {
+                                    keys.push(k);
+                                }
+                            }
+                        }
+                        rows_from_keys(keys, &titles)
+                    }
+                };
+                // Which of them would a connection actually use? The same check it makes.
+                let secret = svc.secret_store()?;
+                for row in &mut rows {
+                    for k in &row.keys {
+                        if matches!(
+                            store.read_secret(&*secret, k, None)?,
+                            nekoterm_store::SecretRead::Unbound
+                                | nekoterm_store::SecretRead::Unrecorded
+                        ) {
+                            row.unusable.push(k.clone());
+                        }
+                    }
+                }
+                Ok((info, Some(rows)))
+            },
+            |this, r, cx| {
+                match r {
+                    Ok((info, rows)) => {
+                        this.info = Some(info);
+                        match rows {
+                            Some(rows) => {
+                                this.rows = rows;
+                                this.scan = Scan::Done;
+                            }
+                            None => {
+                                this.rows.clear();
+                                this.scan = Scan::NeedUnlock;
+                            }
+                        }
+                    }
+                    Err(e) => this.scan = Scan::Failed(describe_store_error(&e)),
+                }
+                cx.notify();
+            },
+        );
+        cx.notify();
+    }
+
+    fn back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.mode {
+            Mode::Main => cx.emit(AppRequest::CloseDialog),
+            _ => {
+                self.mode = Mode::Main;
+                self.status = None;
+                for f in [
+                    &self.reveal_pw,
+                    &self.old_pw,
+                    &self.new_pw,
+                    &self.confirm_pw,
+                ] {
+                    f.update(cx, |f, cx| drop(Zeroizing::new(f.take_text(cx))));
+                }
+                self.focus.focus(window);
+                cx.notify();
+            }
+        }
+    }
+
+    fn lock_now(&mut self, cx: &mut Context<Self>) {
+        if let Ok(svc) = services_or_error(cx) {
+            svc.store().vault().lock();
+        }
+        self.drop_revealed();
+        cx.emit(AppRequest::VaultLocked);
+        cx.emit(AppRequest::Toast(
+            ToastLevel::Info,
+            "Saved passwords are locked.".into(),
+        ));
+        self.refresh(cx);
+    }
+
+    fn drop_revealed(&mut self) {
+        self.revealed = None;
+        self.hide_task = None;
+        self.reveal_confirmed = false;
+    }
+
+    /// The vault was locked (from anywhere): nothing decrypted stays on this dialog, and no
+    /// half-entered master password or reveal step survives.
+    pub fn vault_locked(&mut self, cx: &mut Context<Self>) {
+        self.drop_revealed();
+        self.mode = Mode::Main;
+        self.status = None;
+        for f in [
+            &self.reveal_pw,
+            &self.old_pw,
+            &self.new_pw,
+            &self.confirm_pw,
+        ] {
+            f.update(cx, |f, cx| drop(Zeroizing::new(f.take_text(cx))));
+        }
+        self.refresh(cx);
+    }
+
+    fn open_unlock(&mut self, cx: &mut Context<Self>) {
+        cx.emit(AppRequest::Open(DialogKind::Unlock {
+            reason: String::new(),
+        }));
+    }
+
+    /// Called by the root after the unlock dialog succeeded.
+    pub fn vault_unlocked(&mut self, cx: &mut Context<Self>) {
+        self.refresh(cx);
+    }
+
+    fn start_change(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.mode = Mode::ChangePassword;
+        self.status = None;
+        self.old_pw.update(cx, |f, _| f.focus(window));
+        cx.notify();
+    }
+
+    fn do_change(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !matches!(self.mode, Mode::ChangePassword) || self.busy {
+            return;
+        }
+        let Ok(svc) = services_or_error(cx) else {
+            return;
+        };
+        let old = Zeroizing::new(self.old_pw.read(cx).text().to_string());
+        let new = Zeroizing::new(self.new_pw.read(cx).text().to_string());
+        let conf = Zeroizing::new(self.confirm_pw.read(cx).text().to_string());
+        if old.is_empty() {
+            self.status = Some((false, "Enter the current master password.".into()));
+        } else if let Some(e) = master_password_error(&new, &conf) {
+            self.status = Some((false, e));
+        } else {
+            self.busy = true;
+            self.status = Some((true, "Working... (re-encrypting saved passwords)".into()));
+            // The lock generation at the start: a lock that lands while the passwords are being
+            // re-encrypted stands (the store keeps the vault locked), and the dialog says so.
+            let token = svc.store().lock_token();
+            crate::app::bg_in(
+                window,
+                cx,
+                move || svc.store().vault().change_master_password(&old, &new),
+                move |this, r, window, cx| {
+                    this.busy = false;
+                    match r {
+                        Ok(()) if !token.is_current() => {
+                            // The data is under the new password but the vault was locked meanwhile.
+                            cx.emit(AppRequest::Toast(ToastLevel::Info, "Master password changed. The vault was locked in the meantime: unlock it with the new password.".into()));
+                            this.back(window, cx);
+                            this.refresh(cx);
+                        }
+                        Ok(()) => {
+                            cx.emit(AppRequest::Toast(
+                                ToastLevel::Success,
+                                "Master password changed.".into(),
+                            ));
+                            this.back(window, cx);
+                            this.refresh(cx);
+                        }
+                        Err(StoreError::WrongPassword) => {
+                            this.status =
+                                Some((false, "The current master password is wrong.".into()))
+                        }
+                        Err(e) => this.status = Some((false, describe_store_error(&e))),
+                    }
+                    cx.notify();
+                },
+            );
+        }
+        cx.notify();
+    }
+
+    fn start_reveal(&mut self, owner: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.revealed = None;
+        self.reveal_confirmed = false;
+        self.status = None;
+        self.mode = Mode::Reveal { owner };
+        if self.info.is_some_and(|i| i.backend == BackendKind::Vault) {
+            self.reveal_pw.update(cx, |f, _| f.focus(window));
+        }
+        cx.notify();
+    }
+
+    fn do_reveal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Mode::Reveal { owner } = &self.mode else {
+            return;
+        };
+        if self.busy {
+            return;
+        }
+        let owner = owner.clone();
+        let Ok(svc) = services_or_error(cx) else {
+            return;
+        };
+        let Some(row) = self.rows.iter().find(|r| r.owner == owner).cloned() else {
+            return;
+        };
+        let vault = self.info.is_some_and(|i| i.backend == BackendKind::Vault);
+        let pw = Zeroizing::new(if vault {
+            self.reveal_pw.read(cx).text().to_string()
+        } else {
+            String::new()
+        });
+        if vault && pw.is_empty() {
+            self.status = Some((
+                false,
+                "Enter the master password to reveal a saved password.".into(),
+            ));
+            cx.notify();
+            return;
+        }
+        // The keychain has no app-level password to check: an explicit second step stands in for it.
+        // The protection is the OS session (whoever is logged in can read the keychain), not NekoTerm.
+        if reveal_needs_confirmation(vault, self.reveal_confirmed) {
+            self.reveal_confirmed = true;
+            self.status = Some((false, "Nothing protects this beyond your operating system login. Press the button again to show the password.".into()));
+            cx.notify();
+            return;
+        }
+        self.reveal_pw
+            .update(cx, |f, cx| drop(Zeroizing::new(f.take_text(cx))));
+        self.busy = true;
+        self.status = Some((true, "Checking...".into()));
+        // Taken before anything is decrypted. The master password is only *checked* (never used to
+        // unlock): a vault that was locked meanwhile stays locked and nothing is revealed.
+        let token = svc.store().lock_token();
+        let tk = token.clone();
+        crate::app::bg_in(
+            window,
+            cx,
+            move || -> Result<Vec<(&'static str, SecretString)>, StoreError> {
+                if vault {
+                    svc.store().vault().verify_password(&pw)?;
+                }
+                let s = svc.secret_store()?;
+                let mut out = Vec::new();
+                for k in &row.keys {
+                    if let Some(v) = s.get(k)? {
+                        out.push((slot_kind(&k.slot), v));
+                    }
+                }
+                Ok(out)
+            },
+            move |this, r, window, cx| {
+                this.busy = false;
+                let Some(svc) = services(cx) else { return };
+                match r {
+                    Ok(_) if !tk.is_current() => {
+                        this.status = Some((
+                            false,
+                            "The vault was locked while this was being read. Nothing was revealed."
+                                .into(),
+                        ));
+                    }
+                    Ok(items) => {
+                        this.mode = Mode::Main;
+                        this.status = Some((true, format!("Shown for {REVEAL_SECS} seconds.")));
+                        let items = svc.store().lease(token, items);
+                        this.revealed = Some(Revealed {
+                            owner,
+                            items,
+                            shown: false,
+                        });
+                        this.hide_task = Some(cx.spawn_in(window, async move |this, cx| {
+                            cx.background_executor()
+                                .timer(Duration::from_secs(REVEAL_SECS))
+                                .await;
+                            let _ = this.update(cx, |d, cx| {
+                                d.revealed = None;
+                                d.status = None;
+                                cx.notify();
+                            });
+                        }));
+                    }
+                    Err(StoreError::WrongPassword) => {
+                        this.status =
+                            Some((false, "Wrong master password. Nothing was revealed.".into()))
+                    }
+                    Err(e) => this.status = Some((false, describe_store_error(&e))),
+                }
+                cx.notify();
+            },
+        );
+        cx.notify();
+    }
+
+    fn ask_delete(&mut self, owner: String, cx: &mut Context<Self>) {
+        let Some(row) = self.rows.iter().find(|r| r.owner == owner).cloned() else {
+            return;
+        };
+        let me = cx.entity().downgrade();
+        let then: Rc<dyn Fn(&mut Window, &mut gpui::App)> = Rc::new(move |_window, cx| {
+            if let Some(d) = me.upgrade() {
+                let row = row.clone();
+                d.update(cx, |d, cx| d.delete_row(row, cx));
+            }
+        });
+        cx.emit(AppRequest::Open(DialogKind::Confirm(ConfirmSpec {
+            title: "Delete saved passwords?".into(),
+            message: format!("Delete the saved {} for \"{}\"? You will be asked for them again at the next login.", self.rows.iter().find(|r| r.owner == owner).map_or(String::new(), SecretRow::kinds_text), self.rows.iter().find(|r| r.owner == owner).map_or("", |r| r.title.as_str())),
+            confirm_label: "Delete".into(),
+            danger: true,
+            then,
+        })));
+    }
+
+    fn delete_row(&mut self, row: SecretRow, cx: &mut Context<Self>) {
+        let Ok(svc) = services_or_error(cx) else {
+            return;
+        };
+        if self.revealed.as_ref().is_some_and(|r| r.owner == row.owner) {
+            self.revealed = None;
+        }
+        bg(
+            cx,
+            move || -> Result<(), StoreError> {
+                let s = svc.secret_store()?;
+                for k in &row.keys {
+                    s.delete(k)?;
+                }
+                Ok(())
+            },
+            |this, r, cx| {
+                match r {
+                    Ok(()) => {
+                        cx.emit(AppRequest::Toast(
+                            ToastLevel::Info,
+                            "Saved passwords deleted.".into(),
+                        ));
+                        this.refresh(cx);
+                    }
+                    Err(e) => this.status = Some((false, describe_store_error(&e))),
+                }
+                cx.notify();
+            },
+        );
+    }
+
+    fn rows_in(
+        &mut self,
+        range: std::ops::Range<usize>,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let p = palette::current(cx);
+        let mut out = Vec::new();
+        for ix in range {
+            let Some(row) = self.rows.get(ix) else {
+                continue;
+            };
+            let owner = row.owner.clone();
+            let o2 = owner.clone();
+            let reveal_ok = true;
+            let unusable = !row.unusable.is_empty();
+            let o3 = owner.clone();
+            out.push(
+                div()
+                    .id(("secret-row", ix))
+                    .w_full()
+                    .h(px(ROW_H))
+                    .px(px(8.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .border_b_1()
+                    .border_color(hsla(p.border))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .flex()
+                            .flex_col()
+                            .child(div().truncate().child(row.title.clone()))
+                            .children(row.unusable_note().map(|n| {
+                                div()
+                                    .truncate()
+                                    .text_size(px(12.0))
+                                    .text_color(hsla(p.warn))
+                                    .child(n)
+                            })),
+                    )
+                    .child(
+                        div()
+                            .w(px(110.0))
+                            .truncate()
+                            .text_size(px(12.0))
+                            .text_color(hsla(p.text_dim))
+                            .child(row.kinds_text()),
+                    )
+                    .children(unusable.then(|| {
+                        // The way out of a "will not be used" row: open the connection, enter the password once more.
+                        button(
+                            ("edit-conn", ix),
+                            "Edit connection",
+                            ButtonKind::Secondary,
+                            true,
+                            &p,
+                            cx.listener(move |_this, _e, _w, cx| {
+                                cx.emit(AppRequest::Open(DialogKind::Editor(
+                                    crate::app::EditTarget::Existing(o3.clone()),
+                                )));
+                            }),
+                        )
+                    }))
+                    .child(button(
+                        ("reveal", ix),
+                        "Reveal",
+                        ButtonKind::Secondary,
+                        reveal_ok,
+                        &p,
+                        cx.listener(move |this, _e, window, cx| {
+                            this.start_reveal(owner.clone(), window, cx)
+                        }),
+                    ))
+                    .child(button(
+                        ("delete", ix),
+                        "Delete",
+                        ButtonKind::Danger,
+                        true,
+                        &p,
+                        cx.listener(move |this, _e, _w, cx| this.ask_delete(o2.clone(), cx)),
+                    ))
+                    .into_any_element(),
+            );
+        }
+        out
+    }
+
+    fn on_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if dialog_key(ev, window, cx) == Some(ModalKey::Cancel) {
+            self.back(window, cx);
+            cx.stop_propagation();
+        }
+    }
+
+    fn status_line(&self, p: &Palette) -> Option<AnyElement> {
+        // Always present (two lines tall) so a status message does not push the list around.
+        Some(
+            crate::ui::widgets::message_slot(
+                self.status
+                    .as_ref()
+                    .map(|(ok, t)| (t.clone().into(), if *ok { p.text_dim } else { p.danger })),
+                2,
+            )
+            .into_any_element(),
+        )
+    }
+}
+
+impl Render for SecretsManagerDialog {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = palette::current(cx);
+        for f in [
+            &self.reveal_pw,
+            &self.old_pw,
+            &self.new_pw,
+            &self.confirm_pw,
+        ] {
+            f.update(cx, |f, _| f.set_palette(p));
+        }
+        let info = self.info;
+        let backend_text = match info {
+            None => "Checking the password store...".to_string(),
+            Some(i) if i.backend == BackendKind::Keychain => {
+                "Saved passwords are kept in the system keychain.".to_string()
+            }
+            Some(i) if !i.initialised => {
+                "Saved passwords use the encrypted vault. No master password has been created yet."
+                    .to_string()
+            }
+            Some(i) if i.unlocked => {
+                "Saved passwords use the encrypted vault: unlocked.".to_string()
+            }
+            Some(_) => "Saved passwords use the encrypted vault: locked.".to_string(),
+        };
+        let mut body = div()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .h(px(BODY_H))
+            .child(div().text_color(hsla(p.text)).child(backend_text));
+
+        if matches!(info, Some(i) if i.backend == BackendKind::Vault) {
+            let i = info.unwrap_or(VaultInfo {
+                backend: BackendKind::Vault,
+                initialised: false,
+                unlocked: false,
+            });
+            let mut actions = div().flex().gap(px(8.0));
+            if i.unlocked {
+                actions = actions.child(button(
+                    "lock",
+                    "Lock now",
+                    ButtonKind::Secondary,
+                    true,
+                    &p,
+                    cx.listener(|this, _e, _w, cx| this.lock_now(cx)),
+                ));
+                actions = actions.child(button(
+                    "change",
+                    "Change master password...",
+                    ButtonKind::Secondary,
+                    matches!(self.mode, Mode::Main),
+                    &p,
+                    cx.listener(|this, _e, window, cx| this.start_change(window, cx)),
+                ));
+            } else {
+                let label = if i.initialised {
+                    "Unlock..."
+                } else {
+                    "Create master password..."
+                };
+                actions = actions.child(button(
+                    "unlock",
+                    label,
+                    ButtonKind::Primary,
+                    true,
+                    &p,
+                    cx.listener(|this, _e, _w, cx| this.open_unlock(cx)),
+                ));
+            }
+            body = body.child(actions);
+        }
+
+        // The panel area (reveal, change password, revealed secret) sits under the list and takes its room from
+        // the list (the body has a fixed height), so opening a panel moves nothing above it.
+        let mut slot = div().flex().flex_col().flex_none().gap(px(6.0));
+        match &self.mode {
+            Mode::ChangePassword => {
+                let s = password_strength(self.new_pw.read(cx).text());
+                slot = slot
+                    .child(
+                        div()
+                            .text_color(hsla(p.accent))
+                            .child("Change master password"),
+                    )
+                    .child(self.old_pw.clone())
+                    .child(self.new_pw.clone())
+                    .child(self.confirm_pw.clone())
+                    .child(strength_meter(s, &p))
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(8.0))
+                            .child(button(
+                                "chg-cancel",
+                                "Cancel",
+                                ButtonKind::Secondary,
+                                !self.busy,
+                                &p,
+                                cx.listener(|this, _e, window, cx| this.back(window, cx)),
+                            ))
+                            .child(button(
+                                "chg-go",
+                                "Change",
+                                ButtonKind::Primary,
+                                !self.busy,
+                                &p,
+                                cx.listener(|this, _e, window, cx| this.do_change(window, cx)),
+                            )),
+                    );
+            }
+            Mode::Reveal { owner } => {
+                let title = self
+                    .rows
+                    .iter()
+                    .find(|r| &r.owner == owner)
+                    .map_or("", |r| r.title.as_str())
+                    .to_string();
+                let vault = info.is_some_and(|i| i.backend == BackendKind::Vault);
+                let mut panel = div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .p(px(8.0))
+                    .border_1()
+                    .border_color(hsla(p.warn))
+                    .rounded(px(4.0))
+                    .child(format!("Reveal the saved password for \"{title}\""));
+                if vault {
+                    panel = panel
+                        .child("For safety, enter the master password again.")
+                        .child(self.reveal_pw.clone());
+                } else {
+                    panel = panel.child(message("The system keychain hands the secret to NekoTerm without asking for a password: the only protection is your operating system login. It will be shown on screen for a few seconds.", p.warn));
+                }
+                panel = panel.child(
+                    div()
+                        .flex()
+                        .gap(px(8.0))
+                        .child(button(
+                            "rev-cancel",
+                            "Cancel",
+                            ButtonKind::Secondary,
+                            !self.busy,
+                            &p,
+                            cx.listener(|this, _e, window, cx| this.back(window, cx)),
+                        ))
+                        .child(button(
+                            "rev-go",
+                            if !vault && self.reveal_confirmed {
+                                "Yes, show it"
+                            } else {
+                                "Reveal"
+                            },
+                            ButtonKind::Primary,
+                            !self.busy,
+                            &p,
+                            cx.listener(|this, _e, window, cx| this.do_reveal(window, cx)),
+                        )),
+                );
+                slot = slot.child(panel);
+            }
+            Mode::Main => {}
+        }
+
+        if let Some(r) = &self.revealed {
+            let title = self
+                .rows
+                .iter()
+                .find(|x| x.owner == r.owner)
+                .map_or("", |x| x.title.as_str())
+                .to_string();
+            let mut panel = div()
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .p(px(8.0))
+                .border_1()
+                .border_color(hsla(p.accent))
+                .rounded(px(4.0))
+                .child(format!(
+                    "Saved for \"{title}\" (hides itself after {REVEAL_SECS} seconds)"
+                ));
+            let shown_now = r.shown;
+            let lines: Vec<(&'static str, String)> = r
+                .items
+                .with(|items| {
+                    items
+                        .iter()
+                        .map(|(kind, secret)| {
+                            (
+                                *kind,
+                                if shown_now {
+                                    secret.expose().to_string()
+                                } else {
+                                    "\u{2022}".repeat(secret.expose().chars().count().min(32))
+                                },
+                            )
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            for (kind, shown) in lines {
+                panel = panel.child(
+                    div()
+                        .flex()
+                        .gap(px(8.0))
+                        .child(div().w(px(140.0)).text_color(hsla(p.text_dim)).child(kind))
+                        .child(div().flex_1().child(shown)),
+                );
+            }
+            panel = panel.child(button(
+                "rev-toggle",
+                if r.shown { "Hide" } else { "Show" },
+                ButtonKind::Secondary,
+                true,
+                &p,
+                cx.listener(|this, _e, _w, cx| {
+                    if let Some(r) = this.revealed.as_mut() {
+                        r.shown = !r.shown;
+                    }
+                    cx.notify();
+                }),
+            ));
+            slot = slot.child(panel);
+        }
+
+        body = body.child(
+            div()
+                .pt(px(6.0))
+                .text_color(hsla(p.accent))
+                .text_size(px(12.0))
+                .child("Bookmarks with saved passwords"),
+        );
+        let list_box = div()
+            .flex_1()
+            .min_h(px(LIST_MIN_H.min(ROW_H * 2.0)))
+            .border_1()
+            .border_color(hsla(p.border))
+            .rounded(px(4.0));
+        let list: AnyElement = match &self.scan {
+            Scan::Loading => list_box
+                .p(px(8.0))
+                .text_color(hsla(p.text_dim))
+                .child("Looking for saved passwords...")
+                .into_any_element(),
+            Scan::NeedUnlock => list_box
+                .p(px(8.0))
+                .text_color(hsla(p.text_dim))
+                .child("Unlock to see which bookmarks have saved passwords.")
+                .into_any_element(),
+            Scan::NoStore => list_box
+                .p(px(8.0))
+                .child(message("The data store is not open.", p.danger))
+                .into_any_element(),
+            Scan::Failed(e) => list_box
+                .p(px(8.0))
+                .child(message(e.clone(), p.danger))
+                .into_any_element(),
+            Scan::Done if self.rows.is_empty() => list_box
+                .p(px(8.0))
+                .text_color(hsla(p.text_dim))
+                .child("No bookmark has a saved password.")
+                .into_any_element(),
+            Scan::Done => {
+                let this = cx.entity();
+                let n = self.rows.len();
+                // Natural height (rows plus the frame), shrinking only when a panel needs the room.
+                // (A box of its own: `flex_1` above sets a zero flex basis that would override the height.)
+                div()
+                    .min_h(px(LIST_MIN_H.min(ROW_H * 2.0)))
+                    .flex_shrink()
+                    .h(px(list_height(n)))
+                    .border_1()
+                    .border_color(hsla(p.border))
+                    .rounded(px(4.0))
+                    .child(virtual_list(
+                        "secret-list",
+                        n,
+                        &self.list,
+                        &p,
+                        move |range, _w, cx| this.update(cx, |d, cx| d.rows_in(range, cx)),
+                    ))
+                    .into_any_element()
+            }
+        };
+        body = body.child(list);
+        // Below the list: whatever appears here (panels, messages) never moves the controls above it.
+        body = body.child(slot);
+        if let Some(s) = self.status_line(&p) {
+            body = body.child(s);
+        }
+        let footer = button(
+            "close",
+            "Close",
+            ButtonKind::Primary,
+            true,
+            &p,
+            cx.listener(|_t, _e, _w, cx| cx.emit(AppRequest::CloseDialog)),
+        )
+        .into_any_element();
+        div()
+            .id("secrets-dialog")
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(Self::on_key))
+            .child(modal_frame(
+                &p,
+                "Saved passwords",
+                780.0,
+                body.into_any_element(),
+                Some(footer),
+            ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_list_frame_is_as_tall_as_its_rows() {
+        assert_eq!(list_height(1), ROW_H + 2.0);
+        assert_eq!(list_height(3), 3.0 * ROW_H + 2.0);
+        assert!(
+            list_height(2) <= BODY_H,
+            "a short list never needs more than the body"
+        );
+    }
+
+    #[test]
+    fn strength_levels() {
+        assert_eq!(password_strength(""), Strength::None);
+        assert_eq!(password_strength("abc"), Strength::Weak);
+        assert_eq!(password_strength("password"), Strength::Weak);
+        assert_eq!(
+            password_strength("PASSWORD"),
+            Strength::Weak,
+            "common list is case-insensitive"
+        );
+        assert_eq!(
+            password_strength("abcdefgh"),
+            Strength::Weak,
+            "one class under 12"
+        );
+        assert_eq!(password_strength("abcd1234"), Strength::Fair);
+        assert_eq!(password_strength("abcdefgh1234"), Strength::Good);
+        assert_eq!(password_strength("Abcdefgh1234!x"), Strength::Strong);
+        assert_eq!(
+            password_strength("correct horse battery staple"),
+            Strength::Strong
+        );
+        assert!(Strength::Weak < Strength::Strong);
+        assert_eq!(Strength::Good.bars(), 3);
+        assert!(!Strength::Weak.hint().is_empty());
+    }
+
+    #[test]
+    fn master_password_rules() {
+        assert!(
+            master_password_error("short", "short")
+                .unwrap()
+                .contains("8 characters")
+        );
+        assert!(
+            master_password_error("longenough1", "different1")
+                .unwrap()
+                .contains("do not match")
+        );
+        assert_eq!(master_password_error("longenough1", "longenough1"), None);
+        // Eight characters, counted as characters not bytes.
+        assert_eq!(
+            master_password_error(
+                "\u{65e5}\u{672c}\u{8a9e}\u{6587}\u{5b57}\u{5217}\u{3067}\u{3059}",
+                "\u{65e5}\u{672c}\u{8a9e}\u{6587}\u{5b57}\u{5217}\u{3067}\u{3059}"
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn a_keychain_reveal_needs_its_own_confirmation_step() {
+        assert!(
+            reveal_needs_confirmation(false, false),
+            "keychain: first press only warns"
+        );
+        assert!(
+            !reveal_needs_confirmation(false, true),
+            "keychain: second press reveals"
+        );
+        assert!(
+            !reveal_needs_confirmation(true, false),
+            "vault: the master password check is the confirmation"
+        );
+    }
+
+    #[test]
+    fn auto_lock_timing() {
+        let t0 = Instant::now();
+        let later = t0 + Duration::from_secs(5 * 60);
+        assert!(auto_lock_due(t0, later, 5));
+        assert!(!auto_lock_due(t0, later - Duration::from_secs(1), 5));
+        assert!(!auto_lock_due(t0, later, 0), "0 means never");
+        assert!(
+            !auto_lock_due(later, t0, 5),
+            "clock going backwards does not lock"
+        );
+    }
+
+    #[test]
+    fn slot_names_are_explained() {
+        assert_eq!(slot_kind("password"), "password");
+        assert_eq!(slot_kind("hop.abc.password"), "jump host password");
+        assert_eq!(slot_kind("hop.abc.passphrase"), "jump host passphrase");
+        assert_eq!(slot_kind("proxy.password"), "proxy password");
+        assert_eq!(slot_kind("zzz"), "secret");
+    }
+
+    #[test]
+    fn rows_group_by_owner_and_name_them() {
+        let keys = vec![
+            SecretKey::new("b2", "password"),
+            SecretKey::new("b1", "passphrase"),
+            SecretKey::new("b1", "password"),
+            SecretKey::new("gone", "password"),
+        ];
+        let mut titles = BTreeMap::new();
+        titles.insert("b1".to_string(), "Zeta".to_string());
+        titles.insert("b2".to_string(), "alpha".to_string());
+        let rows = rows_from_keys(keys, &titles);
+        let names: Vec<&str> = rows.iter().map(|r| r.title.as_str()).collect();
+        assert_eq!(names, vec!["(bookmark no longer exists)", "alpha", "Zeta"]);
+        let z = rows.iter().find(|r| r.owner == "b1").unwrap();
+        assert_eq!(z.keys.len(), 2);
+        assert_eq!(z.kinds_text(), "key passphrase, password");
+    }
+
+    #[test]
+    fn the_unlock_dialog_does_not_say_the_same_thing_twice() {
+        assert_eq!(
+            unlock_instruction(true),
+            None,
+            "a purpose is listed: one sentence"
+        );
+        assert!(unlock_instruction(false).is_some());
+    }
+
+    #[test]
+    fn the_unlock_dialog_says_what_waits_for_it_and_uses_the_right_verb() {
+        use UnlockPurpose::*;
+        assert_eq!(purposes_text(&[], false), "");
+        assert_eq!(
+            purposes_text(&[Use("web".into())], false),
+            "Unlock the password vault to use the saved password for \"web\"."
+        );
+        assert_eq!(
+            purposes_text(&[Save("web".into())], true),
+            "Create a master password to save the password you just typed for \"web\".",
+            "no vault yet: nothing to unlock, so the dialog does not say so"
+        );
+        let t = purposes_text(&[Use("a".into()), Save("b".into()), Use("c".into())], false);
+        assert!(
+            t.starts_with("Unlock the password vault to use the saved password for \"a\"")
+                && t.ends_with("and 2 more things are waiting."),
+            "{t}"
+        );
+        assert!(
+            purposes_text(&[Use("a".into()), Use("b".into())], false)
+                .ends_with("and 1 more thing is waiting.")
+        );
+    }
+
+    #[test]
+    fn a_row_with_secrets_that_will_not_be_used_says_so() {
+        let titles: BTreeMap<String, String> = [("b".to_string(), "web".to_string())].into();
+        let mut rows = rows_from_keys(
+            vec![
+                SecretKey::new("b", "password"),
+                SecretKey::new("b", "passphrase"),
+            ],
+            &titles,
+        );
+        assert_eq!(rows[0].unusable_note(), None);
+        rows[0].unusable.push(SecretKey::new("b", "password"));
+        assert_eq!(
+            rows[0].unusable_note().as_deref(),
+            Some("1 not used: other address, or not verified or changed since saved")
+        );
+        rows[0].unusable.push(SecretKey::new("b", "passphrase"));
+        assert_eq!(
+            rows[0].unusable_note().as_deref(),
+            Some("not used: other address, or not verified or changed since saved")
+        );
+    }
+}

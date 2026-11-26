@@ -1,0 +1,36 @@
+[package]
+name = "nekoterm-store"
+version = "0.1.0"
+edition = "2021"
+description = "UI-agnostic persistent data store for NekoTerm: bookmarks, secrets, themes, settings, history"
+license = "MIT"
+
+[dependencies]
+rusqlite = { version = "0.43", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+argon2 = { version = "0.6", features = ["zeroize"] }
+chacha20poly1305 = "0.11"
+getrandom = "0.4"
+zeroize = { version = "1", features = ["derive"] }
+keyring = "4"
+dirs = "7"
+plist = "1"
+uuid = { version = "1", features = ["v4"] }
+base64 = "0.23"
+hmac = "0.13"
+sha2 = "0.11"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_SystemServices",
+    "Win32_System_Threading",
+] }
+
+[dev-dependencies]
+tempfile = "3"

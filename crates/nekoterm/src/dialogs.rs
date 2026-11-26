@@ -1,0 +1,70 @@
+//! Builds the dialog for a `DialogKind` and hands it to the root as the topmost modal.
+//! The one place that knows every dialog type.
+
+use crate::app::DialogKind;
+use crate::confirm::{ConfirmDialog, PromptDialog};
+use crate::editor::BookmarkEditor;
+use crate::import_export::ImportExportDialog;
+use crate::root::Root;
+use crate::secrets_ui::{SecretsManagerDialog, UnlockDialog};
+use crate::settings_ui::SettingsDialog;
+use gpui::{AppContext, Context, Window};
+
+pub fn open(root: &mut Root, kind: DialogKind, window: &mut Window, cx: &mut Context<Root>) {
+    // Dialogs read and write the store: without it only confirmations make sense.
+    let needs_store = matches!(
+        kind,
+        DialogKind::Editor(_)
+            | DialogKind::Settings(_)
+            | DialogKind::SecretsManager
+            | DialogKind::ImportExport
+            | DialogKind::Unlock { .. }
+    );
+    if needs_store && !root.services_ready() {
+        return;
+    }
+    match kind {
+        DialogKind::Editor(t) => {
+            let d = cx.new(|cx| BookmarkEditor::new(t, window, cx));
+            root.push_modal(d.clone(), window, cx);
+            root.on_unlock_for_top(std::rc::Rc::new(move |w, cx| {
+                d.update(cx, |d, cx| d.vault_unlocked(w, cx))
+            }));
+        }
+        DialogKind::Settings(s) => {
+            let d = cx.new(|cx| SettingsDialog::new(s, window, cx));
+            root.push_modal(d, window, cx);
+        }
+        DialogKind::SecretsManager => {
+            let d = cx.new(|cx| SecretsManagerDialog::new(window, cx));
+            root.push_modal(d.clone(), window, cx);
+            let d2 = d.clone();
+            root.on_unlock_for_top(std::rc::Rc::new(move |_w, cx| {
+                d.update(cx, |d, cx| d.vault_unlocked(cx))
+            }));
+            root.on_lock_for_top(std::rc::Rc::new(move |cx| {
+                d2.update(cx, |d, cx| d.vault_locked(cx))
+            }));
+        }
+        DialogKind::ImportExport => {
+            let d = cx.new(|cx| ImportExportDialog::new(window, cx));
+            root.push_modal(d.clone(), window, cx);
+            root.on_unlock_for_top(std::rc::Rc::new(move |_w, cx| {
+                d.update(cx, |d, cx| d.vault_unlocked(cx))
+            }));
+        }
+        DialogKind::Unlock { reason } => {
+            let d = cx.new(|cx| UnlockDialog::new(reason, window, cx));
+            root.push_modal(d, window, cx);
+        }
+        DialogKind::Confirm(spec) => {
+            let d = cx.new(|cx| ConfirmDialog::new(spec, cx));
+            root.push_modal(d, window, cx);
+        }
+        DialogKind::Prompt(spec) => {
+            let d = cx.new(|cx| PromptDialog::new(spec, window, cx));
+            root.push_modal(d, window, cx);
+        }
+        DialogKind::Custom { view, focus } => root.push_custom_modal(view, focus),
+    }
+}

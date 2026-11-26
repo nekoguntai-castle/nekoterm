@@ -1,0 +1,1352 @@
+//! `~/.ssh/config` reader: resolves a host alias into [`ConnectOptions`] and
+//! lists the concrete `Host` entries.
+//!
+//! Written here instead of using `russh-config` (0.65.3), which has no `Include`,
+//! no `Match`, rejects a file that starts with global options before the first
+//! `Host`, does not read `Key=value`, `ServerAliveInterval`, `IdentitiesOnly`,
+//! `ConnectTimeout` or the forward directives, and cannot list hosts.
+//!
+//! Supported: `Host` (wildcards, negation), `Match` with `all`, `host`,
+//! `originalhost`, `user`, `localuser`, `final` (treated as true, evaluated in
+//! file order) and negation of those; `Include` (globs, relative to the config's
+//! directory, `~`; inside a `Host`/`Match` block the include inherits that
+//! condition); first-value-wins semantics; `%h %n %p %r %u %d %%` tokens;
+//! quotes, `Key=value`, `#` comments.
+//!
+//! Not supported (a warning is recorded when a `Match` uses them): `Match exec`,
+//! `canonical`, `localnetwork`, `tagged`, `command`, `sessiontype`; also ignored:
+//! `CanonicalizeHostname`, `ControlMaster`/`ControlPath`, `ProxyUseFdpass`,
+//! GSSAPI, `${ENV}` expansion, `SendEnv`.
+
+use super::error::SshError;
+use super::names;
+use super::options::{
+    AuthMethod, ConnectOptions, Endpoint, ForwardSpec, Proxy, StrictHostKeyChecking,
+    default_auth_order,
+};
+use super::util::{expand_tilde, home_dir, local_user, wildcard_match};
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+
+use std::sync::{Arc, Mutex};
+
+/// What the cache remembers of one dependency: modification time, size, and for a directory a
+/// digest of the names in it (a file added within the same timestamp tick does not move the
+/// directory's modification time on every file system).
+type Stamp = Option<(std::time::SystemTime, u64, u64)>;
+
+/// A dependency modified this recently may change again without its timestamp moving (coarse
+/// file-system clocks), so an entry holding one is not trusted: it is parsed again.
+const RACY_WINDOW: std::time::Duration = std::time::Duration::from_secs(2);
+
+struct CacheEntry {
+    path: PathBuf,
+    stamps: Vec<Stamp>,
+    /// False when a dependency was modified within [`RACY_WINDOW`] of being stamped.
+    settled: bool,
+    cfg: Arc<SshConfig>,
+}
+
+static CACHE: Mutex<Option<CacheEntry>> = Mutex::new(None);
+
+fn listing_digest(dir: &Path) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut names: Vec<std::ffi::OsString> = std::fs::read_dir(dir)
+        .map(|rd| rd.filter_map(|e| e.ok()).map(|e| e.file_name()).collect())
+        .unwrap_or_default();
+    names.sort();
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    names.hash(&mut h);
+    h.finish()
+}
+
+fn stamp(p: &Path) -> Stamp {
+    let m = std::fs::metadata(p).ok()?;
+    let listing = if m.is_dir() { listing_digest(p) } else { 0 };
+    Some((
+        m.modified().unwrap_or(std::time::UNIX_EPOCH),
+        m.len(),
+        listing,
+    ))
+}
+
+fn stamps(deps: &[PathBuf]) -> Vec<Stamp> {
+    deps.iter().map(|p| stamp(p)).collect()
+}
+
+fn settled(stamps: &[Stamp], now: std::time::SystemTime) -> bool {
+    stamps
+        .iter()
+        .flatten()
+        .all(|(m, _, _)| now.duration_since(*m).is_ok_and(|age| age >= RACY_WINDOW))
+}
+
+const MAX_INCLUDE_DEPTH: usize = 16;
+const MAX_JUMP_DEPTH: usize = 5;
+
+#[derive(Debug, Clone)]
+enum Criterion {
+    All,
+    Final,
+    Host(Vec<String>),
+    OriginalHost(Vec<String>),
+    User(Vec<String>),
+    LocalUser(Vec<String>),
+    Unsupported,
+}
+
+#[derive(Debug, Clone)]
+enum Cond {
+    Always,
+    Host(Vec<String>),
+    Match(Vec<(bool, Criterion)>),
+}
+
+#[derive(Debug, Clone)]
+struct Directive {
+    key: String,
+    args: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+struct Block {
+    cond: Cond,
+    dirs: Vec<Directive>,
+    file: PathBuf,
+    line: usize,
+}
+
+/// A parsed config (all included files merged in order).
+#[derive(Debug, Clone, Default)]
+pub struct SshConfig {
+    blocks: Vec<Block>,
+    /// Things that were skipped or unsupported while reading.
+    pub warnings: Vec<String>,
+    /// Every file (and the directory of every `Include` pattern) that was looked at, so a cache
+    /// can tell whether the parse is still current.
+    deps: Vec<PathBuf>,
+}
+
+/// A concrete host from the config, for an import screen.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostSummary {
+    pub alias: String,
+    pub hostname: String,
+    pub user: Option<String>,
+    pub port: u16,
+    pub identity_files: Vec<PathBuf>,
+    pub proxy_jump: Option<String>,
+    pub source: PathBuf,
+    pub line: usize,
+}
+
+/// The result of resolving an alias.
+#[derive(Debug, Clone)]
+pub struct ResolvedHost {
+    pub alias: String,
+    pub options: ConnectOptions,
+    pub warnings: Vec<String>,
+}
+
+fn tokenize(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut in_q = false;
+    let mut has = false;
+    for c in s.chars() {
+        match c {
+            '"' => {
+                in_q = !in_q;
+                has = true;
+            }
+            c if c.is_whitespace() && !in_q => {
+                if has {
+                    out.push(std::mem::take(&mut cur));
+                    has = false;
+                }
+            }
+            '#' if !in_q && !has => break,
+            c => {
+                cur.push(c);
+                has = true;
+            }
+        }
+    }
+    if has {
+        out.push(cur);
+    }
+    out
+}
+
+/// Split `Key value`, `Key=value` and `Key = value`.
+fn split_key(line: &str) -> Option<(String, Vec<String>)> {
+    let line = line.trim();
+    let end = line.find(|c: char| c.is_whitespace() || c == '=')?;
+    let key = line[..end].to_lowercase();
+    let rest = line[end..]
+        .trim_start()
+        .trim_start_matches('=')
+        .trim_start();
+    Some((key, tokenize(rest)))
+}
+
+fn parse_criteria(
+    args: &[String],
+    warnings: &mut Vec<String>,
+    file: &Path,
+    line: usize,
+) -> Vec<(bool, Criterion)> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let raw = args[i].to_lowercase();
+        let (neg, name) = match raw.strip_prefix('!') {
+            Some(n) => (true, n.to_string()),
+            None => (false, raw),
+        };
+        i += 1;
+        let list = |args: &[String], i: &mut usize| -> Vec<String> {
+            let v = args
+                .get(*i)
+                .map(|s| s.split(',').map(str::to_string).collect())
+                .unwrap_or_default();
+            *i += 1;
+            v
+        };
+        let c = match name.as_str() {
+            "all" => Criterion::All,
+            "final" => Criterion::Final,
+            "host" => Criterion::Host(list(args, &mut i)),
+            "originalhost" => Criterion::OriginalHost(list(args, &mut i)),
+            "user" => Criterion::User(list(args, &mut i)),
+            "localuser" => Criterion::LocalUser(list(args, &mut i)),
+            other => {
+                // These take one argument, except `canonical`, `final`, `all`.
+                if !matches!(other, "canonical") {
+                    i += 1;
+                }
+                warnings.push(format!(
+                    "{}:{line}: Match {other} is not supported; the block never matches",
+                    file.display()
+                ));
+                Criterion::Unsupported
+            }
+        };
+        out.push((neg, c));
+    }
+    out
+}
+
+fn match_list(patterns: &[String], value: &str) -> bool {
+    let mut hit = false;
+    for p in patterns {
+        let (neg, pat) = match p.strip_prefix('!') {
+            Some(x) => (true, x),
+            None => (false, p.as_str()),
+        };
+        if wildcard_match(pat, value) {
+            if neg {
+                return false;
+            }
+            hit = true;
+        }
+    }
+    hit
+}
+
+struct Facts<'a> {
+    original: &'a str,
+    host: &'a str,
+    user: &'a str,
+    local_user: &'a str,
+}
+
+fn cond_matches(c: &Cond, f: &Facts<'_>) -> bool {
+    match c {
+        Cond::Always => true,
+        Cond::Host(pats) => match_list(pats, f.original),
+        Cond::Match(cs) => cs.iter().all(|(neg, c)| {
+            let r = match c {
+                Criterion::All | Criterion::Final => true,
+                Criterion::Host(p) => match_list(p, f.host),
+                Criterion::OriginalHost(p) => match_list(p, f.original),
+                Criterion::User(p) => match_list(p, f.user),
+                Criterion::LocalUser(p) => match_list(p, f.local_user),
+                Criterion::Unsupported => return false,
+            };
+            r != *neg
+        }),
+    }
+}
+
+/// Expand `*`/`?` per path component. A plain path is returned as is.
+fn expand_glob(pattern: &Path) -> Vec<PathBuf> {
+    let mut paths = vec![PathBuf::new()];
+    let mut first = true;
+    for comp in pattern.components() {
+        let name = comp.as_os_str().to_string_lossy().to_string();
+        let mut next = Vec::new();
+        for base in &paths {
+            if name.contains('*') || name.contains('?') {
+                let dir = if base.as_os_str().is_empty() {
+                    PathBuf::from(".")
+                } else {
+                    base.clone()
+                };
+                if let Ok(rd) = std::fs::read_dir(&dir) {
+                    let mut names: Vec<String> = rd
+                        .filter_map(|e| e.ok())
+                        .map(|e| e.file_name().to_string_lossy().to_string())
+                        .collect();
+                    names.sort();
+                    for n in names {
+                        if !n.starts_with('.') && wildcard_match(&name, &n) {
+                            next.push(base.join(n));
+                        }
+                    }
+                }
+            } else if first {
+                next.push(PathBuf::from(comp.as_os_str()));
+            } else {
+                next.push(base.join(comp.as_os_str()));
+            }
+        }
+        paths = next;
+        first = false;
+    }
+    paths
+}
+
+impl SshConfig {
+    /// Parse `text`; relative `Include`s resolve against `base_dir`.
+    pub fn parse(text: &str, source: &Path, base_dir: &Path) -> SshConfig {
+        let mut cfg = SshConfig::default();
+        cfg.deps.push(source.to_path_buf());
+        let mut seen = HashSet::new();
+        cfg.read(text, source, base_dir, 0, Cond::Always, &mut seen);
+        cfg
+    }
+
+    /// Read `path` (missing file: an empty config).
+    pub fn load(path: &Path) -> Result<SshConfig, SshError> {
+        let text = match std::fs::read_to_string(path) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(e) => {
+                return Err(SshError::Config(format!(
+                    "cannot read {}: {e}",
+                    path.display()
+                )));
+            }
+        };
+        let base = path
+            .parent()
+            .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
+        Ok(SshConfig::parse(&text, path, &base))
+    }
+
+    /// `$NEKOTERM_SSH_CONFIG`, else `~/.ssh/config`.
+    pub fn default_path() -> PathBuf {
+        crate::platform::default_ssh_config()
+    }
+
+    pub fn load_default() -> Result<SshConfig, SshError> {
+        SshConfig::load(&SshConfig::default_path())
+    }
+
+    /// [`SshConfig::load_default`] through a process-wide cache keyed by the path, and the
+    /// modification time and size of the file and of every file or directory it includes. A
+    /// changed file is parsed again on the next call; an unchanged one costs a few `stat`s, so
+    /// thousands of lookups (an export of thousands of alias bookmarks) parse once.
+    pub fn load_default_cached() -> Result<Arc<SshConfig>, SshError> {
+        SshConfig::load_cached(&SshConfig::default_path())
+    }
+
+    /// [`SshConfig::load_default_cached`] for an explicit path.
+    pub fn load_cached(path: &Path) -> Result<Arc<SshConfig>, SshError> {
+        let path = path.to_path_buf();
+        {
+            let g = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(e) = g
+                .as_ref()
+                .filter(|e| e.settled && e.path == path && e.stamps == stamps(&e.cfg.deps))
+            {
+                return Ok(e.cfg.clone());
+            }
+        }
+        // Parse outside the cache lock; two threads may both parse, the result is the same.
+        let cfg = Arc::new(SshConfig::load(&path)?);
+        // Stamped after the parse: a write that landed during the parse is then either seen as
+        // recent (not settled, so parsed again next time) or changes a stamp on the next call.
+        let stamps = stamps(&cfg.deps);
+        let settled = settled(&stamps, std::time::SystemTime::now());
+        *CACHE.lock().unwrap_or_else(|e| e.into_inner()) = Some(CacheEntry {
+            path,
+            stamps,
+            settled,
+            cfg: cfg.clone(),
+        });
+        Ok(cfg)
+    }
+
+    /// The config the cache holds for the current default path, **without looking at the disk**
+    /// (no `stat`, no parse): for callers that must not do I/O (they hold a lock). `None` when
+    /// nothing was cached yet.
+    pub fn cached_snapshot() -> Option<Arc<SshConfig>> {
+        let path = SshConfig::default_path();
+        let g = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        g.as_ref().filter(|e| e.path == path).map(|e| e.cfg.clone())
+    }
+
+    fn read(
+        &mut self,
+        text: &str,
+        file: &Path,
+        base: &Path,
+        depth: usize,
+        inherit: Cond,
+        seen: &mut HashSet<PathBuf>,
+    ) {
+        let mut cur = Block {
+            cond: inherit.clone(),
+            dirs: Vec::new(),
+            file: file.to_path_buf(),
+            line: 0,
+        };
+        // A UTF-8 BOM (Windows editors) would otherwise glue itself to the first keyword.
+        // This runs for every file, included ones too.
+        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+        for (n, raw) in text.lines().enumerate() {
+            let line_no = n + 1;
+            let t = raw.trim();
+            if t.is_empty() || t.starts_with('#') {
+                continue;
+            }
+            let Some((key, args)) = split_key(t) else {
+                continue;
+            };
+            match key.as_str() {
+                "host" => {
+                    self.push(std::mem::replace(
+                        &mut cur,
+                        Block {
+                            cond: Cond::Host(args),
+                            dirs: Vec::new(),
+                            file: file.to_path_buf(),
+                            line: line_no,
+                        },
+                    ));
+                }
+                "match" => {
+                    let crit = parse_criteria(&args, &mut self.warnings, file, line_no);
+                    self.push(std::mem::replace(
+                        &mut cur,
+                        Block {
+                            cond: Cond::Match(crit),
+                            dirs: Vec::new(),
+                            file: file.to_path_buf(),
+                            line: line_no,
+                        },
+                    ));
+                }
+                "include" => {
+                    if depth >= MAX_INCLUDE_DEPTH {
+                        self.warnings.push(format!(
+                            "{}:{line_no}: Include nested too deeply",
+                            file.display()
+                        ));
+                        continue;
+                    }
+                    for pat in &args {
+                        let p = expand_tilde(pat);
+                        let p = if p.is_absolute() { p } else { base.join(p) };
+                        // A file added to the pattern's directory changes the directory's stamp.
+                        self.deps.push(p.clone());
+                        if let Some(dir) = p.parent() {
+                            self.deps.push(dir.to_path_buf());
+                        }
+                        for f in expand_glob(&p) {
+                            self.deps.push(f.clone());
+                            let canon = std::fs::canonicalize(&f).unwrap_or_else(|_| f.clone());
+                            if !seen.insert(canon.clone()) {
+                                // Same file included twice is legal but usually a loop.
+                                if depth > 0 {
+                                    continue;
+                                }
+                            }
+                            let Ok(inc) = std::fs::read_to_string(&f) else {
+                                continue;
+                            };
+                            // The included text runs under the condition of the surrounding block.
+                            let cond = cur.cond.clone();
+                            self.push(std::mem::replace(
+                                &mut cur,
+                                Block {
+                                    cond: cond.clone(),
+                                    dirs: Vec::new(),
+                                    file: file.to_path_buf(),
+                                    line: line_no,
+                                },
+                            ));
+                            self.read(&inc, &f, base, depth + 1, cond, seen);
+                            seen.remove(&canon);
+                        }
+                    }
+                }
+                _ => {
+                    if cur.line == 0 {
+                        cur.line = line_no;
+                    }
+                    cur.dirs.push(Directive { key, args });
+                }
+            }
+        }
+        self.push(cur);
+    }
+
+    fn push(&mut self, b: Block) {
+        if !b.dirs.is_empty() || matches!(b.cond, Cond::Host(_)) {
+            self.blocks.push(b);
+        }
+    }
+
+    /// Concrete (non-wildcard) host aliases in file order.
+    pub fn list_hosts(&self) -> Vec<HostSummary> {
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        for b in &self.blocks {
+            let Cond::Host(pats) = &b.cond else { continue };
+            for p in pats {
+                if p.contains(['*', '?', '!']) || !seen.insert(p.clone()) {
+                    continue;
+                }
+                if let Ok(r) = self.resolve(p, None, None) {
+                    out.push(HostSummary {
+                        alias: p.clone(),
+                        hostname: r.options.target.host.clone(),
+                        user: Some(r.options.target.user.clone()),
+                        port: r.options.target.port,
+                        identity_files: r.options.target.identity_files.clone(),
+                        proxy_jump: self.raw_values(p, "proxyjump").first().cloned(),
+                        source: b.file.clone(),
+                        line: b.line,
+                    });
+                }
+            }
+        }
+        out
+    }
+
+    /// Does any non-wildcard `Host` line name this alias?
+    pub fn has_alias(&self, alias: &str) -> bool {
+        self.blocks
+            .iter()
+            .any(|b| matches!(&b.cond, Cond::Host(p) if p.iter().any(|x| x == alias)))
+    }
+
+    /// Collect directives applying to `alias`, in order, honouring `Match` facts
+    /// that depend on earlier `HostName`/`User` directives.
+    fn collect(&self, alias: &str, local: &str) -> Vec<&Directive> {
+        let mut host = alias.to_string();
+        let mut user = local.to_string();
+        let (mut got_host, mut got_user) = (false, false);
+        let mut out = Vec::new();
+        for b in &self.blocks {
+            let facts = Facts {
+                original: alias,
+                host: &host,
+                user: &user,
+                local_user: local,
+            };
+            if !cond_matches(&b.cond, &facts) {
+                continue;
+            }
+            for d in &b.dirs {
+                match d.key.as_str() {
+                    "hostname" if !got_host => {
+                        if let Some(v) = d.args.first() {
+                            host = v.replace("%h", alias);
+                            got_host = true;
+                        }
+                    }
+                    "user" if !got_user => {
+                        if let Some(v) = d.args.first() {
+                            user = v.clone();
+                            got_user = true;
+                        }
+                    }
+                    _ => {}
+                }
+                out.push(d);
+            }
+        }
+        out
+    }
+
+    fn raw_values(&self, alias: &str, key: &str) -> Vec<String> {
+        self.collect(alias, &local_user())
+            .into_iter()
+            .filter(|d| d.key == key)
+            .map(|d| d.args.join(" "))
+            .collect()
+    }
+
+    /// Resolve an alias (or plain host name) into connection options.
+    /// `user` / `port` are explicit overrides, as in `ssh user@host -p N`.
+    pub fn resolve(
+        &self,
+        alias: &str,
+        user: Option<&str>,
+        port: Option<u16>,
+    ) -> Result<ResolvedHost, SshError> {
+        self.resolve_depth(alias, user, port, 0)
+    }
+
+    fn resolve_depth(
+        &self,
+        alias: &str,
+        user: Option<&str>,
+        port: Option<u16>,
+        depth: usize,
+    ) -> Result<ResolvedHost, SshError> {
+        let local = local_user();
+        let dirs = self.collect(alias, &local);
+        let mut warnings = Vec::new();
+        let first = |k: &str| {
+            dirs.iter()
+                .find(|d| d.key == k)
+                .and_then(|d| d.args.first().cloned())
+        };
+        let all =
+            |k: &str| -> Vec<&Directive> { dirs.iter().filter(|d| d.key == k).copied().collect() };
+        let yes = |v: &str| matches!(v.to_lowercase().as_str(), "yes" | "true" | "on");
+
+        let hostname = first("hostname").map_or_else(
+            || alias.to_string(),
+            |h| h.replace("%h", alias).replace("%%", "%"),
+        );
+        let user = user
+            .map(str::to_string)
+            .or_else(|| first("user"))
+            .unwrap_or_else(|| local.clone());
+        let port = port
+            .or_else(|| first("port").and_then(|p| p.parse().ok()))
+            .unwrap_or(22);
+        let home = home_dir()
+            .map(|h| h.to_string_lossy().to_string())
+            .unwrap_or_default();
+        // Host and user end up in process arguments, remote commands and file names: refuse
+        // anything odd now, wherever the string came from (typed target, alias, HostName, User).
+        names::check_host(&hostname)?;
+        names::check_user(&user)?;
+        let tokens = names::Tokens {
+            host: &hostname,
+            alias,
+            port,
+            user: &user,
+            local_user: &local,
+            home: &home,
+        };
+        // File names: substitute as they are. (Command lines are expanded later, per value checked.)
+        let expand = |s: &str| -> String {
+            names::expand(s, &tokens, names::Context::Path).unwrap_or_else(|_| s.to_string())
+        };
+
+        let mut ep = Endpoint::new(hostname.clone(), port, user.clone());
+        for d in all("identityfile") {
+            if let Some(v) = d.args.first()
+                && v != "none"
+            {
+                ep.identity_files.push(expand_tilde(&expand(v)));
+            }
+        }
+        for d in all("certificatefile") {
+            if let Some(v) = d.args.first()
+                && v != "none"
+            {
+                ep.certificate_files.push(expand_tilde(&expand(v)));
+            }
+        }
+        ep.identities_only = first("identitiesonly").is_some_and(|v| yes(&v));
+
+        // Authentication order.
+        let mut auth: Vec<AuthMethod> = if let Some(p) = first("preferredauthentications") {
+            let mut v = Vec::new();
+            for name in p.split(',') {
+                match name.trim() {
+                    "publickey" => {
+                        v.push(AuthMethod::Agent);
+                        v.push(AuthMethod::PublicKey);
+                    }
+                    "keyboard-interactive" => v.push(AuthMethod::KeyboardInteractive),
+                    "password" => v.push(AuthMethod::Password),
+                    other => {
+                        warnings.push(format!("PreferredAuthentications {other} is not supported"))
+                    }
+                }
+            }
+            v
+        } else {
+            default_auth_order()
+        };
+        if first("pubkeyauthentication").is_some_and(|v| !yes(&v)) {
+            auth.retain(|m| !matches!(m, AuthMethod::Agent | AuthMethod::PublicKey));
+        }
+        if first("passwordauthentication").is_some_and(|v| !yes(&v)) {
+            auth.retain(|m| *m != AuthMethod::Password);
+        }
+        if first("kbdinteractiveauthentication")
+            .or_else(|| first("challengeresponseauthentication"))
+            .is_some_and(|v| !yes(&v))
+        {
+            auth.retain(|m| *m != AuthMethod::KeyboardInteractive);
+        }
+        if let Some(agent) = first("identityagent") {
+            if agent == "none" {
+                auth.retain(|m| *m != AuthMethod::Agent);
+            } else if agent != "SSH_AUTH_SOCK" {
+                ep.agent_socket = Some(expand_tilde(&expand(&agent)));
+            }
+        }
+        ep.auth = auth;
+
+        let mut opts = ConnectOptions {
+            target: ep,
+            ..ConnectOptions::default()
+        };
+        if let Some(v) = first("serveraliveinterval").and_then(|v| v.parse::<u64>().ok()) {
+            opts.keepalive_interval_secs = (v > 0).then_some(v);
+        }
+        if let Some(v) = first("serveralivecountmax").and_then(|v| v.parse::<u32>().ok()) {
+            opts.keepalive_max = v.max(1);
+        }
+        if let Some(v) = first("connecttimeout").and_then(|v| v.parse::<u64>().ok()) {
+            opts.connect_timeout_secs = v.max(1);
+        }
+        if let Some(v) = first("stricthostkeychecking") {
+            opts.strict_host_key_checking = match v.to_lowercase().as_str() {
+                "yes" | "true" => StrictHostKeyChecking::Yes,
+                "accept-new" => StrictHostKeyChecking::AcceptNew,
+                "no" | "off" | "false" => StrictHostKeyChecking::No,
+                _ => StrictHostKeyChecking::Ask,
+            };
+        }
+        if let Some(v) = first("userknownhostsfile")
+            && v != "none"
+        {
+            opts.known_hosts = Some(expand_tilde(&expand(&v)));
+        }
+        opts.hash_known_hosts = first("hashknownhosts").is_some_and(|v| yes(&v));
+        opts.target.host_key_alias = first("hostkeyalias").filter(|a| names::valid_host(a));
+        if let Some(c) = first_joined(&dirs, "remotecommand") {
+            // Runs in the remote user's shell: every substituted value must be shell-safe.
+            opts.startup_command = Some(
+                names::expand(&c, &tokens, names::Context::RemoteShell)
+                    .map_err(|e| SshError::Config(format!("RemoteCommand: {e}")))?,
+            );
+        }
+        for d in all("setenv") {
+            for kv in &d.args {
+                if let Some((k, v)) = kv.split_once('=') {
+                    opts.env.push((k.to_string(), v.to_string()));
+                }
+            }
+        }
+        // Legacy algorithms requested explicitly.
+        const LEGACY: &[&str] = &[
+            "diffie-hellman-group1-sha1",
+            "diffie-hellman-group14-sha1",
+            "diffie-hellman-group-exchange-sha1",
+            "ssh-rsa",
+            "ssh-dss",
+            "aes128-cbc",
+            "aes192-cbc",
+            "aes256-cbc",
+            "3des-cbc",
+            "hmac-sha1",
+            "hmac-sha1-etm@openssh.com",
+        ];
+        for k in [
+            "kexalgorithms",
+            "ciphers",
+            "macs",
+            "hostkeyalgorithms",
+            "pubkeyacceptedalgorithms",
+            "pubkeyacceptedkeytypes",
+        ] {
+            for d in all(k) {
+                for v in d.args.iter().flat_map(|a| a.split(',')) {
+                    let v = v.trim_start_matches(['+', '-', '^']);
+                    if LEGACY.contains(&v) && !d.args.iter().any(|a| a.starts_with('-')) {
+                        opts.legacy_algorithms = true;
+                    }
+                }
+            }
+        }
+        // Forwards.
+        // No bind address means loopback only (`None`); `*:port` is the explicit way to expose it.
+        let split_bind = |s: &str| -> (Option<String>, u16) {
+            match s.rsplit_once(':') {
+                Some((h, p)) => {
+                    let h = h.trim_matches(['[', ']']);
+                    (
+                        (!h.is_empty()).then(|| h.to_string()),
+                        p.parse().unwrap_or(0),
+                    )
+                }
+                None => (None, s.parse().unwrap_or(0)),
+            }
+        };
+        for (k, kind) in [("localforward", 0), ("remoteforward", 1)] {
+            for d in all(k) {
+                let (Some(l), Some(r)) = (d.args.first(), d.args.get(1)) else {
+                    continue;
+                };
+                let (bind_host, bind_port) = split_bind(l);
+                let (dest_host, dest_port) = match r.rsplit_once(':') {
+                    Some((h, p)) => (
+                        h.trim_matches(['[', ']']).to_string(),
+                        p.parse().unwrap_or(0),
+                    ),
+                    None => continue,
+                };
+                opts.forwards.push(if kind == 0 {
+                    ForwardSpec::Local {
+                        bind_host,
+                        bind_port,
+                        dest_host,
+                        dest_port,
+                    }
+                } else {
+                    ForwardSpec::Remote {
+                        bind_host,
+                        bind_port,
+                        dest_host,
+                        dest_port,
+                    }
+                });
+            }
+        }
+        for d in all("dynamicforward") {
+            if let Some(l) = d.args.first() {
+                let (bind_host, bind_port) = split_bind(l);
+                opts.forwards.push(ForwardSpec::Dynamic {
+                    bind_host,
+                    bind_port,
+                });
+            }
+        }
+
+        // Jumps and proxy.
+        let jump = first("proxyjump").filter(|v| v != "none");
+        let command = first_joined(&dirs, "proxycommand").filter(|v| v != "none");
+        if let Some(j) = jump {
+            if depth >= MAX_JUMP_DEPTH {
+                return Err(SshError::Config(
+                    "ProxyJump chain is nested too deeply (loop?)".into(),
+                ));
+            }
+            for spec in j.split(',') {
+                let (juser, jhost, jport) = parse_target(spec.trim());
+                let r = self.resolve_depth(&jhost, juser.as_deref(), jport, depth + 1)?;
+                let mut hop = r.options.target;
+                // A jump host follows its own block for host key handling.
+                hop.known_hosts = r.options.known_hosts.clone();
+                hop.strict_host_key_checking = Some(r.options.strict_host_key_checking);
+                hop.hash_known_hosts = Some(r.options.hash_known_hosts);
+                opts.jumps.extend(r.options.jumps);
+                opts.jumps.push(hop);
+                warnings.extend(r.warnings);
+            }
+            if command.is_some() {
+                warnings.push("ProxyCommand ignored because ProxyJump is set".into());
+            }
+        } else if let Some(c) = command {
+            // Not expanded here: `%h %n %r` come from user-controlled strings, so they are
+            // substituted (and checked) when the command is about to run, in transport.rs.
+            opts.proxy = Some(Proxy::Command {
+                command: c,
+                name: Some(alias.to_string()),
+            });
+        }
+        warnings.extend(self.warnings.iter().cloned());
+        Ok(ResolvedHost {
+            alias: alias.to_string(),
+            options: opts,
+            warnings,
+        })
+    }
+}
+
+fn first_joined(dirs: &[&Directive], key: &str) -> Option<String> {
+    dirs.iter().find(|d| d.key == key).map(|d| d.args.join(" "))
+}
+
+/// [`parse_target`], then refuse a host or user that is not a plausible name (shell
+/// metacharacters, whitespace, a leading `-`, ...). Use this for anything typed or imported.
+/// A host alias from ssh_config that is not itself a host name is checked later by
+/// [`SshConfig::resolve`], against the `HostName` it maps to.
+pub fn parse_target_checked(s: &str) -> Result<(Option<String>, String, Option<u16>), SshError> {
+    let (u, h, p) = parse_target(s);
+    if let Some(u) = &u {
+        names::check_user(u)?;
+    }
+    names::check_host(&h)?;
+    Ok((u, h, p))
+}
+
+/// `[user@]host[:port]` (also `[v6]:port`). Does not check the names: see [`parse_target_checked`].
+pub fn parse_target(s: &str) -> (Option<String>, String, Option<u16>) {
+    let (user, rest) = match s.rsplit_once('@') {
+        Some((u, r)) if !u.is_empty() => (Some(u.to_string()), r),
+        _ => (None, s),
+    };
+    if let Some(r) = rest.strip_prefix('[')
+        && let Some((h, tail)) = r.split_once(']')
+    {
+        return (
+            user,
+            h.to_string(),
+            tail.strip_prefix(':').and_then(|p| p.parse().ok()),
+        );
+    }
+    match rest.rsplit_once(':') {
+        // A bare IPv6 address has several colons and no port.
+        Some((h, p)) if !h.contains(':') && p.parse::<u16>().is_ok() => {
+            (user, h.to_string(), p.parse().ok())
+        }
+        _ => (user, rest.to_string(), None),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cfg(text: &str) -> SshConfig {
+        SshConfig::parse(text, Path::new("test"), Path::new("/nonexistent"))
+    }
+
+    #[test]
+    fn first_value_wins_and_wildcards() {
+        let c = cfg(
+            "Host web\n  HostName web.example.com\n  User alice\n  Port 2222\nHost *\n  User bob\n  Port 22\n  IdentityFile /k/default\nHost web\n  IdentityFile /k/web\n",
+        );
+        let r = c.resolve("web", None, None).expect("resolve");
+        let t = &r.options.target;
+        assert_eq!(
+            (t.host.as_str(), t.user.as_str(), t.port),
+            ("web.example.com", "alice", 2222)
+        );
+        assert_eq!(
+            t.identity_files,
+            vec![PathBuf::from("/k/default"), PathBuf::from("/k/web")]
+        );
+        let r = c.resolve("other", None, None).expect("resolve");
+        assert_eq!(r.options.target.user, "bob");
+        assert_eq!(r.options.target.host, "other");
+        // explicit overrides win
+        let r = c.resolve("web", Some("carol"), Some(99)).expect("resolve");
+        assert_eq!(
+            (r.options.target.user.as_str(), r.options.target.port),
+            ("carol", 99)
+        );
+    }
+
+    #[test]
+    fn global_options_equals_quotes_comments() {
+        let c = cfg(
+            "ServerAliveInterval=15 # trailing\nHost \"a b\"\n  User = \"x_y\"\n  Hostname h\n",
+        );
+        let r = c.resolve("a b", None, None).expect("resolve");
+        assert_eq!(r.options.keepalive_interval_secs, Some(15));
+        let r = c.resolve("a b", None, None).expect("resolve");
+        assert_eq!(r.options.target.user, "x_y");
+    }
+
+    #[test]
+    fn negation_and_match() {
+        let c = cfg(
+            "Host *.lab !secret.lab\n  User lab\nMatch host db.lab user lab\n  Port 5432\nMatch !host nothing originalhost x.lab\n  Port 1\nMatch exec \"true\"\n  Port 7\n",
+        );
+        assert_eq!(
+            c.resolve("a.lab", None, None)
+                .expect("r")
+                .options
+                .target
+                .user,
+            "lab"
+        );
+        let r = c.resolve("db.lab", None, None).expect("r");
+        assert_eq!(
+            (r.options.target.user.as_str(), r.options.target.port),
+            ("lab", 5432)
+        );
+        assert_eq!(
+            c.resolve("secret.lab", None, None)
+                .expect("r")
+                .options
+                .target
+                .user,
+            local_user()
+        );
+        assert_eq!(
+            c.resolve("x.lab", None, None)
+                .expect("r")
+                .options
+                .target
+                .port,
+            1
+        );
+        assert!(c.warnings.iter().any(|w| w.contains("exec")));
+        assert_ne!(
+            c.resolve("y.lab", None, None)
+                .expect("r")
+                .options
+                .target
+                .port,
+            7
+        );
+    }
+
+    #[test]
+    fn proxyjump_chain_with_aliases() {
+        let c = cfg(
+            "Host bastion\n  HostName 10.0.0.1\n  User ops\n  Port 2200\n  IdentityFile /k/b\nHost inner\n  HostName 10.0.1.5\n  ProxyJump bastion\nHost deep\n  ProxyJump inner,ext@example.org:2022\nHost loop\n  ProxyJump loop\n",
+        );
+        let r = c.resolve("inner", None, None).expect("r");
+        assert_eq!(r.options.jumps.len(), 1);
+        assert_eq!(
+            (
+                r.options.jumps[0].host.as_str(),
+                r.options.jumps[0].user.as_str(),
+                r.options.jumps[0].port
+            ),
+            ("10.0.0.1", "ops", 2200)
+        );
+        assert_eq!(
+            r.options.jumps[0].identity_files,
+            vec![PathBuf::from("/k/b")]
+        );
+        let r = c.resolve("deep", None, None).expect("r");
+        let hosts: Vec<&str> = r.options.jumps.iter().map(|j| j.host.as_str()).collect();
+        assert_eq!(hosts, vec!["10.0.0.1", "10.0.1.5", "example.org"]);
+        assert_eq!(r.options.jumps[2].port, 2022);
+        assert_eq!(r.options.jumps[2].user, "ext");
+        assert!(c.resolve("loop", None, None).is_err());
+    }
+
+    #[test]
+    fn proxycommand_tokens_and_options() {
+        let c = cfg(
+            "Host p\n  HostName real\n  ProxyCommand nc %h %p\n  ServerAliveInterval 20\n  ServerAliveCountMax 5\n  ConnectTimeout 7\n  IdentitiesOnly yes\n  PreferredAuthentications password,publickey\n  Ciphers +aes128-cbc\n  LocalForward 8080 db:80\n  DynamicForward 1080\n  RemoteForward 9000 localhost:9001\n  SetEnv A=1 B=2\n  RemoteCommand tmux a\n",
+        );
+        let r = c.resolve("p", None, None).expect("r").options;
+        // The template is kept as written: it is expanded (and checked) only when it runs.
+        assert!(
+            matches!(&r.proxy, Some(Proxy::Command { command, name }) if command == "nc %h %p" && name.as_deref() == Some("p"))
+        );
+        assert_eq!(
+            (
+                r.keepalive_interval_secs,
+                r.keepalive_max,
+                r.connect_timeout_secs
+            ),
+            (Some(20), 5, 7)
+        );
+        assert!(r.target.identities_only && r.legacy_algorithms);
+        assert_eq!(
+            r.target.auth,
+            vec![
+                AuthMethod::Password,
+                AuthMethod::Agent,
+                AuthMethod::PublicKey
+            ]
+        );
+        assert_eq!(r.forwards.len(), 3);
+        assert_eq!(
+            r.env,
+            vec![
+                ("A".to_string(), "1".to_string()),
+                ("B".to_string(), "2".to_string())
+            ]
+        );
+        assert_eq!(r.startup_command.as_deref(), Some("tmux a"));
+    }
+
+    #[test]
+    fn include_with_globs_and_inherited_condition() {
+        let d = tempfile::tempdir().expect("tmp");
+        std::fs::create_dir(d.path().join("conf.d")).expect("mk");
+        std::fs::write(
+            d.path().join("conf.d/a.conf"),
+            "Host inc\n  HostName included.example\n  User fromfile\n",
+        )
+        .expect("w");
+        std::fs::write(d.path().join("conf.d/b.conf"), "  Port 4242\n").expect("w");
+        let main =
+            "Include conf.d/a.conf\nHost scoped\n  Include conf.d/b.conf\nHost *\n  Port 1\n";
+        std::fs::write(d.path().join("config"), main).expect("w");
+        let c = SshConfig::load(&d.path().join("config")).expect("load");
+        let r = c.resolve("inc", None, None).expect("r").options.target;
+        assert_eq!(
+            (r.host.as_str(), r.user.as_str(), r.port),
+            ("included.example", "fromfile", 1)
+        );
+        // b.conf has no Host line: it applies only under `Host scoped`.
+        assert_eq!(
+            c.resolve("scoped", None, None)
+                .expect("r")
+                .options
+                .target
+                .port,
+            4242
+        );
+        assert_eq!(
+            c.resolve("zzz", None, None).expect("r").options.target.port,
+            1
+        );
+        let c2 = SshConfig::load(&d.path().join("config")).expect("load");
+        let _ = c2;
+        let glob = "Include conf.d/*.conf\n";
+        std::fs::write(d.path().join("g"), glob).expect("w");
+        let g = SshConfig::load(&d.path().join("g")).expect("load");
+        assert!(g.has_alias("inc"));
+    }
+
+    #[test]
+    fn a_utf8_bom_and_crlf_are_ignored_in_the_config_and_in_included_files() {
+        // U2: the BOM must not turn the first keyword into "\u{feff}Host" (silently ignored).
+        let c = cfg("\u{feff}Host web\r\n  HostName web.example.com\r\n  User alice\r\n");
+        let r = c
+            .resolve("web", None, None)
+            .expect("resolve")
+            .options
+            .target;
+        assert_eq!(
+            (r.host.as_str(), r.user.as_str()),
+            ("web.example.com", "alice")
+        );
+        assert!(c.has_alias("web"));
+        let c = cfg("\u{feff}Port 2200\r\nHost *\r\n  User bob\r\n");
+        let r = c
+            .resolve("any", None, None)
+            .expect("resolve")
+            .options
+            .target;
+        assert_eq!(
+            (r.port, r.user.as_str()),
+            (2200, "bob"),
+            "a BOM before a global option"
+        );
+        let d = tempfile::tempdir().expect("tmp");
+        std::fs::write(
+            d.path().join("inc.conf"),
+            "\u{feff}Host inc\r\n  HostName included.example\r\n",
+        )
+        .expect("w");
+        std::fs::write(d.path().join("config"), "\u{feff}Include inc.conf\r\n").expect("w");
+        let c = SshConfig::load(&d.path().join("config")).expect("load");
+        assert_eq!(
+            c.resolve("inc", None, None).expect("r").options.target.host,
+            "included.example"
+        );
+    }
+
+    #[test]
+    fn list_hosts_skips_wildcards() {
+        let c = cfg("Host a b\n  HostName x\nHost *\n  User u\nHost c !d\n  Port 5\n");
+        let l: Vec<String> = c.list_hosts().into_iter().map(|h| h.alias).collect();
+        assert_eq!(l, vec!["a", "b", "c"]);
+    }
+
+    /// CVE-2023-51385 pattern: a hostile target string must never reach `sh -c` through %h/%r/%n.
+    #[test]
+    fn hostile_targets_are_refused_before_any_command_is_built() {
+        let c = cfg("Host *\n  ProxyCommand nc %h %p\n");
+        for bad in [
+            "x;touch /tmp/nekoterm-pwned;",
+            "$(id)",
+            "a`id`",
+            "-oProxyCommand=id",
+            "a b",
+            "h|id",
+            "a\nb",
+        ] {
+            assert!(
+                c.resolve(bad, None, None).is_err(),
+                "host {bad:?} must be refused"
+            );
+        }
+        for bad in ["a;id", "$(id)", "a b", "-x"] {
+            assert!(
+                c.resolve("ok.example", Some(bad), None).is_err(),
+                "user {bad:?} must be refused"
+            );
+        }
+        // Through ProxyJump and HostName too.
+        let c = cfg("Host j\n  ProxyJump bad;host@x\nHost h\n  HostName evil;id\n");
+        assert!(c.resolve("j", None, None).is_err());
+        assert!(c.resolve("h", None, None).is_err());
+        // A legitimate alias whose HostName is fine works, and %n stays unexpanded in the template.
+        let c = cfg("Host good\n  HostName 10.0.0.1\n  ProxyCommand ssh -W %h:%p gw-%n\n");
+        let r = c.resolve("good", None, None).expect("ok").options;
+        assert!(
+            matches!(&r.proxy, Some(Proxy::Command { command, .. }) if command == "ssh -W %h:%p gw-%n")
+        );
+        assert!(parse_target_checked("u@host.example:22").is_ok());
+        assert!(parse_target_checked("x;touch /tmp/p;").is_err());
+        assert!(parse_target_checked("a;b@host").is_err());
+    }
+
+    #[test]
+    fn remote_command_tokens_are_checked_for_the_remote_shell() {
+        // %n (the typed alias) with a quote would break out of the remote command line.
+        let c = cfg(
+            "Host \"a'b\"\n  HostName ok.example\n  RemoteCommand echo %n\nHost fine\n  HostName ok.example\n  RemoteCommand echo %n\n",
+        );
+        assert!(c.resolve("a'b", None, None).is_err());
+        assert_eq!(
+            c.resolve("fine", None, None)
+                .expect("ok")
+                .options
+                .startup_command
+                .as_deref(),
+            Some("echo fine")
+        );
+    }
+
+    #[test]
+    fn forward_bind_none_means_loopback_and_star_is_explicit() {
+        let c = cfg(
+            "Host f\n  LocalForward 8080 db:80\n  LocalForward *:8081 db:80\n  RemoteForward 0.0.0.0:9000 localhost:9001\n  DynamicForward 1080\n",
+        );
+        let f = c.resolve("f", None, None).expect("ok").options.forwards;
+        assert!(matches!(
+            &f[0],
+            ForwardSpec::Local {
+                bind_host: None,
+                bind_port: 8080,
+                ..
+            }
+        ));
+        assert!(matches!(&f[1], ForwardSpec::Local { bind_host: Some(h), .. } if h == "*"));
+        assert!(matches!(&f[2], ForwardSpec::Remote { bind_host: Some(h), .. } if h == "0.0.0.0"));
+        assert!(matches!(
+            &f[3],
+            ForwardSpec::Dynamic {
+                bind_host: None,
+                bind_port: 1080
+            }
+        ));
+    }
+
+    #[test]
+    fn jump_host_keeps_its_own_host_key_settings() {
+        let c = cfg(
+            "Host jump\n  HostName 10.9.9.9\n  UserKnownHostsFile /tmp/jump_kh\n  StrictHostKeyChecking yes\n  HostKeyAlias jump-alias\nHost t\n  HostName 10.1.1.1\n  ProxyJump jump\n",
+        );
+        let o = c.resolve("t", None, None).expect("ok").options;
+        assert_eq!(
+            o.jumps[0].known_hosts.as_deref(),
+            Some(Path::new("/tmp/jump_kh"))
+        );
+        assert_eq!(
+            o.jumps[0].strict_host_key_checking,
+            Some(StrictHostKeyChecking::Yes)
+        );
+        assert_eq!(o.jumps[0].host_key_alias.as_deref(), Some("jump-alias"));
+        assert_eq!(o.target.host_key_alias, None);
+    }
+
+    #[test]
+    fn target_syntax() {
+        assert_eq!(
+            parse_target("u@h:22"),
+            (Some("u".into()), "h".into(), Some(22))
+        );
+        assert_eq!(parse_target("h"), (None, "h".into(), None));
+        assert_eq!(parse_target("[::1]:2200"), (None, "::1".into(), Some(2200)));
+        assert_eq!(parse_target("::1"), (None, "::1".into(), None));
+    }
+
+    #[test]
+    fn the_cache_parses_once_and_notices_a_change_in_the_file_or_an_included_one() {
+        // Files written "now" are inside the racy window; give them an old timestamp, as a
+        // config that was not just edited has.
+        fn age(p: &Path, secs: u64) {
+            let t = std::time::SystemTime::now() - std::time::Duration::from_secs(secs);
+            std::fs::File::options()
+                .read(true)
+                .open(p)
+                .and_then(|f| f.set_modified(t))
+                .expect("set time");
+        }
+        let d = tempfile::tempdir().expect("dir");
+        let inc = d.path().join("conf.d");
+        std::fs::create_dir(&inc).expect("mk");
+        std::fs::write(inc.join("a.conf"), "Host inc\n  HostName one.example\n").expect("w");
+        let main = d.path().join("config");
+        std::fs::write(&main, "Include conf.d/*.conf\n").expect("w");
+        // Just written: never served from the cache.
+        let fresh1 = SshConfig::load_cached(&main).expect("fresh1");
+        let fresh2 = SshConfig::load_cached(&main).expect("fresh2");
+        assert!(
+            !Arc::ptr_eq(&fresh1, &fresh2),
+            "a file modified a moment ago is parsed again"
+        );
+        for p in [&inc.join("a.conf"), &main, &inc] {
+            age(p, 60);
+        }
+        let _ = SshConfig::load_cached(&main).expect("settle");
+        let a = SshConfig::load_cached(&main).expect("a");
+        let b = SshConfig::load_cached(&main).expect("b");
+        assert!(Arc::ptr_eq(&a, &b), "unchanged: the same parse");
+        assert_eq!(
+            a.resolve("inc", None, None).expect("r").options.target.host,
+            "one.example"
+        );
+        // An included file changes.
+        std::fs::write(inc.join("a.conf"), "Host inc\n  HostName second.example\n").expect("w");
+        let c = SshConfig::load_cached(&main).expect("c");
+        assert!(!Arc::ptr_eq(&a, &c));
+        assert_eq!(
+            c.resolve("inc", None, None).expect("r").options.target.host,
+            "second.example"
+        );
+        // A file appears in the include glob while the directory's timestamp does not move.
+        for p in [&inc.join("a.conf"), &inc] {
+            age(p, 60);
+        }
+        let _ = SshConfig::load_cached(&main).expect("settle");
+        let dir_time = std::fs::metadata(&inc)
+            .and_then(|m| m.modified())
+            .expect("time");
+        std::fs::write(inc.join("b.conf"), "Host other\n  HostName third.example\n").expect("w");
+        age(&inc.join("b.conf"), 60);
+        std::fs::File::open(&inc)
+            .and_then(|f| f.set_modified(dir_time))
+            .expect("set dir time");
+        let e = SshConfig::load_cached(&main).expect("e");
+        assert_eq!(
+            e.resolve("other", None, None)
+                .expect("r")
+                .options
+                .target
+                .host,
+            "third.example"
+        );
+        // The main file changes.
+        std::fs::write(&main, "Include conf.d/*.conf\nHost *\n  Port 2200\n").expect("w");
+        assert_eq!(
+            SshConfig::load_cached(&main)
+                .expect("f")
+                .resolve("inc", None, None)
+                .expect("r")
+                .options
+                .target
+                .port,
+            2200
+        );
+    }
+}

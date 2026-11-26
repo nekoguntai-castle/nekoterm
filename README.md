@@ -1,0 +1,301 @@
+# NekoTerm
+
+NekoTerm is a from-scratch, performance-first, fully native terminal and SSH
+client. No webview, no Electron: the UI is [gpui](https://crates.io/crates/gpui)
+(GPU rendered), terminal emulation is
+[alacritty_terminal](https://crates.io/crates/alacritty_terminal), and the PTY
+layer is a small Rust library shared by every front end.
+
+## Workspace
+
+| crate | what it is |
+| --- | --- |
+| `crates/nekoterm` | the GUI app (binary `nekoterm`): window, tabs, sidebar with bookmarks, settings, themes, saved passwords, terminal view |
+| `crates/nekoterm-store` | SQLite persistence: bookmarks and groups, settings, secrets (OS keychain or encrypted vault), themes, history, import/export (see its README) |
+| `crates/nekoterm-core` | UI-agnostic library: local PTY sessions, SSH client sessions (`ssh` feature, built on russh), telnet, serial and log engines (see its README) |
+| `third_party/xattr` | patched copy of `xattr` 0.2.3 (see "Build" below) |
+| `third_party/russh` | `russh` 0.65.4 plus a small patch for per-channel flow control (`NEKOTERM.md` and `NEKOTERM.patch` there) |
+
+## Build
+
+Rust 1.89 or newer (developed on 1.98; `File::try_lock` and `as_chunks` need it).
+
+### Linux
+
+Install a C toolchain and the X11/Wayland, xkbcommon and font development
+packages gpui links against. On Debian/Ubuntu:
+
+```
+sudo apt install build-essential pkg-config libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev \
+    libwayland-dev libfontconfig-dev libvulkan1 mesa-vulkan-drivers
+```
+
+(`libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev` are the ones that were
+missing in our environment and break the link step; the others are the usual
+gpui requirements. A Vulkan driver is required at run time.)
+
+### Windows
+
+Windows on ARM64 (`aarch64-pc-windows-msvc`) is the first non-Linux platform to ship. The code cross-compiles from Linux for
+it and for x86_64 (`scripts/ci/cross-windows.sh`), but it has not been run on Windows yet: see `docs/windows-arm64.md` for the
+state, the build prerequisites and what to verify first. macOS is untested.
+
+### The xattr patch
+
+`xattr` 0.2.3 (a gpui dependency) does not compile against current `libc` on
+Linux because it references `libc::ENOATTR`. The workspace `Cargo.toml` patches
+it with `third_party/xattr`, which maps that constant to `ENODATA`. Remove the
+patch once upstream fixes it.
+
+```
+cargo build --release --workspace
+```
+
+## Run
+
+```
+cargo run --release -p nekoterm
+```
+
+Shortcuts:
+
+| key | action |
+| --- | --- |
+| Ctrl+Shift+T / Ctrl+Shift+W | new local tab / close tab |
+| Ctrl+Shift+N | SSH quick connect (`[user@]host[:port]` or config alias) |
+| Ctrl+Tab / Ctrl+Shift+Tab | next / previous tab |
+| Ctrl+Shift+C / Ctrl+Shift+V (also Shift+Insert) | copy selection / paste (bracketed when the app asked for it) |
+| Shift+PageUp / Shift+PageDown, mouse wheel | scroll back 10,000 lines |
+| mouse drag, double click, triple click | select text, word, line |
+| Ctrl+Shift+B | toggle the sidebar (width is draggable and remembered) |
+| Ctrl+Shift+E / Ctrl+Shift+F | focus the bookmark list / the search box |
+| Ctrl+Shift+O | new bookmark |
+| Ctrl+, | settings (fonts, theme, cursor, scrollback, keybindings, secrets) |
+| Ctrl+Shift+P | command palette: every action with its shortcut |
+| Ctrl+= / Ctrl+- / Ctrl+0 | font size larger / smaller / default |
+| Ctrl+Shift+Q (Cmd+Q on macOS) | quit; asks first while sessions are running ("confirm on close"). Plain Ctrl+Q is left to the shell (XON, quoted insert); the shortcut can be rebound or unbound in Settings |
+
+All shortcuts can be rebound in Settings, Keybindings (conflicts are detected; overrides are stored in the
+`keybindings` setting).
+
+### SSH
+
+```
+nekoterm ssh [-p port] [-l user] [-i identity-file] [user@]host[:port]
+nekoterm ssh <alias-from-~/.ssh/config>
+```
+
+opens an SSH tab (Ctrl+Shift+N opens a quick-connect bar in the window that takes the same `[user@]host[:port]` or alias; Enter
+connects, Esc cancels). `~/.ssh/config` is honoured (HostName, User, Port, IdentityFile, IdentitiesOnly, ProxyJump, ProxyCommand,
+ServerAliveInterval, Include, Match, ... see the core README for the exact list). Auth is tried in OpenSSH's order: ssh-agent,
+key files, keyboard-interactive, password. Everything the server asks appears inside the tab: unknown / changed host key
+confirmation (type `yes`), password and passphrase (masked), keyboard-interactive prompts. Text the *server* writes (keyboard-interactive prompts, banners) is shown as the server's, in a separate yellow style that names the host
+and hop, with control and bidi characters stripped; NekoTerm's own dialogs (password, passphrase, host keys) are blue, say which hop is
+asking, and never reuse server text as a title. Nothing secret is logged or stored; new
+host keys go to `~/.ssh/known_hosts` (override with `NEKOTERM_KNOWN_HOSTS`; `NEKOTERM_SSH_CONFIG` overrides the config path).
+
+While connecting the tab shows progress, and a failure shows the reason ("Connection failed: ...") with Enter to retry. When the
+session ends the tab behaves as follows: exit status 0 closes the tab; a non-zero exit, a signal death or a lost connection keeps the
+tab with its scrollback and a status line ("Disconnected: connection lost ... Press Enter to reconnect"). Reconnecting starts a fresh
+terminal in the same tab (the previous scrollback is dropped at that point). The PTY request carries the window size the tab will
+have (estimated from the window and font before the first paint; a window-change is sent if the real grid differs).
+
+The local shell is `$SHELL` (fallback `/bin/bash`; on Windows PowerShell 7, else Windows PowerShell, else cmd) with `TERM=xterm-256color`, `TERM_PROGRAM=NekoTerm`; the variables
+of the terminal NekoTerm was started from (tmux, kitty, VTE, ...) are not passed on. A local tab closes by itself when the shell
+exits with status 0 or when you close it; any other end (non-zero status, killed by a signal, a shell that fails to start) keeps
+the tab with its output and a line such as `[process exited with status 127]` or `[killed by signal TERM]`; Enter starts the
+shell again in that tab, Ctrl+Shift+W closes it. The font is the first installed of JetBrains Mono, DejaVu Sans Mono, Menlo,
+Consolas, Liberation Mono, Noto Sans Mono, Cascadia Mono, Courier New; CJK glyphs fall back to whatever CJK font is installed. Colours live in `crates/nekoterm/src/theme.rs`.
+
+### Application shell
+
+* **One instance per profile.** A profile is the data folder. The first NekoTerm takes an exclusive lock on `nekoterm.lock` in it
+  (released by the operating system when the process ends, so a crash leaves nothing stale) and listens for later launches; a later
+  launch for the same profile does not open the database: it hands over its request (raise the window; open the `ssh` tab named on
+  its command line) and exits with status 0, or, when the first instance cannot be reached for a few seconds, refuses with a message and
+  exits with status 1. The channel is a Unix domain socket (mode 0600, in the data folder or, for a long path, in
+  `$XDG_RUNTIME_DIR`) on Linux and macOS and a loopback TCP port with a token file on Windows (`single_instance/`; the Windows half
+  compiles but has not run). Two processes on one vault would break the lock and binding rules below, hence this. Different
+  `NEKOTERM_DATA_DIR`s are different profiles and run side by side.
+* **Data**: bookmarks, groups, settings, themes, history and saved passwords live in one SQLite file in the platform data
+  directory (`NEKOTERM_DATA_DIR` overrides it; the e2e scripts use a throwaway one). It is opened on a background thread; an
+  unopenable or newer database gives an error screen with the path (retry, quit, or a temporary in-memory profile) and is never
+  modified. Nothing blocks the UI thread on SQLite, Argon2 or the keychain.
+* **Sidebar**: groups (expand state remembered), a Recent section, search as you type, colour tags, context menu (connect, edit,
+  duplicate, move to group, move up/down, delete with confirmation, group delete-or-keep-contents), drag and drop (see Status),
+  keyboard navigation, first-run empty state.
+* **Bookmark editor**: SSH and local bookmarks with every field the store has (auth order, key, agent, jump chain, proxy,
+  one proxy (SOCKS5, HTTP or a command), keepalive, forwards, start directory, startup input, env, per-bookmark theme/font),
+  inline validation, a "test connection" button that connects without opening a tab (it uses no saved password when the form
+  points somewhere other than the stored bookmark), and unsaved-changes confirmation. Bookmarks of a type this version does not
+  know (for example telnet or RDP ones from another build) are kept untouched and listed read-only as "not supported by this
+  version".
+* **ssh_config for bookmarks.** A bookmark's host is looked up in `~/.ssh/config` (`NEKOTERM_SSH_CONFIG`) the way quick connect looks
+  up a typed host, by the same function (`SshConfig::resolve`, through `connect::mapping::resolve_alias`): a bookmark whose host is
+  an alias gets its `HostName`, `User`, `Port`, `IdentityFile`, `IdentityAgent`, `PreferredAuthentications`, `ProxyJump` /
+  `ProxyCommand`, `ServerAlive*`, host key settings (per host, not only `Host *`), `SetEnv`, forwards, `RemoteCommand` and legacy
+  algorithms. **What the bookmark sets itself wins**: a non-empty user, a port other than 22 (22 is the default and cannot be told
+  from "not set"), a key file, certificate or agent socket, non-default authentication settings, a keepalive, its forwards (added to
+  the config's) and its env (overriding the same names). The connection path is one unit: jump hosts and proxy are the bookmark's
+  own when it sets any, otherwise ssh_config's (`ProxyJump` hosts come without saved passwords: nothing of the target's is ever
+  offered to them). Inline jump hosts are used as written. The editor shows what the config contributes ("from ssh_config:
+  HostName ..., User ..., Port ...") under the host, uses it as the placeholder of the user and key fields, and accepts an empty
+  user name when ssh_config has an entry for the host. Saved passwords are bound to the **resolved** destination (see below), so a
+  changed `HostName` in ssh_config makes a saved password unusable instead of sending it to the new host.
+* **Connecting from a bookmark** builds the SSH options in `connect/mapping.rs` (a jump bookmark's own proxy
+  or legacy-algorithm setting is honoured where the engine can and refused otherwise, never dropped), fills in saved passwords and passphrases through
+  the prompter (you are only asked for what is missing), offers "save password?" after a login with a typed password, updates
+  last-used and history, reports failed startup forwards in the tab, and resolves jump-host references at connect time.
+* **Secrets**: the store resolves the backend once (OS keychain when it works, else the encrypted vault). With the vault, the
+  master password is created on first need, asked once per run when a connection has a saved password, lockable, changeable, and
+  locked automatically after the idle time set in Settings. Secrets are never shown unless revealed after re-entering the master
+  password.
+* **Themes**: built-in and user themes drive both the terminal and the window chrome (contrast-checked so light themes are
+  readable); `.itermcolors` import, live preview, per-bookmark override.
+* **Import / export**: JSON export (passwords only when encrypted with a passphrase; it proposes a file in your Documents folder
+  (`NEKOTERM_EXPORT_DIR` overrides), asks before replacing a file and never writes over the live database), import of NekoTerm
+  exports only, with Skip / Overwrite / Duplicate (copies are titled "name (copy)", "name (copy 2)", ...) and a dry-run preview;
+  the passphrase field appears as soon as the chosen file is found to hold saved passwords. The
+  preview's exact bytes and options are what gets applied, and a file that adds commands, startup input or moved hosts needs an
+  extra confirmation.
+
+* **Keyboard ownership** (`ui/focus.rs`): exactly one layer owns the keyboard (menu, palette, topmost dialog, quick connect,
+  the sidebar when the user put the keyboard there, a prompt in the active tab, terminal) and it is derived from state. True
+  modals (menu, palette, dialogs) are modal; an in-tab prompt is not: a click on the sidebar or its search box gives that layer
+  the keyboard and nothing is redirected into the prompt, which gets it back by a click on it, Esc in the sidebar or selecting the tab. One function (`Root::sync_focus`) moves focus between
+  layers and tabs, after every state change and again one frame after any frame in which focus is somewhere the owner does not
+  accept; views only ask (an SSH tab emits "wants focus") and are granted it only when they are the owner. No key reaches a terminal
+  unless the terminal is the owner (checked in the terminal itself, so it holds even before focus has been moved; a mouse press on a
+  terminal is the user's own move to it and is honoured except under a menu, palette or dialog), and a key that
+  arrives while focus is on a view that is not the owner is dropped, never replayed. A prompt in a tab that is not shown shows a dot
+  on the tab instead of taking the keyboard. `scripts/e2e-focus.sh` drives these cases (Settings open over a live shell, a tab that
+  ends under a dialog, a prompt arriving in a background tab).
+* **Secret lifetime and binding** (two invariants, written where they are enforced): (1) nothing decrypted outlives the lock
+  it was decrypted under (`nekoterm-store/src/lease.rs`: one lock generation, taken before decrypting and checked at the moment of
+  use by every holder: a connection attempt's saved secrets, a `flow::prepare` result, the connection test, the "save password"
+  offer; locking wipes them at once, a result that arrives after a lock is discarded and the connect waits behind an unlock, the
+  connection test is cancelled by the lock and by closing the editor); (2) a saved secret is only used for the destination it was
+  saved for (`nekoterm-store/src/binding.rs`: each password, proxy password and jump-host password is saved with its destination and
+  a keyed digest of its value in the table `secret_bindings`, whichever backend holds it; `flow::prepare`, the connection test,
+  export and the saved-passwords manager read it only through `read_secret`, which refuses a secret whose recorded destination
+  differs from the bookmark's current one, whose digest does not match the value just read (a half-finished save, a keychain
+  entry changed elsewhere), or that has no digest (saved before this version: enter it once more); saving refuses a bookmark that has
+  moved; an export carries only secrets that pass, each with its destination, and an import accepts a secret only for that destination).
+  Retargeting still deletes the old secrets, but that is housekeeping: a keychain that refuses the delete leaves a secret that is never
+  used. The proxy password is not copied into the connection options: the engine asks for it (`Prompter::proxy_password`) when it
+  dials the proxy, from the same lease).
+* **Secrets in memory**: an SSH tab keeps no decrypted secret. Saved passwords are loaded for one connection attempt (also for every
+  reconnect, which asks for the unlock again when the vault is locked) and dropped when it ends; locking the vault also drops the
+  "save this password?" offer and anything revealed in the saved-passwords manager. Connects that wait for an unlock are queued per
+  tab behind one Unlock dialog, which says what waits for it ("... and 2 more things are waiting"); cancelling it drops them, and
+  unlocking for another purpose starts nothing. An offer that goes away (dismissed, expired, withdrawn, its tab closed, the vault
+  locked) takes its wait with it, and an Unlock dialog opened for the queue closes when nothing waits any more. The save offer is a bar
+  inside the tab (never focused, Enter does nothing to it, gone after two minutes). It stays until the password is saved: Save
+  with a locked or missing vault goes through the Unlock dialog and completes afterwards (the two minutes do not run while that dialog
+  is open); it is withdrawn when the bookmark is retargeted, when the vault locks or when the tab closes. The vault locks itself after 15 idle
+  minutes unless Settings says otherwise. Masked fields hold at most 512 characters in storage
+  reserved up front (typing never leaves a freed copy), show no word boundaries, do not take part in IME composition and never give their text to the
+  platform. Limit: while a revealed secret is shown, gpui keeps its text in the shaped-line caches for a few frames, and the text
+  was a `String` copy made for drawing; reveal lasts ten seconds. With the OS keychain backend there is no password to re-enter,
+  so "Reveal" asks for a second explicit confirmation and says that the protection is the operating system login (not exercised
+  here: the sandbox has no keychain). The temporary profile after a failed store open always uses an in-memory vault, never the
+  keychain, and shows a banner.
+* **Text from outside** (server titles, imported titles and group names, error text): `ui/display.rs` strips control and bidi
+  characters, turns line breaks into spaces and caps the length at every place such text enters the chrome (tab strip, window
+  title, dialogs, toasts, sidebar rows).
+* **Cursor blink** stops after 10 s without typing or output (the cursor stays solid; typing starts it again). gpui 0.2.2 repaints
+  the whole window for every frame and has no damage region, so a blink frame cannot be limited to the cursor cell; with software
+  rendering each frame costs about 50 ms of CPU (`scripts/perf-blink.sh`), almost all of it in the software rasteriser.
+* **Allocator**: glibc is limited to one malloc arena (`alloc_tuning.rs`). Typing a search with 5,000 bookmarks used to grow the
+  resident set by about 20 MB that never came back (not a leak: the row list is built on a worker thread and freed on the UI thread,
+  and each worker thread kept its own arena); it is now about 3 MB.
+
+The widget kit (`crates/nekoterm/src/ui/`) is in-house because gpui 0.2.2 ships few widgets: text input (selection, clipboard, IME,
+masked), multi-line text area, buttons, checkbox, radio, segmented control, select, number field, virtual list and tree, scroll
+container, modal, context menu, tooltip, toast, tab strip and the resizable split. One focus model (`ui/focus.rs`) derives the
+single keyboard owner from state.
+
+## Self-test and benchmarks
+
+`nekoterm --selftest <dir>` opens the window, runs a scripted shell session
+(coloured text, CJK, truecolor, then a ~50 MB `cat` flood, then 3 s idle) and
+writes `<dir>/result.json` (time to first frame, frames painted during the
+flood, flood wall time and MB/s, peak and idle RSS, CPU time, frames painted
+while idle). `scripts/selftest.sh [dir]` runs it headless under Xvfb with
+lavapipe (software Vulkan), keeps poking the window with `xprop` (gpui does not
+paint under Xvfb without a window manager otherwise), and saves
+`<dir>/screenshot.png` after the coloured-text step. `result.json` also splits the flood's CPU time by thread
+group (UI, parser, PTY reader, software renderer, other) and reports the parser's lock wait, the delay to the final frame after
+the flood, and keystroke-to-frame latency. It needs `Xvfb`, `xprop`,
+`xwininfo`, `xwd` and `python3` with Pillow. Numbers from this setup are
+software-rendered and say nothing about GPU performance.
+
+`scripts/e2e.sh [dir]` drives a normal window with synthetic XTest input
+(typing, tabs, selection, copy/paste, wheel scroll, resize, exit) and saves
+screenshots to inspect by eye.
+
+`scripts/e2e-app.sh [dir]` drives the application shell (sidebar, editor, saved password, connect from a bookmark, font size, theme and
+`.itermcolors` import, vault lock/unlock, export, import with dry run, edit, delete, restart persistence) against the docker fixture with
+a throwaway `NEKOTERM_DATA_DIR`; it saves numbered screenshots to `target/e2e-app`.
+
+Each script starts the app on its own temporary profile (its own `NEKOTERM_DATA_DIR`), so several can run at once; a second launch on
+one profile would be handed over to the first (see "One instance per profile").
+`scripts/e2e-focus.sh`, `scripts/e2e-secrets.sh` and `scripts/e2e-paths.sh` are regression scripts of the same kind (they need the
+SSH fixture and use a throwaway data directory seeded by `cargo test seed_vault_bookmarks -- --ignored`):
+keyboard ownership (see above); the secrets lifecycle (a password in the quick-connect address is refused, a cancelled unlock does
+not start a connection later, a locked vault makes a dropped tab ask for the master password, the save offer does not take the
+keyboard; locking the vault during a connection attempt, the save offer after a retarget, with a locked vault and with a cancelled
+unlock); and the paths the first script does not reach (every Settings section, keybinding capture with conflict, terminal-key
+warning and refusal to unbind Settings or the palette, quick-connect suggestions and "Save as bookmark", saved-passwords manager
+unlock / reveal / change master password / delete, a failed startup forward, auto-lock after an idle minute, the temporary profile).
+`scripts/perf-blink.sh` measures the idle cost of the blinking cursor.
+
+`scripts/e2e-ssh.sh [dir]` does the same for SSH against the docker fixture in
+`crates/nekoterm-core/tests/fixture` (host key prompt, masked password prompt, a command, a killed server session and reconnect, quick
+connect, keyboard-interactive in one and two rounds (the server's text is drawn in a yellow SERVER frame, NekoTerm's own dialogs
+in a blue NekoTerm frame), cancelling a password prompt and retrying, non-zero and clean exit) and saves screenshots to `target/e2e-ssh`.
+
+Unit tests: `cargo test --release --workspace` (key mapping, cell-run batching,
+paste encoding, font choice, and the core library). The SSH integration tests need docker; without it they fail unless
+`NEKOTERM_SSH_TESTS=skip` is set (see the core README).
+
+## CI
+
+Forgejo Actions (`.forgejo/workflows/ci.yml`) runs on every push to `main`,
+every pull request and on manual dispatch: `lint` (clippy, plus a report-only
+`cargo fmt --check`), `test` (build, `cargo test`), `cross-windows` (compile and clippy for both
+Windows targets from Linux, see `docs/windows-arm64.md`), `selftest`
+(headless GUI under Xvfb + lavapipe, uploads `result.json` and the screenshot) and
+`docker` (container runtime check; runs the SSH integration tests once the
+fixture exists). The toolchain is pinned in `rust-toolchain.toml`; helper scripts
+live in `scripts/ci/`.
+
+## Status
+
+Working (verified by running it under Xvfb/lavapipe):
+
+- SSH tabs (see above), including jump hosts, proxies and ssh_config via the core library
+- local terminal tabs, new/close/switch by keyboard and click, OSC titles on tabs
+- 16/256/truecolor, bold, italic, underline, strikethrough, dim, inverse, wide (CJK) cells
+- block cursor with focus state (hollow when unfocused), selection with mouse
+- keyboard input incl. arrows, Home/End, PageUp/Down, F-keys, Ctrl/Alt combos, application cursor mode, keypad operators in application keypad mode, IME / dead-key composition (preedit drawn at the cursor; only unit-tested, not tried with a real IME)
+- mouse reporting for full-screen programs (modes 1000, 1002, 1003 with default, UTF-8 and SGR encodings), Shift bypasses it for local selection; the wheel sends arrow keys only on the alternate screen without a mouse mode
+- combining marks, variation selectors and ZWJ sequences are drawn
+- clipboard copy and bracketed paste
+- scrollback with wheel and Shift+PageUp/PageDown, resize recomputes cols/rows for Term and PTY
+- idle terminals do not repaint
+
+Partial / missing:
+
+- no urxvt (1015) mouse encoding (alacritty_terminal does not expose it), no focus reporting, no OSC 52 clipboard, no bell
+- keypad digits and the keypad Enter cannot be told from the main keys through gpui's key events, so application keypad mode covers only the keypad operators
+- cursor blink is a setting (off by default); it only runs while the terminal is focused, the window is active and the cursor visible
+- bookmark drag and drop in the sidebar is written but was not verified headlessly (XTest cannot start a gpui drag here); Move up / Move down / Move to group are the tested path
+- the native file picker behind the "Browse..." buttons (theme import, bookmark editor key file) was not opened headlessly and is unverified; typing the path is the tested route
+- the OS keychain backend (secret storage, "Reveal" confirmation) was only unit tested: the sandbox has no keychain, so every end-to-end script runs with the encrypted vault
+- only English is available as a language; only SSH and local sessions open (other bookmark types are listed read-only)
+- the SSH agent forwarding, X11, compression and explicit cipher lists of a bookmark are stored but not applied by the SSH core yet (the tab says so)
+- double, dotted and dashed underlines are drawn as a single underline
+- no font size change, no preferences, no theme file loading yet (the `Theme` struct is the single place to add it)
+- SSH: no SFTP, X11 or agent forwarding, zmodem, bookmarks or saved passwords yet; no GUI for port forwards (the core API has them); no telnet or serial sessions (the `Session` / `EventSource` traits in `crates/nekoterm/src/session.rs` are the seam)
+- macOS and Windows are untested; Windows has a ConPTY backend, shell discovery, an embedded manifest and Windows paths that compile but never ran (`docs/windows-arm64.md`)
