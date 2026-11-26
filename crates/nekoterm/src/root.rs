@@ -9,7 +9,7 @@
 //!   [`Root::apply_settings`] replaces as a unit.
 #![allow(clippy::type_complexity, clippy::too_many_arguments)]
 
-use crate::actions::{Action, Chord, Keymap};
+use crate::actions::{Action, Chord, FontChange, Keymap, TabDirection};
 use crate::app::{
     self, AppRequest, ContentArea, DialogKind, EditTarget, KeymapGlobal, Services, SettingsGlobal,
     SettingsSection, ThemesGlobal,
@@ -1764,11 +1764,34 @@ impl Root {
     }
 
     fn run_action(&mut self, a: Action, window: &mut Window, cx: &mut Context<Self>) {
+        // Arguments can come from an imported settings file: check them again before running.
+        if let Err(e) = a.validate() {
+            self.toast(
+                ToastLevel::Error,
+                format!("\"{}\" was not run: {e}.", a.text()),
+                cx,
+            );
+            return;
+        }
         match a {
             Action::NewTab => self.new_local_tab(window, cx),
             Action::CloseTab => self.request_close_tab(self.active, window, cx),
-            Action::NextTab => self.cycle(1, window, cx),
-            Action::PrevTab => self.cycle(-1, window, cx),
+            Action::CycleTab { direction } => self.cycle(
+                if direction == TabDirection::Next {
+                    1
+                } else {
+                    -1
+                },
+                window,
+                cx,
+            ),
+            // A position with no tab does nothing (`select` ignores it).
+            Action::SwitchToTab { index } => {
+                self.select(usize::from(index).saturating_sub(1), window, cx)
+            }
+            Action::OpenBookmark { id } => {
+                self.connect_bookmark(id, Dest::ActiveIfDead, window, cx)
+            }
             Action::QuickConnect => self.open_quick_connect(None, window, cx),
             Action::ToggleSidebar => self.set_sidebar_visible(!self.sidebar_visible, window, cx),
             Action::FocusSidebar => {
@@ -1798,9 +1821,11 @@ impl Root {
                 self.open_dialog(DialogKind::Settings(SettingsSection::Themes), window, cx)
             }
             Action::CommandPalette => self.open_palette(window, cx),
-            Action::FontIncrease => self.change_font_size(1.0, cx),
-            Action::FontDecrease => self.change_font_size(-1.0, cx),
-            Action::FontReset => self.set_font_size(appearance::DEFAULT_FONT_SIZE, cx),
+            Action::ChangeFontSize { change } => match change {
+                FontChange::Increase => self.change_font_size(1.0, cx),
+                FontChange::Decrease => self.change_font_size(-1.0, cx),
+                FontChange::Reset => self.set_font_size(appearance::DEFAULT_FONT_SIZE, cx),
+            },
             Action::ImportExport => self.open_dialog(DialogKind::ImportExport, window, cx),
             Action::Secrets => self.open_dialog(DialogKind::SecretsManager, window, cx),
             Action::LockVault => self.lock_vault(false, cx),
