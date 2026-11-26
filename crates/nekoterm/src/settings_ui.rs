@@ -2,7 +2,7 @@
 //! Every change is written straight to the store (debounced for typed values); the root
 //! listens to the store's settings subscription and applies it live to all terminals.
 
-use crate::actions::{ACTIONS, Action, BindError, Chord, Keymap, info};
+use crate::actions::{Action, BindError, Chord, Keymap};
 use crate::app::{
     AppRequest, ConfirmSpec, DialogKind, KeymapGlobal, PromptSpec, SettingsSection, with_store,
 };
@@ -949,9 +949,9 @@ impl SettingsDialog {
             }
             Capture::Unbind => {
                 self.capture = None;
-                match self.keymap.unbind(action) {
+                match self.keymap.unbind(&action) {
                     Ok(()) => {
-                        self.key_msg = Some(format!("\"{}\" is now unbound.", info(action).title));
+                        self.key_msg = Some(format!("\"{}\" is now unbound.", action.title()));
                         self.persist_keymap(cx);
                     }
                     Err(e) => self.key_msg = Some(e.to_string()),
@@ -959,12 +959,12 @@ impl SettingsDialog {
             }
             Capture::Chord(c) => {
                 let s = c.to_string_canonical();
-                match self.keymap.rebind(action, &s) {
+                match self.keymap.rebind(&action, &s) {
                     Ok(_) => {
                         self.capture = None;
                         self.conflict = None;
                         self.key_msg =
-                            Some(format!("\"{}\" is now {}.", info(action).title, c.pretty()));
+                            Some(format!("\"{}\" is now {}.", action.title(), c.pretty()));
                         self.persist_keymap(cx);
                     }
                     Err(BindError::TerminalNeeds(why)) => {
@@ -979,12 +979,12 @@ impl SettingsDialog {
                     Err(BindError::Conflict(other)) => {
                         self.capture = None;
                         self.key_msg =
-                            Some(BindError::Conflict(other).to_string().replace(
+                            Some(BindError::Conflict(other.clone()).to_string().replace(
                                 "already used",
                                 &format!("{} is already used", c.pretty()),
                             ));
                         self.conflict = Some(PendingConflict {
-                            action,
+                            action: action.clone(),
                             chord: s,
                             other,
                         });
@@ -1007,22 +1007,22 @@ impl SettingsDialog {
     /// The user accepted the warning about a chord terminal programs use.
     fn bind_anyway(&mut self, cx: &mut Context<Self>) {
         if let Some((action, chord)) = self.pending_warn.take() {
-            match self.keymap.rebind_confirmed(action, &chord) {
+            match self.keymap.rebind_confirmed(&action, &chord) {
                 Ok(_) => {
                     self.key_msg = Some(format!(
                         "\"{}\" is now {}.",
-                        info(action).title,
+                        action.title(),
                         Chord::parse(&chord).map_or(chord.clone(), |c| c.pretty())
                     ));
                     self.persist_keymap(cx);
                 }
                 Err(BindError::Conflict(other)) => {
+                    self.key_msg = Some(BindError::Conflict(other.clone()).to_string());
                     self.conflict = Some(PendingConflict {
-                        action,
+                        action: action.clone(),
                         chord,
                         other,
                     });
-                    self.key_msg = Some(BindError::Conflict(other).to_string());
                 }
                 Err(e) => self.key_msg = Some(e.to_string()),
             }
@@ -1032,18 +1032,18 @@ impl SettingsDialog {
 
     fn replace_conflict(&mut self, cx: &mut Context<Self>) {
         if let Some(c) = self.conflict.take() {
-            if let Err(e) = self.keymap.unbind(c.other) {
+            if let Err(e) = self.keymap.unbind(&c.other) {
                 // The other action must keep its shortcut (settings, palette): keep the old binding.
                 self.key_msg = Some(e.to_string());
                 cx.notify();
                 return;
             }
-            match self.keymap.rebind_confirmed(c.action, &c.chord) {
+            match self.keymap.rebind_confirmed(&c.action, &c.chord) {
                 Ok(_) => {
                     self.key_msg = Some(format!(
                         "\"{}\" now uses it; \"{}\" is unbound.",
-                        info(c.action).title,
-                        info(c.other).title
+                        c.action.title(),
+                        c.other.title()
                     ));
                     self.persist_keymap(cx);
                 }
@@ -1510,8 +1510,8 @@ impl SettingsDialog {
             col = col.child(message(
                 format!(
                     "Conflict: \"{}\" and \"{}\" both use {}.",
-                    info(c.0).title,
-                    info(c.1).title,
+                    c.0.title(),
+                    c.1.title(),
                     c.2.pretty()
                 ),
                 p.danger,
@@ -1556,7 +1556,7 @@ impl SettingsDialog {
             );
         }
         if let Some(c) = &self.conflict {
-            let other = info(c.other).title;
+            let other = c.other.title();
             col = col.child(
                 div()
                     .flex()
@@ -1584,15 +1584,26 @@ impl SettingsDialog {
                     )),
             );
         }
-        for i in ACTIONS {
-            let a = i.action;
-            let capturing = self.capture == Some(a);
+        for pr in self.keymap.problems() {
+            col = col.child(message(
+                format!(
+                    "Not understood, kept as stored: \"{}\" = \"{}\" ({}).",
+                    pr.key, pr.value, pr.reason
+                ),
+                p.warn,
+            ));
+        }
+        let overrides = self.keymap.overrides();
+        for a in self.keymap.rows() {
+            let id = a.text();
+            let capturing = self.capture.as_ref() == Some(&a);
             let label = if capturing {
                 "Press keys...".to_string()
             } else {
-                self.keymap.label(a).unwrap_or_else(|| "unbound".into())
+                self.keymap.label(&a).unwrap_or_else(|| "unbound".into())
             };
-            let changed = self.keymap.overrides().contains_key(i.id);
+            let changed = overrides.contains_key(&id);
+            let (a_change, a_reset) = (a.clone(), a.clone());
             col = col.child(
                 div()
                     .flex()
@@ -1600,7 +1611,7 @@ impl SettingsDialog {
                     .items_center()
                     .gap(px(8.0))
                     .py(px(2.0))
-                    .child(div().flex_1().child(i.title))
+                    .child(div().flex_1().child(a.title()))
                     .child(
                         div()
                             .w(px(150.0))
@@ -1608,16 +1619,16 @@ impl SettingsDialog {
                             .child(label),
                     )
                     .child(button(
-                        gpui::ElementId::Name(format!("key-change-{}", i.id).into()),
+                        gpui::ElementId::Name(format!("key-change-{id}").into()),
                         if capturing { "Cancel" } else { "Change" },
                         ButtonKind::Secondary,
                         true,
                         p,
                         cx.listener(move |this, _e, _w, cx| {
-                            this.capture = if this.capture == Some(a) {
+                            this.capture = if this.capture.as_ref() == Some(&a_change) {
                                 None
                             } else {
-                                Some(a)
+                                Some(a_change.clone())
                             };
                             this.conflict = None;
                             this.pending_warn = None;
@@ -1626,13 +1637,13 @@ impl SettingsDialog {
                         }),
                     ))
                     .child(button(
-                        gpui::ElementId::Name(format!("key-reset-{}", i.id).into()),
+                        gpui::ElementId::Name(format!("key-reset-{id}").into()),
                         "Reset",
                         ButtonKind::Ghost,
                         changed,
                         p,
                         cx.listener(move |this, _e, _w, cx| {
-                            this.keymap.reset(a);
+                            this.keymap.reset(&a_reset);
                             this.key_msg = None;
                             this.persist_keymap(cx);
                         }),
@@ -1685,7 +1696,7 @@ impl SettingsDialog {
     }
 
     fn on_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(a) = self.capture {
+        if let Some(a) = self.capture.clone() {
             self.capture_key(a, ev, cx);
             cx.stop_propagation();
             return;
@@ -1960,14 +1971,14 @@ mod tests {
             panic!("chord")
         };
         assert_eq!(
-            km.validate(Action::NewTab, &c.to_string_canonical()),
+            km.validate(&Action::NewTab, &c.to_string_canonical()),
             Err(BindError::Conflict(Action::CloseTab))
         );
         let Capture::Chord(c) = chord_from_keystroke("c", true, false, false) else {
             panic!("chord")
         };
         assert_eq!(
-            km.validate(Action::NewTab, &c.to_string_canonical()),
+            km.validate(&Action::NewTab, &c.to_string_canonical()),
             Err(BindError::ReservedByTerminal)
         );
     }
