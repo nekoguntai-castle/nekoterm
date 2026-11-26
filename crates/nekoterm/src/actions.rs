@@ -11,8 +11,18 @@
 //! [`Preset`]s (id, title, fixed arguments, default chords).
 //!
 //! `Root::run_action` is the single place an action runs. Split direction and pane target will
-//! plug in as new kinds (`split` with a `Choice` direction, a pane-target argument) added to
-//! [`KINDS`]; nothing else here needs to change. Nothing is reserved for them yet.
+//! plug in as new kinds (`split` with a `Choice` direction, a pane-target argument).
+//!
+//! Adding a kind takes four things, and the compiler or a test refuses to build without each:
+//! an [`Action`] variant, its row in [`KINDS`], its arm in `Action::parts` and its arm in
+//! `build` (the compiler enforces the `parts` arm because the match is exhaustive; the test
+//! `every_variant_has_a_kinds_row_a_parts_arm_and_a_build_arm` enforces the others). A `Choice`
+//! argument keeps its words and values in one table (`DIRECTIONS`, `FONT_CHANGES`) that both
+//! directions read; a test checks that the table and the schema list the same words.
+//!
+//! A kind with `external: true` does something beyond the window (opens a bookmark: a local
+//! program or a remote host). A binding for it never runs from the keyboard before the user has
+//! confirmed that binding once; see `binding_trust`.
 //!
 //! # Text form (stored keybindings, later the toolbar)
 //!
@@ -23,14 +33,39 @@
 //!   parsing, in schema order when printing; an argument with a default may be left out when
 //!   parsing and is always printed. Values are percent-encoded: every byte outside
 //!   `A-Z a-z 0-9 . _ ~ -` is written `%XX`, so `, = : %` never occur raw inside a value.
+//!   The parser is strict: a raw byte outside that set is an error (not "tolerated"), `%` needs
+//!   exactly two hex digits (`%+1` is refused), whitespace around the text is an error, and an
+//!   integer must be written canonically (`3`, not `03` or `+3`). Hex digits may be either case
+//!   and an unnecessary escape (`%61` for `a`) is accepted and read as the same value.
 //! * A preset prints as its own id (`next_tab`), so `cycle_tab:direction=next` parses to the
 //!   same action and prints back as `next_tab`. Print then parse always gives the same action.
 //!
 //! Arguments are untrusted (an imported settings file): they are validated against the schema
 //! when parsed ([`parse`]) and again when run ([`Action::validate`]). A stored key that does not
 //! parse is kept verbatim and listed in [`Keymap::problems`]; it is never dropped or fatal.
+//!
+//! # Stored keybindings are untrusted
+//!
+//! [`Keymap::from_overrides`] applies the rules the recorder applies ([`chord_rules`]: a
+//! modifier is needed, Ctrl+letter belongs to the shell). An entry that breaks them is not
+//! applied, is kept verbatim and is reported. Keys are canonicalised before duplicates are
+//! looked for (`open_bookmark:id=%61` and `open_bookmark:id=a` are one action): the canonical
+//! spelling wins, any other entry for the same action is reported by name, and every reported
+//! entry is written back unchanged. A chord that two stored bindings share runs neither. At most
+//! [`MAX_BINDINGS`] entries are read; keys longer than [`MAX_KEY_LEN`] and values longer than
+//! [`MAX_VALUE_LEN`] are refused; the rest is kept verbatim and reported once.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::OnceLock;
+
+/// Most stored bindings that are read (listed actions do not count against it).
+pub const MAX_BINDINGS: usize = 512;
+/// Longest stored key that is parsed (a bookmark id of 128 characters percent-encoded fits).
+pub const MAX_KEY_LEN: usize = 2048;
+/// Longest stored chord that is parsed.
+pub const MAX_VALUE_LEN: usize = 64;
+/// Problems listed one by one; further ones are only counted.
+const MAX_PROBLEMS: usize = 100;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum TabDirection {
@@ -87,8 +122,8 @@ pub enum ArgType {
     Choice(&'static [&'static str]),
     /// A whole number in `min..=max`.
     Int { min: i64, max: i64 },
-    /// A bookmark id: 1..=128 characters, no control characters. Whether the bookmark exists
-    /// is checked when the action runs.
+    /// A bookmark id: 1..=128 characters, no control, format or bidi characters. Whether the
+    /// bookmark exists is checked when the action runs.
     BookmarkId,
 }
 
@@ -117,6 +152,9 @@ pub struct KindInfo {
     /// Default chords of the argument-free kind (presets carry their own).
     pub defaults: &'static [&'static str],
     pub presets: &'static [Preset],
+    /// Does something beyond the window (a program, a connection). A binding for it that was not
+    /// made by the user asks before its first run.
+    pub external: bool,
 }
 
 /// Ctrl+Shift+Q on Linux and Windows (plain Ctrl+Q is the terminal's XON / quoted-insert key, which
@@ -138,6 +176,7 @@ const fn plain(
         args: &[],
         defaults,
         presets: &[],
+        external: false,
     }
 }
 
@@ -154,6 +193,7 @@ pub const KINDS: &[KindInfo] = &[
             default: None,
         }],
         defaults: &[],
+        external: false,
         presets: &[
             Preset {
                 id: "next_tab",
@@ -190,6 +230,7 @@ pub const KINDS: &[KindInfo] = &[
             default: None,
         }],
         defaults: &[],
+        external: false,
         presets: &[
             Preset {
                 id: "font_increase",
@@ -227,6 +268,7 @@ pub const KINDS: &[KindInfo] = &[
         }],
         defaults: &[],
         presets: &[],
+        external: false,
     },
     KindInfo {
         id: "open_bookmark",
@@ -238,6 +280,7 @@ pub const KINDS: &[KindInfo] = &[
         }],
         defaults: &[],
         presets: &[],
+        external: true,
     },
 ];
 
@@ -280,40 +323,108 @@ fn kind_by_id(id: &str) -> Option<&'static KindInfo> {
     KINDS.iter().find(|k| k.id == id)
 }
 
-fn has_control(s: &str) -> bool {
-    s.chars().any(char::is_control)
+/// Characters that must not be in a bookmark id: controls, and everything that hides itself or
+/// reorders text (bidi controls, zero-width characters, soft hyphen, the Arabic and other
+/// Unicode "format" characters, tag characters).
+fn is_unsafe_id_char(c: char) -> bool {
+    c.is_control()
+        || crate::ui::display::is_hidden_format_char(c)
+        || matches!(c,
+            '\u{0600}'..='\u{0605}' | '\u{06DD}' | '\u{070F}' | '\u{0890}'..='\u{0891}'
+            | '\u{08E2}' | '\u{180E}' | '\u{200B}'..='\u{200F}' | '\u{2028}'..='\u{202E}'
+            | '\u{2060}'..='\u{206F}' | '\u{110BD}' | '\u{110CD}' | '\u{1BCA0}'..='\u{1BCA3}'
+            | '\u{1D173}'..='\u{1D17A}' | '\u{E0000}'..='\u{E007F}')
 }
 
 fn check_value(spec: &ArgSpec, v: &str) -> Result<(), String> {
     match spec.ty {
         ArgType::Choice(words) if words.contains(&v) => Ok(()),
         ArgType::Choice(words) => Err(format!("must be one of {}", words.join(", "))),
+        // Only the canonical spelling: no sign, no leading zeros, no spaces.
         ArgType::Int { min, max } => match v.parse::<i64>() {
-            Ok(n) if (min..=max).contains(&n) => Ok(()),
+            Ok(n) if (min..=max).contains(&n) && n.to_string() == v => Ok(()),
             _ => Err(format!("must be a whole number from {min} to {max}")),
         },
-        ArgType::BookmarkId if (1..=128).contains(&v.chars().count()) && !has_control(v) => Ok(()),
-        ArgType::BookmarkId => Err("must be 1 to 128 characters without control characters".into()),
+        ArgType::BookmarkId
+            if (1..=128).contains(&v.chars().count()) && !v.chars().any(is_unsafe_id_char) =>
+        {
+            Ok(())
+        }
+        ArgType::BookmarkId => {
+            Err("must be 1 to 128 characters without control or hidden characters".into())
+        }
     }
+}
+
+/// The words of each `Choice` argument and what they mean: the one place both directions
+/// (`Action::parts` and `build`) read. The schema in [`KINDS`] lists the same words (tested).
+const DIRECTIONS: &[(&str, TabDirection)] =
+    &[("next", TabDirection::Next), ("prev", TabDirection::Prev)];
+const FONT_CHANGES: &[(&str, FontChange)] = &[
+    ("increase", FontChange::Increase),
+    ("decrease", FontChange::Decrease),
+    ("reset", FontChange::Reset),
+];
+
+/// The word for a value. A value missing from its table gives a word no schema accepts, so the
+/// action fails `validate` instead of turning into another one.
+fn word_of<T: Copy + PartialEq>(table: &[(&'static str, T)], v: T) -> String {
+    table
+        .iter()
+        .find(|(_, t)| *t == v)
+        .map_or("?", |(w, _)| *w)
+        .to_string()
+}
+
+/// The value for a word; an unknown word is an error, never a default.
+fn value_of<T: Copy>(table: &[(&str, T)], arg: &str, v: &str) -> Result<T, ParseError> {
+    table
+        .iter()
+        .find(|(w, _)| *w == v)
+        .map(|(_, t)| *t)
+        .ok_or_else(|| ParseError::BadValue {
+            arg: arg.into(),
+            why: "not a known word".into(),
+        })
+}
+
+/// Fill `{name}` placeholders in one pass over the template: a value that itself looks like a
+/// placeholder is not expanded again, and an unknown `{...}` stays as written.
+fn fill_template(template: &str, args: &[(&'static str, String)]) -> String {
+    let mut rest = template;
+    let mut out = String::new();
+    while let Some(i) = rest.find('{') {
+        out.push_str(&rest[..i]);
+        let after = &rest[i + 1..];
+        let hit = after.find('}').and_then(|j| {
+            args.iter()
+                .find(|(n, _)| *n == &after[..j])
+                .map(|(_, v)| (j, v))
+        });
+        match hit {
+            Some((j, v)) => {
+                out.push_str(v);
+                rest = &after[j + 1..];
+            }
+            None => {
+                out.push('{');
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 impl Action {
     /// Kind id and the arguments as text, in schema order.
     fn parts(&self) -> (&'static str, Vec<(&'static str, String)>) {
-        let word = |s: &str| s.to_string();
         match self {
             Action::NewTab => ("new_tab", vec![]),
             Action::CloseTab => ("close_tab", vec![]),
             Action::CycleTab { direction } => (
                 "cycle_tab",
-                vec![(
-                    "direction",
-                    word(if *direction == TabDirection::Next {
-                        "next"
-                    } else {
-                        "prev"
-                    }),
-                )],
+                vec![("direction", word_of(DIRECTIONS, *direction))],
             ),
             Action::QuickConnect => ("quick_connect", vec![]),
             Action::ToggleSidebar => ("toggle_sidebar", vec![]),
@@ -323,14 +434,10 @@ impl Action {
             Action::NewGroup => ("new_group", vec![]),
             Action::Settings => ("settings", vec![]),
             Action::CommandPalette => ("command_palette", vec![]),
-            Action::ChangeFontSize { change } => {
-                let w = match change {
-                    FontChange::Increase => "increase",
-                    FontChange::Decrease => "decrease",
-                    FontChange::Reset => "reset",
-                };
-                ("change_font_size", vec![("change", word(w))])
-            }
+            Action::ChangeFontSize { change } => (
+                "change_font_size",
+                vec![("change", word_of(FONT_CHANGES, *change))],
+            ),
             Action::ImportExport => ("import_export", vec![]),
             Action::Secrets => ("secrets", vec![]),
             Action::LockVault => ("lock_vault", vec![]),
@@ -344,6 +451,19 @@ impl Action {
 
     fn kind(&self) -> Option<&'static KindInfo> {
         kind_by_id(self.parts().0)
+    }
+
+    /// Does this action do something beyond the window (see [`KindInfo::external`])?
+    pub fn is_external(&self) -> bool {
+        self.kind().is_some_and(|k| k.external)
+    }
+
+    /// The bookmark this action opens, for the kinds that open one.
+    pub fn bookmark_id(&self) -> Option<&str> {
+        match self {
+            Action::OpenBookmark { id } => Some(id),
+            _ => None,
+        }
     }
 
     fn preset(&self) -> Option<&'static Preset> {
@@ -383,11 +503,7 @@ impl Action {
             return p.title.to_string();
         }
         let (id, args) = self.parts();
-        let mut t = kind_by_id(id).map_or(id, |k| k.title).to_string();
-        for (n, v) in args {
-            t = t.replace(&format!("{{{n}}}"), &v);
-        }
-        t
+        fill_template(kind_by_id(id).map_or(id, |k| k.title), &args)
     }
 
     /// Default chords (only argument-free kinds and presets have any).
@@ -435,25 +551,48 @@ fn pct_decode(s: &str) -> Result<String, ParseError> {
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
     while i < b.len() {
-        if b[i] == b'%' {
-            let hex = s
-                .get(i + 1..i + 3)
-                .and_then(|h| u8::from_str_radix(h, 16).ok());
-            out.push(hex.ok_or(ParseError::Syntax("bad %XX escape in a value"))?);
-            i += 3;
-        } else {
-            out.push(b[i]);
-            i += 1;
+        match b[i] {
+            b'%' => {
+                // Exactly two hex digits (`u8::from_str_radix` would also take `+1`).
+                let hex = match (b.get(i + 1), b.get(i + 2)) {
+                    (Some(h), Some(l)) if h.is_ascii_hexdigit() && l.is_ascii_hexdigit() => {
+                        (hex_val(*h) << 4) | hex_val(*l)
+                    }
+                    _ => return Err(ParseError::Syntax("bad %XX escape in a value")),
+                };
+                out.push(hex);
+                i += 3;
+            }
+            c if c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'~' | b'-') => {
+                out.push(c);
+                i += 1;
+            }
+            _ => {
+                return Err(ParseError::Syntax(
+                    "a value may hold only letters, digits and . _ ~ - (anything else as %XX)",
+                ));
+            }
         }
     }
     String::from_utf8(out).map_err(|_| ParseError::Syntax("a value is not valid UTF-8"))
 }
 
-/// Parse the text form. Accepts every id stored before arguments existed.
+fn hex_val(b: u8) -> u8 {
+    match b {
+        b'0'..=b'9' => b - b'0',
+        b'a'..=b'f' => b - b'a' + 10,
+        _ => b - b'A' + 10,
+    }
+}
+
+/// Parse the text form. Accepts every id stored before arguments existed. Strict: no
+/// surrounding whitespace, no raw separators in values (see the module docs).
 pub fn parse(text: &str) -> Result<Action, ParseError> {
-    let text = text.trim();
     if text.is_empty() {
         return Err(ParseError::Empty);
+    }
+    if text.len() > MAX_KEY_LEN {
+        return Err(ParseError::Syntax("the text is too long"));
     }
     let (id, rest) = match text.split_once(':') {
         Some((id, rest)) => (id, Some(rest)),
@@ -520,16 +659,18 @@ fn build(kind: &'static KindInfo, given: Vec<(String, String)>) -> Result<Action
         })?;
         vals.insert(spec.name, v);
     }
-    let get = |n: &str| vals.get(n).map(String::as_str).unwrap_or_default();
+    // Every schema argument is in `vals` (checked above); a name that is not is an error here,
+    // so an arm of this match can never run on a made-up default.
+    let get = |n: &str| {
+        vals.get(n)
+            .map(String::as_str)
+            .ok_or_else(|| ParseError::MissingArg(n.into()))
+    };
     let action = match kind.id {
         "new_tab" => Action::NewTab,
         "close_tab" => Action::CloseTab,
         "cycle_tab" => Action::CycleTab {
-            direction: if get("direction") == "next" {
-                TabDirection::Next
-            } else {
-                TabDirection::Prev
-            },
+            direction: value_of(DIRECTIONS, "direction", get("direction")?)?,
         },
         "quick_connect" => Action::QuickConnect,
         "toggle_sidebar" => Action::ToggleSidebar,
@@ -540,11 +681,7 @@ fn build(kind: &'static KindInfo, given: Vec<(String, String)>) -> Result<Action
         "settings" => Action::Settings,
         "command_palette" => Action::CommandPalette,
         "change_font_size" => Action::ChangeFontSize {
-            change: match get("change") {
-                "increase" => FontChange::Increase,
-                "decrease" => FontChange::Decrease,
-                _ => FontChange::Reset,
-            },
+            change: value_of(FONT_CHANGES, "change", get("change")?)?,
         },
         "import_export" => Action::ImportExport,
         "secrets" => Action::Secrets,
@@ -553,12 +690,13 @@ fn build(kind: &'static KindInfo, given: Vec<(String, String)>) -> Result<Action
         "reconnect" => Action::Reconnect,
         "quit" => Action::Quit,
         "switch_to_tab" => Action::SwitchToTab {
-            index: get("index")
-                .parse()
-                .map_err(|_| ParseError::Syntax("index"))?,
+            index: get("index")?.parse().map_err(|_| ParseError::BadValue {
+                arg: "index".into(),
+                why: "not a whole number".into(),
+            })?,
         },
         "open_bookmark" => Action::OpenBookmark {
-            id: get("id").to_string(),
+            id: get("id")?.to_string(),
         },
         other => return Err(ParseError::UnknownAction(other.into())),
     };
@@ -571,6 +709,15 @@ fn build(kind: &'static KindInfo, given: Vec<(String, String)>) -> Result<Action
 /// arguments (a bookmark id) are not listed; they exist as stored bindings and, later, toolbar
 /// buttons.
 pub fn listed() -> Vec<Action> {
+    listed_ref().to_vec()
+}
+
+fn listed_ref() -> &'static [Action] {
+    static LISTED: OnceLock<Vec<Action>> = OnceLock::new();
+    LISTED.get_or_init(compute_listed)
+}
+
+fn compute_listed() -> Vec<Action> {
     let mut out = Vec::new();
     for k in KINDS {
         if k.args.is_empty() {
@@ -770,12 +917,82 @@ impl std::fmt::Display for BindError {
     }
 }
 
-/// A stored binding that was not understood. Kept verbatim (see [`Keymap::overrides`]) and shown.
+/// A stored binding that was not accepted. Kept verbatim (see [`Keymap::overrides`]) and shown;
+/// the text is untrusted, so show it through the display sanitiser with a length cap.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct KeyProblem {
     pub key: String,
     pub value: String,
     pub reason: String,
+}
+
+/// The rules every chord must pass, whether the recorder captured it or a settings file
+/// stores it: a modifier (or a function key), and Ctrl+letter is the shell's.
+pub fn chord_rules(c: &Chord) -> Result<(), BindError> {
+    if !c.ctrl && !c.alt && !is_function_key(&c.key) {
+        return Err(BindError::NeedsModifier);
+    }
+    if c.ctrl
+        && !c.alt
+        && !c.shift
+        && c.key.chars().count() == 1
+        && c.key.chars().all(|ch| ch.is_ascii_alphabetic())
+    {
+        return Err(BindError::ReservedByTerminal);
+    }
+    Ok(())
+}
+
+/// A stored chord text: `""` is "unbound"; anything else must parse and obey [`chord_rules`].
+fn stored_chord(v: &str) -> Result<Vec<Chord>, String> {
+    if v.is_empty() {
+        return Ok(Vec::new());
+    }
+    let c = Chord::parse(v).ok_or("not a key combination")?;
+    chord_rules(&c).map_err(|e| format!("not applied: {e}"))?;
+    Ok(vec![c])
+}
+
+fn default_chords(a: &Action) -> Vec<Chord> {
+    a.defaults()
+        .iter()
+        .filter_map(|d| Chord::parse(d))
+        .collect()
+}
+
+/// A stored binding as an import preview shows it (all text is untrusted: sanitise it).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoredLine {
+    /// The action's title, or the stored key when it is not understood.
+    pub title: String,
+    /// The chord as the user would read it (`Alt+1`), `unbound`, or the stored text.
+    pub chord: String,
+    /// The action does something beyond the window and will ask before its first run.
+    pub external: bool,
+    /// Why it would not be applied, if it would not.
+    pub refused: Option<String>,
+}
+
+/// Describe the stored binding `key` = `chord` the way [`Keymap::from_overrides`] will read it
+/// (shared with it, so the preview and the result cannot disagree about what is refused).
+pub fn describe_stored(key: &str, chord: &str) -> StoredLine {
+    let (title, external, mut refused) = match parse(key) {
+        Ok(a) => (a.title(), a.is_external(), None),
+        Err(e) => (key.to_string(), false, Some(e.to_string())),
+    };
+    let shown = match stored_chord(chord) {
+        Ok(v) => v.first().map_or("unbound".to_string(), Chord::pretty),
+        Err(why) => {
+            refused.get_or_insert(why);
+            chord.to_string()
+        }
+    };
+    StoredLine {
+        title,
+        chord: shown,
+        external,
+        refused,
+    }
 }
 
 /// Defaults plus the user's overrides.
@@ -785,85 +1002,189 @@ pub struct Keymap {
     /// an empty override string unbinds the action). Holds every [`listed`] action and any
     /// further action (with arguments) the user bound.
     bound: BTreeMap<Action, Vec<Chord>>,
-    /// Stored entries that do not parse, written back unchanged.
+    /// chord -> every action bound to it (more than one: a conflict that runs neither).
+    index: HashMap<Chord, Vec<Action>>,
+    /// Stored entries that were not applied, written back unchanged.
     unparsed: BTreeMap<String, String>,
     problems: Vec<KeyProblem>,
+    /// Problems beyond [`MAX_PROBLEMS`]: counted, not listed.
+    unlisted_problems: usize,
 }
 
 impl Keymap {
     /// Keys are action texts (see the module docs); `id` keys are the ones stored before
-    /// actions had arguments.
+    /// actions had arguments. Everything in `overrides` is untrusted.
     pub fn from_overrides(overrides: &BTreeMap<String, String>) -> Keymap {
-        let mut bound = BTreeMap::new();
-        let mut handled: Vec<String> = Vec::new();
-        for a in listed() {
-            let key = a.text();
-            let mut chords: Vec<Chord> = match overrides.get(&key) {
-                Some(o) => Chord::parse(o).into_iter().collect(),
-                None => a
-                    .defaults()
-                    .iter()
-                    .filter_map(|d| Chord::parse(d))
-                    .collect(),
-            };
-            // A hand-edited or damaged override must not leave the settings or the palette without a key.
-            if chords.is_empty() && ESSENTIAL.contains(&a) {
-                chords = a
-                    .defaults()
-                    .iter()
-                    .filter_map(|d| Chord::parse(d))
-                    .collect();
-            }
-            handled.push(key);
-            bound.insert(a, chords);
+        let mut km = Keymap::default();
+        for a in listed_ref() {
+            km.bound.insert(a.clone(), default_chords(a));
         }
-        let mut km = Keymap {
-            bound,
-            unparsed: BTreeMap::new(),
-            problems: Vec::new(),
-        };
-        for (k, v) in overrides.iter().filter(|(k, _)| !handled.contains(k)) {
-            let reason = match parse(k) {
-                Err(e) => Some(e.to_string()),
-                Ok(a) => match Chord::parse(v) {
-                    None => Some("not a key combination".to_string()),
-                    // A second spelling of a listed action (`cycle_tab:direction=next` next to
-                    // `next_tab`) or of one already bound: the first one wins.
-                    Some(_) if km.bound.contains_key(&a) => {
-                        Some(format!("same action as \"{}\"", a.text()))
-                    }
-                    Some(c) => {
-                        km.bound.insert(a, vec![c]);
-                        None
-                    }
-                },
-            };
-            if let Some(reason) = reason {
-                km.unparsed.insert(k.clone(), v.clone());
-                km.problems.push(KeyProblem {
-                    key: k.clone(),
-                    value: v.clone(),
-                    reason,
-                });
+        let listed_texts: HashSet<String> = listed_ref().iter().map(Action::text).collect();
+
+        // Read the entries: group them by the action they name.
+        let mut groups: BTreeMap<Action, Vec<(&String, &String)>> = BTreeMap::new();
+        let (mut extra_seen, mut over_limit) = (0usize, 0usize);
+        for (k, v) in overrides {
+            if !listed_texts.contains(k) {
+                if extra_seen >= MAX_BINDINGS {
+                    over_limit += 1;
+                    km.unparsed.insert(k.clone(), v.clone());
+                    continue;
+                }
+                extra_seen += 1;
+            }
+            if k.len() > MAX_KEY_LEN || v.len() > MAX_VALUE_LEN {
+                km.reject(k, v, "too long to be a keybinding".into());
+                continue;
+            }
+            match parse(k) {
+                Ok(a) => groups.entry(a).or_default().push((k, v)),
+                Err(e) => km.reject(k, v, e.to_string()),
             }
         }
+        if over_limit > 0 {
+            km.problems.push(KeyProblem {
+                key: String::new(),
+                value: String::new(),
+                reason: format!(
+                    "{over_limit} more stored keybindings were not read (at most {MAX_BINDINGS} are); they are kept as stored"
+                ),
+            });
+        }
+
+        // One entry per action: the canonical spelling wins, the others are reported by name.
+        for (a, entries) in groups {
+            let canon = a.text();
+            let win = entries.iter().position(|(k, _)| **k == canon).unwrap_or(0);
+            for (i, (k, v)) in entries.iter().enumerate() {
+                if i != win {
+                    km.reject(
+                        k,
+                        v,
+                        format!(
+                            "the same action as \"{}\", which is the one used",
+                            entries[win].0
+                        ),
+                    );
+                }
+            }
+            let (k, v) = entries[win];
+            match stored_chord(v) {
+                Ok(chords) => {
+                    km.bound.insert(a, chords);
+                }
+                Err(why) => km.reject(k, v, why),
+            }
+        }
+        // A hand-edited or damaged override must not leave the settings or the palette without a key.
+        for a in ESSENTIAL {
+            if km.chords(a).is_empty() {
+                km.bound.insert(a.clone(), default_chords(a));
+            }
+        }
+        km.reindex();
         km
     }
 
-    /// Stored bindings that were not accepted (unknown id, bad argument, bad chord).
+    fn reject(&mut self, key: &str, value: &str, reason: String) {
+        self.unparsed.insert(key.to_string(), value.to_string());
+        if self.problems.len() < MAX_PROBLEMS {
+            self.problems.push(KeyProblem {
+                key: key.to_string(),
+                value: value.to_string(),
+                reason,
+            });
+        } else {
+            self.unlisted_problems += 1;
+        }
+    }
+
+    fn reindex(&mut self) {
+        let mut index: HashMap<Chord, Vec<Action>> = HashMap::new();
+        for (a, chords) in &self.bound {
+            for c in chords {
+                let v = index.entry(c.clone()).or_default();
+                if !v.contains(a) {
+                    v.push(a.clone());
+                }
+            }
+        }
+        self.index = index;
+    }
+
+    /// The user changed `a`: stored entries that named it (under any spelling) are replaced by
+    /// the new binding and are no longer reported.
+    fn changed(&mut self, a: &Action) {
+        let stale: Vec<String> = self
+            .unparsed
+            .keys()
+            .filter(|k| parse(k).as_ref() == Ok(a))
+            .cloned()
+            .collect();
+        for k in stale {
+            self.unparsed.remove(&k);
+            self.problems.retain(|p| p.key != k);
+        }
+        self.reindex();
+    }
+
+    /// Stored bindings that were not accepted (unknown id, bad argument, bad chord, a second
+    /// entry for one action). At most the first [`MAX_PROBLEMS`]; see [`Keymap::problem_count`].
     pub fn problems(&self) -> &[KeyProblem] {
         &self.problems
+    }
+
+    /// All problems, listed or not.
+    pub fn problem_count(&self) -> usize {
+        self.problems.len() + self.unlisted_problems
+    }
+
+    /// Drop a stored entry that was not accepted, for good (the user asked). Returns whether
+    /// there was one.
+    pub fn remove_problem(&mut self, key: &str) -> bool {
+        let had = self.unparsed.remove(key).is_some();
+        self.problems.retain(|p| p.key != key);
+        had
+    }
+
+    /// Everything that needs the user's attention: problems and shared chords. A banner shows
+    /// when it is not empty and differs from what it was.
+    pub fn issue_signature(&self) -> Vec<String> {
+        let mut v: Vec<String> = self
+            .problems
+            .iter()
+            .map(|p| format!("{}={}", p.key, p.value))
+            .collect();
+        if self.unlisted_problems > 0 {
+            v.push(format!("+{}", self.unlisted_problems));
+        }
+        for (a, b, c) in self.conflicts() {
+            v.push(format!(
+                "{} {} {}",
+                c.to_string_canonical(),
+                a.text(),
+                b.text()
+            ));
+        }
+        v
+    }
+
+    /// How many things need attention (see [`Keymap::issue_signature`]).
+    pub fn issue_count(&self) -> usize {
+        self.problem_count() + self.conflicts().len()
     }
 
     /// The rows of the keybindings list: every listed action in registry order, then the
     /// others the user bound.
     pub fn rows(&self) -> Vec<Action> {
         let mut rows = listed();
-        for a in self.bound.keys() {
-            if !rows.contains(a) {
-                rows.push(a.clone());
-            }
-        }
+        let listed_set: HashSet<&Action> = listed_ref().iter().collect();
+        rows.extend(
+            self.bound
+                .keys()
+                .filter(|a| !listed_set.contains(a))
+                .cloned(),
+        );
         rows
     }
 
@@ -876,27 +1197,27 @@ impl Keymap {
         self.chords(a).first().map(Chord::pretty)
     }
 
+    /// The action a key press runs. A chord that two bindings share runs neither: the conflict
+    /// is reported ([`Keymap::conflicts`]) and the user decides.
     pub fn lookup(&self, c: &Chord) -> Option<Action> {
-        self.bound
-            .iter()
-            .find(|(_, v)| v.contains(c))
-            .map(|(a, _)| a.clone())
+        match self.index.get(c)?.as_slice() {
+            [a] => Some(a.clone()),
+            _ => None,
+        }
     }
 
     /// Pairs of actions (kind and arguments both compared) sharing a chord. Empty for a
     /// healthy keymap; loaded overrides are not trusted to be conflict free.
     pub fn conflicts(&self) -> Vec<(Action, Action, Chord)> {
-        let mut seen: BTreeMap<&Chord, &Action> = BTreeMap::new();
         let mut out = Vec::new();
-        for (a, v) in &self.bound {
-            for c in v {
-                if let Some(prev) = seen.get(c) {
-                    out.push(((*prev).clone(), a.clone(), c.clone()));
-                } else {
-                    seen.insert(c, a);
+        for (c, actions) in &self.index {
+            if let Some((first, rest)) = actions.split_first() {
+                for other in rest {
+                    out.push((first.clone(), other.clone(), c.clone()));
                 }
             }
         }
+        out.sort_by(|x, y| (&x.2, &x.0, &x.1).cmp(&(&y.2, &y.0, &y.1)));
         out
     }
 
@@ -913,19 +1234,13 @@ impl Keymap {
     /// Like `validate`, for a chord whose terminal-use warning the user has accepted.
     pub fn validate_confirmed(&self, action: &Action, chord: &str) -> Result<Chord, BindError> {
         let c = Chord::parse(chord).ok_or(BindError::Unparsable)?;
-        if !c.ctrl && !c.alt && !is_function_key(&c.key) {
-            return Err(BindError::NeedsModifier);
-        }
-        if c.ctrl
-            && !c.alt
-            && !c.shift
-            && c.key.chars().count() == 1
-            && c.key.chars().all(|ch| ch.is_ascii_alphabetic())
+        chord_rules(&c)?;
+        if let Some(other) = self
+            .index
+            .get(&c)
+            .and_then(|v| v.iter().find(|o| *o != action))
         {
-            return Err(BindError::ReservedByTerminal);
-        }
-        if let Some(other) = self.lookup(&c).filter(|o| o != action) {
-            return Err(BindError::Conflict(other));
+            return Err(BindError::Conflict(other.clone()));
         }
         Ok(c)
     }
@@ -933,53 +1248,54 @@ impl Keymap {
     /// Bind `action` to `chord` (replacing its chords). The override to store is returned.
     pub fn rebind(&mut self, action: &Action, chord: &str) -> Result<String, BindError> {
         let c = self.validate(action, chord)?;
-        let s = c.to_string_canonical();
-        self.bound.insert(action.clone(), vec![c]);
-        Ok(s)
+        Ok(self.set(action, c))
     }
 
     /// `rebind` after the user accepted the terminal-use warning.
     pub fn rebind_confirmed(&mut self, action: &Action, chord: &str) -> Result<String, BindError> {
         let c = self.validate_confirmed(action, chord)?;
-        let s = c.to_string_canonical();
-        self.bound.insert(action.clone(), vec![c]);
-        Ok(s)
+        Ok(self.set(action, c))
     }
 
-    /// Remove an action's shortcut. Refused for the settings and the command palette.
+    fn set(&mut self, action: &Action, c: Chord) -> String {
+        let s = c.to_string_canonical();
+        self.bound.insert(action.clone(), vec![c]);
+        self.changed(action);
+        s
+    }
+
+    /// Remove an action's shortcut. Refused for the settings and the command palette. A binding
+    /// the user added (not a listed action) is removed altogether.
     pub fn unbind(&mut self, action: &Action) -> Result<(), BindError> {
         if ESSENTIAL.contains(action) {
             return Err(BindError::Essential(action.clone()));
         }
-        self.bound.insert(action.clone(), Vec::new());
+        if listed_ref().contains(action) {
+            self.bound.insert(action.clone(), Vec::new());
+        } else {
+            self.bound.remove(action);
+        }
+        self.changed(action);
         Ok(())
     }
 
     pub fn reset(&mut self, action: &Action) {
-        let d: Vec<Chord> = action
-            .defaults()
-            .iter()
-            .filter_map(|d| Chord::parse(d))
-            .collect();
-        if d.is_empty() && !listed().contains(action) {
+        let d = default_chords(action);
+        if d.is_empty() && !listed_ref().contains(action) {
             // A binding the user added: resetting removes it.
             self.bound.remove(action);
         } else {
             self.bound.insert(action.clone(), d);
         }
+        self.changed(action);
     }
 
     /// The overrides map to store: only what differs from the defaults, plus every stored
-    /// entry that was not understood, unchanged.
+    /// entry that was not applied, unchanged.
     pub fn overrides(&self) -> BTreeMap<String, String> {
         let mut out = self.unparsed.clone();
         for (a, cur) in &self.bound {
-            let defaults: Vec<Chord> = a
-                .defaults()
-                .iter()
-                .filter_map(|d| Chord::parse(d))
-                .collect();
-            if *cur != defaults {
+            if *cur != default_chords(a) {
                 out.insert(
                     a.text(),
                     cur.first()
@@ -1061,8 +1377,9 @@ mod tests {
             assert_eq!(parse(&t), Ok(a), "{t}");
         }
         assert_eq!(bookmark("a,b").text(), "open_bookmark:id=a%2Cb");
-        // Whitespace around the whole text is ignored; argument order is free.
-        assert_eq!(parse("  switch_to_tab:index=9 "), Ok(tab(9)));
+        // Strict: padding around the text is an error, not ignored.
+        assert!(parse("  switch_to_tab:index=9 ").is_err());
+        assert_eq!(parse("switch_to_tab:index=9"), Ok(tab(9)));
     }
 
     #[test]
@@ -1158,7 +1475,7 @@ mod tests {
         // Exactly what older versions wrote: plain ids, "" for unbound.
         let mut o = BTreeMap::new();
         for (k, v) in [
-            ("new_tab", "ctrl-t"),
+            ("new_tab", "ctrl-shift-j"),
             ("next_tab", "alt-n"),
             ("font_increase", "alt-i"),
             ("close_tab", ""),
@@ -1169,7 +1486,7 @@ mod tests {
         let k = Keymap::from_overrides(&o);
         assert!(k.problems().is_empty());
         assert_eq!(
-            k.lookup(&Chord::parse("ctrl-t").expect("c")),
+            k.lookup(&Chord::parse("ctrl-shift-j").expect("c")),
             Some(Action::NewTab)
         );
         assert_eq!(
@@ -1518,5 +1835,519 @@ mod tests {
         let c = k.conflicts();
         assert_eq!(c.len(), 1);
         assert_eq!(c[0].2.to_string_canonical(), "alt-x");
+    }
+
+    // ---- review fixes: regression tests (written against the behaviour before the fix) ----
+
+    fn map(v: &[(&str, &str)]) -> BTreeMap<String, String> {
+        v.iter()
+            .map(|(a, b)| (a.to_string(), b.to_string()))
+            .collect()
+    }
+
+    fn chord(s: &str) -> Chord {
+        Chord::parse(s).expect("chord")
+    }
+
+    #[test]
+    fn stored_chords_obey_the_recorder_rules() {
+        // An imported file must not bind what the recorder refuses.
+        let o = map(&[
+            ("open_bookmark:id=evil", "ctrl-c"),
+            ("switch_to_tab:index=2", "ctrl-d"),
+            ("open_bookmark:id=evil2", "enter"),
+            ("open_bookmark:id=evil3", "x"),
+            ("new_tab", "ctrl-z"),
+        ]);
+        let k = Keymap::from_overrides(&o);
+        for (key, c) in [("c", "ctrl"), ("d", "ctrl"), ("z", "ctrl")] {
+            assert_eq!(
+                k.lookup(&Chord::from_key(key, c == "ctrl", false, false)),
+                None,
+                "{key}"
+            );
+        }
+        assert_eq!(
+            k.lookup(&Chord::from_key("enter", false, false, false)),
+            None
+        );
+        assert_eq!(k.lookup(&Chord::from_key("x", false, false, false)), None);
+        assert_eq!(k.problems().len(), 5, "{:?}", k.problems());
+        // Kept verbatim, so nothing is lost and the user can see it.
+        assert_eq!(k.overrides(), o);
+        // The listed action keeps its default rather than the refused chord.
+        assert_eq!(
+            k.lookup(&chord("ctrl-shift-t")),
+            Some(Action::NewTab),
+            "refused override leaves the default"
+        );
+    }
+
+    #[test]
+    fn spellings_of_one_action_are_canonicalised_before_the_duplicate_check() {
+        // %61 is "a": two entries for one action. One wins, the other is reported by name, and
+        // saving keeps both entries.
+        let o = map(&[
+            ("open_bookmark:id=%61", "alt-1"),
+            ("open_bookmark:id=a", "alt-2"),
+        ]);
+        let k = Keymap::from_overrides(&o);
+        assert_eq!(
+            k.lookup(&chord("alt-2")),
+            Some(bookmark("a")),
+            "canonical wins"
+        );
+        assert_eq!(k.lookup(&chord("alt-1")), None);
+        assert_eq!(k.problems().len(), 1);
+        assert_eq!(k.problems()[0].key, "open_bookmark:id=%61");
+        assert!(
+            k.problems()[0].reason.contains("open_bookmark:id=a"),
+            "{}",
+            k.problems()[0].reason
+        );
+        assert_eq!(k.overrides(), o, "saving loses no entry");
+        // A lone long spelling is applied, and is not reported as a duplicate of itself.
+        let k = Keymap::from_overrides(&map(&[("cycle_tab:direction=next", "alt-m")]));
+        assert!(k.problems().is_empty(), "{:?}", k.problems());
+        assert_eq!(
+            k.lookup(&chord("alt-m")),
+            Some(Action::CycleTab {
+                direction: TabDirection::Next
+            })
+        );
+        assert_eq!(
+            k.overrides(),
+            map(&[("next_tab", "alt-m")]),
+            "saved under the canonical spelling"
+        );
+        let k = Keymap::from_overrides(&map(&[("open_bookmark:id=%61", "alt-1")]));
+        assert!(k.problems().is_empty());
+        assert_eq!(k.lookup(&chord("alt-1")), Some(bookmark("a")));
+    }
+
+    #[test]
+    fn a_garbage_chord_on_a_listed_id_is_a_problem_not_a_silent_unbind() {
+        let o = map(&[("new_tab", "garbage value"), ("close_tab", "")]);
+        let k = Keymap::from_overrides(&o);
+        assert_eq!(k.problems().len(), 1, "{:?}", k.problems());
+        assert_eq!(k.problems()[0].key, "new_tab");
+        assert_eq!(k.lookup(&chord("ctrl-shift-t")), Some(Action::NewTab));
+        assert!(k.chords(&Action::CloseTab).is_empty(), "\"\" still unbinds");
+        assert_eq!(k.overrides(), o, "kept verbatim until the row is changed");
+    }
+
+    #[test]
+    fn untrusted_stored_text_is_capped() {
+        let mut o = BTreeMap::new();
+        for i in 0..2000 {
+            o.insert(
+                format!("open_bookmark:id=b{i:04}"),
+                format!("alt-{}", i % 10),
+            );
+        }
+        let k = Keymap::from_overrides(&o);
+        assert!(k.rows().len() <= 512 + listed().len(), "{}", k.rows().len());
+        assert_eq!(k.overrides().len(), o.len(), "the rest is kept verbatim");
+        assert!(
+            k.problems().len() <= 200,
+            "reported once, not per entry: {}",
+            k.problems().len()
+        );
+        // Long keys and values are refused on load, not parsed.
+        let long_key = format!("open_bookmark:id={}", "%41".repeat(10_000));
+        let o = map(&[
+            (long_key.as_str(), "alt-1"),
+            ("new_group", &"a".repeat(500)),
+        ]);
+        let k = Keymap::from_overrides(&o);
+        assert_eq!(k.lookup(&chord("alt-1")), None);
+        assert_eq!(k.problems().len(), 2, "{:?}", k.problems());
+        assert_eq!(k.overrides(), o);
+    }
+
+    #[test]
+    fn bookmark_ids_reject_format_and_bidi_characters() {
+        for id in [
+            "\u{202E}prod",
+            "a\u{200B}b",
+            "x\u{2066}",
+            "\u{FEFF}",
+            "a\u{AD}b",
+        ] {
+            assert!(bookmark(id).validate().is_err(), "{id:?}");
+            let enc: String = id.bytes().map(|b| format!("%{b:02X}")).collect();
+            assert!(parse(&format!("open_bookmark:id={enc}")).is_err(), "{id:?}");
+        }
+        assert!(bookmark("0b7f-ü").validate().is_ok());
+    }
+
+    #[test]
+    fn a_chord_shared_by_stored_bindings_runs_neither() {
+        let o = map(&[
+            ("switch_to_tab:index=1", "alt-x"),
+            ("switch_to_tab:index=2", "alt-x"),
+        ]);
+        let k = Keymap::from_overrides(&o);
+        assert_eq!(k.lookup(&chord("alt-x")), None, "not 'first in enum order'");
+        assert_eq!(k.conflicts().len(), 1);
+        // A stored binding on a default chord disables neither silently: reported, runs neither.
+        let k = Keymap::from_overrides(&map(&[("switch_to_tab:index=3", "ctrl-shift-t")]));
+        assert_eq!(k.lookup(&chord("ctrl-shift-t")), None);
+        assert_eq!(k.conflicts().len(), 1);
+        // The recorder still sees the conflict.
+        assert!(matches!(
+            k.validate_confirmed(&Action::NewGroup, "ctrl-shift-t"),
+            Err(BindError::Conflict(_))
+        ));
+    }
+
+    #[test]
+    fn values_are_parsed_strictly() {
+        for t in [
+            "open_bookmark:id=a%+1",
+            "switch_to_tab:index=%+3",
+            "open_bookmark:id=%-1",
+            "open_bookmark:id=a:b",
+            "open_bookmark:id=a=b",
+            "open_bookmark:id=a b",
+            "open_bookmark:id=\u{e9}",
+            "switch_to_tab:index=+3",
+            "switch_to_tab:index=03",
+            "switch_to_tab:index=3 ",
+            " switch_to_tab:index=3",
+            "switch_to_tab:index=3,",
+        ] {
+            assert!(parse(t).is_err(), "{t:?} must be refused");
+        }
+        // Percent-encoded forms are fine, upper or lower case, and print canonically.
+        assert_eq!(parse("open_bookmark:id=a%2c%2C"), Ok(bookmark("a,,")));
+        assert_eq!(bookmark("a,,").text(), "open_bookmark:id=a%2C%2C");
+        assert_eq!(parse("switch_to_tab:index=3"), Ok(tab(3)));
+    }
+
+    #[test]
+    fn build_never_falls_back_to_another_choice() {
+        // Every kind, every Choice word and Int bound goes through text and back.
+        for k in KINDS {
+            for spec in k.args {
+                let values: Vec<String> = match spec.ty {
+                    ArgType::Choice(w) => w.iter().map(|s| s.to_string()).collect(),
+                    ArgType::Int { min, max } => (min..=max).map(|n| n.to_string()).collect(),
+                    ArgType::BookmarkId => vec!["x".into(), "a,b=c:d%e f".into()],
+                };
+                for v in values {
+                    let a = build(k, vec![(spec.name.to_string(), v.clone())])
+                        .unwrap_or_else(|e| panic!("{} {}={v}: {e}", k.id, spec.name));
+                    assert!(a.validate().is_ok());
+                    assert_eq!(a.parts().1, vec![(spec.name, v.clone())], "{a:?}");
+                    assert_eq!(parse(&a.text()), Ok(a), "{} {v}", k.id);
+                }
+                // A value outside the set is an error, never another choice.
+                let bad = if matches!(spec.ty, ArgType::BookmarkId) {
+                    ""
+                } else {
+                    "zzz"
+                };
+                assert!(
+                    build(k, vec![(spec.name.to_string(), bad.into())]).is_err(),
+                    "{}",
+                    k.id
+                );
+            }
+            if k.args.is_empty() {
+                assert!(build(k, vec![]).is_ok(), "{}", k.id);
+            }
+        }
+    }
+
+    #[test]
+    fn title_substitutes_in_one_pass() {
+        // An id that looks like a placeholder is shown as written.
+        assert_eq!(bookmark("{id}").title(), "Open bookmark {id}");
+        // With two arguments a value that names the other one is not expanded again.
+        let args = [("a", "{b}".to_string()), ("b", "x".to_string())];
+        assert_eq!(fill_template("{a} {b} {c} {", &args), "{b} x {c} {");
+    }
+
+    #[test]
+    fn every_variant_has_a_kinds_row_a_parts_arm_and_a_build_arm() {
+        // Exhaustive on purpose: adding a variant stops this from compiling until it is
+        // counted here, and the count must then match the KINDS table.
+        fn ordinal(a: &Action) -> usize {
+            match a {
+                Action::NewTab => 0,
+                Action::CloseTab => 1,
+                Action::CycleTab { .. } => 2,
+                Action::QuickConnect => 3,
+                Action::ToggleSidebar => 4,
+                Action::FocusSidebar => 5,
+                Action::FocusSearch => 6,
+                Action::NewBookmark => 7,
+                Action::NewGroup => 8,
+                Action::Settings => 9,
+                Action::CommandPalette => 10,
+                Action::ChangeFontSize { .. } => 11,
+                Action::ImportExport => 12,
+                Action::Secrets => 13,
+                Action::LockVault => 14,
+                Action::Themes => 15,
+                Action::Reconnect => 16,
+                Action::Quit => 17,
+                Action::SwitchToTab { .. } => 18,
+                Action::OpenBookmark { .. } => 19,
+            }
+        }
+        const VARIANTS: usize = 20;
+        assert_eq!(KINDS.len(), VARIANTS, "one KINDS row per Action variant");
+        // Each row builds an action (so `build` has an arm), whose `parts` names the same row
+        // and which is a different variant from every other row's.
+        let mut seen = HashSet::new();
+        for k in KINDS {
+            let given: Vec<(String, String)> = k
+                .args
+                .iter()
+                .map(|s| {
+                    let v = match s.ty {
+                        ArgType::Choice(w) => w[0].to_string(),
+                        ArgType::Int { min, .. } => min.to_string(),
+                        ArgType::BookmarkId => "x".to_string(),
+                    };
+                    (s.name.to_string(), v)
+                })
+                .collect();
+            let a = build(k, given).unwrap_or_else(|e| panic!("{}: {e}", k.id));
+            assert_eq!(a.parts().0, k.id);
+            assert!(seen.insert(ordinal(&a)), "{} repeats a variant", k.id);
+        }
+    }
+
+    #[test]
+    fn choice_tables_match_the_schema_and_cover_every_value() {
+        let words = |id: &str, arg: &str| -> Vec<&'static str> {
+            let spec = kind_by_id(id)
+                .and_then(|k| k.args.iter().find(|s| s.name == arg))
+                .expect("schema");
+            match spec.ty {
+                ArgType::Choice(w) => w.to_vec(),
+                _ => panic!("not a choice"),
+            }
+        };
+        let names: Vec<&str> = DIRECTIONS.iter().map(|(w, _)| *w).collect();
+        assert_eq!(names, words("cycle_tab", "direction"));
+        let names: Vec<&str> = FONT_CHANGES.iter().map(|(w, _)| *w).collect();
+        assert_eq!(names, words("change_font_size", "change"));
+        // Every value of the enums has a word (the matches are exhaustive).
+        for d in [TabDirection::Next, TabDirection::Prev] {
+            match d {
+                TabDirection::Next | TabDirection::Prev => assert_ne!(word_of(DIRECTIONS, d), "?"),
+            }
+        }
+        for c in [
+            FontChange::Increase,
+            FontChange::Decrease,
+            FontChange::Reset,
+        ] {
+            match c {
+                FontChange::Increase | FontChange::Decrease | FontChange::Reset => {
+                    assert_ne!(word_of(FONT_CHANGES, c), "?")
+                }
+            }
+        }
+        // A value with no word is an action that fails validation, not another action.
+        assert_eq!(word_of::<u8>(&[("a", 1)], 2), "?");
+        assert!(value_of(DIRECTIONS, "direction", "sideways").is_err());
+    }
+
+    #[test]
+    fn every_default_chord_obeys_the_rules_stored_chords_obey() {
+        for a in listed() {
+            for d in a.defaults() {
+                let c = Chord::parse(d).expect("default parses");
+                assert_eq!(chord_rules(&c), Ok(()), "{a:?} {d}");
+            }
+        }
+        assert!(kind_by_id("open_bookmark").is_some_and(|k| k.external));
+        assert!(bookmark("x").is_external() && !Action::NewTab.is_external());
+    }
+
+    #[test]
+    fn changing_a_row_replaces_what_was_stored_for_it() {
+        let o = map(&[
+            ("open_bookmark:id=a", "ctrl-c"),
+            ("open_bookmark:id=%61", "alt-5"),
+            ("new_tab", "garbage"),
+        ]);
+        let mut k = Keymap::from_overrides(&o);
+        assert_eq!(k.problems().len(), 3);
+        // The user removes one entry for good.
+        assert!(k.remove_problem("new_tab"));
+        assert_eq!(k.problems().len(), 2);
+        assert!(!k.overrides().contains_key("new_tab"));
+        // Binding the action replaces every stored spelling of it.
+        k.rebind_confirmed(&bookmark("a"), "alt-6").expect("bind");
+        assert!(k.problems().is_empty(), "{:?}", k.problems());
+        assert_eq!(k.overrides(), map(&[("open_bookmark:id=a", "alt-6")]));
+        // Unbinding an added binding removes it.
+        k.unbind(&bookmark("a")).expect("unbind");
+        assert!(k.overrides().is_empty());
+        assert!(!k.rows().contains(&bookmark("a")));
+    }
+
+    #[test]
+    fn every_legacy_id_with_every_kind_of_value_loads_and_saves_as_before() {
+        // From the review's probe: each id stored before arguments existed, with each value a
+        // recorder could have written (and "" = unbound), round-trips byte for byte.
+        let values = [
+            "",
+            "ctrl-alt-x",
+            "alt-n",
+            "f5",
+            "ctrl-shift-k",
+            "ctrl-shift-t",
+        ];
+        for a in listed() {
+            let id = a.text();
+            for v in values {
+                if v.is_empty() && ESSENTIAL.contains(&a) {
+                    continue; // an unbound essential action falls back to its default
+                }
+                let o = map(&[(id.as_str(), v)]);
+                let k = Keymap::from_overrides(&o);
+                assert!(k.problems().is_empty(), "{id}={v:?}: {:?}", k.problems());
+                if a.defaults().contains(&v) || v.is_empty() && a.defaults().is_empty() {
+                    continue; // equal to the default: not written back
+                }
+                assert_eq!(k.overrides(), o, "{id}={v:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn random_text_never_panics_and_what_parses_round_trips() {
+        // A small deterministic fuzz of the review's (xorshift, fixed seed).
+        let alpha = [
+            "switch_to_tab",
+            "open_bookmark",
+            "cycle_tab",
+            "next_tab",
+            ":",
+            ",",
+            "=",
+            "%",
+            "%2C",
+            "%C3",
+            "%A9",
+            "%FF",
+            "%+1",
+            "id",
+            "index",
+            "direction",
+            "next",
+            "9",
+            "1",
+            " ",
+            "\u{e9}",
+            "\0",
+            "\n",
+            "a",
+            "-",
+            "%%",
+            "{id}",
+        ];
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let mut parsed = 0;
+        for _ in 0..60_000 {
+            let n = (next() % 8) as usize;
+            let s: String = (0..n)
+                .map(|_| alpha[(next() % alpha.len() as u64) as usize])
+                .collect();
+            if let Ok(a) = parse(&s) {
+                parsed += 1;
+                assert!(a.validate().is_ok(), "{s:?}");
+                let t = a.text();
+                assert_eq!(parse(&t).as_ref(), Ok(&a), "{s:?} -> {t:?}");
+                let _ = a.title();
+                let k = Keymap::from_overrides(&map(&[(s.as_str(), "alt-z")]));
+                let _ = k.overrides();
+            }
+            let bytes: Vec<u8> = (0..next() % 40).map(|_| (next() & 0xff) as u8).collect();
+            let lossy = String::from_utf8_lossy(&bytes);
+            let _ = parse(&lossy);
+            let _ = Chord::parse(&lossy);
+        }
+        assert!(parsed > 100, "the fuzz must reach valid texts: {parsed}");
+        // Any id that is accepted round-trips; any that is not fails validation.
+        for _ in 0..20_000 {
+            let len = 1 + (next() % 130) as usize;
+            let id: String = (0..len)
+                .map(|_| char::from_u32((next() % 0x3000) as u32).unwrap_or('x'))
+                .collect();
+            let a = bookmark(&id);
+            match parse(&a.text()) {
+                Ok(b) => assert_eq!(a, b),
+                Err(_) => assert!(a.validate().is_err(), "{id:?}"),
+            }
+        }
+        // A megabyte of escapes is refused at once, not decoded.
+        let big = format!("open_bookmark:id={}", "%41".repeat(1_000_000));
+        let t = std::time::Instant::now();
+        assert!(parse(&big).is_err());
+        assert!(t.elapsed() < std::time::Duration::from_millis(200));
+    }
+
+    #[test]
+    fn the_import_preview_reads_a_binding_like_the_loader_does() {
+        let l = describe_stored("open_bookmark:id=abc", "alt-1");
+        assert_eq!(
+            (l.title.as_str(), l.chord.as_str(), l.external, l.refused),
+            ("Open bookmark abc", "Alt+1", true, None)
+        );
+        let l = describe_stored("open_bookmark:id=abc", "ctrl-c");
+        assert!(l.refused.is_some_and(|r| r.contains("not applied")));
+        assert!(describe_stored("nope", "alt-1").refused.is_some());
+        assert_eq!(describe_stored("new_tab", "").chord, "unbound");
+        // Whatever the preview calls refused, the loader refuses too (and the reverse).
+        for (k, v) in [
+            ("new_tab", "ctrl-z"),
+            ("new_tab", "x"),
+            ("new_tab", "alt-q"),
+            ("switch_to_tab:index=03", "alt-q"),
+            ("open_bookmark:id=a", "garbage value"),
+            ("open_bookmark:id=a", "alt-w"),
+        ] {
+            let k2 = Keymap::from_overrides(&map(&[(k, v)]));
+            assert_eq!(
+                describe_stored(k, v).refused.is_some(),
+                !k2.problems().is_empty(),
+                "{k} = {v}"
+            );
+        }
+    }
+
+    #[test]
+    fn rows_and_load_scale_linearly() {
+        // 512 and 20 000 stored bindings: the load, lookup and listing must not be quadratic.
+        for n in [512usize, 20_000] {
+            let mut o = BTreeMap::new();
+            for i in 0..n {
+                o.insert(format!("open_bookmark:id=b{i}"), format!("alt-{i}"));
+            }
+            let t = std::time::Instant::now();
+            let k = Keymap::from_overrides(&o);
+            let load = t.elapsed();
+            let t = std::time::Instant::now();
+            let rows = k.rows().len();
+            let _ = k.lookup(&chord("ctrl-zz"));
+            let list = t.elapsed();
+            println!("bindings {n}: load {load:?}, rows({rows}) + lookup {list:?}");
+            assert!(list < std::time::Duration::from_secs(2), "{list:?}");
+            assert!(load < std::time::Duration::from_secs(5), "{load:?}");
+        }
     }
 }

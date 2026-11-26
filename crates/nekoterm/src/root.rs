@@ -15,6 +15,7 @@ use crate::app::{
     SettingsSection, ThemesGlobal,
 };
 use crate::appearance;
+use crate::binding_trust;
 use crate::connect::PlanDefaults;
 use crate::connect::SavedSecrets;
 use crate::connect::flow::{self, Prepared};
@@ -657,8 +658,21 @@ impl Root {
             || !matches!(self.phase, Phase::Opening)
                 && self.keymap.overrides() != settings.keybindings
         {
+            let before = self.keymap.issue_signature();
             self.keymap = Keymap::from_overrides(&settings.keybindings);
             cx.set_global(KeymapGlobal(self.keymap.clone()));
+            // After a start or an import: say so when stored shortcuts were not applied.
+            let after = self.keymap.issue_signature();
+            if after.iter().any(|x| !before.contains(x)) {
+                self.toast(
+                    ToastLevel::Warning,
+                    format!(
+                        "{} stored keyboard shortcut(s) were not applied or clash. See Settings > Keybindings.",
+                        self.keymap.issue_count()
+                    ),
+                    cx,
+                );
+            }
         }
         // A previewed theme that has just been saved is no longer a preview.
         if self.preview.as_deref() == Some(settings.theme_id.as_str()) {
@@ -1763,6 +1777,76 @@ impl Root {
         }
     }
 
+    /// An action that does something beyond the window (opens a bookmark), run from a key. A
+    /// binding the user has not confirmed (one that came from an imported file) asks first; the
+    /// confirmation is kept per chord, action and what the bookmark runs (`binding_trust`).
+    fn run_bound_external(
+        &mut self,
+        chord: Chord,
+        action: Action,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (Some(svc), Some(id)) = (app::services(cx), action.bookmark_id().map(str::to_string))
+        else {
+            return self.run_action(action, window, cx);
+        };
+        let records = binding_trust::records(&self.settings);
+        app::bg_in(
+            window,
+            cx,
+            move || {
+                svc.store()
+                    .get_bookmark(&id)
+                    .ok()
+                    .map(|b| binding_trust::describe(&b))
+            },
+            move |root: &mut Root, info, window, cx| {
+                // No such bookmark: running the action reports that.
+                let Some(info) = info else {
+                    return root.run_action(action, window, cx);
+                };
+                let rec = binding_trust::record(&chord, &action, &info.fingerprint);
+                if records.contains(&rec) {
+                    return root.run_action(action, window, cx);
+                }
+                use crate::ui::display::display_text;
+                let this = cx.entity();
+                let spec = app::ConfirmSpec {
+                    title: "Run this keyboard shortcut?".into(),
+                    message: format!(
+                        "{} is bound to open the bookmark \"{}\", which {}. The binding came from imported or edited settings, not from the Settings dialog. Run it now and allow this shortcut?",
+                        chord.pretty(),
+                        display_text(&info.title, 60),
+                        display_text(&info.what, 200),
+                    ),
+                    confirm_label: "Run and allow".into(),
+                    danger: true,
+                    then: std::rc::Rc::new(move |window, cx| {
+                        let (rec, action) = (rec.clone(), action.clone());
+                        this.update(cx, |r, cx| {
+                            r.remember_binding(rec, cx);
+                            r.run_action(action, window, cx);
+                        })
+                    }),
+                };
+                root.open_dialog(DialogKind::Confirm(spec), window, cx);
+            },
+        );
+    }
+
+    fn remember_binding(&self, record: String, cx: &mut Context<Self>) {
+        app::with_store(
+            cx,
+            move |s| {
+                s.store()
+                    .update_settings(|st| binding_trust::apply(st, std::slice::from_ref(&record)))
+                    .ok()
+            },
+            |_, _, _| {},
+        );
+    }
+
     fn run_action(&mut self, a: Action, window: &mut Window, cx: &mut Context<Self>) {
         // Arguments can come from an imported settings file: check them again before running.
         if let Err(e) = a.validate() {
@@ -2234,7 +2318,11 @@ impl Root {
             return;
         };
         cx.stop_propagation();
-        self.run_action(action, window, cx);
+        if action.is_external() {
+            self.run_bound_external(chord, action, window, cx);
+        } else {
+            self.run_action(action, window, cx);
+        }
         self.sync_focus(window, cx);
     }
 

@@ -583,6 +583,49 @@ impl Focusable for ImportExportDialog {
 
 const ROW_H: f32 = 22.0;
 
+/// One line of the preview for a stored keybinding: the action's title, its chord, and a flag
+/// for what asks before it runs or will not be applied. `id` and `chord` are as stored in the file.
+fn keybinding_line(id: &str, chord: &str) -> String {
+    if chord == nekoterm_store::exchange::KEYBINDING_REMOVED {
+        let l = crate::actions::describe_stored(id, "");
+        return format!("{}: binding removed", l.title);
+    }
+    let l = crate::actions::describe_stored(id, chord);
+    let flag = match (&l.refused, l.external) {
+        (Some(why), _) => format!("  [will not be applied: {why}]"),
+        (None, true) => "  [opens a bookmark; asks before its first run]".to_string(),
+        (None, false) => String::new(),
+    };
+    format!("{}: {}{flag}", l.title, l.chord)
+}
+
+#[cfg(test)]
+mod keybinding_line_tests {
+    use super::keybinding_line;
+
+    #[test]
+    fn lines_name_the_action_the_chord_and_what_needs_attention() {
+        assert_eq!(
+            keybinding_line("new_tab", "ctrl-shift-j"),
+            "New local tab: Ctrl+Shift+J"
+        );
+        let l = keybinding_line("open_bookmark:id=abc", "alt-1");
+        assert!(l.starts_with("Open bookmark abc: Alt+1"), "{l}");
+        assert!(l.contains("opens a bookmark"), "{l}");
+        let l = keybinding_line("open_bookmark:id=abc", "ctrl-c");
+        assert!(l.contains("will not be applied"), "{l}");
+        let l = keybinding_line("nope", "alt-1");
+        assert!(
+            l.contains("will not be applied") && l.starts_with("nope"),
+            "{l}"
+        );
+        assert_eq!(
+            keybinding_line("new_tab", nekoterm_store::exchange::KEYBINDING_REMOVED),
+            "New local tab: binding removed"
+        );
+    }
+}
+
 impl ImportExportDialog {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> ImportExportDialog {
         let dir = nekoterm_store::default_export_dir();
@@ -1006,6 +1049,14 @@ impl ImportExportDialog {
                     Action::Skipped => p.text_dim,
                     Action::Invalid => p.danger,
                 };
+                let (kind, name) = if c.kind == "keybinding" {
+                    (
+                        "keybinding",
+                        crate::ui::display::display_text(&keybinding_line(&c.id, &c.name), 160),
+                    )
+                } else {
+                    (c.kind, c.name.clone())
+                };
                 div()
                     .h(px(ROW_H))
                     .px(px(6.0))
@@ -1024,15 +1075,9 @@ impl ImportExportDialog {
                             .w(px(100.0))
                             .text_size(px(11.0))
                             .text_color(hsla(p.text_dim))
-                            .child(c.kind),
+                            .child(kind),
                     )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .truncate()
-                            .child(c.name.clone()),
-                    )
+                    .child(div().flex_1().min_w(px(0.0)).truncate().child(name))
                     .into_any_element()
             })
             .collect()

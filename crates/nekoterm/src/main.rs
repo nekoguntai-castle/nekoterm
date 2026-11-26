@@ -15,6 +15,7 @@ mod alloc_tuning;
 mod app;
 mod appearance;
 mod banner;
+mod binding_trust;
 mod confirm;
 mod connect;
 mod dialogs;

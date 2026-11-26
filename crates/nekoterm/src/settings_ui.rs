@@ -6,6 +6,8 @@ use crate::actions::{Action, BindError, Chord, Keymap};
 use crate::app::{
     AppRequest, ConfirmSpec, DialogKind, KeymapGlobal, PromptSpec, SettingsSection, with_store,
 };
+use crate::binding_trust::{self, BookmarkInfo};
+use crate::ui::display::display_text;
 use crate::ui::modal::{ModalKey, dialog_key, modal_frame};
 use crate::ui::number::{NumberEvent, NumberField};
 use crate::ui::palette::{self, Palette, contrast, hsla};
@@ -344,6 +346,9 @@ pub struct SettingsDialog {
     /// A chord that terminal programs rely on, waiting for "Bind anyway".
     pending_warn: Option<(Action, String)>,
     key_msg: Option<String>,
+    /// What the bookmarks named by the keybindings are (title, what they run), once read.
+    /// `None` until the read finishes; a bookmark that does not exist maps to `None`.
+    bookmarks: Option<HashMap<String, Option<BookmarkInfo>>>,
     _subs: Vec<Subscription>,
 }
 
@@ -593,7 +598,7 @@ impl SettingsDialog {
         let selected_theme = s.theme_id.clone();
         let focus = cx.focus_handle();
         window.focus(&focus);
-        SettingsDialog {
+        let mut dialog = SettingsDialog {
             section,
             s,
             focus,
@@ -623,8 +628,51 @@ impl SettingsDialog {
             conflict: None,
             pending_warn: None,
             key_msg: None,
+            bookmarks: None,
             _subs: subs,
+        };
+        dialog.load_bookmark_info(cx);
+        dialog
+    }
+
+    /// Read the bookmarks the keybindings open, to show their titles instead of bare ids.
+    fn load_bookmark_info(&mut self, cx: &mut Context<Self>) {
+        let ids: Vec<String> = self
+            .keymap
+            .rows()
+            .iter()
+            .filter_map(|a| a.bookmark_id().map(str::to_string))
+            .collect();
+        if ids.is_empty() {
+            self.bookmarks = Some(HashMap::new());
+            return;
         }
+        with_store(
+            cx,
+            move |svc| {
+                ids.into_iter()
+                    .map(|id| {
+                        let info = svc
+                            .store()
+                            .get_bookmark(&id)
+                            .ok()
+                            .map(|b| binding_trust::describe(&b));
+                        (id, info)
+                    })
+                    .collect::<HashMap<_, _>>()
+            },
+            |this, r, cx| {
+                this.bookmarks = Some(r.unwrap_or_default());
+                cx.notify();
+            },
+        );
+    }
+
+    /// The fingerprint a confirmation of this binding is bound to (`-`: bookmark unknown).
+    fn fingerprint_of(&self, a: &Action) -> String {
+        a.bookmark_id()
+            .and_then(|id| self.bookmarks.as_ref()?.get(id)?.as_ref())
+            .map_or("-".to_string(), |i| i.fingerprint.clone())
     }
 
     // ------------------------------------------------------------- writing
@@ -933,9 +981,27 @@ impl SettingsDialog {
 
     // ----------------------------------------------------------- keybindings
 
-    fn persist_keymap(&mut self, cx: &mut Context<Self>) {
+    /// Save the keymap. `bound`: a binding the user has just made here, which counts as
+    /// confirmed (an action that asks before its first run from an imported binding does not
+    /// ask about this one).
+    fn persist_keymap(&mut self, bound: Option<(&Action, &str)>, cx: &mut Context<Self>) {
         let o = self.keymap.overrides();
-        self.queue("keybindings", move |s| s.keybindings = o.clone(), cx);
+        let add: Vec<String> = bound
+            .filter(|(a, _)| a.is_external())
+            .and_then(|(a, c)| {
+                let c = Chord::parse(c)?;
+                Some(binding_trust::record(&c, a, &self.fingerprint_of(a)))
+            })
+            .into_iter()
+            .collect();
+        self.queue(
+            "keybindings",
+            move |s| {
+                s.keybindings = o.clone();
+                binding_trust::apply(s, &add);
+            },
+            cx,
+        );
         self.flush(cx);
     }
 
@@ -952,7 +1018,7 @@ impl SettingsDialog {
                 match self.keymap.unbind(&action) {
                     Ok(()) => {
                         self.key_msg = Some(format!("\"{}\" is now unbound.", action.title()));
-                        self.persist_keymap(cx);
+                        self.persist_keymap(None, cx);
                     }
                     Err(e) => self.key_msg = Some(e.to_string()),
                 }
@@ -965,7 +1031,7 @@ impl SettingsDialog {
                         self.conflict = None;
                         self.key_msg =
                             Some(format!("\"{}\" is now {}.", action.title(), c.pretty()));
-                        self.persist_keymap(cx);
+                        self.persist_keymap(Some((&action, &s)), cx);
                     }
                     Err(BindError::TerminalNeeds(why)) => {
                         // Valid, but a program in the terminal wants this key: ask first.
@@ -1014,7 +1080,7 @@ impl SettingsDialog {
                         action.title(),
                         Chord::parse(&chord).map_or(chord.clone(), |c| c.pretty())
                     ));
-                    self.persist_keymap(cx);
+                    self.persist_keymap(Some((&action, &chord)), cx);
                 }
                 Err(BindError::Conflict(other)) => {
                     self.key_msg = Some(BindError::Conflict(other.clone()).to_string());
@@ -1045,7 +1111,7 @@ impl SettingsDialog {
                         c.action.title(),
                         c.other.title()
                     ));
-                    self.persist_keymap(cx);
+                    self.persist_keymap(Some((&c.action, &c.chord)), cx);
                 }
                 Err(e) => self.key_msg = Some(e.to_string()),
             }
@@ -1503,15 +1569,34 @@ impl SettingsDialog {
             .child(right)
     }
 
+    /// The name of a keybinding row. An action that opens a bookmark shows the bookmark's title
+    /// (or that it is missing) with the id as secondary text. All of it is untrusted text.
+    fn row_title(&self, a: &Action, p: &Palette) -> Div {
+        let Some(id) = a.bookmark_id() else {
+            return div().flex_1().child(display_text(&a.title(), 80));
+        };
+        let name = match self.bookmarks.as_ref().map(|m| m.get(id)) {
+            None => "Open bookmark".to_string(),
+            Some(Some(Some(i))) => format!("Open bookmark \"{}\"", display_text(&i.title, 60)),
+            Some(_) => "Open bookmark (missing bookmark)".to_string(),
+        };
+        div().flex_1().min_w(px(0.0)).child(name).child(
+            div()
+                .text_size(px(11.0))
+                .text_color(hsla(p.text_dim))
+                .child(format!("id {}", display_text(id, 60))),
+        )
+    }
+
     fn render_keys(&mut self, p: &Palette, cx: &mut Context<Self>) -> Div {
         let mut col = div().flex().flex_col().gap(px(1.0));
         col = col.child(div().text_size(px(12.0)).text_color(hsla(p.text_dim)).pb(px(6.0)).child("Choose Change, then press the new key combination. Esc cancels; Backspace or Delete unbinds."));
         for c in self.keymap.conflicts() {
             col = col.child(message(
                 format!(
-                    "Conflict: \"{}\" and \"{}\" both use {}.",
-                    c.0.title(),
-                    c.1.title(),
+                    "Conflict: \"{}\" and \"{}\" both use {}; neither runs until one is changed.",
+                    display_text(&c.0.title(), 60),
+                    display_text(&c.1.title(), 60),
                     c.2.pretty()
                 ),
                 p.danger,
@@ -1584,11 +1669,45 @@ impl SettingsDialog {
                     )),
             );
         }
-        for pr in self.keymap.problems() {
+        for (i, pr) in self.keymap.problems().iter().enumerate() {
+            let key = pr.key.clone();
+            let text = if pr.key.is_empty() {
+                display_text(&pr.reason, 160)
+            } else {
+                format!(
+                    "Not applied, kept as stored: \"{}\" = \"{}\" ({}).",
+                    display_text(&pr.key, 70),
+                    display_text(&pr.value, 30),
+                    display_text(&pr.reason, 120)
+                )
+            };
+            let mut row = div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .child(div().flex_1().child(message(text, p.warn)));
+            if !key.is_empty() {
+                row = row.child(button(
+                    gpui::ElementId::Name(format!("key-problem-remove-{i}").into()),
+                    "Remove",
+                    ButtonKind::Ghost,
+                    true,
+                    p,
+                    cx.listener(move |this, _e, _w, cx| {
+                        this.keymap.remove_problem(&key);
+                        this.key_msg = None;
+                        this.persist_keymap(None, cx);
+                    }),
+                ));
+            }
+            col = col.child(row);
+        }
+        let hidden = self.keymap.problem_count() - self.keymap.problems().len();
+        if hidden > 0 {
             col = col.child(message(
                 format!(
-                    "Not understood, kept as stored: \"{}\" = \"{}\" ({}).",
-                    pr.key, pr.value, pr.reason
+                    "{hidden} more stored keybindings were not applied; they are kept as stored."
                 ),
                 p.warn,
             ));
@@ -1611,7 +1730,7 @@ impl SettingsDialog {
                     .items_center()
                     .gap(px(8.0))
                     .py(px(2.0))
-                    .child(div().flex_1().child(a.title()))
+                    .child(self.row_title(&a, p))
                     .child(
                         div()
                             .w(px(150.0))
@@ -1645,7 +1764,7 @@ impl SettingsDialog {
                         cx.listener(move |this, _e, _w, cx| {
                             this.keymap.reset(&a_reset);
                             this.key_msg = None;
-                            this.persist_keymap(cx);
+                            this.persist_keymap(None, cx);
                         }),
                     )),
             );
