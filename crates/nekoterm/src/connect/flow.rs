@@ -1,0 +1,474 @@
+//! The blocking half of "connect from a bookmark": load the bookmark, build the plan,
+//! fetch saved secrets (asking for an unlock only when this bookmark really has secrets in
+//! a locked vault), and the local-shell launch spec. Run `prepare_ssh` on a background
+//! thread.
+
+use super::{
+    ConnectPlan, PlanDefaults, PlanError, SavedSecrets, load_saved_secrets, plan_from_bookmark,
+};
+use crate::app::Services;
+use nekoterm_core::SpawnSpec;
+use nekoterm_store::model::{LocalSession, Session};
+use nekoterm_store::secrets::{BackendKind, BackendState};
+use nekoterm_store::settings::AppSettings;
+use nekoterm_store::util::has_control_chars;
+use nekoterm_store::{Bookmark, Error as StoreError};
+use std::ffi::OsString;
+
+/// Result of preparing a bookmark for connecting.
+pub enum Prepared {
+    Ssh {
+        bookmark: Box<Bookmark>,
+        plan: Box<ConnectPlan>,
+        saved: SavedSecrets,
+        notes: Vec<String>,
+    },
+    Local {
+        bookmark: Box<Bookmark>,
+    },
+    /// The vault holds secrets for this bookmark but is locked.
+    NeedsUnlock {
+        bookmark_title: String,
+    },
+    Failed(String),
+}
+
+/// Pure part of the secret check: do any of `owners` have a stored secret?
+pub fn has_stored_secret(keys: &[nekoterm_store::SecretKey], owners: &[&str]) -> bool {
+    keys.iter().any(|k| owners.contains(&k.owner.as_str()))
+}
+
+/// `defaults` are read from ssh_config **once** by the caller (on this worker thread: see
+/// `PlanDefaults::from_ssh_config`). From the plan on, every destination is the one the plan
+/// resolved: saved secrets are checked against `HopRef::dest` (not a second lookup), and the
+/// save offer after login carries `ConnectPlan::target_destination`, so a config edit while
+/// this runs cannot make a secret be used or saved for a host the connection does not go to.
+pub fn prepare(services: &Services, bookmark_id: &str, defaults: &PlanDefaults) -> Prepared {
+    let store = services.store();
+    // Invariant 1 (nekoterm_store::lease): the lock generation is taken before anything is decrypted.
+    let token = store.lock_token();
+    let bookmark = match store.get_bookmark(bookmark_id) {
+        Ok(b) => b,
+        Err(e) => return Prepared::Failed(crate::app::describe_store_error(&e)),
+    };
+    match &bookmark.session {
+        Session::Local(l) => {
+            if l.start_directory.as_deref().is_some_and(has_control_chars)
+                || l.startup_input.as_deref().is_some_and(has_control_chars)
+            {
+                return Prepared::Failed(format!(
+                    "\"{}\": the start directory and startup input must be one line of plain text (no control characters).",
+                    bookmark.title
+                ));
+            }
+            return Prepared::Local {
+                bookmark: Box::new(bookmark),
+            };
+        }
+        Session::Ssh(_) => {}
+        other => {
+            return Prepared::Failed(format!(
+                "{} sessions are not supported by this version; this bookmark is shown for reference only.",
+                other.kind_str()
+            ));
+        }
+    }
+    let lookup = |id: &str| store.get_bookmark(id).ok();
+    let plan = match plan_from_bookmark(&bookmark, &lookup, defaults) {
+        Ok(p) => p,
+        Err(e @ PlanError::DanglingJump { .. }) => {
+            return Prepared::Failed(format!(
+                "{e}. Edit the bookmark and pick another jump host."
+            ));
+        }
+        Err(e) => return Prepared::Failed(e.to_string()),
+    };
+    let mut notes = Vec::new();
+    let secrets = match services.secret_store() {
+        Ok(s) => s,
+        Err(e) => {
+            notes.push(format!(
+                "Saved passwords are unavailable: {}",
+                crate::app::describe_store_error(&e)
+            ));
+            return Prepared::Ssh {
+                bookmark: Box::new(bookmark),
+                plan: Box::new(plan),
+                saved: SavedSecrets::default(),
+                notes,
+            };
+        }
+    };
+    // With the vault backend, look at the key *names* first: an unlock is only needed when
+    // this connection actually has something stored.
+    if secrets.kind() == BackendKind::Vault {
+        let owners: Vec<&str> = plan
+            .hops
+            .iter()
+            .map(|h| h.owner.as_str())
+            .chain(std::iter::once(bookmark.id.as_str()))
+            .collect();
+        let keys = store.vault().list_keys().unwrap_or_default();
+        if !has_stored_secret(&keys, &owners) {
+            return Prepared::Ssh {
+                bookmark: Box::new(bookmark),
+                plan: Box::new(plan),
+                saved: SavedSecrets::default(),
+                notes,
+            };
+        }
+        match secrets.state() {
+            Ok(BackendState::Ready) => {}
+            Ok(BackendState::Locked) => {
+                return Prepared::NeedsUnlock {
+                    bookmark_title: bookmark.title.clone(),
+                };
+            }
+            Ok(BackendState::NotInitialised) => {
+                return Prepared::Ssh {
+                    bookmark: Box::new(bookmark),
+                    plan: Box::new(plan),
+                    saved: SavedSecrets::default(),
+                    notes,
+                };
+            }
+            Err(e) => notes.push(crate::app::describe_store_error(&e)),
+        }
+    }
+    match load_saved_secrets(store, secrets.as_ref(), token, &bookmark, &plan) {
+        // The vault was locked while this ran: what was decrypted is already wiped. Ask again.
+        Ok(l) if l.saved.is_stale() => Prepared::NeedsUnlock {
+            bookmark_title: bookmark.title.clone(),
+        },
+        Ok(l) => {
+            notes.extend(l.unbound);
+            Prepared::Ssh {
+                bookmark: Box::new(bookmark),
+                plan: Box::new(plan),
+                saved: l.saved,
+                notes,
+            }
+        }
+        Err(StoreError::VaultLocked | StoreError::VaultChanged) => Prepared::NeedsUnlock {
+            bookmark_title: bookmark.title.clone(),
+        },
+        Err(e) => {
+            if matches!(e, StoreError::BackendChanged) {
+                services.forget_secret_store();
+            }
+            notes.push(format!(
+                "Saved passwords could not be read: {}",
+                crate::app::describe_store_error(&e)
+            ));
+            Prepared::Ssh {
+                bookmark: Box::new(bookmark),
+                plan: Box::new(plan),
+                saved: SavedSecrets::default(),
+                notes,
+            }
+        }
+    }
+}
+
+/// `SpawnSpec` for a local bookmark (or the plain "new tab" when `l` is `None`), honouring
+/// the bookmark's shell/arguments/directory/environment and, below them, the app-wide
+/// default shell and arguments. Portable: paths are only passed through, never joined by hand.
+pub fn local_spawn_spec(
+    l: Option<&LocalSession>,
+    settings: &AppSettings,
+    cols: u16,
+    rows: u16,
+) -> SpawnSpec {
+    let mut spec = SpawnSpec::default_shell(cols, rows);
+    let shell = l
+        .and_then(|l| l.shell.clone())
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            settings
+                .default_shell
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+        });
+    if let Some(s) = shell {
+        spec.exec = s;
+    }
+    let args = match l {
+        Some(l) if l.shell.as_deref().is_some_and(|s| !s.trim().is_empty()) => l.args.clone(),
+        Some(l) if !l.args.is_empty() => l.args.clone(),
+        _ => settings.default_shell_args.clone(),
+    };
+    spec.args = args;
+    if let Some(dir) = l
+        .and_then(|l| l.start_directory.clone())
+        .filter(|d| !d.trim().is_empty())
+    {
+        spec.cwd = Some(std::path::PathBuf::from(dir));
+    }
+    if let Some(l) = l {
+        for (k, v) in &l.env {
+            spec.env.retain(|(ek, _)| ek != &OsString::from(k));
+            spec.env.push((k.into(), v.into()));
+        }
+    }
+    spec
+}
+
+/// The text typed into a local shell after it starts (the bookmark's startup input). Input with
+/// control characters is never typed (`prepare` refuses such a bookmark; this is the second guard).
+pub fn local_post_input(l: &LocalSession) -> Option<String> {
+    l.startup_input
+        .as_ref()
+        .filter(|c| !has_control_chars(c))
+        .map(|c| c.trim())
+        .filter(|c| !c.is_empty())
+        .map(|c| format!("{c}\r"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nekoterm_store::model::SshSession;
+    use nekoterm_store::{SecretKey, SecretString, Store};
+
+    fn services_with_vault() -> (Services, Store) {
+        let store = Store::open_in_memory().expect("store");
+        store
+            .update_settings(|s| {
+                s.secret_backend = nekoterm_store::settings::SecretBackendChoice::Vault
+            })
+            .expect("settings");
+        (Services::new(store.clone()), store)
+    }
+
+    fn weak_vault(store: &Store) -> nekoterm_store::Vault {
+        store
+            .vault()
+            .with_params(nekoterm_store::crypto::KdfParams::weak_for_tests())
+    }
+
+    #[test]
+    fn stored_secret_check_matches_owners_only() {
+        let keys = vec![
+            SecretKey::password("a"),
+            SecretKey::new("b", "hop.x.password"),
+        ];
+        assert!(has_stored_secret(&keys, &["a"]));
+        assert!(has_stored_secret(&keys, &["zz", "b"]));
+        assert!(!has_stored_secret(&keys, &["c"]));
+        assert!(!has_stored_secret(&[], &["a"]));
+    }
+
+    #[test]
+    fn a_bookmark_without_secrets_never_needs_an_unlock() {
+        let (svc, store) = services_with_vault();
+        weak_vault(&store)
+            .init("correct horse battery")
+            .expect("init");
+        weak_vault(&store).lock();
+        let b = store
+            .create_bookmark(Bookmark::ssh("web", "web.example.com", "deploy"))
+            .expect("create");
+        match prepare(&svc, &b.id, &PlanDefaults::default()) {
+            Prepared::Ssh { saved, plan, .. } => {
+                assert!(saved.is_empty());
+                assert_eq!(plan.options.target.host, "web.example.com");
+            }
+            _ => panic!("expected an SSH plan without an unlock"),
+        }
+    }
+
+    #[test]
+    fn a_locked_vault_with_a_saved_password_asks_for_the_unlock_then_supplies_it() {
+        let (svc, store) = services_with_vault();
+        let v = weak_vault(&store);
+        v.init("correct horse battery").expect("init");
+        let b = store
+            .create_bookmark(Bookmark::ssh("web", "web.example.com", "deploy"))
+            .expect("create");
+        store
+            .save_secret(
+                &v,
+                &SecretKey::password(&b.id),
+                &SecretString::new("s3cret"),
+                None,
+            )
+            .expect("set");
+        v.lock();
+        assert!(matches!(
+            prepare(&svc, &b.id, &PlanDefaults::default()),
+            Prepared::NeedsUnlock { .. }
+        ));
+        v.unlock("correct horse battery").expect("unlock");
+        match prepare(&svc, &b.id, &PlanDefaults::default()) {
+            Prepared::Ssh { saved, plan, .. } => {
+                assert_eq!(
+                    saved
+                        .password(plan.hops.len() - 1)
+                        .map(|s| s.expose().to_string())
+                        .as_deref(),
+                    Some("s3cret")
+                );
+            }
+            _ => panic!("expected the saved password after unlocking"),
+        }
+    }
+
+    #[test]
+    fn a_saved_password_for_another_destination_is_not_used_and_the_user_is_told() {
+        let (svc, store) = services_with_vault();
+        let v = weak_vault(&store);
+        v.init("correct horse battery").expect("init");
+        let b = store
+            .create_bookmark(Bookmark::ssh("web", "web.example.com", "deploy"))
+            .expect("create");
+        store
+            .save_secret(
+                &v,
+                &SecretKey::password(&b.id),
+                &SecretString::new("s3cret"),
+                None,
+            )
+            .expect("set");
+        // The bookmark moves (here by rewriting the row, as a sync or a hand edit could).
+        store
+            .with_raw_for_tests(|c| {
+                c.execute("UPDATE secret_bindings SET dest = 'old-place'", [])
+                    .map(|_| ())
+            })
+            .expect("tamper");
+        match prepare(&svc, &b.id, &PlanDefaults::default()) {
+            Prepared::Ssh { saved, notes, .. } => {
+                assert!(saved.password(0).is_none());
+                assert!(
+                    notes.iter().any(|n| n.contains("different address")),
+                    "{notes:?}"
+                );
+            }
+            _ => panic!("expected a plan without the secret"),
+        }
+    }
+
+    #[test]
+    fn dangling_jump_reference_is_a_clear_failure() {
+        let (svc, store) = services_with_vault();
+        let mut b = Bookmark::ssh("inner", "10.0.0.5", "me");
+        if let Session::Ssh(SshSession { jump_chain, .. }) = &mut b.session {
+            jump_chain.push(nekoterm_store::model::JumpHost::Bookmark {
+                bookmark_id: "gone".into(),
+            });
+        }
+        let b = store.create_bookmark(b).expect("create");
+        match prepare(&svc, &b.id, &PlanDefaults::default()) {
+            Prepared::Failed(m) => assert!(
+                m.contains("gone") || m.to_lowercase().contains("jump"),
+                "{m}"
+            ),
+            _ => panic!("expected a failure"),
+        }
+    }
+
+    #[test]
+    fn unknown_bookmarks_are_explained_not_connected() {
+        let (svc, store) = services_with_vault();
+        let raw = serde_json::json!({"type": "rdp", "host": "h", "port": 3389});
+        let b = store
+            .create_bookmark(Bookmark::new("rdp box", Session::Unknown(raw.clone())))
+            .expect("create");
+        assert!(
+            matches!(prepare(&svc, &b.id, &PlanDefaults::default()), Prepared::Failed(m) if m.contains("not supported by this version"))
+        );
+        assert!(matches!(
+            prepare(&svc, "missing", &PlanDefaults::default()),
+            Prepared::Failed(_)
+        ));
+        // Nothing was rewritten by trying.
+        assert_eq!(
+            serde_json::to_value(store.get_bookmark(&b.id).expect("get").session).expect("json"),
+            raw
+        );
+    }
+
+    #[test]
+    fn a_local_bookmark_with_control_characters_is_refused() {
+        let (svc, store) = services_with_vault();
+        let b = store
+            .create_bookmark(Bookmark::new(
+                "sh",
+                Session::Local(LocalSession {
+                    startup_input: Some("ls".into()),
+                    ..Default::default()
+                }),
+            ))
+            .expect("create");
+        assert!(matches!(
+            prepare(&svc, &b.id, &PlanDefaults::default()),
+            Prepared::Local { .. }
+        ));
+        // Written behind the store's back (an old file, a hand edit): the launch still refuses it.
+        store
+            .with_raw_for_tests(|c| {
+                c.execute("UPDATE bookmarks SET data = replace(data, 'ls', 'ls\\nrm -rf ~') WHERE id = ?1", [&b.id]).map(|_| ())
+            })
+            .expect("edit");
+        assert!(
+            matches!(prepare(&svc, &b.id, &PlanDefaults::default()), Prepared::Failed(m) if m.contains("control characters"))
+        );
+        let l = LocalSession {
+            startup_input: Some("ls\u{15}x".into()),
+            ..Default::default()
+        };
+        assert_eq!(local_post_input(&l), None);
+    }
+
+    #[test]
+    fn local_spec_layers_bookmark_over_settings_over_default() {
+        let mut settings = AppSettings::default();
+        let base = local_spawn_spec(None, &settings, 80, 24);
+        settings.default_shell = Some("/bin/zsh".into());
+        settings.default_shell_args = vec!["-l".into()];
+        let s = local_spawn_spec(None, &settings, 80, 24);
+        assert_eq!(
+            (s.exec.as_str(), s.args.clone()),
+            ("/bin/zsh", vec!["-l".to_string()])
+        );
+        assert_ne!(base.exec, s.exec);
+        let l = LocalSession {
+            shell: Some("/bin/fish".into()),
+            args: vec!["-i".into()],
+            start_directory: Some("/tmp".into()),
+            env: [("FOO".to_string(), "bar".to_string())].into(),
+            ..Default::default()
+        };
+        let s = local_spawn_spec(Some(&l), &settings, 100, 30);
+        assert_eq!(s.exec, "/bin/fish");
+        assert_eq!(s.args, vec!["-i".to_string()]);
+        assert_eq!(s.cwd.as_deref(), Some(std::path::Path::new("/tmp")));
+        assert_eq!((s.cols, s.rows), (100, 30));
+        assert!(s.env.iter().any(|(k, v)| k == "FOO" && v == "bar"));
+        // A bookmark without a shell but with args keeps the app default shell.
+        let l2 = LocalSession {
+            args: vec!["--x".into()],
+            ..Default::default()
+        };
+        let s2 = local_spawn_spec(Some(&l2), &settings, 80, 24);
+        assert_eq!(
+            (s2.exec.as_str(), s2.args),
+            ("/bin/zsh", vec!["--x".to_string()])
+        );
+    }
+
+    #[test]
+    fn startup_input_is_typed_with_a_carriage_return() {
+        let l = LocalSession {
+            startup_input: Some(" htop ".into()),
+            ..Default::default()
+        };
+        assert_eq!(local_post_input(&l).as_deref(), Some("htop\r"));
+        assert_eq!(local_post_input(&LocalSession::default()), None);
+        let blank = LocalSession {
+            startup_input: Some("  ".into()),
+            ..Default::default()
+        };
+        assert_eq!(local_post_input(&blank), None);
+    }
+}

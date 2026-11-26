@@ -1,0 +1,489 @@
+//! The window's focus model.
+//!
+//! # The invariant
+//!
+//! 1. **One owner.** Exactly one [`Layer`] owns the keyboard at any time. It is *derived*
+//!    from state ([`FocusState::owner`]); it is never stored as a flag of its own.
+//! 2. **One mover.** Exactly one function moves gpui focus *between layers and tabs*:
+//!    `Root::apply_focus`, called only from `Root::sync_focus`. The root runs `sync_focus`
+//!    after every state change and, as a safety net, one frame after any frame in which the
+//!    focus is not where the owner says it should be ([`needs_move`]). Nothing else in
+//!    the application calls `window.focus` for another layer's handle: a background view
+//!    (a tab that is not shown, a finished background connect, a timer) *asks* by emitting an
+//!    event, and the root grants it only when the view is the derived owner.
+//!    Widgets still move focus *inside their own layer* in direct response to the user's
+//!    mouse or keys (Tab between fields, clicking a field, arrow keys in a list); that is
+//!    the only other place `window.focus` appears.
+//! 3. **No key reaches a terminal unless the terminal is the owner.** This is enforced
+//!    structurally and does not depend on rule 2 having run yet: every terminal checks
+//!    [`terminal_accepts_input`] before it handles a key, a mouse press that would focus it, or
+//!    committed (IME) text, and the root refreshes the [`KeyboardGate`] on every key before
+//!    the terminal sees it. A key that arrives while the real focus sits on a layer that is
+//!    not the owner is dropped by the root instead of replayed (replaying a key from inside the
+//!    root's own key handler re-enters the root and panics).
+//! 4. **A prompt in another tab does not take the keyboard.** The `SshPrompt` layer exists
+//!    only for the *active* tab; a background tab shows an attention marker instead.
+//! 5. **True modals are modal; an in-tab prompt is not.** The menu, the palette and dialogs
+//!    own the keyboard whatever the user clicks. A prompt inside the active tab (password,
+//!    passphrase, host key) is part of that tab's content, not of the window: when the user
+//!    explicitly moves the keyboard to another layer (a click on the sidebar or its search
+//!    field, the focus-sidebar shortcut) that layer owns it and **no key is redirected into
+//!    the prompt**; the prompt owns it again when the user clicks it or goes back to the tab's
+//!    content (Esc in the sidebar, a click on the tab, selecting the tab). A prompt that
+//!    *arrives* does not take the keyboard from the sidebar or the quick-connect bar either (the
+//!    user is typing there); the tab shows its marker. Only the tab's own content (terminal or
+//!    prompt) is handed over by the root, and only when the owner was not one of those layers.
+//!
+//! The model below is plain data so every rule above is unit tested without a window.
+
+use gpui::{App, FocusHandle, Window};
+
+/// Who gets typed keys.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Layer {
+    /// A context menu is open (it is above everything).
+    Menu,
+    /// The command palette.
+    Palette,
+    /// The topmost modal dialog (settings, editor, confirmation, secrets, ...).
+    Modal(u64),
+    /// The quick-connect bar.
+    QuickConnect,
+    /// The bookmark sidebar (keyboard navigation), while the user has the keyboard there.
+    Sidebar,
+    /// A password / host-key prompt inside the active tab.
+    SshPrompt,
+    /// The active terminal.
+    Terminal,
+}
+
+/// Everything the owner is derived from. Plain data: the root builds one per evaluation.
+#[derive(Clone, Debug, Default)]
+pub struct FocusState {
+    pub menu_open: bool,
+    pub palette_open: bool,
+    /// Open modals, bottom to top.
+    pub modals: Vec<u64>,
+    /// A prompt in the *active* tab (a prompt in another tab never counts).
+    pub ssh_prompt_in_active_tab: bool,
+    pub quick_connect_open: bool,
+    /// The user moved focus into the sidebar (click or shortcut) and has not left it.
+    pub sidebar_active: bool,
+    pub sidebar_visible: bool,
+}
+
+impl FocusState {
+    pub fn owner(&self) -> Layer {
+        if self.menu_open {
+            Layer::Menu
+        } else if self.palette_open {
+            Layer::Palette
+        } else if let Some(m) = self.modals.last() {
+            Layer::Modal(*m)
+        } else if self.quick_connect_open {
+            Layer::QuickConnect
+        } else if self.sidebar_active && self.sidebar_visible {
+            Layer::Sidebar
+        } else if self.ssh_prompt_in_active_tab {
+            Layer::SshPrompt
+        } else {
+            Layer::Terminal
+        }
+    }
+
+    /// Layers above the content: while one of these is the owner, terminal and sidebar
+    /// shortcuts must not fire.
+    pub fn blocks_content(&self) -> bool {
+        matches!(self.owner(), Layer::Menu | Layer::Palette | Layer::Modal(_))
+    }
+}
+
+/// Where gpui's current focus is, relative to the layer that should own it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Place {
+    /// Nothing is focused.
+    Nothing,
+    /// Inside the owner (or on a handle that is acceptable while the owner is active).
+    Owner,
+    /// On a handle that belongs to another layer or to a tab that is not the owner:
+    /// a background terminal, the sidebar under a dialog, a lower dialog, ...
+    Other,
+    /// A handle that is not in any known layer and is not in the rendered tree yet (a
+    /// dialog focuses its first field in its constructor, before the field has been drawn)
+    /// or is no longer in it (the focused button was removed).
+    Unknown,
+}
+
+/// Does focus have to move? `settled` is false right after a state change (a freshly built
+/// dialog's own first field is still `Unknown` and must be left alone) and true one frame
+/// later, when everything that exists has been drawn.
+pub fn needs_move(place: Place, settled: bool) -> bool {
+    match place {
+        Place::Nothing | Place::Other => true,
+        Place::Unknown => settled,
+        Place::Owner => false,
+    }
+}
+
+/// One-shot requests that the root turns into a focus move in `sync_focus` (never a direct
+/// `window.focus`).
+#[derive(Clone, Debug)]
+pub enum Intent {
+    /// Focus the active tab's current handle (terminal, or the field of its prompt).
+    ActivePane,
+    /// Focus the sidebar list.
+    Sidebar,
+    /// Give focus back to what had it before an overlay opened. Used only when that handle
+    /// still belongs to the owner.
+    Restore(FocusHandle),
+}
+
+/// What the terminals consult before they accept a key. Set by the root.
+#[derive(Default)]
+pub struct KeyboardGate {
+    owner: Option<Layer>,
+}
+
+impl gpui::Global for KeyboardGate {}
+
+impl KeyboardGate {
+    pub fn set(cx: &mut App, owner: Layer) {
+        cx.set_global(KeyboardGate { owner: Some(owner) });
+    }
+}
+
+/// The pure rule behind [`terminal_accepts_input`].
+pub fn terminal_may_have_keys(owner: Option<Layer>) -> bool {
+    owner.is_none_or(|o| o == Layer::Terminal)
+}
+
+/// May a terminal handle keys right now? True only when the derived owner is the terminal
+/// (or nothing has been derived yet, at start-up).
+pub fn terminal_accepts_input(cx: &App) -> bool {
+    terminal_may_have_keys(cx.try_global::<KeyboardGate>().and_then(|g| g.owner))
+}
+
+/// Does an in-tab prompt hold the keyboard right now? False while the user has put it elsewhere
+/// (the sidebar, the quick-connect bar): the prompt then says so, because a missing caret is the
+/// only other sign (rule 5).
+pub fn prompt_has_keyboard(cx: &App) -> bool {
+    prompt_may_have_keys(cx.try_global::<KeyboardGate>().and_then(|g| g.owner))
+}
+
+/// The pure rule behind [`prompt_has_keyboard`].
+pub fn prompt_may_have_keys(owner: Option<Layer>) -> bool {
+    owner.is_none_or(|o| o == Layer::SshPrompt)
+}
+
+/// The pure rule behind [`terminal_accepts_click`]: a click on the terminal is the user's own
+/// move *to the tab's content*, so it is honoured while the keyboard sits on another content
+/// layer (the sidebar, the quick-connect bar, a prompt) and refused only under a true overlay.
+/// This does not depend on the gate having been refreshed after keyboard use of the sidebar.
+pub fn terminal_may_take_click(owner: Option<Layer>) -> bool {
+    owner.is_none_or(|o| !matches!(o, Layer::Menu | Layer::Palette | Layer::Modal(_)))
+}
+
+/// May a mouse press on a terminal focus it right now?
+pub fn terminal_accepts_click(cx: &App) -> bool {
+    terminal_may_take_click(cx.try_global::<KeyboardGate>().and_then(|g| g.owner))
+}
+
+/// The focus handle of the layer that currently traps Tab (set by the root every frame).
+#[derive(Default)]
+pub struct ActiveContainer(pub Option<FocusHandle>);
+
+impl gpui::Global for ActiveContainer {}
+
+/// Move focus to the next / previous tab stop, staying inside the active container
+/// (so Tab inside a dialog never reaches the terminal behind it). This is a within-layer
+/// move made in response to the user's Tab key.
+pub fn move_focus(window: &mut Window, cx: &mut App, forward: bool) {
+    let container = cx.try_global::<ActiveContainer>().and_then(|c| c.0.clone());
+    let step = |window: &mut Window| {
+        if forward {
+            window.focus_next()
+        } else {
+            window.focus_prev()
+        }
+    };
+    step(window);
+    if let Some(c) = container {
+        // Tab stops outside the container are skipped; bounded so a container without any
+        // tab stop cannot loop forever.
+        for _ in 0..256 {
+            if c.contains_focused(window, cx) {
+                return;
+            }
+            step(window);
+        }
+        window.focus(&c);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn base() -> FocusState {
+        FocusState {
+            sidebar_visible: true,
+            ..FocusState::default()
+        }
+    }
+
+    #[test]
+    fn default_owner_is_the_terminal() {
+        assert_eq!(base().owner(), Layer::Terminal);
+    }
+
+    #[test]
+    fn priority_order_is_menu_palette_modal_quick_sidebar_prompt_terminal() {
+        let mut s = base();
+        s.ssh_prompt_in_active_tab = true;
+        assert_eq!(s.owner(), Layer::SshPrompt);
+        s.sidebar_active = true;
+        assert_eq!(
+            s.owner(),
+            Layer::Sidebar,
+            "the user clicked the sidebar: an in-tab prompt does not hold the keyboard"
+        );
+        s.quick_connect_open = true;
+        assert_eq!(s.owner(), Layer::QuickConnect);
+        s.modals = vec![1, 2];
+        assert_eq!(s.owner(), Layer::Modal(2), "the topmost modal");
+        s.palette_open = true;
+        assert_eq!(s.owner(), Layer::Palette);
+        s.menu_open = true;
+        assert_eq!(s.owner(), Layer::Menu);
+    }
+
+    #[test]
+    fn a_click_elsewhere_takes_the_keyboard_from_an_in_tab_prompt_and_a_click_on_it_gets_it_back() {
+        let mut s = base();
+        s.ssh_prompt_in_active_tab = true;
+        assert_eq!(s.owner(), Layer::SshPrompt);
+        // The user clicks the sidebar search: gpui focus is in the sidebar.
+        s.sidebar_active = true;
+        assert_eq!(s.owner(), Layer::Sidebar);
+        assert!(!terminal_may_have_keys(Some(s.owner())));
+        // Clicking the prompt (or Esc / selecting the tab) moves focus back into the tab.
+        s.sidebar_active = false;
+        assert_eq!(s.owner(), Layer::SshPrompt);
+    }
+
+    #[test]
+    fn true_modals_still_outrank_everything_a_prompt_could_lose_to() {
+        // Whatever the user clicked, a dialog, the palette and a menu keep the keyboard.
+        let mut s = base();
+        s.ssh_prompt_in_active_tab = true;
+        s.sidebar_active = true;
+        s.quick_connect_open = true;
+        s.modals = vec![5];
+        assert_eq!(s.owner(), Layer::Modal(5));
+        s.modals.clear();
+        s.palette_open = true;
+        assert_eq!(s.owner(), Layer::Palette);
+        s.menu_open = true;
+        assert_eq!(s.owner(), Layer::Menu);
+        assert!(s.blocks_content());
+        s.menu_open = false;
+        s.palette_open = false;
+        assert!(
+            !s.blocks_content(),
+            "the prompt, the sidebar and quick connect are content, not overlays"
+        );
+    }
+
+    /// A click on a layer must never be answered by "the prompt takes it back": for every
+    /// combination without a true modal, if the user's focus is in the sidebar the sidebar owns it.
+    #[test]
+    fn exhaustively_the_sidebar_beats_the_prompt_unless_a_true_modal_or_the_quick_bar_is_up() {
+        for bits in 0u32..(1 << 5) {
+            let s = FocusState {
+                menu_open: bits & 1 != 0,
+                palette_open: bits & 2 != 0,
+                modals: if bits & 4 != 0 { vec![1] } else { vec![] },
+                ssh_prompt_in_active_tab: true,
+                quick_connect_open: bits & 8 != 0,
+                sidebar_active: true,
+                sidebar_visible: bits & 16 == 0,
+            };
+            let expected = if s.menu_open {
+                Layer::Menu
+            } else if s.palette_open {
+                Layer::Palette
+            } else if !s.modals.is_empty() {
+                Layer::Modal(1)
+            } else if s.quick_connect_open {
+                Layer::QuickConnect
+            } else if s.sidebar_visible {
+                Layer::Sidebar
+            } else {
+                Layer::SshPrompt
+            };
+            assert_eq!(s.owner(), expected, "{s:?}");
+        }
+    }
+
+    #[test]
+    fn closing_the_top_layer_hands_focus_to_the_one_below() {
+        let mut s = base();
+        s.modals = vec![7, 9];
+        assert_eq!(s.owner(), Layer::Modal(9));
+        s.modals.pop();
+        assert_eq!(s.owner(), Layer::Modal(7));
+        s.modals.pop();
+        assert_eq!(s.owner(), Layer::Terminal);
+    }
+
+    #[test]
+    fn a_hidden_sidebar_cannot_own_focus() {
+        let mut s = base();
+        s.sidebar_active = true;
+        s.sidebar_visible = false;
+        assert_eq!(s.owner(), Layer::Terminal);
+    }
+
+    #[test]
+    fn content_shortcuts_are_blocked_only_by_overlays() {
+        let mut s = base();
+        assert!(!s.blocks_content());
+        s.quick_connect_open = true;
+        assert!(!s.blocks_content());
+        s.modals = vec![1];
+        assert!(s.blocks_content());
+    }
+
+    #[test]
+    fn owner_is_a_pure_function_of_state() {
+        let mut s = base();
+        s.modals = vec![3];
+        let a = s.owner();
+        let b = s.clone().owner();
+        assert_eq!(a, b);
+        s.modals.clear();
+        assert_ne!(s.owner(), a);
+    }
+
+    #[test]
+    fn focus_moves_when_it_is_nowhere_or_on_another_layer() {
+        assert!(needs_move(Place::Nothing, false));
+        assert!(
+            needs_move(Place::Other, false),
+            "a terminal under a dialog must lose focus at once"
+        );
+        assert!(!needs_move(Place::Owner, true));
+    }
+
+    #[test]
+    fn an_unknown_handle_is_left_alone_until_the_frame_has_settled() {
+        assert!(
+            !needs_move(Place::Unknown, false),
+            "a dialog's first field is not drawn yet"
+        );
+        assert!(
+            needs_move(Place::Unknown, true),
+            "still unknown one frame later: pull focus back"
+        );
+    }
+
+    #[test]
+    fn terminals_accept_keys_only_for_the_terminal_owner() {
+        for (layer, ok) in [
+            (Layer::Terminal, true),
+            (Layer::Menu, false),
+            (Layer::Palette, false),
+            (Layer::Modal(1), false),
+            (Layer::SshPrompt, false),
+            (Layer::QuickConnect, false),
+            (Layer::Sidebar, false),
+        ] {
+            assert_eq!(terminal_may_have_keys(Some(layer)), ok, "{layer:?}");
+        }
+        assert!(
+            terminal_may_have_keys(None),
+            "before the root has derived anything"
+        );
+    }
+
+    #[test]
+    fn a_click_on_the_terminal_is_honoured_after_keyboard_use_of_the_sidebar_but_not_under_an_overlay()
+     {
+        for (layer, ok) in [
+            (Layer::Terminal, true),
+            (Layer::Sidebar, true),
+            (Layer::SshPrompt, true),
+            (Layer::QuickConnect, true),
+            (Layer::Menu, false),
+            (Layer::Palette, false),
+            (Layer::Modal(3), false),
+        ] {
+            assert_eq!(terminal_may_take_click(Some(layer)), ok, "{layer:?}");
+        }
+        assert!(terminal_may_take_click(None));
+    }
+
+    #[test]
+    fn every_overlay_state_closes_the_gate_whatever_else_is_true() {
+        // Exhaustive over the booleans: if any overlay or prompt is up, the terminal is not the owner.
+        for bits in 0u32..(1 << 5) {
+            let s = FocusState {
+                menu_open: bits & 1 != 0,
+                palette_open: bits & 2 != 0,
+                modals: if bits & 4 != 0 { vec![1] } else { vec![] },
+                ssh_prompt_in_active_tab: bits & 8 != 0,
+                quick_connect_open: bits & 16 != 0,
+                sidebar_active: bits & 4 != 0,
+                sidebar_visible: true,
+            };
+            let overlay = s.menu_open
+                || s.palette_open
+                || !s.modals.is_empty()
+                || s.ssh_prompt_in_active_tab
+                || s.quick_connect_open;
+            if overlay {
+                assert!(!terminal_may_have_keys(Some(s.owner())), "{s:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_prompt_in_a_background_tab_does_not_change_the_owner() {
+        // The root only sets `ssh_prompt_in_active_tab` for the active tab.
+        let mut s = base();
+        assert_eq!(s.owner(), Layer::Terminal);
+        s.modals = vec![1];
+        assert_eq!(
+            s.owner(),
+            Layer::Modal(1),
+            "and never takes a dialog's keyboard"
+        );
+        s.ssh_prompt_in_active_tab = true;
+        assert_eq!(s.owner(), Layer::Modal(1));
+    }
+
+    #[test]
+    fn a_prompt_says_it_is_waiting_exactly_when_another_layer_has_the_keyboard() {
+        assert!(prompt_may_have_keys(None), "nothing derived yet");
+        assert!(prompt_may_have_keys(Some(Layer::SshPrompt)));
+        for other in [
+            Layer::Sidebar,
+            Layer::QuickConnect,
+            Layer::Terminal,
+            Layer::Palette,
+            Layer::Menu,
+            Layer::Modal(1),
+        ] {
+            assert!(!prompt_may_have_keys(Some(other)), "{other:?}");
+        }
+        // With the quick-connect bar open over the prompt the prompt waits and the bar is not disabled.
+        let s = FocusState {
+            quick_connect_open: true,
+            ssh_prompt_in_active_tab: true,
+            sidebar_visible: true,
+            ..FocusState::default()
+        };
+        assert_eq!(s.owner(), Layer::QuickConnect);
+        assert!(!prompt_may_have_keys(Some(s.owner())));
+    }
+}

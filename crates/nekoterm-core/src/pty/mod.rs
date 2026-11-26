@@ -1,0 +1,175 @@
+//! Local pty sessions. The public types ([`State`], [`Event`], [`SpawnOptions`],
+//! [`Session`]) and the lifecycle contract are the same on every platform;
+//! one backend module per OS implements them:
+//!
+//! * `unix.rs` (+ `unix_spawn.rs`): `openpty`, `fork`/`exec`, `poll(2)`, pidfd.
+//! * `windows.rs` (+ `win_cmdline.rs`): ConPTY (`CreatePseudoConsole`).
+//!
+//! Lifecycle: one explicit [`State`] guarded by one mutex. `Running` becomes
+//! `Closing` when somebody asks us to close (explicit `kill()`, `Drop`, or the
+//! event receiver going away), and finally one of `Exited`, `Signaled`,
+//! `Terminated`, `Closed` (we closed it), `Failed` (the reader could not
+//! continue). Exactly one backend thread reaps / waits for the child and sends
+//! exactly one [`Event::Exit`] carrying the final state, after all output.
+//! The output channel is bounded ([`OUT_CHANNEL`] frames): a consumer that stops
+//! reading stops the reader, which is the backpressure. Output coalescing
+//! (`coalesce.rs`) is shared.
+//!
+//! # Exit status mapping
+//!
+//! * Unix: normal exit -> `Exited(status)`, death by signal -> `Signaled(sig)`.
+//! * Windows: there are no signals, so `Signaled` is never produced. An exit
+//!   code that is an NTSTATUS error (`0xC0000000..=0xCFFFFFFF`, for example
+//!   `0xC000013A` STATUS_CONTROL_C_EXIT, `0xC0000005` access violation, as
+//!   returned for a process killed by an unhandled exception or by Ctrl+C
+//!   without a handler) -> `Terminated(code)`. Every other code ->
+//!   `Exited(code as i32)` (so `exit(-1)` is `Exited(-1)`).
+//!   Closing the session ourselves is always `Closed`, whatever the code.
+
+use bytes::Bytes;
+use std::time::Duration;
+
+pub(crate) mod coalesce;
+
+#[cfg(unix)]
+mod unix;
+#[cfg(unix)]
+mod unix_spawn;
+#[cfg(unix)]
+pub use unix::Session;
+
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+pub use windows::{ConptySource, Session, conpty_source};
+
+// The Windows lifecycle engine (state machine, threads, close sequence) without the Win32
+// calls. Compiled everywhere so its tests run on Linux against a fake console and process.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) mod win_pump;
+
+// Pure Windows command-line / environment construction. Compiled everywhere so
+// its tests run on Linux; only the Windows backend uses it at run time.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) mod win_cmdline;
+
+// PE header `Machine` reader for the sideload architecture check. Compiled everywhere so its
+// tests run on Linux; only the Windows backend uses it at run time.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) mod pe_machine;
+
+/// How long a child may take to die after the polite close request (SIGHUP on
+/// Unix, closing the pseudoconsole on Windows) before it is killed outright.
+pub const CLOSE_GRACE: Duration = Duration::from_secs(2);
+/// Capacity of the pty->consumer frame channel. Bounded: this is the backpressure.
+pub(crate) const OUT_CHANNEL: usize = 8;
+pub(crate) const IN_CHANNEL: usize = 256;
+
+/// The size a backend is given: at least one column and one row. A transient zero-size
+/// layout (a window being created or minimised) must not fail a spawn or a resize on one
+/// OS and not the other, so both backends clamp through this one function.
+pub(crate) fn clamp_size(cols: u16, rows: u16) -> (u16, u16) {
+    (cols.max(1), rows.max(1))
+}
+
+/// Where a session is in its life. `Running` and `Closing` are transient; the
+/// rest are final and exactly one of them is delivered in [`Event::Exit`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum State {
+    Running,
+    /// Closing was requested (kill, drop, or the receiver went away); the child is not reaped yet.
+    Closing,
+    /// The child exited with this status.
+    Exited(i32),
+    /// Unix only: the child was killed by this signal. Never reported as an exit code.
+    Signaled(i32),
+    /// Windows only: the process ended with an NTSTATUS error code (`0xC...`),
+    /// i.e. it crashed or was terminated abnormally. Never produced on Unix.
+    Terminated(u32),
+    /// We closed it (kill / drop / receiver gone) and it has been reaped.
+    Closed,
+    /// The session broke (reader failure, lost exit status); the text says why.
+    Failed(String),
+}
+
+impl State {
+    pub fn is_final(&self) -> bool {
+        !matches!(self, State::Running | State::Closing)
+    }
+
+    /// Exit code, only for a normal exit.
+    pub fn code(&self) -> Option<i32> {
+        match self {
+            State::Exited(c) => Some(*c),
+            _ => None,
+        }
+    }
+
+    /// Signal number, only for a signal death (Unix).
+    pub fn signal(&self) -> Option<i32> {
+        match self {
+            State::Signaled(s) => Some(*s),
+            _ => None,
+        }
+    }
+
+    /// Map a Windows process exit code to a final state (see the module docs).
+    /// Pure, so it is tested on every platform.
+    pub fn from_windows_exit_code(code: u32) -> State {
+        if (code & 0xF000_0000) == 0xC000_0000 {
+            State::Terminated(code)
+        } else {
+            State::Exited(code as i32)
+        }
+    }
+}
+
+pub enum Event {
+    Data(Bytes),
+    /// The last event of every session; its state is final. Nothing follows.
+    Exit(State),
+}
+
+/// Options for `Session::spawn_with`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SpawnOptions {
+    /// Unix: do not use pidfd even if the kernel has it: check the child with a 100 ms waitpid tick.
+    /// Ignored on Windows.
+    pub poll_fallback: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zero_sizes_are_clamped_to_one() {
+        assert_eq!(clamp_size(0, 0), (1, 1));
+        assert_eq!(clamp_size(0, 24), (1, 24));
+        assert_eq!(clamp_size(80, 0), (80, 1));
+        assert_eq!(clamp_size(80, 24), (80, 24));
+        assert_eq!(clamp_size(u16::MAX, u16::MAX), (u16::MAX, u16::MAX));
+    }
+
+    #[test]
+    fn windows_exit_codes_map_to_states() {
+        assert_eq!(State::from_windows_exit_code(0), State::Exited(0));
+        assert_eq!(State::from_windows_exit_code(7), State::Exited(7));
+        assert_eq!(
+            State::from_windows_exit_code(0xFFFF_FFFF),
+            State::Exited(-1)
+        );
+        assert_eq!(
+            State::from_windows_exit_code(0xC000_013A),
+            State::Terminated(0xC000_013A)
+        );
+        assert_eq!(
+            State::from_windows_exit_code(0xC000_0005),
+            State::Terminated(0xC000_0005)
+        );
+        assert_eq!(
+            State::from_windows_exit_code(0x4000_0000),
+            State::Exited(0x4000_0000)
+        );
+    }
+}

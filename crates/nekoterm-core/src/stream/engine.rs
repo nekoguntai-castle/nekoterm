@@ -1,0 +1,773 @@
+//! The engine shared by the telnet and serial transports: lifecycle, bounded input and output,
+//! the writer and reader threads.
+//!
+//! * Output: bounded channel of [`SessionEvent`]s. Data frames come out of the same coalescing
+//!   code as the PTY (`pty/coalesce.rs`: idle-gap flush, 10 ms window, 64 KiB cap, UTF-8 tail
+//!   hold). A consumer that stops reading blocks the reader thread and nothing else.
+//! * Input: bounded input queue (256 chunks) with backpressure. A pump thread moves chunks into
+//!   a writer queue capped at [`DATA_CAP`] bytes; the writer thread owns the transport's write
+//!   half. Protocol replies (telnet negotiation) use a separate control lane that is never
+//!   behind user input. Machine-generated input (login answers) goes through the same input
+//!   queue as typing, so it keeps its place in line.
+//! * Lifecycle: one [`Life`] behind one lock ([`Lifecycle`]), changed only through its
+//!   transition methods. `Connecting` becomes `Running`; `Running` becomes `Closing` (close /
+//!   drop / receiver gone) or `Broken` (the writer failed); `Closing` can also be entered while
+//!   still connecting. The reader thread, the only sender of the final event, turns that into
+//!   exactly one [`SessionEnd`] after all output.
+//! * Closing never blocks: it flips the state, closes the writer queue, wakes the transport
+//!   (a socket shutdown) and returns. The threads exit on their own.
+
+use super::session::{Notice, OUT_CHANNEL, SessionEnd, SessionEvent, SessionState, StateChange};
+use crate::pty::coalesce::{FrameSink, Out, Stop};
+use bytes::{Bytes, BytesMut};
+use std::collections::VecDeque;
+use std::future::Future;
+use std::io::{self, Write};
+use std::sync::{Arc, Condvar, Mutex};
+use std::task::{Context, Poll, Wake, Waker};
+use std::thread::Thread;
+use std::time::{Duration, Instant};
+use tokio::sync::mpsc;
+
+/// Input chunks buffered between the caller and the pump thread.
+pub const IN_CHANNEL: usize = 256;
+/// Bytes of user input the writer queue holds before the pump blocks (and the input queue fills up).
+pub const DATA_CAP: usize = 256 * 1024;
+/// Bytes of protocol replies that may wait for the socket. More means the peer floods us
+/// with requests while not reading: the session is failed instead of growing without bound.
+pub const CTL_CAP: usize = 1 << 20;
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Where the engine is in its life.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Life {
+    /// Resolving, connecting, opening: no transport yet.
+    Connecting,
+    Running,
+    /// Closing was requested; the reader has not finished yet.
+    Closing,
+    /// The writer (or the protocol layer) failed; the reader reports it as `Failed`.
+    Broken(String),
+    Ended(SessionEnd),
+}
+
+/// The lifecycle value and its transitions. The only place the state changes.
+pub(crate) struct Lifecycle(Mutex<Life>);
+
+impl Lifecycle {
+    fn new() -> Lifecycle {
+        Lifecycle(Mutex::new(Life::Connecting))
+    }
+    pub(crate) fn public_state(&self) -> SessionState {
+        match &*lock(&self.0) {
+            Life::Connecting => SessionState::Connecting,
+            Life::Running => SessionState::Running,
+            Life::Closing | Life::Broken(_) => SessionState::Closing,
+            Life::Ended(e) => SessionState::Ended(e.clone()),
+        }
+    }
+    /// Carrying traffic (connected, not closing, broken or over).
+    pub(crate) fn is_running(&self) -> bool {
+        matches!(*lock(&self.0), Life::Running)
+    }
+    /// Not closing, broken or over: connecting or running.
+    pub(crate) fn is_live(&self) -> bool {
+        matches!(*lock(&self.0), Life::Connecting | Life::Running)
+    }
+    /// `Connecting` becomes `Running`. False when a close (or failure) got there first.
+    pub(crate) fn connected(&self) -> bool {
+        let mut st = lock(&self.0);
+        if matches!(*st, Life::Connecting) {
+            *st = Life::Running;
+            true
+        } else {
+            false
+        }
+    }
+    /// `Connecting` or `Running` becomes `Closing`. Returns true when this call made the change.
+    pub(crate) fn begin_close(&self) -> bool {
+        let mut st = lock(&self.0);
+        if matches!(*st, Life::Connecting | Life::Running) {
+            *st = Life::Closing;
+            true
+        } else {
+            false
+        }
+    }
+    /// `Connecting` or `Running` becomes `Broken`. A session that is already closing or over keeps its state.
+    pub(crate) fn break_with(&self, why: String) -> bool {
+        let mut st = lock(&self.0);
+        if matches!(*st, Life::Connecting | Life::Running) {
+            *st = Life::Broken(why);
+            true
+        } else {
+            false
+        }
+    }
+    /// Called once by the reader thread when it stops: record and return the final value.
+    /// `natural` is what the reader observed (EOF or an error); a close or a writer failure that
+    /// happened first takes precedence, since the read error is usually its consequence.
+    pub(crate) fn finish(&self, natural: SessionEnd) -> SessionEnd {
+        let mut st = lock(&self.0);
+        let end = match &*st {
+            Life::Connecting | Life::Running => natural,
+            Life::Closing => SessionEnd::ClosedLocally,
+            Life::Broken(m) => SessionEnd::Failed(m.clone()),
+            Life::Ended(e) => e.clone(),
+        };
+        *st = Life::Ended(end.clone());
+        end
+    }
+}
+
+/// What a transport must offer to the shared session shell.
+pub(crate) trait Backend: Send + Sync + 'static {
+    /// The terminal changed size (telnet NAWS). Must not block.
+    fn resize(&self, cols: u16, rows: u16) -> io::Result<()>;
+    /// Unblock a reader or writer stuck in I/O so the threads notice the state change
+    /// (a socket shutdown). Must not block and must be safe to call repeatedly.
+    fn wake(&self);
+}
+
+/// One piece of input. `tag` 0 is what the user typed; other values mark machine-generated
+/// input whose delivery the transport wants to hear about ([`Encoder::written`]).
+pub(crate) struct Chunk {
+    pub data: Bytes,
+    #[cfg_attr(not(feature = "telnet"), allow(dead_code))]
+    pub tag: u32,
+}
+
+/// What the writer thread sends next.
+enum Next {
+    Ctl(Vec<u8>),
+    Data(Chunk),
+    Closed,
+}
+
+struct Q {
+    ctl: Vec<u8>,
+    data: VecDeque<Chunk>,
+    data_bytes: usize,
+    closed: bool,
+}
+
+/// The writer queue: a control lane (never behind user input) and a bounded data lane.
+pub(crate) struct WriteQueue {
+    q: Mutex<Q>,
+    cv: Condvar,
+}
+
+impl WriteQueue {
+    fn new() -> WriteQueue {
+        WriteQueue {
+            q: Mutex::new(Q {
+                ctl: Vec::new(),
+                data: VecDeque::new(),
+                data_bytes: 0,
+                closed: false,
+            }),
+            cv: Condvar::new(),
+        }
+    }
+
+    #[cfg_attr(not(feature = "telnet"), allow(dead_code))]
+    /// Queue protocol bytes. False when the lane would exceed [`CTL_CAP`] or the queue is closed.
+    pub(crate) fn push_ctl(&self, b: &[u8]) -> bool {
+        if b.is_empty() {
+            return true;
+        }
+        let mut q = lock(&self.q);
+        if q.closed || q.ctl.len() + b.len() > CTL_CAP {
+            return false;
+        }
+        q.ctl.extend_from_slice(b);
+        drop(q);
+        self.cv.notify_all();
+        true
+    }
+
+    /// Queue user input; blocks while the lane is full. False when the queue was closed.
+    fn push_data(&self, c: Chunk) -> bool {
+        let mut q = lock(&self.q);
+        while !q.closed && q.data_bytes >= DATA_CAP {
+            q = self
+                .cv
+                .wait(q)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        if q.closed {
+            return false;
+        }
+        q.data_bytes += c.data.len();
+        q.data.push_back(c);
+        drop(q);
+        self.cv.notify_all();
+        true
+    }
+
+    fn next(&self) -> Next {
+        let mut q = lock(&self.q);
+        loop {
+            if q.closed {
+                return Next::Closed;
+            }
+            if !q.ctl.is_empty() {
+                return Next::Ctl(std::mem::take(&mut q.ctl));
+            }
+            if let Some(c) = q.data.pop_front() {
+                q.data_bytes -= c.data.len();
+                drop(q);
+                self.cv.notify_all();
+                return Next::Data(c);
+            }
+            q = self
+                .cv
+                .wait(q)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+    }
+
+    pub(crate) fn close(&self) {
+        lock(&self.q).closed = true;
+        self.cv.notify_all();
+    }
+}
+
+/// State shared by the session handle and its threads.
+pub(crate) struct Shared {
+    pub(crate) life: Lifecycle,
+    pub(crate) queue: Arc<WriteQueue>,
+    backend: Box<dyn Backend>,
+    /// A clone of the input sender: wakes the pump with an empty chunk, and carries
+    /// machine-generated input in order with the user's.
+    input_tx: mpsc::Sender<Chunk>,
+    /// The thread that is (or will be) the reader: unparked on close. During connecting it is
+    /// the thread that waits for the transport.
+    reader: Mutex<Option<Thread>>,
+}
+
+impl Shared {
+    pub(crate) fn unpark_reader(&self) {
+        if let Some(t) = lock(&self.reader).as_ref() {
+            t.unpark();
+        }
+    }
+
+    /// Register the calling thread as the one to unpark on close.
+    pub(crate) fn set_reader(&self) {
+        *lock(&self.reader) = Some(std::thread::current());
+    }
+
+    /// Stop everything that can be stopped without waiting: queue, pump, blocked I/O, reader.
+    fn stop_io(&self) {
+        self.queue.close();
+        let _ = self.input_tx.try_send(Chunk {
+            data: Bytes::new(),
+            tag: 0,
+        });
+        self.backend.wake();
+        self.unpark_reader();
+    }
+
+    /// Close request. Never blocks.
+    pub(crate) fn close(&self) {
+        self.life.begin_close();
+        self.stop_io();
+    }
+
+    /// The protocol or the writer failed: the reader will report `Failed(why)`.
+    pub(crate) fn fail(&self, why: String) {
+        self.life.break_with(why);
+        self.stop_io();
+    }
+
+    /// Queue machine-generated input behind what the user already typed. False when the input
+    /// queue is full or gone.
+    #[cfg_attr(not(feature = "telnet"), allow(dead_code))]
+    pub(crate) fn inject(&self, data: Bytes, tag: u32) -> bool {
+        self.input_tx.try_send(Chunk { data, tag }).is_ok()
+    }
+}
+
+/// The session handle shared by telnet and serial: write input, resize, close. Dropping it
+/// closes the session. Use it through [`ByteSession`](super::ByteSession) (telnet and serial
+/// sessions dereference to it).
+pub struct StreamSession {
+    input_tx: mpsc::Sender<Chunk>,
+    shared: Arc<Shared>,
+}
+
+impl StreamSession {
+    /// Queue input without waiting. False when the queue is full, the session is still
+    /// connecting, or it is closing or over.
+    pub fn try_write(&self, data: Bytes) -> bool {
+        self.shared.life.is_running() && self.input_tx.try_send(Chunk { data, tag: 0 }).is_ok()
+    }
+
+    /// Queue input, waiting for room. Must not be called from an async task.
+    pub fn write_blocking(&self, data: Bytes) -> bool {
+        self.shared.life.is_running() && self.input_tx.blocking_send(Chunk { data, tag: 0 }).is_ok()
+    }
+
+    pub async fn write(&self, data: Bytes) -> bool {
+        self.shared.life.is_running() && self.input_tx.send(Chunk { data, tag: 0 }).await.is_ok()
+    }
+
+    /// Tell the peer the terminal size changed (telnet NAWS); a no-op for serial. Accepted
+    /// while connecting (the size is used once connected).
+    pub fn resize(&self, cols: u16, rows: u16) -> io::Result<()> {
+        if !self.shared.life.is_live() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "the session is not running",
+            ));
+        }
+        self.shared.backend.resize(cols.max(1), rows.max(1))
+    }
+
+    /// Close the session. Returns at once; the final event follows on the receiver.
+    pub fn close(&self) {
+        self.shared.close();
+    }
+
+    /// Same as [`close`](Self::close); the name PTY sessions use.
+    pub fn kill(&self) {
+        self.close();
+    }
+
+    pub fn state(&self) -> SessionState {
+        self.shared.life.public_state()
+    }
+}
+
+impl Drop for StreamSession {
+    fn drop(&mut self) {
+        self.shared.close();
+    }
+}
+
+pub(crate) struct Parts {
+    pub shared: Arc<Shared>,
+    pub input_rx: mpsc::Receiver<Chunk>,
+    pub out_tx: mpsc::Sender<SessionEvent>,
+}
+
+/// Create the channels, the lifecycle (in `Connecting`) and the session handle for a transport.
+/// The first event, `StateChanged(Connecting)`, is already in the receiver.
+pub(crate) fn new_session(
+    make_backend: impl FnOnce(&Arc<WriteQueue>) -> Box<dyn Backend>,
+) -> (StreamSession, Parts, mpsc::Receiver<SessionEvent>) {
+    let (input_tx, input_rx) = mpsc::channel::<Chunk>(IN_CHANNEL);
+    let (out_tx, out_rx) = mpsc::channel(OUT_CHANNEL);
+    let _ = out_tx.try_send(SessionEvent::StateChanged(StateChange::Connecting));
+    let queue = Arc::new(WriteQueue::new());
+    let backend = make_backend(&queue);
+    let shared = Arc::new(Shared {
+        life: Lifecycle::new(),
+        queue,
+        backend,
+        input_tx: input_tx.clone(),
+        reader: Mutex::new(None),
+    });
+    (
+        StreamSession {
+            input_tx,
+            shared: shared.clone(),
+        },
+        Parts {
+            shared,
+            input_rx,
+            out_tx,
+        },
+        out_rx,
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Writer side
+// ---------------------------------------------------------------------------
+
+/// `write_all` that notices a close: timeouts and `WouldBlock` retry while the session runs.
+pub(crate) fn write_all_live(w: &mut dyn Write, mut buf: &[u8], shared: &Shared) -> io::Result<()> {
+    while !buf.is_empty() {
+        if !shared.life.is_running() {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "session closed"));
+        }
+        match w.write(buf) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "the peer stopped accepting data",
+                ));
+            }
+            Ok(n) => buf = &buf[n..],
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                ) =>
+            {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+/// Turns input chunks into wire bytes, on the writer thread.
+pub(crate) trait Encoder: Send + 'static {
+    /// Append the wire form of `chunk` to `out` (line-ending translation, IAC doubling, ...).
+    fn encode(&mut self, chunk: &Chunk, out: &mut Vec<u8>);
+    /// The wire form of `chunk` was written to the transport in full.
+    fn written(&mut self, _chunk: &Chunk) {}
+}
+
+/// Start the pump and writer threads. `w` is the transport's write half.
+pub(crate) fn spawn_writer<W, E>(
+    shared: Arc<Shared>,
+    mut input_rx: mpsc::Receiver<Chunk>,
+    mut w: W,
+    mut enc: E,
+) -> io::Result<()>
+where
+    W: Write + Send + 'static,
+    E: Encoder,
+{
+    let sp = shared.clone();
+    std::thread::Builder::new()
+        .name("stream-pump".into())
+        .spawn(move || {
+            while let Some(chunk) = input_rx.blocking_recv() {
+                if chunk.data.is_empty() {
+                    // The wake-up sentinel from `stop_io` (callers' empty writes are harmless too).
+                    if !sp.life.is_live() {
+                        break;
+                    }
+                    continue;
+                }
+                if !sp.queue.push_data(chunk) {
+                    break;
+                }
+            }
+        })?;
+    std::thread::Builder::new()
+        .name("stream-writer".into())
+        .spawn(move || {
+            let mut scratch = Vec::new();
+            loop {
+                let r = match shared.queue.next() {
+                    Next::Closed => break,
+                    Next::Ctl(v) => write_all_live(&mut w, &v, &shared),
+                    Next::Data(c) => {
+                        scratch.clear();
+                        enc.encode(&c, &mut scratch);
+                        let r = write_all_live(&mut w, &scratch, &shared);
+                        if r.is_ok() {
+                            enc.written(&c);
+                        }
+                        r
+                    }
+                };
+                if let Err(e) = r {
+                    if shared.life.is_live() {
+                        shared.fail(format!("write failed: {e}"));
+                    }
+                    break;
+                }
+                let _ = w.flush();
+            }
+        })?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Reader side
+// ---------------------------------------------------------------------------
+
+/// One read step's outcome.
+pub(crate) enum Read {
+    /// Input was consumed; output bytes may have been appended to `pending`.
+    Progress,
+    /// The timeout passed with no input.
+    Timeout,
+    /// The peer closed the stream.
+    #[cfg_attr(not(feature = "telnet"), allow(dead_code))]
+    Eof,
+}
+
+/// An event other than output data, produced by a read step. It is delivered after the data
+/// the same step produced.
+pub(crate) enum Side {
+    #[cfg_attr(not(feature = "serial"), allow(dead_code))]
+    Echo(Bytes),
+    #[cfg_attr(not(feature = "serial"), allow(dead_code))]
+    Notice(Notice),
+    State(StateChange),
+}
+
+/// The read half of a transport, as the shared reader loop needs it.
+pub(crate) trait Source: Send {
+    /// Wait up to `timeout` (`None` = until something happens) for input and append the output
+    /// it produces to `pending` and other events to `side`.
+    fn read_into(
+        &mut self,
+        pending: &mut BytesMut,
+        side: &mut Vec<Side>,
+        timeout: Option<Duration>,
+    ) -> io::Result<Read>;
+    /// The reader is stopping and the final event has not been sent: give up OS resources now
+    /// (so a consumer reacting to the final event can reopen the device).
+    fn release(&mut self) {}
+}
+
+struct ThreadWaker(Thread);
+
+impl Wake for ThreadWaker {
+    fn wake(self: Arc<Self>) {
+        self.0.unpark();
+    }
+}
+
+struct EventSink {
+    tx: mpsc::Sender<SessionEvent>,
+    shared: Arc<Shared>,
+    waker: Waker,
+}
+
+impl EventSink {
+    fn new(shared: &Arc<Shared>, tx: mpsc::Sender<SessionEvent>) -> EventSink {
+        shared.set_reader();
+        EventSink {
+            tx,
+            shared: shared.clone(),
+            waker: Waker::from(Arc::new(ThreadWaker(std::thread::current()))),
+        }
+    }
+
+    /// Send, parking (not polling) while the channel is full. Gives up when the receiver is
+    /// gone or, unless `final_event`, when the session starts closing.
+    fn send(&mut self, ev: SessionEvent, final_event: bool) -> Result<(), Stop> {
+        let ev = match self.tx.try_send(ev) {
+            Ok(()) => return Ok(()),
+            Err(mpsc::error::TrySendError::Closed(_)) => return Err(Stop::Gone),
+            Err(mpsc::error::TrySendError::Full(ev)) => ev,
+        };
+        let mut fut = Box::pin(self.tx.clone().reserve_owned());
+        loop {
+            let mut cx = Context::from_waker(&self.waker);
+            match fut.as_mut().poll(&mut cx) {
+                Poll::Ready(Ok(permit)) => {
+                    permit.send(ev);
+                    return Ok(());
+                }
+                Poll::Ready(Err(_)) => return Err(Stop::Gone),
+                Poll::Pending => {}
+            }
+            if !final_event && !self.shared.life.is_live() {
+                return Err(Stop::Closing);
+            }
+            // Unparked by capacity, by receiver drop, or by close(); the timeout is a safety net.
+            std::thread::park_timeout(Duration::from_millis(250));
+        }
+    }
+}
+
+impl FrameSink for EventSink {
+    fn send_data(&mut self, b: Bytes) -> Result<(), Stop> {
+        self.send(SessionEvent::Data(b), false)
+    }
+}
+
+/// Stop the writer and pump and unblock the transport.
+fn stop_threads(shared: &Shared) {
+    shared.queue.close();
+    let _ = shared.input_tx.try_send(Chunk {
+        data: Bytes::new(),
+        tag: 0,
+    });
+    shared.backend.wake();
+}
+
+/// The session ended before a reader existed (the connection failed, or it was closed while
+/// connecting): record the end and deliver the one final event. Runs on the calling thread.
+pub(crate) fn finish_early(
+    shared: &Arc<Shared>,
+    tx: mpsc::Sender<SessionEvent>,
+    natural: SessionEnd,
+) {
+    let mut sink = EventSink::new(shared, tx);
+    let end = shared.life.finish(natural);
+    stop_threads(shared);
+    let _ = sink.send(SessionEvent::End(end), true);
+}
+
+fn emit_side(out: &mut Out<EventSink>, side: &mut Vec<Side>) -> Result<(), Stop> {
+    out.flush(false)?;
+    for s in side.drain(..) {
+        let ev = match s {
+            Side::Echo(b) => SessionEvent::Echo(b),
+            Side::Notice(n) => SessionEvent::Notice(n),
+            Side::State(c) => SessionEvent::StateChanged(c),
+        };
+        out.sink.send(ev, false)?;
+    }
+    Ok(())
+}
+
+/// Run the reader loop on the current thread until the stream ends, then deliver the one final
+/// event. The body of a transport's reader thread. The session must be `Running`.
+pub(crate) fn run_reader(
+    shared: Arc<Shared>,
+    tx: mpsc::Sender<SessionEvent>,
+    mut source: impl Source,
+) {
+    let mut out = Out::new(EventSink::new(&shared, tx));
+    let mut side: Vec<Side> = Vec::new();
+    let mut gone = false;
+    let natural = loop {
+        if !shared.life.is_running() {
+            break SessionEnd::ClosedLocally;
+        }
+        let now = Instant::now();
+        let timeout = out.deadline.map(|d| {
+            d.saturating_duration_since(now)
+                .max(Duration::from_millis(1))
+        });
+        let before = out.pending.len();
+        let step = source.read_into(&mut out.pending, &mut side, timeout);
+        let now = Instant::now();
+        let mut stop = None;
+        let mut r = Ok(());
+        match step {
+            Ok(Read::Progress) => {
+                r = if out.pending.len() > before {
+                    out.after_read(now)
+                } else {
+                    out.on_timer(now)
+                }
+            }
+            Ok(Read::Timeout) => r = out.on_timer(now),
+            Ok(Read::Eof) => stop = Some(SessionEnd::ClosedByRemote),
+            Err(e) => stop = Some(SessionEnd::Failed(format!("read failed: {e}"))),
+        }
+        if r.is_ok() && !side.is_empty() {
+            r = emit_side(&mut out, &mut side);
+        }
+        side.clear();
+        match r {
+            Ok(()) => {}
+            Err(Stop::Gone) => {
+                gone = true;
+                break SessionEnd::ClosedLocally;
+            }
+            Err(Stop::Closing) => break SessionEnd::ClosedLocally,
+        }
+        if let Some(n) = stop {
+            break n;
+        }
+    };
+    if gone {
+        shared.life.begin_close();
+    }
+    let end = shared.life.finish(natural);
+    source.release();
+    // Output still pending is delivered only when the stream ended on its own (EOF, error):
+    // a close we asked for discards it, like the PTY.
+    if !gone && matches!(end, SessionEnd::ClosedByRemote | SessionEnd::Failed(_)) {
+        let _ = out.flush(false);
+    }
+    // Writer and pump are no longer needed; do not leave them blocked in I/O.
+    stop_threads(&shared);
+    if !gone {
+        let _ = out.sink.send(SessionEvent::End(end), true);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct NullBackend;
+    impl Backend for NullBackend {
+        fn resize(&self, _c: u16, _r: u16) -> io::Result<()> {
+            Ok(())
+        }
+        fn wake(&self) {}
+    }
+
+    struct VecWriter(Arc<Mutex<Vec<u8>>>);
+    impl Write for VecWriter {
+        fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+            lock(&self.0).extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    struct Recorder(Arc<Mutex<Vec<u32>>>);
+    impl Encoder for Recorder {
+        fn encode(&mut self, c: &Chunk, out: &mut Vec<u8>) {
+            out.extend_from_slice(&c.data);
+        }
+        fn written(&mut self, c: &Chunk) {
+            lock(&self.0).push(c.tag);
+        }
+    }
+
+    #[test]
+    fn machine_input_keeps_its_place_in_line_with_typing_and_reports_delivery() {
+        let (session, parts, _rx) = new_session(|_| Box::new(NullBackend));
+        assert!(
+            !session.try_write(Bytes::from_static(b"too early")),
+            "not connected yet"
+        );
+        assert!(parts.shared.life.connected());
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let done = Arc::new(Mutex::new(Vec::new()));
+        // Queue everything before the writer exists, so it all waits in order.
+        assert!(session.try_write(Bytes::from_static(b"typed-1|")));
+        assert!(parts.shared.inject(Bytes::from_static(b"ANSWER|"), 7));
+        assert!(session.try_write(Bytes::from_static(b"typed-2|")));
+        spawn_writer(
+            parts.shared.clone(),
+            parts.input_rx,
+            VecWriter(sent.clone()),
+            Recorder(done.clone()),
+        )
+        .unwrap();
+        let t0 = Instant::now();
+        while lock(&done).len() < 3 && t0.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            lock(&sent).as_slice(),
+            b"typed-1|ANSWER|typed-2|",
+            "the answer must not overtake earlier typing"
+        );
+        assert_eq!(*lock(&done), [0, 7, 0]);
+    }
+
+    #[test]
+    fn a_close_while_connecting_ends_as_closed_locally_and_input_stays_refused() {
+        let (session, parts, _rx) = new_session(|_| Box::new(NullBackend));
+        assert_eq!(session.state(), SessionState::Connecting);
+        session.close();
+        assert!(
+            !parts.shared.life.connected(),
+            "a closed session cannot become connected"
+        );
+        assert!(!session.try_write(Bytes::from_static(b"x")));
+        assert_eq!(
+            parts.shared.life.finish(SessionEnd::Failed("late".into())),
+            SessionEnd::ClosedLocally
+        );
+        assert!(session.resize(1, 1).is_err());
+    }
+}

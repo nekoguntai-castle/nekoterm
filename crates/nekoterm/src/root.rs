@@ -1,0 +1,2685 @@
+//! The window's root view: tab bar, sidebar, the active terminal, modal dialogs, the
+//! command palette, quick connect, toasts, and the store lifecycle.
+//!
+//! State rules:
+//! * Who owns the keyboard is derived from state (`ui::focus::FocusState::owner`) and
+//!   applied by [`Root::sync_focus`]; there are no independent "has focus" flags.
+//! * Nothing here touches the store on the UI thread: everything goes through `app::bg*`.
+//! * Settings, themes and the keymap live in gpui globals (`app::SettingsGlobal` ...) which
+//!   [`Root::apply_settings`] replaces as a unit.
+#![allow(clippy::type_complexity, clippy::too_many_arguments)]
+
+use crate::actions::{Action, Chord, Keymap};
+use crate::app::{
+    self, AppRequest, ContentArea, DialogKind, EditTarget, KeymapGlobal, Services, SettingsGlobal,
+    SettingsSection, ThemesGlobal,
+};
+use crate::appearance;
+use crate::connect::PlanDefaults;
+use crate::connect::SavedSecrets;
+use crate::connect::flow::{self, Prepared};
+use crate::palette_view::CommandPalette;
+use crate::quick_connect::{QuickConnect, QuickEvent};
+use crate::sidebar::Sidebar;
+use crate::ssh_view::{OfferResult, SshArgs, SshEvent, SshStart, SshView};
+use crate::theme::Theme;
+use crate::ui::focus::{
+    ActiveContainer, FocusState, Intent, KeyboardGate, Layer, Place, needs_move,
+};
+use crate::ui::palette::{Palette, hsla};
+use crate::ui::split::{clamp_sidebar, splitter_handle};
+use crate::ui::tabs::{TAB_BAR_HEIGHT, TabSpec, after_close, next_tab, tab_strip};
+use crate::ui::toast::{ToastHost, ToastLevel};
+use crate::view::{LocalLaunch, TermSettings, TerminalView, ViewEvent, estimate_grid_for};
+use futures::StreamExt;
+use gpui::{
+    AnyView, AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable, InteractiveElement,
+    IntoElement, ParentElement, Render, StatefulInteractiveElement, Styled, Subscription, Task,
+    Window, div, px,
+};
+use nekoterm_store::model::TerminalOverrides;
+use nekoterm_store::settings::AppSettings;
+use nekoterm_store::{Store, Theme as StoreTheme};
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+const DEFAULT_SIDEBAR_WIDTH: f32 = 260.0;
+const MIN_SIDEBAR_WIDTH: f32 = 180.0;
+
+enum Pane {
+    Local(Entity<TerminalView>),
+    Ssh(Entity<SshView>),
+}
+
+impl Pane {
+    fn title(&self, cx: &gpui::App) -> String {
+        match self {
+            Pane::Local(v) => v.read(cx).title.clone(),
+            Pane::Ssh(v) => v.read(cx).title(cx),
+        }
+    }
+    fn focus_handle(&self, cx: &gpui::App) -> FocusHandle {
+        match self {
+            Pane::Local(v) => v.focus_handle(cx),
+            Pane::Ssh(v) => v.focus_handle(cx),
+        }
+    }
+    fn element(&self) -> gpui::AnyElement {
+        match self {
+            Pane::Local(v) => v.clone().into_any_element(),
+            Pane::Ssh(v) => v.clone().into_any_element(),
+        }
+    }
+    /// Every focus handle this pane can hold (terminal, prompt fields, the connecting screen).
+    fn handles(&self, cx: &gpui::App) -> Vec<FocusHandle> {
+        match self {
+            Pane::Local(v) => vec![v.focus_handle(cx)],
+            Pane::Ssh(v) => v.read(cx).handles(cx),
+        }
+    }
+    fn has_prompt(&self, cx: &gpui::App) -> bool {
+        matches!(self, Pane::Ssh(v) if v.read(cx).has_prompt())
+    }
+    fn is_live(&self, cx: &gpui::App) -> bool {
+        match self {
+            Pane::Local(v) => v.read(cx).is_running(),
+            Pane::Ssh(v) => v
+                .read(cx)
+                .terminal_view()
+                .is_some_and(|t| t.read(cx).is_running()),
+        }
+    }
+}
+
+struct Tab {
+    id: u64,
+    pane: Pane,
+    title: String,
+    bookmark_id: Option<String>,
+    overrides: TerminalOverrides,
+    _sub: Subscription,
+}
+
+/// What to open when the window starts.
+pub enum Initial {
+    Ssh(SshArgs),
+}
+
+/// Why the store could not be opened.
+#[derive(Clone, Debug)]
+pub struct OpenFailure {
+    pub path: std::path::PathBuf,
+    pub message: String,
+    pub newer_version: bool,
+}
+
+enum Phase {
+    Opening,
+    Ready,
+    Failed(OpenFailure),
+}
+
+struct Opened {
+    store: Store,
+    settings: AppSettings,
+    themes: Vec<StoreTheme>,
+}
+
+struct ModalEntry {
+    id: u64,
+    view: AnyView,
+    focus: FocusHandle,
+    /// What had the keyboard before this dialog opened (restored when it closes, if still valid).
+    prev: Option<FocusHandle>,
+    /// Called when the vault was locked (dialogs that show secrets drop them).
+    on_lock: Option<std::rc::Rc<dyn Fn(&mut gpui::App)>>,
+    /// Called when the vault was unlocked (dialogs that list secrets reload).
+    on_unlock: Option<std::rc::Rc<dyn Fn(&mut Window, &mut gpui::App)>>,
+    _sub: Option<Subscription>,
+}
+
+/// Where a bookmark connection goes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Dest {
+    NewTab,
+    /// The active tab when it is a dead connection to the same bookmark, else a new tab.
+    ActiveIfDead,
+    /// Reconnect this tab (by id; it may have been closed meanwhile).
+    Tab(u64),
+    /// Not a connection: the "Save password" offer of this tab waits for the unlock (its own purpose
+    /// in the same queue; the bookmark id is the offer's bookmark).
+    SaveOffer(u64),
+}
+
+/// A connect that is waiting for the vault to be unlocked. Several can wait at once (one per
+/// tab); one Unlock dialog serves them all, and cancelling it drops them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PendingConnect {
+    bookmark_id: String,
+    dest: Dest,
+    /// The bookmark's title, for the Unlock dialog's "why".
+    label: String,
+}
+
+/// Queue of connects waiting for an unlock (pure logic, unit tested).
+#[derive(Default, Debug)]
+struct PendingQueue {
+    items: Vec<PendingConnect>,
+}
+
+impl PendingQueue {
+    /// Add a request unless an identical one waits already. Returns whether it was added.
+    fn push(&mut self, p: PendingConnect) -> bool {
+        if self.items.contains(&p) {
+            return false;
+        }
+        // A newer request for the same tab replaces the older one.
+        if let Dest::Tab(id) = p.dest {
+            self.items.retain(|q| q.dest != Dest::Tab(id));
+        }
+        self.items.push(p);
+        true
+    }
+    fn take_all(&mut self) -> Vec<PendingConnect> {
+        std::mem::take(&mut self.items)
+    }
+    #[cfg(test)]
+    fn clear(&mut self) {
+        self.items.clear();
+    }
+    fn drop_tab(&mut self, id: u64) {
+        self.items
+            .retain(|q| q.dest != Dest::Tab(id) && q.dest != Dest::SaveOffer(id));
+    }
+    /// The tab's save offer is gone: its wait has no purpose any more.
+    fn drop_offer(&mut self, id: u64) {
+        self.items.retain(|q| q.dest != Dest::SaveOffer(id));
+    }
+    fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+    /// What the Unlock dialog should say it is for.
+    fn purposes(&self) -> Vec<crate::secrets_ui::UnlockPurpose> {
+        use crate::secrets_ui::UnlockPurpose as P;
+        let t = |s: &str| crate::ui::display::title_text(s, "this bookmark");
+        self.items
+            .iter()
+            .map(|q| {
+                if matches!(q.dest, Dest::SaveOffer(_)) {
+                    P::Save(t(&q.label))
+                } else {
+                    P::Use(t(&q.label))
+                }
+            })
+            .collect()
+    }
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.items.len()
+    }
+}
+
+pub struct Root {
+    tabs: Vec<Tab>,
+    active: usize,
+    next_id: u64,
+    phase: Phase,
+    /// Tabs requested at start-up (command line); taken by `open_initial` once the store has opened or failed.
+    initial: Option<Vec<Initial>>,
+    fonts: Vec<String>,
+    settings: Arc<AppSettings>,
+    themes: Arc<Vec<StoreTheme>>,
+    theme_cache: HashMap<String, Arc<Theme>>,
+    preview: Option<String>,
+    palette: Palette,
+    keymap: Keymap,
+    sidebar: Entity<Sidebar>,
+    sidebar_visible: bool,
+    sidebar_width: f32,
+    split_focus: FocusHandle,
+    modals: Vec<ModalEntry>,
+    next_modal: u64,
+    /// What had focus when the next dialog was opened (taken by `push_modal`).
+    prev_for_next_modal: Option<FocusHandle>,
+    /// A one-shot focus request, consumed by `sync_focus` (the only mover of focus).
+    intent: Option<Intent>,
+    /// A post-frame focus check is scheduled.
+    focus_check_pending: bool,
+    palette_prev: Option<FocusHandle>,
+    palette_view: Option<(Entity<CommandPalette>, Subscription)>,
+    quick: Option<(Entity<QuickConnect>, Vec<Subscription>)>,
+    toasts: Entity<ToastHost>,
+    pending: PendingQueue,
+    /// The modal id of the Unlock dialog opened for `pending` (one at a time).
+    unlock_modal: Option<u64>,
+    /// The same dialog, typed, so the queue can tell it what is waiting.
+    unlock_dialog: Option<Entity<crate::secrets_ui::UnlockDialog>>,
+    /// The in-memory profile is in use: nothing is saved (a banner says so).
+    temporary: bool,
+    last_activity: Instant,
+    /// The vault was locked for this idle period (so the timer does not repeat).
+    idle_locked: bool,
+    lock_task: Option<Task<()>>,
+    _subs: Vec<Subscription>,
+    _tasks: Vec<Task<()>>,
+    _sidebar_sub: Option<Subscription>,
+}
+
+/// The idle minutes after which the vault locks (0 = never).
+fn auto_lock_minutes(settings: &AppSettings) -> u32 {
+    settings.auto_lock_minutes.min(1440)
+}
+
+fn shell_name() -> String {
+    let shell = nekoterm_core::default_shell();
+    let base = shell
+        .rsplit(['/', '\\'])
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("shell");
+    // "pwsh.exe" -> "pwsh"
+    base.strip_suffix(".exe")
+        .or_else(|| base.strip_suffix(".EXE"))
+        .unwrap_or(base)
+        .to_string()
+}
+
+/// Open the store and load what the UI needs at startup. Runs on its own thread.
+fn open_store() -> Result<Opened, OpenFailure> {
+    let dir = nekoterm_store::default_data_dir().map_err(|e| OpenFailure {
+        path: std::path::PathBuf::new(),
+        message: e.to_string(),
+        newer_version: false,
+    })?;
+    let path = dir.join(nekoterm_store::store::DB_FILE_NAME);
+    let store = Store::open_in_dir(&dir).map_err(|e| OpenFailure {
+        path: path.clone(),
+        newer_version: matches!(e, nekoterm_store::Error::SchemaTooNew { .. }),
+        message: app::describe_store_error(&e),
+    })?;
+    load_opened(store, &path)
+}
+
+/// The temporary profile: an in-memory store. Its secrets must never reach the real OS
+/// keychain, so the encrypted vault (which then lives in memory too) is forced.
+fn open_temporary() -> Result<Opened, String> {
+    let store = Store::open_in_memory().map_err(|e| e.to_string())?;
+    store
+        .update_settings(|s| {
+            s.secret_backend = nekoterm_store::settings::SecretBackendChoice::Vault
+        })
+        .map_err(|e| e.to_string())?;
+    load_opened(store, std::path::Path::new("(memory)")).map_err(|f| f.message)
+}
+
+type StoreRx = futures::channel::oneshot::Receiver<Result<Opened, OpenFailure>>;
+
+fn spawn_store_open() -> std::io::Result<StoreRx> {
+    let (tx, rx) = futures::channel::oneshot::channel();
+    std::thread::Builder::new()
+        .name("store-open".into())
+        .spawn(move || {
+            let _ = tx.send(open_store());
+        })?;
+    Ok(rx)
+}
+
+static PREFETCHED_STORE: std::sync::Mutex<Option<StoreRx>> = std::sync::Mutex::new(None);
+
+/// Start opening the store now, on its own thread, so the open runs while the window is being
+/// created and the start-up tab (which waits for the settings) is not delayed by it. Call once,
+/// early in `main`; `Root` picks the result up. If the thread cannot start, `Root` tries again.
+pub fn prefetch_store() {
+    if let (Ok(rx), Ok(mut g)) = (spawn_store_open(), PREFETCHED_STORE.lock()) {
+        *g = Some(rx);
+    }
+}
+
+fn take_prefetched_store() -> Option<StoreRx> {
+    PREFETCHED_STORE.lock().ok().and_then(|mut g| g.take())
+}
+
+fn load_opened(store: Store, path: &std::path::Path) -> Result<Opened, OpenFailure> {
+    let fail = |e: nekoterm_store::Error| OpenFailure {
+        path: path.to_path_buf(),
+        message: app::describe_store_error(&e),
+        newer_version: false,
+    };
+    let settings = store.settings().map_err(fail)?;
+    let themes = store.list_themes().map_err(fail)?;
+    Ok(Opened {
+        store,
+        settings,
+        themes,
+    })
+}
+
+impl Root {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>, initial: Vec<Initial>) -> Root {
+        let fonts = cx.text_system().all_font_names();
+        let settings = Arc::new(AppSettings::default());
+        let themes = Arc::new(nekoterm_store::theme::builtin_themes());
+        let palette = Palette::from_theme(&themes[0]);
+        cx.set_global(palette);
+        cx.set_global(SettingsGlobal(settings.clone()));
+        cx.set_global(ThemesGlobal(themes.clone()));
+        let keymap = Keymap::from_overrides(&settings.keybindings);
+        cx.set_global(KeymapGlobal(keymap.clone()));
+        cx.set_global(ActiveContainer::default());
+        KeyboardGate::set(cx, Layer::Terminal);
+        let vp = window.viewport_size();
+        cx.set_global(ContentArea(gpui::size(
+            vp.width - px(DEFAULT_SIDEBAR_WIDTH),
+            vp.height - px(TAB_BAR_HEIGHT),
+        )));
+
+        let sidebar = cx.new(|cx| Sidebar::new(window, cx));
+        let toasts = cx.new(|_| ToastHost::new(palette));
+        let mut root = Root {
+            tabs: Vec::new(),
+            active: 0,
+            next_id: 1,
+            phase: Phase::Opening,
+            initial: None,
+            fonts,
+            settings,
+            themes,
+            theme_cache: HashMap::new(),
+            preview: None,
+            palette,
+            keymap,
+            sidebar: sidebar.clone(),
+            sidebar_visible: true,
+            sidebar_width: DEFAULT_SIDEBAR_WIDTH,
+            split_focus: cx.focus_handle(),
+            modals: Vec::new(),
+            next_modal: 1,
+            prev_for_next_modal: None,
+            intent: None,
+            focus_check_pending: false,
+            palette_prev: None,
+            palette_view: None,
+            quick: None,
+            toasts,
+            pending: PendingQueue::default(),
+            unlock_modal: None,
+            unlock_dialog: None,
+            temporary: false,
+            last_activity: Instant::now(),
+            idle_locked: false,
+            lock_task: None,
+            _subs: Vec::new(),
+            _tasks: Vec::new(),
+            _sidebar_sub: None,
+        };
+        root._sidebar_sub = Some(cx.subscribe_in(
+            &sidebar,
+            window,
+            |this, _s, req: &AppRequest, window, cx| {
+                this.handle_request(req.clone(), None, window, cx)
+            },
+        ));
+        // Every tab, shown or hidden, follows the window size.
+        root._subs
+            .push(cx.observe_window_bounds(window, |this, window, cx| this.resize_all(window, cx)));
+        root._subs
+            .push(cx.observe_window_activation(window, |this, window, cx| {
+                if window.is_window_active() {
+                    this.touch(cx);
+                }
+            }));
+        // The first tab(s) are created when the store-open result arrives (`open_initial`), so they
+        // are built from the loaded settings (default shell, font, theme, ...). Until then the
+        // window shows the tab bar and the sidebar over an empty pane.
+        root.initial = Some(initial);
+        root.start_store_open(window, cx);
+        root
+    }
+
+    /// Open what the command line (or a later launch for the same profile) asked for.
+    fn open_requests(
+        &mut self,
+        initial: Vec<Initial>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        for i in initial {
+            match i {
+                Initial::Ssh(args) => match SshStart::from_args(&args) {
+                    Ok(start) => self.open_ssh(
+                        start,
+                        SavedSecrets::default(),
+                        TerminalOverrides::default(),
+                        window,
+                        cx,
+                    ),
+                    Err(e) => {
+                        eprintln!("nekoterm: {e}");
+                        self.open_quick_connect(
+                            Some((crate::ssh_view::strip_target_password(&args.target), e)),
+                            window,
+                            cx,
+                        );
+                    }
+                },
+            }
+        }
+    }
+
+    /// A second launch for this profile was handed to us (`single_instance`): raise the window
+    /// and open what that launch asked for.
+    pub fn on_handoff(
+        &mut self,
+        req: crate::single_instance::Request,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        window.activate_window();
+        let initial = req
+            .ssh
+            .into_iter()
+            .map(|s| Initial::Ssh(s.into()))
+            .collect();
+        self.open_requests(initial, window, cx);
+        self.sync_focus(window, cx);
+        cx.notify();
+    }
+
+    // ------------------------------------------------------------ store
+
+    fn start_store_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.phase = Phase::Opening;
+        // The first call uses the open that `prefetch_store` started before the window existed.
+        let mut rx = match take_prefetched_store() {
+            Some(rx) => rx,
+            None => match spawn_store_open() {
+                Ok(rx) => rx,
+                Err(e) => {
+                    let f = OpenFailure {
+                        path: std::path::PathBuf::new(),
+                        message: format!("could not start the storage thread: {e}"),
+                        newer_version: false,
+                    };
+                    self.on_store_opened(Err(f), window, cx);
+                    return;
+                }
+            },
+        };
+        // Already finished (the usual case after a prefetch): use it now, so the start-up tab is
+        // part of the very first frame. Otherwise the tab appears when the result arrives.
+        match rx.try_recv() {
+            Ok(Some(r)) => {
+                self.on_store_opened(r, window, cx);
+                return;
+            }
+            Ok(None) => {}
+            Err(_) => {
+                let f = OpenFailure {
+                    path: std::path::PathBuf::new(),
+                    message: "the storage thread stopped".into(),
+                    newer_version: false,
+                };
+                self.on_store_opened(Err(f), window, cx);
+                return;
+            }
+        }
+        self._tasks.push(cx.spawn_in(window, async move |this, cx| {
+            let r = rx.await.unwrap_or_else(|_| {
+                Err(OpenFailure {
+                    path: std::path::PathBuf::new(),
+                    message: "the storage thread stopped".into(),
+                    newer_version: false,
+                })
+            });
+            let _ = this.update_in(cx, |root, window, cx| root.on_store_opened(r, window, cx));
+        }));
+    }
+
+    fn on_store_opened(
+        &mut self,
+        r: Result<Opened, OpenFailure>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        crate::stats::trace("store-opened");
+        match r {
+            Err(f) => {
+                eprintln!(
+                    "nekoterm: storage unavailable: {} ({})",
+                    f.message,
+                    f.path.display()
+                );
+                self.phase = Phase::Failed(f);
+                cx.notify();
+            }
+            Ok(o) => {
+                let services = Services::new(o.store.clone());
+                cx.set_global(services);
+                // Settings changes (from any view, or another thread) reach the UI through this channel.
+                let (tx, mut rx) = futures::channel::mpsc::unbounded::<Vec<String>>();
+                o.store.subscribe_settings(move |c| {
+                    let _ = tx.unbounded_send(c.keys.clone());
+                });
+                self._tasks.push(cx.spawn_in(window, async move |this, cx| {
+                    while let Some(keys) = rx.next().await {
+                        // Coalesce a burst of writes into one reload.
+                        while rx.try_recv().is_ok() {}
+                        if this
+                            .update_in(cx, |root, window, cx| {
+                                root.reload_settings(keys, window, cx)
+                            })
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                }));
+                // Every lock reaches the UI the same way, whoever caused it: "Lock now", the idle timer,
+                // or another window / process that re-keyed or reset the vault (`VaultChanged`).
+                // The watch is one-shot, so it is armed again before the lock is handled; a lock
+                // between two arms is still seen, because handling clears everything that exists
+                // by then and a lease born under an older generation is dead on arrival.
+                let (ltx, mut lrx) = futures::channel::mpsc::unbounded::<bool>();
+                let store = o.store.clone();
+                self._tasks.push(cx.spawn_in(window, async move |this, cx| {
+                    let arm = |store: &nekoterm_store::Store| {
+                        let token = store.lock_token();
+                        let (tx, t2) = (ltx.clone(), token.clone());
+                        store.watch_lock(&token, move || {
+                            let _ = tx.unbounded_send(t2.lost_to_another_handle());
+                        })
+                    };
+                    let mut _watch = arm(&store);
+                    while let Some(changed) = lrx.next().await {
+                        while lrx.try_recv().is_ok() {}
+                        _watch = arm(&store);
+                        if this
+                            .update_in(cx, |root, _window, cx| {
+                                root.on_vault_locked_by_store(changed, cx)
+                            })
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                }));
+                self.phase = Phase::Ready;
+                self.apply_settings(Arc::new(o.settings), Arc::new(o.themes), window, cx);
+                self.sidebar.update(cx, |s, cx| s.reload(cx));
+            }
+        }
+        self.open_initial(window, cx);
+    }
+
+    /// Create the start-up tab(s): one per command-line request, or one local shell. Runs once,
+    /// after the store result (settings loaded, or defaults if it failed) is in place.
+    fn open_initial(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(initial) = self.initial.take() else {
+            return;
+        };
+        self.open_requests(initial, window, cx);
+        if self.tabs.is_empty() {
+            self.new_local_tab(window, cx);
+        }
+    }
+
+    fn reload_settings(&mut self, _keys: Vec<String>, window: &mut Window, cx: &mut Context<Self>) {
+        app::bg_in(
+            window,
+            cx,
+            {
+                let svc = app::services(cx);
+                move || {
+                    svc.and_then(|s| {
+                        Some((s.store().settings().ok()?, s.store().list_themes().ok()?))
+                    })
+                }
+            },
+            |root: &mut Root, r, window, cx| {
+                if let Some((s, t)) = r {
+                    root.apply_settings(Arc::new(s), Arc::new(t), window, cx);
+                }
+            },
+        );
+    }
+
+    /// Replace settings, themes, keymap and palette as a unit and push them to every view.
+    fn apply_settings(
+        &mut self,
+        settings: Arc<AppSettings>,
+        themes: Arc<Vec<StoreTheme>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let old = self.settings.clone();
+        if settings.keybindings != old.keybindings
+            || !matches!(self.phase, Phase::Opening)
+                && self.keymap.overrides() != settings.keybindings
+        {
+            self.keymap = Keymap::from_overrides(&settings.keybindings);
+            cx.set_global(KeymapGlobal(self.keymap.clone()));
+        }
+        // A previewed theme that has just been saved is no longer a preview.
+        if self.preview.as_deref() == Some(settings.theme_id.as_str()) {
+            self.preview = None;
+        }
+        self.settings = settings.clone();
+        self.themes = themes.clone();
+        self.theme_cache.clear();
+        cx.set_global(SettingsGlobal(settings.clone()));
+        cx.set_global(ThemesGlobal(themes));
+        if let Some(w) = app::extra_f64(&settings, app::ui_keys::SIDEBAR_WIDTH) {
+            self.sidebar_width = w as f32;
+        }
+        if let Some(v) = app::extra_bool(&settings, app::ui_keys::SIDEBAR_VISIBLE) {
+            self.sidebar_visible = v;
+        }
+        self.refresh_palette(cx);
+        self.apply_to_tabs(window, cx);
+        self.schedule_auto_lock(cx);
+        cx.notify();
+    }
+
+    fn refresh_palette(&mut self, cx: &mut Context<Self>) {
+        let id =
+            appearance::theme_id_for(&self.settings.theme_id, None, self.preview.as_deref(), true)
+                .to_string();
+        let t = appearance::find_theme(&self.themes, &id);
+        self.palette = Palette::from_theme(t);
+        cx.set_global(self.palette);
+    }
+
+    fn renderer_theme(&mut self, id: &str) -> Arc<Theme> {
+        if let Some(t) = self.theme_cache.get(id) {
+            return t.clone();
+        }
+        let t = Arc::new(Theme::from_store(appearance::find_theme(&self.themes, id)));
+        self.theme_cache.insert(id.to_string(), t.clone());
+        t
+    }
+
+    fn tab_look(&mut self, i: usize) -> (TermSettings, Arc<Theme>) {
+        let ov = self.tabs[i].overrides.clone();
+        let s = appearance::term_settings(&self.settings, &ov, &self.fonts);
+        let id = appearance::theme_id_for(
+            &self.settings.theme_id,
+            ov.theme_id.as_deref(),
+            self.preview.as_deref(),
+            i == self.active,
+        )
+        .to_string();
+        (s, self.renderer_theme(&id))
+    }
+
+    fn apply_to_tabs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        for i in 0..self.tabs.len() {
+            let (s, t) = self.tab_look(i);
+            match &self.tabs[i].pane {
+                Pane::Local(v) => v.update(cx, |v, cx| v.apply(&s, t, window, cx)),
+                Pane::Ssh(v) => v.update(cx, |v, cx| v.apply(&s, t, window, cx)),
+            }
+        }
+    }
+
+    fn save_extra(&self, key: &'static str, value: serde_json::Value, cx: &mut Context<Self>) {
+        app::with_store(
+            cx,
+            move |s| s.store().set_setting_raw(key, value).ok(),
+            |_, _, _| {},
+        );
+    }
+
+    // ------------------------------------------------------------ tabs
+
+    /// The terminal view of the active tab (for the self-test); an SSH tab has one once connected.
+    pub fn active_view(&self, cx: &gpui::App) -> Option<Entity<TerminalView>> {
+        match &self.tabs.get(self.active)?.pane {
+            Pane::Local(v) => Some(v.clone()),
+            Pane::Ssh(v) => v.read(cx).terminal_view(),
+        }
+    }
+
+    fn content_size(&self, window: &Window) -> gpui::Size<gpui::Pixels> {
+        let vp = window.viewport_size();
+        let side = if self.sidebar_visible {
+            self.sidebar_width + 5.0
+        } else {
+            0.0
+        };
+        gpui::size(
+            (vp.width - px(side)).max(px(1.0)),
+            (vp.height - px(TAB_BAR_HEIGHT)).max(px(1.0)),
+        )
+    }
+
+    fn push_tab(
+        &mut self,
+        pane: Pane,
+        title: String,
+        bookmark_id: Option<String>,
+        overrides: TerminalOverrides,
+        sub: Subscription,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> u64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.tabs.push(Tab {
+            id,
+            pane,
+            title,
+            bookmark_id,
+            overrides,
+            _sub: sub,
+        });
+        self.select(self.tabs.len() - 1, window, cx);
+        id
+    }
+
+    fn new_local_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.new_local_with(None, None, TerminalOverrides::default(), window, cx);
+    }
+
+    fn new_local_with(
+        &mut self,
+        local: Option<(nekoterm_store::model::LocalSession, String)>,
+        bookmark_id: Option<String>,
+        ov: TerminalOverrides,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let id = self.next_id;
+        let title = local
+            .as_ref()
+            .map(|(_, t)| t.clone())
+            .unwrap_or_else(shell_name);
+        let settings = appearance::term_settings(&self.settings, &ov, &self.fonts);
+        let tid =
+            appearance::theme_id_for(&self.settings.theme_id, ov.theme_id.as_deref(), None, true)
+                .to_string();
+        let theme = self.renderer_theme(&tid);
+        let (cols, rows) = estimate_grid_for(
+            window,
+            &settings.font,
+            settings.font_size,
+            self.content_size(window),
+        );
+        let app_settings = self.settings.clone();
+        let ls = local.as_ref().map(|(l, _)| l.clone());
+        let post = ls.as_ref().and_then(flow::local_post_input);
+        let launch = LocalLaunch {
+            spec: Arc::new(move |c, r| flow::local_spawn_spec(ls.as_ref(), &app_settings, c, r)),
+            post_input: post,
+        };
+        let t = title.clone();
+        let view =
+            cx.new(|cx| TerminalView::new_launch(settings, theme, t, launch, cols, rows, cx));
+        let sub = cx.subscribe_in(&view, window, move |this, _v, ev, window, cx| match ev {
+            ViewEvent::TitleChanged => this.refresh_titles(window, cx),
+            // A clean exit (status 0) or a close we asked for closes the tab; anything else
+            // (a shell that failed to start, a crash, a signal) keeps it with a status line.
+            ViewEvent::Ended(end) if end.is_clean() => this.close_tab_by_id(id, window, cx),
+            ViewEvent::Ended(_) => {}
+        });
+        self.push_tab(Pane::Local(view), title, bookmark_id, ov, sub, window, cx);
+    }
+
+    fn open_ssh(
+        &mut self,
+        start: SshStart,
+        saved: SavedSecrets,
+        ov: TerminalOverrides,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let id = self.next_id;
+        let settings = appearance::term_settings(&self.settings, &ov, &self.fonts);
+        let tid =
+            appearance::theme_id_for(&self.settings.theme_id, ov.theme_id.as_deref(), None, true)
+                .to_string();
+        let theme = self.renderer_theme(&tid);
+        let label = start.label.clone();
+        let bookmark_id = start.bookmark_id.clone();
+        let target = format!(
+            "{}@{}:{}",
+            start.opts.target.user, start.opts.target.host, start.opts.target.port
+        );
+        let title_for_history = label.clone();
+        let view = cx.new(|cx| SshView::new(start, saved, settings, theme, window, cx));
+        let sub = cx.subscribe_in(&view, window, move |this, v, ev, window, cx| match ev {
+            SshEvent::TitleChanged => this.refresh_titles(window, cx),
+            SshEvent::Close => this.close_tab_by_id(id, window, cx),
+            SshEvent::Established => {
+                if let Some(b) = v.read(cx).bookmark_id().map(str::to_string) {
+                    let (t, tgt) = (title_for_history.clone(), target.clone());
+                    app::with_store(
+                        cx,
+                        move |s| {
+                            let _ = s.store().touch_bookmark(&b);
+                            let _ = s.store().record_connection(Some(&b), &t, "ssh", &tgt);
+                        },
+                        |root, _, cx| {
+                            // The Recent group lists what was used last: refresh it now, not at the next reload.
+                            root.sidebar.update(cx, |s, cx| s.reload(cx));
+                        },
+                    );
+                }
+            }
+            SshEvent::SavePassword { secret, dest } => this.save_password(
+                id,
+                v.read(cx).bookmark_id().map(str::to_string),
+                dest.clone(),
+                secret.clone(),
+                window,
+                cx,
+            ),
+            SshEvent::Notice(n) => this.toast(ToastLevel::Warning, n.clone(), cx),
+            SshEvent::WantsFocus => this.pane_wants_focus(id, window, cx),
+            SshEvent::ReconnectRequested => this.connect_tab_again(id, window, cx),
+            SshEvent::ClaimKeyboard => {
+                if this.tabs.get(this.active).is_some_and(|t| t.id == id) {
+                    this.intent = Some(Intent::ActivePane);
+                    this.sync_focus(window, cx);
+                }
+            }
+            SshEvent::OfferGone => {
+                this.pending.drop_offer(id);
+                this.sync_unlock_dialog(window, cx);
+            }
+        });
+        self.push_tab(Pane::Ssh(view), label, bookmark_id, ov, sub, window, cx);
+    }
+
+    /// The user pressed "Save password" in a tab's notice bar. The tab keeps the offer until this
+    /// reports an outcome (`SshView::offer_result`); the secret moves into the background closure
+    /// and is dropped (zeroised) there. The store checks that the bookmark still points where the
+    /// login went (invariant 2, `nekoterm_store::binding`). A locked or missing vault queues the
+    /// save behind the unlock dialog instead of losing the password.
+    fn save_password(
+        &mut self,
+        tab_id: u64,
+        bookmark_id: Option<String>,
+        dest: nekoterm_store::Destination,
+        secret: nekoterm_core::ssh::Secret,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(id) = bookmark_id else { return };
+        let Some(svc) = app::services(cx) else { return };
+        let bm = id.clone();
+        app::bg_in(
+            window,
+            cx,
+            move || -> Result<(), nekoterm_store::Error> {
+                let ss = svc.secret_store()?;
+                svc.store().save_secret(
+                    &*ss,
+                    &nekoterm_store::SecretKey::password(&id),
+                    &nekoterm_store::SecretString::new(secret.expose()),
+                    Some(&dest),
+                )
+            },
+            move |root: &mut Root, r, window, cx| {
+                // The offer may be gone by now (the vault locked while the save ran, the user
+                // pressed "Not now", the tab closed): then there is nothing to wait for an unlock
+                // for, and no Unlock dialog is opened on its behalf.
+                let offer_alive = root.tabs.iter().any(|t| {
+                    t.id == tab_id && matches!(&t.pane, Pane::Ssh(v) if v.read(cx).has_offer())
+                });
+                let outcome = match r {
+                    Ok(()) => {
+                        root.toast(ToastLevel::Success, "Password saved.".into(), cx);
+                        OfferResult::Saved
+                    }
+                    Err(nekoterm_store::Error::DestinationChanged { was, now }) => {
+                        root.toast(ToastLevel::Warning, format!("The password was not saved. It was typed for {was}, and this bookmark no longer connects there (it now goes to {now}). A password is only saved for the host it was typed for."), cx);
+                        OfferResult::Moved
+                    }
+                    Err(
+                        nekoterm_store::Error::VaultLocked
+                        | nekoterm_store::Error::VaultNotInitialised
+                        | nekoterm_store::Error::VaultChanged,
+                    ) if !offer_alive => OfferResult::UnlockCancelled,
+                    Err(
+                        nekoterm_store::Error::VaultLocked
+                        | nekoterm_store::Error::VaultNotInitialised
+                        | nekoterm_store::Error::VaultChanged,
+                    ) => {
+                        let label = root
+                            .tabs
+                            .iter()
+                            .find(|t| t.id == tab_id)
+                            .map(|t| t.title.clone())
+                            .unwrap_or_default();
+                        root.pending.push(PendingConnect {
+                            bookmark_id: bm,
+                            dest: Dest::SaveOffer(tab_id),
+                            label,
+                        });
+                        // The offer waits only if the dialog is really open; if it could not be
+                        // opened the queue was dropped and the offer is a plain offer again.
+                        let opened = root.open_unlock(String::new(), window, cx);
+                        root.sync_focus(window, cx);
+                        if opened {
+                            OfferResult::WaitingForUnlock
+                        } else {
+                            OfferResult::UnlockCancelled
+                        }
+                    }
+                    Err(e) => {
+                        let m = app::describe_store_error(&e);
+                        root.toast(
+                            ToastLevel::Error,
+                            format!("Could not save the password: {m}"),
+                            cx,
+                        );
+                        OfferResult::Failed
+                    }
+                };
+                root.tell_offer(tab_id, outcome, cx);
+            },
+        );
+    }
+
+    fn tell_offer(&mut self, tab_id: u64, r: OfferResult, cx: &mut Context<Self>) {
+        if let Some(Tab {
+            pane: Pane::Ssh(v), ..
+        }) = self.tabs.iter().find(|t| t.id == tab_id)
+        {
+            let v = v.clone();
+            v.update(cx, |v, cx| v.offer_result(r, cx));
+        }
+    }
+
+    /// A bookmark was edited, imported over or deleted: an open "Save password" offer whose
+    /// bookmark no longer points where the login went is withdrawn.
+    fn revalidate_offers(&mut self, cx: &mut Context<Self>) {
+        let offers: Vec<(u64, String, nekoterm_store::Destination)> = self
+            .tabs
+            .iter()
+            .filter_map(|t| match &t.pane {
+                Pane::Ssh(v) => v.read(cx).offer_target().map(|(b, d)| (t.id, b, d)),
+                Pane::Local(_) => None,
+            })
+            .collect();
+        if offers.is_empty() {
+            return;
+        }
+        app::with_store(
+            cx,
+            move |s| {
+                offers
+                    .into_iter()
+                    .filter(|(_, b, d)| {
+                        s.store()
+                            .bookmark_destination(b)
+                            .map(|now| now != *d)
+                            .unwrap_or(true)
+                    })
+                    .map(|(t, _, _)| t)
+                    .collect::<Vec<u64>>()
+            },
+            |root: &mut Root, moved, cx| {
+                for t in moved.unwrap_or_default() {
+                    root.tell_offer(t, OfferResult::Moved, cx);
+                }
+            },
+        );
+    }
+
+    /// A tab asks for the keyboard (a prompt appeared, it connected, ...). Granted only to the
+    /// active tab, and then only by `sync_focus` and only if nothing above the tab owns the
+    /// keyboard. A background tab just gets its attention marker (derived at render time).
+    fn pane_wants_focus(&mut self, tab_id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        // A tab that merely asks (a prompt arrived, the login finished) does not take the keyboard
+        // from a layer the user is typing in (ui/focus.rs rule 5).
+        let user_elsewhere = matches!(
+            self.focus_state(window, cx).owner(),
+            Layer::Sidebar | Layer::QuickConnect
+        );
+        if !user_elsewhere && self.tabs.get(self.active).is_some_and(|t| t.id == tab_id) {
+            self.intent = Some(Intent::ActivePane);
+        }
+        self.sync_focus(window, cx);
+        cx.notify();
+    }
+
+    /// Connect a tab again. A bookmark tab loads its secrets afresh (and asks for an unlock if
+    /// the vault is locked); a quick-connect tab has none.
+    fn connect_tab_again(&mut self, tab_id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(t) = self.tabs.iter().find(|t| t.id == tab_id) else {
+            return;
+        };
+        let Pane::Ssh(v) = &t.pane else { return };
+        match t.bookmark_id.clone() {
+            Some(b) => self.connect_bookmark(b, Dest::Tab(tab_id), window, cx),
+            None => {
+                let v = v.clone();
+                v.update(cx, |v, cx| {
+                    v.restart_same(SavedSecrets::default(), window, cx)
+                });
+            }
+        }
+    }
+
+    fn toast(&mut self, level: ToastLevel, text: String, cx: &mut Context<Self>) {
+        // Toasts carry text from servers, files and errors: one line, no control or bidi characters, capped.
+        let text = crate::ui::display::message_text(&text);
+        self.toasts.update(cx, |t, cx| {
+            t.push(level, text, cx);
+        });
+    }
+
+    fn resize_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let content = self.content_size(window);
+        cx.set_global(ContentArea(content));
+        for t in &self.tabs {
+            let view = match &t.pane {
+                Pane::Local(v) => Some(v.clone()),
+                Pane::Ssh(v) => v.read(cx).terminal_view(),
+            };
+            if let Some(v) = view {
+                v.update(cx, |v, _| v.set_viewport(content, window));
+            }
+        }
+    }
+
+    fn refresh_titles(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        for t in &mut self.tabs {
+            // A title can come from the server (OSC) or an imported file: sanitise at the boundary.
+            t.title = crate::ui::display::title_text(&t.pane.title(cx), "tab");
+        }
+        if let Some(t) = self.tabs.get(self.active) {
+            window.set_window_title(&format!("{} - NekoTerm", t.title));
+        }
+        self.sync_focus(window, cx);
+        cx.notify();
+    }
+
+    fn select(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if idx >= self.tabs.len() {
+            return;
+        }
+        let was = self.active;
+        self.active = idx;
+        if was != idx && self.preview.is_some() {
+            // A theme preview belongs to the tab it was shown on.
+            self.preview = None;
+            self.refresh_palette(cx);
+        }
+        self.apply_to_tabs(window, cx);
+        // Ask for the new tab's keyboard handle; `sync_focus` (inside refresh_titles) grants
+        // it only if no dialog, palette, menu or prompt owns the keyboard.
+        self.intent = Some(Intent::ActivePane);
+        self.refresh_titles(window, cx);
+    }
+
+    fn close_tab_by_id(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(i) = self.tabs.iter().position(|t| t.id == id) {
+            self.close_tab(i, window, cx);
+        }
+    }
+
+    fn request_close_tab(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(t) = self.tabs.get(idx) else { return };
+        if self.settings.confirm_on_close && t.pane.is_live(cx) {
+            let id = t.id;
+            let this = cx.entity();
+            let spec = app::ConfirmSpec {
+                title: "Close this tab?".into(),
+                message: format!(
+                    "\"{}\" still has a running session. Closing the tab ends it.",
+                    t.title
+                ),
+                confirm_label: "Close tab".into(),
+                danger: true,
+                then: std::rc::Rc::new(move |window, cx| {
+                    this.update(cx, |r, cx| r.close_tab_by_id(id, window, cx))
+                }),
+            };
+            self.open_dialog(DialogKind::Confirm(spec), window, cx);
+        } else {
+            self.close_tab(idx, window, cx);
+        }
+    }
+
+    /// Quit the application. With sessions still running and "confirm on close" on, ask first,
+    /// the way closing one tab does.
+    fn request_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let live = self.tabs.iter().filter(|t| t.pane.is_live(cx)).count();
+        if self.settings.confirm_on_close && live > 0 {
+            let spec = app::ConfirmSpec {
+                title: "Quit NekoTerm?".into(),
+                message: if live == 1 {
+                    "One tab still has a running session. Quitting ends it.".into()
+                } else {
+                    format!("{live} tabs still have running sessions. Quitting ends them.")
+                },
+                confirm_label: "Quit".into(),
+                danger: true,
+                then: std::rc::Rc::new(|_window, cx| cx.quit()),
+            };
+            self.open_dialog(DialogKind::Confirm(spec), window, cx);
+        } else {
+            cx.quit();
+        }
+    }
+
+    fn close_tab(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if idx >= self.tabs.len() {
+            return;
+        }
+        // Dropping the tab drops its view and terminal, which closes the session.
+        let closed = self.tabs.remove(idx);
+        self.pending.drop_tab(closed.id);
+        drop(closed);
+        self.sync_unlock_dialog(window, cx);
+        if self.tabs.is_empty() {
+            cx.quit();
+            return;
+        }
+        self.active = after_close(self.active, idx, self.tabs.len());
+        self.select(self.active, window, cx);
+    }
+
+    fn cycle(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
+        let n = self.tabs.len();
+        if n > 1 {
+            let next = next_tab(self.active, n, delta);
+            self.select(next, window, cx);
+        }
+    }
+
+    // ------------------------------------------------------------ focus
+    //
+    // See `ui/focus.rs` for the invariant. `sync_focus` is the only function that moves focus
+    // between layers and tabs; everything else sets state (or an `Intent`) and calls it.
+
+    fn focus_state(&self, window: &Window, cx: &gpui::App) -> FocusState {
+        FocusState {
+            menu_open: self.sidebar.read(cx).menu_open(),
+            palette_open: self.palette_view.is_some(),
+            modals: self.modals.iter().map(|m| m.id).collect(),
+            ssh_prompt_in_active_tab: self
+                .tabs
+                .get(self.active)
+                .is_some_and(|t| t.pane.has_prompt(cx)),
+            quick_connect_open: self.quick.is_some(),
+            sidebar_active: self.sidebar.read(cx).has_focus(window, cx),
+            sidebar_visible: self.sidebar_visible,
+        }
+    }
+
+    /// The handle `owner` should have focused (None: nothing to move, e.g. a context menu).
+    fn focus_target(&self, owner: Layer, cx: &gpui::App) -> Option<FocusHandle> {
+        match owner {
+            Layer::Menu => None,
+            Layer::Palette => self
+                .palette_view
+                .as_ref()
+                .map(|(p, _)| p.read(cx).focus_handle(cx)),
+            Layer::Modal(id) => self
+                .modals
+                .iter()
+                .find(|m| m.id == id)
+                .map(|m| m.focus.clone()),
+            Layer::SshPrompt | Layer::Terminal => {
+                self.tabs.get(self.active).map(|t| t.pane.focus_handle(cx))
+            }
+            Layer::QuickConnect => self
+                .quick
+                .as_ref()
+                .map(|(q, _)| q.read(cx).focus_handle(cx)),
+            Layer::Sidebar => Some(self.sidebar.read(cx).focus_handle(cx)),
+        }
+    }
+
+    /// Where gpui's focus is, relative to `owner`.
+    fn focus_place(&self, owner: Layer, window: &Window, cx: &gpui::App) -> Place {
+        let Some(cur) = window.focused(cx) else {
+            return Place::Nothing;
+        };
+        let inside = |h: &FocusHandle| h.contains_focused(window, cx);
+        let active_handles = self
+            .tabs
+            .get(self.active)
+            .map(|t| t.pane.handles(cx))
+            .unwrap_or_default();
+        let sidebar_has = self.sidebar.read(cx).has_focus(window, cx);
+        let quick_inside = self
+            .quick
+            .as_ref()
+            .is_some_and(|(q, _)| inside(&q.read(cx).focus_handle(cx)));
+        let palette_inside = self
+            .palette_view
+            .as_ref()
+            .is_some_and(|(p, _)| inside(&p.read(cx).focus_handle(cx)));
+        let owner_has = match owner {
+            Layer::Menu => true,
+            Layer::Palette => palette_inside,
+            Layer::Modal(id) => self
+                .modals
+                .iter()
+                .find(|m| m.id == id)
+                .is_some_and(|m| inside(&m.focus)),
+            Layer::SshPrompt => active_handles.contains(&cur),
+            Layer::Terminal => active_handles.contains(&cur) || cur == self.split_focus,
+            Layer::QuickConnect => quick_inside,
+            Layer::Sidebar => sidebar_has,
+        };
+        if owner_has {
+            return Place::Owner;
+        }
+        let in_background_tab = self
+            .tabs
+            .iter()
+            .enumerate()
+            .any(|(i, t)| i != self.active && t.pane.handles(cx).contains(&cur));
+        let active_pane_not_owner =
+            !matches!(owner, Layer::Terminal | Layer::SshPrompt) && active_handles.contains(&cur);
+        let other = in_background_tab
+            || active_pane_not_owner
+            || (owner != Layer::Sidebar && sidebar_has)
+            || (owner != Layer::QuickConnect && quick_inside)
+            || (owner != Layer::Palette && palette_inside)
+            || self.modals.iter().any(|m| inside(&m.focus));
+        if other { Place::Other } else { Place::Unknown }
+    }
+
+    /// The single place that moves gpui focus between layers and tabs.
+    fn apply_focus(&mut self, window: &mut Window, h: &FocusHandle) {
+        window.focus(h);
+    }
+
+    /// Move gpui focus to whoever owns the keyboard, if it is not there already.
+    fn sync_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sync_focus_with(false, window, cx);
+    }
+
+    /// `settled`: a frame has been drawn since the last state change, so a focused handle that
+    /// is still outside the owner really is stray (see [`needs_move`]).
+    fn sync_focus_with(&mut self, settled: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let owner = self.focus_state(window, cx).owner();
+        KeyboardGate::set(cx, owner);
+        let container = match owner {
+            Layer::Palette | Layer::Modal(_) => self.focus_target(owner, cx),
+            _ => None,
+        };
+        cx.set_global(ActiveContainer(container));
+        if let Some(intent) = self.intent.take()
+            && self.apply_intent(intent, owner, window, cx)
+        {
+            return;
+        }
+        let Some(target) = self.focus_target(owner, cx) else {
+            return;
+        };
+        let place = self.focus_place(owner, window, cx);
+        if needs_move(place, settled) {
+            self.apply_focus(window, &target);
+        }
+    }
+
+    /// Carry out a one-shot request if the current owner allows it. True when focus was moved.
+    fn apply_intent(
+        &mut self,
+        intent: Intent,
+        owner: Layer,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let target = match intent {
+            Intent::ActivePane
+                if matches!(owner, Layer::Terminal | Layer::SshPrompt | Layer::Sidebar) =>
+            {
+                self.tabs.get(self.active).map(|t| t.pane.focus_handle(cx))
+            }
+            Intent::Sidebar if matches!(owner, Layer::Terminal | Layer::Sidebar) => {
+                Some(self.sidebar.read(cx).focus_handle(cx))
+            }
+            Intent::Restore(h) => {
+                let valid = match owner {
+                    Layer::Terminal | Layer::SshPrompt => {
+                        self.tabs
+                            .get(self.active)
+                            .is_some_and(|t| t.pane.handles(cx).contains(&h))
+                            || h == self.sidebar.read(cx).focus_handle(cx)
+                    }
+                    Layer::Modal(_) | Layer::Palette => self
+                        .focus_target(owner, cx)
+                        .is_some_and(|c| c.contains(&h, window)),
+                    Layer::QuickConnect => self.focus_target(owner, cx).is_some_and(|c| c == h),
+                    Layer::Sidebar | Layer::Menu => false,
+                };
+                valid.then_some(h)
+            }
+            _ => None,
+        };
+        match target {
+            Some(h) => {
+                self.apply_focus(window, &h);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Cheap check used by `render`: is the focus somewhere the owner does not accept?
+    fn focus_needs_attention(&self, window: &Window, cx: &gpui::App) -> bool {
+        let owner = self.focus_state(window, cx).owner();
+        self.focus_target(owner, cx).is_some()
+            && self.focus_place(owner, window, cx) != Place::Owner
+    }
+
+    /// The user did something (key, click, scroll, mouse move, window activation).
+    fn touch(&mut self, _cx: &mut Context<Self>) {
+        self.last_activity = Instant::now();
+        self.idle_locked = false;
+    }
+
+    // -------------------------------------------------------- vault lock
+
+    /// Everything that held decrypted secrets lets go (the vault was locked): offers in tabs and
+    /// the secrets held by open dialogs. Queued connects stay: they wait for the unlock.
+    fn on_vault_locked(&mut self, cx: &mut Context<Self>) {
+        for t in &self.tabs {
+            if let Pane::Ssh(v) = &t.pane {
+                v.update(cx, |v, cx| v.clear_secrets(cx));
+            }
+        }
+        let fs: Vec<_> = self
+            .modals
+            .iter()
+            .filter_map(|m| m.on_lock.clone())
+            .collect();
+        for f in fs {
+            f(cx);
+        }
+    }
+
+    /// The store reports that the vault locked. `changed`: another window or process re-keyed or
+    /// reset it, which is the one lock the user did not ask for and must be told about.
+    fn on_vault_locked_by_store(&mut self, changed: bool, cx: &mut Context<Self>) {
+        self.on_vault_locked(cx);
+        if changed {
+            self.toast(
+                ToastLevel::Warning,
+                "The password vault was locked: another NekoTerm window or process changed or reset it. Unlock it again with the current master password.".into(),
+                cx,
+            );
+        }
+    }
+
+    /// Lock the vault now. `idle`: the lock timer is asking. A toast appears only when something
+    /// was actually unlocked (a keychain backend or an already locked vault says nothing).
+    fn lock_vault(&mut self, idle: bool, cx: &mut Context<Self>) {
+        app::with_store(
+            cx,
+            |s| {
+                let v = s.store().vault();
+                let was = v.is_unlocked();
+                v.lock();
+                was
+            },
+            move |root: &mut Root, r, cx| {
+                if r == Some(true) {
+                    root.on_vault_locked(cx);
+                    let m = if idle {
+                        "The password vault was locked after being idle."
+                    } else {
+                        "The password vault is locked."
+                    };
+                    root.toast(ToastLevel::Info, m.into(), cx);
+                } else if !idle && r.is_some() {
+                    root.toast(
+                        ToastLevel::Info,
+                        "Nothing to lock: the password vault is not unlocked.".into(),
+                        cx,
+                    );
+                }
+            },
+        );
+    }
+
+    // -------------------------------------------------------- auto-lock
+
+    fn schedule_auto_lock(&mut self, cx: &mut Context<Self>) {
+        let minutes = auto_lock_minutes(&self.settings);
+        self.lock_task = None;
+        if minutes == 0 || !matches!(self.phase, Phase::Ready) {
+            return;
+        }
+        let limit = Duration::from_secs(u64::from(minutes) * 60);
+        self.lock_task = Some(cx.spawn(async move |this, cx| {
+            loop {
+                let Ok((idle, locked)) =
+                    this.update(cx, |r, _| (r.last_activity.elapsed(), r.idle_locked))
+                else {
+                    return;
+                };
+                if locked {
+                    // Already locked for this idle period: wait for the user to do something.
+                    cx.background_executor().timer(Duration::from_secs(5)).await;
+                } else if crate::secrets_ui::auto_lock_due(
+                    Instant::now() - idle,
+                    Instant::now(),
+                    minutes,
+                ) {
+                    let done = this.update(cx, |r, cx| {
+                        r.lock_vault(true, cx);
+                        r.idle_locked = true;
+                    });
+                    if done.is_err() {
+                        return;
+                    }
+                } else {
+                    cx.background_executor()
+                        .timer(limit - idle + Duration::from_millis(50))
+                        .await;
+                }
+            }
+        }));
+    }
+
+    // -------------------------------------------------------- requests
+
+    /// `source`: the modal that sent the request (None: the sidebar, the palette, the quick bar).
+    fn handle_request(
+        &mut self,
+        req: AppRequest,
+        source: Option<u64>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match req {
+            AppRequest::CloseDialog => {
+                // Dialogs close themselves; the sidebar's custom dialogs ask on their behalf.
+                if self.palette_view.is_some() {
+                    self.close_palette(window, cx);
+                } else if let Some(id) = self.modals.last().map(|m| m.id) {
+                    self.remove_modal(id, window, cx);
+                }
+            }
+            AppRequest::CloseDialogOf(eid) => {
+                if let Some(id) = self
+                    .modals
+                    .iter()
+                    .find(|m| m.view.entity_id() == eid)
+                    .map(|m| m.id)
+                {
+                    self.remove_modal(id, window, cx);
+                }
+            }
+            AppRequest::Open(k) => self.open_dialog(k, window, cx),
+            AppRequest::Connect {
+                bookmark_id,
+                new_tab,
+            } => self.connect_bookmark(
+                bookmark_id,
+                if new_tab {
+                    Dest::NewTab
+                } else {
+                    Dest::ActiveIfDead
+                },
+                window,
+                cx,
+            ),
+            AppRequest::Toast(l, t) => self.toast(l, t, cx),
+            AppRequest::BookmarksChanged => {
+                self.sidebar.update(cx, |s, cx| s.reload(cx));
+                self.revalidate_offers(cx);
+            }
+            AppRequest::ThemesChanged => self.reload_settings(Vec::new(), window, cx),
+            AppRequest::ThemePreview(id) => self.set_preview(id, window, cx),
+            AppRequest::Run(a) => self.run_action(a, window, cx),
+            AppRequest::VaultUnlocked => {
+                let fs: Vec<_> = self
+                    .modals
+                    .iter()
+                    .filter_map(|m| m.on_unlock.clone())
+                    .collect();
+                for f in fs {
+                    window.defer(cx, move |w, cx| f(w, cx));
+                }
+                // Queued connects start only when the Unlock dialog opened *for them* succeeded;
+                // an unlock done for another purpose (Settings, the secrets manager) starts nothing.
+                if source.is_some() && source == self.unlock_modal {
+                    self.start_pending(window, cx);
+                }
+            }
+            AppRequest::VaultLocked => self.on_vault_locked(cx),
+            AppRequest::SaveQuickAsBookmark(text) => self.save_quick_as_bookmark(text, window, cx),
+        }
+        self.sync_focus(window, cx);
+        cx.notify();
+    }
+
+    /// Show a theme without saving it (`None`: back to the saved one).
+    fn set_preview(&mut self, id: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+        if self.preview == id {
+            return;
+        }
+        self.preview = id;
+        self.refresh_palette(cx);
+        self.apply_to_tabs(window, cx);
+    }
+
+    /// Take a dialog off the stack. Hands the keyboard back to what had it before the dialog
+    /// opened (if that still belongs to the new owner), drops a theme preview when the last
+    /// dialog is gone, and cancels the queued connects if it was the Unlock dialog they waited for.
+    fn remove_modal(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(pos) = self.modals.iter().position(|m| m.id == id) else {
+            return;
+        };
+        let was_top = pos + 1 == self.modals.len();
+        let entry = self.modals.remove(pos);
+        if self.unlock_modal == Some(id) {
+            self.unlock_modal = None;
+            self.unlock_dialog = None;
+            self.cancel_pending(cx);
+        }
+        if was_top && let Some(h) = entry.prev.clone() {
+            self.intent = Some(Intent::Restore(h));
+        }
+        drop(entry);
+        if self.modals.is_empty() && self.preview.is_some() {
+            self.set_preview(None, window, cx);
+        }
+        self.sync_focus(window, cx);
+        cx.notify();
+    }
+
+    fn open_dialog(&mut self, kind: DialogKind, window: &mut Window, cx: &mut Context<Self>) {
+        self.prev_for_next_modal = window.focused(cx);
+        self.palette_view = None;
+        self.palette_prev = None;
+        crate::dialogs::open(self, kind, window, cx);
+        self.prev_for_next_modal = None;
+        self.sync_focus(window, cx);
+        cx.notify();
+    }
+
+    /// Show `dialog` as the topmost modal (called by `dialogs::open`).
+    pub(crate) fn push_modal<T>(
+        &mut self,
+        dialog: Entity<T>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) where
+        T: Render + Focusable + EventEmitter<AppRequest>,
+    {
+        let id = self.next_modal;
+        self.next_modal += 1;
+        let focus = dialog.read(cx).focus_handle(cx);
+        let sub = cx.subscribe_in(
+            &dialog,
+            window,
+            move |this, _d, req: &AppRequest, window, cx| match req {
+                // Only the entry's own dialog may close itself, whatever is on top by now.
+                AppRequest::CloseDialog => this.remove_modal(id, window, cx),
+                other => this.handle_request(other.clone(), Some(id), window, cx),
+            },
+        );
+        let prev = self.prev_for_next_modal.take();
+        self.modals.push(ModalEntry {
+            id,
+            view: dialog.into(),
+            focus,
+            prev,
+            on_lock: None,
+            on_unlock: None,
+            _sub: Some(sub),
+        });
+    }
+
+    /// Register what the topmost modal does when the vault gets unlocked.
+    pub(crate) fn on_unlock_for_top(
+        &mut self,
+        f: std::rc::Rc<dyn Fn(&mut Window, &mut gpui::App)>,
+    ) {
+        if let Some(m) = self.modals.last_mut() {
+            m.on_unlock = Some(f);
+        }
+    }
+
+    /// Register what the topmost modal does when the vault gets locked (drop revealed secrets).
+    pub(crate) fn on_lock_for_top(&mut self, f: std::rc::Rc<dyn Fn(&mut gpui::App)>) {
+        if let Some(m) = self.modals.last_mut() {
+            m.on_lock = Some(f);
+        }
+    }
+
+    /// A type-erased dialog (its owner sends its requests, see `DialogKind::Custom`).
+    pub(crate) fn push_custom_modal(&mut self, view: AnyView, focus: FocusHandle) {
+        let id = self.next_modal;
+        self.next_modal += 1;
+        let prev = self.prev_for_next_modal.take();
+        self.modals.push(ModalEntry {
+            id,
+            view,
+            focus,
+            prev,
+            on_lock: None,
+            on_unlock: None,
+            _sub: None,
+        });
+    }
+
+    pub(crate) fn services_ready(&self) -> bool {
+        matches!(self.phase, Phase::Ready)
+    }
+
+    /// A connect needs the vault unlocked: queue it and make sure one Unlock dialog is open.
+    fn queue_unlock(
+        &mut self,
+        bookmark_id: String,
+        dest: Dest,
+        title: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.pending.push(PendingConnect {
+            bookmark_id,
+            dest,
+            label: title.clone(),
+        });
+        let title = crate::ui::display::title_text(&title, "this bookmark");
+        self.open_unlock(
+            format!("Unlock the password vault to use the saved password for \"{title}\"."),
+            window,
+            cx,
+        );
+    }
+
+    /// Make sure one Unlock dialog is open for the queue (the queue's items start when it succeeds).
+    /// Returns whether the dialog is open afterwards. When it could not be opened the queue is
+    /// dropped (offers go back to plain offers), so callers must not mark anything as waiting.
+    fn open_unlock(&mut self, reason: String, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.unlock_modal.is_some() {
+            self.sync_unlock_dialog(window, cx);
+            return true;
+        }
+        let before = self.modals.len();
+        self.open_dialog(DialogKind::Unlock { reason }, window, cx);
+        if self.modals.len() > before {
+            self.unlock_modal = self.modals.last().map(|m| m.id);
+            self.unlock_dialog = self.modals.last().and_then(|m| {
+                m.view
+                    .clone()
+                    .downcast::<crate::secrets_ui::UnlockDialog>()
+                    .ok()
+            });
+            self.sync_unlock_dialog(window, cx);
+            true
+        } else {
+            self.cancel_pending(cx);
+            false
+        }
+    }
+
+    /// Keep the Unlock dialog opened for the queue in step with the queue: it says what waits for
+    /// it, and when nothing waits any more (the offer was dismissed, its tab closed, the vault
+    /// locked under it) it closes itself.
+    fn sync_unlock_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(id) = self.unlock_modal else { return };
+        if self.pending.is_empty() {
+            self.remove_modal(id, window, cx);
+        } else if let Some(d) = &self.unlock_dialog {
+            let purposes = self.pending.purposes();
+            d.update(cx, |d, cx| d.set_purposes(purposes, cx));
+        }
+    }
+
+    /// Everything waiting for an unlock is dropped; offers go back to being plain offers.
+    fn cancel_pending(&mut self, cx: &mut Context<Self>) {
+        for p in self.pending.take_all() {
+            if let Dest::SaveOffer(tab) = p.dest {
+                self.tell_offer(tab, OfferResult::UnlockCancelled, cx);
+            }
+        }
+    }
+
+    /// The Unlock dialog opened for the queue succeeded: run what was waiting.
+    fn start_pending(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let items = self.pending.take_all();
+        if let Some(id) = self.unlock_modal.take() {
+            self.unlock_dialog = None;
+            self.remove_modal(id, window, cx);
+        }
+        for p in items {
+            match p.dest {
+                Dest::SaveOffer(tab) => {
+                    if let Some(Tab {
+                        pane: Pane::Ssh(v), ..
+                    }) = self.tabs.iter().find(|t| t.id == tab)
+                    {
+                        let v = v.clone();
+                        v.update(cx, |v, cx| v.accept_offer(cx));
+                    }
+                }
+                _ => self.connect_bookmark(p.bookmark_id, p.dest, window, cx),
+            }
+        }
+    }
+
+    fn run_action(&mut self, a: Action, window: &mut Window, cx: &mut Context<Self>) {
+        match a {
+            Action::NewTab => self.new_local_tab(window, cx),
+            Action::CloseTab => self.request_close_tab(self.active, window, cx),
+            Action::NextTab => self.cycle(1, window, cx),
+            Action::PrevTab => self.cycle(-1, window, cx),
+            Action::QuickConnect => self.open_quick_connect(None, window, cx),
+            Action::ToggleSidebar => self.set_sidebar_visible(!self.sidebar_visible, window, cx),
+            Action::FocusSidebar => {
+                self.set_sidebar_visible(true, window, cx);
+                self.intent = Some(Intent::Sidebar);
+                self.sync_focus(window, cx);
+            }
+            Action::FocusSearch => {
+                self.set_sidebar_visible(true, window, cx);
+                self.sidebar.update(cx, |s, cx| s.focus_search(window, cx));
+            }
+            Action::NewBookmark => self.open_dialog(
+                DialogKind::Editor(EditTarget::New {
+                    group_id: None,
+                    prefill: None,
+                }),
+                window,
+                cx,
+            ),
+            Action::NewGroup => self
+                .sidebar
+                .update(cx, |s, cx| s.new_group_prompt(None, cx)),
+            Action::Settings => {
+                self.open_dialog(DialogKind::Settings(SettingsSection::General), window, cx)
+            }
+            Action::Themes => {
+                self.open_dialog(DialogKind::Settings(SettingsSection::Themes), window, cx)
+            }
+            Action::CommandPalette => self.open_palette(window, cx),
+            Action::FontIncrease => self.change_font_size(1.0, cx),
+            Action::FontDecrease => self.change_font_size(-1.0, cx),
+            Action::FontReset => self.set_font_size(appearance::DEFAULT_FONT_SIZE, cx),
+            Action::ImportExport => self.open_dialog(DialogKind::ImportExport, window, cx),
+            Action::Secrets => self.open_dialog(DialogKind::SecretsManager, window, cx),
+            Action::LockVault => self.lock_vault(false, cx),
+            Action::Quit => self.request_quit(window, cx),
+            Action::Reconnect => {
+                if let Some(t) = self
+                    .tabs
+                    .get(self.active)
+                    .filter(|t| matches!(t.pane, Pane::Ssh(_)))
+                {
+                    let id = t.id;
+                    // Reconnecting a live session ends it: ask first, like closing the tab does.
+                    if self.settings.confirm_on_close && t.pane.is_live(cx) {
+                        let this = cx.entity();
+                        let spec = app::ConfirmSpec {
+                            title: "Reconnect?".into(),
+                            message: format!(
+                                "\"{}\" still has a running session. Reconnecting ends it and starts a new one.",
+                                t.title
+                            ),
+                            confirm_label: "Reconnect".into(),
+                            danger: true,
+                            then: std::rc::Rc::new(move |window, cx| {
+                                this.update(cx, |r, cx| r.connect_tab_again(id, window, cx))
+                            }),
+                        };
+                        self.open_dialog(DialogKind::Confirm(spec), window, cx);
+                    } else {
+                        self.connect_tab_again(id, window, cx);
+                    }
+                }
+            }
+        }
+    }
+
+    fn change_font_size(&mut self, delta: f32, cx: &mut Context<Self>) {
+        let v = appearance::step_font_size(self.settings.font_size, delta);
+        self.set_font_size(v, cx);
+    }
+
+    fn set_font_size(&mut self, v: f32, cx: &mut Context<Self>) {
+        app::with_store(
+            cx,
+            move |s| s.store().update_settings(|st| st.font_size = v).ok(),
+            |_, _, _| {},
+        );
+    }
+
+    fn set_sidebar_visible(&mut self, v: bool, window: &mut Window, cx: &mut Context<Self>) {
+        crate::stats::trace(if v { "sidebar-show" } else { "sidebar-hide" });
+        if self.sidebar_visible != v {
+            self.sidebar_visible = v;
+            self.save_extra(app::ui_keys::SIDEBAR_VISIBLE, serde_json::json!(v), cx);
+            self.resize_all(window, cx);
+        }
+        if !v && self.sidebar.read(cx).has_focus(window, cx) {
+            self.intent = Some(Intent::ActivePane);
+        }
+        self.sync_focus(window, cx);
+        cx.notify();
+    }
+
+    fn set_sidebar_width(&mut self, x: f32, window: &mut Window, cx: &mut Context<Self>) {
+        let w = clamp_sidebar(
+            x,
+            f32::from(window.viewport_size().width),
+            MIN_SIDEBAR_WIDTH,
+            0.5,
+        );
+        if (w - self.sidebar_width).abs() > 0.5 {
+            self.sidebar_width = w;
+            self.resize_all(window, cx);
+            cx.notify();
+        }
+    }
+
+    fn close_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.palette_view = None;
+        if let Some(h) = self.palette_prev.take() {
+            self.intent = Some(Intent::Restore(h));
+        }
+        self.sync_focus(window, cx);
+        cx.notify();
+    }
+
+    fn open_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.palette_view.is_some() {
+            self.close_palette(window, cx);
+            return;
+        }
+        self.palette_prev = window.focused(cx);
+        let p = cx.new(|cx| CommandPalette::new(window, cx));
+        let sub = cx.subscribe_in(&p, window, |this, _p, req: &AppRequest, window, cx| {
+            if matches!(req, AppRequest::CloseDialog | AppRequest::Run(_)) {
+                this.close_palette(window, cx);
+            }
+            if !matches!(req, AppRequest::CloseDialog) {
+                this.handle_request(req.clone(), None, window, cx);
+            }
+        });
+        self.palette_view = Some((p, sub));
+        self.sync_focus(window, cx);
+        cx.notify();
+    }
+
+    // ---------------------------------------------------------- quick connect
+
+    fn open_quick_connect(
+        &mut self,
+        prefill: Option<(String, String)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.quick.is_some() {
+            return;
+        }
+        let q = cx.new(|cx| QuickConnect::new(window, cx));
+        let s1 = cx.subscribe_in(
+            &q,
+            window,
+            |this, q, ev: &QuickEvent, window, cx| match ev {
+                QuickEvent::Cancel => this.close_quick_connect(window, cx),
+                QuickEvent::Connect(text) => {
+                    // A password in the address is refused before anything (history, title, log) sees it.
+                    if text
+                        .rsplit_once('@')
+                        .is_some_and(|(u, _)| crate::ssh_view::user_has_password(u))
+                    {
+                        let shown = crate::ssh_view::strip_target_password(text);
+                        q.update(cx, |q, cx| {
+                            q.set_text(&shown, cx);
+                            q.set_error(Some(crate::ssh_view::PASSWORD_IN_TARGET.to_string()), cx);
+                        });
+                        return;
+                    }
+                    let args = SshArgs {
+                        target: text.clone(),
+                        ..SshArgs::default()
+                    };
+                    match SshStart::from_args(&args) {
+                        Ok(start) => {
+                            let t = text.clone();
+                            app::with_store(
+                                cx,
+                                move |s| {
+                                    let _ = s.store().record_quick_connect(&t);
+                                },
+                                |_, _, _| {},
+                            );
+                            this.close_quick_connect(window, cx);
+                            this.open_ssh(
+                                start,
+                                SavedSecrets::default(),
+                                TerminalOverrides::default(),
+                                window,
+                                cx,
+                            );
+                        }
+                        Err(e) => q.update(cx, |q, cx| q.set_error(Some(e), cx)),
+                    }
+                }
+            },
+        );
+        let s2 = cx.subscribe_in(&q, window, |this, _q, req: &AppRequest, window, cx| {
+            this.handle_request(req.clone(), None, window, cx)
+        });
+        if let Some((text, err)) = prefill {
+            q.update(cx, |q, cx| {
+                q.set_text(&text, cx);
+                q.set_error(Some(err), cx);
+            });
+        }
+        self.quick = Some((q, vec![s1, s2]));
+        self.sync_focus(window, cx);
+        cx.notify();
+    }
+
+    fn close_quick_connect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.quick = None;
+        self.sync_focus(window, cx);
+        cx.notify();
+    }
+
+    fn save_quick_as_bookmark(
+        &mut self,
+        text: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (u, host, p) = nekoterm_core::ssh::parse_target(text.trim());
+        if host.is_empty() {
+            return;
+        }
+        if u.as_deref().is_some_and(crate::ssh_view::user_has_password) {
+            // Never store `user:password` as a user name.
+            if let Some((q, _)) = &self.quick {
+                let shown = crate::ssh_view::strip_target_password(&text);
+                q.update(cx, |q, cx| {
+                    q.set_text(&shown, cx);
+                    q.set_error(Some(crate::ssh_view::PASSWORD_IN_TARGET.to_string()), cx);
+                });
+            }
+            return;
+        }
+        let mut b = nekoterm_store::Bookmark::ssh(host.clone(), host, u.unwrap_or_default());
+        if let (Some(port), nekoterm_store::Session::Ssh(s)) = (p, &mut b.session) {
+            s.port = port;
+        }
+        self.close_quick_connect(window, cx);
+        self.open_dialog(
+            DialogKind::Editor(EditTarget::New {
+                group_id: None,
+                prefill: Some(Box::new(b)),
+            }),
+            window,
+            cx,
+        );
+    }
+
+    // ---------------------------------------------------- bookmark connect
+
+    fn connect_bookmark(
+        &mut self,
+        bookmark_id: String,
+        dest: Dest,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(svc) = app::services(cx) else {
+            self.toast(
+                ToastLevel::Error,
+                "Storage is not available, so bookmarks cannot be used.".into(),
+                cx,
+            );
+            return;
+        };
+        let id = bookmark_id.clone();
+        // ssh_config is read on the worker (cached by file stamps), once, and the plan carries what it said.
+        app::bg_in(
+            window,
+            cx,
+            move || flow::prepare(&svc, &id, &PlanDefaults::from_ssh_config()),
+            move |root: &mut Root, r, window, cx| {
+                root.on_prepared(bookmark_id, dest, r, window, cx);
+                root.sync_focus(window, cx);
+            },
+        );
+    }
+
+    fn on_prepared(
+        &mut self,
+        bookmark_id: String,
+        dest: Dest,
+        r: Prepared,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Invariant 1: a result that was decrypted before the vault locked arrives wiped. It is
+        // discarded and the connect waits behind an unlock instead of starting without its secrets.
+        let r = match r {
+            Prepared::Ssh {
+                bookmark, saved, ..
+            } if saved.is_stale() => Prepared::NeedsUnlock {
+                bookmark_title: bookmark.title.clone(),
+            },
+            other => other,
+        };
+        match r {
+            Prepared::Ssh {
+                bookmark,
+                plan,
+                saved,
+                notes,
+            } => {
+                let mut notices = notes;
+                notices.extend(plan.warnings.iter().cloned());
+                // From the plan, not a new ssh_config lookup: this is where the login goes.
+                let destination = plan.target_destination().cloned();
+                let start = SshStart {
+                    opts: plan.options,
+                    label: if bookmark.title.is_empty() {
+                        plan.title
+                    } else {
+                        bookmark.title.clone()
+                    },
+                    post_login: plan.post_login,
+                    bookmark_id: Some(bookmark.id.clone()),
+                    destination,
+                    notices,
+                };
+                // The secrets move into the one connection attempt; nothing here keeps them.
+                let existing = match dest {
+                    Dest::Tab(id) => {
+                        self.tabs
+                            .iter()
+                            .find(|t| t.id == id)
+                            .and_then(|t| match &t.pane {
+                                Pane::Ssh(v) => Some(v.clone()),
+                                Pane::Local(_) => None,
+                            })
+                    }
+                    Dest::ActiveIfDead => match self.tabs.get(self.active) {
+                        Some(Tab {
+                            pane: Pane::Ssh(v),
+                            bookmark_id: Some(b),
+                            ..
+                        }) if *b == bookmark.id && v.read(cx).is_failed_or_ended() => {
+                            Some(v.clone())
+                        }
+                        _ => None,
+                    },
+                    Dest::NewTab | Dest::SaveOffer(_) => None,
+                };
+                match existing {
+                    Some(v) => {
+                        // The user asked for this connection (Enter on the bookmark, reconnect): the
+                        // tab's content, where its prompts appear, gets the keyboard back.
+                        if matches!(dest, Dest::ActiveIfDead) {
+                            self.intent = Some(Intent::ActivePane);
+                        }
+                        v.update(cx, |v, cx| v.restart(start, saved, window, cx))
+                    }
+                    // A reconnect whose tab was closed while waiting for the unlock goes nowhere.
+                    None if matches!(dest, Dest::Tab(_)) => {}
+                    None => self.open_ssh(start, saved, bookmark.terminal.clone(), window, cx),
+                }
+            }
+            Prepared::Local { bookmark } => {
+                if let nekoterm_store::Session::Local(l) = &bookmark.session {
+                    self.new_local_with(
+                        Some((l.clone(), bookmark.title.clone())),
+                        Some(bookmark.id.clone()),
+                        bookmark.terminal.clone(),
+                        window,
+                        cx,
+                    );
+                    let id = bookmark.id.clone();
+                    let title = bookmark.title.clone();
+                    app::with_store(
+                        cx,
+                        move |s| {
+                            let _ = s.store().touch_bookmark(&id);
+                            let _ = s.store().record_connection(
+                                Some(&id),
+                                &title,
+                                "local",
+                                "local shell",
+                            );
+                        },
+                        |root, _, cx| root.sidebar.update(cx, |s, cx| s.reload(cx)),
+                    );
+                }
+            }
+            Prepared::NeedsUnlock { bookmark_title } => {
+                self.queue_unlock(bookmark_id, dest, bookmark_title, window, cx)
+            }
+            Prepared::Failed(msg) => self.toast(ToastLevel::Error, msg, cx),
+        }
+    }
+
+    // ------------------------------------------------------------ keys
+
+    /// App-level shortcuts, checked before the focused view sees the key.
+    fn on_key(&mut self, ev: &gpui::KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.touch(cx);
+        let ks = &ev.keystroke;
+        let m = ks.modifiers;
+        if m.platform {
+            // Cmd+Q on macOS (not run or seen on a Mac here); other Cmd chords are the system's.
+            #[cfg(target_os = "macos")]
+            if ks.key == "q"
+                && !m.control
+                && !m.alt
+                && !m.shift
+                && !self.focus_state(window, cx).blocks_content()
+            {
+                cx.stop_propagation();
+                self.request_quit(window, cx);
+            }
+            return;
+        }
+        let state = self.focus_state(window, cx);
+        let owner = state.owner();
+        // Refresh the gate before any terminal sees this key (ui/focus.rs rule 3).
+        KeyboardGate::set(cx, owner);
+        // The keyboard is on a view that is not the owner (a terminal or the sidebar under a
+        // dialog, a tab that is not shown): never let the key reach it. Fix the focus now and
+        // drop this key. (Replaying it from here would re-enter the root and panic.)
+        if self.focus_place(owner, window, cx) == Place::Other {
+            self.sync_focus_with(true, window, cx);
+            cx.stop_propagation();
+            return;
+        }
+        // Esc in the sidebar hands the keyboard back to the terminal.
+        if owner == Layer::Sidebar && ks.key == "escape" && !m.control && !m.alt && !m.shift {
+            self.intent = Some(Intent::ActivePane);
+            self.sync_focus(window, cx);
+            cx.stop_propagation();
+            return;
+        }
+        if state.blocks_content() || (!m.control && !m.alt) && !is_function_key(&ks.key) {
+            return;
+        }
+        let chord = Chord::from_key(&ks.key, m.control, m.alt, m.shift);
+        let Some(action) = self.keymap.lookup(&chord) else {
+            return;
+        };
+        cx.stop_propagation();
+        self.run_action(action, window, cx);
+        self.sync_focus(window, cx);
+    }
+
+    // ----------------------------------------------------------- drawing
+
+    fn error_screen(&self, f: &OpenFailure, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let p = self.palette;
+        let title = if f.newer_version {
+            "This data was written by a newer NekoTerm"
+        } else {
+            "NekoTerm could not open its data"
+        };
+        div()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .w(px(620.0))
+                    .max_w_full()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .p_4()
+                    .bg(hsla(p.raised))
+                    .border_1()
+                    .border_color(hsla(p.danger))
+                    .rounded(px(8.0))
+                    .text_color(hsla(p.text))
+                    .text_size(px(13.0))
+                    .child(div().text_size(px(16.0)).text_color(hsla(p.danger)).child(title))
+                    .child(div().child(f.message.clone()))
+                    .child(div().text_color(hsla(p.text_dim)).child(format!("Data file: {}", f.path.display())))
+                    .child(div().text_color(hsla(p.text_dim)).child("Nothing was changed or overwritten. Fix the problem (or install the newer version) and retry, or continue with a temporary profile whose changes are not saved."))
+                    .child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .child(crate::ui::widgets::button("retry", "Retry", crate::ui::widgets::ButtonKind::Primary, true, &p, cx.listener(|this, _e, window, cx| this.start_store_open(window, cx))))
+                            .child(crate::ui::widgets::button("temp", "Use a temporary profile", crate::ui::widgets::ButtonKind::Secondary, true, &p, cx.listener(|this, _e, window, cx| {
+                                match open_temporary() {
+                                    Ok(o) => {
+                                        this.temporary = true;
+                                        cx.set_global(app::TemporaryProfile);
+                                        this.on_store_opened(Ok(o), window, cx);
+                                    }
+                                    Err(m) => this.toast(ToastLevel::Error, m, cx),
+                                }
+                            })))
+                            .child(crate::ui::widgets::button("quit", "Quit", crate::ui::widgets::ButtonKind::Secondary, true, &p, |_e, _w, cx| cx.quit())),
+                    ),
+            )
+            .into_any_element()
+    }
+}
+
+fn is_function_key(k: &str) -> bool {
+    k.len() >= 2 && k.starts_with('f') && k[1..].chars().all(|c| c.is_ascii_digit())
+}
+
+impl Focusable for Root {
+    fn focus_handle(&self, cx: &gpui::App) -> FocusHandle {
+        match self.tabs.get(self.active) {
+            Some(t) => t.pane.focus_handle(cx),
+            None => cx.focus_handle(),
+        }
+    }
+}
+
+impl Render for Root {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = self.palette;
+        // Safety net of the focus model (ui/focus.rs): if, after the last frame, focus sits
+        // somewhere the owner does not accept, fix it once this frame has been drawn.
+        if !self.focus_check_pending && self.focus_needs_attention(window, cx) {
+            self.focus_check_pending = true;
+            let this = cx.entity();
+            window.defer(cx, move |window, cx| {
+                this.update(cx, |r, cx| {
+                    r.focus_check_pending = false;
+                    r.sync_focus_with(true, window, cx);
+                });
+            });
+        }
+        crate::ui::modal::set_max_height(f32::from(window.viewport_size().height) * 0.92);
+        let modal_open = !self.modals.is_empty();
+        self.toasts.update(cx, |t, _| {
+            t.set_palette(p);
+            t.set_anchor(crate::ui::toast::anchor_for(modal_open));
+        });
+        let specs: Vec<TabSpec> = self
+            .tabs
+            .iter()
+            .enumerate()
+            // A prompt in a tab that is not shown cannot take the keyboard: the tab gets a marker.
+            .map(|(i, t)| TabSpec {
+                id: t.id,
+                title: t.title.clone(),
+                modified: false,
+                kind_icon: None,
+                attention: i != self.active && t.pane.has_prompt(cx),
+            })
+            .collect();
+        let this = cx.entity();
+        let (t_sel, t_close, t_new, t_side, t_set) = (
+            this.clone(),
+            this.clone(),
+            this.clone(),
+            this.clone(),
+            this.clone(),
+        );
+        let tab_bar = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .w_full()
+            .h(px(TAB_BAR_HEIGHT))
+            .flex_none()
+            .bg(hsla(p.panel))
+            .child(
+                div()
+                    .id("toggle-sidebar")
+                    .px(px(10.0))
+                    .h_full()
+                    .flex()
+                    .items_center()
+                    .cursor_pointer()
+                    .text_color(hsla(if self.sidebar_visible {
+                        p.accent
+                    } else {
+                        p.text_dim
+                    }))
+                    .child("\u{2630}")
+                    .on_click(move |_e, window, cx| {
+                        t_side.update(cx, |r, cx| r.run_action(Action::ToggleSidebar, window, cx))
+                    }),
+            )
+            .child(div().flex_1().min_w(px(0.0)).h_full().child(tab_strip(
+                "tabs",
+                &specs,
+                self.active,
+                false,
+                &p,
+                move |id, window, cx| {
+                    t_sel.update(cx, |r, cx| {
+                        if let Some(i) = r.tabs.iter().position(|t| t.id == id) {
+                            r.select(i, window, cx);
+                        }
+                    })
+                },
+                move |id, window, cx| {
+                    t_close.update(cx, |r, cx| {
+                        if let Some(i) = r.tabs.iter().position(|t| t.id == id) {
+                            r.request_close_tab(i, window, cx);
+                        }
+                    })
+                },
+                move |window, cx| t_new.update(cx, |r, cx| r.new_local_tab(window, cx)),
+            )))
+            .child(
+                div()
+                    .id("open-settings")
+                    .px(px(10.0))
+                    .h_full()
+                    .flex()
+                    .items_center()
+                    .cursor_pointer()
+                    .text_color(hsla(p.text_dim))
+                    .child("\u{2699}")
+                    .on_click(move |_e, window, cx| {
+                        t_set.update(cx, |r, cx| r.run_action(Action::Settings, window, cx))
+                    }),
+            );
+
+        let body = match &self.phase {
+            Phase::Failed(f) => self.error_screen(&f.clone(), cx),
+            _ => {
+                let content = match self.tabs.get(self.active) {
+                    Some(t) => div().flex_1().min_w_0().min_h_0().child(t.pane.element()),
+                    None => div().flex_1(),
+                };
+                let mut row = div().flex().flex_row().flex_1().min_h_0().w_full();
+                if self.sidebar_visible {
+                    let (d1, d2, d3) = (this.clone(), this.clone(), this.clone());
+                    row = row
+                        .child(
+                            div()
+                                .w(px(self.sidebar_width))
+                                .flex_none()
+                                .h_full()
+                                .bg(hsla(p.panel))
+                                .text_color(hsla(p.text))
+                                .child(self.sidebar.clone()),
+                        )
+                        .child(splitter_handle(
+                            "sidebar-split",
+                            &p,
+                            &self.split_focus,
+                            move |x, window, cx| {
+                                d1.update(cx, |r, cx| r.set_sidebar_width(x, window, cx))
+                            },
+                            move |_w, cx| {
+                                d2.update(cx, |r, cx| {
+                                    let w = r.sidebar_width;
+                                    r.save_extra(
+                                        app::ui_keys::SIDEBAR_WIDTH,
+                                        serde_json::json!(w),
+                                        cx,
+                                    );
+                                })
+                            },
+                            move |dx, window, cx| {
+                                d3.update(cx, |r, cx| {
+                                    let w = r.sidebar_width + dx;
+                                    r.set_sidebar_width(w, window, cx);
+                                    let w = r.sidebar_width;
+                                    r.save_extra(
+                                        app::ui_keys::SIDEBAR_WIDTH,
+                                        serde_json::json!(w),
+                                        cx,
+                                    );
+                                })
+                            },
+                        ));
+                }
+                row.child(content).into_any_element()
+            }
+        };
+
+        let temp_banner = self.temporary.then(|| {
+            div()
+                .w_full()
+                .flex_none()
+                .px_3()
+                .py_1()
+                .bg(hsla(p.warn))
+                .text_color(hsla(crate::ui::palette::text_on(p.warn)))
+                .text_size(px(12.0))
+                .child("Temporary profile: nothing is saved. Bookmarks, settings and saved passwords are lost when NekoTerm closes.")
+        });
+        let mut root = div()
+            .id("root")
+            .size_full()
+            .relative()
+            .flex()
+            .flex_col()
+            .bg(hsla(p.bg))
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(|this, _e, _w, cx| this.touch(cx)),
+            )
+            .on_mouse_down(
+                gpui::MouseButton::Right,
+                cx.listener(|this, _e, _w, cx| this.touch(cx)),
+            )
+            .on_mouse_move(cx.listener(|this, _e, _w, cx| this.touch(cx)))
+            .on_scroll_wheel(cx.listener(|this, _e, _w, cx| this.touch(cx)))
+            .capture_key_down(cx.listener(Self::on_key))
+            .child(tab_bar);
+        if let Some(b) = temp_banner {
+            root = root.child(b);
+        }
+        if let Some((q, _)) = &self.quick {
+            root = root.child(q.clone());
+        }
+        root = root.child(body);
+        for m in &self.modals {
+            root = root.child(crate::ui::modal::backdrop(m.view.clone()));
+        }
+        if let Some((pv, _)) = &self.palette_view {
+            root = root.child(
+                div()
+                    .id("palette-backdrop")
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
+                    .flex()
+                    .items_start()
+                    .justify_center()
+                    .pt(px(70.0))
+                    .bg(gpui::hsla(0.0, 0.0, 0.0, 0.25))
+                    .occlude()
+                    .child(pv.clone()),
+            );
+        }
+        root.child(self.toasts.clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pend(b: &str, d: Dest) -> PendingConnect {
+        PendingConnect {
+            bookmark_id: b.into(),
+            dest: d,
+            label: b.into(),
+        }
+    }
+
+    #[test]
+    fn two_connects_waiting_for_an_unlock_are_both_kept() {
+        let mut q = PendingQueue::default();
+        assert!(q.push(pend("a", Dest::NewTab)));
+        assert!(
+            q.push(pend("b", Dest::Tab(7))),
+            "a second request no longer overwrites the first"
+        );
+        assert_eq!(q.len(), 2);
+        assert!(
+            !q.push(pend("a", Dest::NewTab)),
+            "an identical request is not queued twice"
+        );
+        assert_eq!(q.len(), 2);
+    }
+
+    #[test]
+    fn a_newer_reconnect_of_the_same_tab_replaces_the_older() {
+        let mut q = PendingQueue::default();
+        q.push(pend("a", Dest::Tab(1)));
+        q.push(pend("b", Dest::Tab(1)));
+        let all = q.take_all();
+        assert_eq!(all, vec![pend("b", Dest::Tab(1))]);
+        assert_eq!(
+            q.len(),
+            0,
+            "taking the queue empties it: an unlock for another purpose finds nothing"
+        );
+    }
+
+    #[test]
+    fn cancelling_or_closing_a_tab_clears_what_waited_for_it() {
+        let mut q = PendingQueue::default();
+        q.push(pend("a", Dest::Tab(1)));
+        q.push(pend("b", Dest::Tab(2)));
+        q.push(pend("c", Dest::NewTab));
+        q.drop_tab(1);
+        assert_eq!(q.len(), 2);
+        q.clear();
+        assert_eq!(q.len(), 0);
+        assert!(q.take_all().is_empty());
+    }
+
+    #[test]
+    fn a_save_offer_waits_in_the_same_queue_and_goes_with_its_tab() {
+        let mut q = PendingQueue::default();
+        assert!(q.push(pend("bm", Dest::SaveOffer(4))));
+        assert!(
+            !q.push(pend("bm", Dest::SaveOffer(4))),
+            "one wait per offer"
+        );
+        q.push(pend("bm", Dest::Tab(4)));
+        assert_eq!(
+            q.len(),
+            2,
+            "a reconnect and an offer of the same tab are different purposes"
+        );
+        q.drop_tab(4);
+        assert_eq!(q.len(), 0, "closing the tab drops both");
+    }
+
+    #[test]
+    fn auto_lock_minutes_is_clamped() {
+        let mut s = AppSettings::default();
+        assert_eq!(
+            auto_lock_minutes(&s),
+            15,
+            "a vault holding passwords locks when idle unless the user says otherwise"
+        );
+        s.auto_lock_minutes = 15;
+        assert_eq!(auto_lock_minutes(&s), 15);
+        s.auto_lock_minutes = 100_000;
+        assert_eq!(auto_lock_minutes(&s), 1440);
+    }
+
+    #[test]
+    fn the_temporary_profile_never_uses_the_os_keychain() {
+        let o = open_temporary().expect("temporary profile");
+        assert_eq!(
+            o.settings.secret_backend,
+            nekoterm_store::settings::SecretBackendChoice::Vault
+        );
+    }
+
+    #[test]
+    fn function_keys_are_recognised() {
+        assert!(is_function_key("f1"));
+        assert!(is_function_key("f12"));
+        assert!(!is_function_key("f"));
+        assert!(!is_function_key("fa"));
+    }
+
+    #[test]
+    fn open_failure_for_a_newer_database_is_flagged() {
+        let dir = std::env::temp_dir().join(format!("nekoterm-root-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let db = dir.join(nekoterm_store::store::DB_FILE_NAME);
+        {
+            let c = rusqlite_probe::set_user_version(&db, 999);
+            assert!(c, "could not prepare the fixture database");
+        }
+        let before = std::fs::read(&db).expect("read");
+        let e = Store::open_in_dir(&dir).expect_err("must refuse");
+        assert!(matches!(
+            e,
+            nekoterm_store::Error::SchemaTooNew { found: 999, .. }
+        ));
+        assert!(app::describe_store_error(&e).contains("nothing was changed"));
+        // The refused database is not modified.
+        assert_eq!(std::fs::read(&db).expect("read again"), before);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Minimal helper that sets `PRAGMA user_version` without a rusqlite dependency in this
+    /// crate: it uses the store's own error path by writing the SQLite header field directly.
+    mod rusqlite_probe {
+        pub fn set_user_version(path: &std::path::Path, v: u32) -> bool {
+            // A fresh database created by the store, then the header's user_version (offset 60) patched.
+            let Ok(s) = nekoterm_store::Store::open(path) else {
+                return false;
+            };
+            drop(s);
+            let Ok(mut bytes) = std::fs::read(path) else {
+                return false;
+            };
+            if bytes.len() < 100 {
+                return false;
+            }
+            bytes[60..64].copy_from_slice(&v.to_be_bytes());
+            // The WAL may hold the page; checkpointing happened on drop of the last connection.
+            std::fs::write(path, bytes).is_ok()
+        }
+    }
+
+    #[test]
+    fn a_withdrawn_offer_takes_its_wait_with_it_and_the_dialog_has_nothing_left_to_do() {
+        let mut q = PendingQueue::default();
+        q.push(pend("bm", Dest::SaveOffer(4)));
+        q.push(pend("other", Dest::Tab(2)));
+        q.drop_offer(4);
+        assert_eq!(q.len(), 1, "the reconnect stays: it still needs the unlock");
+        assert!(!q.is_empty());
+        q.drop_offer(4);
+        q.drop_tab(2);
+        assert!(
+            q.is_empty(),
+            "nothing waits: the Unlock dialog opened for the queue closes itself"
+        );
+    }
+
+    #[test]
+    fn the_unlock_dialog_lists_every_purpose_in_queue_order() {
+        use crate::secrets_ui::UnlockPurpose as P;
+        let mut q = PendingQueue::default();
+        q.push(PendingConnect {
+            bookmark_id: "a".into(),
+            dest: Dest::NewTab,
+            label: "alpha".into(),
+        });
+        q.push(PendingConnect {
+            bookmark_id: "b".into(),
+            dest: Dest::SaveOffer(1),
+            label: "beta".into(),
+        });
+        assert_eq!(
+            q.purposes(),
+            vec![P::Use("alpha".into()), P::Save("beta".into())]
+        );
+    }
+}

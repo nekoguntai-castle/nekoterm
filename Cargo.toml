@@ -1,0 +1,24 @@
+[workspace]
+resolver = "2"
+members = ["crates/*"]
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
+
+# xattr 0.2.3 (pulled in by gpui) does not compile against current libc on
+# Linux: it references `libc::ENOATTR`, which libc only defines for the BSDs
+# and macOS. The patched copy in third_party/xattr maps it to ENODATA, which is
+# what Linux returns for a missing attribute. Drop this once upstream xattr
+# fixes it.
+[patch.crates-io]
+xattr = { path = "third_party/xattr" }
+# russh 0.65.4 sends WINDOW_ADJUST when data arrives (not when it is consumed) and then
+# awaits a send into a 100-slot channel inside the single session task, so one stalled
+# channel freezes the whole connection. The patched copy adds
+# `client::Config::manual_window_adjust` and `ChannelWriteHalf::window_consumed`.
+# See third_party/russh/NEKOTERM.md and NEKOTERM.patch (diff against the 0.65.4 release).
+russh = { path = "third_party/russh" }

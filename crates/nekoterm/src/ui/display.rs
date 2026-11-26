@@ -1,0 +1,158 @@
+//! The one sanitiser for text that did not come from NekoTerm itself (server OSC titles,
+//! imported bookmark titles, error messages that embed server or file text) before it
+//! enters the application's own chrome: tab strip, window title, dialogs, toasts and
+//! sidebar rows.
+//!
+//! What it does: strips control characters and the Unicode characters that can reorder
+//! or hide text (bidi embeddings, overrides and isolates, directional marks, zero-width
+//! space / joiner-less invisibles, BOM), turns every kind of line break into one space,
+//! collapses runs of whitespace, trims, and caps the length with an ellipsis. The result is
+//! always safe to draw on one line.
+
+/// Default cap for a title in the tab strip, window title and sidebar.
+pub const TITLE_MAX: usize = 80;
+/// Cap for one toast message (toasts also wrap).
+pub const TOAST_MAX: usize = 400;
+
+fn is_hidden_format_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00AD}' // soft hyphen
+        | '\u{061C}' // Arabic letter mark
+        | '\u{200B}' // zero width space
+        | '\u{200E}' | '\u{200F}' // LRM, RLM
+        | '\u{202A}'..='\u{202E}' // embeddings and overrides
+        | '\u{2060}'..='\u{2064}' // word joiner, invisible operators
+        | '\u{2066}'..='\u{2069}' // isolates
+        | '\u{FEFF}' // BOM / zero width no-break space
+        | '\u{FFF9}'..='\u{FFFB}' // interlinear annotation
+    )
+}
+
+/// Sanitise `s` for one line of chrome and cap it at `max` characters (the ellipsis counts).
+pub fn display_text(s: &str, max: usize) -> String {
+    let mut out = String::with_capacity(s.len().min(max * 4 + 4));
+    let mut count = 0usize;
+    let mut pending_space = false;
+    for c in s.chars() {
+        if is_hidden_format_char(c) {
+            continue;
+        }
+        let is_break = matches!(
+            c,
+            '\n' | '\r' | '\t' | '\u{0B}' | '\u{0C}' | '\u{85}' | '\u{2028}' | '\u{2029}'
+        );
+        if is_break || c.is_whitespace() {
+            pending_space = !out.is_empty();
+            continue;
+        }
+        if c.is_control() {
+            continue;
+        }
+        if pending_space {
+            out.push(' ');
+            count += 1;
+            pending_space = false;
+        }
+        out.push(c);
+        count += 1;
+        if count > max.saturating_mul(2).max(max + 8) {
+            // Far past the cap: stop scanning (a hostile multi-megabyte title).
+            break;
+        }
+    }
+    cap(out, max)
+}
+
+fn cap(s: String, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s;
+    }
+    let keep = max.saturating_sub(1);
+    let mut t: String = s.chars().take(keep).collect();
+    while t.ends_with(' ') {
+        t.pop();
+    }
+    t.push('\u{2026}');
+    t
+}
+
+/// A title for chrome: sanitised and capped at [`TITLE_MAX`], never empty (falls back to `fallback`).
+pub fn title_text(s: &str, fallback: &str) -> String {
+    let t = display_text(s, TITLE_MAX);
+    if t.is_empty() {
+        fallback.to_string()
+    } else {
+        t
+    }
+}
+
+/// Multi-line text that must stay readable (an error message) but not run off the screen:
+/// control and bidi characters removed, line breaks kept as single spaces, capped.
+pub fn message_text(s: &str) -> String {
+    display_text(s, TOAST_MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn control_characters_and_escape_sequences_are_dropped() {
+        assert_eq!(display_text("ok\x1b[31mred\x07\x00", 80), "ok[31mred");
+        assert_eq!(display_text("a\u{9b}b\u{7f}", 80), "ab");
+    }
+
+    #[test]
+    fn bidi_overrides_isolates_and_marks_are_dropped() {
+        assert_eq!(display_text("evil\u{202E}gpj.exe", 80), "evilgpj.exe");
+        assert_eq!(display_text("\u{2066}x\u{2069}\u{200F}y\u{200E}", 80), "xy");
+        assert_eq!(display_text("a\u{200B}b\u{FEFF}c\u{2060}d", 80), "abcd");
+    }
+
+    #[test]
+    fn every_line_break_becomes_one_space() {
+        assert_eq!(display_text("a\nb\r\nc\u{2028}d\u{85}e", 80), "a b c d e");
+        assert_eq!(display_text("  a \t\t b  \n\n ", 80), "a b");
+        assert_eq!(display_text("\n\n", 80), "");
+    }
+
+    #[test]
+    fn long_text_is_capped_with_an_ellipsis_counting_characters() {
+        let s = "x".repeat(500);
+        let t = display_text(&s, 20);
+        assert_eq!(t.chars().count(), 20);
+        assert!(t.ends_with('\u{2026}'));
+        let cjk = "\u{6f22}".repeat(100);
+        assert_eq!(display_text(&cjk, 10).chars().count(), 10);
+        assert_eq!(display_text("short", 20), "short");
+    }
+
+    #[test]
+    fn a_huge_title_is_cheap() {
+        let s = "a".repeat(5_000_000);
+        let t = display_text(&s, 80);
+        assert_eq!(t.chars().count(), 80);
+    }
+
+    #[test]
+    fn emoji_joiners_survive() {
+        assert_eq!(
+            display_text("\u{1F468}\u{200D}\u{1F469}", 10),
+            "\u{1F468}\u{200D}\u{1F469}"
+        );
+    }
+
+    #[test]
+    fn titles_never_come_out_empty() {
+        assert_eq!(title_text("\u{202E}\n", "shell"), "shell");
+        assert_eq!(title_text("vim", "shell"), "vim");
+    }
+
+    #[test]
+    fn messages_are_capped_at_the_toast_limit() {
+        let t = message_text(&"word ".repeat(500));
+        assert!(t.chars().count() <= TOAST_MAX);
+        assert!(!t.contains('\n'));
+    }
+}

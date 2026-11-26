@@ -1,0 +1,51 @@
+//! SSH client sessions for NekoTerm, built on `russh`. UI independent: every
+//! question for the user goes through the [`Prompter`] trait.
+//!
+//! ```ignore
+//! let opts = ConnectOptions::new("host", 22, "me");
+//! let conn = SshConnection::connect(&opts, prompter).await?;
+//! let (shell, mut events) = conn.open_shell(&conn.shell_defaults()).await?;
+//! shell.try_write("ls\r".into());
+//! while let Some(ev) = events.recv().await { /* Data / End(why) */ }
+//! ```
+//!
+//! All connections run on one shared tokio runtime ([`runtime`]), so callers
+//! without their own runtime can `runtime::spawn` and talk over channels.
+
+pub mod algorithms;
+mod auth;
+mod channel;
+pub mod config;
+mod connection;
+mod error;
+mod flow;
+mod forward;
+mod handler;
+pub mod known_hosts;
+mod names;
+mod options;
+mod prompter;
+pub mod runtime;
+mod shell;
+mod transport;
+mod util;
+
+pub use channel::SessionChannel;
+pub use config::{HostSummary, ResolvedHost, SshConfig, parse_target, parse_target_checked};
+pub use connection::SshConnection;
+pub use error::SshError;
+pub use flow::ChannelIo;
+pub use forward::{
+    ForwardId, ForwardInfo, ForwardState, MAX_FORWARD_CONNECTIONS, MAX_SERVER_OPENED_CHANNELS,
+};
+pub use names::{valid_host, valid_user};
+pub use options::{
+    AuthMethod, ConnectOptions, Endpoint, ForwardSpec, Proxy, StrictHostKeyChecking,
+    default_auth_order,
+};
+pub use prompter::{
+    ChangedHostKey, DenyPrompter, Hop, KbdIntRequest, KbdPrompt, PassphraseRequest,
+    PasswordRequest, Progress, Prompter, ProxyPasswordRequest, Secret, UnknownHost, Untrusted,
+};
+pub use shell::{ShellEnd, ShellEvent, ShellOptions, ShellSession};
+pub use transport::{AsyncStream, BoxStream};

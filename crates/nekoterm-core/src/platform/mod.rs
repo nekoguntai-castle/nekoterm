@@ -1,0 +1,751 @@
+//! The one place that knows where things live on this OS: home directory,
+//! `~/.ssh`, the user name, default `known_hosts` / `ssh_config` paths, tilde
+//! expansion, the ssh-agent endpoint, file permissions for secrets, and how a
+//! ProxyCommand line is run. Everything else in the crates asks this module
+//! instead of reading `$HOME`, `$SHELL`, `$SSH_AUTH_SOCK` or hard-coding `/bin/sh`.
+//!
+//! The OS-specific bits live in `unix.rs` / `windows.rs`; the rules that can be
+//! expressed as pure functions (tilde expansion, agent endpoint choice, cmd.exe
+//! command lines) are here and take the OS as a parameter, so Linux unit tests
+//! cover the Windows behaviour.
+//!
+//! # File permissions on Windows (`known_hosts`)
+//!
+//! On Unix, secret files are created 0600 and their directories 0700. On Windows no mode bits
+//! exist, so [`restrict_dir`] / [`restrict_file`] set a protected DACL (inheritance from the
+//! parent blocked) with exactly three full-control allow ACEs: the current user, SYSTEM and
+//! BUILTIN\Administrators. That is the set the user profile carries and what Win32-OpenSSH
+//! accepts. On a directory the ACEs are inheritable, so files created inside carry them. It is
+//! applied wherever the path is. [`copy_permissions`] stays a no-op there.
+
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+
+#[cfg(unix)]
+mod unix;
+#[cfg(unix)]
+use unix as os;
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+use windows as os;
+#[cfg(all(windows, test, feature = "ssh"))]
+pub(crate) use windows::test_support;
+
+/// The user's home directory, as the OS names it in the environment: `$HOME` on Unix,
+/// `%USERPROFILE%` on Windows (then, only there, the profile directory the OS reports).
+/// Non-empty or `None`. This is the one home rule: ssh paths, `~`, `%d`, the working
+/// directory of a new shell and the directory a PTY is started in all come from here.
+///
+/// On Unix only the environment counts: a process started with `HOME` empty or unset has no
+/// home, and so is isolated from the real `~/.ssh` (the passwd entry is deliberately not
+/// consulted; `std::env::home_dir` would do that).
+pub fn home_dir() -> Option<PathBuf> {
+    home_from(&|n| std::env::var_os(n), cfg!(windows)).or_else(os::home_fallback)
+}
+
+/// The home rule over an explicit environment lookup. Pure.
+pub fn home_from(lookup: &dyn Fn(&str) -> Option<OsString>, windows: bool) -> Option<PathBuf> {
+    let name = if windows { "USERPROFILE" } else { "HOME" };
+    lookup(name).filter(|h| !h.is_empty()).map(PathBuf::from)
+}
+
+/// [`home_from`] over an explicit list of variables (a `SpawnSpec`'s environment, not the
+/// process's own). Names are compared case-insensitively on Windows; the last definition wins.
+pub fn home_from_pairs(env: &[(OsString, OsString)], windows: bool) -> Option<PathBuf> {
+    home_from(
+        &|n| {
+            env.iter()
+                .rev()
+                .find(|(k, _)| {
+                    k.to_str().is_some_and(|k| {
+                        if windows {
+                            k.eq_ignore_ascii_case(n)
+                        } else {
+                            k == n
+                        }
+                    })
+                })
+                .map(|(_, v)| v.clone())
+        },
+        windows,
+    )
+}
+
+/// Held around every process creation of ours (the PTY spawn, the ProxyCommand child, the
+/// `wsl.exe` probe). On Windows the pseudoconsole duplicates our pipe ends while it is being
+/// created; a child another thread creates at that moment could inherit the duplicates and keep
+/// the output pipe open after the shell died. Uncontended and cheap elsewhere, so it is taken on
+/// every OS. A process started by code outside this crate is not covered.
+#[cfg_attr(not(any(windows, feature = "ssh")), allow(dead_code))]
+pub(crate) fn spawn_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// `~/.ssh`.
+pub fn ssh_dir() -> Option<PathBuf> {
+    home_dir().map(|h| h.join(".ssh"))
+}
+
+/// The local account name (used for `%u`, `Match localuser`, and as the default SSH user).
+pub fn user_name() -> String {
+    os::user_name()
+        .filter(|u| !u.is_empty())
+        .unwrap_or_else(|| "user".into())
+}
+
+/// `$NEKOTERM_KNOWN_HOSTS`, else `~/.ssh/known_hosts` (a relative `known_hosts` when there is no home).
+pub fn default_known_hosts() -> PathBuf {
+    if let Some(p) = std::env::var_os("NEKOTERM_KNOWN_HOSTS").filter(|p| !p.is_empty()) {
+        return PathBuf::from(p);
+    }
+    ssh_dir().map_or_else(|| PathBuf::from("known_hosts"), |d| d.join("known_hosts"))
+}
+
+/// `$NEKOTERM_SSH_CONFIG`, else `~/.ssh/config`.
+pub fn default_ssh_config() -> PathBuf {
+    if let Some(p) = std::env::var_os("NEKOTERM_SSH_CONFIG").filter(|p| !p.is_empty()) {
+        return PathBuf::from(p);
+    }
+    ssh_dir().map_or_else(|| PathBuf::from("config"), |d| d.join("config"))
+}
+
+/// Expand a leading `~` (`~`, `~/x`, and on Windows also `~\x`) with the home directory.
+pub fn expand_tilde(p: &str) -> PathBuf {
+    expand_tilde_with(p, home_dir().as_deref(), cfg!(windows))
+}
+
+/// [`expand_tilde`] with the home directory and the OS given, for tests.
+/// `~user` forms are never expanded.
+pub fn expand_tilde_with(p: &str, home: Option<&Path>, windows: bool) -> PathBuf {
+    let Some(home) = home else {
+        return PathBuf::from(p);
+    };
+    let Some(rest) = p.strip_prefix('~') else {
+        return PathBuf::from(p);
+    };
+    if rest.is_empty() {
+        return home.to_path_buf();
+    }
+    let mut chars = rest.chars();
+    match chars.next() {
+        Some('/') if !windows => home.join(chars.as_str()),
+        Some('/' | '\\') if windows => {
+            // One separator style for the whole path: `C:\Users\u` + `/.ssh/key` must not
+            // become `C:\Users\u\.ssh/key`. Built as text so it also holds when this runs
+            // on a host whose `Path::join` does not know `\` (the tests on Linux).
+            let home = home.to_string_lossy();
+            let tail = chars.as_str().replace('/', "\\");
+            let sep = if home.ends_with(['\\', '/']) {
+                ""
+            } else {
+                "\\"
+            };
+            PathBuf::from(format!("{home}{sep}{tail}"))
+        }
+        _ => PathBuf::from(p),
+    }
+}
+
+// ------------------------------------------------------------------ ssh-agent
+
+/// The Windows OpenSSH agent's named pipe.
+pub const WINDOWS_OPENSSH_AGENT_PIPE: &str = r"\\.\pipe\openssh-ssh-agent";
+
+/// Where to find the ssh-agent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AgentEndpoint {
+    /// A Unix domain socket path.
+    UnixSocket(PathBuf),
+    /// A Windows named pipe (`\\.\pipe\...`).
+    NamedPipe(PathBuf),
+    /// PuTTY's Pageant (Windows only).
+    Pageant,
+}
+
+/// An agent endpoint and whether the user named it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentChoice {
+    pub endpoint: AgentEndpoint,
+    /// The user chose it (`IdentityAgent`, a bookmark setting, or an `SSH_AUTH_SOCK` that names a
+    /// pipe). An explicit choice that fails is an error to report, never silently replaced by
+    /// another agent (Pageant); only the built-in default may fall back.
+    pub explicit: bool,
+}
+
+/// Normalise a Windows named-pipe name: `\\.\pipe\name` in any case, with `/` accepted for `\`
+/// (`//./pipe/name`), returned in the `\\.\pipe\...` spelling. Anything else is `None`: in
+/// particular `\\server\pipe\name`, which Windows would open on a remote host and so send the
+/// user's NTLM credentials to it, `\\?\...` and drive or relative paths. Components `.` / `..`
+/// are refused (they would climb out of the pipe namespace), as are empty names, NUL and control
+/// characters. Pure, so Linux tests cover it.
+pub fn normalize_pipe_name(s: &str) -> Option<String> {
+    let n: String = s.chars().map(|c| if c == '/' { '\\' } else { c }).collect();
+    const PREFIX: &str = r"\\.\pipe\";
+    let head = n.get(..PREFIX.len())?;
+    if !head.eq_ignore_ascii_case(PREFIX) {
+        return None;
+    }
+    let rest = &n[PREFIX.len()..];
+    if rest.is_empty() || rest.chars().any(char::is_control) {
+        return None;
+    }
+    if rest
+        .split('\\')
+        .any(|c| c.is_empty() || c == "." || c == "..")
+    {
+        return None;
+    }
+    Some(format!("{PREFIX}{rest}"))
+}
+
+/// Quote text we did not write (a config value, an environment variable, a server name) for an
+/// error message: at most `max` characters between double quotes (`…` inside the quotes when
+/// cut), backslashes shown as they are. Escaped, as `\"`, `\n`, `\u{1b}`: the quote itself,
+/// control characters, whitespace other than a plain space, and the hidden layout characters of
+/// [`crate::stream::text::is_hidden_char`] (bidi, zero-width, tag characters, ...), so the text
+/// cannot inject terminal sequences or reorder the line. Escaped exactly once: do not pass the
+/// result to `{:?}`.
+///
+/// Accepted ambiguity: because a backslash is not doubled, a value that ends in a backslash
+/// shows it right before the closing quote (`"C:\dir\"`, which reads like an escaped quote),
+/// and a literal `\n` typed by the user looks like an escaped line feed.
+pub(crate) fn quote_untrusted(s: &str, max: usize) -> String {
+    let mut out = String::with_capacity(s.len().min(max) + 4);
+    out.push('"');
+    let mut chars = s.chars();
+    for c in chars.by_ref().take(max) {
+        if c == '"' {
+            out.push_str("\\\"");
+        } else if c.is_control()
+            || (c.is_whitespace() && c != ' ')
+            || crate::stream::text::is_hidden_char(c)
+        {
+            out.extend(c.escape_default());
+        } else {
+            out.push(c);
+        }
+    }
+    if chars.next().is_some() {
+        out.push('\u{2026}');
+    }
+    out.push('"');
+    out
+}
+
+/// Choose the agent endpoint. `explicit` is `Endpoint::agent_socket` (ssh_config
+/// `IdentityAgent` after token expansion, or the caller), `env_sock` is `$SSH_AUTH_SOCK`.
+///
+/// * Unix: explicit, else `SSH_AUTH_SOCK`, else none.
+/// * Windows: explicit is `pageant` (any case) or a pipe name accepted by
+///   [`normalize_pipe_name`]; anything else is an **error** (a UNC path would leak credentials).
+///   Without an explicit choice, `SSH_AUTH_SOCK` is used when it names a pipe (an error when it
+///   looks like a UNC path, ignored when it is a Unix-style path from Git Bash or Cygwin, whose
+///   sockets a native process cannot reach), else the OpenSSH agent pipe, which is the only
+///   endpoint that is not explicit.
+pub fn agent_choice_with(
+    explicit: Option<&Path>,
+    env_sock: Option<OsString>,
+    windows: bool,
+) -> Result<Option<AgentChoice>, String> {
+    let env_sock = env_sock.filter(|s| !s.is_empty());
+    if !windows {
+        let ep = explicit
+            .map(Path::to_path_buf)
+            .or_else(|| env_sock.map(PathBuf::from));
+        return Ok(ep.map(|p| AgentChoice {
+            endpoint: AgentEndpoint::UnixSocket(p),
+            explicit: true,
+        }));
+    }
+    let bad = |what: &str, v: &str| {
+        let shown = quote_untrusted(v, 80);
+        format!(
+            "{what} {shown} is not usable: on Windows only a local pipe (\\\\.\\pipe\\name) or \"pageant\" is accepted"
+        )
+    };
+    if let Some(e) = explicit {
+        let s = e.to_string_lossy();
+        if s.eq_ignore_ascii_case("pageant") {
+            return Ok(Some(AgentChoice {
+                endpoint: AgentEndpoint::Pageant,
+                explicit: true,
+            }));
+        }
+        return match normalize_pipe_name(&s) {
+            Some(p) => Ok(Some(AgentChoice {
+                endpoint: AgentEndpoint::NamedPipe(p.into()),
+                explicit: true,
+            })),
+            None => Err(bad("the agent path", &s)),
+        };
+    }
+    if let Some(s) = env_sock {
+        let s = s.to_string_lossy().into_owned();
+        if let Some(p) = normalize_pipe_name(&s) {
+            return Ok(Some(AgentChoice {
+                endpoint: AgentEndpoint::NamedPipe(p.into()),
+                explicit: true,
+            }));
+        }
+        if s.starts_with(r"\\") || s.starts_with("//") {
+            return Err(bad("SSH_AUTH_SOCK", &s));
+        }
+    }
+    Ok(Some(AgentChoice {
+        endpoint: AgentEndpoint::NamedPipe(WINDOWS_OPENSSH_AGENT_PIPE.into()),
+        explicit: false,
+    }))
+}
+
+/// [`agent_choice_with`] for this OS and the real environment.
+pub fn agent_choice(explicit: Option<&Path>) -> Result<Option<AgentChoice>, String> {
+    agent_choice_with(explicit, std::env::var_os("SSH_AUTH_SOCK"), cfg!(windows))
+}
+
+// -------------------------------------------------------------- file security
+
+/// Make `opts` create files readable by the owner only (0600 on Unix; a no-op on Windows,
+/// where the caller follows up with [`restrict_file`]).
+pub fn private_file(opts: &mut std::fs::OpenOptions) -> &mut std::fs::OpenOptions {
+    os::private_file(opts)
+}
+
+/// Make `opts` create a hidden file (FILE_ATTRIBUTE_HIDDEN on Windows; a no-op elsewhere, where
+/// a leading dot is the convention and these files are not renamed).
+pub fn hidden_file(opts: &mut std::fs::OpenOptions) -> &mut std::fs::OpenOptions {
+    #[cfg(windows)]
+    {
+        os::hidden_file(opts)
+    }
+    #[cfg(not(windows))]
+    {
+        opts
+    }
+}
+
+/// Restrict a directory we just created to the owner (0700 on Unix; the protected, inheritable
+/// DACL on Windows, see the module docs). Errors are ignored.
+pub fn restrict_dir(path: &Path) {
+    os::restrict_dir(path);
+}
+
+/// Give a file we just created owner-only protection (the protected DACL on Windows, see the
+/// module docs). Unix already gets 0600 from [`private_file`] at create time, so this does nothing there.
+pub fn restrict_file(path: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        os::restrict_file(path)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        Ok(())
+    }
+}
+
+/// Give `file` the permission bits of `reference` (Unix; a no-op on Windows).
+pub fn copy_permissions(
+    reference: &std::fs::Metadata,
+    file: &std::fs::File,
+) -> std::io::Result<()> {
+    os::copy_permissions(reference, file)
+}
+
+// ---------------------------------------------------------------- ProxyCommand
+
+/// The arguments for `cmd.exe` that run `line` as a command: `/D /S /C "line"`
+/// (`/D` skips AutoRun, `/S` makes cmd strip exactly the outer quotes and nothing
+/// else). Passed to the child unmodified (`raw_arg`), because Rust's own quoting
+/// would escape the inner quotes with backslashes, which cmd does not understand.
+/// Pure so it is tested on Linux. Refuses NUL and line breaks, which end a cmd command line.
+pub fn cmd_exe_raw_args(line: &str) -> Result<String, String> {
+    if line.chars().any(|c| matches!(c, '\0' | '\r' | '\n')) {
+        return Err("the command contains a NUL or line break".into());
+    }
+    Ok(format!("/D /S /C \"{line}\""))
+}
+
+/// Held for the life of a ProxyCommand transport: on Windows a job object that kills the
+/// whole process tree when dropped, on Unix nothing (the child is killed on drop).
+#[cfg(feature = "ssh")]
+pub(crate) use os::ChildGuard;
+
+/// Put a freshly spawned ProxyCommand child under the platform's tree-kill guard.
+#[cfg(feature = "ssh")]
+pub(crate) fn guard_child(child: &tokio::process::Child) -> Result<ChildGuard, String> {
+    os::guard_child(child)
+}
+
+/// A command that runs `line` through the platform shell: `sh -c line` on Unix,
+/// `%ComSpec%` (`cmd.exe`) `/D /S /C "line"` on Windows. The caller sets stdio.
+#[cfg(feature = "ssh")]
+pub fn shell_command(line: &str) -> Result<tokio::process::Command, String> {
+    os::shell_command(line)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tilde_expansion_unix_and_windows() {
+        let h = Path::new("/home/me");
+        assert_eq!(
+            expand_tilde_with("~", Some(h), false),
+            PathBuf::from("/home/me")
+        );
+        assert_eq!(
+            expand_tilde_with("~/.ssh/id", Some(h), false),
+            PathBuf::from("/home/me/.ssh/id")
+        );
+        assert_eq!(
+            expand_tilde_with("~\\x", Some(h), false),
+            PathBuf::from("~\\x"),
+            "a backslash is not a separator on Unix"
+        );
+        assert_eq!(
+            expand_tilde_with("~user/x", Some(h), false),
+            PathBuf::from("~user/x")
+        );
+        assert_eq!(
+            expand_tilde_with("/a/~/b", Some(h), false),
+            PathBuf::from("/a/~/b")
+        );
+        assert_eq!(expand_tilde_with("~/x", None, false), PathBuf::from("~/x"));
+        let w = Path::new(r"C:\Users\me");
+        // Compared as text: on a Linux host `Path` does not treat `\` as a separator.
+        assert_eq!(
+            expand_tilde_with(r"~\.ssh\id_ed25519", Some(w), true).to_string_lossy(),
+            r"C:\Users\me\.ssh\id_ed25519"
+        );
+        assert_eq!(expand_tilde_with("~", Some(w), true), w.to_path_buf());
+        assert_eq!(
+            expand_tilde_with(r"~me\x", Some(w), true),
+            PathBuf::from(r"~me\x")
+        );
+    }
+
+    #[test]
+    fn tilde_expansion_uses_one_separator_on_windows() {
+        let w = Path::new(r"C:\Users\u");
+        let s = |p: PathBuf| p.to_string_lossy().into_owned();
+        assert_eq!(
+            s(expand_tilde_with("~/.ssh/key", Some(w), true)),
+            r"C:\Users\u\.ssh\key"
+        );
+        assert_eq!(
+            s(expand_tilde_with(r"~\.ssh/key", Some(w), true)),
+            r"C:\Users\u\.ssh\key"
+        );
+        assert_eq!(
+            s(expand_tilde_with(r"~\.ssh\key", Some(w), true)),
+            r"C:\Users\u\.ssh\key"
+        );
+        assert_eq!(s(expand_tilde_with("~/", Some(w), true)), r"C:\Users\u\");
+        assert_eq!(
+            s(expand_tilde_with("~/x", Some(Path::new(r"C:\")), true)),
+            r"C:\x"
+        );
+        // Unix: unchanged, and a backslash stays a filename character.
+        let h = Path::new("/home/u");
+        assert_eq!(
+            expand_tilde_with("~/.ssh/key", Some(h), false),
+            h.join(".ssh/key")
+        );
+        assert_eq!(
+            expand_tilde_with(r"~/a\b/c", Some(h), false),
+            h.join(r"a\b/c")
+        );
+    }
+
+    #[test]
+    fn home_is_environment_only_on_unix() {
+        let env = |pairs: &'static [(&'static str, &'static str)]| {
+            move |n: &str| {
+                pairs
+                    .iter()
+                    .find(|(k, _)| *k == n)
+                    .map(|(_, v)| OsString::from(v))
+            }
+        };
+        assert_eq!(
+            home_from(&env(&[("HOME", "/home/me")]), false),
+            Some(PathBuf::from("/home/me"))
+        );
+        assert_eq!(
+            home_from(&env(&[("HOME", "")]), false),
+            None,
+            "an empty HOME is no home: no passwd fallback"
+        );
+        assert_eq!(home_from(&env(&[]), false), None);
+        assert_eq!(
+            home_from(&env(&[("USERPROFILE", r"C:\Users\me")]), false),
+            None,
+            "Unix ignores USERPROFILE"
+        );
+        assert_eq!(
+            home_from(&env(&[("USERPROFILE", r"C:\Users\me")]), true),
+            Some(PathBuf::from(r"C:\Users\me"))
+        );
+        assert_eq!(
+            home_from(&env(&[("HOME", "/x")]), true),
+            None,
+            "Windows ignores HOME"
+        );
+        assert_eq!(home_from(&env(&[("USERPROFILE", "")]), true), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn home_dir_never_consults_the_passwd_entry() {
+        // `home_dir` is exactly the pure rule over the process environment on Unix: with HOME
+        // empty or unset it is None, which `std::env::home_dir` would not give.
+        assert_eq!(home_dir(), home_from(&|n| std::env::var_os(n), false));
+    }
+
+    #[test]
+    fn spawn_environments_use_the_same_home_rule() {
+        let pairs = |v: &[(&str, &str)]| -> Vec<(OsString, OsString)> {
+            v.iter()
+                .map(|(k, v)| (OsString::from(k), OsString::from(v)))
+                .collect()
+        };
+        assert_eq!(
+            home_from_pairs(&pairs(&[("HOME", "/h")]), false),
+            Some(PathBuf::from("/h"))
+        );
+        assert_eq!(
+            home_from_pairs(&pairs(&[("HOME", "/a"), ("HOME", "/b")]), false),
+            Some(PathBuf::from("/b"))
+        );
+        assert_eq!(home_from_pairs(&pairs(&[("HOME", "")]), false), None);
+        assert_eq!(
+            home_from_pairs(&pairs(&[("home", "/h")]), false),
+            None,
+            "exact names on Unix"
+        );
+        assert_eq!(
+            home_from_pairs(&pairs(&[("UserProfile", r"C:\u")]), true),
+            Some(PathBuf::from(r"C:\u"))
+        );
+    }
+
+    #[test]
+    fn spawn_lock_can_be_taken_again_after_release() {
+        drop(spawn_lock());
+        drop(spawn_lock());
+    }
+
+    fn choice(
+        explicit: Option<&str>,
+        env: Option<&str>,
+        windows: bool,
+    ) -> Result<Option<AgentChoice>, String> {
+        agent_choice_with(explicit.map(Path::new), env.map(OsString::from), windows)
+    }
+
+    fn pipe(p: &str, explicit: bool) -> Result<Option<AgentChoice>, String> {
+        Ok(Some(AgentChoice {
+            endpoint: AgentEndpoint::NamedPipe(p.into()),
+            explicit,
+        }))
+    }
+
+    #[test]
+    fn agent_endpoint_choice_unix() {
+        let sock = |p: &str| {
+            Ok(Some(AgentChoice {
+                endpoint: AgentEndpoint::UnixSocket(p.into()),
+                explicit: true,
+            }))
+        };
+        assert_eq!(
+            choice(None, Some("/run/agent.sock"), false),
+            sock("/run/agent.sock")
+        );
+        assert_eq!(
+            choice(Some("/x"), Some("/run/agent.sock"), false),
+            sock("/x")
+        );
+        assert_eq!(choice(None, None, false), Ok(None));
+        assert_eq!(choice(None, Some(""), false), Ok(None));
+    }
+
+    #[test]
+    fn agent_endpoint_choice_windows() {
+        let default = pipe(WINDOWS_OPENSSH_AGENT_PIPE, false);
+        assert_eq!(choice(None, None, true), default);
+        assert_eq!(
+            choice(None, Some("/tmp/ssh-XXXX/agent.1"), true),
+            default,
+            "a Git Bash socket is ignored"
+        );
+        assert_eq!(
+            choice(None, Some(r"\\.\pipe\custom"), true),
+            pipe(r"\\.\pipe\custom", true)
+        );
+        assert_eq!(
+            choice(Some(r"\\.\pipe\other"), Some(r"\\.\pipe\env"), true),
+            pipe(r"\\.\pipe\other", true)
+        );
+        let pageant = Ok(Some(AgentChoice {
+            endpoint: AgentEndpoint::Pageant,
+            explicit: true,
+        }));
+        assert_eq!(choice(Some("Pageant"), None, true), pageant);
+        assert_eq!(choice(Some("PAGEANT"), None, true), pageant);
+    }
+
+    #[test]
+    fn only_the_default_agent_pipe_is_not_explicit() {
+        // IS5: the Pageant fallback is allowed only when `explicit` is false.
+        for (e, env) in [
+            (Some(r"\\.\pipe\x"), None),
+            (None, Some(r"\\.\pipe\x")),
+            (Some("pageant"), None),
+        ] {
+            assert!(
+                choice(e, env, true).expect("ok").expect("some").explicit,
+                "{e:?} {env:?}"
+            );
+        }
+        assert!(
+            !choice(None, None, true)
+                .expect("ok")
+                .expect("some")
+                .explicit
+        );
+    }
+
+    #[test]
+    fn pipe_names_are_normalised_and_remote_ones_refused() {
+        // W4: \\host\pipe\x would be opened on a remote host and send the NTLM credentials there.
+        assert_eq!(
+            normalize_pipe_name(r"\\.\pipe\openssh-ssh-agent").as_deref(),
+            Some(r"\\.\pipe\openssh-ssh-agent")
+        );
+        assert_eq!(
+            normalize_pipe_name(r"\\.\PIPE\Agent").as_deref(),
+            Some(r"\\.\pipe\Agent"),
+            "prefix case-folded, name kept"
+        );
+        assert_eq!(
+            normalize_pipe_name("//./pipe/agent").as_deref(),
+            Some(r"\\.\pipe\agent")
+        );
+        assert_eq!(
+            normalize_pipe_name(r"//./PiPe/a/b").as_deref(),
+            Some(r"\\.\pipe\a\b")
+        );
+        for bad in [
+            r"\\host\pipe\x",
+            "//host/pipe/x",
+            r"\\10.0.0.5\pipe\x",
+            r"\\?\pipe\x",
+            r"\\?\UNC\host\pipe\x",
+            r"\\.\pipe\",
+            r"\\.\pipe",
+            r"\\.\pipe\..\C:\x",
+            r"\\.\pipe\a\..\..\b",
+            r"\\.\pipe\.\x",
+            r"\\.\pipe\a\\b",
+            "\\\\.\\pipe\\a\0b",
+            "\\\\.\\pipe\\a\nb",
+            r"C:\x",
+            "/tmp/sock",
+            "pipe",
+            "",
+            "é",
+        ] {
+            assert_eq!(normalize_pipe_name(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn windows_rejects_an_explicit_agent_path_that_is_not_a_local_pipe() {
+        for bad in [
+            r"\\evil\pipe\agent",
+            "//evil/pipe/agent",
+            r"C:\agent.sock",
+            "/tmp/agent.sock",
+            "relative",
+            r"\\?\pipe\x",
+        ] {
+            let e = choice(Some(bad), None, true).expect_err(bad);
+            assert!(e.contains("pageant"), "{e}");
+        }
+        // an SSH_AUTH_SOCK that looks remote is an error too, a Unix path is merely ignored
+        assert!(choice(None, Some(r"\\evil\pipe\agent"), true).is_err());
+        assert!(choice(None, Some("//evil/pipe/agent"), true).is_err());
+        assert!(choice(None, Some("/tmp/x"), true).is_ok());
+        // the same strings are plain socket paths on Unix
+        assert!(choice(Some(r"\\evil\pipe\agent"), None, false).is_ok());
+    }
+
+    #[test]
+    fn cmd_exe_arguments() {
+        assert_eq!(
+            cmd_exe_raw_args("nc host 22").as_deref(),
+            Ok("/D /S /C \"nc host 22\"")
+        );
+        assert_eq!(
+            cmd_exe_raw_args(r#""C:\Program Files\x.exe" a"#).as_deref(),
+            Ok(r#"/D /S /C ""C:\Program Files\x.exe" a""#)
+        );
+        assert!(cmd_exe_raw_args("a\nb").is_err());
+        assert!(cmd_exe_raw_args("a\0b").is_err());
+    }
+
+    #[test]
+    fn agent_error_shows_backslashes_once() {
+        let hint = r#"on Windows only a local pipe (\\.\pipe\name) or "pageant" is accepted"#;
+        let e = agent_choice_with(Some(Path::new(r"\\server\pipe\x")), None, true).unwrap_err();
+        assert_eq!(
+            e,
+            format!(r#"the agent path "\\server\pipe\x" is not usable: {hint}"#)
+        );
+        let e =
+            agent_choice_with(None, Some(OsString::from(r"\\server\pipe\x")), true).unwrap_err();
+        assert_eq!(
+            e,
+            format!(r#"SSH_AUTH_SOCK "\\server\pipe\x" is not usable: {hint}"#)
+        );
+    }
+
+    #[test]
+    fn quote_untrusted_rules() {
+        assert_eq!(quote_untrusted(r"C:\a\b", 80), r#""C:\a\b""#);
+        assert_eq!(quote_untrusted("a\tb\u{202e}c", 80), r#""a\tb\u{202e}c""#);
+        assert_eq!(quote_untrusted("münchen", 80), "\"münchen\"");
+        assert_eq!(quote_untrusted("abcdef", 3), "\"abc\u{2026}\"");
+        assert_eq!(quote_untrusted("abc", 3), "\"abc\"", "not cut, no ellipsis");
+        assert_eq!(quote_untrusted("a\u{2028}b", 80), r#""a\u{2028}b""#);
+        assert_eq!(
+            quote_untrusted("a\u{e0041}b", 80),
+            r#""a\u{e0041}b""#,
+            "tag character"
+        );
+        assert_eq!(
+            quote_untrusted("a\u{2060}\u{206a}\u{061c}b", 80),
+            r#""a\u{2060}\u{206a}\u{61c}b""#
+        );
+        assert_eq!(
+            quote_untrusted("a b\u{a0}c\u{3000}d", 80),
+            r#""a b\u{a0}c\u{3000}d""#,
+            "only a plain space stays"
+        );
+    }
+
+    #[test]
+    fn agent_error_escapes_control_characters_and_quotes() {
+        let e = agent_choice_with(Some(Path::new("a\x1b[2Jb\"c\nd")), None, true).unwrap_err();
+        assert!(
+            e.starts_with(r#"the agent path "a\u{1b}[2Jb\"c\nd" is not usable"#),
+            "{e}"
+        );
+        assert!(!e.contains('\x1b') && !e.contains('\n'));
+    }
+}

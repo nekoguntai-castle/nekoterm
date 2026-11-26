@@ -1,0 +1,114 @@
+# NekoTerm task tracker
+
+Where the project stands, what is being worked on and by whom, and what comes next. The repository is the source of truth: if two sessions did the same work, it is resolved here.
+
+Last full update: 2026-11-26, by the Linux coordinating session.
+
+## How to use this file
+
+- Read it before starting work. Take the next unclaimed item in **Build order**, or an item from **Follow-ups**.
+- **Claim before you start**: put your session and branch in the row, in a small PR of its own or in the first commit of your branch. An item with a branch name is taken.
+- Update the row when the state changes (in progress → in review → merged) in the same PR that changes the state.
+- States: `not started`, `in progress` (being built), `verifying` (built; the coordinator is rerunning checks), `in review` (independent review or fix round), `merged`.
+- A feature is `merged` only after the gates in `CLAUDE.md`: checks rerun by someone other than the author, an independent review including implicit-state bugs, fixes with regression tests, green CI.
+- Sessions: **Linux** = the coordinating session on the Linux x86_64 machine (builds features); **Windows** = the session on the Windows 11 ARM64 machine (on-device verification and Windows-only code; its detailed state is in `docs/windows-arm64.md`).
+
+## Done (on `main`)
+
+| Feature | Notes |
+|---|---|
+| Local terminal | PTY backends for Unix and Windows (ConPTY), alacritty_terminal grid, gpui rendering |
+| SSH | password, public key, agent, keyboard-interactive; host keys and `known_hosts`; jump hosts; SOCKS5/HTTP proxies and ProxyCommand; local, remote and dynamic forwards; `ssh_config` for quick connect |
+| Storage | SQLite store; bookmarks and groups; settings; themes; history; encrypted vault (Argon2id, XChaCha20-Poly1305) or OS keychain |
+| App shell | sidebar, connection editor, quick connect, settings, themes with preview, key bindings, saved passwords (lock, auto-lock, reveal), import and export; `ssh_config` per-host blocks for bookmarks; Quit (Ctrl+Shift+Q); one instance per profile; each saved secret carries a keyed digest of its destination and value |
+| Telnet, serial, session logging | engines only (`nekoterm-core`: `telnet/`, `serial/`, `log/`), behind one session interface (`stream/`); no screens yet |
+| Windows groundwork | compiles for `aarch64-pc-windows-msvc` and `x86_64-pc-windows-msvc`; on-device verification in progress by the Windows session |
+| CI | format check (rustfmt defaults, a gate), lint, tests, selftest, container tests for SSH and telnet; `cross-windows` job is manual-only (it downloads a third-party repackaging of Microsoft's SDK, unpinned) |
+
+Rules the code enforces, each written at the top of the file named:
+- Focus: one derived keyboard owner, one function moves focus (`crates/nekoterm/src/ui/focus.rs`).
+- Lock: nothing decrypted outlives the lock it was decrypted under (`crates/nekoterm-store/src/lease.rs`).
+- Binding: a saved secret is used only for the destination it was saved for (`crates/nekoterm-store/src/binding.rs`).
+
+## In flight
+
+| Item | Session | Branch | State | Notes |
+|---|---|---|---|---|
+| SFTP engine | Linux | `feat/sftp-core-simple` | in progress (simplification) | Four reviews each found data-loss bugs in transfer bookkeeping; the fourth pass (`fix/sftp-review3`) still failed 7 of 2,500 randomised runs. Owner decision 2026-11-26: reduce the feature set for version 1 (always temp file then rename; no writing over the destination in place; no resuming into files NekoTerm did not create). Must reach 0 failures in 5,000 runs before review. Also carries the ProxyCommand fixes, to be split into their own PR |
+| Telnet and serial screens, logging UI | Linux | `feat/telnet-serial-ui` | in review (fix round next) | Built and reviewed: merge after fixes (first tab never logs; tabs sharing a log file; forgeable notice lines; no local echo for telnet; typed passwords in input logs; stale indicators). Fix round also rebases onto the follow-ups (its migration is renumbered) and keys session events by pane id (`docs/ui-design.md` section 2) |
+| In-band file transfer engine | Linux | `feat/inband-transfer-core` | in progress | ZMODEM, XMODEM, YMODEM, trzsz; engine only, tested against the real tools in a container |
+| Actions with arguments | Linux | `feat/action-arguments` | verifying | Actions carry typed arguments with a stable text form for stored keybindings and the later toolbar (`docs/ui-design.md`); existing stored bindings load unchanged |
+| Windows unblockers in shared crates | Linux | `fix/windows-unblock` | in progress | First tab created after settings load; memory and CPU statistics on Windows; plain flood file path in the selftest. The vault access list (`restrict_dir`, `restrict_file`) is left to the Windows session |
+| UI design proposal (`docs/ui-design.md`) | Windows | `docs/ui-design` | merged | Layout, settings, toolbar, transparency; owner decisions D1-D9 decided 2026-11-26; ordered work list in section 7. Pane ids and actions with arguments are the Linux session's (fix round, `feat/action-arguments`). Item 3 (Mica / acrylic / 4K image measurements) done and item 4 (visual mocks, `docs/ui-mocks/`) drafted by the Windows session |
+| Windows on-device verification | Windows | `windows/*` | in progress | Results and measured numbers in `docs/windows-arm64.md` ("Verified on Windows 11 ARM64"). Merged: PR 4 agent error text, 5 `known_hosts` DACL, 6 error escaping, 7 path separators, 8 exit-status text, 11 `known_hosts` line endings / held-open replace / hidden lock file, 13 release smoke test (`scripts/windows/smoke.ps1`), 14 ConPTY pair architecture check, 15 per-user packaging without admin (`scripts/windows/package.ps1`, `packaging/windows/`), 16 long-path hint in spawn errors, 17 UI measurements and mocks. In review: vault owner-only DACL on Windows (`windows/vault-dacl`, `nekoterm-store` restrict_dir/restrict_file only, freed by the Linux session for this). x64 build packaged and smoke-tested under emulation (numbers in the doc). Not done: `--selftest` on Windows (needs `crates/nekoterm` changes, see Follow-ups), GUI-level checks, long paths with the policy on (admin; not approved) |
+| Licence, code signing, release publishing, third-party notices in the package | — | — | deferred | Owner, 2026-11-26: the repo and Forgejo are private, so not needed yet. Revisit before any public release. `scripts/windows/package.ps1` warns that no LICENSE file exists |
+
+Files the Linux session's in-flight work is editing (avoid, or keep changes to a single small call site): `crates/nekoterm-core/src/ssh/transport.rs`, `connection.rs`, `handler.rs`, `ssh/sftp/`, `platform/unix.rs`; most of `crates/nekoterm/src/` and `crates/nekoterm-store/src/`.
+
+## Build order (not started)
+
+The owner set this order on 2026-11-26. Take items top to bottom; items in one group can run in parallel where they do not touch the same files.
+
+1. **Terminal and file-transfer UI**
+   - SFTP file browser and transfer panel (waits for the SFTP engine to merge)
+   - Split panes
+   - Quick commands / snippets (to be designed: the earlier storage for them was removed on purpose)
+   - Batch input (send input to several tabs)
+   - Shell integration (working directory, command marks)
+   - In-band transfer UI (waits for the engine)
+2. **Around the app**
+   - Sync (needs an owner decision: what it syncs to)
+   - Deep links (`ssh://`, `telnet://`) and command-line launch
+   - Translations
+   - Auto-update (needs an owner decision: where releases are published)
+3. **X11 forwarding**
+4. **macOS**
+5. **Remote desktop**: RDP, VNC, SPICE (owner: last but one; decide after using the rest)
+6. **AI assistant, MCP server, widgets** (owner: very last; needs decisions on provider and key handling)
+
+Web and mobile are a separate future project.
+
+## Follow-ups (small, unclaimed unless marked)
+
+- Performance budget in CI: fail on a regression of first frame, flood throughput, keystroke-to-frame, idle frames, peak memory (`scripts/selftest.sh` already measures them).
+- Keystroke-to-frame is about 19 ms on Linux under software rendering and has not been explained (suspected frame pacing). Measure on real GPUs: Windows ARM64 first.
+- Cursor blink repaints the whole window (gpui 0.2.2 has no damage region); it stops after 10 s idle. Measure the cost on a real GPU.
+- The end-to-end UI scripts (`scripts/e2e-app.sh`, `e2e-focus.sh`, `e2e-secrets.sh`, `e2e-paths.sh`) are not in CI: they need a display server.
+- `scripts/e2e.sh` failed once on mouse reports under load (right press, wheel) and passed on three reruns; unexplained.
+- `scripts/e2e-ssh.sh` "cancelling the password prompt" failed once; unexplained.
+- SFTP: small-file downloads became about 6 % slower with the per-file safety checks; not profiled. Resume identity and the host key fingerprint; per-request deadline for a server that trickles bytes.
+- Telnet: a line feed within 100 ms after a carriage return at a chunk boundary is dropped (heuristic for split CR LF); a Ctrl+J typed that fast after Enter is swallowed.
+- Serial: `serial_pty::unplug_and_replug_reconnects_and_drops_input_while_away` failed once in about 30 runs under load (data sent right after a reconnect did not arrive): find out whether bytes are discarded just after reconnect.
+- Saved passwords from before the keyed digest read as "enter it once more"; the old shared keychain entry `meta:binding/key` is not migrated or removed.
+- Single instance on Windows (loopback port plus token file) compiles and has never run.
+- `ssh_config`: a change of the file between the store's cache warm-up and its use inside one operation uses the older snapshot (fails safe: the secret is refused).
+- Secrets manager: the "will not be used" row is cramped; a tab notice can sit partly under a dialog.
+- Serial: nothing has run against real hardware (baud, parity, control lines, USB unplug and identity).
+- The patched russh copy in `third_party/russh` (window adjust on consumption, not on receipt) is not upstreamed. Posting it to the public project needs the owner's go-ahead.
+- "Programs started from a tab die with the tab" on Windows (job object behaviour): design choice to confirm with the owner.
+- Windows: `session::tests::local_end_states_keep_their_reason` in `crates/nekoterm` fails on Windows (`Signaled("15")` vs `Signaled("TERM")`, no signal names there); passes on Linux. Crate is the Linux session's.
+- Windows: core and app keep two NTSTATUS name tables with different wording (`nekoterm-core` `stream/session.rs`, `crates/nekoterm/src/session.rs`); one shared table in core.
+- Windows: `--selftest` should now run there (branch `fix/windows-unblock`: the start-up tab is created after the store opens so `default_shell` applies, `stats.rs` has Windows memory and thread CPU counters, the flood path has no `\\?\` prefix); compile-checked only, not yet run on Windows. `scripts/windows/smoke.ps1 -RunSelftest` is ready for it.
+- The `cross-windows` CI job: owner decision pending (enable as is, pin the SDK download to a release and checksum, or keep manual now that a Windows machine builds natively).
+
+## Never verified anywhere
+
+State these as unverified in any PR that touches them, until someone has run them:
+- macOS: nothing has been built or run.
+- A real OS keychain backend (tests use a fake external store).
+- Input methods (IME), drag and drop from other applications, the native file picker.
+- SSH and SFTP against servers other than OpenSSH; telnet against servers other than busybox telnetd.
+- Rendering on real GPUs other than the Windows ARM64 test machine.
+
+## Measured numbers (Linux x86_64, software rendering under Xvfb; indicative only)
+
+| Measure | Value |
+|---|---|
+| Time to first frame | 75–106 ms |
+| Flood throughput | 90–128 MB/s |
+| Keystroke to frame, median | about 19 ms |
+| Idle | 0 frames, 0.003–0.004 s CPU per 3 s |
+| Peak memory | about 153 MB |
+| 5,000 bookmarks | 129 MB idle, 133 MB after a search; search keystroke to painted 5–23 ms |
+
+Windows ARM64 numbers are recorded by the Windows session in `docs/windows-arm64.md`.

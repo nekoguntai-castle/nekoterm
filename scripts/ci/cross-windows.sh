@@ -1,0 +1,126 @@
+#!/bin/bash
+# Cross-check the whole workspace for the Windows targets from a Linux host.
+#
+#   scripts/ci/cross-windows.sh [target ...]
+#
+# Default targets: aarch64-pc-windows-msvc x86_64-pc-windows-msvc.
+# For each target it runs, over every workspace member (whatever exists on the
+# branch: nekoterm-core, nekoterm, and nekoterm-store once it is merged):
+#
+#   cargo xwin check  --workspace --all-targets      (tests and benches compile)
+#   cargo xwin clippy --workspace --all-targets -- -D warnings
+#
+# and FAILS if any warning is reported in our own crates (`--> crates/...`),
+# in addition to any compile error. This only proves the code COMPILES for
+# Windows. Nothing here runs a Windows binary.
+#
+# Requirements on PATH (not installed by this script):
+#   cargo-xwin (cargo install cargo-xwin), clang + lld-link + llvm-lib
+#   (LLVM >= 17; `--cross-compiler clang` is used, so no clang-cl wrapper is
+#   needed), and rustup targets (this script adds them with rustup when missing).
+#   scripts/ci/apt-deps.sh cross and scripts/ci/setup-xwin.sh install them on Debian 13.
+#
+# MICROSOFT LICENCE. With `--cross-compiler clang` cargo-xwin downloads a
+# Windows sysroot (MSVC CRT, Windows SDK headers and import libraries, all
+# architectures, several GB) into a cache (XWIN_CACHE_DIR, default
+# ~/.cache/cargo-xwin) and accepts the licences on your behalf. The sysroot is
+# a repackaging of Microsoft's CRT and SDK published on GitHub by the
+# trcrsired/windows-msvc-sysroot project (cargo-xwin takes its latest release),
+# and Microsoft's terms apply to it:
+#   https://go.microsoft.com/fwlink/?LinkId=2086102  (Visual Studio / MSVC)
+#   https://go.microsoft.com/fwlink/?LinkId=2086103  (Windows SDK)
+# Their use is limited to building Windows software. To make that acceptance an
+# explicit decision, the script refuses to trigger a first download unless
+# NEKOTERM_ACCEPT_MS_SDK_LICENSE=1 is set (CI sets it once, in the job
+# definition, after the licences were read). An already populated cache needs no
+# variable.
+#
+# Environment:
+#   XWIN_CACHE_DIR                      cache location (cargo-xwin's own variable)
+#   NEKOTERM_ACCEPT_MS_SDK_LICENSE=1    allow the first download, see above
+#   CROSS_SKIP_CLIPPY=1                 only `check`, no clippy
+#   CROSS_BUILD=1                       also `cargo xwin build -p nekoterm` (debug) per target
+#   CARGO_TARGET_DIR                    use a RAM disk or a scratch directory for the (large) output
+#
+# Known sysroot quirk: bundled SQLite (nekoterm-store) includes <Windows.h> and
+# the sysroot is case-sensitive on Linux. If a C compile fails on
+# "Windows.h file not found", add a symlink in the cache:
+#   ln -s windows.h "$XWIN_CACHE_DIR/windows-msvc-sysroot/windows-msvc-sysroot/include/Windows.h"
+# (this script does that itself when the file is missing).
+set -uo pipefail
+
+ROOT=$(cd "$(dirname "$0")/../.." && pwd)
+cd "$ROOT" || exit 2
+
+TARGETS=("$@")
+[ ${#TARGETS[@]} -eq 0 ] && TARGETS=(aarch64-pc-windows-msvc x86_64-pc-windows-msvc)
+
+die() { echo "cross-windows: $*" >&2; exit 2; }
+
+for tool in cargo cargo-xwin clang lld-link llvm-lib rustup; do
+  command -v "$tool" >/dev/null 2>&1 || die "$tool not found on PATH"
+done
+
+CACHE=${XWIN_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/cargo-xwin}
+
+# The licence gate is checked for every requested target, not once for "a cache directory
+# exists": the cache must have finished downloading (DONE marker) and hold the import libraries
+# of the target's architecture. Layout: windows-msvc-sysroot/windows-msvc-sysroot/lib/<arch>-unknown-windows-msvc.
+SYSROOT="$CACHE/windows-msvc-sysroot"
+cache_has_arch() {
+  local a=$1
+  [ -f "$SYSROOT/DONE" ] && [ -n "$(ls -A "$SYSROOT/windows-msvc-sysroot/lib/$a-unknown-windows-msvc" 2>/dev/null)" ]
+}
+for target in "${TARGETS[@]}"; do
+  arch=${target%%-*}
+  if ! cache_has_arch "$arch" && [ "${NEKOTERM_ACCEPT_MS_SDK_LICENSE:-}" != "1" ]; then
+    die "the Windows SDK cache at $CACHE has no $arch libraries (needed for $target). cargo-xwin would download the MSVC CRT and Windows SDK sysroot and accept Microsoft's licences for you (see the header of this script). Set NEKOTERM_ACCEPT_MS_SDK_LICENSE=1 to proceed."
+  fi
+done
+# Used by scripts/ci/test-cross-gate.sh: stop after the gate.
+[ "${CROSS_GATE_ONLY:-0}" = "1" ] && { echo "cross-windows: licence gate passed for ${TARGETS[*]}"; exit 0; }
+
+# llvm-lib is the archiver for the C dependencies (ring, sqlite).
+export AR_aarch64_pc_windows_msvc=${AR_aarch64_pc_windows_msvc:-llvm-lib}
+export AR_x86_64_pc_windows_msvc=${AR_x86_64_pc_windows_msvc:-llvm-lib}
+
+LOG=$(mktemp)
+trap 'rm -f "$LOG"' EXIT
+FAILED=0
+
+run() {
+  echo "+ $*"
+  "$@" 2>&1 | tee -a "$LOG"
+  return "${PIPESTATUS[0]}"
+}
+
+for target in "${TARGETS[@]}"; do
+  rustup target add "$target" >/dev/null 2>&1 || die "cannot add rustup target $target"
+  echo "=== $target ==="
+  : > "$LOG"
+  # A small crate first: it has no C dependencies, and the run makes cargo-xwin download the
+  # sysroot. Then the case-sensitivity quirk is fixed before any crate with C code (bundled
+  # SQLite) is compiled.
+  run cargo xwin check --cross-compiler clang --target "$target" -p nekoterm-core || FAILED=1
+  INC="$SYSROOT/windows-msvc-sysroot/include"
+  if [ -f "$INC/windows.h" ] && [ ! -e "$INC/Windows.h" ]; then ln -s windows.h "$INC/Windows.h" 2>/dev/null || true; fi
+  run cargo xwin check --cross-compiler clang --target "$target" --workspace --all-targets || FAILED=1
+  if [ "${CROSS_SKIP_CLIPPY:-0}" != "1" ]; then
+    run cargo xwin clippy --cross-compiler clang --target "$target" --workspace --all-targets -- -D warnings || FAILED=1
+  fi
+  if [ "${CROSS_BUILD:-0}" = "1" ]; then
+    run cargo xwin build --cross-compiler clang --target "$target" -p nekoterm || FAILED=1
+  fi
+  # Any warning that points into one of our crates fails the run (cargo replays cached warnings).
+  if grep -E '^\s+--> (crates|scripts)/' "$LOG" >/dev/null 2>&1; then
+    echo "cross-windows: warnings in our crates for $target:" >&2
+    grep -E -B3 '^\s+--> crates/' "$LOG" | grep -E '^(warning|error)|-->' >&2
+    FAILED=1
+  fi
+done
+
+if [ "$FAILED" -ne 0 ]; then
+  echo "cross-windows: FAILED (compile errors or warnings; see above)" >&2
+  exit 1
+fi
+echo "cross-windows: OK for ${TARGETS[*]} (compiles; nothing was run on Windows)"

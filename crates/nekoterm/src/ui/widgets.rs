@@ -1,0 +1,283 @@
+//! Stateless widgets: button, checkbox, radio group, segmented control, labelled rows.
+//! State lives in the owning view; the widgets only draw it and report clicks.
+//! Each is a tab stop with a visible focus ring, and Enter/Space activates it when
+//! focused (gpui turns those keys into a keyboard `ClickEvent`).
+
+use crate::ui::palette::{Palette, hsla};
+use gpui::{
+    AnyElement, App, ClickEvent, Div, ElementId, InteractiveElement, IntoElement, ParentElement,
+    SharedString, Stateful, StatefulInteractiveElement, Styled, Window, div, px,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ButtonKind {
+    Primary,
+    Secondary,
+    Danger,
+    /// Borderless, for toolbars and small inline actions.
+    Ghost,
+}
+
+/// Give a stateful element the standard focus ring.
+pub fn focus_ring<E: InteractiveElement + Styled + StatefulInteractiveElement>(
+    el: E,
+    p: &Palette,
+) -> E {
+    let ring = hsla(p.focus_ring);
+    el.focus(move |s| s.border_color(ring))
+}
+
+pub fn button(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    kind: ButtonKind,
+    enabled: bool,
+    p: &Palette,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    let (bg, fg, border) = match kind {
+        ButtonKind::Primary => (p.accent, p.accent_text, p.accent),
+        ButtonKind::Danger => (p.danger, crate::ui::palette::text_on(p.danger), p.danger),
+        ButtonKind::Secondary => (p.raised, p.text, p.border),
+        ButtonKind::Ghost => (p.raised, p.text, p.raised),
+    };
+    let hover = if kind == ButtonKind::Ghost || kind == ButtonKind::Secondary {
+        p.hover
+    } else {
+        bg.mix(p.text, 0.12)
+    };
+    let mut b = div()
+        .id(id)
+        .px(px(12.0))
+        .py(px(4.0))
+        .min_h(px(26.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(4.0))
+        .border_1()
+        .border_color(hsla(border))
+        .bg(hsla(bg))
+        .text_color(hsla(fg))
+        .text_size(px(13.0))
+        .child(label.into());
+    if enabled {
+        b = b
+            .tab_index(0)
+            .cursor_pointer()
+            .hover(move |s| s.bg(hsla(hover)))
+            .on_click(on_click);
+        focus_ring(b, p)
+    } else {
+        // Still focusable: a button that gets disabled while it has the keyboard (Import after
+        // it ran) must not leave the dialog with no focused element (Esc would go nowhere).
+        focus_ring(b.tab_index(0).opacity(0.5), p)
+    }
+}
+
+/// Check box with a label. `checked` is the owner's state; the click handler flips it.
+pub fn checkbox(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    checked: bool,
+    enabled: bool,
+    p: &Palette,
+    on_toggle: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    let boxed = div()
+        .size(px(16.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(3.0))
+        .border_1()
+        .border_color(hsla(if checked { p.accent } else { p.text_dim }))
+        .bg(hsla(if checked { p.accent } else { p.input_bg }))
+        .text_color(hsla(p.accent_text))
+        .text_size(px(12.0))
+        .child(if checked { "\u{2713}" } else { "" });
+    let mut row = div()
+        .id(id)
+        .flex()
+        .items_center()
+        .gap(px(8.0))
+        .py(px(2.0))
+        .px(px(2.0))
+        .rounded(px(4.0))
+        .border_1()
+        .border_color(hsla(p.raised))
+        .text_color(hsla(p.text))
+        .text_size(px(13.0))
+        .child(boxed)
+        .child(label.into());
+    if enabled {
+        row = row.tab_index(0).cursor_pointer().on_click(on_toggle);
+        focus_ring(row, p)
+    } else {
+        focus_ring(row.tab_index(0).opacity(0.5), p)
+    }
+}
+
+/// One radio option; the owner draws a column or row of them.
+pub fn radio(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    selected: bool,
+    p: &Palette,
+    on_pick: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    let dot = div()
+        .size(px(16.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(8.0))
+        .border_1()
+        .border_color(hsla(if selected { p.accent } else { p.text_dim }))
+        .child(div().size(px(8.0)).rounded(px(4.0)).bg(hsla(if selected {
+            p.accent
+        } else {
+            p.input_bg
+        })));
+    let row = div()
+        .id(id)
+        .flex()
+        .items_center()
+        .gap(px(8.0))
+        .py(px(2.0))
+        .px(px(2.0))
+        .rounded(px(4.0))
+        .border_1()
+        .border_color(hsla(p.raised))
+        .text_color(hsla(p.text))
+        .text_size(px(13.0))
+        .tab_index(0)
+        .cursor_pointer()
+        .on_click(on_pick)
+        .child(dot)
+        .child(label.into());
+    focus_ring(row, p)
+}
+
+/// A row of mutually exclusive buttons. `options` are (label, selected, handler) built by the owner.
+pub fn segmented(
+    id: impl Into<ElementId>,
+    p: &Palette,
+    segments: Vec<AnyElement>,
+) -> Stateful<Div> {
+    let mut row = div()
+        .id(id)
+        .flex()
+        .flex_row()
+        .rounded(px(4.0))
+        .border_1()
+        .border_color(hsla(p.border))
+        .overflow_hidden();
+    for s in segments {
+        row = row.child(s);
+    }
+    row
+}
+
+/// One segment of [`segmented`].
+pub fn segment(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    selected: bool,
+    p: &Palette,
+    on_pick: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let el = div()
+        .id(id)
+        .px(px(10.0))
+        .py(px(4.0))
+        .text_size(px(13.0))
+        .bg(hsla(if selected { p.accent } else { p.input_bg }))
+        .text_color(hsla(if selected { p.accent_text } else { p.text }))
+        .border_1()
+        .border_color(hsla(if selected { p.accent } else { p.input_bg }))
+        .tab_index(0)
+        .cursor_pointer()
+        .on_click(on_pick)
+        .child(label.into());
+    focus_ring(el, p).into_any_element()
+}
+
+/// `label` on the left, the control on the right; `hint` below in the dim colour.
+pub fn form_row(
+    label: impl Into<SharedString>,
+    hint: Option<SharedString>,
+    control: impl IntoElement,
+    p: &Palette,
+) -> Div {
+    let mut left = div()
+        .flex()
+        .flex_col()
+        .w(px(190.0))
+        .flex_none()
+        .pt(px(4.0))
+        .child(
+            div()
+                .text_size(px(13.0))
+                .text_color(hsla(p.text))
+                .child(label.into()),
+        );
+    if let Some(h) = hint {
+        left = left.child(
+            div()
+                .text_size(px(11.0))
+                .text_color(hsla(p.text_dim))
+                .child(h),
+        );
+    }
+    div()
+        .flex()
+        .flex_row()
+        .gap(px(12.0))
+        .py(px(4.0))
+        .child(left)
+        .child(div().flex_1().min_w(px(0.0)).child(control))
+}
+
+pub fn section_title(text: impl Into<SharedString>, p: &Palette) -> Div {
+    div()
+        .pt(px(10.0))
+        .pb(px(4.0))
+        .text_size(px(12.0))
+        .text_color(hsla(p.accent))
+        .child(text.into())
+}
+
+/// Inline validation / status message under a field.
+pub fn message(text: impl Into<SharedString>, color: nekoterm_store::Color) -> Div {
+    div()
+        .text_size(px(12.0))
+        .text_color(hsla(color))
+        .child(text.into())
+}
+
+/// A message area that always takes the height of `lines` lines, filled or not, so a dialog
+/// does not grow, re-centre and move its buttons from under the pointer when a message appears.
+pub fn message_slot(text: Option<(SharedString, nekoterm_store::Color)>, lines: usize) -> Div {
+    let slot = div().flex_none().min_h(px(16.0 * lines as f32));
+    match text {
+        Some((t, c)) => slot.child(message(t, c)),
+        None => slot,
+    }
+}
+
+/// A small coloured label ("NekoTerm", "SERVER").
+pub fn badge(
+    text: impl Into<SharedString>,
+    bg: nekoterm_store::Color,
+    fg: nekoterm_store::Color,
+) -> Div {
+    div()
+        .px(px(8.0))
+        .py(px(1.0))
+        .rounded(px(3.0))
+        .bg(hsla(bg))
+        .text_color(hsla(fg))
+        .text_size(px(12.0))
+        .child(text.into())
+}

@@ -1,0 +1,75 @@
+# NekoTerm
+
+A from-scratch, performance-first, fully native terminal and SSH client in Rust.
+A new, from-scratch native terminal and remote-access client.
+
+Repository: the owner's private Forgejo; main and tags are mirrored to https://github.com/nekoguntai-castle/nekoterm.
+
+**Before starting any work, read `docs/TRACKER.md`**: what is done, what is in flight and on which branch, the build order, and how to claim an item. Update it in the same PR that changes an item's state.
+
+## Layout
+
+- `crates/nekoterm-core`: UI-agnostic library. Local PTY sessions (`src/pty/`: shared `mod.rs` + `coalesce.rs`, one backend per OS `unix.rs` / `windows.rs`; `spec.rs`), per-OS paths and agent endpoint (`src/platform/`), shell discovery (`src/shell/`) and SSH (`src/ssh/`, feature `ssh`, on russh).
+- `crates/nekoterm`: the app. gpui 0.2.2 UI, alacritty_terminal emulation.
+- `crates/nekoterm-store`: SQLite persistence: bookmarks, settings, secrets vault, themes, import/export.
+- `third_party/`: patched crates wired through `[patch.crates-io]` (`xattr`, `russh`). Each has a note explaining the patch.
+- `scripts/`: headless self-test and end-to-end scripts (Linux: Xvfb + software Vulkan).
+
+Read `README.md` and each crate's `README.md` before changing that crate.
+
+## Scope and priorities
+
+- Desktop app: local shells, SSH with port forwarding and jump hosts, SFTP file transfer, telnet and serial sessions, remote desktop (RDP/VNC), session logging, bookmarks with an encrypted secrets vault, themes, and sync. Web and mobile are a separate future project. The order features are built in is in `docs/TRACKER.md`.
+- Platform order: features are finished on Linux x86_64 first; Windows on ARM64 (`aarch64-pc-windows-msvc`) is the first platform to ship; macOS and Windows x64 follow. Code must keep cross-compiling for Windows ARM64.
+- Keep `nekoterm-core` and `nekoterm-store` free of UI dependencies.
+- Platform-specific code goes behind one seam per concern (a backend module per OS), never scattered `cfg` blocks.
+
+## How work is done here (owner's rules)
+
+1. One branch and one pull request per feature. `main` is protected: no direct pushes, CI must be green.
+2. Implementation is delegated to cheaper subagents; the coordinating session then rebuilds, lints, tests and checks results itself. Never accept a subagent's "all passing" without rerunning.
+3. Before a feature merges, an independent reviewer (a fresh agent that did not write the code, read-only) critiques it. The review brief must include a dedicated search for implicit state bugs: state that is assumed rather than tracked or enforced (stale flags and caches, values that must change together but are written separately, ordering assumptions between threads or events, lifecycle states that are reachable but unrepresented). Findings are marked confirmed or plausible, fixed with regression tests, then the PR merges.
+4. Report measured numbers at each milestone, with their limits stated (for example software rendering).
+5. Do not claim something works unless it was run and seen.
+6. Commit and push as you go: work in progress goes to its feature branch on the remote at each coherent step (never to `main`). The repository is the source of truth; duplicate work between sessions is resolved there.
+
+## Checks before a PR
+
+```
+cargo fmt --all --check                    # rustfmt defaults; CI fails on unformatted code
+cargo build --release --workspace
+cargo clippy --release --workspace --all-targets -- -D warnings
+cargo test --release --workspace          # SSH and telnet tests need Docker; a missing fixture fails unless NEKOTERM_SSH_TESTS=skip / NEKOTERM_TELNET_TESTS=skip
+scripts/selftest.sh
+scripts/e2e.sh
+scripts/e2e-ssh.sh
+scripts/e2e-app.sh                         # application shell; needs the SSH fixture, uses a throwaway NEKOTERM_DATA_DIR
+scripts/e2e-focus.sh                       # keyboard ownership (dialogs over a live shell, background prompts); needs the SSH fixture
+scripts/e2e-secrets.sh                     # secrets lifecycle (lock, unlock queue, save offer, quick-connect password); needs the SSH fixture
+scripts/e2e-paths.sh                       # settings, keybindings, manager, auto-lock, temporary profile (about 6 minutes); needs the SSH fixture
+crates/nekoterm-core/tests/fixture/fixture.sh stop
+crates/nekoterm-core/tests/fixture/telnet-fixture.sh stop
+```
+
+No personal names anywhere in the repository (files, commit messages, PR text): write "the owner". Contributors in vendored `third_party/` files are upstream's and stay.
+
+No `unwrap()`/`expect()` on runtime input. Secrets never reach logs, errors, `Debug` output or disk in plaintext. Text supplied by a server is untrusted and must be shown as such.
+
+## Commits and pull requests
+
+- End commit messages with `Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>` (use the model actually doing the work).
+- Git identity for this repo: `nekoguntai <253817213+nekoguntai@users.noreply.github.com>`.
+- PR descriptions say what changed, how it was verified, what the review found, and what is not covered.
+
+## Windows on ARM64
+
+The groundwork is in place (ConPTY backend, shell discovery, platform paths, embedded manifest, `scripts/ci/cross-windows.sh`); it all compiles, none of it has run. See `docs/windows-arm64.md` for the state, the order to verify things in, and the Windows-only files. Notes from the earlier feasibility pass:
+
+- gpui 0.2.2 builds for the target (DirectX 11). Release builds compile shaders with `fxc.exe`, so release artifacts need a Windows build step or vendored shader output; debug builds cross-compile from Linux.
+- The executable needs an embedded application manifest (Common Controls v6, per-monitor DPI). Without it the app fails at load with "entry point TaskDialogIndirect not found". A manifest file placed next to the executable did not work.
+- russh must use the `ring` crypto backend; the default (aws-lc) does not build for this target.
+- The PTY layer needs a ConPTY backend (`windows-sys`), with Microsoft's redistributable `conpty.dll` + `OpenConsole.exe` (MIT) bundled.
+- Unix assumptions that compile on Windows but fail at run time: `$HOME`, `$SHELL`, `sh -c` for ProxyCommand, `SSH_AUTH_SOCK` (Windows uses the `\\.\pipe\openssh-ssh-agent` named pipe), file modes on `known_hosts`.
+- Rendering on older Qualcomm GPUs and on virtual GPUs is unverified; Zed had driver-related rendering bugs there in 2026.
+
+When two sessions work in parallel (one on Linux building features, one on the Windows machine), the Windows session owns Windows-only files (`pty/windows.rs`, Windows shell discovery, manifest and packaging, Windows test scripts) and opens its own PRs; shared interfaces are changed in a PR of their own, first, so neither side builds on a moving target.

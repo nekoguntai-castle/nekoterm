@@ -1,0 +1,888 @@
+//! Bookmark data model. Plain serde types; no behaviour besides small helpers.
+//!
+//! Forward compatibility: the persisted structs carry a flattened `extra` map,
+//! and [`Session`] has an `Unknown` variant that keeps the raw JSON of session
+//! types this build does not know (it is listed, never connected, and written
+//! back byte for byte). Fields written by a newer version therefore survive a
+//! load/save cycle unchanged.
+//!
+//! Secrets (passwords, passphrases, proxy passwords) are deliberately absent;
+//! see [`crate::secrets::SecretKey`] for where they live.
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+
+use crate::util::{is_false, new_id, now_ms};
+
+pub type Extra = Map<String, Value>;
+
+fn t() -> bool {
+    true
+}
+fn default_ssh_port() -> u16 {
+    22
+}
+fn default_term() -> String {
+    "xterm-256color".into()
+}
+/// The one default order for every SSH host (a bookmark, an inline jump host,
+/// the editor's blank form).
+pub fn default_auth_order() -> Vec<AuthMethod> {
+    vec![
+        AuthMethod::PublicKey,
+        AuthMethod::Password,
+        AuthMethod::KeyboardInteractive,
+    ]
+}
+
+// ---------------------------------------------------------------------------
+// Common
+// ---------------------------------------------------------------------------
+
+/// The session types this build can open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SessionKind {
+    Local,
+    Ssh,
+}
+
+/// The one table of session tags (`"type"` in JSON, `kind` in SQL).
+const KINDS: &[(SessionKind, &str)] = &[(SessionKind::Local, "local"), (SessionKind::Ssh, "ssh")];
+
+impl SessionKind {
+    pub fn as_str(self) -> &'static str {
+        KINDS
+            .iter()
+            .find(|(k, _)| *k == self)
+            .map_or("unknown", |(_, s)| s)
+    }
+    pub fn parse(s: &str) -> Option<SessionKind> {
+        KINDS.iter().find(|(_, tag)| *tag == s).map(|(k, _)| *k)
+    }
+    pub fn default_port(self) -> Option<u16> {
+        match self {
+            SessionKind::Ssh => Some(22),
+            SessionKind::Local => None,
+        }
+    }
+}
+
+/// Per-bookmark terminal overrides; `None` = use the global setting.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct TerminalOverrides {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub theme_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font_family: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font_size: Option<f32>,
+    #[serde(flatten)]
+    pub extra: Extra,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuthMethod {
+    PublicKey,
+    Password,
+    KeyboardInteractive,
+}
+
+/// Outbound proxy for the first TCP connection of a chain (the first jump host, or the
+/// target when there is none). The password of a SOCKS5 / HTTP proxy is the secret
+/// `proxy.password`. One value, so "a proxy and a ProxyCommand at once" cannot exist.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Proxy {
+    Socks5 {
+        host: String,
+        port: u16,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        username: Option<String>,
+    },
+    Http {
+        host: String,
+        port: u16,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        username: Option<String>,
+    },
+    /// `sh -c <command>`, SSH spoken over its stdin/stdout (`%h %p %r` are expanded at connect time).
+    Command { command: String },
+}
+
+impl Proxy {
+    /// `(host, port, username)` of a network proxy; `None` for a command.
+    pub fn endpoint(&self) -> Option<(&str, u16, Option<&str>)> {
+        match self {
+            Proxy::Socks5 {
+                host,
+                port,
+                username,
+            }
+            | Proxy::Http {
+                host,
+                port,
+                username,
+            } => Some((host.as_str(), *port, username.as_deref())),
+            Proxy::Command { .. } => None,
+        }
+    }
+}
+
+/// A port forward started when the connection comes up, in `ssh -L/-R/-D` terms.
+/// `bind_host: None` is loopback only; anything else is an explicit choice (`Some("")` is invalid:
+/// a blank form field must never expose a port).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PortForward {
+    /// `ssh -L`: listen here, connect from the server side.
+    Local {
+        #[serde(default)]
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bind_host: Option<String>,
+        bind_port: u16,
+        #[serde(default)]
+        dest_host: String,
+        #[serde(default)]
+        dest_port: u16,
+    },
+    /// `ssh -R`: the server listens, we connect from here.
+    Remote {
+        #[serde(default)]
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bind_host: Option<String>,
+        bind_port: u16,
+        #[serde(default)]
+        dest_host: String,
+        #[serde(default)]
+        dest_port: u16,
+    },
+    /// `ssh -D`: a local SOCKS5 proxy whose connections leave from the server.
+    Dynamic {
+        #[serde(default)]
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bind_host: Option<String>,
+        bind_port: u16,
+    },
+}
+
+impl PortForward {
+    pub fn name(&self) -> &str {
+        match self {
+            PortForward::Local { name, .. }
+            | PortForward::Remote { name, .. }
+            | PortForward::Dynamic { name, .. } => name,
+        }
+    }
+    pub fn bind_host(&self) -> Option<&str> {
+        match self {
+            PortForward::Local { bind_host, .. }
+            | PortForward::Remote { bind_host, .. }
+            | PortForward::Dynamic { bind_host, .. } => bind_host.as_deref(),
+        }
+    }
+    pub fn bind_port(&self) -> u16 {
+        match self {
+            PortForward::Local { bind_port, .. }
+            | PortForward::Remote { bind_port, .. }
+            | PortForward::Dynamic { bind_port, .. } => *bind_port,
+        }
+    }
+    /// What is wrong with this forward, in words; `None` when it can be started.
+    pub fn problem(&self) -> Option<&'static str> {
+        if self.bind_host().is_some_and(|h| h.trim().is_empty()) {
+            return Some(
+                "a forward's listen address must be left out (loopback) or name an address",
+            );
+        }
+        match self {
+            PortForward::Local {
+                dest_host,
+                dest_port,
+                ..
+            }
+            | PortForward::Remote {
+                dest_host,
+                dest_port,
+                ..
+            } if dest_host.trim().is_empty() || *dest_port == 0 => {
+                Some("a local or remote forward needs a destination host and port")
+            }
+            _ => None,
+        }
+    }
+}
+
+/// A host to hop through, defined in place. Its secrets are stored under
+/// `hop.<id>.password` / `hop.<id>.passphrase`, so `id` must stay with the host:
+/// it is generated on creation, preserved on update and export/import, and
+/// unique within the bookmark (reordering or removing other hops never moves a
+/// credential to a different host). Documents without an id get a fresh one.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct InlineHost {
+    #[serde(default = "new_id")]
+    pub id: String,
+    pub host: String,
+    #[serde(default = "default_ssh_port")]
+    pub port: u16,
+    #[serde(default)]
+    pub username: String,
+    #[serde(default = "default_auth_order")]
+    pub auth_order: Vec<AuthMethod>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_path: Option<String>,
+    #[serde(default = "t")]
+    pub use_agent: bool,
+    #[serde(flatten)]
+    pub extra: Extra,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum JumpHost {
+    /// Reuse another saved SSH bookmark.
+    Bookmark {
+        bookmark_id: String,
+    },
+    Inline(InlineHost),
+}
+
+// ---------------------------------------------------------------------------
+// Session types
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SshSession {
+    pub host: String,
+    #[serde(default = "default_ssh_port")]
+    pub port: u16,
+    #[serde(default)]
+    pub username: String,
+    /// Methods to try, in order.
+    #[serde(default = "default_auth_order")]
+    pub auth_order: Vec<AuthMethod>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub certificate_path: Option<String>,
+    /// Offer keys from the SSH agent.
+    #[serde(default = "t")]
+    pub use_agent: bool,
+    /// Agent socket / pipe override (`None` = `$SSH_AUTH_SOCK`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub jump_chain: Vec<JumpHost>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy: Option<Proxy>,
+    /// Seconds between keepalives; `None` = global default, `Some(0)` = off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keepalive_interval_secs: Option<u32>,
+    /// Unanswered keepalives before the connection is dropped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keepalive_max: Option<u32>,
+    /// Allow old key-exchange / cipher / host-key algorithms (ssh-rsa, 3des, ...).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub legacy_algorithms: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_directory: Option<String>,
+    /// Typed into the shell after login (one line, no control characters).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub startup_input: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
+    #[serde(default = "default_term")]
+    pub term: String,
+    /// Started when the connection comes up.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub forwards: Vec<PortForward>,
+    #[serde(flatten)]
+    pub extra: Extra,
+}
+
+impl Default for SshSession {
+    fn default() -> Self {
+        SshSession {
+            host: String::new(),
+            port: 22,
+            username: String::new(),
+            auth_order: default_auth_order(),
+            key_path: None,
+            certificate_path: None,
+            use_agent: true,
+            agent_path: None,
+            jump_chain: Vec::new(),
+            proxy: None,
+            keepalive_interval_secs: None,
+            keepalive_max: None,
+            legacy_algorithms: false,
+            start_directory: None,
+            startup_input: None,
+            env: BTreeMap::new(),
+            term: default_term(),
+            forwards: Vec::new(),
+            extra: Extra::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct LocalSession {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shell: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub args: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_directory: Option<String>,
+    /// Typed into the shell after it starts (one line, no control characters).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub startup_input: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
+    #[serde(flatten)]
+    pub extra: Extra,
+}
+
+/// Connection details, one variant per session type. Serialised as an object
+/// with a `"type"` tag. A session type this build does not know is kept
+/// verbatim as [`Session::Unknown`]: listed read-only, never connected, never rewritten.
+// Boxing the SSH variant would make every `Session::Ssh(SshSession { .. })`
+// construction noisier for callers; sessions are not held in large numbers
+// (lists use the small `BookmarkSummary`).
+#[allow(clippy::large_enum_variant)]
+#[derive(Debug, Clone, PartialEq)]
+pub enum Session {
+    Local(LocalSession),
+    Ssh(SshSession),
+    /// A "type" this build does not know.
+    Unknown(Value),
+}
+
+impl Session {
+    pub fn kind_str(&self) -> String {
+        match self {
+            Session::Local(_) => SessionKind::Local.as_str().into(),
+            Session::Ssh(_) => SessionKind::Ssh.as_str().into(),
+            Session::Unknown(v) => v
+                .get("type")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown")
+                .to_string(),
+        }
+    }
+    pub fn kind(&self) -> Option<SessionKind> {
+        match self {
+            Session::Local(_) => Some(SessionKind::Local),
+            Session::Ssh(_) => Some(SessionKind::Ssh),
+            Session::Unknown(_) => None,
+        }
+    }
+    /// Host name for display and search.
+    pub fn host(&self) -> &str {
+        match self {
+            Session::Ssh(s) => &s.host,
+            Session::Local(_) => "",
+            Session::Unknown(v) => v.get("host").and_then(Value::as_str).unwrap_or(""),
+        }
+    }
+    pub fn username(&self) -> &str {
+        match self {
+            Session::Ssh(s) => &s.username,
+            Session::Local(_) => "",
+            Session::Unknown(v) => v.get("username").and_then(Value::as_str).unwrap_or(""),
+        }
+    }
+}
+
+fn to_tagged<T: Serialize>(kind: SessionKind, v: &T) -> Value {
+    let mut val = serde_json::to_value(v).unwrap_or(Value::Null);
+    if let Value::Object(m) = &mut val {
+        m.insert("type".into(), Value::String(kind.as_str().into()));
+    }
+    val
+}
+
+impl Serialize for Session {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        let v = match self {
+            Session::Local(x) => to_tagged(SessionKind::Local, x),
+            Session::Ssh(x) => to_tagged(SessionKind::Ssh, x),
+            Session::Unknown(v) => v.clone(),
+        };
+        v.serialize(s)
+    }
+}
+
+impl<'de> Deserialize<'de> for Session {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        use serde::de::Error;
+        let mut v = Value::deserialize(d)?;
+        let tag = v.get("type").and_then(Value::as_str).map(str::to_string);
+        let Some(tag) = tag else {
+            return Ok(Session::Unknown(v));
+        };
+        let Some(kind) = SessionKind::parse(&tag) else {
+            return Ok(Session::Unknown(v));
+        };
+        if let Value::Object(m) = &mut v {
+            m.remove("type");
+        }
+        let e = |e: serde_json::Error| D::Error::custom(format!("invalid {tag} session: {e}"));
+        Ok(match kind {
+            SessionKind::Local => Session::Local(serde_json::from_value(v).map_err(e)?),
+            SessionKind::Ssh => Session::Ssh(serde_json::from_value(v).map_err(e)?),
+        })
+    }
+}
+
+/// What a bookmark does that goes beyond opening a connection: the things an imported
+/// document must not be able to add without the user being told.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Risk {
+    /// Runs a program to carry the SSH connection.
+    ProxyCommand,
+    /// Types text into the shell after login.
+    StartupInput,
+    /// Starts a chosen program (not just the default shell).
+    LocalShell,
+    /// Sets environment variables.
+    Env,
+}
+
+impl Risk {
+    pub fn label(self) -> &'static str {
+        match self {
+            Risk::ProxyCommand => "proxy command",
+            Risk::StartupInput => "startup input",
+            Risk::LocalShell => "local shell",
+            Risk::Env => "env",
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Bookmark and Group
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Bookmark {
+    pub id: String,
+    pub title: String,
+    /// `None` = top level.
+    #[serde(default)]
+    pub group_id: Option<String>,
+    /// Colour label, `#rrggbb`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub sort_order: i64,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub created_at: i64,
+    #[serde(default)]
+    pub updated_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_used_at: Option<i64>,
+    #[serde(default)]
+    pub use_count: u64,
+    #[serde(default)]
+    pub terminal: TerminalOverrides,
+    pub session: Session,
+    #[serde(flatten)]
+    pub extra: Extra,
+}
+
+impl Bookmark {
+    pub fn new(title: impl Into<String>, session: Session) -> Bookmark {
+        let now = now_ms();
+        Bookmark {
+            id: new_id(),
+            title: title.into(),
+            group_id: None,
+            color: None,
+            tags: Vec::new(),
+            sort_order: 0,
+            description: String::new(),
+            created_at: now,
+            updated_at: now,
+            last_used_at: None,
+            use_count: 0,
+            terminal: TerminalOverrides::default(),
+            session,
+            extra: Extra::new(),
+        }
+    }
+
+    pub fn ssh(
+        title: impl Into<String>,
+        host: impl Into<String>,
+        user: impl Into<String>,
+    ) -> Bookmark {
+        Bookmark::new(
+            title,
+            Session::Ssh(SshSession {
+                host: host.into(),
+                username: user.into(),
+                ..Default::default()
+            }),
+        )
+    }
+
+    pub fn kind_str(&self) -> String {
+        self.session.kind_str()
+    }
+
+    /// What this bookmark runs or types beyond connecting (see [`Risk`]).
+    pub fn risks(&self) -> Vec<Risk> {
+        let mut out = Vec::new();
+        let text = |s: &Option<String>| s.as_deref().is_some_and(|s| !s.trim().is_empty());
+        match &self.session {
+            Session::Ssh(s) => {
+                if matches!(s.proxy, Some(Proxy::Command { .. })) {
+                    out.push(Risk::ProxyCommand);
+                }
+                if text(&s.startup_input) {
+                    out.push(Risk::StartupInput);
+                }
+                if !s.env.is_empty() {
+                    out.push(Risk::Env);
+                }
+            }
+            Session::Local(l) => {
+                if text(&l.shell) || !l.args.is_empty() {
+                    out.push(Risk::LocalShell);
+                }
+                if text(&l.startup_input) {
+                    out.push(Risk::StartupInput);
+                }
+                if !l.env.is_empty() {
+                    out.push(Risk::Env);
+                }
+            }
+            Session::Unknown(_) => {}
+        }
+        out
+    }
+}
+
+/// Lightweight row for lists and trees; built from indexed columns only.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BookmarkSummary {
+    pub id: String,
+    pub title: String,
+    pub group_id: Option<String>,
+    pub kind: String,
+    pub host: String,
+    pub username: String,
+    pub tags: Vec<String>,
+    pub color: Option<String>,
+    pub sort_order: i64,
+    pub last_used_at: Option<i64>,
+    pub use_count: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Group {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub parent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
+    #[serde(default)]
+    pub sort_order: i64,
+    #[serde(default)]
+    pub created_at: i64,
+    #[serde(default)]
+    pub updated_at: i64,
+    #[serde(flatten)]
+    pub extra: Extra,
+}
+
+/// What to do with a deleted group's contents.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeleteMode {
+    /// Delete the group, all sub-groups and every bookmark inside.
+    DeleteChildren,
+    /// Move child groups and bookmarks to the deleted group's parent.
+    Reparent,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DeleteReport {
+    pub deleted_groups: Vec<String>,
+    pub deleted_bookmarks: Vec<String>,
+    pub moved_groups: Vec<String>,
+    pub moved_bookmarks: Vec<String>,
+    /// Secrets that belonged to the deleted bookmarks. Vault rows are already
+    /// gone; with the OS keychain pass these to `SecretStore::delete_keys`.
+    pub secret_keys: Vec<crate::secrets::SecretKey>,
+    /// Remaining bookmarks whose jump chain referenced a deleted bookmark.
+    /// They are not rewritten; the reference now dangles.
+    pub dangling: Vec<DanglingRef>,
+}
+
+/// What a bookmark deletion removed and left behind.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DeleteBookmarksReport {
+    pub deleted: Vec<String>,
+    pub secret_keys: Vec<crate::secrets::SecretKey>,
+    pub dangling: Vec<DanglingRef>,
+}
+
+/// A jump-chain entry pointing at a bookmark that does not exist.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DanglingRef {
+    pub bookmark_id: String,
+    pub bookmark_title: String,
+    pub missing_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct GroupNode {
+    pub group: Group,
+    pub groups: Vec<GroupNode>,
+    pub bookmarks: Vec<BookmarkSummary>,
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Tree {
+    pub groups: Vec<GroupNode>,
+    /// Bookmarks at the top level (no group).
+    pub bookmarks: Vec<BookmarkSummary>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn ssh_defaults_from_minimal_json() {
+        let b: Bookmark = serde_json::from_value(json!({
+            "id": "1", "title": "x", "session": {"type": "ssh", "host": "h"}
+        }))
+        .unwrap();
+        match &b.session {
+            Session::Ssh(s) => {
+                assert_eq!(s.port, 22);
+                assert!(s.use_agent);
+                assert_eq!(s.term, "xterm-256color");
+                assert_eq!(s.auth_order, default_auth_order());
+                assert_eq!(
+                    s.auth_order,
+                    vec![
+                        AuthMethod::PublicKey,
+                        AuthMethod::Password,
+                        AuthMethod::KeyboardInteractive
+                    ]
+                );
+            }
+            _ => panic!("not ssh"),
+        }
+    }
+
+    #[test]
+    fn one_default_auth_order_for_every_host_kind() {
+        let inline: InlineHost = serde_json::from_value(json!({"host": "h"})).unwrap();
+        assert_eq!(inline.auth_order, default_auth_order());
+        assert!(inline.use_agent);
+        assert_eq!(SshSession::default().auth_order, default_auth_order());
+    }
+
+    #[test]
+    fn unknown_fields_round_trip_where_extra_exists() {
+        let src = json!({
+            "id": "1", "title": "x", "future_top": [1, 2],
+            "terminal": {"font_size": 12.0, "future_term": "t"},
+            "session": {
+                "type": "ssh", "host": "h", "future_ssh": {"a": 1},
+                "jump_chain": [{"kind": "inline", "id": "j1", "host": "j", "future_hop": 1}, {"kind": "bookmark", "bookmark_id": "b"}],
+                "proxy": {"kind": "socks5", "host": "p", "port": 1080},
+                "forwards": [{"kind": "local", "bind_port": 8080, "dest_host": "d", "dest_port": 80}]
+            }
+        });
+        let b: Bookmark = serde_json::from_value(src).unwrap();
+        let out = serde_json::to_value(&b).unwrap();
+        assert_eq!(out["future_top"], json!([1, 2]));
+        assert_eq!(out["terminal"]["future_term"], json!("t"));
+        assert_eq!(out["session"]["future_ssh"], json!({"a": 1}));
+        assert_eq!(out["session"]["jump_chain"][0]["future_hop"], json!(1));
+        let b2: Bookmark = serde_json::from_value(out).unwrap();
+        assert_eq!(b, b2);
+    }
+
+    #[test]
+    fn unknown_session_type_round_trips_verbatim() {
+        // Every shape an unknown session can have: extra fields, nesting, no tag, odd value types.
+        let sessions = [
+            json!({"type": "quantum", "host": "q", "entangled": true, "nested": {"a": [1, {"b": null}]}, "n": 1.5}),
+            json!({"type": "rdp", "host": "r", "domain": "corp", "password": "kept-verbatim-here"}),
+            json!({"host": "no-tag"}),
+            json!("a bare string"),
+            json!(null),
+        ];
+        for session in sessions {
+            let src = json!({"id": "1", "title": "x", "session": session});
+            let b: Bookmark = serde_json::from_value(src.clone()).unwrap();
+            assert!(matches!(b.session, Session::Unknown(_)), "{session}");
+            assert_eq!(b.session.kind(), None);
+            let out = serde_json::to_value(&b).unwrap();
+            assert_eq!(out["session"], session, "session written back unchanged");
+            // And through a second cycle (what a database round trip does).
+            let again: Bookmark =
+                serde_json::from_str(&serde_json::to_string(&b).unwrap()).unwrap();
+            assert_eq!(again, b);
+        }
+        let b: Bookmark = serde_json::from_value(
+            json!({"id": "1", "title": "x", "session": {"type": "quantum", "host": "q"}}),
+        )
+        .unwrap();
+        assert_eq!(b.session.kind_str(), "quantum");
+        assert_eq!(b.session.host(), "q");
+    }
+
+    #[test]
+    fn the_removed_session_kinds_are_unknown_now() {
+        for tag in ["telnet", "serial", "rdp", "vnc", "spice", "ftp"] {
+            let b: Bookmark = serde_json::from_value(
+                json!({"id": "1", "title": "x", "session": {"type": tag, "host": "h"}}),
+            )
+            .unwrap();
+            assert!(matches!(b.session, Session::Unknown(_)), "{tag}");
+            assert_eq!(b.session.kind_str(), tag);
+        }
+    }
+
+    #[test]
+    fn every_known_kind_round_trips() {
+        for s in [
+            Session::Local(LocalSession {
+                shell: Some("zsh".into()),
+                ..Default::default()
+            }),
+            Session::Ssh(SshSession {
+                host: "h".into(),
+                ..Default::default()
+            }),
+        ] {
+            let b = Bookmark::new("t", s);
+            let back: Bookmark = serde_json::from_str(&serde_json::to_string(&b).unwrap()).unwrap();
+            assert_eq!(b, back);
+            assert!(b.session.kind().is_some());
+        }
+        assert_eq!(SessionKind::parse("ssh"), Some(SessionKind::Ssh));
+        assert_eq!(SessionKind::parse("telnet"), None);
+        assert_eq!(SessionKind::Local.as_str(), "local");
+    }
+
+    #[test]
+    fn proxy_is_one_value_and_forwards_are_per_kind() {
+        let s: SshSession = serde_json::from_value(json!({
+            "host": "h",
+            "proxy": {"kind": "command", "command": "nc %h %p"},
+            "forwards": [
+                {"kind": "local", "bind_port": 1, "dest_host": "d", "dest_port": 2},
+                {"kind": "remote", "bind_host": "0.0.0.0", "bind_port": 3, "dest_host": "e", "dest_port": 4},
+                {"kind": "dynamic", "name": "socks", "bind_port": 5}
+            ]
+        }))
+        .unwrap();
+        assert_eq!(
+            s.proxy,
+            Some(Proxy::Command {
+                command: "nc %h %p".into()
+            })
+        );
+        assert_eq!(
+            s.forwards[0].bind_host(),
+            None,
+            "no bind host means loopback"
+        );
+        assert_eq!(s.forwards[1].bind_host(), Some("0.0.0.0"));
+        assert_eq!(s.forwards[2].name(), "socks");
+        assert!(serde_json::from_value::<SshSession>(
+            json!({"host": "h", "proxy": {"kind": "socks4", "host": "p", "port": 1}})
+        )
+        .is_err());
+        assert!(serde_json::from_value::<SshSession>(
+            json!({"host": "h", "forwards": [{"kind": "remote_dynamic", "bind_port": 1}]})
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn forward_problems_are_named() {
+        let bad_bind = PortForward::Dynamic {
+            name: String::new(),
+            bind_host: Some("  ".into()),
+            bind_port: 1080,
+        };
+        assert!(bad_bind.problem().is_some());
+        let no_dest = PortForward::Local {
+            name: String::new(),
+            bind_host: None,
+            bind_port: 1,
+            dest_host: String::new(),
+            dest_port: 0,
+        };
+        assert!(no_dest.problem().is_some());
+        let ok = PortForward::Remote {
+            name: String::new(),
+            bind_host: Some("0.0.0.0".into()),
+            bind_port: 1,
+            dest_host: "h".into(),
+            dest_port: 2,
+        };
+        assert_eq!(ok.problem(), None);
+    }
+
+    #[test]
+    fn bad_known_session_is_an_error_not_silent_loss() {
+        let r: Result<Bookmark, _> = serde_json::from_value(
+            json!({"id": "1", "title": "x", "session": {"type": "ssh", "port": "x"}}),
+        );
+        assert!(r.is_err());
+    }
+
+    #[test]
+    fn risks_name_what_a_bookmark_runs_or_types() {
+        assert!(Bookmark::ssh("t", "h", "u").risks().is_empty());
+        assert!(
+            Bookmark::new("l", Session::Local(LocalSession::default()))
+                .risks()
+                .is_empty(),
+            "the default shell is not a risk"
+        );
+        let mut b = Bookmark::ssh("t", "h", "u");
+        if let Session::Ssh(s) = &mut b.session {
+            s.proxy = Some(Proxy::Command {
+                command: "x".into(),
+            });
+            s.startup_input = Some("ls".into());
+            s.env.insert("A".into(), "1".into());
+        }
+        assert_eq!(
+            b.risks(),
+            vec![Risk::ProxyCommand, Risk::StartupInput, Risk::Env]
+        );
+        let l = Bookmark::new(
+            "l",
+            Session::Local(LocalSession {
+                shell: Some("/bin/sh".into()),
+                startup_input: Some("id".into()),
+                ..Default::default()
+            }),
+        );
+        assert_eq!(l.risks(), vec![Risk::LocalShell, Risk::StartupInput]);
+        assert_eq!(Risk::ProxyCommand.label(), "proxy command");
+    }
+}

@@ -1,0 +1,1229 @@
+//! known_hosts reading and writing: plain, `[host]:port`, wildcard, negated and
+//! hashed (`|1|salt|hash`) entries; `@revoked` is honoured, `@cert-authority`
+//! lines are ignored (host certificates are not offered). Lines with any other
+//! `@marker` are skipped with a warning (an unknown marker may restrict a line, so it
+//! must never become a trust line).
+//!
+//! Writes (`append`, `replace`) hold a lock file next to the target, follow symlinks to
+//! the real file, create files 0600 and rewrite through a unique temporary file in the
+//! same directory (created exclusively, fsynced, renamed over the target).
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
+use hmac::{Hmac, KeyInit, Mac};
+use russh::keys::ssh_key::{HashAlg, PublicKey};
+use sha1::Sha1;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use super::util::wildcard_match;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KnownKey {
+    pub line: usize,
+    pub key_type: String,
+    pub fingerprint: String,
+    /// This host is named literally (plain, `[host]:port` or hashed) on the line, so the line
+    /// (or this name on it) can be replaced. False: the host is only covered by a wildcard.
+    pub literal: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HostKeyStatus {
+    /// The exact key is recorded.
+    Known,
+    /// Nothing recorded for this host and key type. `other_types` lists keys
+    /// of other types that are known (a possible downgrade).
+    Unknown {
+        other_types: Vec<KnownKey>,
+    },
+    /// A key of the same type is recorded and differs.
+    Changed {
+        known: Vec<KnownKey>,
+    },
+    Revoked,
+}
+
+/// [`HostKeyStatus`] plus anything odd found while reading the file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckResult {
+    pub status: HostKeyStatus,
+    /// Human-readable notes, e.g. lines skipped because of an unknown marker.
+    pub warnings: Vec<String>,
+}
+
+fn lookup_names(host: &str, port: u16) -> Vec<String> {
+    let host = host.to_lowercase();
+    if port == 22 {
+        vec![host.clone(), format!("[{host}]:22")]
+    } else {
+        vec![format!("[{host}]:{port}")]
+    }
+}
+
+fn hashed_match(entry: &str, names: &[String]) -> bool {
+    let mut parts = entry.split('|').skip(2);
+    let (Some(salt), Some(hash)) = (parts.next(), parts.next()) else {
+        return false;
+    };
+    let (Ok(salt), Ok(hash)) = (STANDARD.decode(salt), STANDARD.decode(hash)) else {
+        return false;
+    };
+    names.iter().any(|n| {
+        Hmac::<Sha1>::new_from_slice(&salt)
+            .map(|mac| mac.chain_update(n.as_bytes()).verify_slice(&hash).is_ok())
+            .unwrap_or(false)
+    })
+}
+
+/// Does the first field of a known_hosts line cover this host?
+fn field_matches(field: &str, names: &[String]) -> bool {
+    let mut matched = false;
+    for entry in field.split(',') {
+        if entry.starts_with("|1|") {
+            if hashed_match(entry, names) {
+                matched = true;
+            }
+            continue;
+        }
+        let (neg, pat) = match entry.strip_prefix('!') {
+            Some(p) => (true, p),
+            None => (false, entry),
+        };
+        // Patterns for port 22 may be written with or without brackets.
+        if names.iter().any(|n| wildcard_match(pat, n)) {
+            if neg {
+                return false;
+            }
+            matched = true;
+        }
+    }
+    matched
+}
+
+/// Is this one comma-separated entry an exact (non-pattern) or hashed name of this host?
+fn entry_is_literal(entry: &str, names: &[String]) -> bool {
+    if entry.starts_with("|1|") {
+        return hashed_match(entry, names);
+    }
+    !entry.starts_with('!')
+        && !entry.contains(['*', '?'])
+        && names.iter().any(|n| n.eq_ignore_ascii_case(entry))
+}
+
+fn field_has_literal(field: &str, names: &[String]) -> bool {
+    field.split(',').any(|e| entry_is_literal(e, names))
+}
+
+struct Line<'a> {
+    number: usize,
+    marker: Option<&'a str>,
+    hosts: &'a str,
+    key: PublicKey,
+}
+
+fn parse_lines<'a>(text: &'a str, warnings: &mut Vec<String>) -> Vec<Line<'a>> {
+    let mut out = Vec::new();
+    for (i, raw) in text.lines().enumerate() {
+        // Windows editors (Notepad, PowerShell 5.1 `>`) write a UTF-8 BOM: it is not part of the first line.
+        let raw = if i == 0 {
+            raw.strip_prefix('\u{feff}').unwrap_or(raw)
+        } else {
+            raw
+        };
+        let raw = raw.trim();
+        if raw.is_empty() || raw.starts_with('#') {
+            continue;
+        }
+        let mut it = raw.split_whitespace();
+        let Some(mut first) = it.next() else { continue };
+        let mut marker = None;
+        if first.starts_with('@') {
+            if first != "@revoked" && first != "@cert-authority" {
+                warnings.push(format!(
+                    "known_hosts line {} uses the unknown marker {first:?} and was ignored",
+                    i + 1
+                ));
+                continue;
+            }
+            marker = Some(first);
+            let Some(h) = it.next() else { continue };
+            first = h;
+        }
+        let (Some(alg), Some(b64)) = (it.next(), it.next()) else {
+            continue;
+        };
+        let Ok(key) = PublicKey::from_openssh(&format!("{alg} {b64}")) else {
+            continue;
+        };
+        out.push(Line {
+            number: i + 1,
+            marker,
+            hosts: first,
+            key,
+        });
+    }
+    out
+}
+
+fn same_type(a: &PublicKey, b: &PublicKey) -> bool {
+    use russh::keys::Algorithm as A;
+    match (a.algorithm(), b.algorithm()) {
+        (A::Rsa { .. }, A::Rsa { .. }) => true,
+        (x, y) => x == y,
+    }
+}
+
+fn describe(line: &Line<'_>, names: &[String]) -> KnownKey {
+    KnownKey {
+        line: line.number,
+        key_type: line.key.algorithm().as_str().to_string(),
+        fingerprint: line.key.fingerprint(HashAlg::Sha256).to_string(),
+        literal: field_has_literal(line.hosts, names),
+    }
+}
+
+/// The line ending a file uses, taken from its last line ending (a hand-edited file may be
+/// mixed; the end is what an append continues). No line ending at all: LF.
+fn detect_eol(text: &str) -> &'static str {
+    match text.rfind('\n') {
+        Some(i) if text[..i].ends_with('\r') => "\r\n",
+        _ => "\n",
+    }
+}
+
+fn read_or_empty(path: &Path) -> std::io::Result<String> {
+    match std::fs::read_to_string(path) {
+        Ok(t) => Ok(t),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Look `key` up for `host:port`. A missing file means unknown.
+pub fn check(
+    path: &Path,
+    host: &str,
+    port: u16,
+    key: &PublicKey,
+) -> std::io::Result<HostKeyStatus> {
+    check_full(path, host, port, key).map(|r| r.status)
+}
+
+/// Like [`check`], also reporting lines that were skipped.
+pub fn check_full(
+    path: &Path,
+    host: &str,
+    port: u16,
+    key: &PublicKey,
+) -> std::io::Result<CheckResult> {
+    let text = read_or_empty(path)?;
+    let names = lookup_names(host, port);
+    let mut warnings = Vec::new();
+    let lines = parse_lines(&text, &mut warnings);
+    let mut changed = Vec::new();
+    let mut others = Vec::new();
+    let mut known = false;
+    for l in lines.iter().filter(|l| field_matches(l.hosts, &names)) {
+        match l.marker {
+            Some("@cert-authority") => continue,
+            Some("@revoked") => {
+                if l.key.key_data() == key.key_data() {
+                    return Ok(CheckResult {
+                        status: HostKeyStatus::Revoked,
+                        warnings,
+                    });
+                }
+                continue;
+            }
+            _ => {}
+        }
+        if l.key.key_data() == key.key_data() {
+            known = true;
+        } else if same_type(&l.key, key) {
+            changed.push(describe(l, &names));
+        } else {
+            others.push(describe(l, &names));
+        }
+    }
+    let status = if known {
+        HostKeyStatus::Known
+    } else if !changed.is_empty() {
+        HostKeyStatus::Changed { known: changed }
+    } else {
+        HostKeyStatus::Unknown {
+            other_types: others,
+        }
+    };
+    Ok(CheckResult { status, warnings })
+}
+
+/// Host key algorithms recorded for this host (used to prefer them in kex).
+pub fn known_algorithms(path: &Path, host: &str, port: u16) -> Vec<russh::keys::Algorithm> {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let names = lookup_names(host, port);
+    parse_lines(&text, &mut Vec::new())
+        .iter()
+        .filter(|l| l.marker.is_none() && field_matches(l.hosts, &names))
+        .map(|l| l.key.algorithm())
+        .collect()
+}
+
+fn host_field(host: &str, port: u16, hashed: bool) -> String {
+    let name = if port == 22 {
+        host.to_lowercase()
+    } else {
+        format!("[{}]:{port}", host.to_lowercase())
+    };
+    if !hashed {
+        return name;
+    }
+    let mut salt = [0u8; 20];
+    // The OS RNG failing is vanishingly rare; fall back to an unhashed entry.
+    if getrandom::fill(&mut salt).is_err() {
+        return name;
+    }
+    let Ok(mac) = Hmac::<Sha1>::new_from_slice(&salt) else {
+        return name;
+    };
+    let hash = mac.chain_update(name.as_bytes()).finalize().into_bytes();
+    format!("|1|{}|{}", STANDARD.encode(salt), STANDARD.encode(hash))
+}
+
+// ------------------------------------------------------------- safe writing
+
+/// Follow symlinks so writes go to the real file instead of replacing the link.
+fn resolve_symlinks(p: &Path) -> PathBuf {
+    let mut cur = p.to_path_buf();
+    for _ in 0..16 {
+        match std::fs::symlink_metadata(&cur) {
+            Ok(m) if m.file_type().is_symlink() => {
+                let Ok(t) = std::fs::read_link(&cur) else {
+                    break;
+                };
+                cur = if t.is_absolute() {
+                    t
+                } else {
+                    cur.parent().unwrap_or(Path::new(".")).join(t)
+                };
+            }
+            _ => break,
+        }
+    }
+    cur
+}
+
+/// An exclusive advisory lock (`File::try_lock`: flock on Unix, LockFileEx on Windows) on `<file>.nekoterm-lock`, released on drop.
+struct FileLock(std::fs::File);
+
+impl FileLock {
+    fn acquire(target: &Path) -> std::io::Result<FileLock> {
+        FileLock::acquire_with(target, &crate::platform::restrict_file)
+    }
+
+    /// The lock file holds no secrets, so a failed `restrict` is ignored and the file is kept:
+    /// removing it could leave two processes holding the lock on different files.
+    ///
+    /// The (empty) lock file is never deleted, not even after unlocking: another process may have
+    /// opened it and be waiting on it, and if this one removed it a third would create a new file
+    /// and take a second lock on it, so two writers would run at once. There is no race-free way
+    /// to delete a flock/LockFileEx lock file, so it stays; on Windows it is created hidden so it
+    /// does not clutter `~\.ssh` (files made by an earlier version keep their attributes).
+    fn acquire_with(
+        target: &Path,
+        restrict: &dyn Fn(&Path) -> std::io::Result<()>,
+    ) -> std::io::Result<FileLock> {
+        let mut name = target.file_name().unwrap_or_default().to_os_string();
+        name.push(".nekoterm-lock");
+        let lock_path = target.with_file_name(name);
+        let f = open_secret_with(&lock_path, false, true, &|p| {
+            let _ = restrict(p);
+            Ok(())
+        })?;
+        let t0 = std::time::Instant::now();
+        loop {
+            match f.try_lock() {
+                Ok(()) => return Ok(FileLock(f)),
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    if t0.elapsed() > std::time::Duration::from_secs(10) {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "timed out waiting for the known_hosts lock",
+                        ));
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(std::fs::TryLockError::Error(e)) => return Err(e),
+            }
+        }
+    }
+}
+
+impl Drop for FileLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+fn ensure_dir(path: &Path) -> std::io::Result<()> {
+    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty())
+        && !dir.exists()
+    {
+        std::fs::create_dir_all(dir)?;
+        crate::platform::restrict_dir(dir);
+    }
+    Ok(())
+}
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Delays between rename attempts (0.63 s in total). On Windows a rename over a file that another
+/// process holds open without FILE_SHARE_DELETE (an editor, a backup or virus scanner, a program
+/// using default sharing) fails with a sharing violation or access denied until that handle goes
+/// away, usually within milliseconds. Bounded; then the last error is returned to the caller.
+const RENAME_BACKOFF_MS: [u64; 7] = [10, 20, 40, 80, 120, 160, 200];
+
+fn is_transient_rename_error(e: &std::io::Error) -> bool {
+    // ERROR_ACCESS_DENIED (5), ERROR_SHARING_VIOLATION (32), ERROR_LOCK_VIOLATION (33).
+    cfg!(windows)
+        && (e.kind() == std::io::ErrorKind::PermissionDenied
+            || matches!(e.raw_os_error(), Some(5 | 32 | 33)))
+}
+
+fn rename_retrying(from: &Path, to: &Path) -> std::io::Result<()> {
+    let mut delays = RENAME_BACKOFF_MS.iter();
+    loop {
+        match std::fs::rename(from, to) {
+            Err(e) if is_transient_rename_error(&e) => match delays.next() {
+                Some(ms) => std::thread::sleep(std::time::Duration::from_millis(*ms)),
+                None => return Err(e),
+            },
+            r => return r,
+        }
+    }
+}
+
+/// Replace `target` with `content` atomically: unique exclusive 0600 temp file in the same
+/// directory, fsync, rename. An existing file keeps its permission bits on Unix. On Windows the
+/// temp file gets the protected DACL (see `platform`) before any content is written, so a
+/// rewrite replaces an existing file with one carrying that DACL (`copy_permissions` is a no-op there).
+fn write_atomic(target: &Path, content: &str) -> std::io::Result<()> {
+    let dir = target
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.subsec_nanos());
+    let tmp = dir.join(format!(
+        ".{}.nekoterm-{}-{}-{nanos}",
+        target.file_name().unwrap_or_default().to_string_lossy(),
+        std::process::id(),
+        TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let res = (|| {
+        let mut oo = std::fs::OpenOptions::new();
+        oo.write(true).create_new(true);
+        let mut f = crate::platform::private_file(&mut oo).open(&tmp)?;
+        crate::platform::restrict_file(&tmp)?;
+        f.write_all(content.as_bytes())?;
+        if let Ok(m) = std::fs::metadata(target) {
+            crate::platform::copy_permissions(&m, &f)?;
+        }
+        f.sync_all()?;
+        rename_retrying(&tmp, target)?;
+        if let Ok(d) = std::fs::File::open(dir) {
+            let _ = d.sync_all();
+        }
+        Ok(())
+    })();
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    res
+}
+
+/// Open `path` for writing (appending when `append`), creating it when missing. The create is
+/// atomic (`create_new`), so "created" means exactly that this call made the file: only then is
+/// `restrict` applied, before anything is written. If `restrict` fails the still empty file is
+/// removed and the error returned, so a retry cannot proceed on an unprotected file. A file that
+/// already exists is opened as it is and keeps its permissions, unless it is zero-length (a
+/// crash may have left it between create and restrict), which is restricted like a new one. On Windows, a share that refuses
+/// the ACL change with an error other than "not supported" (for example access denied) makes
+/// known_hosts writes fail there.
+fn open_secret(
+    path: &Path,
+    append: bool,
+    restrict: &dyn Fn(&Path) -> std::io::Result<()>,
+) -> std::io::Result<std::fs::File> {
+    open_secret_with(path, append, false, restrict)
+}
+
+/// [`open_secret`]; `hidden` creates the file with the Windows hidden attribute.
+fn open_secret_with(
+    path: &Path,
+    append: bool,
+    hidden: bool,
+    restrict: &dyn Fn(&Path) -> std::io::Result<()>,
+) -> std::io::Result<std::fs::File> {
+    let mut oo = std::fs::OpenOptions::new();
+    if append {
+        oo.append(true);
+    } else {
+        oo.write(true);
+    }
+    oo.create_new(true);
+    if hidden {
+        crate::platform::hidden_file(&mut oo);
+    }
+    match crate::platform::private_file(&mut oo).open(path) {
+        Ok(f) => {
+            if let Err(e) = restrict(path) {
+                drop(f);
+                let _ = std::fs::remove_file(path);
+                return Err(e);
+            }
+            Ok(f)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            let mut oo = std::fs::OpenOptions::new();
+            if append {
+                oo.append(true);
+            } else {
+                oo.write(true).truncate(false);
+            }
+            let f = crate::platform::private_file(&mut oo).open(path)?;
+            // A zero-length file holds nothing a user could have chosen to permission: it is
+            // most likely what a crash between the create and the restrict left behind, so
+            // protect it as if this call had created it.
+            if f.metadata().is_ok_and(|m| m.len() == 0)
+                && let Err(e) = restrict(path)
+            {
+                drop(f);
+                let _ = std::fs::remove_file(path);
+                return Err(e);
+            }
+            Ok(f)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn append_locked(
+    target: &Path,
+    host: &str,
+    port: u16,
+    key: &PublicKey,
+    hashed: bool,
+) -> std::io::Result<()> {
+    let existing = read_or_empty(target)?;
+    let openssh = key
+        .to_openssh()
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
+    let mut line = String::new();
+    let eol = detect_eol(&existing);
+    if !existing.is_empty() && !existing.ends_with('\n') {
+        line.push_str(eol);
+    }
+    line.push_str(&format!(
+        "{} {openssh}{eol}",
+        host_field(host, port, hashed)
+    ));
+    let mut f = open_secret(target, true, &crate::platform::restrict_file)?;
+    // One write call, so concurrent appenders (even without the lock) do not interleave.
+    f.write_all(line.as_bytes())?;
+    f.sync_data()
+}
+
+/// Append `key` for `host:port`, creating the file (mode 0600) and directory (0700) when needed.
+/// Follows a symlinked file; serialised with other writers by a lock file.
+pub fn append(
+    path: &Path,
+    host: &str,
+    port: u16,
+    key: &PublicKey,
+    hashed: bool,
+) -> std::io::Result<()> {
+    let target = resolve_symlinks(path);
+    ensure_dir(&target)?;
+    let _lock = FileLock::acquire(&target)?;
+    append_locked(&target, host, port, key, hashed)
+}
+
+/// What [`replace`] did.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Replaced {
+    /// Lines that named only this host and were removed.
+    pub removed_lines: Vec<usize>,
+    /// Lines where this host was one of several names: only its name was taken out.
+    pub trimmed_lines: Vec<usize>,
+    /// Conflicting lines that cover this host through a wildcard and were left alone.
+    pub pattern_lines: Vec<usize>,
+}
+
+/// Replace the recorded key(s) of the same type for this host with `key` (used after the
+/// user explicitly accepted a changed key). Only entries that name this host literally
+/// (plain, `[host]:port` or hashed) are touched: a line naming only this host is removed, on a
+/// multi-name line just this name is taken out, wildcard lines and markers are never edited
+/// (see [`Replaced::pattern_lines`]). The new key is then appended.
+pub fn replace(
+    path: &Path,
+    host: &str,
+    port: u16,
+    key: &PublicKey,
+    hashed: bool,
+) -> std::io::Result<Replaced> {
+    let target = resolve_symlinks(path);
+    ensure_dir(&target)?;
+    let _lock = FileLock::acquire(&target)?;
+    let text = read_or_empty(&target)?;
+    let names = lookup_names(host, port);
+    let mut done = Replaced::default();
+    // line number -> None (drop) or the new host field
+    let mut edits: std::collections::HashMap<usize, Option<String>> =
+        std::collections::HashMap::new();
+    for l in parse_lines(&text, &mut Vec::new()) {
+        if l.marker.is_some()
+            || !field_matches(l.hosts, &names)
+            || !same_type(&l.key, key)
+            || l.key.key_data() == key.key_data()
+        {
+            continue;
+        }
+        if !field_has_literal(l.hosts, &names) {
+            done.pattern_lines.push(l.number);
+            continue;
+        }
+        let rest: Vec<&str> = l
+            .hosts
+            .split(',')
+            .filter(|e| !entry_is_literal(e, &names))
+            .collect();
+        // Only negations left would match nothing: drop those too.
+        let rest: Vec<&str> = if rest.iter().all(|e| e.starts_with('!')) {
+            Vec::new()
+        } else {
+            rest
+        };
+        if rest.is_empty() {
+            done.removed_lines.push(l.number);
+            edits.insert(l.number, None);
+        } else {
+            done.trimmed_lines.push(l.number);
+            edits.insert(l.number, Some(rest.join(",")));
+        }
+    }
+    if !edits.is_empty() {
+        // Every kept line keeps its own ending; only an unterminated last line gets the file's style.
+        let eol = detect_eol(&text);
+        let mut kept = String::new();
+        for (i, chunk) in text.split_inclusive('\n').enumerate() {
+            let (body, ending) = if let Some(b) = chunk.strip_suffix("\r\n") {
+                (b, "\r\n")
+            } else if let Some(b) = chunk.strip_suffix('\n') {
+                (b, "\n")
+            } else {
+                (chunk, eol)
+            };
+            match edits.get(&(i + 1)) {
+                None => kept.push_str(body),
+                Some(None) => continue,
+                Some(Some(field)) => kept.push_str(&swap_first_field(body, field)),
+            }
+            kept.push_str(ending);
+        }
+        write_atomic(&target, &kept)?;
+    }
+    append_locked(&target, host, port, key, hashed)?;
+    Ok(done)
+}
+
+/// `raw` with its first whitespace-separated field replaced.
+fn swap_first_field(raw: &str, field: &str) -> String {
+    let start = raw.len() - raw.trim_start().len();
+    let end = raw[start..]
+        .find(char::is_whitespace)
+        .map_or(raw.len(), |i| start + i);
+    format!("{}{field}{}", &raw[..start], &raw[end..])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const K1: &str =
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIJdD7y3aLq454yWBdwLWbieU1ebz9/cu7/QEXn9OIeZJ";
+    const K2: &str =
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILIG2T/B0l0gaqj3puu510tu9N1OkQ4znY3LYuEm5zCF";
+
+    fn key(s: &str) -> PublicKey {
+        PublicKey::from_openssh(s).expect("test key")
+    }
+
+    #[test]
+    fn plain_port_and_wildcard_forms() {
+        let d = tempfile::tempdir().expect("tmp");
+        let p = d.path().join("kh");
+        std::fs::write(
+            &p,
+            format!("a.example.com {K1}\n[b.example.com]:2222 {K1}\n*.lab.test,!x.lab.test {K1}\n"),
+        )
+        .expect("w");
+        assert_eq!(
+            check(&p, "a.example.com", 22, &key(K1)).expect("c"),
+            HostKeyStatus::Known
+        );
+        assert_eq!(
+            check(&p, "A.Example.com", 22, &key(K1)).expect("c"),
+            HostKeyStatus::Known
+        );
+        assert!(matches!(
+            check(&p, "a.example.com", 2222, &key(K1)).expect("c"),
+            HostKeyStatus::Unknown { .. }
+        ));
+        assert_eq!(
+            check(&p, "b.example.com", 2222, &key(K1)).expect("c"),
+            HostKeyStatus::Known
+        );
+        assert!(matches!(
+            check(&p, "b.example.com", 22, &key(K1)).expect("c"),
+            HostKeyStatus::Unknown { .. }
+        ));
+        assert_eq!(
+            check(&p, "y.lab.test", 22, &key(K1)).expect("c"),
+            HostKeyStatus::Known
+        );
+        assert!(matches!(
+            check(&p, "x.lab.test", 22, &key(K1)).expect("c"),
+            HostKeyStatus::Unknown { .. }
+        ));
+    }
+
+    #[test]
+    fn a_utf8_bom_and_crlf_line_endings_do_not_hide_the_first_entry() {
+        // U2: Windows editors add a BOM and CRLF; without the strip the first host would never match.
+        let d = tempfile::tempdir().expect("tmp");
+        let p = d.path().join("kh");
+        std::fs::write(&p, format!("\u{feff}first.example.com {K1}\r\n# comment\r\n@revoked second.example.com {K2}\r\nthird.example.com {K1}\r\n")).expect("w");
+        assert_eq!(
+            check(&p, "first.example.com", 22, &key(K1)).expect("c"),
+            HostKeyStatus::Known
+        );
+        assert_eq!(
+            check(&p, "third.example.com", 22, &key(K1)).expect("c"),
+            HostKeyStatus::Known
+        );
+        assert_eq!(
+            check(&p, "second.example.com", 22, &key(K2)).expect("c"),
+            HostKeyStatus::Revoked
+        );
+        assert!(!known_algorithms(&p, "first.example.com", 22).is_empty());
+        // a BOM on a file with a marker on the first line
+        std::fs::write(&p, format!("\u{feff}@revoked first.example.com {K2}\n")).expect("w");
+        assert_eq!(
+            check(&p, "first.example.com", 22, &key(K2)).expect("c"),
+            HostKeyStatus::Revoked
+        );
+        // replacing keeps the other lines
+        std::fs::write(
+            &p,
+            format!("\u{feff}first.example.com {K1}\r\nother.example.com {K1}\r\n"),
+        )
+        .expect("w");
+        replace(&p, "first.example.com", 22, &key(K2), false).expect("replace");
+        assert_eq!(
+            check(&p, "first.example.com", 22, &key(K2)).expect("c"),
+            HostKeyStatus::Known
+        );
+        assert_eq!(
+            check(&p, "other.example.com", 22, &key(K1)).expect("c"),
+            HostKeyStatus::Known
+        );
+    }
+
+    #[test]
+    fn hashed_entry_matches() {
+        let d = tempfile::tempdir().expect("tmp");
+        let p = d.path().join("kh");
+        let field = host_field("hashed.example.com", 22, true);
+        assert!(field.starts_with("|1|"));
+        std::fs::write(&p, format!("{field} {K1}\n")).expect("w");
+        assert_eq!(
+            check(&p, "hashed.example.com", 22, &key(K1)).expect("c"),
+            HostKeyStatus::Known
+        );
+        assert!(matches!(
+            check(&p, "other.example.com", 22, &key(K1)).expect("c"),
+            HostKeyStatus::Unknown { .. }
+        ));
+        let field = host_field("hashed.example.com", 2200, true);
+        std::fs::write(&p, format!("{field} {K1}\n")).expect("w");
+        assert_eq!(
+            check(&p, "hashed.example.com", 2200, &key(K1)).expect("c"),
+            HostKeyStatus::Known
+        );
+    }
+
+    #[test]
+    fn changed_key_and_revoked() {
+        let d = tempfile::tempdir().expect("tmp");
+        let p = d.path().join("kh");
+        std::fs::write(&p, format!("h {K1}\n@revoked h2 {K2}\n")).expect("w");
+        assert!(matches!(
+            check(&p, "h", 22, &key(K2)).expect("c"),
+            HostKeyStatus::Changed { .. }
+        ));
+        assert_eq!(
+            check(&p, "h2", 22, &key(K2)).expect("c"),
+            HostKeyStatus::Revoked
+        );
+    }
+
+    #[test]
+    fn append_then_replace() {
+        let d = tempfile::tempdir().expect("tmp");
+        let p = d.path().join("sub").join("kh");
+        append(&p, "h", 2222, &key(K1), false).expect("a");
+        assert_eq!(
+            check(&p, "h", 2222, &key(K1)).expect("c"),
+            HostKeyStatus::Known
+        );
+        let r = replace(&p, "h", 2222, &key(K2), false).expect("r");
+        assert_eq!(r.removed_lines, vec![1]);
+        assert_eq!(
+            check(&p, "h", 2222, &key(K2)).expect("c"),
+            HostKeyStatus::Known
+        );
+        assert!(matches!(
+            check(&p, "h", 2222, &key(K1)).expect("c"),
+            HostKeyStatus::Changed { .. }
+        ));
+    }
+
+    #[test]
+    fn unknown_markers_are_skipped_with_a_warning() {
+        let d = tempfile::tempdir().expect("tmp");
+        let p = d.path().join("kh");
+        std::fs::write(&p, format!("@revokedx h {K1}\n@nonsense h {K1}\n")).expect("w");
+        let r = check_full(&p, "h", 22, &key(K1)).expect("c");
+        assert!(
+            matches!(r.status, HostKeyStatus::Unknown { .. }),
+            "an unknown marker must not make a trust line: {:?}",
+            r.status
+        );
+        assert_eq!(r.warnings.len(), 2);
+        assert!(known_algorithms(&p, "h", 22).is_empty());
+        // The two handled markers still work.
+        std::fs::write(&p, format!("@revoked h {K1}\n@cert-authority h {K2}\n")).expect("w");
+        assert_eq!(
+            check(&p, "h", 22, &key(K1)).expect("c"),
+            HostKeyStatus::Revoked
+        );
+        assert!(matches!(
+            check(&p, "h", 22, &key(K2)).expect("c"),
+            HostKeyStatus::Unknown { .. }
+        ));
+    }
+
+    #[test]
+    fn replace_never_touches_wildcard_lines_and_trims_comma_lines() {
+        let d = tempfile::tempdir().expect("tmp");
+        let p = d.path().join("kh");
+        std::fs::write(
+            &p,
+            format!("# keep me\n*.corp.example {K1}\nweb.corp.example,10.1.2.3 {K1}\nweb.corp.example {K1}\nother.corp.example {K1}\n@revoked web.corp.example {K2}\n"),
+        )
+        .expect("w");
+        let r = replace(&p, "web.corp.example", 22, &key(K2), false).expect("r");
+        assert_eq!(r.removed_lines, vec![4]);
+        assert_eq!(r.trimmed_lines, vec![3]);
+        assert_eq!(r.pattern_lines, vec![2]);
+        let after = std::fs::read_to_string(&p).expect("read");
+        assert!(
+            after.contains(&format!("*.corp.example {K1}")),
+            "wildcard line must survive: {after}"
+        );
+        assert!(
+            after.contains(&format!("\n10.1.2.3 {K1}\n")),
+            "other name on a comma line must survive: {after}"
+        );
+        assert!(after.contains(&format!("other.corp.example {K1}")));
+        assert!(after.contains("# keep me") && after.contains("@revoked"));
+        assert!(!after.contains(&format!("web.corp.example,10.1.2.3 {K1}")));
+        // The old key no longer trusts this host through the comma line; other hosts keep theirs.
+        assert!(matches!(
+            check(&p, "other.corp.example", 22, &key(K1)).expect("c"),
+            HostKeyStatus::Known
+        ));
+        assert_eq!(
+            check(&p, "10.1.2.3", 22, &key(K1)).expect("c"),
+            HostKeyStatus::Known
+        );
+    }
+
+    #[test]
+    fn replace_handles_a_pattern_only_conflict() {
+        let d = tempfile::tempdir().expect("tmp");
+        let p = d.path().join("kh");
+        std::fs::write(&p, format!("*.corp.example {K1}\n")).expect("w");
+        let before = std::fs::read_to_string(&p).expect("r");
+        let status = check(&p, "a.corp.example", 22, &key(K2)).expect("c");
+        let HostKeyStatus::Changed { known } = status else {
+            panic!("{status:?}")
+        };
+        assert!(!known[0].literal);
+        let r = replace(&p, "a.corp.example", 22, &key(K2), false).expect("r");
+        assert_eq!(r.pattern_lines, vec![1]);
+        assert!(r.removed_lines.is_empty());
+        let after = std::fs::read_to_string(&p).expect("r");
+        assert!(after.starts_with(&before), "the pattern line is untouched");
+        assert_eq!(
+            check(&p, "a.corp.example", 22, &key(K2)).expect("c"),
+            HostKeyStatus::Known
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn writes_are_0600_symlink_safe_and_leave_no_temp_files() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let d = tempfile::tempdir().expect("tmp");
+        let real = d.path().join("real_known_hosts");
+        std::fs::write(&real, format!("h {K1}\n")).expect("w");
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o640)).expect("chmod");
+        let link = d.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).expect("symlink");
+        replace(&link, "h", 22, &key(K2), false).expect("replace via link");
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .expect("m")
+                .file_type()
+                .is_symlink(),
+            "the symlink must survive"
+        );
+        assert_eq!(
+            check(&real, "h", 22, &key(K2)).expect("c"),
+            HostKeyStatus::Known
+        );
+        assert_eq!(
+            std::fs::metadata(&real).expect("m").mode() & 0o777,
+            0o640,
+            "an existing file keeps its mode"
+        );
+        // New files are 0600 regardless of umask.
+        let fresh = d.path().join("fresh");
+        // SAFETY: umask is process-wide; tests in this module do not depend on it.
+        let old = unsafe { libc::umask(0o000) };
+        append(&fresh, "x", 22, &key(K1), false).expect("a");
+        replace(&fresh, "x", 22, &key(K2), false).expect("r");
+        unsafe { libc::umask(old) };
+        assert_eq!(std::fs::metadata(&fresh).expect("m").mode() & 0o777, 0o600);
+        let leftovers: Vec<String> = std::fs::read_dir(d.path())
+            .expect("dir")
+            .filter_map(|e| e.ok().map(|e| e.file_name().to_string_lossy().to_string()))
+            .filter(|n| n.contains(".nekoterm-") && !n.ends_with("-lock"))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+    }
+
+    #[test]
+    fn a_failed_restrict_removes_the_new_file_and_an_existing_one_is_left_alone() {
+        let d = tempfile::tempdir().expect("tmp");
+        let p = d.path().join("kh");
+        let fail = |_: &Path| Err(std::io::Error::other("no acl"));
+        assert!(open_secret(&p, true, &fail).is_err());
+        assert!(
+            !p.exists(),
+            "a file we created and could not protect is removed"
+        );
+        // An existing file is opened without calling restrict at all.
+        std::fs::write(&p, "keep\n").expect("w");
+        assert!(open_secret(&p, true, &fail).is_ok());
+        assert_eq!(std::fs::read_to_string(&p).expect("r"), "keep\n");
+    }
+
+    #[test]
+    fn a_failed_restrict_keeps_the_lock_file_and_still_locks() {
+        let d = tempfile::tempdir().expect("tmp");
+        let p = d.path().join("kh");
+        let fail = |_: &Path| Err(std::io::Error::other("no acl"));
+        let lock = FileLock::acquire_with(&p, &fail).expect("lock despite restrict failure");
+        assert!(
+            d.path().join("kh.nekoterm-lock").exists(),
+            "the lock file is kept"
+        );
+        drop(lock);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn an_existing_known_hosts_keeps_its_inherited_acl() {
+        use crate::platform::test_support::dacl_of;
+        let d = tempfile::tempdir().expect("tmp");
+        let p = d.path().join("known_hosts");
+        std::fs::write(&p, format!("h {K1}\n")).expect("w");
+        append(&p, "x", 22, &key(K2), false).expect("append");
+        assert!(
+            !dacl_of(&p).protected,
+            "only files we create are restricted"
+        );
+        assert_eq!(
+            check(&p, "x", 22, &key(K2)).expect("c"),
+            HostKeyStatus::Known
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_zero_length_known_hosts_left_by_a_crash_gets_the_protected_dacl() {
+        use crate::platform::test_support::{dacl_of, expected_sids, sorted_sids};
+        let d = tempfile::tempdir().expect("tmp");
+        let p = d.path().join("known_hosts");
+        // What a crash between create and restrict leaves: empty, inherited DACL.
+        std::fs::write(&p, b"").expect("w");
+        assert!(!dacl_of(&p).protected);
+        append(&p, "x", 22, &key(K1), false).expect("append");
+        let acl = dacl_of(&p);
+        assert!(acl.protected, "{acl:?}");
+        assert_eq!(sorted_sids(&acl), expected_sids());
+        assert_eq!(
+            check(&p, "x", 22, &key(K1)).expect("check"),
+            HostKeyStatus::Known
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_new_known_hosts_gets_the_protected_dacl() {
+        use crate::platform::test_support::{dacl_of, expected_sids, sorted_sids};
+        let d = tempfile::tempdir().expect("tmp");
+        let p = d.path().join("sub").join("known_hosts");
+        append(&p, "x", 22, &key(K1), false).expect("append");
+        for f in [
+            p.clone(),
+            d.path().join("sub").join("known_hosts.nekoterm-lock"),
+        ] {
+            let acl = dacl_of(&f);
+            assert!(acl.protected, "{f:?}: {acl:?}");
+            assert_eq!(sorted_sids(&acl), expected_sids(), "{f:?}");
+        }
+        assert!(dacl_of(p.parent().expect("dir")).protected);
+        // a rewrite keeps the protection
+        replace(&p, "x", 22, &key(K2), false).expect("replace");
+        let acl = dacl_of(&p);
+        assert!(acl.protected, "{acl:?}");
+        assert_eq!(sorted_sids(&acl), expected_sids());
+        assert_eq!(
+            check(&p, "x", 22, &key(K2)).expect("check"),
+            HostKeyStatus::Known
+        );
+    }
+
+    fn no_bare_lf(s: &str) -> bool {
+        s.matches('\n').count() == s.matches("\r\n").count()
+    }
+
+    #[test]
+    fn append_follows_the_files_line_ending() {
+        let d = tempfile::tempdir().expect("tmp");
+        let p = d.path().join("kh");
+        std::fs::write(&p, format!("h {K1}\r\n")).expect("w");
+        append(&p, "x", 22, &key(K2), false).expect("append");
+        let after = std::fs::read_to_string(&p).expect("r");
+        assert_eq!(
+            after,
+            format!("h {K1}\r\nx {K2}\r\n"),
+            "CRLF file stays CRLF"
+        );
+        // No trailing newline: the missing one is added in the file's style.
+        std::fs::write(&p, format!("h {K1}\r\nh2 {K1}")).expect("w");
+        append(&p, "x", 22, &key(K2), false).expect("append");
+        let after = std::fs::read_to_string(&p).expect("r");
+        assert_eq!(after, format!("h {K1}\r\nh2 {K1}\r\nx {K2}\r\n"));
+        // LF files and new files stay LF, also without a trailing newline.
+        std::fs::write(&p, format!("h {K1}\nh2 {K1}")).expect("w");
+        append(&p, "x", 22, &key(K2), false).expect("append");
+        assert_eq!(
+            std::fs::read_to_string(&p).expect("r"),
+            format!("h {K1}\nh2 {K1}\nx {K2}\n")
+        );
+        let fresh = d.path().join("fresh");
+        append(&fresh, "x", 22, &key(K2), false).expect("append");
+        assert_eq!(
+            std::fs::read_to_string(&fresh).expect("r"),
+            format!("x {K2}\n")
+        );
+        // A file without any line ending has no style to follow: LF.
+        std::fs::write(&p, format!("h {K1}")).expect("w");
+        append(&p, "x", 22, &key(K2), false).expect("append");
+        assert_eq!(
+            std::fs::read_to_string(&p).expect("r"),
+            format!("h {K1}\nx {K2}\n")
+        );
+    }
+
+    #[test]
+    fn replace_keeps_the_files_line_endings() {
+        let d = tempfile::tempdir().expect("tmp");
+        let p = d.path().join("kh");
+        std::fs::write(
+            &p,
+            format!("# c\r\na {K1}\r\nb,10.0.0.1 {K1}\r\nc {K1}\r\n"),
+        )
+        .expect("w");
+        // a removed (new key appended), b trimmed.
+        replace(&p, "b", 22, &key(K2), false).expect("replace b");
+        replace(&p, "a", 22, &key(K2), false).expect("replace a");
+        let after = std::fs::read_to_string(&p).expect("r");
+        assert!(no_bare_lf(&after), "mixed line endings: {after:?}");
+        assert_eq!(
+            after,
+            format!("# c\r\n10.0.0.1 {K1}\r\nc {K1}\r\nb {K2}\r\na {K2}\r\n")
+        );
+        // An LF file stays LF.
+        std::fs::write(&p, format!("a {K1}\nc {K1}\n")).expect("w");
+        replace(&p, "a", 22, &key(K2), false).expect("replace");
+        assert_eq!(
+            std::fs::read_to_string(&p).expect("r"),
+            format!("c {K1}\na {K2}\n")
+        );
+        // CRLF without a trailing newline: the last kept line gets CRLF.
+        std::fs::write(&p, format!("a {K1}\r\nc {K1}")).expect("w");
+        replace(&p, "a", 22, &key(K2), false).expect("replace");
+        assert_eq!(
+            std::fs::read_to_string(&p).expect("r"),
+            format!("c {K1}\r\na {K2}\r\n")
+        );
+        // A mixed file: each kept line keeps its own ending; the new line follows the last one.
+        std::fs::write(&p, format!("a {K1}\r\nb {K1}\nc {K1}\r\n")).expect("w");
+        replace(&p, "a", 22, &key(K2), false).expect("replace");
+        assert_eq!(
+            std::fs::read_to_string(&p).expect("r"),
+            format!("b {K1}\nc {K1}\r\na {K2}\r\n")
+        );
+    }
+
+    #[cfg(windows)]
+    fn temp_leftovers(dir: &Path) -> Vec<String> {
+        std::fs::read_dir(dir)
+            .expect("dir")
+            .filter_map(|e| e.ok().map(|e| e.file_name().to_string_lossy().to_string()))
+            .filter(|n| n.contains(".nekoterm-") && !n.ends_with("-lock"))
+            .collect()
+    }
+
+    /// Open `p` the way a program with default sharing does: no FILE_SHARE_DELETE.
+    #[cfg(windows)]
+    fn hold_without_delete_share(p: &Path) -> std::fs::File {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ: u32 = 1;
+        const FILE_SHARE_WRITE: u32 = 2;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .open(p)
+            .expect("hold")
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn replace_fails_loudly_when_the_file_stays_held_open_and_cleans_up() {
+        let d = tempfile::tempdir().expect("tmp");
+        let p = d.path().join("kh");
+        std::fs::write(&p, format!("h {K1}\n")).expect("w");
+        let held = hold_without_delete_share(&p);
+        let t0 = std::time::Instant::now();
+        let r = replace(&p, "h", 22, &key(K2), false);
+        let took = t0.elapsed();
+        drop(held);
+        assert!(
+            r.is_err(),
+            "the rename cannot succeed while the file is held: {r:?}"
+        );
+        assert!(
+            took < std::time::Duration::from_secs(2),
+            "retries are bounded: {took:?}"
+        );
+        assert!(
+            temp_leftovers(d.path()).is_empty(),
+            "{:?}",
+            temp_leftovers(d.path())
+        );
+        assert_eq!(
+            std::fs::read_to_string(&p).expect("r"),
+            format!("h {K1}\n"),
+            "the old file is intact"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn replace_retries_while_another_process_briefly_holds_the_file() {
+        let d = tempfile::tempdir().expect("tmp");
+        let p = d.path().join("kh");
+        std::fs::write(&p, format!("h {K1}\n")).expect("w");
+        let held = hold_without_delete_share(&p);
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            drop(held);
+        });
+        let r = replace(&p, "h", 22, &key(K2), false);
+        releaser.join().expect("thread");
+        assert!(r.is_ok(), "{r:?}");
+        assert_eq!(
+            check(&p, "h", 22, &key(K2)).expect("c"),
+            HostKeyStatus::Known
+        );
+        assert!(temp_leftovers(d.path()).is_empty());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_lock_file_is_hidden_on_windows() {
+        use std::os::windows::fs::MetadataExt;
+        let d = tempfile::tempdir().expect("tmp");
+        let p = d.path().join("known_hosts");
+        append(&p, "x", 22, &key(K1), false).expect("append");
+        let attrs = std::fs::metadata(d.path().join("known_hosts.nekoterm-lock"))
+            .expect("lock")
+            .file_attributes();
+        assert_ne!(attrs & 0x2, 0, "FILE_ATTRIBUTE_HIDDEN not set: {attrs:#x}");
+        let attrs = std::fs::metadata(&p).expect("kh").file_attributes();
+        assert_eq!(attrs & 0x2, 0, "known_hosts itself must stay visible");
+    }
+
+    #[test]
+    fn concurrent_appends_and_replaces_lose_nothing() {
+        let d = tempfile::tempdir().expect("tmp");
+        let p = std::sync::Arc::new(d.path().join("kh"));
+        let k1 = key(K1);
+        let mut hs = Vec::new();
+        for t in 0..8 {
+            let (p, k1) = (p.clone(), k1.clone());
+            hs.push(std::thread::spawn(move || {
+                for i in 0..10 {
+                    append(&p, &format!("host-{t}-{i}"), 22, &k1, false).expect("append");
+                    // A replace of an unrelated host rewrites the file while others append.
+                    let k = if i % 2 == 0 { key(K2) } else { key(K1) };
+                    replace(&p, &format!("churn-{t}"), 22, &k, false).expect("replace");
+                }
+            }));
+        }
+        for h in hs {
+            h.join().expect("thread");
+        }
+        let text = std::fs::read_to_string(&*p).expect("read");
+        for t in 0..8 {
+            for i in 0..10 {
+                assert!(
+                    text.lines()
+                        .any(|l| l.starts_with(&format!("host-{t}-{i} "))),
+                    "lost host-{t}-{i}"
+                );
+            }
+        }
+    }
+}

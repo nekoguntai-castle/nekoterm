@@ -1,0 +1,28 @@
+//! nekoterm-core: UI-agnostic local PTY sessions.
+//!
+//! [`Session::spawn`] starts a shell on a PTY and returns the session plus a
+//! bounded channel of [`Event`]s (output bytes, then one final `Exit` event with the lifecycle [`State`]). Input is
+//! written with [`Session::try_write`] / [`Session::write_blocking`] (or the
+//! `input_tx` sender directly) and the window size is changed with
+//! [`Session::resize`]. The library has no UI or network dependencies.
+
+pub mod log;
+pub mod platform;
+mod pty;
+#[cfg(feature = "serial")]
+pub mod serial;
+pub mod shell;
+mod spec;
+#[cfg(feature = "ssh")]
+pub mod ssh;
+pub mod stream;
+#[cfg(feature = "telnet")]
+pub mod telnet;
+pub mod utf8;
+#[cfg(windows)]
+mod winjob;
+
+pub use pty::{CLOSE_GRACE, Event, Session, SpawnOptions, State};
+#[cfg(windows)]
+pub use pty::{ConptySource, conpty_source};
+pub use spec::{SpawnSpec, default_shell, scrub_terminal_env, scrub_terminal_env_with};

@@ -1,0 +1,453 @@
+//! Context menu: pure navigation logic plus the popup entity.
+
+use crate::ui::palette::{Palette, hsla};
+use gpui::{
+    App, Context, EventEmitter, FocusHandle, Focusable, InteractiveElement, IntoElement,
+    KeyDownEvent, MouseButton, ParentElement, Pixels, Point, Render, Size,
+    StatefulInteractiveElement, Styled, Window, anchored, deferred, div, point, px, size,
+};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MenuItem {
+    pub id: String,
+    pub label: String,
+    pub shortcut: Option<String>,
+    pub enabled: bool,
+    pub danger: bool,
+    pub separator_before: bool,
+}
+
+impl MenuItem {
+    pub fn new(id: impl Into<String>, label: impl Into<String>) -> MenuItem {
+        MenuItem {
+            id: id.into(),
+            label: label.into(),
+            shortcut: None,
+            enabled: true,
+            danger: false,
+            separator_before: false,
+        }
+    }
+    pub fn shortcut(mut self, s: impl Into<String>) -> Self {
+        self.shortcut = Some(s.into());
+        self
+    }
+    pub fn disabled(mut self) -> Self {
+        self.enabled = false;
+        self
+    }
+    pub fn enabled(mut self, e: bool) -> Self {
+        self.enabled = e;
+        self
+    }
+    pub fn danger(mut self) -> Self {
+        self.danger = true;
+        self
+    }
+    pub fn separator(mut self) -> Self {
+        self.separator_before = true;
+        self
+    }
+}
+
+/// Keyboard selection over the items; disabled items are skipped.
+#[derive(Clone, Debug)]
+pub struct MenuNav {
+    enabled: Vec<bool>,
+    labels: Vec<String>,
+    selected: Option<usize>,
+}
+
+impl MenuNav {
+    pub fn new(items: &[MenuItem]) -> MenuNav {
+        let mut n = MenuNav {
+            enabled: items.iter().map(|i| i.enabled).collect(),
+            labels: items.iter().map(|i| i.label.to_lowercase()).collect(),
+            selected: None,
+        };
+        n.selected = n.enabled.iter().position(|e| *e);
+        n
+    }
+
+    pub fn selected(&self) -> Option<usize> {
+        self.selected
+    }
+
+    pub fn select(&mut self, i: usize) {
+        if self.enabled.get(i).copied().unwrap_or(false) {
+            self.selected = Some(i);
+        }
+    }
+
+    pub fn down(&mut self) {
+        self.step(1);
+    }
+
+    pub fn up(&mut self) {
+        self.step(-1);
+    }
+
+    fn step(&mut self, dir: isize) {
+        let n = self.enabled.len() as isize;
+        if n == 0 || !self.enabled.iter().any(|e| *e) {
+            self.selected = None;
+            return;
+        }
+        let mut i = match self.selected {
+            Some(s) => s as isize,
+            None if dir > 0 => -1,
+            None => n,
+        };
+        for _ in 0..n {
+            i = (i + dir).rem_euclid(n);
+            if self.enabled[i as usize] {
+                self.selected = Some(i as usize);
+                return;
+            }
+        }
+    }
+
+    pub fn first(&mut self) {
+        self.selected = self.enabled.iter().position(|e| *e).or(self.selected);
+    }
+
+    pub fn last(&mut self) {
+        self.selected = self.enabled.iter().rposition(|e| *e).or(self.selected);
+    }
+
+    /// Jump to the next enabled item starting with `c`, after the current one, wrapping.
+    pub fn jump_letter(&mut self, c: char) -> bool {
+        let c = c.to_lowercase().next().unwrap_or(c);
+        let n = self.labels.len();
+        let start = self.selected.map_or(0, |s| s + 1);
+        for k in 0..n {
+            let i = (start + k) % n;
+            if self.enabled[i] && self.labels[i].starts_with(c) {
+                self.selected = Some(i);
+                return true;
+            }
+        }
+        false
+    }
+}
+
+/// Keep a menu of `menu` size, opened at `anchor`, fully inside the window (flipping up/left
+/// is not attempted: the menu is shifted).
+pub fn clamp_menu_origin(
+    anchor: Point<Pixels>,
+    menu: Size<Pixels>,
+    window: Size<Pixels>,
+) -> Point<Pixels> {
+    let max_x = (window.width - menu.width).max(px(0.0));
+    let max_y = (window.height - menu.height).max(px(0.0));
+    point(
+        anchor.x.max(px(0.0)).min(max_x),
+        anchor.y.max(px(0.0)).min(max_y),
+    )
+}
+
+/// Rough size used before layout is known: widest label and shortcut, fixed row height.
+pub fn estimate_menu_size(items: &[MenuItem]) -> Size<Pixels> {
+    let widest = items
+        .iter()
+        .map(|i| i.label.chars().count() + i.shortcut.as_ref().map_or(0, |s| s.chars().count() + 4))
+        .max()
+        .unwrap_or(8);
+    size(
+        px((widest as f32 * 7.5 + 32.0).max(160.0)),
+        px(items.len() as f32 * 26.0 + 8.0),
+    )
+}
+
+pub enum MenuEvent {
+    Chosen(String),
+    Dismissed,
+}
+
+pub struct ContextMenu {
+    items: Vec<MenuItem>,
+    nav: MenuNav,
+    anchor: Point<Pixels>,
+    palette: Palette,
+    focus: FocusHandle,
+    prev_focus: Option<FocusHandle>,
+    focused_once: bool,
+    done: bool,
+}
+
+impl EventEmitter<MenuEvent> for ContextMenu {}
+
+impl Focusable for ContextMenu {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+impl ContextMenu {
+    pub fn new(
+        items: Vec<MenuItem>,
+        anchor: Point<Pixels>,
+        palette: Palette,
+        cx: &mut Context<Self>,
+    ) -> ContextMenu {
+        let nav = MenuNav::new(&items);
+        ContextMenu {
+            items,
+            nav,
+            anchor,
+            palette,
+            focus: cx.focus_handle(),
+            prev_focus: None,
+            focused_once: false,
+            done: false,
+        }
+    }
+
+    pub fn set_palette(&mut self, p: Palette) {
+        self.palette = p;
+    }
+
+    fn finish(&mut self, ev: MenuEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.done {
+            return;
+        }
+        self.done = true;
+        if let Some(prev) = self.prev_focus.take() {
+            window.focus(&prev);
+        }
+        cx.emit(ev);
+        cx.notify();
+    }
+
+    fn choose(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(item) = self.items.get(i).filter(|it| it.enabled) {
+            let id = item.id.clone();
+            self.finish(MenuEvent::Chosen(id), window, cx);
+        }
+    }
+
+    fn on_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let ks = &ev.keystroke;
+        cx.stop_propagation();
+        match ks.key.as_str() {
+            "down" => self.nav.down(),
+            "up" => self.nav.up(),
+            "home" => self.nav.first(),
+            "end" => self.nav.last(),
+            "escape" => return self.finish(MenuEvent::Dismissed, window, cx),
+            "enter" => {
+                if let Some(i) = self.nav.selected() {
+                    return self.choose(i, window, cx);
+                }
+            }
+            "tab" => return self.finish(MenuEvent::Dismissed, window, cx),
+            _ => {
+                if !ks.modifiers.control
+                    && !ks.modifiers.alt
+                    && let Some(c) = ks.key_char.as_deref().and_then(|s| s.chars().next())
+                    && c.is_alphanumeric()
+                {
+                    self.nav.jump_letter(c);
+                }
+            }
+        }
+        cx.notify();
+    }
+}
+
+impl Render for ContextMenu {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if !self.focused_once {
+            self.focused_once = true;
+            self.prev_focus = window.focused(cx);
+            window.focus(&self.focus);
+        }
+        let p = self.palette;
+        let mut menu = div()
+            .id("context-menu")
+            .track_focus(&self.focus)
+            .key_context("ContextMenu")
+            .on_key_down(cx.listener(|this, ev, window, cx| this.on_key(ev, window, cx)))
+            .on_mouse_down_out(
+                cx.listener(|this, _, window, cx| this.finish(MenuEvent::Dismissed, window, cx)),
+            )
+            .occlude()
+            .min_w(px(160.0))
+            .py_1()
+            .bg(hsla(p.raised))
+            .border_1()
+            .border_color(hsla(p.border))
+            .rounded(px(4.0))
+            .shadow_md()
+            .text_size(px(13.0))
+            .text_color(hsla(p.text))
+            .flex()
+            .flex_col();
+        // The menu as a whole shows the ring when it owns focus; the selected row is the cursor.
+        if self.focus.is_focused(window) {
+            menu = menu.border_color(hsla(p.focus_ring));
+        }
+        for (i, item) in self.items.iter().enumerate() {
+            if item.separator_before && i > 0 {
+                menu = menu.child(div().h(px(1.0)).my_1().bg(hsla(p.border)));
+            }
+            let selected = self.nav.selected() == Some(i);
+            let color = if !item.enabled {
+                p.text_dim
+            } else if item.danger {
+                p.danger
+            } else if selected {
+                p.selected_text
+            } else {
+                p.text
+            };
+            let mut row = div()
+                .id(("menu-item", i))
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_4()
+                .px_3()
+                .h(px(26.0))
+                .text_color(hsla(color))
+                .child(item.label.clone());
+            if selected && item.enabled {
+                row = row.bg(hsla(p.selected));
+            }
+            if let Some(s) = &item.shortcut {
+                row = row.child(
+                    div()
+                        .text_color(hsla(p.text_dim))
+                        .text_size(px(12.0))
+                        .child(s.clone()),
+                );
+            }
+            if item.enabled {
+                row = row
+                    .cursor_pointer()
+                    .on_mouse_move(cx.listener(move |this, _, _, cx| {
+                        if this.nav.selected() != Some(i) {
+                            this.nav.select(i);
+                            cx.notify();
+                        }
+                    }))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |this, _, window, cx| this.choose(i, window, cx)));
+            }
+            menu = menu.child(row);
+        }
+        deferred(
+            anchored()
+                .position(self.anchor)
+                .snap_to_window_with_margin(px(4.0))
+                .child(menu),
+        )
+        .with_priority(10)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn items() -> Vec<MenuItem> {
+        vec![
+            MenuItem::new("connect", "Connect"),
+            MenuItem::new("tab", "Connect in new tab").disabled(),
+            MenuItem::new("edit", "Edit...").separator(),
+            MenuItem::new("dup", "Duplicate"),
+            MenuItem::new("del", "Delete").danger().separator(),
+        ]
+    }
+
+    #[test]
+    fn starts_on_the_first_enabled_item_and_skips_disabled() {
+        let mut n = MenuNav::new(&items());
+        assert_eq!(n.selected(), Some(0));
+        n.down();
+        assert_eq!(n.selected(), Some(2), "item 1 is disabled");
+        n.down();
+        n.down();
+        assert_eq!(n.selected(), Some(4));
+        n.down();
+        assert_eq!(n.selected(), Some(0), "wraps");
+        n.up();
+        assert_eq!(n.selected(), Some(4), "wraps backwards");
+    }
+
+    #[test]
+    fn home_end_and_select() {
+        let mut n = MenuNav::new(&items());
+        n.last();
+        assert_eq!(n.selected(), Some(4));
+        n.first();
+        assert_eq!(n.selected(), Some(0));
+        n.select(1);
+        assert_eq!(n.selected(), Some(0), "cannot select a disabled item");
+        n.select(3);
+        assert_eq!(n.selected(), Some(3));
+    }
+
+    #[test]
+    fn first_letter_jump_cycles_and_ignores_disabled() {
+        let mut n = MenuNav::new(&items());
+        assert!(n.jump_letter('d'));
+        assert_eq!(n.selected(), Some(3));
+        assert!(n.jump_letter('D'));
+        assert_eq!(n.selected(), Some(4));
+        assert!(n.jump_letter('d'));
+        assert_eq!(n.selected(), Some(3));
+        assert!(n.jump_letter('c'));
+        assert_eq!(
+            n.selected(),
+            Some(0),
+            "'Connect in new tab' is disabled, wraps to Connect"
+        );
+        assert!(!n.jump_letter('z'));
+    }
+
+    #[test]
+    fn all_disabled_selects_nothing() {
+        let mut n = MenuNav::new(&[MenuItem::new("a", "A").disabled()]);
+        assert_eq!(n.selected(), None);
+        n.down();
+        n.up();
+        n.first();
+        assert_eq!(n.selected(), None);
+        let mut e = MenuNav::new(&[]);
+        e.down();
+        assert_eq!(e.selected(), None);
+    }
+
+    #[test]
+    fn menu_stays_inside_the_window() {
+        let win = size(px(1000.0), px(640.0));
+        let m = size(px(200.0), px(300.0));
+        assert_eq!(
+            clamp_menu_origin(point(px(100.0), px(100.0)), m, win),
+            point(px(100.0), px(100.0))
+        );
+        assert_eq!(
+            clamp_menu_origin(point(px(950.0), px(600.0)), m, win),
+            point(px(800.0), px(340.0))
+        );
+        assert_eq!(
+            clamp_menu_origin(point(px(-5.0), px(-5.0)), m, win),
+            point(px(0.0), px(0.0))
+        );
+        // A menu larger than the window pins to the top-left.
+        assert_eq!(
+            clamp_menu_origin(point(px(50.0), px(50.0)), size(px(2000.0), px(2000.0)), win),
+            point(px(0.0), px(0.0))
+        );
+    }
+
+    #[test]
+    fn size_estimate_grows_with_content() {
+        let a = estimate_menu_size(&items());
+        let b = estimate_menu_size(&items()[..2]);
+        assert!(a.height > b.height);
+        assert!(a.width >= px(160.0));
+    }
+}

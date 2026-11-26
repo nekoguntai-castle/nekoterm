@@ -1,0 +1,2285 @@
+//! The bookmark editor dialog (feature 3). `form.rs` holds the pure model and validation;
+//! this file is the gpui view: text fields created from the model, read back on change,
+//! save / test-connection on background threads, secrets only through the store's API.
+#![allow(clippy::result_large_err)]
+
+pub mod form;
+
+use crate::app::{
+    self, AppRequest, ConfirmSpec, DialogKind, EditTarget, bg, bg_in, describe_store_error,
+};
+use crate::connect::{
+    PlanDefaults, SavedSecrets, TestReport, describe_failure, load_saved_secrets,
+    plan_from_bookmark, start_test,
+};
+use crate::ui::modal::{ModalKey, dialog_key, modal_frame};
+use crate::ui::palette::{self, Palette, hsla};
+use crate::ui::scroll::scroll_container;
+use crate::ui::select::{Select, SelectEvent, SelectOption};
+use crate::ui::text_buffer::Charset;
+use crate::ui::text_field::{FieldEvent, TextField};
+use crate::ui::toast::ToastLevel;
+use crate::ui::widgets::{
+    ButtonKind, badge, button, checkbox, form_row, message, section_title, segment, segmented,
+};
+use form::{
+    AuthEntry, FieldError, FormModel, FwdForm, FwdKind, HopForm, Kind, ProxyChoice, Severity,
+    auth_label, first_blocking, has_blocking, validate_form_with, visible_errors,
+};
+use gpui::{
+    AppContext, ClickEvent, Context, ElementId, Entity, EventEmitter, FocusHandle, Focusable,
+    InteractiveElement, IntoElement, KeyDownEvent, ParentElement, PathPromptOptions, Render,
+    ScrollHandle, StatefulInteractiveElement, Styled, Subscription, Window, div, px,
+};
+use nekoterm_core::ssh::Secret;
+use nekoterm_store::Store;
+use nekoterm_store::lease::LockToken;
+use nekoterm_store::model::SshSession;
+use nekoterm_store::secrets::slots;
+use nekoterm_store::{Bookmark, Group, SecretKey, SecretString, Session};
+use std::collections::HashMap;
+use std::rc::Rc;
+use zeroize::Zeroizing;
+
+const SWATCHES: [&str; 10] = [
+    "#ef4444", "#f97316", "#eab308", "#22c55e", "#14b8a6", "#3b82f6", "#6366f1", "#a855f7",
+    "#ec4899", "#94a3b8",
+];
+
+fn eid(s: impl Into<String>) -> ElementId {
+    ElementId::Name(s.into().into())
+}
+
+/// Group options for the Select: tree order, indented by depth, top level first.
+pub fn group_options(groups: &[Group]) -> Vec<(String, String)> {
+    fn walk(
+        groups: &[Group],
+        parent: Option<&str>,
+        depth: usize,
+        seen: &mut Vec<String>,
+        out: &mut Vec<(String, String)>,
+    ) {
+        let mut kids: Vec<&Group> = groups
+            .iter()
+            .filter(|g| g.parent_id.as_deref() == parent)
+            .collect();
+        kids.sort_by(|a, b| {
+            a.sort_order
+                .cmp(&b.sort_order)
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+        });
+        for g in kids {
+            if seen.contains(&g.id) {
+                continue;
+            }
+            seen.push(g.id.clone());
+            out.push((
+                g.id.clone(),
+                format!("{}{}", "\u{2003}".repeat(depth), g.name),
+            ));
+            walk(groups, Some(&g.id), depth + 1, seen, out);
+        }
+    }
+    let mut out = vec![(String::new(), "(top level)".to_string())];
+    let mut seen = Vec::new();
+    walk(groups, None, 0, &mut seen, &mut out);
+    // Groups the walk did not reach (cycles, missing parents) are still offered.
+    for g in groups {
+        if !seen.contains(&g.id) {
+            out.push((g.id.clone(), g.name.clone()));
+        }
+    }
+    out
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Saved {
+    Unknown,
+    /// Saved and usable for this bookmark's destination.
+    Yes,
+    No,
+    /// Something is saved but it will never be used: it was saved for another address.
+    Elsewhere,
+    /// Something is saved but nothing proves where it belongs (saved before this version recorded
+    /// that, or changed since).
+    Unverified,
+}
+
+struct SecretStatus {
+    password: Saved,
+    passphrase: Saved,
+    proxy: Saved,
+    /// Why the status could not be read (vault locked, ...).
+    problem: Option<String>,
+    unlock: bool,
+}
+
+/// A shown test result is stale when the form was edited after the run started.
+fn result_is_stale(ran_gen: u64, form_gen: u64, has_result: bool) -> bool {
+    has_result && ran_gen != form_gen
+}
+
+enum TestState {
+    Idle,
+    Running,
+    Done(TestReport, Vec<String>),
+    Failed(String),
+}
+
+/// What the background half of "Test connection" hands back: options, secrets, notes, whether the
+/// vault was locked, and the store with the lock token the secrets were decrypted under.
+type TestPrep = (
+    nekoterm_core::ssh::ConnectOptions,
+    SavedSecrets,
+    Vec<String>,
+    bool,
+    Option<(Store, LockToken)>,
+);
+
+struct SaveErr {
+    saved: Option<Bookmark>,
+    message: String,
+    unlock: bool,
+}
+
+/// Typed secrets, zeroised on drop.
+#[derive(Default)]
+struct TypedSecrets {
+    password: Option<Zeroizing<String>>,
+    passphrase: Option<Zeroizing<String>>,
+    proxy_password: Option<Zeroizing<String>>,
+    /// (inline hop id, password)
+    hops: Vec<(String, Zeroizing<String>)>,
+}
+
+fn is_unlock_error(e: &nekoterm_store::Error) -> bool {
+    use nekoterm_store::Error as E;
+    matches!(e, E::VaultLocked | E::VaultNotInitialised | E::VaultChanged)
+}
+
+pub struct BookmarkEditor {
+    focus: FocusHandle,
+    target: EditTarget,
+    base: Option<Bookmark>,
+    m: FormModel,
+    initial: FormModel,
+    fields: HashMap<String, Entity<TextField>>,
+    field_subs: Vec<Subscription>,
+    password: Entity<TextField>,
+    passphrase: Entity<TextField>,
+    proxy_password: Entity<TextField>,
+    hop_pw: HashMap<String, Entity<TextField>>,
+    reveal: bool,
+    group_select: Entity<Select>,
+    theme_select: Entity<Select>,
+    hop_selects: Vec<Option<Entity<Select>>>,
+    select_subs: Vec<Subscription>,
+    ssh_choices: Vec<(String, String)>,
+    errors: Vec<FieldError>,
+    /// Fields the user has edited: only these are judged before Save or Test is pressed.
+    touched: std::collections::HashSet<String>,
+    /// Save or Test was pressed: every field is judged from now on.
+    attempted: bool,
+    loading: bool,
+    load_error: Option<String>,
+    status: SecretStatus,
+    remove_password: bool,
+    remove_passphrase: bool,
+    remove_proxy_password: bool,
+    save_error: Option<String>,
+    save_needs_unlock: bool,
+    saving: bool,
+    test: TestState,
+    /// The running connection test: dropping it (the editor closes, a new test starts) aborts it.
+    test_guard: Option<crate::connect::test_conn::TestGuard>,
+    _test_wait: Option<gpui::Task<()>>,
+    /// The last test ran without saved passwords because the vault is locked.
+    test_needs_unlock: bool,
+    /// Bumped on every edit of the form; a test result is only current for the generation it ran with.
+    test_gen: u64,
+    /// What ssh_config contributes to the host typed in the form (see `refresh_config_hint`).
+    config_hint: Option<crate::connect::ConfigHint>,
+    hint_key: Option<String>,
+    test_ran_gen: u64,
+    scroll: ScrollHandle,
+    palette: Palette,
+    _subs: Vec<Subscription>,
+}
+
+impl EventEmitter<AppRequest> for BookmarkEditor {}
+
+impl Focusable for BookmarkEditor {
+    fn focus_handle(&self, _cx: &gpui::App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+impl BookmarkEditor {
+    pub fn new(target: EditTarget, window: &mut Window, cx: &mut Context<Self>) -> BookmarkEditor {
+        let p = palette::current(cx);
+        let (m, base) = match &target {
+            EditTarget::New { group_id, prefill } => match prefill {
+                Some(b) => (FormModel::from_bookmark(b), None),
+                None => (FormModel::new_ssh(group_id.clone()), None),
+            },
+            EditTarget::Existing(_) => (FormModel::new_ssh(None), None),
+        };
+        let mut m = m;
+        if let EditTarget::New {
+            group_id,
+            prefill: Some(_),
+        } = &target
+        {
+            m.group_id = group_id.clone().or(m.group_id.take());
+        }
+        let secret =
+            |id: &'static str, cx: &mut Context<Self>| cx.new(|cx| TextField::new(id, cx).masked());
+        let password = secret("secret-password", cx);
+        let passphrase = secret("secret-passphrase", cx);
+        let proxy_password = secret("secret-proxy-password", cx);
+        let group_select = cx.new(|cx| {
+            Select::new(
+                vec![SelectOption::new("", "(top level)")],
+                Some(String::new()),
+                p,
+                cx,
+            )
+        });
+        let theme_select = cx.new(|cx| {
+            Select::new(
+                vec![SelectOption::new("", "Default (global setting)")],
+                Some(String::new()),
+                p,
+                cx,
+            )
+        });
+        let mut subs = Vec::new();
+        for f in [&password, &passphrase, &proxy_password] {
+            subs.push(cx.subscribe_in(
+                f,
+                window,
+                |this, _f, ev: &FieldEvent, window, cx| match ev {
+                    FieldEvent::Changed => this.on_changed(cx),
+                    FieldEvent::Submit => this.try_save(window, cx),
+                    FieldEvent::Cancel => this.request_close(window, cx),
+                },
+            ));
+        }
+        subs.push(
+            cx.subscribe(&group_select, |this, _s, ev: &SelectEvent, cx| {
+                let SelectEvent::Changed(v) = ev;
+                this.m.group_id = (!v.is_empty()).then(|| v.clone());
+                this.on_changed(cx);
+            }),
+        );
+        subs.push(
+            cx.subscribe(&theme_select, |this, _s, ev: &SelectEvent, cx| {
+                let SelectEvent::Changed(v) = ev;
+                this.m.theme_id = (!v.is_empty()).then(|| v.clone());
+                this.on_changed(cx);
+            }),
+        );
+        let mut ed = BookmarkEditor {
+            focus: cx.focus_handle(),
+            target,
+            base,
+            initial: m.clone(),
+            m,
+            fields: HashMap::new(),
+            field_subs: Vec::new(),
+            password,
+            passphrase,
+            proxy_password,
+            hop_pw: HashMap::new(),
+            reveal: false,
+            group_select,
+            theme_select,
+            hop_selects: Vec::new(),
+            select_subs: Vec::new(),
+            ssh_choices: Vec::new(),
+            errors: Vec::new(),
+            touched: std::collections::HashSet::new(),
+            attempted: false,
+            loading: true,
+            load_error: None,
+            status: SecretStatus {
+                password: Saved::Unknown,
+                passphrase: Saved::Unknown,
+                proxy: Saved::Unknown,
+                problem: None,
+                unlock: false,
+            },
+            remove_password: false,
+            remove_passphrase: false,
+            remove_proxy_password: false,
+            save_error: None,
+            save_needs_unlock: false,
+            saving: false,
+            test: TestState::Idle,
+            test_guard: None,
+            _test_wait: None,
+            test_needs_unlock: false,
+            test_gen: 0,
+            config_hint: None,
+            hint_key: None,
+            test_ran_gen: 0,
+            scroll: ScrollHandle::new(),
+            palette: p,
+            _subs: subs,
+        };
+        ed.rebuild(window, cx);
+        ed.load(window, cx);
+        if let Some(t) = ed.fields.get("title") {
+            t.read(cx).focus(window);
+        }
+        ed
+    }
+
+    // ------------------------------------------------------------- loading
+
+    fn load(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let existing = match &self.target {
+            EditTarget::Existing(id) => Some(id.clone()),
+            _ => None,
+        };
+        let svc = app::services(cx);
+        bg_in(
+            window,
+            cx,
+            move || {
+                let svc = svc.ok_or_else(|| "The data store is not open.".to_string())?;
+                let st = svc.store();
+                let b = match &existing {
+                    Some(id) => Some(st.get_bookmark(id).map_err(|e| describe_store_error(&e))?),
+                    None => None,
+                };
+                let groups = st.list_groups().map_err(|e| describe_store_error(&e))?;
+                let ssh: Vec<(String, String)> = st
+                    .list_summaries()
+                    .map_err(|e| describe_store_error(&e))?
+                    .into_iter()
+                    .filter(|s| s.kind == "ssh")
+                    .map(|s| (s.id, format!("{} ({}@{})", s.title, s.username, s.host)))
+                    .collect();
+                let mut status = SecretStatus {
+                    password: Saved::Unknown,
+                    passphrase: Saved::Unknown,
+                    proxy: Saved::Unknown,
+                    problem: None,
+                    unlock: false,
+                };
+                if let Some(b) = &b {
+                    match svc.secret_store() {
+                        Ok(ss) => {
+                            let probe = |k: SecretKey| -> Result<Saved, nekoterm_store::Error> {
+                                // Through the same check a connection uses, so the editor never promises a
+                                // saved secret that will not be used.
+                                Ok(match st.read_secret(&*ss, &k, Some(b))? {
+                                    nekoterm_store::SecretRead::Value(v) if !v.is_empty() => {
+                                        Saved::Yes
+                                    }
+                                    nekoterm_store::SecretRead::Value(_)
+                                    | nekoterm_store::SecretRead::Absent => Saved::No,
+                                    nekoterm_store::SecretRead::Unbound => Saved::Elsewhere,
+                                    nekoterm_store::SecretRead::Unrecorded => Saved::Unverified,
+                                })
+                            };
+                            let r = (|| -> Result<(), nekoterm_store::Error> {
+                                status.password = probe(SecretKey::password(&b.id))?;
+                                status.passphrase = probe(SecretKey::passphrase(&b.id))?;
+                                status.proxy = probe(SecretKey::proxy_password(&b.id))?;
+                                Ok(())
+                            })();
+                            if let Err(e) = r {
+                                status.unlock = is_unlock_error(&e);
+                                status.problem = Some(describe_store_error(&e));
+                            }
+                        }
+                        Err(e) => {
+                            status.unlock = is_unlock_error(&e);
+                            status.problem = Some(describe_store_error(&e));
+                        }
+                    }
+                }
+                Ok::<_, String>((b, groups, ssh, status))
+            },
+            move |this, r, window, cx| {
+                this.loading = false;
+                match r {
+                    Err(e) => this.load_error = Some(e),
+                    Ok((b, groups, ssh, status)) => {
+                        if let Some(b) = b {
+                            this.m = FormModel::from_bookmark(&b);
+                            this.initial = this.m.clone();
+                            this.base = Some(b);
+                        } else if let EditTarget::New {
+                            prefill: Some(p),
+                            group_id,
+                        } = &this.target
+                        {
+                            let _ = (p, group_id);
+                        }
+                        this.status = status;
+                        this.ssh_choices = ssh;
+                        let opts: Vec<SelectOption> = group_options(&groups)
+                            .into_iter()
+                            .map(|(v, l)| SelectOption::new(v, l))
+                            .collect();
+                        let gid = this.m.group_id.clone().unwrap_or_default();
+                        this.group_select.update(cx, |s, cx| {
+                            s.set_options(opts, cx);
+                            s.set_selected(Some(&gid), cx);
+                        });
+                        let themes = app::themes(cx);
+                        let mut topts = vec![SelectOption::new("", "Default (global setting)")];
+                        topts.extend(
+                            themes
+                                .iter()
+                                .map(|t| SelectOption::new(t.id.clone(), t.name.clone())),
+                        );
+                        let tid = this.m.theme_id.clone().unwrap_or_default();
+                        this.theme_select.update(cx, |s, cx| {
+                            s.set_options(topts, cx);
+                            s.set_selected(Some(&tid), cx);
+                        });
+                        this.rebuild(window, cx);
+                        // rebuild() recreates the fields: keep the keyboard on the first one.
+                        if let Some(t) = this.fields.get("title") {
+                            t.read(cx).focus(window);
+                        }
+                    }
+                }
+                cx.notify();
+            },
+        );
+    }
+
+    // --------------------------------------------------------- field plumbing
+
+    fn placeholder(id: &str) -> &'static str {
+        match id {
+            "title" => "A name for this bookmark",
+            "host" => "host name or address",
+            "user" => "login name",
+            "key_path" | "cert_path" => "path to the file",
+            "agent_path" => "empty = SSH_AUTH_SOCK",
+            "proxy_host" => "proxy host",
+            "proxy_user" => "optional",
+            "proxy_command" => "e.g. nc -X 5 -x proxy:1080 %h %p",
+            "keepalive_interval" => "empty = default (0 = off)",
+            "keepalive_max" => "empty = default",
+            "start_dir" => "empty = the login directory",
+            "startup_input" => "one line, typed into the shell after login",
+            "shell" => "empty = the default shell",
+            "args" => "e.g. -l",
+            "font_family" => "empty = global setting",
+            "font_size" => "default",
+            "color" => "#rrggbb",
+            "tags" => "comma separated",
+            "description" => "notes about this host",
+            i if i.ends_with("bind_host") => "empty = loopback only",
+            i if i.ends_with(".name") => "name (optional)",
+            i if i.ends_with("dest_host") => "destination host",
+            i if i.ends_with(".k") => "NAME",
+            i if i.ends_with(".v") => "value",
+            _ => "",
+        }
+    }
+
+    fn is_numeric_id(id: &str) -> bool {
+        matches!(
+            id,
+            "port" | "proxy_port" | "keepalive_interval" | "keepalive_max"
+        ) || id.ends_with(".port")
+            || id.ends_with("bind_port")
+            || id.ends_with("dest_port")
+    }
+
+    fn make_field(
+        &mut self,
+        id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<TextField> {
+        let text = self.m.get_text(id).unwrap_or_default();
+        let ph = Self::placeholder(id);
+        let idc = id.to_string();
+        let multiline = id == "description";
+        let numeric = Self::is_numeric_id(id);
+        let ent = cx.new(|cx| {
+            let mut f = TextField::new(format!("editor-{idc}"), cx).placeholder(ph);
+            if multiline {
+                f = f.multiline(3);
+            }
+            if numeric {
+                f = f.with_charset(Charset::Digits).with_max_chars(6);
+            }
+            f.with_text(&text)
+        });
+        let touched_id = id.to_string();
+        self.field_subs.push(cx.subscribe_in(
+            &ent,
+            window,
+            move |this, _f, ev: &FieldEvent, window, cx| match ev {
+                FieldEvent::Changed => {
+                    this.touched.insert(touched_id.clone());
+                    this.on_changed(cx)
+                }
+                FieldEvent::Submit => this.try_save(window, cx),
+                FieldEvent::Cancel => this.request_close(window, cx),
+            },
+        ));
+        ent
+    }
+
+    /// Recreate every text field and list-row select from the model.
+    fn rebuild(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.fields.clear();
+        self.field_subs.clear();
+        for id in self.m.text_ids() {
+            let e = self.make_field(&id, window, cx);
+            self.fields.insert(id, e);
+        }
+        self.rebuild_selects(window, cx);
+        // New fields start without the "from ssh_config" placeholders; put them back and look the host up again.
+        self.apply_hint_placeholders(cx);
+        self.hint_key = None;
+        self.refresh_config_hint(cx);
+        self.revalidate(cx);
+        cx.notify();
+    }
+
+    fn rebuild_selects(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.select_subs.clear();
+        self.hop_selects.clear();
+        let p = self.palette;
+        let choices = self.ssh_choices.clone();
+        let own = self.base.as_ref().map(|b| b.id.clone());
+        for (i, h) in self.m.jumps.clone().iter().enumerate() {
+            if !h.is_ref {
+                self.hop_selects.push(None);
+                continue;
+            }
+            let mut opts = vec![SelectOption::new("", "(choose a bookmark)")];
+            opts.extend(
+                choices
+                    .iter()
+                    .filter(|(id, _)| Some(id) != own.as_ref())
+                    .map(|(id, l)| SelectOption::new(id.clone(), l.clone())),
+            );
+            let sel = h.bookmark_id.clone();
+            let s = cx.new(|cx| Select::new(opts, Some(sel), p, cx));
+            self.select_subs.push(cx.subscribe_in(
+                &s,
+                window,
+                move |this, _s, ev: &SelectEvent, _w, cx| {
+                    let SelectEvent::Changed(v) = ev;
+                    if let Some(h) = this.m.jumps.get_mut(i) {
+                        h.bookmark_id = v.clone();
+                    }
+                    this.on_changed(cx);
+                },
+            ));
+            self.hop_selects.push(Some(s));
+        }
+    }
+
+    /// Copy text from the fields into the model.
+    fn sync(&mut self, cx: &gpui::App) {
+        for (id, f) in &self.fields {
+            let t = f.read(cx).text().to_string();
+            self.m.set_text(id, &t);
+        }
+    }
+
+    fn revalidate(&mut self, cx: &mut Context<Self>) {
+        self.sync(cx);
+        self.errors = validate_form_with(&self.m, self.config_hint.is_some());
+        let bad: Vec<String> = visible_errors(&self.errors, &self.touched, self.attempted)
+            .into_iter()
+            .filter(|e| e.severity == Severity::Error)
+            .map(|e| e.id.clone())
+            .collect();
+        for (id, f) in &self.fields {
+            let invalid = bad.contains(id);
+            f.update(cx, |f, cx| f.set_invalid(invalid, cx));
+        }
+    }
+
+    fn on_changed(&mut self, cx: &mut Context<Self>) {
+        self.test_gen = self.test_gen.wrapping_add(1);
+        self.save_error = None;
+        self.save_needs_unlock = false;
+        self.revalidate(cx);
+        self.refresh_config_hint(cx);
+        cx.notify();
+    }
+
+    /// Look the host up in ssh_config (in the background) and show what it would contribute:
+    /// a line under the host, and "from ssh_config: ..." as the placeholder of the user and key
+    /// fields. Only when the host changed since the last look.
+    fn refresh_config_hint(&mut self, cx: &mut Context<Self>) {
+        if !matches!(self.m.kind, Kind::Ssh) {
+            return;
+        }
+        let host = self.m.host.trim().to_string();
+        if self.hint_key.as_ref() == Some(&host) {
+            return;
+        }
+        self.hint_key = Some(host.clone());
+        bg(
+            cx,
+            move || crate::connect::config_hint(&host),
+            |this, hint, cx| {
+                if this.config_hint == hint {
+                    return;
+                }
+                this.config_hint = hint;
+                this.apply_hint_placeholders(cx);
+                this.revalidate(cx);
+                cx.notify();
+            },
+        );
+    }
+
+    /// "from ssh_config: ..." as the placeholder of the user and key fields while the config has a value for them.
+    fn apply_hint_placeholders(&mut self, cx: &mut Context<Self>) {
+        let (u, k) = match &self.config_hint {
+            Some(h) => (
+                format!("from ssh_config: {}", h.user),
+                h.identity_file
+                    .as_ref()
+                    .map(|i| format!("from ssh_config: {i}")),
+            ),
+            None => (Self::placeholder("user").to_string(), None),
+        };
+        let kp = k.unwrap_or_else(|| Self::placeholder("key_path").to_string());
+        if let Some(f) = self.fields.get("user") {
+            f.update(cx, |f, cx| f.set_placeholder(u, cx));
+        }
+        if let Some(f) = self.fields.get("key_path") {
+            f.update(cx, |f, cx| f.set_placeholder(kp, cx));
+        }
+    }
+
+    /// Change the model's structure (add / remove / reorder rows) and rebuild the fields.
+    fn mutate(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        f: impl FnOnce(&mut FormModel),
+    ) {
+        self.sync(cx);
+        f(&mut self.m);
+        self.rebuild(window, cx);
+        self.test_gen = self.test_gen.wrapping_add(1);
+        self.save_error = None;
+    }
+
+    fn typed_secrets(&self, cx: &gpui::App) -> TypedSecrets {
+        let get = |e: &Entity<TextField>| {
+            let t = e.read(cx).text();
+            (!t.is_empty()).then(|| Zeroizing::new(t.to_string()))
+        };
+        let mut t = TypedSecrets {
+            password: get(&self.password),
+            passphrase: get(&self.passphrase),
+            proxy_password: get(&self.proxy_password),
+            hops: Vec::new(),
+        };
+        for h in &self.m.jumps {
+            if h.is_ref {
+                continue;
+            }
+            if let Some(v) = self.hop_pw.get(&h.id).and_then(get) {
+                t.hops.push((h.id.clone(), v));
+            }
+        }
+        t
+    }
+
+    fn secrets_dirty(&self, cx: &gpui::App) -> bool {
+        let t = self.typed_secrets(cx);
+        t.password.is_some()
+            || t.passphrase.is_some()
+            || t.proxy_password.is_some()
+            || !t.hops.is_empty()
+            || self.remove_password
+            || self.remove_passphrase
+            || self.remove_proxy_password
+    }
+
+    fn is_dirty(&mut self, cx: &gpui::App) -> bool {
+        self.sync(cx);
+        self.m != self.initial || self.secrets_dirty(cx)
+    }
+
+    // ------------------------------------------------------------- actions
+
+    fn request_close(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.saving {
+            return;
+        }
+        if !self.is_dirty(cx) || matches!(self.m.kind, Kind::Other(_)) {
+            cx.emit(AppRequest::CloseDialog);
+            return;
+        }
+        let me = cx.entity();
+        cx.emit(AppRequest::Open(DialogKind::Confirm(ConfirmSpec {
+            title: "Discard changes?".into(),
+            message: "This bookmark has unsaved changes. Close the editor and lose them?".into(),
+            confirm_label: "Discard".into(),
+            danger: true,
+            then: Rc::new(move |_w, cx| {
+                me.update(cx, |_, cx| cx.emit(AppRequest::CloseDialog));
+            }),
+        })));
+    }
+
+    fn build_bookmark(&self) -> Bookmark {
+        let mut b = match &self.base {
+            Some(b) => b.clone(),
+            None => match &self.target {
+                EditTarget::New {
+                    prefill: Some(p), ..
+                } => {
+                    let mut b = (**p).clone();
+                    b.id = nekoterm_store::util::new_id();
+                    b
+                }
+                _ => Bookmark::new("", Session::Ssh(SshSession::default())),
+            },
+        };
+        self.m.apply_to(&mut b);
+        b
+    }
+
+    /// The vault was unlocked or created: retry the save that was waiting for it.
+    pub fn vault_unlocked(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.status.problem = None;
+        self.status.unlock = false;
+        if self.save_needs_unlock {
+            self.save_error = None;
+            self.save_needs_unlock = false;
+            self.try_save(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn try_save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.attempted = true;
+        self.revalidate(cx);
+        if has_blocking(&self.errors)
+            || self.saving
+            || self.loading
+            || matches!(self.m.kind, Kind::Other(_))
+        {
+            cx.notify();
+            return;
+        }
+        self.save(window, cx);
+    }
+
+    fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let bookmark = self.build_bookmark();
+        let existing = self.base.is_some();
+        let typed = self.typed_secrets(cx);
+        let (rm_pw, rm_pp, rm_proxy) = (
+            self.remove_password,
+            self.remove_passphrase,
+            self.remove_proxy_password,
+        );
+        let svc = app::services(cx);
+        self.saving = true;
+        self.save_error = None;
+        self.save_needs_unlock = false;
+        cx.notify();
+        bg_in(
+            window,
+            cx,
+            move || -> Result<(Bookmark, usize, bool), SaveErr> {
+                let svc = svc.ok_or_else(|| SaveErr {
+                    saved: None,
+                    message: "The data store is not open.".into(),
+                    unlock: false,
+                })?;
+                let st = svc.store();
+                let plain = |e: nekoterm_store::Error| SaveErr {
+                    saved: None,
+                    message: describe_store_error(&e),
+                    unlock: false,
+                };
+                let (saved, keys) = if existing {
+                    st.update_bookmark_with_report(&bookmark).map_err(plain)?
+                } else {
+                    (st.create_bookmark(bookmark).map_err(plain)?, Vec::new())
+                };
+                let mut ops: Vec<(SecretKey, Option<SecretString>)> = Vec::new();
+                let mut put = |key: SecretKey, v: &Option<Zeroizing<String>>, remove: bool| {
+                    if let Some(v) = v {
+                        ops.push((key, Some(SecretString::new(v.as_str()))));
+                    } else if remove {
+                        ops.push((key, None));
+                    }
+                };
+                put(SecretKey::password(&saved.id), &typed.password, rm_pw);
+                put(SecretKey::passphrase(&saved.id), &typed.passphrase, rm_pp);
+                put(
+                    SecretKey::proxy_password(&saved.id),
+                    &typed.proxy_password,
+                    rm_proxy,
+                );
+                for (hid, v) in &typed.hops {
+                    ops.push((
+                        SecretKey::new(&saved.id, slots::hop_password(hid)),
+                        Some(SecretString::new(v.as_str())),
+                    ));
+                }
+                // Saved secrets the new destination must not inherit, and that were not typed again.
+                let lost = keys
+                    .iter()
+                    .filter(|k| !ops.iter().any(|(o, v)| o == *k && v.is_some()))
+                    .count();
+                if ops.is_empty() && keys.is_empty() {
+                    return Ok((saved, 0, false));
+                }
+                let fail = |e: nekoterm_store::Error, saved: &Bookmark| SaveErr {
+                    saved: Some(saved.clone()),
+                    message: format!(
+                        "The bookmark was saved, but its saved passwords were not updated. {}",
+                        describe_store_error(&e)
+                    ),
+                    unlock: is_unlock_error(&e),
+                };
+                let ss = svc.secret_store().map_err(|e| fail(e, &saved))?;
+                // Housekeeping only: a secret that stays behind (a keychain that refuses the delete)
+                // is already unusable because its recorded destination no longer matches
+                // (nekoterm_store::binding), so this never blocks the new values below.
+                let mut left_behind = false;
+                for k in &keys {
+                    if st.delete_secret(&*ss, k).is_err() {
+                        left_behind = true;
+                    }
+                }
+                for (k, v) in ops {
+                    match v {
+                        Some(v) => st
+                            .save_secret(&*ss, &k, &v, None)
+                            .map_err(|e| fail(e, &saved))?,
+                        None => {
+                            st.delete_secret(&*ss, &k).map_err(|e| fail(e, &saved))?;
+                        }
+                    }
+                }
+                Ok((saved, lost, left_behind))
+            },
+            move |this, r, _window, cx| {
+                this.saving = false;
+                match r {
+                    Ok((saved, lost, left_behind)) => {
+                        let title = saved.title.clone();
+                        for f in [&this.password, &this.passphrase, &this.proxy_password] {
+                            f.update(cx, |f, cx| f.clear(cx));
+                        }
+                        cx.emit(AppRequest::BookmarksChanged);
+                        if left_behind {
+                            cx.emit(AppRequest::Toast(
+                                ToastLevel::Warning,
+                                format!("Saved \"{title}\". An old saved password could not be removed from the secret store; it will not be used, because it was saved for a different address."),
+                            ));
+                        } else if lost > 0 {
+                            cx.emit(AppRequest::Toast(
+                                ToastLevel::Warning,
+                                format!("Saved \"{title}\". It now points somewhere else, so {lost} saved password(s) for the old place were removed; enter them again."),
+                            ));
+                        } else {
+                            cx.emit(AppRequest::Toast(
+                                ToastLevel::Success,
+                                format!("Saved \"{title}\""),
+                            ));
+                        }
+                        cx.emit(AppRequest::CloseDialog);
+                    }
+                    Err(e) => {
+                        if let Some(saved) = e.saved {
+                            // The bookmark exists now: a retry updates it instead of creating a second one.
+                            this.target = EditTarget::Existing(saved.id.clone());
+                            this.base = Some(saved);
+                            cx.emit(AppRequest::BookmarksChanged);
+                        }
+                        this.save_error = Some(e.message);
+                        this.save_needs_unlock = e.unlock;
+                    }
+                }
+                cx.notify();
+            },
+        );
+    }
+
+    fn unlock(&mut self, cx: &mut Context<Self>) {
+        cx.emit(AppRequest::Open(DialogKind::Unlock {
+            reason: "Unlock the vault to save or read passwords for this bookmark.".into(),
+        }));
+    }
+
+    fn run_test(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.attempted = true;
+        self.revalidate(cx);
+        if has_blocking(&self.errors)
+            || !matches!(self.m.kind, Kind::Ssh)
+            || matches!(self.test, TestState::Running)
+        {
+            cx.notify();
+            return;
+        }
+        let b = self.build_bookmark();
+        let typed = self.typed_secrets(cx);
+        let svc = app::services(cx);
+        self.test = TestState::Running;
+        self.test_needs_unlock = false;
+        self.test_guard = None;
+        self._test_wait = None;
+        self.test_ran_gen = self.test_gen;
+        cx.notify();
+        bg_in(
+            window,
+            cx,
+            move || -> Result<TestPrep, String> {
+                let mut all: HashMap<String, Bookmark> = HashMap::new();
+                if let Some(svc) = &svc
+                    && let Ok(v) = svc.store().list_bookmarks()
+                {
+                    all = v.into_iter().map(|b| (b.id.clone(), b)).collect();
+                }
+                let lookup = |id: &str| all.get(id).cloned();
+                let plan = plan_from_bookmark(&b, &lookup, &PlanDefaults::from_ssh_config())
+                    .map_err(|e| e.to_string())?;
+                let mut saved = SavedSecrets::none();
+                let mut warnings = plan.warnings.clone();
+                let mut locked = false;
+                let mut lock = None;
+                if let Some(svc) = &svc {
+                    // Invariant 1: the token is taken before anything is decrypted. Invariant 2: the
+                    // saved secrets are read against the form being tested, so a form that now points
+                    // somewhere else (host, port, user, proxy, a jump host) gets none of them.
+                    let token = svc.store().lock_token();
+                    lock = Some((svc.store().clone(), token.clone()));
+                    match svc.secret_store() {
+                        Ok(ss) => match load_saved_secrets(svc.store(), &*ss, token, &b, &plan) {
+                            Ok(l) => {
+                                saved = l.saved;
+                                warnings.extend(l.unbound);
+                            }
+                            Err(
+                                nekoterm_store::Error::VaultLocked
+                                | nekoterm_store::Error::VaultChanged,
+                            ) => {
+                                locked = true;
+                                warnings.push("The password vault is locked, so the test did not use any saved password.".into());
+                            }
+                            Err(e) => warnings.push(format!(
+                                "Saved passwords could not be read: {}",
+                                describe_store_error(&e)
+                            )),
+                        },
+                        Err(e) => warnings.push(format!(
+                            "Saved passwords are unavailable: {}",
+                            describe_store_error(&e)
+                        )),
+                    }
+                }
+                let target = plan.hops.len().saturating_sub(1);
+                if let Some(p) = &typed.password {
+                    saved
+                        .typed_mut()
+                        .passwords
+                        .insert(target, Secret::new(p.as_str()));
+                }
+                if let Some(p) = &typed.passphrase {
+                    saved
+                        .typed_mut()
+                        .passphrases
+                        .insert(target, Secret::new(p.as_str()));
+                }
+                if let Some(p) = &typed.proxy_password {
+                    saved.typed_mut().proxy_password = Some(Secret::new(p.as_str()));
+                }
+                for hop in &plan.hops {
+                    if let Some(iid) = &hop.inline_id
+                        && hop.owner == b.id
+                        && let Some((_, p)) = typed.hops.iter().find(|(h, _)| h == iid)
+                    {
+                        saved
+                            .typed_mut()
+                            .passwords
+                            .insert(hop.index, Secret::new(p.as_str()));
+                    }
+                }
+                let options = plan.options.clone();
+                Ok((options, saved, warnings, locked, lock))
+            },
+            move |this, r, window, cx| match r {
+                Err(e) => {
+                    this.test = TestState::Failed(e);
+                    cx.notify();
+                }
+                Ok((options, saved, warnings, locked, lock)) => {
+                    this.test_needs_unlock = locked;
+                    let run =
+                        start_test(options, saved, lock.as_ref().map(|(s, t)| (s, t.clone())));
+                    let stopped_by_lock = run.stopped_by_lock.clone();
+                    let (rx, guard) = run.into_parts();
+                    this.test_guard = Some(guard);
+                    this._test_wait = Some(cx.spawn_in(window, async move |this, cx| {
+                        let rep = rx.await;
+                        let _ = this.update(cx, |v, cx| {
+                            v.test = match rep {
+                                Ok(r) => TestState::Done(r, warnings),
+                                Err(_) if stopped_by_lock.load(std::sync::atomic::Ordering::SeqCst) => {
+                                    TestState::Failed("The test was stopped because the password vault was locked.".into())
+                                }
+                                Err(_) => TestState::Failed("The test was interrupted.".into()),
+                            };
+                            v.test_guard = None;
+                            // The result is the last thing in the scrolling body: show it.
+                            v.scroll.scroll_to_bottom();
+                            cx.notify();
+                        });
+                    }));
+                }
+            },
+        );
+    }
+
+    fn browse(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: None,
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await
+                && let Some(p) = paths.first()
+            {
+                let s = p.to_string_lossy().to_string();
+                let _ = this.update(cx, |v, cx| {
+                    if let Some(f) = v.fields.get(&id) {
+                        f.update(cx, |f, cx| f.set_text(&s, cx));
+                    }
+                    v.on_changed(cx);
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn hop_pw_field(&mut self, hop_id: &str, cx: &mut Context<Self>) -> Entity<TextField> {
+        if let Some(e) = self.hop_pw.get(hop_id) {
+            return e.clone();
+        }
+        let id = hop_id.to_string();
+        let e = cx.new(|cx| {
+            TextField::new(format!("hop-pw-{id}"), cx)
+                .masked()
+                .placeholder("password (optional)")
+        });
+        self.hop_pw.insert(hop_id.to_string(), e.clone());
+        e
+    }
+
+    // ------------------------------------------------------------- drawing
+
+    fn push_palette(&mut self, p: Palette, cx: &mut Context<Self>) {
+        if p == self.palette {
+            return;
+        }
+        self.palette = p;
+        for f in self
+            .fields
+            .values()
+            .chain([&self.password, &self.passphrase, &self.proxy_password])
+            .chain(self.hop_pw.values())
+        {
+            f.update(cx, |f, _| f.set_palette(p));
+        }
+        for s in [&self.group_select, &self.theme_select]
+            .into_iter()
+            .chain(self.hop_selects.iter().flatten())
+        {
+            s.update(cx, |s, _| s.set_palette(p));
+        }
+    }
+
+    fn msgs(&self, id: &str) -> Vec<gpui::Div> {
+        let p = &self.palette;
+        visible_errors(&self.errors, &self.touched, self.attempted)
+            .into_iter()
+            .filter(|e| e.id == id)
+            .map(|e| {
+                message(
+                    e.message.clone(),
+                    if e.severity == Severity::Error {
+                        p.danger
+                    } else {
+                        p.warn
+                    },
+                )
+            })
+            .collect()
+    }
+
+    fn field(&self, id: &str) -> gpui::AnyElement {
+        let mut col = div().flex().flex_col().gap(px(2.0));
+        if let Some(f) = self.fields.get(id) {
+            col = col.child(f.clone());
+        }
+        for m in self.msgs(id) {
+            col = col.child(m);
+        }
+        col.into_any_element()
+    }
+
+    fn row(&self, label: &str, id: &str, hint: Option<&str>) -> gpui::Div {
+        form_row(
+            label.to_string(),
+            hint.map(|h| h.to_string().into()),
+            self.field(id),
+            &self.palette,
+        )
+    }
+
+    fn with_msgs(&self, id: &str, el: impl IntoElement) -> gpui::AnyElement {
+        let mut col = div().flex().flex_col().gap(px(2.0)).child(el);
+        for m in self.msgs(id) {
+            col = col.child(m);
+        }
+        col.into_any_element()
+    }
+
+    fn check(
+        &self,
+        id: String,
+        label: &str,
+        checked: bool,
+        cx: &mut Context<Self>,
+        set: impl Fn(&mut FormModel, bool) + 'static,
+    ) -> gpui::AnyElement {
+        checkbox(
+            eid(id),
+            label.to_string(),
+            checked,
+            true,
+            &self.palette,
+            cx.listener(move |this, _e: &ClickEvent, _w, cx| {
+                this.sync(cx);
+                set(&mut this.m, !checked);
+                this.on_changed(cx);
+            }),
+        )
+        .into_any_element()
+    }
+
+    fn browse_row(&self, label: &str, id: &str, cx: &mut Context<Self>) -> gpui::Div {
+        let idc = id.to_string();
+        let ctl = div()
+            .flex()
+            .gap(px(6.0))
+            .items_start()
+            .child(div().flex_1().child(self.field(id)))
+            .child(button(
+                eid(format!("browse-{id}")),
+                "Browse...",
+                ButtonKind::Secondary,
+                true,
+                &self.palette,
+                cx.listener(move |this, _e, w, cx| this.browse(idc.clone(), w, cx)),
+            ));
+        form_row(label.to_string(), None, ctl, &self.palette)
+    }
+
+    fn auth_list(
+        &self,
+        id_prefix: &str,
+        entries: &[AuthEntry],
+        cx: &mut Context<Self>,
+        set: impl Fn(&mut FormModel, Vec<AuthEntry>) + Clone + 'static,
+    ) -> gpui::AnyElement {
+        let p = &self.palette;
+        let mut col = div().flex().flex_col().gap(px(2.0));
+        for (i, (a, on)) in entries.iter().enumerate() {
+            let (a, on) = (*a, *on);
+            let es = entries.to_vec();
+            let (s1, s2, s3) = (set.clone(), set.clone(), set.clone());
+            let (es1, es2) = (entries.to_vec(), entries.to_vec());
+            let up = button(
+                eid(format!("{id_prefix}-up-{i}")),
+                "\u{25b2}",
+                ButtonKind::Ghost,
+                i > 0,
+                p,
+                cx.listener(move |this, _e, _w, cx| {
+                    this.sync(cx);
+                    let mut v = es1.clone();
+                    v.swap(i, i - 1);
+                    s1(&mut this.m, v);
+                    this.on_changed(cx);
+                }),
+            );
+            let down = button(
+                eid(format!("{id_prefix}-down-{i}")),
+                "\u{25bc}",
+                ButtonKind::Ghost,
+                i + 1 < entries.len(),
+                p,
+                cx.listener(move |this, _e, _w, cx| {
+                    this.sync(cx);
+                    let mut v = es2.clone();
+                    v.swap(i, i + 1);
+                    s2(&mut this.m, v);
+                    this.on_changed(cx);
+                }),
+            );
+            let cb = checkbox(
+                eid(format!("{id_prefix}-on-{i}")),
+                auth_label(a),
+                on,
+                true,
+                p,
+                cx.listener(move |this, _e: &ClickEvent, _w, cx| {
+                    this.sync(cx);
+                    let mut v = es.clone();
+                    v[i].1 = !on;
+                    s3(&mut this.m, v);
+                    this.on_changed(cx);
+                }),
+            );
+            col = col.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(div().w(px(220.0)).child(cb))
+                    .child(up)
+                    .child(down),
+            );
+        }
+        col.into_any_element()
+    }
+
+    fn secret_row(
+        &self,
+        label: &str,
+        field: &Entity<TextField>,
+        saved: Saved,
+        remove: bool,
+        cx: &mut Context<Self>,
+        toggle_remove: impl Fn(&mut Self) + 'static,
+    ) -> gpui::Div {
+        let p = &self.palette;
+        let status = match saved {
+            Saved::Yes => "A saved one exists. Leave empty to keep it.",
+            Saved::No => "None saved.",
+            Saved::Elsewhere => {
+                "A saved one exists for a different address and will not be used. Enter it again to use one here."
+            }
+            Saved::Unverified => {
+                "A saved one exists but cannot be used: it could not be verified (saved by an older version, its key is gone, a save was interrupted, or it changed since it was saved). Enter it once more to keep using it."
+            }
+            Saved::Unknown => "",
+        };
+        let mut col = div().flex().flex_col().gap(px(2.0)).child(field.clone());
+        if !status.is_empty() {
+            col = col.child(message(status, p.text_dim));
+        }
+        if matches!(saved, Saved::Yes | Saved::Elsewhere | Saved::Unverified) {
+            col = col.child(checkbox(
+                eid(format!("rm-{label}")),
+                "Remove the saved one",
+                remove,
+                true,
+                p,
+                cx.listener(move |this, _e: &ClickEvent, _w, cx| {
+                    toggle_remove(this);
+                    cx.notify();
+                }),
+            ));
+        }
+        form_row(label.to_string(), None, col, p)
+    }
+
+    fn swatches(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let p = &self.palette;
+        let cur = form::normalize_hex(&self.m.color).unwrap_or_default();
+        let mut row = div().flex().flex_wrap().gap(px(6.0)).items_center();
+        let none_sel = self.m.color.trim().is_empty();
+        row = row.child(
+            div()
+                .id("swatch-none")
+                .size(px(20.0))
+                .rounded(px(10.0))
+                .border_1()
+                .border_color(hsla(if none_sel { p.focus_ring } else { p.border }))
+                .text_size(px(11.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_color(hsla(p.text_dim))
+                .child("\u{00d7}")
+                .tab_index(0)
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _e, _w, cx| this.set_color("", cx))),
+        );
+        for (i, c) in SWATCHES.iter().enumerate() {
+            let col = nekoterm_store::Color::parse(c).unwrap_or_default();
+            let sel = cur == *c;
+            let cs = c.to_string();
+            row = row.child(
+                div()
+                    .id(eid(format!("swatch-{i}")))
+                    .size(px(20.0))
+                    .rounded(px(10.0))
+                    .bg(hsla(col))
+                    .border_2()
+                    .border_color(hsla(if sel { p.text } else { p.raised }))
+                    .tab_index(0)
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _e, _w, cx| this.set_color(&cs, cx))),
+            );
+        }
+        row.into_any_element()
+    }
+
+    fn set_color(&mut self, c: &str, cx: &mut Context<Self>) {
+        if let Some(f) = self.fields.get("color") {
+            f.update(cx, |f, cx| f.set_text(c, cx));
+        }
+        self.on_changed(cx);
+    }
+
+    fn general(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let p = self.palette;
+        let new = matches!(self.target, EditTarget::New { .. });
+        let mut c = div().flex().flex_col();
+        c = c.child(self.row("Title", "title", None));
+        c = c.child(form_row(
+            "Type",
+            None,
+            {
+                if new {
+                    segmented(
+                        "kind",
+                        &p,
+                        vec![
+                            segment(
+                                "kind-ssh",
+                                "SSH",
+                                self.m.kind == Kind::Ssh,
+                                &p,
+                                cx.listener(|this, _e, _w, cx| {
+                                    this.m.kind = Kind::Ssh;
+                                    this.on_changed(cx);
+                                }),
+                            ),
+                            segment(
+                                "kind-local",
+                                "Local shell",
+                                self.m.kind == Kind::Local,
+                                &p,
+                                cx.listener(|this, _e, _w, cx| {
+                                    this.m.kind = Kind::Local;
+                                    this.on_changed(cx);
+                                }),
+                            ),
+                        ],
+                    )
+                    .into_any_element()
+                } else {
+                    div()
+                        .text_color(hsla(p.text))
+                        .child(if self.m.kind == Kind::Ssh {
+                            "SSH"
+                        } else {
+                            "Local shell"
+                        })
+                        .into_any_element()
+                }
+            },
+            &p,
+        ));
+        c = c.child(form_row("Group", None, self.group_select.clone(), &p));
+        let colour = div()
+            .flex()
+            .flex_col()
+            .gap(px(4.0))
+            .child(self.swatches(cx))
+            .child(div().w(px(160.0)).child(self.field("color")));
+        c = c.child(form_row("Colour tag", None, colour, &p));
+        c = c.child(self.row("Description", "description", None));
+        c = c.child(self.row("Tags", "tags", None));
+        c.into_any_element()
+    }
+
+    fn ssh_section(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let p = self.palette;
+        let m = self.m.clone();
+        let mut c = div().flex().flex_col();
+        c = c.child(section_title("Connection", &p));
+        c = c.child(self.row("Host", "host", None));
+        if let Some(h) = &self.config_hint {
+            c = c.child(form_row(
+                "",
+                None,
+                message(h.describe(self.m.host.trim()), p.text_dim),
+                &p,
+            ));
+        }
+        c = c.child(form_row(
+            "Port",
+            None,
+            div().w(px(110.0)).child(self.field("port")),
+            &p,
+        ));
+        c = c.child(self.row("User name", "user", None));
+        c = c.child(section_title("Authentication", &p));
+        c = c.child(form_row(
+            "Methods, in order",
+            Some("Tried top to bottom.".into()),
+            self.with_msgs(
+                "auth",
+                self.auth_list("auth", &m.auth, cx, |m, v| m.auth = v),
+            ),
+            &p,
+        ));
+        c = c.child(self.browse_row("Key file", "key_path", cx));
+        c = c.child(self.browse_row("Certificate", "cert_path", cx));
+        c = c.child(form_row(
+            "SSH agent",
+            None,
+            self.check(
+                "use-agent".into(),
+                "Offer keys from the SSH agent",
+                m.use_agent,
+                cx,
+                |m, v| m.use_agent = v,
+            ),
+            &p,
+        ));
+        c = c.child(self.row("Agent socket", "agent_path", None));
+        c = c.child(section_title("Saved passwords", &p));
+        if let Some(pr) = &self.status.problem {
+            let mut warn = div()
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .child(message(pr.clone(), p.warn));
+            if self.status.unlock {
+                warn = warn.child(button(
+                    "unlock",
+                    "Unlock...",
+                    ButtonKind::Secondary,
+                    true,
+                    &p,
+                    cx.listener(|this, _e, _w, cx| this.unlock(cx)),
+                ));
+            }
+            c = c.child(warn);
+        }
+        let pw = self.password.clone();
+        let pp = self.passphrase.clone();
+        c = c.child(self.secret_row(
+            "Password",
+            &pw,
+            self.status.password,
+            self.remove_password,
+            cx,
+            |t| t.remove_password = !t.remove_password,
+        ));
+        c = c.child(self.secret_row(
+            "Key passphrase",
+            &pp,
+            self.status.passphrase,
+            self.remove_passphrase,
+            cx,
+            |t| t.remove_passphrase = !t.remove_passphrase,
+        ));
+        c = c.child(form_row(
+            "",
+            Some(
+                "Stored in the system keychain or the encrypted vault, never in the bookmark."
+                    .into(),
+            ),
+            checkbox(
+                "reveal",
+                "Show what I type",
+                self.reveal,
+                true,
+                &p,
+                cx.listener(|this, _e: &ClickEvent, _w, cx| {
+                    this.reveal = !this.reveal;
+                    let r = this.reveal;
+                    let hop: Vec<_> = this.hop_pw.values().cloned().collect();
+                    for f in [&this.password, &this.passphrase, &this.proxy_password]
+                        .into_iter()
+                        .chain(hop.iter())
+                    {
+                        f.update(cx, |f, cx| {
+                            f.set_masked(true, cx);
+                            f.set_reveal(r, cx);
+                        });
+                    }
+                    cx.notify();
+                }),
+            ),
+            &p,
+        ));
+        // Jump hosts
+        c = c.child(section_title("Jump hosts", &p));
+        c = c.child(self.jumps_ui(cx));
+        // Proxy
+        c = c.child(section_title("Proxy", &p));
+        let pc = |label: &'static str, v: ProxyChoice, cx: &mut Context<Self>| {
+            segment(
+                eid(format!("proxy-{label}")),
+                label,
+                m.proxy == v,
+                &p,
+                cx.listener(move |this, _e, _w, cx| {
+                    this.sync(cx);
+                    this.m.proxy = v;
+                    this.on_changed(cx);
+                }),
+            )
+        };
+        c = c.child(form_row(
+            "Proxy",
+            None,
+            segmented(
+                "proxy",
+                &p,
+                vec![
+                    pc("None", ProxyChoice::None, cx),
+                    pc("SOCKS5", ProxyChoice::Socks5, cx),
+                    pc("HTTP", ProxyChoice::Http, cx),
+                    pc("Command", ProxyChoice::Command, cx),
+                ],
+            ),
+            &p,
+        ));
+        for mm in self.msgs("proxy") {
+            c = c.child(mm);
+        }
+        if m.proxy == ProxyChoice::Command {
+            c = c.child(self.row("ProxyCommand", "proxy_command", Some("Runs through the shell; %h %p %r are filled in. Applies to the first connection.")));
+        } else if m.proxy != ProxyChoice::None {
+            c = c.child(self.row("Proxy host", "proxy_host", None));
+            c = c.child(form_row(
+                "Proxy port",
+                None,
+                div().w(px(110.0)).child(self.field("proxy_port")),
+                &p,
+            ));
+            c = c.child(self.row("Proxy user", "proxy_user", None));
+            let ppw = self.proxy_password.clone();
+            c = c.child(self.secret_row(
+                "Proxy password",
+                &ppw,
+                self.status.proxy,
+                self.remove_proxy_password,
+                cx,
+                |t| t.remove_proxy_password = !t.remove_proxy_password,
+            ));
+        }
+        // Options
+        c = c.child(section_title("Options", &p));
+        c = c.child(self.row("Keepalive interval (s)", "keepalive_interval", None));
+        c = c.child(self.row(
+            "Keepalive count",
+            "keepalive_max",
+            Some("Unanswered keepalives before the connection is dropped."),
+        ));
+        c = c.child(form_row(
+            "Compatibility",
+            None,
+            self.check(
+                "legacy".into(),
+                "Allow legacy algorithms (old servers and devices)",
+                m.legacy,
+                cx,
+                |m, v| m.legacy = v,
+            ),
+            &p,
+        ));
+        c = c.child(self.row("Terminal type", "term", None));
+        c = c.child(section_title("Startup", &p));
+        c = c.child(self.row(
+            "Start directory",
+            "start_dir",
+            Some("Plain text, one line."),
+        ));
+        c = c.child(self.row(
+            "Startup input",
+            "startup_input",
+            Some("Typed into the shell after login, then Enter. Plain text, one line."),
+        ));
+        c = c.child(self.env_ui(cx));
+        c = c.child(section_title("Port forwards", &p));
+        c = c.child(self.forwards_ui(cx));
+        c.into_any_element()
+    }
+
+    fn jumps_ui(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let p = self.palette;
+        let jumps = self.m.jumps.clone();
+        let n = jumps.len();
+        let mut col = div().flex().flex_col().gap(px(8.0));
+        for (i, h) in jumps.iter().enumerate() {
+            let mut card = div()
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .p(px(8.0))
+                .rounded(px(6.0))
+                .border_1()
+                .border_color(hsla(p.border));
+            let head = div()
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .child(badge(format!("Hop {}", i + 1), p.accent, p.accent_text))
+                .child(
+                    div()
+                        .flex_1()
+                        .text_color(hsla(p.text_dim))
+                        .child(if h.is_ref {
+                            "saved bookmark"
+                        } else {
+                            "inline host"
+                        }),
+                )
+                .child(button(
+                    eid(format!("hop-up-{i}")),
+                    "\u{25b2}",
+                    ButtonKind::Ghost,
+                    i > 0,
+                    &p,
+                    cx.listener(move |this, _e, w, cx| {
+                        this.mutate(w, cx, |m| m.jumps.swap(i, i - 1))
+                    }),
+                ))
+                .child(button(
+                    eid(format!("hop-down-{i}")),
+                    "\u{25bc}",
+                    ButtonKind::Ghost,
+                    i + 1 < n,
+                    &p,
+                    cx.listener(move |this, _e, w, cx| {
+                        this.mutate(w, cx, |m| m.jumps.swap(i, i + 1))
+                    }),
+                ))
+                .child(button(
+                    eid(format!("hop-rm-{i}")),
+                    "Remove",
+                    ButtonKind::Secondary,
+                    true,
+                    &p,
+                    cx.listener(move |this, _e, w, cx| {
+                        this.mutate(w, cx, |m| {
+                            m.jumps.remove(i);
+                        })
+                    }),
+                ));
+            card = card.child(head);
+            if h.is_ref {
+                if let Some(Some(s)) = self.hop_selects.get(i) {
+                    card = card.child(self.with_msgs(&format!("jump.{i}.ref"), s.clone()));
+                }
+            } else {
+                let f = |name: &str| self.field(&format!("jump.{i}.{name}"));
+                card = card
+                    .child(form_row("Host", None, f("host"), &p))
+                    .child(form_row(
+                        "Port",
+                        None,
+                        div().w(px(110.0)).child(f("port")),
+                        &p,
+                    ))
+                    .child(form_row("User", None, f("user"), &p))
+                    .child(form_row("Key file", None, f("key"), &p));
+                let hid = h.id.clone();
+                let hid2 = h.id.clone();
+                card = card.child(form_row(
+                    "Use agent",
+                    None,
+                    self.check(
+                        format!("hop-agent-{i}"),
+                        "Offer keys from the SSH agent",
+                        h.use_agent,
+                        cx,
+                        move |m, v| {
+                            if let Some(x) = m.jumps.iter_mut().find(|x| x.id == hid) {
+                                x.use_agent = v;
+                            }
+                        },
+                    ),
+                    &p,
+                ));
+                card = card.child(form_row(
+                    "Methods",
+                    None,
+                    self.with_msgs(
+                        &format!("jump.{i}.auth"),
+                        self.auth_list(&format!("hopauth{i}"), &h.auth, cx, move |m, v| {
+                            if let Some(x) = m.jumps.iter_mut().find(|x| x.id == hid2) {
+                                x.auth = v;
+                            }
+                        }),
+                    ),
+                    &p,
+                ));
+                let pw = self.hop_pw_field(&h.id, cx);
+                card = card.child(form_row(
+                    "Password",
+                    Some("Saved for this hop; leave empty to keep.".into()),
+                    pw,
+                    &p,
+                ));
+            }
+            col = col.child(card);
+        }
+        col = col.child(
+            div()
+                .flex()
+                .gap(px(8.0))
+                .child(button(
+                    "add-hop-ref",
+                    "Add saved bookmark",
+                    ButtonKind::Secondary,
+                    !self.ssh_choices.is_empty(),
+                    &p,
+                    cx.listener(|this, _e, w, cx| {
+                        this.mutate(w, cx, |m| m.jumps.push(HopForm::new_ref()))
+                    }),
+                ))
+                .child(button(
+                    "add-hop-inline",
+                    "Add inline host",
+                    ButtonKind::Secondary,
+                    true,
+                    &p,
+                    cx.listener(|this, _e, w, cx| {
+                        this.mutate(w, cx, |m| m.jumps.push(HopForm::new_inline()))
+                    }),
+                )),
+        );
+        col.into_any_element()
+    }
+
+    fn env_ui(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let p = self.palette;
+        let mut col = div().flex().flex_col().gap(px(4.0));
+        for i in 0..self.m.env.len() {
+            col = col.child(
+                div()
+                    .flex()
+                    .gap(px(6.0))
+                    .items_start()
+                    .child(div().w(px(180.0)).child(self.field(&format!("env.{i}.k"))))
+                    .child(div().flex_1().child(self.field(&format!("env.{i}.v"))))
+                    .child(button(
+                        eid(format!("env-rm-{i}")),
+                        "Remove",
+                        ButtonKind::Secondary,
+                        true,
+                        &p,
+                        cx.listener(move |this, _e, w, cx| {
+                            this.mutate(w, cx, |m| {
+                                m.env.remove(i);
+                            })
+                        }),
+                    )),
+            );
+        }
+        col = col.child(div().child(button(
+            "env-add",
+            "Add variable",
+            ButtonKind::Secondary,
+            true,
+            &p,
+            cx.listener(|this, _e, w, cx| {
+                this.mutate(w, cx, |m| m.env.push((String::new(), String::new())))
+            }),
+        )));
+        form_row(
+            "Environment",
+            Some("Sent to the server; many servers accept only a few.".into()),
+            col,
+            &p,
+        )
+        .into_any_element()
+    }
+
+    fn forwards_ui(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let p = self.palette;
+        let fwds = self.m.forwards.clone();
+        let mut col = div().flex().flex_col().gap(px(8.0));
+        for (i, f) in fwds.iter().enumerate() {
+            let kind = |label: &'static str, k: FwdKind, cx: &mut Context<Self>| {
+                segment(
+                    eid(format!("fwd-{i}-{label}")),
+                    label,
+                    f.kind == k,
+                    &p,
+                    cx.listener(move |this, _e, _w, cx| {
+                        this.sync(cx);
+                        if let Some(x) = this.m.forwards.get_mut(i) {
+                            x.kind = k;
+                        }
+                        this.on_changed(cx);
+                    }),
+                )
+            };
+            let mut card = div()
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .p(px(8.0))
+                .rounded(px(6.0))
+                .border_1()
+                .border_color(hsla(p.border));
+            card = card.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(segmented(
+                        eid(format!("fwd-kind-{i}")),
+                        &p,
+                        vec![
+                            kind("Local", FwdKind::Local, cx),
+                            kind("Remote", FwdKind::Remote, cx),
+                            kind("Dynamic", FwdKind::Dynamic, cx),
+                        ],
+                    ))
+                    .child(div().flex_1())
+                    .child(button(
+                        eid(format!("fwd-rm-{i}")),
+                        "Remove",
+                        ButtonKind::Secondary,
+                        true,
+                        &p,
+                        cx.listener(move |this, _e, w, cx| {
+                            this.mutate(w, cx, |m| {
+                                m.forwards.remove(i);
+                            })
+                        }),
+                    )),
+            );
+            for mm in self.msgs(&format!("fwd.{i}.kind")) {
+                card = card.child(mm);
+            }
+            let fld = |n: &str| self.field(&format!("fwd.{i}.{n}"));
+            card = card.child(form_row("Name", None, fld("name"), &p));
+            // The validator adds the "not loopback" warning under the field itself.
+            card = card.child(form_row(
+                "Bind address",
+                Some("Empty keeps it on this machine only.".into()),
+                fld("bind_host"),
+                &p,
+            ));
+            card = card.child(form_row(
+                "Bind port",
+                None,
+                div().w(px(110.0)).child(fld("bind_port")),
+                &p,
+            ));
+            if matches!(f.kind, FwdKind::Local | FwdKind::Remote) {
+                card = card.child(form_row("Destination host", None, fld("dest_host"), &p));
+                card = card.child(form_row(
+                    "Destination port",
+                    None,
+                    div().w(px(110.0)).child(fld("dest_port")),
+                    &p,
+                ));
+            }
+            col = col.child(card);
+        }
+        col = col.child(div().child(button(
+            "fwd-add",
+            "Add forward",
+            ButtonKind::Secondary,
+            true,
+            &p,
+            cx.listener(|this, _e, w, cx| this.mutate(w, cx, |m| m.forwards.push(FwdForm::new()))),
+        )));
+        col.into_any_element()
+    }
+
+    fn local_section(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let p = self.palette;
+        let mut c = div().flex().flex_col();
+        c = c.child(section_title("Shell", &p));
+        c = c.child(self.row("Shell", "shell", None));
+        c = c.child(self.row(
+            "Arguments",
+            "args",
+            Some("Quotes group words: -c 'echo hi'"),
+        ));
+        c = c.child(self.row(
+            "Start directory",
+            "start_dir",
+            Some("Plain text, one line."),
+        ));
+        c = c.child(self.row(
+            "Startup input",
+            "startup_input",
+            Some("Typed into the shell after it starts, then Enter. Plain text, one line."),
+        ));
+        c = c.child(self.env_ui(cx));
+        c.into_any_element()
+    }
+
+    fn overrides(&self) -> gpui::AnyElement {
+        let p = self.palette;
+        let mut c = div().flex().flex_col();
+        c = c.child(section_title("Appearance for this bookmark", &p));
+        c = c.child(form_row("Theme", None, self.theme_select.clone(), &p));
+        c = c.child(self.row("Font family", "font_family", None));
+        c = c.child(form_row(
+            "Font size",
+            None,
+            div().w(px(110.0)).child(self.field("font_size")),
+            &p,
+        ));
+        c.into_any_element()
+    }
+
+    fn read_only(&self) -> gpui::AnyElement {
+        let p = self.palette;
+        let kind = match &self.m.kind {
+            Kind::Other(k) => k.clone(),
+            _ => String::new(),
+        };
+        let mut c = div().flex().flex_col().gap(px(6.0)).child(message(
+            format!("This session type ({kind}) is not supported by this version."),
+            p.warn,
+        ));
+        c = c.child(div().text_color(hsla(p.text_dim)).child("It is kept exactly as saved and listed in the sidebar, but it is shown read-only: it cannot be edited, opened or rewritten by this version."));
+        c = c.child(form_row(
+            "Title",
+            None,
+            div().text_color(hsla(p.text)).child(self.m.title.clone()),
+            &p,
+        ));
+        for (k, v) in &self.m.other_info {
+            c = c.child(form_row(
+                k.clone(),
+                None,
+                div().text_color(hsla(p.text)).child(v.clone()),
+                &p,
+            ));
+        }
+        if !self.m.description.is_empty() {
+            c = c.child(form_row(
+                "Description",
+                None,
+                div()
+                    .text_color(hsla(p.text))
+                    .child(self.m.description.clone()),
+                &p,
+            ));
+        }
+        if !self.m.tags.is_empty() {
+            c = c.child(form_row(
+                "Tags",
+                None,
+                div().text_color(hsla(p.text)).child(self.m.tags.clone()),
+                &p,
+            ));
+        }
+        c.into_any_element()
+    }
+
+    /// The shown test result was produced from an older state of the form.
+    fn test_stale(&self) -> bool {
+        result_is_stale(
+            self.test_ran_gen,
+            self.test_gen,
+            matches!(self.test, TestState::Done(..) | TestState::Failed(_)),
+        )
+    }
+
+    fn test_panel(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        let p = self.palette;
+        let mut col = div()
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .p(px(8.0))
+            .rounded(px(6.0))
+            .border_1()
+            .border_color(hsla(p.border));
+        if self.test_stale() {
+            col = col.child(message("The form changed after this test ran, so the result below may not apply. Run the test again.", p.warn));
+        }
+        match &self.test {
+            TestState::Idle => return None,
+            TestState::Running => {
+                col = col.child(
+                    div()
+                        .text_color(hsla(p.text_dim))
+                        .child("Testing the connection..."),
+                )
+            }
+            TestState::Failed(e) => {
+                col = col.child(message(format!("Test not run: {e}"), p.danger))
+            }
+            TestState::Done(r, warnings) => {
+                col = col.child(message(
+                    if r.ok {
+                        format!("Connection test succeeded in {} ms.", r.elapsed_ms)
+                    } else {
+                        format!("Connection test failed after {} ms.", r.elapsed_ms)
+                    },
+                    if r.ok { p.ok } else { p.danger },
+                ));
+                if !r.ok {
+                    col = col.child(message(describe_failure(r), p.danger));
+                }
+                if let Some(h) = &r.host_key {
+                    col = col.child(message(format!("Host key {h} was not trusted by the test. Connect once from a tab to accept it."), p.warn));
+                }
+                for n in &r.needs {
+                    col = col.child(message(format!("Needs: {n}"), p.warn));
+                }
+                for (d, o) in &r.forwards {
+                    col = col.child(message(format!("Forward {d}: {o}"), p.text_dim));
+                }
+                for w in warnings {
+                    col = col.child(message(w.clone(), p.warn));
+                }
+                if self.test_needs_unlock {
+                    col = col.child(div().flex().child(button(
+                        "unlock-test",
+                        "Unlock the vault...",
+                        ButtonKind::Secondary,
+                        true,
+                        &p,
+                        cx.listener(|this, _e, _w, cx| this.unlock(cx)),
+                    )));
+                }
+                for s in &r.steps {
+                    col = col.child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(hsla(p.text_dim))
+                            .child(s.clone()),
+                    );
+                }
+            }
+        }
+        Some(col.into_any_element())
+    }
+
+    fn on_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if dialog_key(ev, window, cx) == Some(ModalKey::Cancel) {
+            self.request_close(window, cx);
+            cx.stop_propagation();
+            return;
+        }
+        let m = ev.keystroke.modifiers;
+        if ev.keystroke.key == "enter" && m.control {
+            self.try_save(window, cx);
+            cx.stop_propagation();
+        }
+    }
+}
+
+impl Render for BookmarkEditor {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = palette::current(cx);
+        self.push_palette(p, cx);
+        let title = match (&self.target, &self.m.kind) {
+            (_, Kind::Other(_)) => "Bookmark (read only)".to_string(),
+            (EditTarget::New { .. }, _) => "New bookmark".to_string(),
+            _ => "Edit bookmark".to_string(),
+        };
+        let height = (f32::from(window.viewport_size().height) * 0.92 - 150.0).max(240.0);
+        let other = matches!(self.m.kind, Kind::Other(_));
+        let mut content = div().flex().flex_col().pr(px(10.0));
+        if self.loading {
+            content = content.child(div().text_color(hsla(p.text_dim)).child("Loading..."));
+        } else if let Some(e) = &self.load_error {
+            content = content.child(message(e.clone(), p.danger));
+        } else if other {
+            content = content.child(self.read_only());
+        } else {
+            content = content.child(self.general(cx));
+            content = content.child(match self.m.kind {
+                Kind::Ssh => self.ssh_section(cx),
+                _ => self.local_section(cx),
+            });
+            content = content.child(self.overrides());
+        }
+        let blocking = has_blocking(&self.errors);
+        // The test report lives at the end of the scrolling body (it can be long).
+        if let Some(t) = self.test_panel(cx) {
+            content = content.child(t);
+        }
+        let mut status = div().flex().flex_col().gap(px(4.0)).pt(px(8.0));
+        if let Some(e) = &self.save_error {
+            let mut r = div()
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .child(message(e.clone(), p.danger));
+            if self.save_needs_unlock {
+                r = r.child(button(
+                    "unlock-save",
+                    "Unlock...",
+                    ButtonKind::Secondary,
+                    true,
+                    &p,
+                    cx.listener(|this, _e, _w, cx| this.unlock(cx)),
+                ));
+            }
+            status = status.child(r);
+        } else if blocking
+            && !other
+            && let Some(e) = first_blocking(
+                &visible_errors(&self.errors, &self.touched, self.attempted)
+                    .into_iter()
+                    .cloned()
+                    .collect::<Vec<_>>(),
+            )
+        {
+            status = status.child(message(
+                format!("Fix this to save: {}", e.message),
+                p.danger,
+            ));
+        }
+        let body = div()
+            .flex()
+            .flex_col()
+            .child(
+                scroll_container("editor-scroll", &self.scroll, &p)
+                    .h(px(height))
+                    .child(content),
+            )
+            .child(status)
+            .into_any_element();
+        let footer = div()
+            .flex()
+            .gap(px(8.0))
+            .when_ssh(!other && self.m.kind == Kind::Ssh, |d| {
+                d.child(button(
+                    "test-conn",
+                    if matches!(self.test, TestState::Running) {
+                        "Testing..."
+                    } else {
+                        "Test connection"
+                    },
+                    ButtonKind::Secondary,
+                    !matches!(self.test, TestState::Running) && !self.loading,
+                    &p,
+                    cx.listener(|this, _e, w, cx| this.run_test(w, cx)),
+                ))
+            })
+            .child(button(
+                "editor-cancel",
+                if other { "Close" } else { "Cancel" },
+                ButtonKind::Secondary,
+                true,
+                &p,
+                cx.listener(|this, _e, w, cx| this.request_close(w, cx)),
+            ))
+            .when_ssh(!other, |d| {
+                d.child(button(
+                    "editor-save",
+                    if self.saving { "Saving..." } else { "Save" },
+                    ButtonKind::Primary,
+                    !self.saving && !self.loading,
+                    &p,
+                    cx.listener(|this, _e, w, cx| this.try_save(w, cx)),
+                ))
+            })
+            .into_any_element();
+        div()
+            .id("bookmark-editor")
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(Self::on_key))
+            .child(modal_frame(&p, title, 680.0, body, Some(footer)))
+    }
+}
+
+/// Tiny conditional-builder helper (gpui's `when` needs the `FluentBuilder` trait import).
+trait WhenSsh: Sized {
+    fn when_ssh(self, cond: bool, f: impl FnOnce(Self) -> Self) -> Self {
+        if cond { f(self) } else { self }
+    }
+}
+impl WhenSsh for gpui::Div {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nekoterm_store::Group;
+
+    fn g(id: &str, name: &str, parent: Option<&str>, order: i64) -> Group {
+        Group {
+            id: id.into(),
+            name: name.into(),
+            parent_id: parent.map(str::to_string),
+            color: None,
+            sort_order: order,
+            created_at: 0,
+            updated_at: 0,
+            extra: Default::default(),
+        }
+    }
+
+    #[test]
+    fn a_test_result_is_stale_once_the_form_changes() {
+        assert!(!result_is_stale(3, 3, true));
+        assert!(result_is_stale(3, 4, true), "edited after the test started");
+        assert!(
+            !result_is_stale(3, 4, false),
+            "nothing shown, nothing stale"
+        );
+    }
+
+    #[test]
+    fn group_options_are_in_tree_order_and_indented() {
+        let groups = vec![
+            g("c", "child", Some("b"), 0),
+            g("b", "Beta", None, 1),
+            g("a", "alpha", None, 0),
+            g("d", "deep", Some("c"), 0),
+        ];
+        let o = group_options(&groups);
+        let labels: Vec<String> = o
+            .iter()
+            .map(|(_, l)| l.trim_start_matches('\u{2003}').to_string())
+            .collect();
+        assert_eq!(
+            labels,
+            vec!["(top level)", "alpha", "Beta", "child", "deep"]
+        );
+        assert_eq!(o[0].0, "");
+        assert!(o[3].1.starts_with('\u{2003}') && o[4].1.starts_with("\u{2003}\u{2003}"));
+    }
+
+    #[test]
+    fn group_options_keep_unreachable_groups() {
+        let groups = vec![g("x", "cyc-a", Some("y"), 0), g("y", "cyc-b", Some("x"), 0)];
+        let o = group_options(&groups);
+        assert_eq!(o.len(), 3);
+    }
+
+    #[test]
+    fn unlock_errors_are_recognised() {
+        assert!(is_unlock_error(&nekoterm_store::Error::VaultLocked));
+        assert!(is_unlock_error(&nekoterm_store::Error::VaultChanged));
+        assert!(!is_unlock_error(&nekoterm_store::Error::WrongPassword));
+    }
+}

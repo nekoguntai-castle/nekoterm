@@ -1,0 +1,174 @@
+//! The tab strip above the terminal.
+
+use crate::ui::palette::{Palette, hsla};
+use gpui::{
+    App, ClickEvent, InteractiveElement, IntoElement, MouseButton, ParentElement,
+    StatefulInteractiveElement, Styled, Window, div, px,
+};
+
+pub const TAB_BAR_HEIGHT: f32 = 30.0;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TabSpec {
+    pub id: u64,
+    pub title: String,
+    pub modified: bool,
+    pub kind_icon: Option<&'static str>,
+    /// A background tab is waiting for the user (a password prompt): drawn as a marker.
+    pub attention: bool,
+}
+
+/// Index after moving `delta` tabs from `active` (wrapping). `active` stays when there is nothing to cycle.
+pub fn next_tab(active: usize, len: usize, delta: isize) -> usize {
+    if len < 2 {
+        return active.min(len.saturating_sub(1));
+    }
+    (active as isize + delta).rem_euclid(len as isize) as usize
+}
+
+/// Index of the tab to select after closing `closed` while `active` was selected.
+pub fn after_close(active: usize, closed: usize, new_len: usize) -> usize {
+    if new_len == 0 {
+        return 0;
+    }
+    let a = if closed < active { active - 1 } else { active };
+    a.min(new_len - 1)
+}
+
+/// The strip. `focused` draws a focus ring on the active tab (keyboard cycling with
+/// Ctrl+Tab is an app shortcut; the tabs themselves are not focusable so a click on a tab
+/// never takes the keyboard from the terminal).
+#[allow(clippy::too_many_arguments)]
+pub fn tab_strip(
+    id: &'static str,
+    tabs: &[TabSpec],
+    active: usize,
+    focused: bool,
+    p: &Palette,
+    on_select: impl Fn(u64, &mut Window, &mut App) + Clone + 'static,
+    on_close: impl Fn(u64, &mut Window, &mut App) + Clone + 'static,
+    on_new: impl Fn(&mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    let p = *p;
+    let mut row = div()
+        .id(id)
+        .flex()
+        .flex_row()
+        .items_end()
+        .flex_1()
+        .min_w_0()
+        .h_full()
+        .overflow_x_scroll();
+    for (i, t) in tabs.iter().enumerate() {
+        let is_active = i == active;
+        let (sel, close, mid) = (on_select.clone(), on_close.clone(), on_close.clone());
+        let tid = t.id;
+        let title = if t.modified {
+            format!("{} \u{2022}", t.title)
+        } else {
+            t.title.clone()
+        };
+        let mut tab = div()
+            .id(("tab", tid))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .flex_none()
+            .h(px(TAB_BAR_HEIGHT - 2.0))
+            .px_3()
+            .min_w(px(90.0))
+            .max_w(px(220.0))
+            .text_size(px(13.0))
+            .cursor_pointer()
+            .border_b_2()
+            .bg(hsla(if is_active { p.raised } else { p.panel }))
+            .text_color(hsla(if is_active { p.text } else { p.text_dim }))
+            .border_color(hsla(if is_active { p.accent } else { p.panel }))
+            .hover(move |s| s.bg(hsla(if is_active { p.raised } else { p.hover })))
+            .on_click(move |_: &ClickEvent, w, cx| sel(tid, w, cx))
+            .on_mouse_down(MouseButton::Middle, move |_, w, cx| {
+                mid(tid, w, cx);
+                cx.stop_propagation();
+            });
+        if is_active && focused {
+            tab = tab.border_1().border_color(hsla(p.focus_ring));
+        }
+        if t.attention {
+            tab = tab.child(div().flex_none().text_color(hsla(p.warn)).child("\u{25cf}"));
+        }
+        if let Some(icon) = t.kind_icon {
+            tab = tab.child(div().flex_none().text_color(hsla(p.text_dim)).child(icon));
+        }
+        tab = tab
+            .child(div().flex_1().min_w_0().truncate().child(title))
+            .child(
+                div()
+                    .id(("tab-close", tid))
+                    .flex_none()
+                    .px_1()
+                    .rounded_sm()
+                    .text_color(hsla(p.text_dim))
+                    .hover(move |s| s.bg(hsla(p.hover)).text_color(hsla(p.text)))
+                    .child("\u{00d7}")
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(move |_, w, cx| {
+                        close(tid, w, cx);
+                        cx.stop_propagation();
+                    }),
+            );
+        row = row.child(tab);
+    }
+    div()
+        .flex()
+        .flex_row()
+        .w_full()
+        .h(px(TAB_BAR_HEIGHT))
+        .flex_none()
+        .items_end()
+        .bg(hsla(p.panel))
+        .child(row)
+        .child(
+            div()
+                .id("tab-new")
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .w(px(TAB_BAR_HEIGHT))
+                .h(px(TAB_BAR_HEIGHT - 2.0))
+                .cursor_pointer()
+                .text_size(px(16.0))
+                .text_color(hsla(p.text_dim))
+                .hover(move |s| s.bg(hsla(p.hover)).text_color(hsla(p.text)))
+                .child("+")
+                .on_click(move |_, w, cx| on_new(w, cx)),
+        )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cycling_wraps_both_ways() {
+        assert_eq!(next_tab(0, 3, 1), 1);
+        assert_eq!(next_tab(2, 3, 1), 0);
+        assert_eq!(next_tab(0, 3, -1), 2);
+        assert_eq!(next_tab(0, 1, 1), 0);
+        assert_eq!(next_tab(0, 0, 1), 0);
+    }
+
+    #[test]
+    fn closing_keeps_the_same_tab_selected() {
+        assert_eq!(
+            after_close(2, 0, 3),
+            1,
+            "a tab left of the active one closed"
+        );
+        assert_eq!(after_close(1, 2, 3), 1);
+        assert_eq!(after_close(2, 2, 2), 1, "the last tab closed");
+        assert_eq!(after_close(0, 0, 2), 0);
+        assert_eq!(after_close(0, 0, 0), 0);
+    }
+}

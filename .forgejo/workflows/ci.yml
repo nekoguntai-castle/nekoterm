@@ -1,0 +1,308 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.event_name }}-${{ github.event.pull_request.head.ref || github.ref_name }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.ref_name != 'main' }}
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+  CARGO_NET_RETRY: "5"
+
+jobs:
+  lint:
+    name: lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: https://data.forgejo.org/actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+
+      - name: Trust checkout directory
+        run: |
+          mkdir -p "$HOME"
+          printf '[safe]\n\tdirectory = %s\n' "$PWD" >> "$HOME/.gitconfig"
+
+      - name: Restore cargo and target cache
+        uses: https://data.forgejo.org/actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            ~/.rustup
+            target
+          key: ${{ runner.os }}-lint-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-lint-
+
+      - name: Install system packages
+        run: scripts/ci/apt-deps.sh build
+
+      - name: Install Rust toolchain
+        run: scripts/ci/setup-rust.sh
+
+      - name: Format check
+        run: cargo fmt --all --check
+
+      - name: Clippy
+        run: cargo clippy --release --workspace --all-targets -- -D warnings
+
+  test:
+    name: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: https://data.forgejo.org/actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+
+      - name: Trust checkout directory
+        run: |
+          mkdir -p "$HOME"
+          printf '[safe]\n\tdirectory = %s\n' "$PWD" >> "$HOME/.gitconfig"
+
+      - name: Restore cargo and target cache
+        uses: https://data.forgejo.org/actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            ~/.rustup
+            target
+          key: ${{ runner.os }}-release-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-release-
+
+      - name: Install system packages
+        run: scripts/ci/apt-deps.sh build
+
+      - name: Install Rust toolchain
+        run: scripts/ci/setup-rust.sh
+
+      - name: Build
+        run: cargo build --release --workspace
+
+      # The SSH integration tests need containers and run for real in the
+      # `docker` job, which fails if any is skipped. Skip them here on purpose.
+      - name: Test
+        env:
+          NEKOTERM_SSH_TESTS: skip
+          NEKOTERM_TELNET_TESTS: skip
+        run: cargo test --release --workspace
+
+  # Compile-checks and lints the whole workspace for Windows on ARM64 and x64
+  # from Linux (scripts/ci/cross-windows.sh: cargo-xwin, clang, lld-link).
+  # Nothing here runs a Windows binary. Runs in the same Debian 13 image as the
+  # selftest job because its LLVM 19 packages are new enough (the script needs
+  # >= 17); Ubuntu 22.04's are LLVM 14.
+  # Manual only (workflow_dispatch) until the repository owner decides whether to
+  # accept the sysroot this job downloads: a third-party repackaging of
+  # Microsoft's CRT and SDK, fetched unpinned. See scripts/ci/cross-windows.sh.
+  cross-windows:
+    name: cross-windows
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    container:
+      image: docker.io/library/debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
+    timeout-minutes: 60
+    env:
+      # Setting this to 1 accepts, on behalf of whoever owns this repository,
+      # Microsoft's licences for the MSVC CRT and the Windows SDK, which
+      # cargo-xwin downloads from Microsoft's servers (the links are in the
+      # header of scripts/ci/cross-windows.sh). Their use is limited to
+      # building Windows software. Remove the line to make the job refuse a
+      # first download.
+      NEKOTERM_ACCEPT_MS_SDK_LICENSE: "1"
+      LLVM_BIN: /usr/lib/llvm-19/bin
+    steps:
+      # Node is needed by the checkout/cache actions; the VCS client for checkout.
+      - name: Bootstrap container
+        run: |
+          apt-get update -qq
+          apt-get install -y -qq --no-install-recommends nodejs git ca-certificates curl
+
+      - name: Checkout
+        uses: https://data.forgejo.org/actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+
+      - name: Trust checkout directory
+        run: |
+          mkdir -p "$HOME"
+          printf '[safe]\n\tdirectory = %s\n' "$PWD" >> "$HOME/.gitconfig"
+
+      # Toolchain, registry and the cargo-xwin binary. Keyed on what installs them.
+      - name: Restore cargo cache
+        uses: https://data.forgejo.org/actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            ~/.cargo/bin
+            ~/.rustup
+          key: ${{ runner.os }}-cross-cargo-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'scripts/ci/setup-xwin.sh') }}
+          restore-keys: |
+            ${{ runner.os }}-cross-cargo-
+
+      # The MSVC CRT and Windows SDK sysroot that cargo-xwin downloads (several
+      # GB). Keyed on the cargo-xwin pin only: the download does not depend on
+      # our code, so a source change never fetches it again, and the sysroot
+      # stays the one the last green run used (cargo-xwin otherwise takes the
+      # latest release of it).
+      - name: Restore Windows SDK cache
+        uses: https://data.forgejo.org/actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ~/.cache/cargo-xwin
+          key: ${{ runner.os }}-xwin-sdk-${{ hashFiles('scripts/ci/setup-xwin.sh') }}
+
+      # Compiled output for both targets; keyed on the dependency set.
+      - name: Restore target cache
+        uses: https://data.forgejo.org/actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: target
+          key: ${{ runner.os }}-cross-target-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-cross-target-
+
+      - name: Install system packages
+        run: scripts/ci/apt-deps.sh cross
+
+      - name: Install Rust toolchain
+        run: scripts/ci/setup-rust.sh
+
+      - name: Install cargo-xwin
+        run: scripts/ci/setup-xwin.sh
+
+      - name: Cross-check for Windows
+        run: |
+          export PATH="$LLVM_BIN:$HOME/.cargo/bin:$PATH"
+          scripts/ci/cross-windows.sh aarch64-pc-windows-msvc x86_64-pc-windows-msvc
+
+  # Runs in Debian 13 (the development platform) instead of the runner's Ubuntu
+  # 22.04 image: with Ubuntu 22.04's Mesa 23 lavapipe + Xvfb the window is drawn
+  # (frames are presented) but the X server never receives its pixels, so every
+  # screenshot is black. Public image, pinned by digest (no registry credentials).
+  selftest:
+    name: selftest
+    runs-on: ubuntu-latest
+    container:
+      image: docker.io/library/debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
+    timeout-minutes: 45
+    steps:
+      # Node is needed by the checkout/cache/upload actions; git for checkout.
+      - name: Bootstrap container
+        run: |
+          apt-get update -qq
+          apt-get install -y -qq --no-install-recommends nodejs git ca-certificates curl
+
+      - name: Checkout
+        uses: https://data.forgejo.org/actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+
+      - name: Trust checkout directory
+        run: |
+          mkdir -p "$HOME"
+          printf '[safe]\n\tdirectory = %s\n' "$PWD" >> "$HOME/.gitconfig"
+
+      - name: Restore cargo and target cache
+        uses: https://data.forgejo.org/actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            ~/.rustup
+            target
+          key: ${{ runner.os }}-trixie-release-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-trixie-release-
+
+      - name: Install system packages
+        run: scripts/ci/apt-deps.sh selftest
+
+      - name: Install Rust toolchain
+        run: scripts/ci/setup-rust.sh
+
+      - name: Build GUI
+        run: cargo build --release -p nekoterm
+
+      # Software Vulkan: lavapipe's ICD file is lvp_icd.json on Debian 13 and
+      # lvp_icd.x86_64.json on Ubuntu 22.04 (the runner image).
+      - name: Show Vulkan devices
+        run: |
+          ls /usr/share/vulkan/icd.d/
+          VK_ICD_FILENAMES=$(ls /usr/share/vulkan/icd.d/lvp_icd*.json | head -1) vulkaninfo --summary 2>&1 | grep -E 'deviceName|driverName|apiVersion' || true
+
+      - name: Headless GUI self-test
+        run: |
+          export VK_ICD_FILENAMES=$(ls /usr/share/vulkan/icd.d/lvp_icd*.json | head -1)
+          scripts/selftest.sh
+
+      - name: Print result
+        if: always()
+        run: |
+          cat target/selftest/result.json || true
+          tail -n 50 target/selftest/app.log || true
+
+      - name: Upload self-test output
+        if: always()
+        uses: https://data.forgejo.org/actions/upload-artifact@c6a3b2bd78b3985e4b2f15397fec357f0fd808de # v3.2.2-node20
+        with:
+          name: selftest
+          path: |
+            target/selftest/result.json
+            target/selftest/screenshot.png
+            target/selftest/app.log
+          if-no-files-found: warn
+
+  # Runs on a docker-socket runner: the job container talks to the host's
+  # rootless podman through its socket. Published ports bind the host, not the
+  # job container, so fixtures need scripts/ci/docker-publish-all.sh and
+  # scripts/ci/forward-ports.sh (see docker-check.sh for what is verified).
+  docker:
+    name: docker
+    runs-on: docker-socket
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: https://data.forgejo.org/actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+
+      - name: Trust checkout directory
+        run: |
+          mkdir -p "$HOME"
+          printf '[safe]\n\tdirectory = %s\n' "$PWD" >> "$HOME/.gitconfig"
+
+      - name: Install system packages
+        run: scripts/ci/apt-deps.sh docker
+
+      - name: Container runtime check
+        run: scripts/ci/docker-check.sh
+
+      # On branches that have crates/nekoterm-core/tests/fixture/fixture.sh this
+      # runs the SSH integration tests for real and fails if any prints SKIPPED.
+      # Elsewhere the steps below are skipped.
+      - name: Restore cargo and target cache
+        if: hashFiles('crates/nekoterm-core/tests/fixture/fixture.sh') != ''
+        uses: https://data.forgejo.org/actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            ~/.rustup
+            target
+          key: ${{ runner.os }}-ssh-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-ssh-
+
+      - name: Install Rust toolchain
+        if: hashFiles('crates/nekoterm-core/tests/fixture/fixture.sh') != ''
+        run: scripts/ci/setup-rust.sh
+
+      - name: SSH integration tests
+        if: hashFiles('crates/nekoterm-core/tests/fixture/fixture.sh') != ''
+        run: scripts/ci/ssh-tests.sh
+
+      - name: Telnet integration tests
+        if: hashFiles('crates/nekoterm-core/tests/fixture/telnet-fixture.sh') != ''
+        run: scripts/ci/telnet-tests.sh

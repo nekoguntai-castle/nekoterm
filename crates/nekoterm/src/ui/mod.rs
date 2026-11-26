@@ -1,0 +1,22 @@
+//! The in-house widget kit (gpui 0.2.2 ships few widgets). Every screen uses it.
+//!
+//! The kit is an API surface with its own unit tests: some widgets (radio, list navigation,
+//! menu clamping, ...) are offered to screens that do not need them yet.
+#![allow(dead_code)]
+pub mod display;
+pub mod focus;
+pub mod list;
+pub mod menu;
+pub mod modal;
+pub mod number;
+pub mod palette;
+pub mod scroll;
+pub mod select;
+pub mod split;
+pub mod tabs;
+pub mod text_buffer;
+pub mod text_field;
+pub mod toast;
+pub mod tooltip;
+pub mod tree;
+pub mod widgets;

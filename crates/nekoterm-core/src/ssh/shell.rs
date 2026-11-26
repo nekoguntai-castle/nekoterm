@@ -1,0 +1,330 @@
+//! An interactive shell (or startup command) on a session channel.
+//!
+//! Same shape as the local PTY [`crate::Session`]: a handle with a bounded
+//! input queue, `resize` and `close`, plus a bounded receiver of events.
+//!
+//! Backpressure is per channel and real (see [`super::flow`]): output is queued by a
+//! drain task, and window is handed back to the server only when a frame has been
+//! delivered to the events receiver. A consumer that stops reading therefore stops this
+//! shell's remote sender after the 4 MiB window, and nothing else on the connection:
+//! other shells, forwards, keystrokes and keepalives keep working. Input, resize and
+//! close use their own queues and are never behind output.
+
+use super::error::SshError;
+use super::flow::{Item, Pipe};
+use bytes::Bytes;
+use russh::client::Msg;
+use russh::{Channel, ChannelMsg};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use tokio::sync::{Notify, mpsc, watch};
+
+/// Output frames buffered between the SSH reader and the consumer.
+const OUT_CHANNEL: usize = 8;
+const IN_CHANNEL: usize = 256;
+
+/// Why a shell ended. Every shell produces exactly one of these, as its last event.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ShellEnd {
+    /// The remote command exited with this status.
+    Exited(i32),
+    /// The remote process was killed by this signal (`TERM`, `KILL`, ...). Never reported as a code.
+    Signaled(String),
+    /// The server closed the channel without sending an exit status.
+    ClosedByRemote,
+    /// We closed it (`close()` or dropping the session) and the close was sent.
+    ClosedLocally,
+    /// The connection went away before the remote side said it was done.
+    Lost(SshError),
+}
+
+impl ShellEnd {
+    /// A clean exit (status 0) or a close we asked for: the tab may close by itself.
+    pub fn is_clean(&self) -> bool {
+        matches!(self, ShellEnd::Exited(0) | ShellEnd::ClosedLocally)
+    }
+}
+
+impl std::fmt::Display for ShellEnd {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ShellEnd::Exited(c) => write!(f, "remote shell exited with status {c}"),
+            ShellEnd::Signaled(s) => write!(f, "remote process killed by signal {s}"),
+            ShellEnd::ClosedByRemote => write!(f, "closed by the remote side"),
+            ShellEnd::ClosedLocally => write!(f, "closed"),
+            ShellEnd::Lost(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum ShellEvent {
+    /// Terminal output, in order.
+    Data(Bytes),
+    /// Terminal event: the shell is over, and why. Nothing follows it.
+    End(ShellEnd),
+}
+
+#[derive(Debug, Clone)]
+pub struct ShellOptions {
+    /// Request a PTY. Without one (`false`) the output is the raw byte stream.
+    pub pty: bool,
+    pub term: String,
+    pub cols: u16,
+    pub rows: u16,
+    pub env: Vec<(String, String)>,
+    /// Run this instead of the login shell.
+    pub command: Option<String>,
+}
+
+impl Default for ShellOptions {
+    fn default() -> Self {
+        ShellOptions {
+            pty: true,
+            term: "xterm-256color".into(),
+            cols: 80,
+            rows: 24,
+            env: Vec::new(),
+            command: None,
+        }
+    }
+}
+
+enum Ctl {
+    Resize(u16, u16),
+    Close,
+}
+
+/// The write side of a running shell. Dropping it closes the channel (and
+/// releases the connection when it was the last user of it).
+pub struct ShellSession {
+    _keep: Option<Arc<dyn std::any::Any + Send + Sync>>,
+    /// Bounded input queue; `send().await` from async code, `blocking_send` from threads.
+    pub input_tx: mpsc::Sender<Bytes>,
+    ctl: mpsc::UnboundedSender<Ctl>,
+}
+
+impl ShellSession {
+    /// Queue input without waiting. Returns false when the queue is full or the shell is gone.
+    pub fn try_write(&self, data: Bytes) -> bool {
+        self.input_tx.try_send(data).is_ok()
+    }
+
+    pub async fn write(&self, data: Bytes) -> bool {
+        self.input_tx.send(data).await.is_ok()
+    }
+
+    /// Send a window-change request. Never blocks.
+    pub fn resize(&self, cols: u16, rows: u16) {
+        let _ = self.ctl.send(Ctl::Resize(cols, rows));
+    }
+
+    /// Close the channel (the remote shell gets SIGHUP). Safe to call repeatedly. The request
+    /// goes through its own queue, so it is processed even while input is blocked on a full
+    /// remote window.
+    pub fn close(&self) {
+        let _ = self.ctl.send(Ctl::Close);
+    }
+
+    /// Keep `owner` (typically the `Arc<SshConnection>`) alive as long as this shell lives.
+    pub fn with_owner(mut self, owner: Arc<dyn std::any::Any + Send + Sync>) -> ShellSession {
+        self._keep = Some(owner);
+        self
+    }
+}
+
+impl Drop for ShellSession {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+pub(crate) async fn expect_reply(ch: &mut Channel<Msg>, what: &str) -> Result<(), SshError> {
+    loop {
+        match ch.wait().await {
+            Some(ChannelMsg::Success) => return Ok(()),
+            Some(ChannelMsg::Failure) => {
+                return Err(SshError::Channel(format!(
+                    "server refused the {what} request"
+                )));
+            }
+            Some(ChannelMsg::Close) | None => {
+                return Err(SshError::Channel(format!(
+                    "channel closed during {what} request"
+                )));
+            }
+            Some(_) => {}
+        }
+    }
+}
+
+pub(crate) async fn start(
+    mut channel: Channel<Msg>,
+    opts: &ShellOptions,
+    loss: watch::Receiver<Option<SshError>>,
+) -> Result<(ShellSession, mpsc::Receiver<ShellEvent>), SshError> {
+    use russh::Pty;
+    if opts.pty {
+        channel
+            .request_pty(
+                true,
+                &opts.term,
+                u32::from(opts.cols),
+                u32::from(opts.rows),
+                0,
+                0,
+                &[(Pty::IUTF8, 1)],
+            )
+            .await
+            .map_err(SshError::from)?;
+        expect_reply(&mut channel, "pty").await?;
+    }
+    for (k, v) in &opts.env {
+        // Servers reject most variables; that is not an error for the user.
+        let _ = channel.set_env(false, k.clone(), v.clone()).await;
+    }
+    match &opts.command {
+        Some(cmd) => channel
+            .exec(true, cmd.clone().into_bytes())
+            .await
+            .map_err(SshError::from)?,
+        None => channel.request_shell(true).await.map_err(SshError::from)?,
+    }
+    expect_reply(
+        &mut channel,
+        if opts.command.is_some() {
+            "exec"
+        } else {
+            "shell"
+        },
+    )
+    .await?;
+
+    let (out_tx, out_rx) = mpsc::channel(OUT_CHANNEL);
+    let (input_tx, mut input_rx) = mpsc::channel::<Bytes>(IN_CHANNEL);
+    let (ctl_tx, mut ctl_rx) = mpsc::unbounded_channel::<Ctl>();
+    let (read, write) = channel.split();
+    let write = Arc::new(write);
+    let pipe = Arc::new(Pipe::start(read, write.clone()));
+    // Set by the writer after the CLOSE was actually sent, so a later end is "closed by us".
+    let closed_by_us = Arc::new(AtomicBool::new(false));
+    let closed_flag = closed_by_us.clone();
+    let local_close = Arc::new(Notify::new());
+    let (local_close_w, pipe_w) = (local_close.clone(), pipe.clone());
+
+    // Writer: input, resize, close. Separate from the reader so a stalled consumer never
+    // blocks keystrokes or resizes, and watching the control queue *while* a write waits for
+    // remote window, so a close is never stuck behind input the server is not accepting.
+    tokio::spawn(async move {
+        let mut closing = false;
+        'outer: loop {
+            tokio::select! {
+                biased;
+                c = ctl_rx.recv() => match c {
+                    Some(Ctl::Resize(c, r)) => { let _ = write.window_change(u32::from(c), u32::from(r), 0, 0).await; }
+                    Some(Ctl::Close) | None => { closing = true; break; }
+                },
+                d = input_rx.recv() => match d {
+                    Some(d) => {
+                        let send = write.data_bytes(d);
+                        tokio::pin!(send);
+                        loop {
+                            tokio::select! {
+                                r = &mut send => {
+                                    if r.is_err() { break 'outer; }
+                                    break;
+                                }
+                                c = ctl_rx.recv() => match c {
+                                    Some(Ctl::Resize(c, r)) => { let _ = write.window_change(u32::from(c), u32::from(r), 0, 0).await; }
+                                    Some(Ctl::Close) | None => { closing = true; break 'outer; }
+                                },
+                            }
+                        }
+                    }
+                    None => { let _ = write.eof().await; break; }
+                },
+            }
+        }
+        if closing {
+            if write.close().await.is_ok() {
+                closed_by_us.store(true, Ordering::SeqCst);
+            }
+            pipe_w.stop();
+            local_close_w.notify_one();
+        }
+    });
+
+    tokio::spawn(async move {
+        let mut code: Option<i32> = None;
+        let mut signal: Option<String> = None;
+        let mut consumer_gone = false;
+        loop {
+            // After we close the channel ourselves russh never delivers the peer's close, so stop waiting.
+            let item = tokio::select! {
+                i = pipe.next() => i,
+                () = local_close.notified() => Item::End,
+            };
+            match item {
+                Item::Data(data) | Item::Ext(data) => {
+                    let n = data.len();
+                    tokio::select! {
+                        r = out_tx.send(ShellEvent::Data(data)) => {
+                            if r.is_err() {
+                                consumer_gone = true;
+                                break;
+                            }
+                            // Delivered to the consumer: only now does the server get its window back.
+                            pipe.consumed(n);
+                        }
+                        () = local_close.notified() => break,
+                    }
+                }
+                Item::ExitStatus(s) => code = Some(i32::try_from(s).unwrap_or(i32::MAX)),
+                Item::ExitSignal(s) => signal = Some(s),
+                Item::Eof => {}
+                Item::End => break,
+            }
+        }
+        if consumer_gone {
+            return;
+        }
+        let end = if let Some(s) = signal {
+            ShellEnd::Signaled(s)
+        } else if let Some(c) = code {
+            ShellEnd::Exited(c)
+        } else if closed_flag.load(Ordering::SeqCst) {
+            ShellEnd::ClosedLocally
+        } else {
+            // No exit status: either the transport died, or the server just closed the channel.
+            // Give the connection-level signal a moment to arrive before deciding.
+            let mut loss = loss;
+            let lost = tokio::time::timeout(std::time::Duration::from_millis(500), async {
+                loop {
+                    if let Some(e) = loss.borrow().clone() {
+                        return Some(e);
+                    }
+                    if loss.changed().await.is_err() {
+                        return loss.borrow().clone();
+                    }
+                }
+            })
+            .await
+            .ok()
+            .flatten();
+            match lost {
+                Some(e) => ShellEnd::Lost(e),
+                None => ShellEnd::ClosedByRemote,
+            }
+        };
+        let _ = out_tx.send(ShellEvent::End(end)).await;
+    });
+
+    Ok((
+        ShellSession {
+            _keep: None,
+            input_tx,
+            ctl: ctl_tx,
+        },
+        out_rx,
+    ))
+}

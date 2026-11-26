@@ -1,0 +1,639 @@
+//! The emulator side of a tab: an `alacritty_terminal::Term` fed from a
+//! session on a dedicated parser thread. The UI thread only ever takes the
+//! term lock briefly (to snapshot the visible grid, resize, scroll or change
+//! the selection); all byte parsing happens on the parser thread.
+
+use crate::session::{Connected, Session, SessionEnd, SessionEvent};
+use crate::theme::Theme;
+use alacritty_terminal::event::{Event as TermEvent, EventListener, WindowSize};
+use alacritty_terminal::grid::Dimensions;
+use alacritty_terminal::sync::FairMutex;
+use alacritty_terminal::term::{Config, Term};
+use alacritty_terminal::vte::ansi::{CursorShape, CursorStyle, Processor, Rgb};
+use bytes::Bytes;
+use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+pub const SCROLLBACK_LINES: usize = 10_000;
+
+/// Most bytes the parser thread takes off the session before it parses them.
+const BATCH_BYTES: usize = 512 * 1024;
+/// Slice size handed to the VT parser between lock-hold checks.
+const PARSE_SLICE: usize = 32 * 1024;
+/// The parser never keeps the terminal lock longer than this at a time (the UI needs it to draw).
+const MAX_LOCK_HOLD: Duration = Duration::from_millis(3);
+
+/// The "something changed" signal from the parser thread to the UI.
+///
+/// `mark` sets the flag and sends one wake-up when it was clear; the UI calls
+/// `clear` *before* it looks at the state, so a change that races with the
+/// look sets the flag again and sends a fresh wake-up. All accesses are
+/// `SeqCst`: the flag and the state the UI reads afterwards (title, exit) must
+/// be ordered against each other.
+pub struct Notifier {
+    dirty: AtomicBool,
+    wake: UnboundedSender<()>,
+}
+
+impl Notifier {
+    pub fn new(wake: UnboundedSender<()>) -> Notifier {
+        Notifier {
+            dirty: AtomicBool::new(false),
+            wake,
+        }
+    }
+
+    pub fn mark(&self) {
+        if !self.dirty.swap(true, Ordering::SeqCst) {
+            let _ = self.wake.unbounded_send(());
+        }
+    }
+
+    pub fn clear(&self) {
+        self.dirty.store(false, Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
+    pub fn is_dirty(&self) -> bool {
+        self.dirty.load(Ordering::SeqCst)
+    }
+}
+
+/// State the parser thread shares with the UI.
+pub struct Shared {
+    /// Change signal to the UI (see [`Notifier`]).
+    pub notify: Notifier,
+    pub exited: AtomicBool,
+    /// Why the session ended, once it has.
+    pub end: Mutex<Option<SessionEnd>>,
+    /// Title set by the shell (OSC 0/2); `None` after a reset.
+    pub title: Mutex<Option<String>>,
+    pub title_dirty: AtomicBool,
+    /// Bytes fed to the parser, nanoseconds spent inside it, and nanoseconds
+    /// the parser thread waited for the terminal lock (the UI holds it while drawing).
+    pub bytes: AtomicU64,
+    pub parse_ns: AtomicU64,
+    pub lock_wait_ns: AtomicU64,
+    /// When the parser last finished a batch (`stats::now_ns` time).
+    pub last_parse_ns: AtomicU64,
+    cols: AtomicU16,
+    rows: AtomicU16,
+}
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+impl Shared {
+    fn new(cols: u16, rows: u16, wake: UnboundedSender<()>) -> Shared {
+        Shared {
+            notify: Notifier::new(wake),
+            exited: AtomicBool::new(false),
+            end: Mutex::new(None),
+            title: Mutex::new(None),
+            title_dirty: AtomicBool::new(false),
+            bytes: AtomicU64::new(0),
+            parse_ns: AtomicU64::new(0),
+            lock_wait_ns: AtomicU64::new(0),
+            last_parse_ns: AtomicU64::new(0),
+            cols: AtomicU16::new(cols),
+            rows: AtomicU16::new(rows),
+        }
+    }
+
+    pub fn title(&self) -> Option<String> {
+        lock(&self.title).clone()
+    }
+}
+
+/// Receives events from the emulator (called on the parser thread).
+#[derive(Clone)]
+pub struct Listener {
+    session: Arc<dyn Session>,
+    shared: Arc<Shared>,
+    /// Swappable so a live theme change reaches OSC colour queries too.
+    theme: Arc<Mutex<Arc<Theme>>>,
+}
+
+impl Listener {
+    fn mark_dirty(&self) {
+        self.shared.notify.mark();
+    }
+}
+
+impl EventListener for Listener {
+    fn send_event(&self, event: TermEvent) {
+        match event {
+            TermEvent::PtyWrite(s) => self.session.write(s.as_bytes()),
+            TermEvent::Title(t) => {
+                *lock(&self.shared.title) = Some(t);
+                self.shared.title_dirty.store(true, Ordering::SeqCst);
+                self.mark_dirty();
+            }
+            TermEvent::ResetTitle => {
+                *lock(&self.shared.title) = None;
+                self.shared.title_dirty.store(true, Ordering::SeqCst);
+                self.mark_dirty();
+            }
+            TermEvent::ColorRequest(idx, format) => {
+                let theme = lock(&self.theme).clone();
+                let rgb = color_for_request(&theme, idx);
+                self.session.write(format(rgb).as_bytes());
+            }
+            TermEvent::TextAreaSizeRequest(format) => {
+                let size = WindowSize {
+                    num_cols: self.shared.cols.load(Ordering::Relaxed),
+                    num_lines: self.shared.rows.load(Ordering::Relaxed),
+                    cell_width: 0,
+                    cell_height: 0,
+                };
+                self.session.write(format(size).as_bytes());
+            }
+            // Clipboard access from the shell (OSC 52), bell, cursor blink and
+            // mouse-cursor hints are not acted on yet.
+            _ => {}
+        }
+    }
+}
+
+fn color_for_request(theme: &Theme, idx: usize) -> Rgb {
+    match idx {
+        0..=255 => theme.indexed(idx as u8),
+        257 => theme.background,
+        258 => theme.cursor,
+        _ => theme.foreground,
+    }
+}
+
+struct Dims {
+    cols: usize,
+    lines: usize,
+}
+
+impl Dimensions for Dims {
+    fn total_lines(&self) -> usize {
+        self.lines
+    }
+    fn screen_lines(&self) -> usize {
+        self.lines
+    }
+    fn columns(&self) -> usize {
+        self.cols
+    }
+}
+
+/// One emulated terminal plus the session behind it.
+pub struct Terminal {
+    pub term: Arc<FairMutex<Term<Listener>>>,
+    pub session: Arc<dyn Session>,
+    pub shared: Arc<Shared>,
+    size: (u16, u16),
+    theme: Arc<Mutex<Arc<Theme>>>,
+}
+
+/// Emulator options that can change while the terminal runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EmuOptions {
+    pub scrollback_lines: usize,
+    pub cursor_shape: CursorShape,
+}
+
+impl Default for EmuOptions {
+    fn default() -> Self {
+        EmuOptions {
+            scrollback_lines: SCROLLBACK_LINES,
+            cursor_shape: CursorShape::Block,
+        }
+    }
+}
+
+impl EmuOptions {
+    /// Cap so a typo in the settings cannot allocate gigabytes.
+    pub fn config(self) -> Config {
+        Config {
+            scrolling_history: self.scrollback_lines.min(1_000_000),
+            default_cursor_style: CursorStyle {
+                shape: self.cursor_shape,
+                blinking: false,
+            },
+            ..Config::default()
+        }
+    }
+}
+
+impl Terminal {
+    /// Wire a connected session to a new emulator and start the parser thread.
+    /// The returned receiver yields one `()` whenever the screen went from
+    /// "seen by the UI" to "changed".
+    #[cfg(test)]
+    pub fn start(
+        connected: Connected,
+        cols: u16,
+        rows: u16,
+        theme: Arc<Theme>,
+    ) -> Result<(Terminal, UnboundedReceiver<()>), String> {
+        Terminal::start_with(connected, cols, rows, theme, EmuOptions::default())
+    }
+
+    /// As [`Terminal::start`] with explicit scrollback and default cursor shape.
+    pub fn start_with(
+        connected: Connected,
+        cols: u16,
+        rows: u16,
+        theme: Arc<Theme>,
+        opts: EmuOptions,
+    ) -> Result<(Terminal, UnboundedReceiver<()>), String> {
+        let theme = Arc::new(Mutex::new(theme));
+        let (wake, wake_rx) = unbounded();
+        let shared = Arc::new(Shared::new(cols, rows, wake));
+        let listener = Listener {
+            session: connected.session.clone(),
+            shared: shared.clone(),
+            theme: theme.clone(),
+        };
+        let config = opts.config();
+        let dims = Dims {
+            cols: usize::from(cols),
+            lines: usize::from(rows),
+        };
+        let term = Arc::new(FairMutex::new(Term::new(config, &dims, listener.clone())));
+
+        let events = connected.events;
+        let thread_term = term.clone();
+        let thread_shared = shared.clone();
+        std::thread::Builder::new()
+            .name("term-parse".into())
+            .spawn(move || parse_loop(events, thread_term, thread_shared, listener))
+            .map_err(|e| format!("could not start parser thread: {e}"))?;
+
+        Ok((
+            Terminal {
+                term,
+                session: connected.session,
+                shared,
+                size: (cols, rows),
+                theme,
+            },
+            wake_rx,
+        ))
+    }
+
+    /// Swap the palette used for OSC colour queries.
+    pub fn set_theme(&self, theme: Arc<Theme>) {
+        *lock(&self.theme) = theme;
+    }
+
+    /// Apply scrollback length and default cursor shape to the running emulator.
+    pub fn set_options(&self, opts: EmuOptions) {
+        self.term.lock().set_options(opts.config());
+        self.shared.notify.mark();
+    }
+
+    /// Current size in columns and rows.
+    pub fn size(&self) -> (u16, u16) {
+        self.size
+    }
+
+    /// Resize the emulator and the session. No-op when nothing changed.
+    pub fn resize(&mut self, cols: u16, rows: u16) {
+        let (cols, rows) = (cols.max(1), rows.max(1));
+        if (cols, rows) == self.size {
+            return;
+        }
+        self.size = (cols, rows);
+        self.shared.cols.store(cols, Ordering::Relaxed);
+        self.shared.rows.store(rows, Ordering::Relaxed);
+        self.term.lock().resize(Dims {
+            cols: usize::from(cols),
+            lines: usize::from(rows),
+        });
+        self.session.resize(cols, rows);
+    }
+}
+
+impl Drop for Terminal {
+    fn drop(&mut self) {
+        self.session.close();
+    }
+}
+
+/// The parser thread: takes frames off the session in batches, parses them
+/// into the emulator holding its lock for at most [`MAX_LOCK_HOLD`] at a time,
+/// then tells the UI. Ends when the session reports its end.
+fn parse_loop(
+    mut events: Box<dyn crate::session::EventSource>,
+    term: Arc<FairMutex<Term<Listener>>>,
+    shared: Arc<Shared>,
+    listener: Listener,
+) {
+    let mut processor: Processor = Processor::new();
+    let mut batch: Vec<Bytes> = Vec::new();
+    let mut end: Option<SessionEnd> = None;
+    while end.is_none() {
+        match events.recv() {
+            Some(SessionEvent::Output(b)) => batch.push(b),
+            Some(SessionEvent::End(e)) => end = Some(e),
+            None => break,
+        }
+        // Whatever else is already waiting goes into the same lock acquisition.
+        let mut total: usize = batch.iter().map(Bytes::len).sum();
+        while end.is_none() && total < BATCH_BYTES {
+            match events.try_recv() {
+                Some(SessionEvent::Output(b)) => {
+                    total += b.len();
+                    batch.push(b);
+                }
+                Some(SessionEvent::End(e)) => end = Some(e),
+                None => break,
+            }
+        }
+        if !batch.is_empty() {
+            parse_batch(&mut processor, &term, &shared, &batch);
+            shared.bytes.fetch_add(total as u64, Ordering::Relaxed);
+            shared
+                .last_parse_ns
+                .store(crate::stats::now_ns(), Ordering::Relaxed);
+            batch.clear();
+            listener.mark_dirty();
+        }
+    }
+    *lock(&shared.end) = Some(end.unwrap_or(SessionEnd::ClosedByRemote));
+    shared.exited.store(true, Ordering::SeqCst);
+    listener.mark_dirty();
+}
+
+/// Parse `batch` under the terminal lock, releasing it whenever it has been
+/// held for [`MAX_LOCK_HOLD`] so the UI thread can take its turn (the fair
+/// lock hands it to whoever queued first). Time spent waiting for the lock is
+/// counted separately from time spent parsing.
+fn parse_batch(
+    processor: &mut Processor,
+    term: &FairMutex<Term<Listener>>,
+    shared: &Shared,
+    batch: &[Bytes],
+) {
+    let mut wait = Duration::ZERO;
+    let mut parse = Duration::ZERO;
+    let t = Instant::now();
+    let mut guard = term.lock();
+    wait += t.elapsed();
+    let mut held_since = Instant::now();
+    for frame in batch {
+        for slice in frame.chunks(PARSE_SLICE) {
+            let t = Instant::now();
+            processor.advance(&mut *guard, slice);
+            parse += t.elapsed();
+            if held_since.elapsed() >= MAX_LOCK_HOLD {
+                drop(guard);
+                let t = Instant::now();
+                guard = term.lock();
+                wait += t.elapsed();
+                held_since = Instant::now();
+            }
+        }
+    }
+    drop(guard);
+    shared
+        .parse_ns
+        .fetch_add(parse.as_nanos() as u64, Ordering::Relaxed);
+    shared
+        .lock_wait_ns
+        .fetch_add(wait.as_nanos() as u64, Ordering::Relaxed);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::session::EventSource;
+    use std::sync::mpsc::{Receiver, Sender, channel};
+
+    /// A session whose output the test scripts, and which records what the app wrote to it.
+    struct FakeSession {
+        written: Mutex<Vec<u8>>,
+        closed: AtomicBool,
+    }
+
+    impl Session for FakeSession {
+        fn write(&self, data: &[u8]) {
+            lock(&self.written).extend_from_slice(data);
+        }
+        fn resize(&self, _cols: u16, _rows: u16) {}
+        fn close(&self) {
+            self.closed.store(true, Ordering::SeqCst);
+        }
+    }
+
+    struct FakeEvents(Receiver<SessionEvent>);
+
+    impl EventSource for FakeEvents {
+        fn recv(&mut self) -> Option<SessionEvent> {
+            self.0.recv().ok()
+        }
+        fn try_recv(&mut self) -> Option<SessionEvent> {
+            self.0.try_recv().ok()
+        }
+    }
+
+    struct Rig {
+        term: Terminal,
+        wake: UnboundedReceiver<()>,
+        out: Sender<SessionEvent>,
+        session: Arc<FakeSession>,
+    }
+
+    fn rig() -> Rig {
+        let session = Arc::new(FakeSession {
+            written: Mutex::new(Vec::new()),
+            closed: AtomicBool::new(false),
+        });
+        let (out, rx) = channel();
+        let connected = Connected {
+            session: session.clone(),
+            events: Box::new(FakeEvents(rx)),
+        };
+        let (term, wake) =
+            Terminal::start(connected, 40, 10, Arc::new(Theme::default())).expect("start");
+        Rig {
+            term,
+            wake,
+            out,
+            session,
+        }
+    }
+
+    impl Rig {
+        fn send(&self, s: &str) {
+            self.out
+                .send(SessionEvent::Output(Bytes::copy_from_slice(s.as_bytes())))
+                .expect("parser alive");
+        }
+        /// Wait for the next wake-up (the parser caught up with what was sent).
+        fn next_wake(&mut self) {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                match self.wake.try_recv() {
+                    Ok(()) => return,
+                    Err(_) if Instant::now() > deadline => panic!("no wake-up within 5 s"),
+                    Err(_) => std::thread::sleep(Duration::from_millis(2)),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_change_wakes_the_ui_once_until_it_looks_again() {
+        let mut r = rig();
+        r.send("hello");
+        r.next_wake();
+        assert!(r.term.shared.notify.is_dirty());
+        // More output while the UI has not looked yet: no second wake-up queued.
+        r.send(" world");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while r.term.shared.bytes.load(Ordering::Relaxed) < 11 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(
+            r.wake.try_recv().is_err(),
+            "dirty flag still set: no extra wake-up"
+        );
+        // The UI looks: clears the flag. The next change wakes it again.
+        r.term.shared.notify.clear();
+        r.send("!");
+        r.next_wake();
+        assert!(crate::snapshot::screen_text(&r.term.term.lock()).starts_with("hello world!"));
+    }
+
+    #[test]
+    fn titles_are_set_and_reset() {
+        let mut r = rig();
+        r.send("\x1b]2;my title\x07");
+        r.next_wake();
+        assert_eq!(r.term.shared.title().as_deref(), Some("my title"));
+        assert!(r.term.shared.title_dirty.swap(false, Ordering::SeqCst));
+        // Push the current title, set another one, pop: the first one is back.
+        r.term.shared.notify.clear();
+        r.send("\x1b[22t\x1b]2;second\x07");
+        r.next_wake();
+        assert_eq!(r.term.shared.title().as_deref(), Some("second"));
+        r.term.shared.notify.clear();
+        r.send("\x1b[23t");
+        r.next_wake();
+        assert_eq!(r.term.shared.title().as_deref(), Some("my title"));
+    }
+
+    #[test]
+    fn a_title_reset_clears_the_stored_title() {
+        let mut r = rig();
+        // Nothing set yet: pushing saves "no title"; popping it asks for the default title again.
+        r.send("\x1b[22t\x1b]2;shell title\x07");
+        r.next_wake();
+        assert_eq!(r.term.shared.title().as_deref(), Some("shell title"));
+        assert!(r.term.shared.title_dirty.swap(false, Ordering::SeqCst));
+        r.term.shared.notify.clear();
+        r.send("\x1b[23t");
+        r.next_wake();
+        assert_eq!(r.term.shared.title(), None);
+        assert!(
+            r.term.shared.title_dirty.load(Ordering::SeqCst),
+            "the view is told to look at the title again"
+        );
+        // The view turns that into the tab's default title.
+        assert_eq!(
+            crate::view::resolve_title(r.term.shared.title(), "bash"),
+            "bash"
+        );
+    }
+
+    #[test]
+    fn the_end_of_the_session_reaches_the_ui_with_its_reason() {
+        let mut r = rig();
+        r.send("bye\r\n");
+        r.next_wake();
+        assert!(!r.term.shared.exited.load(Ordering::SeqCst));
+        r.term.shared.notify.clear();
+        r.out
+            .send(SessionEvent::End(SessionEnd::Exited(3)))
+            .expect("send");
+        r.next_wake();
+        assert!(r.term.shared.exited.load(Ordering::SeqCst));
+        assert_eq!(*lock(&r.term.shared.end), Some(SessionEnd::Exited(3)));
+        // The text that came before the end was parsed.
+        assert!(crate::snapshot::screen_text(&r.term.term.lock()).starts_with("bye"));
+    }
+
+    #[test]
+    fn output_and_end_in_one_batch_are_both_handled() {
+        let mut r = rig();
+        r.send("a");
+        r.send("b");
+        r.out
+            .send(SessionEvent::End(SessionEnd::Signaled("KILL".into())))
+            .expect("send");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !r.term.shared.exited.load(Ordering::SeqCst) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(
+            *lock(&r.term.shared.end),
+            Some(SessionEnd::Signaled("KILL".into()))
+        );
+        assert!(crate::snapshot::screen_text(&r.term.term.lock()).starts_with("ab"));
+        let _ = r.wake.try_recv();
+    }
+
+    #[test]
+    fn a_vanished_source_counts_as_closed_by_the_remote_side() {
+        let mut r = rig();
+        let session_closed = r.session.closed.load(Ordering::SeqCst);
+        assert!(!session_closed);
+        drop(std::mem::replace(&mut r.out, channel().0));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !r.term.shared.exited.load(Ordering::SeqCst) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(*lock(&r.term.shared.end), Some(SessionEnd::ClosedByRemote));
+    }
+
+    #[test]
+    fn terminal_replies_go_back_to_the_session() {
+        let mut r = rig();
+        r.send("\x1b[5n"); // device status report: terminal answers ESC [ 0 n
+        r.next_wake();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while lock(&r.session.written).is_empty() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(&*lock(&r.session.written), b"\x1b[0n");
+    }
+
+    #[test]
+    fn dropping_the_terminal_closes_the_session() {
+        let r = rig();
+        let session = r.session.clone();
+        drop(r.term);
+        assert!(session.closed.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn parser_time_excludes_the_wait_for_the_lock() {
+        let mut r = rig();
+        // Hold the lock for a while from the "UI" side while the parser has work.
+        let guard = r.term.term.lock();
+        r.send(&"x".repeat(1000));
+        std::thread::sleep(Duration::from_millis(150));
+        drop(guard);
+        r.next_wake();
+        let wait = r.term.shared.lock_wait_ns.load(Ordering::Relaxed);
+        let parse = r.term.shared.parse_ns.load(Ordering::Relaxed);
+        assert!(
+            wait >= 100_000_000,
+            "the parser waited ~150 ms for the lock, recorded {wait} ns"
+        );
+        assert!(
+            parse < 50_000_000,
+            "parsing 1 KB took {parse} ns: the lock wait leaked into it"
+        );
+    }
+}
