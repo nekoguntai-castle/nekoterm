@@ -149,6 +149,65 @@ pub fn expand_tilde_with(p: &str, home: Option<&Path>, windows: bool) -> PathBuf
     }
 }
 
+// ------------------------------------------------------------------ local X server (X11 forwarding)
+
+/// A byte stream to the local X server.
+#[cfg(feature = "ssh")]
+pub(crate) trait LocalIo:
+    tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send
+{
+}
+#[cfg(feature = "ssh")]
+impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send> LocalIo for T {}
+
+/// Connect to the X server of local display `number` that is not named by a host: on Unix the
+/// abstract socket (Linux) and `/tmp/.X11-unix/X<number>`; on Windows TCP to `localhost:6000+number`
+/// (an X server application such as VcXsrv or X410 listens there).
+#[cfg(feature = "ssh")]
+pub(crate) async fn connect_local_x11(number: u32) -> std::io::Result<Box<dyn LocalIo>> {
+    os::connect_local_x11(number).await
+}
+
+/// Connect to an X server through a Unix socket named by the display itself (macOS: the XQuartz
+/// launchd socket). Windows has no such sockets and returns `Unsupported`.
+#[cfg(feature = "ssh")]
+pub(crate) async fn connect_x11_socket(path: &Path) -> std::io::Result<Box<dyn LocalIo>> {
+    os::connect_x11_socket(path).await
+}
+
+/// The machine's host name, as X authority files name local servers (`family Local` entries).
+#[cfg(feature = "ssh")]
+pub(crate) fn hostname() -> Option<String> {
+    os::hostname().filter(|h| !h.is_empty())
+}
+
+/// The display to forward when the options name none: `$DISPLAY`; on Windows, where nothing sets
+/// it, `localhost:0` (the usual listening address of an X server application).
+#[cfg(feature = "ssh")]
+pub(crate) fn default_x11_display() -> Option<String> {
+    default_x11_display_from(&|n| std::env::var(n).ok(), cfg!(windows))
+}
+
+/// [`default_x11_display`] over an explicit environment and OS. Pure.
+#[cfg(feature = "ssh")]
+pub(crate) fn default_x11_display_from(
+    lookup: &dyn Fn(&str) -> Option<String>,
+    windows: bool,
+) -> Option<String> {
+    lookup("DISPLAY")
+        .filter(|d| !d.is_empty())
+        .or_else(|| windows.then(|| "localhost:0".to_string()))
+}
+
+/// The X authority file: `$XAUTHORITY`, else `~/.Xauthority`.
+#[cfg(feature = "ssh")]
+pub(crate) fn default_xauthority() -> Option<PathBuf> {
+    std::env::var_os("XAUTHORITY")
+        .filter(|p| !p.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| home_dir().map(|h| h.join(".Xauthority")))
+}
+
 // ------------------------------------------------------------------ ssh-agent
 
 /// The Windows OpenSSH agent's named pipe.

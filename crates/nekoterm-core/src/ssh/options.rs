@@ -194,6 +194,26 @@ pub struct ConnectOptions {
     pub hash_known_hosts: bool,
     /// Forwards started right after login (from `LocalForward` etc. in ssh_config).
     pub forwards: Vec<ForwardSpec>,
+    /// X11 forwarding (`ssh -X` / `-Y`, `ForwardX11`): request it on every shell and exec session
+    /// of this connection. See the README section "X11 forwarding".
+    pub forward_x11: bool,
+    /// `ForwardX11Trusted`. `false` (the default, and `ssh -X`) forwards with a restricted
+    /// authorization made with the X SECURITY extension: remote clients cannot read other
+    /// windows or inject input. `true` (`ssh -Y`) lets them do everything the user can.
+    pub forward_x11_trusted: bool,
+    /// `ForwardX11Timeout` in seconds: X11 channels opened later than this after forwarding
+    /// started are refused, and the restricted authorization expires. `None` is OpenSSH's default
+    /// (20 minutes for untrusted forwarding, no limit for trusted); `Some(0)` disables it.
+    pub forward_x11_timeout_secs: Option<u64>,
+    /// The local display to forward, `host:number.screen` form; `None` is `$DISPLAY`
+    /// (`localhost:0` on Windows when it is not set).
+    pub x11_display: Option<String>,
+    /// The X authority file to take the real cookie from; `None` is `$XAUTHORITY`, else
+    /// `~/.Xauthority`.
+    pub x11_xauthority: Option<PathBuf>,
+    /// `XAuthLocation`, parsed for compatibility and otherwise unused: the authority file is read
+    /// directly and no `xauth` program is ever started.
+    pub xauth_location: Option<PathBuf>,
 }
 
 impl Default for ConnectOptions {
@@ -215,6 +235,12 @@ impl Default for ConnectOptions {
             strict_host_key_checking: StrictHostKeyChecking::Ask,
             hash_known_hosts: false,
             forwards: Vec::new(),
+            forward_x11: false,
+            forward_x11_trusted: false,
+            forward_x11_timeout_secs: None,
+            x11_display: None,
+            x11_xauthority: None,
+            xauth_location: None,
         }
     }
 }
