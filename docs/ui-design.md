@@ -6,7 +6,7 @@ The brief (owner, 2026-11-26): a modern UI with a good workflow. Failings to avo
 
 How claims are marked:
 - **[read]**: read in the source (gpui 0.2.2 from the local cargo registry, or this repo at `main` 3044939 / `feat/telnet-serial-ui` 5889513).
-- **[ran]**: run on the test machine (Windows 11 26H1 build 28000, ARM64, NVIDIA N1X), results in [Measured on the test machine](#measured-on-the-test-machine).
+- **[ran]**: run on the Windows ARM64 test machine (Windows 11 26H1 build 28000, ARM64, NVIDIA N1X), results in [Measured on the test machine](#measured-on-the-test-machine).
 - **[docs]**: from another project's documentation, linked.
 - **[unverified]**: neither read nor run.
 
@@ -347,7 +347,7 @@ Under the decisions in section 8. One branch and PR per item unless noted; share
 | 7 | Broadcast input with a visible indicator. The tracker's "Batch input" | open | Cross-platform | Yes | 6 | — |
 | 8 | Settings redesign: registry-driven pages, search, reset, scopes, preview terminal; settings stay in the store with an "Open settings as JSON" view validated against the registry | open | Cross-platform | Yes | 5 | D4 |
 | 9 | Named profiles: store migration in `nekoterm-store`, one resolver for Defaults → Profile → Connection, `TerminalOverrides` folded in. Per-bookmark logging overrides stay a separate optional block. Shape agreed with the Linux session before the migration | open | Cross-platform | Yes (store) | 8 | D7 |
-| 10 | Custom title bar holding the tab strip; system title bar as a setting. On Windows, keep Snap Layouts via `WindowControlArea::Max` and verify it on the test machine | open | Cross-platform, with a Windows check | Yes | 4, 8 | D6 |
+| 10 | Custom title bar holding the tab strip; system title bar as a setting. On Windows, keep Snap Layouts via `WindowControlArea::Max` and verify it on the Windows ARM64 test machine | open | Cross-platform, with a Windows check | Yes | 4, 8 | D6 |
 | 11 | Appearance: opacity, UI chrome opacity, unfocused appearance, background images, minimum contrast; gpui `Blurred` as a setting. Default stays opaque | open | Cross-platform | Yes | 8, 9 | D9 |
 | 12 | Windows backdrop backend: Mica / Mica Alt / DWM acrylic behind the platform seam, shown disabled with a reason where unsupported | Windows session | Windows only | Yes | 3, 11 | D9 |
 | 13 | Toolbar: one global toolbar per window, the same in every window, with the customise editor; buttons use item 2's action text form | open | Cross-platform | Yes | 2, 4, 8 | D5 |
