@@ -324,6 +324,7 @@ impl Resolved {
 
     /// What the user must see before this connection is allowed, dangerous items first, one
     /// item per line (without the ssh_config lines, see [`Resolved::lines_with`]).
+    #[cfg(test)]
     pub fn lines(&self) -> Vec<DetailLine> {
         self.lines_with(None)
     }

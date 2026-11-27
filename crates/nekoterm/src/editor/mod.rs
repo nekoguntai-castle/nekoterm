@@ -730,6 +730,7 @@ impl BookmarkEditor {
             message: "This bookmark has unsaved changes. Close the editor and lose them?".into(),
             confirm_label: "Discard".into(),
             danger: true,
+            unattended: false,
             details: Vec::new(),
             then: Rc::new(move |_w, cx| {
                 me.update(cx, |_, cx| cx.emit(AppRequest::CloseDialog));

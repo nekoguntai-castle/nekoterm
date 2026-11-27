@@ -24,6 +24,39 @@ pub fn in_grace(opened: std::time::Instant, now: std::time::Instant) -> bool {
     now.saturating_duration_since(opened) < DANGER_GRACE
 }
 
+/// On a dialog that opened without a direct user action on it ([`ConfirmSpec::unattended`]), Tab
+/// does not move focus this long: a command being typed underneath cannot walk to the button.
+pub const UNATTENDED_TAB_GRACE: std::time::Duration = std::time::Duration::from_millis(1500);
+
+/// Is a key press of `key` at `now` swallowed by the grace rules of a dialog opened at `opened`?
+/// Dangerous dialogs ignore every key but Esc for [`DANGER_GRACE`]; unattended ones also ignore
+/// Tab for [`UNATTENDED_TAB_GRACE`].
+pub fn key_in_grace(
+    danger: bool,
+    unattended: bool,
+    key: &str,
+    opened: std::time::Instant,
+    now: std::time::Instant,
+) -> bool {
+    if !danger || key == "escape" {
+        return false;
+    }
+    in_grace(opened, now)
+        || (unattended
+            && key == "tab"
+            && now.saturating_duration_since(opened) < UNATTENDED_TAB_GRACE)
+}
+
+/// Does a click on the confirm button at `now` count as one typed or aimed before the user could
+/// see a dangerous dialog opened at `opened`? Any click, pointer or key.
+pub fn confirm_click_in_grace(
+    danger: bool,
+    opened: std::time::Instant,
+    now: std::time::Instant,
+) -> bool {
+    danger && in_grace(opened, now)
+}
+
 pub struct ConfirmDialog {
     spec: ConfirmSpec,
     focus: FocusHandle,
@@ -101,10 +134,13 @@ impl ConfirmDialog {
     /// Runs before the buttons see a key (capture phase): a dangerous dialog ignores keys typed
     /// right after it appeared. Esc still cancels.
     fn on_key_capture(&mut self, ev: &KeyDownEvent, _w: &mut Window, cx: &mut Context<Self>) {
-        if self.spec.danger
-            && ev.keystroke.key != "escape"
-            && in_grace(self.opened, std::time::Instant::now())
-        {
+        if key_in_grace(
+            self.spec.danger,
+            self.spec.unattended,
+            &ev.keystroke.key,
+            self.opened,
+            std::time::Instant::now(),
+        ) {
             cx.stop_propagation();
         }
     }
@@ -180,8 +216,13 @@ impl Render for ConfirmDialog {
                     },
                     true,
                     &p,
-                    cx.listener(|this, e: &gpui::ClickEvent, window, cx| {
-                        if !this.keyboard_click_too_early(e) {
+                    cx.listener(|this, _e: &gpui::ClickEvent, window, cx| {
+                        // A pointer click counts too: the dialog can appear under a click.
+                        if !confirm_click_in_grace(
+                            this.spec.danger,
+                            this.opened,
+                            std::time::Instant::now(),
+                        ) {
                             this.confirm(window, cx)
                         }
                     }),
@@ -328,6 +369,25 @@ impl Render for PromptDialog {
 mod tests {
     use super::*;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn unattended_dialogs_also_hold_tab_and_clicks_wait() {
+        let t = Instant::now();
+        let ms = |n| t + Duration::from_millis(n);
+        // Attended: Tab is free after the half second.
+        assert!(!key_in_grace(true, false, "tab", t, ms(600)));
+        // Unattended: Tab waits 1.5 s, other keys only 0.5 s, Esc never waits.
+        assert!(key_in_grace(true, true, "tab", t, ms(1400)));
+        assert!(!key_in_grace(true, true, "tab", t, ms(1500)));
+        assert!(!key_in_grace(true, true, "x", t, ms(600)));
+        assert!(!key_in_grace(true, true, "escape", t, ms(10)));
+        // A plain question has no grace.
+        assert!(!key_in_grace(false, true, "tab", t, ms(10)));
+        // A pointer click on the confirm button of a dangerous dialog waits half a second too.
+        assert!(confirm_click_in_grace(true, t, ms(100)));
+        assert!(!confirm_click_in_grace(true, t, ms(500)));
+        assert!(!confirm_click_in_grace(false, t, ms(100)));
+    }
 
     #[test]
     fn keys_in_the_first_half_second_are_ignored() {

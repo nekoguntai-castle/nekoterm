@@ -249,6 +249,9 @@ pub struct Root {
     next_modal: u64,
     /// What had focus when the next dialog was opened (taken by `push_modal`).
     prev_for_next_modal: Option<FocusHandle>,
+    /// The shortcut whose trust lookup or first-use dialog is open (`chord action`, and the
+    /// dialog's modal id once it exists): pressing it again does not stack a second dialog.
+    shortcut_pending: Option<(String, Option<u64>)>,
     /// A one-shot focus request, consumed by `sync_focus` (the only mover of focus).
     intent: Option<Intent>,
     /// A post-frame focus check is scheduled.
@@ -426,6 +429,7 @@ impl Root {
             modals: Vec::new(),
             next_modal: 1,
             prev_for_next_modal: None,
+            shortcut_pending: None,
             intent: None,
             focus_check_pending: false,
             palette_prev: None,
@@ -1179,6 +1183,7 @@ impl Root {
                 ),
                 confirm_label: "Close tab".into(),
                 danger: true,
+                unattended: false,
                 details: Vec::new(),
                 then: std::rc::Rc::new(move |window, cx| {
                     this.update(cx, |r, cx| r.close_tab_by_id(id, window, cx))
@@ -1204,6 +1209,7 @@ impl Root {
                 },
                 confirm_label: "Quit".into(),
                 danger: true,
+                unattended: false,
                 details: Vec::new(),
                 then: std::rc::Rc::new(|_window, cx| cx.quit()),
             };
@@ -1852,6 +1858,14 @@ impl Root {
             );
             return;
         };
+        let pending_key = format!("{} {}", chord.to_string_canonical(), action.text());
+        if let Some((k, modal)) = &self.shortcut_pending
+            && *k == pending_key
+            && (modal.is_none() || self.modals.iter().any(|m| Some(m.id) == *modal))
+        {
+            return;
+        }
+        self.shortcut_pending = Some((pending_key.clone(), None));
         let records = binding_trust::records(&self.settings);
         let lookup_id = id.clone();
         app::bg_in(
@@ -1864,6 +1878,7 @@ impl Root {
                 Some(binding_trust::Trust::of(svc.trust_key(), &r))
             },
             move |root: &mut Root, trust, window, cx| {
+                root.shortcut_pending = None;
                 let Some(trust) = trust else {
                     root.toast(
                         ToastLevel::Error,
@@ -1896,6 +1911,7 @@ impl Root {
                     ),
                     confirm_label: "Run and allow".into(),
                     danger: true,
+                    unattended: true,
                     details: trust.lines.clone(),
                     then: std::rc::Rc::new(move |window, cx| {
                         let (rec, id, fp) = (rec.clone(), id.clone(), fp.clone());
@@ -1906,6 +1922,7 @@ impl Root {
                     }),
                 };
                 root.open_dialog(DialogKind::Confirm(spec), window, cx);
+                root.shortcut_pending = Some((pending_key, root.modals.last().map(|m| m.id)));
             },
         );
     }
@@ -2009,6 +2026,7 @@ impl Root {
                             ),
                             confirm_label: "Reconnect".into(),
                             danger: true,
+                            unattended: false,
                             details: Vec::new(),
                             then: std::rc::Rc::new(move |window, cx| {
                                 this.update(cx, |r, cx| r.connect_tab_again(id, window, cx))
@@ -2291,6 +2309,7 @@ impl Root {
                     ),
                     confirm_label: "Reconnect".into(),
                     danger: true,
+                    unattended: true,
                     details: trust.lines.clone(),
                     then: std::rc::Rc::new(move |window, cx| {
                         let (id, fp) = (id.clone(), fp.clone());

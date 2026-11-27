@@ -165,6 +165,10 @@ pub struct ConfirmSpec {
     pub message: String,
     pub confirm_label: String,
     pub danger: bool,
+    /// The dialog opened without a direct user action on it (a shortcut run, a reconnect of a
+    /// changed bookmark): Tab does not move focus for the first [`crate::confirm::UNATTENDED_TAB_GRACE`],
+    /// so a command being typed underneath cannot walk to the button.
+    pub unattended: bool,
     /// What will run, one item per line (already neutralised, see `binding_trust::quote`); the
     /// dialog scrolls when they do not fit, nothing is dropped. Empty for a plain question.
     pub details: Vec<crate::binding_trust::DetailLine>,
