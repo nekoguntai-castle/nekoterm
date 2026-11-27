@@ -1,0 +1,59 @@
+diff -ruN a/src/grid/mod.rs b/src/grid/mod.rs
+--- a/src/grid/mod.rs	2026-11-27 10:46:50.592296248 -1000
++++ b/src/grid/mod.rs	2026-11-27 10:46:50.736300496 -1000
+@@ -135,6 +135,17 @@
+ 
+     /// Maximum number of lines in history.
+     max_scroll_limit: usize,
++
++    /// NekoTerm patch: lines that have moved off the top of the scrolling region into history, in
++    /// total, since this grid was created (never decreases; counts lines the history limit then
++    /// dropped too). `scrolled + line` is a number for a row that stays the same while it scrolls.
++    #[cfg_attr(feature = "serde", serde(skip))]
++    scrolled: u64,
++
++    /// NekoTerm patch: bumped when the whole grid is reset (RIS), so numbers taken from
++    /// `scrolled` before it are known to be void.
++    #[cfg_attr(feature = "serde", serde(skip))]
++    epoch: u64,
+ }
+ 
+ impl<T: GridCell + Default + PartialEq> Grid<T> {
+@@ -147,9 +158,21 @@
+             cursor: Cursor::default(),
+             lines,
+             columns,
++            scrolled: 0,
++            epoch: 0,
+         }
+     }
+ 
++    /// NekoTerm patch: total lines scrolled into history so far (see the field).
++    pub fn scrolled_lines(&self) -> u64 {
++        self.scrolled
++    }
++
++    /// NekoTerm patch: how many times the grid was reset (see the field).
++    pub fn epoch(&self) -> u64 {
++        self.epoch
++    }
++
+     /// Update the size of the scrollback history.
+     pub fn update_history(&mut self, history_size: usize) {
+         let current_history_size = self.history_size();
+@@ -272,6 +295,7 @@
+         if region.start == 0 {
+             // Create scrollback for the new lines.
+             self.increase_scroll_limit(positions);
++            self.scrolled += positions as u64;
+ 
+             // Swap the lines fixed at the top to their target positions after rotation.
+             //
+@@ -339,6 +363,7 @@
+         D: PartialEq,
+     {
+         self.clear_history();
++        self.epoch += 1;
+ 
+         self.saved_cursor = Cursor::default();
+         self.cursor = Cursor::default();
