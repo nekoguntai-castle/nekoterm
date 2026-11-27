@@ -660,3 +660,130 @@ async fn f5_a_probe_interrupted_by_a_lost_connection_is_cleaned_up_later() {
     assert_eq!(probes(&mem), 0, "{:?}", mem.all());
     assert_eq!(mem.read("/up/x").as_deref(), Some(&pat(50_000, 1)[..]));
 }
+
+/// `rename(from, to, false)` looks at the target first, so it is a no-replace rename on a server whose own
+/// rename replaces.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rename_without_overwrite_never_replaces_even_on_a_server_that_would() {
+    let mem = Mem::new();
+    mem.file("/d/a", b"A".to_vec(), 0o644, 5);
+    mem.file("/d/b", b"B".to_vec(), 0o644, 5);
+    let (c, _h) = serve(
+        &mem,
+        ServerCfg {
+            rename_replaces: true,
+            ..ServerCfg::default()
+        },
+        pass_all,
+    )
+    .await;
+    let e = c.rename("/d/a", "/d/b", false).await.unwrap_err();
+    assert!(matches!(e, SftpError::Exists { .. }), "{e}");
+    assert_eq!(mem.read("/d/b").as_deref(), Some(&b"B"[..]));
+    assert_eq!(mem.read("/d/a").as_deref(), Some(&b"A"[..]));
+}
+
+/// F6. The listing is stale: the source grew between the listing and the open. The handle says so, and the copy
+/// is planned again with the handle's facts instead of publishing the first (old) number of bytes of the new file.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn f6_a_source_changed_between_the_listing_and_the_open_is_planned_again() {
+    let mem = Mem::new();
+    let old = vec![b'A'; 300_000];
+    let new = vec![b'B'; 450_000];
+    mem.file("/src/x", old, 0o644, 1000);
+    let (m2, once) = (mem.clone(), Arc::new(AtomicBool::new(false)));
+    let new2 = new.clone();
+    let (c, _h) = serve(&mem, posix(), move |r: &Req| {
+        // The first open of the source for reading finds a newer file than the one listed.
+        if r.ty == OPEN && r.path.as_deref() == Some("/src/x") && !once.swap(true, Ordering::SeqCst)
+        {
+            m2.file("/src/x", new2.clone(), 0o644, 1001);
+        }
+        Hook::Pass
+    })
+    .await;
+    let d = tempfile::tempdir().unwrap();
+    let dst = d.path().join("out");
+    let r = run_transfer(
+        &Place::Remote(c, "/src/x".into()),
+        &Place::Local(dst.clone()),
+        opts(),
+        ControlToken::new(),
+        |_| {},
+    )
+    .await;
+    assert!(r.is_ok(), "{r:?}");
+    assert_eq!(
+        std::fs::read(&dst).unwrap(),
+        new,
+        "the old length of the new file"
+    );
+}
+
+/// F1 (the guard on the open handle). The partial file is a regular file when `lstat` looks, and a link by the time
+/// the open runs (SFTP v3 cannot refuse a link on open). The handle is the user's file, whose size and time are not
+/// those `lstat` saw: not continued, and not written through.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn f1_a_link_swapped_in_between_the_look_and_the_open_is_not_written_through() {
+    let mem = Mem::new();
+    mem.dir("/up");
+    let n = 600_000;
+    let data = pat(n, 4);
+    let writes = Arc::new(AtomicUsize::new(0));
+    let w2 = writes.clone();
+    let (c1, _h1) = serve(&mem, posix(), move |r: &Req| {
+        if r.ty == WRITE && w2.fetch_add(1, Ordering::SeqCst) == 6 {
+            return Hook::Kill;
+        }
+        Hook::Pass
+    })
+    .await;
+    let d = tempfile::tempdir().unwrap();
+    let src = d.path().join("x");
+    std::fs::write(&src, &data).unwrap();
+    let temps = TempFiles::new();
+    let r1 = run_transfer_with(
+        &Place::Local(src.clone()),
+        &Place::Remote(c1, "/up/x".into()),
+        opts(),
+        ControlToken::new(),
+        hooks(&temps),
+    )
+    .await;
+    assert!(r1.is_err(), "{r1:?}");
+    let names = temps_in(&mem, "/up");
+    assert_eq!(names.len(), 1);
+    let tmp = format!("/up/{}", names[0]);
+    let have = mem.read(&tmp).map_or(0, |v| v.len());
+    assert!(have > 0 && have < n);
+    mem.file("/home/u/precious", data[..have].to_vec(), 0o600, 7);
+    let (m2, t2, swapped) = (mem.clone(), tmp.clone(), Arc::new(AtomicBool::new(false)));
+    let (c2, _h2) = serve(&mem, posix(), move |r: &Req| {
+        // The open that continues the partial file (no CREATE flag) finds a link where the file was.
+        if r.ty == OPEN
+            && r.path.as_deref() == Some(t2.as_str())
+            && r.flags & 0x08 == 0
+            && !swapped.swap(true, Ordering::SeqCst)
+        {
+            m2.remove(&t2);
+            m2.symlink(&t2, "/home/u/precious");
+        }
+        Hook::Pass
+    })
+    .await;
+    let r2 = run_transfer_with(
+        &Place::Local(src),
+        &Place::Remote(c2, "/up/x".into()),
+        opts(),
+        ControlToken::new(),
+        hooks(&temps),
+    )
+    .await;
+    assert!(r2.is_ok(), "{r2:?}");
+    assert_eq!(
+        mem.read("/home/u/precious").as_deref(),
+        Some(&data[..have]),
+        "the user's file was written through the link"
+    );
+    assert_eq!(mem.read("/up/x").as_deref(), Some(&data[..]));
+}

@@ -113,8 +113,8 @@ M = {
     ),
     "x7_remote_publish_replaces": (
         "transfer.rs",
-        "        match c.rename(tp.clone(), fp.clone(), false).await {\n            Ok(()) => Ok(true),",
-        "        match c.rename(tp.clone(), fp.clone(), true).await {\n            Ok(()) => Ok(true),",
+        "    match c.rename(tp.clone(), fp.clone(), false).await {\n        Ok(()) => Ok(true),\n        Err(SftpError::Exists { .. }) => Ok(false),",
+        "    match c.rename(tp.clone(), fp.clone(), true).await {\n        Ok(()) => Ok(true),\n        Err(SftpError::Exists { .. }) => Ok(false),",
         "the remote publishing rename replaces whatever is at the final name (a file nobody decided about)",
     ),
     "x8_remote_replace_ignores_decision": (
@@ -125,8 +125,8 @@ M = {
     ),
     "x9_local_replace_takes_any_displaced": (
         "localfs/unix.rs",
-        "                    if displaced.is_some_and(|d| d.same_file(expect)) {",
-        "                    if displaced.is_some() || true {",
+        "                if displaced.is_some_and(|d| d.same_file(expect)) {",
+        "                if displaced.is_some() || true {",
         "the local exchange keeps whatever it displaced (it does not put somebody else's file back; narrow race)",
     ),
     "x2_publish_replaces": (
@@ -143,13 +143,13 @@ M = {
     ),
     "x5_lost_publish_forgotten": (
         "transfer.rs",
-        "        if now.as_ref().is_some_and(|i| st.matches(i))\n            && dst.sibling",
-        "        if false && now.as_ref().is_some_and(|i| st.matches(i))\n            && dst.sibling",
+        "        if now.as_ref().is_some_and(|i| st.matches(i)) && (tinfo.is_none() || two_names) {",
+        "        if false && now.as_ref().is_some_and(|i| st.matches(i)) && (tinfo.is_none() || two_names) {",
         "a publishing rename whose answer was lost is not recognised on the next attempt",
     ),
     "n1_cleanup_drops_published": (
         "partial.rs",
-        "                    me.lock().files.entry(k.clone()).or_insert(done);",
+        "                    me.adopt(&k, done);",
         "                    let _ = done;",
         "a clean-up forgets a file that was published (answer lost, then cancelled): the next attempt finds its own copy as a conflict",
     ),
@@ -161,9 +161,125 @@ M = {
     ),
     "n5_refusal_keeps_entry": (
         "transfer.rs",
-        "            if start == 0 {\n                run.temps.discard(dst);\n            }\n            return Err(SftpError::AtomicUnavailable {",
-        "            return Err(SftpError::AtomicUnavailable {",
+        "                if start == 0 {\n                    run.temps.discard(dst);\n                }\n                return Err(SftpError::AtomicUnavailable {",
+        "                return Err(SftpError::AtomicUnavailable {",
         "a refused temporary name leaves an entry for a file that was never created",
+    ),
+    # ---- review 5: the reviewer's predicted survivors ------------------------------------------------
+    "p1_noreplace_rename_no_lstat_guard": (
+        "client.rs",
+        "        if !plain_only && self.try_lstat(&to).await?.is_some() {\n            return Err(SftpError::Exists { path: to.display() });\n        }\n",
+        "",
+        "the no-replace rename does not look at the target first (a server whose rename replaces then replaces)",
+    ),
+    "p2_local_reader_no_short_check": (
+        "pump.rs",
+        "            if let Some(total) = size\n                && off < total\n            {\n                return Err(SftpError::SizeMismatch {\n                    path: Untrusted::line(\"source\", 10),",
+        "            if let Some(total) = size\n                && off < total\n                && false\n            {\n                return Err(SftpError::SizeMismatch {\n                    path: Untrusted::line(\"source\", 10),",
+        "the local reader does not notice a source shorter than announced",
+    ),
+    "p3_copy_link_removes_existing": (
+        "tree.rs",
+        "        Ok(Some(_)) => {\n            ctx.walk_skip();\n            ctx.rep()\n                .warn(format!(\"link {shown} not created: the name is taken\"));\n            ctx.run.emit(FileEvent::Skipped {\n                path: shown.clone(),\n                reason: SkipReason::LinkNameTaken,\n            });\n            return Ok(());\n        }",
+        "        Ok(Some(_)) => {\n            let _ = dst.remove_file().await;\n        }",
+        "a link replaces what is at its name (the old Overwrite behaviour of copy_link)",
+    ),
+    # ---- review 5: one per fix --------------------------------------------------------------------------
+    "f1_excl_removed": (
+        "transfer.rs",
+        "        .or(OpenFlags::EXCLUSIVE);\n    for _ in 0..4 {",
+        "        .or(OpenFlags::TRUNCATE);\n    for _ in 0..4 {",
+        "F1: the remote temporary file is created without EXCL (a link planted at the name is followed and truncated)",
+    ),
+    "f1_resume_follows_links": (
+        "transfer.rs",
+        [
+            ("                && a.file_type() == FileType::File\n            {\n                match c.open_file(p, OpenFlags::WRITE, &Attrs::default()).await {", "            {\n                match c.open_file(p, OpenFlags::WRITE, &Attrs::default()).await {"),
+            ("                        let same = matches!(h.file_type(), FileType::File | FileType::Unknown)\n", "                        let same = true\n                            || matches!(h.file_type(), FileType::File | FileType::Unknown)\n"),
+        ],
+        None,
+        "F1: a remote partial file is continued whatever lstat shows and whatever the open handle is (both guards removed; either alone is covered by the other for a link, the open guard alone for a swap between the two)",
+    ),
+    "f1_resume_handle_unchecked": (
+        "transfer.rs",
+        "                        let same = matches!(h.file_type(), FileType::File | FileType::Unknown)\n",
+        "                        let same = true\n                            || matches!(h.file_type(), FileType::File | FileType::Unknown)\n",
+        "F1: the open handle of a resumed remote partial file is not compared with what lstat saw (a link swapped in between)",
+    ),
+    "f3_rename_onto_itself_allowed": (
+        "client.rs",
+        "                if rf == rt {",
+        "                if false && rf == rt {",
+        "F3: rename with overwrite does not notice that the target is the source",
+    ),
+    "f5_probe_result_ignored": (
+        "transfer.rs",
+        "        c.set_rename_replaces(r);",
+        "        c.set_rename_replaces(false && r);",
+        "F5: the probe never concludes that the server's rename replaces",
+    ),
+    "f6_end_check_removed": (
+        "transfer.rs",
+        "        Ok(PumpEnd::Done) => match source_changed(&reader, &at_open).await {",
+        "        Ok(PumpEnd::Done) => match Ok::<Option<Info>, SftpError>(None) {",
+        "F6: the source is not looked at again after it was read",
+    ),
+    "f6_open_check_removed": (
+        "transfer.rs",
+        "    if let Some(h) = &at_open\n        && source_moved(src_info, h)\n    {",
+        "    if let Some(h) = &at_open\n        && source_moved(src_info, h)\n        && false\n    {",
+        "F6: the handle's size and time are not compared with the listing's at the open",
+    ),
+    "s1_sticky_kept_across_attempts": (
+        "engine.rs",
+        "    run.temps.clear_sticky();",
+        "",
+        "an \"apply to all\" answer survives pause, requeue and retry",
+    ),
+    "t1_two_names_unrecognised": (
+        "transfer.rs",
+        "        if now.as_ref().is_some_and(|i| st.matches(i)) && (tinfo.is_none() || two_names) {",
+        "        if now.as_ref().is_some_and(|i| st.matches(i)) && tinfo.is_none() {",
+        "our file with two names (a failed unlink after a link) is not recognised as our own published copy",
+    ),
+    "t2_foreign_name_reused": (
+        "transfer.rs",
+        "                    _ if run.temps.is_not_ours(&cand) => bump += 1,",
+        "                    _ if false && run.temps.is_not_ours(&cand) => bump += 1,",
+        "a temporary name that holds somebody else's file after a failed exchange-back is used (and deleted) again",
+    ),
+    "t3_exchange_back_error_propagates": (
+        "localfs/unix.rs",
+        "                    Err(_) => Publish::NotRestored,",
+        "                    Err(e) => return Err(e),",
+        "a failed exchange-back is an error (nobody is told the other file is at the temporary name)",
+    ),
+    "t4_local_publish_no_identity_check": (
+        "transfer.rs",
+        [
+            ("                    if !still {\n                        return Ok((seen, localfs::Publish::Exists(None)));\n                    }", "                    let _ = still;"),
+            ("                    && n.kind == localfs::Kind::Symlink\n", "                    && n.kind == localfs::Kind::Symlink\n                    && false\n"),
+        ],
+        None,
+        "a local temporary name is published without looking whether it is still our file (and a published link is kept)",
+    ),
+    "t5_published_link_kept": (
+        "transfer.rs",
+        "                    && n.kind == localfs::Kind::Symlink\n",
+        "                    && n.kind == localfs::Kind::Symlink\n                    && false\n",
+        "a link swapped in between the look and the rename is published and stays",
+    ),
+    "c1_case_probe_ignored": (
+        "tree.rs",
+        "            && super::transfer::remote_folds_case(&run.temps, c, p).await == Some(true)",
+        "            && false\n            && super::transfer::remote_folds_case(&run.temps, c, p).await == Some(true)",
+        "a remote directory that folds case is treated as case-sensitive (A and a collide silently)",
+    ),
+    "c2_probe_leftovers_never_swept": (
+        "transfer.rs",
+        "    for d in temps.take_probes() {\n        match &d {",
+        "    for d in Vec::<Dest>::new() {\n        match &d {",
+        "probe files left by a lost connection are never removed by a later probe or the end of the transfer",
     ),
 }
 

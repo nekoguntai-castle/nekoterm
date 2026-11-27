@@ -1976,6 +1976,21 @@ type PublishHook = std::sync::Arc<dyn Fn(&std::ffi::OsStr) + Send + Sync>;
 #[cfg(test)]
 static AFTER_LOCAL_PUBLISH: std::sync::Mutex<Option<PublishHook>> = std::sync::Mutex::new(None);
 
+/// Test hook: runs on the blocking pool at two points of a local publish ("before_check": before the look at the
+/// temporary name, "after_check": between that look and the rename), with the final name.
+#[cfg(test)]
+type StageHook = std::sync::Arc<dyn Fn(&std::ffi::OsStr, &str) + Send + Sync>;
+#[cfg(test)]
+static LOCAL_PUBLISH_STAGE: std::sync::Mutex<Option<StageHook>> = std::sync::Mutex::new(None);
+
+#[cfg(test)]
+fn stage_hook(name: &std::ffi::OsStr, stage: &str) {
+    let hook = LOCAL_PUBLISH_STAGE.lock().unwrap().clone();
+    if let Some(h) = hook {
+        h(name, stage);
+    }
+}
+
 /// Attributes, flush, publish. The stamp it returns is read back from the open file: a file
 /// system may round what was set, and a server may ignore it.
 async fn finish(
@@ -2045,6 +2060,8 @@ async fn finish(
                 // file there since (publishing renames the *name*, so it would publish the replacement). If
                 // not, nothing is published and the file is started again. (A look and a rename are two
                 // steps, and the time between them is all that is left.)
+                #[cfg(test)]
+                stage_hook(&fname, "before_check");
                 if let Some(m) = &seen {
                     let still = matches!(
                         d.lstat(&tname)?,
@@ -2054,6 +2071,8 @@ async fn finish(
                         return Ok((seen, localfs::Publish::Exists(None)));
                     }
                 }
+                #[cfg(test)]
+                stage_hook(&fname, "after_check");
                 let published = d.publish(&tname, &fname, replace.as_ref())?;
                 // What is at the final name must be the file we wrote. A link swapped in at the temporary
                 // name after the look above was published by the rename; the link (never what it points
@@ -2552,5 +2571,88 @@ mod tests {
         let rep = run.temps.remove_all(Duration::from_secs(5)).await;
         assert_eq!(rep.foreign, 1, "{rep:?}");
         assert_eq!(std::fs::read(&tpath).unwrap(), b"SOMEBODY ELSE'S FILE");
+    }
+
+    /// The local reader's own check that the file is as long as announced (the handle check at the open
+    /// makes the announced size right, so only a direct call of the pump can see this one).
+    #[tokio::test]
+    async fn the_local_reader_notices_a_source_shorter_than_announced() {
+        let d = tempfile::tempdir().unwrap();
+        let src = d.path().join("src");
+        std::fs::write(&src, vec![1u8; 1000]).unwrap();
+        let run = run_for_tests();
+        let reader = Reader::Local(tokio::fs::File::open(&src).await.unwrap());
+        let shown = d.path().join("out");
+        let writer = Writer::Local {
+            file: tokio::fs::File::create(&shown).await.unwrap(),
+            shown,
+        };
+        let mut written = 0;
+        let r = pump(&run, &reader, &writer, 0, Some(5000), &mut written).await;
+        assert!(
+            matches!(r, Err(SftpError::SizeMismatch { .. })),
+            "{:?}",
+            r.err()
+        );
+    }
+
+    /// Review 5: a link put at our temporary name just before the publishing rename (a) before the look at
+    /// the name, or (b) between the look and the rename. The rename publishes the *name*, so before the fix the
+    /// link became the finished file. (a) is refused by the look and the file is started again; (b) is taken away
+    /// again after the rename (the link only, never what it points at) and the file is started again. Both end
+    /// with a regular file with the right content, the victim untouched, and nothing left over.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_link_swapped_in_at_the_temporary_name_is_never_published() {
+        use super::super::engine::{TransferHooks, TransferResult, run_transfer_with};
+        for stage in ["before_check", "after_check"] {
+            let d = tempfile::tempdir().unwrap();
+            let name = format!("hookme-{stage}");
+            let (src, dst) = (d.path().join("src"), d.path().join(&name));
+            std::fs::write(&src, vec![9u8; 20_000]).unwrap();
+            let victim = d.path().join("victim");
+            std::fs::write(&victim, b"VICTIM").unwrap();
+            let once = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let (dir, v2, n2) = (d.path().to_path_buf(), victim.clone(), name.clone());
+            *LOCAL_PUBLISH_STAGE.lock().unwrap() = Some(Arc::new(move |f, st| {
+                if f == n2.as_str()
+                    && st == stage
+                    && !once.swap(true, std::sync::atomic::Ordering::SeqCst)
+                {
+                    for e in std::fs::read_dir(&dir).unwrap().flatten() {
+                        let n = e.file_name().to_string_lossy().into_owned();
+                        if n.starts_with(&format!(".{n2}.")) && n.ends_with(".nekopart") {
+                            std::fs::remove_file(e.path()).unwrap();
+                            std::os::unix::fs::symlink(&v2, e.path()).unwrap();
+                        }
+                    }
+                }
+            }));
+            let r = run_transfer_with(
+                &Place::Local(src),
+                &Place::Local(dst.clone()),
+                TransferOptions {
+                    name_rules: LocalNameRules::UNIX,
+                    ..TransferOptions::default()
+                },
+                ControlToken::new(),
+                TransferHooks::default(),
+            )
+            .await;
+            *LOCAL_PUBLISH_STAGE.lock().unwrap() = None;
+            assert!(
+                matches!(r, Ok(TransferResult::File(FileOutcome::Completed { .. }))),
+                "{stage}: {r:?}"
+            );
+            let meta = std::fs::symlink_metadata(&dst).unwrap();
+            assert!(meta.is_file(), "{stage}: the link was published");
+            assert_eq!(std::fs::read(&dst).unwrap(), vec![9u8; 20_000], "{stage}");
+            assert_eq!(std::fs::read(&victim).unwrap(), b"VICTIM", "{stage}");
+            let mut names: Vec<String> = std::fs::read_dir(d.path())
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            assert_eq!(names, [name.as_str(), "src", "victim"], "{stage}");
+        }
     }
 }
