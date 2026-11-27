@@ -141,21 +141,42 @@ impl DirInner {
         let (a, b) = (self.at(from)?, self.at(to)?);
         retrying(|| std::fs::rename(&a, &b))
     }
-    /// Windows renames over an existing file, so the destination is looked at first (racy: there
-    /// is no handle-based no-replace rename here yet; `docs/windows-arm64.md` lists it).
+    /// Publish `from` as `to`.
+    ///
+    /// * Nothing decided (`replace == None`): `MoveFileExW(from, to, 0)`, which fails if the target exists
+    ///   (`ERROR_ALREADY_EXISTS` / `ERROR_FILE_EXISTS`), so a file nobody decided about is never replaced
+    ///   and there is no window between a look and the rename. (`std::fs::rename` replaces: not used.)
+    /// * A decided replace: the target is looked at (`lstat`, must still be the file decided about), then
+    ///   `ReplaceFileW` swaps the new file in. The gap that remains: between the look and the call another
+    ///   process can change the target, and `ReplaceFileW` has no way to be told which file it may replace.
+    ///   (Linux closes that gap with an exchange and a look at what was displaced; Windows has no such call.)
+    ///
+    /// Compiled for `aarch64-pc-windows-msvc` in the cross check; it has never run on Windows.
     pub(super) fn publish(
         &self,
         from: &OsStr,
         to: &OsStr,
         replace: Option<&Meta>,
     ) -> io::Result<Publish> {
-        match (self.lstat(to)?, replace) {
-            (None, _) => {}
-            (Some(m), Some(r)) if r.same_file(&m) => {}
-            (Some(m), _) => return Ok(Publish::Exists(Some(m))),
+        let (a, b) = (self.at(from)?, self.at(to)?);
+        let no_replace = |this: &Self| -> io::Result<Publish> {
+            match retrying(|| move_no_replace(&a, &b)) {
+                Ok(()) => Ok(Publish::Done),
+                Err(e) if is_exists(&e) => Ok(Publish::Exists(this.lstat(to)?)),
+                Err(e) => Err(e),
+            }
+        };
+        let Some(expect) = replace else {
+            return no_replace(self);
+        };
+        match self.lstat(to)? {
+            None => no_replace(self),
+            Some(m) if !m.same_file(expect) => Ok(Publish::Exists(Some(m))),
+            Some(_) => {
+                retrying(|| replace_file(&b, &a))?;
+                Ok(Publish::Done)
+            }
         }
-        self.rename(from, to)?;
-        Ok(Publish::Done)
     }
     pub(super) fn symlink(&self, target: &[u8], name: &OsStr) -> io::Result<()> {
         let p = self.at(name)?;
@@ -235,4 +256,46 @@ impl DirInner {
 /// Windows has no link count or owner to check cheaply here: a regular file is what is asked.
 pub(super) fn is_plain_own_file(f: &File) -> bool {
     f.metadata().is_ok_and(|m| m.is_file())
+}
+
+fn wide(p: &Path) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    p.as_os_str().encode_wide().chain(Some(0)).collect()
+}
+
+/// `ERROR_FILE_EXISTS` (80) or `ERROR_ALREADY_EXISTS` (183).
+fn is_exists(e: &io::Error) -> bool {
+    matches!(e.raw_os_error(), Some(80 | 183))
+}
+
+/// `MoveFileExW` with no flags: fails when `to` exists.
+fn move_no_replace(from: &Path, to: &Path) -> io::Result<()> {
+    use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+    let (f, t) = (wide(from), wide(to));
+    // SAFETY: both buffers are NUL-terminated and live for the call.
+    if unsafe { MoveFileExW(f.as_ptr(), t.as_ptr(), 0) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// `ReplaceFileW(replaced = to, replacement = from)`: `to` must exist; no backup file is made.
+fn replace_file(to: &Path, from: &Path) -> io::Result<()> {
+    use windows_sys::Win32::Storage::FileSystem::ReplaceFileW;
+    let (t, f) = (wide(to), wide(from));
+    // SAFETY: both buffers are NUL-terminated and live for the call; the optional arguments are null.
+    let ok = unsafe {
+        ReplaceFileW(
+            t.as_ptr(),
+            f.as_ptr(),
+            std::ptr::null(),
+            0,
+            std::ptr::null(),
+            std::ptr::null(),
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }

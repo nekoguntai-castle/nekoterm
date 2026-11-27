@@ -401,18 +401,133 @@ pub(crate) enum FileState {
         id: Option<(u64, u64)>,
         publishing: Option<Stamp>,
     },
+    /// Not stored: what a clean-up found out about a `Temp` entry whose file had been published
+    /// (it is entered as finished by [`TempFiles::adopt`]).
     Finished {
         ident: String,
         name: Vec<u8>,
         stamp: Stamp,
     },
-    Kept {
-        ident: String,
-        about: Option<Stamp>,
-    },
 }
 
-/// What a `Finished` or `Kept` entry says.
+// ---- finished and kept files, compactly -------------------------------------------------------
+//
+// A tree remembers every file it is done with for its whole run (a resumed tree must not copy them
+// again, and "keep both" must not make `x (1)`, `x (2)`). A million of them as `FileState` values
+// took 816 bytes each (measured: `ledger_memory_for_a_million_finished_files`), so `Finished` and
+// `Kept` are stored packed: the destination's 64-bit hash, the identity's 64 bits, and the stamp in
+// 40 bytes; the written name only when it differs from the requested one. The hash is a
+// lookup key, never trusted alone: an entry is honoured only while its identity (a SHA-1 over name,
+// source, size, time, server) and the file's own stamp match what is there.
+
+const P_SIZE: u16 = 1;
+const P_MTIME: u16 = 2;
+const P_NANOS: u16 = 4;
+const P_ID: u16 = 8;
+const P_STAMP: u16 = 16;
+const P_KEPT: u16 = 32;
+const P_NAMED: u16 = 64;
+
+#[derive(Clone, Copy)]
+struct Done {
+    ident: u64,
+    size: u64,
+    dev: u64,
+    ino: u64,
+    mtime: u32,
+    nanos: u32,
+    /// `P_*` bits, and the stamp's file type in bits 8 and up.
+    flags: u16,
+}
+
+fn kind_code(k: FileType) -> u16 {
+    match k {
+        FileType::File => 0,
+        FileType::Dir => 1,
+        FileType::Symlink => 2,
+        FileType::Other => 3,
+        FileType::Unknown => 4,
+    }
+}
+
+fn kind_of(c: u16) -> FileType {
+    match c {
+        0 => FileType::File,
+        1 => FileType::Dir,
+        2 => FileType::Symlink,
+        3 => FileType::Other,
+        _ => FileType::Unknown,
+    }
+}
+
+fn hash64(b: &[u8]) -> u64 {
+    use std::hash::Hasher;
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    h.write(b);
+    h.finish()
+}
+
+/// The identity string as 64 bits (it is 16 hex digits; anything else is hashed).
+fn ident64(i: &str) -> u64 {
+    if i.len() == 16
+        && let Ok(v) = u64::from_str_radix(i, 16)
+    {
+        return v;
+    }
+    hash64(i.as_bytes())
+}
+
+impl Done {
+    fn pack(ident: &str, stamp: Option<&Stamp>, kept: bool, named: bool) -> Done {
+        let mut d = Done {
+            ident: ident64(ident),
+            size: 0,
+            dev: 0,
+            ino: 0,
+            mtime: 0,
+            nanos: 0,
+            flags: 0,
+        };
+        if kept {
+            d.flags |= P_KEPT;
+        }
+        if named {
+            d.flags |= P_NAMED;
+        }
+        if let Some(s) = stamp {
+            d.flags |= P_STAMP | (kind_code(s.kind) << 8);
+            if let Some(v) = s.size {
+                d.size = v;
+                d.flags |= P_SIZE;
+            }
+            if let Some(v) = s.mtime {
+                d.mtime = v;
+                d.flags |= P_MTIME;
+            }
+            if let Some(v) = s.nanos {
+                d.nanos = v;
+                d.flags |= P_NANOS;
+            }
+            if let Some((a, b)) = s.id {
+                (d.dev, d.ino) = (a, b);
+                d.flags |= P_ID;
+            }
+        }
+        d
+    }
+
+    fn stamp(&self) -> Option<Stamp> {
+        (self.flags & P_STAMP != 0).then(|| Stamp {
+            kind: kind_of(self.flags >> 8),
+            size: (self.flags & P_SIZE != 0).then_some(self.size),
+            mtime: (self.flags & P_MTIME != 0).then_some(self.mtime),
+            id: (self.flags & P_ID != 0).then_some((self.dev, self.ino)),
+            nanos: (self.flags & P_NANOS != 0).then_some(self.nanos),
+        })
+    }
+}
+
+/// What a finished or kept entry says.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Recorded {
     Nothing,
@@ -448,6 +563,9 @@ pub struct CleanupReport {
     /// File operations of the dropped transfer were still running when the bound ran out: one of
     /// them may still create a file the clean-up did not see.
     pub may_leave_file: bool,
+    /// Names where a file of somebody else sits since a failed exchange put it there (our temporary
+    /// name, no longer ours): never removed, never used again; the user may want to look at them.
+    pub foreign: usize,
 }
 
 /// What the carried report keeps between attempts.
@@ -468,11 +586,21 @@ struct Carry {
 
 #[derive(Default)]
 struct Inner {
+    /// Destinations with a temporary file of ours (`FileState::Temp` only).
     files: HashMap<Vec<u8>, FileState>,
+    /// Destinations finished or kept, packed (see above), by the hash of the destination's key.
+    done: HashMap<u64, Done>,
+    /// The name written, for the finished entries where it is not the requested one ("keep both").
+    done_names: HashMap<u64, Box<[u8]>>,
     /// Entries replaced by the entry of another file: their partial files are still ours to remove.
     superseded: Vec<FileState>,
     sticky: Option<ConflictAction>,
     carry: Carry,
+    /// What a remote temporary file looked like (size, modification time) when a pause left it: the
+    /// next open must find that, or it is not continued.
+    remote_seen: HashMap<Vec<u8>, (u64, Option<u32>)>,
+    /// Temporary names with somebody else's file at them (see [`CleanupReport::foreign`]).
+    not_ours: HashSet<Vec<u8>>,
 }
 
 /// What one transfer remembers across attempts (see the module notes). Cheap to clone; clones
@@ -490,7 +618,7 @@ impl std::fmt::Debug for TempFiles {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let g = self.lock();
         f.debug_struct("TempFiles")
-            .field("destinations", &g.files.len())
+            .field("destinations", &(g.files.len() + g.done.len()))
             .field("states", &g.files.values().collect::<Vec<_>>())
             .finish()
     }
@@ -498,6 +626,41 @@ impl std::fmt::Debug for TempFiles {
 
 fn key_of(dest: &Dest) -> Vec<u8> {
     dest.key_bytes()
+}
+
+fn hk(dest: &Dest) -> u64 {
+    hash64(&dest.key_bytes())
+}
+
+impl Inner {
+    fn drop_done(&mut self, h: u64) {
+        if self.done.remove(&h).is_some() {
+            self.done_names.remove(&h);
+        }
+    }
+
+    fn recorded_of(&self, h: u64, dst: &Dest, ident: &str) -> Recorded {
+        let Some(d) = self.done.get(&h) else {
+            return Recorded::Nothing;
+        };
+        if d.ident != ident64(ident) {
+            return Recorded::Nothing;
+        }
+        if d.flags & P_KEPT != 0 {
+            return Recorded::Kept { about: d.stamp() };
+        }
+        let name = if d.flags & P_NAMED != 0 {
+            self.done_names
+                .get(&h)
+                .map_or_else(|| dst.name_bytes(), |n| n.to_vec())
+        } else {
+            dst.name_bytes()
+        };
+        match d.stamp() {
+            Some(stamp) => Recorded::Finished { name, stamp },
+            None => Recorded::Nothing,
+        }
+    }
 }
 
 impl TempFiles {
@@ -531,6 +694,18 @@ impl TempFiles {
         self.lock().files.get(&key_of(dst)).cloned()
     }
 
+    /// Is the destination recorded as finished or kept (any source)?
+    #[cfg(all(test, unix))]
+    pub(crate) fn is_done(&self, dst: &Dest) -> bool {
+        self.lock().done.contains_key(&hk(dst))
+    }
+
+    /// Number of finished and kept entries.
+    #[cfg(all(test, unix))]
+    pub(crate) fn done_count(&self) -> usize {
+        self.lock().done.len()
+    }
+
     /// Absent / anything -> Temp. Call *before* the temporary file is created. An entry of
     /// another file of ours that this replaces is kept as superseded (invariant 7).
     pub(crate) fn begin_temp(
@@ -543,6 +718,7 @@ impl TempFiles {
     ) {
         let mut g = self.lock();
         let k = key_of(dst);
+        g.drop_done(hk(dst));
         // (What identifies the file is recorded again once it is created, `set_own`: until then
         // nothing identifies it, and a clean-up that races the creation must not compare with the old file.)
         let (id, mut publishing) = (None, None);
@@ -591,25 +767,42 @@ impl TempFiles {
 
     /// Temp / Absent -> Finished: the file is published as `name` and looked like `stamp`.
     pub(crate) fn finish(&self, dst: &Dest, ident: &str, name: Vec<u8>, stamp: Stamp) {
-        self.lock().files.insert(
-            key_of(dst),
-            FileState::Finished {
-                ident: ident.to_string(),
-                name,
-                stamp,
-            },
-        );
+        let mut g = self.lock();
+        g.files.remove(&key_of(dst));
+        let h = hk(dst);
+        let named = name != dst.name_bytes();
+        g.drop_done(h);
+        g.done
+            .insert(h, Done::pack(ident, Some(&stamp), false, named));
+        if named {
+            g.done_names.insert(h, name.into_boxed_slice());
+        }
+    }
+
+    /// A clean-up found that the file of a `Temp` entry had been published: enter it as finished unless
+    /// the destination has an entry again meanwhile.
+    fn adopt(&self, key: &[u8], st: FileState) {
+        let FileState::Finished { ident, name, stamp } = st else {
+            return;
+        };
+        let mut g = self.lock();
+        let h = hash64(key);
+        if g.done.contains_key(&h) || g.files.contains_key(key) {
+            return;
+        }
+        // (The requested name is not known here, only the key; keep the written name whenever there is one.)
+        g.done.insert(h, Done::pack(&ident, Some(&stamp), false, true));
+        g.done_names.insert(h, name.into_boxed_slice());
     }
 
     /// -> Kept: the existing file (which looked like `about`) was kept on purpose.
     pub(crate) fn keep(&self, dst: &Dest, ident: &str, about: Option<Stamp>) {
-        self.lock().files.insert(
-            key_of(dst),
-            FileState::Kept {
-                ident: ident.to_string(),
-                about,
-            },
-        );
+        let mut g = self.lock();
+        g.files.remove(&key_of(dst));
+        let h = hk(dst);
+        g.drop_done(h);
+        g.done
+            .insert(h, Done::pack(ident, about.as_ref(), true, false));
     }
 
     /// Temp -> Absent (the partial file is gone or given up). `Finished` and `Kept` are not touched.
@@ -623,66 +816,54 @@ impl TempFiles {
 
     /// Finished / Kept -> Absent: the destination no longer looks like we left it.
     pub(crate) fn forget_done(&self, dst: &Dest) {
-        let mut g = self.lock();
-        let k = key_of(dst);
-        if matches!(
-            g.files.get(&k),
-            Some(FileState::Finished { .. } | FileState::Kept { .. })
-        ) {
-            g.files.remove(&k);
-        }
+        self.lock().drop_done(hk(dst));
     }
 
     /// `recorded` and `state` in one lock.
     pub(crate) fn lookup(&self, dst: &Dest, ident: &str) -> (Recorded, Option<FileState>) {
         let g = self.lock();
-        match g.files.get(&key_of(dst)) {
-            Some(FileState::Finished {
-                ident: i,
-                name,
-                stamp,
-            }) if i == ident => (
-                Recorded::Finished {
-                    name: name.clone(),
-                    stamp: stamp.clone(),
-                },
-                None,
-            ),
-            Some(FileState::Kept { ident: i, about }) if i == ident => (
-                Recorded::Kept {
-                    about: about.clone(),
-                },
-                None,
-            ),
-            Some(other @ FileState::Temp { .. }) => (Recorded::Nothing, Some(other.clone())),
-            _ => (Recorded::Nothing, None),
+        if let Some(t @ FileState::Temp { .. }) = g.files.get(&key_of(dst)) {
+            return (Recorded::Nothing, Some(t.clone()));
         }
+        (g.recorded_of(hk(dst), dst, ident), None)
     }
 
     /// What a `Finished` or `Kept` entry of this source says about `dst` (nothing for another
     /// source or another state). The caller looks at the file it names (invariant 6).
     #[cfg(all(test, unix))]
     pub(crate) fn recorded(&self, dst: &Dest, ident: &str) -> Recorded {
-        match self.lock().files.get(&key_of(dst)) {
-            Some(FileState::Finished {
-                ident: i,
-                name,
-                stamp,
-            }) if i == ident => Recorded::Finished {
-                name: name.clone(),
-                stamp: stamp.clone(),
-            },
-            Some(FileState::Kept { ident: i, about }) if i == ident => Recorded::Kept {
-                about: about.clone(),
-            },
-            _ => Recorded::Nothing,
-        }
+        self.lock().recorded_of(hk(dst), dst, ident)
     }
 
     // ---- carried between attempts -----------------------------------------------------------
 
     pub(crate) fn sticky(&self) -> Option<ConflictAction> {
         self.lock().sticky
+    }
+    /// A sticky answer ("apply to all") lives for the attempt it was given in: it was an answer about the
+    /// files the user saw then, not about what they will find after a pause, a retry or a requeue.
+    pub(crate) fn clear_sticky(&self) {
+        self.lock().sticky = None;
+    }
+
+    pub(crate) fn remote_seen(&self, dst: &Dest) -> Option<(u64, Option<u32>)> {
+        self.lock().remote_seen.get(&key_of(dst)).copied()
+    }
+    pub(crate) fn set_remote_seen(&self, dst: &Dest, v: Option<(u64, Option<u32>)>) {
+        let mut g = self.lock();
+        match v {
+            Some(v) => g.remote_seen.insert(key_of(dst), v),
+            None => g.remote_seen.remove(&key_of(dst)),
+        };
+    }
+
+    /// The name `temp` holds somebody else's file now: it is not ours, and is never removed or reused.
+    pub(crate) fn mark_not_ours(&self, temp: &Dest) {
+        self.lock().not_ours.insert(temp.key_bytes());
+    }
+    pub(crate) fn is_not_ours(&self, temp: &Dest) -> bool {
+        let g = self.lock();
+        !g.not_ours.is_empty() && g.not_ours.contains(&temp.key_bytes())
     }
     pub(crate) fn set_sticky(&self, a: ConflictAction) {
         self.lock().sticky = Some(a);
@@ -771,12 +952,15 @@ impl TempFiles {
             let in_use = self.temps_in_use();
             let (r, published) = remove_partial(st.clone(), &live, &in_use).await;
             if matches!(r, Removal::Failed | Removal::Unreachable) {
-                self.lock().files.entry(key_of(dst)).or_insert(st);
+                let mut g = self.lock();
+                if !g.done.contains_key(&hk(dst)) {
+                    g.files.entry(key_of(dst)).or_insert(st);
+                }
                 return false;
             }
             // (A publishing rename whose answer was lost: the file is in place, and finished.)
             if let Some(done) = published {
-                self.lock().files.entry(key_of(dst)).or_insert(done);
+                self.adopt(&key_of(dst), done);
             }
         }
         true
@@ -886,6 +1070,7 @@ impl TempFiles {
         if items.is_empty() {
             return CleanupReport {
                 may_leave_file: !drained,
+                foreign: self.lock().not_ours.len(),
                 ..CleanupReport::default()
             };
         }
@@ -907,7 +1092,7 @@ impl TempFiles {
                     && matches!(o, Removal::Removed | Removal::Missing)
                     && !k.starts_with(b"\0")
                 {
-                    me.lock().files.entry(k.clone()).or_insert(done);
+                    me.adopt(&k, done);
                 }
                 let mut r = r2.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 match o {
@@ -930,6 +1115,7 @@ impl TempFiles {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         r.timed_out = timed_out;
         r.may_leave_file = !drained;
+        r.foreign = self.lock().not_ours.len();
         if !forget_leftovers {
             let left = std::mem::take(
                 &mut *left
@@ -941,7 +1127,9 @@ impl TempFiles {
                 if k.starts_with(b"\0superseded") {
                     g.superseded.push(s);
                 } else {
-                    g.files.entry(k).or_insert(s);
+                    if !g.done.contains_key(&hash64(&k)) {
+                        g.files.entry(k).or_insert(s);
+                    }
                 }
             }
         }
@@ -1223,7 +1411,7 @@ mod tests {
         assert_eq!(std::fs::read(d.path().join("f")).unwrap(), b"complete");
         // `discard` does not undo a finish.
         led.discard(&f);
-        assert!(matches!(led.state(&f), Some(FileState::Finished { ident, .. }) if ident == "i"));
+        assert!(matches!(led.recorded(&f, "i"), Recorded::Finished { .. }));
     }
 
     /// Invariant 5: `Finished` records the name that was written and the file's stamp, and is
@@ -1577,5 +1765,41 @@ mod tests {
             .unwrap();
         assert_eq!(deep.len(), 3, "{deep:?}");
         assert_eq!(std::fs::read_dir(d.path()).unwrap().count(), 5);
+    }
+
+    /// Memory of the ledger for a tree of a million files, all finished (what a long tree keeps for its
+    /// whole run). Resident set size before and after, on Linux; run with `--ignored --nocapture`.
+    #[test]
+    #[ignore = "measures memory; run by hand"]
+    fn ledger_memory_for_a_million_finished_files() {
+        fn rss() -> u64 {
+            let s = std::fs::read_to_string("/proc/self/statm").unwrap();
+            s.split_whitespace().nth(1).unwrap().parse::<u64>().unwrap() * 4096
+        }
+        let d = tempfile::tempdir().unwrap();
+        let dir = open(d.path());
+        let led = TempFiles::new();
+        let before = rss();
+        const N: u64 = 1_000_000;
+        for i in 0..N {
+            let n = format!("some-file-name-{i:07}.dat");
+            let id = identity(n.as_bytes(), b"/src/dir/x", Some(i), Some(5), "h", b"");
+            led.finish(&dest(&dir, &n), &id, n.clone().into_bytes(), stamp(1000 + i, Some(5)));
+        }
+        let after = rss();
+        let per = (after - before) / N;
+        eprintln!(
+            "ledger of {N} finished files: {} MB resident, {per} bytes per file",
+            (after - before) / 1_000_000
+        );
+        // Still answers.
+        let n = "some-file-name-0000042.dat";
+        let id = identity(n.as_bytes(), b"/src/dir/x", Some(42), Some(5), "h", b"");
+        assert!(matches!(led.recorded(&dest(&dir, n), &id), Recorded::Finished { .. }));
+        assert!(
+            after - before < 150_000_000,
+            "{} MB for {N} files",
+            (after - before) / 1_000_000
+        );
     }
 }

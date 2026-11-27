@@ -150,6 +150,8 @@ async fn run_body(
         files: hooks.on_file,
         fctl: hooks.files,
     };
+    // An "apply to all" answer is about the attempt it was given in (see `TempFiles::clear_sticky`).
+    run.temps.clear_sticky();
 
     let info = match src.stat().await? {
         Some(i) => i,

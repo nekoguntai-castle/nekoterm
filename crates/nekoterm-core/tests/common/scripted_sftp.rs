@@ -332,6 +332,10 @@ pub struct ServerCfg {
     pub latency: Duration,
     /// OPEN/OPENDIR beyond this many open handles answer FAILURE.
     pub handle_limit: Option<usize>,
+    /// A plain `SSH_FXP_RENAME` replaces an existing file at the target (some servers do).
+    pub rename_replaces: bool,
+    /// Offer `hardlink@openssh.com` (a link that fails when the target exists; the copy shares no inode here).
+    pub hardlink: bool,
 }
 
 impl Default for ServerCfg {
@@ -346,6 +350,8 @@ impl Default for ServerCfg {
             read_reply_max: None,
             latency: Duration::ZERO,
             handle_limit: None,
+            rename_replaces: false,
+            hardlink: false,
         }
     }
 }
@@ -608,7 +614,7 @@ impl Srv {
             EXTENDED => {
                 let n = String::from_utf8_lossy(&rd.string()).to_string();
                 match n.as_str() {
-                    "posix-rename@openssh.com" => {
+                    "posix-rename@openssh.com" | "hardlink@openssh.com" => {
                         r.path = Some(p(rd.string()));
                         r.path2 = Some(p(rd.string()));
                     }
@@ -932,6 +938,20 @@ impl Srv {
                     vec![frame(201, &b)]
                 }
                 Some("posix-rename@openssh.com") if self.cfg.posix_rename => self.rename(r, true),
+                Some("hardlink@openssh.com") if self.cfg.hardlink => {
+                    let (from, to) = (
+                        r.path.clone().unwrap_or_default(),
+                        r.path2.clone().unwrap_or_default(),
+                    );
+                    let Some(src) = mem.get(&from) else {
+                        return st(FX_NO_SUCH_FILE);
+                    };
+                    if mem.get(&to).is_some() {
+                        return st(FX_FAILURE);
+                    }
+                    mem.g().insert(to, src);
+                    st(FX_OK)
+                }
                 Some("fsync@openssh.com") if self.cfg.fsync => st(FX_OK),
                 Some("statvfs@openssh.com") if self.cfg.statvfs => {
                     let mut b = id.to_be_bytes().to_vec();
@@ -970,7 +990,9 @@ impl Srv {
             return st(FX_NO_SUCH_FILE);
         };
         if let Some(d) = mem.get(&to)
-            && (!posix || d.node == Node::Dir || src.node == Node::Dir)
+            && (!(posix || self.cfg.rename_replaces)
+                || d.node == Node::Dir
+                || src.node == Node::Dir)
         {
             return st(FX_FAILURE);
         }
@@ -1073,6 +1095,9 @@ pub async fn serve_with(
                 let mut ext: Vec<(&str, &str)> = Vec::new();
                 if srv.cfg.posix_rename {
                     ext.push(("posix-rename@openssh.com", "1"));
+                }
+                if srv.cfg.hardlink {
+                    ext.push(("hardlink@openssh.com", "1"));
                 }
                 if srv.cfg.statvfs {
                     ext.push(("statvfs@openssh.com", "2"));

@@ -54,6 +54,14 @@ pub enum SftpError {
     /// the connection drops. The file was not written and the existing file is untouched. Skipping it, or
     /// keeping both (`Rename`), works on such a server.
     ReplaceUnavailable { path: Untrusted },
+    /// This server's plain rename replaces an existing file (found by a probe with two temporary
+    /// files of ours) and it has no `hardlink@openssh.com` either, so a file nobody decided about
+    /// could be replaced by publishing. The file was not published; its finished temporary file was
+    /// removed. Nothing at `path` was touched.
+    NoReplaceUnavailable { path: Untrusted },
+    /// The source file changed while it was being read (its size or modification time at the end
+    /// differs from the start, after the allowed number of new tries): a mixed copy was not published.
+    SourceChanged { path: Untrusted },
     /// The server's idea of a file size differs from what it delivered.
     SizeMismatch {
         path: Untrusted,
@@ -206,6 +214,14 @@ impl fmt::Display for SftpError {
             SftpError::ReplaceUnavailable { path } => write!(
                 f,
                 "cannot replace {path}: the server has no atomic replace (posix-rename), and removing the file first could lose it; nothing was changed (skip it or keep both instead)"
+            ),
+            SftpError::NoReplaceUnavailable { path } => write!(
+                f,
+                "cannot publish {path}: this server's rename replaces existing files and it has no hard link to publish with, so a file nobody decided about could be lost; nothing was changed"
+            ),
+            SftpError::SourceChanged { path } => write!(
+                f,
+                "the source of {path} changed while it was being copied; not published"
             ),
             SftpError::SizeMismatch {
                 path,

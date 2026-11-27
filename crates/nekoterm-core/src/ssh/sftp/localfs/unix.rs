@@ -5,7 +5,7 @@
 //! we hold.
 
 use super::{Kind, Meta, Publish};
-use std::ffi::{CString, OsStr};
+use std::ffi::{CStr, CString, OsStr};
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -197,6 +197,40 @@ impl DirInner {
         }
     }
 
+    /// Swap two names atomically: `renameat2(RENAME_EXCHANGE)` on Linux, `renameatx_np(RENAME_SWAP)` on
+    /// macOS (not compiled or run here: no macOS machine). `ENOTSUP` where there is none.
+    fn exchange(&self, a: &CStr, b: &CStr) -> io::Result<()> {
+        let fd = self.fd.as_raw_fd();
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            // SAFETY: valid descriptor and NUL-terminated names; the call only swaps two directory entries.
+            return cvt_retry(|| unsafe {
+                libc::syscall(
+                    libc::SYS_renameat2,
+                    fd,
+                    a.as_ptr(),
+                    fd,
+                    b.as_ptr(),
+                    libc::RENAME_EXCHANGE,
+                ) as libc::c_int
+            })
+            .map(drop);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            // SAFETY: as above.
+            return cvt_retry(|| unsafe {
+                libc::renameatx_np(fd, a.as_ptr(), fd, b.as_ptr(), libc::RENAME_SWAP)
+            })
+            .map(drop);
+        }
+        #[allow(unreachable_code)]
+        {
+            let _ = (fd, a, b);
+            Err(io::Error::from_raw_os_error(libc::ENOTSUP))
+        }
+    }
+
     pub(super) fn publish(
         &self,
         from: &OsStr,
@@ -229,53 +263,34 @@ impl DirInner {
                 f();
             }
         });
-        #[cfg(any(target_os = "linux", target_os = "android"))]
-        {
-            // Swap, then look at what was displaced: the check is made on the file that really left.
-            // SAFETY: as in `rename_noreplace`.
-            match cvt_retry(|| unsafe {
-                libc::syscall(
-                    libc::SYS_renameat2,
-                    fd,
-                    a.as_ptr(),
-                    fd,
-                    b.as_ptr(),
-                    libc::RENAME_EXCHANGE,
-                ) as libc::c_int
-            }) {
-                Ok(_) => {
-                    let displaced = self.lstat(from)?;
-                    if displaced.is_some_and(|d| d.same_file(expect)) {
-                        cvt_retry(|| unsafe { libc::unlinkat(fd, a.as_ptr(), 0) })?;
-                        return Ok(Publish::Done);
-                    }
-                    // Somebody else's file: put it back.
-                    cvt_retry(|| unsafe {
-                        libc::syscall(
-                            libc::SYS_renameat2,
-                            fd,
-                            a.as_ptr(),
-                            fd,
-                            b.as_ptr(),
-                            libc::RENAME_EXCHANGE,
-                        ) as libc::c_int
-                    })?;
-                    return Ok(Publish::Exists(displaced));
+        // Swap, then look at what was displaced: the check is made on the file that really left.
+        match self.exchange(&a, &b) {
+            Ok(()) => {
+                let displaced = self.lstat(from)?;
+                if displaced.is_some_and(|d| d.same_file(expect)) {
+                    cvt_retry(|| unsafe { libc::unlinkat(fd, a.as_ptr(), 0) })?;
+                    return Ok(Publish::Done);
                 }
-                Err(e) if e.raw_os_error() == Some(libc::ENOENT) => {
-                    return Ok(if self.rename_noreplace(&a, &b)? {
-                        Publish::Done
-                    } else {
-                        Publish::Exists(self.lstat(to)?)
-                    });
-                }
-                Err(e)
-                    if matches!(
-                        e.raw_os_error(),
-                        Some(libc::EINVAL | libc::ENOSYS | libc::ENOTSUP)
-                    ) => {}
-                Err(e) => return Err(e),
+                // Somebody else's file: put it back. If that fails it stays at the temporary name, which
+                // is not ours any more: said to the caller, never deleted.
+                return Ok(match self.exchange(&a, &b) {
+                    Ok(()) => Publish::Exists(displaced),
+                    Err(_) => Publish::NotRestored,
+                });
             }
+            Err(e) if e.raw_os_error() == Some(libc::ENOENT) => {
+                return Ok(if self.rename_noreplace(&a, &b)? {
+                    Publish::Done
+                } else {
+                    Publish::Exists(self.lstat(to)?)
+                });
+            }
+            Err(e)
+                if matches!(
+                    e.raw_os_error(),
+                    Some(libc::EINVAL | libc::ENOSYS | libc::ENOTSUP)
+                ) => {}
+            Err(e) => return Err(e),
         }
         // Looked at it a moment ago; replace.
         cvt_retry(|| unsafe { libc::renameat(fd, a.as_ptr(), fd, b.as_ptr()) })?;
