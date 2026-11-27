@@ -28,11 +28,18 @@ impl Global for Services {}
 impl Services {
     pub fn new(store: Store) -> Services {
         // Unit tests never reach the OS keychain: the default `Auto` choice would probe it (and
-        // can prompt, unlock or hang). A test about the keychain sets its own choice.
+        // can prompt, unlock or hang), so a store still on `Auto` is put on the vault here. A
+        // backend the test chose itself before calling this (`Keychain` with its own probe, or
+        // `Vault`) is left alone; a test about `Auto` must resolve it before calling `new`.
         #[cfg(test)]
-        let _ = store.update_settings(|s| {
-            s.secret_backend = nekoterm_store::settings::SecretBackendChoice::Vault
-        });
+        if store
+            .settings()
+            .is_ok_and(|s| s.secret_backend == nekoterm_store::settings::SecretBackendChoice::Auto)
+        {
+            let _ = store.update_settings(|s| {
+                s.secret_backend = nekoterm_store::settings::SecretBackendChoice::Vault
+            });
+        }
         Services {
             store,
             secret: Arc::new(Mutex::new(None)),
@@ -264,6 +271,28 @@ pub fn with_store<V: 'static, T: Send + 'static>(
     );
 }
 
+/// The text for a keychain that does not answer, with the way out that fits: advice to choose the
+/// built-in vault only when nothing is stored in the keychain yet (switching otherwise splits the
+/// passwords between the two; "cannot tell" counts as "may be stored").
+pub fn describe_keychain_silent(svc: &Services) -> String {
+    let base = describe_store_error(&nekoterm_store::Error::KeychainNotAnswering);
+    if svc.store().secrets_may_be_in_keychain() {
+        base
+    } else {
+        format!(
+            "{base} Nothing is saved in the system keychain yet, so you can also choose the built-in vault in Settings, Secrets."
+        )
+    }
+}
+
+/// [`describe_store_error`] that knows the profile, so a silent keychain gets the fitting advice.
+pub fn describe_store_error_for(svc: &Services, e: &nekoterm_store::Error) -> String {
+    match e {
+        nekoterm_store::Error::KeychainNotAnswering => describe_keychain_silent(svc),
+        other => describe_store_error(other),
+    }
+}
+
 /// User-facing text for a store error, with what to do about it.
 pub fn describe_store_error(e: &nekoterm_store::Error) -> String {
     use nekoterm_store::Error as E;
@@ -275,7 +304,9 @@ pub fn describe_store_error(e: &nekoterm_store::Error) -> String {
         E::VaultNotInitialised => "No master password has been created yet. Create one first.".into(),
         E::VaultAlreadyInitialised => "A master password already exists. Unlock the vault instead.".into(),
         E::Tampered => "The saved data failed its integrity check; it was damaged or modified. Restore a backup or reset the vault (saved passwords are lost).".into(),
-        E::KeychainNotAnswering => "The system keychain did not answer, so saved passwords are not used and you will be asked for them. Choose the built-in vault in Settings, Secrets, or fix the system keychain and press Try again in Settings, Secrets, Manage.".into(),
+        E::KeychainNotAnswering => "The system keychain did not answer, so saved passwords are not used and you will be asked for them. Open Settings, Secrets, \"Open saved passwords...\" and press Try again; if the keychain was restarted, restart NekoTerm as well.".into(),
+        E::KeychainCancelled => "Waiting for the system keychain was cancelled or ran out of time, so saved passwords were not used. Nothing was changed.".into(),
+        E::ImportRestoreFailed { .. } => e.to_string(),
         E::KeychainUnavailable(m) => format!("The system keychain is not available ({m}). Choose the encrypted vault in Settings, Secrets."),
         E::SchemaTooNew { found, supported } => format!("The data file is from a newer NekoTerm (format {found}, this version understands up to {supported}). Update NekoTerm; nothing was changed."),
         other => other.to_string(),
@@ -307,6 +338,53 @@ mod tests {
                 supported: 4
             })
             .contains("nothing was changed")
+        );
+    }
+
+    #[test]
+    fn a_silent_keychain_advises_the_vault_only_when_nothing_is_in_the_keychain() {
+        // Nothing resolved: nothing can be in the keychain, so switching is safe advice.
+        let fresh = Services::new(Store::open_in_memory().unwrap());
+        let text = describe_keychain_silent(&fresh);
+        assert!(text.contains("built-in vault"), "{text}");
+        assert!(
+            text.contains("Open saved passwords..."),
+            "the real button label: {text}"
+        );
+        assert!(!text.contains("Settings, Secrets, Manage"), "{text}");
+        // Passwords may already live in the keychain: switching would split them, so no advice.
+        let store = Store::open_in_memory().unwrap();
+        store
+            .update_settings(|s| {
+                s.secret_backend_resolved = Some(nekoterm_store::secrets::BackendKind::Keychain)
+            })
+            .unwrap();
+        let used = Services::new(store);
+        let text = describe_keychain_silent(&used);
+        assert!(!text.contains("built-in vault"), "{text}");
+        assert!(text.contains("restart NekoTerm"), "{text}");
+        // A cancelled wait is not a silent keychain and says so.
+        let t = describe_store_error(&nekoterm_store::Error::KeychainCancelled);
+        assert!(t.contains("cancelled"), "{t}");
+    }
+
+    #[test]
+    fn services_new_keeps_a_backend_the_test_chose_and_defaults_the_rest_to_the_vault() {
+        use nekoterm_store::settings::SecretBackendChoice;
+        let chose = Store::open_in_memory().unwrap();
+        chose
+            .update_settings(|s| s.secret_backend = SecretBackendChoice::Keychain)
+            .unwrap();
+        let svc = Services::new(chose);
+        assert_eq!(
+            svc.store().settings().unwrap().secret_backend,
+            SecretBackendChoice::Keychain,
+            "a backend set before Services::new is not overwritten"
+        );
+        let plain = Services::new(Store::open_in_memory().unwrap());
+        assert_eq!(
+            plain.store().settings().unwrap().secret_backend,
+            SecretBackendChoice::Vault
         );
     }
 
