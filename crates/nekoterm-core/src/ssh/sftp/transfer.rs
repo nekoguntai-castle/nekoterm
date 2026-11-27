@@ -1,0 +1,2021 @@
+//! Moving one file: options, conflict handling, resume, atomic replace, and the pipelined
+//! pump. Directions are not special-cased: a [`Place`] is a local path or a path on an SFTP
+//! session, and a copy is "read from one, write to the other", so upload, download and
+//! remote-to-remote copy share every line below.
+//!
+//! # Memory
+//!
+//! The pipeline is sized in *bytes in flight* ([`TransferOptions::pipeline_bytes`], default
+//! 4 MiB), not in requests: the number of requests is `bytes / chunk` (at most
+//! [`TransferOptions::pipeline_depth`]), so a server that only takes 32 KiB requests gets 128
+//! of them and a long fat link still fills. The reader keeps at most that many chunk *slots*
+//! outstanding or buffered (a short reply is appended to its slot and the rest asked for, so
+//! replies of one byte cannot multiply requests or buffers), the channel to the writer holds
+//! half as many, and the writer has at most that many writes in flight. Peak memory per file
+//! is therefore about `2.5 x pipeline_bytes` (10 MiB by default) whatever the file size or
+//! either side's speed, and a tree multiplies it by `tree_concurrency`.
+//!
+//! # Hostile sizes
+//!
+//! The announced size is a *bound*, never an allocation: nothing is preallocated from it,
+//! no read is issued past it, and an early EOF is an error ([`SftpError::SizeMismatch`]). A
+//! file announced as size 0 (or without a size) is read until EOF but never beyond
+//! [`TransferOptions::max_unknown_size`].
+
+use super::client::SftpClient;
+use super::error::SftpError;
+use super::localfs;
+use super::partial::{
+    Decision, FileState, Recorded, Stamp, TempFiles, identity, is_ours, is_partial_name,
+    stamp_matches, temp_name,
+};
+use super::path::{LocalNameRules, NameSet, RemotePath, with_suffix};
+use super::progress::Tracker;
+use super::pump::{PumpEnd, Reader, Writer, pump};
+use super::wire::{Attrs, FileType, OpenFlags, StatusCode};
+use crate::ssh::Untrusted;
+use futures_util::future::{BoxFuture, FutureExt};
+use std::collections::{HashMap, HashSet};
+use std::ffi::{OsStr, OsString};
+use std::future::Future;
+use std::io::SeekFrom;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
+use tokio::sync::watch;
+
+// ---- options -----------------------------------------------------------------------------------
+
+/// What to do when the destination already exists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConflictPolicy {
+    Overwrite,
+    Skip,
+    /// Keep both: the new file gets `name (1).ext`.
+    Rename,
+    /// Ask the [`ConflictResolver`].
+    Ask,
+}
+
+/// An answer to a conflict.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConflictAction {
+    Overwrite,
+    Skip,
+    Rename,
+    /// Stop the whole transfer.
+    Cancel,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConflictDecision {
+    pub action: ConflictAction,
+    /// Use this answer for every further conflict of the same transfer.
+    pub apply_to_all: bool,
+}
+
+/// What the resolver is told. Names are display-safe.
+#[derive(Debug, Clone)]
+pub struct Conflict {
+    pub destination: Untrusted,
+    pub source_size: Option<u64>,
+    pub destination_size: Option<u64>,
+    pub source_mtime: Option<u32>,
+    pub destination_mtime: Option<u32>,
+}
+
+/// Called (possibly from several tasks at once) when a destination exists and the policy is
+/// [`ConflictPolicy::Ask`]. The transfer waits for the answer; while it waits, pause and
+/// cancel still work.
+pub trait ConflictResolver: Send + Sync {
+    fn resolve<'a>(&'a self, conflict: &'a Conflict) -> BoxFuture<'a, ConflictDecision>;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SymlinkPolicy {
+    /// Recreate the link at the destination (never followed locally).
+    CopyLink,
+    /// Transfer what the link points at (loops are detected and cut).
+    Follow,
+    Skip,
+}
+
+/// What to do with names a remote server chose when they are written to another remote server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemoteNames {
+    /// Replace control and bidi characters, `\` and `:` (a name from server A must not mean
+    /// something else on a Windows server B). The default.
+    Sanitize,
+    /// Pass names through unchanged (only the separator and NUL checks remain).
+    Verbatim,
+}
+
+#[derive(Clone)]
+pub struct TransferOptions {
+    /// Most requests in flight per file (default 256); the bytes limit below usually binds first.
+    pub pipeline_depth: usize,
+    /// Bytes in flight per file (default 4 MiB): requests = `pipeline_bytes / chunk`, capped by
+    /// `pipeline_depth`. Memory per file is proportional to this, not to the request count.
+    pub pipeline_bytes: u64,
+    /// Bytes per request, before the server's `limits@openssh.com` (default 255 KiB: the
+    /// largest data block OpenSSH's sftp-server accepts).
+    pub chunk_size: u32,
+    pub conflict: ConflictPolicy,
+    pub resolver: Option<Arc<dyn ConflictResolver>>,
+    /// Set the destination's modification time to the source's.
+    pub preserve_mtime: bool,
+    /// Copy permission bits (only where the destination OS has them). By default they are
+    /// *masked*: setuid, setgid and sticky are never copied, and on a local destination the
+    /// process umask applies (on a remote one group and other write are dropped), so a
+    /// hostile server cannot make files it sends world-writable.
+    pub preserve_permissions: bool,
+    /// With `preserve_permissions`: copy the nine permission bits exactly, umask and all
+    /// (setuid, setgid and sticky are still never copied).
+    pub exact_permissions: bool,
+    /// Do not fail a transfer because the modification time or permissions could not be set
+    /// (some SFTP-only servers refuse `setstat`). Off by default: a failure is an error.
+    pub lenient_attributes: bool,
+    /// Names a *remote* source server picks for files that go to a *remote* destination.
+    pub remote_to_remote_names: RemoteNames,
+    pub symlinks: SymlinkPolicy,
+    /// Bytes at the end of our own temporary file compared with the source before it is continued (0: size only).
+    pub resume_check_bytes: usize,
+    /// Bandwidth limit in bytes per second.
+    pub rate_limit: Option<u64>,
+    /// Minimum time between progress events.
+    pub progress_interval: Duration,
+    /// Files moved at once inside a tree (default 4).
+    pub tree_concurrency: usize,
+    pub max_depth: usize,
+    /// Most entries a tree transfer will visit.
+    pub max_tree_entries: u64,
+    /// Largest file read without an announced size.
+    pub max_unknown_size: u64,
+    /// Keep the partial file when a transfer fails (so a later attempt can resume it).
+    pub keep_partial_on_failure: bool,
+    /// Stop a tree at its first failure instead of collecting failures.
+    pub fail_fast: bool,
+    /// Rules for names created locally (default: those of this OS).
+    pub name_rules: LocalNameRules,
+    /// `fsync` the destination before the rename.
+    pub fsync: bool,
+    /// A secret mixed into the names of temporary files (see `partial.rs`), so that another
+    /// local user cannot predict them. Empty (the default) keeps the names predictable, which
+    /// the engine defends against (resumed temporary files must be plain, single-link files of
+    /// ours) but cannot prevent: the GUI layer should keep one random key per installation and
+    /// pass it here. Changing the key abandons partial files made under the old one.
+    pub resume_key: Vec<u8>,
+    /// Stop a transfer attempt that would move more than this many bytes (announced sizes of
+    /// the files it is about to copy are added up front, bytes actually moved are checked as
+    /// they go, so a server that lies about sizes is stopped too). Default `None`: no limit
+    /// beyond the 16 GiB per file of `max_unknown_size`. There is no free-space check: a full
+    /// disk fails the write like any other error.
+    pub max_total_bytes: Option<u64>,
+}
+
+impl Default for TransferOptions {
+    fn default() -> Self {
+        TransferOptions {
+            pipeline_depth: 256,
+            pipeline_bytes: 4 * 1024 * 1024,
+            chunk_size: 255 * 1024,
+            conflict: ConflictPolicy::Overwrite,
+            resolver: None,
+            preserve_mtime: true,
+            preserve_permissions: true,
+            exact_permissions: false,
+            lenient_attributes: false,
+            remote_to_remote_names: RemoteNames::Sanitize,
+            symlinks: SymlinkPolicy::Skip,
+            resume_check_bytes: 64 * 1024,
+            rate_limit: None,
+            progress_interval: Duration::from_millis(100),
+            tree_concurrency: 4,
+            max_depth: 64,
+            max_tree_entries: 5_000_000,
+            max_unknown_size: 16 * 1024 * 1024 * 1024,
+            keep_partial_on_failure: true,
+            fail_fast: false,
+            name_rules: LocalNameRules::native(),
+            fsync: false,
+            resume_key: Vec::new(),
+            max_total_bytes: None,
+        }
+    }
+}
+
+impl std::fmt::Debug for TransferOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TransferOptions")
+            .field("pipeline_depth", &self.pipeline_depth)
+            .field("pipeline_bytes", &self.pipeline_bytes)
+            .field("chunk_size", &self.chunk_size)
+            .field("conflict", &self.conflict)
+            .field("symlinks", &self.symlinks)
+            .finish_non_exhaustive()
+    }
+}
+
+// ---- control -----------------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Signal {
+    Run,
+    Pause,
+    Cancel,
+}
+
+/// Pause, resume and cancel one running operation. Cancel is final.
+#[derive(Clone)]
+pub struct ControlToken {
+    tx: Arc<watch::Sender<Signal>>,
+    rx: watch::Receiver<Signal>,
+    /// A token made for one file of a tree also stops (as a cancel) when this turns true: the
+    /// user skipped that file. The signal of the whole transfer still applies.
+    skip: Option<watch::Receiver<bool>>,
+}
+
+impl Default for ControlToken {
+    fn default() -> Self {
+        ControlToken::new()
+    }
+}
+
+impl ControlToken {
+    pub fn new() -> ControlToken {
+        let (tx, rx) = watch::channel(Signal::Run);
+        ControlToken {
+            tx: Arc::new(tx),
+            rx,
+            skip: None,
+        }
+    }
+    /// A token for one file of this transfer, and the switch that cancels only that file.
+    pub(crate) fn for_file(&self) -> (ControlToken, Arc<watch::Sender<bool>>) {
+        let (tx, rx) = watch::channel(false);
+        (
+            ControlToken {
+                tx: self.tx.clone(),
+                rx: self.rx.clone(),
+                skip: Some(rx),
+            },
+            Arc::new(tx),
+        )
+    }
+    pub fn signal(&self) -> Signal {
+        if self.skip.as_ref().is_some_and(|s| *s.borrow()) {
+            return Signal::Cancel;
+        }
+        *self.rx.borrow()
+    }
+    /// The signal of the whole transfer, not counting a skipped file.
+    pub(crate) fn transfer_signal(&self) -> Signal {
+        *self.rx.borrow()
+    }
+    pub fn pause(&self) {
+        self.tx.send_if_modified(|s| {
+            if *s == Signal::Run {
+                *s = Signal::Pause;
+                true
+            } else {
+                false
+            }
+        });
+    }
+    pub fn resume(&self) {
+        self.tx.send_if_modified(|s| {
+            if *s == Signal::Pause {
+                *s = Signal::Run;
+                true
+            } else {
+                false
+            }
+        });
+    }
+    pub fn cancel(&self) {
+        self.tx.send_if_modified(|s| {
+            if *s != Signal::Cancel {
+                *s = Signal::Cancel;
+                true
+            } else {
+                false
+            }
+        });
+    }
+    /// Resolves when the whole transfer is cancelled (a skipped file does not count).
+    pub async fn wait_cancel(&self) {
+        let mut rx = self.rx.clone();
+        loop {
+            if *rx.borrow_and_update() == Signal::Cancel {
+                return;
+            }
+            if rx.changed().await.is_err() {
+                return;
+            }
+        }
+    }
+    /// Resolves with `Pause` or `Cancel` as soon as one is requested.
+    pub async fn wait_stop(&self) -> Signal {
+        let mut rx = self.rx.clone();
+        let mut sk = self.skip.clone();
+        loop {
+            if sk.as_ref().is_some_and(|s| *s.borrow()) {
+                return Signal::Cancel;
+            }
+            let s = *rx.borrow_and_update();
+            if s != Signal::Run {
+                return s;
+            }
+            let mut sk_gone = false;
+            match sk.as_mut() {
+                Some(k) => {
+                    tokio::select! {
+                        r = rx.changed() => if r.is_err() { return Signal::Cancel },
+                        r = k.changed() => sk_gone = r.is_err(),
+                    }
+                }
+                None => {
+                    if rx.changed().await.is_err() {
+                        return Signal::Cancel;
+                    }
+                }
+            }
+            if sk_gone {
+                sk = None;
+            }
+        }
+    }
+}
+
+/// Which files of a tree the user skipped, and a handle on the ones running. The queue keeps one
+/// per transfer so a skip lasts across attempts. Paths are relative to the transfer root, as in
+/// [`FileEvent`].
+#[derive(Clone, Default)]
+pub struct FileControl {
+    inner: Arc<Mutex<FcInner>>,
+}
+
+#[derive(Default)]
+struct FcInner {
+    skipped: HashSet<String>,
+    running: HashMap<String, Arc<watch::Sender<bool>>>,
+}
+
+impl FileControl {
+    pub fn new() -> FileControl {
+        FileControl::default()
+    }
+    fn lock(&self) -> std::sync::MutexGuard<'_, FcInner> {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+    /// Skip the file `path` (relative to the transfer root): now if it is running (its partial
+    /// file is removed), or when its turn comes. Skipping a file that is already finished does
+    /// nothing.
+    pub fn skip(&self, path: &str) {
+        let mut g = self.lock();
+        g.skipped.insert(path.to_string());
+        if let Some(tx) = g.running.get(path) {
+            tx.send_replace(true);
+        }
+    }
+    pub fn is_skipped(&self, path: &str) -> bool {
+        self.lock().skipped.contains(path)
+    }
+    /// Register a starting file; `None` when it was skipped already.
+    pub(crate) fn begin(&self, path: &str, ctl: &ControlToken) -> Option<ControlToken> {
+        let mut g = self.lock();
+        if g.skipped.contains(path) {
+            return None;
+        }
+        let (token, tx) = ctl.for_file();
+        g.running.insert(path.to_string(), tx);
+        Some(token)
+    }
+    pub(crate) fn end(&self, path: &str) {
+        self.lock().running.remove(path);
+    }
+}
+
+/// Everything a running file or tree transfer shares.
+#[derive(Clone)]
+pub(crate) struct Run {
+    pub opts: Arc<TransferOptions>,
+    pub ctl: ControlToken,
+    pub tracker: Arc<Tracker>,
+    /// Serialises questions: one dialog at a time per transfer, whatever the tree concurrency.
+    pub ask: Arc<tokio::sync::Mutex<()>>,
+    /// What this transfer created and completed (across attempts).
+    pub temps: TempFiles,
+    /// The process umask, read once per transfer (reading it costs a system call or two).
+    pub umask: u32,
+    /// Per-file events inside a tree (and for a single file).
+    pub files: Option<Arc<dyn Fn(FileEvent) + Send + Sync>>,
+    /// Files the user skipped, and the running ones.
+    pub fctl: FileControl,
+}
+
+impl Run {
+    /// Has this attempt moved more than `max_total_bytes`?
+    pub(crate) fn over_cap(&self) -> bool {
+        self.opts.max_total_bytes.is_some_and(|c| {
+            self.tracker
+                .counters
+                .bytes_done
+                .load(std::sync::atomic::Ordering::Relaxed)
+                > c
+        })
+    }
+    pub(crate) fn emit(&self, e: FileEvent) {
+        if let Some(f) = &self.files {
+            f(e);
+        }
+    }
+}
+
+/// What happened to one file of a transfer (for a progress list in a GUI). `path` is the
+/// file's path relative to the transfer root, in full (`sub/dir/name`; for a single file, the
+/// source as shown), made safe to display: the name a server chose is untrusted text.
+#[derive(Debug, Clone, PartialEq)]
+pub enum FileEvent {
+    Started {
+        path: Untrusted,
+    },
+    /// `destination` is the path actually written (it differs from the requested one after a
+    /// "keep both" answer or when a name had to be changed for this file system).
+    Completed {
+        path: Untrusted,
+        bytes: u64,
+        destination: Untrusted,
+    },
+    Skipped {
+        path: Untrusted,
+        reason: SkipReason,
+    },
+    Failed {
+        path: Untrusted,
+        error: SftpError,
+    },
+}
+
+/// Await `f`, unless a pause or cancel arrives first.
+pub(crate) async fn or_stop<T>(
+    ctl: &ControlToken,
+    f: impl Future<Output = T>,
+) -> Result<T, Signal> {
+    tokio::select! {
+        biased;
+        s = ctl.wait_stop() => Err(s),
+        v = f => Ok(v),
+    }
+}
+
+// ---- places ------------------------------------------------------------------------------------
+
+/// One end of a transfer.
+#[derive(Clone)]
+pub enum Place {
+    Local(PathBuf),
+    Remote(SftpClient, RemotePath),
+    /// A local entry reached through its open parent directory, made by the tree walk of a local
+    /// source (no component below the source root is ever resolved through a symbolic link).
+    /// Not something to construct: use [`Place::Local`].
+    LocalIn(LocalChild),
+}
+
+/// See [`Place::LocalIn`].
+#[derive(Clone)]
+pub struct LocalChild {
+    dir: Arc<localfs::Dir>,
+    name: OsString,
+}
+
+impl LocalChild {
+    pub(crate) fn new(dir: Arc<localfs::Dir>, name: OsString) -> LocalChild {
+        LocalChild { dir, name }
+    }
+    pub(crate) fn dir(&self) -> &Arc<localfs::Dir> {
+        &self.dir
+    }
+    pub(crate) fn name(&self) -> &OsStr {
+        &self.name
+    }
+    pub(crate) fn path(&self) -> PathBuf {
+        self.dir.path().join(&self.name)
+    }
+}
+
+impl std::fmt::Debug for Place {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Place({})", self.display())
+    }
+}
+
+/// What is known about a source or destination file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Info {
+    pub kind: FileType,
+    pub size: Option<u64>,
+    pub mtime: Option<u32>,
+    pub mode: Option<u32>,
+    /// Device and inode of a local file: which file it is, not what it looks like. `None` for a
+    /// remote file (SFTP v3 has no such thing) and where the OS has none.
+    pub id: Option<(u64, u64)>,
+    /// The part of the modification time below one second (local files; `None` for a remote
+    /// file, whose time has whole seconds).
+    pub nanos: Option<u32>,
+}
+
+impl Info {
+    pub(crate) fn from_attrs(a: &Attrs) -> Info {
+        Info {
+            kind: a.file_type(),
+            size: a.size,
+            mtime: a.mtime,
+            mode: a.mode(),
+            id: None,
+            nanos: None,
+        }
+    }
+    pub(crate) fn from_lmeta(m: &localfs::Meta) -> Info {
+        let kind = match m.kind {
+            localfs::Kind::File => FileType::File,
+            localfs::Kind::Dir => FileType::Dir,
+            localfs::Kind::Symlink => FileType::Symlink,
+            localfs::Kind::Other => FileType::Other,
+        };
+        Info {
+            kind,
+            size: Some(m.size),
+            mtime: m.mtime,
+            mode: m.mode,
+            id: m.id,
+            nanos: m.nanos,
+        }
+    }
+    pub(crate) fn from_meta(m: &std::fs::Metadata) -> Info {
+        let ft = m.file_type();
+        let kind = if ft.is_symlink() {
+            FileType::Symlink
+        } else if ft.is_dir() {
+            FileType::Dir
+        } else if ft.is_file() {
+            FileType::File
+        } else {
+            FileType::Other
+        };
+        Info {
+            kind,
+            size: Some(m.len()),
+            mtime: localfs::mtime_secs(m),
+            mode: localfs::mode_of(m),
+            id: localfs::id_of(m),
+            nanos: localfs::nanos_of(m),
+        }
+    }
+}
+
+impl Place {
+    pub fn display(&self) -> Untrusted {
+        match self {
+            Place::Local(p) => Untrusted::line(&p.display().to_string(), 200),
+            Place::Remote(_, p) => p.display(),
+            Place::LocalIn(c) => Untrusted::line(&c.path().display().to_string(), 200),
+        }
+    }
+
+    /// The bytes that name this place (for identity hashes).
+    pub(crate) fn key_bytes(&self) -> Vec<u8> {
+        match self {
+            Place::Local(p) => localfs::name_bytes(p.as_os_str()),
+            Place::Remote(_, p) => p.as_bytes().to_vec(),
+            Place::LocalIn(c) => localfs::name_bytes(c.path().as_os_str()),
+        }
+    }
+
+    /// Who serves this place (part of a resume identity).
+    pub(crate) fn server(&self) -> String {
+        match self {
+            Place::Local(_) | Place::LocalIn(_) => "local".to_string(),
+            Place::Remote(c, _) => c.identity().to_string(),
+        }
+    }
+
+    /// `lstat`: `None` when nothing is there.
+    pub async fn lstat(&self) -> Result<Option<Info>, SftpError> {
+        match self {
+            Place::LocalIn(c) => {
+                let n = c.name.clone();
+                match localfs::on_dir(&c.dir, move |d| d.lstat(&n)).await {
+                    Ok(m) => Ok(m.as_ref().map(Info::from_lmeta)),
+                    Err(e) => Err(SftpError::local("stat", &c.path(), &e)),
+                }
+            }
+            Place::Local(p) => match tokio::fs::symlink_metadata(p).await {
+                Ok(m) => Ok(Some(Info::from_meta(&m))),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(e) => Err(SftpError::local("stat", p, &e)),
+            },
+            Place::Remote(c, p) => Ok(c.try_lstat(p).await?.map(|a| Info::from_attrs(&a))),
+        }
+    }
+
+    /// `stat` (following links).
+    pub async fn stat(&self) -> Result<Option<Info>, SftpError> {
+        match self {
+            Place::LocalIn(c) => match tokio::fs::metadata(c.path()).await {
+                Ok(m) => Ok(Some(Info::from_meta(&m))),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(e) => Err(SftpError::local("stat", &c.path(), &e)),
+            },
+            Place::Local(p) => match tokio::fs::metadata(p).await {
+                Ok(m) => Ok(Some(Info::from_meta(&m))),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(e) => Err(SftpError::local("stat", p, &e)),
+            },
+            Place::Remote(c, p) => Ok(c.try_stat(p).await?.map(|a| Info::from_attrs(&a))),
+        }
+    }
+
+    /// Read up to `len` bytes at `offset` (fewer only at the end of the file).
+    pub(crate) async fn read_range(&self, offset: u64, len: usize) -> Result<Vec<u8>, SftpError> {
+        match self {
+            Place::LocalIn(c) => {
+                let n = c.name.clone();
+                let f = localfs::on_dir(&c.dir, move |d| d.open_read(&n))
+                    .await
+                    .map_err(|e| SftpError::local("open", &c.path(), &e))?;
+                let mut f = tokio::fs::File::from_std(f);
+                f.seek(SeekFrom::Start(offset))
+                    .await
+                    .map_err(|e| SftpError::local("seek", &c.path(), &e))?;
+                let mut buf = Vec::with_capacity(len);
+                f.take(len as u64)
+                    .read_to_end(&mut buf)
+                    .await
+                    .map_err(|e| SftpError::local("read", &c.path(), &e))?;
+                Ok(buf)
+            }
+            Place::Local(p) => {
+                let pp = p.clone();
+                let f = localfs::blocking(move || localfs::open_read(&pp, true))
+                    .await
+                    .map_err(|e| SftpError::local("open", p, &e))?;
+                let mut f = tokio::fs::File::from_std(f);
+                f.seek(SeekFrom::Start(offset))
+                    .await
+                    .map_err(|e| SftpError::local("seek", p, &e))?;
+                let mut buf = Vec::with_capacity(len);
+                f.take(len as u64)
+                    .read_to_end(&mut buf)
+                    .await
+                    .map_err(|e| SftpError::local("read", p, &e))?;
+                Ok(buf)
+            }
+            Place::Remote(c, p) => {
+                let f = c.open_read(p).await?;
+                let mut out = Vec::with_capacity(len);
+                let mut off = offset;
+                while out.len() < len {
+                    let want = u32::try_from(len - out.len()).unwrap_or(u32::MAX);
+                    let b = f.read_at(off, want).await?;
+                    if b.is_empty() {
+                        break;
+                    }
+                    off += b.len() as u64;
+                    out.extend_from_slice(&b);
+                }
+                let _ = f.close().await;
+                Ok(out)
+            }
+        }
+    }
+}
+
+// ---- results -----------------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SkipReason {
+    /// The conflict policy (or the user) said to keep the existing file.
+    Existing,
+    /// A symbolic link and the policy says skip (or it could not be recreated).
+    Symlink,
+    /// Finished (or deliberately kept) by an earlier attempt of the same transfer and still in
+    /// place. Inside a tree this is not announced again and not counted again.
+    FinishedEarlier,
+    /// The user skipped this file ([`FileControl::skip`]).
+    UserSkipped,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FileOutcome {
+    Completed {
+        bytes: u64,
+        /// Offset the transfer continued from (0 for a fresh copy).
+        resumed_from: u64,
+        /// The name actually written (differs from the request after a conflict rename).
+        destination: Untrusted,
+    },
+    Skipped(SkipReason),
+    /// Stopped by a pause request; the partial file is kept.
+    Paused,
+    /// Stopped by a cancel request; the partial file was removed.
+    Cancelled,
+}
+
+// ---- destinations ------------------------------------------------------------------------------
+
+/// Where a file goes: a name inside an open local directory (never resolved through a path), or
+/// a path on an SFTP session.
+#[derive(Clone)]
+pub(crate) enum Dest {
+    Local {
+        dir: Arc<localfs::Dir>,
+        name: OsString,
+    },
+    Remote(SftpClient, RemotePath),
+}
+
+impl std::fmt::Debug for Dest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Dest({})", self.display())
+    }
+}
+
+impl Dest {
+    pub(crate) fn display(&self) -> Untrusted {
+        match self {
+            Dest::Local { dir, name } => {
+                Untrusted::line(&dir.path().join(name).display().to_string(), 200)
+            }
+            Dest::Remote(_, p) => p.display(),
+        }
+    }
+    fn shown_path(&self) -> PathBuf {
+        match self {
+            Dest::Local { dir, name } => dir.path().join(name),
+            Dest::Remote(_, p) => PathBuf::from(String::from_utf8_lossy(p.as_bytes()).into_owned()),
+        }
+    }
+    pub(crate) fn key_bytes(&self) -> Vec<u8> {
+        match self {
+            Dest::Local { dir, name } => {
+                // The directory's path, a separator, the name: one allocation (`Path::join` and a copy made two).
+                let mut v = localfs::name_bytes(dir.path().as_os_str());
+                if !v.ends_with(b"/") {
+                    v.push(b'/');
+                }
+                v.extend_from_slice(&localfs::name_bytes(name));
+                v
+            }
+            Dest::Remote(c, p) => {
+                let mut v = c.identity().as_bytes().to_vec();
+                v.push(0);
+                v.extend_from_slice(p.as_bytes());
+                v
+            }
+        }
+    }
+    /// A remote destination whose session is closed cannot be cleaned up.
+    pub(crate) fn is_usable(&self) -> bool {
+        match self {
+            Dest::Local { .. } => true,
+            Dest::Remote(c, _) => !c.is_closed(),
+        }
+    }
+    pub(crate) fn name_bytes(&self) -> Vec<u8> {
+        match self {
+            Dest::Local { name, .. } => localfs::name_bytes(name),
+            Dest::Remote(_, p) => p.file_name().map(<[u8]>::to_vec).unwrap_or_default(),
+        }
+    }
+    /// Another name in the same directory.
+    pub(crate) fn sibling(&self, name: &[u8]) -> Dest {
+        match self {
+            Dest::Local { dir, .. } => Dest::Local {
+                dir: dir.clone(),
+                name: localfs::os_name(name),
+            },
+            Dest::Remote(c, p) => Dest::Remote(
+                c.clone(),
+                match p.parent() {
+                    Some(par) => par.join(name),
+                    None => RemotePath::new(name.to_vec()),
+                },
+            ),
+        }
+    }
+
+    /// Build the destination for a single named file (the top level of a transfer).
+    pub(crate) async fn for_place(
+        p: &Place,
+        ensure_parent: bool,
+        inflight: &Arc<localfs::Inflight>,
+    ) -> Result<Dest, SftpError> {
+        let by_path;
+        let p = if let Place::LocalIn(c) = p {
+            by_path = Place::Local(c.path());
+            &by_path
+        } else {
+            p
+        };
+        match p {
+            Place::Local(path) => {
+                let Some(name) = path.file_name().map(OsStr::to_os_string) else {
+                    return Err(SftpError::Local {
+                        op: "open",
+                        path: path.display().to_string(),
+                        message: "no file name".into(),
+                        transient: false,
+                    });
+                };
+                let parent = path
+                    .parent()
+                    .filter(|q| !q.as_os_str().is_empty())
+                    .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
+                let pp = parent.clone();
+                let tracker = inflight.clone();
+                let dir = localfs::blocking_in(inflight, move || {
+                    if ensure_parent {
+                        std::fs::create_dir_all(&pp)?;
+                    }
+                    localfs::Dir::open_root_tracked(&pp, &tracker)
+                })
+                .await
+                .map_err(|e| SftpError::local("mkdir", &parent, &e))?;
+                Ok(Dest::Local {
+                    dir: Arc::new(dir),
+                    name,
+                })
+            }
+            Place::Remote(c, path) => {
+                if ensure_parent && let Some(par) = path.parent() {
+                    c.mkdir_all(par, None).await?;
+                }
+                Ok(Dest::Remote(c.clone(), path.clone()))
+            }
+            Place::LocalIn(_) => Err(SftpError::Internal(
+                "a walked entry is not a destination".into(),
+            )),
+        }
+    }
+
+    pub(crate) async fn lstat(&self) -> Result<Option<Info>, SftpError> {
+        match self {
+            Dest::Local { dir, name } => {
+                let n = name.clone();
+                match localfs::on_dir(dir, move |d| d.lstat(&n)).await {
+                    Ok(m) => Ok(m.as_ref().map(Info::from_lmeta)),
+                    Err(e) => Err(SftpError::local("stat", &self.shown_path(), &e)),
+                }
+            }
+            Dest::Remote(c, p) => Ok(c.try_lstat(p).await?.map(|a| Info::from_attrs(&a))),
+        }
+    }
+
+    pub(crate) async fn remove_file(&self) -> Result<(), SftpError> {
+        match self {
+            Dest::Local { dir, name } => {
+                let n = name.clone();
+                match localfs::on_dir(dir, move |d| d.remove_file(&n)).await {
+                    Ok(()) => Ok(()),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                    Err(e) => Err(SftpError::local("remove", &self.shown_path(), &e)),
+                }
+            }
+            Dest::Remote(c, p) => match c.remove_file(p).await {
+                Ok(()) => Ok(()),
+                Err(e) if e.is_no_such_file() => Ok(()),
+                Err(e) => Err(e),
+            },
+        }
+    }
+
+    /// Read up to `len` bytes at `offset` (fewer only at the end of the file).
+    pub(crate) async fn read_range(&self, offset: u64, len: usize) -> Result<Vec<u8>, SftpError> {
+        match self {
+            Dest::Local { dir, name } => {
+                let n = name.clone();
+                let shown = self.shown_path();
+                let f = localfs::on_dir(dir, move |d| d.open_read(&n))
+                    .await
+                    .map_err(|e| SftpError::local("open", &shown, &e))?;
+                let mut f = tokio::fs::File::from_std(f);
+                f.seek(SeekFrom::Start(offset))
+                    .await
+                    .map_err(|e| SftpError::local("seek", &shown, &e))?;
+                let mut buf = Vec::with_capacity(len);
+                f.take(len as u64)
+                    .read_to_end(&mut buf)
+                    .await
+                    .map_err(|e| SftpError::local("read", &shown, &e))?;
+                Ok(buf)
+            }
+            Dest::Remote(c, p) => remote_read_range(c, p, offset, len).await,
+        }
+    }
+}
+
+async fn remote_read_range(
+    c: &SftpClient,
+    p: &RemotePath,
+    offset: u64,
+    len: usize,
+) -> Result<Vec<u8>, SftpError> {
+    let f = c.open_read(p).await?;
+    let mut out = Vec::with_capacity(len);
+    let mut off = offset;
+    while out.len() < len {
+        let want = u32::try_from(len - out.len()).unwrap_or(u32::MAX);
+        let b = f.read_at(off, want).await?;
+        if b.is_empty() {
+            break;
+        }
+        off += b.len() as u64;
+        out.extend_from_slice(&b);
+    }
+    let _ = f.close().await;
+    Ok(out)
+}
+
+// ---- conflicts ---------------------------------------------------------------------------------
+
+enum Halt {
+    Stop(Signal),
+    Fail(SftpError),
+}
+
+async fn decide(
+    run: &Run,
+    dst: &Dest,
+    src: &Info,
+    existing: &Info,
+) -> Result<ConflictAction, Halt> {
+    let policy = run.opts.conflict;
+    match policy {
+        ConflictPolicy::Overwrite => return Ok(ConflictAction::Overwrite),
+        ConflictPolicy::Skip => return Ok(ConflictAction::Skip),
+        ConflictPolicy::Rename => return Ok(ConflictAction::Rename),
+        ConflictPolicy::Ask => {}
+    }
+    let sticky = || run.temps.sticky();
+    if let Some(a) = sticky() {
+        return Ok(a);
+    }
+    let Some(resolver) = run.opts.resolver.clone() else {
+        // Ask without anybody to ask: keep what is there.
+        return Ok(ConflictAction::Skip);
+    };
+    // One question at a time, however many files hit a conflict together; the answer to the
+    // first may already settle the rest.
+    let _turn = match or_stop(&run.ctl, run.ask.lock()).await {
+        Ok(g) => g,
+        Err(s) => return Err(Halt::Stop(s)),
+    };
+    if let Some(a) = sticky() {
+        return Ok(a);
+    }
+    let conflict = Conflict {
+        destination: dst.display(),
+        source_size: src.size,
+        destination_size: existing.size,
+        source_mtime: src.mtime,
+        destination_mtime: existing.mtime,
+    };
+    // A panic in the resolver (user code) fails this transfer; it must not leave permits behind.
+    let asked =
+        std::panic::AssertUnwindSafe(async { resolver.resolve(&conflict).await }).catch_unwind();
+    let d = match or_stop(&run.ctl, asked).await {
+        Ok(Ok(d)) => d,
+        Ok(Err(_)) => {
+            return Err(Halt::Fail(SftpError::Internal(
+                "the conflict resolver panicked".into(),
+            )));
+        }
+        Err(s) => return Err(Halt::Stop(s)),
+    };
+    if d.apply_to_all {
+        run.temps.set_sticky(d.action);
+    }
+    Ok(d.action)
+}
+
+async fn free_name(
+    dst: &Dest,
+    names: Option<&Arc<Mutex<NameSet>>>,
+    rules: LocalNameRules,
+) -> Result<Dest, SftpError> {
+    let name = lossy(&dst.name_bytes());
+    for n in 1..10_000u32 {
+        let cand = with_suffix(&name, n);
+        if let Some(ns) = names
+            && !ns
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .reserve_generated(&cand, rules)
+        {
+            continue;
+        }
+        let d = dst.sibling(cand.as_bytes());
+        if d.lstat().await?.is_none() {
+            return Ok(d);
+        }
+    }
+    Err(SftpError::Limit("no free name for a renamed copy"))
+}
+
+fn lossy(b: &[u8]) -> String {
+    String::from_utf8_lossy(b).into_owned()
+}
+
+// ---- the file transfer -------------------------------------------------------------------------
+
+/// The name of the temporary file an earlier pass registered, and the identity it was created with.
+type Reused = (Vec<u8>, Option<(u64, u64)>);
+
+/// How many times one file goes back to the conflict question because the destination changed
+/// under it (a file appeared at the final name, or the one decided about was replaced).
+const MAX_PASSES: usize = 6;
+
+/// One pass over a file: finished, or the destination is not what the decision was about and the
+/// question has to be asked again.
+enum Pass {
+    Done(FileOutcome),
+    Again,
+}
+
+/// Transfer one file from `src` to `dst`. `src_info` is what the caller knows of the source;
+/// `names` is the directory's name set when the file is one of a tree (temporary names are
+/// reserved in it). `follow_src`: the source may be reached through a link (the user named
+/// it, or the policy is Follow); otherwise a link swapped in after the listing is refused.
+pub(crate) async fn transfer_file(
+    run: &Run,
+    src: &Place,
+    dst: &Dest,
+    src_info: &Info,
+    names: Option<&Arc<Mutex<NameSet>>>,
+    follow_src: bool,
+) -> Result<FileOutcome, SftpError> {
+    for _ in 0..MAX_PASSES {
+        match transfer_pass(run, src, dst, src_info, names, follow_src).await? {
+            Pass::Done(o) => return Ok(o),
+            Pass::Again => {}
+        }
+    }
+    Err(SftpError::Conflict {
+        path: dst.display(),
+    })
+}
+
+async fn transfer_pass(
+    run: &Run,
+    src: &Place,
+    dst: &Dest,
+    src_info: &Info,
+    names: Option<&Arc<Mutex<NameSet>>>,
+    follow_src: bool,
+) -> Result<Pass, SftpError> {
+    let o = &*run.opts;
+    if let Err(s) = precheck(run) {
+        return Ok(Pass::Done(stopped(s)));
+    }
+    if let (Some(cap), Some(size)) = (o.max_total_bytes, src_info.size)
+        && size > cap
+    {
+        return Err(SftpError::Limit(
+            "the file is larger than the configured total limit",
+        ));
+    }
+    let rules = if matches!(dst, Dest::Local { .. }) {
+        o.name_rules
+    } else {
+        LocalNameRules::UNIX
+    };
+    let src_key = src.key_bytes();
+    let server = src.server();
+    let ident_req = identity(
+        &dst.name_bytes(),
+        &src_key,
+        src_info.size,
+        src_info.mtime,
+        &server,
+        &o.resume_key,
+    );
+    let size = src_info.size.filter(|s| *s > 0);
+
+    // 1. What is at the destination, and what does the ledger remember about it? Everything the
+    // ledger remembers is checked against what is there now (see the module notes of `partial`).
+    let at_dst = dst.lstat().await?;
+    if at_dst.as_ref().is_some_and(|e| e.kind == FileType::Dir) {
+        return Err(SftpError::Exists {
+            path: dst.display(),
+        });
+    }
+    let mut final_dst = dst.clone();
+    // The conflict answer to remember (only when there was a conflict to answer).
+    let mut decided: Option<Decision> = None;
+    let mut settled = false;
+    // The file the answer was about, which publishing may replace (and nothing else).
+    let mut replace: Option<Stamp> = None;
+    let (recorded, st0) = run.temps.lookup(dst, &ident_req);
+    match recorded {
+        Recorded::Finished { name, stamp } => {
+            // The name that was written, not the one that was asked for.
+            let now = dst.sibling(&name).lstat().await?;
+            if now.as_ref().is_some_and(|i| stamp.matches(i)) {
+                return Ok(Pass::Done(FileOutcome::Skipped(
+                    SkipReason::FinishedEarlier,
+                )));
+            }
+            // Gone or changed since: an ordinary destination again.
+            run.temps.forget_done(dst);
+        }
+        Recorded::Kept { about } => {
+            if about.is_none() || stamp_matches(&about, at_dst.as_ref()) {
+                return Ok(Pass::Done(FileOutcome::Skipped(
+                    SkipReason::FinishedEarlier,
+                )));
+            }
+            run.temps.forget_done(dst);
+        }
+        Recorded::Nothing => {}
+    }
+    // A publishing rename whose answer was lost (a connection dropped, a cancel): the temporary
+    // file is gone and the final name looks like what we were publishing. It was published.
+    if let Some(FileState::Temp {
+        ident,
+        temp,
+        final_,
+        publishing: Some(st),
+        ..
+    }) = st0.clone()
+        && ident == ident_req
+    {
+        let fin = dst.sibling(&final_.name_bytes());
+        let now = if fin.key_bytes() == dst.key_bytes() {
+            at_dst.clone()
+        } else {
+            fin.lstat().await?
+        };
+        if now.as_ref().is_some_and(|i| st.matches(i))
+            && dst.sibling(&temp.name_bytes()).lstat().await?.is_none()
+        {
+            run.temps
+                .finish(dst, &ident_req, fin.name_bytes(), st.clone());
+            let size = st.size.unwrap_or(0);
+            return Ok(Pass::Done(FileOutcome::Completed {
+                bytes: size,
+                resumed_from: size,
+                destination: fin.display(),
+            }));
+        }
+    }
+    match st0.clone() {
+        Some(FileState::Temp {
+            ident,
+            final_,
+            decided: Some(d),
+            ..
+        }) if ident == ident_req => {
+            // The question was answered in an earlier attempt. The answer is about a file: it
+            // stands only while that file is what is there, and a "keep both" name only while it is still free.
+            let about_ok = stamp_matches(&d.about, at_dst.as_ref());
+            let name_ok = match (&d.action, &d.chosen) {
+                (ConflictAction::Rename, Some(n)) => dst.sibling(n).lstat().await?.is_none(),
+                _ => true,
+            };
+            if about_ok && name_ok {
+                // (The name, not the Dest: the session of the earlier attempt may be gone.)
+                final_dst = dst.sibling(&final_.name_bytes());
+                if d.action == ConflictAction::Overwrite {
+                    replace = at_dst.as_ref().map(Stamp::of);
+                }
+                decided = Some(d);
+                settled = true;
+            }
+        }
+        _ => {}
+    }
+    if let Some(ex) = at_dst.clone()
+        && !settled
+    {
+        let a = match decide(run, dst, src_info, &ex).await {
+            Ok(a) => a,
+            Err(Halt::Stop(s)) => return Ok(Pass::Done(stopped(s))),
+            Err(Halt::Fail(e)) => return Err(e),
+        };
+        let about = Some(Stamp::of(&ex));
+        match a {
+            ConflictAction::Skip => {
+                // A partial file of an earlier attempt must not be forgotten by this: if it cannot be
+                // removed now (the session died) the file fails and is tried again.
+                if !run.temps.remove_partial_of(dst).await {
+                    return Err(SftpError::ConnectionLost(
+                        "the partial file of a skipped file could not be removed".into(),
+                    ));
+                }
+                run.temps.keep(dst, &ident_req, about);
+                return Ok(Pass::Done(FileOutcome::Skipped(SkipReason::Existing)));
+            }
+            ConflictAction::Cancel => {
+                run.ctl.cancel();
+                return Ok(Pass::Done(FileOutcome::Cancelled));
+            }
+            ConflictAction::Rename => {
+                final_dst = free_name(dst, names, rules).await?;
+                decided = Some(Decision {
+                    action: a,
+                    about,
+                    chosen: Some(final_dst.name_bytes()),
+                });
+            }
+            ConflictAction::Overwrite => {
+                replace = about.clone();
+                decided = Some(Decision {
+                    action: a,
+                    about,
+                    chosen: None,
+                });
+            }
+        }
+    }
+
+    // A server without `posix-rename` cannot replace a file atomically: refused now, before anything is
+    // read or written (replacing there would mean removing the file first, or moving it aside).
+    if replace.is_some()
+        && let Dest::Remote(c, _) = &final_dst
+        && !c.extensions().posix_rename
+    {
+        // (A finished temporary file of an earlier pass, made while nothing was there, is of no use: it could
+        // never be published.)
+        let _ = run.temps.remove_partial_of(dst).await;
+        return Err(SftpError::ReplaceUnavailable {
+            path: final_dst.display(),
+        });
+    }
+
+    // 2. Open the source.
+    let reader = open_reader(src, follow_src).await?;
+
+    // 3. Where does writing start, and under which name? Always a temporary file beside the final
+    // name; the final name is only ever written by the publishing rename.
+    let ident = identity(
+        &final_dst.name_bytes(),
+        &src_key,
+        src_info.size,
+        src_info.mtime,
+        &server,
+        &o.resume_key,
+    );
+    // The temporary file this same file already has in the ledger (an earlier attempt, or a second
+    // pass over it after a conflict found while publishing): its name, and the identity it was
+    // created with. It is continued, or its finished copy published again, not copied again.
+    let reuse: Option<Reused> = match st0 {
+        Some(FileState::Temp {
+            ident: i,
+            temp: t,
+            final_: f,
+            id,
+            ..
+        }) if i == ident_req
+            && f.name_bytes() == final_dst.name_bytes()
+            && is_partial_name(&t.name_bytes()) =>
+        {
+            Some((t.name_bytes(), id))
+        }
+        _ => None,
+    };
+    let temp = match &reuse {
+        Some((name, _)) => {
+            if let Some(ns) = names {
+                // (Taken already by the first pass: fine; free in an attempt with a fresh name set: reserved.)
+                let _ = ns
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .reserve(&lossy(name), rules);
+            }
+            final_dst.sibling(name)
+        }
+        None => {
+            let mut bump = 0u32;
+            loop {
+                let t = temp_name(&final_dst.name_bytes(), &ident, bump);
+                match names {
+                    Some(ns)
+                        if !ns
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .reserve(&lossy(&t), rules) =>
+                    {
+                        bump += 1
+                    }
+                    _ => break final_dst.sibling(&t),
+                }
+            }
+        }
+    };
+    let mut start = 0u64;
+    let mut expect_id: Option<(u64, u64)> = None;
+    if let (Some((_, rid)), Some(total)) = (&reuse, size)
+        // A local file is continued only if its identity was recorded (a remote one has none to record).
+        && (rid.is_some() || matches!(temp, Dest::Remote(..)))
+        && let Some(p) = temp.lstat().await?.filter(|p| p.kind == FileType::File && is_ours(*rid, p))
+        && let Some(have) = p.size.filter(|h| *h > 0 && *h <= total)
+        && tail_matches(src, &temp, have, o.resume_check_bytes).await?
+    {
+        start = have;
+        expect_id = *rid;
+    }
+
+    // 4. Open the temporary file. The ledger learns of it *before* it exists.
+    run.temps.begin_temp(
+        dst,
+        &ident_req,
+        temp.clone(),
+        final_dst.clone(),
+        decided.clone(),
+    );
+    let (writer, start, id) = match open_writer(&temp, start, expect_id).await {
+        Ok(w) => w,
+        // Something is at our temporary name that we did not make, and appeared meanwhile: ask again.
+        Err(SftpError::Conflict { .. }) => return Ok(Pass::Again),
+        // The directory or the server does not let us create the temporary name. The destination is
+        // not touched: there is no other way a file is written.
+        Err(SftpError::AtomicUnavailable { .. }) => {
+            if start == 0 {
+                run.temps.discard(dst);
+            }
+            return Err(SftpError::AtomicUnavailable {
+                path: final_dst.display(),
+            });
+        }
+        Err(e) => return Err(e),
+    };
+    run.temps.set_id(dst, id);
+    // A partial file of ours that this entry replaced (another source, another name) goes now, not never.
+    let sessions: Vec<SftpClient> = match &final_dst {
+        Dest::Remote(c, _) => vec![c.clone()],
+        Dest::Local { .. } => Vec::new(),
+    };
+    run.temps.sweep_superseded(&sessions).await;
+
+    if start > 0 {
+        run.tracker.add_bytes(start);
+    }
+    let mut bytes_written = start;
+    let res = pump(run, &reader, &writer, start, size, &mut bytes_written).await;
+
+    match res {
+        Ok(PumpEnd::Done) => {}
+        Ok(PumpEnd::Stopped(sig)) => {
+            close_writer(&writer).await;
+            close_reader(&reader).await;
+            if sig == Signal::Cancel {
+                let gone = run.temps.remove_partial_of(dst).await;
+                if run.ctl.transfer_signal() != Signal::Cancel {
+                    // Only this file was cancelled (the user skipped it).
+                    if gone {
+                        run.temps.keep(dst, &ident_req, None);
+                    } else if !dst.is_usable() {
+                        // The session is dead: the partial file is still there. Fail the file so
+                        // the queue retries on a new session (the ledger still knows the file).
+                        return Err(SftpError::ConnectionLost(
+                            "the partial file of a skipped file could not be removed".into(),
+                        ));
+                    }
+                }
+                return Ok(Pass::Done(FileOutcome::Cancelled));
+            }
+            // Paused: the entry stays, the next attempt continues the temporary file.
+            return Ok(Pass::Done(FileOutcome::Paused));
+        }
+        Err(e) => {
+            close_writer(&writer).await;
+            close_reader(&reader).await;
+            if !o.keep_partial_on_failure {
+                // (If it cannot be removed now the entry stays and a clean-up or the next attempt finds it.)
+                let _ = run.temps.remove_partial_of(dst).await;
+            }
+            return Err(e);
+        }
+    }
+
+    // 5. Finish: attributes, flush, publish (never over a file that was not decided about).
+    let ctx = Publishing {
+        run,
+        dst,
+        replace: replace.as_ref(),
+    };
+    let fin = finish(&ctx, writer, &temp, &final_dst, src_info).await;
+    close_reader(&reader).await;
+    match fin {
+        Ok(Fin::Done(stamp)) => {
+            run.temps
+                .finish(dst, &ident_req, final_dst.name_bytes(), stamp);
+            Ok(Pass::Done(FileOutcome::Completed {
+                bytes: bytes_written,
+                resumed_from: start,
+                destination: final_dst.display(),
+            }))
+        }
+        // A file is at the final name that was not there, or not that one, when the answer was given:
+        // the finished temporary file stays (the ledger has it), and the question is asked again.
+        Ok(Fin::Exists) => Ok(Pass::Again),
+        Err(e) => {
+            if !o.keep_partial_on_failure || matches!(e, SftpError::ReplaceUnavailable { .. }) {
+                let _ = run.temps.remove_partial_of(dst).await;
+            }
+            Err(e)
+        }
+    }
+}
+
+fn precheck(run: &Run) -> Result<(), Signal> {
+    match run.ctl.signal() {
+        Signal::Run => Ok(()),
+        s => Err(s),
+    }
+}
+
+fn stopped(s: Signal) -> FileOutcome {
+    if s == Signal::Cancel {
+        FileOutcome::Cancelled
+    } else {
+        FileOutcome::Paused
+    }
+}
+
+/// Is the last `n` bytes of `dst[..have]` equal to the same range of `src`? With `n == 0`
+/// only the size is trusted.
+async fn tail_matches(src: &Place, dst: &Dest, have: u64, n: usize) -> Result<bool, SftpError> {
+    if n == 0 || have == 0 {
+        return Ok(true);
+    }
+    let n = usize::try_from(have).map_or(n, |h| h.min(n));
+    let off = have - n as u64;
+    let (a, b) = tokio::join!(src.read_range(off, n), dst.read_range(off, n));
+    // A read that failed because the session is gone says nothing about the file: the attempt
+    // fails and is retried, it does not decide that the file is not ours. (A file that cannot be
+    // opened or is too short does not match.)
+    for r in [&a, &b] {
+        if let Err(e) = r
+            && (e.lost_session() || e.is_transient())
+        {
+            return Err(e.clone());
+        }
+    }
+    Ok(matches!((a, b), (Ok(a), Ok(b)) if a.len() == n && a == b))
+}
+
+async fn open_reader(src: &Place, follow: bool) -> Result<Reader, SftpError> {
+    match src {
+        Place::LocalIn(c) => {
+            // Through the open parent directory, never following a link at the name.
+            let n = c.name.clone();
+            let f = localfs::on_dir(&c.dir, move |d| d.open_read(&n))
+                .await
+                .map_err(|e| SftpError::local("open", &c.path(), &e))?;
+            Ok(Reader::Local(tokio::fs::File::from_std(f)))
+        }
+        Place::Local(p) => {
+            // A link swapped in after the listing is not followed unless the policy says so.
+            let pp = p.clone();
+            let f = localfs::blocking(move || localfs::open_read(&pp, !follow))
+                .await
+                .map_err(|e| SftpError::local("open", p, &e))?;
+            Ok(Reader::Local(tokio::fs::File::from_std(f)))
+        }
+        Place::Remote(c, p) => Ok(Reader::Remote(c.open_read(p).await?)),
+    }
+}
+
+/// Open the temporary file `target` for writing from `start`. With `start > 0` the existing file is
+/// continued, but only if it is the file we made: a regular file with one link owned by us (a hard
+/// link, or a file of somebody else, planted at our predictable name is replaced and the file
+/// restarted), and `expect_id` (when known) must still be its identity. A file that is gone or
+/// is not ours restarts from nothing. Returns the offset writing really starts at and what
+/// identifies the file (from the open handle).
+///
+/// [`SftpError::AtomicUnavailable`]: the file cannot be created (permission denied).
+async fn open_writer(
+    target: &Dest,
+    start: u64,
+    expect_id: Option<(u64, u64)>,
+) -> Result<(Writer, u64, Option<(u64, u64)>), SftpError> {
+    match target {
+        Dest::Local { dir, name } => {
+            let shown = target.shown_path();
+            let n = name.clone();
+            let (file, start, id) = localfs::on_dir(dir, move |d| {
+                let fresh = |d: &localfs::Dir| -> std::io::Result<(std::fs::File, u64)> {
+                    // Whatever is at *our* temporary name (an old partial, a link) is replaced,
+                    // never written through; the name is reserved for this transfer.
+                    match d.lstat(&n)? {
+                        Some(m) if m.kind == localfs::Kind::Dir => {
+                            return Err(std::io::Error::other("is a directory"));
+                        }
+                        Some(_) => d.remove_file(&n)?,
+                        None => {}
+                    }
+                    Ok((d.create_new(&n)?, 0))
+                };
+                let (f, s) = if start > 0 {
+                    match d.open_write(&n) {
+                        Ok(f)
+                            if expect_id
+                                .is_some_and(|e| localfs::file_id(&f).is_some_and(|i| i != e))
+                                || !localfs::is_plain_own_file(&f) =>
+                        {
+                            drop(f);
+                            fresh(d)?
+                        }
+                        Ok(f) => (f, start),
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => fresh(d)?,
+                        Err(e) => return Err(e),
+                    }
+                } else {
+                    fresh(d)?
+                };
+                let id = localfs::file_id(&f);
+                Ok((f, s, id))
+            })
+            .await
+            .map_err(|e| {
+                if e.to_string() == "is a directory" {
+                    SftpError::Exists {
+                        path: target.display(),
+                    }
+                } else if e.kind() == std::io::ErrorKind::AlreadyExists {
+                    SftpError::Conflict {
+                        path: target.display(),
+                    }
+                } else if e.kind() == std::io::ErrorKind::PermissionDenied {
+                    SftpError::AtomicUnavailable {
+                        path: target.display(),
+                    }
+                } else {
+                    SftpError::local("create", &shown, &e)
+                }
+            })?;
+            let mut f = tokio::fs::File::from_std(file);
+            if start > 0 {
+                f.set_len(start)
+                    .await
+                    .map_err(|e| SftpError::local("truncate", &shown, &e))?;
+                f.seek(SeekFrom::Start(start))
+                    .await
+                    .map_err(|e| SftpError::local("seek", &shown, &e))?;
+            }
+            Ok((Writer::Local { file: f, shown }, start, id))
+        }
+        Dest::Remote(c, p) => {
+            let refused = |e: SftpError| {
+                if e.is_permission_denied() {
+                    SftpError::AtomicUnavailable {
+                        path: target.display(),
+                    }
+                } else {
+                    e
+                }
+            };
+            let resumed = if start > 0 {
+                match c.open_file(p, OpenFlags::WRITE, &Attrs::default()).await {
+                    Ok(f) => Some(f),
+                    Err(e) if e.is_no_such_file() => None,
+                    Err(e) => return Err(refused(e)),
+                }
+            } else {
+                None
+            };
+            let (f, start) = match resumed {
+                Some(f) => (f, start),
+                None => {
+                    let attrs = Attrs {
+                        permissions: Some(0o600),
+                        ..Attrs::default()
+                    };
+                    let f = c
+                        .open_file(
+                            p,
+                            OpenFlags::WRITE
+                                .or(OpenFlags::CREATE)
+                                .or(OpenFlags::TRUNCATE),
+                            &attrs,
+                        )
+                        .await
+                        .map_err(refused)?;
+                    (f, 0)
+                }
+            };
+            Ok((Writer::Remote(f), start, None))
+        }
+    }
+}
+
+async fn close_writer(w: &Writer) {
+    match w {
+        Writer::Local { .. } => {}
+        Writer::Remote(f) => {
+            let _ = f.close().await;
+        }
+    }
+}
+
+async fn close_reader(r: &Reader) {
+    if let Reader::Remote(f) = r {
+        let _ = f.close().await;
+    }
+}
+
+/// The permission bits a downloaded file gets: the source's, minus what the umask takes (or
+/// exactly as sent when asked), and never setuid, setgid or sticky.
+pub(crate) fn local_file_mode(o: &TransferOptions, src_mode: Option<u32>, um: u32) -> u32 {
+    match (o.preserve_permissions, src_mode) {
+        (true, Some(m)) => {
+            let m = m & 0o777;
+            if o.exact_permissions { m } else { m & !um }
+        }
+        _ => 0o666 & !um,
+    }
+}
+
+/// The same for a file sent to a server, whose umask we do not know: group and other write go.
+fn remote_file_mode(o: &TransferOptions, src_mode: Option<u32>) -> u32 {
+    match (o.preserve_permissions, src_mode) {
+        (true, Some(m)) => {
+            let m = m & 0o777;
+            if o.exact_permissions { m } else { m & !0o022 }
+        }
+        _ => 0o644,
+    }
+}
+
+/// A [`Stamp`] as the local file system's own record (for the no-replace checks of a rename).
+fn stamp_meta(s: &Stamp) -> localfs::Meta {
+    let kind = match s.kind {
+        FileType::File => localfs::Kind::File,
+        FileType::Dir => localfs::Kind::Dir,
+        FileType::Symlink => localfs::Kind::Symlink,
+        _ => localfs::Kind::Other,
+    };
+    localfs::Meta {
+        kind,
+        size: s.size.unwrap_or(0),
+        mtime: s.mtime,
+        mode: None,
+        id: s.id,
+        nanos: s.nanos,
+    }
+}
+
+/// What publishing a file needs to know.
+struct Publishing<'a> {
+    run: &'a Run,
+    /// The requested destination (the ledger's key).
+    dst: &'a Dest,
+    /// The file the answer was about: the only one that may be replaced.
+    replace: Option<&'a Stamp>,
+}
+
+/// How a finished file ended up.
+enum Fin {
+    /// Published; the stamp is what the file looks like now.
+    Done(Stamp),
+    /// Something is at the final name that was not decided about; nothing was replaced.
+    Exists,
+}
+
+/// Test hook: runs on the blocking pool right after a local file was published, with its final
+/// name (a test registers one for a name of its own, so tests running together do not see it).
+#[cfg(test)]
+type PublishHook = std::sync::Arc<dyn Fn(&std::ffi::OsStr) + Send + Sync>;
+#[cfg(test)]
+static AFTER_LOCAL_PUBLISH: std::sync::Mutex<Option<PublishHook>> = std::sync::Mutex::new(None);
+
+/// Attributes, flush, publish. The stamp it returns is read back from the open file: a file
+/// system may round what was set, and a server may ignore it.
+async fn finish(
+    p: &Publishing<'_>,
+    writer: Writer,
+    target: &Dest,
+    final_dst: &Dest,
+    src: &Info,
+) -> Result<Fin, SftpError> {
+    let run = p.run;
+    let o = &*run.opts;
+    match writer {
+        Writer::Local { mut file, shown } => {
+            file.flush()
+                .await
+                .map_err(|e| SftpError::local("write", &shown, &e))?;
+            let std_file = file.into_std().await;
+            let mode = local_file_mode(o, src.mode, run.umask);
+            let mtime = if o.preserve_mtime { src.mtime } else { None };
+            let (fsync, lenient) = (o.fsync, o.lenient_attributes);
+            let (Dest::Local { dir, name: tname }, Dest::Local { name: fname, .. }) =
+                (target, final_dst)
+            else {
+                return Err(SftpError::Internal(
+                    "local writer without a local destination".into(),
+                ));
+            };
+            let (tname, fname) = (tname.clone(), fname.clone());
+            let replace = p.replace.map(stamp_meta);
+            // The publishing rename runs on the blocking pool and finishes even if this future is dropped (a
+            // cancel): the ledger is told what the file will look like under its final name before it happens.
+            let (temps, key) = (run.temps.clone(), p.dst.clone());
+            let r = localfs::on_dir(dir, move |d| {
+                // Attributes go on the open file, before the name is published: nothing here
+                // resolves a path, so a swapped name cannot redirect them.
+                let mut soft: Option<(&'static str, std::io::Error)> = None;
+                if let Some(m) = mtime {
+                    let t = std::time::UNIX_EPOCH + Duration::from_secs(u64::from(m));
+                    if let Err(e) = std_file.set_modified(t) {
+                        soft = Some(("set mtime", e));
+                    }
+                }
+                if let Err(e) = localfs::set_file_mode(&std_file, mode) {
+                    soft.get_or_insert(("set permissions", e));
+                }
+                if let (Some((what, e)), false) = (&soft, lenient) {
+                    return Err(std::io::Error::new(e.kind(), format!("{what}: {e}")));
+                }
+                if fsync {
+                    std_file.sync_all()?;
+                }
+                let seen = std_file.metadata().ok().map(|m| localfs::meta_from_std(&m));
+                drop(std_file);
+                if let Some(m) = &seen {
+                    temps.set_publishing(
+                        &key,
+                        Some(Stamp {
+                            kind: FileType::File,
+                            size: Some(m.size),
+                            mtime: m.mtime,
+                            id: m.id,
+                            nanos: m.nanos,
+                        }),
+                    );
+                }
+                let published = d.publish(&tname, &fname, replace.as_ref())?;
+                #[cfg(test)]
+                {
+                    let hook = AFTER_LOCAL_PUBLISH.lock().unwrap().clone();
+                    if let Some(h) = hook {
+                        h(&fname);
+                    }
+                }
+                if fsync && published == localfs::Publish::Done {
+                    d.sync()?;
+                }
+                Ok((seen, published))
+            })
+            .await;
+            match r.map_err(|e| SftpError::local("finish", &shown, &e))? {
+                (_, localfs::Publish::Exists(_)) => {
+                    run.temps.set_publishing(p.dst, None);
+                    Ok(Fin::Exists)
+                }
+                (seen, localfs::Publish::Done) => Ok(Fin::Done(match seen {
+                    Some(m) => Stamp {
+                        kind: FileType::File,
+                        size: Some(m.size),
+                        mtime: m.mtime,
+                        id: m.id,
+                        nanos: m.nanos,
+                    },
+                    // Could not read it back: a stamp that matches nothing, so it is looked at again.
+                    None => Stamp {
+                        kind: FileType::File,
+                        size: None,
+                        mtime: None,
+                        id: None,
+                        nanos: None,
+                    },
+                })),
+            }
+        }
+        Writer::Remote(f) => {
+            let attrs = Attrs {
+                permissions: Some(remote_file_mode(o, src.mode)),
+                atime: if o.preserve_mtime { src.mtime } else { None },
+                mtime: if o.preserve_mtime { src.mtime } else { None },
+                ..Attrs::default()
+            };
+            if let Err(e) = f.set_attrs(&attrs).await
+                && !o.lenient_attributes
+            {
+                // Some servers refuse fsetstat on a handle: try the path of the file we own.
+                let (Dest::Remote(c, tp), true) =
+                    (target, e.status_code() == Some(StatusCode::OP_UNSUPPORTED))
+                else {
+                    let _ = f.close().await;
+                    return Err(e);
+                };
+                if let Err(e2) = c.set_attrs(tp, &attrs).await {
+                    let _ = f.close().await;
+                    return Err(e2);
+                }
+            }
+            if o.fsync {
+                match f.fsync().await {
+                    Ok(()) | Err(SftpError::Unsupported { .. }) => {}
+                    Err(e) => {
+                        let _ = f.close().await;
+                        return Err(e);
+                    }
+                }
+            }
+            // What the server says the file is, after everything was set: the next attempt
+            // compares the destination with this, not with what we asked for.
+            let stamp = match f.fstat().await {
+                Ok(a) => {
+                    let mut i = Info::from_attrs(&a);
+                    i.kind = FileType::File;
+                    Stamp::of(&i)
+                }
+                Err(e) => {
+                    let _ = f.close().await;
+                    return Err(e);
+                }
+            };
+            f.close().await?;
+            if let (Dest::Remote(c, tp), Dest::Remote(_, fp)) = (target, final_dst) {
+                run.temps.set_publishing(p.dst, Some(stamp.clone()));
+                if !remote_publish(p, c, tp, fp).await? {
+                    run.temps.set_publishing(p.dst, None);
+                    return Ok(Fin::Exists);
+                }
+            }
+            Ok(Fin::Done(stamp))
+        }
+    }
+}
+
+/// Publish the remote temporary file `tp` as `fp`. `Ok(false)`: something is at `fp` that was not
+/// decided about (nothing was changed). Without `p.replace` nothing at `fp` is ever replaced
+/// (a plain `SSH_FXP_RENAME` fails when the target exists); with it only the file it describes is,
+/// by `posix-rename`. A server without it cannot replace a file atomically (the only way left is to remove
+/// the file first, or move it aside and hope the connection survives), so that is refused with
+/// [`SftpError::ReplaceUnavailable`] (a transfer notices before it writes: see `transfer_pass`).
+async fn remote_publish(
+    p: &Publishing<'_>,
+    c: &SftpClient,
+    tp: &RemotePath,
+    fp: &RemotePath,
+) -> Result<bool, SftpError> {
+    let plain = async {
+        match c.rename(tp.clone(), fp.clone(), false).await {
+            Ok(()) => Ok(true),
+            Err(SftpError::Exists { .. }) => Ok(false),
+            Err(e) => Err(e),
+        }
+    };
+    let Some(st) = p.replace else {
+        return plain.await;
+    };
+    match c.try_lstat(fp).await?.map(|a| Info::from_attrs(&a)) {
+        None => return plain.await,
+        Some(i) if !st.matches(&i) || i.kind != FileType::File => return Ok(false),
+        Some(_) => {}
+    }
+    drop(plain);
+    if c.extensions().posix_rename {
+        c.rename(tp.clone(), fp.clone(), true).await?;
+        return Ok(true);
+    }
+    Err(SftpError::ReplaceUnavailable {
+        path: Dest::Remote(c.clone(), fp.clone()).display(),
+    })
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    fn run_for_tests() -> Run {
+        Run {
+            opts: Arc::new(TransferOptions {
+                name_rules: LocalNameRules::UNIX,
+                ..TransferOptions::default()
+            }),
+            ctl: ControlToken::new(),
+            tracker: Arc::new(Tracker::new(Duration::from_secs(1), Box::new(|_| {}))),
+            ask: Arc::new(tokio::sync::Mutex::new(())),
+            temps: TempFiles::new(),
+            umask: 0o022,
+            files: None,
+            fctl: FileControl::new(),
+        }
+    }
+
+    /// Finding 16: the walk saw a regular file; by the time it is opened a link stands there.
+    #[tokio::test]
+    async fn a_source_that_became_a_link_is_refused_unless_following_is_allowed() {
+        let d = tempfile::tempdir().unwrap();
+        let secret = d.path().join("secret");
+        std::fs::write(&secret, b"TOP SECRET").unwrap();
+        let link = d.path().join("swapped");
+        std::os::unix::fs::symlink(&secret, &link).unwrap();
+        let info = Info {
+            kind: FileType::File,
+            size: Some(10),
+            mtime: None,
+            mode: Some(0o644),
+            id: None,
+            nanos: None,
+        };
+        let run = run_for_tests();
+        let out = d.path().join("out");
+        let dst = Dest::for_place(&Place::Local(out.clone()), true, &Arc::default())
+            .await
+            .unwrap();
+        let r = transfer_file(&run, &Place::Local(link.clone()), &dst, &info, None, false).await;
+        assert!(matches!(r, Err(SftpError::Local { .. })), "{r:?}");
+        assert!(!out.exists(), "the secret was copied");
+        let r = transfer_file(&run, &Place::Local(link), &dst, &info, None, true)
+            .await
+            .unwrap();
+        assert!(matches!(r, FileOutcome::Completed { .. }), "{r:?}");
+        assert_eq!(std::fs::read(&out).unwrap(), b"TOP SECRET");
+    }
+
+    /// A cancel lands after the local publishing rename ran and before the ledger was told the file
+    /// is finished (the run is dropped at the end of the grace period while the rename's blocking
+    /// job is still going). The ledger was told what the file would look like before the rename,
+    /// so the clean-up that follows records it as finished: continuing the transfer copies nothing
+    /// again. Before, the entry was dropped (its temporary file is gone) and "keep both" copied
+    /// the file a second time under the next free name.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_cancel_after_the_local_publish_does_not_lead_to_a_second_copy() {
+        use super::super::engine::{TransferHooks, TransferResult, run_transfer_with};
+        let d = tempfile::tempdir().unwrap();
+        let (src, dst) = (d.path().join("src"), d.path().join("hookme-publish"));
+        std::fs::write(&src, vec![7u8; 5000]).unwrap();
+        std::fs::write(&dst, b"USER").unwrap();
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let tx = std::sync::Mutex::new(tx);
+        *AFTER_LOCAL_PUBLISH.lock().unwrap() = Some(Arc::new(move |n: &std::ffi::OsStr| {
+            if n == "hookme-publish (1)" {
+                let _ = tx.lock().unwrap().send(());
+                std::thread::sleep(Duration::from_millis(900));
+            }
+        }));
+        let opts = || TransferOptions {
+            conflict: ConflictPolicy::Rename,
+            name_rules: LocalNameRules::UNIX,
+            ..TransferOptions::default()
+        };
+        let temps = TempFiles::new();
+        let ctl = ControlToken::new();
+        let first = tokio::spawn({
+            let (s, t, c) = (src.clone(), dst.clone(), ctl.clone());
+            let h = TransferHooks {
+                temps: temps.clone(),
+                ..TransferHooks::default()
+            };
+            async move { run_transfer_with(&Place::Local(s), &Place::Local(t), opts(), c, h).await }
+        });
+        tokio::task::spawn_blocking(move || rx.recv_timeout(Duration::from_secs(10)))
+            .await
+            .unwrap()
+            .expect("the local publish never ran");
+        ctl.cancel();
+        let r = first.await.unwrap().unwrap();
+        assert!(
+            matches!(r, TransferResult::File(FileOutcome::Cancelled)),
+            "{r:?}"
+        );
+        let cr = temps.remove_all(Duration::from_secs(10)).await;
+        assert_eq!(cr.failed, 0, "{cr:?}");
+        *AFTER_LOCAL_PUBLISH.lock().unwrap() = None;
+        let r = run_transfer_with(
+            &Place::Local(src),
+            &Place::Local(dst.clone()),
+            opts(),
+            ControlToken::new(),
+            TransferHooks {
+                temps: temps.clone(),
+                ..TransferHooks::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(
+                r,
+                TransferResult::File(FileOutcome::Skipped(SkipReason::FinishedEarlier))
+            ),
+            "{r:?}"
+        );
+        let mut names: Vec<String> = std::fs::read_dir(d.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["hookme-publish", "hookme-publish (1)", "src"]);
+        assert_eq!(std::fs::read(&dst).unwrap(), b"USER");
+    }
+}

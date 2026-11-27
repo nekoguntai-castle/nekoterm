@@ -1,0 +1,281 @@
+//! Structured SFTP errors. Anything the server wrote (status messages, names) is held as
+//! [`Untrusted`] text; messages built here never contain secrets.
+
+use super::wire::StatusCode;
+use crate::ssh::{SshError, Untrusted};
+use std::fmt;
+
+/// Maximum characters of server text kept in an error.
+const MAX_ERR_TEXT: usize = 200;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SftpError {
+    /// The server answered an operation with a failure status.
+    Status {
+        op: &'static str,
+        code: StatusCode,
+        message: Untrusted,
+        path: Option<Untrusted>,
+    },
+    /// An operation needs a protocol extension the server does not offer.
+    Unsupported { what: &'static str },
+    /// The server broke the protocol (bad lengths, wrong reply, unsolicited id, ...). The text is ours.
+    Protocol(String),
+    /// The server stopped answering.
+    Timeout { op: &'static str },
+    /// The SFTP session or the SSH connection under it is gone.
+    ConnectionLost(String),
+    /// Opening the SFTP subsystem failed at the SSH layer.
+    Ssh(SshError),
+    /// A local file system operation failed.
+    Local {
+        op: &'static str,
+        path: String,
+        message: String,
+        transient: bool,
+    },
+    /// A name from the server (or a local name for the server) was refused.
+    InvalidName {
+        name: Untrusted,
+        reason: &'static str,
+    },
+    /// A hard limit was exceeded (entries in a directory, depth, unknown-size file, ...).
+    Limit(&'static str),
+    /// The target exists and the operation does not replace it.
+    Exists { path: Untrusted },
+    /// The conflict policy said no, or the user refused.
+    Conflict { path: Untrusted },
+    /// The server (or the directory) does not let a temporary file be created beside `path`.
+    /// Every file is written to a hidden temporary name and renamed into place, never in place, so
+    /// the file was not written and nothing at `path` was touched.
+    AtomicUnavailable { path: Untrusted },
+    /// The server has no `posix-rename@openssh.com`, so it cannot replace the existing file at `path`
+    /// atomically; the only ways left are removing it first or moving it aside, and either can lose it when
+    /// the connection drops. The file was not written and the existing file is untouched. Skipping it, or
+    /// keeping both (`Rename`), works on such a server.
+    ReplaceUnavailable { path: Untrusted },
+    /// The server's idea of a file size differs from what it delivered.
+    SizeMismatch {
+        path: Untrusted,
+        expected: u64,
+        actual: u64,
+    },
+    /// The operation was cancelled.
+    Cancelled,
+    /// The session was closed on purpose (`SftpClient::close`, or the last clone was dropped)
+    /// while a request was outstanding. Not a failure of the server or the network.
+    SessionClosed,
+    /// A bug or a panic inside a callback (conflict resolver, client provider) or the engine,
+    /// caught so that the transfer ends with an error instead of hanging. The text is ours.
+    Internal(String),
+    /// A tree transfer finished but some items failed.
+    Partial {
+        failed: usize,
+        first: Box<SftpError>,
+    },
+}
+
+impl SftpError {
+    pub(crate) fn status(
+        op: &'static str,
+        code: StatusCode,
+        message: &[u8],
+        path: Option<&[u8]>,
+    ) -> SftpError {
+        SftpError::Status {
+            op,
+            code,
+            message: Untrusted::line(&String::from_utf8_lossy(message), MAX_ERR_TEXT),
+            path: path.map(display_bytes),
+        }
+    }
+
+    pub(crate) fn local(op: &'static str, path: &std::path::Path, e: &std::io::Error) -> SftpError {
+        use std::io::ErrorKind as K;
+        let transient = matches!(e.kind(), K::Interrupted | K::TimedOut | K::WouldBlock);
+        SftpError::Local {
+            op,
+            path: path.display().to_string(),
+            message: e.to_string(),
+            transient,
+        }
+    }
+
+    /// The session is over for everybody (cancelled or closed): per-file bookkeeping is pointless.
+    pub fn ends_session(&self) -> bool {
+        matches!(self, SftpError::Cancelled | SftpError::SessionClosed)
+    }
+
+    /// The connection under the session is gone (or stopped answering): every other request of
+    /// the session will fail the same way, so a tree stops instead of listing a failure per file
+    /// and the queue can retry it on a new session.
+    pub fn lost_session(&self) -> bool {
+        match self {
+            SftpError::ConnectionLost(_) | SftpError::Timeout { .. } => true,
+            SftpError::Ssh(e) => matches!(
+                e,
+                SshError::ConnectionLost(_)
+                    | SshError::Timeout { .. }
+                    | SshError::HostUnreachable { .. }
+            ),
+            _ => false,
+        }
+    }
+
+    /// The server's status code, when the error is a server refusal.
+    pub fn status_code(&self) -> Option<StatusCode> {
+        match self {
+            SftpError::Status { code, .. } => Some(*code),
+            _ => None,
+        }
+    }
+
+    pub fn is_no_such_file(&self) -> bool {
+        self.status_code() == Some(StatusCode::NO_SUCH_FILE)
+    }
+
+    /// The server (or the local file system) refused for want of permission. A refused temporary
+    /// name ([`SftpError::AtomicUnavailable`]) is one: it only arises from such a refusal.
+    pub fn is_permission_denied(&self) -> bool {
+        matches!(self, SftpError::AtomicUnavailable { .. })
+            || self.status_code() == Some(StatusCode::PERMISSION_DENIED)
+    }
+
+    /// Worth retrying later: the connection dropped, the server stalled, or a local call was
+    /// interrupted. A refusal by the server (no such file, permission, quota) is not.
+    pub fn is_transient(&self) -> bool {
+        match self {
+            SftpError::ConnectionLost(_) | SftpError::Timeout { .. } => true,
+            SftpError::Ssh(e) => matches!(
+                e,
+                SshError::ConnectionLost(_)
+                    | SshError::Timeout { .. }
+                    | SshError::HostUnreachable { .. }
+            ),
+            SftpError::Status { code, .. } => {
+                *code == StatusCode::NO_CONNECTION || *code == StatusCode::CONNECTION_LOST
+            }
+            SftpError::Local { transient, .. } => *transient,
+            _ => false,
+        }
+    }
+}
+
+/// Raw bytes from the server as display-safe text.
+pub(crate) fn display_bytes(b: &[u8]) -> Untrusted {
+    Untrusted::line(&String::from_utf8_lossy(b), MAX_ERR_TEXT)
+}
+
+impl fmt::Display for SftpError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            SftpError::Status {
+                op,
+                code,
+                message,
+                path,
+            } => {
+                write!(f, "{op}")?;
+                if let Some(p) = path {
+                    write!(f, " (server says path: {p})")?;
+                }
+                write!(f, ": {} (status {})", code.name(), code.0)?;
+                if !message.is_empty() {
+                    write!(f, "; server says: {message}")?;
+                }
+                Ok(())
+            }
+            SftpError::Unsupported { what } => write!(f, "the server does not support {what}"),
+            SftpError::Protocol(m) => write!(f, "SFTP protocol error: {m}"),
+            SftpError::Timeout { op } => write!(f, "the server stopped answering ({op})"),
+            SftpError::ConnectionLost(m) => write!(f, "SFTP connection lost: {m}"),
+            SftpError::Ssh(e) => write!(f, "{e}"),
+            SftpError::Local {
+                op, path, message, ..
+            } => write!(f, "local {op} {path}: {message}"),
+            SftpError::InvalidName { name, reason } => {
+                write!(f, "refused name (server says: {name}): {reason}")
+            }
+            SftpError::Limit(w) => write!(f, "limit exceeded: {w}"),
+            SftpError::Exists { path } => write!(f, "already exists: {path}"),
+            SftpError::Conflict { path } => write!(f, "not replaced: {path}"),
+            SftpError::AtomicUnavailable { path } => write!(
+                f,
+                "cannot write {path}: the directory or server does not let a temporary file be created beside it (files are never written in place, so nothing was changed)"
+            ),
+            SftpError::ReplaceUnavailable { path } => write!(
+                f,
+                "cannot replace {path}: the server has no atomic replace (posix-rename), and removing the file first could lose it; nothing was changed (skip it or keep both instead)"
+            ),
+            SftpError::SizeMismatch {
+                path,
+                expected,
+                actual,
+            } => {
+                write!(
+                    f,
+                    "size of {path} is not what the server said ({expected} bytes announced, {actual} seen)"
+                )
+            }
+            SftpError::Cancelled => write!(f, "cancelled"),
+            SftpError::SessionClosed => write!(f, "the SFTP session was closed"),
+            SftpError::Internal(m) => write!(f, "internal error: {m}"),
+            SftpError::Partial { failed, first } => {
+                write!(f, "{failed} item(s) failed; first: {first}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for SftpError {}
+
+impl From<SshError> for SftpError {
+    fn from(e: SshError) -> Self {
+        SftpError::Ssh(e)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn server_text_is_sanitised_in_display() {
+        let e = SftpError::status(
+            "open",
+            StatusCode::FAILURE,
+            b"Password:\n\x1b[31m\xe2\x80\xaeevil",
+            Some(b"/a\x07b"),
+        );
+        let s = e.to_string();
+        assert!(
+            !s.contains('\n')
+                && !s.contains('\x1b')
+                && !s.contains('\u{202e}')
+                && !s.contains('\x07'),
+            "{s}"
+        );
+        assert!(s.contains("server says"));
+    }
+
+    #[test]
+    fn transient_classification() {
+        assert!(SftpError::Timeout { op: "read" }.is_transient());
+        assert!(SftpError::ConnectionLost("x".into()).is_transient());
+        assert!(
+            !SftpError::status("open", StatusCode::PERMISSION_DENIED, b"", None).is_transient()
+        );
+        assert!(!SftpError::status("write", StatusCode::FAILURE, b"quota", None).is_transient());
+        assert!(SftpError::status("read", StatusCode::CONNECTION_LOST, b"", None).is_transient());
+        assert!(!SftpError::Cancelled.is_transient());
+    }
+
+    #[test]
+    fn a_refused_temporary_name_is_a_permission_refusal() {
+        let e = SftpError::AtomicUnavailable {
+            path: Untrusted::line("/srv/x", 100),
+        };
+        assert!(e.is_permission_denied() && !e.is_transient());
+        assert!(!SftpError::Cancelled.is_permission_denied());
+    }
+}

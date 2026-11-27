@@ -369,14 +369,22 @@ pub fn cmd_exe_raw_args(line: &str) -> Result<String, String> {
 }
 
 /// Held for the life of a ProxyCommand transport: on Windows a job object that kills the
-/// whole process tree when dropped, on Unix nothing (the child is killed on drop).
+/// whole process tree when dropped, on Unix the process group is signalled (see `unix.rs`).
 #[cfg(feature = "ssh")]
-pub(crate) use os::ChildGuard;
+pub(crate) use os::{ChildGuard, ChildWaiter};
 
 /// Put a freshly spawned ProxyCommand child under the platform's tree-kill guard.
 #[cfg(feature = "ssh")]
-pub(crate) fn guard_child(child: &tokio::process::Child) -> Result<ChildGuard, String> {
+pub(crate) fn guard_child(
+    child: &tokio::process::Child,
+) -> Result<(ChildGuard, ChildWaiter), String> {
     os::guard_child(child)
+}
+
+/// Done with the tokio `Child` after its exit was observed through the `ChildWaiter`.
+#[cfg(feature = "ssh")]
+pub(crate) fn release_child(child: tokio::process::Child) {
+    os::release_child(child)
 }
 
 /// A command that runs `line` through the platform shell: `sh -c line` on Unix,

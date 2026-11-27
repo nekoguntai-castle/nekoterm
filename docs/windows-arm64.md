@@ -17,6 +17,7 @@ changed or confirmed them, the result section says so.
 | Exit-code mapping | `State::from_windows_exit_code` in `pty/mod.rs` | unit-tested |
 | Shell discovery (pwsh 7, Windows PowerShell, cmd, WSL, Git Bash) | `crates/nekoterm-core/src/shell/` | pure rules unit-tested on Linux (UTF-16 `wsl.exe -l -q` decoding, candidate paths, relative `PATH` entries skipped, the bounded process capture); the I/O half (`shell/windows.rs`) compiles, UNTESTED |
 | Home / `.ssh` / user / default paths / tilde / agent endpoint / ProxyCommand shell | `crates/nekoterm-core/src/platform/` | pure parts unit-tested on Linux; `platform/windows.rs` compiles, UNTESTED |
+| SFTP local side (private file creation, no-follow opens, mtime, symlink creation, name bytes) | `crates/nekoterm-core/src/ssh/sftp/localfs/windows.rs` | compiles, UNTESTED. The name rules (reserved device names, trailing dots and spaces, forbidden characters, case collisions) are pure functions in `sftp/path.rs`, unit-tested on Linux against `LocalNameRules::WINDOWS`; what is NOT known is how a real NTFS behaves with them (8.3 short names, junctions, `\\?\` paths, symlinks need the privilege or Developer Mode, and `File::set_modified` on a just-written file). The permission bits are a no-op there by design |
 | Job object helper | `crates/nekoterm-core/src/winjob.rs` | compiles, UNTESTED; shared by the PTY and the ProxyCommand child |
 | SSH on Windows | `crates/nekoterm-core/src/ssh/` | russh with the `ring` backend (all platforms); agent over the OpenSSH named pipe or Pageant compiles, UNTESTED; known_hosts locking uses `File::try_lock` (LockFileEx), UNTESTED |
 | Application manifest | `crates/nekoterm/build.rs`, `crates/nekoterm/windows/nekoterm.manifest`, `windows/manifest_res.rs` | embedded in both cross-built MSVC executables (verified by reading the PE resource table, not by running); the `.res` byte layout has a Linux unit test; GNU targets embed nothing and the build warns |
@@ -271,6 +272,91 @@ reports 1x1 on the sideloaded console.
 * **Process creation outside our code** (a library that spawns while a pseudoconsole is being created) is not
   serialised by `platform::spawn_lock`; see item 10 above.
 
+## SFTP local file system: what will break first
+
+`crates/nekoterm-core/src/ssh/sftp/localfs/windows.rs` (and the Windows arms of the transfer
+code) compile in the cross check and have **never run on Windows**. Everything below is
+reasoned from the platform's documented behaviour, not observed. In the order it is most
+likely to bite:
+
+1. **Rename over a fresh temporary file fails with `ERROR_ACCESS_DENIED` (or a sharing
+   violation)** when an antivirus scanner, the search indexer or a cloud-sync client has the
+   file open, which happens within milliseconds of a download completing. The fix is a retry
+   with backoff (a few hundred milliseconds in total) and classifying those two errors as
+   transient, so the queue retries instead of failing the file.
+2. **`remove_file` fails on read-only files** (`ERROR_ACCESS_DENIED`), while Unix ignores the
+   mode on unlink. Clear the read-only attribute first. This hits replacing a downloaded
+   read-only file, and removing a partial file we created with a read-only mode.
+3. **8.3 short names.** `REPORT~1.TXT` may be an alias of `Report Final.txt` on volumes with
+   short-name generation. A hostile or unlucky server name of that shape can overwrite another
+   file. The name rules for Windows destinations need a `~digit` rule.
+4. **Reparse points are not refused by `create_new`.** `refuse_symlink` is a
+   `symlink_metadata` check followed by an open: racy, and junctions and mount points are
+   not symlinks to `std`. A reliable check opens with `FILE_FLAG_OPEN_REPARSE_POINT` and
+   inspects the handle, or opens relative to a directory handle so no component can be
+   swapped.
+5. **`symlink_file` is used for every link,** but a link to a directory needs `symlink_dir`
+   (decide by the target's type, which may not exist yet), and creating either needs the
+   `SeCreateSymbolicLinkPrivilege` or Developer Mode. Failure is already reported as a
+   skipped link, not as a failed transfer.
+6. **`name_bytes` is lossy:** `to_string_lossy` replaces unpaired UTF-16 surrogates, so two
+   different local names can map to the same bytes sent to a server, and a name received from
+   a server that is not valid UTF-8 becomes `_` characters. Use `encode_wide` and a
+   reversible mapping (WTF-8) when a round trip matters.
+7. **Modification times and modes.** File times have 100 ns resolution and a different epoch;
+   SFTP v3 has 1 s and 32 bits, so a downloaded file never "matches" its source's mtime
+   exactly after a resume check on a different volume type. Permission bits do not exist
+   (`mode_of` returns `None`); read-only is the only bit that maps.
+8. **Case-insensitivity and Unicode normalisation.** NTFS is case-insensitive but
+   case-preserving with its own upcase table; the name-collision folding in `path.rs` is an
+   approximation of it. NTFS does not normalise (NFC and NFD names are different files);
+   macOS APFS does not either but treats them as equal on lookup.
+
+**Direction for the seam.** On Unix, destination operations go through directory file
+descriptors (`openat`, `mkdirat`, `renameat`, `unlinkat`) so no path component below the
+destination root can be a symlink swapped in meanwhile. The Windows analogue is opening
+relative to a directory handle with `NtCreateFile` (`RootDirectory` set,
+`OBJ_DONT_REPARSE`/`FILE_OPEN_REPARSE_POINT`) and `NtSetInformationFile` with
+`FileRenameInformation` carrying the root handle. Until that exists, the Windows backend
+does path-based operations with the checks above, and a local attacker who can write into the
+destination can win the races.
+
+What `localfs/windows.rs` does today, so the first run knows what is a stand-in: `Dir` is a
+path plus names checked to be single components (`\`, `:`, NUL refused); `open_child`,
+`open_read` and `open_write` check `symlink_metadata` first (racy); `rename` and
+`remove_file` retry on `ERROR_ACCESS_DENIED` with backoff (15 ms doubling, six tries) and
+`remove_file` clears the read-only attribute once (items 1 and 2 above, untested); `sync` of a
+directory, `set_mode` and `umask` are no-ops; `symlink` is `symlink_file` only (item 5).
+The 8.3 `~digit` rule and the NFC/upper-lower folding are pure functions and are tested on Linux.
+
+Added by the third SFTP review (UNTESTED on Windows, compile-checked only):
+* Publishing a finished temporary file (`Dir::publish`) is "look at the destination, then rename" on
+  Windows: `std::fs::rename` replaces an existing file, so there is no no-replace rename and no
+  swap-and-check as on Linux (`renameat2`); a file created in the instant between the look and the
+  rename is replaced. The handle-based replacement (`NtSetInformationFile` with
+  `FileRenameInformationEx` and no `FILE_RENAME_REPLACE_IF_EXISTS`) is the way to close it.
+* Local files have no device and inode here, so a `Stamp` (what a finished or kept file looked like) is
+  size and modification time (100 ns on NTFS), and ownership of an in-place partial file is the size
+  window and the tail check only. Closing that needs the file index from `GetFileInformationByHandle`.
+* The case probe (`Dir::probe_case_insensitive`) runs on any OS; on Windows the rules are
+  case-insensitive already.
+* The ProxyCommand child is owned by one waiter (`platform::guard_child`, `ChildWaiter`); the Windows side
+  just waits on and kills the tokio `Child` (no process group): a proxy's own children are not killed.
+
+Added by the second SFTP review (all UNTESTED on Windows, compile-checked only):
+* A local *source* tree is now walked through `Dir` too (`Dir::list`, `Place::LocalIn`): on Unix by
+  directory descriptor (`fdopendir` on a duplicate, `fstatat` per entry), on Windows by `std::fs::read_dir`
+  of the directory's path plus `symlink_metadata` per name, i.e. as racy as the destination side above.
+* A resumed temporary file is checked with `is_plain_own_file`: on Unix a regular file with one link owned by
+  the current user (so a hard link planted at the predictable temporary name is unlinked, not written
+  through); on Windows only "regular file" (no link count or owner is read yet).
+* A finished local file's modification time is read back from the open handle after `set_modified` and
+  that value is what the ledger compares later (NTFS keeps 100 ns, FAT 2 s: the file system rounds, the
+  ledger records what it kept). Remote destinations record the size only.
+* ProxyCommand: on Unix the proxy runs in its own process group that is signalled when the transport is
+  dropped (`platform/unix.rs` `ChildGuard`). The Windows job object (`winjob.rs`) already did that job
+  and is unchanged.
+
 ## russh crypto backend
 
 `nekoterm-core` selects russh with `default-features = false, features = ["flate2", "rsa", "ring", "dsa", "des"]`
@@ -288,6 +374,7 @@ Shared interfaces (`State`, `Event`, `SpawnOptions`, `Session`'s method set, `Sh
 * `crates/nekoterm-core/src/winjob.rs`
 * `crates/nekoterm-core/src/shell/windows.rs`
 * `crates/nekoterm-core/src/platform/windows.rs`
+* `crates/nekoterm-core/src/ssh/sftp/localfs/windows.rs`
 * `crates/nekoterm/build.rs`, `crates/nekoterm/windows/nekoterm.manifest`, `crates/nekoterm/windows/manifest_res.rs`
 * the `cfg(windows)` arms in `crates/nekoterm-core/src/ssh/auth.rs` (agent) and
   `crates/nekoterm/src/stats.rs` (`GetProcessTimes`)

@@ -13,6 +13,7 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 
 pub mod hostile;
+pub mod scripted_sftp;
 
 pub struct Fx {
     pub dir: PathBuf,
