@@ -186,7 +186,8 @@ key Escape 1.0
 $XI click $((WX+60)) $((WY+216)) 3; sleep 0.6
 $XI click $((WX+97)) $((WY+433)); sleep 1.0
 shot 37-delete-confirmation
-key Return 1.8
+# A dangerous dialog starts on Cancel: Tab to the button, then Enter.
+key Tab 0.3; key Return 1.8
 shot 38-after-delete
 # --- a hostile export: the Fixture bookmark moved to another host, now running a proxy command and
 # typing input, with a plaintext password smuggled into the session. Overwrite re-uses its id.
@@ -236,7 +237,7 @@ check "the passphrase field appeared once the file was chosen (before any previe
 key Escape 1.0
 
 # --- close every tab (each live session asks for confirmation) and check the exit status
-for _ in 1 2 3; do key ctrl+shift+w 0.8; key Return 0.8; done
+for _ in 1 2 3; do key ctrl+shift+w 1.0; key Tab 0.3; key Return 0.8; done
 sleep 1.5
 if kill -0 $APP 2>/dev/null; then echo "FAIL: app still running after closing all tabs"; FAIL=1; stop_app; else wait $APP; check "app exited with status 0" "[ $? -eq 0 ]"; fi
 kill $POKER 2>/dev/null
@@ -257,7 +258,7 @@ shot 47-quit-asks-while-a-shell-runs
 check "Ctrl+Shift+Q asked instead of quitting at once" alive
 key Escape 0.8
 check "cancelling the quit kept the app" alive
-key ctrl+shift+q 1.0; key Return 2.5
+key ctrl+shift+q 1.0; key Tab 0.3; key Return 2.5
 if kill -0 $APP 2>/dev/null; then echo "FAIL: Ctrl+Shift+Q then Enter did not quit"; FAIL=1; stop_app; else wait $APP; check "Ctrl+Shift+Q then Enter quit the app with status 0" "[ $? -eq 0 ]"; fi
 kill $POKER 2>/dev/null
 bash "$ROOT/crates/nekoterm-core/tests/fixture/fixture.sh" stop >/dev/null 2>&1

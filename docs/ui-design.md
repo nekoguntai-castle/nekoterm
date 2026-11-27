@@ -180,6 +180,8 @@ Anything in the action registry, with arguments:
 - Session: reconnect, disconnect, open SFTP for this host, port forwards.
 - Appearance: toggle opacity/backdrop, cycle theme.
 
+Marking actions `external`: any action that sends text to a session, runs a snippet, opens a URL or starts anything (a program, a connection) must be marked `external` in the `KINDS` table of `actions.rs`. A binding for an external action asks once on this machine before its first run, showing everything that will run (proxy command, typed input, environment, program and arguments, jump hosts with their proxies, forwards); the confirmation is bound to an HMAC-SHA-256 fingerprint of the resolved connection, including jump-host bookmarks, keyed by a machine-local key file (`binding-trust.key` in the data directory, owner-only, never exported). The test `every_action_kind_has_an_explicit_external_decision` fails until a new action kind is classified. Dangerous confirmation dialogs start on Cancel, ignore keys for 500 ms after they appear, and are confirmed only by Tab to the button then Enter or Space.
+
 Not allowed: running a local program directly from a button (that is what a local-shell tab is for), and storing secrets in a button. "Send text" buttons that came from an imported file show their text and ask once before first use, since an imported button could type a destructive command.
 
 ### Customising

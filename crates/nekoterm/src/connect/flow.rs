@@ -7,6 +7,7 @@ use super::{
     ConnectPlan, PlanDefaults, PlanError, SavedSecrets, load_saved_secrets, plan_from_bookmark,
 };
 use crate::app::Services;
+use crate::binding_trust::{self, Trust};
 use nekoterm_core::SpawnSpec;
 use nekoterm_store::model::{LocalSession, Session};
 use nekoterm_store::secrets::{BackendKind, BackendState};
@@ -22,9 +23,12 @@ pub enum Prepared {
         plan: Box<ConnectPlan>,
         saved: SavedSecrets,
         notes: Vec<String>,
+        /// What was fingerprinted (and, for a confirmation, shown) for this very connection.
+        trust: Box<Trust>,
     },
     Local {
         bookmark: Box<Bookmark>,
+        trust: Box<Trust>,
     },
     /// A telnet or serial bookmark (`streams::plan`).
     Stream(Box<crate::streams::StreamPlan>),
@@ -33,6 +37,17 @@ pub enum Prepared {
         bookmark_title: String,
     },
     Failed(String),
+}
+
+impl Prepared {
+    /// What was fingerprinted for this connection (`None` when nothing was prepared).
+    pub fn trust(&self) -> Option<&Trust> {
+        match self {
+            Prepared::Ssh { trust, .. } | Prepared::Local { trust, .. } => Some(trust),
+            Prepared::Stream(plan) => plan.trust.as_deref(),
+            Prepared::NeedsUnlock { .. } | Prepared::Failed(_) => None,
+        }
+    }
 }
 
 /// Pure part of the secret check: do any of `owners` have a stored secret?
@@ -45,7 +60,17 @@ pub fn has_stored_secret(keys: &[nekoterm_store::SecretKey], owners: &[&str]) ->
 /// resolved: saved secrets are checked against `HopRef::dest` (not a second lookup), and the
 /// save offer after login carries `ConnectPlan::target_destination`, so a config edit while
 /// this runs cannot make a secret be used or saved for a host the connection does not go to.
-pub fn prepare(services: &Services, bookmark_id: &str, defaults: &PlanDefaults) -> Prepared {
+///
+/// The bookmark and every bookmark it reaches through jump hosts are read once
+/// ([`binding_trust::resolve`]); the connection is planned from that same snapshot and the
+/// `Trust` it carries is its fingerprint. With `expect` (the fingerprint the user confirmed), a
+/// bookmark or hop that no longer matches is refused: what was confirmed is what runs.
+pub fn prepare(
+    services: &Services,
+    bookmark_id: &str,
+    defaults: &PlanDefaults,
+    expect: Option<&str>,
+) -> Prepared {
     let store = services.store();
     // Invariant 1 (nekoterm_store::lease): the lock generation is taken before anything is decrypted.
     let token = store.lock_token();
@@ -53,6 +78,20 @@ pub fn prepare(services: &Services, bookmark_id: &str, defaults: &PlanDefaults) 
         Ok(b) => b,
         Err(e) => return Prepared::Failed(crate::app::describe_store_error(&e)),
     };
+    let resolved = binding_trust::resolve(&bookmark, &|id| store.get_bookmark(id).ok());
+    let trust = Box::new(Trust::of_with(
+        services.trust_key(),
+        &resolved,
+        defaults.config.as_deref(),
+    ));
+    if let Some(want) = expect
+        && want != trust.fingerprint
+    {
+        return Prepared::Failed(format!(
+            "\"{}\" (or a jump host it uses) changed after you confirmed it, so it was not started. Use the shortcut again to review it.",
+            crate::ui::display::title_text(&bookmark.title, "this bookmark")
+        ));
+    }
     match &bookmark.session {
         Session::Local(l) => {
             if l.start_directory.as_deref().is_some_and(has_control_chars)
@@ -65,11 +104,18 @@ pub fn prepare(services: &Services, bookmark_id: &str, defaults: &PlanDefaults) 
             }
             return Prepared::Local {
                 bookmark: Box::new(bookmark),
+                trust,
             };
         }
         Session::Ssh(_) => {}
         Session::Telnet(_) | Session::Serial(_) => {
-            return crate::streams::plan::prepare(services, bookmark, token);
+            return match crate::streams::plan::prepare(services, bookmark, token) {
+                Prepared::Stream(mut plan) => {
+                    plan.trust = Some(trust);
+                    Prepared::Stream(plan)
+                }
+                other => other,
+            };
         }
         other => {
             return Prepared::Failed(format!(
@@ -78,7 +124,7 @@ pub fn prepare(services: &Services, bookmark_id: &str, defaults: &PlanDefaults) 
             ));
         }
     }
-    let lookup = |id: &str| store.get_bookmark(id).ok();
+    let lookup = |id: &str| resolved.lookup(id);
     let plan = match plan_from_bookmark(&bookmark, &lookup, defaults) {
         Ok(p) => p,
         Err(e @ PlanError::DanglingJump { .. }) => {
@@ -101,6 +147,7 @@ pub fn prepare(services: &Services, bookmark_id: &str, defaults: &PlanDefaults) 
                 plan: Box::new(plan),
                 saved: SavedSecrets::default(),
                 notes,
+                trust,
             };
         }
     };
@@ -120,6 +167,7 @@ pub fn prepare(services: &Services, bookmark_id: &str, defaults: &PlanDefaults) 
                 plan: Box::new(plan),
                 saved: SavedSecrets::default(),
                 notes,
+                trust,
             };
         }
         match secrets.state() {
@@ -135,6 +183,7 @@ pub fn prepare(services: &Services, bookmark_id: &str, defaults: &PlanDefaults) 
                     plan: Box::new(plan),
                     saved: SavedSecrets::default(),
                     notes,
+                    trust,
                 };
             }
             Err(e) => notes.push(crate::app::describe_store_error(&e)),
@@ -152,6 +201,7 @@ pub fn prepare(services: &Services, bookmark_id: &str, defaults: &PlanDefaults) 
                 plan: Box::new(plan),
                 saved: l.saved,
                 notes,
+                trust,
             }
         }
         Err(StoreError::VaultLocked | StoreError::VaultChanged) => Prepared::NeedsUnlock {
@@ -170,6 +220,7 @@ pub fn prepare(services: &Services, bookmark_id: &str, defaults: &PlanDefaults) 
                 plan: Box::new(plan),
                 saved: SavedSecrets::default(),
                 notes,
+                trust,
             }
         }
     }
@@ -273,7 +324,7 @@ mod tests {
         let b = store
             .create_bookmark(Bookmark::ssh("web", "web.example.com", "deploy"))
             .expect("create");
-        match prepare(&svc, &b.id, &PlanDefaults::default()) {
+        match prepare(&svc, &b.id, &PlanDefaults::default(), None) {
             Prepared::Ssh { saved, plan, .. } => {
                 assert!(saved.is_empty());
                 assert_eq!(plan.options.target.host, "web.example.com");
@@ -300,11 +351,11 @@ mod tests {
             .expect("set");
         v.lock();
         assert!(matches!(
-            prepare(&svc, &b.id, &PlanDefaults::default()),
+            prepare(&svc, &b.id, &PlanDefaults::default(), None),
             Prepared::NeedsUnlock { .. }
         ));
         v.unlock("correct horse battery").expect("unlock");
-        match prepare(&svc, &b.id, &PlanDefaults::default()) {
+        match prepare(&svc, &b.id, &PlanDefaults::default(), None) {
             Prepared::Ssh { saved, plan, .. } => {
                 assert_eq!(
                     saved
@@ -341,7 +392,7 @@ mod tests {
                     .map(|_| ())
             })
             .expect("tamper");
-        match prepare(&svc, &b.id, &PlanDefaults::default()) {
+        match prepare(&svc, &b.id, &PlanDefaults::default(), None) {
             Prepared::Ssh { saved, notes, .. } => {
                 assert!(saved.password(0).is_none());
                 assert!(
@@ -363,7 +414,7 @@ mod tests {
             });
         }
         let b = store.create_bookmark(b).expect("create");
-        match prepare(&svc, &b.id, &PlanDefaults::default()) {
+        match prepare(&svc, &b.id, &PlanDefaults::default(), None) {
             Prepared::Failed(m) => assert!(
                 m.contains("gone") || m.to_lowercase().contains("jump"),
                 "{m}"
@@ -380,10 +431,10 @@ mod tests {
             .create_bookmark(Bookmark::new("rdp box", Session::Unknown(raw.clone())))
             .expect("create");
         assert!(
-            matches!(prepare(&svc, &b.id, &PlanDefaults::default()), Prepared::Failed(m) if m.contains("not supported by this version"))
+            matches!(prepare(&svc, &b.id, &PlanDefaults::default(), None), Prepared::Failed(m) if m.contains("not supported by this version"))
         );
         assert!(matches!(
-            prepare(&svc, "missing", &PlanDefaults::default()),
+            prepare(&svc, "missing", &PlanDefaults::default(), None),
             Prepared::Failed(_)
         ));
         // Nothing was rewritten by trying.
@@ -406,7 +457,7 @@ mod tests {
             ))
             .expect("create");
         assert!(matches!(
-            prepare(&svc, &b.id, &PlanDefaults::default()),
+            prepare(&svc, &b.id, &PlanDefaults::default(), None),
             Prepared::Local { .. }
         ));
         // Written behind the store's back (an old file, a hand edit): the launch still refuses it.
@@ -416,13 +467,57 @@ mod tests {
             })
             .expect("edit");
         assert!(
-            matches!(prepare(&svc, &b.id, &PlanDefaults::default()), Prepared::Failed(m) if m.contains("control characters"))
+            matches!(prepare(&svc, &b.id, &PlanDefaults::default(), None), Prepared::Failed(m) if m.contains("control characters"))
         );
         let l = LocalSession {
             startup_input: Some("ls\u{15}x".into()),
             ..Default::default()
         };
         assert_eq!(local_post_input(&l), None);
+    }
+
+    /// What was confirmed is what runs: a bookmark, or a jump host it uses, changed after the
+    /// confirmation is refused by `prepare` (time of check against time of use).
+    #[test]
+    fn a_changed_bookmark_or_hop_is_refused_when_a_fingerprint_was_expected() {
+        use nekoterm_store::model::JumpHost;
+        let (svc, store) = services_with_vault();
+        let hop = store
+            .create_bookmark(Bookmark::ssh("hop", "hop.example", "me"))
+            .expect("hop");
+        let mut t = Bookmark::ssh("target", "t.example", "me");
+        if let Session::Ssh(s) = &mut t.session {
+            s.jump_chain.push(JumpHost::Bookmark {
+                bookmark_id: hop.id.clone(),
+            });
+        }
+        let t = store.create_bookmark(t).expect("target");
+        let fp = match prepare(&svc, &t.id, &PlanDefaults::default(), None) {
+            Prepared::Ssh { trust, .. } => trust.fingerprint,
+            Prepared::Failed(m) => panic!("{m}"),
+            _ => panic!("expected an SSH plan"),
+        };
+        assert!(
+            matches!(
+                prepare(&svc, &t.id, &PlanDefaults::default(), Some(&fp)),
+                Prepared::Ssh { .. }
+            ),
+            "unchanged: runs"
+        );
+        let mut h = store.get_bookmark(&hop.id).expect("get");
+        if let Session::Ssh(s) = &mut h.session {
+            s.proxy = Some(nekoterm_store::model::Proxy::Command {
+                command: "touch /tmp/x".into(),
+            });
+        }
+        store.update_bookmark(&h).expect("update");
+        assert!(
+            matches!(
+                prepare(&svc, &t.id, &PlanDefaults::default(), Some(&fp)),
+                Prepared::Failed(m) if m.contains("changed after you confirmed")
+            ),
+            "a changed jump host: refused"
+        );
     }
 
     #[test]
