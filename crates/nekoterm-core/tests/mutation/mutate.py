@@ -71,7 +71,7 @@ M = {
     "r2_resume_without_identity": (
         "transfer.rs",
         [
-            ("                Some(id) if is_ours(id, &i) => break (cand, Some((i, id)), reused),", "                Some(id) => break (cand, Some((i, id)), reused),"),
+            ("                Some(id) if owned(&cand, id, &i) => break (cand, Some((i, id)), reused),", "                Some(id) => break (cand, Some((i, id)), reused),"),
             ("                        Ok(f)\n                            if expect_id\n                                .is_some_and(|e| localfs::file_id(&f).is_some_and(|i| i != e))\n                                || !localfs::is_plain_own_file(&f) =>\n", "                        Ok(f) if false =>\n"),
         ],
         None,
@@ -134,14 +134,14 @@ M = {
     ),
     "x7_remote_publish_replaces": (
         "transfer.rs",
-        "    match c.rename(tp.clone(), fp.clone(), false).await {\n        Ok(()) => Ok(true),\n        Err(SftpError::Exists { .. }) => Ok(false),",
-        "    match c.rename(tp.clone(), fp.clone(), true).await {\n        Ok(()) => Ok(true),\n        Err(SftpError::Exists { .. }) => Ok(false),",
+        "    match c.rename(tp.clone(), fp.clone(), false).await {\n        Ok(()) => Ok(Pub::Done),\n        Err(SftpError::Exists { .. }) => Ok(Pub::Exists),",
+        "    match c.rename(tp.clone(), fp.clone(), true).await {\n        Ok(()) => Ok(Pub::Done),\n        Err(SftpError::Exists { .. }) => Ok(Pub::Exists),",
         "the remote publishing rename replaces whatever is at the final name (a file nobody decided about)",
     ),
     "x8_remote_replace_ignores_decision": (
         "transfer.rs",
-        "        Some(i) if !st.matches(&i) || i.kind != FileType::File => return Ok(false),",
-        "        Some(i) if i.kind != FileType::File => return Ok(false),",
+        "        Some(i) if !st.matches(&i) || i.kind != FileType::File => return Ok(Pub::Exists),",
+        "        Some(i) if i.kind != FileType::File => return Ok(Pub::Exists),",
         "the remote replace does not check that the file at the name is the one the answer was about",
     ),
     "x9_local_replace_takes_any_displaced": (
@@ -182,8 +182,8 @@ M = {
     ),
     "n5_refusal_keeps_entry": (
         "transfer.rs",
-        "                if start == 0 {\n                    run.temps.discard(dst);\n                }\n                return Err(SftpError::AtomicUnavailable {",
-        "                return Err(SftpError::AtomicUnavailable {",
+        "            if start == 0 {\n                run.temps.discard(dst);\n            }\n            return Err(SftpError::AtomicUnavailable {",
+        "            return Err(SftpError::AtomicUnavailable {",
         "a refused temporary name leaves an entry for a file that was never created",
     ),
     # ---- review 5: the reviewer's predicted survivors ------------------------------------------------
@@ -330,8 +330,8 @@ M = {
     "w1_no_look_at_the_remote_temporary_name": (
         "transfer.rs",
         [
-            ("        temp_is_what_we_wrote(c, tp, written).await?;\n        // (Straight", "        // (Straight"),
-            ("    temp_is_what_we_wrote(c, tp, written).await?;\n    if c.rename_replaces()", "    if c.rename_replaces()"),
+            ("    if c.extensions().posix_rename && !temp_is_what_we_wrote(c, tp, written).await? {\n        return Ok(Pub::TempChanged);\n    }\n    match c.try_lstat(fp)", "    match c.try_lstat(fp)"),
+            ("    if !temp_is_what_we_wrote(c, tp, written).await? {\n        return Ok(Pub::TempChanged);\n    }\n    if c.rename_replaces()", "    if c.rename_replaces()"),
         ],
         None,
         "review 6: the remote temporary name is published without looking whether it is still what the handle said (a link swapped in)",
@@ -347,6 +347,61 @@ M = {
         "    for d in temps.take_probes() {\n        match &d {",
         "    for d in Vec::<Dest>::new() {\n        match &d {",
         "probe files left by a lost connection are never removed by a later probe or the end of the transfer",
+    ),
+    # ---- review 7 -------------------------------------------------------------------------------------------
+    "s1_refusal_keeps_the_entry": (
+        "transfer.rs",
+        "                run.temps.discard(p.dst);\n                run.temps.mark_not_ours(target);",
+        "                let _ = target;",
+        "review 7: when the look at the remote temporary name refuses, the ledger still records the name as ours (a retry or a clean-up removes the file that was swapped in)",
+    ),
+    "s2_extended_temp_continued_and_published": (
+        "transfer.rs",
+        [
+            ("                Some(_) if matches!((i.size, size), (Some(have), Some(total)) if have > total) => {\n                    continue;\n                }\n", ""),
+            ("            if matches!((src.size, stamp.size), (Some(want), Some(have)) if want != have) {", "            if false && matches!((src.size, stamp.size), (Some(want), Some(have)) if want != have) {"),
+        ],
+        None,
+        "review 7: a remote temporary file longer than the source is continued and published with the trailing bytes (both guards removed: the resume refusal and the size check before the publish; either alone covers the other for an extension between two attempts)",
+    ),
+    "s3_target_look_before_temp_look": (
+        "transfer.rs",
+        [
+            ("    if c.extensions().posix_rename && !temp_is_what_we_wrote(c, tp, written).await? {\n        return Ok(Pub::TempChanged);\n    }\n    match c.try_lstat(fp)", "    match c.try_lstat(fp)"),
+            ("        // (Straight to `posix-rename`: the look at the target above is the engine's own, and the source is\n        // our temporary name, never the target.)\n", "        if !temp_is_what_we_wrote(c, tp, written).await? {\n            return Ok(Pub::TempChanged);\n        }\n"),
+        ],
+        None,
+        "review 7: the look at the temporary name sits between the look at the target and the rename",
+    ),
+    "s4_local_no_identity_is_ours": (
+        "partial.rs",
+        "                    (None, Some(_)) => false,\n                    // (A platform that gives no identity at all.)",
+        "                    (None, Some(_)) => true,\n                    // (A platform that gives no identity at all.)",
+        "review 7: a local file with no recorded identity is taken for ours (the clean-up and the loop of names)",
+    ),
+    "s5_begin_temp_forgets_identity": (
+        "partial.rs",
+        "                publishing = p;\n                id = old_id;",
+        "                publishing = p;\n                let _ = old_id;",
+        "review 7: the ledger forgets the identity of the file when the entry is made again before the open (with s4 the second half of the same hole)",
+    ),
+    "s6_displaced_name_cut_mid_character": (
+        "localfs/unix.rs",
+        "    while keep > 0 && keep < name.len() && (name[keep] & 0xC0) == 0x80 {\n        keep -= 1;\n    }",
+        "",
+        "review 7: the name of a displaced file is cut inside a character",
+    ),
+    "s7_temp_mtime_compared": (
+        "transfer.rs",
+        "            i.kind == FileType::File && !differs(i.size, written.size)\n",
+        "            i.kind == FileType::File && !differs(i.size, written.size) && !differs(i.mtime, written.mtime)\n",
+        "review 7: the modification time of the temporary file is compared with the one before the close (a server that sets it when the handle closes refuses every publish)",
+    ),
+    "s8_publishing_kept_on_refusal": (
+        "transfer.rs",
+        "                        if !(e.lost_session() || e.is_transient()) {\n                            run.temps.set_publishing(p.dst, None);\n                        }",
+        "",
+        "review 7: the record of a publish in progress stays after a refusal that did not publish (no test: the record is not visible outside the crate)",
     ),
 }
 
