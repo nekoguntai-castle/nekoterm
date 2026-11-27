@@ -20,6 +20,7 @@ changed or confirmed them, the result section says so.
 | Job object helper | `crates/nekoterm-core/src/winjob.rs` | compiles, UNTESTED; shared by the PTY and the ProxyCommand child |
 | SSH on Windows | `crates/nekoterm-core/src/ssh/` | russh with the `ring` backend (all platforms); agent over the OpenSSH named pipe or Pageant compiles, UNTESTED; known_hosts locking uses `File::try_lock` (LockFileEx), UNTESTED |
 | Application manifest | `crates/nekoterm/build.rs`, `crates/nekoterm/windows/nekoterm.manifest`, `windows/manifest_res.rs` | embedded in both cross-built MSVC executables (verified by reading the PE resource table, not by running); the `.res` byte layout has a Linux unit test; GNU targets embed nothing and the build warns |
+| Application icon (NekoTerm logo, Cursor Cat) | `crates/nekoterm/windows/icon/nekoterm.ico` (+ `nekoterm.svg`), `scripts/windows/make-icon.ps1`, `windows/manifest_res.rs` | RT_ICON entries + RT_GROUP_ICON id 1 go into the same `.res` as the manifest (gpui loads `MAKEINTRESOURCE(1)` for the window class: title bar, taskbar, Alt-Tab, Explorer, Start Menu shortcut). Regenerate the `.ico` (16-256 px, drawn natively per size, eyes pixel-snapped at 24 px and below) with `pwsh scripts/windows/make-icon.ps1` (`-PreviewDir <dir>` also writes PNGs); to change the logo edit `nekoterm.svg` and the script together, or drop in another `.ico` (DIB or PNG entries) and rebuild. The `.res` layout has a Linux unit test |
 | GUI subsystem | `crates/nekoterm/src/main.rs` | `windows_subsystem = "windows"` in release builds only (debug keeps the console); the cross-built release exe has subsystem GUI, debug has CUI |
 | Cross-check script | `scripts/ci/cross-windows.sh` | check + clippy for both targets, fails on warnings in our crates; the licence gate is per architecture (`scripts/ci/test-cross-gate.sh` tests it); CI runs it for both targets in the `cross-windows` job (Debian 13 container, LLVM 19, cargo-xwin pinned by `scripts/ci/setup-xwin.sh`) |
 
@@ -288,7 +289,8 @@ Shared interfaces (`State`, `Event`, `SpawnOptions`, `Session`'s method set, `Sh
 * `crates/nekoterm-core/src/winjob.rs`
 * `crates/nekoterm-core/src/shell/windows.rs`
 * `crates/nekoterm-core/src/platform/windows.rs`
-* `crates/nekoterm/build.rs`, `crates/nekoterm/windows/nekoterm.manifest`, `crates/nekoterm/windows/manifest_res.rs`
+* `crates/nekoterm/build.rs`, `crates/nekoterm/windows/nekoterm.manifest`, `crates/nekoterm/windows/manifest_res.rs`,  
+  `crates/nekoterm/windows/icon/*` (logo icon), `scripts/windows/make-icon.ps1`
 * the `cfg(windows)` arms in `crates/nekoterm-core/src/ssh/auth.rs` (agent) and
   `crates/nekoterm/src/stats.rs` (`GetProcessTimes`)
 * future: Windows packaging, installer, signing, a `scripts/windows/*.ps1` test driver, and the
