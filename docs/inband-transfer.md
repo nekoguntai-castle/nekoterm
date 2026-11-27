@@ -54,9 +54,12 @@ SessionEvent::Data --> Detector --> ordinary output (same Bytes, no copy) --> GU
 * **Garbage is not progress.** Bad ZMODEM headers do not refresh the stall timer; a run of more than `max_retries` ends the
   transfer. The driver's queue of replies is capped at 1 MiB (the transfer fails with `Stalled` when the remote never reads).
 * **After an abort the driver drops protocol leftovers** up to the last byte only a protocol writes (control
-  characters other than the usual text ones, bit 7, ZDLE, XON/XOFF) and shows what follows (the remote's own
-  message, the prompt); at most 3 s, until 250 ms of quiet, or when text arrives. A real `sz` echoes our CAN
-  sequence back and prints its prompt in the same read, which is why the cut is per byte, not per chunk.
+  characters other than the usual text ones, bit 7, ZDLE, XON/XOFF) and holds what follows (the remote's own
+  message, the prompt) until the line has been quiet for 250 ms; more protocol bytes in the meantime discard it, because it
+  was binary data that looked like text (ending the drain at the first text-looking tail let the rest of a still running
+  tool's stream reach the terminal: `trzsz_directories_and_cancel` failed about 1 in 50 under load). Fallback: after 3 s the
+  drain ends whatever arrives. A real `sz` echoes our CAN sequence back and prints its prompt in the same read, which is why
+  the cut is per byte, not per chunk.
 * **The last EOT of an XMODEM file (and the closing header of a YMODEM batch) is never repeated on a clean pipe.**
   lrz's `rx` and `rb` were seen to exit about a second after it without answering, and an EOT that reaches a shell
   is Ctrl-D (the shell logs out). Text where the answer was due ends the transfer and goes to the

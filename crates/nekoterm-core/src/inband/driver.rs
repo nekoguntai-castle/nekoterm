@@ -34,7 +34,9 @@
 //!   growing memory.
 //! * When a transfer ends, `Done` hands back the bytes that followed it; `Aborted` (cancel,
 //!   failure) swallows protocol leftovers for a short while (until the line is quiet for 250 ms,
-//!   at most 3 s, or until text arrives) so the terminal is not filled with binary junk, then
+//!   at most 3 s; text after the last protocol-only byte is shown only once the line is quiet,
+//!   because binary data of a tool that has not stopped yet can look like text) so the
+//!   terminal is not filled with binary junk, then
 //!   normal output resumes.
 //! * A session that ends, goes down or starts reconnecting during a transfer fails the transfer
 //!   at once, before the corresponding session event is forwarded.
@@ -231,6 +233,8 @@ const WRITE_CAP: usize = 1 << 20;
 const OFFER_BUFFER_CAP: usize = 256 * 1024;
 const DRAIN_QUIET: Duration = Duration::from_millis(250);
 const DRAIN_MAX: Duration = Duration::from_secs(3);
+/// Held text longer than this was not a message: the drain ends.
+const DRAIN_PENDING_MAX: usize = 64 * 1024;
 
 enum St {
     Idle,
@@ -243,9 +247,13 @@ enum St {
         since: Instant,
     },
     Running(Box<dyn Machine>),
+    /// After an abort: protocol leftovers are swallowed. Text-looking bytes after the last
+    /// protocol-only byte wait in `pending` and are shown only after a quiet gap (the remote tool
+    /// has stopped); more protocol bytes discard them (they were part of the stream).
     Draining {
         since: Instant,
         last: Instant,
+        pending: Vec<u8>,
     },
     Closed,
 }
@@ -422,7 +430,7 @@ impl Task {
             St::Idle => self.det.deadline(),
             St::Offered { since, .. } => Some(*since + self.opts.offer_timeout),
             St::Running(m) => m.deadline(),
-            St::Draining { since, last } => Some((*last + DRAIN_QUIET).min(*since + DRAIN_MAX)),
+            St::Draining { since, last, .. } => Some((*last + DRAIN_QUIET).min(*since + DRAIN_MAX)),
             St::Closed => None,
         }
     }
@@ -531,6 +539,7 @@ impl Task {
                 self.st = St::Draining {
                     since: now,
                     last: now,
+                    pending: Vec::new(),
                 };
                 // What came after the abort in the same chunk is judged like later chunks (the
                 // remote's message and prompt are shown).
@@ -577,6 +586,7 @@ impl Task {
             self.st = St::Draining {
                 since: now,
                 last: now,
+                pending: Vec::new(),
             };
         } else {
             self.reset_detector();
@@ -598,24 +608,34 @@ impl Task {
                 St::Running(_) => {
                     self.call(move |m, io| m.input(io, &b)).await;
                 }
-                St::Draining { since, last } => {
+                St::Draining {
+                    since,
+                    last,
+                    pending,
+                } => {
                     let now = tnow();
-                    let in_time = now.duration_since(*since) < DRAIN_MAX;
-                    // Protocol leftovers are dropped up to the last byte only a protocol writes;
-                    // text after it (the remote's own message, the shell prompt) is shown.
-                    match b.iter().rposition(|&c| junk_byte(c)).filter(|_| in_time) {
-                        Some(i) if i + 1 == b.len() => *last = now,
-                        Some(i) => {
-                            self.st = St::Idle;
-                            self.reset_detector();
-                            self.on_idle_data(b.slice(i + 1..)).await;
-                        }
-                        None => {
-                            self.st = St::Idle;
-                            self.reset_detector();
-                            self.on_idle_data(b).await;
-                        }
+                    if now.duration_since(*since) >= DRAIN_MAX || pending.len() > DRAIN_PENDING_MAX
+                    {
+                        // The fallback: whatever the remote still sends is shown from here on.
+                        let mut all = std::mem::take(pending);
+                        all.extend_from_slice(&b);
+                        self.st = St::Idle;
+                        self.reset_detector();
+                        self.on_idle_data(Bytes::from(all)).await;
+                        return;
                     }
+                    // Protocol leftovers are dropped up to the last byte only a protocol writes.
+                    // What follows it (the remote's own message, the shell prompt) is held until
+                    // the line has been quiet: if more protocol bytes come, it was binary data
+                    // that looked like text, and it is dropped with the rest.
+                    match b.iter().rposition(|&c| junk_byte(c)) {
+                        Some(i) => {
+                            pending.clear();
+                            pending.extend_from_slice(&b[i + 1..]);
+                        }
+                        None => pending.extend_from_slice(&b),
+                    }
+                    *last = now;
                 }
                 St::Closed => {}
             },
@@ -675,7 +695,10 @@ impl Task {
                 self.st = running;
                 self.fail_running(FailReason::SessionEnded, false).await;
             }
-            St::Draining { .. } | St::Closed => {}
+            St::Draining { pending, .. } => {
+                self.emit_data(Bytes::from(pending)).await;
+            }
+            St::Closed => {}
         }
     }
 
@@ -746,8 +769,14 @@ impl Task {
             St::Offered { .. } => self.end_offer(OfferEnd::Expire).await,
             St::Running(_) => self.call(|m, io| m.tick(io)).await,
             St::Draining { .. } => {
-                self.st = St::Idle;
+                // Quiet (or out of time): the remote tool is done. Show what it said last.
+                let St::Draining { pending, .. } = std::mem::replace(&mut self.st, St::Idle) else {
+                    return;
+                };
                 self.reset_detector();
+                if !pending.is_empty() {
+                    self.on_idle_data(Bytes::from(pending)).await;
+                }
             }
             St::Closed => {}
         }
@@ -805,6 +834,7 @@ impl Task {
             self.st = St::Draining {
                 since: now,
                 last: now,
+                pending: Vec::new(),
             };
             return;
         }
