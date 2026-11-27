@@ -173,6 +173,16 @@ pub enum Action {
     },
     /// Stop broadcast typing.
     StopBroadcast,
+    /// Scroll the active pane to the previous prompt (shell integration: needs a shell that sends
+    /// OSC 133 marks).
+    PreviousPrompt,
+    /// Scroll the active pane to the next prompt, or to the bottom after the last one.
+    NextPrompt,
+    /// Copy the output of the last command that ended in the active pane (between its C and D
+    /// marks).
+    CopyLastOutput,
+    /// Show the lines to add to a shell's start-up file for shell integration, with a Copy button.
+    ShowShellIntegration,
 }
 
 /// What an argument may hold. (Free text is not here: no action takes any yet.)
@@ -551,6 +561,31 @@ pub const KINDS: &[KindInfo] = &[
         ],
     },
     plain("stop_broadcast", "Stop broadcast typing", &[]),
+    // Alt+Shift+Page Up / Down: the page keys say "back / forward", and Alt+Shift is the family
+    // the pane commands use. Checked free: no other default uses them, `terminal_use` does not
+    // flag them (only Alt+letter and Ctrl+navigation are), desktop environments do not take them,
+    // and a shell receives them as an unbound CSI sequence. Ctrl+Shift+Up / Down, the usual
+    // choice elsewhere, would be flagged (Ctrl with arrows moves by words in shells).
+    plain(
+        "previous_prompt",
+        "Scroll to the previous prompt",
+        &["alt-shift-pageup"],
+    ),
+    plain(
+        "next_prompt",
+        "Scroll to the next prompt",
+        &["alt-shift-pagedown"],
+    ),
+    plain(
+        "copy_last_output",
+        "Copy the output of the last command",
+        &[],
+    ),
+    plain(
+        "show_shell_integration",
+        "Show shell integration setup",
+        &[],
+    ),
 ];
 
 /// Why a stored or typed action text was not accepted.
@@ -773,6 +808,10 @@ impl Action {
                 vec![("scope", word_of(BROADCAST_SCOPES, *scope))],
             ),
             Action::StopBroadcast => ("stop_broadcast", vec![]),
+            Action::PreviousPrompt => ("previous_prompt", vec![]),
+            Action::NextPrompt => ("next_prompt", vec![]),
+            Action::CopyLastOutput => ("copy_last_output", vec![]),
+            Action::ShowShellIntegration => ("show_shell_integration", vec![]),
         }
     }
 
@@ -1069,6 +1108,10 @@ fn build(kind: &'static KindInfo, given: Vec<(String, String)>) -> Result<Action
             scope: value_of(BROADCAST_SCOPES, "scope", get("scope")?)?,
         },
         "stop_broadcast" => Action::StopBroadcast,
+        "previous_prompt" => Action::PreviousPrompt,
+        "next_prompt" => Action::NextPrompt,
+        "copy_last_output" => Action::CopyLastOutput,
+        "show_shell_integration" => Action::ShowShellIntegration,
         other => return Err(ParseError::UnknownAction(other.into())),
     };
     Ok(action)
@@ -2703,9 +2746,13 @@ mod tests {
                 Action::ToggleZoom => 36,
                 Action::ToggleBroadcast { .. } => 37,
                 Action::StopBroadcast => 38,
+                Action::PreviousPrompt => 39,
+                Action::NextPrompt => 40,
+                Action::CopyLastOutput => 41,
+                Action::ShowShellIntegration => 42,
             }
         }
-        const VARIANTS: usize = 39;
+        const VARIANTS: usize = 43;
         assert_eq!(KINDS.len(), VARIANTS, "one KINDS row per Action variant");
         // Each row builds an action (so `build` has an arm), whose `parts` names the same row
         // and which is a different variant from every other row's.
@@ -3018,6 +3065,10 @@ mod tests {
                 | Action::ResizePane { .. }
                 | Action::ToggleZoom
                 | Action::StopBroadcast
+                | Action::PreviousPrompt
+                | Action::NextPrompt
+                | Action::CopyLastOutput
+                | Action::ShowShellIntegration
                 | Action::SwitchToTab { .. } => false,
                 Action::OpenBookmark { .. } | Action::ToggleBroadcast { .. } => true,
             }

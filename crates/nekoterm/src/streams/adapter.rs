@@ -155,6 +155,11 @@ impl Session for Adapter {
             .downcast_ref::<stream::PtySession>()
             .and_then(|p| p.inner().input_hidden())
     }
+
+    fn local_pid(&self) -> Option<u32> {
+        let p = self.byte.downcast_ref::<stream::PtySession>()?.inner();
+        (!p.state().is_final()).then(|| p.pid())
+    }
 }
 
 impl Drop for Adapter {

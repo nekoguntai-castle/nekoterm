@@ -35,6 +35,8 @@ mod secrets_ui;
 mod selftest;
 mod session;
 mod settings_ui;
+mod shell_state;
+mod shell_ui;
 mod sidebar;
 mod single_instance;
 mod snapshot;
