@@ -21,6 +21,8 @@ use std::sync::{Arc, Mutex};
 pub struct Services {
     store: Store,
     secret: Arc<Mutex<Option<Arc<dyn SecretStore>>>>,
+    /// Keys the fingerprints of confirmed keyboard shortcuts (`binding_trust`).
+    trust_key: Arc<crate::binding_trust::TrustKey>,
 }
 
 impl Global for Services {}
@@ -30,7 +32,19 @@ impl Services {
         Services {
             store,
             secret: Arc::new(Mutex::new(None)),
+            trust_key: Arc::new(crate::binding_trust::TrustKey::ephemeral()),
         }
+    }
+
+    /// Use `key` for the shortcut fingerprints (the machine-local key of the data directory).
+    pub fn with_trust_key(mut self, key: Arc<crate::binding_trust::TrustKey>) -> Services {
+        self.trust_key = key;
+        self
+    }
+
+    /// The key that fingerprints resolved connections for confirmed shortcuts.
+    pub fn trust_key(&self) -> &crate::binding_trust::TrustKey {
+        &self.trust_key
     }
 
     /// The store. Every call on it is blocking: use it inside [`bg`] only.
@@ -151,6 +165,13 @@ pub struct ConfirmSpec {
     pub message: String,
     pub confirm_label: String,
     pub danger: bool,
+    /// The dialog opened without a direct user action on it (a shortcut run, a reconnect of a
+    /// changed bookmark): Tab does not move focus for the first [`crate::confirm::UNATTENDED_TAB_GRACE`],
+    /// so a command being typed underneath cannot walk to the button.
+    pub unattended: bool,
+    /// What will run, one item per line (already neutralised, see `binding_trust::quote`); the
+    /// dialog scrolls when they do not fit, nothing is dropped. Empty for a plain question.
+    pub details: Vec<crate::binding_trust::DetailLine>,
     /// Run when the user confirms.
     pub then: Rc<dyn Fn(&mut Window, &mut gpui::App)>,
 }
@@ -473,6 +494,35 @@ mod seed {
             .vault()
             .change_master_password("correct horse battery staple", &new)
             .expect("re-key");
+    }
+
+    /// `NEKOTERM_IMPORT_FILE=<file> NEKOTERM_DATA_DIR=<dir> cargo test -p nekoterm seed_import_file --
+    /// --ignored` for `scripts/e2e-bindings.sh`: imports the export file into that directory through
+    /// the store's own import (settings included, Overwrite), as the import dialog does after its
+    /// confirmations.
+    #[test]
+    #[ignore = "imports $NEKOTERM_IMPORT_FILE into $NEKOTERM_DATA_DIR"]
+    fn seed_import_file() {
+        use nekoterm_store::exchange::{ImportOptions, MergeStrategy};
+        let dir = std::env::var_os("NEKOTERM_DATA_DIR")
+            .map(std::path::PathBuf::from)
+            .expect("set NEKOTERM_DATA_DIR");
+        let file = std::env::var_os("NEKOTERM_IMPORT_FILE")
+            .map(std::path::PathBuf::from)
+            .expect("set NEKOTERM_IMPORT_FILE");
+        let store = Store::open_in_dir(&dir).expect("open");
+        let json = std::fs::read_to_string(file).expect("read");
+        let report = store
+            .import_json(
+                &json,
+                &ImportOptions {
+                    strategy: MergeStrategy::Overwrite,
+                    include_settings: true,
+                    ..Default::default()
+                },
+            )
+            .expect("import");
+        assert!(report.bookmarks.created >= 1, "{report:?}");
     }
 
     /// `NEKOTERM_IMPORT_FILE=<file> NEKOTERM_DATA_DIR=<dir> NEKOTERM_SEED_PASSWORD=<pw> cargo test -p nekoterm

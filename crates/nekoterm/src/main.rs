@@ -16,6 +16,7 @@ mod app;
 mod appearance;
 mod backdrop_setting;
 mod banner;
+mod binding_trust;
 mod confirm;
 mod connect;
 mod dialogs;

@@ -9,12 +9,13 @@
 //!   [`Root::apply_settings`] replaces as a unit.
 #![allow(clippy::type_complexity, clippy::too_many_arguments)]
 
-use crate::actions::{Action, Chord, Keymap};
+use crate::actions::{Action, Chord, FontChange, Keymap, TabDirection};
 use crate::app::{
     self, AppRequest, ContentArea, DialogKind, EditTarget, KeymapGlobal, Services, SettingsGlobal,
     SettingsSection, ThemesGlobal,
 };
 use crate::appearance;
+use crate::binding_trust;
 use crate::connect::PlanDefaults;
 use crate::connect::SavedSecrets;
 use crate::connect::flow::{self, Prepared};
@@ -98,6 +99,9 @@ struct Tab {
     pane: Pane,
     title: String,
     bookmark_id: Option<String>,
+    /// The fingerprint of the resolved bookmark this tab was opened (or last connected) with; a
+    /// reconnect whose bookmark now differs asks first. `None` for tabs without a bookmark.
+    fingerprint: Option<String>,
     overrides: TerminalOverrides,
     _sub: Subscription,
 }
@@ -125,6 +129,7 @@ struct Opened {
     store: Store,
     settings: AppSettings,
     themes: Vec<StoreTheme>,
+    trust_key: Arc<binding_trust::TrustKey>,
 }
 
 struct ModalEntry {
@@ -161,6 +166,8 @@ struct PendingConnect {
     dest: Dest,
     /// The bookmark's title, for the Unlock dialog's "why".
     label: String,
+    /// The fingerprint the user confirmed, which the connection must still match when it starts.
+    expect: Option<String>,
 }
 
 /// Queue of connects waiting for an unlock (pure logic, unit tested).
@@ -247,6 +254,9 @@ pub struct Root {
     next_modal: u64,
     /// What had focus when the next dialog was opened (taken by `push_modal`).
     prev_for_next_modal: Option<FocusHandle>,
+    /// The shortcut whose trust lookup or first-use dialog is open (`chord action`, and the
+    /// dialog's modal id once it exists): pressing it again does not stack a second dialog.
+    shortcut_pending: Option<(String, Option<u64>)>,
     /// A one-shot focus request, consumed by `sync_focus` (the only mover of focus).
     intent: Option<Intent>,
     /// A post-frame focus check is scheduled.
@@ -303,7 +313,16 @@ fn open_store() -> Result<Opened, OpenFailure> {
         newer_version: matches!(e, nekoterm_store::Error::SchemaTooNew { .. }),
         message: app::describe_store_error(&e),
     })?;
-    load_opened(store, &path)
+    let mut o = load_opened(store, &path)?;
+    // The machine-local key of the shortcut confirmations. Without a writable data directory a
+    // key for this run only is used: confirmations then never carry over (the user is asked again).
+    o.trust_key = Arc::new(
+        binding_trust::TrustKey::load_or_create(&dir).unwrap_or_else(|e| {
+            eprintln!("nekoterm: the shortcut confirmation key could not be stored: {e}");
+            binding_trust::TrustKey::ephemeral()
+        }),
+    );
+    Ok(o)
 }
 
 /// The temporary profile: an in-memory store. Its secrets must never reach the real OS
@@ -444,12 +463,23 @@ fn load_opened(store: Store, path: &std::path::Path) -> Result<Opened, OpenFailu
         message: app::describe_store_error(&e),
         newer_version: false,
     };
-    let settings = store.settings().map_err(fail)?;
+    let mut settings = store.settings().map_err(fail)?;
+    // Confirmation records of shortcuts that are gone (or made under the old fingerprint) go now,
+    // not only when Settings next writes the list.
+    if binding_trust::apply(&mut settings.clone(), &[]) {
+        store
+            .update_settings(|st| {
+                binding_trust::apply(st, &[]);
+            })
+            .map_err(fail)?;
+        settings = store.settings().map_err(fail)?;
+    }
     let themes = store.list_themes().map_err(fail)?;
     Ok(Opened {
         store,
         settings,
         themes,
+        trust_key: Arc::new(binding_trust::TrustKey::ephemeral()),
     })
 }
 
@@ -496,6 +526,7 @@ impl Root {
             modals: Vec::new(),
             next_modal: 1,
             prev_for_next_modal: None,
+            shortcut_pending: None,
             intent: None,
             focus_check_pending: false,
             palette_prev: None,
@@ -654,7 +685,7 @@ impl Root {
                 cx.notify();
             }
             Ok(o) => {
-                let services = Services::new(o.store.clone());
+                let services = Services::new(o.store.clone()).with_trust_key(o.trust_key.clone());
                 cx.set_global(services);
                 // Settings changes (from any view, or another thread) reach the UI through this channel.
                 let (tx, mut rx) = futures::channel::mpsc::unbounded::<Vec<String>>();
@@ -767,8 +798,21 @@ impl Root {
             || !matches!(self.phase, Phase::Opening)
                 && self.keymap.overrides() != settings.keybindings
         {
+            let before = self.keymap.issue_signature();
             self.keymap = Keymap::from_overrides(&settings.keybindings);
             cx.set_global(KeymapGlobal(self.keymap.clone()));
+            // After a start or an import: say so when stored shortcuts were not applied.
+            let after = self.keymap.issue_signature();
+            if after.iter().any(|x| !before.contains(x)) {
+                self.toast(
+                    ToastLevel::Warning,
+                    format!(
+                        "{} stored keyboard shortcut(s) were not applied or clash. See Settings > Keybindings.",
+                        self.keymap.issue_count()
+                    ),
+                    cx,
+                );
+            }
         }
         // A previewed theme that has just been saved is no longer a preview.
         if self.preview.as_deref() == Some(settings.theme_id.as_str()) {
@@ -901,6 +945,7 @@ impl Root {
             pane,
             title,
             bookmark_id,
+            fingerprint: None,
             overrides,
             _sub: sub,
         });
@@ -1095,6 +1140,7 @@ impl Root {
                             bookmark_id: bm,
                             dest: Dest::SaveOffer(tab_id),
                             label,
+                            expect: None,
                         });
                         // The offer waits only if the dialog is really open; if it could not be
                         // opened the queue was dropped and the offer is a plain offer again.
@@ -1273,6 +1319,8 @@ impl Root {
                 ),
                 confirm_label: "Close tab".into(),
                 danger: true,
+                unattended: false,
+                details: Vec::new(),
                 then: std::rc::Rc::new(move |window, cx| {
                     this.update(cx, |r, cx| r.close_tab_by_id(id, window, cx))
                 }),
@@ -1297,6 +1345,8 @@ impl Root {
                 },
                 confirm_label: "Quit".into(),
                 danger: true,
+                unattended: false,
+                details: Vec::new(),
                 then: std::rc::Rc::new(|_window, cx| cx.quit()),
             };
             self.open_dialog(DialogKind::Confirm(spec), window, cx);
@@ -1814,6 +1864,7 @@ impl Root {
         &mut self,
         bookmark_id: String,
         dest: Dest,
+        expect: Option<String>,
         title: String,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -1822,6 +1873,7 @@ impl Root {
             bookmark_id,
             dest,
             label: title.clone(),
+            expect,
         });
         let title = crate::ui::display::title_text(&title, "this bookmark");
         self.open_unlock(
@@ -1897,17 +1949,163 @@ impl Root {
                         v.update(cx, |v, cx| v.accept_offer(cx));
                     }
                 }
-                _ => self.connect_bookmark(p.bookmark_id, p.dest, window, cx),
+                _ => self.connect_bookmark_expect(p.bookmark_id, p.dest, p.expect, window, cx),
             }
         }
     }
 
+    /// An action that does something beyond the window (opens a bookmark), run from a key. A
+    /// binding the user has not confirmed (one that came from an imported file) asks first; the
+    /// confirmation is kept per chord, action and the fingerprint of what the bookmark resolves to,
+    /// jump hosts included (`binding_trust`). It fails closed: with no storage, no bookmark or no
+    /// bookmark id the action is not run, and the user is told. What runs is what was confirmed:
+    /// the fingerprint goes into the connection, which refuses a bookmark that changed meanwhile.
+    fn run_bound_external(
+        &mut self,
+        chord: Chord,
+        action: Action,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Err(e) = action.validate() {
+            self.toast(
+                ToastLevel::Error,
+                format!("\"{}\" was not run: {e}.", action.text()),
+                cx,
+            );
+            return;
+        }
+        let Some(id) = action.bookmark_id().map(str::to_string) else {
+            self.toast(
+                ToastLevel::Error,
+                format!(
+                    "\"{}\" was not run: it needs your confirmation and there is nothing to show for it.",
+                    action.text()
+                ),
+                cx,
+            );
+            return;
+        };
+        let Some(svc) = app::services(cx) else {
+            self.toast(
+                ToastLevel::Error,
+                "Storage is not available, so this shortcut was not run.".into(),
+                cx,
+            );
+            return;
+        };
+        let pending_key = format!("{} {}", chord.to_string_canonical(), action.text());
+        if let Some((k, modal)) = &self.shortcut_pending
+            && *k == pending_key
+            && (modal.is_none() || self.modals.iter().any(|m| Some(m.id) == *modal))
+        {
+            return;
+        }
+        self.shortcut_pending = Some((pending_key.clone(), None));
+        let records = binding_trust::records(&self.settings);
+        let lookup_id = id.clone();
+        app::bg_in(
+            window,
+            cx,
+            move || {
+                let store = svc.store();
+                let b = store.get_bookmark(&lookup_id).ok()?;
+                let r = binding_trust::resolve(&b, &|i| store.get_bookmark(i).ok());
+                Some(binding_trust::Trust::of(svc.trust_key(), &r))
+            },
+            move |root: &mut Root, trust, window, cx| {
+                root.shortcut_pending = None;
+                let Some(trust) = trust else {
+                    root.toast(
+                        ToastLevel::Error,
+                        format!(
+                            "\"{}\" was not run: that bookmark does not exist (any more).",
+                            action.text()
+                        ),
+                        cx,
+                    );
+                    return;
+                };
+                let fp = trust.fingerprint.clone();
+                let rec = binding_trust::record(&chord, &action, &fp);
+                if records.contains(&rec) {
+                    return root.connect_bookmark_expect(
+                        id,
+                        Dest::ActiveIfDead,
+                        Some(fp),
+                        window,
+                        cx,
+                    );
+                }
+                let this = cx.entity();
+                let spec = app::ConfirmSpec {
+                    title: "Run this keyboard shortcut?".into(),
+                    message: format!(
+                        "{} is bound to open the bookmark \"{}\". The binding came from imported or edited settings, not from the Settings dialog. Opening it does the following. Run it now and allow this shortcut?",
+                        chord.pretty(),
+                        crate::ui::display::display_text(&trust.title, 60),
+                    ),
+                    confirm_label: "Run and allow".into(),
+                    danger: true,
+                    unattended: true,
+                    details: trust.lines.clone(),
+                    then: std::rc::Rc::new(move |window, cx| {
+                        let (rec, id, fp) = (rec.clone(), id.clone(), fp.clone());
+                        this.update(cx, |r, cx| {
+                            r.remember_binding(rec, cx);
+                            r.connect_bookmark_expect(id, Dest::ActiveIfDead, Some(fp), window, cx);
+                        })
+                    }),
+                };
+                root.open_dialog(DialogKind::Confirm(spec), window, cx);
+                root.shortcut_pending = Some((pending_key, root.modals.last().map(|m| m.id)));
+            },
+        );
+    }
+
+    fn remember_binding(&self, record: String, cx: &mut Context<Self>) {
+        app::with_store(
+            cx,
+            move |s| {
+                s.store()
+                    .update_settings(|st| {
+                        binding_trust::apply(st, std::slice::from_ref(&record));
+                    })
+                    .ok()
+            },
+            |_, _, _| {},
+        );
+    }
+
     fn run_action(&mut self, a: Action, window: &mut Window, cx: &mut Context<Self>) {
+        // Arguments can come from an imported settings file: check them again before running.
+        if let Err(e) = a.validate() {
+            self.toast(
+                ToastLevel::Error,
+                format!("\"{}\" was not run: {e}.", a.text()),
+                cx,
+            );
+            return;
+        }
         match a {
             Action::NewTab => self.new_local_tab(window, cx),
             Action::CloseTab => self.request_close_tab(self.active, window, cx),
-            Action::NextTab => self.cycle(1, window, cx),
-            Action::PrevTab => self.cycle(-1, window, cx),
+            Action::CycleTab { direction } => self.cycle(
+                if direction == TabDirection::Next {
+                    1
+                } else {
+                    -1
+                },
+                window,
+                cx,
+            ),
+            // A position with no tab does nothing (`select` ignores it).
+            Action::SwitchToTab { index } => {
+                self.select(usize::from(index).saturating_sub(1), window, cx)
+            }
+            Action::OpenBookmark { id } => {
+                self.connect_bookmark(id, Dest::ActiveIfDead, window, cx)
+            }
             Action::QuickConnect => self.open_quick_connect(None, window, cx),
             Action::ToggleSidebar => self.set_sidebar_visible(!self.sidebar_visible, window, cx),
             Action::FocusSidebar => {
@@ -1937,9 +2135,11 @@ impl Root {
                 self.open_dialog(DialogKind::Settings(SettingsSection::Themes), window, cx)
             }
             Action::CommandPalette => self.open_palette(window, cx),
-            Action::FontIncrease => self.change_font_size(1.0, cx),
-            Action::FontDecrease => self.change_font_size(-1.0, cx),
-            Action::FontReset => self.set_font_size(appearance::DEFAULT_FONT_SIZE, cx),
+            Action::ChangeFontSize { change } => match change {
+                FontChange::Increase => self.change_font_size(1.0, cx),
+                FontChange::Decrease => self.change_font_size(-1.0, cx),
+                FontChange::Reset => self.set_font_size(appearance::DEFAULT_FONT_SIZE, cx),
+            },
             Action::ImportExport => self.open_dialog(DialogKind::ImportExport, window, cx),
             Action::Secrets => self.open_dialog(DialogKind::SecretsManager, window, cx),
             Action::LockVault => self.lock_vault(false, cx),
@@ -1962,6 +2162,8 @@ impl Root {
                             ),
                             confirm_label: "Reconnect".into(),
                             danger: true,
+                            unattended: false,
+                            details: Vec::new(),
                             then: std::rc::Rc::new(move |window, cx| {
                                 this.update(cx, |r, cx| r.connect_tab_again(id, window, cx))
                             }),
@@ -2168,6 +2370,19 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.connect_bookmark_expect(bookmark_id, dest, None, window, cx)
+    }
+
+    /// Connect a bookmark. With `expect` (the fingerprint the user confirmed) the connection is
+    /// refused if the bookmark or one of its jump hosts no longer matches it.
+    fn connect_bookmark_expect(
+        &mut self,
+        bookmark_id: String,
+        dest: Dest,
+        expect: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(svc) = app::services(cx) else {
             self.toast(
                 ToastLevel::Error,
@@ -2177,13 +2392,14 @@ impl Root {
             return;
         };
         let id = bookmark_id.clone();
+        let want = expect.clone();
         // ssh_config is read on the worker (cached by file stamps), once, and the plan carries what it said.
         app::bg_in(
             window,
             cx,
-            move || flow::prepare(&svc, &id, &PlanDefaults::from_ssh_config()),
+            move || flow::prepare(&svc, &id, &PlanDefaults::from_ssh_config(), want.as_deref()),
             move |root: &mut Root, r, window, cx| {
-                root.on_prepared(bookmark_id, dest, r, window, cx);
+                root.on_prepared(bookmark_id, dest, expect, r, window, cx);
                 root.sync_focus(window, cx);
             },
         );
@@ -2193,6 +2409,7 @@ impl Root {
         &mut self,
         bookmark_id: String,
         dest: Dest,
+        expect: Option<String>,
         r: Prepared,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -2207,12 +2424,48 @@ impl Root {
             },
             other => other,
         };
+        // A reconnect of a tab whose bookmark (or one of its jump hosts) is not what the tab was
+        // opened with asks first, with the same content as the first-use dialog.
+        if let (Dest::Tab(tab_id), None, Some(trust)) = (&dest, &expect, r.trust()) {
+            let opened = self
+                .tabs
+                .iter()
+                .find(|t| t.id == *tab_id)
+                .map(|t| t.fingerprint.clone());
+            if let Some(opened) = opened
+                && opened.as_deref() != Some(trust.fingerprint.as_str())
+            {
+                let (tab_id, fp, id) = (*tab_id, trust.fingerprint.clone(), bookmark_id.clone());
+                let this = cx.entity();
+                let spec = app::ConfirmSpec {
+                    title: "This bookmark changed".into(),
+                    message: format!(
+                        "\"{}\" has changed since this tab was opened. Reconnecting would run the changed version, which does the following. Reconnect only if you expect this.",
+                        crate::ui::display::title_text(&trust.title, "this bookmark")
+                    ),
+                    confirm_label: "Reconnect".into(),
+                    danger: true,
+                    unattended: true,
+                    details: trust.lines.clone(),
+                    then: std::rc::Rc::new(move |window, cx| {
+                        let (id, fp) = (id.clone(), fp.clone());
+                        this.update(cx, |r, cx| {
+                            r.connect_bookmark_expect(id, Dest::Tab(tab_id), Some(fp), window, cx)
+                        })
+                    }),
+                };
+                self.open_dialog(DialogKind::Confirm(spec), window, cx);
+                return;
+            }
+        }
+        let fingerprint = r.trust().map(|t| t.fingerprint.clone());
         match r {
             Prepared::Ssh {
                 bookmark,
                 plan,
                 saved,
                 notes,
+                ..
             } => {
                 let mut notices = notes;
                 notices.extend(plan.warnings.iter().cloned());
@@ -2237,7 +2490,7 @@ impl Root {
                             .iter()
                             .find(|t| t.id == id)
                             .and_then(|t| match &t.pane {
-                                Pane::Ssh(v) => Some(v.clone()),
+                                Pane::Ssh(v) => Some((id, v.clone())),
                                 Pane::Local(_) => None,
                             })
                     }
@@ -2245,16 +2498,20 @@ impl Root {
                         Some(Tab {
                             pane: Pane::Ssh(v),
                             bookmark_id: Some(b),
+                            id,
                             ..
                         }) if *b == bookmark.id && v.read(cx).is_failed_or_ended() => {
-                            Some(v.clone())
+                            Some((*id, v.clone()))
                         }
                         _ => None,
                     },
                     Dest::NewTab | Dest::SaveOffer(_) => None,
                 };
                 match existing {
-                    Some(v) => {
+                    Some((tab_id, v)) => {
+                        if let Some(t) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
+                            t.fingerprint = fingerprint;
+                        }
                         // The user asked for this connection (Enter on the bookmark, reconnect): the
                         // tab's content, where its prompts appear, gets the keyboard back.
                         if matches!(dest, Dest::ActiveIfDead) {
@@ -2264,10 +2521,15 @@ impl Root {
                     }
                     // A reconnect whose tab was closed while waiting for the unlock goes nowhere.
                     None if matches!(dest, Dest::Tab(_)) => {}
-                    None => self.open_ssh(start, saved, bookmark.terminal.clone(), window, cx),
+                    None => {
+                        self.open_ssh(start, saved, bookmark.terminal.clone(), window, cx);
+                        if let Some(t) = self.tabs.last_mut() {
+                            t.fingerprint = fingerprint;
+                        }
+                    }
                 }
             }
-            Prepared::Local { bookmark } => {
+            Prepared::Local { bookmark, .. } => {
                 if let nekoterm_store::Session::Local(l) = &bookmark.session {
                     self.new_local_with(
                         Some((l.clone(), bookmark.title.clone())),
@@ -2277,6 +2539,9 @@ impl Root {
                         window,
                         cx,
                     );
+                    if let Some(t) = self.tabs.last_mut() {
+                        t.fingerprint = fingerprint;
+                    }
                     let id = bookmark.id.clone();
                     let title = bookmark.title.clone();
                     app::with_store(
@@ -2295,7 +2560,7 @@ impl Root {
                 }
             }
             Prepared::NeedsUnlock { bookmark_title } => {
-                self.queue_unlock(bookmark_id, dest, bookmark_title, window, cx)
+                self.queue_unlock(bookmark_id, dest, expect, bookmark_title, window, cx)
             }
             Prepared::Failed(msg) => self.toast(ToastLevel::Error, msg, cx),
         }
@@ -2349,7 +2614,11 @@ impl Root {
             return;
         };
         cx.stop_propagation();
-        self.run_action(action, window, cx);
+        if action.is_external() {
+            self.run_bound_external(chord, action, window, cx);
+        } else {
+            self.run_action(action, window, cx);
+        }
         self.sync_focus(window, cx);
     }
 
@@ -2707,6 +2976,7 @@ mod tests {
             bookmark_id: b.into(),
             dest: d,
             label: b.into(),
+            expect: None,
         }
     }
 
@@ -2868,11 +3138,13 @@ mod tests {
             bookmark_id: "a".into(),
             dest: Dest::NewTab,
             label: "alpha".into(),
+            expect: None,
         });
         q.push(PendingConnect {
             bookmark_id: "b".into(),
             dest: Dest::SaveOffer(1),
             label: "beta".into(),
+            expect: None,
         });
         assert_eq!(
             q.purposes(),
