@@ -226,6 +226,19 @@ Set at creation (`WindowOptions.window_background`) or at run time (`Window::set
 - **Background image** (per profile, optionally per window): file path picked with the file dialog, fit (fill, contain, cover, none: gpui's `ObjectFit` **[read]**), alignment (9 positions), tile, image opacity, blur and darken amounts. gpui has `img()` with `ObjectFit` and element `opacity`, but no tiling and no blur filter **[read]**, so tiling is done by laying out copies and blur/darken are applied once on a background thread with the `image` crate (already a gpui dependency) and cached. gpui decodes GIF/WebP frames **[read]**; animated backgrounds are out of scope for v1.
 - **Legibility guard**: a "minimum contrast" setting that raises foreground contrast against the effective background, and a warning in Settings when the chosen image or opacity makes the sample text fall below a contrast threshold (the palette already has a `contrast` helper).
 
+### Backdrop backend (item 12)
+
+The backend is `nekoterm_core::platform::backdrop` (`crates/nekoterm-core/src/platform/backdrop/`, UI-free, the handle is a raw `HWND` as `isize`). It has `enum Backdrop { None, Mica, MicaAlt, Acrylic }`, `supported(b) -> Result<(), Unsupported { reason }>` and `apply(hwnd, b) -> io::Result<()>`. `apply` does the three calls in the measured order: `DwmSetWindowAttribute(DWMWA_SYSTEMBACKDROP_TYPE)` (2 Mica, 3 Acrylic, 4 Mica Alt), `DwmExtendFrameIntoClientArea` with -1 margins, then user32 `SetWindowCompositionAttribute(ACCENT_DISABLED)`. That last function is undocumented and is found with `GetProcAddress`; if it is missing the step is skipped and the material may not show. `None` sets `DWMSBT_NONE` and 0 margins and leaves gpui's accent policy alone. All three materials need build 22621; `supported` returns "needs Windows 11 22H2 (build 22621) or later" below that, "only on Windows" elsewhere, and `None` is always supported.
+
+What the app has to do:
+
+- Create the window `Transparent`. Without that there is nothing for the material to show through.
+- Call `apply` with the window's raw handle after the window exists, and again whenever the backdrop setting changes. gpui's `Transparent` accent policy is what hides the material, so re-apply if the app ever re-sets the window background appearance. Re-apply after a DPI or theme change only if the material is seen to drop; that has not been checked.
+- Call `supported` for each option when building the settings page, and show unsupported options disabled with `reason` as the explanation. Do not call `apply` for them; it returns an `Unsupported` error.
+- Log an `apply` error and fall back to the opaque or `Transparent` look rather than failing the window.
+
+What is verified: unit tests on every OS cover the version gate and the reason strings. On Windows, tests create a real top-level window that is never shown, apply each backdrop and read `DWMWA_SYSTEMBACKDROP_TYPE` back with `DwmGetWindowAttribute`, and check that `None` restores it. What is not verified: the visual result. That was measured in the prototype (above), not with this module inside the app.
+
 ### Performance
 
 - gpui redraws the whole window each frame (no damage regions, per the tracker). A background image is one textured quad per frame; transparency changes composition, not our draw cost. Measured numbers below.
