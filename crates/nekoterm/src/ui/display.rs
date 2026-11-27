@@ -87,6 +87,34 @@ pub fn title_text(s: &str, fallback: &str) -> String {
     }
 }
 
+/// A tab label from a title the shell or server set: [`title_text`], minus the `MINGW64:`-style
+/// environment prefix that MSYS2 shells (Git Bash) put before the working directory.
+pub fn tab_title_text(s: &str, fallback: &str) -> String {
+    title_text(strip_msystem_prefix(s), fallback)
+}
+
+/// `CLANGARM64:/c/Users/me` -> `/c/Users/me`. Only the known MSYS2 environment names, and only
+/// when a path follows, so an ordinary title that happens to contain a colon is left alone.
+fn strip_msystem_prefix(s: &str) -> &str {
+    const ENVS: [&str; 7] = [
+        "MINGW32",
+        "MINGW64",
+        "UCRT64",
+        "CLANG32",
+        "CLANG64",
+        "CLANGARM64",
+        "MSYS",
+    ];
+    for env in ENVS {
+        if let Some(rest) = s.strip_prefix(env).and_then(|r| r.strip_prefix(':'))
+            && (rest.starts_with('/') || rest.starts_with('~'))
+        {
+            return rest;
+        }
+    }
+    s
+}
+
 /// Multi-line text that must stay readable (an error message) but not run off the screen:
 /// control and bidi characters removed, line breaks kept as single spaces, capped.
 pub fn message_text(s: &str) -> String {
@@ -154,5 +182,19 @@ mod tests {
         let t = message_text(&"word ".repeat(500));
         assert!(t.chars().count() <= TOAST_MAX);
         assert!(!t.contains('\n'));
+    }
+    #[test]
+    fn a_tab_label_drops_the_msys_environment_prefix_and_nothing_else() {
+        assert_eq!(
+            tab_title_text("CLANGARM64:/c/Users/me", "tab"),
+            "/c/Users/me"
+        );
+        assert_eq!(tab_title_text("MINGW64:~/src", "tab"), "~/src");
+        assert_eq!(tab_title_text("MSYS:/", "tab"), "/");
+        // Not a path after the name, another word, or no prefix: unchanged.
+        assert_eq!(tab_title_text("MINGW64:notes", "tab"), "MINGW64:notes");
+        assert_eq!(tab_title_text("vim: /etc/hosts", "tab"), "vim: /etc/hosts");
+        assert_eq!(tab_title_text("user@host:/srv", "tab"), "user@host:/srv");
+        assert_eq!(tab_title_text("", "tab"), "tab");
     }
 }
