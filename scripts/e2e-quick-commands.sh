@@ -267,23 +267,31 @@ palette "run quick command repeat counter" 1.2
 key Tab 0.4; key Return 1.5
 reps() { cat "$OUT/rep" 2>/dev/null | wc -l; }
 check "reviewed through the palette: one run ($(reps))" '[ "$(reps)" = 1 ]'
-key ctrl+alt+r 1.8
-shot q24-chord-first-run-dialog
-key Tab 0.4; key Return 1.5
-check "the chord's first-run dialog ran it and allowed the binding ($(reps))" '[ "$(reps)" = 2 ]'
-key ctrl+alt+r 1.0
-check "one short press is one run ($(reps))" '[ "$(reps)" = 3 ]'
-python3 - <<'PY'
-import ctypes, time
+# The chord is held for the given seconds and let go the way fingers do it, key first and the
+# modifiers a few milliseconds apart (gpui's X11 backend can lose a key release that comes in
+# the same batch as a modifier's release, which a script that lets go of all at once does).
+hold_chord() {
+python3 - "$1" <<'PY'
+import ctypes, sys, time
 x11 = ctypes.cdll.LoadLibrary("libX11.so.6"); xt = ctypes.cdll.LoadLibrary("libXtst.so.6")
 x11.XOpenDisplay.restype = ctypes.c_void_p
 d = ctypes.c_void_p(x11.XOpenDisplay(None))
 def kc(n): return x11.XKeysymToKeycode(d, x11.XStringToKeysym(n.encode()))
 def p(k, down): xt.XTestFakeKeyEvent(d, k, 1 if down else 0, 0); x11.XFlush(d)
 c, a, r = kc("Control_L"), kc("Alt_L"), kc("r")
-p(c, True); p(a, True); p(r, True); time.sleep(2.0); p(r, False); p(a, False); p(c, False)
+p(c, True); time.sleep(0.03); p(a, True); time.sleep(0.03); p(r, True)
+time.sleep(float(sys.argv[1]))
+p(r, False); time.sleep(0.05); p(a, False); time.sleep(0.05); p(c, False)
 x11.XSync(d, 0)
 PY
+}
+hold_chord 0.1; sleep 1.7
+shot q24-chord-first-run-dialog
+key Tab 0.4; key Return 1.5
+check "the chord's first-run dialog ran it and allowed the binding ($(reps))" '[ "$(reps)" = 2 ]'
+hold_chord 0.1; sleep 1.0
+check "one short press is one run ($(reps))" '[ "$(reps)" = 3 ]'
+hold_chord 2.0
 sleep 1.5
 check "holding the chord for 2 s is one run, not one per repeat ($(reps), want 4)" '[ "$(reps)" = 4 ]'
 
@@ -317,6 +325,10 @@ check "and the palette opens again at once" 'alive'
 key Escape 0.8
 
 # --- 7. delete in Settings asks first
+# The commands the sections above added for themselves would push the buttons of the list off the
+# click coordinates used here: take them out of the database first (the delete under test below is
+# the Settings dialog's own).
+dbx "DELETE FROM quick_commands WHERE id IN ('q-rep', 'q-wide', 'q-big', 'q-zzz')"
 open_quick
 shot q21-list-before-delete
 click 400 203 0.4

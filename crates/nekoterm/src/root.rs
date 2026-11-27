@@ -362,6 +362,8 @@ pub struct Root {
     /// The shortcut whose trust lookup or first-use dialog is open (`chord action`, and the
     /// dialog's modal id once it exists): pressing it again does not stack a second dialog.
     shortcut_pending: Option<(String, Option<u64>)>,
+    /// The shortcut key that is held down, to tell a repeat from a new press (`actions::KeyRepeat`).
+    key_repeat: crate::actions::KeyRepeat,
     /// A one-shot focus request, consumed by `sync_focus` (the only mover of focus).
     intent: Option<Intent>,
     /// A post-frame focus check is scheduled.
@@ -636,6 +638,7 @@ impl Root {
             next_modal: 1,
             prev_for_next_modal: None,
             shortcut_pending: None,
+            key_repeat: crate::actions::KeyRepeat::default(),
             intent: None,
             focus_check_pending: false,
             palette_prev: None,
@@ -4175,7 +4178,9 @@ impl Root {
         };
         cx.stop_propagation();
         // A held key repeats: an action that reaches beyond the window runs once per press.
-        if action.on_key_press(ev.is_held) == crate::actions::KeyPress::IgnoreRepeat {
+        let mods = (m.control, m.alt, m.shift);
+        let held = self.key_repeat.press(&ks.key, mods, Instant::now()) || ev.is_held;
+        if action.on_key_press(held) == crate::actions::KeyPress::IgnoreRepeat {
             return;
         }
         if action.is_external() {
@@ -4671,6 +4676,9 @@ impl Render for Root {
             .on_mouse_move(cx.listener(|this, _e, _w, cx| this.touch(cx)))
             .on_scroll_wheel(cx.listener(|this, _e, _w, cx| this.touch(cx)))
             .capture_key_down(cx.listener(Self::on_key))
+            .capture_key_up(cx.listener(|this, ev: &gpui::KeyUpEvent, _w, _cx| {
+                this.key_repeat.release(&ev.keystroke.key);
+            }))
             .child(tab_bar);
         if let Some(b) = temp_banner {
             root = root.child(b);

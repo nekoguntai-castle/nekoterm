@@ -17,8 +17,9 @@ fn user_version(path: &std::path::Path) -> u32 {
 #[test]
 fn migrations_are_numbered_without_gaps() {
     assert_eq!(MIGRATIONS.len(), 6);
-    assert_eq!(MIGRATIONS[0].version, 1);
-    assert_eq!(MIGRATIONS[1].version, 2);
+    for (i, m) in MIGRATIONS.iter().enumerate() {
+        assert_eq!(m.version, i as u32 + 1, "migration at index {i}");
+    }
     assert_eq!(migrations::latest_version(), 6);
     assert!(MIGRATIONS[0].apply.is_none());
 }
