@@ -1,0 +1,61 @@
+//! SFTP (protocol v3) over an SSH channel, and a transfer queue on top.
+//!
+//! * [`SftpClient`]: the protocol client. Open one per connection channel
+//!   ([`SftpClient::open`]); several sessions and shells share one [`SshConnection`](crate::ssh::SshConnection).
+//!   Directory listing ([`SftpClient::read_dir`]), `stat`, `mkdir -p`, rename, recursive
+//!   removal ([`remove_all`]), links, `chmod`/`chown`/times, `statvfs`, `fsync`, ranged file
+//!   reads and writes.
+//! * [`run_transfer`]: upload, download or remote-to-remote copy of a file or a tree, with
+//!   pipelining, pause/resume of its own temporary files, conflict policy, atomic replace, progress and pause/cancel.
+//! * [`TransferQueue`]: ordering, concurrency limits, retry with backoff, one state machine
+//!   per transfer and an event stream.
+//!
+//! Everything a server says is untrusted: names are checked and sanitised before they reach
+//! the local disk ([`path`]), text for display is an [`Untrusted`](crate::ssh::Untrusted),
+//! sizes are bounds not allocations, and a server that breaks the protocol or stops answering
+//! ends the session with a typed [`SftpError`].
+
+mod client;
+mod engine;
+mod error;
+mod fsops;
+mod localfs;
+mod partial;
+pub mod path;
+mod progress;
+mod pump;
+mod queue;
+mod transfer;
+mod tree;
+mod wire;
+
+pub use client::{
+    DirEntry, DirReader, Extensions, Limits, LinkTarget, SftpClient, SftpFile, SftpOptions, VfsStat,
+};
+pub use engine::{CANCEL_GRACE, TransferHooks, TransferResult, run_transfer, run_transfer_with};
+pub use error::SftpError;
+pub use fsops::{RemoveReport, remove_all};
+pub use partial::{
+    CleanupReport, Orphan, PARTIAL_SUFFIX, TempFiles, find_orphans, find_orphans_in_tree,
+    is_partial_name,
+};
+pub use path::{
+    LocalName, LocalNameRules, NameSet, RemoteName, RemotePath, check_remote_name,
+    sanitize_component,
+};
+pub use progress::{ProgressSnapshot, RateEstimator};
+pub use queue::{
+    ClientProvider, ConflictAnswer, ConflictClosed, ConflictRequest, EndpointId, FixedClient,
+    Location, QueueConfig, QueueEvent, QueueEvents, RetryPolicy, TransferId, TransferInfo,
+    TransferQueue, TransferSpec, TransferState, backoff_delay, transition_allowed,
+};
+pub use transfer::{
+    Conflict, ConflictAction, ConflictDecision, ConflictPolicy, ConflictResolver, ControlToken,
+    FileControl, FileEvent, FileOutcome, Info, LocalChild, Place, RemoteNames, Signal, SkipReason,
+    SymlinkPolicy, TransferOptions,
+};
+pub use tree::TreeReport;
+pub use wire::{Attrs, FileType, OpenFlags, StatusCode};
+
+#[cfg(test)]
+mod hostile_tests;
