@@ -986,18 +986,26 @@ mod tests {
         out.send(SessionEvent::Output(Bytes::from_static(b"hello")))
             .expect("parser alive");
         wait_bytes(&term, 5);
-        // The notice is drawn by the parser thread after it saw the failure.
+        // The parser thread queues the notice after it saw the failure; it is never grid text.
         let deadline = Instant::now() + Duration::from_secs(5);
-        let mut screen = String::new();
+        let mut told = Vec::new();
         while Instant::now() < deadline {
-            screen = crate::snapshot::screen_text(&term.term.lock());
-            if screen.contains("Session logging stopped") {
+            told = lock(&term.shared.notices).clone();
+            if told.iter().any(|n| n.contains("Session logging stopped")) {
                 break;
             }
             std::thread::sleep(Duration::from_millis(5));
         }
-        assert!(screen.contains("Session logging stopped"), "{screen}");
-        assert!(!screen.contains("cannot keep up"), "{screen}");
+        assert!(
+            told.iter().any(|n| n.contains("Session logging stopped")),
+            "{told:?}"
+        );
+        assert!(
+            !told.iter().any(|n| n.contains("cannot keep up")),
+            "{told:?}"
+        );
+        let screen = crate::snapshot::screen_text(&term.term.lock());
+        assert!(!screen.contains("Session logging stopped"), "{screen}");
         let crate::streams::logging::LogStatus::Failed(_, why) =
             crate::streams::logging::LogStatus::of(&term.shared)
         else {
