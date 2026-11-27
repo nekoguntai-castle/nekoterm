@@ -54,6 +54,9 @@ pub struct StreamPlan {
     pub telnet: Option<TelnetSession>,
     pub serial: Option<SerialSession>,
     pub password: Option<LoginPassword>,
+    /// What was fingerprinted for this connection (`connect::flow::prepare` sets it for a
+    /// bookmark; `None` for quick connect and the command line).
+    pub trust: Option<Box<crate::binding_trust::Trust>>,
     pub log: Option<LogOverrides>,
     /// The bookmark's appearance overrides (theme, font).
     pub terminal: nekoterm_store::model::TerminalOverrides,
@@ -117,6 +120,7 @@ impl StreamPlan {
             telnet: Some(t),
             serial: None,
             password: None,
+            trust: None,
             log,
             terminal: Default::default(),
             notices: Vec::new(),
@@ -136,6 +140,7 @@ impl StreamPlan {
             telnet: None,
             serial: Some(s),
             password: None,
+            trust: None,
             log,
             terminal: Default::default(),
             notices: Vec::new(),

@@ -1,7 +1,7 @@
 //! Command palette (Ctrl+Shift+P): every action with its current shortcut, filtered as
 //! you type, Up/Down/Enter/Esc.
 
-use crate::actions::{ACTIONS, Action, info};
+use crate::actions::{Action, listed};
 use crate::app::{AppRequest, KeymapGlobal};
 use crate::ui::palette::{self, hsla};
 use crate::ui::text_field::{FieldEvent, TextField};
@@ -53,10 +53,10 @@ fn subsequence_score(q: &[char], title: &str) -> Option<usize> {
 /// Actions matching `query`, best first (stable for equal scores, so the list order is
 /// the registry order when the query is empty).
 pub fn filter_actions(query: &str) -> Vec<Action> {
-    let mut v: Vec<(usize, usize, Action)> = ACTIONS
-        .iter()
+    let mut v: Vec<(usize, usize, Action)> = listed()
+        .into_iter()
         .enumerate()
-        .filter_map(|(i, a)| match_score(query, a.title).map(|s| (s, i, a.action)))
+        .filter_map(|(i, a)| match_score(query, &a.title()).map(|s| (s, i, a)))
         .collect();
     v.sort_by_key(|(s, i, _)| (*s, *i));
     v.into_iter().map(|(_, _, a)| a).collect()
@@ -109,7 +109,7 @@ impl CommandPalette {
     }
 
     fn run_selected(&mut self, cx: &mut Context<Self>) {
-        let Some(a) = self.results.get(self.selected).copied() else {
+        let Some(a) = self.results.get(self.selected).cloned() else {
             return;
         };
         // The root closes the palette before it runs the action.
@@ -156,7 +156,7 @@ impl Render for CommandPalette {
         }
         for (i, a) in self.results.iter().take(14).enumerate() {
             let sel = i == self.selected;
-            let act = *a;
+            let act = a.clone();
             list = list.child(
                 div()
                     .id(("palette-row", i))
@@ -173,14 +173,14 @@ impl Render for CommandPalette {
                         this.run_selected(cx);
                     }))
                     .child(if self.log_ended && *a == Action::ToggleLogging {
-                        format!("{} (session ended)", info(*a).title)
+                        format!("{} (session ended)", a.title())
                     } else {
-                        info(*a).title.to_string()
+                        a.title()
                     })
                     .child(
                         div()
                             .text_color(hsla(p.text_dim))
-                            .child(keymap.label(*a).unwrap_or_default()),
+                            .child(keymap.label(a).unwrap_or_default()),
                     ),
             );
         }
@@ -212,8 +212,8 @@ mod tests {
     #[test]
     fn empty_query_lists_everything_in_registry_order() {
         let v = filter_actions("");
-        assert_eq!(v.len(), ACTIONS.len());
-        assert_eq!(v[0], ACTIONS[0].action);
+        assert_eq!(v.len(), listed().len());
+        assert_eq!(v[0], Action::NewTab);
     }
 
     #[test]
