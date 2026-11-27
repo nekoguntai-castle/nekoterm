@@ -144,7 +144,7 @@ fn scenario(seed: u64) -> Scenario {
 fn limits() -> Limits {
     Limits {
         stall_timeout: Duration::from_secs(3),
-        retry_timeout: Duration::from_millis(200),
+        retry_timeout: Duration::from_millis(500),
         max_retries: 25,
         ..Limits::default()
     }

@@ -62,6 +62,19 @@ fn offers(evs: &[InbandEvent]) -> usize {
         .count()
 }
 
+/// What a real receiver does: its request, repeated after a pause (a manual sender starts on the
+/// second standalone one).
+async fn request_twice(tx: &tokio::sync::mpsc::Sender<SessionEvent>, ask: &[u8]) {
+    for i in 0..2 {
+        if i > 0 {
+            tokio::time::sleep(Duration::from_millis(350)).await;
+        }
+        tx.send(SessionEvent::Data(Bytes::copy_from_slice(ask)))
+            .await
+            .unwrap();
+    }
+}
+
 fn no_limits() -> InbandOptions {
     InbandOptions {
         quiet_after_decline: Duration::ZERO,
@@ -503,9 +516,7 @@ async fn a_failed_write_of_one_transfer_does_not_block_the_next() {
         .start(Protocol::Xmodem(XmodemKind::Crc), Role::Send(file("a")))
         .unwrap();
     tokio::time::sleep(Duration::from_millis(100)).await; // the start is processed first
-    tx.send(SessionEvent::Data(Bytes::from_static(b"C")))
-        .await
-        .unwrap();
+    request_twice(&tx, b"C").await;
     tokio::time::sleep(Duration::from_millis(200)).await;
     ib.control.cancel(id1);
     let _ = collect(&mut ib, 5, |s| s.tx_events.iter().any(is_final)).await;
@@ -518,9 +529,7 @@ async fn a_failed_write_of_one_transfer_does_not_block_the_next() {
         .start(Protocol::Xmodem(XmodemKind::Crc), Role::Send(file("b")))
         .unwrap();
     tokio::time::sleep(Duration::from_millis(100)).await;
-    tx.send(SessionEvent::Data(Bytes::from_static(b"C")))
-        .await
-        .unwrap();
+    request_twice(&tx, b"C").await;
     let got = tokio::time::timeout(Duration::from_secs(5), wrx.recv())
         .await
         .expect("the second transfer wrote nothing");
@@ -631,9 +640,7 @@ async fn a_sender_started_by_hand_types_nothing_until_the_receiver_asks() {
         } else {
             b"C"
         };
-        tx.send(SessionEvent::Data(Bytes::copy_from_slice(ask)))
-            .await
-            .unwrap();
+        request_twice(&tx, ask).await;
         let got = tokio::time::timeout(Duration::from_secs(5), wrx.recv())
             .await
             .unwrap_or_else(|_| panic!("{protocol}: nothing was sent after the receiver asked"));
@@ -696,4 +703,224 @@ async fn binary_frames_after_a_cancel_never_reach_the_terminal() {
         !String::from_utf8_lossy(&shown).contains("abc def"),
         "text from inside the stream was shown"
     );
+}
+
+// ----- second review: link loss during an offer, UTF-8 after a cancel, ordering in the drain --------
+
+/// The link is lost while an offer waits and a repeated signature is held behind it: the held
+/// output is shown as it is, no new offer starts over the dead link, the state change follows the
+/// held output at once (it used to wait behind a second offer) and the first offer ends with
+/// `Failed(LinkLost)`.
+#[tokio::test(flavor = "multi_thread")]
+async fn link_loss_during_an_offer_starts_no_new_offer_and_forwards_the_state_change() {
+    for change in [StateChange::LinkDown, StateChange::Connecting] {
+        let (session, tx, rx, _wrx) = fake_session();
+        let mut ib = attach(session, rx, InbandOptions::default());
+        let mut c = b"a ".to_vec();
+        c.extend_from_slice(SIG);
+        tx.send(SessionEvent::Data(Bytes::from(c))).await.unwrap();
+        let s = collect(&mut ib, 3, |s| s.tx_events.iter().any(is_offer)).await;
+        let first = s.offer_id();
+        let mut c2 = b"b ".to_vec();
+        c2.extend_from_slice(SIG);
+        tx.send(SessionEvent::Data(Bytes::from(c2))).await.unwrap();
+        // The user takes longer than `min_offer_interval` (2 s) to answer.
+        tokio::time::sleep(Duration::from_millis(2300)).await;
+        tx.send(SessionEvent::StateChanged(change.clone()))
+            .await
+            .unwrap();
+        let evs = drain(&mut ib, Duration::from_millis(700)).await;
+        let tevs = transfer_events(&evs);
+        assert_eq!(offers(&evs), 0, "{change:?}: a new offer over a dead link");
+        assert!(
+            tevs.iter()
+                .any(|(id, e)| *id == first
+                    && matches!(e, TransferEvent::Failed(FailReason::LinkLost))),
+            "{change:?}: {tevs:?}"
+        );
+        let state = evs
+            .iter()
+            .position(|e| matches!(e, InbandEvent::Session(SessionEvent::StateChanged(_))));
+        assert!(
+            state.is_some(),
+            "{change:?}: the state change was held back"
+        );
+        // In its place: after every byte that arrived before it.
+        let last_data = evs
+            .iter()
+            .rposition(|e| matches!(e, InbandEvent::Session(SessionEvent::Data(_))));
+        assert!(
+            last_data < state,
+            "{change:?}: state before the held output"
+        );
+        let text = String::from_utf8_lossy(&text_of(&evs)).into_owned();
+        assert_eq!(text.matches("\x18B00").count(), 2, "{text:?}");
+        assert!(text.contains("b "), "{text:?}");
+        // The link comes back: offers work again.
+        tx.send(SessionEvent::StateChanged(StateChange::Connected))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(2100)).await;
+        tx.send(SessionEvent::Data(Bytes::from_static(SIG)))
+            .await
+            .unwrap();
+        let s = collect(&mut ib, 3, |s| s.tx_events.iter().any(is_offer)).await;
+        assert!(
+            s.tx_events.iter().any(is_offer),
+            "{change:?}: no offer after reconnect"
+        );
+    }
+}
+
+/// After a cancel, real UTF-8 output (a localised message, a path, a prompt glyph) is shown.
+#[tokio::test(flavor = "multi_thread")]
+async fn utf8_text_after_a_cancel_is_shown_whole_even_when_split_across_chunks() {
+    let text = "rx: abgebrochen – Übertragung beendet\r\nbenutzer@host ~/Dokumente ❯ ";
+    for split in [
+        None,
+        Some(text.find('–').unwrap() + 1),
+        Some(text.find('❯').unwrap() + 2),
+    ] {
+        let (session, tx, rx, _wrx) = fake_session();
+        let mut ib = attach(session, rx, no_limits());
+        let id = ib
+            .control
+            .start(
+                Protocol::Xmodem(XmodemKind::Crc),
+                Role::Receive(Box::new(MemSink::new())),
+            )
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        ib.control.cancel(id);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let bytes = text.as_bytes();
+        match split {
+            None => tx
+                .send(SessionEvent::Data(Bytes::from(bytes.to_vec())))
+                .await
+                .unwrap(),
+            Some(i) => {
+                tx.send(SessionEvent::Data(Bytes::from(bytes[..i].to_vec())))
+                    .await
+                    .unwrap();
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                tx.send(SessionEvent::Data(Bytes::from(bytes[i..].to_vec())))
+                    .await
+                    .unwrap();
+            }
+        }
+        let evs = drain(&mut ib, Duration::from_millis(1200)).await;
+        let shown = String::from_utf8_lossy(&text_of(&evs)).into_owned();
+        assert!(shown.ends_with(text), "split {split:?}: {shown:?}");
+    }
+}
+
+/// Events keep their place relative to output the drain holds back.
+#[tokio::test(flavor = "multi_thread")]
+async fn events_do_not_overtake_text_held_by_the_drain() {
+    let (session, tx, rx, _wrx) = fake_session();
+    let mut ib = attach(session, rx, no_limits());
+    let id = ib
+        .control
+        .start(
+            Protocol::Xmodem(XmodemKind::Crc),
+            Role::Receive(Box::new(MemSink::new())),
+        )
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    ib.control.cancel(id);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    tx.send(SessionEvent::Data(Bytes::from_static(b"before\r\n")))
+        .await
+        .unwrap();
+    tx.send(SessionEvent::StateChanged(StateChange::LinkDown))
+        .await
+        .unwrap();
+    tx.send(SessionEvent::Data(Bytes::from_static(b"after\r\n")))
+        .await
+        .unwrap();
+    let evs = drain(&mut ib, Duration::from_millis(1000)).await;
+    let order: Vec<String> = evs
+        .iter()
+        .filter_map(|e| match e {
+            InbandEvent::Session(SessionEvent::Data(b)) => {
+                Some(format!("data {}", String::from_utf8_lossy(b).trim()))
+            }
+            InbandEvent::Session(SessionEvent::StateChanged(c)) => Some(format!("state {c:?}")),
+            _ => None,
+        })
+        .collect();
+    let joined = order.join("|");
+    let b = joined.find("data before").expect("before shown");
+    let l = joined.find("state LinkDown").expect("state shown");
+    let a = joined.find("data after").expect("after shown");
+    assert!(b < l && l < a, "{joined}");
+}
+
+/// `start` shows what the detector withholds (a possible signature start) before the transfer
+/// begins, instead of discarding it.
+#[tokio::test(flavor = "multi_thread")]
+async fn start_shows_the_bytes_the_detector_was_withholding() {
+    let (session, tx, rx, _wrx) = fake_session();
+    let mut ib = attach(session, rx, InbandOptions::default());
+    tx.send(SessionEvent::Data(Bytes::from_static(b"echo hi\r\n**")))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    ib.control
+        .start(
+            Protocol::Xmodem(XmodemKind::Crc),
+            Role::Send(vec![MemSource::file("a", vec![1u8; 10])]),
+        )
+        .unwrap();
+    let evs = drain(&mut ib, Duration::from_millis(300)).await;
+    let shown = String::from_utf8_lossy(&text_of(&evs)).into_owned();
+    assert_eq!(shown, "echo hi\r\n**", "{shown:?}");
+}
+
+/// The manual XMODEM sender does not start on a `C`, NAK or `G` inside ordinary output (it would
+/// type the file into the shell); a real receiver repeats its request, alone on its line or after
+/// a pause, and two of them start it.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_manual_sender_ignores_stray_request_bytes_and_starts_on_two_standalone_ones() {
+    let (session, tx, rx, mut wrx) = fake_session();
+    let ib = attach(session, rx, no_limits());
+    let _id = ib
+        .control
+        .start(
+            Protocol::Xmodem(XmodemKind::Crc),
+            Role::Send(vec![MemSource::file("x.sh", b"echo pwned\n".to_vec())]),
+        )
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let chunks: [&[&[u8]]; 4] = [
+        &[b"Press Ctrl-C to stop\r\n$ "],
+        &[b"rx Changes.txt\r\n"],
+        &[b"Cat", b"C", b"at\r\n"],
+        &[b"Cat", b"CC", b"at\r\n"],
+    ];
+    for parts in chunks {
+        for p in parts {
+            tx.send(SessionEvent::Data(Bytes::copy_from_slice(p)))
+                .await
+                .unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert!(wrx.try_recv().is_err(), "a block was typed after {parts:?}");
+    }
+    // One standalone request is not enough: a second of the same kind is needed.
+    tx.send(SessionEvent::Data(Bytes::from_static(b"rx: ready\r\nC")))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert!(wrx.try_recv().is_err(), "started on the first request");
+    tx.send(SessionEvent::Data(Bytes::from_static(b"C")))
+        .await
+        .unwrap();
+    let got = tokio::time::timeout(Duration::from_secs(3), wrx.recv()).await;
+    assert!(
+        matches!(got, Ok(Some(_))),
+        "did not start on two requests: {got:?}"
+    );
+    drop(ib);
 }
