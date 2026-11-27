@@ -152,6 +152,13 @@ struct TypedSecrets {
     hops: Vec<(String, Zeroizing<String>)>,
 }
 
+type SecretFor<'a> = &'a dyn Fn(
+    &crate::app::Services,
+) -> Result<
+    std::sync::Arc<dyn nekoterm_store::secrets::SecretStore>,
+    nekoterm_store::Error,
+>;
+
 /// The blocking part of a bookmark save: the database write, then the saved-password updates
 /// through `secret`. Runs on the background executor. When the secret store does not answer
 /// (a hung system keychain), the bookmark stays saved and the error says the passwords were not.
@@ -161,12 +168,7 @@ fn save_blocking(
     existing: bool,
     typed: TypedSecrets,
     (rm_pw, rm_pp, rm_proxy): (bool, bool, bool),
-    secret: &dyn Fn(
-        &crate::app::Services,
-    ) -> Result<
-        std::sync::Arc<dyn nekoterm_store::secrets::SecretStore>,
-        nekoterm_store::Error,
-    >,
+    secret: SecretFor<'_>,
 ) -> Result<(Bookmark, usize, bool), SaveErr> {
     let svc = svc.ok_or_else(|| SaveErr {
         saved: None,
@@ -2158,7 +2160,7 @@ impl Render for BookmarkEditor {
                 .flex()
                 .items_center()
                 .gap(px(8.0))
-                .child(message(e.clone(), p.danger));
+                .child(message(e.clone(), p.danger).flex_shrink().min_w(px(0.0)));
             if self.save_needs_unlock {
                 r = r.child(button(
                     "unlock-save",
@@ -2282,7 +2284,9 @@ mod tests {
             &|_| Err(nekoterm_store::Error::KeychainNotAnswering),
         );
         assert!(t.elapsed() < std::time::Duration::from_secs(5));
-        let e = r.err().expect("the save must report the keychain");
+        let Err(e) = r else {
+            panic!("the save must report the keychain");
+        };
         assert!(e.message.contains("did not answer"), "{}", e.message);
         assert!(e.message.contains("bookmark was saved"), "{}", e.message);
         assert!(!e.unlock);
