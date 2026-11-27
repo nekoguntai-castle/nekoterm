@@ -1274,13 +1274,26 @@ mod tests {
     fn the_cache_parses_once_and_notices_a_change_in_the_file_or_an_included_one() {
         // Files written "now" are inside the racy window; give them an old timestamp, as a
         // config that was not just edited has.
+        fn set_mtime(p: &Path, t: std::time::SystemTime) {
+            // Windows only lets `set_modified` through a handle with write access, and a
+            // directory needs FILE_FLAG_BACKUP_SEMANTICS to be opened at all.
+            #[cfg(windows)]
+            let f = {
+                use std::os::windows::fs::OpenOptionsExt;
+                std::fs::File::options()
+                    .write(true)
+                    .custom_flags(0x0200_0000)
+                    .open(p)
+            };
+            #[cfg(not(windows))]
+            let f = std::fs::File::options().read(true).open(p);
+            f.and_then(|f| f.set_modified(t)).expect("set time");
+        }
         fn age(p: &Path, secs: u64) {
-            let t = std::time::SystemTime::now() - std::time::Duration::from_secs(secs);
-            std::fs::File::options()
-                .read(true)
-                .open(p)
-                .and_then(|f| f.set_modified(t))
-                .expect("set time");
+            set_mtime(
+                p,
+                std::time::SystemTime::now() - std::time::Duration::from_secs(secs),
+            );
         }
         let d = tempfile::tempdir().expect("dir");
         let inc = d.path().join("conf.d");
@@ -1324,9 +1337,7 @@ mod tests {
             .expect("time");
         std::fs::write(inc.join("b.conf"), "Host other\n  HostName third.example\n").expect("w");
         age(&inc.join("b.conf"), 60);
-        std::fs::File::open(&inc)
-            .and_then(|f| f.set_modified(dir_time))
-            .expect("set dir time");
+        set_mtime(&inc, dir_time);
         let e = SshConfig::load_cached(&main).expect("e");
         assert_eq!(
             e.resolve("other", None, None)
