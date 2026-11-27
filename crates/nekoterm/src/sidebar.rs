@@ -840,6 +840,7 @@ impl Sidebar {
                     vec![
                         MenuItem::new("connect", "Connect").enabled(ok),
                         MenuItem::new("connect_tab", "Connect in new tab").enabled(ok),
+                        MenuItem::new("open_files", "Open files").enabled(b.kind == "ssh"),
                         MenuItem::new("edit", "Edit...").separator(),
                         MenuItem::new("duplicate", "Duplicate"),
                         MenuItem::new("move_to", "Move to group..."),
@@ -899,6 +900,9 @@ impl Sidebar {
                 bookmark_id: b,
                 new_tab: true,
             }),
+            ("open_files", MenuTarget::Bookmark(b)) => {
+                cx.emit(AppRequest::OpenFiles { bookmark_id: b })
+            }
             ("edit", MenuTarget::Bookmark(b)) => cx.emit(AppRequest::Open(DialogKind::Editor(
                 EditTarget::Existing(b),
             ))),

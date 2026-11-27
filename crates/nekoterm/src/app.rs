@@ -261,6 +261,10 @@ pub enum AppRequest {
         bookmark_id: String,
         new_tab: bool,
     },
+    /// Open the file browser (SFTP) for an SSH bookmark.
+    OpenFiles {
+        bookmark_id: String,
+    },
     Toast(ToastLevel, String),
     /// Bookmarks, groups, themes or history changed: reload what shows them.
     BookmarksChanged,
