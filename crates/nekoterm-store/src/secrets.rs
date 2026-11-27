@@ -365,6 +365,39 @@ impl SecretStore for Resolved {
     }
 }
 
+/// `Auto` with nothing resolved yet, and a vault is being created or written: the vault is where
+/// secrets now live, so fix the choice **in the same transaction** as that write. Without this a
+/// handle that fell back to the vault while the keychain was silent would leave the choice open
+/// until some handle resolved again (the application keeps its first handle for the whole
+/// process), and a keychain that answers at the next start would be chosen and the saved
+/// passwords left behind in the vault.
+pub(crate) fn pin_vault_if_unresolved(conn: &rusqlite::Connection) -> Result<()> {
+    let read = |key: &str| -> Result<Option<serde_json::Value>> {
+        let raw: Option<String> = crate::theme::optional(conn.query_row(
+            "SELECT value FROM settings WHERE key = ?1",
+            [key],
+            |r| r.get(0),
+        ))?;
+        Ok(raw.and_then(|r| serde_json::from_str(&r).ok()))
+    };
+    let choice: SecretBackendChoice = read("secret_backend")?
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default();
+    let resolved: Option<BackendKind> =
+        read("secret_backend_resolved")?.and_then(|v| serde_json::from_value(v).ok());
+    if choice == SecretBackendChoice::Auto && resolved.is_none() {
+        conn.execute(
+            "INSERT INTO settings(key, value, updated_at) VALUES ('secret_backend_resolved', ?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+            rusqlite::params![
+                serde_json::to_string(&BackendKind::Vault)?,
+                crate::util::now_ms()
+            ],
+        )?;
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct MigrationReport {
     pub copied: usize,
@@ -393,7 +426,10 @@ impl Store {
     /// The probe talks to the OS and may prompt: call from a background thread. It is bounded
     /// (`keychain::PROBE_TIMEOUT`); a keychain that does not answer yields
     /// [`Error::KeychainNotAnswering`] (`Keychain` choice) or, in `Auto` mode, the vault, which is
-    /// persisted only once the vault has been created.
+    /// persisted once the vault is created or first written to (`Vault::init`, `Vault::set_on`:
+    /// [`pin_vault_if_unresolved`], in the same transaction), whichever handle does it. A keychain
+    /// that is alive but locked and whose unlock was cancelled or timed out gives
+    /// [`Error::KeychainCancelled`] and decides nothing.
     pub fn secret_store(&self) -> Result<Arc<dyn SecretStore>> {
         self.secret_store_with_probe(&crate::keychain::Keychain::probe)
     }
@@ -426,6 +462,11 @@ impl Store {
                             matches!(self.vault().state(), Ok(BackendState::NotInitialised));
                         BackendKind::Vault
                     }
+                    // The service is alive but the user has not (or not yet) unlocked it: the
+                    // choice is not made while an unlock is pending, and a cancel or a timeout
+                    // fixes nothing for good (the question comes again next time) rather than
+                    // quietly moving the user to the vault.
+                    Err(Error::KeychainCancelled) => return Err(Error::KeychainCancelled),
                     Err(_) => BackendKind::Vault,
                 },
             },
@@ -447,6 +488,25 @@ impl Store {
             own: resolved,
             inner,
         }))
+    }
+
+    /// May saved secrets already live in the system keychain? `true` also when that cannot be
+    /// told (a database error): advice to switch to the vault is only safe when this is `false`,
+    /// because switching splits the passwords between the two.
+    pub fn secrets_may_be_in_keychain(&self) -> bool {
+        match self.backend_pointers() {
+            Ok((_, resolved)) => resolved == Some(BackendKind::Keychain),
+            Err(_) => true,
+        }
+    }
+
+    /// Automatic choice, still open, and the keychain is not answering in this process: the
+    /// built-in vault is being used for now.
+    pub fn auto_choice_waiting_for_keychain(&self) -> bool {
+        matches!(
+            self.backend_pointers(),
+            Ok((SecretBackendChoice::Auto, None))
+        ) && crate::keychain::not_answering()
     }
 
     /// The configured choice and the persisted resolution, read cheaply.
