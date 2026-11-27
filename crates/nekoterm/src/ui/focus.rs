@@ -41,6 +41,7 @@
 //!
 //! The model below is plain data so every rule above is unit tested without a window.
 
+use super::panes::PaneId;
 use gpui::{App, FocusHandle, Window};
 
 /// Who gets typed keys.
@@ -113,6 +114,11 @@ pub enum Place {
     /// On a handle that belongs to another layer or to a tab that is not the owner:
     /// a background terminal, the sidebar under a dialog, a lower dialog, ...
     Other,
+    /// On a pane of the shown tab that is not the tab's active pane (a sibling in a split). The
+    /// keyboard must not stay there: a click on a pane makes it the active one first
+    /// (`Root::pane_clicked`), so a sibling that holds focus without that is stray, and a key that
+    /// arrives meanwhile is dropped like one that reaches any other non-owner.
+    Pane(PaneId),
     /// A handle that is not in any known layer and is not in the rendered tree yet (a
     /// dialog focuses its first field in its constructor, before the field has been drawn)
     /// or is no longer in it (the focused button was removed).
@@ -124,7 +130,7 @@ pub enum Place {
 /// later, when everything that exists has been drawn.
 pub fn needs_move(place: Place, settled: bool) -> bool {
     match place {
-        Place::Nothing | Place::Other => true,
+        Place::Nothing | Place::Other | Place::Pane(_) => true,
         Place::Unknown => settled,
         Place::Owner => false,
     }

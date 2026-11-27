@@ -10,8 +10,9 @@
 //! [`ArgType`], default) and, for kinds with a fixed set of useful instances, named
 //! [`Preset`]s (id, title, fixed arguments, default chords).
 //!
-//! `Root::run_action` is the single place an action runs. Split direction and pane target will
-//! plug in as new kinds (`split` with a `Choice` direction, a pane-target argument).
+//! `Root::run_action` is the single place an action runs. The pane actions (`split_pane`,
+//! `split_pane_same_bookmark`, `close_pane`, `focus_pane`, `resize_pane`, `toggle_zoom`) act on
+//! the active pane of the active tab; their direction arguments are `Choice` words.
 //!
 //! Adding a kind takes four things, and the compiler or a test refuses to build without each:
 //! an [`Action`] variant, its row in [`KINDS`], its arm in `Action::parts` and its arm in
@@ -70,6 +71,7 @@
 //! their default chord when a stored binding would leave them without a working one; the other
 //! binding is the one reported.
 
+use crate::ui::tiles::{Dir, FocusTarget, SplitDirection};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::OnceLock;
 
@@ -141,6 +143,28 @@ pub enum Action {
     OpenBookmark {
         id: String,
     },
+    /// Split the active pane; the new pane is a local shell with the default profile.
+    SplitPane {
+        direction: SplitDirection,
+    },
+    /// Split the active pane and open the bookmark it came from in the new pane, through the
+    /// same flow as opening the bookmark (trust prompts, secrets, unlock).
+    SplitPaneSameBookmark {
+        direction: SplitDirection,
+    },
+    /// Close the active pane (the last pane of a tab closes the tab).
+    ClosePane,
+    /// Move the keyboard to another pane of the tab.
+    FocusPane {
+        target: FocusTarget,
+    },
+    /// Move the active pane's edge on that side by `step` percent of its split.
+    ResizePane {
+        direction: Dir,
+        step: u8,
+    },
+    /// Show the active pane alone at the tab's full size, or bring the others back.
+    ToggleZoom,
 }
 
 /// What an argument may hold. (Free text is not here: no action takes any yet.)
@@ -325,6 +349,170 @@ pub const KINDS: &[KindInfo] = &[
         presets: &[],
         external: true,
     },
+    KindInfo {
+        id: "split_pane",
+        title: "Split pane {direction}",
+        args: &[ArgSpec {
+            name: "direction",
+            ty: ArgType::Choice(&["right", "down", "auto"]),
+            default: None,
+        }],
+        defaults: &[],
+        external: false,
+        presets: &[
+            Preset {
+                id: "split_right",
+                title: "Split pane right",
+                args: &[("direction", "right")],
+                defaults: &["ctrl-shift-d"],
+            },
+            Preset {
+                id: "split_down",
+                title: "Split pane down",
+                args: &[("direction", "down")],
+                defaults: &["ctrl-shift-s"],
+            },
+            Preset {
+                id: "split_auto",
+                title: "Split pane along its longer edge",
+                args: &[("direction", "auto")],
+                defaults: &[],
+            },
+        ],
+    },
+    // Opens only what the pane already runs (its bookmark), and asks first when that bookmark has
+    // changed since the pane opened, exactly as a reconnect does; it names no bookmark of its
+    // own, so there is nothing for a binding to smuggle in: not `external`.
+    KindInfo {
+        id: "split_pane_same_bookmark",
+        title: "Split pane {direction} with the same bookmark",
+        args: &[ArgSpec {
+            name: "direction",
+            ty: ArgType::Choice(&["right", "down", "auto"]),
+            default: None,
+        }],
+        defaults: &[],
+        external: false,
+        presets: &[
+            Preset {
+                id: "split_right_same_bookmark",
+                title: "Split pane right with the same bookmark",
+                args: &[("direction", "right")],
+                defaults: &[],
+            },
+            Preset {
+                id: "split_down_same_bookmark",
+                title: "Split pane down with the same bookmark",
+                args: &[("direction", "down")],
+                defaults: &[],
+            },
+            Preset {
+                id: "split_auto_same_bookmark",
+                title: "Split pane along its longer edge with the same bookmark",
+                args: &[("direction", "auto")],
+                defaults: &[],
+            },
+        ],
+    },
+    plain("close_pane", "Close pane", &["ctrl-shift-x"]),
+    KindInfo {
+        id: "focus_pane",
+        title: "Focus pane {target}",
+        args: &[ArgSpec {
+            name: "target",
+            ty: ArgType::Choice(&["left", "right", "up", "down", "next", "previous"]),
+            default: None,
+        }],
+        defaults: &[],
+        external: false,
+        presets: &[
+            Preset {
+                id: "focus_pane_left",
+                title: "Focus pane to the left",
+                args: &[("target", "left")],
+                defaults: &["alt-shift-left"],
+            },
+            Preset {
+                id: "focus_pane_right",
+                title: "Focus pane to the right",
+                args: &[("target", "right")],
+                defaults: &["alt-shift-right"],
+            },
+            Preset {
+                id: "focus_pane_up",
+                title: "Focus pane above",
+                args: &[("target", "up")],
+                defaults: &["alt-shift-up"],
+            },
+            Preset {
+                id: "focus_pane_down",
+                title: "Focus pane below",
+                args: &[("target", "down")],
+                defaults: &["alt-shift-down"],
+            },
+            Preset {
+                id: "focus_pane_next",
+                title: "Focus next pane",
+                args: &[("target", "next")],
+                defaults: &[],
+            },
+            Preset {
+                id: "focus_pane_previous",
+                title: "Focus previous pane",
+                args: &[("target", "previous")],
+                defaults: &[],
+            },
+        ],
+    },
+    KindInfo {
+        id: "resize_pane",
+        title: "Resize pane {direction} by {step}%",
+        args: &[
+            ArgSpec {
+                name: "direction",
+                ty: ArgType::Choice(&["left", "right", "up", "down"]),
+                default: None,
+            },
+            ArgSpec {
+                name: "step",
+                ty: ArgType::Int { min: 1, max: 25 },
+                default: Some("5"),
+            },
+        ],
+        defaults: &[],
+        external: false,
+        presets: &[
+            Preset {
+                id: "resize_pane_left",
+                title: "Resize pane to the left",
+                args: &[("direction", "left"), ("step", "5")],
+                defaults: &["ctrl-alt-shift-left"],
+            },
+            Preset {
+                id: "resize_pane_right",
+                title: "Resize pane to the right",
+                args: &[("direction", "right"), ("step", "5")],
+                defaults: &["ctrl-alt-shift-right"],
+            },
+            Preset {
+                id: "resize_pane_up",
+                title: "Resize pane upward",
+                args: &[("direction", "up"), ("step", "5")],
+                defaults: &["ctrl-alt-shift-up"],
+            },
+            Preset {
+                id: "resize_pane_down",
+                title: "Resize pane downward",
+                args: &[("direction", "down"), ("step", "5")],
+                defaults: &["ctrl-alt-shift-down"],
+            },
+        ],
+    },
+    plain(
+        "toggle_zoom",
+        "Zoom pane / show all panes",
+        &["ctrl-shift-z"],
+    ),
 ];
 
 /// Why a stored or typed action text was not accepted.
@@ -403,6 +591,25 @@ fn check_value(spec: &ArgSpec, v: &str) -> Result<(), String> {
 /// (`Action::parts` and `build`) read. The schema in [`KINDS`] lists the same words (tested).
 const DIRECTIONS: &[(&str, TabDirection)] =
     &[("next", TabDirection::Next), ("prev", TabDirection::Prev)];
+const SPLIT_DIRECTIONS: &[(&str, SplitDirection)] = &[
+    ("right", SplitDirection::Right),
+    ("down", SplitDirection::Down),
+    ("auto", SplitDirection::Auto),
+];
+const FOCUS_TARGETS: &[(&str, FocusTarget)] = &[
+    ("left", FocusTarget::Toward(Dir::Left)),
+    ("right", FocusTarget::Toward(Dir::Right)),
+    ("up", FocusTarget::Toward(Dir::Up)),
+    ("down", FocusTarget::Toward(Dir::Down)),
+    ("next", FocusTarget::Next),
+    ("previous", FocusTarget::Previous),
+];
+const RESIZE_DIRECTIONS: &[(&str, Dir)] = &[
+    ("left", Dir::Left),
+    ("right", Dir::Right),
+    ("up", Dir::Up),
+    ("down", Dir::Down),
+];
 const FONT_CHANGES: &[(&str, FontChange)] = &[
     ("increase", FontChange::Increase),
     ("decrease", FontChange::Decrease),
@@ -500,6 +707,27 @@ impl Action {
             Action::Quit => ("quit", vec![]),
             Action::SwitchToTab { index } => ("switch_to_tab", vec![("index", index.to_string())]),
             Action::OpenBookmark { id } => ("open_bookmark", vec![("id", id.clone())]),
+            Action::SplitPane { direction } => (
+                "split_pane",
+                vec![("direction", word_of(SPLIT_DIRECTIONS, *direction))],
+            ),
+            Action::SplitPaneSameBookmark { direction } => (
+                "split_pane_same_bookmark",
+                vec![("direction", word_of(SPLIT_DIRECTIONS, *direction))],
+            ),
+            Action::ClosePane => ("close_pane", vec![]),
+            Action::FocusPane { target } => (
+                "focus_pane",
+                vec![("target", word_of(FOCUS_TARGETS, *target))],
+            ),
+            Action::ResizePane { direction, step } => (
+                "resize_pane",
+                vec![
+                    ("direction", word_of(RESIZE_DIRECTIONS, *direction)),
+                    ("step", step.to_string()),
+                ],
+            ),
+            Action::ToggleZoom => ("toggle_zoom", vec![]),
         }
     }
 
@@ -763,6 +991,24 @@ fn build(kind: &'static KindInfo, given: Vec<(String, String)>) -> Result<Action
         "open_bookmark" => Action::OpenBookmark {
             id: get("id")?.to_string(),
         },
+        "split_pane" => Action::SplitPane {
+            direction: value_of(SPLIT_DIRECTIONS, "direction", get("direction")?)?,
+        },
+        "split_pane_same_bookmark" => Action::SplitPaneSameBookmark {
+            direction: value_of(SPLIT_DIRECTIONS, "direction", get("direction")?)?,
+        },
+        "close_pane" => Action::ClosePane,
+        "focus_pane" => Action::FocusPane {
+            target: value_of(FOCUS_TARGETS, "target", get("target")?)?,
+        },
+        "resize_pane" => Action::ResizePane {
+            direction: value_of(RESIZE_DIRECTIONS, "direction", get("direction")?)?,
+            step: get("step")?.parse().map_err(|_| ParseError::BadValue {
+                arg: "step".into(),
+                why: "not a whole number".into(),
+            })?,
+        },
+        "toggle_zoom" => Action::ToggleZoom,
         other => return Err(ParseError::UnknownAction(other.into())),
     };
     Ok(action)
@@ -2303,11 +2549,30 @@ mod tests {
                     ArgType::Int { min, max } => (min..=max).map(|n| n.to_string()).collect(),
                     ArgType::BookmarkId => vec!["x".into(), "a,b=c:d%e f".into()],
                 };
+                // The other required arguments (a kind with two) get a valid first value.
+                let others: Vec<(String, String)> = k
+                    .args
+                    .iter()
+                    .filter(|o| o.name != spec.name && o.default.is_none())
+                    .map(|o| {
+                        let v = match o.ty {
+                            ArgType::Choice(w) => w[0].to_string(),
+                            ArgType::Int { min, .. } => min.to_string(),
+                            ArgType::BookmarkId => "x".to_string(),
+                        };
+                        (o.name.to_string(), v)
+                    })
+                    .collect();
+                let with = |v: &str| {
+                    let mut g = others.clone();
+                    g.push((spec.name.to_string(), v.to_string()));
+                    g
+                };
                 for v in values {
-                    let a = build(k, vec![(spec.name.to_string(), v.clone())])
+                    let a = build(k, with(&v))
                         .unwrap_or_else(|e| panic!("{} {}={v}: {e}", k.id, spec.name));
                     assert!(a.validate().is_ok());
-                    assert_eq!(a.parts().1, vec![(spec.name, v.clone())], "{a:?}");
+                    assert!(a.parts().1.contains(&(spec.name, v.clone())), "{a:?}");
                     assert_eq!(parse(&a.text()), Ok(a), "{} {v}", k.id);
                 }
                 // A value outside the set is an error, never another choice.
@@ -2316,11 +2581,7 @@ mod tests {
                 } else {
                     "zzz"
                 };
-                assert!(
-                    build(k, vec![(spec.name.to_string(), bad.into())]).is_err(),
-                    "{}",
-                    k.id
-                );
+                assert!(build(k, with(bad)).is_err(), "{}", k.id);
             }
             if k.args.is_empty() {
                 assert!(build(k, vec![]).is_ok(), "{}", k.id);
@@ -2374,9 +2635,15 @@ mod tests {
                 Action::DismissNotices => 28,
                 Action::NoticeHistory => 29,
                 Action::CancelKeychainWait => 30,
+                Action::SplitPane { .. } => 31,
+                Action::SplitPaneSameBookmark { .. } => 32,
+                Action::ClosePane => 33,
+                Action::FocusPane { .. } => 34,
+                Action::ResizePane { .. } => 35,
+                Action::ToggleZoom => 36,
             }
         }
-        const VARIANTS: usize = 31;
+        const VARIANTS: usize = 37;
         assert_eq!(KINDS.len(), VARIANTS, "one KINDS row per Action variant");
         // Each row builds an action (so `build` has an arm), whose `parts` names the same row
         // and which is a different variant from every other row's.
@@ -2415,6 +2682,13 @@ mod tests {
         assert_eq!(names, words("cycle_tab", "direction"));
         let names: Vec<&str> = FONT_CHANGES.iter().map(|(w, _)| *w).collect();
         assert_eq!(names, words("change_font_size", "change"));
+        let names: Vec<&str> = SPLIT_DIRECTIONS.iter().map(|(w, _)| *w).collect();
+        assert_eq!(names, words("split_pane", "direction"));
+        assert_eq!(names, words("split_pane_same_bookmark", "direction"));
+        let names: Vec<&str> = FOCUS_TARGETS.iter().map(|(w, _)| *w).collect();
+        assert_eq!(names, words("focus_pane", "target"));
+        let names: Vec<&str> = RESIZE_DIRECTIONS.iter().map(|(w, _)| *w).collect();
+        assert_eq!(names, words("resize_pane", "direction"));
         // Every value of the enums has a word (the matches are exhaustive).
         for d in [TabDirection::Next, TabDirection::Prev] {
             match d {
@@ -2675,6 +2949,12 @@ mod tests {
                 | Action::DismissNotices
                 | Action::NoticeHistory
                 | Action::Quit
+                | Action::SplitPane { .. }
+                | Action::SplitPaneSameBookmark { .. }
+                | Action::ClosePane
+                | Action::FocusPane { .. }
+                | Action::ResizePane { .. }
+                | Action::ToggleZoom
                 | Action::SwitchToTab { .. } => false,
                 Action::OpenBookmark { .. } => true,
             }
