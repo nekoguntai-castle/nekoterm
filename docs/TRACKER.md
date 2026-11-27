@@ -95,7 +95,10 @@ Web and mobile are a separate future project.
 - One CI container-job failure was traced to the `ssh_config` cache trusting file timestamps (fixed); the cause was inferred, because Forgejo offers no API for job logs.
 - A keychain entry written under the old shared key (before the per-profile key) is not migrated: such a saved password is refused and must be entered once more.
 - Single instance per profile has never been run on Windows.
-- Import into an external (keychain) store calls the keychain inside its database transaction (exchange.rs); a silent keychain fails at once (circuit breaker), but a locked keyring waiting for its unlock holds the transaction (and so every other store access) for up to the 120 s unlock deadline unless the user cancels, and a failed undo is reported (`ImportRestoreFailed`); the transaction should be split (read/write the keychain outside it, then commit).
+- Import into an external (keychain) store plans the database work in a rolled-back transaction, reads and writes the keychain with no transaction held (previous values kept, zeroised, to undo), commits the bindings, then removes orphaned entries; the wrapped secret handle refuses (panics in a debug build) any call made while the thread holds the store's connection. A keychain call made while holding the connection is the thing to avoid in new code.
+- `scripts/e2e-keychain-wait.sh` (the waiting bar, Cancel, a locked fake keyring on a private bus) is not run in CI: the UI job (`selftest`) has Xvfb but not the Python D-Bus bindings, and the script's key injection (`scripts/xinput.py`) has never run there. Run it by hand before changing `keychain.rs` or the bar.
+- The keychain test buses (`tests/support/bus.rs`, `scripts/e2e-keychain-wait.sh`) use `tests/support/private-bus.conf` with no activatable services and a private runtime directory and home, so a missing fake service can never start a real keyring.
+- Auto and a keyring that is installed but not running: the liveness call carries the bus's no-auto-start flag, so the probe never starts one; "no owner" is `KeychainNotRunning`, which uses the vault for now and persists nothing until the vault exists (then the vault is pinned). "Try again" in Settings, Secrets asks the bus to start it (10 s).
 
 ## Never verified anywhere
 

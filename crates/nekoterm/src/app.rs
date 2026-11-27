@@ -13,6 +13,7 @@ use nekoterm_store::secrets::SecretStore;
 use nekoterm_store::settings::AppSettings;
 use nekoterm_store::{Store, Theme};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// The one app-level store handle plus the lazily resolved secret backend.
@@ -20,12 +21,21 @@ use std::sync::{Arc, Mutex};
 #[derive(Clone)]
 pub struct Services {
     store: Store,
-    secret: Arc<Mutex<Option<Arc<dyn SecretStore>>>>,
+    secret: Arc<Mutex<Option<CachedSecretStore>>>,
+    /// Goes up whenever the cached handle is forgotten, so a resolution that was running while it
+    /// was forgotten is not stored.
+    secret_generation: Arc<AtomicU64>,
     /// Keys the fingerprints of confirmed keyboard shortcuts (`binding_trust`).
     trust_key: Arc<crate::binding_trust::TrustKey>,
 }
 
 impl Global for Services {}
+
+/// The resolved secret backend and the keychain breaker's epoch it was resolved under.
+struct CachedSecretStore {
+    handle: Arc<dyn SecretStore>,
+    breaker_epoch: u64,
+}
 
 impl Services {
     pub fn new(store: Store) -> Services {
@@ -45,6 +55,7 @@ impl Services {
         Services {
             store,
             secret: Arc::new(Mutex::new(None)),
+            secret_generation: Arc::new(AtomicU64::new(0)),
             trust_key: Arc::new(crate::binding_trust::TrustKey::ephemeral()),
         }
     }
@@ -69,16 +80,33 @@ impl Services {
     /// from a background closure). A `BackendChanged` error from the returned handle means
     /// the setting moved on: call [`Services::forget_secret_store`] and ask again.
     pub fn secret_store(&self) -> nekoterm_store::Result<Arc<dyn SecretStore>> {
-        let mut g = self.secret.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(s) = g.as_ref() {
-            return Ok(s.clone());
+        // The keychain breaker closing (a retry, or a call that answered after all) makes the
+        // cached handle stale: the manager and the writes must see the same keychain.
+        let epoch = nekoterm_store::keychain::breaker_epoch();
+        {
+            let g = self.secret.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(c) = g.as_ref()
+                && c.breaker_epoch == epoch
+            {
+                return Ok(c.handle.clone());
+            }
         }
+        // Resolve WITHOUT holding the lock: the probe can wait minutes for an unlock dialog, and
+        // everything else that wants the handle (or forgets it) must not queue behind it.
+        let generation = self.secret_generation.load(Ordering::SeqCst);
         let s = self.store.secret_store()?;
-        *g = Some(s.clone());
+        let mut g = self.secret.lock().unwrap_or_else(|e| e.into_inner());
+        if self.secret_generation.load(Ordering::SeqCst) == generation {
+            *g = Some(CachedSecretStore {
+                handle: s.clone(),
+                breaker_epoch: epoch,
+            });
+        }
         Ok(s)
     }
 
     pub fn forget_secret_store(&self) {
+        self.secret_generation.fetch_add(1, Ordering::SeqCst);
         *self.secret.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 }
@@ -326,7 +354,9 @@ pub fn describe_store_error(e: &nekoterm_store::Error) -> String {
         E::VaultAlreadyInitialised => "A master password already exists. Unlock the vault instead.".into(),
         E::Tampered => "The saved data failed its integrity check; it was damaged or modified. Restore a backup or reset the vault (saved passwords are lost).".into(),
         E::KeychainNotAnswering => "The system keychain did not answer, so saved passwords are not used and you will be asked for them. Open Settings, Secrets, \"Open saved passwords...\" and press Try again; if the keychain was restarted, restart NekoTerm as well.".into(),
-        E::KeychainCancelled => "Waiting for the system keychain was cancelled or ran out of time, so saved passwords were not used. Nothing was changed.".into(),
+        E::KeychainCancelled => "Waiting for the system keychain was cancelled, ran out of time or its unlock dialog was closed, or the keychain is still waiting for an earlier unlock dialog, so saved passwords were not used. Nothing was changed.".into(),
+        E::KeychainStillWaiting => "The system keychain is still waiting for its unlock dialog. Finish or close that dialog (it may be behind other windows), then press Try again. Nothing was changed.".into(),
+        E::KeychainNotRunning => "The system keychain is not running, so saved passwords are not used and you will be asked for them. Start it (log in to your desktop's keyring), then open Settings, Secrets, \"Open saved passwords...\" and press Try again.".into(),
         E::ImportRestoreFailed { .. } => e.to_string(),
         E::KeychainUnavailable(m) => format!("The system keychain is not available ({m}). Choose the encrypted vault in Settings, Secrets."),
         E::SchemaTooNew { found, supported } => format!("The data file is from a newer NekoTerm (format {found}, this version understands up to {supported}). Update NekoTerm; nothing was changed."),

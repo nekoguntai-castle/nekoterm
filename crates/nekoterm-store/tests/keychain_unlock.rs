@@ -110,7 +110,26 @@ fn an_unlock_that_takes_seconds_succeeds_and_never_trips_the_breaker() {
     assert!(matches!(r, Err(Error::KeychainCancelled)), "{r:?}");
     assert_eq!(store.settings().unwrap().secret_backend_resolved, None);
     assert!(!keychain::not_answering());
-    // Asked again: this time the user waits it out, and the keychain is chosen.
+    // Asked again at once, without waiting for the abandoned call: the dialog is still open, so
+    // the answer is immediate (no new thread, no second wait to cancel) and decides nothing.
+    assert_eq!(
+        Keychain::stuck_calls(),
+        1,
+        "the abandoned call is outstanding"
+    );
+    let t = Instant::now();
+    let r = store.secret_store().map(|h| h.kind());
+    assert!(matches!(r, Err(Error::KeychainCancelled)), "{r:?}");
+    assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
+    assert!(keychain::waiting_for().is_none(), "no wait is shown for it");
+    assert_eq!(store.settings().unwrap().secret_backend_resolved, None);
+    // Try again says the keychain is still waiting, and trips nothing.
+    assert!(matches!(
+        Keychain::retry_probe(),
+        Err(Error::KeychainStillWaiting)
+    ));
+    assert!(!keychain::not_answering());
+    // When the dialog is done, the user waits the next one out and the keychain is chosen.
     let t = Instant::now();
     while Keychain::stuck_calls() > 0 && t.elapsed() < Duration::from_secs(20) {
         std::thread::sleep(Duration::from_millis(100));

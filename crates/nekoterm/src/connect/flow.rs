@@ -55,13 +55,21 @@ pub fn has_stored_secret(keys: &[nekoterm_store::SecretKey], owners: &[&str]) ->
 /// Set once the session has been told that the keychain is not being used.
 static KEYCHAIN_NOTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// The keychain works again (a successful "Try again"): the next failure is news again.
+pub fn reset_keychain_note() {
+    KEYCHAIN_NOTED.store(false, std::sync::atomic::Ordering::SeqCst);
+}
+
 /// The note for a connection whose saved passwords could not be used. A keychain that does not
 /// answer (or whose wait was cancelled) is the same story for every connection of the session, so
 /// it is told once; any other error is specific to this connection and always shown.
 fn keychain_note(what: &str, services: &Services, e: &StoreError) -> Option<String> {
     if matches!(
         e,
-        StoreError::KeychainNotAnswering | StoreError::KeychainCancelled
+        StoreError::KeychainNotAnswering
+            | StoreError::KeychainCancelled
+            | StoreError::KeychainStillWaiting
+            | StoreError::KeychainNotRunning
     ) && KEYCHAIN_NOTED.swap(true, std::sync::atomic::Ordering::SeqCst)
     {
         return None;
@@ -327,6 +335,10 @@ mod tests {
             keychain_note("x", &svc, &StoreError::Keychain("boom".into())).is_some(),
             "an error specific to this connection is always shown"
         );
+        // A successful "Try again" makes the next failure news again.
+        reset_keychain_note();
+        assert!(keychain_note("x", &svc, &StoreError::KeychainNotAnswering).is_some());
+        assert!(keychain_note("x", &svc, &StoreError::KeychainNotAnswering).is_none());
     }
 
     fn weak_vault(store: &Store) -> nekoterm_store::Vault {

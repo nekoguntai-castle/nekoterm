@@ -16,6 +16,7 @@
 #      (The first call the save makes is a read, so that is what is abandoned; a write abandoned
 #      while it waits, which is taken back with a notice when it lands, is covered by
 #      nekoterm-store/tests/keychain_unlock.rs.)
+#   C. as B, but the wait is ended with the Esc key (the bar says "Esc to cancel").
 # The shots must be looked at by eye.
 set -u
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -103,6 +104,19 @@ check "B: cancelling stored no password" '[ "$(dbc "SELECT count(*) FROM secret_
 sleep 9
 shot b06-after-the-abandoned-call-finished
 check "B: the keychain was not marked broken (no 'did not answer' in the window log)" '! grep -aq "did not answer" "$OUT/app.log"'
+
+# --- C: locked again; Esc ends the wait too (the bar says "Esc to cancel"), nothing is saved
+BEFORE=$(dbc "SELECT count(*) FROM secret_bindings")
+kill -USR1 $FAKE; sleep 0.5
+new_bookmark "Third"
+key ctrl+Return 2.5
+shot c07-waiting-esc
+key Escape 1.2
+shot c08-cancelled-with-esc
+check "C: the app is still running" 'kill -0 $APP'
+check "C: Esc stored no password" '[ "$(dbc "SELECT count(*) FROM secret_bindings")" = "$BEFORE" ]'
+sleep 9
+check "C: the keychain was not marked broken" '! grep -aq "did not answer" "$OUT/app.log"'
 kill $APP 2>/dev/null; wait $APP 2>/dev/null
 echo "shots in $OUT"
 exit $FAIL
