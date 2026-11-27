@@ -343,8 +343,40 @@ separator after `~`/`%d`, exit-status text, known_hosts line endings / held-open
 | Release app: SSH tab (`nekoterm ssh -i key user@host`) → TCP connection up | at most 0.7-1.6 s after the window (upper bound, 100 ms poll); the server sees the login |
 | Release build time (`cargo build --release -p nekoterm`, warm dependencies) | 4 min 17 s; `nekoterm.exe` 13.0 MB |
 | x64 release build on the ARM64 machine (`--target x86_64-pc-windows-msvc`, VS dev shell `-Arch amd64 -HostArch arm64`, cold) | 4 min 37 s; `nekoterm.exe` 14.9 MB; packaged with the x64 ConPTY pair, 7.08 MB zip |
-| `--selftest`, release ARM64, Git Bash as the shell (n=2) | first frame 393-530 ms; flood 16.8-20.2 MB/s wall (the ConPTY/conhost cap, see the ConPTY section), parser alone 93-95 MB/s; keystroke to frame median 34-35 ms, max 49-50 ms (about 19 ms on Linux under software rendering); idle 0 frames, 0.00-0.03 s CPU per 3 s; peak 105-111 MiB |
+| `--selftest`, release ARM64, Git Bash as the shell (n=2) | first frame 393-530 ms; flood 16.8-20.2 MB/s wall (the ConPTY/conhost cap, see the ConPTY section), parser alone 93-95 MB/s; keystroke to frame as reported 34-35 ms median, max 49-50 ms, but see the latency budget below: the selftest's polling inflates it; idle 0 frames, 0.00-0.03 s CPU per 3 s; peak 105-111 MiB |
 | x64 app under emulation, from the extracted x64 package (`smoke.ps1`, n=3) | window 477-496 ms (median 490); first frame 529-623 ms; idle 107 MiB working set / 154 MiB private; SSH login seen by the server; x64 `conpty.dll` loaded and `OpenConsole.exe` started from the package folder |
+
+### Keystroke latency and first frame
+
+Profiled with throwaway instrumentation (not committed) and small ConPTY test programs outside the repo; release
+build, Git Bash `-i` unless noted, 60 Hz display.
+
+| Stage | Median | How measured |
+|---|---|---|
+| Raw ConPTY echo, no NekoTerm code (kernel32 / sideloaded) | bash 2.1-3.2 ms (p90 up to 17: bash's own echo is sometimes late), cmd 0.3-0.4 ms; sideloaded 1.7 ms | own program, n=30 per run, several runs |
+| Through `nekoterm-core` `Session` (reader, pump, coalescer) | bash 2.1-3.6 ms; the pump adds about 0.1 ms (50-170 µs per hop) | n=3×30; timestamps inside the pump |
+| Keystroke write → parser done, in the app | 3.7-5.2 ms | true timestamps added to the selftest, n=12 ×2 |
+| Parser done → paint start | 5.7 and 15.6 ms in two runs (expected 0-16.7, 8.3 on average) | same |
+| Keystroke write → paint start | 19.2-19.5 ms | same |
+
+The selftest reports about 15 ms more per step (17.9-20.4 ms to parsed, 31-35 ms to paint) because it polls with
+gpui's 1 ms timer, which on Windows fires far less often (inferred from the gap; the timer's resolution was not
+measured directly). Of the real 19 ms, most is gpui's frame scheduling: on Windows a repaint waits for the next vblank
+(the VSyncProvider thread calls `DwmFlush`, then invalidates the window), and scan-out can take up to one more vblank
+after paint start (not measured). `pty/coalesce.rs` adds no delay to a single echo (the first read after idle flushes at
+once). Windows PowerShell 5.1 echoes about 16 ms after the key on kernel32 because PSReadLine hides the cursor first
+and echoes later; that is the shell. Nothing in the Windows-owned PTY code is worth changing for latency.
+
+First frame, 444-455 ms after `main` (3 launches; process creation to `main` 22-25 ms warm, 209 ms cold): gpui
+platform init about 305-320 ms, mostly creating the Direct3D 11 device (`D3D11CreateDevice` 120-140 ms on its own) plus
+DirectWrite; window and renderer about 35 ms; store open under 1 ms (prefetched); `Root::new` to the PTY spawned
+77-93 ms (`Session::spawn` 43-65 ms, of which `CreatePseudoConsole` about 25 ms, plus shell discovery); spawn to first
+terminal frame 7-9 ms. The first sideloaded `CreatePseudoConsole` in a process took 247 ms once, 26 ms afterwards.
+
+Changes that would help, outside the Windows-owned files: the selftest should record real timestamps instead of
+polling, and the PTY spawn and shell discovery could start on a thread before `Application::run` (as the store
+prefetch does) to save about 80 ms of the first frame (both `crates/nekoterm`). The vsync wait and the D3D11 device
+creation are gpui's.
 
 ### Long paths with `LongPathsEnabled` off
 
