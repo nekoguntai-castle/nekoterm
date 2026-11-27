@@ -55,6 +55,8 @@ pub struct TermSettings {
     pub cursor_style: nekoterm_store::settings::CursorStyle,
     pub cursor_blink: bool,
     pub copy_on_select: bool,
+    /// Session logging of a tab started with these settings (`None`: not logging).
+    pub log: Option<crate::streams::logging::LogSpec>,
 }
 
 impl Default for TermSettings {
@@ -66,6 +68,7 @@ impl Default for TermSettings {
             cursor_style: nekoterm_store::settings::CursorStyle::Block,
             cursor_blink: false,
             copy_on_select: false,
+            log: None,
         }
     }
 }
@@ -341,6 +344,9 @@ pub struct TerminalView {
     pub title: String,
     ended: Option<SessionEnd>,
     ended_sent: bool,
+    /// Where this tab's session log is written, and why it could not be (see `streams::logging`).
+    log_path: Option<std::path::PathBuf>,
+    log_error: Option<String>,
     /// A local shell that Enter can start again after it ended.
     restartable: bool,
     /// How to start the local shell (default shell when `None`); used again on restart.
@@ -391,6 +397,8 @@ impl TerminalView {
             title,
             ended: None,
             ended_sent: false,
+            log_path: None,
+            log_error: None,
             restartable,
             _wake_task: None,
             blink: BlinkPhase::default(),
@@ -414,12 +422,74 @@ impl TerminalView {
     ) -> Self {
         let mut view = Self::blank(settings, theme.clone(), title, true, cx);
         view.local_launch = Some(launch);
-        let emu = view.settings.emu();
-        let started = view
-            .spawn_local(cols, rows)
-            .and_then(|c| Terminal::start_with(c, cols, rows, theme, emu));
+        let started = match view.spawn_local(cols, rows) {
+            Ok(c) => view.start_term(c, cols, rows, theme),
+            Err(e) => Err(e),
+        };
         view.install(started, cx);
         view
+    }
+
+    /// Start the emulator for a connected session, opening the tab's session log first when it has
+    /// one, so the log holds everything from the first byte.
+    fn start_term(
+        &mut self,
+        c: Connected,
+        cols: u16,
+        rows: u16,
+        theme: Arc<Theme>,
+    ) -> Result<(Terminal, futures::channel::mpsc::UnboundedReceiver<()>), String> {
+        let emu = self.settings.emu();
+        self.log_path = None;
+        self.log_error = None;
+        let log = match self.settings.log.as_ref().map(|s| s.open()) {
+            Some(Ok((l, path))) => {
+                self.log_path = Some(path);
+                Some(l)
+            }
+            Some(Err(e)) => {
+                self.log_error = Some(format!("Session logging could not start: {e}"));
+                None
+            }
+            None => None,
+        };
+        Terminal::start_logged(c, cols, rows, theme, emu, log)
+    }
+
+    /// The file this tab logs to now, if it logs.
+    pub fn log_path(&self) -> Option<&std::path::Path> {
+        self.log_path.as_deref().filter(|_| {
+            self.terminal
+                .as_ref()
+                .is_some_and(|t| t.shared.logging.load(std::sync::atomic::Ordering::Relaxed))
+        })
+    }
+
+    pub fn log_error(&self) -> Option<&str> {
+        self.log_error.as_deref()
+    }
+
+    /// Start logging a running tab to `path` (see `streams::logging`).
+    pub fn start_logging(
+        &mut self,
+        spec: &crate::streams::logging::LogSpec,
+    ) -> Result<std::path::PathBuf, String> {
+        let t = self
+            .terminal
+            .as_ref()
+            .ok_or_else(|| "The tab has no running session.".to_string())?;
+        let path = spec.path();
+        crate::streams::logging::start(&t.shared, &spec.eff, &path)
+            .map_err(|e| format!("Logging could not start: {e}"))?;
+        self.log_path = Some(path.clone());
+        Ok(path)
+    }
+
+    /// Stop logging; the file is flushed in the background.
+    pub fn stop_logging(&mut self) -> bool {
+        self.terminal
+            .as_ref()
+            .is_some_and(|t| crate::streams::logging::stop(&t.shared).is_some())
     }
 
     fn spawn_local(&self, cols: u16, rows: u16) -> Result<Connected, String> {
@@ -447,8 +517,7 @@ impl TerminalView {
         cx: &mut Context<Self>,
     ) -> Self {
         let mut view = Self::blank(settings, theme.clone(), title, false, cx);
-        let emu = view.settings.emu();
-        let started = Terminal::start_with(connected, cols, rows, theme, emu);
+        let started = view.start_term(connected, cols, rows, theme);
         view.install(started, cx);
         view
     }
@@ -466,7 +535,11 @@ impl TerminalView {
         let emu_changed = settings.emu() != self.settings.emu();
         self.font = settings.font.clone();
         self.font_size = settings.font_size;
+        let log = self.settings.log.clone();
         self.settings = settings.clone();
+        if self.settings.log.is_none() {
+            self.settings.log = log;
+        }
         if theme_changed {
             self.theme = theme.clone();
             if let Some(t) = &self.terminal {
@@ -679,10 +752,10 @@ impl TerminalView {
         self.marked = None;
         self.title = self.default_title.clone();
         let theme = self.theme.clone();
-        let emu = self.settings.emu();
-        let started = self
-            .spawn_local(cols, rows)
-            .and_then(|c| Terminal::start_with(c, cols, rows, theme, emu));
+        let started = match self.spawn_local(cols, rows) {
+            Ok(c) => self.start_term(c, cols, rows, theme),
+            Err(e) => Err(e),
+        };
         self.install(started, cx);
         cx.emit(ViewEvent::TitleChanged);
         cx.notify();
@@ -718,7 +791,7 @@ impl TerminalView {
             return;
         }
         if let Some(t) = &self.terminal {
-            t.session.write(text.as_bytes());
+            t.type_input(text.as_bytes());
         }
         self.scroll_to_bottom(cx);
         if let Some(t) = &self.terminal
@@ -780,7 +853,7 @@ impl TerminalView {
             mode.contains(TermMode::APP_CURSOR),
             mode.contains(TermMode::APP_KEYPAD),
         ) {
-            t.session.write(&bytes);
+            t.type_input(&bytes);
             let mut term = t.term.lock();
             if term.grid().display_offset() != 0 {
                 term.scroll_display(Scroll::Bottom);
@@ -807,7 +880,7 @@ impl TerminalView {
             return;
         };
         let bracketed = t.term.lock().mode().contains(TermMode::BRACKETED_PASTE);
-        t.session.write(&paste_bytes(&text, bracketed));
+        t.type_input(&paste_bytes(&text, bracketed));
         self.scroll_to_bottom(cx);
     }
 

@@ -57,6 +57,7 @@ pub fn term_settings(
         cursor_style: s.cursor_style,
         cursor_blink: s.cursor_blink,
         copy_on_select: s.copy_on_select,
+        log: None,
     }
 }
 

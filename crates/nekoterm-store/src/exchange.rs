@@ -751,6 +751,13 @@ fn scrub_bookmark(b: &mut Bookmark, warnings: &mut Vec<String>) {
             }
         }
         Session::Local(l) => scrub_map(&mut l.extra, &label, "session", warnings),
+        Session::Telnet(t) => {
+            scrub_map(&mut t.extra, &label, "session", warnings);
+            if let Some(l) = &mut t.login {
+                scrub_map(&mut l.extra, &label, "session.login", warnings);
+            }
+        }
+        Session::Serial(s) => scrub_map(&mut s.extra, &label, "session", warnings),
         Session::Unknown(v) => scrub(v, &label, "session", warnings),
     }
 }

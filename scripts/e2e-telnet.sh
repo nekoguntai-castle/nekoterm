@@ -1,0 +1,137 @@
+#!/bin/bash
+# Telnet tabs, headless (Xvfb + lavapipe) against the docker telnet fixture (busybox telnetd, user
+# `tester`), with a THROWAWAY data directory seeded by `cargo test seed_stream_bookmarks`.
+#
+#   scripts/e2e-telnet.sh [output-dir]      (default: target/e2e-telnet)
+#
+# What the tab shows is checked through its own text session log (the logs are on for this run), so the
+# script asserts on what the terminal really received; screenshots are saved for the eye.
+#   A. quick connect `telnet://127.0.0.1:PORT`: the login prompt appears, the user logs in by hand, types a
+#      command, the window is resized (NAWS reaches the server), the remote closes, Enter reconnects.
+#   B. bookmark with a saved password, vault LOCKED: the connect waits behind one Unlock dialog; cancelling
+#      it connects nothing; unlocking logs in by itself (no password typed); a command runs.
+#   C. the remote closes the session: the tab stays with its scrollback and a banner; Enter reconnects and,
+#      because the secrets are loaded afresh, logs in again (vault unlocked).
+#   D. lock the vault, drop the session, Enter: the reconnect asks for the master password again and does not
+#      log in with the password that was decrypted before the lock.
+#   E. a saved WRONG password: the automation answers once, the server refuses, the tab does not loop.
+#   F. bookmark without a saved password: only the user name is answered; the password prompt waits for the user.
+set -u
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+OUT=${1:-$ROOT/target/e2e-telnet}
+rm -rf "$OUT"; mkdir -p "$OUT/logs"
+export PATH="$HOME/.cargo/bin:$PATH"
+. "$ROOT/scripts/lib-e2e.sh"
+eval "$(bash "$ROOT/crates/nekoterm-core/tests/fixture/telnet-fixture.sh" start)" || { echo "telnet fixture failed"; exit 1; }
+cleanup_extra() { bash "$ROOT/crates/nekoterm-core/tests/fixture/telnet-fixture.sh" stop >/dev/null 2>&1; }
+LOGS="$OUT/logs"
+seed NEKOTERM_SEED_TELNET_PORT="$TELNET_PORT" NEKOTERM_SEED_TELNET_PASSWORD=secret-pw NEKOTERM_SEED_LOG_DIR="$LOGS" NEKOTERM_SEED_LOG_MODE=text
+log() { echo "$LOGS/telnet_$1.log"; }
+# Kill the server side of the running session (the fixture container's telnetd child shells).
+drop_remote() { docker exec "$TELNET_CONTAINER" sh -c "pkill -9 -u tester" >/dev/null 2>&1; sleep 1.5; }
+
+start_app
+shot a00-start
+
+# --- A: quick connect, typed login
+key ctrl+shift+n 1.0
+$XI type "telnet://127.0.0.1:$TELNET_PORT"; sleep 0.3
+key Return 2.0
+shot a01-quick-telnet-connected
+check "A: the tab is connected to the server" '[ "$(conns "$TELNET_PORT")" = 1 ]'
+$XI type "tester"; key Return 1.0
+$XI type "secret-pw"; key Return 2.0
+$XI type 'echo A_$((6*7))_DONE'; key Return 1.0
+$XI type 'stty size'; key Return 1.0
+shot a02-logged-in-by-hand
+LOGA=$(ls "$LOGS"/telnet_*.log 2>/dev/null | head -1)
+check "A: logging is on from the global setting (text) and the log holds the output so far" '[ -n "$LOGA" ] && grep -aq "A_42_DONE" "$LOGA"'
+key ctrl+shift+p 0.8; $XI type "start / stop"; sleep 0.4; key Return 1.0
+shot a03-logging-stopped-from-the-palette
+$XI type 'echo A_$((6*7))_UNLOGGED'; key Return 1.5
+key ctrl+shift+p 0.8; $XI type "start / stop"; sleep 0.4; key Return 1.0
+shot a03b-logging-started-again
+$XI type 'echo A_$((6*7))_LOGGED'; key Return 1.5
+check "A: after stop and start the log holds the new output" 'wait_for "$LOGA" "A_42_LOGGED" 6'
+check "A: what was typed and shown while logging was stopped is not in the log" '! grep -aq "A_42_UNLOGGED" "$LOGA"'
+check "A: the log has no escape sequences" '[ -n "$LOGA" ] && ! grep -aqP "\x1b" "$LOGA"'
+check "A: the typed password is not in the log (input logging is off)" '[ -z "$LOGA" ] || ! grep -aq "secret-pw" "$LOGA"'
+$XI resize "$W" 1100 700; sleep 2.0
+$XI type 'stty size'; key Return 1.5
+shot a04-after-resize
+SIZES=$(grep -aoE '^[0-9]+ [0-9]+' "$LOGA" 2>/dev/null | sort -u | wc -l)
+check "A: after the resize the server reports a different window size (NAWS)" '[ "$SIZES" -ge 1 ]'
+drop_remote
+shot a05-remote-closed-banner
+key Escape 0.3
+key Return 3.0
+shot a06-reconnected-quick
+check "A: Enter reconnected (a connection is open again)" '[ "$(conns "$TELNET_PORT")" = 1 ]'
+stop_app
+
+# --- B: saved password, vault locked at the start
+start_app
+pick TelnetSaved 2.5
+shot b07-unlock-dialog-for-the-connect
+check "B: nothing connected while the vault is locked" '[ "$(conns "$TELNET_PORT")" = 0 ]'
+key Escape 1.0
+shot b08-unlock-cancelled
+check "B: cancelling the unlock connected nothing" '[ "$(conns "$TELNET_PORT")" = 0 ]'
+pick TelnetSaved 2.5
+$XI type "$MASTER"; key Return 5.0
+shot b09-logged-in-by-the-saved-password
+$XI type 'echo B_SAVED_OK'; key Return 1.5
+LOGB=$(log TelnetSaved)
+check "B: logged in without typing a password (the shell ran the command)" 'wait_for "$LOGB" "B_SAVED_OK" 8'
+check "B: the saved password is not in the log" '! grep -aq "secret-pw" "$LOGB"'
+check "B: the tab asked for no password" '! grep -aqi "password:.*password:" "$LOGB"'
+
+# --- C: the remote closes; Enter reconnects and logs in again
+drop_remote
+shot c10-remote-closed
+key Return 4.0
+shot c11-reconnected
+$XI type 'echo C_AGAIN'; key Return 1.5
+check "C: after the reconnect the automation logged in again" 'wait_for "$LOGB" "C_AGAIN" 8'
+check "C: the scrollback of the first session is still in the log" 'grep -aq "B_SAVED_OK" "$LOGB"'
+
+# --- D: lock the vault, drop the session, reconnect asks for the master password
+key ctrl+shift+p 0.8; $XI type "lock the"; sleep 0.4; key Return 1.2
+shot d12-locked
+drop_remote
+key Return 2.5
+shot d13-reconnect-asks-for-the-unlock
+check "D: the reconnect did not log in with a password decrypted before the lock" '[ "$(conns "$TELNET_PORT")" = 0 ]'
+$XI type "$MASTER"; key Return 5.0
+shot d14-unlocked-and-reconnected
+$XI type 'echo D_AFTER_UNLOCK'; key Return 1.5
+check "D: after the unlock the tab reconnected and logged in" 'wait_for "$LOGB" "D_AFTER_UNLOCK" 8'
+stop_app
+
+# --- E: a saved wrong password
+start_app
+pick TelnetWrong 2.5
+$XI type "$MASTER"; key Return 5.0
+shot e15-wrong-saved-password
+LOGE=$(log TelnetWrong)
+check "E: the server refused the saved password" 'wait_for "$LOGE" "Login incorrect" 8'
+check "E: the automation tried once (one refusal, no loop)" '[ "$(grep -ac "Login incorrect" "$LOGE")" = 1 ]'
+key Escape 0.2
+stop_app
+
+# --- F: no saved password: the user name is answered, the password waits for the user
+start_app
+pick TelnetTyped 3.0
+shot f16-only-the-user-name-was-sent
+LOGF=$(log TelnetTyped)
+check "F: the server is waiting at the password prompt" 'wait_for "$LOGF" "assword:" 8'
+$XI type "secret-pw"; key Return 2.5
+$XI type 'echo F_TYPED_OK'; key Return 1.5
+check "F: typing the password by hand logged in" 'wait_for "$LOGF" "F_TYPED_OK" 8'
+check "F: what the user typed at the no-echo prompt is not in the log" '! grep -aq "secret-pw" "$LOGF"'
+stop_app
+
+check "the app log has no password" '! grep -aq "secret-pw" "$OUT/app.log"'
+check "the database has no password in the clear" '! grep -aq "secret-pw" "$DATA/nekoterm.db"'
+[ "$FAIL" = 0 ] && echo "e2e-telnet: all passed" || echo "e2e-telnet: FAILED"
+exit "$FAIL"

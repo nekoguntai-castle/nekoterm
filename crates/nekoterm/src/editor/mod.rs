@@ -4,6 +4,7 @@
 #![allow(clippy::result_large_err)]
 
 pub mod form;
+mod stream_ui;
 
 use crate::app::{
     self, AppRequest, ConfirmSpec, DialogKind, EditTarget, bg, bg_in, describe_store_error,
@@ -203,6 +204,8 @@ pub struct BookmarkEditor {
     test_ran_gen: u64,
     scroll: ScrollHandle,
     palette: Palette,
+    /// The serial port combo (telnet, serial and logging sections live in `stream_ui.rs`).
+    st_ui: stream_ui::StreamUi,
     _subs: Vec<Subscription>,
 }
 
@@ -279,7 +282,9 @@ impl BookmarkEditor {
                 this.on_changed(cx);
             }),
         );
+        let st_ui = stream_ui::StreamUi::new(p, cx);
         let mut ed = BookmarkEditor {
+            st_ui,
             focus: cx.focus_handle(),
             target,
             base,
@@ -470,6 +475,8 @@ impl BookmarkEditor {
             "keepalive_max" => "empty = default",
             "start_dir" => "empty = the login directory",
             "startup_input" => "one line, typed into the shell after login",
+            "s_port" => "/dev/ttyUSB0 or COM3",
+            "s_baud" => "115200",
             "shell" => "empty = the default shell",
             "args" => "e.g. -l",
             "font_family" => "empty = global setting",
@@ -489,7 +496,7 @@ impl BookmarkEditor {
     fn is_numeric_id(id: &str) -> bool {
         matches!(
             id,
-            "port" | "proxy_port" | "keepalive_interval" | "keepalive_max"
+            "port" | "proxy_port" | "keepalive_interval" | "keepalive_max" | "s_baud"
         ) || id.ends_with(".port")
             || id.ends_with("bind_port")
             || id.ends_with("dest_port")
@@ -1376,9 +1383,10 @@ impl BookmarkEditor {
                                 "SSH",
                                 self.m.kind == Kind::Ssh,
                                 &p,
-                                cx.listener(|this, _e, _w, cx| {
-                                    this.m.kind = Kind::Ssh;
-                                    this.on_changed(cx);
+                                cx.listener(|this, _e, w, cx| {
+                                    this.sync(cx);
+                                    this.m.set_kind(Kind::Ssh);
+                                    this.rebuild(w, cx);
                                 }),
                             ),
                             segment(
@@ -1386,22 +1394,47 @@ impl BookmarkEditor {
                                 "Local shell",
                                 self.m.kind == Kind::Local,
                                 &p,
-                                cx.listener(|this, _e, _w, cx| {
-                                    this.m.kind = Kind::Local;
-                                    this.on_changed(cx);
+                                cx.listener(|this, _e, w, cx| {
+                                    this.sync(cx);
+                                    this.m.set_kind(Kind::Local);
+                                    this.rebuild(w, cx);
+                                }),
+                            ),
+                            segment(
+                                "kind-telnet",
+                                "Telnet",
+                                self.m.kind == Kind::Telnet,
+                                &p,
+                                cx.listener(|this, _e, w, cx| {
+                                    this.sync(cx);
+                                    this.m.set_kind(Kind::Telnet);
+                                    this.rebuild(w, cx);
+                                }),
+                            ),
+                            segment(
+                                "kind-serial",
+                                "Serial",
+                                self.m.kind == Kind::Serial,
+                                &p,
+                                cx.listener(|this, _e, w, cx| {
+                                    this.sync(cx);
+                                    this.m.set_kind(Kind::Serial);
+                                    this.rebuild(w, cx);
                                 }),
                             ),
                         ],
                     )
                     .into_any_element()
                 } else {
+                    let name = match self.m.kind {
+                        Kind::Ssh => "SSH",
+                        Kind::Telnet => "Telnet",
+                        Kind::Serial => "Serial",
+                        _ => "Local shell",
+                    };
                     div()
                         .text_color(hsla(p.text))
-                        .child(if self.m.kind == Kind::Ssh {
-                            "SSH"
-                        } else {
-                            "Local shell"
-                        })
+                        .child(name)
                         .into_any_element()
                 }
             },
@@ -2117,8 +2150,11 @@ impl Render for BookmarkEditor {
             content = content.child(self.general(cx));
             content = content.child(match self.m.kind {
                 Kind::Ssh => self.ssh_section(cx),
+                Kind::Telnet => self.telnet_section(cx),
+                Kind::Serial => self.serial_section(window, cx),
                 _ => self.local_section(cx),
             });
+            content = content.child(self.logging_section(cx));
             content = content.child(self.overrides());
         }
         let blocking = has_blocking(&self.errors);
