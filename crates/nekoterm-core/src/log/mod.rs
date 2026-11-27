@@ -558,18 +558,41 @@ fn open_session_file(cfg: &LogConfig) -> io::Result<(File, PathBuf)> {
     }
     let mut path = cfg.path.clone();
     for _ in 0..32 {
-        match open_private(&path, true) {
-            Ok(f) => return Ok((f, path)),
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                path = with_unique_part(&cfg.path, &unique_token());
+        // A name is taken by the file itself and by an earlier session's rotated files
+        // (`name.log.1`, ...): rotation shifts and deletes those, so it must only ever find its own.
+        if !rotated_siblings_exist(&path) {
+            match open_private(&path, true) {
+                Ok(f) => return Ok((f, path)),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e),
             }
-            Err(e) => return Err(e),
         }
+        path = with_unique_part(&cfg.path, &unique_token());
     }
     Err(io::Error::new(
         io::ErrorKind::AlreadyExists,
         "no free log file name",
     ))
+}
+
+/// Does the folder hold a rotated file of this name (`name.log.<anything>`)? An unreadable folder
+/// answers no: opening the file then reports the real problem.
+fn rotated_siblings_exist(path: &Path) -> bool {
+    let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
+        return false;
+    };
+    let dir = if dir.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        dir
+    };
+    let mut prefix = name.to_os_string();
+    prefix.push(".");
+    let prefix = prefix.to_string_lossy().into_owned();
+    std::fs::read_dir(dir).is_ok_and(|rd| {
+        rd.flatten()
+            .any(|e| e.file_name().to_string_lossy().starts_with(&prefix))
+    })
 }
 
 /// Open for append, creating with mode 0600. `exclusive`: the file must not exist yet.

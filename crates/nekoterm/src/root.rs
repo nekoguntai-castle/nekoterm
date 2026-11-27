@@ -298,8 +298,6 @@ pub struct Root {
     quick: Option<(Entity<QuickConnect>, Vec<Subscription>)>,
     toasts: Entity<ToastHost>,
     pending: PendingQueue,
-    /// Logging context for the pane being created (taken by `push_tab`).
-    next_log: LogMeta,
     /// The modal id of the Unlock dialog opened for `pending` (one at a time).
     unlock_modal: Option<u64>,
     /// The same dialog, typed, so the queue can tell it what is waiting.
@@ -454,7 +452,6 @@ impl Root {
             quick: None,
             toasts,
             pending: PendingQueue::default(),
-            next_log: LogMeta::default(),
             unlock_modal: None,
             unlock_dialog: None,
             temporary: false,
@@ -504,6 +501,7 @@ impl Root {
                         start,
                         SavedSecrets::default(),
                         TerminalOverrides::default(),
+                        None,
                         window,
                         cx,
                     ),
@@ -839,13 +837,13 @@ impl Root {
         title: String,
         bookmark_id: Option<String>,
         overrides: TerminalOverrides,
+        log: LogMeta,
         sub: Subscription,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let tab_id = self.next_id;
         self.next_id += 1;
-        let log = std::mem::take(&mut self.next_log);
         let state = PaneState {
             view,
             title: title.clone(),
@@ -859,7 +857,7 @@ impl Root {
     }
 
     fn new_local_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.new_local_with(None, None, TerminalOverrides::default(), window, cx);
+        self.new_local_with(None, None, TerminalOverrides::default(), None, window, cx);
     }
 
     fn new_local_with(
@@ -867,6 +865,7 @@ impl Root {
         local: Option<(nekoterm_store::model::LocalSession, String)>,
         bookmark_id: Option<String>,
         ov: TerminalOverrides,
+        log_overrides: Option<nekoterm_store::model::LogOverrides>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -876,7 +875,7 @@ impl Root {
             .map(|(_, t)| t.clone())
             .unwrap_or_else(shell_name);
         let meta = LogMeta {
-            overrides: self.next_log.overrides.take(),
+            overrides: log_overrides,
             host: "local".into(),
             kind: "local",
             title: title.clone(),
@@ -884,7 +883,6 @@ impl Root {
         };
         let mut settings = appearance::term_settings(&self.settings, &ov, &self.fonts);
         settings.log = meta.spec(&self.settings.session_log);
-        self.next_log = meta;
         let tid =
             appearance::theme_id_for(&self.settings.theme_id, ov.theme_id.as_deref(), None, true)
                 .to_string();
@@ -921,6 +919,7 @@ impl Root {
             title,
             bookmark_id,
             ov,
+            meta,
             sub,
             window,
             cx,
@@ -932,12 +931,13 @@ impl Root {
         start: SshStart,
         saved: SavedSecrets,
         ov: TerminalOverrides,
+        log_overrides: Option<nekoterm_store::model::LogOverrides>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let id = PaneId::alloc();
         let meta = LogMeta {
-            overrides: self.next_log.overrides.take(),
+            overrides: log_overrides,
             host: start.opts.target.host.clone(),
             kind: "ssh",
             title: start.label.clone(),
@@ -945,7 +945,6 @@ impl Root {
         };
         let mut settings = appearance::term_settings(&self.settings, &ov, &self.fonts);
         settings.log = meta.spec(&self.settings.session_log);
-        self.next_log = meta;
         let tid =
             appearance::theme_id_for(&self.settings.theme_id, ov.theme_id.as_deref(), None, true)
                 .to_string();
@@ -999,7 +998,17 @@ impl Root {
                 this.sync_unlock_dialog(window, cx);
             }
         });
-        self.push_tab(id, Pane::Ssh(view), label, bookmark_id, ov, sub, window, cx);
+        self.push_tab(
+            id,
+            Pane::Ssh(view),
+            label,
+            bookmark_id,
+            ov,
+            meta,
+            sub,
+            window,
+            cx,
+        );
     }
 
     /// A telnet or serial tab for `plan` (a bookmark, or quick-connect text).
@@ -1015,7 +1024,6 @@ impl Root {
         };
         let mut settings = appearance::term_settings(&self.settings, &ov, &self.fonts);
         settings.log = meta.spec(&self.settings.session_log);
-        self.next_log = meta;
         let tid =
             appearance::theme_id_for(&self.settings.theme_id, ov.theme_id.as_deref(), None, true)
                 .to_string();
@@ -1054,6 +1062,7 @@ impl Root {
             title,
             bookmark_id,
             ov,
+            meta,
             sub,
             window,
             cx,
@@ -1389,6 +1398,8 @@ impl Root {
             return;
         }
         let Pane::Ssh(v) = &ps.view else { return };
+        // Only a request made now may restart this pane if it is still alive when the answer comes.
+        v.update(cx, |v, _| v.mark_reconnect());
         match ps.bookmark_id.clone() {
             Some(b) => self.connect_bookmark(b, Dest::Pane(pane), window, cx),
             None => {
@@ -1397,6 +1408,22 @@ impl Root {
                     v.restart_same(SavedSecrets::default(), window, cx)
                 });
             }
+        }
+    }
+
+    /// A reconnect answer found no pane of the bookmark's kind to restart. When the pane is still
+    /// there it is of another kind (the bookmark was changed while the request waited): say so.
+    /// A pane that was closed meanwhile needs no message.
+    fn reconnect_dropped(&mut self, dest: &Dest, cx: &mut Context<Self>) {
+        if let Dest::Pane(id) = dest
+            && self.ws.pane(*id).is_some()
+        {
+            self.toast(
+                ToastLevel::Info,
+                "The bookmark was changed to another type, so this tab was not reconnected. Open it again from the sidebar."
+                    .into(),
+                cx,
+            );
         }
     }
 
@@ -1541,6 +1568,12 @@ impl Root {
                 if self.ws.is_empty() {
                     cx.quit();
                     return;
+                }
+                // A theme preview belongs to the tab it was shown on: when that tab is the one that
+                // closed, another tab moving into its index must not inherit it (`select` compares
+                // indexes, and they are equal here).
+                if !preview_survives_close(tab, self.ws.active) && self.preview.take().is_some() {
+                    self.refresh_palette(cx);
                 }
                 self.ws.active = after_close(self.ws.active, tab, self.ws.tabs.len());
                 self.select(self.ws.active, window, cx);
@@ -2366,6 +2399,7 @@ impl Root {
                                 start,
                                 SavedSecrets::default(),
                                 TerminalOverrides::default(),
+                                None,
                                 window,
                                 cx,
                             );
@@ -2545,11 +2579,15 @@ impl Root {
                         v.update(cx, |v, cx| v.restart(start, saved, window, cx))
                     }
                     // A reconnect whose pane was closed while waiting for the unlock goes nowhere.
-                    None if matches!(dest, Dest::Pane(_)) => {}
-                    None => {
-                        self.next_log.overrides = bookmark.log.clone();
-                        self.open_ssh(start, saved, bookmark.terminal.clone(), window, cx)
-                    }
+                    None if matches!(dest, Dest::Pane(_)) => self.reconnect_dropped(&dest, cx),
+                    None => self.open_ssh(
+                        start,
+                        saved,
+                        bookmark.terminal.clone(),
+                        bookmark.log.clone(),
+                        window,
+                        cx,
+                    ),
                 }
             }
             Prepared::Stream(plan) => {
@@ -2590,17 +2628,20 @@ impl Root {
                         v.update(cx, |v, cx| v.restart(*plan, window, cx))
                     }
                     // A reconnect whose pane was closed while waiting for the unlock goes nowhere.
-                    None if matches!(dest, Dest::Pane(_)) => plan.release_password(),
+                    None if matches!(dest, Dest::Pane(_)) => {
+                        plan.release_password();
+                        self.reconnect_dropped(&dest, cx);
+                    }
                     None => self.open_stream(*plan, window, cx),
                 }
             }
             Prepared::Local { bookmark } => {
-                self.next_log.overrides = bookmark.log.clone();
                 if let nekoterm_store::Session::Local(l) = &bookmark.session {
                     self.new_local_with(
                         Some((l.clone(), bookmark.title.clone())),
                         Some(bookmark.id.clone()),
                         bookmark.terminal.clone(),
+                        bookmark.log.clone(),
                         window,
                         cx,
                     );
@@ -2980,9 +3021,21 @@ impl Render for Root {
     }
 }
 
+/// A theme preview belongs to the tab it was shown on (the active one): it survives the closing of
+/// another tab, never the closing of its own.
+fn preview_survives_close(closed_tab: usize, active_tab: usize) -> bool {
+    closed_tab != active_tab
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_theme_preview_does_not_pass_to_the_tab_that_takes_the_closed_ones_place() {
+        assert!(!preview_survives_close(2, 2), "its own tab closed");
+        assert!(preview_survives_close(0, 2), "another tab closed");
+    }
 
     /// Stable test ids: the same number is the same pane within one test.
     fn pid(n: usize) -> PaneId {
