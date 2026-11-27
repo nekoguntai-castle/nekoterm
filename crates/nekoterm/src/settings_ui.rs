@@ -779,6 +779,34 @@ impl SettingsDialog {
         );
     }
 
+    /// Forget a host key that was allowed trusted X11 forwarding. Written at once (not with the
+    /// delayed settings writes) so a connection that asks right after is asked, not waved through.
+    fn revoke_x11_host(&mut self, fingerprint: String, cx: &mut Context<Self>) {
+        crate::x11::revoke(&mut self.s, &fingerprint);
+        with_store(
+            cx,
+            move |svc| {
+                svc.store()
+                    .update_settings(|s| {
+                        crate::x11::revoke(s, &fingerprint);
+                    })
+                    .map(|_| ())
+            },
+            |_this, r, cx| {
+                if let Some(Err(e)) = r {
+                    cx.emit(AppRequest::Toast(
+                        ToastLevel::Error,
+                        format!(
+                            "Could not save settings: {}",
+                            crate::app::describe_store_error(&e)
+                        ),
+                    ));
+                }
+            },
+        );
+        cx.notify();
+    }
+
     fn close(&mut self, cx: &mut Context<Self>) {
         self.flush(cx);
         // A theme that was only previewed goes back to the saved one (the root also clears it
@@ -1962,9 +1990,52 @@ impl SettingsDialog {
                 cx,
             ),
         ];
+        // Hosts allowed trusted X11 forwarding: each bound to the host key it was allowed for.
+        let mut hosts = div().flex().flex_col().gap(px(4.0));
+        let recs = crate::x11::records(&self.s);
+        if recs.is_empty() {
+            hosts = hosts.child(message(
+                "None. NekoTerm asks before the first trusted X11 forward to each host.",
+                p.text_dim,
+            ));
+        }
+        for (i, r) in recs.iter().enumerate() {
+            let Some((fp, label)) = crate::x11::parse_record(r) else {
+                continue;
+            };
+            let fp = fp.to_string();
+            hosts = hosts.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .text_color(hsla(p.text))
+                            .child(format!(
+                                "{}  ({})",
+                                display_text(label, 80),
+                                display_text(&fp, 80)
+                            )),
+                    )
+                    .child(button(
+                        gpui::ElementId::Name(format!("x11-revoke-{i}").into()),
+                        "Revoke",
+                        ButtonKind::Secondary,
+                        true,
+                        p,
+                        cx.listener(move |this, _e, _w, cx| this.revoke_x11_host(fp.clone(), cx)),
+                    )),
+            );
+        }
         div()
             .flex()
             .flex_col()
+            .child(section_title("Trusted X11 hosts", p))
+            .child(message("Hosts you allowed to forward X11 in trusted mode (full access to your X session). Each is tied to the host key it was allowed for. Revoking asks again at the next trusted connection.", p.text_dim))
+            .child(hosts)
             .child(section_title("Saved passwords", p))
             .child(form_row("Storage", Some("Automatic prefers the system keychain and falls back to the vault".into()), segmented("secret-backend", p, segs), p))
             .child(message("Changing the storage does not move existing saved passwords; open the saved-passwords manager to review them.", p.warn))

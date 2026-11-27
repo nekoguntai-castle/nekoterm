@@ -360,6 +360,11 @@ pub struct Root {
     /// The shortcut whose trust lookup or first-use dialog is open (`chord action`, and the
     /// dialog's modal id once it exists): pressing it again does not stack a second dialog.
     shortcut_pending: Option<(String, Option<u64>)>,
+    /// Connections waiting to be asked about trusted X11 forwarding, oldest first, and the modal id
+    /// of the question on screen. Questions are asked one at a time and only when no other dialog
+    /// is open (see `pump_x11_asks`).
+    x11_asks: std::collections::VecDeque<crate::x11::AskRequest>,
+    x11_modal: Option<u64>,
     /// A one-shot focus request, consumed by `sync_focus` (the only mover of focus).
     intent: Option<Intent>,
     /// A post-frame focus check is scheduled.
@@ -634,6 +639,8 @@ impl Root {
             next_modal: 1,
             prev_for_next_modal: None,
             shortcut_pending: None,
+            x11_asks: std::collections::VecDeque::new(),
+            x11_modal: None,
             intent: None,
             focus_check_pending: false,
             palette_prev: None,
@@ -1403,6 +1410,7 @@ impl Root {
                 this.pending.drop_offer(id);
                 this.sync_unlock_dialog(window, cx);
             }
+            SshEvent::X11Ask(req) => this.x11_ask(req.clone(), window, cx),
         });
         self.push_tab(
             id,
@@ -2630,6 +2638,9 @@ impl Root {
         };
         let was_top = pos + 1 == self.modals.len();
         let entry = self.modals.remove(pos);
+        if self.x11_modal == Some(id) {
+            self.x11_modal = None;
+        }
         if self.unlock_modal == Some(id) {
             self.unlock_modal = None;
             self.unlock_dialog = None;
@@ -2644,6 +2655,91 @@ impl Root {
         }
         self.sync_focus(window, cx);
         cx.notify();
+        // Whatever dialog just went, the next waiting X11 question may now be asked.
+        if self.modals.is_empty() {
+            self.pump_x11_asks(window, cx);
+        }
+    }
+
+    // ------------------------------------------------------ trusted X11 questions
+
+    /// A connection wants trusted X11 forwarding for a host key. Order, written down because
+    /// several things can wait at once: an unlock and the "this bookmark changed" question come
+    /// before any connection exists, so they are always answered first; the host key question of
+    /// a connection (in its pane) comes before this one; among trusted questions the oldest
+    /// request goes first, one dialog at a time, and none opens while any other dialog is open
+    /// (it opens when the last one closes). A host key allowed by an earlier answer in the queue
+    /// is not asked about again.
+    fn x11_ask(
+        &mut self,
+        req: crate::x11::AskRequest,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.x11_asks.push_back(req);
+        self.pump_x11_asks(window, cx);
+    }
+
+    fn pump_x11_asks(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        loop {
+            if self.x11_modal.is_some() {
+                return;
+            }
+            // Questions whose connection is gone (pane closed, attempt cancelled) are dropped.
+            self.x11_asks.retain(|a| !a.reply.is_gone());
+            let Some(ask) = self.x11_asks.front().cloned() else {
+                return;
+            };
+            let remembered = crate::x11::records(&self.settings);
+            if crate::x11::decide(
+                nekoterm_store::model::X11Mode::Trusted,
+                true,
+                &remembered,
+                Some(&ask.key),
+            ) == crate::x11::Decision::Trusted
+            {
+                self.x11_asks.pop_front();
+                ask.reply.send(crate::x11::Answer::TrustedRemembered);
+                continue;
+            }
+            if !self.modals.is_empty() {
+                return;
+            }
+            self.x11_asks.pop_front();
+            let this = cx.entity();
+            let rec = crate::x11::record(&ask.key, &ask.label);
+            let spec = app::X11TrustSpec {
+                ask,
+                allow: std::rc::Rc::new(move |_window, cx| {
+                    let rec = rec.clone();
+                    this.update(cx, |r, cx| r.remember_x11_host(rec, cx))
+                }),
+            };
+            let before = self.modals.len();
+            self.open_dialog(DialogKind::X11Trust(spec), window, cx);
+            if self.modals.len() > before {
+                self.x11_modal = self.modals.last().map(|m| m.id);
+                return;
+            }
+            // The dialog could not be opened (storage not ready): its request was dropped with
+            // it, which answers "cancel"; try the next one.
+        }
+    }
+
+    /// Remember a host key as allowed for trusted forwarding: in memory at once, on disk next.
+    fn remember_x11_host(&mut self, record: String, cx: &mut Context<Self>) {
+        crate::x11::remember(std::sync::Arc::make_mut(&mut self.settings), &record);
+        app::with_store(
+            cx,
+            move |s| {
+                s.store()
+                    .update_settings(|st| {
+                        crate::x11::remember(st, &record);
+                    })
+                    .ok()
+            },
+            |_, _, _| {},
+        );
     }
 
     fn open_dialog(&mut self, kind: DialogKind, window: &mut Window, cx: &mut Context<Self>) {
@@ -3940,6 +4036,7 @@ impl Root {
                     bookmark_id: Some(bookmark.id.clone()),
                     destination,
                     notices,
+                    x11: plan.x11,
                 };
                 // The secrets move into the one connection attempt; nothing here keeps them.
                 let existing = match dest {

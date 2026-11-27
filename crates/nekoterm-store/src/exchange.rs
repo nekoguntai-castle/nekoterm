@@ -1468,6 +1468,7 @@ mod tests {
                 dest_host: "db".into(),
                 dest_port: 5432,
             }];
+            x.x11 = crate::model::X11Mode::Trusted;
         }
         b.extra.insert("future".into(), serde_json::json!(42));
         let b = s.create_bookmark(b).unwrap();
@@ -1582,6 +1583,11 @@ mod tests {
             t.get_bookmark(&id).unwrap().extra["future"],
             serde_json::json!(42)
         );
+        // The X11 setting travels with the bookmark.
+        match &t.get_bookmark(&id).unwrap().session {
+            Session::Ssh(x) => assert_eq!(x.x11, crate::model::X11Mode::Trusted),
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]
