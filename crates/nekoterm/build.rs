@@ -1,4 +1,4 @@
-//! Embeds the application manifest (`windows/nekoterm.manifest`) into the Windows
+//! Embeds the application manifest (`windows/nekoterm.manifest`) and the application icon\n//! (`windows/icon/nekoterm.ico`, RT_GROUP_ICON id 1 as gpui expects; a PLACEHOLDER, see\n//! `scripts/windows/make-icon.ps1`) into the Windows
 //! executable: Common Controls v6 (without it the exe fails at load with "entry
 //! point TaskDialogIndirect not found"), per-monitor-v2 DPI awareness, UTF-8 as the
 //! ANSI code page and long-path awareness.
@@ -22,6 +22,7 @@ fn main() {
     println!("cargo:rerun-if-changed=windows/manifest_res.rs");
     println!("cargo:rustc-check-cfg=cfg(nekoterm_gui_subsystem)");
     println!("cargo:rerun-if-changed=windows/nekoterm.manifest");
+    println!("cargo:rerun-if-changed=windows/icon/nekoterm.ico");
     let os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     let env = std::env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
     let decision = manifest_res::embed_for(&os, &env);
@@ -52,9 +53,23 @@ fn main() {
             std::process::exit(1);
         }
     };
+    let ico = match std::fs::read(dir.join("windows/icon/nekoterm.ico")) {
+        Ok(i) => i,
+        Err(e) => {
+            println!("cargo:warning=cannot read windows/icon/nekoterm.ico: {e}");
+            std::process::exit(1);
+        }
+    };
+    let res = match manifest_res::app_res(&manifest, &ico) {
+        Ok(r) => r,
+        Err(e) => {
+            println!("cargo:warning=windows/icon/nekoterm.ico: {e}");
+            std::process::exit(1);
+        }
+    };
     let out = PathBuf::from(std::env::var_os("OUT_DIR").unwrap_or_default())
-        .join("nekoterm-manifest.res");
-    if let Err(e) = std::fs::write(&out, manifest_res::manifest_res(&manifest)) {
+        .join("nekoterm-resources.res");
+    if let Err(e) = std::fs::write(&out, res) {
         println!("cargo:warning=cannot write {}: {e}", out.display());
         std::process::exit(1);
     }

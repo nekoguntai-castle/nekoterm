@@ -20,8 +20,9 @@ changed or confirmed them, the result section says so.
 | Job object helper | `crates/nekoterm-core/src/winjob.rs` | compiles, UNTESTED; shared by the PTY and the ProxyCommand child |
 | SSH on Windows | `crates/nekoterm-core/src/ssh/` | russh with the `ring` backend (all platforms); agent over the OpenSSH named pipe or Pageant compiles, UNTESTED; known_hosts locking uses `File::try_lock` (LockFileEx), UNTESTED |
 | Application manifest | `crates/nekoterm/build.rs`, `crates/nekoterm/windows/nekoterm.manifest`, `windows/manifest_res.rs` | embedded in both cross-built MSVC executables (verified by reading the PE resource table, not by running); the `.res` byte layout has a Linux unit test; GNU targets embed nothing and the build warns |
+| Application icon (NekoTerm logo, Cursor Cat) | `crates/nekoterm/windows/icon/nekoterm.ico` (+ `nekoterm.svg`), `scripts/windows/make-icon.ps1`, `windows/manifest_res.rs` | RT_ICON entries + RT_GROUP_ICON id 1 go into the same `.res` as the manifest (gpui loads `MAKEINTRESOURCE(1)` for the window class: title bar, taskbar, Alt-Tab, Explorer, Start Menu shortcut). Regenerate the `.ico` (16-256 px, drawn natively per size, eyes pixel-snapped at 24 px and below) with `pwsh scripts/windows/make-icon.ps1` (`-PreviewDir <dir>` also writes PNGs); to change the logo edit `nekoterm.svg` and the script together, or drop in another `.ico` (DIB or PNG entries) and rebuild. The `.res` layout has a Linux unit test |
 | GUI subsystem | `crates/nekoterm/src/main.rs` | `windows_subsystem = "windows"` in release builds only (debug keeps the console); the cross-built release exe has subsystem GUI, debug has CUI |
-| Cross-check script | `scripts/ci/cross-windows.sh` | check + clippy for both targets, fails on warnings in our crates; the licence gate is per architecture (`scripts/ci/test-cross-gate.sh` tests it); CI runs it for both targets in the `cross-windows` job (Debian 13 container, LLVM 19, cargo-xwin pinned by `scripts/ci/setup-xwin.sh`) |
+| Cross-check script | `scripts/ci/cross-windows.sh` | check + clippy for both targets, fails on warnings in our crates; the licence gate is per architecture (`scripts/ci/test-cross-gate.sh` tests it); CI runs it for both targets on every pull request and push in the `cross-windows` job (Debian 13 container, LLVM 19, cargo-xwin pinned by `scripts/ci/setup-xwin.sh`, the downloaded sysroot checked against `scripts/ci/xwin-sysroot.sha256`) |
 
 Not done at all: Windows packaging/installer, code signing, a Windows test script
 (`scripts/` are Linux/Xvfb only), the selftest flood on Windows (`selftest.rs` types
@@ -119,11 +120,26 @@ Each item is also listed as a `// UNTESTED on Windows:` note at the top of the f
     see "Long paths with `LongPathsEnabled` off" below. With it on: not tested.
 15. **Secrets and permissions** (see next section).
 
-## Telnet, serial ports and session logs on Windows (nothing here has run)
+## Telnet, serial ports and session logs on Windows
 
 `src/telnet/`, `src/serial/`, `src/log/` and `src/stream/` compile for `aarch64-pc-windows-msvc` and
 `x86_64-pc-windows-msvc` (`scripts/ci/cross-windows.sh`). The telnet engine is plain `std::net` and has no
-Windows-specific code. What to expect, and check, on the real machine:
+Windows-specific code.
+
+Run on the Windows ARM64 test machine: `cargo test -p nekoterm-core --all-features` passes (lib 233; session log 10 + 9;
+unified sessions 4; telnet 27, against loopback servers written in the tests: option negotiation, NAWS, IAC escaping,
+CR-NUL, binary mode, negotiation floods; the SSH test binaries pass with the container fixture skipped). The Docker
+telnet tests and the serial PTY tests are Unix-only and did not run; nothing has run against a real serial device.
+
+Log rotation with another program holding a log file open, measured (rotation at 300 bytes, keep 2): with a reader
+that opens with read/write sharing but **without** delete sharing, on `name.log` or `name.log.1`, rotation fails with
+"The process cannot access the file because it is being used by another process. (os error 32)", the logger stops
+for good and every later chunk is lost (17 of 18 in the test); the error shows only in the logger's statistics. With
+the holder on `name.log`, the shift has already moved `name.log.1` to `name.log.2` when the last rename fails, leaving
+no `name.log.1`. A reader that also allows delete sharing does not disturb rotation. Proposed changes to `log/mod.rs`
+are in `docs/TRACKER.md` (Follow-ups).
+
+What to expect, and check, on the real machine:
 
 * **Serial writes.** Unix opens the port with `O_NONBLOCK`, so a write that the device does not accept returns
   at once and the 100 ms retry loop keeps `close()` responsive. Windows has no such path: a write blocks for the
@@ -288,7 +304,8 @@ Shared interfaces (`State`, `Event`, `SpawnOptions`, `Session`'s method set, `Sh
 * `crates/nekoterm-core/src/winjob.rs`
 * `crates/nekoterm-core/src/shell/windows.rs`
 * `crates/nekoterm-core/src/platform/windows.rs`
-* `crates/nekoterm/build.rs`, `crates/nekoterm/windows/nekoterm.manifest`, `crates/nekoterm/windows/manifest_res.rs`
+* `crates/nekoterm/build.rs`, `crates/nekoterm/windows/nekoterm.manifest`, `crates/nekoterm/windows/manifest_res.rs`,  
+  `crates/nekoterm/windows/icon/*` (logo icon), `scripts/windows/make-icon.ps1`
 * the `cfg(windows)` arms in `crates/nekoterm-core/src/ssh/auth.rs` (agent) and
   `crates/nekoterm/src/stats.rs` (`GetProcessTimes`)
 * future: Windows packaging, installer, signing, a `scripts/windows/*.ps1` test driver, and the
@@ -445,5 +462,7 @@ It writes `NekoTerm-<version>-windows-<arch>.zip` and a `.sha256` (version from 
 `uninstall.ps1` works only on an installed copy: without `install-manifest.txt` (the extracted zip, any other folder) it refuses. It removes exactly the listed files (no recursive delete, no links), then the folder if empty; the shortcut only if it points at this install's exe, the registry entry only if its `InstallLocation` is this folder. It keeps data unless `-RemoveUserData`, which deletes only `nekoterm.db` (+ `-wal`, `-shm`, `-journal`) and `nekoterm-export-YYYYMMDD.json` after checking that the data folder is absolute, holds `nekoterm.db`, is not a drive root, the profile folder or a parent of it, and is not a junction or link; it prints the folder first. It sets the working directory to `%TEMP%` before deleting and waits for Enter at the end with `-Interactive` or `-FromUninstallEntry` (what the Apps & features entry passes); `-Quiet` never waits. Test hooks: `-InstallDir`, `-StartMenuDir`, `-NoRegistry`, `-NoShortcut`, `-DryRun`.
 
 Checked on the ARM64 device (build 28000, Windows PowerShell 5.1 and 7): package build, mixed-pair refusal, install into a redirected folder, upgrade, uninstall with and without `-RemoveUserData`, and a start of the installed exe (window title "pwsh - NekoTerm", `conpty.dll` loaded from the install folder with an `OpenConsole.exe` child, so `Sideloaded`). Not run: the real Start Menu, the HKCU entry, an elevated refusal, the x64 package.
+
+**Release script.** `scripts/windows/release.ps1 -ConptyDir <extracted nupkg dir> [-Arch arm64|x64|all] [-OutDir <dir>] [-Smoke] [-SshTarget user@host] [-SkipBuild]` does the whole chain in one PowerShell 7 session: it checks the prerequisites (Build Tools with the MSVC tools for the target, found through `vswhere` or the standard Build Tools folder; clang-cl; the newest Windows SDK `fxc.exe`, exported as `GPUI_FXC_PATH` unless that is already set; the Rust target of the toolchain in `rust-toolchain.toml`; the ConPTY package folder), lists everything missing and exits 2 without downloading or installing anything, then enters the Visual Studio developer environment for the target (`vcvarsall.bat`, in-process, undone afterwards), runs `cargo build --release -p nekoterm --target <triple>` (honours `CARGO_TARGET_DIR`) and `package.ps1`, and with `-Smoke` extracts the zip to a temporary folder and runs `smoke.ps1` against the extracted `nekoterm.exe` (the SSH stage only with `-SshTarget` or `NEKOTERM_SMOKE_SSH_TARGET`). It ends with a summary (exe size, zip, SHA-256, build time, smoke result) and exits 1 if any step failed. `-Arch all` builds both; an arm64 package is not smoke-tested on an x64 host.
 
 **Licence notices are not finished.** The package carries only the microsoft/terminal MIT text. OpenConsole's third-party notices and the licences of NekoTerm's Rust dependencies are not bundled yet and must be before a public release; the owner has not decided NekoTerm's own licence and the repo has no `LICENSE`. The exe is unsigned (SmartScreen warns) and so are the scripts (Windows PowerShell 5.1 may need `-ExecutionPolicy Bypass`).
