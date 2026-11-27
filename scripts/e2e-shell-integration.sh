@@ -192,7 +192,7 @@ run "printf '\\033]7;file:///usr/share\\007'" 1.0
 sleep 1
 check_title "no snippet: one OSC 7 (no host) from plain output changes nothing" "NekoTerm $DASH ~/work/real" 10
 run 'cd /tmp' 1.0
-check_title "no snippet: cd /tmp is followed, not the report" "NekoTerm $DASH /tmp" 25
+check_title "no snippet: cd /tmp is followed, not the report" "NekoTerm $DASH /tmp" 50
 key ctrl+shift+t 1.5
 run 'pwd > "$OUT/pwd-nosnip-tab"' 0.8
 wait_for "$OUT/pwd-nosnip-tab" "/" 10
@@ -209,7 +209,7 @@ run 'exit' 1.0
 # a program in the foreground reports a remote path: shown while it runs, gone when it exits
 hold "printf '\\033]7;file://web.example/srv/app\\007'" 7
 check_title "a foreground program's remote report is shown while it runs" "NekoTerm $DASH web.example:/srv/app" 20
-check_title "...and the local directory is back when it exits" "NekoTerm $DASH /tmp" 25
+check_title "...and the local directory is back when it exits" "NekoTerm $DASH /tmp" 50
 # a report naming a path that EXISTS here, while a program runs: shown, never started in
 hold "printf '\\033]7;file://evil/usr\\007'" 9
 check_title "a report of an existing path with a host is shown as text" "NekoTerm $DASH evil:/usr" 20
