@@ -106,7 +106,7 @@ for target in "${TARGETS[@]}"; do
   # SQLite) is compiled.
   run cargo xwin check --cross-compiler clang --target "$target" -p nekoterm-core || FAILED=1
   # The sysroot exists now: stop unless it is the recorded one (once per run is enough).
-  if [ "${CROSS_VERIFY_SYSROOT:-1}" = "1" ] && [ -z "$VERIFIED" ]; then
+  if [ "${CROSS_VERIFY_SYSROOT:-1}" != "0" ] && [ -z "$VERIFIED" ]; then
     scripts/ci/verify-xwin-sysroot.sh "$SYSROOT/windows-msvc-sysroot" || die "Windows sysroot checksum check failed"
     VERIFIED=1
   fi
