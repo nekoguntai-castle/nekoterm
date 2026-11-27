@@ -63,7 +63,12 @@ pub fn run() {
         Ok(o) => o,
         Err(e) => {
             log(&format!("bad command line: {e}"));
-            sys::message(&format!("{e}\n\n{}", cli::USAGE), Icon::Error);
+            let quiet = std::env::args()
+                .skip(1)
+                .any(|a| a.trim_start_matches(['/', '-']).eq_ignore_ascii_case("s"));
+            if !quiet {
+                sys::message(&format!("{e}\n\n{}", cli::USAGE), Icon::Error);
+            }
             std::process::exit(2);
         }
     };
@@ -279,7 +284,7 @@ fn commit_files(dir: &Path, files: &[(String, Vec<u8>)]) -> Result<(), String> {
         let had_old = fin.exists();
         let step = (|| -> std::io::Result<()> {
             if had_old {
-                fs::rename(fin, &old)?;
+                rename_retry(fin, &old)?;
             }
             if let Err(e) = fs::rename(with_ext(fin, ".nt-new"), fin) {
                 if had_old {
@@ -684,6 +689,8 @@ fn uninstall(o: &Options) -> R<()> {
             .current_dir(std::env::temp_dir())
             .status()
             .map_err(|e| s2f(format!("cannot start the uninstaller copy: {e}")))?;
+        // The copy has ended (its cleanup helper may try the same delete later: harmless).
+        let _ = remove_file_retry(&tmp);
         return match st.code() {
             Some(0) => Ok(()),
             c => Err(Fail {
@@ -700,7 +707,7 @@ fn uninstall(o: &Options) -> R<()> {
         if rel.eq_ignore_ascii_case(MANIFEST) || rel.eq_ignore_ascii_case(UNINSTALLER) {
             continue;
         }
-        match fs::remove_file(dir.join(rel)) {
+        match remove_file_retry(&dir.join(rel)) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => failures.push(format!("{rel}: {e}")),
@@ -787,4 +794,39 @@ fn uninstall(o: &Options) -> R<()> {
         sys::message("NekoTerm was uninstalled.", Icon::Info);
     }
     Ok(())
+}
+
+/// Removes a file, retrying for a few seconds: a process that just exited (or a virus scanner) can still hold
+/// the file for a moment, and a freshly killed process under emulation holds it longer.
+fn remove_file_retry(p: &Path) -> std::io::Result<()> {
+    let mut last = None;
+    for i in 0..24 {
+        match fs::remove_file(p) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => {
+                last = Some(e);
+                if i < 23 {
+                    std::thread::sleep(std::time::Duration::from_millis(250));
+                }
+            }
+        }
+    }
+    Err(last.unwrap_or_else(|| std::io::Error::other("remove failed")))
+}
+
+fn rename_retry(from: &Path, to: &Path) -> std::io::Result<()> {
+    let mut last = None;
+    for i in 0..24 {
+        match fs::rename(from, to) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                last = Some(e);
+                if i < 23 {
+                    std::thread::sleep(std::time::Duration::from_millis(250));
+                }
+            }
+        }
+    }
+    Err(last.unwrap_or_else(|| std::io::Error::other("rename failed")))
 }
