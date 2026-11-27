@@ -411,12 +411,17 @@ impl TerminalView {
         }
     }
 
-    /// A local tab started from `launch` (custom shell, arguments, directory, environment).
+    /// A local tab started from `launch` (custom shell, arguments, directory, environment). It
+    /// takes over `prefetched`, a shell already started with the same launch (see
+    /// `root::prefetch_shell`), when there is one; that shell started before the window size was
+    /// known, so it is resized to `cols` x `rows` first.
+    #[allow(clippy::too_many_arguments)]
     pub fn new_launch(
         settings: TermSettings,
         theme: Arc<Theme>,
         title: String,
         launch: LocalLaunch,
+        prefetched: Option<Connected>,
         cols: u16,
         rows: u16,
         cx: &mut Context<Self>,
@@ -424,9 +429,14 @@ impl TerminalView {
         let mut view = Self::blank(settings, theme.clone(), title, true, cx);
         view.local_launch = Some(launch);
         let emu = view.settings.emu();
-        let started = view
-            .spawn_local(cols, rows)
-            .and_then(|c| Terminal::start_with(c, cols, rows, theme, emu));
+        let connected = match prefetched {
+            Some(c) => {
+                c.session.resize(cols, rows);
+                Ok(c)
+            }
+            None => view.spawn_local(cols, rows),
+        };
+        let started = connected.and_then(|c| Terminal::start_with(c, cols, rows, theme, emu));
         view.install(started, cx);
         view
     }

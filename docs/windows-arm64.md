@@ -434,9 +434,17 @@ DirectWrite; window and renderer about 35 ms; store open under 1 ms (prefetched)
 77-93 ms (`Session::spawn` 43-65 ms, of which `CreatePseudoConsole` about 25 ms, plus shell discovery); spawn to first
 terminal frame 7-9 ms. The first sideloaded `CreatePseudoConsole` in a process took 247 ms once, 26 ms afterwards.
 
-Change that would help, outside the Windows-owned files: the PTY spawn and shell discovery could start on a thread
-before `Application::run` (as the store prefetch does) to save about 80 ms of the first frame (`crates/nekoterm`). The vsync wait and the D3D11 device
-creation are gpui's.
+The PTY spawn and shell discovery now start on a thread before `Application::run` (`root::prefetch_shell`,
+like the store prefetch): the first tab takes that shell when the loaded settings still ask for the default shell
+(no `default_shell`, no `default_shell_args`) and no command-line request opens the first tab; it is resized to the
+real grid first (the prefetch starts at 80x24). With any other setting the prefetched shell is dropped, which kills
+it, and the tab spawns the configured one as before; a failed prefetch falls back the same way. Measured with
+`smoke.ps1`, 2 x 3 launches each, release ARM64, medians: first frame 394 and 420 ms on `main`, 334 and 336 ms
+with the prefetch (about 60-85 ms); `window_ms` 347 and 361 vs 347 and 349 (the window opens before the tab).
+Checked: with `default_shell = cmd.exe` the tab runs `cmd.exe` and no PowerShell remains; the selftest with Git
+Bash seeded passes. The prefetch is Windows-only (`SHELL_PREFETCH`): ConPTY repaints on the resize, but on Unix
+output written before the resize (a `PROMPT_SP` line, a right prompt, a MOTD) would stay at the wrong width. The first
+tab waits at most 250 ms for a prefetch still starting, then spawns itself. The vsync wait and the D3D11 device creation are gpui's.
 
 ### Long paths with `LongPathsEnabled` off
 
