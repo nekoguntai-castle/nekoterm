@@ -166,7 +166,7 @@ $XI type 'python3 -c "import getpass; getpass.getpass(\"gp: \")"'; key Return 1.
 $XI type 'getpass-secret-xyz'; key Return 1.0
 if sudo -n true 2>/dev/null; then echo "skip: passwordless sudo here, no sudo prompt to test"; SUDO=0; else
   SUDO=1; $XI type 'sudo -k; sudo -p "[sudo] password: " true'; key Return 1.5
-  $XI type 'sudo-typed-secret'; key Return 2.5; key ctrl+c 1.0; fi
+  $XI type 'sudo-typed-secret'; key Return 2.5; for _i in 1 2 3; do key ctrl+c 1.5; done; fi
 $XI type 'echo END_CMD_$((4*4))'; key Return 1.5
 # A raw-mode program between the shell and the prompt: the local pty reports "echo on", only the wording tells.
 $XI type 'script -q /dev/null'; key Return 1.5
@@ -205,7 +205,7 @@ start_app
 $XI type 'echo K_BEFORE_STOP'; key Return 1.0
 key ctrl+shift+p 0.8; $XI type "start / stop"; sleep 0.4; key Return 1.0
 $XI type 'echo K_WHILE_STOPPED'; key Return 1.0
-$XI type 'kill -TERM $$'; key Return 1.5
+$XI type 'kill -KILL $$'; key Return 1.5
 shot k01-shell-killed
 # Starting a log on a session that has ended is refused: no empty file, a toast says why.
 NFILES=$(ls "$LOGS" | wc -l)
