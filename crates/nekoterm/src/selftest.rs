@@ -278,10 +278,11 @@ async fn run(root: &Entity<Root>, dir: &Path, cx: &mut AsyncApp) -> Result<(), S
                     parsed = Some(parse_ns);
                 }
             }
+            let paint_ns = stats::last_paint_ns();
             if let Some(parse_ns) = parsed
-                && stats::last_paint_ns() > parse_ns
+                && paint_ns > parse_ns
             {
-                framed = Some(stats::last_paint_ns());
+                framed = Some(paint_ns);
             }
             cx.background_executor()
                 .timer(Duration::from_millis(1))
