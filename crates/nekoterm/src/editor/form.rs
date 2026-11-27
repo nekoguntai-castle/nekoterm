@@ -1011,11 +1011,12 @@ pub fn validate_form_with(m: &FormModel, alias_known: bool) -> Vec<FieldError> {
         let id = format!("env.{i}.k");
         if k.is_empty() {
             out.push(err(id, "Name the variable."));
-        } else if !k
-            .chars()
-            .next()
-            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
-            || !k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        } else if m.kind != Kind::Telnet
+            && (!k
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+                || !k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
         {
             out.push(err(
                 id,
@@ -1777,6 +1778,51 @@ mod tests {
         );
         l.args = "'open".into();
         assert!(has(&validate_form(&l), "args"));
+    }
+
+    #[test]
+    fn telnet_environment_names_are_checked_in_the_field() {
+        let mut m = FormModel::from_bookmark(&Bookmark::new(
+            "t",
+            Session::Telnet(nekoterm_store::model::TelnetSession {
+                host: "h".into(),
+                ..Default::default()
+            }),
+        ));
+        assert_eq!(m.kind, Kind::Telnet);
+        m.env = vec![
+            ("DISPLAY".into(), ":0".into()),
+            ("A=B".into(), "1".into()),
+            ("A B".into(), "1".into()),
+            ("n\u{e9}".into(), "1".into()),
+            ("x-y".into(), "1".into()),
+            ("X".repeat(65), "1".into()),
+        ];
+        let e = validate_form(&m);
+        assert!(!has(&e, "env.0.k"));
+        for i in 1..=3 {
+            assert!(has(&e, &format!("env.{i}.k")), "row {i}: {e:?}");
+        }
+        assert!(has(&e, "env.5.k"));
+        // What the engine accepts is accepted here: not only POSIX shell names.
+        assert!(!has(&e, "env.4.k"), "{e:?}");
+        let msg = |i: usize| {
+            e.iter()
+                .find(|x| x.id == format!("env.{i}.k"))
+                .map(|x| x.message.clone())
+                .unwrap_or_default()
+        };
+        assert!(msg(1).contains("="), "{}", msg(1));
+        assert!(msg(2).contains("spaces"), "{}", msg(2));
+        // Every name the form lets through is one the store accepts: saving cannot fail on it.
+        m.env.retain(|(k, _)| k == "DISPLAY" || k == "x-y");
+        assert!(!has_blocking(&validate_form(&m)));
+        let mut b = Bookmark::new("t", Session::Telnet(Default::default()));
+        m.apply_to(&mut b);
+        match &b.session {
+            Session::Telnet(t) => assert!(t.problem().is_none(), "{:?}", t.problem()),
+            _ => panic!("not telnet"),
+        }
     }
 
     #[test]

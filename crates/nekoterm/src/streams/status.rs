@@ -1,7 +1,6 @@
-//! What a telnet or serial tab knows about its connection (from `StateChanged` events), and how
-//! NekoTerm's own notices are drawn in the terminal.
+//! What a telnet or serial tab knows about its connection (from `StateChanged` events). NekoTerm's own
+//! notices are never drawn into the terminal grid: see `StreamView`'s notice bar.
 
-use bytes::Bytes;
 use nekoterm_core::stream::StateChange;
 use nekoterm_core::telnet::{LoginState, Negotiated};
 
@@ -100,17 +99,6 @@ pub fn status_text(st: &StreamStatus, serial: bool) -> String {
     s
 }
 
-/// NekoTerm's own line in the terminal: a fixed, visually distinct label (bold black on yellow), then the
-/// text in yellow. It is bytes for the emulator, never logged, and it begins with CAN so an escape
-/// sequence the remote side left half-written cannot swallow it. The text is removed of control
-/// characters (it is generated here, but whatever reaches the terminal stays plain text).
-pub fn notice_bytes(text: &str) -> Bytes {
-    let clean: String = text.chars().filter(|c| !c.is_control()).take(300).collect();
-    Bytes::from(format!(
-        "\x18\x1b[0m\r\n\x1b[1;30;43m NekoTerm \x1b[0m \x1b[33m{clean}\x1b[0m\r\n"
-    ))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -131,15 +119,5 @@ mod tests {
         s.apply(&StateChange::Login(LoginState::Done));
         assert!(s.login_finished());
         assert!(status_text(&s, false).ends_with("login answered"));
-    }
-
-    #[test]
-    fn a_notice_cannot_carry_control_characters() {
-        let b = notice_bytes("link\x1b[2J lost\r\nfake");
-        let t = String::from_utf8_lossy(&b).to_string();
-        assert!(t.starts_with("\x18\x1b[0m\r\n"));
-        assert!(!t.contains("\x1b[2J"), "{t:?}");
-        assert!(t.contains("link[2J lost") && t.contains("fake"));
-        assert_eq!(t.matches('\n').count(), 2);
     }
 }

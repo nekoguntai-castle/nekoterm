@@ -486,6 +486,8 @@ pub enum Risk {
     Env,
     /// Writes what is typed (passwords at prompts included) to a log file.
     LogsInput,
+    /// Telnet: sends the saved password without waiting for the server to take over echo.
+    PasswordWithoutEchoCheck,
 }
 
 impl Risk {
@@ -496,6 +498,9 @@ impl Risk {
             Risk::StartupInput => "startup input",
             Risk::LocalShell => "local shell",
             Risk::Env => "env",
+            Risk::PasswordWithoutEchoCheck => {
+                "login that sends the saved password without checking echo"
+            }
         }
     }
 }
@@ -609,6 +614,9 @@ impl Bookmark {
             Session::Telnet(t) => {
                 if !t.env.is_empty() {
                     out.push(Risk::Env);
+                }
+                if t.login.as_ref().is_some_and(|l| !l.require_remote_echo) {
+                    out.push(Risk::PasswordWithoutEchoCheck);
                 }
             }
             Session::Serial(_) | Session::Unknown(_) => {}

@@ -298,8 +298,8 @@ impl BookmarkEditor {
             ));
             c = c.child(form_row(
                 "",
-                Some("Stored in the system keychain or the encrypted vault, tied to this host, port and user name. Never in the bookmark.".into()),
-                self.st_check("need-echo", "Send the password only once the server has taken over echo", st.need_echo, cx, |s, v| s.need_echo = v),
+                Some("Most telnet servers announce echo for the whole session, so this only keeps the password from a server that plainly does not hide input; it does not prove the server hides it at the password prompt. The password is stored in the system keychain or the encrypted vault, tied to this host, port and user name, never in the bookmark.".into()),
+                self.st_check("need-echo", "Send the saved password only if the server has taken over echo", st.need_echo, cx, |s, v| s.need_echo = v),
                 &p,
             ));
         }
