@@ -163,5 +163,27 @@ keeps its partial file, with the writes behind it done), half are dropped silent
 seeds may end `Failed`, or keep a partial file, and need not copy every file; every published file is still checked against its source.
 The unmodified tree on 2,000 fresh seeds (50001, 50501, 51001, 51501, 500 each) failed one, seed 50374: a checker bug (the user rewrote, while a pass ran, the very name the engine had given its "keep both" copy, after the engine had looked at it), fixed in the checker (`copy_rewritten_live`, with its own unit test); it failed the same way on the tree before the sixth-review fixes.
 
+**Review 7.** 100 seeds from 70001 with the lib unit tests and the regression tests (`UNIT=1`), except `r5` and `r7`
+(400 seeds from 70001, random test only, after the write faults were capped at two per temporary file: with more, a file of
+many chunks failed again at every attempt and a chain never ended, which looked like a hang on seed 71573 and was the test's own livelock).
+
+| name | breaks | random test | unit + regression tests failed | named catchers |
+|---|---|---|---|---|
+| `s1_refusal_keeps_the_entry` | the look at the remote temporary name refuses, and the ledger still records the name as ours (a retry or a clean-up removes the file) | 0 of 100 | 0 + 2 | `r7_a_file_swapped_in_at_the_remote_temp_survives_every_retry` |
+| `s2_extended_temp_continued_and_published` | a remote temporary file longer than the source is continued and published with the trailing bytes (both guards removed) | 0 of 100 | 0 + 2 | `r7_a_temporary_file_extended_by_a_third_party_is_never_published_with_junk` |
+| `s3_target_look_before_temp_look` | the look at the temporary name sits between the look at the target and the rename | 0 of 100 | 0 + 2 | `r7_the_look_at_the_temporary_name_comes_before_the_look_at_the_target` |
+| `s4_local_no_identity_is_ours` | a local file with no recorded identity is taken for ours by the clean-up | 0 of 100 | 1 (added after the run) | `a_local_entry_without_a_recorded_identity_removes_nothing` (seen failing with the mutation); the name loop of a transfer has a second guard in the writer's `fresh`, so the transfer test alone does not see it |
+| `s5_begin_temp_forgets_identity` | the entry made again before the open forgets the identity of its file | 0 of 100 | 1 (added after the run) | `an_entry_made_again_for_the_same_name_keeps_the_identity_of_its_file` (seen failing with the mutation); with `s4` intact the transfer-level test is covered by the other guard |
+| `s6_displaced_name_cut_mid_character` | the name of a displaced file is cut inside a character | 0 of 100 | 2 + 0 | `the_displaced_name_of_a_long_multi_byte_name_is_still_text_and_fits` |
+| `s7_temp_mtime_compared` | the modification time of the temporary file is compared with the one before the close | 0 of 100 | 0 + 3 | `r7_a_changed_modification_time_of_the_temporary_file_does_not_stop_the_publish` |
+| `s8_publishing_kept_on_refusal` | the record of a publish in progress stays after a refusal that did not publish | 0 of 100 | 0 + 0 | **none**: the record is not visible outside the crate and no test reaches it; the change is unverified |
+| `r5_resume_at_the_file_size` | (as above, review 6) | 1 of 400 | 0 + 3 | the hole tests |
+| `r7_acked_not_recorded` | (as above, review 6) | 1 of 400 | 3 + 4 | see above |
+| `r2_resume_without_identity`, `r3_resume_any_temp`, `r6_unrecorded_file_removed`, `n5_refusal_keeps_entry`, `w1_no_look_at_the_remote_temporary_name`, `x7_remote_publish_replaces`, `x8_remote_replace_ignores_decision` | (their text moved: updated) | 0 to 8 of 100 | caught (2 to 10) | the named tests of their rows |
+
+The random test's write faults are capped at two for each temporary file. With that cap the random test sees the two hole mutants rarely (1 of 400 seeds each); the integration tests and unit tests above are what catch them. The checker keeps a partial file only for a file that failed with the injected
+write error, at most one for each such failure; "no temporary left after `CleanedUp`" applies to every temporary file that no fault hit; a
+transfer that ends `Failed` on a write-fault seed must carry the injected error.
+
 Add a mutation here whenever a rule gets a fix: write the test first, make it fail on the mutation,
 then fix.

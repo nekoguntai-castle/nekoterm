@@ -35,7 +35,7 @@ for n in "${names[@]}"; do
   cp "$(bin_of sftp_random)" "$OUT/$n.bin"
   if [ "$UNIT" = 1 ]; then
     cargo test --release --features ssh --no-fail-fast --lib sftp:: >"$OUT/$n.unit" 2>&1
-    cargo test --release --features ssh --no-fail-fast --test sftp_simple --test sftp_review3 --test sftp_review2 --test sftp_review --test sftp_hostile --test sftp_review5 --test sftp_review5_fixes --test sftp_review6 >"$OUT/$n.reg" 2>&1
+    cargo test --release --features ssh --no-fail-fast --test sftp_simple --test sftp_review3 --test sftp_review2 --test sftp_review --test sftp_hostile --test sftp_review5 --test sftp_review5_fixes --test sftp_review6 --test sftp_review7 >"$OUT/$n.reg" 2>&1
   fi
   python3 "$HERE/mutate.py" restore >/dev/null
   NEKOTERM_RANDOM_SEEDS="$SEEDS" NEKOTERM_RANDOM_BASE="$BASE" "$OUT/$n.bin" >"$OUT/$n.log" 2>&1
