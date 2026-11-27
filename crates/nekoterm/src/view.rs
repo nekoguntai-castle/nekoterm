@@ -55,6 +55,8 @@ pub struct TermSettings {
     pub cursor_style: nekoterm_store::settings::CursorStyle,
     pub cursor_blink: bool,
     pub copy_on_select: bool,
+    /// Opacity of the default background fill (below 1 only with a window backdrop on).
+    pub bg_alpha: f32,
 }
 
 impl Default for TermSettings {
@@ -66,6 +68,7 @@ impl Default for TermSettings {
             cursor_style: nekoterm_store::settings::CursorStyle::Block,
             cursor_blink: false,
             copy_on_select: false,
+            bg_alpha: 1.0,
         }
     }
 }
@@ -83,6 +86,12 @@ impl TermSettings {
             },
         }
     }
+}
+
+/// `c` with its opacity set to `a` (a window backdrop lets the default background show through).
+fn with_alpha(mut c: gpui::Hsla, a: f32) -> gpui::Hsla {
+    c.a = a;
+    c
 }
 
 /// Should the cursor blink timer exist right now? Every condition must hold, so an
@@ -402,12 +411,17 @@ impl TerminalView {
         }
     }
 
-    /// A local tab started from `launch` (custom shell, arguments, directory, environment).
+    /// A local tab started from `launch` (custom shell, arguments, directory, environment). It
+    /// takes over `prefetched`, a shell already started with the same launch (see
+    /// `root::prefetch_shell`), when there is one; that shell started before the window size was
+    /// known, so it is resized to `cols` x `rows` first.
+    #[allow(clippy::too_many_arguments)]
     pub fn new_launch(
         settings: TermSettings,
         theme: Arc<Theme>,
         title: String,
         launch: LocalLaunch,
+        prefetched: Option<Connected>,
         cols: u16,
         rows: u16,
         cx: &mut Context<Self>,
@@ -415,9 +429,14 @@ impl TerminalView {
         let mut view = Self::blank(settings, theme.clone(), title, true, cx);
         view.local_launch = Some(launch);
         let emu = view.settings.emu();
-        let started = view
-            .spawn_local(cols, rows)
-            .and_then(|c| Terminal::start_with(c, cols, rows, theme, emu));
+        let connected = match prefetched {
+            Some(c) => {
+                c.session.resize(cols, rows);
+                Ok(c)
+            }
+            None => view.spawn_local(cols, rows),
+        };
+        let started = connected.and_then(|c| Terminal::start_with(c, cols, rows, theme, emu));
         view.install(started, cx);
         view
     }
@@ -1115,7 +1134,7 @@ impl Render for TerminalView {
                 cx.observe_window_activation(window, |v, window, cx| v.sync_blink(window, cx)),
             );
         }
-        let bg = hsla(self.theme.background);
+        let bg = with_alpha(hsla(self.theme.background), self.settings.bg_alpha);
         if let Some(err) = &self.error {
             return div()
                 .id("terminal-error")
@@ -1251,6 +1270,7 @@ fn paint_grid(
     cx: &mut App,
 ) {
     stats::note_paint();
+    let bg_alpha = view.read(cx).settings.bg_alpha;
     let (font, font_size, theme, focus, term, layout, marked, mut frame, blinking, blink_on) = view
         .update(cx, |v, _| {
             (
@@ -1266,7 +1286,7 @@ fn paint_grid(
                 v.blink.visible(true),
             )
         });
-    window.paint_quad(fill(bounds, hsla(theme.background)));
+    window.paint_quad(fill(bounds, with_alpha(hsla(theme.background), bg_alpha)));
     let (Some(term), Some(layout)) = (term, layout) else {
         view.update(cx, |v, _| v.frame = frame);
         return;

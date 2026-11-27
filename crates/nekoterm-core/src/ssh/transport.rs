@@ -9,6 +9,7 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
+use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::process::{Child, ChildStdin, ChildStdout};
@@ -34,10 +35,28 @@ pub(crate) async fn tcp_connect(host: &str, port: u16) -> Result<TcpStream, SshE
     Ok(s)
 }
 
+/// What a ProxyCommand wrote to stderr (the last 4 KiB), and whether the reader has finished.
+#[derive(Clone)]
+pub struct StderrTail {
+    text: Arc<Mutex<String>>,
+    eof: tokio::sync::watch::Receiver<bool>,
+}
+
+impl StderrTail {
+    /// The tail, after giving the reader up to `wait` to reach the end of the command's stderr
+    /// (the command may still be running, so the wait is bounded). Without the wait the tail
+    /// could be read before the reader task had run at all.
+    pub async fn read(&self, wait: Duration) -> String {
+        let mut eof = self.eof.clone();
+        let _ = tokio::time::timeout(wait, eof.wait_for(|done| *done)).await;
+        self.text.lock().map(|g| g.clone()).unwrap_or_default()
+    }
+}
+
 /// A fresh transport plus, for ProxyCommand, the shared tail of the command's stderr.
 pub(crate) struct Opened {
     pub stream: BoxStream,
-    pub stderr: Option<Arc<Mutex<String>>>,
+    pub stderr: Option<StderrTail>,
 }
 
 /// Open the first transport: direct, or through the configured proxy.
@@ -345,7 +364,7 @@ pub struct CommandStream {
     _guard: crate::platform::ChildGuard,
     stdin: ChildStdin,
     stdout: ChildStdout,
-    stderr_tail: Arc<Mutex<String>>,
+    stderr_tail: StderrTail,
 }
 
 fn spawn_command(
@@ -383,6 +402,7 @@ fn spawn_command(
         .take()
         .ok_or_else(|| perr("ProxyCommand has no stdout"))?;
     let tail = Arc::new(Mutex::new(String::new()));
+    let (eof_tx, eof_rx) = tokio::sync::watch::channel(false);
     if let Some(mut err) = child.stderr.take() {
         let tail = tail.clone();
         tokio::spawn(async move {
@@ -402,8 +422,16 @@ fn spawn_command(
                     }
                 }
             }
+            // The reader has seen everything the command wrote; tell whoever wants the tail.
+            let _ = eof_tx.send(true);
         });
+    } else {
+        let _ = eof_tx.send(true);
     }
+    let tail = StderrTail {
+        text: tail,
+        eof: eof_rx,
+    };
     Ok(CommandStream {
         _child: child,
         _guard: guard,
@@ -461,5 +489,25 @@ mod tests {
             "echo alias"
         );
         assert!(expand_proxy_command("echo %n", "real", 22, "u", Some("x;touch /tmp/p")).is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_stderr_tail_waits_for_the_reader_to_finish() {
+        // A command that says something and exits at once: the tail is asked for straight after
+        // the spawn, before the reader task has necessarily run. Without the wait it came back
+        // empty now and then.
+        for i in 0..40 {
+            let cs = spawn_command("echo proxy-said-this >&2; exit 3", "h", 22, "u", None)
+                .expect("spawn");
+            let tail = cs.stderr_tail.read(Duration::from_millis(250)).await;
+            assert_eq!(tail.trim(), "proxy-said-this", "run {i}");
+        }
+        // A command that keeps running and keeps stderr open: the wait is bounded.
+        let cs = spawn_command("echo early >&2; sleep 5", "h", 22, "u", None).expect("spawn");
+        let t0 = std::time::Instant::now();
+        let tail = cs.stderr_tail.read(Duration::from_millis(250)).await;
+        assert!(t0.elapsed() < Duration::from_secs(2));
+        assert!(tail.trim() == "early" || tail.is_empty(), "{tail:?}");
     }
 }
