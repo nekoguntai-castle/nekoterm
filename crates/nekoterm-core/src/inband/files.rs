@@ -6,10 +6,9 @@
 //! never the session reader).
 //!
 //! [`DirSink`] and [`DirSource`] are the filesystem implementations. [`DirSink`] is written for a
-//! hostile peer: names were sanitised before they reach it, files are created with an exclusive
-//! open under a temporary `<name>.part` name inside the chosen directory, symlinks are never
-//! followed, and the final name is only taken without replacing anything unless the caller chose
-//! [`Collision::Overwrite`]. [`MemSink`] and [`MemSource`] keep everything in memory, for tests.
+//! hostile peer: names were sanitised before they reach it, files are received into a temporary
+//! file only it creates (random name, exclusive open), symlinks are never followed, and the final
+//! name is only taken without replacing anything unless the caller chose [`Collision::Overwrite`]. [`MemSink`] and [`MemSource`] keep everything in memory, for tests.
 
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
@@ -32,8 +31,9 @@ pub struct FileMeta {
     pub mode: Option<u32>,
     /// This entry is a directory (trzsz); it has no data.
     pub is_dir: bool,
-    /// Sending: ask the receiver to continue a partial copy of this file where it ends (ZMODEM
-    /// `ZCRECOV`). Off by default: a receiver that resumes appends to whatever it has.
+    /// Sending: ask the remote receiver to continue a partial copy of this file where it ends
+    /// (ZMODEM `ZCRECOV`); the remote decides, and the sender starts where it asks. Off by default.
+    /// (This side never resumes a received file.)
     pub resume: bool,
 }
 
@@ -58,28 +58,25 @@ impl FileMeta {
 }
 
 /// The sink's answer to [`FileSink::open`].
+///
+/// There is no resume on the receiving side: every received file starts from zero, and a sink
+/// never reports the length of a file that already exists to the remote.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SinkOpen {
     /// Start from the beginning.
     Fresh,
-    /// The sink already holds this many bytes of the file (a partial from an earlier attempt);
-    /// continue there. Protocols that cannot resume start over (the sink is told: `open` is
-    /// only called with `can_resume` when the protocol can seek, see [`FileSink::open`]).
-    Resume(u64),
     /// Do not transfer this file.
     Skip,
 }
 
 /// Destination of a download. One file is open at a time: `open`, `write`*, `finish`.
 pub trait FileSink: Send {
-    /// A file is about to arrive. `can_resume`: the protocol can start at an offset (ZMODEM,
-    /// trzsz binary); if false, answer `Fresh` or `Skip`. An `Err` fails this file (the protocol
-    /// skips it where it can) and its text is shown to the user.
-    fn open(&mut self, meta: &FileMeta, can_resume: bool) -> io::Result<SinkOpen>;
+    /// A file is about to arrive. An `Err` fails this file (the protocol skips it where it can)
+    /// and its text is shown to the user.
+    fn open(&mut self, meta: &FileMeta) -> io::Result<SinkOpen>;
     fn write(&mut self, data: &[u8]) -> io::Result<()>;
     /// The file is over. `complete`: all of it arrived; otherwise the transfer failed or was cut
-    /// and the sink decides whether to keep the partial (so a later attempt can resume) or
-    /// discard it. Returns the name the file ended up under (for the GUI).
+    /// and the sink discards what it holds. Returns the name the file ended up under (for the GUI).
     fn finish(&mut self, complete: bool) -> io::Result<Option<String>>;
     /// A directory entry (trzsz). Default: nothing to do.
     fn make_dir(&mut self, _dir: &[String]) -> io::Result<()> {
@@ -106,20 +103,47 @@ pub struct OutFile {
 /// What [`DirSink`] does when the final name already exists.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Collision {
-    /// Do not transfer the file.
+    /// Do not transfer the file. A directory that already exists is refused (never merged into).
     Skip,
-    /// Store as `name (1).ext`, `name (2).ext`, ...
+    /// Store as `name (1).ext`, `name (2).ext`, ... A colliding top-level directory of a received
+    /// tree is renamed the same way (`dir (1)`), so a tree never merges into an existing one.
     Rename,
-    /// Replace it (only when the caller chose this explicitly).
+    /// Replace the file (only when the caller chose this explicitly). A directory that already
+    /// exists is still refused, never merged into.
     Overwrite,
 }
 
+/// What [`DirSink`] does with a remote name that starts with a dot (`.bashrc`, `.ssh`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HiddenNames {
+    /// The file fails with a message; nothing is created. The default: a remote must not be able
+    /// to drop a dotfile into a directory a shell or a tool reads at start-up.
+    #[default]
+    Refuse,
+    /// Store it under a visible name (`_` is put in front: `.bashrc` becomes `_.bashrc`).
+    Prefix,
+}
+
 /// Writes into one directory.
+///
+/// Written for a hostile peer. Names were sanitised before they reach it, and on top of that:
+///
+/// * a file is received into a temporary file that only this sink creates (`create_new`, a random
+///   name with the marker `.nekoterm-recv-`, symlinks never followed); an existing file is never
+///   opened, truncated, appended to or removed, whatever its name (`name.part` included);
+/// * the temporary file is published under its final name by a no-replace link, unless the caller
+///   chose [`Collision::Overwrite`]; on a cut or failed transfer it is removed;
+/// * every file starts from zero (no receive-side resume);
+/// * names with a leading dot follow [`HiddenNames`] (default: refused);
+/// * directories are refused unless [`DirSink::allow_directories`] was called; when allowed, a
+///   received tree is never merged into an existing directory.
 pub struct DirSink {
     root: PathBuf,
     collision: Collision,
-    keep_partial: bool,
-    resume: bool,
+    hidden: HiddenNames,
+    allow_dirs: bool,
+    /// Top-level directory name announced by the remote -> the directory we created for it.
+    tops: HashMap<String, String>,
     cur: Option<Cur>,
 }
 
@@ -127,55 +151,111 @@ struct Cur {
     file: File,
     tmp: PathBuf,
     final_dir: PathBuf,
+    /// The name the file was announced under (after the hidden-name rule).
+    wanted: String,
+    /// The name chosen at open (differs from `wanted` after a rename).
     name: String,
     mtime: Option<i64>,
 }
 
 impl DirSink {
     /// `root` must exist. The caller states what to do on a name collision; there is no default.
+    /// Defaults: dotfiles refused, directories refused.
     pub fn new(root: impl Into<PathBuf>, collision: Collision) -> DirSink {
         DirSink {
             root: root.into(),
             collision,
-            keep_partial: true,
-            resume: true,
+            hidden: HiddenNames::Refuse,
+            allow_dirs: false,
+            tops: HashMap::new(),
             cur: None,
         }
     }
-    /// Keep `<name>.part` when a transfer is cut (default true) so the next attempt can resume.
-    pub fn keep_partial(mut self, keep: bool) -> DirSink {
-        self.keep_partial = keep;
+    /// What to do with names that start with a dot (default [`HiddenNames::Refuse`]).
+    pub fn hidden_names(mut self, h: HiddenNames) -> DirSink {
+        self.hidden = h;
         self
     }
-    /// Continue from an existing `<name>.part` when the protocol can (default true).
-    pub fn resume(mut self, resume: bool) -> DirSink {
-        self.resume = resume;
+    /// Accept received directory trees (trzsz). Off by default: a file that comes with directory
+    /// components, and every directory entry, fails with a message.
+    pub fn allow_directories(mut self, allow: bool) -> DirSink {
+        self.allow_dirs = allow;
         self
     }
 
+    fn local_name(&self, remote: &str) -> io::Result<String> {
+        if remote.starts_with('.') {
+            return match self.hidden {
+                HiddenNames::Refuse => Err(io::Error::other(
+                    "names that start with a dot are refused (hidden file)",
+                )),
+                HiddenNames::Prefix => Ok(format!("_{remote}")),
+            };
+        }
+        Ok(remote.to_string())
+    }
+
     /// Walk (creating missing ones) the directory components below the root, refusing symlinks.
-    fn dir_for(&self, comps: &[String], create: bool) -> io::Result<PathBuf> {
+    /// The first component is created by us and exclusively: an existing directory of that name
+    /// is never entered (renamed under [`Collision::Rename`], refused otherwise).
+    fn dir_for(&mut self, comps: &[String]) -> io::Result<PathBuf> {
+        if comps.is_empty() {
+            return Ok(self.root.clone());
+        }
+        if !self.allow_dirs {
+            return Err(io::Error::other(
+                "directories are not accepted by this destination",
+            ));
+        }
         let mut p = self.root.clone();
-        for c in comps {
-            p.push(c);
+        let top = match self.tops.get(&comps[0]) {
+            Some(t) => t.clone(),
+            None => {
+                let base = self.local_name(&comps[0])?;
+                let mut n = 0u32;
+                let made = loop {
+                    let cand = if n == 0 {
+                        base.clone()
+                    } else {
+                        counted(&base, n)
+                    };
+                    match fs::create_dir(self.root.join(&cand)) {
+                        Ok(()) => break cand,
+                        Err(e)
+                            if e.kind() == io::ErrorKind::AlreadyExists
+                                && self.collision == Collision::Rename
+                                && n < 9999 =>
+                        {
+                            n += 1;
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                            return Err(io::Error::other(format!(
+                                "{base} already exists; merging into an existing directory is refused"
+                            )));
+                        }
+                        Err(e) => return Err(e),
+                    }
+                };
+                self.tops.insert(comps[0].clone(), made.clone());
+                made
+            }
+        };
+        p.push(&top);
+        for c in &comps[1..] {
+            p.push(self.local_name(c)?);
             match fs::symlink_metadata(&p) {
                 Ok(m) if m.is_dir() => {}
                 Ok(_) => {
                     return Err(io::Error::other(format!(
-                        "{} exists and is not a plain directory",
-                        c
+                        "{c} exists and is not a plain directory"
                     )));
                 }
-                Err(e) if e.kind() == io::ErrorKind::NotFound && create => fs::create_dir(&p)?,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => fs::create_dir(&p)?,
                 Err(e) => return Err(e),
             }
         }
         Ok(p)
     }
-}
-
-fn part_name(name: &str) -> String {
-    format!("{name}.part")
 }
 
 #[cfg(unix)]
@@ -186,11 +266,11 @@ fn nofollow(o: &mut OpenOptions) {
 #[cfg(not(unix))]
 fn nofollow(_o: &mut OpenOptions) {}
 
-fn is_plain_file(p: &Path) -> io::Result<Option<u64>> {
+fn exists_plain(p: &Path) -> io::Result<bool> {
     match fs::symlink_metadata(p) {
-        Ok(m) if m.file_type().is_file() => Ok(Some(m.len())),
+        Ok(m) if m.file_type().is_file() => Ok(true),
         Ok(_) => Err(io::Error::other("exists and is not a regular file")),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(e) => Err(e),
     }
 }
@@ -202,24 +282,50 @@ fn counted(name: &str, n: u32) -> String {
     }
 }
 
+/// A name nobody else uses: the marker plus 128 random bits (the standard library's hasher keys
+/// come from the operating system's random source).
+fn temp_name() -> String {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+    let part = || {
+        let mut h = RandomState::new().build_hasher();
+        h.write_u64(std::process::id() as u64);
+        h.finish()
+    };
+    format!(".nekoterm-recv-{:016x}{:016x}.part", part(), part())
+}
+
+/// True for a file name made by this sink for its temporary files.
+pub fn is_temp_name(n: &str) -> bool {
+    n.starts_with(".nekoterm-recv-") && n.ends_with(".part")
+}
+
+/// The newest modification time a received file may get: the remote's claim is clamped into
+/// `[0, now]` (a file from the future would sort first forever and confuse build tools).
+fn clamp_mtime(t: i64) -> std::time::SystemTime {
+    let now = std::time::SystemTime::now();
+    let secs = u64::try_from(t).unwrap_or(0);
+    (std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs.min(1 << 40))).min(now)
+}
+
 impl FileSink for DirSink {
-    fn open(&mut self, meta: &FileMeta, can_resume: bool) -> io::Result<SinkOpen> {
+    fn open(&mut self, meta: &FileMeta) -> io::Result<SinkOpen> {
         if self.cur.is_some() {
             return Err(io::Error::other("a file is still open"));
         }
-        let dir = self.dir_for(&meta.dir, true)?;
+        let wanted = self.local_name(&meta.name)?;
+        let dir = self.dir_for(&meta.dir)?;
         // The final name must be free (or replaceable by choice) before any byte is accepted.
-        let mut name = meta.name.clone();
-        let exists = is_plain_file(&dir.join(&name))?.is_some();
-        if exists {
+        let mut name = wanted.clone();
+        if exists_plain(&dir.join(&name))? {
             match self.collision {
                 Collision::Skip => return Ok(SinkOpen::Skip),
                 Collision::Overwrite => {}
                 Collision::Rename => {
                     let mut n = 1;
                     loop {
-                        name = counted(&meta.name, n);
-                        if is_plain_file(&dir.join(&name))?.is_none() {
+                        name = counted(&wanted, n);
+                        if !exists_plain(&dir.join(&name))? {
                             break;
                         }
                         n += 1;
@@ -230,39 +336,27 @@ impl FileSink for DirSink {
                 }
             }
         }
-        let tmp = dir.join(part_name(&name));
         let mut o = OpenOptions::new();
-        o.write(true);
+        o.write(true).create_new(true);
         nofollow(&mut o);
-        let (file, start) = match is_plain_file(&tmp)? {
-            Some(len)
-                if self.resume && can_resume && len > 0 && meta.size.is_none_or(|s| len < s) =>
-            {
-                let mut f = o.open(&tmp)?;
-                f.seek(SeekFrom::Start(len))?;
-                (f, len)
+        let mut tries = 0;
+        let (file, tmp) = loop {
+            let tmp = dir.join(temp_name());
+            match o.open(&tmp) {
+                Ok(f) => break (f, tmp),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists && tries < 16 => tries += 1,
+                Err(e) => return Err(e),
             }
-            Some(_) => {
-                // A stale partial we will not continue: start it over (it is a regular file we
-                // checked; truncate, never follow a link).
-                let mut f = o.truncate(true).open(&tmp)?;
-                f.seek(SeekFrom::Start(0))?;
-                (f, 0)
-            }
-            None => (o.create_new(true).open(&tmp)?, 0),
         };
         self.cur = Some(Cur {
             file,
             tmp,
             final_dir: dir,
+            wanted,
             name,
             mtime: meta.mtime,
         });
-        Ok(if start > 0 {
-            SinkOpen::Resume(start)
-        } else {
-            SinkOpen::Fresh
-        })
+        Ok(SinkOpen::Fresh)
     }
 
     fn write(&mut self, data: &[u8]) -> io::Result<()> {
@@ -280,63 +374,62 @@ impl FileSink for DirSink {
             mut file,
             tmp,
             final_dir,
-            name,
+            wanted,
+            mut name,
             mtime,
         } = c;
-        file.flush()?;
         if !complete {
             drop(file);
-            if !self.keep_partial {
-                let _ = fs::remove_file(&tmp);
-            }
+            let _ = fs::remove_file(&tmp);
             return Ok(None);
         }
-        if let Some(t) = mtime
-            .and_then(|t| u64::try_from(t).ok())
-            .filter(|&t| t < (1 << 40))
-        {
-            let _ = file.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(t));
-        }
-        drop(file);
-        let dest = final_dir.join(&name);
-        match self.collision {
-            Collision::Overwrite => {
-                if is_plain_file(&dest)?.is_none() {
-                    // Absent: still never replace by accident (a file may have appeared meanwhile).
-                    fs::hard_link(&tmp, &dest).or_else(|_| fs::rename(&tmp, &dest))?;
-                    let _ = fs::remove_file(&tmp);
-                } else {
-                    fs::rename(&tmp, &dest)?;
-                }
+        let collision = self.collision;
+        let result = (|| -> io::Result<()> {
+            file.flush()?;
+            if let Some(t) = mtime {
+                let _ = file.set_modified(clamp_mtime(t));
             }
-            _ => {
+            drop(file);
+            let mut n = 0u32;
+            loop {
+                let dest = final_dir.join(&name);
+                if collision == Collision::Overwrite {
+                    exists_plain(&dest)?;
+                    return fs::rename(&tmp, &dest);
+                }
                 // hard_link fails when the name exists: an atomic "create only if absent".
                 match fs::hard_link(&tmp, &dest) {
-                    Ok(()) => {
-                        let _ = fs::remove_file(&tmp);
-                    }
+                    Ok(()) => return Ok(()),
                     Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                        if collision == Collision::Rename && n < 9999 {
+                            n += 1;
+                            name = counted(&wanted, n);
+                            continue;
+                        }
                         return Err(io::Error::other(
-                            "the destination appeared while receiving; kept as .part",
+                            "the destination appeared while receiving; the file was discarded",
                         ));
                     }
                     Err(_) => {
                         // A filesystem without hard links: check, then rename (small race window).
-                        if is_plain_file(&dest)?.is_some() {
+                        if exists_plain(&dest)? {
                             return Err(io::Error::other(
-                                "the destination appeared while receiving; kept as .part",
+                                "the destination appeared while receiving; the file was discarded",
                             ));
                         }
-                        fs::rename(&tmp, &dest)?;
+                        return fs::rename(&tmp, &dest);
                     }
                 }
             }
-        }
-        Ok(Some(name))
+        })();
+        // After a link the temporary name is still ours to remove; after a rename or a failure
+        // too (remove_file on a path that is gone is harmless).
+        let _ = fs::remove_file(&tmp);
+        result.map(|()| Some(name))
     }
 
     fn make_dir(&mut self, dir: &[String]) -> io::Result<()> {
-        self.dir_for(dir, true).map(|_| ())
+        self.dir_for(dir).map(|_| ())
     }
 }
 
@@ -344,9 +437,7 @@ impl Drop for DirSink {
     fn drop(&mut self) {
         if let Some(c) = self.cur.take() {
             drop(c.file);
-            if !self.keep_partial {
-                let _ = fs::remove_file(&c.tmp);
-            }
+            let _ = fs::remove_file(&c.tmp);
         }
     }
 }
@@ -505,8 +596,6 @@ pub struct MemFile {
 #[derive(Clone, Default)]
 pub struct MemSink {
     pub files: Arc<Mutex<Vec<MemFile>>>,
-    /// Partials left by an earlier attempt, by file name, offered for resume.
-    pub partials: Arc<Mutex<HashMap<String, Vec<u8>>>>,
     /// Names to skip.
     pub skip: Arc<Mutex<Vec<String>>>,
     /// Fail every write after this many bytes in total (disk full).
@@ -519,35 +608,22 @@ impl MemSink {
     pub fn new() -> MemSink {
         MemSink::default()
     }
-    pub fn with_partial(self, name: &str, data: Vec<u8>) -> MemSink {
-        self.partials.lock().unwrap().insert(name.to_string(), data);
-        self
-    }
     pub fn taken(&self) -> Vec<MemFile> {
         self.files.lock().unwrap().clone()
     }
 }
 
 impl FileSink for MemSink {
-    fn open(&mut self, meta: &FileMeta, can_resume: bool) -> io::Result<SinkOpen> {
+    fn open(&mut self, meta: &FileMeta) -> io::Result<SinkOpen> {
         if self.skip.lock().unwrap().contains(&meta.name) {
             return Ok(SinkOpen::Skip);
         }
-        let mut data = Vec::new();
-        let mut open = SinkOpen::Fresh;
-        if can_resume
-            && let Some(p) = self.partials.lock().unwrap().remove(&meta.name)
-            && !p.is_empty()
-        {
-            open = SinkOpen::Resume(p.len() as u64);
-            data = p;
-        }
         self.cur = Some(MemFile {
             meta: meta.clone(),
-            data,
+            data: Vec::new(),
             complete: false,
         });
-        Ok(open)
+        Ok(SinkOpen::Fresh)
     }
     fn write(&mut self, d: &[u8]) -> io::Result<()> {
         self.written += d.len() as u64;
@@ -566,12 +642,6 @@ impl FileSink for MemSink {
         if let Some(mut c) = self.cur.take() {
             c.complete = complete;
             let name = c.meta.name.clone();
-            if !complete {
-                self.partials
-                    .lock()
-                    .unwrap()
-                    .insert(name.clone(), c.data.clone());
-            }
             self.files.lock().unwrap().push(c);
             return Ok(Some(name));
         }

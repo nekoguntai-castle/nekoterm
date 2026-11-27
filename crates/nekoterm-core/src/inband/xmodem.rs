@@ -284,7 +284,7 @@ impl Receiver {
             self.skip_next = false;
             Ok(SinkOpen::Skip)
         } else {
-            self.sink.open(&meta, false)
+            self.sink.open(&meta)
         };
         let mut f = RFile {
             size,
@@ -310,11 +310,6 @@ impl Receiver {
                     false
                 }
             }
-            Ok(SinkOpen::Resume(_)) => self.refuse_file(
-                io,
-                f,
-                FailReason::Io("the sink offered a resume this protocol cannot do".into()),
-            ),
             Err(e) => self.refuse_file(io, f, FailReason::Io(e.to_string())),
         }
     }

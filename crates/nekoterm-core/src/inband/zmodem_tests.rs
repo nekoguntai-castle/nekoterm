@@ -354,9 +354,9 @@ fn batch_with_awkward_names_and_results_independent_of_chunking() {
 }
 
 #[test]
-fn resume_continues_a_partial_file() {
+fn the_receiver_never_resumes_even_when_the_sender_asks_for_recovery() {
     let (n, d) = file("big.bin", 50_000, 9);
-    let sink = MemSink::new().with_partial(&n, d[..20_000].to_vec());
+    let sink = MemSink::new();
     let mut f = MemSource::file(&n, d.clone());
     f.meta.resume = true;
     let t0 = Instant::now();
@@ -380,11 +380,11 @@ fn resume_continues_a_partial_file() {
     assert!(out.b_events.iter().any(|e| matches!(
         e,
         TransferEvent::FileStarted {
-            resumed_from: 20_000,
+            resumed_from: 0,
             ..
         }
     )));
-    assert!(out.a_to_b < 35_000, "{}", out.a_to_b);
+    assert!(out.a_to_b > 50_000, "{}", out.a_to_b);
 }
 
 #[test]
