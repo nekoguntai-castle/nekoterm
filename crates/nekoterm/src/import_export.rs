@@ -137,6 +137,7 @@ pub fn summarize(r: &ImportReport) -> Vec<String> {
         ("Groups", r.groups),
         ("Bookmarks", r.bookmarks),
         ("Themes", r.themes),
+        ("Quick commands", r.quick_commands),
         ("Settings", r.settings),
     ] {
         if c.created + c.updated + c.skipped + c.duplicated == 0 {
@@ -180,11 +181,18 @@ pub fn confirmation_lines(r: &ImportReport) -> Vec<String> {
 
 /// One-line totals for the toast after a real import.
 pub fn toast_text(r: &ImportReport) -> String {
+    let quick = r.quick_commands.created + r.quick_commands.updated + r.quick_commands.duplicated;
     format!(
-        "Imported {} bookmark(s), {} group(s), {} theme(s){}",
+        "Imported {} bookmark(s), {} group(s), {} theme(s){}{}",
         r.bookmarks.created + r.bookmarks.updated + r.bookmarks.duplicated,
         r.groups.created + r.groups.updated + r.groups.duplicated,
         r.themes.created + r.themes.updated + r.themes.duplicated,
+        // Imported quick commands ask before their first run; the toast says so.
+        if quick > 0 {
+            format!(", {quick} quick command(s) (each asks before its first run)")
+        } else {
+            String::new()
+        },
         if r.warnings.is_empty() {
             String::new()
         } else {
@@ -1814,6 +1822,16 @@ mod tests {
             "Imported 4 bookmark(s), 1 group(s), 0 theme(s) (1 warning(s))"
         );
         assert_eq!(action_label(Action::Duplicated), "copy");
+        // Quick commands are counted, and the toast says they ask before they first run.
+        r.quick_commands = Counts {
+            created: 2,
+            ..Counts::default()
+        };
+        assert!(
+            summarize(&r)
+                .contains(&"Quick commands: 2 new, 0 updated, 0 copied, 0 skipped".to_string())
+        );
+        assert!(toast_text(&r).contains("2 quick command(s) (each asks before its first run)"));
     }
 
     #[test]

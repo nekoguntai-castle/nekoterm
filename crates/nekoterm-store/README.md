@@ -41,7 +41,9 @@ inside, so two processes opening a fresh file cannot both migrate; `foreign_key_
 before the commit). A database written by a newer build is refused with
 `Error::SchemaTooNew` rather than opened and damaged. Nothing has shipped yet, so version 1 is the
 initial schema (the first release freezes it); version 2 adds `secret_bindings` and records the bindings of the vault
-secrets that already exist; version 3 adds the keyed digest column `mac` to it. Later changes append version 4, 5, ...
+secrets that already exist; version 3 adds the keyed digest column `mac` to it; version 4 the profile id, version 5 first-class
+telnet and serial rows, version 6 the `quick_commands` table (additive: an older database opens, keeps everything and gets an
+empty table). Later changes append version 7, ...
 
 ### Tables
 
@@ -59,6 +61,8 @@ secrets that already exist; version 3 adds the keyed digest column `mac` to it. 
   row = default, so new settings never need a migration.
 * `themes(id, name, ..., data)`.
 * `history_connections`, `history_quick_connect`: capped, de-duplicated recents.
+* `quick_commands(id, name, text, enter, description, sort_order, reviewed_fp, created_at, updated_at)`
+  (schema 6): saved snippets of text; see "Quick commands" below.
 * `vault_meta` (one row) and `vault_secrets(owner, slot, nonce, ct, updated_at)`.
 * `secret_bindings(owner, slot, dest, mac)`: the destination (host, port, user; for a proxy its kind, host, port, user) a
   password-like secret was saved for, and a keyed digest of that destination together with the secret's value, kept here whichever
@@ -382,6 +386,41 @@ other forms of typed secrets (command-line flags) are not recognised. De-duplica
 capped by `history_max_connections` / `history_max_quick_connect`, disabled
 entirely by `history_enabled = false`.
 
+## Quick commands (`src/quick_commands.rs`)
+
+Saved text that the app sends to the active terminal (the app side is in the root README). A command
+is an id, a name, the text (line breaks allowed), a "press Enter at the end" flag, an optional
+description and a position. No placeholders: the text is sent as stored. API: `list_quick_commands`,
+`get_quick_command`, `create_quick_command`, `update_quick_command`, `duplicate_quick_command`,
+`delete_quick_command`, `move_quick_command` (`Move::Up/Down/Top/Bottom`),
+`mark_quick_command_reviewed`.
+
+* **Bounded in the store, with typed errors** (`QuickCommandError`): name 100 characters, text
+  16 KiB, description 300 characters, 500 commands. A breach is refused, never cut. The text may hold
+  tabs and line breaks (stored as `\n`) and no other control character. An import skips an invalid
+  or surplus item with a warning that names it.
+* **The text is never in an error, a warning, a log line or `Debug` output** (a snippet may hold a
+  secret the user typed into it): the errors name limits, `Debug` prints the name and the size.
+  The text is not encrypted: it is stored and exported as plain text, and the editor says so.
+* **Ids are random UUIDs and never reused.** Deleting frees nothing; a binding or palette entry that
+  still names a deleted id gets `Error::NotFound`. A file can bring an id back only by carrying it.
+* **The reviewed mark follows the content.** Text that came from a file must be looked at before
+  its first run. The column `reviewed_fp` holds the fingerprint (SHA-256 of the text and the Enter
+  flag) of the content the user has looked at, and a command *is* reviewed only while that equals the
+  fingerprint of its current content (`QuickCommand::reviewed`). There is no second flag that could
+  go stale: a text changed by anything that does not also record the new fingerprint is unreviewed
+  by construction. Creating or editing in the app records it (the user is looking at it). Duplicating
+  copies the original's state. `mark_quick_command_reviewed(id, shown)` is compare-and-set: it marks
+  only when the content still has the fingerprint that was shown, so an edit or import between the
+  question and the answer marks nothing.
+* **Export and import.** `ExportDoc::quick_commands` carries id, name, text, enter, description and
+  position, never the mark; a mark written in a file is ignored. Import merges by id like bookmarks:
+  `Skip` keeps the local one, `Overwrite` replaces the fields and keeps the position (and the mark
+  only if text and Enter flag did not change), `Duplicate` makes a copy with a new id and a
+  "name (copy)" name. New commands go to the end of the list in file order, always unreviewed. Names
+  are not unique: two commands with one name round-trip as two. The report counts them
+  (`ImportReport::quick_commands`) and says how many ask for review.
+
 ## Export / import format
 
 One JSON document (`Store::export_json`, `Store::import_json`):
@@ -395,6 +434,7 @@ One JSON document (`Store::export_json`, `Store::import_json`):
   "groups":         [ { "id": "..", "name": "..", "parent_id": null, "sort_order": 0, ... } ],
   "bookmarks":      [ { "id": "..", "title": "..", "group_id": "..", "session": { "type": "ssh", ... }, ... } ],
   "themes":         [ { "id": "..", "name": "..", "ansi": ["#rrggbb", ...16], ... } ],
+  "quick_commands": [ { "id": "..", "name": "..", "text": "..", "enter": false, "description": "", "sort_order": 0 } ],
   "settings":       { "font_size": 14.0, ... },   // portable settings only
   "secrets": {
     "cipher": "xchacha20poly1305",

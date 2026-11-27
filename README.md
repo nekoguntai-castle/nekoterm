@@ -257,7 +257,27 @@ serial) drive the terminal through one interface (`nekoterm_core::stream`: `Byte
   (the active pane keeps its accent border with the broadcast ring inside it). A paste with any line break to several panes
   asks once ("Paste N lines into M panes?"); when the set changes while the question is open the paste goes only to panes
   that were promised it and still receive, and nothing when broadcast ended. Not built: a picked subset of panes, per-pane
-  opt-out toggles, broadcast across windows, sending a saved command (`docs/TRACKER.md`).
+  opt-out toggles, broadcast across windows (`docs/TRACKER.md`).
+
+* **Quick commands** (`quick_run.rs` the pure decisions, `root/quick.rs` the delivery, `settings_ui/quick_commands.rs` the
+  editor, `nekoterm-store` `quick_commands.rs` the storage): saved text (a name, the text, "press Enter at the end", a
+  description) managed in Settings, Quick commands (add, edit, duplicate, delete after a question, reorder with the buttons or
+  Alt+Up / Alt+Down; the text is shown in a monospace multi-line field with the line "Each line break runs the line."). Run
+  from the palette ("Run quick command: <name>", found by name and description) or with the action `run_quick_command:id=<id>`,
+  which is `external`: a chord bound to it in an imported file asks before its first run, showing the whole text, and the
+  confirmation is bound to the command's id and content, so an edit asks again. A run sends the text to the ACTIVE pane
+  through the paste path (the pane's own bracketed-paste mode), then Enter if set. It is **refused with a toast and nothing is
+  sent** when the pane has ended or is connecting, shows a prompt of the app (password, passphrase, host key, login) or the
+  program in it asked for a hidden answer. It asks once ("Run 'name' (N lines)?", with the text listed line by line) when the
+  text has a line break, and a command that came from an import (never reviewed here) asks before its first run whatever it
+  holds; the reviewed mark follows the content (an edit made in the app marks it, an import that changes the text clears it).
+  Under broadcast it reaches the receivers of a paste, after ONE question naming the count when the text has a line break or
+  presses Enter (receivers that are not eligible, or whose program asked for a hidden answer, are skipped and the toast says
+  how many). The command is read from the store by id when it runs; what the question showed is what is sent: if the command was
+  edited, deleted, or another pane became active while the question was open, nothing is sent and a toast says why. A deleted
+  command leaves its palette entry or binding harmless: it says "That quick command no longer exists." and offers to remove the
+  binding. The text is never in a toast, log or error (names and counts only). Not built: variables or prompts in the text,
+  per-bookmark commands, folders, a side panel, sharing, an `send_text {text, enter}` action (`docs/TRACKER.md`).
 
 * **Keyboard ownership** (`ui/focus.rs`): exactly one layer owns the keyboard (menu, palette, topmost dialog, quick connect,
   the sidebar when the user put the keyboard there, a prompt in the active tab, terminal) and it is derived from state. True

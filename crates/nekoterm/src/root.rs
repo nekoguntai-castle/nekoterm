@@ -52,6 +52,8 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+mod quick;
+
 const DEFAULT_SIDEBAR_WIDTH: f32 = 260.0;
 const MIN_SIDEBAR_WIDTH: f32 = 180.0;
 
@@ -2842,6 +2844,9 @@ impl Root {
             );
             return;
         }
+        if action.quick_command_id().is_some() {
+            return self.run_bound_quick_command(chord, action, window, cx);
+        }
         // An action that opens nothing (starting broadcast typing): the record carries a fixed word
         // for what it does; without the record it asks, saying what it does.
         if let Some(word) = action.fixed_fingerprint() {
@@ -3024,6 +3029,9 @@ impl Root {
             Action::ToggleZoom => self.toggle_zoom(window, cx),
             Action::ToggleBroadcast { scope } => self.toggle_broadcast(scope, window, cx),
             Action::StopBroadcast => self.stop_broadcast(window, cx),
+            // Run from the palette or Settings: the user's own request. A bound key goes through
+            // `run_bound_quick_command` instead (`run_bound_external`).
+            Action::RunQuickCommand { id } => self.run_quick_command(id, None, false, window, cx),
             Action::QuickConnect => self.open_quick_connect(None, window, cx),
             Action::ToggleSidebar => self.set_sidebar_visible(!self.sidebar_visible, window, cx),
             Action::FocusSidebar => {
@@ -3648,6 +3656,26 @@ impl Root {
             }
         });
         self.palette_view = Some((p, sub));
+        // The quick commands are read off the UI thread and added to the open palette when they
+        // arrive; the palette is usable meanwhile.
+        app::with_store(
+            cx,
+            |svc| svc.store().list_quick_commands().ok(),
+            |root: &mut Root, list, cx| {
+                let Some(Some(list)) = list else { return };
+                let entries = list
+                    .into_iter()
+                    .map(|q| crate::palette_view::QuickEntry {
+                        id: q.id,
+                        name: q.name,
+                        description: q.description,
+                    })
+                    .collect();
+                if let Some((p, _)) = &root.palette_view {
+                    p.update(cx, |p, cx| p.set_quick(entries, cx));
+                }
+            },
+        );
         self.sync_focus(window, cx);
         cx.notify();
     }

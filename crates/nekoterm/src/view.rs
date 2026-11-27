@@ -941,6 +941,18 @@ impl TerminalView {
         self.scroll_to_bottom(cx);
     }
 
+    /// Send a quick command: the text as a paste (this terminal's bracketed-paste mode), then
+    /// Enter when asked. An ended pane ignores it; the host checked the pane was ready.
+    pub fn run_text(&mut self, text: &str, enter: bool, cx: &mut Context<Self>) {
+        if self.ended.is_some() || self.terminal.is_none() {
+            return;
+        }
+        self.paste_text(text, cx);
+        if enter {
+            self.send_key("enter", None, Mods::default(), cx);
+        }
+    }
+
     fn on_key_down(&mut self, ev: &KeyDownEvent, _w: &mut Window, cx: &mut Context<Self>) {
         // Focus invariant (ui/focus.rs rule 3): a terminal never handles a key while a dialog,
         // menu, palette or prompt owns the keyboard, whatever gpui focus says at this instant.
