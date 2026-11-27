@@ -21,7 +21,7 @@ zeroize = "1.9.2"
 futures = "0.3"
 serde_json = "1.0.154"
 serde = { version = "1", features = ["derive"] }
-tokio = { version = "1.54.1", features = ["sync"] }
+tokio = { version = "1.54.1", features = ["sync", "time"] }
 unicode-width = "0.2"
 unicode-segmentation = "1"
 # The hand-over challenge (single_instance): a keyed hash, as the store uses.
@@ -32,6 +32,8 @@ getrandom = "0.4"
 
 [dev-dependencies]
 tempfile = "3"
+# The tests of files/ops.rs run it against a real sftp-server over pipes.
+tokio = { version = "1.54.1", features = ["rt", "macros", "process", "io-util"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.191"

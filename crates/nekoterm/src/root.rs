@@ -630,6 +630,13 @@ impl Root {
         cx.set_global(KeymapGlobal(keymap.clone()));
         cx.set_global(ActiveContainer::default());
         KeyboardGate::set(cx, Layer::Terminal);
+        // The window's close button is a request to quit, not a quit: it asks the same question and
+        // waits for the same bounded clean-up of partial files (the window stays until then).
+        let weak = cx.weak_entity();
+        window.on_window_should_close(cx, move |window, cx| {
+            let _ = weak.update(cx, |r, cx| r.request_quit(window, cx));
+            false
+        });
         let vp = window.viewport_size();
         cx.set_global(ContentArea(gpui::size(
             vp.width - px(DEFAULT_SIDEBAR_WIDTH),
@@ -2194,40 +2201,19 @@ impl Root {
         }
     }
 
-    /// What closing `panes` does to unfinished transfers of their file browsers, as one sentence
-    /// (None when nothing is unfinished).
+    /// What closing `panes` does to unfinished transfers of their file browsers, and to the partly
+    /// copied files of failed ones, as sentences (None when there is nothing to say).
     fn transfers_note(&self, panes: &[PaneId], cx: &gpui::App) -> Option<String> {
-        let (mut running, mut queued, mut paused) = (0, 0, 0);
-        for id in panes {
-            let d = self
-                .ws
+        let all = panes.iter().filter_map(|id| {
+            self.ws
                 .pane(*id)
                 .and_then(|p| p.view.files(cx))
-                .map(|f| f.read(cx).close_decision());
-            if let Some(board::CloseDecision::Ask {
-                running: r,
-                queued: q,
-                paused: p,
-            }) = d
-            {
-                running += r;
-                queued += q;
-                paused += p;
-            }
+                .map(|f| f.read(cx).close_decision())
+        });
+        match board::CloseDecision::merge(all) {
+            board::CloseDecision::Close => None,
+            ask => Some(ask.describe(crate::files::SHUTDOWN_BOUND.as_secs())),
         }
-        if running + queued + paused == 0 {
-            return None;
-        }
-        let ask = board::CloseDecision::Ask {
-            running,
-            queued,
-            paused,
-        };
-        Some(format!(
-            "{} The app waits at most {} seconds for that.",
-            ask.describe(),
-            crate::files::SHUTDOWN_BOUND.as_secs()
-        ))
     }
 
     /// A closed file browser's transfers were cancelled: remember the clean-up so that quitting
@@ -2238,8 +2224,29 @@ impl Root {
             if let Some(eid) = f.read(cx).open_dialog_entity() {
                 self.handle_request(AppRequest::CloseDialogOf(eid), None, window, cx);
             }
+            let places = f.read(cx).leftover_places();
             let rx = f.update(cx, |f, _| f.shutdown(crate::files::SHUTDOWN_BOUND));
-            self.cleanups.push(rx);
+            // Told when the clean-up did not finish in time: what may be left, and where.
+            let (tx, forwarded) = futures::channel::oneshot::channel();
+            cx.spawn(async move |this, cx| {
+                let ok = rx.await.unwrap_or(true);
+                if !ok {
+                    let _ = this.update(cx, |r, cx| {
+                        let text = if places.is_empty() {
+                            "Some partly copied files could not be removed in time. They are hidden files named .NAME.(16 letters and digits).nekopart.".to_string()
+                        } else {
+                            format!(
+                                "Some partly copied files could not be removed in time and may be left in: {}. They are hidden files named .NAME.(16 letters and digits).nekopart.",
+                                places.join(", ")
+                            )
+                        };
+                        r.toast(ToastLevel::Warning, text, cx);
+                    });
+                }
+                let _ = tx.send(ok);
+            })
+            .detach();
+            self.cleanups.push(forwarded);
         }
     }
 

@@ -24,6 +24,8 @@ pub struct ConflictChoice {
 
 pub struct ConflictDialog {
     conflict: Conflict,
+    /// The transfer the question is about, as its row draws it (from the real name).
+    of: String,
     /// How many more questions wait behind this one.
     more: usize,
     focus: FocusHandle,
@@ -43,11 +45,17 @@ impl Focusable for ConflictDialog {
 }
 
 impl ConflictDialog {
-    pub fn new(conflict: Conflict, more: usize, cx: &mut Context<Self>) -> ConflictDialog {
+    pub fn new(
+        conflict: Conflict,
+        of: String,
+        more: usize,
+        cx: &mut Context<Self>,
+    ) -> ConflictDialog {
         let skip_focus = cx.focus_handle().tab_stop(true);
         ConflictDialog {
             did_focus: false,
             conflict,
+            of,
             more,
             focus: cx.focus_handle(),
             skip_focus,
@@ -91,8 +99,16 @@ impl Render for ConflictDialog {
             .text_color(hsla(p.text))
             .child(div().child(format!(
                 "\"{}\" already exists in the destination.",
-                crate::ui::display::display_text(c.destination.as_str(), 200)
+                super::model::safe_text(c.destination.as_str().as_bytes())
             )))
+            .child(
+                // The engine's text has its invisible characters removed; the row's name is drawn
+                // from the real bytes, so the two can be matched.
+                div()
+                    .text_size(px(12.0))
+                    .text_color(hsla(p.text_dim))
+                    .child(format!("Part of: {}", self.of)),
+            )
             .child(
                 div()
                     .text_color(hsla(p.text_dim))
