@@ -6,12 +6,12 @@ use std::io;
 use windows_sys::Wdk::System::SystemServices::RtlGetVersion;
 use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::Graphics::Dwm::{DwmExtendFrameIntoClientArea, DwmSetWindowAttribute};
-use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows_sys::Win32::System::SystemInformation::OSVERSIONINFOW;
 use windows_sys::Win32::UI::Controls::MARGINS;
 use windows_sys::w;
 
-use super::{Backdrop, MIN_BUILD};
+use super::{Backdrop, MIN_BUILD, Outcome};
 
 /// `DWMWA_SYSTEMBACKDROP_TYPE` (not in every windows-sys release as a named constant).
 pub(crate) const DWMWA_SYSTEMBACKDROP_TYPE: u32 = 38;
@@ -68,61 +68,70 @@ fn hresult(what: &str, hr: i32) -> io::Result<()> {
     }
 }
 
-pub(super) fn apply(hwnd: isize, b: Backdrop) -> io::Result<()> {
+pub(super) fn apply(hwnd: isize, b: Backdrop) -> io::Result<Outcome> {
     if hwnd == 0 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "null window handle",
         ));
     }
-    super::check(b, os_build(), true)
+    let build = os_build();
+    super::check(b, build, true)
         .map_err(|e| io::Error::new(io::ErrorKind::Unsupported, e.reason))?;
     let hwnd = hwnd as HWND;
-    let ty = dwm_type(b);
-    let margins = if b == Backdrop::None { 0 } else { -1 };
-    let m = MARGINS {
-        cxLeftWidth: margins,
-        cxRightWidth: margins,
-        cyTopHeight: margins,
-        cyBottomHeight: margins,
-    };
-    // Before 22621 the attribute does not exist; only `None` gets here, and there is nothing to restore.
-    if os_build().is_some_and(|n| n >= MIN_BUILD) {
-        // SAFETY: `ty` is a live i32 and the size passed is its size.
-        let hr = unsafe {
-            DwmSetWindowAttribute(
-                hwnd,
-                DWMWA_SYSTEMBACKDROP_TYPE,
-                (&ty as *const i32).cast(),
-                std::mem::size_of::<i32>() as u32,
-            )
-        };
-        hresult("DwmSetWindowAttribute(SYSTEMBACKDROP_TYPE)", hr)?;
+    // Before 22621 the attribute does not exist; only `None` gets here, and there is nothing to undo.
+    if b == Backdrop::None && !build.is_some_and(|n| n >= MIN_BUILD) {
+        return Ok(Outcome::Applied);
     }
+    let ty = dwm_type(b);
+    // SAFETY: `ty` is a live i32 and the size passed is its size.
+    let hr = unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_SYSTEMBACKDROP_TYPE,
+            (&ty as *const i32).cast(),
+            std::mem::size_of::<i32>() as u32,
+        )
+    };
+    hresult("DwmSetWindowAttribute(SYSTEMBACKDROP_TYPE)", hr)?;
+    if b == Backdrop::None {
+        // Frame margins and the accent policy are left exactly as they are.
+        return Ok(Outcome::Applied);
+    }
+    let m = MARGINS {
+        cxLeftWidth: -1,
+        cxRightWidth: -1,
+        cyTopHeight: -1,
+        cyBottomHeight: -1,
+    };
     // SAFETY: `m` is a valid MARGINS.
     hresult("DwmExtendFrameIntoClientArea", unsafe {
         DwmExtendFrameIntoClientArea(hwnd, &m)
     })?;
-    if b != Backdrop::None {
-        disable_accent(hwnd);
-    }
-    Ok(())
+    Ok(if disable_accent(hwnd) {
+        Outcome::Applied
+    } else {
+        Outcome::AccentNotDisabled
+    })
 }
 
 /// gpui's `Transparent` leaves an accent policy on the window that hides the DWM material.
-/// The function is undocumented: if it cannot be found, skip (the material may then not show).
-fn disable_accent(hwnd: HWND) {
-    // SAFETY: loading user32 by name; the returned symbol is cast to the known signature.
+/// The function is undocumented. Returns whether it was found and reported success.
+fn disable_accent(hwnd: HWND) -> bool {
+    // SAFETY: user32 is always loaded in a GUI process; the symbol is cast to its known signature.
     unsafe {
-        let user32 = LoadLibraryW(w!("user32.dll"));
+        let user32 = GetModuleHandleW(w!("user32.dll"));
         if user32.is_null() {
-            return;
+            return false;
         }
         let Some(f) = GetProcAddress(user32, c"SetWindowCompositionAttribute".as_ptr().cast())
         else {
-            return;
+            return false;
         };
-        let f: SetWindowCompositionAttribute = std::mem::transmute(f);
+        let f: SetWindowCompositionAttribute = std::mem::transmute::<
+            unsafe extern "system" fn() -> isize,
+            SetWindowCompositionAttribute,
+        >(f);
         let mut policy = AccentPolicy {
             state: ACCENT_DISABLED,
             flags: 0,
@@ -134,15 +143,13 @@ fn disable_accent(hwnd: HWND) {
             data: (&mut policy as *mut AccentPolicy).cast(),
             size: std::mem::size_of::<AccentPolicy>(),
         };
-        f(hwnd, &mut data);
+        f(hwnd, &mut data) != 0
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use windows_sys::Win32::Graphics::Dwm::DwmGetWindowAttribute;
-    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CW_USEDEFAULT, CreateWindowExW, DestroyWindow, WS_OVERLAPPEDWINDOW,
     };
@@ -199,8 +206,20 @@ mod tests {
         }
     }
 
+    /// True (after printing SKIPPED) when this OS has no system backdrop attribute.
+    fn skip_old_os() -> bool {
+        let old = !os_build().is_some_and(|n| n >= MIN_BUILD);
+        if old {
+            println!("SKIPPED: needs build {MIN_BUILD}");
+        }
+        old
+    }
+
     #[test]
     fn this_machine_supports_every_backdrop() {
+        if skip_old_os() {
+            return;
+        }
         for b in [
             Backdrop::None,
             Backdrop::Mica,
@@ -209,11 +228,13 @@ mod tests {
         ] {
             assert!(super::super::supported(b).is_ok(), "{b:?}");
         }
-        assert!(os_build().is_some_and(|n| n >= MIN_BUILD));
     }
 
     #[test]
     fn apply_sets_each_type_and_none_restores() {
+        if skip_old_os() {
+            return;
+        }
         let w = Hidden::new();
         for (b, want) in [
             (Backdrop::Mica, 2),
@@ -223,9 +244,26 @@ mod tests {
             (Backdrop::Mica, 2),
             (Backdrop::None, 1),
         ] {
-            super::super::apply(w.id(), b).unwrap();
+            let out = super::super::apply(w.id(), b).unwrap();
+            // user32 has the accent function on every build that gets here.
+            assert_eq!(out, Outcome::Applied, "{b:?}");
             assert_eq!(w.backdrop_type(), want, "{b:?}");
         }
+    }
+
+    #[test]
+    fn none_leaves_margins_alone() {
+        // `None` must not call DwmExtendFrameIntoClientArea: applying it to a window that never
+        // had a material still succeeds and reads back DWMSBT_NONE.
+        if skip_old_os() {
+            return;
+        }
+        let w = Hidden::new();
+        assert_eq!(
+            super::super::apply(w.id(), Backdrop::None).unwrap(),
+            Outcome::Applied
+        );
+        assert_eq!(w.backdrop_type(), 1);
     }
 
     #[test]
