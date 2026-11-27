@@ -124,6 +124,10 @@ pub struct SettingInfo {
 
 One table drives the page layout, search, reset, scope display, JSON validation, import/export filtering and the docs. Existing settings are migrated into it page by page; `AppSettings` stays the storage format at first.
 
+**Skeleton (item 5, built).** The table is `nekoterm_store::settings_registry` (`crates/nekoterm-store/src/settings_registry.rs`): data plus accessors (`all()`, `find(key)`, `for_row(row)`, `SettingInfo::check_value`), no UI. Each `SettingInfo` has a stable `key`, the stored `row` (and `field` for a grouped row such as `session_log`), a `Kind` with limits or allowed choices, the `Default`, `scopes`, `portable`, `secret_adjacent`, the current `page`, and title and description from today's window. It covers all `AppSettings` fields, each `session_log` field and the generic `ui.*` keys. Not yet in it: `keywords`, `group`, `advanced`, `platforms`, `applies`; item 8 adds them.
+
+To add a setting: add the field to `AppSettings` (or a new `ui.*` key), add one `row(...)` or `field(...)` entry to `REGISTRY`, and, if it is exported, add it to `PORTABLE_SETTINGS`. The tests in that file fail until the entry exists and its default equals `AppSettings::default()`; a new enum variant fails to compile in `choice_lists_cover_every_variant` until the choice list is updated. A new generic `ui.*` key must also be added to the key list in the app's `every_generic_settings_key_in_use_is_in_the_registry` test.
+
 ### Proposed pages
 
 | Page | Contains |
