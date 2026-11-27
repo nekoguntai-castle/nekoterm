@@ -1112,7 +1112,12 @@ impl SshView {
                 if let Some(mut p) = self.prompt.take() {
                     p.finish(false, cx);
                 }
-                self.attach_files(conn, sftp, cx);
+                // A browser that could not start has set `Failed`: that is not turned into `Running`.
+                if !self.attach_files(conn, sftp, cx) {
+                    cx.emit(SshEvent::TitleChanged);
+                    cx.notify();
+                    return;
+                }
                 self.state = State::Running;
                 for f in failures {
                     if let Some(f) = crate::ui::display::push_notice(&mut self.notices, &f) {
@@ -1199,7 +1204,13 @@ impl SshView {
 
     /// A connection with an SFTP session is up: show it in the browser (made on the first one) and
     /// watch the connection so that its loss is noticed.
-    fn attach_files(&mut self, conn: Arc<SshConnection>, sftp: SftpClient, cx: &mut Context<Self>) {
+    /// False when the browser could not be made (the state is then `Failed`).
+    fn attach_files(
+        &mut self,
+        conn: Arc<SshConnection>,
+        sftp: SftpClient,
+        cx: &mut Context<Self>,
+    ) -> bool {
         if self.files.is_none() {
             let host = self.start.opts.target.host.clone();
             let made = nekoterm_core::ssh::sftp::TransferQueue::new(Default::default());
@@ -1216,7 +1227,7 @@ impl SshView {
                 }
                 Err(e) => {
                     self.state = State::Failed(format!("the file browser could not start: {e}"));
-                    return;
+                    return false;
                 }
             }
         }
@@ -1232,6 +1243,7 @@ impl SshView {
             .ok()
             .map(AbortOnDrop);
         }
+        true
     }
 
     fn cancel_connect(&mut self, cx: &mut Context<Self>) {

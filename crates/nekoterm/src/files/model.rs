@@ -11,8 +11,12 @@ use std::time::{Duration, Instant};
 /// listing at 1,000,000.)
 pub const MAX_LISTED: usize = 100_000;
 
-/// Longest name drawn, in characters; longer names end in an ellipsis.
+/// Longest name drawn whole, in characters. A longer name is drawn with its middle left out
+/// (see [`safe_name`]), so two long names that differ only at the end stay distinguishable.
 pub const MAX_NAME_CHARS: usize = 255;
+/// Characters kept at the start and at the end of a name that is drawn with its middle left out.
+const ELIDE_HEAD: usize = 160;
+const ELIDE_TAIL: usize = 80;
 
 // ------------------------------------------------------------------ hostile names
 
@@ -31,38 +35,54 @@ const C0_NAMES: [&str; 32] = [
     "FS", "GS", "RS", "US",
 ];
 
-/// Control, bidi, zero-width and other invisible characters. These never reach the screen as
-/// themselves: an override could reorder the neighbouring columns and an escape could do worse
-/// somewhere else.
+/// Characters that draw nothing or draw as a space, or reorder what is around them: bidi and
+/// zero-width characters, the default-ignorable code points (fillers, variation selectors, tags,
+/// musical formatting), Braille blank and every space other than the plain one. These never reach
+/// the screen as themselves: a name of nothing but such characters would look empty, and an
+/// override could reorder the neighbouring columns.
 fn is_invisible(c: char) -> bool {
     matches!(c,
-        '\u{00AD}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{206F}'
-        | '\u{FEFF}' | '\u{2028}' | '\u{2029}' | '\u{061C}' | '\u{180E}' | '\u{FE00}'..='\u{FE0F}'
-        | '\u{FFF9}'..='\u{FFFB}' | '\u{E0000}'..='\u{E0FFF}' | '\u{1BCA0}'..='\u{1BCA3}')
+        '\u{00AD}' | '\u{034F}' | '\u{061C}' | '\u{115F}' | '\u{1160}' | '\u{17B4}' | '\u{17B5}'
+        | '\u{180B}'..='\u{180F}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}'
+        | '\u{2060}'..='\u{206F}' | '\u{2800}' | '\u{3164}' | '\u{FE00}'..='\u{FE0F}' | '\u{FEFF}'
+        | '\u{FFA0}' | '\u{FFF0}'..='\u{FFFB}' | '\u{1BCA0}'..='\u{1BCA3}'
+        | '\u{1D173}'..='\u{1D17A}' | '\u{E0000}'..='\u{E0FFF}')
+        // Spaces that are not the plain one (NBSP, figure space, ideographic space, line and
+        // paragraph separators, ...): they look like a gap and hide where a name ends.
+        || (c.is_whitespace() && c != ' ')
+}
+
+/// One drawn unit of a name: what to draw and whether it replaced something.
+fn unit_of(c: char) -> (String, bool) {
+    if c.is_control() {
+        match c as u32 {
+            n @ 0..=0x1f => (format!("\u{27E6}{}\u{27E7}", C0_NAMES[n as usize]), true),
+            0x7f => ("\u{27E6}DEL\u{27E7}".to_string(), true),
+            n => (format!("\u{27E6}U+{n:04X}\u{27E7}"), true),
+        }
+    } else if is_invisible(c) {
+        (format!("\u{27E6}U+{:04X}\u{27E7}", c as u32), true)
+    } else {
+        (c.to_string(), false)
+    }
 }
 
 /// Make `raw` (the bytes of a name, which SFTP does not promise are text) fit to draw:
 ///
 /// * a control character below U+0020 becomes its name in brackets (`⟦ESC⟧`, `⟦BEL⟧`, `⟦LF⟧`: plain
 ///   letters, so no font can fail to draw it), DEL `⟦DEL⟧`, a C1 control `⟦U+0085⟧`;
-/// * a bidi control or other invisible character becomes `⟦U+202E⟧`: visible and inert;
+/// * a bidi control or other invisible character (see [`is_invisible`]) becomes `⟦U+202E⟧`: visible
+///   and inert; a name that is only spaces is drawn as the escapes of its spaces;
 /// * a byte that is not UTF-8 becomes `\xNN`;
-/// * more than [`MAX_NAME_CHARS`] characters are cut.
+/// * a name of more than [`MAX_NAME_CHARS`] drawn characters keeps its start and its end with
+///   `…` between and the length after it, so names that agree in their first 255 characters
+///   still read differently.
 pub fn safe_name(raw: &[u8]) -> SafeName {
-    let mut out = String::new();
+    let mut units: Vec<String> = Vec::new();
     let mut altered = false;
-    let mut chars = 0usize;
-    let mut cut = false;
-    let mut push = |s: &str, out: &mut String, n: usize| -> bool {
-        if chars + n > MAX_NAME_CHARS {
-            return false;
-        }
-        out.push_str(s);
-        chars += n;
-        true
-    };
+    let mut all_space = !raw.is_empty();
     let mut rest = raw;
-    'outer: while !rest.is_empty() {
+    while !rest.is_empty() {
         let (good, bad_len) = match std::str::from_utf8(rest) {
             Ok(s) => (s, 0),
             Err(e) => {
@@ -72,56 +92,55 @@ pub fn safe_name(raw: &[u8]) -> SafeName {
             }
         };
         for c in good.chars() {
-            let mut buf = [0u8; 4];
-            let ok = if c.is_control() {
-                altered = true;
-                match c as u32 {
-                    n @ 0..=0x1f => {
-                        let s = format!("\u{27E6}{}\u{27E7}", C0_NAMES[n as usize]);
-                        let l = s.chars().count();
-                        push(&s, &mut out, l)
-                    }
-                    0x7f => push("\u{27E6}DEL\u{27E7}", &mut out, 5),
-                    n => {
-                        let s = format!("\u{27E6}U+{n:04X}\u{27E7}");
-                        let l = s.chars().count();
-                        push(&s, &mut out, l)
-                    }
-                }
-            } else if is_invisible(c) {
-                altered = true;
-                let s = format!("\u{27E6}U+{:04X}\u{27E7}", c as u32);
-                let l = s.chars().count();
-                push(&s, &mut out, l)
-            } else {
-                push(c.encode_utf8(&mut buf), &mut out, 1)
-            };
-            if !ok {
-                cut = true;
-                break 'outer;
+            if c != ' ' {
+                all_space = false;
             }
+            let (u, changed) = unit_of(c);
+            altered |= changed;
+            units.push(u);
         }
         if bad_len == 0 {
             break;
         }
         let consumed = good.len();
-        let bad = &rest[consumed..consumed + bad_len];
-        for b in bad {
+        for b in &rest[consumed..consumed + bad_len] {
+            all_space = false;
             altered = true;
-            let s = format!("\\x{b:02X}");
-            let l = s.chars().count();
-            if !push(&s, &mut out, l) {
-                cut = true;
-                break 'outer;
-            }
+            units.push(format!("\\x{b:02X}"));
         }
         rest = &rest[consumed + bad_len..];
     }
-    if cut {
+    if all_space {
+        // Nothing to see: draw what is there.
         altered = true;
-        out.push('\u{2026}');
+        for u in &mut units {
+            *u = "\u{27E6}U+0020\u{27E7}".to_string();
+        }
     }
-    SafeName { text: out, altered }
+    let chars: usize = units.iter().map(|u| u.chars().count()).sum();
+    let text = if chars <= MAX_NAME_CHARS {
+        units.concat()
+    } else {
+        altered = true;
+        let take = |it: &mut dyn Iterator<Item = &String>, budget: usize| -> Vec<String> {
+            let mut got = Vec::new();
+            let mut used = 0;
+            for u in it {
+                let l = u.chars().count();
+                if used + l > budget {
+                    break;
+                }
+                used += l;
+                got.push(u.clone());
+            }
+            got
+        };
+        let head = take(&mut units.iter(), ELIDE_HEAD).concat();
+        let mut tail = take(&mut units.iter().rev(), ELIDE_TAIL);
+        tail.reverse();
+        format!("{head}\u{2026}{} ({chars} characters)", tail.concat())
+    };
+    SafeName { text, altered }
 }
 
 /// Text of a message built from a path or name for the status line, toasts and dialogs.
@@ -457,8 +476,9 @@ impl Listing {
         self.entries.iter().find(|e| e.raw == name)
     }
 
-    pub fn contains(&self, name: &[u8]) -> bool {
-        self.find(name).is_some()
+    /// Every name of the listing, hidden ones included, for one pass of look-ups.
+    pub fn names(&self) -> HashSet<&[u8]> {
+        self.entries.iter().map(|e| e.raw.as_slice()).collect()
     }
 }
 
@@ -573,13 +593,28 @@ impl Selection {
 
     /// Forget what a new listing no longer has (called when a listing is complete).
     pub fn prune(&mut self, list: &Listing) {
-        self.names.retain(|n| list.contains(n));
-        if self.anchor.as_deref().is_some_and(|n| !list.contains(n)) {
+        // One pass over the listing, then a set look-up per name: a select-all on 100,000 entries
+        // must not search the listing 100,000 times.
+        let have = list.names();
+        self.names.retain(|n| have.contains(n.as_slice()));
+        if self.anchor.as_deref().is_some_and(|n| !have.contains(n)) {
             self.anchor = None;
         }
-        if self.cursor.as_deref().is_some_and(|n| !list.contains(n)) {
+        if self.cursor.as_deref().is_some_and(|n| !have.contains(n)) {
             self.cursor = None;
         }
+    }
+
+    /// How many selected items are drawn (a hidden item that stayed selected is not counted: it
+    /// is not operated on either).
+    pub fn visible_count(&self, list: &Listing) -> usize {
+        if self.names.is_empty() {
+            return 0;
+        }
+        (0..list.len())
+            .filter_map(|r| list.at(r))
+            .filter(|e| self.names.contains(&e.raw))
+            .count()
     }
 
     /// Selected names in drawn order. Hidden entries that stayed selected are not drawn and are
@@ -590,6 +625,36 @@ impl Selection {
             .filter(|e| self.names.contains(&e.raw))
             .map(|e| e.raw.clone())
             .collect()
+    }
+}
+
+// ------------------------------------------------------------------ what an operation is for
+
+/// The folder an operation was started in: the path and the number of times the pane has entered
+/// a folder. A result that comes back later may act on the pane (refresh it, select a name, clear
+/// the selection) only when this is still the folder shown; every operation carries one, so the
+/// check cannot be forgotten.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OpFolder {
+    pub dir: nekoterm_core::ssh::sftp::RemotePath,
+    pub epoch: u64,
+}
+
+impl OpFolder {
+    /// Is the pane still showing the folder this operation was for?
+    pub fn is_shown(&self, shown_dir: &nekoterm_core::ssh::sftp::RemotePath, epoch: u64) -> bool {
+        self.epoch == epoch && self.dir == *shown_dir
+    }
+}
+
+/// What a delete dialog calls an item: the kind that will be removed, in words.
+pub fn kind_label(kind: FileType) -> &'static str {
+    match kind {
+        FileType::Dir => "Folder (with everything in it)",
+        FileType::File => "File",
+        FileType::Symlink => "Link (the link is removed, not what it points to)",
+        FileType::Other => "Special file (device, socket or pipe)",
+        FileType::Unknown => "Item of unknown type",
     }
 }
 
@@ -917,8 +982,136 @@ mod tests {
         let long = "x".repeat(1000);
         let s = safe_name(long.as_bytes());
         assert!(s.altered);
-        assert_eq!(s.text.chars().count(), MAX_NAME_CHARS + 1);
-        assert!(s.text.ends_with('\u{2026}'));
+        assert!(s.text.contains('\u{2026}'));
+        assert!(s.text.ends_with("(1000 characters)"), "{}", s.text);
+        assert!(s.text.chars().count() < MAX_NAME_CHARS + 30);
+    }
+
+    #[test]
+    fn names_equal_in_their_first_255_characters_stay_distinguishable() {
+        let base = "y".repeat(600);
+        let a = safe_name(format!("{base}A.txt").as_bytes());
+        let b = safe_name(format!("{base}B.txt").as_bytes());
+        assert_ne!(a.text, b.text, "the ends are drawn");
+        assert!(a.text.ends_with("A.txt (605 characters)"), "{}", a.text);
+        // Same start, same end, different length: the length note tells them apart.
+        let c = safe_name("z".repeat(700).as_bytes());
+        let d = safe_name("z".repeat(701).as_bytes());
+        assert_ne!(c.text, d.text);
+        // A name at the limit is drawn whole.
+        let ok = "q".repeat(MAX_NAME_CHARS);
+        assert_eq!(safe_name(ok.as_bytes()).text, ok);
+    }
+
+    #[test]
+    fn fillers_look_alike_spaces_and_blank_names_are_drawn_as_escapes() {
+        for c in [
+            '\u{3164}',
+            '\u{115F}',
+            '\u{1160}',
+            '\u{FFA0}',
+            '\u{034F}',
+            '\u{2800}',
+            '\u{00A0}',
+            '\u{2007}',
+            '\u{3000}',
+            '\u{1D173}',
+            '\u{1D17A}',
+            '\u{17B4}',
+            '\u{17B5}',
+            '\u{180B}',
+            '\u{FFF0}',
+            '\u{2002}',
+        ] {
+            let s = safe_name(c.to_string().as_bytes());
+            assert!(s.altered, "{c:?}");
+            assert_eq!(
+                s.text,
+                format!("\u{27E6}U+{:04X}\u{27E7}", c as u32),
+                "{c:?}"
+            );
+            let mixed = safe_name(format!("a{c}b").as_bytes());
+            assert!(!mixed.text.contains(c), "{c:?}");
+        }
+        // Only plain spaces: nothing would show, so the spaces are drawn.
+        assert_eq!(
+            safe_name(b"  ").text,
+            "\u{27E6}U+0020\u{27E7}\u{27E6}U+0020\u{27E7}"
+        );
+        // A space inside a name stays a space.
+        assert_eq!(safe_name(b"my file").text, "my file");
+        assert!(!safe_name(b"my file").altered);
+    }
+
+    #[test]
+    fn pruning_100000_names_is_not_quadratic() {
+        let make = |n: usize| {
+            let mut l = Listing::default();
+            let g = l.begin(false);
+            let v: Vec<FileEntry> = (0..n)
+                .map(|i| e(&format!("file-{i:06}"), FileType::File, 1, 1))
+                .collect();
+            l.batch(g, v);
+            l.finish(g, 0);
+            l
+        };
+        let time = |n: usize| {
+            let l = make(n);
+            let mut s = Selection::default();
+            s.select_all(&l);
+            let t = Instant::now();
+            s.prune(&l);
+            assert_eq!(s.count(), n);
+            t.elapsed()
+        };
+        let small = time(10_000);
+        let big = time(100_000);
+        // Linear is about 10 times the small run; a search per name would be about 100 times.
+        assert!(
+            big < Duration::from_secs(2) && big < small * 40 + Duration::from_millis(50),
+            "10k {small:?}, 100k {big:?}"
+        );
+    }
+
+    #[test]
+    fn hidden_selected_items_are_not_counted() {
+        let mut l = Listing::default();
+        let g = l.begin(false);
+        l.batch(
+            g,
+            vec![e(".h", FileType::File, 1, 1), e("v", FileType::File, 1, 1)],
+        );
+        l.finish(g, 0);
+        l.set_show_hidden(true);
+        let mut s = Selection::default();
+        s.select_all(&l);
+        assert_eq!((s.count(), s.visible_count(&l)), (2, 2));
+        l.set_show_hidden(false);
+        assert_eq!((s.count(), s.visible_count(&l)), (2, 1));
+    }
+
+    #[test]
+    fn a_result_acts_on_the_pane_only_in_the_folder_it_was_for() {
+        use nekoterm_core::ssh::sftp::RemotePath;
+        let op = OpFolder {
+            dir: RemotePath::from("/a"),
+            epoch: 3,
+        };
+        assert!(op.is_shown(&RemotePath::from("/a"), 3));
+        assert!(!op.is_shown(&RemotePath::from("/b"), 3), "another folder");
+        assert!(
+            !op.is_shown(&RemotePath::from("/a"), 4),
+            "left and came back: not the same visit"
+        );
+    }
+
+    #[test]
+    fn the_delete_dialog_names_what_links_and_odd_items_are() {
+        assert!(kind_label(FileType::Symlink).starts_with("Link"));
+        assert!(kind_label(FileType::Unknown).contains("unknown"));
+        assert!(kind_label(FileType::Other).starts_with("Special"));
+        assert_eq!(kind_label(FileType::File), "File");
+        assert!(kind_label(FileType::Dir).starts_with("Folder"));
     }
 
     #[test]

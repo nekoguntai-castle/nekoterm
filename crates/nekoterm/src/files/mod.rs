@@ -10,6 +10,7 @@
 //! [`model::safe_name`]; operations use the real bytes.
 
 pub mod board;
+pub mod dest;
 pub mod dialogs;
 pub mod model;
 pub mod ops;
@@ -21,8 +22,8 @@ use crate::ui::scroll::scroll_container;
 use crate::ui::text_field::{FieldEvent, TextField};
 use crate::ui::toast::ToastLevel;
 use board::{
-    Board, CloseDecision, ConflictQueue, Direction, Pending, Row, RowState, close_decision,
-    plain_error,
+    BatchAnswers, Board, CloseDecision, ConflictQueue, Direction, Pending, Row, RowState,
+    close_decision, plain_error,
 };
 use dialogs::{ConflictChoice, ConflictDialog};
 use futures::StreamExt;
@@ -35,25 +36,29 @@ use gpui::{
     Subscription, Task, UniformListScrollHandle, Window, div, px,
 };
 use model::{
-    FileEntry, Layout, Listing, LoadState, Mods, Selection, SortKey, TypeFind, breadcrumbs,
-    check_new_name, copyable_path, format_eta, format_rate, format_size, path_text, safe_text,
+    FileEntry, Layout, Listing, LoadState, Mods, OpFolder, Selection, SortKey, TypeFind,
+    breadcrumbs, check_new_name, copyable_path, format_eta, format_rate, format_size, kind_label,
+    path_text, safe_text,
 };
 use nekoterm_core::ssh::runtime;
 use nekoterm_core::ssh::sftp::{
     ClientProvider, ConflictDecision, ConflictPolicy, ConflictRequest, EndpointId, FileType,
     LocalNameRules, Location, QueueEvent, RemotePath, SftpClient, SftpError, TransferId,
-    TransferOptions, TransferQueue, TransferSpec, sanitize_component,
+    TransferOptions, TransferQueue, TransferSpec, TransferState, sanitize_component,
 };
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const ROW_H: f32 = 24.0;
 /// The UI repaints for progress at most this often (the engine reports about as often per transfer).
 const REPAINT_EVERY: Duration = Duration::from_millis(100);
+/// How long clearing a failed row waits for its partial files to be removed.
+const SWEEP_BOUND: Duration = Duration::from_secs(12);
 /// How long closing the app waits for the clean-up of partial files after cancelling transfers.
 pub const SHUTDOWN_BOUND: Duration = Duration::from_secs(5);
 
@@ -89,23 +94,42 @@ impl Drop for AbortOnDrop {
     }
 }
 
-/// The session the queue hands to a (re)starting transfer: the current one, or a transient
-/// "not connected" until the pane has a new one.
-struct Slot(Mutex<Option<SftpClient>>);
+/// The session the queue hands to a (re)starting transfer: the current one. While the pane has
+/// none (the connection is down and a reconnect may wait for a password) a transfer that asks
+/// *waits* here instead of failing: a failure would use up one of its automatic retries every few
+/// seconds and the transfer would be failed for good before the user could type the password. A
+/// pane that is closing does not wait (its clean-up must not hang on a connection that is not coming).
+struct Slot {
+    cur: Mutex<Option<SftpClient>>,
+    version: tokio::sync::watch::Sender<u64>,
+    closing: AtomicBool,
+}
 
 impl Slot {
+    fn new() -> Slot {
+        Slot {
+            cur: Mutex::new(None),
+            version: tokio::sync::watch::channel(0).0,
+            closing: AtomicBool::new(false),
+        }
+    }
     fn get(&self) -> Option<SftpClient> {
         let g = self
-            .0
+            .cur
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         g.clone().filter(|c| !c.is_closed())
     }
     fn set(&self, c: Option<SftpClient>) {
         *self
-            .0
+            .cur
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = c;
+        self.version.send_modify(|v| *v += 1);
+    }
+    fn close(&self) {
+        self.closing.store(true, Ordering::SeqCst);
+        self.version.send_modify(|v| *v += 1);
     }
 }
 
@@ -114,9 +138,18 @@ struct SlotProvider(Arc<Slot>);
 impl ClientProvider for SlotProvider {
     fn client(&self) -> BoxFuture<'_, Result<SftpClient, SftpError>> {
         Box::pin(async move {
-            self.0
-                .get()
-                .ok_or_else(|| SftpError::ConnectionLost("the pane is not connected".into()))
+            loop {
+                // Look at the version first: a session set after this line wakes the wait.
+                let mut seen = self.0.version.subscribe();
+                if let Some(c) = self.0.get() {
+                    return Ok(c);
+                }
+                if self.0.closing.load(Ordering::SeqCst) || seen.changed().await.is_err() {
+                    return Err(SftpError::ConnectionLost(
+                        "the pane is not connected".into(),
+                    ));
+                }
+            }
         })
     }
 }
@@ -131,6 +164,7 @@ enum Msg {
     ListFailed(u64, SftpError),
     Home(Result<RemotePath, SftpError>),
     OpDone {
+        folder: OpFolder,
         what: &'static str,
         result: Result<(), SftpError>,
         select: Option<Vec<u8>>,
@@ -139,7 +173,17 @@ enum Msg {
         id: u64,
         result: Result<(), SftpError>,
     },
+    /// The queue was asked whether a cancelled transfer still has partial files being removed;
+    /// it answers at once when no clean-up was started.
+    Cleaned(TransferId),
+    /// A failed row's partial files were removed (or could not be): what is left, if anything.
+    Swept {
+        id: TransferId,
+        helper: Option<TransferId>,
+        result: Result<Vec<String>, String>,
+    },
     LinkTarget {
+        folder: OpFolder,
         name: Vec<u8>,
         path: RemotePath,
         result: Result<bool, SftpError>,
@@ -148,6 +192,7 @@ enum Msg {
 
 struct DeleteRun {
     id: u64,
+    folder: OpFolder,
     counts: Arc<ops::DeleteCounts>,
     label: String,
     _task: AbortOnDrop,
@@ -181,7 +226,11 @@ pub struct FilesView {
     panel_open: bool,
     batch_seq: u64,
     batch_of: HashMap<TransferId, u64>,
-    batch_answers: HashMap<u64, ConflictDecision>,
+    answers: BatchAnswers,
+    /// Where each transfer puts its item (to find its partial files when a failed row is cleared).
+    dests: HashMap<TransferId, ops::DestInfo>,
+    /// How many times a folder was entered: with the path it says which visit an operation was for.
+    nav_epoch: u64,
     conflicts: ConflictQueue<ConflictRequest>,
     conflict_dialog: Option<(Entity<ConflictDialog>, Subscription)>,
     conflict_retry: bool,
@@ -226,7 +275,7 @@ fn random_key() -> Vec<u8> {
 
 impl FilesView {
     pub fn new(host: String, queue: TransferQueue, cx: &mut Context<Self>) -> FilesView {
-        let slot = Arc::new(Slot(Mutex::new(None)));
+        let slot = Arc::new(Slot::new());
         let ep = queue.add_endpoint(Arc::new(SlotProvider(slot.clone())), 2);
         let (tx, mut rx) = mpsc::unbounded::<Msg>();
         let pump = cx.spawn(async move |this, cx| {
@@ -279,7 +328,9 @@ impl FilesView {
             panel_open: false,
             batch_seq: 0,
             batch_of: HashMap::new(),
-            batch_answers: HashMap::new(),
+            answers: BatchAnswers::default(),
+            dests: HashMap::new(),
+            nav_epoch: 0,
             conflicts: ConflictQueue::default(),
             conflict_dialog: None,
             conflict_retry: false,
@@ -360,9 +411,16 @@ impl FilesView {
     }
 
     /// Cancel every transfer and wait (at most `bound`) for the engine to remove the partial
-    /// files. The answer says whether everything was cleaned up in time.
+    /// files, those of failed transfers too (they are kept for a retry; closing is the end of
+    /// that). The answer says whether everything was cleaned up in time.
     pub fn shutdown(&mut self, bound: Duration) -> oneshot::Receiver<bool> {
         self.shutting_down = true;
+        self.slot.close();
+        // A failed transfer's partial files belong to its ledger: continuing it and cancelling
+        // that (as the shutdown does with everything unfinished) is how the engine removes them.
+        for id in self.board.to_sweep() {
+            let _ = self.queue.requeue(id);
+        }
         let (tx, rx) = oneshot::channel();
         let q = self.queue.clone();
         let spawned = runtime::spawn(async move {
@@ -376,6 +434,22 @@ impl FilesView {
             return rx2;
         }
         rx
+    }
+
+    /// Folders where a partial file may stay if the clean-up of this pane does not finish.
+    pub fn leftover_places(&self) -> Vec<String> {
+        match self.close_decision() {
+            CloseDecision::Ask { places, .. } => places,
+            CloseDecision::Close => Vec::new(),
+        }
+    }
+
+    /// The folder shown now, as what an operation started here is for.
+    fn here(&self) -> OpFolder {
+        OpFolder {
+            dir: self.cwd.clone(),
+            epoch: self.nav_epoch,
+        }
     }
 
     // ------------------------------------------------------------ messages
@@ -443,18 +517,29 @@ impl FilesView {
                 cx.notify();
             }
             Msg::OpDone {
+                folder,
                 what,
                 result,
                 select,
             } => {
+                // The result may come after the user went to another folder: it then says so and
+                // leaves the folder shown, its selection and its listing alone.
+                let here = folder.is_shown(&self.cwd, self.nav_epoch);
+                let place = path_text(folder.dir.as_bytes());
                 match result {
-                    Ok(()) => {
+                    Ok(()) if here => {
                         self.say(format!("{what}: done."), false);
                         self.want_select = select;
                         let p = self.cwd.clone();
                         self.start_list(p, true, cx);
                     }
-                    Err(e) => self.say(format!("{what} failed: {}", plain_error(&e)), true),
+                    Ok(()) => self.toast(ToastLevel::Info, format!("{what}: done in {place}."), cx),
+                    Err(e) if here => self.say(format!("{what} failed: {}", plain_error(&e)), true),
+                    Err(e) => self.toast(
+                        ToastLevel::Warning,
+                        format!("{what} in {place} failed: {}", plain_error(&e)),
+                        cx,
+                    ),
                 }
                 cx.notify();
             }
@@ -462,52 +547,89 @@ impl FilesView {
                 if self.delete.as_ref().map(|d| d.id) != Some(id) {
                     return;
                 }
-                let run = self.delete.take();
-                if let Some(run) = run {
-                    let (removed, failed) = (run.counts.removed(), run.counts.failed());
-                    match result {
-                        Ok(()) if failed == 0 => {
-                            self.say(format!("Deleted {removed} item{}.", plural(removed)), false)
-                        }
-                        Ok(()) => self.say(
-                            format!(
-                                "Deleted {removed} item{}; {failed} could not be removed (permission or in use).",
-                                plural(removed)
-                            ),
-                            true,
-                        ),
-                        Err(e) => self.say(
-                            format!(
-                                "Delete stopped after {removed} item{}: {}",
-                                plural(removed),
-                                plain_error(&e)
-                            ),
-                            true,
-                        ),
-                    }
+                let Some(run) = self.delete.take() else {
+                    return;
+                };
+                let text = ops::delete_summary(
+                    run.counts.removed(),
+                    run.counts.failed(),
+                    run.counts.first_problem().as_deref(),
+                    result.as_ref().err(),
+                );
+                let bad = run.counts.failed() > 0 || result.is_err();
+                if run.folder.is_shown(&self.cwd, self.nav_epoch) {
+                    self.say(text, bad);
+                    self.sel.clear();
+                    let p = self.cwd.clone();
+                    self.start_list(p, true, cx);
+                } else {
+                    let place = path_text(run.folder.dir.as_bytes());
+                    self.toast(
+                        if bad {
+                            ToastLevel::Warning
+                        } else {
+                            ToastLevel::Info
+                        },
+                        format!("In {place}: {text}"),
+                        cx,
+                    );
                 }
-                self.sel.clear();
-                let p = self.cwd.clone();
-                self.start_list(p, true, cx);
+                cx.notify();
             }
-            Msg::LinkTarget { name, path, result } => match result {
-                Ok(true) => self.go(path, cx),
-                Ok(false) => self.say(
-                    format!(
-                        "\"{}\" is a link to a file. Select it and use Download.",
-                        safe_text(&name)
+            Msg::Cleaned(id) => {
+                if self.board.cleaned(id) {
+                    cx.notify();
+                }
+            }
+            Msg::Swept { id, helper, result } => {
+                let info = self.dests.get(&id).cloned();
+                let left = info.as_ref().and_then(|i| ops::leftover_text(i, &result));
+                // Unknown destination: nothing can be said about it, so nothing is claimed.
+                let left = match (left, &info) {
+                    (None, None) => Some("It is not known where its partial files are.".into()),
+                    (l, _) => l,
+                };
+                if self.board.swept(id, left.clone()) {
+                    self.queue.forget(id);
+                    self.dests.remove(&id);
+                    self.batch_of.remove(&id);
+                } else if let Some(t) = left {
+                    self.toast(ToastLevel::Warning, t, cx);
+                }
+                if let Some(h) = helper {
+                    self.queue.forget(h);
+                }
+                cx.notify();
+            }
+            Msg::LinkTarget {
+                folder,
+                name,
+                path,
+                result,
+            } => {
+                // A click in a folder the user has left must not take them somewhere now.
+                if !folder.is_shown(&self.cwd, self.nav_epoch) {
+                    return;
+                }
+                match result {
+                    Ok(true) => self.go(path, cx),
+                    Ok(false) => self.say(
+                        format!(
+                            "\"{}\" is a link to a file. Select it and use Download.",
+                            safe_text(&name)
+                        ),
+                        false,
                     ),
-                    false,
-                ),
-                Err(e) => self.say(
-                    format!(
-                        "\"{}\" could not be followed: {}",
-                        safe_text(&name),
-                        plain_error(&e)
+                    Err(e) => self.say(
+                        format!(
+                            "\"{}\" could not be followed: {}",
+                            safe_text(&name),
+                            plain_error(&e)
+                        ),
+                        true,
                     ),
-                    true,
-                ),
-            },
+                }
+            }
         }
     }
 
@@ -563,6 +685,7 @@ impl FilesView {
         if let Some(p) = self.pending_cwd.clone() {
             self.cwd = p;
         }
+        self.nav_epoch += 1;
         self.sel.clear();
         self.find.reset();
         self.status = None;
@@ -671,7 +794,12 @@ impl FilesView {
 
     // ------------------------------------------------------------ selection and keys
 
-    fn row_clicked(&mut self, row: usize, mods: Mods, count: usize, cx: &mut Context<Self>) {
+    /// A click on the entry named `name`, the one that was drawn where the user clicked: the row
+    /// number may have changed since (a re-sort, a refresh), the entry is what was meant.
+    fn row_clicked(&mut self, name: &[u8], mods: Mods, count: usize, cx: &mut Context<Self>) {
+        let Some(row) = self.listing.row_of(name) else {
+            return;
+        };
         self.sel.click(row, mods, &self.listing);
         self.find.reset();
         if count >= 2 && mods == Mods::None {
@@ -691,9 +819,15 @@ impl FilesView {
                 let Some(c) = self.slot.get() else { return };
                 let tx = self.tx.clone();
                 let name = e.raw.clone();
+                let folder = self.here();
                 let _ = runtime::spawn(async move {
                     let result = c.stat(&path).await.map(|a| a.is_dir());
-                    let _ = tx.unbounded_send(Msg::LinkTarget { name, path, result });
+                    let _ = tx.unbounded_send(Msg::LinkTarget {
+                        folder,
+                        name,
+                        path,
+                        result,
+                    });
                 });
             }
             _ => self.say(
@@ -844,7 +978,7 @@ impl FilesView {
 
     fn new_folder_prompt(&mut self, cx: &mut Context<Self>) {
         let this = cx.weak_entity();
-        let dir = self.cwd.clone();
+        let folder = self.here();
         self.prompt(
             PromptSpec {
                 title: "New folder".into(),
@@ -852,24 +986,25 @@ impl FilesView {
                 initial: String::new(),
                 confirm_label: "Create".into(),
                 then: Rc::new(move |name, _w, cx| {
-                    let dir = dir.clone();
-                    let _ = this.update(cx, |v, cx| v.make_folder(dir, name, cx));
+                    let folder = folder.clone();
+                    let _ = this.update(cx, |v, cx| v.make_folder(folder, name, cx));
                 }),
             },
             cx,
         );
     }
 
-    /// `dir` is the folder that was shown when the question was asked: the answer may come after
-    /// the user went somewhere else, and must not act on a same-named item there.
-    fn make_folder(&mut self, dir: RemotePath, name: String, cx: &mut Context<Self>) {
+    /// `folder` is where the question was asked: the answer may come after the user went somewhere
+    /// else, and must not act on a same-named item there.
+    fn make_folder(&mut self, folder: OpFolder, name: String, cx: &mut Context<Self>) {
         let name = name.trim().to_string();
         if let Err(why) = check_new_name(&name) {
             self.toast(ToastLevel::Warning, why.into(), cx);
             return;
         }
-        let path = dir.join(name.as_bytes());
+        let path = folder.dir.join(name.as_bytes());
         self.run_op(
+            folder,
             "Create folder",
             Some(name.into_bytes()),
             cx,
@@ -900,7 +1035,7 @@ impl FilesView {
         };
         let this = cx.weak_entity();
         let from = e.raw.clone();
-        let dir = self.cwd.clone();
+        let folder = self.here();
         self.prompt(
             PromptSpec {
                 title: "Rename".into(),
@@ -908,29 +1043,34 @@ impl FilesView {
                 initial,
                 confirm_label: "Rename".into(),
                 then: Rc::new(move |name, _w, cx| {
-                    let (from, dir) = (from.clone(), dir.clone());
-                    let _ = this.update(cx, |v, cx| v.rename_to(dir, from, name, cx));
+                    let (from, folder) = (from.clone(), folder.clone());
+                    let _ = this.update(cx, |v, cx| v.rename_to(folder, from, name, cx));
                 }),
             },
             cx,
         );
     }
 
-    fn rename_to(&mut self, dir: RemotePath, from: Vec<u8>, to: String, cx: &mut Context<Self>) {
+    fn rename_to(&mut self, folder: OpFolder, from: Vec<u8>, to: String, cx: &mut Context<Self>) {
         let to = to.trim().to_string();
         if let Err(why) = check_new_name(&to) {
             self.toast(ToastLevel::Warning, why.into(), cx);
             return;
         }
         // The item may have vanished since the dialog opened: the server says so.
-        let (a, b) = (dir.join(&from), dir.join(to.as_bytes()));
-        self.run_op("Rename", Some(to.into_bytes()), cx, move |c| async move {
-            c.rename(a, b, false).await
-        });
+        let (a, b) = (folder.dir.join(&from), folder.dir.join(to.as_bytes()));
+        self.run_op(
+            folder,
+            "Rename",
+            Some(to.into_bytes()),
+            cx,
+            move |c| async move { c.rename(a, b, false).await },
+        );
     }
 
     fn run_op<Fut>(
         &mut self,
+        folder: OpFolder,
         what: &'static str,
         select: Option<Vec<u8>>,
         cx: &mut Context<Self>,
@@ -946,6 +1086,7 @@ impl FilesView {
         let _ = runtime::spawn(async move {
             let result = f(c).await;
             let _ = tx.unbounded_send(Msg::OpDone {
+                folder,
                 what,
                 result,
                 select,
@@ -954,8 +1095,19 @@ impl FilesView {
     }
 
     fn delete_prompt(&mut self, cx: &mut Context<Self>) {
-        let names = self.selected();
-        if names.is_empty() {
+        // What the user is shown is what is deleted: the names with the kind they have now.
+        let items: Vec<(Vec<u8>, FileType)> = self
+            .selected()
+            .into_iter()
+            .map(|raw| {
+                let kind = self
+                    .listing
+                    .find(&raw)
+                    .map_or(FileType::Unknown, |e| e.kind);
+                (raw, kind)
+            })
+            .collect();
+        if items.is_empty() {
             self.toast(ToastLevel::Info, "Select what to delete first.".into(), cx);
             return;
         }
@@ -963,31 +1115,31 @@ impl FilesView {
             self.toast(ToastLevel::Info, "A delete is already running.".into(), cx);
             return;
         }
-        let n = names.len();
-        let details = names
+        let n = items.len();
+        let mut details: Vec<crate::binding_trust::DetailLine> = items
             .iter()
             .take(8)
-            .map(|raw| {
-                let dir = self.listing.find(raw).is_some_and(|e| e.is_dir());
-                crate::binding_trust::DetailLine {
-                    label: if dir {
-                        "Folder (with everything in it)"
-                    } else {
-                        "File"
-                    }
-                    .into(),
-                    text: safe_text(raw),
-                    danger: dir,
-                }
+            .map(|(raw, kind)| crate::binding_trust::DetailLine {
+                label: kind_label(*kind).into(),
+                text: safe_text(raw),
+                danger: *kind == FileType::Dir,
             })
             .collect();
+        if n > 8 {
+            details.push(crate::binding_trust::DetailLine {
+                label: String::new(),
+                text: format!("and {} more", n - 8),
+                danger: false,
+            });
+        }
         let this = cx.weak_entity();
-        let dir = self.cwd.clone();
+        let folder = self.here();
         let spec = ConfirmSpec {
             title: format!("Delete {n} item{}?", plural(n as u64)),
             message: format!(
-                "Delete {n} item{} from {}? This cannot be undone. Folders are deleted with everything inside them.",
+                "Delete {n} item{} from {} on {}? This cannot be undone. Folders are deleted with everything inside them.",
                 plural(n as u64),
+                path_text(folder.dir.as_bytes()),
                 crate::ui::display::display_text(&self.host, 80)
             ),
             confirm_label: format!("Delete {n}"),
@@ -995,14 +1147,20 @@ impl FilesView {
             unattended: false,
             details,
             then: Rc::new(move |_w, cx| {
-                let (names, dir) = (names.clone(), dir.clone());
-                let _ = this.update(cx, |v, cx| v.start_delete(dir, names, cx));
+                let (items, folder) = (items.clone(), folder.clone());
+                let _ = this.update(cx, |v, cx| v.start_delete(folder, items, cx));
             }),
         };
         cx.emit(FilesEvent::App(AppRequest::Open(DialogKind::Confirm(spec))));
     }
 
-    fn start_delete(&mut self, dir: RemotePath, names: Vec<Vec<u8>>, cx: &mut Context<Self>) {
+    /// Delete what was confirmed: each item is removed only if it still is the kind that was shown.
+    fn start_delete(
+        &mut self,
+        folder: OpFolder,
+        items: Vec<(Vec<u8>, FileType)>,
+        cx: &mut Context<Self>,
+    ) {
         let Some(client) = self.slot.get() else {
             self.toast(ToastLevel::Warning, "Not connected.".into(), cx);
             return;
@@ -1010,12 +1168,18 @@ impl FilesView {
         self.delete_seq += 1;
         let id = self.delete_seq;
         let counts = Arc::new(ops::DeleteCounts::default());
-        let paths: Vec<RemotePath> = names.iter().map(|n| dir.join(n)).collect();
+        let n = items.len();
+        let paths: Vec<(RemotePath, FileType)> = items
+            .iter()
+            .map(|(name, kind)| (folder.dir.join(name), *kind))
+            .collect();
         let (c2, tx) = (counts.clone(), self.tx.clone());
         let task = runtime::spawn(async move {
             let mut result = Ok(());
-            for p in paths {
-                if let Err(e) = ops::delete_tree(&client, p, c2.clone()).await {
+            for (p, kind) in paths {
+                // A failure of one item is counted and the next goes on; only a lost connection or
+                // a bound ends the run.
+                if let Err(e) = ops::delete_tree(&client, p, kind, c2.clone()).await {
                     result = Err(e);
                     break;
                 }
@@ -1026,8 +1190,9 @@ impl FilesView {
             Ok(h) => {
                 self.delete = Some(DeleteRun {
                     id,
+                    folder,
                     counts,
-                    label: format!("{} item{}", names.len(), plural(names.len() as u64)),
+                    label: format!("{n} item{}", plural(n as u64)),
                     _task: AbortOnDrop(h),
                 });
                 self.tick_while_deleting(cx);
@@ -1072,10 +1237,13 @@ impl FilesView {
                 false,
             );
             // Dropping the run aborts its task: no further request is sent.
+            let here = run.folder.is_shown(&self.cwd, self.nav_epoch);
             drop(run);
-            self.sel.clear();
-            let p = self.cwd.clone();
-            self.start_list(p, true, cx);
+            if here {
+                self.sel.clear();
+                let p = self.cwd.clone();
+                self.start_list(p, true, cx);
+            }
         }
     }
 
@@ -1127,6 +1295,7 @@ impl FilesView {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn enqueue(
         &mut self,
         batch: u64,
@@ -1134,6 +1303,7 @@ impl FilesView {
         label: String,
         source: Location,
         destination: Location,
+        dest: ops::DestInfo,
         cx: &mut Context<Self>,
     ) {
         let spec = TransferSpec {
@@ -1144,8 +1314,12 @@ impl FilesView {
         };
         match self.queue.enqueue(spec) {
             Ok(id) => {
-                self.board.add(Row::new(id, batch, label, direction));
+                self.board.add(
+                    Row::new(id, batch, label, direction)
+                        .with_dest(dest.folder_text(), dest.name()),
+                );
                 self.batch_of.insert(id, batch);
+                self.dests.insert(id, dest);
                 self.panel_open = true;
             }
             Err(e) => self.toast(
@@ -1157,8 +1331,18 @@ impl FilesView {
     }
 
     fn download_selected(&mut self, cx: &mut Context<Self>) {
-        let names = self.selected();
-        if names.is_empty() {
+        let items: Vec<(Vec<u8>, FileType)> = self
+            .selected()
+            .into_iter()
+            .map(|raw| {
+                let kind = self
+                    .listing
+                    .find(&raw)
+                    .map_or(FileType::Unknown, |e| e.kind);
+                (raw, kind)
+            })
+            .collect();
+        if items.is_empty() {
             self.toast(
                 ToastLevel::Info,
                 "Select what to download first.".into(),
@@ -1172,17 +1356,20 @@ impl FilesView {
             "Folder on this computer to save into:",
             Box::new(move |v, mut dirs, cx| {
                 if let Some(dir) = dirs.pop() {
-                    v.download_to(from, names, dir, cx)
+                    v.download_to(from, items, dir, cx)
                 }
             }),
             cx,
         );
     }
 
+    /// Queue the downloads of one action. What is at each local name is looked at first (the link
+    /// itself, never where it points): a link is refused, a folder that would be merged into is
+    /// asked about once, anything else goes on to the engine (which asks about an existing file).
     fn download_to(
         &mut self,
         from: RemotePath,
-        names: Vec<Vec<u8>>,
+        items: Vec<(Vec<u8>, FileType)>,
         dir: PathBuf,
         cx: &mut Context<Self>,
     ) {
@@ -1196,7 +1383,8 @@ impl FilesView {
         }
         self.last_dir = Some(dir.clone());
         let batch = self.new_batch();
-        for raw in names {
+        let mut merge: Vec<(Vec<u8>, FileType, PathBuf)> = Vec::new();
+        for (raw, kind) in items {
             let label = safe_text(&raw);
             let local = match sanitize_component(&raw, LocalNameRules::native()) {
                 Ok(n) => dir.join(n.name),
@@ -1209,21 +1397,101 @@ impl FilesView {
                     continue;
                 }
             };
-            let remote = from.join(&raw);
-            self.enqueue(
-                batch,
-                Direction::Download,
-                label,
-                Location::Remote(self.ep, remote),
-                Location::Local(local),
-                cx,
-            );
+            match dest::plan_download(kind, &dest::inspect(&local), &label) {
+                dest::Plan::Proceed => {
+                    self.enqueue_download(batch, &from, raw, kind, local, label, cx)
+                }
+                dest::Plan::AskMerge => merge.push((raw, kind, local)),
+                dest::Plan::Refuse(why) => self.toast(ToastLevel::Warning, why, cx),
+            }
+        }
+        if !merge.is_empty() {
+            let names: Vec<String> = merge.iter().map(|(r, _, _)| safe_text(r)).collect();
+            let (title, message) = dest::merge_question(&names);
+            let this = cx.weak_entity();
+            let spec = ConfirmSpec {
+                title,
+                message,
+                confirm_label: "Put the files into it".into(),
+                danger: false,
+                unattended: false,
+                details: Vec::new(),
+                then: Rc::new(move |_w, cx| {
+                    let (from, merge) = (from.clone(), merge.clone());
+                    let _ = this.update(cx, |v, cx| v.download_merge(batch, from, merge, cx));
+                }),
+            };
+            cx.emit(FilesEvent::App(AppRequest::Open(DialogKind::Confirm(spec))));
         }
         cx.notify();
     }
 
+    /// The answer to the merge question was yes. The names are looked at again: a link may have
+    /// replaced the folder while the question was open.
+    fn download_merge(
+        &mut self,
+        batch: u64,
+        from: RemotePath,
+        items: Vec<(Vec<u8>, FileType, PathBuf)>,
+        cx: &mut Context<Self>,
+    ) {
+        for (raw, kind, local) in items {
+            let label = safe_text(&raw);
+            match dest::plan_download(kind, &dest::inspect(&local), &label) {
+                dest::Plan::Proceed | dest::Plan::AskMerge => {
+                    self.enqueue_download(batch, &from, raw, kind, local, label, cx)
+                }
+                dest::Plan::Refuse(why) => self.toast(ToastLevel::Warning, why, cx),
+            }
+        }
+        cx.notify();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn enqueue_download(
+        &mut self,
+        batch: u64,
+        from: &RemotePath,
+        raw: Vec<u8>,
+        kind: FileType,
+        local: PathBuf,
+        label: String,
+        cx: &mut Context<Self>,
+    ) {
+        let info = ops::DestInfo {
+            at: ops::Where::Local(local.clone()),
+            is_dir: kind == FileType::Dir,
+        };
+        self.enqueue(
+            batch,
+            Direction::Download,
+            label,
+            Location::Remote(self.ep, from.join(&raw)),
+            Location::Local(local),
+            info,
+            cx,
+        );
+    }
+
     fn upload_paths(&mut self, into: RemotePath, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
-        if paths.is_empty() || into.is_empty() {
+        if paths.is_empty() {
+            return;
+        }
+        // Dropped on a pane that is offline, or has not listed a folder yet: say why nothing happened.
+        if self.link != Link::Up {
+            self.toast(
+                ToastLevel::Warning,
+                "The connection is down, so nothing was uploaded.".into(),
+                cx,
+            );
+            return;
+        }
+        if into.is_empty() {
+            self.toast(
+                ToastLevel::Warning,
+                "No folder is shown yet, so nothing was uploaded. Wait for the listing.".into(),
+                cx,
+            );
             return;
         }
         let batch = self.new_batch();
@@ -1248,12 +1516,17 @@ impl FilesView {
                 continue;
             }
             let remote = into.join(name.as_bytes());
+            let info = ops::DestInfo {
+                at: ops::Where::Remote(remote.clone()),
+                is_dir: p.is_dir(),
+            };
             self.enqueue(
                 batch,
                 Direction::Upload,
                 safe_text(name.as_bytes()),
                 Location::Local(p),
                 Location::Remote(self.ep, remote),
+                info,
                 cx,
             );
         }
@@ -1306,7 +1579,7 @@ impl FilesView {
             .last_dir
             .as_ref()
             .map(|p| p.display().to_string())
-            .or_else(|| std::env::var("HOME").ok())
+            .or_else(|| nekoterm_core::platform::home_dir().map(|h| h.display().to_string()))
             .unwrap_or_default();
         self.prompt(
             PromptSpec {
@@ -1369,22 +1642,34 @@ impl FilesView {
         self.upload_paths(into, ok, cx);
     }
 
+    /// What the user did to a transfer ends the attempt a "do the same for this batch" answer was
+    /// given in: the next question is asked again.
+    fn forget_answers_of(&mut self, id: TransferId) {
+        if let Some(b) = self.batch_of.get(&id).copied() {
+            self.answers.end_batch(b);
+        }
+    }
+
     fn pause(&mut self, id: TransferId, cx: &mut Context<Self>) {
+        self.forget_answers_of(id);
         self.queue.pause(id);
         cx.notify();
     }
 
     fn resume(&mut self, id: TransferId, cx: &mut Context<Self>) {
+        self.forget_answers_of(id);
         self.queue.resume(id);
         cx.notify();
     }
 
     fn cancel(&mut self, id: TransferId, cx: &mut Context<Self>) {
+        self.forget_answers_of(id);
         self.queue.cancel(id);
         cx.notify();
     }
 
     fn cancel_all(&mut self, cx: &mut Context<Self>) {
+        self.answers = BatchAnswers::default();
         self.queue.cancel_all();
         cx.notify();
     }
@@ -1395,10 +1680,18 @@ impl FilesView {
         };
         match self.queue.requeue(id) {
             Ok(new) => {
-                let mut row = Row::new(new, old.batch, old.name.clone(), old.direction);
-                row.notes = Vec::new();
+                // A retry is a new run with its own questions: its own batch, so an answer given
+                // for the first run does not decide for it.
+                self.answers.end_batch(old.batch);
+                let batch = self.new_batch();
+                let row = Row::new(new, batch, old.name.clone(), old.direction)
+                    .with_dest(old.dest_dir.clone(), old.dest_name.clone());
                 self.board.replace(id, row);
-                self.batch_of.insert(new, old.batch);
+                self.batch_of.remove(&id);
+                self.batch_of.insert(new, batch);
+                if let Some(d) = self.dests.remove(&id) {
+                    self.dests.insert(new, d);
+                }
                 self.queue.forget(id);
             }
             Err(e) => self.toast(
@@ -1410,38 +1703,100 @@ impl FilesView {
         cx.notify();
     }
 
+    /// Clear one finished row. A failed transfer keeps its partial files for a retry, so they are
+    /// removed first (bounded; the row says so, and says what is left if it cannot).
     fn dismiss(&mut self, id: TransferId, cx: &mut Context<Self>) {
-        let finished = self
-            .board
-            .row(id)
-            .is_some_and(|r| r.state.is_finished() && !r.cleaning);
-        if finished {
+        let Some(r) = self.board.row(id) else { return };
+        if !r.state.is_finished() || r.cleaning {
+            return;
+        }
+        if r.has_partial_files() {
+            self.start_sweep(id, cx);
+        } else {
             self.board.rows.retain(|r| r.id != id);
             self.queue.forget(id);
             self.batch_of.remove(&id);
+            self.dests.remove(&id);
         }
         cx.notify();
     }
 
     fn clear_finished(&mut self, cx: &mut Context<Self>) {
+        for id in self.board.to_sweep() {
+            self.start_sweep(id, cx);
+        }
         for id in self.board.clear_finished() {
             self.queue.forget(id);
             self.batch_of.remove(&id);
+            self.dests.remove(&id);
         }
         cx.notify();
+    }
+
+    /// Remove the partial files of a failed transfer: the engine removes what a ledger owns when a
+    /// transfer that continues it is cancelled, so the failed one is continued and cancelled at
+    /// once; then the destination is looked at for what is still there.
+    fn start_sweep(&mut self, id: TransferId, cx: &mut Context<Self>) {
+        self.board.sweeping(id);
+        let (q, tx) = (self.queue.clone(), self.tx.clone());
+        let info = self.dests.get(&id).cloned();
+        let client = self.slot.get();
+        let spawned = runtime::spawn(async move {
+            let helper = match q.requeue(id) {
+                Ok(h) => {
+                    q.cancel(h);
+                    let _ = tokio::time::timeout(SWEEP_BOUND, async {
+                        q.wait(h).await;
+                        q.wait_cleaned(h).await;
+                    })
+                    .await;
+                    Some(h)
+                }
+                Err(_) => None,
+            };
+            let result = match &info {
+                Some(i) => ops::find_leftovers(i, client).await,
+                None => Ok(Vec::new()),
+            };
+            let _ = tx.unbounded_send(Msg::Swept { id, helper, result });
+        });
+        if spawned.is_err() {
+            self.board.swept(
+                id,
+                Some(
+                    "Partly copied files may still be left (the clean-up could not start).".into(),
+                ),
+            );
+        }
+        cx.notify();
+    }
+
+    /// Ask the queue whether the clean-up of a cancelled transfer is running: it answers at once
+    /// when none was started (the run had already removed its own partial file).
+    fn ask_cleaned(&self, id: TransferId) {
+        let (q, tx) = (self.queue.clone(), self.tx.clone());
+        let _ = runtime::spawn(async move {
+            q.wait_cleaned(id).await;
+            let _ = tx.unbounded_send(Msg::Cleaned(id));
+        });
     }
 
     // ------------------------------------------------------------ queue events
 
     fn on_queue_event(&mut self, ev: QueueEvent, cx: &mut Context<Self>) {
         match &ev {
-            QueueEvent::Conflict { id, request, .. } => {
+            QueueEvent::Conflict {
+                id,
+                attempt,
+                request,
+            } => {
                 let batch = self.batch_of.get(id).copied();
-                if let Some(d) = batch.and_then(|b| self.batch_answers.get(&b).copied()) {
+                if let Some(d) = batch.and_then(|b| self.answers.get(b, *attempt)) {
                     request.answer(d);
                 } else {
                     self.conflicts.push(Pending {
                         transfer: *id,
+                        attempt: *attempt,
                         request_id: request.request_id,
                         request: request.clone(),
                     });
@@ -1459,6 +1814,33 @@ impl FilesView {
             _ => {}
         }
         let applied = self.board.apply(&ev);
+        // An attempt that ended takes the answers given in it along; a batch with nothing left
+        // running takes all of them.
+        let ended = match &ev {
+            QueueEvent::State { id, state, attempt }
+                if !matches!(state, TransferState::Queued | TransferState::Running) =>
+            {
+                Some((*id, *attempt))
+            }
+            QueueEvent::Retrying { id, attempt, .. } => Some((*id, *attempt)),
+            _ => None,
+        };
+        if let Some((id, attempt)) = ended
+            && let Some(b) = self.batch_of.get(&id).copied()
+        {
+            self.answers.end_attempt(b, attempt);
+            if !self.board.batch_live(b) {
+                self.answers.end_batch(b);
+            }
+        }
+        if let QueueEvent::State {
+            id,
+            state: TransferState::Cancelled,
+            ..
+        } = &ev
+        {
+            self.ask_cleaned(*id);
+        }
         // A finished transfer's report (failed files, links skipped, names changed).
         if let QueueEvent::State { id, state, .. } = &ev
             && state.is_terminal()
@@ -1468,7 +1850,7 @@ impl FilesView {
         }
         if let QueueEvent::State {
             id,
-            state: nekoterm_core::ssh::sftp::TransferState::Completed,
+            state: TransferState::Completed,
             ..
         } = &ev
             && self
@@ -1481,7 +1863,7 @@ impl FilesView {
         }
         if let QueueEvent::State {
             id,
-            state: nekoterm_core::ssh::sftp::TransferState::Completed,
+            state: TransferState::Completed,
             ..
         } = &ev
             && let Some(r) = self.board.row(*id)
@@ -1535,7 +1917,12 @@ impl FilesView {
         };
         let more = self.conflicts.len().saturating_sub(1);
         let conflict = p.request.conflict.clone();
-        let dialog = cx.new(|cx| ConflictDialog::new(conflict, more, cx));
+        let of = self
+            .board
+            .row(p.transfer)
+            .map(|r| format!("{} {}", r.direction.arrow(), r.name))
+            .unwrap_or_default();
+        let dialog = cx.new(|cx| ConflictDialog::new(conflict, of, more, cx));
         let sub = cx.subscribe(&dialog, |this, _d, choice: &ConflictChoice, cx| {
             this.conflict_chosen(*choice, cx)
         });
@@ -1588,12 +1975,14 @@ impl FilesView {
                 && choice.action != nekoterm_core::ssh::sftp::ConflictAction::Cancel
                 && let Some(b) = self.batch_of.get(&p.transfer).copied()
             {
-                self.batch_answers.insert(b, decision);
-                // Questions of the same batch already waiting get the same answer.
+                // Kept for this attempt only: see `BatchAnswers`.
+                let attempt = p.attempt;
+                self.answers.remember(b, attempt, decision);
+                // Questions of the same batch and attempt already waiting get the same answer.
                 let batch_of = &self.batch_of;
-                let same = self
-                    .conflicts
-                    .take_matching(|q| batch_of.get(&q.transfer).copied() == Some(b));
+                let same = self.conflicts.take_matching(|q| {
+                    q.attempt == attempt && batch_of.get(&q.transfer).copied() == Some(b)
+                });
                 for q in same {
                     q.request.answer(decision);
                 }
@@ -1757,6 +2146,9 @@ impl FilesView {
                     row = row.border_1().border_color(hsla(p.focus_ring));
                 }
                 let focus = self.focus.clone();
+                // The entry that is drawn here, not its place in the list: a re-sort between the
+                // draw and the click must not turn the click into another entry's.
+                let entry = e.raw.clone();
                 Some(
                     row.on_click(move |ev: &ClickEvent, window, cx| {
                         window.focus(&focus);
@@ -1769,7 +2161,7 @@ impl FilesView {
                             Mods::None
                         };
                         let count = ev.click_count();
-                        me.update(cx, |v, cx| v.row_clicked(ix, mods, count, cx));
+                        me.update(cx, |v, cx| v.row_clicked(&entry, mods, count, cx));
                     })
                     .into_any_element(),
                 )
@@ -1838,8 +2230,9 @@ impl FilesView {
                 if l.hidden_count() > 0 {
                     s.push_str(&format!(" ({} hidden)", l.hidden_count()));
                 }
-                if self.sel.count() > 0 {
-                    s.push_str(&format!(", {} selected", self.sel.count()));
+                let picked = self.sel.visible_count(l);
+                if picked > 0 {
+                    s.push_str(&format!(", {picked} selected"));
                 }
                 s
             }
@@ -2052,10 +2445,7 @@ impl FilesView {
                 cx.listener(move |this, _e: &ClickEvent, _w, cx| this.dismiss(id, cx)),
             ));
         }
-        let mut state = r.state.word().to_string();
-        if r.cleaning {
-            state.push_str(" (removing partial files)");
-        }
+        let state = r.state_text(self.link == Link::Up);
         let top = div()
             .flex()
             .flex_row()
@@ -2139,6 +2529,14 @@ impl FilesView {
                     .child(detail),
             );
         }
+        if let Some(l) = &r.leftover {
+            col = col.child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(hsla(p.warn))
+                    .child(l.clone()),
+            );
+        }
         if let Some(e) = &r.error {
             col = col.child(
                 div()
@@ -2174,9 +2572,9 @@ fn plural(n: u64) -> &'static str {
 
 fn expand_home(t: &str) -> PathBuf {
     if (t == "~" || t.starts_with("~/"))
-        && let Ok(h) = std::env::var("HOME")
+        && let Some(h) = nekoterm_core::platform::home_dir()
     {
-        return PathBuf::from(h).join(t.trim_start_matches('~').trim_start_matches('/'));
+        return h.join(t.trim_start_matches('~').trim_start_matches('/'));
     }
     PathBuf::from(t)
 }
@@ -2247,8 +2645,9 @@ impl Render for FilesView {
         }
         self.path_field.update(cx, |f, _| f.set_palette(p));
         let focused = self.focus.is_focused(window);
-        let has_sel = self.sel.count() > 0;
-        let one_sel = self.sel.count() == 1;
+        let picked = self.sel.visible_count(&self.listing);
+        let has_sel = picked > 0;
+        let one_sel = picked == 1;
         let connected = self.link == Link::Up;
         let rows = self.listing.len();
         let layout = Layout::for_width(self.width.get());
@@ -2518,9 +2917,16 @@ impl Drop for FilesView {
     fn drop(&mut self) {
         // The pane is gone. Transfers that are still running are cancelled and the engine removes
         // their partial files on its own, with a bound; nothing waits here.
+        self.slot.close();
+        let failed = self.board.to_sweep();
         if !self.shutting_down
-            && (self.board.unfinished() > 0 || self.board.rows.iter().any(|r| r.cleaning))
+            && (self.board.unfinished() > 0
+                || !failed.is_empty()
+                || self.board.rows.iter().any(|r| r.cleaning))
         {
+            for id in failed {
+                let _ = self.queue.requeue(id);
+            }
             let q = self.queue.clone();
             let _ = runtime::spawn(async move {
                 let _ = q.shutdown(Duration::from_secs(10)).await;
@@ -2537,11 +2943,9 @@ mod tests {
 
     #[test]
     fn typed_paths_expand_the_home_folder() {
-        // SAFETY of the test: only reads the environment.
-        let home = std::env::var("HOME").unwrap_or_default();
-        if !home.is_empty() {
-            assert_eq!(expand_home("~/x"), PathBuf::from(&home).join("x"));
-            assert_eq!(expand_home("~"), PathBuf::from(&home));
+        if let Some(home) = nekoterm_core::platform::home_dir() {
+            assert_eq!(expand_home("~/x"), home.join("x"));
+            assert_eq!(expand_home("~"), home);
         }
         assert_eq!(expand_home("/tmp/a"), PathBuf::from("/tmp/a"));
         assert_eq!(expand_home("rel/a"), PathBuf::from("rel/a"));
@@ -2549,7 +2953,19 @@ mod tests {
 
     #[test]
     fn the_slot_hands_out_nothing_without_a_session() {
-        let s = Slot(Mutex::new(None));
+        let s = Slot::new();
         assert!(s.get().is_none());
+    }
+
+    /// While the pane has no session a transfer that asks for one waits: failing would use up one
+    /// automatic retry every few seconds. A closing pane does not wait.
+    #[tokio::test]
+    async fn the_provider_waits_for_a_session_and_gives_up_only_when_the_pane_closes() {
+        use futures::FutureExt;
+        let slot = Arc::new(Slot::new());
+        let p = SlotProvider(slot.clone());
+        assert!(p.client().now_or_never().is_none(), "pending, not an error");
+        slot.close();
+        assert!(p.client().await.is_err());
     }
 }
