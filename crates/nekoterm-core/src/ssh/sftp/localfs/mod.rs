@@ -82,7 +82,8 @@ pub(crate) enum Publish {
     /// Our file is at the final name, but the file it displaced (somebody else's) could not be given
     /// back. It was renamed (no-replace) to the name inside: a name that is not one of our temporary
     /// names and says what it is. `None`: even that failed and the file sits at our temporary name,
-    /// which is not ours and must never be deleted.
+    /// which is not ours and must never be deleted. Only the Unix exchange publish produces it.
+    #[cfg_attr(not(unix), allow(dead_code))]
     NotRestored(Option<std::ffi::OsString>),
 }
 
