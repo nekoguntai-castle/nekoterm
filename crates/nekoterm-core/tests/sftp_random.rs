@@ -490,7 +490,7 @@ fn probe_leftover(leaf: &str, content: &[u8], lost: bool) -> bool {
 /// Did an injected write fault hit this temporary file (a path relative to the chain's destination)?
 fn faulted(world: &World, st: &Static, rel: &str) -> bool {
     let full = format!("{}{rel}", st.prefix());
-    world.faults.lock().unwrap().iter().any(|p| *p == full)
+    world.faults.lock().unwrap().contains(&full)
 }
 
 /// The final name a temporary name (`dir/.NAME.<16 hex>[-N].nekopart`) was made for.
