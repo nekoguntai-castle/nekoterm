@@ -311,7 +311,7 @@ pub enum State {
 
 pub enum SshEvent {
     TitleChanged,
-    /// Clean exit: close the tab.
+    /// Clean exit: close the pane (and its tab when it was the last).
     Close,
     /// Login succeeded (for last-used, use count and history).
     Established,
@@ -1306,14 +1306,14 @@ impl SshView {
         let (msg, color) = match &self.state {
             State::Ended(end) => (
                 format!(
-                    "Disconnected: {}. Press Enter to reconnect, Ctrl+Shift+W to close the tab.",
+                    "Disconnected: {}. Press Enter to reconnect, Ctrl+Shift+X to close this pane.",
                     end.describe()
                 ),
                 t.ansi[11],
             ),
             State::Failed(why) => (
                 format!(
-                    "Connection failed: {why}. Press Enter to retry, Ctrl+Shift+W to close the tab."
+                    "Connection failed: {why}. Press Enter to retry, Ctrl+Shift+X to close this pane."
                 ),
                 t.ansi[9],
             ),

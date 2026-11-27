@@ -44,6 +44,7 @@ impl Render for DragGhost {
 /// coordinates; `on_end` fires on release. With a focus handle it is a tab stop and the arrow keys
 /// along the axis call `on_nudge(-16 / +16)`. The caller may position it (`.absolute()`) and size
 /// its length.
+#[allow(clippy::too_many_arguments)]
 pub fn splitter_handle(
     id: impl Into<ElementId>,
     axis: Axis,
