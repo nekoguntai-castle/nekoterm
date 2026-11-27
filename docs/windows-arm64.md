@@ -467,6 +467,8 @@ build, Git Bash `-i` unless noted, 60 Hz display.
 | Keystroke write → paint start | 19.2-19.5 ms | same |
 
 The selftest now records these timestamps itself (write time, end of the parser's batch, start of the next paint) instead of timing a 1 ms polling loop, which on Windows fires far less often and used to add about 15 ms per step (it reported 17.9-20.4 ms to parsed and 31-35 ms to paint). Two runs after the change: 9.2 and 17.4 ms to parsed, 19.8 and 21.9 ms to paint start (medians, n=12; the spread is the shell's own echo timing).
+On `main` after split panes (2026-11-27, `smoke.ps1 -RunSelftest`, one run): 2.8 ms to parsed, 16.1 ms median and 18.4 ms max to paint start (n=12), parser done to next frame 7.1 ms; first frame 348.5 ms median over 3 launches.
+Measure only on an unlocked, visible desktop: with the session locked (the lock screen up, `LogonUI` running) DWM throttles presentation and keystroke to paint reads 490-760 ms on every build back to the timestamp change, which is not a NekoTerm regression.
 Of the real 19 ms, most is gpui's frame scheduling: on Windows a repaint waits for the next vblank
 (the VSyncProvider thread calls `DwmFlush`, then invalidates the window), and scan-out can take up to one more vblank
 after paint start (not measured). `pty/coalesce.rs` adds no delay to a single echo (the first read after idle flushes at
