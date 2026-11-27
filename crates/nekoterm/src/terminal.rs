@@ -78,6 +78,15 @@ pub struct Shared {
     pub lock_wait_ns: AtomicU64,
     /// When the parser last finished a batch (`stats::now_ns` time).
     pub last_parse_ns: AtomicU64,
+    /// Connection state of a telnet / serial session (link, negotiated options, login progress).
+    pub stream: Mutex<crate::streams::status::StreamStatus>,
+    /// `stream` changed since the UI last looked.
+    pub stream_dirty: AtomicBool,
+    /// The session log of this tab, when logging. Output is handed to it from the parser thread
+    /// (it never blocks: a full queue drops and counts).
+    pub log: Mutex<Option<nekoterm_core::log::SessionLog>>,
+    /// `log` holds a log (a cheap check for the parser thread, so a tab that does not log pays one atomic load).
+    pub logging: AtomicBool,
     cols: AtomicU16,
     rows: AtomicU16,
 }
@@ -98,6 +107,10 @@ impl Shared {
             parse_ns: AtomicU64::new(0),
             lock_wait_ns: AtomicU64::new(0),
             last_parse_ns: AtomicU64::new(0),
+            stream: Mutex::new(Default::default()),
+            stream_dirty: AtomicBool::new(false),
+            log: Mutex::new(None),
+            logging: AtomicBool::new(false),
             cols: AtomicU16::new(cols),
             rows: AtomicU16::new(rows),
         }
@@ -234,20 +247,27 @@ impl Terminal {
         rows: u16,
         theme: Arc<Theme>,
     ) -> Result<(Terminal, UnboundedReceiver<()>), String> {
-        Terminal::start_with(connected, cols, rows, theme, EmuOptions::default())
+        Terminal::start_logged(connected, cols, rows, theme, EmuOptions::default(), None)
     }
 
-    /// As [`Terminal::start`] with explicit scrollback and default cursor shape.
-    pub fn start_with(
+    /// Start the emulator on a connected session with scrollback and cursor shape from `opts`, and a
+    /// session log that is attached before the first byte is read (so the log holds everything the
+    /// tab shows).
+    pub fn start_logged(
         connected: Connected,
         cols: u16,
         rows: u16,
         theme: Arc<Theme>,
         opts: EmuOptions,
+        log: Option<nekoterm_core::log::SessionLog>,
     ) -> Result<(Terminal, UnboundedReceiver<()>), String> {
         let theme = Arc::new(Mutex::new(theme));
         let (wake, wake_rx) = unbounded();
         let shared = Arc::new(Shared::new(cols, rows, wake));
+        if let Some(l) = log {
+            *lock(&shared.log) = Some(l);
+            shared.logging.store(true, Ordering::SeqCst);
+        }
         let listener = Listener {
             session: connected.session.clone(),
             shared: shared.clone(),
@@ -278,6 +298,18 @@ impl Terminal {
             },
             wake_rx,
         ))
+    }
+
+    /// What the user typed (keys, committed text, paste): written to the session, and to the session
+    /// log when it logs typed input (off unless the user asked, see `LogConfig::log_input`). Replies
+    /// the emulator generates itself and mouse reports go through `session.write` and are not "typed".
+    pub fn type_input(&self, data: &[u8]) {
+        if self.shared.logging.load(Ordering::Relaxed)
+            && let Some(l) = lock(&self.shared.log).as_ref()
+        {
+            l.input(data);
+        }
+        self.session.write(data);
     }
 
     /// Swap the palette used for OSC colour queries.
@@ -331,23 +363,27 @@ fn parse_loop(
     let mut processor: Processor = Processor::new();
     let mut batch: Vec<Bytes> = Vec::new();
     let mut end: Option<SessionEnd> = None;
+    let mut dropped_told = false;
     while end.is_none() {
-        match events.recv() {
-            Some(SessionEvent::Output(b)) => batch.push(b),
+        let first = events.recv();
+        match first {
             Some(SessionEvent::End(e)) => end = Some(e),
             None => break,
+            Some(ev) => {
+                take_event(ev, &mut batch, &shared);
+            }
         }
         // Whatever else is already waiting goes into the same lock acquisition.
         let mut total: usize = batch.iter().map(Bytes::len).sum();
         while end.is_none() && total < BATCH_BYTES {
             match events.try_recv() {
-                Some(SessionEvent::Output(b)) => {
-                    total += b.len();
-                    batch.push(b);
-                }
                 Some(SessionEvent::End(e)) => end = Some(e),
+                Some(ev) => total += take_event(ev, &mut batch, &shared),
                 None => break,
             }
+        }
+        if shared.logging.load(Ordering::Relaxed) && !dropped_told {
+            dropped_told = tell_dropped_log_data(&shared, &mut batch);
         }
         if !batch.is_empty() {
             parse_batch(&mut processor, &term, &shared, &batch);
@@ -362,6 +398,59 @@ fn parse_loop(
     *lock(&shared.end) = Some(end.unwrap_or(SessionEnd::ClosedByRemote));
     shared.exited.store(true, Ordering::SeqCst);
     listener.mark_dirty();
+}
+
+/// One event off the session: output is logged (when this tab logs) and parsed; echo and NekoTerm's own
+/// notices are parsed but never logged as output; a state change updates the tab's status.
+fn take_event(ev: SessionEvent, batch: &mut Vec<Bytes>, shared: &Shared) -> usize {
+    match ev {
+        SessionEvent::Output(b) => {
+            if shared.logging.load(Ordering::Relaxed)
+                && let Some(l) = lock(&shared.log).as_ref()
+            {
+                l.output(&b);
+            }
+            let n = b.len();
+            batch.push(b);
+            n
+        }
+        SessionEvent::Echo(b) => {
+            let n = b.len();
+            batch.push(b);
+            n
+        }
+        SessionEvent::Notice(t) => {
+            if t.is_empty() {
+                return 0;
+            }
+            let b = crate::streams::status::notice_bytes(&t);
+            let n = b.len();
+            batch.push(b);
+            n
+        }
+        SessionEvent::State(sc) => {
+            lock(&shared.stream).apply(&sc);
+            shared.stream_dirty.store(true, Ordering::SeqCst);
+            shared.notify.mark();
+            0
+        }
+        SessionEvent::End(_) => 0,
+    }
+}
+
+/// The log writer fell behind and dropped output: say so once, in the tab, as NekoTerm's own line.
+fn tell_dropped_log_data(shared: &Shared, batch: &mut Vec<Bytes>) -> bool {
+    let dropped = lock(&shared.log)
+        .as_ref()
+        .map(|l| l.stats().dropped_bytes)
+        .unwrap_or(0);
+    if dropped == 0 {
+        return false;
+    }
+    batch.push(crate::streams::status::notice_bytes(
+        "The session log cannot keep up (slow disk?): some output was not written to it.",
+    ));
+    true
 }
 
 /// Parse `batch` under the terminal lock, releasing it whenever it has been

@@ -62,7 +62,7 @@ Shortcuts:
 | key | action |
 | --- | --- |
 | Ctrl+Shift+T / Ctrl+Shift+W | new local tab / close tab |
-| Ctrl+Shift+N | SSH quick connect (`[user@]host[:port]` or config alias) |
+| Ctrl+Shift+N | quick connect: SSH (`[user@]host[:port]` or config alias), `telnet://host[:port]`, `serial:<port>[?baud=9600]` |
 | Ctrl+Tab / Ctrl+Shift+Tab | next / previous tab |
 | Ctrl+Shift+C / Ctrl+Shift+V (also Shift+Insert) | copy selection / paste (bracketed when the app asked for it) |
 | Shift+PageUp / Shift+PageDown, mouse wheel | scroll back 10,000 lines |
@@ -107,6 +107,39 @@ the tab with its output and a line such as `[process exited with status 127]` or
 shell again in that tab, Ctrl+Shift+W closes it. The font is the first installed of JetBrains Mono, DejaVu Sans Mono, Menlo,
 Consolas, Liberation Mono, Noto Sans Mono, Cascadia Mono, Courier New; CJK glyphs fall back to whatever CJK font is installed. Colours live in `crates/nekoterm/src/theme.rs`.
 
+### Telnet, serial and session logging
+
+```
+nekoterm telnet <host[:port]>
+nekoterm serial <port> [baud]
+```
+
+and bookmarks of the kinds **Telnet** and **Serial** (editor: kind selector; the serial port field is a combo with the detected
+ports and a Refresh button, their descriptions are cleaned of control characters). All session kinds (local shell, SSH shell, telnet,
+serial) drive the terminal through one interface (`nekoterm_core::stream`: `ByteSession` in, `SessionEvent` out, see
+`crates/nekoterm/src/streams/adapter.rs`); SSH set-up, prompts and the secrets rules are unchanged, only the established shell is adopted.
+
+* **Telnet tab**: a status bar above the terminal (connecting, connected, disconnected, login automation progress) and a "Details"
+  popover with the negotiated options (echo, binary, NAWS, terminal type, ...). Optional automatic login: the bookmark holds the user
+  name, the password is a saved secret bound to host, port, user name and protocol (a retargeted bookmark never sends it elsewhere), read
+  with the lease rules of the vault (a lock wipes it; the login is then cancelled, not fed a stale password; a reconnect loads it
+  afresh and asks for the unlock). By default the password is only sent after the server took over echo.
+* **Serial tab**: the bar shows the link, DTR and RTS toggles, BREAK, and a baud menu. A device that goes away gives NekoTerm's own
+  notice lines in the terminal (yellow "NekoTerm" label, never logged as output); with "reconnect" the tab waits for the device and
+  attaches the same USB device again (a different one that took the name is refused). Local echo is drawn but never logged as output.
+* **Notices and the end**: lines from NekoTerm itself are drawn with the label and in their own colour, and begin with a cancel
+  character so a half-written escape sequence from the remote side cannot swallow them. When a session ends the tab keeps its scrollback
+  and says why; Enter reconnects (telnet and serial).
+* **Session logging** (Settings, Logging; per bookmark in the editor; palette commands "Start / stop logging this tab" and "Open the
+  log folder"): off, text (escape sequences removed, valid UTF-8, no control characters, optional time stamps) or raw; a file name pattern
+  with `{date} {time} {host} {title} {kind}`; rotation by size with a number of files kept. Files are private (0600) in a private folder
+  (default: `logs` in the NekoTerm data folder). Typed input is **not** logged unless asked for, because it includes passwords typed at
+  prompts that do not echo; the settings say so. A tab that logs shows "REC" on its tab and in its bar. Writing never blocks the UI: a
+  writer thread drops and counts when it falls behind, and the tab says so once. Log settings are machine-local: never exported or imported
+  (a bookmark may switch logging on, but cannot choose where files go).
+* `scripts/e2e-telnet.sh`, `scripts/e2e-serial.sh` (a pseudo-terminal pair stands in for the device) and `scripts/e2e-logging.sh` drive
+  these tabs headlessly. Real serial hardware, DTR/RTS/BREAK on a wire and real USB unplugging are not verified.
+
 ### Application shell
 
 * **One instance per profile.** A profile is the data folder. The first NekoTerm takes an exclusive lock on `nekoterm.lock` in it
@@ -128,7 +161,7 @@ Consolas, Liberation Mono, Noto Sans Mono, Cascadia Mono, Courier New; CJK glyph
   one proxy (SOCKS5, HTTP or a command), keepalive, forwards, start directory, startup input, env, per-bookmark theme/font),
   inline validation, a "test connection" button that connects without opening a tab (it uses no saved password when the form
   points somewhere other than the stored bookmark), and unsaved-changes confirmation. Bookmarks of a type this version does not
-  know (for example telnet or RDP ones from another build) are kept untouched and listed read-only as "not supported by this
+  know (for example RDP ones from another build) are kept untouched and listed read-only as "not supported by this
   version".
 * **ssh_config for bookmarks.** A bookmark's host is looked up in `~/.ssh/config` (`NEKOTERM_SSH_CONFIG`) the way quick connect looks
   up a typed host, by the same function (`SshConfig::resolve`, through `connect::mapping::resolve_alias`): a bookmark whose host is
@@ -297,5 +330,6 @@ Partial / missing:
 - the SSH agent forwarding, X11, compression and explicit cipher lists of a bookmark are stored but not applied by the SSH core yet (the tab says so)
 - double, dotted and dashed underlines are drawn as a single underline
 - no font size change, no preferences, no theme file loading yet (the `Theme` struct is the single place to add it)
-- SSH: no SFTP, X11 or agent forwarding, zmodem, bookmarks or saved passwords yet; no GUI for port forwards (the core API has them); no telnet or serial sessions (the `Session` / `EventSource` traits in `crates/nekoterm/src/session.rs` are the seam)
+- SSH: no SFTP, X11 or agent forwarding, zmodem, bookmarks or saved passwords yet; no GUI for port forwards (the core API has them)
+- telnet and serial: no connect-timeout or keepalive setting in the editor (the engine has them), no zmodem; serial never ran on real hardware
 - macOS and Windows are untested; Windows has a ConPTY backend, shell discovery, an embedded manifest and Windows paths that compile but never ran (`docs/windows-arm64.md`)

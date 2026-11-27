@@ -22,6 +22,7 @@ use crate::palette_view::CommandPalette;
 use crate::quick_connect::{QuickConnect, QuickEvent};
 use crate::sidebar::Sidebar;
 use crate::ssh_view::{OfferResult, SshArgs, SshEvent, SshStart, SshView};
+use crate::streams::{StreamEvent, StreamPlan, StreamView, logging::LogMeta};
 use crate::theme::Theme;
 use crate::ui::focus::{
     ActiveContainer, FocusState, Intent, KeyboardGate, Layer, Place, needs_move,
@@ -50,6 +51,8 @@ const MIN_SIDEBAR_WIDTH: f32 = 180.0;
 enum Pane {
     Local(Entity<TerminalView>),
     Ssh(Entity<SshView>),
+    /// A telnet or serial tab.
+    Stream(Entity<StreamView>),
 }
 
 impl Pane {
@@ -57,18 +60,21 @@ impl Pane {
         match self {
             Pane::Local(v) => v.read(cx).title.clone(),
             Pane::Ssh(v) => v.read(cx).title(cx),
+            Pane::Stream(v) => v.read(cx).title(cx),
         }
     }
     fn focus_handle(&self, cx: &gpui::App) -> FocusHandle {
         match self {
             Pane::Local(v) => v.focus_handle(cx),
             Pane::Ssh(v) => v.focus_handle(cx),
+            Pane::Stream(v) => v.focus_handle(cx),
         }
     }
     fn element(&self) -> gpui::AnyElement {
         match self {
             Pane::Local(v) => v.clone().into_any_element(),
             Pane::Ssh(v) => v.clone().into_any_element(),
+            Pane::Stream(v) => v.clone().into_any_element(),
         }
     }
     /// Every focus handle this pane can hold (terminal, prompt fields, the connecting screen).
@@ -76,6 +82,7 @@ impl Pane {
         match self {
             Pane::Local(v) => vec![v.focus_handle(cx)],
             Pane::Ssh(v) => v.read(cx).handles(cx),
+            Pane::Stream(v) => v.read(cx).handles(cx),
         }
     }
     fn has_prompt(&self, cx: &gpui::App) -> bool {
@@ -88,6 +95,18 @@ impl Pane {
                 .read(cx)
                 .terminal_view()
                 .is_some_and(|t| t.read(cx).is_running()),
+            Pane::Stream(v) => v
+                .read(cx)
+                .terminal_view()
+                .is_some_and(|t| t.read(cx).is_running()),
+        }
+    }
+    /// The terminal inside, once there is one.
+    fn terminal(&self, cx: &gpui::App) -> Option<Entity<TerminalView>> {
+        match self {
+            Pane::Local(v) => Some(v.clone()),
+            Pane::Ssh(v) => v.read(cx).terminal_view(),
+            Pane::Stream(v) => v.read(cx).terminal_view(),
         }
     }
 }
@@ -98,12 +117,16 @@ struct Tab {
     title: String,
     bookmark_id: Option<String>,
     overrides: TerminalOverrides,
+    /// Where this tab's session logging settings come from (`streams::logging`).
+    log: LogMeta,
     _sub: Subscription,
 }
 
 /// What to open when the window starts.
 pub enum Initial {
     Ssh(SshArgs),
+    /// A telnet or serial tab (`nekoterm telnet ...`, `nekoterm serial ...`).
+    Stream(Box<StreamPlan>),
 }
 
 /// Why the store could not be opened.
@@ -251,6 +274,8 @@ pub struct Root {
     quick: Option<(Entity<QuickConnect>, Vec<Subscription>)>,
     toasts: Entity<ToastHost>,
     pending: PendingQueue,
+    /// Logging context for the tab being created (taken by `push_tab`).
+    next_log: LogMeta,
     /// The modal id of the Unlock dialog opened for `pending` (one at a time).
     unlock_modal: Option<u64>,
     /// The same dialog, typed, so the queue can tell it what is waiting.
@@ -403,6 +428,7 @@ impl Root {
             quick: None,
             toasts,
             pending: PendingQueue::default(),
+            next_log: LogMeta::default(),
             unlock_modal: None,
             unlock_dialog: None,
             temporary: false,
@@ -446,6 +472,7 @@ impl Root {
     ) {
         for i in initial {
             match i {
+                Initial::Stream(plan) => self.open_stream(*plan, window, cx),
                 Initial::Ssh(args) => match SshStart::from_args(&args) {
                     Ok(start) => self.open_ssh(
                         start,
@@ -476,11 +503,27 @@ impl Root {
         cx: &mut Context<Self>,
     ) {
         window.activate_window();
-        let initial = req
+        let mut initial: Vec<Initial> = req
             .ssh
             .into_iter()
             .map(|s| Initial::Ssh(s.into()))
             .collect();
+        // Telnet and serial requests travel as their quick-connect text and are parsed (and
+        // validated) here, like anything typed into the quick-connect box.
+        for text in req.stream {
+            match crate::streams::quick::parse(&text) {
+                Some(Ok(plan)) => initial.push(Initial::Stream(Box::new(plan))),
+                Some(Err(e)) => {
+                    eprintln!("nekoterm: {e}");
+                    self.open_quick_connect(Some((text, e)), window, cx);
+                }
+                None => {
+                    let e = "not a telnet or serial address".to_string();
+                    eprintln!("nekoterm: {e}");
+                    self.open_quick_connect(Some((text, e)), window, cx);
+                }
+            }
+        }
         self.open_requests(initial, window, cx);
         self.sync_focus(window, cx);
         cx.notify();
@@ -701,7 +744,8 @@ impl Root {
 
     fn tab_look(&mut self, i: usize) -> (TermSettings, Arc<Theme>) {
         let ov = self.tabs[i].overrides.clone();
-        let s = appearance::term_settings(&self.settings, &ov, &self.fonts);
+        let mut s = appearance::term_settings(&self.settings, &ov, &self.fonts);
+        s.log = self.tabs[i].log.spec(&self.settings.session_log);
         let id = appearance::theme_id_for(
             &self.settings.theme_id,
             ov.theme_id.as_deref(),
@@ -718,6 +762,7 @@ impl Root {
             match &self.tabs[i].pane {
                 Pane::Local(v) => v.update(cx, |v, cx| v.apply(&s, t, window, cx)),
                 Pane::Ssh(v) => v.update(cx, |v, cx| v.apply(&s, t, window, cx)),
+                Pane::Stream(v) => v.update(cx, |v, cx| v.apply(&s, t, window, cx)),
             }
         }
     }
@@ -737,6 +782,7 @@ impl Root {
         match &self.tabs.get(self.active)?.pane {
             Pane::Local(v) => Some(v.clone()),
             Pane::Ssh(v) => v.read(cx).terminal_view(),
+            Pane::Stream(v) => v.read(cx).terminal_view(),
         }
     }
 
@@ -765,12 +811,14 @@ impl Root {
     ) -> u64 {
         let id = self.next_id;
         self.next_id += 1;
+        let log = std::mem::take(&mut self.next_log);
         self.tabs.push(Tab {
             id,
             pane,
             title,
             bookmark_id,
             overrides,
+            log,
             _sub: sub,
         });
         self.select(self.tabs.len() - 1, window, cx);
@@ -794,7 +842,15 @@ impl Root {
             .as_ref()
             .map(|(_, t)| t.clone())
             .unwrap_or_else(shell_name);
-        let settings = appearance::term_settings(&self.settings, &ov, &self.fonts);
+        let meta = LogMeta {
+            overrides: self.next_log.overrides.take(),
+            host: "local".into(),
+            kind: "local",
+            title: title.clone(),
+        };
+        let mut settings = appearance::term_settings(&self.settings, &ov, &self.fonts);
+        settings.log = meta.spec(&self.settings.session_log);
+        self.next_log = meta;
         let tid =
             appearance::theme_id_for(&self.settings.theme_id, ov.theme_id.as_deref(), None, true)
                 .to_string();
@@ -834,7 +890,15 @@ impl Root {
         cx: &mut Context<Self>,
     ) {
         let id = self.next_id;
-        let settings = appearance::term_settings(&self.settings, &ov, &self.fonts);
+        let meta = LogMeta {
+            overrides: self.next_log.overrides.take(),
+            host: start.opts.target.host.clone(),
+            kind: "ssh",
+            title: start.label.clone(),
+        };
+        let mut settings = appearance::term_settings(&self.settings, &ov, &self.fonts);
+        settings.log = meta.spec(&self.settings.session_log);
+        self.next_log = meta;
         let tid =
             appearance::theme_id_for(&self.settings.theme_id, ov.theme_id.as_deref(), None, true)
                 .to_string();
@@ -889,6 +953,108 @@ impl Root {
             }
         });
         self.push_tab(Pane::Ssh(view), label, bookmark_id, ov, sub, window, cx);
+    }
+
+    /// A telnet or serial tab for `plan` (a bookmark, or quick-connect text).
+    fn open_stream(&mut self, plan: StreamPlan, window: &mut Window, cx: &mut Context<Self>) {
+        let id = self.next_id;
+        let ov = plan.terminal.clone();
+        let meta = LogMeta {
+            overrides: plan.log.clone(),
+            host: plan.host(),
+            kind: plan.kind.label(),
+            title: plan.label.clone(),
+        };
+        let mut settings = appearance::term_settings(&self.settings, &ov, &self.fonts);
+        settings.log = meta.spec(&self.settings.session_log);
+        self.next_log = meta;
+        let tid =
+            appearance::theme_id_for(&self.settings.theme_id, ov.theme_id.as_deref(), None, true)
+                .to_string();
+        let theme = self.renderer_theme(&tid);
+        let (label, bookmark_id, target, kind) = (
+            plan.label.clone(),
+            plan.bookmark_id.clone(),
+            plan.target(),
+            plan.kind.label(),
+        );
+        let view = cx.new(|cx| StreamView::new(plan, settings, theme, window, cx));
+        let sub = cx.subscribe_in(&view, window, move |this, v, ev, window, cx| match ev {
+            StreamEvent::TitleChanged => this.refresh_titles(window, cx),
+            StreamEvent::Close => this.close_tab_by_id(id, window, cx),
+            StreamEvent::Established => {
+                if let Some(b) = v.read(cx).bookmark_id().map(str::to_string) {
+                    let (t, tgt) = (label.clone(), target.clone());
+                    app::with_store(
+                        cx,
+                        move |s| {
+                            let _ = s.store().touch_bookmark(&b);
+                            let _ = s.store().record_connection(Some(&b), &t, kind, &tgt);
+                        },
+                        |_, _, _| {},
+                    );
+                }
+            }
+            StreamEvent::Notice(n) => this.toast(ToastLevel::Warning, n.clone(), cx),
+            StreamEvent::WantsFocus => this.pane_wants_focus(id, window, cx),
+            StreamEvent::ReconnectRequested => this.connect_tab_again(id, window, cx),
+        });
+        let title = view.read(cx).title(cx);
+        self.push_tab(Pane::Stream(view), title, bookmark_id, ov, sub, window, cx);
+    }
+
+    /// Start or stop logging the active tab.
+    fn toggle_logging(&mut self, cx: &mut Context<Self>) {
+        let Some(t) = self.tabs.get(self.active) else {
+            return;
+        };
+        let Some(view) = t.pane.terminal(cx) else {
+            self.toast(
+                ToastLevel::Info,
+                "This tab has no running session to log yet.".into(),
+                cx,
+            );
+            return;
+        };
+        let (meta, global) = (t.log.clone(), self.settings.session_log.clone());
+        if view.read(cx).log_path().is_some() {
+            view.update(cx, |v, cx| {
+                v.stop_logging();
+                cx.notify();
+            });
+            self.toast(ToastLevel::Info, "Stopped logging this tab.".into(), cx);
+        } else {
+            let spec = meta.spec_forced(&global);
+            let r = view.update(cx, |v, cx| {
+                let r = v.start_logging(&spec);
+                cx.notify();
+                r
+            });
+            match r {
+                Ok(p) => self.toast(
+                    ToastLevel::Success,
+                    format!("Logging this tab to {}", p.display()),
+                    cx,
+                ),
+                Err(e) => self.toast(ToastLevel::Error, e, cx),
+            }
+        }
+        cx.notify();
+    }
+
+    fn open_log_folder(&mut self, cx: &mut Context<Self>) {
+        let dir = self
+            .tabs
+            .get(self.active)
+            .map(|t| t.log.directory(&self.settings.session_log))
+            .unwrap_or_else(crate::streams::logging::default_directory);
+        if let Err(e) = crate::streams::logging::open_folder(&dir) {
+            self.toast(
+                ToastLevel::Error,
+                format!("Could not open {}: {e}", dir.display()),
+                cx,
+            );
+        }
     }
 
     /// The user pressed "Save password" in a tab's notice bar. The tab keeps the offer until this
@@ -1000,7 +1166,7 @@ impl Root {
             .iter()
             .filter_map(|t| match &t.pane {
                 Pane::Ssh(v) => v.read(cx).offer_target().map(|(b, d)| (t.id, b, d)),
-                Pane::Local(_) => None,
+                Pane::Local(_) | Pane::Stream(_) => None,
             })
             .collect();
         if offers.is_empty() {
@@ -1051,6 +1217,16 @@ impl Root {
         let Some(t) = self.tabs.iter().find(|t| t.id == tab_id) else {
             return;
         };
+        if let Pane::Stream(v) = &t.pane {
+            match t.bookmark_id.clone() {
+                Some(b) => self.connect_bookmark(b, Dest::Tab(tab_id), window, cx),
+                None => {
+                    let v = v.clone();
+                    v.update(cx, |v, cx| v.restart_same(window, cx));
+                }
+            }
+            return;
+        }
         let Pane::Ssh(v) = &t.pane else { return };
         match t.bookmark_id.clone() {
             Some(b) => self.connect_bookmark(b, Dest::Tab(tab_id), window, cx),
@@ -1075,9 +1251,14 @@ impl Root {
         let content = self.content_size(window);
         cx.set_global(ContentArea(content));
         for t in &self.tabs {
+            if let Pane::Stream(v) = &t.pane {
+                v.update(cx, |v, cx| v.set_viewport(content, window, cx));
+                continue;
+            }
             let view = match &t.pane {
                 Pane::Local(v) => Some(v.clone()),
                 Pane::Ssh(v) => v.read(cx).terminal_view(),
+                Pane::Stream(_) => None,
             };
             if let Some(v) = view {
                 v.update(cx, |v, _| v.set_viewport(content, window));
@@ -1804,12 +1985,14 @@ impl Root {
             Action::ImportExport => self.open_dialog(DialogKind::ImportExport, window, cx),
             Action::Secrets => self.open_dialog(DialogKind::SecretsManager, window, cx),
             Action::LockVault => self.lock_vault(false, cx),
+            Action::ToggleLogging => self.toggle_logging(cx),
+            Action::OpenLogFolder => self.open_log_folder(cx),
             Action::Quit => self.request_quit(window, cx),
             Action::Reconnect => {
                 if let Some(t) = self
                     .tabs
                     .get(self.active)
-                    .filter(|t| matches!(t.pane, Pane::Ssh(_)))
+                    .filter(|t| matches!(t.pane, Pane::Ssh(_) | Pane::Stream(_)))
                 {
                     let id = t.id;
                     // Reconnecting a live session ends it: ask first, like closing the tab does.
@@ -1924,6 +2107,25 @@ impl Root {
             |this, q, ev: &QuickEvent, window, cx| match ev {
                 QuickEvent::Cancel => this.close_quick_connect(window, cx),
                 QuickEvent::Connect(text) => {
+                    // `telnet://host[:port]` and `serial:<port>[?baud=...]` are not SSH addresses.
+                    if let Some(r) = crate::streams::quick::parse(text) {
+                        match r {
+                            Ok(plan) => {
+                                let t = text.clone();
+                                app::with_store(
+                                    cx,
+                                    move |s| {
+                                        let _ = s.store().record_quick_connect(&t);
+                                    },
+                                    |_, _, _| {},
+                                );
+                                this.close_quick_connect(window, cx);
+                                this.open_stream(plan, window, cx);
+                            }
+                            Err(e) => q.update(cx, |q, cx| q.set_error(Some(e), cx)),
+                        }
+                        return;
+                    }
                     // A password in the address is refused before anything (history, title, log) sees it.
                     if text
                         .rsplit_once('@')
@@ -2066,6 +2268,9 @@ impl Root {
             } if saved.is_stale() => Prepared::NeedsUnlock {
                 bookmark_title: bookmark.title.clone(),
             },
+            Prepared::Stream(plan) if plan.is_stale() => Prepared::NeedsUnlock {
+                bookmark_title: plan.label.clone(),
+            },
             other => other,
         };
         match r {
@@ -2099,7 +2304,7 @@ impl Root {
                             .find(|t| t.id == id)
                             .and_then(|t| match &t.pane {
                                 Pane::Ssh(v) => Some(v.clone()),
-                                Pane::Local(_) => None,
+                                Pane::Local(_) | Pane::Stream(_) => None,
                             })
                     }
                     Dest::ActiveIfDead => match self.tabs.get(self.active) {
@@ -2125,10 +2330,51 @@ impl Root {
                     }
                     // A reconnect whose tab was closed while waiting for the unlock goes nowhere.
                     None if matches!(dest, Dest::Tab(_)) => {}
-                    None => self.open_ssh(start, saved, bookmark.terminal.clone(), window, cx),
+                    None => {
+                        self.next_log.overrides = bookmark.log.clone();
+                        self.open_ssh(start, saved, bookmark.terminal.clone(), window, cx)
+                    }
+                }
+            }
+            Prepared::Stream(plan) => {
+                let existing = match dest {
+                    Dest::Tab(id) => {
+                        self.tabs
+                            .iter()
+                            .find(|t| t.id == id)
+                            .and_then(|t| match &t.pane {
+                                Pane::Stream(v) => Some(v.clone()),
+                                _ => None,
+                            })
+                    }
+                    Dest::ActiveIfDead => match self.tabs.get(self.active) {
+                        Some(Tab {
+                            pane: Pane::Stream(v),
+                            bookmark_id: Some(b),
+                            ..
+                        }) if plan.bookmark_id.as_deref() == Some(b.as_str())
+                            && v.read(cx).is_ended() =>
+                        {
+                            Some(v.clone())
+                        }
+                        _ => None,
+                    },
+                    Dest::NewTab | Dest::SaveOffer(_) => None,
+                };
+                match existing {
+                    Some(v) => {
+                        if matches!(dest, Dest::ActiveIfDead) {
+                            self.intent = Some(Intent::ActivePane);
+                        }
+                        v.update(cx, |v, cx| v.restart(*plan, window, cx))
+                    }
+                    // A reconnect whose tab was closed while waiting for the unlock goes nowhere.
+                    None if matches!(dest, Dest::Tab(_)) => plan.release_password(),
+                    None => self.open_stream(*plan, window, cx),
                 }
             }
             Prepared::Local { bookmark } => {
+                self.next_log.overrides = bookmark.log.clone();
                 if let nekoterm_store::Session::Local(l) = &bookmark.session {
                     self.new_local_with(
                         Some((l.clone(), bookmark.title.clone())),
@@ -2310,7 +2556,10 @@ impl Render for Root {
                 id: t.id,
                 title: t.title.clone(),
                 modified: false,
-                kind_icon: None,
+                kind_icon: t
+                    .pane
+                    .terminal(cx)
+                    .and_then(|v| v.read(cx).log_path().is_some().then_some("\u{25cf} REC")),
                 attention: i != self.active && t.pane.has_prompt(cx),
             })
             .collect();

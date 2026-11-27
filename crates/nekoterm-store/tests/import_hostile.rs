@@ -538,15 +538,65 @@ fn unknown_sessions_survive_database_and_export_round_trips_verbatim() {
 #[test]
 fn legacy_session_types_import_as_unknown_not_as_errors() {
     let s = Store::open_in_memory().unwrap();
-    let doc = doc_of(
-        json!([{"id": "t", "title": "telnet box", "session": {"type": "telnet", "host": "t", "login_prompt": "login:"}}]),
-    );
+    let doc = doc_of(json!([
+        {"id": "t", "title": "rdp box", "session": {"type": "rdp", "host": "t", "domain": "corp"}},
+        {"id": "bad", "title": "odd telnet", "session": {"type": "telnet", "host": "t", "port": "x"}}
+    ]));
     let r = s.import_json(&doc, &ImportOptions::default()).unwrap();
-    assert_eq!(r.bookmarks.created, 1);
+    assert_eq!(r.bookmarks.created, 2);
     assert!(matches!(
         s.get_bookmark("t").unwrap().session,
         Session::Unknown(_)
     ));
+    assert!(
+        matches!(s.get_bookmark("bad").unwrap().session, Session::Unknown(_)),
+        "a record of another shape is kept verbatim"
+    );
+}
+
+#[test]
+fn telnet_and_serial_bookmarks_import_export_and_validate() {
+    let s = Store::open_in_memory().unwrap();
+    let doc = doc_of(json!([
+        {"id": "t", "title": "router", "session": {"type": "telnet", "host": "r", "port": 2323, "login": {"username": "admin", "password": "leaked"}}},
+        {"id": "s", "title": "console", "session": {"type": "serial", "port": "/dev/ttyUSB0", "baud": 9600, "parity": "even"}},
+        {"id": "x", "title": "bad", "session": {"type": "serial", "port": "p\u{1b}q"}}
+    ]));
+    let r = s.import_json(&doc, &ImportOptions::default()).unwrap();
+    assert_eq!(r.bookmarks.created, 2, "{r:?}");
+    assert!(matches!(
+        s.get_bookmark("t").unwrap().session,
+        Session::Telnet(_)
+    ));
+    assert!(matches!(
+        s.get_bookmark("s").unwrap().session,
+        Session::Serial(_)
+    ));
+    let out = s.export_json(&ExportOptions::default()).unwrap();
+    assert!(
+        !out.contains("leaked"),
+        "a credential-looking field is dropped"
+    );
+    assert!(out.contains("\"telnet\"") && out.contains("\"serial\"") && out.contains("9600"));
+    let kinds: Vec<_> = s
+        .list_summaries()
+        .unwrap()
+        .into_iter()
+        .map(|b| (b.id, b.kind, b.host, b.username))
+        .collect();
+    assert!(
+        kinds.contains(&("t".into(), "telnet".into(), "r".into(), "admin".into())),
+        "{kinds:?}"
+    );
+    assert!(
+        kinds.contains(&(
+            "s".into(),
+            "serial".into(),
+            "/dev/ttyUSB0".into(),
+            String::new()
+        )),
+        "{kinds:?}"
+    );
 }
 
 #[test]

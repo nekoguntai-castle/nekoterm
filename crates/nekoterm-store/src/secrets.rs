@@ -174,6 +174,8 @@ pub(crate) fn session_destination(s: &Session) -> (String, u16, String) {
             let (h, p, u) = resolve_destination(&x.host, x.port, &x.username);
             destination(&h, p, &u)
         }
+        // Telnet never goes through the ssh_config resolver.
+        Session::Telnet(x) => destination(&x.host, x.port, x.login_user()),
         other => destination(other.host(), 0, other.username()),
     }
 }
@@ -196,6 +198,7 @@ pub fn describe_session_destination(s: &Session) -> String {
             let (h, p, u) = resolve_destination(&x.host, x.port, &x.username);
             describe_destination(&h, p, &u)
         }
+        Session::Telnet(x) => describe_destination(&x.host, x.port, x.login_user()),
         other => {
             let u = other.username();
             if u.is_empty() {

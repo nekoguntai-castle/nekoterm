@@ -27,6 +27,8 @@ pub enum Action {
     LockVault,
     Themes,
     Reconnect,
+    ToggleLogging,
+    OpenLogFolder,
     /// Leave the application (asks first while sessions are running, like closing a tab does).
     Quit,
 }
@@ -167,6 +169,18 @@ pub const ACTIONS: &[ActionInfo] = &[
         action: Action::Reconnect,
         id: "reconnect",
         title: "Reconnect this tab",
+        defaults: &[],
+    },
+    ActionInfo {
+        action: Action::ToggleLogging,
+        id: "toggle_logging",
+        title: "Start / stop logging this tab",
+        defaults: &[],
+    },
+    ActionInfo {
+        action: Action::OpenLogFolder,
+        id: "open_log_folder",
+        title: "Open the log folder",
         defaults: &[],
     },
     ActionInfo {

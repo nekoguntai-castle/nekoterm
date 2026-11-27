@@ -48,6 +48,11 @@ use windows as backend;
 pub struct Request {
     /// `nekoterm ssh ...` tabs to open.
     pub ssh: Vec<SshReq>,
+    /// `nekoterm telnet ...` / `nekoterm serial ...` tabs, each as its quick-connect text
+    /// (`telnet://host:port`, `serial:<port>?baud=...`). The running instance parses and validates
+    /// them itself. Absent in requests from an older launch.
+    #[serde(default)]
+    pub stream: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -95,7 +100,7 @@ const MAX_LINE: u64 = 64 * 1024;
 const HANDOVER_WAIT: Duration = Duration::from_secs(4);
 const IO_TIMEOUT: Duration = Duration::from_secs(3);
 
-/// At most this many `ssh` targets are opened for one hand-over request; the rest are refused
+/// At most this many targets (`ssh`, `telnet` and `serial` together) are opened for one hand-over request; the rest are refused
 /// (and the later launch is told). A script or a bad command line cannot open hundreds of tabs.
 pub const MAX_TARGETS_PER_REQUEST: usize = 8;
 
@@ -255,8 +260,11 @@ fn serve(
 /// Pass a request on, within the cap. The answer starts with `ok` when it was taken (with a note
 /// when part of it was refused).
 fn handle(mut request: Request, tx: &mpsc::UnboundedSender<Request>) -> String {
-    let asked = request.ssh.len();
+    let asked = request.ssh.len() + request.stream.len();
     request.ssh.truncate(MAX_TARGETS_PER_REQUEST);
+    request
+        .stream
+        .truncate(MAX_TARGETS_PER_REQUEST - request.ssh.len());
     let note = (asked > MAX_TARGETS_PER_REQUEST).then(|| {
         format!("ok: only the first {MAX_TARGETS_PER_REQUEST} of {asked} targets were opened; the rest were refused (the limit for one request)")
     });
@@ -365,6 +373,10 @@ mod tests {
                 target: "alice@host.example:2222".into(),
                 ..Default::default()
             }],
+            stream: vec![
+                "telnet://r1.example:2323".into(),
+                "serial:/dev/ttyUSB0?baud=9600".into(),
+            ],
         };
         assert!(matches!(
             acquire(dir.path(), &ask),
@@ -445,6 +457,7 @@ mod tests {
                     ..Default::default()
                 })
                 .collect(),
+            ..Default::default()
         };
         let Outcome::HandedOver(note) = acquire(dir.path(), &many) else {
             panic!("handed over")
@@ -455,6 +468,39 @@ mod tests {
             .expect("a request");
         assert_eq!(got.ssh.len(), MAX_TARGETS_PER_REQUEST);
         assert_eq!(got.ssh[7].target, "h7");
+    }
+
+    #[test]
+    fn the_cap_counts_ssh_telnet_and_serial_targets_together() {
+        let dir = tempfile::tempdir().expect("dir");
+        let Outcome::Primary(mut first) = acquire(dir.path(), &Request::default()) else {
+            panic!("primary")
+        };
+        let many = Request {
+            ssh: (0..5)
+                .map(|i| SshReq {
+                    target: format!("h{i}"),
+                    ..Default::default()
+                })
+                .collect(),
+            stream: (0..6).map(|i| format!("telnet://t{i}")).collect(),
+        };
+        let Outcome::HandedOver(note) = acquire(dir.path(), &many) else {
+            panic!("handed over")
+        };
+        assert!(note.expect("a note").contains("first 8 of 11"));
+        let got = futures::executor::block_on(first.requests.as_mut().expect("listening").next())
+            .expect("a request");
+        assert_eq!((got.ssh.len(), got.stream.len()), (5, 3));
+    }
+
+    #[test]
+    fn a_request_from_an_older_launch_without_stream_tabs_still_reads() {
+        let r: Request = serde_json::from_str(
+            r#"{"ssh":[{"target":"h","port":null,"user":null,"identity_files":[]}]}"#,
+        )
+        .expect("old form");
+        assert_eq!((r.ssh.len(), r.stream.len()), (1, 0));
     }
 
     #[test]
