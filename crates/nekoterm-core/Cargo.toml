@@ -20,7 +20,7 @@ telnet = ["dep:socket2", "dep:zeroize"]
 serial = ["dep:serialport"]
 
 # In-band file transfer over a terminal session (src/inband/): ZMODEM, XMODEM/YMODEM, trzsz. No extra crates.
-inband = ["tokio/time", "tokio/rt", "tokio/macros", "dep:base64"]
+inband = ["tokio/time", "tokio/rt", "tokio/macros", "dep:base64", "dep:getrandom"]
 
 [dependencies]
 socket2 = { version = "0.6", optional = true, features = ["all"] }

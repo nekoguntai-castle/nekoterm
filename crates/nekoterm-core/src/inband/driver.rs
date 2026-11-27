@@ -34,12 +34,18 @@
 //!   growing memory.
 //! * When a transfer ends, `Done` hands back the bytes that followed it; `Aborted` (cancel,
 //!   failure) swallows protocol leftovers for a short while (until the line is quiet for 250 ms,
-//!   at most 3 s; text after the last protocol-only byte is shown only once the line is quiet,
-//!   because binary data of a tool that has not stopped yet can look like text) so the
-//!   terminal is not filled with binary junk, then
-//!   normal output resumes.
+//!   at most 3 s) so the terminal is not filled with binary junk, then normal output resumes.
+//!   Text is what decodes as UTF-8 (incrementally, across chunk boundaries); junk is a C0
+//!   control other than the usual text ones, invalid UTF-8 and a known protocol lead-in. Text
+//!   after the last junk is shown only once the line is quiet, because binary data of a tool
+//!   that has not stopped yet can look like text. Other session events that arrive meanwhile
+//!   keep their place behind the text they came after.
 //! * A session that ends, goes down or starts reconnecting during a transfer fails the transfer
-//!   at once, before the corresponding session event is forwarded.
+//!   at once, before the corresponding session event is forwarded. The same during an offer ends
+//!   it with `Failed(LinkLost)` (session end: `Cancelled { by_user: false }`); the output the
+//!   offer held is shown as it is, without detection, and the event follows it. No offer starts
+//!   while the link is down.
+//! * `start` first shows the bytes the detector was withholding, then begins the transfer.
 
 use super::detect::{Detector, DetectorConfig, Trigger};
 use super::*;

@@ -1067,6 +1067,9 @@ impl Trz {
             io.out
                 .extend_from_slice(&line_out("fail", &enc_str(t.as_bytes())));
         }
+        if let Path::Recv(r) = &mut self.path {
+            r.sink.transfer_over(false);
+        }
         io.events.push(TransferEvent::Failed(why));
         self.phase = Phase::Aborted;
         self.st = St::Over;
@@ -1081,6 +1084,9 @@ impl Trz {
         let msg = format!("Saved {n} file(s)");
         io.out
             .extend_from_slice(&line_out("EXIT", &enc_str(msg.as_bytes())));
+        if let Path::Recv(r) = &mut self.path {
+            r.sink.transfer_over(true);
+        }
         io.events.push(self.batch.finished());
         self.phase = Phase::Done;
         self.st = St::Over;
@@ -1478,7 +1484,11 @@ impl Trz {
                     return self.bad_name(io, "path component with a separator");
                 }
                 match sanitize_rel_path(c.as_bytes()) {
-                    Ok(mut v) if v.len() == 1 => clean.push(v.remove(0)),
+                    Ok(mut v) if v.len() == 1 => {
+                        let one = v.remove(0);
+                        meta.name_changed |= super::names::name_changed(c.as_bytes(), &one);
+                        clean.push(one);
+                    }
                     _ => return self.bad_name(io, "path component"),
                 }
             }
@@ -1487,7 +1497,10 @@ impl Trz {
             meta.is_dir = *is_dir;
         } else {
             match sanitize_name(&raw) {
-                Ok(n) => meta.name = n,
+                Ok(n) => {
+                    meta.name_changed = super::names::name_changed(&raw, &n);
+                    meta.name = n;
+                }
                 Err(e) => return self.bad_name(io, &e.to_string()),
             }
         }

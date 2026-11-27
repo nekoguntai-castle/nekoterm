@@ -8,13 +8,16 @@
 //! [`DirSink`] and [`DirSource`] are the filesystem implementations. [`DirSink`] is written for a
 //! hostile peer: names were sanitised before they reach it, files are received into a temporary
 //! file only it creates (random name, exclusive open), symlinks are never followed, and the final
-//! name is only taken without replacing anything unless the caller chose [`Collision::Overwrite`]. [`MemSink`] and [`MemSource`] keep everything in memory, for tests.
+//! name is only taken without replacing anything unless the caller chose [`Collision::Overwrite`]
+//! (or answers "overwrite" to a [`Collision::Ask`] question). [`MemSink`] and [`MemSource`] keep everything in memory, for tests.
 
-use std::collections::HashMap;
+use super::fsys::{self, FileId};
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 /// What a protocol tells about a file. `name` and `dir` are sanitised; `size`, `mtime` and `mode`
 /// are the remote's claims.
@@ -31,6 +34,10 @@ pub struct FileMeta {
     pub mode: Option<u32>,
     /// This entry is a directory (trzsz); it has no data.
     pub is_dir: bool,
+    /// Receiving: the name differs from what the remote announced (sanitising changed it: path
+    /// parts cut off, forbidden characters replaced, a reserved name prefixed). A sink that
+    /// replaces files must not do it for such a name: the remote did not choose it.
+    pub name_changed: bool,
     /// Sending: ask the remote receiver to continue a partial copy of this file where it ends
     /// (ZMODEM `ZCRECOV`); the remote decides, and the sender starts where it asks. Off by default.
     /// (This side never resumes a received file.)
@@ -82,6 +89,9 @@ pub trait FileSink: Send {
     fn make_dir(&mut self, _dir: &[String]) -> io::Result<()> {
         Ok(())
     }
+    /// The transfer is over (called once by the receiving machine): `complete` is true when it
+    /// finished, false when it was cancelled or failed. Default: nothing to do.
+    fn transfer_over(&mut self, _complete: bool) {}
 }
 
 /// A file to send, read in chunks.
@@ -101,6 +111,10 @@ pub struct OutFile {
 // ----- filesystem sink -------------------------------------------------------------------------
 
 /// What [`DirSink`] does when the final name already exists.
+///
+/// Remember who chooses the names: for a download the *remote* picks every file name, and the
+/// user has not seen them when the transfer starts. `Overwrite` therefore means "the remote
+/// decides which of my files are replaced"; [`Collision::Ask`] shows each colliding name first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Collision {
     /// Do not transfer the file. A directory that already exists is refused (never merged into).
@@ -108,10 +122,62 @@ pub enum Collision {
     /// Store as `name (1).ext`, `name (2).ext`, ... A colliding top-level directory of a received
     /// tree is renamed the same way (`dir (1)`), so a tree never merges into an existing one.
     Rename,
-    /// Replace the file (only when the caller chose this explicitly). A directory that already
-    /// exists is still refused, never merged into.
+    /// Replace the file (only when the caller chose this explicitly), with these limits: a file
+    /// this same batch already wrote is never replaced (two remote names that end up as one local
+    /// name, also after sanitising and on a case-insensitive filesystem: names are compared
+    /// case-folded), and a name that was changed by sanitising or by [`HiddenNames::Prefix`] is
+    /// never replaced either: both cases behave as `Rename`, and the name the file got is
+    /// reported (`FileDone`'s `stored_as`). A directory that already exists is still refused,
+    /// never merged into.
     Overwrite,
+    /// Ask before the first byte of a file whose final name exists: the question (the sanitised
+    /// name and size, to be shown as untrusted text) goes to the handler set with
+    /// [`DirSink::on_ask`], and the answer ([`AskAnswer`]) decides, per file. No answer within
+    /// the timeout, or no handler: the file is skipped. The same limits as `Overwrite` apply to
+    /// an "overwrite" answer: a file of this batch is never replaced (it is renamed instead).
+    Ask,
 }
+
+/// The user's answer to a [`Collision::Ask`] question.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AskAnswer {
+    /// Replace the existing file (unless this batch wrote it: then it is renamed).
+    Overwrite,
+    /// Keep both: store under `name (1).ext`.
+    Rename,
+    /// Do not transfer this file.
+    Skip,
+}
+
+/// The question [`Collision::Ask`] puts to the user. Answer it with [`AskRequest::answer`], from
+/// any thread; it can be cloned and answered once (later answers are ignored).
+#[derive(Debug, Clone)]
+pub struct AskRequest {
+    /// The local name the remote's file would get. Untrusted: it came from the remote (sanitised,
+    /// capped), show it as plain text and nothing else.
+    pub name: String,
+    /// Directory components below the destination (trzsz trees), also untrusted.
+    pub dir: Vec<String>,
+    /// The size the remote announced (a claim, not a fact).
+    pub size: Option<u64>,
+    reply: std::sync::mpsc::Sender<AskAnswer>,
+}
+
+impl AskRequest {
+    /// Answer the question. False when it was already answered or timed out.
+    pub fn answer(&self, a: AskAnswer) -> bool {
+        self.reply.send(a).is_ok()
+    }
+}
+
+/// How long [`Collision::Ask`] waits when the caller gives no time: the remote tool is waiting
+/// for the receiver's answer meanwhile, and its patience is limited.
+pub const DEFAULT_ASK_TIMEOUT: Duration = Duration::from_secs(10);
+/// The longest wait [`DirSink::on_ask`] accepts: the transfer's stall timeout (30 s by default)
+/// must not run out while the question is open.
+pub const MAX_ASK_TIMEOUT: Duration = Duration::from_secs(20);
+
+type AskHandler = Box<dyn Fn(AskRequest) + Send>;
 
 /// What [`DirSink`] does with a remote name that starts with a dot (`.bashrc`, `.ssh`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -131,12 +197,16 @@ pub enum HiddenNames {
 /// * a file is received into a temporary file that only this sink creates (`create_new`, a random
 ///   name with the marker `.nekoterm-recv-`, symlinks never followed); an existing file is never
 ///   opened, truncated, appended to or removed, whatever its name (`name.part` included);
-/// * the temporary file is published under its final name by a no-replace link, unless the caller
-///   chose [`Collision::Overwrite`]; on a cut or failed transfer it is removed;
+/// * the temporary file is published under its final name by a no-replace link (or, where links
+///   do not work, a no-replace rename of the platform; where there is none the file fails),
+///   unless the caller chose [`Collision::Overwrite`] or answered "overwrite" to an
+///   [`Collision::Ask`] question; on a cut or failed transfer it is removed, but only if it is
+///   still the file this sink created;
 /// * every file starts from zero (no receive-side resume);
 /// * names with a leading dot follow [`HiddenNames`] (default: refused);
 /// * directories are refused unless [`DirSink::allow_directories`] was called; when allowed, a
-///   received tree is never merged into an existing directory.
+///   received tree is never merged into an existing directory, and the directories a cut or
+///   failed transfer created are removed again when they are empty.
 pub struct DirSink {
     root: PathBuf,
     collision: Collision,
@@ -144,17 +214,27 @@ pub struct DirSink {
     allow_dirs: bool,
     /// Top-level directory name announced by the remote -> the directory we created for it.
     tops: HashMap<String, String>,
+    /// Directories this sink created, in order.
+    made: Vec<PathBuf>,
+    /// Case-folded paths of the files this sink published (the batch).
+    written: HashSet<String>,
+    ask: Option<(AskHandler, Duration)>,
+    /// Test seam: behave as if hard links did not work on this filesystem.
+    no_link: bool,
     cur: Option<Cur>,
 }
 
 struct Cur {
     file: File,
     tmp: PathBuf,
+    id: FileId,
     final_dir: PathBuf,
     /// The name the file was announced under (after the hidden-name rule).
     wanted: String,
     /// The name chosen at open (differs from `wanted` after a rename).
     name: String,
+    /// What finish does when the name is taken: `Skip` (fail), `Rename` or `Overwrite`.
+    collision: Collision,
     mtime: Option<i64>,
 }
 
@@ -168,6 +248,10 @@ impl DirSink {
             hidden: HiddenNames::Refuse,
             allow_dirs: false,
             tops: HashMap::new(),
+            made: Vec::new(),
+            written: HashSet::new(),
+            ask: None,
+            no_link: false,
             cur: None,
         }
     }
@@ -180,6 +264,29 @@ impl DirSink {
     /// components, and every directory entry, fails with a message.
     pub fn allow_directories(mut self, allow: bool) -> DirSink {
         self.allow_dirs = allow;
+        self
+    }
+    /// Where [`Collision::Ask`] puts its questions, and how long it waits for an answer (at most
+    /// [`MAX_ASK_TIMEOUT`]). The handler is called from the driver's task and must return at once
+    /// (pass the request to the UI); the answer may come from any thread. **The sink waits for
+    /// the answer in `open`, which blocks the transfer (and its driver task) until it comes or
+    /// the time is up**: the remote tool waits for us meanwhile and gives up after a while that
+    /// this code does not know (the container tests do not cover `Ask`), so keep the time short
+    /// ([`DEFAULT_ASK_TIMEOUT`]) and run the driver on a multi-threaded runtime. A question that
+    /// times out skips the file.
+    pub fn on_ask(
+        mut self,
+        handler: impl Fn(AskRequest) + Send + 'static,
+        timeout: Duration,
+    ) -> DirSink {
+        self.ask = Some((Box::new(handler), timeout.min(MAX_ASK_TIMEOUT)));
+        self
+    }
+    /// For tests: make `hard_link` fail as it does on filesystems without hard links, so the
+    /// no-replace rename path is used.
+    #[doc(hidden)]
+    pub fn force_no_hard_links(mut self, on: bool) -> DirSink {
+        self.no_link = on;
         self
     }
 
@@ -220,7 +327,10 @@ impl DirSink {
                         counted(&base, n)
                     };
                     match fs::create_dir(self.root.join(&cand)) {
-                        Ok(()) => break cand,
+                        Ok(()) => {
+                            self.made.push(self.root.join(&cand));
+                            break cand;
+                        }
                         Err(e)
                             if e.kind() == io::ErrorKind::AlreadyExists
                                 && self.collision == Collision::Rename
@@ -250,11 +360,39 @@ impl DirSink {
                         "{c} exists and is not a plain directory"
                     )));
                 }
-                Err(e) if e.kind() == io::ErrorKind::NotFound => fs::create_dir(&p)?,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    fs::create_dir(&p)?;
+                    self.made.push(p.clone());
+                }
                 Err(e) => return Err(e),
             }
         }
         Ok(p)
+    }
+
+    /// The key a published path is remembered under: case-folded, so two names that differ only
+    /// in case count as one (on a case-insensitive filesystem they are).
+    fn batch_key(dir: &Path, name: &str) -> String {
+        dir.join(name).to_string_lossy().to_lowercase()
+    }
+
+    /// Put the question to the user and wait for the answer; no handler or no answer: skip.
+    fn ask_user(&self, meta: &FileMeta, name: &str) -> AskAnswer {
+        let Some((handler, timeout)) = &self.ask else {
+            return AskAnswer::Skip;
+        };
+        let (reply, answers) = std::sync::mpsc::channel();
+        handler(AskRequest {
+            name: super::names::display_text(name, super::names::MAX_TEXT_CHARS),
+            dir: meta
+                .dir
+                .iter()
+                .map(|d| super::names::display_text(d, super::names::MAX_TEXT_CHARS))
+                .collect(),
+            size: meta.size,
+            reply,
+        });
+        answers.recv_timeout(*timeout).unwrap_or(AskAnswer::Skip)
     }
 }
 
@@ -282,22 +420,50 @@ fn counted(name: &str, n: u32) -> String {
     }
 }
 
-/// A name nobody else uses: the marker plus 128 random bits (the standard library's hasher keys
-/// come from the operating system's random source).
-fn temp_name() -> String {
-    use std::collections::hash_map::RandomState;
-    use std::hash::{BuildHasher, Hasher};
-    let part = || {
-        let mut h = RandomState::new().build_hasher();
-        h.write_u64(std::process::id() as u64);
-        h.finish()
-    };
-    format!(".nekoterm-recv-{:016x}{:016x}.part", part(), part())
+/// A name nobody else uses: the marker plus 128 bits from the operating system's random source.
+fn temp_name() -> io::Result<String> {
+    let mut b = [0u8; 16];
+    getrandom::fill(&mut b).map_err(|e| io::Error::other(format!("no random source: {e}")))?;
+    let mut s = String::from(".nekoterm-recv-");
+    for x in b {
+        s.push_str(&format!("{x:02x}"));
+    }
+    s.push_str(".part");
+    Ok(s)
 }
 
 /// True for a file name made by this sink for its temporary files.
 pub fn is_temp_name(n: &str) -> bool {
     n.starts_with(".nekoterm-recv-") && n.ends_with(".part")
+}
+
+/// The temporary files left in `dir` by transfers that were cut off without cleaning up (a crash,
+/// a power cut). Only lists them, never deletes: let the user decide. Regular files only.
+pub fn list_leftover_temp_files(dir: impl AsRef<Path>) -> io::Result<Vec<PathBuf>> {
+    let mut out = Vec::new();
+    for e in fs::read_dir(dir.as_ref())? {
+        let e = e?;
+        let name = e.file_name();
+        if is_temp_name(&name.to_string_lossy())
+            && fs::symlink_metadata(e.path()).is_ok_and(|m| m.file_type().is_file())
+        {
+            out.push(e.path());
+        }
+    }
+    out.sort();
+    Ok(out)
+}
+
+/// Remove `path` only if it is still the file with identity `id` (a temporary file we created):
+/// something else that took the name since is left alone. Best effort (there is a short window
+/// between the check and the removal; the name is random, so nothing else is likely to use it).
+fn remove_if_ours(path: &Path, id: FileId) {
+    if let Ok(md) = fs::symlink_metadata(path)
+        && md.file_type().is_file()
+        && fsys::file_id(&md) == id
+    {
+        let _ = fs::remove_file(path);
+    }
 }
 
 /// The newest modification time a received file may get: the remote's claim is clamped into
@@ -317,15 +483,42 @@ impl FileSink for DirSink {
         let dir = self.dir_for(&meta.dir)?;
         // The final name must be free (or replaceable by choice) before any byte is accepted.
         let mut name = wanted.clone();
+        // What `finish` does if the name is taken after all: never replace unless it was decided
+        // below, with the file seen to exist.
+        let mut collision = match self.collision {
+            Collision::Ask | Collision::Overwrite => Collision::Rename,
+            c => c,
+        };
         if exists_plain(&dir.join(&name))? {
-            match self.collision {
-                Collision::Skip => return Ok(SinkOpen::Skip),
-                Collision::Overwrite => {}
+            // The remote picked this name: replace nothing it could have chosen by trickery (a
+            // name we changed on the way, a file of this batch).
+            let changed = meta.name_changed || wanted != meta.name;
+            let in_batch = self.written.contains(&Self::batch_key(&dir, &wanted));
+            let mut decided = match self.collision {
+                Collision::Ask => match self.ask_user(meta, &wanted) {
+                    AskAnswer::Skip => return Ok(SinkOpen::Skip),
+                    AskAnswer::Rename => Collision::Rename,
+                    AskAnswer::Overwrite => Collision::Overwrite,
+                },
+                c => c,
+            };
+            // Under `Ask` the user saw the name that would be replaced, so a changed name is
+            // theirs to decide; under `Overwrite` nobody saw it.
+            if decided == Collision::Overwrite
+                && (in_batch || (changed && self.collision != Collision::Ask))
+            {
+                decided = Collision::Rename;
+            }
+            match decided {
+                Collision::Skip | Collision::Ask => return Ok(SinkOpen::Skip),
+                Collision::Overwrite => collision = Collision::Overwrite,
                 Collision::Rename => {
                     let mut n = 1;
                     loop {
                         name = counted(&wanted, n);
-                        if !exists_plain(&dir.join(&name))? {
+                        if !exists_plain(&dir.join(&name))?
+                            && !self.written.contains(&Self::batch_key(&dir, &name))
+                        {
                             break;
                         }
                         n += 1;
@@ -333,6 +526,7 @@ impl FileSink for DirSink {
                             return Err(io::Error::other("no free name"));
                         }
                     }
+                    collision = Collision::Rename;
                 }
             }
         }
@@ -341,19 +535,29 @@ impl FileSink for DirSink {
         nofollow(&mut o);
         let mut tries = 0;
         let (file, tmp) = loop {
-            let tmp = dir.join(temp_name());
+            let tmp = dir.join(temp_name()?);
             match o.open(&tmp) {
                 Ok(f) => break (f, tmp),
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists && tries < 16 => tries += 1,
                 Err(e) => return Err(e),
             }
         };
+        let id = match file.metadata() {
+            Ok(md) => fsys::file_id(&md),
+            Err(e) => {
+                drop(file);
+                let _ = fs::remove_file(&tmp);
+                return Err(e);
+            }
+        };
         self.cur = Some(Cur {
             file,
             tmp,
+            id,
             final_dir: dir,
             wanted,
             name,
+            collision,
             mtime: meta.mtime,
         });
         Ok(SinkOpen::Fresh)
@@ -373,17 +577,19 @@ impl FileSink for DirSink {
         let Cur {
             mut file,
             tmp,
+            id,
             final_dir,
             wanted,
             mut name,
+            collision,
             mtime,
         } = c;
         if !complete {
             drop(file);
-            let _ = fs::remove_file(&tmp);
+            remove_if_ours(&tmp, id);
             return Ok(None);
         }
-        let collision = self.collision;
+        let no_link = self.no_link;
         let result = (|| -> io::Result<()> {
             file.flush()?;
             if let Some(t) = mtime {
@@ -397,8 +603,7 @@ impl FileSink for DirSink {
                     exists_plain(&dest)?;
                     return fs::rename(&tmp, &dest);
                 }
-                // hard_link fails when the name exists: an atomic "create only if absent".
-                match fs::hard_link(&tmp, &dest) {
+                match publish(&tmp, &dest, no_link) {
                     Ok(()) => return Ok(()),
                     Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
                         if collision == Collision::Rename && n < 9999 {
@@ -410,34 +615,55 @@ impl FileSink for DirSink {
                             "the destination appeared while receiving; the file was discarded",
                         ));
                     }
-                    Err(_) => {
-                        // A filesystem without hard links: check, then rename (small race window).
-                        if exists_plain(&dest)? {
-                            return Err(io::Error::other(
-                                "the destination appeared while receiving; the file was discarded",
-                            ));
-                        }
-                        return fs::rename(&tmp, &dest);
-                    }
+                    Err(e) => return Err(e),
                 }
             }
         })();
-        // After a link the temporary name is still ours to remove; after a rename or a failure
-        // too (remove_file on a path that is gone is harmless).
-        let _ = fs::remove_file(&tmp);
-        result.map(|()| Some(name))
+        // After a link the temporary name is still ours to remove; after a rename it is gone (and
+        // whatever uses the name now is not ours); after a failure it is ours.
+        remove_if_ours(&tmp, id);
+        result.map(|()| {
+            self.written.insert(Self::batch_key(&final_dir, &name));
+            Some(name)
+        })
     }
 
     fn make_dir(&mut self, dir: &[String]) -> io::Result<()> {
         self.dir_for(dir).map(|_| ())
     }
+
+    fn transfer_over(&mut self, complete: bool) {
+        if !complete {
+            // Deepest first; `remove_dir` takes only empty directories, so nothing that holds a
+            // file is touched.
+            for d in self.made.iter().rev() {
+                let _ = fs::remove_dir(d);
+            }
+        }
+        self.made.clear();
+        self.tops.clear();
+    }
+}
+
+/// Take the final name without replacing anything: a hard link (atomic "create only if absent"),
+/// or on filesystems where links fail (FAT, exFAT, some network mounts) the platform's no-replace
+/// rename. Where neither exists the error says so and nothing is replaced.
+fn publish(tmp: &Path, dest: &Path, no_link: bool) -> io::Result<()> {
+    if !no_link {
+        match fs::hard_link(tmp, dest) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Err(e),
+            Err(_) => {}
+        }
+    }
+    fsys::rename_noreplace(tmp, dest)
 }
 
 impl Drop for DirSink {
     fn drop(&mut self) {
         if let Some(c) = self.cur.take() {
             drop(c.file);
-            let _ = fs::remove_file(&c.tmp);
+            remove_if_ours(&c.tmp, c.id);
         }
     }
 }

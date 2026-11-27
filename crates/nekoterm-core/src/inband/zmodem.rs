@@ -765,6 +765,8 @@ impl Receiver {
         if abort {
             io.out.extend_from_slice(&ABORT);
         }
+        self.sink
+            .transfer_over(matches!(ev, TransferEvent::Finished { .. }));
         io.events.push(ev);
         self.phase = phase;
         self.retry_at = None;
@@ -828,6 +830,7 @@ impl Receiver {
         };
         let meta = FileMeta {
             name: name.clone(),
+            name_changed: super::names::name_changed(&info.name, &name),
             size: info.size,
             mtime: info.mtime,
             mode: info.mode,
