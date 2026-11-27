@@ -94,10 +94,11 @@ catchers are the test names (at most four are listed).
 | `t5_published_link_kept` | a link swapped in between the look and the rename is published and stays | 0 | 2 + 0 | `ssh::sftp::transfer::tests::a_link_swapped_in_at_the_temporary_name_is_never_published` |
 | `c1_case_probe_ignored` | a remote directory that folds case is treated as case-sensitive (A and a collide silently) | 0 | 0 + 2 | `a_case_folding_remote_directory_makes_a_and_a_a_reported_collision` |
 | `c2_probe_leftovers_never_swept` | probe files left by a lost connection are never removed by a later probe or the end of the transfer | 16 | 0 + 2 | `f5_a_probe_interrupted_by_a_lost_connection_is_cleaned_up_later` |
+| `e1_link_at_partial_file_fails_the_resume` | a link that replaces our local partial file between the look and the open that continues it fails the file (ELOOP) instead of starting it again | not in the run of the table (found afterwards by 5,000 fresh seeds, once) | 1 + 0, applied by hand | `ssh::sftp::transfer::tests::a_link_that_replaces_the_partial_file_before_the_resume_opens_it_is_removed` |
 
 Numbers are from one run each on the final code (the counts move by a few between runs: the
 interleaving with the engine is the scheduler's). A blank last column means the randomised test is
-the only catcher (`x6`: 5 seeds). **Nothing survives**: every mutation is caught by the randomised test or by a
+the only catcher (`x6`: 5 seeds). **Nothing survives** (41 mutations; the table was made before the last engine edits, which are `e1` and the temporary-name hooks, and `e1` was applied by hand): every mutation is caught by the randomised test or by a
 named test. Two rows were first seen *surviving* in this run and the test was fixed, then the mutation applied by
 hand and seen to fail: `f1_resume_handle_unchecked` (the test's hook swapped the link at the tail check's read, so the
 `lstat` guard caught it first; it now swaps at the open that continues the file and the user's file is longer than ours,
