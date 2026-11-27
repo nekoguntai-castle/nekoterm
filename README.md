@@ -228,7 +228,36 @@ serial) drive the terminal through one interface (`nekoterm_core::stream`: `Byte
   (`Workspace::pane_rects`) and a session that (re)starts begins with it. Closing a tab removes all its panes as one batch.
   The close-tab confirmation acts on the panes present when it is answered. Sizes are computed once per layout change (`Root::apply_sizes`) and sent to a terminal only when
   its grid changes. Closing a tab asks once and says how many sessions end. Not built yet: floating panes, drag to rearrange,
-  arrange commands, snap, tear-off, broadcast input, saved layouts, dimming (`docs/TRACKER.md`).
+  arrange commands, snap, tear-off, saved layouts, dimming (`docs/TRACKER.md`).
+
+* **Broadcast typing** (`ui/broadcast.rs` the state and the pure functions, `Root::typed_in` / `paste_in` the delivery,
+  `Root::broadcast_bar`): what you type in the active pane also goes to other panes, from the command palette ("Broadcast
+  typing to this tab's panes", "Broadcast typing to all tabs", "Stop broadcast typing"). There is no default chord, so it is
+  never turned on by a slip; a chord bound to a start action in an imported file asks before its first run, like a binding
+  that opens a bookmark, and none of these actions can take the copy and paste chords. Scope "tab" takes the eligible panes of the
+  tab it was started in and **belongs to that tab: showing another tab ends it** (with a toast). Scope "all tabs" takes
+  every eligible pane of the window, hidden tabs included. The set is taken **once**, when broadcast starts, and never
+  again: a pane or tab created later does not join (typing in it goes to it alone, and the bar says "Typing goes to this
+  pane only"); start again to include it. Closing panes shrinks the set. Broadcast ends by itself, with a toast saying why,
+  when fewer than two panes are left, when the pane being typed in closes, or (scope tab) when another tab is shown.
+  Broadcast: typed text, keys (Enter, Ctrl+C, arrows, ...), committed text and paste. Not broadcast: mouse, wheel and
+  scrollback keys, selection, copy, resizing, app actions. Each receiving pane encodes a key with its own terminal modes
+  (application cursor keys, bracketed paste), and its session log records input exactly as it does for typing in that
+  pane (off unless the log was asked to keep input; hidden at password prompts). A pane receives only while it is at its
+  terminal: not while it shows a prompt of the app (password, passphrase, host key, keyboard-interactive, telnet login
+  automation, including a telnet login that has not reported yet), is connecting or reconnecting, has lost its link or has
+  ended. A member that stops being eligible **leaves the broadcast for good**: it does not rejoin when it comes back (a
+  half-typed command plus Enter must never land in a pane that returned), it shows "Left the broadcast" until broadcast
+  ends, and starting broadcast again includes it. A key typed while the active pane shows such a prompt goes to that
+  prompt only. **A secret is never broadcast to a pane that would show it**: when the typing pane's input is hidden (a
+  no-echo `read -s`, `sudo`, a telnet login with the server echoing), it goes only to receivers whose own input is hidden
+  at that moment; every other receiver gets nothing of it and leaves. The same holds for paste. While on, a bar under the
+  tab strip says "Typing goes to N panes" (with how many are in other tabs, hidden by a zoom, or left) and has a Stop
+  button; every receiving pane has a border in a magenta that is neither the active pane's accent nor the attention colour
+  (the active pane keeps its accent border with the broadcast ring inside it). A paste with any line break to several panes
+  asks once ("Paste N lines into M panes?"); when the set changes while the question is open the paste goes only to panes
+  that were promised it and still receive, and nothing when broadcast ended. Not built: a picked subset of panes, per-pane
+  opt-out toggles, broadcast across windows, sending a saved command (`docs/TRACKER.md`).
 
 * **Keyboard ownership** (`ui/focus.rs`): exactly one layer owns the keyboard (menu, palette, topmost dialog, quick connect,
   the sidebar when the user put the keyboard there, a prompt in the active tab, terminal) and it is derived from state. True
