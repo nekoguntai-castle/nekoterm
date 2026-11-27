@@ -62,9 +62,30 @@ pub fn supported(b: Backdrop) -> Result<(), Unsupported> {
     check(b, os::os_build(), cfg!(windows))
 }
 
+/// What [`apply`] managed to do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    /// Everything requested was done.
+    Applied,
+    /// The system backdrop and frame were set, but the undocumented accent-policy call (which
+    /// stops gpui's `Transparent` policy hiding the material) was missing or failed. The
+    /// material may not be visible. Not an error: the app may log it.
+    AccentNotDisabled,
+}
+
 /// Apply `b` to the top-level window `hwnd`. Call after the window exists, on a window created
-/// transparent. [`Backdrop::None`] restores the default (system backdrop none, margins 0).
-pub fn apply(hwnd: isize, b: Backdrop) -> io::Result<()> {
+/// `Transparent`, from the thread that owns the window (gpui's main thread); calls from another
+/// thread are untested.
+///
+/// A material (`Mica`, `MicaAlt`, `Acrylic`) sets the system backdrop type, extends the frame
+/// into the client area (-1 margins) and switches the window's accent policy off.
+/// [`Backdrop::None`] sets the system backdrop type to none and nothing else: it does not
+/// restore the margins or the accent policy, because the earlier values are not known (gpui may
+/// have set its own). An app that wants the old look back re-applies gpui's own window
+/// background appearance afterwards. Any later gpui `set_background_appearance` call undoes a
+/// material, so call `apply` again after it; and do not also use gpui's `Blurred` or
+/// `MicaBackdrop` appearance, which would fight this.
+pub fn apply(hwnd: isize, b: Backdrop) -> io::Result<Outcome> {
     os::apply(hwnd, b)
 }
 
@@ -141,6 +162,6 @@ mod tests {
         );
         assert!(supported(Backdrop::None).is_ok());
         assert!(apply(1, Backdrop::Mica).is_err());
-        assert!(apply(1, Backdrop::None).is_err());
+        assert_eq!(apply(1, Backdrop::None).unwrap(), Outcome::Applied);
     }
 }

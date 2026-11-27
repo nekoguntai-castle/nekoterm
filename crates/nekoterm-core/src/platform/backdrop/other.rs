@@ -2,13 +2,17 @@
 
 use std::io;
 
-use super::Backdrop;
+use super::{Backdrop, Outcome};
 
 pub(super) fn os_build() -> Option<u32> {
     None
 }
 
-pub(super) fn apply(_hwnd: isize, _b: Backdrop) -> io::Result<()> {
+pub(super) fn apply(_hwnd: isize, b: Backdrop) -> io::Result<Outcome> {
+    if b == Backdrop::None {
+        // Nothing was ever applied, so there is nothing to undo (matches `supported(None)`).
+        return Ok(Outcome::Applied);
+    }
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
         super::ONLY_WINDOWS,
