@@ -511,6 +511,7 @@ impl Selection {
         self.names.contains(name)
     }
 
+    #[cfg(test)]
     pub fn count(&self) -> usize {
         self.names.len()
     }

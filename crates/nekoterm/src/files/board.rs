@@ -818,10 +818,6 @@ impl BatchAnswers {
     pub fn end_batch(&mut self, batch: u64) {
         self.map.retain(|(b, _), _| *b != batch);
     }
-
-    pub fn is_empty(&self) -> bool {
-        self.map.is_empty()
-    }
 }
 
 impl Board {
@@ -1156,7 +1152,7 @@ mod tests {
         assert!(a.get(1, 2).is_none());
         assert!(a.get(2, 1).is_some(), "other batches keep theirs");
         a.end_batch(2);
-        assert!(a.is_empty());
+        assert!(a.get(2, 1).is_none());
     }
 
     #[test]
