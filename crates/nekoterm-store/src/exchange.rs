@@ -545,78 +545,103 @@ impl Store {
             ..Default::default()
         };
         let mut plan = Plan::default();
-        let mut refused = 0usize;
-        let mut imported = 0usize;
-        let mut dropped = 0usize;
         let mut undo: Vec<(SecretKey, Option<SecretString>)> = Vec::new();
+
+        // An external store (the OS keychain) is only ever called OUTSIDE the database
+        // transaction: a keychain call can wait for the user for minutes, and the store's
+        // connection mutex (and the handle `Store::secret_store` hands out, which takes it in its
+        // own checks) must not be held meanwhile.
+        //   phase 0: the database work is planned in a transaction that is rolled back (which
+        //            bookmarks get which ids, which saved secrets are orphaned, which imported
+        //            secrets are accepted);
+        //   phase 1: no transaction held: the old entries of orphaned secrets are read, and (a
+        //            real run) the imported values are written, each with its previous value kept
+        //            (zeroised on drop) so it can be put back;
+        //   phase 2: the real transaction commits the bindings; it must find the same plan, or it
+        //            fails with `ImportChanged` and phase 1 is undone;
+        //   phase 3: the orphaned entries are deleted (they are unreachable already: their binding
+        //            is gone).
+        let ext_store = opts.secrets.filter(|s| s.in_database_vault().is_none());
+        let mut checked: HashMap<SecretKey, Checked> = HashMap::new();
+        let mut planned: Option<(Vec<SecretKey>, Vec<SecretKey>)> = None;
+        if let Some(store) = ext_store {
+            let (unbound, accepted, phase0_ids) = self.with_tx_rollback(|tx| {
+                let mut r = ImportReport {
+                    dry_run: true,
+                    ..Default::default()
+                };
+                let mut p = Plan::default();
+                apply(tx, doc, opts, &mut r, &mut p)?;
+                let acc = accept_secrets(tx, &secrets, &p, true)?;
+                Ok((p.unbound, acc, p.bookmark_ids))
+            })?;
+            for k in &unbound {
+                if secrets.iter().any(|(sk, _, _)| sk == k) {
+                    continue; // the document brings its own value
+                }
+                checked.insert(
+                    k.clone(),
+                    match store.get(k) {
+                        Ok(Some(_)) => Checked::Present,
+                        Ok(None) => Checked::Absent,
+                        Err(e) => Checked::Failed(e.to_string()),
+                    },
+                );
+            }
+            let accepted_keys: Vec<SecretKey> =
+                accepted.items.iter().map(|(_, k)| k.clone()).collect();
+            if !opts.dry_run {
+                for (i, key) in &accepted.items {
+                    let step = store.get(key).and_then(|prev| {
+                        store.set(key, &secrets[*i].1)?;
+                        Ok(prev)
+                    });
+                    match step {
+                        Ok(prev) => undo.push((key.clone(), prev)),
+                        Err(e) => return Err(self.restore_after_failure(store, undo, e, doc)),
+                    }
+                }
+            }
+            plan.chosen_copy_ids = phase0_ids;
+            planned = Some((unbound, accepted_keys));
+        }
         let result = {
             let run = |tx: &rusqlite::Transaction<'_>| -> Result<()> {
                 apply(tx, doc, opts, &mut report, &mut plan)?;
-                // Secrets bound to a destination the import changed: drop them from an external
-                // store too (vault rows were already deleted inside `apply`).
+                // Secrets bound to a destination the import changed: the vault rows were already
+                // deleted inside `apply`; the entries of an external store were read in phase 1.
                 for k in &plan.unbound {
                     if secrets.iter().any(|(sk, _, _)| sk == k) {
                         continue; // the document brings its own value
                     }
-                    // The binding is already gone (inside `apply`), so a copy that stays behind in an
-                    // external store is never used; deleting it is housekeeping and reported.
-                    let Some(store) = opts.secrets.filter(|s| s.in_database_vault().is_none())
-                    else {
+                    let Some(store) = ext_store else {
                         continue;
                     };
-                    match store.get(k) {
-                        Ok(Some(prev)) => {
-                            if !opts.dry_run {
-                                match store.delete(k) {
-                                    Ok(_) => undo.push((k.clone(), Some(prev))),
-                                    Err(e) => report.warnings.push(format!(
-                                        "could not remove an old saved secret ({}) from the {:?} store: {e}; it will not be used",
-                                        k.slot, store.kind()
-                                    )),
-                                }
-                            }
-                            report.secrets_dropped.push(k.clone());
-                        }
-                        Ok(None) => {}
-                        Err(e) => report.warnings.push(format!("could not check the {:?} store for old secrets: {e}; they will not be used", store.kind())),
+                    match checked.get(k) {
+                        Some(Checked::Present) => report.secrets_dropped.push(k.clone()),
+                        Some(Checked::Failed(e)) => report.warnings.push(format!("could not check the {:?} store for old secrets: {e}; they will not be used", store.kind())),
+                        Some(Checked::Absent) | None => {}
                     }
                 }
-                for (k, v, file_dest) in &secrets {
-                    // Only secrets of bookmarks that were really written.
-                    let owner = plan.bookmark_ids.get(&k.owner).cloned();
-                    let (Some(owner), Some(store)) = (owner, opts.secrets) else {
-                        dropped += 1;
-                        continue;
-                    };
-                    let key = SecretKey::new(owner, &k.slot);
-                    // A bound secret is accepted only for the destination the file says it was
-                    // saved for: the bookmark in the file may point somewhere else than the
-                    // secret was given for (an edited file, or a bookmark moved before the
-                    // export), and then the secret must not come with it.
-                    if let Some(b) = get_raw(tx, &key.owner)? {
-                        if let Some(want) = crate::binding::binding_for(&b, &key) {
-                            if file_dest.as_deref() != Some(want.as_str()) {
-                                refused += 1;
-                                continue;
-                            }
-                        }
+                let acc = accept_secrets(tx, &secrets, &plan, opts.secrets.is_some())?;
+                if let Some((unbound, accepted_keys)) = &planned {
+                    let now: Vec<SecretKey> = acc.items.iter().map(|(_, k)| k.clone()).collect();
+                    if &plan.unbound != unbound || &now != accepted_keys {
+                        return Err(Error::ImportChanged);
                     }
-                    let vault = store.in_database_vault();
+                }
+                for (i, key) in &acc.items {
+                    let v = &secrets[*i].1;
                     if !opts.dry_run {
-                        match vault {
-                            Some(vt) => vt.set_on(tx, &key, v)?,
-                            None => {
-                                let prev = store.get(&key)?;
-                                store.set(&key, v)?;
-                                undo.push((key.clone(), prev));
-                            }
+                        if let Some(vt) = opts.secrets.and_then(|s| s.in_database_vault()) {
+                            vt.set_on(tx, key, v)?;
                         }
                         if let (Some(b), Some(mk)) = (get_raw(tx, &key.owner)?, mac_key.as_ref()) {
-                            crate::binding::bind_on(tx, &b, &key, v, mk)?;
+                            crate::binding::bind_on(tx, &b, key, v, mk)?;
                         }
                     }
-                    imported += 1;
                 }
+                let (imported, refused, dropped) = (acc.items.len(), acc.refused, acc.dropped);
                 // Finalise the report inside the transaction, so a real run can be checked against
                 // the preview and rolled back when it would do something different.
                 report.secrets_imported = imported;
@@ -659,14 +684,23 @@ impl Store {
         if let Err(e) = result {
             // The database side rolled back; put the external store back as it was.
             if let Some(store) = opts.secrets {
-                for (k, prev) in undo.into_iter().rev() {
-                    let _ = match prev {
-                        Some(p) => store.set(&k, &p),
-                        None => store.delete(&k).map(|_| ()),
-                    };
-                }
+                return Err(self.restore_after_failure(store, undo, e, doc));
             }
             return Err(e);
+        }
+        // Phase 3: the committed bindings no longer cover the old entries; removing them is
+        // housekeeping, reported when it fails.
+        if let (false, Some(store)) = (opts.dry_run, ext_store) {
+            for (k, c) in &checked {
+                if let Checked::Present = c {
+                    if let Err(e) = store.delete(k) {
+                        report.warnings.push(format!(
+                            "could not remove an old saved secret ({}) from the {:?} store: {e}; it will not be used",
+                            k.slot, store.kind()
+                        ));
+                    }
+                }
+            }
         }
         if !opts.dry_run && !plan.settings_changed.is_empty() {
             self.notify(&crate::settings::SettingsChange {
@@ -677,10 +711,141 @@ impl Store {
     }
 }
 
+/// What phase 1 of an import found in an external store for a secret whose destination changed.
+enum Checked {
+    Present,
+    Absent,
+    Failed(String),
+}
+
+/// The imported secrets that will really be written (index into the decrypted list and the key
+/// they get), and how many were refused or have no bookmark; database work only.
+struct Accepted {
+    items: Vec<(usize, SecretKey)>,
+    refused: usize,
+    dropped: usize,
+}
+
+fn accept_secrets(
+    tx: &rusqlite::Transaction<'_>,
+    secrets: &[Imported],
+    plan: &Plan,
+    have_store: bool,
+) -> Result<Accepted> {
+    let mut acc = Accepted {
+        items: Vec::new(),
+        refused: 0,
+        dropped: 0,
+    };
+    for (i, (k, _v, file_dest)) in secrets.iter().enumerate() {
+        // Only secrets of bookmarks that were really written.
+        let owner = plan.bookmark_ids.get(&k.owner).cloned();
+        let (Some(owner), true) = (owner, have_store) else {
+            acc.dropped += 1;
+            continue;
+        };
+        let key = SecretKey::new(owner, &k.slot);
+        // A bound secret is accepted only for the destination the file says it was saved for: the
+        // bookmark in the file may point somewhere else than the secret was given for (an edited
+        // file, or a bookmark moved before the export), and then the secret must not come with it.
+        if let Some(b) = get_raw(tx, &key.owner)? {
+            if let Some(want) = crate::binding::binding_for(&b, &key) {
+                if file_dest.as_deref() != Some(want.as_str()) {
+                    acc.refused += 1;
+                    continue;
+                }
+            }
+        }
+        acc.items.push((i, key));
+    }
+    Ok(acc)
+}
+
+impl Store {
+    /// The database rolled back (or never started); put the external store back as it was and
+    /// build the error to return.
+    fn restore_after_failure(
+        &self,
+        store: &dyn SecretStore,
+        undo: Vec<(SecretKey, Option<SecretString>)>,
+        cause: Error,
+        doc: &ExportDoc,
+    ) -> Error {
+        let failed = restore_external_secrets(store, undo);
+        if failed.is_empty() {
+            return cause;
+        }
+        // The database rolled back, but these entries still hold imported values whose binding
+        // rows are gone: they would be refused from now on. Say so.
+        let mut bookmarks: Vec<String> = Vec::new();
+        for k in &failed {
+            // The import rolled back, so the bookmark may not exist (any more): the title the
+            // file gives it, or the one in the database, else the id.
+            let title = doc
+                .bookmarks
+                .iter()
+                .find(|b| b.id == k.owner)
+                .map(|b| b.title.clone())
+                .or_else(|| self.get_bookmark(&k.owner).ok().map(|b| b.title))
+                .unwrap_or_else(|| k.owner.clone());
+            if !bookmarks.contains(&title) {
+                bookmarks.push(title);
+            }
+        }
+        Error::ImportRestoreFailed {
+            cause: cause.to_string(),
+            keys: failed,
+            bookmarks,
+        }
+    }
+}
+
+/// Put the external store back as it was before the import (newest change first). The previous
+/// values were kept in memory (zeroised on drop) for this. A second pass retries what failed for a
+/// reason other than the keychain not answering; once it is not answering (or the user cancelled
+/// the wait) nothing more is asked of it. Returns the keys that could not be restored.
+fn restore_external_secrets(
+    store: &dyn SecretStore,
+    undo: Vec<(SecretKey, Option<SecretString>)>,
+) -> Vec<SecretKey> {
+    let mut pending: Vec<(SecretKey, Option<SecretString>)> = undo.into_iter().rev().collect();
+    for _pass in 0..2 {
+        let mut again = Vec::new();
+        let mut gave_up = false;
+        for (k, prev) in pending {
+            if gave_up {
+                again.push((k, prev));
+                continue;
+            }
+            let r = match &prev {
+                Some(p) => store.set(&k, p),
+                None => store.delete(&k).map(|_| ()),
+            };
+            if let Err(e) = r {
+                gave_up = matches!(
+                    e,
+                    Error::KeychainNotAnswering
+                        | Error::KeychainCancelled
+                        | Error::KeychainStillWaiting
+                );
+                again.push((k, prev));
+            }
+        }
+        pending = again;
+        if pending.is_empty() || gave_up {
+            break;
+        }
+    }
+    pending.into_iter().map(|(k, _)| k).collect()
+}
+
 #[derive(Default)]
 struct Plan {
     /// document bookmark id -> id it has in the database (only written ones).
     bookmark_ids: HashMap<String, String>,
+    /// Ids that phase 0 chose for the bookmarks `Duplicate` copies (document id -> new id): phase 2
+    /// uses the same ones, so both phases plan the same keys for the secrets.
+    chosen_copy_ids: HashMap<String, String>,
     settings_changed: Vec<String>,
     /// Keys whose destination changed (the vault rows are already deleted).
     unbound: Vec<SecretKey>,
@@ -901,7 +1066,13 @@ fn apply(
             (false, _) => (b.id.clone(), Action::Created),
             (true, MergeStrategy::Skip) => (b.id.clone(), Action::Skipped),
             (true, MergeStrategy::Overwrite) => (b.id.clone(), Action::Updated),
-            (true, MergeStrategy::Duplicate) => (new_id(), Action::Duplicated),
+            (true, MergeStrategy::Duplicate) => (
+                plan.chosen_copy_ids
+                    .get(&b.id)
+                    .cloned()
+                    .unwrap_or_else(new_id),
+                Action::Duplicated,
+            ),
         };
         final_id.insert(b.id.clone(), id);
         action.insert(i, a);

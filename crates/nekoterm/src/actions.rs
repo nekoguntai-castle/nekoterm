@@ -116,6 +116,8 @@ pub enum Action {
     ImportExport,
     Secrets,
     LockVault,
+    /// Stop waiting for the system keychain's unlock dialog (what the waiting bar's Cancel does).
+    CancelKeychainWait,
     Themes,
     Reconnect,
     ToggleLogging,
@@ -281,6 +283,11 @@ pub const KINDS: &[KindInfo] = &[
     plain("import_export", "Import / export", &[]),
     plain("secrets", "Saved passwords", &[]),
     plain("lock_vault", "Lock the password vault", &[]),
+    plain(
+        "cancel_keychain_wait",
+        "Cancel waiting for the system keychain",
+        &[],
+    ),
     plain("themes", "Themes", &[]),
     plain("reconnect", "Reconnect this tab", &[]),
     plain("toggle_logging", "Start / stop logging this tab", &[]),
@@ -477,6 +484,7 @@ impl Action {
             Action::ImportExport => ("import_export", vec![]),
             Action::Secrets => ("secrets", vec![]),
             Action::LockVault => ("lock_vault", vec![]),
+            Action::CancelKeychainWait => ("cancel_keychain_wait", vec![]),
             Action::Themes => ("themes", vec![]),
             Action::Reconnect => ("reconnect", vec![]),
             Action::ToggleLogging => ("toggle_logging", vec![]),
@@ -732,6 +740,7 @@ fn build(kind: &'static KindInfo, given: Vec<(String, String)>) -> Result<Action
         "import_export" => Action::ImportExport,
         "secrets" => Action::Secrets,
         "lock_vault" => Action::LockVault,
+        "cancel_keychain_wait" => Action::CancelKeychainWait,
         "themes" => Action::Themes,
         "reconnect" => Action::Reconnect,
         "toggle_logging" => Action::ToggleLogging,
@@ -2364,9 +2373,10 @@ mod tests {
                 Action::TelnetDetails => 27,
                 Action::DismissNotices => 28,
                 Action::NoticeHistory => 29,
+                Action::CancelKeychainWait => 30,
             }
         }
-        const VARIANTS: usize = 30;
+        const VARIANTS: usize = 31;
         assert_eq!(KINDS.len(), VARIANTS, "one KINDS row per Action variant");
         // Each row builds an action (so `build` has an arm), whose `parts` names the same row
         // and which is a different variant from every other row's.
@@ -2651,6 +2661,7 @@ mod tests {
                 | Action::ImportExport
                 | Action::Secrets
                 | Action::LockVault
+                | Action::CancelKeychainWait
                 | Action::Themes
                 | Action::Reconnect
                 | Action::ToggleLogging
