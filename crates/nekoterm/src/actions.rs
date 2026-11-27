@@ -522,7 +522,9 @@ pub const KINDS: &[KindInfo] = &[
         &["ctrl-shift-z"],
     ),
     // No default chord: broadcast sends every key to several sessions, so turning it on is
-    // something to do on purpose (palette, or a chord the user binds), never by a slip.
+    // something to do on purpose (palette, or a chord the user binds), never by a slip. It is
+    // `external`: a binding for it that did not come from the Settings dialog asks before its
+    // first run (what it does is shown), and it cannot take a clipboard chord. Stopping is free.
     KindInfo {
         id: "toggle_broadcast",
         title: "Broadcast typing to {scope}",
@@ -532,7 +534,7 @@ pub const KINDS: &[KindInfo] = &[
             default: None,
         }],
         defaults: &[],
-        external: false,
+        external: true,
         presets: &[
             Preset {
                 id: "toggle_broadcast_tab",
@@ -781,6 +783,17 @@ impl Action {
     /// Does this action do something beyond the window (see [`KindInfo::external`])?
     pub fn is_external(&self) -> bool {
         self.kind().is_some_and(|k| k.external)
+    }
+
+    /// For an `external` action that does not open a bookmark: the fixed word that stands for what
+    /// it does in the confirmation record of a binding (`binding_trust::record`), in the place of a
+    /// bookmark's fingerprint. A binding for it that the user made in Settings is recorded with it;
+    /// one that came from a file asks first.
+    pub fn fixed_fingerprint(&self) -> Option<&'static str> {
+        match self {
+            Action::ToggleBroadcast { .. } => Some("broadcast-typing"),
+            _ => None,
+        }
     }
 
     /// The bookmark this action opens, for the kinds that open one.
@@ -3004,10 +3017,9 @@ mod tests {
                 | Action::FocusPane { .. }
                 | Action::ResizePane { .. }
                 | Action::ToggleZoom
-                | Action::ToggleBroadcast { .. }
                 | Action::StopBroadcast
                 | Action::SwitchToTab { .. } => false,
-                Action::OpenBookmark { .. } => true,
+                Action::OpenBookmark { .. } | Action::ToggleBroadcast { .. } => true,
             }
         }
         let mut samples = listed();
@@ -3203,5 +3215,40 @@ mod tests {
         }
         let km = Keymap::from_overrides(&BTreeMap::new());
         assert!(km.validate(&Action::NewTab, "ctrl-alt-nosuchkey").is_err());
+    }
+
+    #[test]
+    fn starting_broadcast_is_external_and_stopping_it_is_free() {
+        let tab = Action::ToggleBroadcast {
+            scope: BroadcastScope::Tab,
+        };
+        let all = Action::ToggleBroadcast {
+            scope: BroadcastScope::All,
+        };
+        assert!(tab.is_external() && all.is_external());
+        assert!(!Action::StopBroadcast.is_external());
+        assert!(
+            tab.fixed_fingerprint().is_some()
+                && Action::StopBroadcast.fixed_fingerprint().is_none()
+        );
+        assert!(bookmark("x").fixed_fingerprint().is_none());
+        // Neither takes a clipboard chord.
+        let km = Keymap::from_overrides(&BTreeMap::new());
+        for a in [&tab, &all, &Action::StopBroadcast] {
+            for c in ["ctrl-shift-v", "ctrl-shift-c"] {
+                assert!(
+                    matches!(
+                        km.validate_confirmed(a, c),
+                        Err(BindError::ShadowsClipboard(_))
+                    ),
+                    "{} {c}",
+                    a.text()
+                );
+            }
+        }
+        // An imported binding for it is flagged as one that asks first.
+        let d = describe_stored("toggle_broadcast_tab", "ctrl-alt-b");
+        assert!(d.external, "{d:?}");
+        assert!(!describe_stored("stop_broadcast", "ctrl-alt-b").external);
     }
 }

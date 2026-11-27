@@ -211,9 +211,21 @@ pub enum Typed {
         key: String,
         key_char: Option<String>,
         mods: Mods,
+        /// The sending terminal's input gate said, before it sent this, that what is typed is
+        /// hidden (a no-echo password).
+        hidden: bool,
     },
     /// Text the user committed (IME, dead keys).
-    Text(String),
+    Text { text: String, hidden: bool },
+}
+
+impl Typed {
+    /// The sending terminal's gate said this is hidden (a no-echo password).
+    pub fn hidden(&self) -> bool {
+        match self {
+            Typed::Key { hidden, .. } | Typed::Text { hidden, .. } => *hidden,
+        }
+    }
 }
 
 pub enum ViewEvent {
@@ -221,9 +233,13 @@ pub enum ViewEvent {
     /// The user typed this into the view and the view sent it on. Nothing acts on it unless
     /// broadcast typing is on.
     Typed(Typed),
-    /// The user asked to paste this text (Ctrl+Shift+V, Shift+Insert). The host answers with
-    /// [`TerminalView::paste_text`] for this view and, under broadcast typing, for the others.
-    PasteRequested(String),
+    /// The user asked to paste this text (Ctrl+Shift+V, Shift+Insert); `hidden` as for
+    /// [`Typed`]. The host answers with [`TerminalView::paste_text`] for this view and, under
+    /// broadcast typing, for the others.
+    PasteRequested {
+        text: String,
+        hidden: bool,
+    },
     /// A message from NekoTerm itself about this session (log trouble, link state). It is shown
     /// in chrome by whoever hosts the view, never drawn into the grid, so output cannot forge it.
     Notice(String),
@@ -835,8 +851,17 @@ impl TerminalView {
         {
             return;
         }
+        let hidden = self.input_hidden();
         self.send_text(text, cx);
-        cx.emit(ViewEvent::Typed(Typed::Text(text.to_string())));
+        cx.emit(ViewEvent::Typed(Typed::Text {
+            text: text.to_string(),
+            hidden,
+        }));
+    }
+
+    /// Is what is typed here right now hidden (a no-echo password, a password prompt)?
+    pub fn input_hidden(&self) -> bool {
+        self.terminal.as_ref().is_some_and(|t| t.input_hidden_now())
     }
 
     /// Write typed text to the session (no keyboard-owner check: the caller decided).
@@ -896,11 +921,12 @@ impl TerminalView {
                 key,
                 key_char,
                 mods,
+                ..
             } => {
                 self.send_key(key, key_char.as_deref(), *mods, cx);
             }
-            Typed::Text(text) if !text.is_empty() => self.send_text(text, cx),
-            Typed::Text(_) => {}
+            Typed::Text { text, .. } if !text.is_empty() => self.send_text(text, cx),
+            Typed::Text { .. } => {}
         }
     }
 
@@ -958,11 +984,14 @@ impl TerminalView {
                 return;
             }
         }
+        // Asked before the key is sent: the key itself can change the answer (Enter ends a prompt).
+        let hidden = self.input_hidden();
         if self.send_key(&ks.key, ks.key_char.as_deref(), m, cx) {
             cx.emit(ViewEvent::Typed(Typed::Key {
                 key: ks.key.clone(),
                 key_char: ks.key_char.clone(),
                 mods: m,
+                hidden,
             }));
             cx.stop_propagation();
         }
@@ -984,7 +1013,8 @@ impl TerminalView {
             return;
         };
         // The host decides who receives it (this pane, or all panes of a broadcast).
-        cx.emit(ViewEvent::PasteRequested(text));
+        let hidden = self.input_hidden();
+        cx.emit(ViewEvent::PasteRequested { text, hidden });
     }
 
     /// Send one mouse report to the application. Returns whether anything was sent.
