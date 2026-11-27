@@ -186,7 +186,15 @@ impl ClientProvider for Provider {
                     && r.path.as_deref().is_some_and(|p| p.ends_with(".nekopart"))
                 {
                     let k = writes.fetch_add(1, Ordering::SeqCst);
-                    if k % 3 == 2 {
+                    // (At most two faults for one temporary file: with more, a file of many chunks fails again at every
+                    // attempt and the chain never ends.)
+                    let hit = faults
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .filter(|p| r.path.as_deref() == Some(p.as_str()))
+                        .count();
+                    if k % 3 == 2 && hit < 2 {
                         faults
                             .lock()
                             .unwrap()
@@ -455,8 +463,22 @@ fn chain_of(statics: &[Static], destination: &str) -> Option<usize> {
 
 async fn run_seed(seed: u64) -> Result<(), String> {
     let log = Arc::new(Mutex::new(Vec::<String>::new()));
-    let r = run_seed_inner(seed, log.clone()).await;
-    r.map_err(|e| format!("{e}\n--- events ---\n{}", log.lock().unwrap().join("\n")))
+    // (The bound is here, not around the call, so that a seed that hangs still says what it saw.)
+    let r = match tokio::time::timeout(Duration::from_secs(170), run_seed_inner(seed, log.clone()))
+        .await
+    {
+        Ok(r) => r,
+        Err(_) => Err("timed out".to_string()),
+    };
+    r.map_err(|e| {
+        let g = log.lock().unwrap();
+        let from = g.len().saturating_sub(400);
+        format!(
+            "{e}\n--- events (the last {}) ---\n{}",
+            g.len() - from,
+            g[from..].join("\n")
+        )
+    })
 }
 
 /// An empty file of a probe (the rename probe, the case probe) whose removal a lost connection cut short: only
@@ -783,16 +805,16 @@ async fn run_seed_inner(seed: u64, log_out: Arc<Mutex<Vec<String>>>) -> Result<(
         let (shared, statics, world, q) =
             (shared.clone(), statics.clone(), world.clone(), q.clone());
         let mut r = Rng::new(seed ^ 0xABCD);
+        let log_out = log_out.clone();
         tokio::spawn(async move {
             let mut keep: Vec<ConflictRequest> = Vec::new();
             let mut pending: HashMap<u64, String> = HashMap::new();
             loop {
                 let e = ev.recv().await;
                 if !matches!(e, QueueEvent::Progress { .. }) {
-                    seen.lock()
-                        .unwrap()
-                        .log
-                        .push(format!("{:?}", e).chars().take(260).collect());
+                    let line: String = format!("{:?}", e).chars().take(260).collect();
+                    log_out.lock().unwrap().push(line.clone());
+                    seen.lock().unwrap().log.push(line);
                 }
                 match e {
                     QueueEvent::State { id, state, .. } => {
@@ -1200,10 +1222,6 @@ async fn run_seed_inner(seed: u64, log_out: Arc<Mutex<Vec<String>>>) -> Result<(
         .lock()
         .unwrap()
         .extend(shared.notes.lock().unwrap().clone());
-    log_out
-        .lock()
-        .unwrap()
-        .extend(seen.lock().unwrap().log.clone());
 
     // ---- checks -----------------------------------------------------------------------------
     if let Some(v) = shared.violations.lock().unwrap().first() {

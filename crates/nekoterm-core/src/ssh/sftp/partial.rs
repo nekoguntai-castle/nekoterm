@@ -1498,6 +1498,42 @@ mod tests {
         );
     }
 
+    /// Review 7: a local entry that has no recorded identity (the file was never opened, or the open failed) owns
+    /// nothing: the clean-up leaves whatever is at the name.
+    #[tokio::test]
+    async fn a_local_entry_without_a_recorded_identity_removes_nothing() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = open(d.path());
+        let led = TempFiles::new();
+        let x = dest(&dir, "x");
+        let t = ".x.0123456789abcdef.nekopart";
+        led.begin_temp(&x, "i", dest(&dir, t), x.clone(), None);
+        std::fs::write(d.path().join(t), b"THE USER'S FILE").unwrap();
+        let r = led.remove_all(B).await;
+        assert_eq!(r.removed, 0, "{r:?}");
+        assert_eq!(std::fs::read(d.path().join(t)).unwrap(), b"THE USER'S FILE");
+    }
+
+    /// Review 7: the entry is made again for every attempt, before the open. When that open fails the file is still
+    /// the ledger's own (same name, same identity): the clean-up removes it. (The identity used to be forgotten at
+    /// that point.)
+    #[tokio::test]
+    async fn an_entry_made_again_for_the_same_name_keeps_the_identity_of_its_file() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = open(d.path());
+        let led = TempFiles::new();
+        let x = dest(&dir, "x");
+        let t = ".x.0123456789abcdef.nekopart";
+        std::fs::write(d.path().join(t), b"partial").unwrap();
+        led.begin_temp(&x, "i", dest(&dir, t), x.clone(), None);
+        led.set_id(&x, id_of(&d.path().join(t)));
+        // The next attempt registers the same file again; its open fails and nothing else happens.
+        led.begin_temp(&x, "i", dest(&dir, t), x.clone(), None);
+        let r = led.remove_all(B).await;
+        assert_eq!(r.removed, 1, "{r:?}");
+        assert!(!d.path().join(t).exists());
+    }
+
     /// Invariant 7: finishing replaces a temp, so a later clean-up cannot name the final file.
     #[tokio::test]
     async fn a_finished_destination_leaves_no_removable_entry() {
