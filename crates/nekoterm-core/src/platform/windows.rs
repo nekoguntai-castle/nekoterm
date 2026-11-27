@@ -16,6 +16,41 @@ pub(super) fn home_fallback() -> Option<std::path::PathBuf> {
     std::env::home_dir().filter(|h| !h.as_os_str().is_empty())
 }
 
+/// Local X server by display number: TCP to `127.0.0.1:6000+number` (the address, never the name
+/// `localhost`, which a hosts file or resolver could point elsewhere). UNTESTED on Windows.
+///
+/// Risk: when no X server is running, any other local user can listen on that port and receive the
+/// connection, including the cookie the X setup carries (restricted, or the user's own in trusted
+/// mode). A TCP loopback display has no owner check.
+#[cfg(feature = "ssh")]
+pub(super) async fn connect_local_x11(number: u32) -> std::io::Result<Box<dyn super::LocalIo>> {
+    let port = 6000u32
+        .checked_add(number)
+        .and_then(|p| u16::try_from(p).ok())
+        .ok_or_else(|| std::io::Error::other("display number out of range"))?;
+    let s = tokio::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port)).await?;
+    let _ = s.set_nodelay(true);
+    Ok(Box::new(s))
+}
+
+#[cfg(feature = "ssh")]
+pub(super) async fn connect_x11_socket(_path: &Path) -> std::io::Result<Box<dyn super::LocalIo>> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "Unix-socket X displays do not exist on Windows",
+    ))
+}
+
+#[cfg(feature = "ssh")]
+pub(super) fn open_nonblocking(path: &Path) -> std::io::Result<std::fs::File> {
+    std::fs::File::open(path)
+}
+
+#[cfg(feature = "ssh")]
+pub(super) fn hostname() -> Option<String> {
+    std::env::var("COMPUTERNAME").ok()
+}
+
 /// No mode bits on Windows: the file is created with the parent's inherited ACL, and callers that
 /// create a secret file then call [`restrict_file`] to replace it with the protected DACL.
 pub(super) fn private_file(opts: &mut std::fs::OpenOptions) -> &mut std::fs::OpenOptions {

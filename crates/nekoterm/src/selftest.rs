@@ -61,6 +61,14 @@ fn parsed_bytes(v: &Entity<TerminalView>, cx: &AsyncApp) -> u64 {
     .unwrap_or(0)
 }
 
+fn last_parse_ns(v: &Entity<TerminalView>, cx: &AsyncApp) -> u64 {
+    v.read_with(cx, |v, _| {
+        v.terminal()
+            .map_or(0, |t| t.shared.last_parse_ns.load(Ordering::Relaxed))
+    })
+    .unwrap_or(0)
+}
+
 fn lock_wait_ns(v: &Entity<TerminalView>, cx: &AsyncApp) -> u64 {
     v.read_with(cx, |v, _| {
         v.terminal()
@@ -277,21 +285,33 @@ async fn run(root: &Entity<Root>, dir: &Path, cx: &mut AsyncApp) -> Result<(), S
         cx.background_executor()
             .timer(Duration::from_millis(300))
             .await;
-        let (frames_before, bytes_before) = (stats::frames(), parsed_bytes(&view, cx));
-        let t = Instant::now();
+        let bytes_before = parsed_bytes(&view, cx);
+        // Timing comes from timestamps taken where the events happen (this write, the end of the
+        // parser's batch, the start of the next paint), all on `stats::now_ns`. The loop below
+        // only waits; its own wake-up jitter does not enter the numbers.
+        let t_write = stats::now_ns();
         let _ = view.read_with(cx, |v, _| v.send(b"x"));
+        let t = Instant::now();
         let (mut parsed, mut framed) = (None, None);
-        while t.elapsed() < Duration::from_secs(2) && (parsed.is_none() || framed.is_none()) {
+        while t.elapsed() < Duration::from_secs(2) && framed.is_none() {
             if parsed.is_none() && parsed_bytes(&view, cx) > bytes_before {
-                parsed = Some(t.elapsed().as_secs_f64() * 1e3);
+                let parse_ns = last_parse_ns(&view, cx);
+                if parse_ns >= t_write {
+                    parsed = Some(parse_ns);
+                }
             }
-            if framed.is_none() && stats::frames() > frames_before && parsed.is_some() {
-                framed = Some(t.elapsed().as_secs_f64() * 1e3);
+            let paint_ns = stats::last_paint_ns();
+            if let Some(parse_ns) = parsed
+                && paint_ns > parse_ns
+            {
+                framed = Some(paint_ns);
             }
             cx.background_executor()
                 .timer(Duration::from_millis(1))
                 .await;
         }
+        let ms = |ns: u64| ns.saturating_sub(t_write) as f64 / 1e6;
+        let (parsed, framed) = (parsed.map(ms), framed.map(ms));
         to_parsed.extend(parsed);
         to_frame.extend(framed);
         let _ = view.read_with(cx, |v, _| v.send(b"\x7f"));

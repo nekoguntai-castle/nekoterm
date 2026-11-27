@@ -879,6 +879,8 @@ mod tests {
             cols: 80,
             rows: 24,
         };
+        // Its console host must not disturb the leak checks of the stress tests.
+        let _serial = super::close_tests::lock();
         let err = Session::spawn("t-longcwd", spec).err();
         if long_paths_enabled() {
             println!("SKIPPED: LongPathsEnabled is on, the spawn may succeed");
@@ -898,3 +900,7 @@ mod tests {
 #[cfg(test)]
 #[path = "win_close_tests.rs"]
 mod close_tests;
+
+#[cfg(test)]
+#[path = "win_stress_tests.rs"]
+mod stress_tests;
