@@ -185,5 +185,22 @@ The random test's write faults are capped at two for each temporary file. With t
 write error, at most one for each such failure; "no temporary left after `CleanedUp`" applies to every temporary file that no fault hit; a
 transfer that ends `Failed` on a write-fault seed must carry the injected error.
 
+**Review 8.** 100 seeds from 90001 with the lib unit tests and the regression tests (`UNIT=1`). The mutations whose text moved with the
+restructured name loop (`r1`, `r2`, `r5`, `s1`, `s2`, `f1_resume_follows_links`) were updated and rerun.
+
+| name | breaks | random test | unit + regression tests failed | named catchers |
+|---|---|---|---|---|
+| `u1_no_disown_no_bound_no_guard` | a file at a recorded name that is not what we wrote is not disowned, the size bound is off and the removal paths ignore the not-ours list (all three: each alone is covered by the others) | 0 of 100 | 2 + 7 | `no_removal_path_touches_a_name_marked_not_ours`; `r6_a_file_at_our_remote_temporary_name_is_not_removed` and the review 8 tests |
+| `u3_removal_ignores_not_ours` | the removal paths no longer refuse a name marked not ours (an entry or a superseded one still records it) | 0 of 100 | 2 + 0 | `no_removal_path_touches_a_name_marked_not_ours` (the other guards keep the transfer-level tests passing) |
+| `u5_finish_compares_the_stat_size` | the temporary file is compared with the source's stat size, not with what was written | 0 of 100 | 0 + 2 | `r8_a_source_that_reports_size_zero_but_has_content_is_published` |
+| `s1_refusal_keeps_the_entry` | the refusal before a publish no longer disowns the name | 0 of 100 | **0** | **none**: the next attempt's tail check disowns a swapped file of another content, so the swap is still never removed; the guard is a second layer |
+| `s2_extended_temp_continued_and_published` | (updated text) | 0 of 100 | 0 + 2 | `r7_a_temporary_file_extended_by_a_third_party_is_never_published_with_junk` |
+| `s4`, `s5`, `r1`, `r2`, `r3`, `r5`, `r6`, `n5` | (as before) | 0 to 6 of 100 | caught | the named tests of their rows |
+| `f1_resume_follows_links` | the open-time guards of a remote resume are removed | 0 of 100 | **0** | **none**: the name loop's check that the name is a regular file (`owned`) comes first now; the open-time guards are a second layer |
+
+What the random test does now: a partial file of a failed file may stay on a write-fault seed only for a temporary file that an
+injected fault hit, at most one for each failure of that file with the injected error; "no temporary left after `CleanedUp`" applies to
+every temporary file that no fault hit; and a rewritten keep-both copy excuses a missing copy only at the name the engine reported.
+
 Add a mutation here whenever a rule gets a fix: write the test first, make it fail on the mutation,
 then fix.

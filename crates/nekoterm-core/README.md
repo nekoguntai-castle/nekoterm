@@ -511,7 +511,7 @@ at once, default 4), destinations are created, links handled by `SymlinkPolicy::
   ours and every record of it is dropped (the entry and any superseded one), so no later attempt, sweep or clean-up removes it, and the
   copy goes on under the next temporary name. **What this cannot see**: a regular file of the same size or a smaller one that
   somebody put at the name; the engine removes it as its own. The README text elsewhere that says "ours" for a remote file means
-  this and nothing more. A local file is ours only with the device and inode recorded when it was created.
+  this and nothing more. A local file is ours only with the device and inode recorded when it was created; with that identity it is ours whatever it holds (a tail that does not match, or a size above the source's, starts it again at the same name, the old file replaced), without it nothing is removed.
 * *What each mode can and cannot destroy* (the user's file at the destination, `U`):
 
   | mode | what happens to `U` | the new file |
