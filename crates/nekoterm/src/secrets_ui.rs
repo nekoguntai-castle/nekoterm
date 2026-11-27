@@ -801,6 +801,8 @@ pub struct SecretsManagerDialog {
     mode: Mode,
     status: Option<(bool, String)>,
     busy: bool,
+    /// The last scan failed because the system keychain did not answer: offer "Try again".
+    keychain_silent: bool,
     revealed: Option<Revealed>,
     /// Keychain backend: the user has acknowledged that the OS session is the only protection.
     reveal_confirmed: bool,
@@ -841,6 +843,7 @@ impl SecretsManagerDialog {
             mode: Mode::Main,
             status: None,
             busy: false,
+            keychain_silent: false,
             revealed: None,
             reveal_confirmed: false,
             hide_task: None,
@@ -856,8 +859,19 @@ impl SecretsManagerDialog {
         d
     }
 
+    /// The explicit "try again" after the system keychain did not answer: close the circuit
+    /// breaker (a fresh probe decides whether it stays closed), forget the cached handle, rescan.
+    fn retry_keychain(&mut self, cx: &mut Context<Self>) {
+        if let Ok(svc) = services_or_error(cx) {
+            svc.forget_secret_store();
+        }
+        nekoterm_store::keychain::Keychain::reset_breaker();
+        self.refresh(cx);
+    }
+
     /// Probe the backend and rescan the saved secrets, in the background.
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
+        self.keychain_silent = false;
         let svc = match services_or_error(cx) {
             Ok(s) => s,
             Err(_) => {
@@ -925,7 +939,10 @@ impl SecretsManagerDialog {
                             }
                         }
                     }
-                    Err(e) => this.scan = Scan::Failed(describe_store_error(&e)),
+                    Err(e) => {
+                        this.keychain_silent = matches!(e, StoreError::KeychainNotAnswering);
+                        this.scan = Scan::Failed(describe_store_error(&e));
+                    }
                 }
                 cx.notify();
             },
@@ -1594,10 +1611,25 @@ impl Render for SecretsManagerDialog {
                 .p(px(8.0))
                 .child(message("The data store is not open.", p.danger))
                 .into_any_element(),
-            Scan::Failed(e) => list_box
-                .p(px(8.0))
-                .child(message(e.clone(), p.danger))
-                .into_any_element(),
+            Scan::Failed(e) => {
+                let mut b = list_box
+                    .p(px(8.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .child(message(e.clone(), p.danger));
+                if self.keychain_silent {
+                    b = b.child(button(
+                        "keychain-retry",
+                        "Try again",
+                        ButtonKind::Secondary,
+                        true,
+                        &p,
+                        cx.listener(|this, _e, _w, cx| this.retry_keychain(cx)),
+                    ));
+                }
+                b.into_any_element()
+            }
             Scan::Done if self.rows.is_empty() => list_box
                 .p(px(8.0))
                 .text_color(hsla(p.text_dim))

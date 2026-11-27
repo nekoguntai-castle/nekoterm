@@ -390,7 +390,9 @@ impl Store {
     /// the lifetime of the process, so a keychain that failed to initialise
     /// stays failed until the application restarts.
     ///
-    /// The probe talks to the OS and may block or prompt: call from a background thread.
+    /// The probe talks to the OS and may prompt: call from a background thread. It is bounded
+    /// (`keychain::PROBE_TIMEOUT`); a keychain that does not answer yields
+    /// [`Error::KeychainNotAnswering`] and, in `Auto` mode, nothing is persisted.
     pub fn secret_store(&self) -> Result<Arc<dyn SecretStore>> {
         self.secret_store_with_probe(&crate::keychain::Keychain::probe)
     }
@@ -411,15 +413,21 @@ impl Store {
             }
             SecretBackendChoice::Auto => match s.secret_backend_resolved {
                 Some(k) => k,
-                None => {
-                    if probe().is_ok() {
-                        BackendKind::Keychain
-                    } else {
-                        BackendKind::Vault
-                    }
-                }
+                None => match probe() {
+                    Ok(()) => BackendKind::Keychain,
+                    // A keychain that hangs is not "unavailable": choosing the vault now would
+                    // persist that choice and split the secrets if it recovers later. Fail
+                    // loudly and let the user pick a backend (or try again).
+                    Err(Error::KeychainNotAnswering) => return Err(Error::KeychainNotAnswering),
+                    Err(_) => BackendKind::Vault,
+                },
             },
         };
+        // The keychain stopped answering earlier in this process: do not hand out a handle whose
+        // every call would fail (or, for a persisted choice, was never probed).
+        if resolved == BackendKind::Keychain && crate::keychain::not_answering() {
+            return Err(Error::KeychainNotAnswering);
+        }
         if s.secret_backend_resolved != Some(resolved) {
             self.update_settings(|c| c.secret_backend_resolved = Some(resolved))?;
         }

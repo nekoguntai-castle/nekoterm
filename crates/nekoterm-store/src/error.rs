@@ -52,6 +52,11 @@ pub enum Error {
     Crypto(String),
     #[error("OS keychain unavailable: {0}")]
     KeychainUnavailable(String),
+    /// A keychain call exceeded its deadline (or an earlier one did and the circuit breaker is
+    /// open): see `keychain::Guard`. Distinct from `KeychainUnavailable` so callers can tell the
+    /// user what to do and offer "try again".
+    #[error("the system keychain did not answer")]
+    KeychainNotAnswering,
     #[error("OS keychain error: {0}")]
     Keychain(String),
     #[error("unsupported export format: {0}")]
