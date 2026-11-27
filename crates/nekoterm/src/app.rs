@@ -441,6 +441,22 @@ mod tests {
     }
 
     #[test]
+    fn every_generic_settings_key_in_use_is_in_the_registry() {
+        for key in [
+            ui_keys::SIDEBAR_WIDTH,
+            ui_keys::SIDEBAR_VISIBLE,
+            ui_keys::EXPANDED_GROUPS,
+            crate::backdrop_setting::KEY,
+            crate::binding_trust::SETTING_KEY,
+        ] {
+            assert!(
+                nekoterm_store::settings_registry::find(key).is_some(),
+                "{key} has no settings registry entry"
+            );
+        }
+    }
+
+    #[test]
     fn extra_helpers_read_typed_values() {
         let mut s = AppSettings::default();
         s.extra
