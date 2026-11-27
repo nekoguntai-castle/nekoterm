@@ -96,6 +96,7 @@ Web and mobile are a separate future project.
 - One CI container-job failure was traced to the `ssh_config` cache trusting file timestamps (fixed); the cause was inferred, because Forgejo offers no API for job logs.
 - A keychain entry written under the old shared key (before the per-profile key) is not migrated: such a saved password is refused and must be entered once more.
 - Single instance per profile has never been run on Windows.
+- Import into an external (keychain) store calls the keychain inside its database transaction (exchange.rs); the keychain circuit breaker bounds the wait to one deadline, but the transaction should be split (read/write the keychain outside it, then commit).
 
 ## Never verified anywhere
 

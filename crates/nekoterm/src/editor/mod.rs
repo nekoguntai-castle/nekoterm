@@ -152,6 +152,98 @@ struct TypedSecrets {
     hops: Vec<(String, Zeroizing<String>)>,
 }
 
+/// The blocking part of a bookmark save: the database write, then the saved-password updates
+/// through `secret`. Runs on the background executor. When the secret store does not answer
+/// (a hung system keychain), the bookmark stays saved and the error says the passwords were not.
+fn save_blocking(
+    svc: Option<crate::app::Services>,
+    bookmark: Bookmark,
+    existing: bool,
+    typed: TypedSecrets,
+    (rm_pw, rm_pp, rm_proxy): (bool, bool, bool),
+    secret: &dyn Fn(
+        &crate::app::Services,
+    ) -> Result<
+        std::sync::Arc<dyn nekoterm_store::secrets::SecretStore>,
+        nekoterm_store::Error,
+    >,
+) -> Result<(Bookmark, usize, bool), SaveErr> {
+    let svc = svc.ok_or_else(|| SaveErr {
+        saved: None,
+        message: "The data store is not open.".into(),
+        unlock: false,
+    })?;
+    let st = svc.store();
+    let plain = |e: nekoterm_store::Error| SaveErr {
+        saved: None,
+        message: describe_store_error(&e),
+        unlock: false,
+    };
+    let (saved, keys) = if existing {
+        st.update_bookmark_with_report(&bookmark).map_err(plain)?
+    } else {
+        (st.create_bookmark(bookmark).map_err(plain)?, Vec::new())
+    };
+    let mut ops: Vec<(SecretKey, Option<SecretString>)> = Vec::new();
+    let mut put = |key: SecretKey, v: &Option<Zeroizing<String>>, remove: bool| {
+        if let Some(v) = v {
+            ops.push((key, Some(SecretString::new(v.as_str()))));
+        } else if remove {
+            ops.push((key, None));
+        }
+    };
+    put(SecretKey::password(&saved.id), &typed.password, rm_pw);
+    put(SecretKey::passphrase(&saved.id), &typed.passphrase, rm_pp);
+    put(
+        SecretKey::proxy_password(&saved.id),
+        &typed.proxy_password,
+        rm_proxy,
+    );
+    for (hid, v) in &typed.hops {
+        ops.push((
+            SecretKey::new(&saved.id, slots::hop_password(hid)),
+            Some(SecretString::new(v.as_str())),
+        ));
+    }
+    // Saved secrets the new destination must not inherit, and that were not typed again.
+    let lost = keys
+        .iter()
+        .filter(|k| !ops.iter().any(|(o, v)| o == *k && v.is_some()))
+        .count();
+    if ops.is_empty() && keys.is_empty() {
+        return Ok((saved, 0, false));
+    }
+    let fail = |e: nekoterm_store::Error, saved: &Bookmark| SaveErr {
+        saved: Some(saved.clone()),
+        message: format!(
+            "The bookmark was saved, but its saved passwords were not updated. {}",
+            describe_store_error(&e)
+        ),
+        unlock: is_unlock_error(&e),
+    };
+    let ss = secret(&svc).map_err(|e| fail(e, &saved))?;
+    // Housekeeping only: a secret that stays behind (a keychain that refuses the delete)
+    // is already unusable because its recorded destination no longer matches
+    // (nekoterm_store::binding), so this never blocks the new values below.
+    let mut left_behind = false;
+    for k in &keys {
+        if st.delete_secret(&*ss, k).is_err() {
+            left_behind = true;
+        }
+    }
+    for (k, v) in ops {
+        match v {
+            Some(v) => st
+                .save_secret(&*ss, &k, &v, None)
+                .map_err(|e| fail(e, &saved))?,
+            None => {
+                st.delete_secret(&*ss, &k).map_err(|e| fail(e, &saved))?;
+            }
+        }
+    }
+    Ok((saved, lost, left_behind))
+}
+
 fn is_unlock_error(e: &nekoterm_store::Error) -> bool {
     use nekoterm_store::Error as E;
     matches!(e, E::VaultLocked | E::VaultNotInitialised | E::VaultChanged)
@@ -797,81 +889,15 @@ impl BookmarkEditor {
         bg_in(
             window,
             cx,
-            move || -> Result<(Bookmark, usize, bool), SaveErr> {
-                let svc = svc.ok_or_else(|| SaveErr {
-                    saved: None,
-                    message: "The data store is not open.".into(),
-                    unlock: false,
-                })?;
-                let st = svc.store();
-                let plain = |e: nekoterm_store::Error| SaveErr {
-                    saved: None,
-                    message: describe_store_error(&e),
-                    unlock: false,
-                };
-                let (saved, keys) = if existing {
-                    st.update_bookmark_with_report(&bookmark).map_err(plain)?
-                } else {
-                    (st.create_bookmark(bookmark).map_err(plain)?, Vec::new())
-                };
-                let mut ops: Vec<(SecretKey, Option<SecretString>)> = Vec::new();
-                let mut put = |key: SecretKey, v: &Option<Zeroizing<String>>, remove: bool| {
-                    if let Some(v) = v {
-                        ops.push((key, Some(SecretString::new(v.as_str()))));
-                    } else if remove {
-                        ops.push((key, None));
-                    }
-                };
-                put(SecretKey::password(&saved.id), &typed.password, rm_pw);
-                put(SecretKey::passphrase(&saved.id), &typed.passphrase, rm_pp);
-                put(
-                    SecretKey::proxy_password(&saved.id),
-                    &typed.proxy_password,
-                    rm_proxy,
-                );
-                for (hid, v) in &typed.hops {
-                    ops.push((
-                        SecretKey::new(&saved.id, slots::hop_password(hid)),
-                        Some(SecretString::new(v.as_str())),
-                    ));
-                }
-                // Saved secrets the new destination must not inherit, and that were not typed again.
-                let lost = keys
-                    .iter()
-                    .filter(|k| !ops.iter().any(|(o, v)| o == *k && v.is_some()))
-                    .count();
-                if ops.is_empty() && keys.is_empty() {
-                    return Ok((saved, 0, false));
-                }
-                let fail = |e: nekoterm_store::Error, saved: &Bookmark| SaveErr {
-                    saved: Some(saved.clone()),
-                    message: format!(
-                        "The bookmark was saved, but its saved passwords were not updated. {}",
-                        describe_store_error(&e)
-                    ),
-                    unlock: is_unlock_error(&e),
-                };
-                let ss = svc.secret_store().map_err(|e| fail(e, &saved))?;
-                // Housekeeping only: a secret that stays behind (a keychain that refuses the delete)
-                // is already unusable because its recorded destination no longer matches
-                // (nekoterm_store::binding), so this never blocks the new values below.
-                let mut left_behind = false;
-                for k in &keys {
-                    if st.delete_secret(&*ss, k).is_err() {
-                        left_behind = true;
-                    }
-                }
-                for (k, v) in ops {
-                    match v {
-                        Some(v) => st
-                            .save_secret(&*ss, &k, &v, None)
-                            .map_err(|e| fail(e, &saved))?,
-                        None => {
-                            st.delete_secret(&*ss, &k).map_err(|e| fail(e, &saved))?;
-                        }
-                    }
-                }
-                Ok((saved, lost, left_behind))
+            move || {
+                save_blocking(
+                    svc,
+                    bookmark,
+                    existing,
+                    typed,
+                    (rm_pw, rm_pp, rm_proxy),
+                    &|svc| svc.secret_store(),
+                )
             },
             move |this, r, _window, cx| {
                 this.saving = false;
@@ -2236,6 +2262,32 @@ mod tests {
             updated_at: 0,
             extra: Default::default(),
         }
+    }
+
+    #[test]
+    fn saving_with_a_silent_keychain_ends_with_an_error_and_keeps_the_bookmark() {
+        let svc = crate::app::Services::new(nekoterm_store::Store::open_in_memory().unwrap());
+        let b = nekoterm_store::Bookmark::ssh("web", "web.example.com", "deploy");
+        let typed = TypedSecrets {
+            password: Some(Zeroizing::new("hunter2".to_string())),
+            ..Default::default()
+        };
+        let t = std::time::Instant::now();
+        let r = save_blocking(
+            Some(svc.clone()),
+            b,
+            false,
+            typed,
+            (false, false, false),
+            &|_| Err(nekoterm_store::Error::KeychainNotAnswering),
+        );
+        assert!(t.elapsed() < std::time::Duration::from_secs(5));
+        let e = r.err().expect("the save must report the keychain");
+        assert!(e.message.contains("did not answer"), "{}", e.message);
+        assert!(e.message.contains("bookmark was saved"), "{}", e.message);
+        assert!(!e.unlock);
+        let saved = e.saved.expect("the bookmark itself was saved");
+        assert!(svc.store().get_bookmark(&saved.id).is_ok());
     }
 
     #[test]

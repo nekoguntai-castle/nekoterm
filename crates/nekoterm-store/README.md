@@ -200,8 +200,28 @@ returns the keys for a keychain). Vault row AAD is length-prefixed
 (`nekoterm-secret-v2`); this changed before any release, so there is no
 migration for the earlier NUL-joined format.
 
-Caveats: the keychain probe talks to D-Bus/the OS and may show an unlock prompt
-or block, so call `secret_store()` from a background thread. The `String`s a
+**A keychain that does not answer.** The OS call underneath cannot be cancelled, and a desktop
+secret service that is running but wedged never replies. Every keychain operation (probe, get,
+set, delete) therefore runs on a helper thread and the caller stops waiting at a deadline
+(`keychain::PROBE_TIMEOUT` 3 s, `keychain::OP_TIMEOUT` 10 s), failing with
+`Error::KeychainNotAnswering` ("the system keychain did not answer"). After one timeout a
+circuit breaker (`keychain::Guard`) marks the keychain unavailable for the rest of the process:
+later calls fail at once and no further thread is spawned, and `secret_store()` refuses to hand
+out a keychain handle. The only way back is an explicit `Keychain::retry_probe()` (the app's "Try
+again" in the secrets manager). In `auto` mode with nothing resolved yet, a timeout is an error,
+not a fallback to the vault, so nothing is persisted and secrets cannot split between backends.
+Database locks: save, read and delete paths never hold the connection mutex or a lease while
+calling the keychain. The one exception is an import into an external store, which calls it
+inside its transaction (so it can roll back); with the breaker that costs at most one deadline,
+after which the remaining calls fail at once and the import rolls back (tracked in
+`docs/TRACKER.md`).
+
+Tests never use the real keychain unless `NEKOTERM_REAL_KEYCHAIN_TESTS=1`. `tests/keychain_hang.rs`
+reproduces a silent service on a private session bus (`dbus-daemon` plus
+`tests/support/silent_secret_service.py`; skipped where those are missing).
+
+Caveats: the keychain probe talks to D-Bus/the OS and may show an unlock prompt,
+so call `secret_store()` from a background thread. The `String`s a
 caller passes in (for example the master password `&str`) are the caller's to
 zeroise; the crate zeroises the keys and secret values it owns, but cannot reach
 copies made inside the OS keychain library or the allocator.
