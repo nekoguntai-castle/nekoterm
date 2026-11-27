@@ -129,6 +129,8 @@ pub(crate) struct ClientHandler {
     pub forwards: Option<Arc<ForwardRegistry>>,
     /// Only the final hop owns X11 forwarding.
     pub x11: Option<Arc<X11Forwarder>>,
+    /// Only the final hop reports its verified host key (SHA-256 fingerprint text).
+    pub host_key_out: Option<Arc<std::sync::Mutex<Option<String>>>>,
     pub banner_bytes: usize,
     pub banners: usize,
 }
@@ -305,7 +307,14 @@ impl client::Handler for ClientHandler {
     ) -> Result<bool, Self::Error> {
         match key {
             PublicKeyOrCertificate::PublicKey { key, .. } => {
-                self.verify(key).await.map_err(HandlerError::Ssh)
+                let ok = self.verify(key).await.map_err(HandlerError::Ssh)?;
+                if ok && let Some(cell) = &self.host_key_out {
+                    let fp = key.fingerprint(HashAlg::Sha256).to_string();
+                    *cell
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(fp);
+                }
+                Ok(ok)
             }
             PublicKeyOrCertificate::Certificate(_) => Err(HandlerError::Ssh(SshError::Protocol(
                 "host certificates are not supported".into(),

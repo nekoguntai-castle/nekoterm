@@ -37,7 +37,7 @@ use russh::Channel;
 use russh::client::Msg;
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -84,6 +84,9 @@ pub enum X11State {
     EndedWindowsOpen,
     /// The connection is gone.
     Stopped,
+    /// The user stopped forwarding for this connection ([`X11Forwarder::halt`]): open X
+    /// connections were closed and new ones are refused. The shells run on.
+    Halted,
 }
 
 /// Why an X11 channel, or forwarding itself, was refused on this side.
@@ -118,6 +121,8 @@ pub enum X11Refusal {
     /// X server was probably restarted), so the authorization is gone. New X clients on the
     /// remote side are refused until the next shell or command session makes a new one.
     RestrictedLost(String),
+    /// Forwarding was stopped on purpose ([`X11Forwarder::halt`]); the channel was refused.
+    Halted,
     /// No display to forward: `$DISPLAY` is not set and none was configured.
     NoDisplay,
     /// The display name is not valid.
@@ -160,6 +165,7 @@ impl std::fmt::Display for X11Refusal {
             ),
             X11Refusal::RestrictedUnavailable(m) => f.write_str(m),
             X11Refusal::RestrictedLost(m) => f.write_str(m),
+            X11Refusal::Halted => f.write_str("X11 forwarding was stopped for this session"),
             X11Refusal::NoDisplay => {
                 f.write_str("no local display to forward (DISPLAY is not set)")
             }
@@ -235,6 +241,10 @@ struct Core {
     /// `Unavailable` or `Ended`.
     base: X11State,
     stopped: bool,
+    /// The user stopped forwarding: every later channel is refused, no later session requests it.
+    halted: bool,
+    /// A session has started (or tried to start) forwarding: the mode can no longer change.
+    begun: bool,
     /// The restricted authorization is gone (its X connection died).
     degraded: bool,
     last: Option<X11Refusal>,
@@ -255,6 +265,8 @@ impl Core {
     fn state(&self) -> X11State {
         if self.stopped {
             X11State::Stopped
+        } else if self.halted {
+            X11State::Halted
         } else if self.degraded {
             X11State::Unavailable
         } else if self.confirmed > 0 {
@@ -270,8 +282,13 @@ impl Core {
 }
 
 struct Inner {
-    trusted: bool,
-    timeout: Option<Duration>,
+    /// Settable until the first session begins ([`X11Forwarder::set_trusted`]).
+    trusted: AtomicBool,
+    /// `ForwardX11Timeout` as configured (`Some(0)` = never); `None` = the mode's default.
+    configured_timeout: Option<u64>,
+    timeout: Mutex<Option<Duration>>,
+    /// Set by `halt`; every serving task watches it.
+    halt: watch::Sender<bool>,
     display_name: Option<String>,
     xauthority: Option<PathBuf>,
     allow_remote: bool,
@@ -353,6 +370,22 @@ impl Drop for WindowGuard {
     }
 }
 
+/// The local display forwarding would use when the options name none: `$DISPLAY` (Windows:
+/// `localhost:0` when unset). `None`: there is nothing to forward to (no `DISPLAY`, for instance a
+/// Wayland session without Xwayland). Whether an X server answers there is not checked.
+pub fn local_display() -> Option<String> {
+    platform::default_x11_display()
+}
+
+fn timeout_for(configured: Option<u64>, trusted: bool) -> Option<Duration> {
+    match configured {
+        Some(0) => None,
+        Some(s) => Some(Duration::from_secs(s)),
+        None if trusted => None,
+        None => Some(DEFAULT_UNTRUSTED_TIMEOUT),
+    }
+}
+
 fn hex(bytes: &[u8]) -> Zeroizing<String> {
     const D: &[u8; 16] = b"0123456789abcdef";
     let mut s = Zeroizing::new(String::with_capacity(bytes.len() * 2));
@@ -369,7 +402,7 @@ impl Inner {
     }
 
     fn expired_in(&self, c: &Core) -> bool {
-        match (self.timeout, c.started) {
+        match (*lock(&self.timeout), c.started) {
             (Some(t), Some(at)) => at.elapsed() >= t,
             _ => false,
         }
@@ -631,9 +664,8 @@ impl Inner {
             .connect_local(d)
             .await
             .map_err(|e| X11Refusal::NoLocalServer(e.to_string()))?;
-        let secs = self
-            .timeout
-            .map_or(0, |t| u32::try_from(t.as_secs()).unwrap_or(u32::MAX));
+        let secs =
+            (*lock(&self.timeout)).map_or(0, |t| u32::try_from(t.as_secs()).unwrap_or(u32::MAX));
         let cookie = tokio::time::timeout(
             LOCAL_TIMEOUT,
             security::generate_untrusted(&mut s, real.as_deref().map(Vec::as_slice), secs),
@@ -696,7 +728,7 @@ impl Inner {
         &self,
         d: &xauth::Display,
     ) -> Result<Option<Zeroizing<Vec<u8>>>, X11Refusal> {
-        if self.trusted {
+        if self.trusted.load(Ordering::SeqCst) {
             return self.real_cookie(d).await;
         }
         match lock(&self.restricted).as_ref().map(|r| r.cookie.clone()) {
@@ -721,16 +753,13 @@ impl X11Forwarder {
             SshError::Config(format!("X11 forwarding: no random numbers available: {e}"))
         })?;
         let fake_hex = hex(&fake);
-        let timeout = match opts.forward_x11_timeout_secs {
-            Some(0) => None,
-            Some(s) => Some(Duration::from_secs(s)),
-            None if opts.forward_x11_trusted => None,
-            None => Some(DEFAULT_UNTRUSTED_TIMEOUT),
-        };
+        let timeout = timeout_for(opts.forward_x11_timeout_secs, opts.forward_x11_trusted);
         let (events, _) = broadcast::channel(EVENT_BACKLOG);
         let inner = Arc::new_cyclic(|me| Inner {
-            trusted: opts.forward_x11_trusted,
-            timeout,
+            trusted: AtomicBool::new(opts.forward_x11_trusted),
+            configured_timeout: opts.forward_x11_timeout_secs,
+            timeout: Mutex::new(timeout),
+            halt: watch::channel(false).0,
             display_name: opts.x11_display.clone().filter(|d| !d.is_empty()),
             xauthority: opts.x11_xauthority.clone(),
             allow_remote: opts.allow_remote_display,
@@ -742,6 +771,8 @@ impl X11Forwarder {
             core: Mutex::new(Core {
                 base: X11State::NotRequested,
                 stopped: false,
+                halted: false,
+                begun: false,
                 degraded: false,
                 last: None,
                 armed: 0,
@@ -794,6 +825,36 @@ impl X11Forwarder {
         }
     }
 
+    /// Stop forwarding on this connection: open X connections are closed, later ones refused, and
+    /// no later session requests forwarding. Shells are not touched. Cannot be undone.
+    pub(crate) fn halt(&self) {
+        let i = &self.inner;
+        {
+            let mut c = lock(&i.core);
+            c.halted = true;
+            c.degraded = false;
+        }
+        // Dropping the restricted authorization closes its generating connection.
+        *lock(&i.restricted) = None;
+        // Every serving task closes its channel; ones spawned later see the flag at once.
+        i.halt.send_replace(true);
+        i.emit(X11Event::Ended);
+    }
+
+    /// Choose trusted or restricted forwarding. Allowed only before any session has begun
+    /// forwarding; `false` when it is too late (nothing changed).
+    pub(crate) fn set_trusted(&self, trusted: bool) -> bool {
+        let i = &self.inner;
+        let c = lock(&i.core);
+        if c.begun {
+            return false;
+        }
+        i.trusted.store(trusted, Ordering::SeqCst);
+        *lock(&i.timeout) = timeout_for(i.configured_timeout, trusted);
+        drop(c);
+        true
+    }
+
     pub(crate) fn status(&self) -> X11Status {
         let i = &self.inner;
         let c = lock(&i.core);
@@ -822,6 +883,14 @@ impl X11Forwarder {
         channel: &mut Channel<Msg>,
     ) -> Result<Option<X11Grant>, SshError> {
         let i = &self.inner;
+        {
+            let mut c = lock(&i.core);
+            if c.halted {
+                // Stopped on purpose: this session goes on without forwarding.
+                return Ok(None);
+            }
+            c.begun = true;
+        }
         let display = match i.display() {
             Ok(d) => d,
             Err(r) => {
@@ -837,7 +906,7 @@ impl X11Forwarder {
             i.unavailable(X11Refusal::Expired);
             return Ok(None);
         }
-        if !i.trusted
+        if !i.trusted.load(Ordering::SeqCst)
             && let Err(r) = i.ensure_restricted(&display).await
         {
             i.unavailable(r);
@@ -902,9 +971,15 @@ impl X11Forwarder {
     /// The server opened an X11 channel. `true`: accept it (a task now serves it); `false`: reject.
     pub(crate) fn incoming(&self, channel: Channel<Msg>) -> bool {
         let i = &self.inner;
+        // The task set is locked before the state is judged and stays locked until the channel
+        // is in it, so `halt` (which sets the flag and then empties the set) either refuses this
+        // channel or finds it in the set.
+        let mut set = lock(&i.conns);
         {
             let mut c = lock(&i.core);
-            let refusal = if c.armed == 0 {
+            let refusal = if c.halted {
+                Some(X11Refusal::Halted)
+            } else if c.armed == 0 {
                 Some(X11Refusal::NotRequested)
             } else if i.expired_in(&c) {
                 Some(X11Refusal::Expired)
@@ -924,7 +999,6 @@ impl X11Forwarder {
         }
         let guard = WindowGuard(i.clone());
         let inner = i.clone();
-        let mut set = lock(&i.conns);
         while set.try_join_next().is_some() {}
         set.spawn(async move {
             let _g = guard;
@@ -1021,9 +1095,18 @@ async fn serve(i: Arc<Inner>, channel: Channel<Msg>) {
     let (read, write) = channel.split();
     let write = Arc::new(write);
     let pipe = Pipe::start(read, write.clone());
-    match open_local(&i, &pipe).await {
-        Ok((local, had_cookie)) => relay(&i, local, had_cookie, &pipe, &write).await,
-        Err(r) => i.reject_accepted(r),
+    let mut halted = i.halt.subscribe();
+    let work = async {
+        match open_local(&i, &pipe).await {
+            Ok((local, had_cookie)) => relay(&i, local, had_cookie, &pipe, &write).await,
+            Err(r) => i.reject_accepted(r),
+        }
+    };
+    // A stop ends the work wherever it is (dropping it closes the local side) and the channel is
+    // closed properly, so the remote program sees its connection end.
+    tokio::select! {
+        () = work => {}
+        _ = halted.wait_for(|h| *h) => {}
     }
     pipe.stop();
     let _ = write.close().await;
@@ -1134,17 +1217,22 @@ mod tests {
         let mut o = ConnectOptions::new("h", 22, "u");
         o.forward_x11 = true;
         let f = X11Forwarder::from_options(&o).expect("ok").expect("on");
-        assert_eq!(f.inner.timeout, Some(Duration::from_secs(1200)));
+        assert_eq!(*lock(&f.inner.timeout), Some(Duration::from_secs(1200)));
+        // Changing the mode before any session begins changes the default timeout with it.
+        assert!(f.set_trusted(true));
+        assert_eq!(*lock(&f.inner.timeout), None);
+        assert!(f.set_trusted(false));
+        assert_eq!(*lock(&f.inner.timeout), Some(Duration::from_secs(1200)));
         o.forward_x11_trusted = true;
         let f = X11Forwarder::from_options(&o).expect("ok").expect("on");
-        assert_eq!(f.inner.timeout, None);
+        assert_eq!(*lock(&f.inner.timeout), None);
         o.forward_x11_timeout_secs = Some(60);
         let f = X11Forwarder::from_options(&o).expect("ok").expect("on");
-        assert_eq!(f.inner.timeout, Some(Duration::from_secs(60)));
+        assert_eq!(*lock(&f.inner.timeout), Some(Duration::from_secs(60)));
         o.forward_x11_trusted = false;
         o.forward_x11_timeout_secs = Some(0);
         let f = X11Forwarder::from_options(&o).expect("ok").expect("on");
-        assert_eq!(f.inner.timeout, None);
+        assert_eq!(*lock(&f.inner.timeout), None);
         o.forward_x11 = false;
         assert!(X11Forwarder::from_options(&o).expect("ok").is_none());
     }

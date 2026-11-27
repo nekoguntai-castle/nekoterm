@@ -30,6 +30,8 @@ pub struct SshConnection {
     loss: watch::Receiver<Option<SshError>>,
     forwards: Arc<ForwardRegistry>,
     x11: Option<Arc<X11Forwarder>>,
+    /// The SHA-256 fingerprint of the host key the final hop was verified with.
+    host_key: Arc<std::sync::Mutex<Option<String>>>,
     defaults: ShellOptions,
 }
 
@@ -92,6 +94,7 @@ impl SshConnection {
         let (loss_sig, loss_rx) = LossSignal::new();
         let forwards = ForwardRegistry::new();
         let x11 = X11Forwarder::from_options(opts)?;
+        let host_key: Arc<std::sync::Mutex<Option<String>>> = Arc::default();
 
         let hops: Vec<&Endpoint> = opts
             .jumps
@@ -171,6 +174,7 @@ impl SshConnection {
                 loss: loss_sig.clone(),
                 forwards: is_last.then(|| forwards.clone()),
                 x11: if is_last { x11.clone() } else { None },
+                host_key_out: is_last.then(|| host_key.clone()),
                 banner_bytes: 0,
                 banners: 0,
             };
@@ -225,6 +229,7 @@ impl SshConnection {
                     loss: loss_rx,
                     forwards,
                     x11,
+                    host_key,
                     defaults: ShellOptions {
                         pty: true,
                         term: opts.term.clone(),
@@ -347,6 +352,32 @@ impl SshConnection {
     /// see the request itself.
     pub fn x11_events(&self) -> Option<tokio::sync::broadcast::Receiver<X11Event>> {
         self.x11.as_ref().map(|x| x.subscribe())
+    }
+
+    /// The fingerprint (`SHA256:...`) of the host key the target host was verified with (not a
+    /// jump host's). `None` only if the key was not recorded, which a connected session never is.
+    pub fn host_key_fingerprint(&self) -> Option<String> {
+        self.host_key
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Choose trusted (`true`) or restricted forwarding for this connection. Possible only before
+    /// the first shell or command session has asked for forwarding (the app decides after the host
+    /// key is known and before it opens the shell). `false`: too late, or forwarding is off.
+    pub fn x11_set_trusted(&self, trusted: bool) -> bool {
+        self.x11.as_ref().is_some_and(|x| x.set_trusted(trusted))
+    }
+
+    /// Stop X11 forwarding on this connection: the open X connections are closed, new ones are
+    /// refused (`X11Refusal::Halted`) and later sessions do not request it. Shells keep running.
+    /// Cannot be undone for this connection. A channel the server opens at the same moment is
+    /// either refused or closed, never left open.
+    pub fn x11_halt(&self) {
+        if let Some(x) = &self.x11 {
+            x.halt();
+        }
     }
 
     /// True once the transport is gone.
