@@ -648,7 +648,7 @@ fn walk<'a>(
         // A remote directory that folds case: `A` and `a` of one tree are one name there (a reported
         // collision), not two files of which the second silently replaces our own copy of the first.
         if let DstDir::Remote(c, p) = &dst
-            && super::transfer::remote_folds_case(c, p).await == Some(true)
+            && super::transfer::remote_folds_case(&run.temps, c, p).await == Some(true)
         {
             names
                 .lock()

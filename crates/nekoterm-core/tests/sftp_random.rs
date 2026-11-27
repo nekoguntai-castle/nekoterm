@@ -9,8 +9,16 @@
 //!   unchanged *and* a complete copy exists beside it, once per fresh start; only Overwrite
 //!   (policy or answer) may replace a user's file, and then only by the complete copy;
 //! * the user acts during pauses (delete a file, replace it with a file of the same or another
-//!   size, create `x (1)`, create a name that looks like a temporary): what the user did last is
-//!   what must survive, unless a decision made *after* it allows replacing;
+//!   size, create `x (1)`, create a name that looks like a temporary) and, since review 5, also
+//!   *while a pass runs* (create the final name of a file that is being copied, plant a symbolic link
+//!   at a visible temporary name): what the user did last is what must survive, unless a decision
+//!   made *after* it allows replacing (an "Overwrite all" excuses only what the user did before
+//!   the answer or within the attempt it was given in: a sticky answer does not outlive an attempt);
+//! * a sentinel file outside the destination root, which planted links point at, is never touched,
+//!   and the destination holds no link that the test did not plant;
+//! * a server whose plain rename replaces (with and without `hardlink@openssh.com`), and sources
+//!   that change while they are read (every destination file is one complete version of its
+//!   source, never a mix);
 //! * a server that refuses hidden names (every file then fails, nothing is touched) and one without
 //!   `posix-rename` (killed between the steps of a replace) are part of the scenarios;
 //! * `CleanedUp` is checked directly: when the event is seen no temporary of ours exists, and
@@ -81,9 +89,21 @@ struct Static {
     /// Where the destination is: a local directory or a remote path.
     dst_local: Option<PathBuf>,
     dst_remote: Option<String>,
+    /// Every later version a source file has had (the sources of some seeds are rewritten while the
+    /// transfers run); `files` holds the first. A destination file is correct if it is one of them.
+    versions: Arc<Mutex<HashMap<String, Vec<Vec<u8>>>>>,
 }
 
 impl Static {
+    fn want_is(&self, rel: &str, v: &[u8]) -> bool {
+        self.want(rel).is_some_and(|w| w == v)
+            || self
+                .versions
+                .lock()
+                .unwrap()
+                .get(rel)
+                .is_some_and(|vs| vs.iter().any(|x| x == v))
+    }
     fn prefix(&self) -> String {
         match (&self.dst_local, &self.dst_remote) {
             (Some(d), _) => format!("{}/", d.display()),
@@ -118,6 +138,9 @@ struct World {
     /// The server refuses to create names ending in `.nekopart` (permission denied).
     deny_hidden: bool,
     posix_rename: bool,
+    /// A plain rename replaces an existing file on this server; with or without `hardlink@openssh.com`.
+    rename_replaces: bool,
+    hardlink: bool,
     renames: Arc<AtomicUsize>,
 }
 
@@ -144,7 +167,11 @@ impl ClientProvider for Provider {
                 // connection is lost, in both ways that matter: before the server did it (a replace is then
                 // half done), and after (it did it, and the answer never arrived).
                 let publishing = (r.ty == RENAME
-                    || (r.ty == EXTENDED && r.ext.as_deref() == Some("posix-rename@openssh.com")))
+                    || (r.ty == EXTENDED
+                        && matches!(
+                            r.ext.as_deref(),
+                            Some("posix-rename@openssh.com" | "hardlink@openssh.com")
+                        )))
                     && r.path2
                         .as_deref()
                         .is_some_and(|p| !p.ends_with(".nekopart"));
@@ -170,6 +197,8 @@ impl ClientProvider for Provider {
                 &self.0.mem,
                 ServerCfg {
                     posix_rename: posix,
+                    rename_replaces: self.0.rename_replaces,
+                    hardlink: self.0.hardlink,
                     latency: self.0.latency,
                     readdir_batch: 3,
                     ..ServerCfg::default()
@@ -198,15 +227,71 @@ fn files_local(root: &Path) -> Vec<(String, PathBuf)> {
             } else {
                 format!("{rel}/{name}")
             };
-            if e.file_type().map(|t| t.is_dir()).unwrap_or(false) {
-                todo.push((e.path(), r));
-            } else {
-                out.push((r, e.path()));
+            match e.file_type() {
+                Ok(t) if t.is_dir() => todo.push((e.path(), r)),
+                // (A link is not a regular file: `links_local` lists those.)
+                Ok(t) if t.is_symlink() => {}
+                _ => out.push((r, e.path())),
             }
         }
     }
     out
 }
+
+/// The symbolic links under a local root: relative path -> target.
+fn links_local(root: &Path) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut todo = vec![(root.to_path_buf(), String::new())];
+    while let Some((d, rel)) = todo.pop() {
+        let Ok(rd) = std::fs::read_dir(&d) else {
+            continue;
+        };
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let r = if rel.is_empty() {
+                name
+            } else {
+                format!("{rel}/{name}")
+            };
+            match e.file_type() {
+                Ok(t) if t.is_dir() => todo.push((e.path(), r)),
+                Ok(t) if t.is_symlink() => out.push((
+                    r,
+                    std::fs::read_link(e.path())
+                        .map(|t| t.display().to_string())
+                        .unwrap_or_default(),
+                )),
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
+/// Every symbolic link at a chain's destination: relative path -> target.
+fn link_snapshot(world: &World, c: &Static) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    if let Some(d) = &c.dst_local {
+        out.extend(links_local(d));
+    }
+    if let Some(r) = &c.dst_remote {
+        for path in world.mem.all() {
+            if let Some(rel) = path.strip_prefix(&format!("{r}/"))
+                && world.mem.kind(&path) == Some(Node::Link)
+            {
+                out.insert(
+                    rel.to_string(),
+                    world.mem.readlink(&path).unwrap_or_default(),
+                );
+            }
+        }
+    }
+    out
+}
+
+/// What the sentinel file holds. Nothing may ever change it: planted links point at it.
+const SENTINEL: &[u8] = b"SENTINEL: a file outside the destination, never to be touched";
+const SENTINEL_REMOTE: &str = "/outside/sentinel";
 
 /// Every regular file at a chain's destination: relative path -> content.
 fn snapshot(world: &World, c: &Static) -> BTreeMap<String, Vec<u8>> {
@@ -256,6 +341,12 @@ struct UserEv {
     name: String,
     /// `None`: deleted.
     content: Option<Vec<u8>>,
+    /// The attempt of the chain this belongs to (how many times a transfer of the chain had gone
+    /// `Running`; an act while paused belongs to the attempt that follows).
+    epoch: u64,
+    /// Done while a pass was running: the engine may have looked at the name before the act, so a completed
+    /// chain need not have kept both beside it.
+    live: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -265,6 +356,8 @@ struct Ans {
     name: String,
     action: ConflictAction,
     all: bool,
+    /// The attempt of the chain the answer was given in.
+    epoch: u64,
 }
 
 #[derive(Default)]
@@ -275,11 +368,23 @@ struct Shared {
     violations: Mutex<Vec<String>>,
     /// Transfers that went `Running`, per chain.
     started: Mutex<HashMap<usize, u64>>,
+    /// Links the test planted: (chain, relative name).
+    planted: Mutex<HashSet<(usize, String)>>,
+    /// What the user did, for the failure report (the engine's events are in the other log).
+    notes: Mutex<Vec<String>>,
 }
 
 impl Shared {
     fn next_seq(&self) -> u64 {
         self.seq.fetch_add(1, Ordering::SeqCst) + 1
+    }
+    fn epoch(&self, chain: usize) -> u64 {
+        self.started
+            .lock()
+            .unwrap()
+            .get(&chain)
+            .copied()
+            .unwrap_or(0)
     }
 }
 
@@ -353,7 +458,17 @@ async fn run_seed_inner(seed: u64, log_out: Arc<Mutex<Vec<String>>>) -> Result<(
     // With hidden names refused no temporary file can be made: every file fails (AtomicUnavailable). On a server
     // without `posix-rename` a file that exists cannot be replaced: that file fails (ReplaceUnavailable), the
     // user's file untouched, and the others go on.
+    // A server whose plain rename replaces (some do): the engine publishes new names with a hard link where the server has
+    // one; without it a file that is not decided about cannot be published safely, so such files fail
+    // (`NoReplaceUnavailable`), and a replace of a decided file (posix-rename) still works.
+    let rename_replaces = kind == Kind::Upload && rng.chance(25);
+    let hardlink = kind == Kind::Upload && rng.chance(50);
+    let no_publish = rename_replaces && !hardlink;
+    // Some seeds rewrite their sources while the transfers run.
+    let mutate_sources = rng.chance(20);
     let expect_fail = deny_hidden
+        || no_publish
+        || mutate_sources
         || (!posix_rename && matches!(policy, ConflictPolicy::Overwrite | ConflictPolicy::Ask));
     let latency = Duration::from_millis(rng.next(3));
     let world = Arc::new(World {
@@ -363,10 +478,16 @@ async fn run_seed_inner(seed: u64, log_out: Arc<Mutex<Vec<String>>>) -> Result<(
         latency,
         deny_hidden,
         posix_rename,
+        rename_replaces,
+        hardlink,
         renames: Arc::new(AtomicUsize::new(0)),
     });
     world.mem.dir("/up");
     let tmp = tempfile::tempdir().map_err(|e| e.to_string())?;
+    // A file outside every destination, which links planted by the test point at.
+    let sentinel = tmp.path().join("sentinel");
+    std::fs::write(&sentinel, SENTINEL).map_err(|e| e.to_string())?;
+    world.mem.file(SENTINEL_REMOTE, SENTINEL.to_vec(), 0o644, 3);
     let q = TransferQueue::new(QueueConfig {
         max_total: 2,
         retry: RetryPolicy {
@@ -514,6 +635,8 @@ async fn run_seed_inner(seed: u64, log_out: Arc<Mutex<Vec<String>>>) -> Result<(
                 chain: ci,
                 name: rel.clone(),
                 content: Some(data.clone()),
+                epoch: 0,
+                live: false,
             });
         }
         let st = Static {
@@ -522,6 +645,7 @@ async fn run_seed_inner(seed: u64, log_out: Arc<Mutex<Vec<String>>>) -> Result<(
             files: files.clone(),
             dst_local,
             dst_remote,
+            versions: Arc::new(Mutex::new(HashMap::new())),
         };
         chains.push(Chain {
             st,
@@ -629,6 +753,7 @@ async fn run_seed_inner(seed: u64, log_out: Arc<Mutex<Vec<String>>>) -> Result<(
                                 name,
                                 action: d.action,
                                 all: d.apply_to_all,
+                                epoch: shared.epoch(ci),
                             });
                         }
                     }
@@ -725,14 +850,65 @@ async fn run_seed_inner(seed: u64, log_out: Arc<Mutex<Vec<String>>>) -> Result<(
         c.ids.push(id);
     }
 
+    // Some seeds rewrite their sources while the transfers run (every version is recorded first, so
+    // the checker knows what a complete copy may look like).
+    let mut mutators = Vec::new();
+    if mutate_sources {
+        for c in &chains {
+            let (st, src) = (c.st.clone(), c.src.clone());
+            let (world, shared) = (world.clone(), shared.clone());
+            let mut r = Rng::new(seed ^ 0x5151 ^ c.st.idx as u64);
+            mutators.push(tokio::spawn(async move {
+                for _ in 0..(6 + r.next(8)) {
+                    tokio::time::sleep(Duration::from_millis(30 + r.next(90))).await;
+                    let (rel, _) = &st.files[r.next(st.files.len() as u64) as usize];
+                    let data = pat(40_000 + r.next(220_000) as usize, 9 + r.next(200) as u8);
+                    let ver = shared.next_seq();
+                    st.versions
+                        .lock()
+                        .unwrap()
+                        .entry(rel.clone())
+                        .or_default()
+                        .push(data.clone());
+                    match &src {
+                        Location::Local(s) => {
+                            let p = s.join(rel);
+                            if std::fs::write(&p, &data).is_ok() {
+                                let _ =
+                                    std::fs::File::options().write(true).open(&p).and_then(|f| {
+                                        f.set_modified(
+                                            std::time::UNIX_EPOCH
+                                                + Duration::from_secs(2_000_000 + ver),
+                                        )
+                                    });
+                            }
+                        }
+                        Location::Remote(_, rp) => world.mem.file(
+                            &format!("{}/{rel}", String::from_utf8_lossy(rp.as_bytes())),
+                            data,
+                            0o644,
+                            2_000_000 + ver as u32,
+                        ),
+                    }
+                }
+            }));
+        }
+    }
+
     // The random operations.
     let nops = 25 + rng.next(40);
     for _ in 0..nops {
         let ci = rng.next(chains.len() as u64) as usize;
         let id = *chains[ci].ids.last().unwrap();
-        match rng.next(16) {
+        match rng.next(19) {
             0..=2 => {
                 q.pause(id);
+            }
+            16..=18 => {
+                // The user acts while a pass runs (creates a name that is being copied, plants a link).
+                if q.state(id) == Some(TransferState::Running) {
+                    user_acts(&world, &chains[ci].st, &shared, &mut rng, &sentinel, true);
+                }
             }
             3..=5 => {
                 q.resume(id);
@@ -805,7 +981,7 @@ async fn run_seed_inner(seed: u64, log_out: Arc<Mutex<Vec<String>>>) -> Result<(
                     }
                 }
                 if paused {
-                    user_acts(&world, &chains[ci].st, &shared, &mut rng);
+                    user_acts(&world, &chains[ci].st, &shared, &mut rng, &sentinel, false);
                     if rng.chance(50) {
                         q.resume(id);
                     }
@@ -815,6 +991,9 @@ async fn run_seed_inner(seed: u64, log_out: Arc<Mutex<Vec<String>>>) -> Result<(
         tokio::time::sleep(Duration::from_millis(3 + rng.next(30))).await;
     }
 
+    for m in &mutators {
+        m.abort();
+    }
     // Settle: let every chain end. A paused one is resumed; cancelled or failed ones are
     // continued in some cases (and must then complete), left cancelled in others.
     for c in &mut chains {
@@ -878,11 +1057,38 @@ async fn run_seed_inner(seed: u64, log_out: Arc<Mutex<Vec<String>>>) -> Result<(
     log_out
         .lock()
         .unwrap()
+        .extend(shared.notes.lock().unwrap().clone());
+    log_out
+        .lock()
+        .unwrap()
         .extend(seen.lock().unwrap().log.clone());
 
     // ---- checks -----------------------------------------------------------------------------
     if let Some(v) = shared.violations.lock().unwrap().first() {
         return Err(v.clone());
+    }
+    // Nothing was written through a planted link, and no link of ours was published.
+    if std::fs::read(&sentinel).ok().as_deref() != Some(SENTINEL) {
+        return Err(
+            "the sentinel outside the destination was changed: a planted link was written through"
+                .into(),
+        );
+    }
+    if world.mem.read(SENTINEL_REMOTE).as_deref() != Some(SENTINEL) {
+        return Err("the remote sentinel was changed: a planted link was written through".into());
+    }
+    {
+        let planted = shared.planted.lock().unwrap().clone();
+        for c in &chains {
+            for (name, target) in link_snapshot(&world, &c.st) {
+                if !planted.contains(&(c.st.idx, name.clone())) {
+                    return Err(format!(
+                        "chain {}: a link nobody planted at {name} -> {target} (a planted link was published?)",
+                        c.st.name
+                    ));
+                }
+            }
+        }
     }
     let seen = seen.lock().unwrap().clone();
     for c in &chains {
@@ -990,7 +1196,7 @@ async fn run_seed_inner(seed: u64, log_out: Arc<Mutex<Vec<String>>>) -> Result<(
             .collect();
         let ctx = |m: String| {
             format!(
-                "chain {} (kind {kind:?}, policy {policy:?}, preserve_mtime {}, deny_hidden {deny_hidden}, posix_rename {posix_rename}, ids {:?}, final {final_state:?}, fresh {}, user acts {acts:?}, answers {ans:?}, present {pres:?}): {m}",
+                "chain {} (kind {kind:?}, policy {policy:?}, preserve_mtime {}, deny_hidden {deny_hidden}, posix_rename {posix_rename}, rename_replaces {rename_replaces}, hardlink {hardlink}, mutate_sources {mutate_sources}, ids {:?}, final {final_state:?}, fresh {}, user acts {acts:?}, answers {ans:?}, present {pres:?}): {m}",
                 c.st.name, c.opts.preserve_mtime, c.ids, c.fresh
             )
         };
@@ -999,6 +1205,7 @@ async fn run_seed_inner(seed: u64, log_out: Arc<Mutex<Vec<String>>>) -> Result<(
             policy,
             deny_hidden,
             posix_rename,
+            lenient: no_publish || mutate_sources,
             final_state: &final_state,
             present: &present,
             user: &user_log,
@@ -1021,7 +1228,7 @@ async fn run_seed_inner(seed: u64, log_out: Arc<Mutex<Vec<String>>>) -> Result<(
                 {
                     continue;
                 }
-                if !once.insert(dest.clone()) {
+                if !once.insert(dest.clone()) && c.st.versions.lock().unwrap().is_empty() {
                     return Err(ctx(format!("{id:?}: {dest} reported completed twice")));
                 }
                 let src_rel = if c.st.want(&rel).is_some() {
@@ -1032,9 +1239,11 @@ async fn run_seed_inner(seed: u64, log_out: Arc<Mutex<Vec<String>>>) -> Result<(
                 let Some(want) = c.st.want(&src_rel) else {
                     return Err(ctx(format!("{id:?}: completed {rel} is not a source file")));
                 };
-                let by_copy = base_of_renamed(&rel).and_then(|b| c.st.want(&b)).cloned();
+                let by_copy = base_of_renamed(&rel);
                 match present.get(&rel) {
-                    Some(now) if now == want || by_copy.as_ref() == Some(now) => {}
+                    Some(now)
+                        if c.st.want_is(&src_rel, now)
+                            || by_copy.as_ref().is_some_and(|b| c.st.want_is(b, now)) => {}
                     other => {
                         return Err(ctx(format!(
                             "{id:?}: reported completed, but {rel} is {} bytes (want {})",
@@ -1050,8 +1259,68 @@ async fn run_seed_inner(seed: u64, log_out: Arc<Mutex<Vec<String>>>) -> Result<(
 }
 
 /// The user does something to the destination of a chain that is paused.
-fn user_acts(world: &World, c: &Static, shared: &Shared, rng: &mut Rng) {
+fn user_acts(
+    world: &World,
+    c: &Static,
+    shared: &Shared,
+    rng: &mut Rng,
+    sentinel: &Path,
+    running: bool,
+) {
     let present = snapshot(world, c);
+    // The attempt this belongs to: a pause is followed by an attempt of its own.
+    let epoch = shared.epoch(c.idx) + u64::from(!running);
+    // A link planted at a visible temporary name, pointing at a file outside the destination. (While a pass
+    // runs only locally: the scripted server finds an open handle by path, a real one by inode.)
+    if rng.chance(if running { 30 } else { 15 })
+        && (!running || c.dst_local.is_some())
+        && shared.planted.lock().unwrap().len() < 6
+    {
+        // (Not the user's own files that merely look like our temporaries.)
+        let users: HashSet<String> = shared
+            .user
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|u| u.chain == c.idx)
+            .map(|u| u.name.clone())
+            .collect();
+        let temps: Vec<String> = present
+            .keys()
+            .filter(|k| {
+                !users.contains(*k)
+                    && is_partial_name(k.rsplit('/').next().unwrap_or(k).as_bytes())
+                    && c.files.iter().any(|(rel, _)| temp_of(k, rel))
+            })
+            .cloned()
+            .collect();
+        if !temps.is_empty() {
+            let k = temps[rng.next(temps.len() as u64) as usize].clone();
+            let ok = match (&c.dst_local, &c.dst_remote) {
+                (Some(d), _) => {
+                    std::fs::remove_file(d.join(&k)).is_ok()
+                        && std::os::unix::fs::symlink(sentinel, d.join(&k)).is_ok()
+                }
+                (_, Some(r)) => {
+                    let p = format!("{r}/{k}");
+                    world.mem.remove(&p);
+                    world.mem.symlink(&p, SENTINEL_REMOTE);
+                    true
+                }
+                _ => false,
+            };
+            if ok {
+                shared.planted.lock().unwrap().insert((c.idx, k));
+            }
+            return;
+        }
+    }
+    let absent: Vec<String> = c
+        .files
+        .iter()
+        .map(|(r, _)| r.clone())
+        .filter(|r| !present.contains_key(r))
+        .collect();
     // Prefer a file with a partial copy in progress, or one that is finished: those are the ones
     // whose remembered decisions and results the action can invalidate.
     let in_progress: Vec<String> = c
@@ -1070,7 +1339,10 @@ fn user_acts(world: &World, c: &Static, shared: &Shared, rng: &mut Rng) {
         .filter(|(rel, want)| present.get(rel) == Some(want))
         .map(|(r, _)| r.clone())
         .collect();
-    let rel = if !in_progress.is_empty() && rng.chance(80) {
+    let rel = if running && !absent.is_empty() && rng.chance(60) {
+        // The final name of a file that is being copied right now.
+        absent[rng.next(absent.len() as u64) as usize].clone()
+    } else if !in_progress.is_empty() && rng.chance(80) {
         in_progress[rng.next(in_progress.len() as u64) as usize].clone()
     } else if !finished.is_empty() && rng.chance(50) {
         finished[rng.next(finished.len() as u64) as usize].clone()
@@ -1079,7 +1351,8 @@ fn user_acts(world: &World, c: &Static, shared: &Shared, rng: &mut Rng) {
     };
     let want_len = c.want(&rel).map_or(10, Vec::len);
     let n = shared.seq.load(Ordering::SeqCst) + 1;
-    let (name, content): (String, Option<Vec<u8>>) = match rng.next(6) {
+    let force_new = running && !present.contains_key(&rel);
+    let (name, content): (String, Option<Vec<u8>>) = match if force_new { 3 } else { rng.next(6) } {
         0 => (rel.clone(), None),
         1 | 2 => (rel.clone(), Some(vec![b'S'; want_len])),
         3 => (rel.clone(), Some(format!("USER MUT {n}").into_bytes())),
@@ -1111,7 +1384,18 @@ fn user_acts(world: &World, c: &Static, shared: &Shared, rng: &mut Rng) {
             match (&c.dst_local, &c.dst_remote) {
                 (Some(d), _) => {
                     // (The destination may not exist yet: then the user did nothing.)
-                    if std::fs::write(d.join(&name), &data).is_err() {
+                    // A name the user creates while a pass runs is created exclusively: if our copy got there
+                    // first the user did nothing (writing into our published file would be the user rewriting it).
+                    let wrote = if force_new {
+                        std::fs::OpenOptions::new()
+                            .write(true)
+                            .create_new(true)
+                            .open(d.join(&name))
+                            .and_then(|mut f| std::io::Write::write_all(&mut f, &data))
+                    } else {
+                        std::fs::write(d.join(&name), &data)
+                    };
+                    if wrote.is_err() {
                         return;
                     }
                     // An explicit, unique modification time, like the remote files get. Without it the
@@ -1128,19 +1412,36 @@ fn user_acts(world: &World, c: &Static, shared: &Shared, rng: &mut Rng) {
                             )
                         });
                 }
-                (_, Some(r)) => world.mem.file(
-                    &format!("{r}/{name}"),
-                    data.clone(),
-                    0o644,
-                    77_000 + seq as u32,
-                ),
+                (_, Some(r)) => {
+                    if force_new && world.mem.exists(&format!("{r}/{name}")) {
+                        return;
+                    }
+                    world.mem.file(
+                        &format!("{r}/{name}"),
+                        data.clone(),
+                        0o644,
+                        77_000 + seq as u32,
+                    )
+                }
                 _ => {}
             }
+            shared.notes.lock().unwrap().push(format!(
+                "USER seq {seq}: chain {} {} {name} ({} bytes, epoch {epoch})",
+                c.idx,
+                if running {
+                    "while running"
+                } else {
+                    "while paused"
+                },
+                data.len()
+            ));
             shared.user.lock().unwrap().push(UserEv {
                 seq,
                 chain: c.idx,
                 name,
                 content: Some(data),
+                epoch,
+                live: running,
             });
         }
         None => {
@@ -1160,6 +1461,8 @@ fn user_acts(world: &World, c: &Static, shared: &Shared, rng: &mut Rng) {
                     chain: c.idx,
                     name,
                     content: None,
+                    epoch,
+                    live: running,
                 });
             }
         }
@@ -1178,6 +1481,9 @@ struct Check<'a> {
     policy: ConflictPolicy,
     deny_hidden: bool,
     posix_rename: bool,
+    /// Failures that have other causes are expected: refused hidden names, a server that cannot publish, sources
+    /// that change.
+    lenient: bool,
     final_state: &'a TransferState,
     present: &'a BTreeMap<String, Vec<u8>>,
     user: &'a [UserEv],
@@ -1194,27 +1500,23 @@ fn check_chain(k: &Check) -> Result<(), String> {
         }
     }
     let ans: Vec<&Ans> = k.answers.iter().filter(|a| a.chain == c.idx).collect();
-    let sticky_replace = ans
-        .iter()
-        .any(|a| a.all && matches!(a.action, ConflictAction::Overwrite));
     let renames_possible = k.policy == ConflictPolicy::Rename
         || ans.iter().any(|a| a.action == ConflictAction::Rename);
     // May the engine have replaced what the user left in `name` at time `since`?
-    let may_replace = |name: &str, since: u64| -> bool {
+    let may_replace = |name: &str, since: u64, epoch: u64| -> bool {
         if c.want(name).is_none() || k.deny_hidden || !k.posix_rename {
             return false;
         }
         match k.policy {
             ConflictPolicy::Overwrite => true,
             ConflictPolicy::Skip | ConflictPolicy::Rename => false,
-            ConflictPolicy::Ask => {
-                sticky_replace
-                    || ans.iter().any(|a| {
-                        a.name == name
-                            && a.seq >= since
-                            && matches!(a.action, ConflictAction::Overwrite)
-                    })
-            }
+            // An "Overwrite all" covers what the user did before the answer and what happens within the attempt
+            // it was given in; a later attempt asks again (no blanket excuse).
+            ConflictPolicy::Ask => ans.iter().any(|a| {
+                matches!(a.action, ConflictAction::Overwrite)
+                    && ((a.name == name && a.seq >= since)
+                        || (a.all && (a.seq >= since || a.epoch == epoch)))
+            }),
         }
     };
     let lower: Vec<String> = c.files.iter().map(|(r, _)| r.to_lowercase()).collect();
@@ -1231,9 +1533,9 @@ fn check_chain(k: &Check) -> Result<(), String> {
             // The user has something there (or had).
             (Some(u), _) => match &u.content {
                 Some(cu) => {
-                    let replace = may_replace(name, u.seq);
+                    let replace = may_replace(name, u.seq, u.epoch);
                     let ok = match cur {
-                        Some(v) => v == cu || (replace && want.is_some_and(|w| v == w)),
+                        Some(v) => v == cu || (replace && c.want_is(name, v)),
                         // Gone: nothing the engine does removes a user's file without replacing it.
                         None => false,
                     };
@@ -1262,10 +1564,9 @@ fn check_chain(k: &Check) -> Result<(), String> {
                     // Deleted by the user: gone, or copied again (or taken by the "keep both" copy of another file).
                     let by_copy = renames_possible
                         && base_of_renamed(name)
-                            .and_then(|b| c.want(&b))
-                            .is_some_and(|bw| cur == Some(bw));
+                            .is_some_and(|b| cur.is_some_and(|v| c.want_is(&b, v)));
                     if let Some(v) = cur
-                        && want != Some(v)
+                        && !(want.is_some() && c.want_is(name, v))
                         && !by_copy
                     {
                         return Err(format!(
@@ -1279,11 +1580,9 @@ fn check_chain(k: &Check) -> Result<(), String> {
                 // A real source name that "keep both" gave to the copy of another file (`g (1)` for `g`): the
                 // real one then went elsewhere (it yields, publishing never replaces).
                 let taken_by_copy = renames_possible
-                    && base_of_renamed(name)
-                        .and_then(|b| c.want(&b))
-                        .is_some_and(|bw| cur == Some(bw));
+                    && base_of_renamed(name).is_some_and(|b| cur.is_some_and(|v| c.want_is(&b, v)));
                 if let Some(v) = cur
-                    && v != w
+                    && !c.want_is(name, v)
                     && !taken_by_copy
                 {
                     return Err(format!(
@@ -1299,7 +1598,7 @@ fn check_chain(k: &Check) -> Result<(), String> {
                 let leaf = name.rsplit('/').next().unwrap_or(name);
                 let base = base_of_renamed(name).filter(|b| c.want(b).is_some());
                 match base {
-                    Some(b) if c.want(&b) == Some(v) => {
+                    Some(b) if c.want_is(&b, v) => {
                         let collision =
                             lower.iter().filter(|l| **l == b.to_lowercase()).count() > 1;
                         if !renames_possible && !collision {
@@ -1309,6 +1608,9 @@ fn check_chain(k: &Check) -> Result<(), String> {
                         }
                         *copies.entry(b).or_default() += 1;
                     }
+                    // (A probe that a lost connection interrupted leaves an empty hidden file until the next probe or clean-up of
+                    // its ledger; `f5_a_probe_interrupted_by_a_lost_connection_is_cleaned_up_later` covers the removal.)
+                    _ if leaf.starts_with(".probe.") && v.is_empty() => {}
                     _ if is_partial_name(leaf.as_bytes()) => {
                         return Err(format!(
                             "temporary files left: {name} ({} bytes, starts {:?})",
@@ -1327,7 +1629,9 @@ fn check_chain(k: &Check) -> Result<(), String> {
         }
     }
     for (b, n) in &copies {
-        if *n > 1 + k.c.fresh {
+        // (A source that was rewritten is a new thing to keep beside the old copy.)
+        let rewrites = c.versions.lock().unwrap().get(b).map_or(0, Vec::len);
+        if *n > 1 + k.c.fresh + rewrites {
             return Err(format!(
                 "{b} was copied {n} times under new names, but the chain started from nothing {} times",
                 k.c.fresh
@@ -1336,38 +1640,40 @@ fn check_chain(k: &Check) -> Result<(), String> {
     }
     // A completed chain has every file (but skipped ones).
     if *k.final_state == TransferState::Completed {
-        for (rel, want) in &c.files {
+        for (rel, _) in &c.files {
             if k.c.skipped.contains(rel) {
                 continue;
             }
             let has_copy = k.present.iter().any(|(n, v)| {
                 n != rel
-                    && v == want
+                    && c.want_is(rel, v)
                     && base_of_renamed(n).as_deref() == Some(rel.as_str())
                     && !last.get(n.as_str()).is_some_and(|u| u.content.is_some())
             });
             let cur = k.present.get(rel);
             match last
                 .get(rel.as_str())
-                .and_then(|u| u.content.as_ref().map(|cu| (u.seq, cu)))
+                .and_then(|u| u.content.as_ref().map(|cu| (u.seq, u.epoch, u.live, cu)))
             {
-                Some((seq, cu)) => {
-                    let replace = may_replace(rel, seq);
+                Some((seq, epoch, live, cu)) => {
+                    let replace = may_replace(rel, seq, epoch);
                     if replace && k.policy == ConflictPolicy::Overwrite {
                         // The policy says overwrite: the complete copy is there.
-                        if cur != Some(want) {
+                        if !cur.is_some_and(|v| c.want_is(rel, v)) {
                             return Err(format!(
                                 "completed, but {rel} is {} bytes: the policy {:?} replaces what the user left there",
                                 cur.map_or(0, Vec::len),
                                 k.policy
                             ));
                         }
-                    } else if cur != Some(cu) && !(replace && cur == Some(want)) {
+                    } else if cur != Some(cu)
+                        && !(replace && cur.is_some_and(|v| c.want_is(rel, v)))
+                    {
                         return Err(format!(
                             "completed, but the user's {rel} is not what the user left"
                         ));
                     }
-                    if k.policy == ConflictPolicy::Rename && !has_copy {
+                    if k.policy == ConflictPolicy::Rename && !has_copy && !live {
                         return Err(format!(
                             "completed with \"keep both\", but there is no copy beside the user's {rel}"
                         ));
@@ -1376,7 +1682,7 @@ fn check_chain(k: &Check) -> Result<(), String> {
                 None => match cur {
                     None if !has_copy => return Err(format!("completed, but {rel} is missing")),
                     // (The name may be taken by the "keep both" copy of another file; the real one then went elsewhere.)
-                    Some(now) if now != want && !(renames_possible && has_copy) => {
+                    Some(now) if !c.want_is(rel, now) && !(renames_possible && has_copy) => {
                         return Err(format!("completed, but {rel} is wrong"));
                     }
                     _ => {}
@@ -1387,15 +1693,19 @@ fn check_chain(k: &Check) -> Result<(), String> {
     // A chain that ended in failure only because a server without `posix-rename` refused to replace
     // files that were there: every file nobody had touched (no user file at its name, ever) was copied
     // all the same ("the other files of a tree go on"), unless the user skipped it.
-    if matches!(k.final_state, TransferState::Failed { .. }) && !k.deny_hidden && !k.posix_rename {
-        for (rel, want) in &c.files {
+    if matches!(k.final_state, TransferState::Failed { .. })
+        && !k.deny_hidden
+        && !k.posix_rename
+        && !k.lenient
+    {
+        for (rel, _) in &c.files {
             if k.c.skipped.contains(rel) || last.contains_key(rel.as_str()) {
                 continue;
             }
             let has_copy = k.present.iter().any(|(n, v)| {
-                n != rel && v == want && base_of_renamed(n).as_deref() == Some(rel.as_str())
+                n != rel && c.want_is(rel, v) && base_of_renamed(n).as_deref() == Some(rel.as_str())
             });
-            if k.present.get(rel) != Some(want) && !has_copy {
+            if !k.present.get(rel).is_some_and(|v| c.want_is(rel, v)) && !has_copy {
                 return Err(format!(
                     "the chain failed (no posix-rename), but {rel}, which nobody had a file at, was not copied"
                 ));

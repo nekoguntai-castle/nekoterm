@@ -601,6 +601,9 @@ struct Inner {
     remote_seen: HashMap<Vec<u8>, (u64, Option<u32>)>,
     /// Temporary names with somebody else's file at them (see [`CleanupReport::foreign`]).
     not_ours: HashSet<Vec<u8>>,
+    /// Probe files (the rename probe, the case probe) that exist or may exist on a server: removed when the
+    /// probe ends, and by the next probe or the clean-up when a lost connection ended it half way.
+    probes: Vec<Dest>,
 }
 
 /// What one transfer remembers across attempts (see the module notes). Cheap to clone; clones
@@ -858,6 +861,20 @@ impl TempFiles {
         };
     }
 
+    /// A probe file is about to be created at `d`.
+    pub(crate) fn note_probe(&self, d: Dest) {
+        self.lock().probes.push(d);
+    }
+    /// The probe file at `d` is removed (or was never made).
+    pub(crate) fn forget_probe(&self, d: &Dest) {
+        let k = d.key_bytes();
+        self.lock().probes.retain(|p| p.key_bytes() != k);
+    }
+    /// Probe files left by a probe that a lost connection interrupted.
+    pub(crate) fn take_probes(&self) -> Vec<Dest> {
+        std::mem::take(&mut self.lock().probes)
+    }
+
     /// The name `temp` holds somebody else's file now: it is not ours, and is never removed or reused.
     pub(crate) fn mark_not_ours(&self, temp: &Dest) {
         self.lock().not_ours.insert(temp.key_bytes());
@@ -1013,7 +1030,7 @@ impl TempFiles {
             _ => false,
         };
         let g = self.lock();
-        g.files.values().any(closed) || g.superseded.iter().any(closed)
+        g.files.values().any(closed) || g.superseded.iter().any(closed) || g.probes.iter().any(gone)
     }
 
     // ---- clean-up ---------------------------------------------------------------------------
@@ -1051,6 +1068,21 @@ impl TempFiles {
         let bound = bound
             .saturating_sub(started.elapsed())
             .max(Duration::from_millis(50));
+        // Probe files a lost connection left behind (ours, empty, hidden); after the wait, so a probe that
+        // was still running has ended and noted what it left.
+        let probes = self.take_probes();
+        if !probes.is_empty() {
+            let work = async {
+                for d in probes {
+                    let r = reach(d.clone(), live);
+                    // (One that cannot be reached stays noted, for a later clean-up or probe.)
+                    if !r.is_usable() || r.remove_file().await.is_err() {
+                        self.note_probe(d);
+                    }
+                }
+            };
+            let _ = tokio::time::timeout(bound.min(Duration::from_secs(5)), work).await;
+        }
         let items: Vec<(Vec<u8>, FileState)> = {
             let mut g = self.lock();
             let keys: Vec<Vec<u8>> = g

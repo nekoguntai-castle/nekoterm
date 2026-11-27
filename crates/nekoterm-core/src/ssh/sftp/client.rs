@@ -230,6 +230,8 @@ struct Shared {
     /// What the one-time probe found: does a plain `SSH_FXP_RENAME` replace an existing target on this
     /// server? `None`: not probed yet.
     rename_replaces: Mutex<Option<bool>>,
+    /// One probe file operation at a time per session (a probe must not remove the files of another).
+    probe_gate: Arc<tokio::sync::Mutex<()>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -397,6 +399,7 @@ impl SftpClient {
             aborts: Mutex::new(Vec::new()),
             closed: AtomicBool::new(false),
             rename_replaces: Mutex::new(None),
+            probe_gate: Arc::default(),
             opts,
         });
 
@@ -549,6 +552,10 @@ impl SftpClient {
     /// transfer engine makes once per session before its first no-replace publish)? `None`: not probed.
     pub fn rename_replaces(&self) -> Option<bool> {
         *lock(&self.sh().rename_replaces)
+    }
+    /// Held while a probe makes and removes its files.
+    pub(crate) async fn probe_gate(&self) -> tokio::sync::OwnedMutexGuard<()> {
+        self.sh().probe_gate.clone().lock_owned().await
     }
     pub(crate) fn set_rename_replaces(&self, v: bool) {
         *lock(&self.sh().rename_replaces) = Some(v);

@@ -611,3 +611,52 @@ async fn a_case_folding_remote_directory_makes_a_and_a_a_reported_collision() {
         }
     }
 }
+
+/// A probe whose connection is lost between creating and removing its two files leaves them; the ledger knows
+/// them, and the next probe of the same transfer (a new session) removes them. Before the probe files were
+/// recorded there was nobody to.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn f5_a_probe_interrupted_by_a_lost_connection_is_cleaned_up_later() {
+    let mem = Mem::new();
+    mem.dir("/up");
+    let (c1, _h1) = serve(&mem, posix(), |r: &Req| {
+        if r.ty == RENAME && r.path.as_deref().is_some_and(|p| p.contains("/.probe.")) {
+            return Hook::Kill;
+        }
+        Hook::Pass
+    })
+    .await;
+    let d = tempfile::tempdir().unwrap();
+    let src = d.path().join("x");
+    std::fs::write(&src, pat(50_000, 1)).unwrap();
+    let temps = TempFiles::new();
+    let r1 = run_transfer_with(
+        &Place::Local(src.clone()),
+        &Place::Remote(c1, "/up/x".into()),
+        opts(),
+        ControlToken::new(),
+        hooks(&temps),
+    )
+    .await;
+    assert!(r1.is_err(), "{r1:?}");
+    let probes = |m: &Mem| {
+        m.list("/up")
+            .into_iter()
+            .filter(|n| n.starts_with(".probe."))
+            .count()
+    };
+    assert_eq!(probes(&mem), 2, "{:?}", mem.all());
+    // A new session, the same transfer: the next probe removes what the lost one left.
+    let (c2, _h2) = serve(&mem, posix(), pass_all).await;
+    run_transfer_with(
+        &Place::Local(src),
+        &Place::Remote(c2, "/up/x".into()),
+        opts(),
+        ControlToken::new(),
+        hooks(&temps),
+    )
+    .await
+    .unwrap();
+    assert_eq!(probes(&mem), 0, "{:?}", mem.all());
+    assert_eq!(mem.read("/up/x").as_deref(), Some(&pat(50_000, 1)[..]));
+}
