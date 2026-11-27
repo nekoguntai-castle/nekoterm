@@ -1249,3 +1249,53 @@ fn a_duplicate_zrpos_for_the_restart_in_flight_is_ignored_and_does_not_halve_aga
     assert!(b.take_purge());
     assert!(burst(&mut b, t1 + Duration::from_secs(2)).len() < once.len());
 }
+
+#[test]
+fn a_remote_modification_time_is_never_in_the_future() {
+    // 0o77777777777 octal seconds is the year 2527.
+    let mut info = b"f\0".to_vec();
+    info.extend_from_slice(b"10 77777777777 100644");
+    info.push(0);
+    let i = parse_info(&info).expect("parses");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    assert!(i.mtime.is_some_and(|t| t <= now), "{:?}", i.mtime);
+}
+
+/// lrz's `sz` was seen to send its ZFIN twice (a NAK of ours made it repeat). Finishing at the second
+/// header, before the sender's `OO`, left `sz` running: it read the user's next command as its input.
+#[test]
+fn a_repeated_zfin_does_not_end_the_wait_for_oo() {
+    for step in [1usize, 5, 1000] {
+        let t0 = Instant::now();
+        let mut r = Receiver::new(
+            PipeProps::CLEAN,
+            Limits::default(),
+            Box::new(MemSink::new()),
+            t0,
+        );
+        let mut zfin = Vec::new();
+        write_hex_header(&mut zfin, ZFIN, [0; 4]);
+        let (out, _) = feed_receiver(&mut r, &zfin, t0);
+        assert!(!out.is_empty(), "our ZFIN");
+        assert_eq!(r.phase(), Phase::Running);
+        // The repeat, cut every `step` bytes: read and dropped, nothing answered, still waiting.
+        let mut sent = 0;
+        for c in zfin.chunks(step) {
+            let (out, ev) = feed_receiver(&mut r, c, t0);
+            assert!(out.is_empty() && ev.is_empty());
+            sent += c.len();
+            assert_eq!(r.phase(), Phase::Running, "after {sent} bytes");
+        }
+        // The sender's OO ends it, and what follows is the terminal's.
+        let (_, ev) = feed_receiver(&mut r, b"OO\r\n$ ", t0);
+        assert_eq!(r.phase(), Phase::Done);
+        assert!(
+            ev.iter()
+                .any(|e| matches!(e, TransferEvent::Finished { .. }))
+        );
+        assert_eq!(r.take_rest(), b"\r\n$ ");
+    }
+}
