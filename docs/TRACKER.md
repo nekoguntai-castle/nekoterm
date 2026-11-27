@@ -51,7 +51,7 @@ The owner set this order on 2026-11-26. Take items top to bottom; items in one g
 
 1. **Terminal and file-transfer UI**
    - SFTP file browser and transfer panel (waits for the SFTP engine to merge)
-   - Split panes
+   - Split panes (data model and pane-id routing done on `feat/pane-ids`: `ui/panes.rs`, one pane per tab for now; UI not built: no split actions, no layout renderer, no resizing, no `Place::Pane`)
    - Quick commands / snippets (to be designed: the earlier storage for them was removed on purpose)
    - Batch input (send input to several tabs)
    - Shell integration (working directory, command marks)
