@@ -50,7 +50,7 @@ fn an_activatable_keyring_that_starts_is_used_by_auto() {
 }
 
 #[test]
-fn an_activatable_keyring_that_is_too_slow_means_the_vault_for_now_and_nothing_is_pinned() {
+fn an_activatable_keyring_that_is_too_slow_pins_nothing_until_the_vault_exists() {
     let _g = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let Some(fake) = bus::Fake::start_activatable(30.0) else {
         return;
@@ -69,21 +69,29 @@ fn an_activatable_keyring_that_is_too_slow_means_the_vault_for_now_and_nothing_i
     let store = auto_store();
     let h = store.secret_store().unwrap();
     assert_eq!(h.kind(), BackendKind::Vault);
-    assert_eq!(store.settings().unwrap().secret_backend_resolved, None);
-
-    // The vault is created and written to: the choice still stays open.
-    store.vault().init("a master password").unwrap();
-    h.set(&SecretKey::new("o", "password"), &"s3cret".into())
-        .unwrap();
     assert_eq!(
         store.settings().unwrap().secret_backend_resolved,
         None,
-        "nothing is pinned while the keyring is only slow to start"
+        "no vault yet: nothing is pinned"
     );
     // A second handle in the same state does not pin either.
     let h2 = store.secret_store().unwrap();
     assert_eq!(h2.kind(), BackendKind::Vault);
     assert_eq!(store.settings().unwrap().secret_backend_resolved, None);
+
+    // The vault is created: from now on it is pinned, slow keyring or not.
+    store.vault().init("a master password").unwrap();
+    assert_eq!(
+        store.settings().unwrap().secret_backend_resolved,
+        Some(BackendKind::Vault),
+        "the vault exists: it is pinned"
+    );
+    h.set(&SecretKey::new("o", "password"), &"s3cret".into())
+        .unwrap();
+    assert_eq!(
+        store.settings().unwrap().secret_backend_resolved,
+        Some(BackendKind::Vault)
+    );
 }
 
 #[test]

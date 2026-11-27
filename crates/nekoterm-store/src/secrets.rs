@@ -398,12 +398,10 @@ pub(crate) fn pin_vault_if_unresolved(conn: &rusqlite::Connection) -> Result<()>
         .unwrap_or_default();
     let resolved: Option<BackendKind> =
         read("secret_backend_resolved")?.and_then(|v| serde_json::from_value(v).ok());
-    // Not while the last probe found a keyring that the bus can start on demand but that did not
-    // start in time: that is "no keychain for now", and the next start asks again.
-    if choice == SecretBackendChoice::Auto
-        && resolved.is_none()
-        && !crate::keychain::activation_pending()
-    {
+    // Always: once the vault exists or is written to, it is where this profile's secrets live,
+    // whatever a probe says (a slow keyring that answers later must not take over and leave the
+    // saved passwords behind). `activation_pending` matters only while no vault exists.
+    if choice == SecretBackendChoice::Auto && resolved.is_none() {
         conn.execute(
             "INSERT INTO settings(key, value, updated_at) VALUES ('secret_backend_resolved', ?1, ?2)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
@@ -414,6 +412,18 @@ pub(crate) fn pin_vault_if_unresolved(conn: &rusqlite::Connection) -> Result<()>
         )?;
     }
     Ok(())
+}
+
+/// Does this database already hold a vault: its metadata row, or any row in its secrets table?
+fn vault_exists_on(conn: &rusqlite::Connection) -> Result<bool> {
+    let meta: i64 = conn.query_row("SELECT COUNT(*) FROM vault_meta", [], |r| r.get(0))?;
+    if meta > 0 {
+        return Ok(true);
+    }
+    let any: i64 = conn.query_row("SELECT EXISTS(SELECT 1 FROM vault_secrets)", [], |r| {
+        r.get(0)
+    })?;
+    Ok(any > 0)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -469,7 +479,22 @@ impl Store {
         &self,
         probe: &dyn Fn() -> Result<()>,
     ) -> Result<Arc<dyn SecretStore>> {
-        let s = self.settings()?;
+        let mut s = self.settings()?;
+        // `Auto`, nothing resolved, and a vault already exists: resolve to the vault and persist
+        // that BEFORE any probe, so a keyring that answers now (or later in this run) cannot
+        // take over from passwords already saved in the vault.
+        if s.secret_backend == SecretBackendChoice::Auto && s.secret_backend_resolved.is_none() {
+            let pinned = self.with_tx(|tx| {
+                if vault_exists_on(tx)? {
+                    pin_vault_if_unresolved(tx)?;
+                    return Ok(true);
+                }
+                Ok(false)
+            })?;
+            if pinned {
+                s = self.settings()?;
+            }
+        }
         let mut transient_vault = false;
         let resolved = match s.secret_backend {
             SecretBackendChoice::Vault => BackendKind::Vault,
