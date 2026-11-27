@@ -475,6 +475,35 @@ mod seed {
             .expect("re-key");
     }
 
+    /// `NEKOTERM_IMPORT_FILE=<file> NEKOTERM_DATA_DIR=<dir> cargo test -p nekoterm seed_import_file --
+    /// --ignored` for `scripts/e2e-bindings.sh`: imports the export file into that directory through
+    /// the store's own import (settings included, Overwrite), as the import dialog does after its
+    /// confirmations.
+    #[test]
+    #[ignore = "imports $NEKOTERM_IMPORT_FILE into $NEKOTERM_DATA_DIR"]
+    fn seed_import_file() {
+        use nekoterm_store::exchange::{ImportOptions, MergeStrategy};
+        let dir = std::env::var_os("NEKOTERM_DATA_DIR")
+            .map(std::path::PathBuf::from)
+            .expect("set NEKOTERM_DATA_DIR");
+        let file = std::env::var_os("NEKOTERM_IMPORT_FILE")
+            .map(std::path::PathBuf::from)
+            .expect("set NEKOTERM_IMPORT_FILE");
+        let store = Store::open_in_dir(&dir).expect("open");
+        let json = std::fs::read_to_string(file).expect("read");
+        let report = store
+            .import_json(
+                &json,
+                &ImportOptions {
+                    strategy: MergeStrategy::Overwrite,
+                    include_settings: true,
+                    ..Default::default()
+                },
+            )
+            .expect("import");
+        assert_eq!(report.bookmarks.created, 1, "{report:?}");
+    }
+
     /// `NEKOTERM_IMPORT_FILE=<file> NEKOTERM_DATA_DIR=<dir> NEKOTERM_SEED_PASSWORD=<pw> cargo test -p nekoterm
     /// seed_encrypted_export -- --ignored`: an export file (passphrase `export-passphrase`) with a saved
     /// password inside, for the import dialog's passphrase field.

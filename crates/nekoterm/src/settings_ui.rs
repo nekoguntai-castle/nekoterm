@@ -1686,7 +1686,7 @@ impl SettingsDialog {
                 .flex_row()
                 .items_center()
                 .gap(px(8.0))
-                .child(div().flex_1().child(message(text, p.warn)));
+                .child(div().flex_1().min_w(px(0.0)).child(message(text, p.warn)));
             if !key.is_empty() {
                 row = row.child(button(
                     gpui::ElementId::Name(format!("key-problem-remove-{i}").into()),

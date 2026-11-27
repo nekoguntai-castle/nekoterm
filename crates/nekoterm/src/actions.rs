@@ -949,7 +949,7 @@ fn stored_chord(v: &str) -> Result<Vec<Chord>, String> {
         return Ok(Vec::new());
     }
     let c = Chord::parse(v).ok_or("not a key combination")?;
-    chord_rules(&c).map_err(|e| format!("not applied: {e}"))?;
+    chord_rules(&c).map_err(|e| e.to_string())?;
     Ok(vec![c])
 }
 
@@ -1073,7 +1073,7 @@ impl Keymap {
                 Ok(chords) => {
                     km.bound.insert(a, chords);
                 }
-                Err(why) => km.reject(k, v, why),
+                Err(why) => km.reject(k, v, format!("not applied: {why}")),
             }
         }
         // A hand-edited or damaged override must not leave the settings or the palette without a key.
@@ -2309,7 +2309,7 @@ mod tests {
             ("Open bookmark abc", "Alt+1", true, None)
         );
         let l = describe_stored("open_bookmark:id=abc", "ctrl-c");
-        assert!(l.refused.is_some_and(|r| r.contains("not applied")));
+        assert!(l.refused.is_some_and(|r| r.contains("shell")));
         assert!(describe_stored("nope", "alt-1").refused.is_some());
         assert_eq!(describe_stored("new_tab", "").chord, "unbound");
         // Whatever the preview calls refused, the loader refuses too (and the reverse).
