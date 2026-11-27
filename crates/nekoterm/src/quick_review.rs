@@ -103,12 +103,14 @@ pub fn escape_tokens(line: &str) -> Vec<String> {
 }
 
 /// The escaped line.
+#[cfg(test)]
 pub fn escape_line(line: &str) -> String {
     escape_tokens(line).concat()
 }
 
 /// The inverse of [`escape_line`]: the line the escaped text stands for. `None` when `s` is not
 /// the output of an escape (a stray bracket, an unknown word).
+#[cfg(test)]
 pub fn unescape(s: &str) -> Option<String> {
     let mut out = String::new();
     let mut rest = s;
