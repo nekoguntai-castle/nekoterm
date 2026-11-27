@@ -53,6 +53,7 @@ fn log(msg: &str) {
 }
 
 pub fn run() {
+    sys::harden_dll_search();
     if fs::metadata(log_path())
         .map(|m| m.len() > 512 * 1024)
         .unwrap_or(false)
@@ -72,6 +73,7 @@ pub fn run() {
             std::process::exit(2);
         }
     };
+    sys::set_ui_test(opts.uitest);
     if opts.help {
         sys::message(cli::USAGE, Icon::Info);
         std::process::exit(0);
@@ -170,8 +172,9 @@ fn read_manifest(dir: &Path) -> Result<Option<Manifest>, String> {
     let mut lines = text.lines();
     if lines.next().map(str::trim) != Some(MANIFEST_HEADER) {
         return Err(format!(
-            "{} is not a NekoTerm install manifest",
-            dir.join(MANIFEST).display()
+            "The install manifest {} is damaged or not NekoTerm's. To repair: close NekoTerm, delete the folder {} by hand (your NekoTerm data is stored elsewhere and is not affected), then run Setup again.",
+            dir.join(MANIFEST).display(),
+            dir.display()
         ));
     }
     let mut m = Manifest {
@@ -192,10 +195,7 @@ fn read_manifest(dir: &Path) -> Result<Option<Manifest>, String> {
         } else if let Some(v) = l.strip_prefix("shortcut=") {
             m.shortcuts.push(PathBuf::from(v));
         } else if let Some(v) = l.strip_prefix("regkey=") {
-            if !v.is_empty()
-                && v.chars()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
-            {
+            if cli::valid_regkey(v) {
                 m.regkey = v.to_string();
             }
         }
@@ -238,11 +238,95 @@ fn text_of(entries: &[Entry], name: &str) -> R<String> {
     }
 }
 
+// ---- links, leftovers ----
+
+fn is_link(p: &Path) -> std::io::Result<bool> {
+    // Junctions and symbolic links (not OneDrive placeholders, which are plain files and folders).
+    match fs::symlink_metadata(p) {
+        Ok(m) => Ok(m.file_type().is_symlink()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// Refuses a junction, symbolic link or unreadable segment anywhere between `dir` and `rel` (inclusive), so
+/// nothing is written or deleted outside the install folder.
+fn check_no_links(dir: &Path, rel: &str) -> Result<(), String> {
+    let mut p = dir.to_path_buf();
+    for part in rel.split('/') {
+        p.push(part);
+        match is_link(&p) {
+            Ok(false) => {}
+            Ok(true) => {
+                return Err(format!(
+                    "{} is a junction or symbolic link. Nothing was changed; remove the link or choose another folder.",
+                    p.display()
+                ))
+            }
+            Err(e) => return Err(format!("cannot examine {}: {e}", p.display())),
+        }
+    }
+    Ok(())
+}
+
+fn walk_files(dir: &Path, out: &mut Vec<PathBuf>, links: &mut bool) {
+    let Ok(rd) = fs::read_dir(dir) else { return };
+    for e in rd.flatten() {
+        let p = e.path();
+        match fs::symlink_metadata(&p) {
+            Ok(m) if m.file_type().is_symlink() => *links = true,
+            Ok(m) if m.is_dir() => walk_files(&p, out, links),
+            Ok(_) => out.push(p),
+            Err(_) => *links = true,
+        }
+    }
+}
+
+/// True when every file below `dir` is one this installer writes (by relative path) or a leftover of an
+/// interrupted run, and there is no link: an empty folder, or the remains of a crashed first install.
+fn dir_is_ours(dir: &Path, known_lower: &[String]) -> bool {
+    let (mut files, mut links) = (Vec::new(), false);
+    walk_files(dir, &mut files, &mut links);
+    !links
+        && files.iter().all(|f| {
+            let rel = f
+                .strip_prefix(dir)
+                .map(|r| r.to_string_lossy().replace('\\', "/").to_lowercase())
+                .unwrap_or_default();
+            rel.ends_with(".nt-new")
+                || rel.ends_with(".nt-old")
+                || rel.ends_with(".nt-del")
+                || known_lower.contains(&rel)
+        })
+}
+
+/// Cleans up after an interrupted run: `.nt-new` and `.nt-del` files go; `X.nt-old` is put back as X if X is
+/// missing (the crash came between moving the old file aside and moving the new one in), else it goes.
+fn sweep_leftovers(dir: &Path) {
+    let (mut files, mut links) = (Vec::new(), false);
+    walk_files(dir, &mut files, &mut links);
+    for f in files {
+        let name = f.to_string_lossy().to_string();
+        if name.ends_with(".nt-new") || name.ends_with(".nt-del") {
+            let _ = fs::remove_file(&f);
+        } else if let Some(orig) = name.strip_suffix(".nt-old") {
+            if Path::new(orig).exists() {
+                let _ = fs::remove_file(&f);
+            } else {
+                let _ = fs::rename(&f, orig);
+            }
+        }
+    }
+}
+
 // ---- file swap ----
 
 /// Writes every file as `<name>.nt-new`, then renames each into place (an existing file goes to
 /// `<name>.nt-old` first). Any failure puts everything back. The manifest is the last entry.
 fn commit_files(dir: &Path, files: &[(String, Vec<u8>)]) -> Result<(), String> {
+    for (rel, _) in files {
+        check_no_links(dir, rel)?;
+    }
     let created_dir = !dir.exists();
     fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     let with_ext = |p: &Path, ext: &str| {
@@ -262,7 +346,10 @@ fn commit_files(dir: &Path, files: &[(String, Vec<u8>)]) -> Result<(), String> {
                 fs::create_dir_all(p).map_err(|e| format!("cannot create {}: {e}", p.display()))?;
             }
             let tmp = with_ext(fin, ".nt-new");
-            let mut f = fs::File::create(&tmp)
+            let mut f = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp)
                 .map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
             f.write_all(data)
                 .and_then(|_| f.sync_all())
@@ -362,8 +449,17 @@ fn install(o: &Options) -> R<()> {
     }
 
     let dir = resolve_dir(o)?;
+    // Everything this version installs (payload without the .ps1 scripts, then the bare stub as uninstall.exe).
+    let mut files: Vec<(String, Vec<u8>)> = Vec::new();
+    for e in &entries {
+        if !e.rel.to_ascii_lowercase().ends_with(".ps1") {
+            files.push((e.rel.clone(), e.data.clone()));
+        }
+    }
+    files.push((UNINSTALLER.into(), bytes[..pl.stub_len].to_vec()));
     let old = match fs::symlink_metadata(&dir) {
-        Err(_) => None,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return fail(format!("cannot examine {}: {e}", dir.display())),
         Ok(m) if m.file_type().is_symlink() || !m.is_dir() => {
             return fail(format!(
                 "{} is a file or a link; choose another folder.",
@@ -373,10 +469,12 @@ fn install(o: &Options) -> R<()> {
         Ok(_) => match read_manifest(&dir).map_err(s2f)? {
             Some(m) => Some(m),
             None => {
-                let empty = fs::read_dir(&dir)
-                    .map(|mut d| d.next().is_none())
-                    .unwrap_or(false);
-                if !empty {
+                let known: Vec<String> = files
+                    .iter()
+                    .map(|(r, _)| r.to_lowercase())
+                    .chain(std::iter::once(MANIFEST.to_string()))
+                    .collect();
+                if !dir_is_ours(&dir, &known) {
                     return fail(format!(
                         "{} already holds files that were not installed by NekoTerm Setup. Nothing was changed; choose another folder.",
                         dir.display()
@@ -391,16 +489,29 @@ fn install(o: &Options) -> R<()> {
         return Err(running_error(&dir, &pids));
     }
 
+    let downgrade = old
+        .as_ref()
+        .is_some_and(|m| payload::is_downgrade(&version, &m.version));
+    if downgrade {
+        log(&format!(
+            "warning: downgrade from {} to {version}",
+            old.as_ref().map(|m| m.version.as_str()).unwrap_or("?")
+        ));
+    }
     let mut desktop = o.desktop;
     if !o.silent {
         let what = match &old {
+            Some(m) if downgrade => format!(
+                "A newer NekoTerm ({}) is installed. Replace it with the OLDER {version}",
+                m.version
+            ),
             Some(m) if !m.version.is_empty() => {
                 format!("Upgrade NekoTerm {} to {version}", m.version)
             }
             Some(_) => format!("Reinstall NekoTerm {version}"),
             None => format!("Install NekoTerm {version}"),
         };
-        if !sys::ask(&format!("{what} for this user?\n\nFolder: {}\n\nNo administrator rights are needed. Your NekoTerm data is not touched.", dir.display()), false) {
+        if !sys::ask(&format!("{what} for this user?\n\nFolder: {}\n\nNo administrator rights are needed. Your NekoTerm data is not touched.", dir.display()), downgrade) {
             log("cancelled by the user");
             return Ok(());
         }
@@ -444,14 +555,7 @@ fn install(o: &Options) -> R<()> {
         }
     }
 
-    // Build the file list: payload (no .ps1 scripts), uninstall.exe (the bare stub), manifest last.
-    let mut files: Vec<(String, Vec<u8>)> = Vec::new();
-    for e in &entries {
-        if !e.rel.to_ascii_lowercase().ends_with(".ps1") {
-            files.push((e.rel.clone(), e.data.clone()));
-        }
-    }
-    files.push((UNINSTALLER.into(), bytes[..pl.stub_len].to_vec()));
+    // The manifest is the last file written.
     let total: usize = files.iter().map(|(_, d)| d.len()).sum();
     let mut mf = format!("{MANIFEST_HEADER}\nversion={version}\narch={arch}\nregkey={regkey}\n");
     for (rel, _) in &files {
@@ -468,6 +572,9 @@ fn install(o: &Options) -> R<()> {
         dir.display(),
         old.is_some()
     ));
+    if old.is_some() || dir.exists() {
+        sweep_leftovers(&dir);
+    }
     commit_files(&dir, &files).map_err(s2f)?;
     // Files an older version had and this one lacks.
     if let Some(m) = &old {
@@ -539,7 +646,14 @@ fn install(o: &Options) -> R<()> {
 
 // ---- uninstall ----
 
-fn purge_user_data() -> Result<(), String> {
+fn with_ext(p: &Path, ext: &str) -> PathBuf {
+    let mut s = p.as_os_str().to_owned();
+    s.push(ext);
+    PathBuf::from(s)
+}
+
+/// What `/purge` would delete: the data folder and the file names in it. Checked before anything is removed.
+fn purge_plan() -> Result<Option<(PathBuf, Vec<String>)>, String> {
     let dd = match std::env::var_os("NEKOTERM_DATA_DIR") {
         Some(v) if !v.is_empty() => PathBuf::from(v),
         _ => match std::env::var_os("APPDATA") {
@@ -568,10 +682,11 @@ fn purge_user_data() -> Result<(), String> {
         }
     }
     match fs::symlink_metadata(&dd) {
-        Err(_) => {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             log(&format!("purge: {} does not exist", dd.display()));
-            return Ok(());
+            return Ok(None);
         }
+        Err(e) => return Err(format!("cannot examine {}: {e}", dd.display())),
         Ok(m) if m.file_type().is_symlink() || !m.is_dir() => {
             return Err(format!(
                 "refusing to purge {} (a link or a file)",
@@ -582,12 +697,12 @@ fn purge_user_data() -> Result<(), String> {
     }
     if !dd.join("nekoterm.db").is_file() {
         log(&format!(
-            "purge: {} holds no nekoterm.db; nothing removed",
+            "purge: {} holds no nekoterm.db; nothing to remove",
             dd.display()
         ));
-        return Ok(());
+        return Ok(None);
     }
-    let mut victims = vec![
+    let mut victims: Vec<String> = [
         "nekoterm.db",
         "nekoterm.db-wal",
         "nekoterm.db-shm",
@@ -595,7 +710,7 @@ fn purge_user_data() -> Result<(), String> {
     ]
     .into_iter()
     .map(String::from)
-    .collect::<Vec<_>>();
+    .collect();
     if let Ok(rd) = fs::read_dir(&dd) {
         for e in rd.flatten() {
             let n = e.file_name().to_string_lossy().to_string();
@@ -607,18 +722,65 @@ fn purge_user_data() -> Result<(), String> {
             }
         }
     }
+    // A victim that is a link would send the delete elsewhere.
+    for v in &victims {
+        if is_link(&dd.join(v)).map_err(|e| format!("cannot examine {v}: {e}"))? {
+            return Err(format!(
+                "refusing to purge: {} is a link",
+                dd.join(v).display()
+            ));
+        }
+    }
+    Ok(Some((dd, victims)))
+}
+
+fn purge_run(dd: &Path, victims: &[String]) -> Result<(), String> {
     log(&format!(
         "purge: removing NekoTerm data files in {}",
         dd.display()
     ));
     for v in victims {
-        match fs::remove_file(dd.join(&v)) {
+        match remove_file_retry(&dd.join(v)) {
             Ok(()) => log(&format!("purge: removed {v}")),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(format!("cannot remove {}: {e}", dd.join(&v).display())),
+            Err(e) => return Err(format!("cannot remove {}: {e}", dd.join(v).display())),
         }
     }
     Ok(())
+}
+
+/// A copy of this exe in %TEMP% under a random name, created new (never an existing file or a planted link).
+fn make_temp_copy(exe: &Path) -> Result<PathBuf, String> {
+    use std::hash::{BuildHasher, Hasher};
+    let bytes = fs::read(exe).map_err(|e| format!("cannot read {}: {e}", exe.display()))?;
+    let mut last = String::new();
+    for _ in 0..8 {
+        let r = std::collections::hash_map::RandomState::new()
+            .build_hasher()
+            .finish();
+        let tmp = std::env::temp_dir().join(format!(
+            "NekoTerm-Uninstall-{:08x}{:016x}.exe",
+            std::process::id(),
+            r
+        ));
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+        {
+            Ok(mut f) => {
+                return match f.write_all(&bytes).and_then(|_| f.sync_all()) {
+                    Ok(()) => Ok(tmp),
+                    Err(e) => {
+                        drop(f);
+                        let _ = fs::remove_file(&tmp);
+                        Err(format!("cannot write {}: {e}", tmp.display()))
+                    }
+                };
+            }
+            Err(e) => last = format!("cannot create {}: {e}", tmp.display()),
+        }
+    }
+    Err(last)
 }
 
 fn uninstall(o: &Options) -> R<()> {
@@ -638,11 +800,7 @@ fn uninstall(o: &Options) -> R<()> {
     if !pids.is_empty() {
         return Err(running_error(&dir, &pids));
     }
-    let inside = exe.starts_with(&dir)
-        || exe.to_string_lossy().to_lowercase().starts_with(&format!(
-            "{}\\",
-            dir.to_string_lossy().to_lowercase().trim_end_matches('\\')
-        ));
+    let inside = sys::canon(&exe).starts_with(&format!("{}\\", sys::canon(&dir)));
     if !o.silent && !o.relocated {
         let v = if m.version.is_empty() {
             String::new()
@@ -664,17 +822,11 @@ fn uninstall(o: &Options) -> R<()> {
     }
     if inside && !o.relocated {
         // A running exe cannot delete itself or its folder: continue from a copy in %TEMP%, and wait for it.
-        let tmp =
-            std::env::temp_dir().join(format!("NekoTerm-Uninstall-{}.exe", std::process::id()));
-        fs::copy(&exe, &tmp).map_err(|e| {
-            s2f(format!(
-                "cannot copy the uninstaller to {}: {e}",
-                tmp.display()
-            ))
-        })?;
+        let tmp = make_temp_copy(&exe).map_err(s2f)?;
         let mut args = vec![
             "/uninstall".to_string(),
             "/relocated".into(),
+            format!("/parent={}", std::process::id()),
             format!("/dir={}", dir.display()),
         ];
         if o.silent {
@@ -683,14 +835,17 @@ fn uninstall(o: &Options) -> R<()> {
         if o.purge {
             args.push("/purge".into());
         }
+        if let Some(ms) = o.uitest {
+            args.push(format!("/uitest={ms}"));
+        }
         log(&format!("continuing from {}", tmp.display()));
         let st = Command::new(&tmp)
             .args(&args)
             .current_dir(std::env::temp_dir())
-            .status()
-            .map_err(|e| s2f(format!("cannot start the uninstaller copy: {e}")))?;
+            .status();
         // The copy has ended (its cleanup helper may try the same delete later: harmless).
         let _ = remove_file_retry(&tmp);
+        let st = st.map_err(|e| s2f(format!("cannot start the uninstaller copy: {e}")))?;
         return match st.code() {
             Some(0) => Ok(()),
             c => Err(Fail {
@@ -701,27 +856,68 @@ fn uninstall(o: &Options) -> R<()> {
     }
     let _ = std::env::set_current_dir(std::env::temp_dir());
 
+    // 1. Everything that can fail is checked before anything is removed: the purge plan, links, and every file
+    //    renamed aside (a locked file cannot be renamed). On any problem all renames are undone: nothing changed.
+    let purge = if o.purge {
+        purge_plan().map_err(|e| s2f(format!("{e}. Nothing was removed.")))?
+    } else {
+        None
+    };
     let exe_path = dir.join("nekoterm.exe");
-    let mut failures = Vec::new();
+    let mut moved: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut problems: Vec<String> = Vec::new();
     for rel in &m.files {
         if rel.eq_ignore_ascii_case(MANIFEST) || rel.eq_ignore_ascii_case(UNINSTALLER) {
             continue;
         }
-        match remove_file_retry(&dir.join(rel)) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => failures.push(format!("{rel}: {e}")),
+        if let Err(e) = check_no_links(&dir, rel) {
+            problems.push(e);
+            continue;
+        }
+        let from = dir.join(rel);
+        match fs::symlink_metadata(&from) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                problems.push(format!("{rel}: {e}"));
+                continue;
+            }
+            Ok(_) => {}
+        }
+        let to = with_ext(&from, ".nt-del");
+        match rename_retry(&from, &to) {
+            Ok(()) => moved.push((from, to)),
+            Err(e) => problems.push(format!("{rel}: {e} (in use?)")),
         }
     }
-    if !failures.is_empty() {
+    if !problems.is_empty() {
+        for (from, to) in moved.iter().rev() {
+            let _ = fs::rename(to, from);
+        }
         return fail(format!(
-            "Some files could not be removed, so the uninstall was stopped (it can be run again):\n{}",
-            failures.iter().take(4).cloned().collect::<Vec<_>>().join("\n")
+            "NekoTerm was NOT uninstalled; nothing was removed. Close whatever uses these files and run the uninstall again:\n{}",
+            problems.iter().take(4).cloned().collect::<Vec<_>>().join("\n")
         ));
     }
-    if o.purge {
-        purge_user_data().map_err(s2f)?;
+
+    // 2. Delete the files (already out of the way). A failure here leaves a `.nt-del` file and a warning.
+    let mut stuck = Vec::new();
+    for (_, to) in &moved {
+        if let Err(e) = remove_file_retry(to) {
+            log(&format!("warning: cannot delete {}: {e}", to.display()));
+            stuck.push(to.display().to_string());
+        }
     }
+    // 3. The data, only when asked. If it fails the manifest, registry entry and uninstall.exe are still there,
+    //    so running the uninstall again finishes the job.
+    if let Some((dd, victims)) = &purge {
+        purge_run(dd, victims).map_err(|e| {
+            s2f(format!(
+                "NekoTerm's program files are removed, but the data could not be deleted: {e}\nRun {} /uninstall /purge again to finish.",
+                dir.join(UNINSTALLER).display()
+            ))
+        })?;
+    }
+    // 4. Shortcuts and the registry entry only now that the files are gone.
     for lnk in &m.shortcuts {
         if let Some(t) = sys::shortcut_target(lnk) {
             if same(&t, &exe_path) {
@@ -732,66 +928,93 @@ fn uninstall(o: &Options) -> R<()> {
             }
         }
     }
-    // The registry entry goes only if it is this install's.
     if let Some(loc) = sys::read_uninstall_string(&m.regkey, "InstallLocation") {
         if same(Path::new(&loc), &dir) && !sys::delete_uninstall_entry(&m.regkey) {
             log("warning: could not delete the uninstall registry entry");
         }
     }
     let _ = fs::remove_file(dir.join(MANIFEST));
-    // Empty subfolders, deepest first.
-    let mut subs: Vec<PathBuf> = m
-        .files
-        .iter()
-        .filter_map(|r| Path::new(r).parent().map(|p| dir.join(p)))
-        .filter(|p| *p != dir)
-        .collect();
+    // Empty folders, every level below the install folder, deepest first.
+    let mut subs = std::collections::BTreeSet::new();
+    for r in &m.files {
+        let mut p = Path::new(r).parent();
+        while let Some(a) = p {
+            if a.as_os_str().is_empty() {
+                break;
+            }
+            subs.insert(dir.join(a));
+            p = a.parent();
+        }
+    }
+    let mut subs: Vec<PathBuf> = subs.into_iter().collect();
     subs.sort_by_key(|p| std::cmp::Reverse(p.components().count()));
-    subs.dedup();
     for s in subs {
         let _ = fs::remove_dir(s);
     }
 
     let unin = dir.join(UNINSTALLER);
+    let mut note = String::new();
+    if !stuck.is_empty() {
+        note = format!(
+            "\n\nThese files could not be deleted; remove them by hand:\n{}",
+            stuck.join("\n")
+        );
+    }
+    if !o.silent {
+        sys::message(&format!("NekoTerm was uninstalled.{note}"), Icon::Info);
+    }
     if o.relocated {
-        // uninstall.exe is still mapped by the process that started us. A detached cmd removes it, the
-        // folder (only if empty) and this copy a moment after both processes have ended.
-        let paths = [unin.clone(), dir.clone(), exe.clone()];
-        let bad = |p: &Path| {
-            p.to_string_lossy()
-                .chars()
-                .any(|c| matches!(c, '&' | '^' | '%' | '!' | '"'))
-        };
-        if paths.iter().any(|p| bad(p)) {
-            log("warning: a path has special characters; uninstall.exe and its copy are left behind");
-        } else {
-            let sys_root = std::env::var_os("SystemRoot")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| PathBuf::from("C:\\Windows"));
-            let cmdline = format!(
-                "/d /c \"ping -n 3 127.0.0.1 >nul & del /f /q \"{}\" & rmdir \"{}\" & del /f /q \"{}\"\"",
-                unin.display(),
-                dir.display(),
-                exe.display()
-            );
-            let sp = Command::new(sys_root.join("System32").join("cmd.exe"))
-                .raw_arg(cmdline)
-                .current_dir(std::env::temp_dir())
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .creation_flags(CREATE_NO_WINDOW)
-                .spawn();
-            if let Err(e) = sp {
-                log(&format!("warning: cannot start the cleanup helper: {e}"));
+        // uninstall.exe is still mapped by the process that started us (it is waiting for us), and a process
+        // that has just exited can hold its image a little longer (more so under emulation). A detached Windows
+        // PowerShell waits for that process to end, then removes uninstall.exe (retrying for about 20 s), the
+        // folder (only if empty) and this copy. The paths and the process id travel in environment variables,
+        // so no character in them can change the command.
+        let sys_root = std::env::var_os("SystemRoot")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("C:\\Windows"));
+        let ps = sys_root
+            .join("System32")
+            .join("WindowsPowerShell")
+            .join("v1.0")
+            .join("powershell.exe");
+        let script = "$ErrorActionPreference='SilentlyContinue'; if ($env:NT_PID) { Wait-Process -Id ([int]$env:NT_PID) -Timeout 120 }; for ($i = 0; $i -lt 40; $i++) { Remove-Item -LiteralPath $env:NT_U -Force; if (-not (Test-Path -LiteralPath $env:NT_U)) { break }; Start-Sleep -Milliseconds 500 }; try { [IO.Directory]::Delete($env:NT_D, $false) } catch { }; for ($i = 0; $i -lt 20; $i++) { Remove-Item -LiteralPath $env:NT_T -Force; if (-not (Test-Path -LiteralPath $env:NT_T)) { break }; Start-Sleep -Milliseconds 500 }";
+        let mut cmd = Command::new(&ps);
+        cmd.args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-WindowStyle",
+            "Hidden",
+            "-Command",
+            script,
+        ])
+        .env("NT_U", &unin)
+        .env("NT_D", &dir)
+        .env("NT_T", &exe);
+        if let Some(pid) = o.parent {
+            cmd.env("NT_PID", pid.to_string());
+        }
+        let sp = cmd
+            .current_dir(std::env::temp_dir())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn();
+        if let Err(e) = sp {
+            log(&format!("warning: cannot start the cleanup helper: {e}"));
+            if !o.silent {
+                sys::message(
+                    &format!(
+                        "NekoTerm is uninstalled, but the folder {} could not be cleaned up. Delete it by hand.",
+                        dir.display()
+                    ),
+                    Icon::Info,
+                );
             }
         }
     } else {
         let _ = fs::remove_file(&unin);
         let _ = fs::remove_dir(&dir);
-    }
-    if !o.silent {
-        sys::message("NekoTerm was uninstalled.", Icon::Info);
     }
     Ok(())
 }

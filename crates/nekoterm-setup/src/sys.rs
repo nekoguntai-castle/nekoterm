@@ -7,20 +7,21 @@ use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 
 use windows_sys::core::GUID;
-use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
 };
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
+use windows_sys::Win32::System::LibraryLoader::SetDefaultDllDirectories;
 use windows_sys::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegDeleteKeyW, RegGetValueW, RegSetValueExW, HKEY,
     HKEY_CURRENT_USER, KEY_WRITE, REG_DWORD, REG_OPTION_NON_VOLATILE, REG_SZ, RRF_RT_REG_SZ,
 };
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcess, IsWow64Process2, OpenProcess, QueryFullProcessImageNameW,
-    PROCESS_QUERY_LIMITED_INFORMATION,
+    GetCurrentProcess, GetExitCodeProcess, IsWow64Process2, OpenProcess,
+    QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows_sys::Win32::UI::Shell::{FOLDERID_Desktop, FOLDERID_Programs, SHGetKnownFolderPath};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -36,6 +37,46 @@ fn w(s: &str) -> Vec<u16> {
 }
 
 const TITLE: &str = "NekoTerm Setup";
+
+/// Load DLLs only from System32 from now on, so a DLL planted next to this exe (Downloads, TEMP) is never loaded.
+pub fn harden_dll_search() {
+    // SAFETY: LOAD_LIBRARY_SEARCH_SYSTEM32 = 0x800; failure (very old Windows) is not fatal.
+    unsafe {
+        SetDefaultDllDirectories(0x0000_0800);
+    }
+}
+
+/// Test hook (`/uitest=<ms>`): dialogs are replaced by a pause and a fixed answer, so the interactive code
+/// paths can run unattended. 0 = off. Questions about installing or uninstalling are answered Yes, the rest No.
+static UI_TEST_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub fn set_ui_test(ms: Option<u64>) {
+    UI_TEST_MS.store(
+        ms.map(|m| m.max(1)).unwrap_or(0),
+        std::sync::atomic::Ordering::SeqCst,
+    );
+}
+fn ui_test(text: &str) -> Option<bool> {
+    let ms = UI_TEST_MS.load(std::sync::atomic::Ordering::SeqCst);
+    if ms == 0 {
+        return None;
+    }
+    let first = text.lines().next().unwrap_or("");
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(std::env::temp_dir().join("NekoTerm-Setup.log"))
+        .and_then(|mut f| {
+            use std::io::Write;
+            writeln!(f, "[ui] {first}")
+        })
+        .ok();
+    std::thread::sleep(std::time::Duration::from_millis(ms));
+    Some(
+        ["Install ", "Upgrade ", "Reinstall ", "Uninstall "]
+            .iter()
+            .any(|p| first.starts_with(p)),
+    )
+}
 
 #[derive(Clone, Copy)]
 pub enum Icon {
@@ -61,10 +102,16 @@ fn msgbox(text: &str, icon: Icon, buttons: u32) -> i32 {
     }
 }
 pub fn message(text: &str, icon: Icon) {
+    if ui_test(text).is_some() {
+        return;
+    }
     msgbox(text, icon, MB_OK);
 }
 /// Yes/No; `default_no` makes No the default button.
 pub fn ask(text: &str, default_no: bool) -> bool {
+    if let Some(a) = ui_test(text) {
+        return a;
+    }
     msgbox(
         text,
         Icon::Question,
@@ -123,17 +170,21 @@ pub fn desktop_dir() -> Option<PathBuf> {
 
 // ---- processes ----
 
-/// Processes named nekoterm.exe or OpenConsole.exe whose image lies inside `dir`. A process whose path
-/// cannot be read (another user's session) is not counted; the file swap would fail and roll back anyway.
+/// Lower-case, `\?\`-free, long-name form of a path (falls back to the text given when it cannot be resolved).
+pub fn canon(p: &Path) -> String {
+    let c = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let s = c.to_string_lossy().replace('/', "\\");
+    let s = s.strip_prefix("\\\\?\\").unwrap_or(&s);
+    s.trim_end_matches('\\').to_lowercase()
+}
+
+/// Processes named nekoterm.exe or OpenConsole.exe whose image lies inside `dir` (compared after resolving
+/// both paths to their long form). A nekoterm.exe whose path cannot be read (access denied, as for another
+/// user's process) counts as possibly running, like install.ps1 does; one that has already exited does not.
 pub fn processes_running_from(dir: &Path) -> Vec<u32> {
-    let mut prefix = dir
-        .to_string_lossy()
-        .replace('/', "\\")
-        .trim_end_matches('\\')
-        .to_lowercase();
-    prefix.push('\\');
+    let prefix = format!("{}\\", canon(dir));
     let mut hits = Vec::new();
-    // SAFETY: plain ToolHelp enumeration; the snapshot handle is closed.
+    // SAFETY: plain ToolHelp enumeration; every handle opened here is closed.
     unsafe {
         let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
         if snap == INVALID_HANDLE_VALUE {
@@ -149,16 +200,25 @@ pub fn processes_running_from(dir: &Path) -> Vec<u32> {
                 .position(|&c| c == 0)
                 .unwrap_or(e.szExeFile.len());
             let name = String::from_utf16_lossy(&e.szExeFile[..n]).to_lowercase();
-            if name == "nekoterm.exe" || name == "openconsole.exe" {
+            let is_neko = name == "nekoterm.exe";
+            if is_neko || name == "openconsole.exe" {
                 let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, e.th32ProcessID);
-                if !h.is_null() {
+                if h.is_null() {
+                    // 5 = access denied: the process exists but is not ours to inspect.
+                    if is_neko && GetLastError() == 5 {
+                        hits.push(e.th32ProcessID);
+                    }
+                } else {
                     let mut buf = [0u16; 1024];
                     let mut len = buf.len() as u32;
                     if QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut len) != 0 {
-                        let path = String::from_utf16_lossy(&buf[..len as usize])
-                            .replace('/', "\\")
-                            .to_lowercase();
-                        if path.starts_with(&prefix) {
+                        let path = String::from_utf16_lossy(&buf[..len as usize]);
+                        if canon(Path::new(&path)).starts_with(&prefix) {
+                            hits.push(e.th32ProcessID);
+                        }
+                    } else if is_neko {
+                        let mut code = 0u32;
+                        if GetExitCodeProcess(h, &mut code) != 0 && code == 259 {
                             hits.push(e.th32ProcessID);
                         }
                     }
@@ -171,7 +231,6 @@ pub fn processes_running_from(dir: &Path) -> Vec<u32> {
     }
     hits
 }
-
 // ---- registry (HKCU only) ----
 
 fn uninstall_subkey(name: &str) -> Vec<u16> {
@@ -271,6 +330,7 @@ type Hr = i32;
 type Fp = *const c_void;
 
 #[repr(C)]
+#[allow(dead_code)] // COM vtables list every slot so the offsets are right, used or not
 struct ShellLinkVtbl {
     query_interface: unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> Hr,
     add_ref: Fp,
@@ -296,6 +356,7 @@ struct ShellLinkVtbl {
 }
 
 #[repr(C)]
+#[allow(dead_code)]
 struct PersistFileVtbl {
     query_interface: Fp,
     add_ref: Fp,
@@ -321,9 +382,14 @@ struct Link(*mut c_void);
 impl Link {
     fn new() -> Result<Link, String> {
         let mut p: *mut c_void = null_mut();
-        // SAFETY: COM is initialised for this thread first (a repeat call returns S_FALSE, which is fine).
-        unsafe {
+        // COM is initialised once per process (this single thread); the process exit ends it.
+        static COM: std::sync::Once = std::sync::Once::new();
+        // SAFETY: plain initialisation of the calling thread.
+        COM.call_once(|| unsafe {
             CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32);
+        });
+        // SAFETY: valid GUIDs and out pointer; the object is released in Drop.
+        unsafe {
             let hr = CoCreateInstance(
                 &CLSID_SHELL_LINK,
                 null_mut(),
