@@ -7,6 +7,7 @@ use super::{Kind, Meta, Publish};
 use std::ffi::OsStr;
 use std::fs::{File, OpenOptions};
 use std::io;
+use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -96,7 +97,11 @@ impl DirInner {
                     size: m.len(),
                     mtime: super::mtime_secs(&m),
                     mode: None,
-                    id: None,
+                    id: if kind == Kind::File {
+                        path_id(&self.at(name)?)
+                    } else {
+                        None
+                    },
                     nanos: super::nanos_of(&m),
                 }))
             }
@@ -108,13 +113,17 @@ impl DirInner {
         // New files inherit the ACL of the directory; no mode bits exist here.
         OpenOptions::new()
             .write(true)
+            .access_mode(WRITER_ACCESS)
             .create_new(true)
             .open(self.at(name)?)
     }
     pub(super) fn open_write(&self, name: &OsStr) -> io::Result<File> {
         let p = self.at(name)?;
         refuse_symlink(&p)?;
-        OpenOptions::new().write(true).open(p)
+        OpenOptions::new()
+            .write(true)
+            .access_mode(WRITER_ACCESS)
+            .open(p)
     }
     pub(super) fn open_read(&self, name: &OsStr) -> io::Result<File> {
         let p = self.at(name)?;
@@ -249,9 +258,78 @@ impl DirInner {
     }
 }
 
-/// Windows has no link count or owner to check cheaply here: a regular file is what is asked.
+/// Access of a writer: write, plus read-attributes so that the identity and the link count can be
+/// read from the very handle that writes (`GetFileInformationByHandle` needs it).
+const WRITER_ACCESS: u32 = windows_sys::Win32::Storage::FileSystem::FILE_GENERIC_WRITE
+    | windows_sys::Win32::Storage::FileSystem::FILE_READ_ATTRIBUTES;
+
+/// What a handle says about a file: its identity and its number of hard links.
+fn handle_info(f: &File) -> Option<((u64, u64), u32)> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, FILE_ID_INFO, FileIdInfo, GetFileInformationByHandle,
+        GetFileInformationByHandleEx,
+    };
+    let handle = f.as_raw_handle() as _;
+    // SAFETY: an all-zero struct of plain integers and file times is valid.
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: `handle` is open for the call, and `info` is a valid out-pointer.
+    if unsafe { GetFileInformationByHandle(handle, &mut info) } == 0 {
+        return None;
+    }
+    // SAFETY: an all-zero `FILE_ID_INFO` (integers and a byte array) is valid.
+    let mut ex: FILE_ID_INFO = unsafe { std::mem::zeroed() };
+    // SAFETY: `handle` is open for the call, and the buffer is a `FILE_ID_INFO` of the size passed.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            handle,
+            FileIdInfo,
+            std::ptr::from_mut(&mut ex).cast(),
+            std::mem::size_of::<FILE_ID_INFO>() as u32,
+        )
+    };
+    let id = if ok != 0 {
+        let id = u128::from_le_bytes(ex.FileId.Identifier);
+        let folded = (id as u64) ^ ((id >> 64) as u64).rotate_left(17);
+        (id != 0).then_some((ex.VolumeSerialNumber, folded))
+    } else {
+        let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+        (index != 0).then_some((u64::from(info.dwVolumeSerialNumber), index))
+    }?;
+    Some((id, info.nNumberOfLinks))
+}
+
+/// Identity of an open file: the volume serial number and the file id (`FileIdInfo`, which also
+/// covers ReFS), or the 64-bit file index where that is not supported. The 128-bit id is folded
+/// into 64 bits (NTFS ids are 64-bit: the fold is exact there). `None` for an all-zero id (some
+/// network volumes): such a file is not provably ours and is not continued.
+///
+/// On FAT and exFAT the fallback index can repeat after a delete and recreate (it is a position in
+/// the directory), so there only the size and the modification time guard against a swapped file.
+pub(super) fn handle_id(f: &File) -> Option<(u64, u64)> {
+    handle_info(f).map(|(id, _)| id)
+}
+
+/// The identity of the file at `path`, without following a link at the final component
+/// (opened with no access, so that nothing can refuse the open but a missing file).
+fn path_id(path: &Path) -> Option<(u64, u64)> {
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE,
+        FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+    let f = OpenOptions::new()
+        .access_mode(0)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .ok()?;
+    handle_id(&f)
+}
+
+/// A regular file with one name: a file with more links is somebody else's file too (a planted
+/// hard link), and is not written through.
 pub(super) fn is_plain_own_file(f: &File) -> bool {
-    f.metadata().is_ok_and(|m| m.is_file())
+    f.metadata().is_ok_and(|m| m.is_file()) && handle_info(f).is_some_and(|(_, links)| links <= 1)
 }
 
 fn wide(p: &Path) -> Vec<u16> {
