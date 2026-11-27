@@ -517,6 +517,24 @@ No change outside the noise: the big file differs by about 5 % on upload (one sl
 container on a busy host (other jobs were running: the load average was 7 to 19 during these runs, and one "before" run in three of the four small-file cases took two to five times as long), six runs, one machine, the container's overlay file system, the
 `sftp-server` of OpenSSH; the order of the two builds alternated, but the spread between runs of one build is as large as the difference between builds.
 
+**Fifth review (source looked at again, exclusive temporary names, probes).** The same benchmark file (`tests/sftp_bench_compare.rs`), the commit before this round (`bd1cca1`) against this branch, four runs of each,
+interleaved, medians, same fixture and machine (the runs of one build differ by 5 to 25 % from each other; the host had other jobs, load average 4 to 6):
+
+| | before | after | change |
+|---|---|---|---|
+| 1 GiB upload | 2.89 s | 2.60 s | -10 % (within the spread: 2.29 to 3.60 s before, 2.23 to 3.03 s after) |
+| 1 GiB download | 1.90 s | 1.87 s | -2 % |
+| 10,000 x 4 KiB upload, 4 in flight | 2.25 s | 2.39 s | +6 % (within the spread) |
+| 10,000 x 4 KiB upload, 32 in flight | 0.86 s | 0.90 s | +5 % (within the spread) |
+| **10,000 x 4 KiB download, 4 in flight** | **1.08 s** | **1.62 s** | **+50 %** (every run: 1.05 to 1.12 before, 1.46 to 1.78 after) |
+| **10,000 x 4 KiB download, 32 in flight** | **0.40 s** | **0.59 s** | **+48 %** (0.39 to 0.43 before, 0.47 to 0.68 after) |
+
+Large files are unchanged. **Small downloads from a server are about half as fast again as before**, and this is the price of fix F6: a remote source is now `fstat`ed on its handle twice per file (after the open, to compare
+with the listing, and after the last byte, to see whether it changed), which are two more round trips for a file whose data is one read. A small *upload* costs nothing of the kind (a local handle's `fstat` is a system call) and
+the once-per-session probe and the once-per-directory case probe are lost in the spread. Not done, because it was not asked and the checks are the point: the open-time `fstat` could be sent together with the first read
+requests (it is only needed before anything is published), and the end-time one together with the last. Loopback to a container has almost no round-trip time; over a real network a small file costs two extra round trips each (a
+tree of 10,000 files, 4 in flight, 20 ms away: about 100 s more), so on a slow link a tree of small files is where this shows.
+
 One 1 GiB file (random data), default options (4 MiB in flight, 255 KiB chunks, atomic rename, mtime and mode preserved):
 
 | tool | upload | download | peak memory |
