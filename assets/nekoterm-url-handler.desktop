@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=NekoTerm
+GenericName=Terminal and SSH client
+Comment=Terminal and SSH client
+Exec=nekoterm %u
+Icon=nekoterm
+Terminal=false
+Categories=System;TerminalEmulator;Network;
+MimeType=x-scheme-handler/ssh;x-scheme-handler/telnet;
+StartupWMClass=nekoterm

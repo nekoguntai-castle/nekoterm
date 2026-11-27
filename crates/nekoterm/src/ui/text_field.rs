@@ -261,6 +261,12 @@ impl TextField {
         cx.notify();
     }
 
+    /// Type `t` at the cursor as if the user had (emits `Changed`).
+    pub fn insert_text(&mut self, t: &str, cx: &mut Context<Self>) {
+        self.buf.insert(t);
+        self.changed(cx);
+    }
+
     /// Move the text out and clear the field (secrets: the buffer is zeroised).
     pub fn take_text(&mut self, cx: &mut Context<Self>) -> String {
         let t = self.buf.text().to_string();

@@ -319,6 +319,8 @@ impl SettingsDialog {
             confirm_label: "Delete".into(),
             danger: true,
             unattended: false,
+            quiet_period: false,
+            alt: None,
             details: Vec::new(),
             then: std::rc::Rc::new(move |_w, cx| {
                 let (id, ids) = (id.clone(), ids.clone());
