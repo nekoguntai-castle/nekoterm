@@ -268,7 +268,6 @@ mod tests {
                             has_break: true,
                             enter: true,
                             lines: 3,
-                            ..facts()
                         };
                         assert_eq!(decide(&f), Decision::Refuse(r));
                     }

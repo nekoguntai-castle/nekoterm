@@ -164,6 +164,8 @@ pub struct TextField {
     scroll_x: Pixels,
     first_line: usize,
     id: SharedString,
+    /// A font family for the text (a field that holds code or a command); `None`: the window's.
+    family: Option<SharedString>,
 }
 
 impl EventEmitter<FieldEvent> for TextField {}
@@ -191,6 +193,21 @@ impl TextField {
             scroll_x: px(0.0),
             first_line: 0,
             id: id.into(),
+            family: None,
+        }
+    }
+
+    /// Draw the text in this font family (for text that is code).
+    pub fn with_family(mut self, family: impl Into<SharedString>) -> Self {
+        self.family = Some(family.into());
+        self
+    }
+
+    /// Change the family of an existing field (the user's font setting changed).
+    pub fn set_family(&mut self, family: Option<SharedString>, cx: &mut Context<Self>) {
+        if self.family != family {
+            self.family = family;
+            cx.notify();
         }
     }
 
@@ -872,7 +889,7 @@ impl Render for TextField {
         } else {
             p.border
         };
-        div()
+        let root = div()
             .id(ElementId::Name(self.id.clone()))
             .key_context("TextField")
             .track_focus(&self.focus)
@@ -893,7 +910,11 @@ impl Render for TextField {
             .border_color(hsla(border))
             .rounded(px(4.0))
             .when_focused(focused, hsla(p.focus_ring))
-            .child(FieldElement { field: cx.entity() })
+            .child(FieldElement { field: cx.entity() });
+        match &self.family {
+            Some(f) => root.font_family(f.clone()),
+            None => root,
+        }
     }
 }
 

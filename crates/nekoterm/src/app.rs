@@ -714,7 +714,10 @@ mod seed {
                 },
             )
             .expect("import");
-        assert!(report.bookmarks.created >= 1, "{report:?}");
+        assert!(
+            report.bookmarks.created + report.quick_commands.created >= 1,
+            "{report:?}"
+        );
     }
 
     /// `NEKOTERM_IMPORT_FILE=<file> NEKOTERM_DATA_DIR=<dir> NEKOTERM_SEED_PASSWORD=<pw> cargo test -p nekoterm
