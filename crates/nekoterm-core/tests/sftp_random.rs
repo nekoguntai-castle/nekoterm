@@ -1638,7 +1638,13 @@ fn check_chain(k: &Check) -> Result<(), String> {
     for (b, n) in &copies {
         // (A source that was rewritten is a new thing to keep beside the old copy.)
         let rewrites = c.versions.lock().unwrap().get(b).map_or(0, Vec::len);
-        if *n > 1 + k.c.fresh + rewrites {
+        // (So is a destination file the user rewrote or made after our copy: the next attempt keeps both again.)
+        let touched = k
+            .user
+            .iter()
+            .filter(|u| u.chain == c.idx && u.name == *b && u.seq > 0)
+            .count();
+        if *n > 1 + k.c.fresh + rewrites + touched {
             return Err(format!(
                 "{b} was copied {n} times under new names, but the chain started from nothing {} times",
                 k.c.fresh
