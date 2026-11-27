@@ -15,6 +15,8 @@
   4. Runs smoke.ps1 (startup stage, 1 run, no SSH) against the INSTALLED nekoterm.exe.
   5. Starts the installed exe once more and checks that it loaded conpty.dll from the install folder (and from
      nowhere else) and started OpenConsole.exe from the install folder.
+  5b. With -Upgrade: builds package B from A (same binaries, another version, one file added, one removed), installs B over
+      the installed A and checks the result, then starts the app and requires that installing B again is refused.
   6. Runs uninstall.ps1 from the install folder and checks that the install folder and the shortcut are gone
      and that the data folder used by the run is unchanged (file names, sizes and hashes).
 
@@ -25,6 +27,7 @@
 .PARAMETER ScratchDir      Everything is written here (default: %TEMP%\nekoterm-install-smoke).
 .PARAMETER InstallerShell  powershell (Windows PowerShell 5.1, default) or pwsh, for install.ps1 and uninstall.ps1.
 .PARAMETER SmokeScript     Default: smoke.ps1 next to this script.
+.PARAMETER Upgrade        Add the upgrade-in-place scenario before the uninstall (step 5b).
 .PARAMETER KeepWork        Keep the throwaway install, package and data folders (default: removed; results and logs stay).
 .PARAMETER SkipSmoke       Skip step 4 (one app launch instead of three); for a second pass with the other installer shell.
 #>
@@ -36,6 +39,7 @@ param(
     [ValidateSet('powershell', 'pwsh')][string]$InstallerShell = 'powershell',
     [string]$SmokeScript = (Join-Path $PSScriptRoot 'smoke.ps1'),
     [switch]$SkipSmoke,
+    [switch]$Upgrade,
     [switch]$KeepWork
 )
 $ErrorActionPreference = 'Stop'
@@ -233,6 +237,124 @@ try {
             if ($child.Count -eq 0) { throw "no OpenConsole.exe child in 15 s; $note" }
             foreach ($c in $child) { if ($c -ine $wantOc) { throw "OpenConsole.exe from elsewhere: $note" } }
             "$($sw.ElapsedMilliseconds) ms; $note"
+        }
+    }
+
+    if ($Upgrade -and $installed) {
+        # Package B = package A (same binaries) with another version string, one extra file and one file removed.
+        $pkgB = Join-Path $work 'package-b'
+        $verB = '9.9.9-upgrade-smoke'
+        $extraRel = 'licenses\upgrade-extra.txt'
+        $goneRel = 'licenses\ConPTY-MIT-LICENSE.txt'
+        $verA = (Get-Content -LiteralPath (Join-Path $pkg 'version.txt') -TotalCount 1).Trim()
+        $null = Check 'upgrade: build package B from A (new version, one file added, one removed)' {
+            Copy-Item -LiteralPath $pkg -Destination $pkgB -Recurse
+            [IO.File]::WriteAllText((Join-Path $pkgB 'version.txt'), "$verB`r`n")
+            [IO.File]::WriteAllText((Join-Path $pkgB $extraRel), "extra file only in package B`r`n")
+            if (-not (Test-Path -LiteralPath (Join-Path $pkgB $goneRel))) { throw "$goneRel is not in package A" }
+            Remove-Item -LiteralPath (Join-Path $pkgB $goneRel)
+            "A $verA, B $verB"
+        }
+        $pkgBInstaller = Join-Path $pkgB 'install.ps1'
+        $installArgs = @('-InstallDir', $installDir, '-StartMenuDir', $startMenu, '-NoRegistry')
+        $installParent = Split-Path $installDir -Parent
+        $installLeaf = Split-Path $installDir -Leaf
+        function Get-Siblings { @(Get-ChildItem -LiteralPath $installParent -Directory -Force | Where-Object { $_.Name -like "$installLeaf.new-*" -or $_.Name -like "$installLeaf.old-*" } | ForEach-Object Name) }
+        function Start-InstalledApp {
+            $psi = [Diagnostics.ProcessStartInfo]::new($exe)
+            $psi.UseShellExecute = $false
+            $psi.CreateNoWindow = $true
+            $psi.Environment['NEKOTERM_DATA_DIR'] = $dataDir
+            $p = [Diagnostics.Process]::Start($psi)
+            $started.Add($p)
+            $p
+        }
+        function Stop-InstalledApp($p) {
+            $kids = @(Get-CimInstance Win32_Process -Filter "ParentProcessId=$($p.Id) AND Name='OpenConsole.exe'" -ErrorAction SilentlyContinue | ForEach-Object { [int]$_.ProcessId })
+            Stop-App $p $kids
+        }
+
+        # The earlier launches normally created the profile; if not, one brief launch of installed A does (waits for files, max 10 s).
+        $null = Check 'upgrade: installed A has run and left a profile in the data folder' {
+            if ((Get-TreeHashes $dataDir).Count -eq 0) {
+                $p = Start-InstalledApp
+                $sw = [Diagnostics.Stopwatch]::StartNew()
+                while ($sw.Elapsed.TotalSeconds -lt 10 -and -not $p.HasExited -and (Get-TreeHashes $dataDir).Count -eq 0) { Start-Sleep -Milliseconds 300 }
+                $early = $p.HasExited
+                Stop-InstalledApp $p
+                if ($early) { throw "the app exited early (exit $($p.ExitCode))" }
+            }
+            $n = (Get-TreeHashes $dataDir).Count
+            if ($n -eq 0) { throw 'no profile files appeared in the data folder' }
+            "$n data files"
+        }
+        $dataA = Get-TreeHashes $dataDir
+
+        $null = Check 'upgrade: install.ps1 (B) over A exits 0' {
+            $r = Invoke-Shell $pkgBInstaller $installArgs 'upgrade-install.log'
+            if ($r.Code -ne 0) { throw "exit $($r.Code): $($r.Out)" }
+            if ($r.Out -notmatch 'Upgrading NekoTerm') { throw "installer did not report an upgrade: $($r.Out)" }
+            'exit 0'
+        }
+        $null = Check 'upgrade: manifest shows B, extra file present, removed file gone, files match B' {
+            $m = @(Get-Content -LiteralPath (Join-Path $installDir 'install-manifest.txt'))
+            if ($m -notcontains "version=$verB") { throw "manifest lacks version=$verB" }
+            if ($m -contains "version=$verA") { throw "manifest still has version=$verA" }
+            if ($m -notcontains "file=$extraRel") { throw "manifest lacks $extraRel" }
+            if ($m -contains "file=$goneRel") { throw "manifest still lists $goneRel" }
+            if (-not (Test-Path -LiteralPath (Join-Path $installDir $extraRel))) { throw "$extraRel not installed" }
+            if (Test-Path -LiteralPath (Join-Path $installDir $goneRel)) { throw "$goneRel was not removed" }
+            if ((Get-Content -LiteralPath (Join-Path $installDir 'version.txt') -TotalCount 1).Trim() -ne $verB) { throw 'installed version.txt is not B' }
+            $listed = @($m | Where-Object { $_ -like 'file=*' } | ForEach-Object { $_.Substring(5) })
+            foreach ($rel in $listed) {
+                if ($rel -eq 'install-manifest.txt') { continue }
+                if ((Get-FileHash -LiteralPath (Join-Path $installDir $rel)).Hash -ne (Get-FileHash -LiteralPath (Join-Path $pkgB $rel)).Hash) { throw "$rel differs from package B" }
+            }
+            $onDisk = @(Get-ChildItem -LiteralPath $installDir -Recurse -File -Force | ForEach-Object { $_.FullName.Substring($installDir.Length + 1) })
+            foreach ($f in $onDisk) { if ($listed -inotcontains $f) { throw "file on disk not in the manifest: $f" } }
+            "version $verB, $($listed.Count) files"
+        }
+        $null = Check 'upgrade: no .new-* / .old-* sibling folders left' {
+            $s = @(Get-Siblings)
+            if ($s.Count -gt 0) { throw "left behind: $($s -join ', ')" }
+            'none'
+        }
+        $null = Check 'upgrade: data folder untouched' {
+            $after = Get-TreeHashes $dataDir
+            if ($after.Count -ne $dataA.Count) { throw "file count $($dataA.Count) -> $($after.Count)" }
+            foreach ($k in $dataA.Keys) { if ($after[$k] -ne $dataA[$k]) { throw "$k changed" } }
+            "$($after.Count) files unchanged"
+        }
+        $null = Check 'upgrade: shortcut still targets the installed exe' {
+            if (-not (Test-Path -LiteralPath $lnk)) { throw 'shortcut missing' }
+            $sh = New-Object -ComObject WScript.Shell
+            try { $s = $sh.CreateShortcut($lnk); $t = $s.TargetPath; $ic = $s.IconLocation; [void][Runtime.InteropServices.Marshal]::ReleaseComObject($s) }
+            finally { [void][Runtime.InteropServices.Marshal]::ReleaseComObject($sh) }
+            if ($t -ine $exe) { throw "TargetPath is '$t'" }
+            if (-not $ic.StartsWith("$exe,", [StringComparison]::OrdinalIgnoreCase)) { throw "IconLocation is '$ic'" }
+            'ok'
+        }
+
+        # Running-app case: the installer must refuse and leave the install exactly as it was.
+        $treeB = Get-TreeHashes $installDir
+        $null = Check 'upgrade: install over a running app is refused and the install is intact' {
+            $p = Start-InstalledApp
+            try {
+                Start-Sleep -Seconds 3
+                if ($p.HasExited) { throw "the app exited early (exit $($p.ExitCode))" }
+                $r = Invoke-Shell $pkgBInstaller $installArgs 'upgrade-install-running.log'
+            } finally { Stop-InstalledApp $p }
+            if ($r.Code -eq 0) { throw 'installer exited 0 while the app was running' }
+            if ($r.Out -notmatch 'NekoTerm is running from' -or $r.Out -notmatch 'Close it and run the installer again') { throw "refusal message not as documented: $($r.Out)" }
+            # The refusal must be because of the app this check started, not some other NekoTerm.
+            if ($r.Out -notmatch "\b$($p.Id)\b") { throw "the refusal does not name the test app (PID $($p.Id)): $($r.Out)" }
+            if ($treeB.Count -eq 0) { throw 'the install tree before the refused upgrade was empty' }
+            $s = @(Get-Siblings)
+            if ($s.Count -gt 0) { throw "siblings left behind: $($s -join ', ')" }
+            $now = Get-TreeHashes $installDir
+            if ($now.Count -ne $treeB.Count) { throw "install file count $($treeB.Count) -> $($now.Count)" }
+            foreach ($k in $treeB.Keys) { if ($now[$k] -ne $treeB[$k]) { throw "$k changed" } }
+            "exit $($r.Code), message ok, $($now.Count) files unchanged"
         }
     }
 
