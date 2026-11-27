@@ -161,7 +161,7 @@ The random test's server now fails some pipelined writes (every third write afte
 write faults: 35 % of the Upload seeds, from a generator of their own): half are answered with a failure (that file fails for good and
 keeps its partial file, with the writes behind it done), half are dropped silently and the connection is lost a moment later. Those
 seeds may end `Failed`, or keep a partial file, and need not copy every file; every published file is still checked against its source.
-The unmodified tree on 2,000 fresh seeds (50001, 50501, 51001, 51501, 500 each) fails one: seed 50374, a download with "keep both" where the user made `d1/f0 (1)` meanwhile; it fails the same way on the tree before the sixth-review fixes and is not explained.
+The unmodified tree on 2,000 fresh seeds (50001, 50501, 51001, 51501, 500 each) failed one, seed 50374: a checker bug (the user rewrote, while a pass ran, the very name the engine had given its "keep both" copy, after the engine had looked at it), fixed in the checker (`copy_rewritten_live`, with its own unit test); it failed the same way on the tree before the sixth-review fixes.
 
 Add a mutation here whenever a rule gets a fix: write the test first, make it fail on the mutation,
 then fix.

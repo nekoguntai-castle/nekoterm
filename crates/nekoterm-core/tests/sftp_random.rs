@@ -357,6 +357,14 @@ fn snapshot(world: &World, c: &Static) -> BTreeMap<String, Vec<u8>> {
 }
 
 /// `a/b (2).bin` -> `a/b.bin` (what "keep both" makes of a name).
+/// Did the user rewrite, while a pass ran, the very name that "keep both" gave the copy of `rel`? The engine
+/// had looked at that name before the act, made the copy there, and what the user left is what survives; a
+/// rewrite while the chain was paused is not an excuse (the next pass looks again).
+fn copy_rewritten_live(user: &[UserEv], chain: usize, rel: &str) -> bool {
+    user.iter()
+        .any(|u| u.chain == chain && u.live && base_of_renamed(&u.name).as_deref() == Some(rel))
+}
+
 fn base_of_renamed(rel: &str) -> Option<String> {
     let (dir, name) = rel.rsplit_once('/').map_or(("", rel), |(d, n)| (d, n));
     let (stem, ext) = match name.rfind('.') {
@@ -1763,7 +1771,11 @@ fn check_chain(k: &Check) -> Result<(), String> {
                             "completed, but the user's {rel} is not what the user left"
                         ));
                     }
-                    if k.policy == ConflictPolicy::Rename && !has_copy && !live {
+                    if k.policy == ConflictPolicy::Rename
+                        && !has_copy
+                        && !live
+                        && !copy_rewritten_live(k.user, c.idx, rel)
+                    {
                         return Err(format!(
                             "completed with \"keep both\", but there is no copy beside the user's {rel}"
                         ));
@@ -1848,4 +1860,35 @@ async fn random_operations_never_lose_or_corrupt_a_file() {
         failures.len(),
         failures.join("\n")
     );
+}
+
+/// The checker's own rule for a copy that the user rewrote (seed 50374): a live write to the name the engine
+/// gave its copy excuses a missing copy beside the user's file, a write while paused does not.
+#[test]
+fn a_copy_rewritten_live_is_excused_and_one_rewritten_while_paused_is_not() {
+    let ev = |live: bool, name: &str, chain: usize| UserEv {
+        seq: 1,
+        chain,
+        name: name.to_string(),
+        content: Some(b"user".to_vec()),
+        epoch: 1,
+        live,
+    };
+    assert!(copy_rewritten_live(&[ev(true, "d1/f0 (1)", 0)], 0, "d1/f0"));
+    assert!(!copy_rewritten_live(
+        &[ev(false, "d1/f0 (1)", 0)],
+        0,
+        "d1/f0"
+    ));
+    // (Another chain, or another file, is no excuse.)
+    assert!(!copy_rewritten_live(
+        &[ev(true, "d1/f0 (1)", 1)],
+        0,
+        "d1/f0"
+    ));
+    assert!(!copy_rewritten_live(
+        &[ev(true, "d1/f1 (1)", 0)],
+        0,
+        "d1/f0"
+    ));
 }
