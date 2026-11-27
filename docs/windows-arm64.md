@@ -172,10 +172,10 @@ already moved `name.log.1` to `name.log.2`, leaving no `name.log.1`. A reader th
 disturbed rotation. Now (`log/rotate.rs`): a rename that fails with error 5, 32 or 33 (or access denied) is retried
 for up to 300 ms in total per rotation (error 5 only once, it can be a real denial); the shift is all-or-nothing (the oldest file is parked under `name.log.rotating` and every step is
 undone if one fails, so no gap in the numbering); if rotation still fails the logger keeps appending to the current
-file (it grows past the limit), records the error in `LogStats::error` and tries again after another 64 KiB or one
+file (it grows past the limit), records the error in `LogStats::rotation_error` (`LogStats::error` is only for a stop) and tries again after another 64 KiB or one
 second; a successful rotation clears the error. Tested with holders on `name.log` and on `name.log.1` in
-`tests/session_log_held.rs` (nothing lost, no gap, rotation resumes after release). Showing the error in the UI is
-still open (`docs/TRACKER.md`).
+`tests/session_log_held.rs` (nothing lost, no gap, rotation resumes after release). The app tells the user once per
+failure episode: "Session log could not be rotated (...); still writing to the current file." A real stop is told separately.
 
 What to expect, and check, on the real machine:
 
@@ -201,12 +201,24 @@ What to expect, and check, on the real machine:
   mode, no `O_NOFOLLOW`, and no hard-link count check (only "is a regular file" is checked). A log file that a
   different local user can already write to can be appended to by that user. Rotation renames `name.log` to
   `name.log.1`. While another process holds a log file open without delete sharing (an editor, a viewer, an indexer),
-  rotation is retried briefly, then skipped: the log keeps growing past its size limit, with the error in the stats,
+  rotation is retried briefly, then skipped: the log keeps growing past its size limit, with the error in `LogStats::rotation_error` (and a notice in the tab),
   until the file is released.
   Closing handles promptly and sharing modes (`FILE_SHARE_DELETE`) are the Windows engineer's to decide;
   `std::fs::File` opens with read/write/delete sharing, which is what rotation relies on.
 * **Port names.** `COM10` and above need the `\\.\COM10` form; `serialport` adds it. `SerialSession::port_name`
   reports what the caller passed.
+
+## In-band transfers and X11 forwarding on Windows
+
+`cargo test --release -p nekoterm-core --all-features` runs the in-band transfer engine (ZMODEM, XMODEM, trzsz,
+the file sink) and the X11 forwarding tests on Windows ARM64 (lib 398; `inband_driver` 10, `inband_fuzz` 3, `inband_random` 1, `inband_regress` 21, `inband_sink` 13, `inband_sink2` 9, `ssh_x11` 34; all pass with the SSH and telnet fixtures skipped). Three things only Windows showed: a
+remote modification time past the range of `SystemTime` (about the year 30828 there) panicked, so `clamp_mtime`
+now uses `checked_add` and falls back to "now"; the file sink identified its temporary file by creation time, which
+Windows restores for a file that reuses a deleted name (file system tunneling), so it removed someone else's file
+(now the volume serial and file index, in `inband/fsys/windows.rs`); and the X11 test helper read `/dev/urandom`
+(now the `getrandom` crate). Still gated: the X11 tests that start Xvfb or use the Docker fixture (Unix; skipped with
+`NEKOTERM_SSH_TESTS=skip`), the named-pipe case of the authority-file test (`mkfifo`, Unix only), and forwarding to
+a Windows X server such as VcXsrv, which has not been run.
 
 ## Closing a tab: what ends and what keeps running
 

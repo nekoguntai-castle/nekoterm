@@ -12,6 +12,9 @@
 # no agent, so nothing under the real ~/.ssh is read or written by the fixture
 # login (IdentitiesOnly with no IdentityFile means no key files are tried).
 set -u
+# Never reach the developer's real keyring from a test (a locked one waits for an unlock dialog);
+# NEKOTERM_E2E_REAL_BUS=1 keeps the session bus.
+[ "${NEKOTERM_E2E_REAL_BUS:-0}" = 1 ] || export DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 OUT=${1:-$ROOT/target/e2e-ssh}
 BIN=${NEKOTERM_BIN:-$ROOT/target/release/nekoterm}
