@@ -1215,6 +1215,70 @@ impl SettingsDialog {
         if let Some(w) = &self.font_warn {
             font_col = font_col.child(message(w.clone(), p.warn));
         }
+        let chosen = crate::backdrop_setting::chosen(&self.s);
+        let mut bd_segs: Vec<AnyElement> = Vec::new();
+        let mut bd_reasons: Vec<String> = Vec::new();
+        for (b, label, why) in crate::backdrop_setting::options() {
+            if let Some(why) = why {
+                // Unsupported here: shown but not clickable, with the reason below.
+                if !bd_reasons.contains(&why) {
+                    bd_reasons.push(why);
+                }
+                bd_segs.push(
+                    div()
+                        .id(gpui::SharedString::from(format!("bd-{label}")))
+                        .px(px(10.0))
+                        .py(px(4.0))
+                        .text_size(px(13.0))
+                        .bg(hsla(p.input_bg))
+                        .text_color(hsla(p.text_dim))
+                        .opacity(0.5)
+                        .child(label)
+                        .into_any_element(),
+                );
+                continue;
+            }
+            bd_segs.push(segment(
+                gpui::SharedString::from(format!("bd-{label}")),
+                label,
+                chosen == b,
+                p,
+                cx.listener(move |this, _e, _w, cx| {
+                    this.queue(
+                        crate::backdrop_setting::KEY,
+                        move |s| {
+                            if b == nekoterm_core::platform::backdrop::Backdrop::None {
+                                s.extra.remove(crate::backdrop_setting::KEY);
+                            } else {
+                                s.extra.insert(
+                                    crate::backdrop_setting::KEY.to_string(),
+                                    crate::backdrop_setting::serialize(b).into(),
+                                );
+                            }
+                        },
+                        cx,
+                    )
+                }),
+            ));
+        }
+        let mut bd_col =
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .child(segmented("window-backdrop", p, bd_segs));
+        if !bd_reasons.is_empty() {
+            bd_col = bd_col.child(message(
+                format!("Unavailable: {}", bd_reasons.join("; ")),
+                p.text_dim,
+            ));
+        }
+        if let Some(why) = cx
+            .try_global::<crate::backdrop_setting::Failure>()
+            .and_then(|f| f.0.clone())
+        {
+            bd_col = bd_col.child(message(format!("Could not apply: {why}"), p.warn));
+        }
         let mut shell_col = div()
             .flex()
             .flex_col()
@@ -1260,6 +1324,12 @@ impl SettingsDialog {
                     this.apply_theme(id, cx);
                 }),
             )))
+            .child(form_row(
+                "Window backdrop",
+                Some("a system material behind a slightly see-through terminal background; default None".into()),
+                bd_col,
+                p,
+            ))
             .child(form_row(
                 "Cursor",
                 None,

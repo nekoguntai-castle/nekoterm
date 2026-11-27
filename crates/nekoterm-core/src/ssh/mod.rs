@@ -29,6 +29,7 @@ pub mod runtime;
 mod shell;
 mod transport;
 mod util;
+pub mod x11;
 
 pub use channel::SessionChannel;
 pub use config::{HostSummary, ResolvedHost, SshConfig, parse_target, parse_target_checked};
@@ -49,3 +50,4 @@ pub use prompter::{
 };
 pub use shell::{ShellEnd, ShellEvent, ShellOptions, ShellSession};
 pub use transport::{AsyncStream, BoxStream};
+pub use x11::{MAX_X11_CHANNELS, X11_SETUP_TIMEOUT, X11Event, X11Refusal, X11State, X11Status};
