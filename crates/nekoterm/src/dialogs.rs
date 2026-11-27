@@ -58,7 +58,7 @@ pub fn open(root: &mut Root, kind: DialogKind, window: &mut Window, cx: &mut Con
             root.push_modal(d, window, cx);
         }
         DialogKind::Confirm(spec) => {
-            let d = cx.new(|cx| ConfirmDialog::new(spec, cx));
+            let d = cx.new(|cx| ConfirmDialog::new(spec, window, cx));
             root.push_modal(d, window, cx);
         }
         DialogKind::Prompt(spec) => {
