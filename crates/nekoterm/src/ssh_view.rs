@@ -76,7 +76,7 @@ pub fn resolve(args: &SshArgs) -> Result<(ConnectOptions, String), String> {
 }
 
 /// [`resolve`] with the config supplied by `load` (called after the target is checked).
-fn resolve_in(
+pub(crate) fn resolve_in(
     args: &SshArgs,
     load: impl FnOnce() -> Result<Arc<SshConfig>, String>,
 ) -> Result<(ConnectOptions, String), String> {
@@ -131,7 +131,18 @@ pub struct SshStart {
 
 impl SshStart {
     pub fn from_args(args: &SshArgs) -> Result<SshStart, String> {
-        let (opts, label) = resolve(args)?;
+        Self::from_resolved(resolve(args)?)
+    }
+
+    /// [`SshStart::from_args`] with the config supplied by `load`.
+    pub(crate) fn from_args_in(
+        args: &SshArgs,
+        load: impl FnOnce() -> Result<Arc<SshConfig>, String>,
+    ) -> Result<SshStart, String> {
+        Self::from_resolved(resolve_in(args, load)?)
+    }
+
+    fn from_resolved((opts, label): (ConnectOptions, String)) -> Result<SshStart, String> {
         Ok(SshStart {
             opts,
             label,

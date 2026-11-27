@@ -9,6 +9,8 @@
 //!   [`Root::apply_settings`] replaces as a unit.
 #![allow(clippy::type_complexity, clippy::too_many_arguments)]
 
+mod external;
+
 use crate::actions::{Action, Chord, FontChange, Keymap, TabDirection};
 use crate::app::{
     self, AppRequest, ContentArea, DialogKind, EditTarget, KeymapGlobal, Services, SettingsGlobal,
@@ -185,6 +187,8 @@ impl PaneEntry for PaneState {
 /// What to open when the window starts.
 pub enum Initial {
     Ssh(SshArgs),
+    /// A link, `--bookmark` or `--connect` (`root/external.rs`): links ask before they connect.
+    Open(crate::deep_link::Open),
     /// A telnet or serial tab (`nekoterm telnet ...`, `nekoterm serial ...`).
     Stream(Box<StreamPlan>),
 }
@@ -353,6 +357,10 @@ pub struct Root {
     /// Broadcast typing for this window (`ui/broadcast.rs`): which panes receive what is typed in
     /// the active one. Kept in step with `ws` by `broadcast_reconcile`.
     broadcast: Broadcast,
+    /// Requests from outside (links, `--bookmark`, `--connect`) waiting their turn.
+    external: external::ExternalQueue,
+    /// The modal id of the question about a link, while it is open.
+    link_modal: Option<u64>,
     /// Source of tab ids (strip operations only; sessions are identified by `PaneId`).
     next_id: u64,
     phase: Phase,
@@ -648,6 +656,8 @@ impl Root {
         let mut root = Root {
             ws: Workspace::default(),
             broadcast: Broadcast::default(),
+            external: external::ExternalQueue::default(),
+            link_modal: None,
             next_id: 1,
             phase: Phase::Opening,
             initial: None,
@@ -723,6 +733,7 @@ impl Root {
         for i in initial {
             match i {
                 Initial::Stream(plan) => self.open_stream(*plan, window, cx),
+                Initial::Open(o) => self.enqueue_open(o, window, cx),
                 Initial::Ssh(args) => match SshStart::from_args(&args) {
                     Ok(start) => self.open_ssh(
                         start,
@@ -776,6 +787,8 @@ impl Root {
             }
         }
         self.open_requests(initial, window, cx);
+        // Links, bookmarks and `--connect` targets: queued (the store may not be open yet).
+        self.queue_handoff_opens(req.open, window, cx);
         self.sync_focus(window, cx);
         cx.notify();
     }
@@ -904,6 +917,8 @@ impl Root {
             }
         }
         self.open_initial(window, cx);
+        // Requests that arrived while the store was opening (a hand-over, a link on the command line).
+        self.pump_external(window, cx);
     }
 
     /// Create the start-up tab(s): one per command-line request, or one local shell. Runs once,
@@ -912,10 +927,13 @@ impl Root {
         let Some(initial) = self.initial.take() else {
             return;
         };
+        // A start with a link, `--bookmark`, `--connect`, `ssh` ... opens what was asked for
+        // instead of the default local shell (the shell was not prefetched either, see `main`).
+        let asked = !initial.is_empty();
         self.open_requests(initial, window, cx);
         // Always taken, so a prefetched shell the settings do not allow is killed right away.
         let prefetched = take_prefetched_shell();
-        if self.ws.is_empty() {
+        if self.ws.is_empty() && !asked {
             let usable = prefetch_usable(&self.settings);
             self.new_local_with(
                 None,
@@ -2110,6 +2128,8 @@ impl Root {
                 // the tab has when the answer comes (one that was split off meanwhile included,
                 // one that closed meanwhile is simply gone). One dialog covers every pane.
                 unattended: false,
+                quiet_period: false,
+                alt: None,
                 details: details
                     .into_iter()
                     .take(8)
@@ -2159,6 +2179,8 @@ impl Root {
                 confirm_label: "Close pane".into(),
                 danger: true,
                 unattended: false,
+                quiet_period: false,
+                alt: None,
                 details: Vec::new(),
                 then: std::rc::Rc::new(move |window, cx| {
                     this.update(cx, |r, cx| r.close_pane(id, window, cx))
@@ -2192,6 +2214,8 @@ impl Root {
                 confirm_label: "Quit".into(),
                 danger: true,
                 unattended: false,
+                quiet_period: false,
+                alt: None,
                 details: Vec::new(),
                 then: std::rc::Rc::new(move |_window, cx| this.update(cx, |r, cx| r.quit_now(cx))),
             };
@@ -2763,6 +2787,7 @@ impl Root {
         };
         let was_top = pos + 1 == self.modals.len();
         let entry = self.modals.remove(pos);
+        self.link_modal_closed(id, window, cx);
         if self.unlock_modal == Some(id) {
             self.unlock_modal = None;
             self.unlock_dialog = None;
@@ -2998,6 +3023,8 @@ impl Root {
                 confirm_label: "Run and allow".into(),
                 danger: true,
                 unattended: true,
+                quiet_period: false,
+                alt: None,
                 details: Vec::new(),
                 then: std::rc::Rc::new(move |window, cx| {
                     let (rec, action) = (rec.clone(), action.clone());
@@ -3083,6 +3110,8 @@ impl Root {
                     confirm_label: "Run and allow".into(),
                     danger: true,
                     unattended: true,
+                    quiet_period: false,
+                    alt: None,
                     details: trust.lines.clone(),
                     then: std::rc::Rc::new(move |window, cx| {
                         let (rec, id, fp) = (rec.clone(), id.clone(), fp.clone());
@@ -3225,6 +3254,8 @@ impl Root {
                             confirm_label: "Reconnect".into(),
                             danger: true,
                             unattended: false,
+                            quiet_period: false,
+                            alt: None,
                             details: Vec::new(),
                             then: std::rc::Rc::new(move |window, cx| {
                                 this.update(cx, |r, cx| r.connect_pane_again(id, window, cx))
@@ -3638,6 +3669,8 @@ impl Root {
             confirm_label: "Paste".into(),
             danger: true,
             unattended: false,
+            quiet_period: false,
+            alt: None,
             details: Vec::new(),
             then: std::rc::Rc::new(move |_window, cx| {
                 let (text, planned) = (text.clone(), go.clone());
@@ -4126,6 +4159,8 @@ impl Root {
                     confirm_label: if splitting { "Split" } else { "Reconnect" }.into(),
                     danger: true,
                     unattended: true,
+                    quiet_period: false,
+                    alt: None,
                     details: trust.lines.clone(),
                     then: std::rc::Rc::new(move |window, cx| {
                         let (id, fp, again) = (id.clone(), fp.clone(), again.clone());
