@@ -447,3 +447,70 @@ async fn r6_a_link_swapped_in_at_the_remote_temporary_name_is_not_published() {
         }
     }
 }
+
+/// The removal of a case probe file is refused once (a momentary error, not "no such file"): the probe is not
+/// forgotten, so the next probe or the end of the transfer removes it. (Forgetting it left a hidden file nobody
+/// would ever remove.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r6_a_case_probe_whose_removal_was_refused_once_is_removed_later() {
+    let mem = Mem::new();
+    mem.dir("/up/t");
+    let denied = Arc::new(std::sync::Mutex::new((None::<String>, false)));
+    let d2 = denied.clone();
+    let (c, _h) = serve(
+        &mem,
+        ServerCfg {
+            posix_rename: true,
+            ..ServerCfg::default()
+        },
+        move |r: &Req| {
+            let p = r.path.as_deref().unwrap_or("");
+            let mut g = d2.lock().unwrap();
+            // (The case probe looks up the upper-case spelling of its file; that names the probe.)
+            if r.ty == LSTAT
+                && p.rsplit('/')
+                    .next()
+                    .is_some_and(|n| n.starts_with(".PROBE."))
+                && g.0.is_none()
+            {
+                let leaf = p.rsplit('/').next().unwrap_or("").to_lowercase();
+                g.0 = Some(
+                    p.rsplit_once('/')
+                        .map_or(String::new(), |(d, _)| d.to_string())
+                        + "/"
+                        + &leaf,
+                );
+            }
+            if r.ty == REMOVE && !g.1 && g.0.as_deref() == Some(p) {
+                g.1 = true;
+                return Hook::Reply(vec![status(r.id, FX_FAILURE)]);
+            }
+            Hook::Pass
+        },
+    )
+    .await;
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path().join("t");
+    std::fs::create_dir_all(root.join("s1")).unwrap();
+    std::fs::write(root.join("a"), b"x").unwrap();
+    std::fs::write(root.join("s1/b"), b"y").unwrap();
+    let r = run_transfer(
+        &Place::Local(root),
+        &Place::Remote(c, "/up/t".into()),
+        opts(),
+        ControlToken::new(),
+        |_| {},
+    )
+    .await;
+    assert!(r.is_ok(), "{r:?}");
+    assert!(
+        denied.lock().unwrap().1,
+        "the removal was never refused: the test did not test anything"
+    );
+    let left: Vec<String> = mem
+        .all()
+        .into_iter()
+        .filter(|n| n.contains(".probe."))
+        .collect();
+    assert!(left.is_empty(), "a probe file nobody will remove: {left:?}");
+}
