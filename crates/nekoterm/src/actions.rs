@@ -71,6 +71,7 @@
 //! their default chord when a stored binding would leave them without a working one; the other
 //! binding is the one reported.
 
+use crate::ui::broadcast::Scope as BroadcastScope;
 use crate::ui::tiles::{Dir, FocusTarget, SplitDirection};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::OnceLock;
@@ -165,6 +166,13 @@ pub enum Action {
     },
     /// Show the active pane alone at the tab's full size, or bring the others back.
     ToggleZoom,
+    /// Start or stop broadcast typing to the panes of the shown tab or of every tab (the same
+    /// scope while on stops it; the other scope switches).
+    ToggleBroadcast {
+        scope: BroadcastScope,
+    },
+    /// Stop broadcast typing.
+    StopBroadcast,
 }
 
 /// What an argument may hold. (Free text is not here: no action takes any yet.)
@@ -513,6 +521,34 @@ pub const KINDS: &[KindInfo] = &[
         "Zoom pane / show all panes",
         &["ctrl-shift-z"],
     ),
+    // No default chord: broadcast sends every key to several sessions, so turning it on is
+    // something to do on purpose (palette, or a chord the user binds), never by a slip.
+    KindInfo {
+        id: "toggle_broadcast",
+        title: "Broadcast typing to {scope}",
+        args: &[ArgSpec {
+            name: "scope",
+            ty: ArgType::Choice(&["tab", "all"]),
+            default: None,
+        }],
+        defaults: &[],
+        external: false,
+        presets: &[
+            Preset {
+                id: "toggle_broadcast_tab",
+                title: "Broadcast typing to this tab's panes (on / off)",
+                args: &[("scope", "tab")],
+                defaults: &[],
+            },
+            Preset {
+                id: "toggle_broadcast_all",
+                title: "Broadcast typing to all tabs (on / off)",
+                args: &[("scope", "all")],
+                defaults: &[],
+            },
+        ],
+    },
+    plain("stop_broadcast", "Stop broadcast typing", &[]),
 ];
 
 /// Why a stored or typed action text was not accepted.
@@ -604,6 +640,8 @@ const FOCUS_TARGETS: &[(&str, FocusTarget)] = &[
     ("next", FocusTarget::Next),
     ("previous", FocusTarget::Previous),
 ];
+const BROADCAST_SCOPES: &[(&str, BroadcastScope)] =
+    &[("tab", BroadcastScope::Tab), ("all", BroadcastScope::All)];
 const RESIZE_DIRECTIONS: &[(&str, Dir)] = &[
     ("left", Dir::Left),
     ("right", Dir::Right),
@@ -728,6 +766,11 @@ impl Action {
                 ],
             ),
             Action::ToggleZoom => ("toggle_zoom", vec![]),
+            Action::ToggleBroadcast { scope } => (
+                "toggle_broadcast",
+                vec![("scope", word_of(BROADCAST_SCOPES, *scope))],
+            ),
+            Action::StopBroadcast => ("stop_broadcast", vec![]),
         }
     }
 
@@ -1009,6 +1052,10 @@ fn build(kind: &'static KindInfo, given: Vec<(String, String)>) -> Result<Action
             })?,
         },
         "toggle_zoom" => Action::ToggleZoom,
+        "toggle_broadcast" => Action::ToggleBroadcast {
+            scope: value_of(BROADCAST_SCOPES, "scope", get("scope")?)?,
+        },
+        "stop_broadcast" => Action::StopBroadcast,
         other => return Err(ParseError::UnknownAction(other.into())),
     };
     Ok(action)
@@ -2641,9 +2688,11 @@ mod tests {
                 Action::FocusPane { .. } => 34,
                 Action::ResizePane { .. } => 35,
                 Action::ToggleZoom => 36,
+                Action::ToggleBroadcast { .. } => 37,
+                Action::StopBroadcast => 38,
             }
         }
-        const VARIANTS: usize = 37;
+        const VARIANTS: usize = 39;
         assert_eq!(KINDS.len(), VARIANTS, "one KINDS row per Action variant");
         // Each row builds an action (so `build` has an arm), whose `parts` names the same row
         // and which is a different variant from every other row's.
@@ -2955,6 +3004,8 @@ mod tests {
                 | Action::FocusPane { .. }
                 | Action::ResizePane { .. }
                 | Action::ToggleZoom
+                | Action::ToggleBroadcast { .. }
+                | Action::StopBroadcast
                 | Action::SwitchToTab { .. } => false,
                 Action::OpenBookmark { .. } => true,
             }
