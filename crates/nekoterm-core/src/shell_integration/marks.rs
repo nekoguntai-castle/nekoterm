@@ -24,8 +24,9 @@ use std::collections::VecDeque;
 /// Most records kept per terminal.
 pub const MAX_RECORDS: usize = 2000;
 
-/// A line that keeps its number while it scrolls.
-pub type LineId = u64;
+/// A line that keeps its number while it scrolls. Signed: a resize that reflows the text can put
+/// lines above the number the counter started from.
+pub type LineId = i64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MarkKind {
@@ -39,7 +40,7 @@ pub enum MarkKind {
     CommandEnd,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Pos {
     pub line: LineId,
     pub col: u32,
@@ -226,12 +227,12 @@ mod tests {
     use super::*;
     use MarkKind::*;
 
-    fn p(line: u64) -> Pos {
+    fn p(line: i64) -> Pos {
         Pos::new(line, 0)
     }
 
     /// A whole command: prompt at `a`, command at `a`, output at `a + 1`, end at `end`.
-    fn command(t: &mut MarkTracker, a: u64, end: u64, exit: i32) {
+    fn command(t: &mut MarkTracker, a: i64, end: i64, exit: i32) {
         t.event(PromptStart, None, p(a));
         t.event(CommandStart, None, Pos::new(a, 2));
         t.event(OutputStart, None, p(a + 1));
@@ -355,7 +356,7 @@ mod tests {
     #[test]
     fn the_list_is_bounded_and_the_oldest_go_first() {
         let mut t = MarkTracker::new();
-        for i in 0..(MAX_RECORDS as u64 + 50) {
+        for i in 0..(MAX_RECORDS as i64 + 50) {
             command(&mut t, i * 4, i * 4 + 2, 0);
         }
         assert_eq!(t.records().len(), MAX_RECORDS);

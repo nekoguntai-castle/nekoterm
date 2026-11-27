@@ -99,7 +99,7 @@ pub fn user_name() -> String {
 
 /// This machine's host name (what a program's OSC 7 report carries as the host of a local path).
 /// Empty when it cannot be told.
-pub fn hostname() -> String {
+pub fn local_hostname() -> String {
     os::hostname().unwrap_or_default()
 }
 

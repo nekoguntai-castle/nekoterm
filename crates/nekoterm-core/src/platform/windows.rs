@@ -11,10 +11,6 @@ pub(super) fn user_name() -> Option<String> {
     std::env::var("USERNAME").ok().filter(|u| !u.is_empty())
 }
 
-pub(super) fn hostname() -> Option<String> {
-    std::env::var("COMPUTERNAME").ok().filter(|h| !h.is_empty())
-}
-
 /// Not implemented on Windows: asking another process for its directory needs its PEB.
 pub(super) fn foreground_cwd(_shell_pid: u32) -> Option<std::path::PathBuf> {
     None
@@ -55,7 +51,6 @@ pub(super) fn open_nonblocking(path: &Path) -> std::io::Result<std::fs::File> {
     std::fs::File::open(path)
 }
 
-#[cfg(feature = "ssh")]
 pub(super) fn hostname() -> Option<String> {
     std::env::var("COMPUTERNAME").ok()
 }

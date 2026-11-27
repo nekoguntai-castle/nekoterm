@@ -439,6 +439,14 @@ static REGISTRY: &[SettingInfo] = &[
         "a system material behind a slightly see-through terminal background; absent means None",
     ),
     row(
+        "ui.shell_new_in_cwd",
+        Kind::Bool,
+        DefaultValue::Absent(&DefaultValue::Bool(true)),
+        Some(Page::Terminal),
+        "New tab and split open in the working directory",
+        "a new local tab or split starts in the active local pane's directory when its shell reports one (shell integration). Absent means on",
+    ),
+    row(
         "cursor_style",
         Kind::Choice(CURSOR_STYLES),
         DefaultValue::Text("block"),

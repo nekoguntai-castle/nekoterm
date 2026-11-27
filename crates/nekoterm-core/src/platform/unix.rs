@@ -27,19 +27,6 @@ pub(super) fn user_name() -> Option<String> {
     None
 }
 
-pub(super) fn hostname() -> Option<String> {
-    let mut buf = [0u8; 256];
-    // SAFETY: gethostname writes at most `buf.len()` bytes into our buffer.
-    let rc = unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) };
-    if rc != 0 {
-        return None;
-    }
-    let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
-    String::from_utf8(buf[..end].to_vec())
-        .ok()
-        .filter(|h| !h.is_empty())
-}
-
 /// Linux: `/proc/<pid>/stat` names the terminal's foreground process group (field 8, `tpgid`),
 /// and `/proc/<that>/cwd` is its directory. A group whose leader has gone is looked up as the
 /// shell. Other Unix systems have no `/proc` to ask.
@@ -182,7 +169,6 @@ pub(super) fn open_nonblocking(path: &Path) -> std::io::Result<std::fs::File> {
         .open(path)
 }
 
-#[cfg(feature = "ssh")]
 pub(super) fn hostname() -> Option<String> {
     let mut buf = [0u8; 256];
     // SAFETY: the buffer is valid for its length; the last byte is never written, so the name is

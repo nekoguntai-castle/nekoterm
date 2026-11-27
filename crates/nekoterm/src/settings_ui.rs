@@ -1489,6 +1489,46 @@ impl SettingsDialog {
                     this.queue("copy_on_select", move |s| s.copy_on_select = !cos, cx)
                 }),
             ))
+            .child(section_title("Shell integration", p))
+            .child(checkbox(
+                "shell-new-in-cwd",
+                "New tab and split open in the pane's working directory",
+                crate::shell_ui::new_in_cwd(&self.s),
+                true,
+                p,
+                cx.listener(move |this, _e, _w, cx| {
+                    let on = !crate::shell_ui::new_in_cwd(&this.s);
+                    this.queue(
+                        crate::shell_ui::NEW_IN_CWD_KEY,
+                        move |s| {
+                            if on {
+                                s.extra.remove(crate::shell_ui::NEW_IN_CWD_KEY);
+                            } else {
+                                s.extra.insert(
+                                    crate::shell_ui::NEW_IN_CWD_KEY.to_string(),
+                                    false.into(),
+                                );
+                            }
+                        },
+                        cx,
+                    )
+                }),
+            ))
+            .child(form_row(
+                "Directory and prompt marks",
+                Some("off until you add a few lines to your shell; NekoTerm never changes it".into()),
+                button(
+                    "shell-setup-open",
+                    "Show shell integration setup",
+                    ButtonKind::Secondary,
+                    true,
+                    p,
+                    cx.listener(|_this, _e, _w, cx| {
+                        cx.emit(AppRequest::Open(DialogKind::ShellSetup))
+                    }),
+                ),
+                p,
+            ))
             .child(section_title("Local shell (this machine only)", p))
             .child(form_row(
                 "Shell",
