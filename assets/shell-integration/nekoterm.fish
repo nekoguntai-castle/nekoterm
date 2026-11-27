@@ -15,7 +15,7 @@ set -g __nekoterm_integrated 1
 test (string match -r '^\d+' -- $version) -ge 4 2>/dev/null; and return 0
 
 function __nekoterm_osc7 --on-variable PWD
-    printf '\e]7;file://%s%s\a' (hostname) (string escape --style=url -- $PWD)
+    printf '\e]7;file://%s%s\a' $hostname (string escape --style=url -- $PWD)
 end
 
 function __nekoterm_preexec --on-event fish_preexec
@@ -27,7 +27,13 @@ function __nekoterm_postexec --on-event fish_postexec
 end
 
 # A and B around the prompt the user already has.
-functions -q fish_prompt; and functions -c fish_prompt __nekoterm_orig_prompt
+if functions -q fish_prompt
+    functions -c fish_prompt __nekoterm_orig_prompt
+else
+    # No prompt function at all: an empty prompt rather than a call to something undefined.
+    function __nekoterm_orig_prompt
+    end
+end
 function fish_prompt
     printf '\e]133;A\a'
     __nekoterm_orig_prompt

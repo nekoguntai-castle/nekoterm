@@ -407,6 +407,8 @@ pub struct TerminalView {
     shell_emitted: Option<Instant>,
     /// The timer that delivers a change that arrived too soon after the last one.
     shell_flush: Option<gpui::Task<()>>,
+    /// The directory last shown for this pane (what `shown_dir` said when the host last heard).
+    shell_shown: Option<(WorkingDir, bool)>,
     blink: BlinkPhase,
     blink_task: Option<gpui::Task<()>>,
     /// Output or typing happened: restart the blink timer at the next sync so the cursor stays solid.
@@ -456,6 +458,7 @@ impl TerminalView {
             _wake_task: None,
             shell_emitted: None,
             shell_flush: None,
+            shell_shown: None,
             blink: BlinkPhase::default(),
             blink_task: None,
             blink_restart: false,
@@ -528,13 +531,14 @@ impl TerminalView {
             && self.ended.is_none()
     }
 
-    /// The working directory of this terminal, and whether it belongs to a local shell: what the
-    /// program reported, else (a local shell that never has) what the OS says the foreground
-    /// process's directory is. Untrusted text, for display; only a local one that exists is ever
-    /// used as a directory (`WorkingDir::local_path`).
-    pub fn working_dir(&self) -> Option<(WorkingDir, bool)> {
+    /// The directory to show for this terminal (window title, tab label), and whether it is a
+    /// path of this machine. For a local shell the OS has a say, and a report cannot outlive the
+    /// program that printed it (`shell_state::shown_dir`). Text for display, never a path to
+    /// act on.
+    pub fn shown_dir(&self) -> Option<(WorkingDir, bool)> {
         let t = self.terminal.as_ref()?;
         let pid = t.session.local_pid();
+        let os = pid.and_then(nekoterm_core::platform::foreground);
         let reported = t
             .shared
             .shell
@@ -542,25 +546,15 @@ impl TerminalView {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .cwd
             .clone();
-        if let Some(w) = reported {
-            return Some((w, pid.is_some()));
-        }
-        let path = nekoterm_core::platform::foreground_cwd(pid?)?;
-        Some((WorkingDir::local(path.to_str()?), true))
+        crate::shell_state::shown_dir(pid.is_some(), os.as_ref(), reported.as_ref())
     }
 
-    /// The directory the program reported (never the OS fallback: that would change with no event
-    /// to tell the tab strip), with whether this is a local shell.
-    pub fn reported_dir(&self) -> Option<(WorkingDir, bool)> {
-        let t = self.terminal.as_ref()?;
-        let w = t
-            .shared
-            .shell
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .cwd
-            .clone()?;
-        Some((w, t.session.local_pid().is_some()))
+    /// Where a new local shell opened from this pane starts: the OS's word for the directory of
+    /// what runs in the foreground here, and nothing a program printed. `None` for a pane that
+    /// is not a local shell, and where the OS cannot say (the default directory is used).
+    pub fn start_dir(&self) -> Option<nekoterm_core::shell_integration::OsDir> {
+        let pid = self.terminal.as_ref()?.session.local_pid()?;
+        nekoterm_core::platform::foreground(pid).map(|f| f.cwd)
     }
 
     /// No program has set a title: the tab still has the one it was opened with.
@@ -860,7 +854,9 @@ impl TerminalView {
             self.title = resolve_title(t.shared.title(), &self.default_title);
             cx.emit(ViewEvent::TitleChanged);
         }
-        if t.shared.shell_dirty.load(SeqCst) {
+        // A report arrived, or this is a local shell whose directory the OS answers for: `cd` in a
+        // shell without the snippet sends nothing, but it prints a prompt, which wakes us here.
+        if t.shared.shell_dirty.load(SeqCst) || t.session.local_pid().is_some() {
             // A program can send its directory as often as it likes (every prompt, or in a loop):
             // the host hears of it at most once per `SHELL_EMIT_GAP`, and always of the last one.
             let now = Instant::now();
@@ -870,10 +866,14 @@ impl TerminalView {
                 .filter(|w| !w.is_zero());
             match wait {
                 None => {
-                    t.shared.shell_dirty.store(false, SeqCst);
+                    let reported = t.shared.shell_dirty.swap(false, SeqCst);
                     self.shell_emitted = Some(now);
                     self.shell_flush = None;
-                    cx.emit(ViewEvent::TitleChanged);
+                    let shown = self.shown_dir();
+                    if reported || shown != self.shell_shown {
+                        self.shell_shown = shown;
+                        cx.emit(ViewEvent::TitleChanged);
+                    }
                 }
                 Some(w) if self.shell_flush.is_none() => {
                     self.shell_flush = Some(cx.spawn(async move |this, cx| {

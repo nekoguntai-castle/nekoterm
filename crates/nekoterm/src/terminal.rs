@@ -222,17 +222,22 @@ impl Shared {
 
     /// An event of shell integration found in the output: apply it to what the emulator has
     /// parsed so far (the caller holds the terminal lock and has fed everything up to it).
-    fn shell_event(&self, term: &Term<Listener>, ev: ShellEvent) {
-        let mut st = lock(&self.shell);
+    fn shell_event(&self, term: &Term<Listener>, ev: ShellEvent, session: &dyn Session) {
         match ev {
             ShellEvent::Cwd(w) => {
+                // Which program is in the foreground now: the report is shown only while it is.
+                let group = session
+                    .local_pid()
+                    .and_then(nekoterm_core::platform::foreground_group);
+                let new = crate::shell_state::Reported { dir: w, group };
+                let mut st = lock(&self.shell);
                 // The same directory again (a prompt hook sends it every time) is not a change.
-                if st.cwd.as_ref() != Some(&w) {
-                    st.cwd = Some(w);
+                if st.cwd.as_ref() != Some(&new) {
+                    st.cwd = Some(new);
                     self.shell_dirty.store(true, Ordering::SeqCst);
                 }
             }
-            ShellEvent::Mark { kind, exit } => st.mark(term, kind, exit),
+            ShellEvent::Mark { kind, exit } => lock(&self.shell).mark(term, kind, exit),
         }
     }
 
@@ -520,7 +525,7 @@ fn parse_loop(
     shared: Arc<Shared>,
     listener: Listener,
 ) {
-    let mut parser = Parser::new();
+    let mut parser = Parser::new(listener.session.clone());
     let mut batch: Vec<Bytes> = Vec::new();
     let mut end: Option<SessionEnd> = None;
     while end.is_none() {
@@ -673,26 +678,27 @@ fn tell_log_trouble(shared: &Shared) {
 struct Parser {
     processor: Processor,
     scanner: OscScanner,
+    session: Arc<dyn Session>,
 }
 
 impl Parser {
-    fn new() -> Parser {
+    fn new(session: Arc<dyn Session>) -> Parser {
         Parser {
+            session,
             processor: Processor::new(),
             scanner: OscScanner::new(nekoterm_core::platform::local_hostname()),
         }
     }
 
     fn advance(&mut self, term: &mut Term<Listener>, shared: &Shared, data: &[u8]) {
-        let mut rest = data;
-        while !rest.is_empty() {
-            let (n, event) = self.scanner.scan(rest);
-            self.processor.advance(term, &rest[..n]);
-            if let Some(ev) = event {
-                shared.shell_event(term, ev);
-            }
-            rest = &rest[n..];
-        }
+        let session = &*self.session;
+        crate::shell_state::feed(
+            &mut self.processor,
+            &mut self.scanner,
+            term,
+            data,
+            |term, ev| shared.shell_event(term, ev, session),
+        );
     }
 }
 
@@ -886,8 +892,8 @@ mod tests {
         {
             let sh = lock(&r.term.shared.shell);
             assert_eq!(
-                sh.cwd,
-                Some(nekoterm_core::shell_integration::WorkingDir::local(
+                sh.cwd.as_ref().map(|r| &r.dir),
+                Some(&nekoterm_core::shell_integration::WorkingDir::local(
                     "/tmp/a b"
                 ))
             );
@@ -928,7 +934,7 @@ mod tests {
         let total = (evil.len() + big.len() + 5) as u64;
         wait_parsed(&r, total);
         let sh = lock(&r.term.shared.shell);
-        let w = sh.cwd.clone().expect("the first report was kept");
+        let w = sh.cwd.clone().expect("the first report was kept").dir;
         assert_eq!(w.host.as_deref(), Some("evil"));
         assert_eq!(w.path, "/$(touch /tmp/nekoterm-should-not-exist)");
         assert!(!std::path::Path::new("/tmp/nekoterm-should-not-exist").exists());

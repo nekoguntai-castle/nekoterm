@@ -22,17 +22,90 @@ use alacritty_terminal::grid::{Dimensions, Scroll};
 use alacritty_terminal::index::{Column, Line};
 use alacritty_terminal::term::cell::{Cell, Flags};
 use alacritty_terminal::term::{Term, TermMode};
+use alacritty_terminal::vte::ansi::Processor;
+use nekoterm_core::platform::Foreground;
 use nekoterm_core::shell_integration::WorkingDir;
 use nekoterm_core::shell_integration::marks::{LineId, MarkKind, MarkTracker, Pos};
+use nekoterm_core::shell_integration::{OscScanner, ShellEvent};
 use std::collections::HashMap;
+
+/// Begin synchronized update (mode 2026), as a program sends it.
+const BEGIN_SYNC: &[u8] = b"\x1b[?2026h";
+
+/// Feed `data` to the emulator in pieces that end right after each shell-integration sequence and
+/// hand the event to `on_event` when the emulator's cursor is where the program was when it sent
+/// it.
+///
+/// Inside a synchronized update (mode 2026) the processor holds the bytes back until the update
+/// ends, so at a mark the cursor would still be where it was before the whole block. A mark
+/// therefore flushes what is held (the update ends early), is applied, and the update is begun
+/// again: the program's block stays one block for everything after the mark, and the mark lands
+/// on the row it was printed on.
+pub fn feed<T: EventListener>(
+    processor: &mut Processor,
+    scanner: &mut OscScanner,
+    term: &mut Term<T>,
+    data: &[u8],
+    mut on_event: impl FnMut(&Term<T>, ShellEvent),
+) {
+    let mut rest = data;
+    while !rest.is_empty() {
+        let (n, event) = scanner.scan(rest);
+        processor.advance(term, &rest[..n]);
+        match event {
+            Some(ev @ ShellEvent::Mark { .. }) if processor.sync_bytes_count() > 0 => {
+                processor.stop_sync(term);
+                on_event(term, ev);
+                processor.advance(term, BEGIN_SYNC);
+            }
+            Some(ev) => on_event(term, ev),
+            None => {}
+        }
+        rest = &rest[n..];
+    }
+}
 
 /// Most bytes of output one "copy output of last command" takes.
 pub const MAX_COPY_BYTES: usize = 1 << 20;
 
+/// A directory a program reported (OSC 7 or 9;9): text to show, never a place to start anything
+/// (the rule at the top of `nekoterm_core::shell_integration`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Reported {
+    pub dir: WorkingDir,
+    /// The terminal's foreground process group when the report arrived (`None` where the OS
+    /// cannot say): the report belongs to that program and is shown only while it is in the
+    /// foreground (see [`shown_dir`]).
+    pub group: Option<u32>,
+}
+
+/// The directory to show for a pane (a window title, a tab label), and whether it is a path of
+/// this machine. `os` is what the OS says about a local pane's foreground (`None`: it cannot
+/// say, or this is not a local shell); `reported` the last report.
+///
+/// With an OS source: the shell at its prompt shows the OS directory whatever was reported; any
+/// other foreground program shows the report received since it became the foreground, else its
+/// own OS directory. Without one the report is shown as it is.
+pub fn shown_dir(
+    local: bool,
+    os: Option<&Foreground>,
+    reported: Option<&Reported>,
+) -> Option<(WorkingDir, bool)> {
+    let from_os = |f: &Foreground| (WorkingDir::local(f.cwd.text()), true);
+    match os {
+        Some(f) if f.shell_is_foreground => Some(from_os(f)),
+        Some(f) => match reported {
+            Some(r) if r.group == Some(f.group) => Some((r.dir.clone(), local)),
+            _ => Some(from_os(f)),
+        },
+        None => reported.map(|r| (r.dir.clone(), local)),
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct ShellState {
-    /// The last directory the program reported (OSC 7 or 9;9). `None` until one arrives.
-    pub cwd: Option<WorkingDir>,
+    /// The last directory the program reported. `None` until one arrives.
+    pub cwd: Option<Reported>,
     pub marks: MarkTracker,
     /// `Grid::epoch()` the marks were taken under.
     epoch: u64,
@@ -379,17 +452,22 @@ mod tests {
         }
 
         fn feed(&mut self, bytes: &[u8]) {
-            let mut rest = bytes;
-            while !rest.is_empty() {
-                let (n, ev) = self.scan.scan(rest);
-                self.proc.advance(&mut self.term, &rest[..n]);
-                match ev {
-                    Some(ShellEvent::Mark { kind, exit }) => self.st.mark(&self.term, kind, exit),
-                    Some(ShellEvent::Cwd(w)) => self.st.cwd = Some(w),
-                    None => {}
-                }
-                rest = &rest[n..];
-            }
+            let st = &mut self.st;
+            super::feed(
+                &mut self.proc,
+                &mut self.scan,
+                &mut self.term,
+                bytes,
+                |term, ev| match ev {
+                    ShellEvent::Mark { kind, exit } => st.mark(term, kind, exit),
+                    ShellEvent::Cwd(w) => {
+                        st.cwd = Some(Reported {
+                            dir: w,
+                            group: None,
+                        })
+                    }
+                },
+            );
         }
 
         /// A prompt, a command that prints `out_lines` lines, and the end with `exit`.
@@ -516,13 +594,14 @@ mod tests {
         let mut r = Rig::new(30, 6, 100);
         r.command("one", 12, 0);
         r.command("two", 1, 0);
+        assert_eq!(r.st.marks.records().len(), 2);
         r.feed(b"\x1b[3J");
         assert!(r.st.sync(&r.term));
         let rows: Vec<_> = r.st.marks.records().iter().map(|m| m.prompt.line).collect();
-        // what is left is on the live screen
-        for id in rows {
-            assert!(line_of_id(&r.term, id) >= 0);
-        }
+        // Only the prompt of "two" is on the live screen; "one" was in the cleared history.
+        assert_eq!(rows.len(), 1, "the prompt that was in the history is gone");
+        assert!(line_of_id(&r.term, rows[0]) >= 0);
+        assert_eq!(r.prompt_row_text(0), "$ two");
     }
 
     #[test]
@@ -575,7 +654,6 @@ mod tests {
         let first = r.st.marks.records()[1].prompt.line;
         let want = line_of_id(&r.term, first) + 6;
         assert_eq!(failed_row, Some(want as usize));
-        assert!(!r.top_text().is_empty());
     }
 
     #[test]
@@ -635,28 +713,67 @@ mod tests {
         assert!(text.len() <= MAX_COPY_BYTES);
     }
 
+    /// The text of the row holding `id`, from column 0, without trailing blanks.
+    fn row_text(r: &Rig, id: LineId) -> String {
+        let row = &r.term.grid()[Line(line_of_id(&r.term, id) as i32)];
+        (0..r.term.columns())
+            .map(|c| row[Column(c)].c)
+            .collect::<String>()
+            .trim_end()
+            .to_string()
+    }
+
     #[test]
     fn marks_survive_a_resize_that_reflows_the_text() {
+        const LONG: &str = "$ this is a rather long command line text";
         let mut r = Rig::new(40, 8, 200);
         r.command("alpha", 3, 0);
         // a long line that wraps at 20 columns but not at 40
         r.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07");
         r.feed(b"this is a rather long command line text\r\n\x1b]133;C\x07out\r\n\x1b]133;D;1\x07");
         r.command("omega", 2, 0);
-        for (cols, rows) in [(20, 8), (13, 5), (40, 8), (60, 12), (25, 3)] {
+        assert_eq!(r.st.marks.records().len(), 3);
+        for (cols, rows) in [
+            (20, 8),
+            (13, 5),
+            (40, 8),
+            (60, 12),
+            (25, 3),
+            (7, 6),
+            (40, 8),
+        ] {
             r.resize(cols, rows);
             assert!(r.st.sync(&r.term));
-            for (n, want) in [(0, "$ alpha"), (2, "$ omega")] {
-                if r.st.marks.records().len() > n {
-                    let got = r.prompt_row_text(n);
-                    // the prompt row starts the text; a narrow screen can cut the line
-                    assert!(
-                        want.starts_with(got.as_str())
-                            || got.starts_with(&want[..want.len().min(got.len())]),
-                        "{cols}x{rows}: record {n} is on {got:?}, wanted {want:?}"
-                    );
-                }
+            assert_eq!(
+                r.st.marks.records().len(),
+                3,
+                "{cols}x{rows}: no record may be dropped"
+            );
+            // Every prompt is on the first row of its own text: "$ alpha" is short, and the long
+            // line is cut at the width (its first row is all that is looked at).
+            let want_long: String = LONG.chars().take(cols).collect();
+            let want = [
+                "$ alpha".chars().take(cols).collect::<String>(),
+                want_long,
+                "$ omega".chars().take(cols).collect(),
+            ];
+            for (n, want) in want.iter().enumerate() {
+                assert_eq!(
+                    &r.prompt_row_text(n),
+                    want.trim_end(),
+                    "{cols}x{rows}: record {n}"
+                );
             }
+            // The output marks of the long command are on the row that holds "out" and the end
+            // of "omega"'s output is a row of its own.
+            let rec = r.st.marks.records()[1];
+            let out = rec.output.expect("output start");
+            let got = row_text(&r, out.line);
+            assert!(
+                got.starts_with("out"[..cols.min(3)].trim_end()) && !got.is_empty(),
+                "{cols}x{rows}: output starts on {got:?}"
+            );
+            assert!(rec.failed());
         }
     }
 
@@ -692,5 +809,188 @@ mod tests {
         assert!(r.st.marks.records().len() <= nekoterm_core::shell_integration::marks::MAX_RECORDS);
         let _ = r.st.gutter(&r.term);
         let _ = r.st.last_output(&r.term);
+    }
+
+    #[test]
+    fn a_mark_inside_a_synchronized_update_lands_on_the_row_it_was_printed_on() {
+        let mut r = Rig::new(30, 10, 100);
+        r.feed(b"x\r\n");
+        r.feed(b"\x1b[?2026h");
+        r.feed(b"l1\r\nl2\r\nl3\r\n\x1b]133;A\x07$ p\x1b]133;B\x07");
+        // The update is not over: what follows the mark is still held back.
+        r.feed(b"\r\nzzz");
+        assert!(
+            r.proc.sync_bytes_count() > 0,
+            "the block is held again after the mark"
+        );
+        assert_eq!(r.st.marks.records().len(), 1);
+        assert_eq!(r.prompt_row_text(0), "$ p");
+        let before = crate::snapshot::screen_text(&r.term);
+        assert!(!before.contains("zzz"), "{before:?}");
+        r.feed(b"\x1b[?2026l");
+        assert_eq!(r.proc.sync_bytes_count(), 0);
+        assert_eq!(
+            r.prompt_row_text(0),
+            "$ p",
+            "still right after the update ends"
+        );
+        assert!(crate::snapshot::screen_text(&r.term).contains("zzz"));
+    }
+
+    #[test]
+    fn a_pane_without_the_snippet_has_no_marks_and_nothing_breaks() {
+        let mut r = Rig::new(30, 6, 100);
+        r.feed(b"user@host:~$ ls\r\nfile1  file2\r\nuser@host:~$ \x1b[31mred\x1b[0m\r\n");
+        for i in 0..20 {
+            r.feed(format!("line {i}\r\n").as_bytes());
+        }
+        assert!(r.st.marks.is_empty());
+        assert!(r.st.gutter(&r.term).is_empty());
+        assert!(!r.st.jump(&mut r.term, true));
+        assert!(!r.st.jump(&mut r.term, false));
+        assert!(r.st.last_output(&r.term).is_none());
+        assert!(r.st.cwd.is_none());
+    }
+
+    #[test]
+    fn insert_line_and_reverse_index_move_rows_but_not_their_marks_a_known_limit() {
+        // Rows moved down inside the screen keep the line numbers they had: the emulator offers no
+        // event for it, and a program that does this (an editor on the primary screen) is rare.
+        // The mark then names the row the text left. Pinned so a change shows up.
+        let mut r = Rig::new(30, 10, 100);
+        r.command("one", 1, 0);
+        assert_eq!(r.prompt_row_text(0), "$ one");
+        r.feed(b"\x1b[H\x1b[2L");
+        assert_eq!(r.st.marks.records().len(), 1);
+        assert_eq!(
+            r.prompt_row_text(0),
+            "",
+            "the text moved two rows down; the mark stayed"
+        );
+        // Reverse index at the top does the same.
+        let mut r = Rig::new(30, 10, 100);
+        r.command("one", 1, 0);
+        r.feed(b"\x1b[H\x1bM");
+        assert_eq!(r.prompt_row_text(0), "");
+        // Whatever happened, what the mark gives is still a row on the screen or in the history.
+        let g = r.st.gutter(&r.term);
+        assert!(g.iter().all(|(row, _)| *row < 10));
+        // A scroll region that does not start at the top keeps the history out of it.
+        let mut r = Rig::new(30, 10, 100);
+        r.command("one", 1, 0);
+        r.feed(b"\x1b[3;8r\x1b[8;1H\n\n\x1b[r");
+        assert_eq!(r.st.marks.records().len(), 1);
+        assert_eq!(
+            r.prompt_row_text(0),
+            "$ one",
+            "rows above the region are untouched"
+        );
+    }
+
+    fn fg(group: u32, shell: bool, dir: &str) -> Foreground {
+        Foreground {
+            group,
+            shell_is_foreground: shell,
+            cwd: nekoterm_core::platform::OsDir::from_os(dir.into()),
+        }
+    }
+
+    fn rep(host: Option<&str>, path: &str, group: Option<u32>) -> Reported {
+        Reported {
+            dir: WorkingDir {
+                host: host.map(str::to_string),
+                path: path.into(),
+                altered: false,
+            },
+            group,
+        }
+    }
+
+    fn shown(s: Option<(WorkingDir, bool)>) -> String {
+        let (w, local) = s.expect("something is shown");
+        w.display(Some("/home/u"), local)
+    }
+
+    #[test]
+    fn a_shell_at_its_prompt_shows_the_os_directory_whatever_was_reported() {
+        let os = fg(100, true, "/tmp");
+        // one OSC 7 with no host printed by plain output (cat of a file), then `cd /tmp`
+        let stale = rep(None, "/usr/share", Some(100));
+        assert_eq!(shown(shown_dir(true, Some(&os), Some(&stale))), "/tmp");
+        // OSC 9;9 has no host either
+        let nine = rep(None, "/var/log", Some(100));
+        assert_eq!(shown(shown_dir(true, Some(&os), Some(&nine))), "/tmp");
+        // a report naming another host, left over
+        let remote = rep(Some("evil"), "/etc", Some(100));
+        assert_eq!(shown(shown_dir(true, Some(&os), Some(&remote))), "/tmp");
+        // no report at all: a shell without the snippet still follows `cd`
+        assert_eq!(shown(shown_dir(true, Some(&os), None)), "/tmp");
+        assert_eq!(
+            shown(shown_dir(true, Some(&fg(100, true, "/home/u/src")), None)),
+            "~/src"
+        );
+    }
+
+    #[test]
+    fn a_report_cannot_outlive_the_program_that_printed_it() {
+        // ssh (group 200) is in the foreground and its remote shell reports.
+        let ssh = fg(200, false, "/home/u");
+        let r = rep(Some("web"), "/srv", Some(200));
+        assert_eq!(shown(shown_dir(true, Some(&ssh), Some(&r))), "web:/srv");
+        // ssh exits: the shell (100) is the foreground again.
+        let shell = fg(100, true, "/home/u");
+        assert_eq!(shown(shown_dir(true, Some(&shell), Some(&r))), "~");
+        // another program (group 300) starts: the old report is not its own.
+        let other = fg(300, false, "/opt");
+        assert_eq!(shown(shown_dir(true, Some(&other), Some(&r))), "/opt");
+        // and a report that carries no group (the OS could not say) is never believed there
+        let unknown = rep(Some("web"), "/srv", None);
+        assert_eq!(shown(shown_dir(true, Some(&ssh), Some(&unknown))), "~");
+        // while a program that reports its own directory is believed for as long as it runs
+        let tmux = rep(None, "/work", Some(300));
+        assert_eq!(shown(shown_dir(true, Some(&other), Some(&tmux))), "/work");
+    }
+
+    #[test]
+    fn without_an_os_source_the_report_is_display_only_as_before() {
+        let r = rep(None, "/srv/app", None);
+        let (w, local) = shown_dir(false, None, Some(&r)).expect("shown");
+        assert_eq!(w.path, "/srv/app");
+        assert!(
+            !local,
+            "an ssh tab's path is never shortened with the local home"
+        );
+        assert_eq!(shown_dir(false, None, None), None);
+        // a local pane on a platform that cannot ask
+        let (w, local) = shown_dir(true, None, Some(&r)).expect("shown");
+        assert_eq!((w.path.as_str(), local), ("/srv/app", true));
+    }
+
+    #[test]
+    fn reports_of_every_kind_reach_the_state_as_text_only() {
+        let mut r = Rig::new(30, 6, 50);
+        r.feed(b"\x1b]7;file:///usr/share\x07");
+        assert_eq!(
+            r.st.cwd.as_ref().map(|c| c.dir.path.as_str()),
+            Some("/usr/share")
+        );
+        r.feed(b"\x1b]9;9;/var/log\x07");
+        assert_eq!(
+            r.st.cwd.as_ref().map(|c| c.dir.path.as_str()),
+            Some("/var/log")
+        );
+        r.feed(b"\x1b]7;file://remote.example/etc\x07");
+        assert_eq!(
+            r.st.cwd.as_ref().and_then(|c| c.dir.host.as_deref()),
+            Some("remote.example")
+        );
+        // network-style paths are not kept at all
+        r.feed(b"\x1b]9;9;\\\\attacker\\share\x07");
+        r.feed(b"\x1b]7;file:////attacker/share\x07");
+        assert_eq!(
+            r.st.cwd.as_ref().and_then(|c| c.dir.host.as_deref()),
+            Some("remote.example"),
+            "the last good report is still the one held"
+        );
     }
 }

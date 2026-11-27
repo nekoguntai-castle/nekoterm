@@ -31,17 +31,36 @@ pub(super) fn user_name() -> Option<String> {
 /// and `/proc/<that>/cwd` is its directory. A group whose leader has gone is looked up as the
 /// shell. Other Unix systems have no `/proc` to ask.
 #[cfg(target_os = "linux")]
-pub(super) fn foreground_cwd(shell_pid: u32) -> Option<std::path::PathBuf> {
+pub(super) fn foreground(shell_pid: u32) -> Option<super::Foreground> {
     let stat = std::fs::read_to_string(format!("/proc/{shell_pid}/stat")).ok()?;
-    foreground_group(&stat)
-        .filter(|p| *p > 0 && *p != shell_pid)
-        .and_then(|p| std::fs::read_link(format!("/proc/{p}/cwd")).ok())
+    // No terminal (tpgid -1) or none known: the shell is all there is.
+    let group = foreground_group_of(&stat)
+        .filter(|p| *p > 0)
+        .unwrap_or(shell_pid);
+    let cwd = std::fs::read_link(format!("/proc/{group}/cwd"))
+        .ok()
         .or_else(|| std::fs::read_link(format!("/proc/{shell_pid}/cwd")).ok())
-        .filter(|p| p.is_absolute())
+        .filter(|p| p.is_absolute())?;
+    Some(super::Foreground {
+        group,
+        shell_is_foreground: group == shell_pid,
+        cwd: super::OsDir::from_os(cwd),
+    })
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn foreground_group(shell_pid: u32) -> Option<u32> {
+    let stat = std::fs::read_to_string(format!("/proc/{shell_pid}/stat")).ok()?;
+    foreground_group_of(&stat).filter(|p| *p > 0)
 }
 
 #[cfg(not(target_os = "linux"))]
-pub(super) fn foreground_cwd(_shell_pid: u32) -> Option<std::path::PathBuf> {
+pub(super) fn foreground(_shell_pid: u32) -> Option<super::Foreground> {
+    None
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(super) fn foreground_group(_shell_pid: u32) -> Option<u32> {
     None
 }
 
@@ -49,7 +68,7 @@ pub(super) fn foreground_cwd(_shell_pid: u32) -> Option<std::path::PathBuf> {
 /// parentheses and can hold spaces and parentheses itself, so the last `)` is the end of it) are
 /// state, ppid, pgrp, session, tty_nr, tpgid.
 #[cfg(target_os = "linux")]
-fn foreground_group(stat: &str) -> Option<u32> {
+fn foreground_group_of(stat: &str) -> Option<u32> {
     let after = stat.get(stat.rfind(')')? + 1..)?;
     let tpgid: i64 = after.split_whitespace().nth(5)?.parse().ok()?;
     u32::try_from(tpgid).ok()
@@ -62,19 +81,22 @@ mod proc_tests {
     #[test]
     fn the_foreground_group_is_read_past_a_command_name_with_spaces_and_parentheses() {
         let stat = "123 (a) b (c) S 1 123 123 34816 4242 4194560 1 0";
-        assert_eq!(foreground_group(stat), Some(4242));
-        assert_eq!(foreground_group("123 (x) S 1 123 123 0 -1 0"), None);
-        assert_eq!(foreground_group("garbage"), None);
+        assert_eq!(foreground_group_of(stat), Some(4242));
+        assert_eq!(foreground_group_of("123 (x) S 1 123 123 0 -1 0"), None);
+        assert_eq!(foreground_group_of("garbage"), None);
     }
 
     #[test]
     fn a_process_without_a_terminal_answers_with_its_own_directory() {
-        assert!(foreground_cwd(std::process::id()).is_some());
+        let f = foreground(std::process::id()).expect("own process");
+        assert!(f.shell_is_foreground || f.group != std::process::id());
+        assert!(f.cwd.as_path().is_absolute());
     }
 
     #[test]
     fn a_pid_that_does_not_exist_has_no_directory() {
-        assert_eq!(foreground_cwd(u32::MAX - 1), None);
+        assert_eq!(foreground(u32::MAX - 1), None);
+        assert_eq!(foreground_group(u32::MAX - 1), None);
     }
 }
 
