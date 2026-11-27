@@ -572,11 +572,11 @@ async fn zmodem_64_mib_both_ways() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn zmodem_download_resume_after_cancel() {
+async fn zmodem_download_cancel_leaves_nothing_and_the_next_attempt_starts_from_zero() {
     let fx = ifx!();
     for via in BOTH {
         let mut t = Term::open(fx, via, opts()).await;
-        let sha = t.make_remote("res.bin", 200 << 20, 0).await;
+        let sha = t.make_remote("res.bin", 64 << 20, 0).await;
         let dest = tmpdir();
         t.events.clear();
         t.send("sz -- res.bin\r").await;
@@ -600,10 +600,10 @@ async fn zmodem_download_resume_after_cancel() {
         // The remote tool notices the abort and prints a message; then the terminal works.
         tokio::time::sleep(Duration::from_millis(500)).await;
         t.sane().await;
-        let part = dest.path().join("res.bin.part");
-        let have = std::fs::metadata(&part).expect("partial kept").len();
-        assert!(have > 0 && have < (200 << 20), "{have}");
-        // Second attempt into the same directory resumes where the partial ends.
+        // Our temporary file is gone and nothing else was left in the directory.
+        let left: Vec<_> = std::fs::read_dir(dest.path()).unwrap().collect();
+        assert!(left.is_empty(), "{left:?}");
+        // The next attempt never reports a length to the remote: it starts from zero.
         t.events.clear();
         t.send("sz -- res.bin\r").await;
         start_ok(&mut t, Protocol::Zmodem, Direction::Download, 30).await;
@@ -613,7 +613,13 @@ async fn zmodem_download_resume_after_cancel() {
         )))));
         let fin = t.wait_final(120).await;
         finished(&fin, 1);
-        assert!(t.events.iter().any(|e| matches!(e, TransferEvent::FileStarted { resumed_from, .. } if *resumed_from == have)), "{:?}", t.events.iter().filter(|e| matches!(e, TransferEvent::FileStarted { .. })).collect::<Vec<_>>());
+        assert!(
+            t.events.iter().all(
+                |e| !matches!(e, TransferEvent::FileStarted { resumed_from, .. } if *resumed_from != 0)
+            ),
+            "{:?}",
+            t.events
+        );
         assert_eq!(sha256_file(&dest.path().join("res.bin")), sha);
     }
 }
@@ -1045,10 +1051,9 @@ async fn trzsz_directories_and_cancel() {
         t.events.clear();
         t.send("tsz -d tree\r").await;
         start_ok(&mut t, Protocol::Trzsz, Direction::Download, 30).await;
-        t.ib.control.accept(Role::Receive(Box::new(DirSink::new(
-            dest.path(),
-            Collision::Rename,
-        ))));
+        t.ib.control.accept(Role::Receive(Box::new(
+            DirSink::new(dest.path(), Collision::Rename).allow_directories(true),
+        )));
         finished(&t.wait_final(60).await, 4);
         t.sane().await;
         fn walk(p: &std::path::Path, base: &std::path::Path, out: &mut Vec<(String, String)>) {
@@ -1298,6 +1303,9 @@ async fn throughput_64_mib() {
             ),
         ];
         for (name, proto, down_cmd, up_cmd, manual, mib) in cases {
+            if std::env::var("NEKOTERM_BENCH_ONLY").is_ok_and(|o| o != name) {
+                continue;
+            }
             for dir in [Direction::Download, Direction::Upload] {
                 t.events.clear();
                 let (c0, _) = cpu_and_rss();

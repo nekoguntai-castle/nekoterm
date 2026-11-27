@@ -854,30 +854,22 @@ impl Receiver {
             self.st = Rx::Init;
             return;
         }
-        match self.sink.open(&meta, true) {
+        match self.sink.open(&meta) {
             Ok(SinkOpen::Skip) => {
                 self.batch.start_file(io, &name, info.size, 0);
                 self.batch.end_file(io, FileResult::Skipped);
                 self.hdr(io, ZSKIP, 0);
                 self.st = Rx::Init;
             }
-            Ok(open) => {
-                let from = if let SinkOpen::Resume(n) = open { n } else { 0 };
-                if info.size.is_some_and(|s| from >= s && s > 0) {
-                    // Everything is there already.
-                    let _ = self.sink.finish(false);
-                    self.batch.start_file(io, &name, info.size, from);
-                    self.batch.end_file(io, FileResult::Skipped);
-                    self.hdr(io, ZSKIP, 0);
-                    self.st = Rx::Init;
-                    return;
-                }
-                self.batch.start_file(io, &name, info.size, from);
-                self.cur = Some(Cur { name, pos: from });
+            Ok(SinkOpen::Fresh) => {
+                // Every received file starts from zero: no local file's length is ever
+                // reported to the remote.
+                self.batch.start_file(io, &name, info.size, 0);
+                self.cur = Some(Cur { name, pos: 0 });
                 self.st = Rx::File;
                 self.discard = false;
                 self.retries = 0;
-                self.hdr(io, ZRPOS, from);
+                self.hdr(io, ZRPOS, 0);
             }
             Err(e) => {
                 self.batch.start_file(io, &name, info.size, 0);

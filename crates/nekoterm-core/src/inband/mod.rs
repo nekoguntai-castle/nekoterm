@@ -34,8 +34,8 @@ mod props_tests;
 pub use detect::{Detector, DetectorConfig, Scan, Trigger, TriggerKind};
 pub use driver::{Inband, InbandControl, InbandEvent, InbandOptions, attach, attach_on};
 pub use files::{
-    Collision, DirSink, DirSource, FileMeta, FileSink, FileSource, MemFile, MemSink, MemSource,
-    OutFile, SinkOpen,
+    Collision, DirSink, DirSource, FileMeta, FileSink, FileSource, HiddenNames, MemFile, MemSink,
+    MemSource, OutFile, SinkOpen, is_temp_name,
 };
 pub use names::{NameError, sanitize_name, sanitize_rel_path};
 

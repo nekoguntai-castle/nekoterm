@@ -49,7 +49,7 @@
 //!
 //! # Behaviour notes
 //!
-//! * Resume: trzsz has none; an existing destination makes the remote tool pick another name.
+//! * Resume: trzsz has none, and this side never resumes a received file.
 //! * Skip: the protocol cannot skip a file the sender announced. [`Control::Skip`] on the
 //!   receiver stops writing the current file (the rest is read and discarded, result `Skipped`);
 //!   on the sender it is ignored. A [`SinkOpen::Skip`] answer is handled the same way.
@@ -1530,7 +1530,7 @@ impl Trz {
         r.meta.size = Some(size);
         let meta = r.meta.clone();
         let name = meta.display_path();
-        match r.sink.open(&meta, false) {
+        match r.sink.open(&meta) {
             Ok(SinkOpen::Fresh) => {
                 r.open = true;
                 r.discard = false;
@@ -1538,13 +1538,6 @@ impl Trz {
             Ok(SinkOpen::Skip) => {
                 r.open = false;
                 r.discard = true;
-            }
-            Ok(SinkOpen::Resume(_)) => {
-                return self.fail(
-                    io,
-                    FailReason::Io("the destination wanted to resume, which trzsz cannot".into()),
-                    Some("Cannot resume"),
-                );
             }
             Err(e) => {
                 return self.fail(
