@@ -30,7 +30,7 @@ use crate::ui::focus::{
     ActiveContainer, FocusState, Intent, KeyboardGate, Layer, Place, needs_move,
 };
 use crate::ui::palette::{Palette, hsla};
-use crate::ui::panes::{Axis, PaneEntry, PaneId, TabFate, Workspace};
+use crate::ui::panes::{self, Axis, PaneEntry, PaneId, TabFate, Workspace};
 use crate::ui::split::{clamp_sidebar, splitter_handle};
 use crate::ui::tabs::{TAB_BAR_HEIGHT, TabSpec, after_close, next_tab, tab_strip};
 use crate::ui::tiles::{self, Rect, SplitDirection};
@@ -1153,10 +1153,19 @@ impl Root {
                 }
             }
         };
-        self.select(idx, window, cx);
-        if matches!(at, Placement::Split { .. }) {
-            // The layout changed: every pane of the tab gets its new size once.
-            self.apply_sizes(window, cx);
+        match at {
+            Placement::NewTab => self.select(idx, window, cx),
+            Placement::Split { .. } => {
+                if panes::split_shows_tab(self.ws.active, idx) {
+                    self.select(idx, window, cx);
+                } else {
+                    // The user is on another tab by now: the pane joined its own tab (and is that
+                    // tab's active pane); nothing here takes the shown tab or the keyboard.
+                    self.refresh_titles(window, cx);
+                }
+                // The layout changed: every pane of the tab gets its new size once.
+                self.apply_sizes(window, cx);
+            }
         }
         true
     }
@@ -1324,7 +1333,7 @@ impl Root {
             start.opts.target.user, start.opts.target.host, start.opts.target.port
         );
         let title_for_history = label.clone();
-        let view = cx.new(|cx| SshView::new(start, saved, settings, theme, window, cx));
+        let view = cx.new(|cx| SshView::new(start, saved, settings, theme, Some(size), window, cx));
         let sub = cx.subscribe_in(&view, window, move |this, v, ev, window, cx| match ev {
             SshEvent::TitleChanged => this.pane_title_changed(id, window, cx),
             SshEvent::Close => this.close_pane(id, window, cx),
@@ -1421,7 +1430,7 @@ impl Root {
             plan.target(),
             plan.kind.label(),
         );
-        let view = cx.new(|cx| StreamView::new(plan, settings, theme, window, cx));
+        let view = cx.new(|cx| StreamView::new(plan, settings, theme, Some(size), window, cx));
         let sub = cx.subscribe_in(&view, window, move |this, v, ev, window, cx| match ev {
             StreamEvent::TitleChanged => this.pane_title_changed(id, window, cx),
             StreamEvent::Close => this.close_pane(id, window, cx),
@@ -1906,24 +1915,33 @@ impl Root {
     /// per real change however often it runs.
     fn apply_sizes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let area = self.tile_box(window);
-        let mut jobs: Vec<(PaneId, gpui::Size<gpui::Pixels>)> = Vec::new();
-        for t in &self.ws.tabs {
-            for (id, r) in t.layout.rects(area) {
-                let r = if t.zoomed == Some(id) { area } else { r };
-                jobs.push((id, gpui::size(px(r.w.max(1.0)), px(r.h.max(1.0)))));
-            }
-        }
-        // Views that start later (an SSH terminal after login) begin from the active pane's size.
+        // Each pane's size is its own (`Workspace::pane_rects`), whichever pane is active.
+        let jobs: Vec<(PaneId, gpui::Size<gpui::Pixels>)> = self
+            .ws
+            .pane_rects(area)
+            .into_iter()
+            .map(|(id, r)| (id, gpui::size(px(r.w.max(1.0)), px(r.h.max(1.0)))))
+            .collect();
+        // The global is only the fallback for a view that has no rectangle yet.
         let active = self.ws.active_pane_id();
         if let Some((_, sz)) = jobs.iter().find(|(id, _)| Some(*id) == active) {
             cx.set_global(ContentArea(*sz));
         }
         for (id, sz) in jobs {
             let Some(ps) = self.ws.pane(id) else { continue };
-            if let Pane::Stream(v) = &ps.view {
-                v.update(cx, |v, cx| v.set_viewport(sz, window, cx));
-            } else if let Some(v) = ps.view.terminal(cx) {
-                v.update(cx, |v, _| v.set_viewport(sz, window));
+            match &ps.view {
+                // A session that (re)starts later begins with this pane's size.
+                Pane::Stream(v) => v.update(cx, |v, cx| {
+                    v.set_pane_size(sz);
+                    v.set_viewport(sz, window, cx)
+                }),
+                Pane::Ssh(v) => {
+                    v.update(cx, |v, _| v.set_pane_size(sz));
+                    if let Some(t) = ps.view.terminal(cx) {
+                        t.update(cx, |t, _| t.set_viewport(sz, window));
+                    }
+                }
+                Pane::Local(v) => v.update(cx, |v, _| v.set_viewport(sz, window)),
             }
         }
     }
@@ -2093,12 +2111,37 @@ impl Root {
 
     /// Close a tab: each of its panes closes, and the last one takes the tab with it.
     fn close_tab(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(t) = self.ws.tabs.get(idx) else {
+        // One batch: the tab and all its panes leave the workspace together (nothing is re-laid-out
+        // or resized on the way out), their sessions end when the states drop, and sizes, titles
+        // and focus are settled once, for what is left.
+        let removed = self.ws.close_tab(idx);
+        if removed.is_empty() {
             return;
-        };
-        for id in t.layout.leaves() {
-            self.close_pane(id, window, cx);
         }
+        let ids: Vec<PaneId> = removed.iter().map(|(id, _)| *id).collect();
+        drop(removed);
+        for id in ids {
+            self.pending.drop_pane(id);
+        }
+        self.sync_unlock_dialog(window, cx);
+        self.after_tab_removed(idx, window, cx);
+    }
+
+    /// The tab at `tab` is gone (its last pane closed, or it was closed as a batch): quit when it was
+    /// the last tab, else pick the tab that is shown now.
+    fn after_tab_removed(&mut self, tab: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.ws.is_empty() {
+            cx.quit();
+            return;
+        }
+        // A theme preview belongs to the tab it was shown on: when that tab is the one that
+        // closed, another tab moving into its index must not inherit it (`select` compares
+        // indexes, and they are equal here).
+        if !preview_survives_close(tab, self.ws.active) && self.preview.take().is_some() {
+            self.refresh_palette(cx);
+        }
+        self.ws.active = after_close(self.ws.active, tab, self.ws.tabs.len());
+        self.select(self.ws.active, window, cx);
     }
 
     /// The primitive for closing a session. Dropping the pane's state drops its view and
@@ -2115,20 +2158,7 @@ impl Root {
         self.pending.drop_pane(id);
         self.sync_unlock_dialog(window, cx);
         match fate {
-            TabFate::Removed { tab, .. } => {
-                if self.ws.is_empty() {
-                    cx.quit();
-                    return;
-                }
-                // A theme preview belongs to the tab it was shown on: when that tab is the one that
-                // closed, another tab moving into its index must not inherit it (`select` compares
-                // indexes, and they are equal here).
-                if !preview_survives_close(tab, self.ws.active) && self.preview.take().is_some() {
-                    self.refresh_palette(cx);
-                }
-                self.ws.active = after_close(self.ws.active, tab, self.ws.tabs.len());
-                self.select(self.ws.active, window, cx);
-            }
+            TabFate::Removed { tab, .. } => self.after_tab_removed(tab, window, cx),
             TabFate::Kept { tab, .. } => {
                 // Only the pane that held the keyboard hands it on (to the neighbour the
                 // workspace chose); a pane that was not active closing takes nothing from the user.
@@ -2270,6 +2300,9 @@ impl Root {
     /// `settled`: a frame has been drawn since the last state change, so a focused handle that
     /// is still outside the owner really is stray (see [`needs_move`]).
     fn sync_focus_with(&mut self, settled: bool, window: &mut Window, cx: &mut Context<Self>) {
+        // A zoom never hides a prompt (host key, password, login): it ends here, whichever path
+        // brought the prompt or the tab.
+        self.end_zoom_over_prompt(self.ws.active, window, cx);
         let owner = self.focus_state(window, cx).owner();
         KeyboardGate::set(cx, owner);
         let container = match owner {
@@ -3099,7 +3132,52 @@ impl Root {
         cx.notify();
     }
 
+    /// The panes of tab `tab` that are showing a prompt.
+    fn prompt_panes(&self, tab: usize, cx: &gpui::App) -> Vec<PaneId> {
+        self.ws
+            .panes_of(tab)
+            .into_iter()
+            .filter(|(_, p)| p.view.has_prompt(cx))
+            .map(|(id, _)| id)
+            .collect()
+    }
+
+    /// End the zoom of `tab` when it hides a prompt. True when it ended.
+    fn end_zoom_over_prompt(
+        &mut self,
+        tab: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(zoomed) = self.ws.tabs.get(tab).and_then(|t| t.zoomed) else {
+            return false;
+        };
+        let prompts = self.prompt_panes(tab, cx);
+        if panes::zoom_hides_prompt(Some(zoomed), &prompts) && self.ws.end_zoom(tab) {
+            self.apply_sizes(window, cx);
+            cx.notify();
+            return true;
+        }
+        false
+    }
+
     fn toggle_zoom(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Zooming would hide a pane that is waiting for an answer: refuse, and say why.
+        if let Some(active) = self.ws.active_pane_id()
+            && self
+                .ws
+                .tabs
+                .get(self.ws.active)
+                .is_some_and(|t| t.zoomed.is_none())
+            && panes::zooming_would_hide_prompt(active, &self.prompt_panes(self.ws.active, cx))
+        {
+            self.toast(
+                ToastLevel::Info,
+                "Another pane is waiting for an answer. Answer it first, then zoom.".into(),
+                cx,
+            );
+            return;
+        }
         match self.ws.toggle_zoom(self.ws.active) {
             Some(_) => {
                 self.apply_sizes(window, cx);
@@ -3113,14 +3191,14 @@ impl Root {
         }
     }
 
-    /// The pointer moved a divider of tab `tab_id`: `path` and `index` name it (see
-    /// `tiles::Divider`). A divider that no longer exists (the tree changed during the drag), a tab
-    /// that is not shown and a zoomed tab ignore it.
+    /// The pointer moved the divider between panes `before` and `after` of tab `tab_id`. A divider
+    /// that no longer exists (the tree changed during the drag), a tab that is not shown and a
+    /// zoomed tab ignore it.
     fn drag_divider(
         &mut self,
         tab_id: u64,
-        path: &[usize],
-        index: usize,
+        before: PaneId,
+        after: PaneId,
         pos: f32,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -3132,7 +3210,14 @@ impl Root {
         if ti != self.ws.active || self.ws.tabs[ti].zoomed.is_some() {
             return;
         }
-        if self.ws.tabs[ti].layout.drag_divider(area, path, index, pos) {
+        // The divider between these two panes as the tree is now; none: they are gone or apart.
+        let Some(d) = self.ws.tabs[ti].layout.find_divider(area, before, after) else {
+            return;
+        };
+        if self.ws.tabs[ti]
+            .layout
+            .drag_divider(area, &d.path, d.index, pos)
+        {
             self.apply_sizes(window, cx);
             cx.notify();
         }
@@ -3147,7 +3232,8 @@ impl Root {
         {
             return;
         }
-        if self.ws.activate_pane(id).is_some() {
+        let changed = self.ws.active_pane_id() != Some(id);
+        if self.ws.activate_pane(id).is_some() && changed {
             self.intent = Some(Intent::ActivePane);
             self.refresh_titles(window, cx);
         }
@@ -3421,6 +3507,21 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // A split whose target pane closed while this waited (a slow prepare, a dialog) goes nowhere:
+        // say so now, before an unlock dialog or a "bookmark changed" question is put up for it.
+        if let Dest::Split { target, .. } = &dest
+            && self.ws.pane(*target).is_none()
+        {
+            if let Prepared::Stream(plan) = r {
+                plan.release_password();
+            }
+            self.toast(
+                ToastLevel::Info,
+                "The pane was closed, so the split was not opened.".into(),
+                cx,
+            );
+            return;
+        }
         // Invariant 1: a result that was decrypted before the vault locked arrives wiped. It is
         // discarded and the connect waits behind an unlock instead of starting without its secrets.
         let r = match r {
@@ -3626,22 +3727,24 @@ impl Root {
                         cx,
                     ) {
                         self.note_opened_fingerprint(pane, fingerprint);
+                        // Used, and so recorded, only when the pane really opened (a split that
+                        // had no room or no target opened nothing).
+                        let id = bookmark.id.clone();
+                        let title = bookmark.title.clone();
+                        app::with_store(
+                            cx,
+                            move |s| {
+                                let _ = s.store().touch_bookmark(&id);
+                                let _ = s.store().record_connection(
+                                    Some(&id),
+                                    &title,
+                                    "local",
+                                    "local shell",
+                                );
+                            },
+                            |root, _, cx| root.sidebar.update(cx, |s, cx| s.reload(cx)),
+                        );
                     }
-                    let id = bookmark.id.clone();
-                    let title = bookmark.title.clone();
-                    app::with_store(
-                        cx,
-                        move |s| {
-                            let _ = s.store().touch_bookmark(&id);
-                            let _ = s.store().record_connection(
-                                Some(&id),
-                                &title,
-                                "local",
-                                "local shell",
-                            );
-                        },
-                        |root, _, cx| root.sidebar.update(cx, |s, cx| s.reload(cx)),
-                    );
                 }
             }
             Prepared::NeedsUnlock { bookmark_title } => {
@@ -3827,6 +3930,8 @@ impl Root {
             ),
         };
         let active = tab.active;
+        let active_tab = self.ws.active;
+        let waiting = self.prompt_panes(active_tab, cx);
         for (id, r) in panes {
             let Some(ps) = self.ws.pane(id) else { continue };
             // A press anywhere on the pane (capture phase: a pane's own prompt may swallow it)
@@ -3842,7 +3947,16 @@ impl Root {
                     cx.listener(move |this, _e, window, cx| this.pane_clicked(id, window, cx)),
                 )
                 .child(ps.view.element());
-            if several && id == active {
+            // The active pane has the accent border; a pane that is waiting for an answer and is
+            // not the active one has it in the attention colour.
+            let mark = if several && id == active {
+                Some(p.accent)
+            } else if several && waiting.contains(&id) {
+                Some(p.warn)
+            } else {
+                None
+            };
+            if let Some(color) = mark {
                 cell = cell.child(
                     div()
                         .absolute()
@@ -3850,17 +3964,17 @@ impl Root {
                         .left_0()
                         .size_full()
                         .border_2()
-                        .border_color(hsla(p.accent)),
+                        .border_color(hsla(color)),
                 );
             }
             area = area.child(cell);
         }
         for d in dividers {
-            let key = d.path.iter().fold(d.index as u64 + 1, |a, i| {
-                a.wrapping_mul(31) + *i as u64 + 1
-            });
-            let drag_id = (tab_id << 32) ^ key;
-            let (path, index, axis) = (d.path.clone(), d.index, d.axis);
+            // A divider is the pair of panes beside it: a drag that outlives one of them is ignored.
+            let drag_id = (tab_id << 40)
+                ^ d.before.raw().wrapping_mul(1_000_003)
+                ^ d.after.raw().wrapping_mul(7_919).rotate_left(20);
+            let (before, after, axis) = (d.before, d.after, d.axis);
             let (t1, t2) = (this.clone(), this.clone());
             let origin = (d.rect.x, d.rect.y);
             let mut h = splitter_handle(
@@ -3871,7 +3985,7 @@ impl Root {
                 None,
                 move |pos, window, cx| {
                     t1.update(cx, |r, cx| {
-                        r.drag_divider(tab_id, &path, index, pos, window, cx)
+                        r.drag_divider(tab_id, before, after, pos, window, cx)
                     })
                 },
                 move |_, cx| t2.update(cx, |_, _| {}),
@@ -3927,12 +4041,11 @@ impl Render for Root {
                     .filter_map(|id| self.ws.pane(id))
                     .filter_map(|p| p.view.terminal(cx))
                     .find_map(|v| v.read(cx).log_status().badge()),
-                attention: i != self.ws.active
-                    && self
-                        .ws
-                        .panes_of(i)
-                        .iter()
-                        .any(|(_, p)| p.view.has_prompt(cx)),
+                attention: panes::tab_attention(
+                    i == self.ws.active,
+                    t.active,
+                    &self.prompt_panes(i, cx),
+                ),
             })
             .collect();
         let this = cx.entity();

@@ -30,6 +30,7 @@
 //! asked for (the root ends it first). A pane that is not shown dying (its session ended) leaves
 //! the zoom alone. Geometry (rectangles, neighbours, resizing) is in `ui/tiles.rs`.
 
+use super::tiles::Rect;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -108,6 +109,17 @@ impl Layout {
             Layout::Split { children, .. } => match children.first() {
                 Some((c, _)) => c.first_leaf(),
                 // A split with no children is never built; keep the function total.
+                None => PaneId(0),
+            },
+        }
+    }
+
+    /// The last leaf in layout order.
+    pub fn last_leaf(&self) -> PaneId {
+        match self {
+            Layout::Leaf(l) => *l,
+            Layout::Split { children, .. } => match children.last() {
+                Some((c, _)) => c.last_leaf(),
                 None => PaneId(0),
             },
         }
@@ -569,20 +581,68 @@ impl<S> Workspace<S> {
         }
     }
 
-    /// Close a tab by closing each of its panes (so the last one closes the tab). Returns the
-    /// removed states (dropping them ends the sessions) and the pane ids that went.
+    /// Close a tab as one batch: the tab and every one of its panes go together, so no pane is
+    /// re-laid-out (and resized) on its way out. Returns the removed states in layout order
+    /// (dropping them ends the sessions). `active` (the strip index) is the caller's to fix.
     pub fn close_tab(&mut self, tab: usize) -> Vec<(PaneId, S)> {
-        let Some(t) = self.tabs.get(tab) else {
+        if tab >= self.tabs.len() {
             return Vec::new();
-        };
-        let mut out = Vec::new();
-        for id in t.layout.leaves() {
-            if let Some((s, _)) = self.close_pane(id) {
-                out.push((id, s));
-            }
         }
+        let t = self.tabs.remove(tab);
+        let out = t
+            .layout
+            .leaves()
+            .into_iter()
+            .filter_map(|id| self.panes.remove(&id).map(|s| (id, s)))
+            .collect();
+        self.debug_check();
         out
     }
+
+    /// Every pane's rectangle in `area` (each tab laid out on its own, in the same area): what a
+    /// pane's size is, whichever pane or tab is active. A zoomed pane has the whole area; the
+    /// panes it hides keep their tiled rectangles.
+    pub fn pane_rects(&self, area: Rect) -> Vec<(PaneId, Rect)> {
+        self.tabs
+            .iter()
+            .flat_map(|t| {
+                t.layout
+                    .rects(area)
+                    .into_iter()
+                    .map(|(id, r)| (id, if t.zoomed == Some(id) { area } else { r }))
+            })
+            .collect()
+    }
+}
+
+/// A zoom hides every pane but the zoomed one. Does it hide a prompt (a pane in `prompts` other
+/// than the zoomed one)? Such a zoom must end, or must not start: the prompt could be neither seen
+/// nor answered.
+pub fn zoom_hides_prompt(zoomed: Option<PaneId>, prompts: &[PaneId]) -> bool {
+    zoomed.is_some_and(|z| prompts.iter().any(|p| *p != z))
+}
+
+/// Would zooming `active` hide a prompt? (Same rule, asked before the zoom starts.)
+pub fn zooming_would_hide_prompt(active: PaneId, prompts: &[PaneId]) -> bool {
+    zoom_hides_prompt(Some(active), prompts)
+}
+
+/// Does a tab want the user's attention because of a prompt? In a tab that is not shown, any pane
+/// with a prompt. In the shown tab, a pane with a prompt that is not the active pane (the active
+/// pane's prompt is in front of the user and owns the keyboard).
+pub fn tab_attention(shown: bool, active: PaneId, prompts: &[PaneId]) -> bool {
+    if shown {
+        prompts.iter().any(|p| *p != active)
+    } else {
+        !prompts.is_empty()
+    }
+}
+
+/// After a split completes in tab `tab`, does the shown tab (`shown`) change to it? Only when it
+/// already is the shown one: a split that finishes late (a slow login, an unlock, a dialog) adds its
+/// pane to its own tab and leaves the user where they are.
+pub fn split_shows_tab(shown: usize, tab: usize) -> bool {
+    shown == tab
 }
 
 impl<S: PaneEntry> Workspace<S> {
@@ -996,57 +1056,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn random_splits_closes_focus_and_zoom_never_break_the_rules() {
-        for seed in 0..40u64 {
-            let mut rng = Lcg(seed);
-            let mut ws: Workspace<Fake> = Workspace::default();
-            let first = PaneId::alloc();
-            ws.push_tab(1, "t".into(), first, fake("p"));
-            let mut next_tab = 2u64;
-            for step in 0..300 {
-                let all: Vec<PaneId> = ws.panes().map(|(i, _)| i).collect();
-                if all.is_empty() {
-                    ws.push_tab(next_tab, "t".into(), PaneId::alloc(), fake("n"));
-                    next_tab += 1;
-                    continue;
-                }
-                let pick = all[rng.next(all.len())];
-                match rng.next(7) {
-                    0 | 1 => {
-                        let axis = if rng.next(2) == 0 {
-                            Axis::Horizontal
-                        } else {
-                            Axis::Vertical
-                        };
-                        assert!(
-                            ws.split_pane(pick, axis, PaneId::alloc(), fake("s"))
-                                .is_some()
-                        );
-                    }
-                    2 | 3 => {
-                        ws.close_pane(pick);
-                    }
-                    4 => {
-                        ws.activate_pane(pick);
-                    }
-                    5 => {
-                        if let Some(t) = ws.tab_index_of(pick) {
-                            ws.toggle_zoom(t);
-                        }
-                    }
-                    _ => {
-                        ws.push_tab(next_tab, "t".into(), PaneId::alloc(), fake("n"));
-                        next_tab += 1;
-                    }
-                }
-                if let Err(e) = ws.check() {
-                    panic!("seed {seed} step {step}: {e}");
-                }
-            }
-        }
-    }
-
     // ------------------------------------------------------------ the workspace around the tree
 
     fn three_panes() -> (Workspace<Fake>, Vec<PaneId>) {
@@ -1207,5 +1216,285 @@ mod tests {
         ws.tabs[0].zoomed = Some(p[1]);
         ws.tabs[0].active = p[0];
         assert!(ws.check().is_err());
+    }
+
+    // ------------------------------------------------------------ review round
+
+    fn tiles_area() -> Rect {
+        Rect::new(3.0, 7.0, 1000.0, 700.0)
+    }
+
+    /// The tiling and minimum-size rules, for every tab of `ws`.
+    fn check_geometry(ws: &Workspace<Fake>, what: &str) {
+        use crate::ui::tiles::{self, min_extent};
+        let a = tiles_area();
+        for t in &ws.tabs {
+            let rects = t.layout.rects(a);
+            let covered: f32 = rects.iter().map(|(_, r)| r.w * r.h).sum::<f32>()
+                + t.layout
+                    .dividers(a)
+                    .iter()
+                    .map(|d| d.rect.w * d.rect.h)
+                    .sum::<f32>();
+            assert!(
+                (covered - a.w * a.h).abs() < 2.0,
+                "{what}: panes and dividers cover {covered}, not {}",
+                a.w * a.h
+            );
+            for (_, r) in &rects {
+                assert!(
+                    r.x >= a.x - 0.01
+                        && r.y >= a.y - 0.01
+                        && r.right() <= a.right() + 0.01
+                        && r.bottom() <= a.bottom() + 0.01,
+                    "{what}: {r:?} leaves the area"
+                );
+            }
+            if min_extent(&t.layout, Axis::Horizontal) <= a.w
+                && min_extent(&t.layout, Axis::Vertical) <= a.h
+            {
+                for (_, r) in &rects {
+                    assert!(
+                        r.w >= tiles::MIN_PANE_W - 0.01 && r.h >= tiles::MIN_PANE_H - 0.01,
+                        "{what}: the minima fit but {r:?} is smaller"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn random_operations_keep_every_rule_and_replay_from_their_seed() {
+        use crate::ui::tabs::after_close;
+        for seed in 0..60u64 {
+            let mut rng = Lcg(seed);
+            let mut ws: Workspace<Fake> = Workspace::default();
+            ws.push_tab(1, "t".into(), PaneId::alloc(), fake("p"));
+            let mut next_tab = 2u64;
+            for step in 0..250 {
+                let what = format!("seed {seed} step {step}");
+                // Sorted, so the same seed picks the same pane in every run.
+                let mut all: Vec<PaneId> = ws.panes().map(|(i, _)| i).collect();
+                all.sort();
+                if all.is_empty() {
+                    ws.push_tab(next_tab, "t".into(), PaneId::alloc(), fake("n"));
+                    next_tab += 1;
+                    ws.active = 0;
+                    continue;
+                }
+                let pick = all[rng.next(all.len())];
+                let tab = ws.tab_index_of(pick).expect("a pane is in a tab");
+                let leaves = ws.tabs[tab].layout.leaves();
+                let (was_active, was_zoomed) = (ws.tabs[tab].active, ws.tabs[tab].zoomed);
+                match rng.next(8) {
+                    0 | 1 => {
+                        let axis = if rng.next(2) == 0 {
+                            Axis::Horizontal
+                        } else {
+                            Axis::Vertical
+                        };
+                        let new = PaneId::alloc();
+                        assert_eq!(ws.split_pane(pick, axis, new, fake("s")), Some(tab));
+                        let now = ws.tabs[tab].layout.leaves();
+                        let at = now.iter().position(|l| *l == pick).expect("target stays");
+                        assert_eq!(now.get(at + 1), Some(&new), "{what}: next to its target");
+                        assert_eq!(ws.tabs[tab].active, new, "{what}: the new pane is active");
+                        assert_eq!(ws.tabs[tab].zoomed, None, "{what}: a split ends the zoom");
+                        assert_eq!(now.len(), leaves.len() + 1, "{what}");
+                    }
+                    2 | 3 => {
+                        // The handover rule, worked out here from the leaf order: the next
+                        // leaf, else the previous one.
+                        let i = leaves.iter().position(|l| *l == pick).expect("leaf");
+                        let expected = leaves
+                            .get(i + 1)
+                            .or_else(|| i.checked_sub(1).map(|p| &leaves[p]))
+                            .copied();
+                        let (_, fate) = ws.close_pane(pick).expect("exists");
+                        match fate {
+                            TabFate::Removed { tab: t, .. } => {
+                                assert_eq!(
+                                    leaves.len(),
+                                    1,
+                                    "{what}: only a last pane removes its tab"
+                                );
+                                if !ws.is_empty() {
+                                    ws.active = after_close(ws.active, t, ws.tabs.len());
+                                }
+                            }
+                            TabFate::Kept { tab: t, active } => {
+                                assert_eq!(t, tab, "{what}");
+                                if was_active == pick {
+                                    assert_eq!(Some(active), expected, "{what}: handover");
+                                } else {
+                                    assert_eq!(active, was_active, "{what}: active untouched");
+                                }
+                                let left = ws.tabs[t].layout.leaves().len();
+                                let zoom_should_end = was_zoomed == Some(pick) || left < 2;
+                                if zoom_should_end {
+                                    assert_eq!(ws.tabs[t].zoomed, None, "{what}: zoom ends");
+                                } else {
+                                    assert_eq!(ws.tabs[t].zoomed, was_zoomed, "{what}: zoom stays");
+                                }
+                            }
+                        }
+                    }
+                    4 => {
+                        ws.activate_pane(pick);
+                        assert_eq!(ws.tabs[tab].active, pick, "{what}");
+                        if pick != was_active {
+                            assert_eq!(ws.tabs[tab].zoomed, None, "{what}: another pane ends zoom");
+                        } else {
+                            assert_eq!(ws.tabs[tab].zoomed, was_zoomed, "{what}");
+                        }
+                    }
+                    5 => {
+                        let r = ws.toggle_zoom(tab);
+                        if leaves.len() < 2 {
+                            assert_eq!((r, ws.tabs[tab].zoomed), (None, None), "{what}");
+                        } else if was_zoomed.is_some() {
+                            assert_eq!((r, ws.tabs[tab].zoomed), (Some(false), None), "{what}");
+                        } else {
+                            assert_eq!(
+                                (r, ws.tabs[tab].zoomed),
+                                (Some(true), Some(was_active)),
+                                "{what}"
+                            );
+                        }
+                    }
+                    6 => {
+                        ws.end_zoom(tab);
+                        assert_eq!(ws.tabs[tab].zoomed, None, "{what}");
+                    }
+                    _ => {
+                        let idx = ws.push_tab(next_tab, "t".into(), PaneId::alloc(), fake("n"));
+                        next_tab += 1;
+                        ws.active = idx;
+                    }
+                }
+                if let Err(e) = ws.check() {
+                    panic!("{what}: {e}");
+                }
+                assert!(
+                    ws.tabs.is_empty() || ws.active < ws.tabs.len(),
+                    "{what}: the shown tab is a real tab"
+                );
+                check_geometry(&ws, &what);
+            }
+        }
+    }
+
+    #[test]
+    fn a_prompt_behind_a_zoom_is_a_prompt_the_zoom_must_not_hide() {
+        let p = ids(3);
+        assert!(!zoom_hides_prompt(None, &[p[1]]), "no zoom hides nothing");
+        assert!(!zoom_hides_prompt(Some(p[0]), &[]));
+        assert!(
+            !zoom_hides_prompt(Some(p[0]), &[p[0]]),
+            "the zoomed pane's own prompt is in front"
+        );
+        assert!(zoom_hides_prompt(Some(p[0]), &[p[1]]));
+        assert!(zoom_hides_prompt(Some(p[0]), &[p[0], p[2]]));
+        assert!(zooming_would_hide_prompt(p[0], &[p[1]]));
+        assert!(!zooming_would_hide_prompt(p[0], &[p[0]]));
+    }
+
+    #[test]
+    fn the_tab_marker_covers_a_waiting_pane_of_the_shown_tab_too() {
+        let p = ids(2);
+        // Another tab: any prompt.
+        assert!(tab_attention(false, p[0], &[p[0]]));
+        assert!(!tab_attention(false, p[0], &[]));
+        // The shown tab: only a pane other than the active one (the active one is in front).
+        assert!(!tab_attention(true, p[0], &[p[0]]));
+        assert!(tab_attention(true, p[0], &[p[1]]));
+        assert!(!tab_attention(true, p[0], &[]));
+    }
+
+    #[test]
+    fn a_pane_size_is_its_own_whichever_pane_or_tab_is_active() {
+        let (mut ws, p) = three_panes();
+        let other = PaneId::alloc();
+        ws.push_tab(2, "o".into(), other, fake("o"));
+        let a = tiles_area();
+        let baseline = ws.pane_rects(a);
+        assert_eq!(baseline.len(), 4);
+        for active_tab in 0..2 {
+            for &pane in &p {
+                ws.active = active_tab;
+                ws.tabs[0].active = pane;
+                assert_eq!(
+                    ws.pane_rects(a),
+                    baseline,
+                    "tab {active_tab}, pane {pane:?}"
+                );
+            }
+        }
+        // A zoom changes only the zoomed pane's rectangle (the whole area); the hidden ones keep theirs.
+        ws.tabs[0].active = p[1];
+        ws.toggle_zoom(0);
+        let zoomed = ws.pane_rects(a);
+        for (id, r) in &zoomed {
+            let before = baseline.iter().find(|(b, _)| b == id).map(|(_, r)| *r);
+            if *id == p[1] {
+                assert_eq!(*r, a);
+            } else {
+                assert_eq!(Some(*r), before, "{id:?} keeps its tiled size");
+            }
+        }
+    }
+
+    #[test]
+    fn closing_a_tab_is_one_batch_that_never_relays_out_its_panes() {
+        let (mut ws, p) = three_panes();
+        let other = PaneId::alloc();
+        ws.push_tab(2, "o".into(), other, fake("o"));
+        ws.activate_pane(p[1]);
+        ws.toggle_zoom(0);
+        let before_other = ws.tabs[1].layout.clone();
+        let gone = ws.close_tab(0);
+        assert_eq!(
+            gone.iter().map(|(i, _)| *i).collect::<Vec<_>>(),
+            p,
+            "layout order"
+        );
+        // No pane was left behind and none was ever "closed alone": the other tab is intact.
+        assert_eq!(ws.tabs.len(), 1);
+        assert_eq!(ws.tabs[0].id, 2);
+        assert_eq!(ws.tabs[0].layout, before_other);
+        assert!(p.iter().all(|i| ws.pane(*i).is_none()));
+        ws.check().expect("consistent");
+        // A tab that is not there closes nothing.
+        assert!(ws.close_tab(7).is_empty());
+        ws.check().expect("consistent");
+    }
+
+    #[test]
+    fn a_split_that_finishes_in_a_tab_that_is_not_shown_leaves_the_shown_tab_alone() {
+        let (mut ws, p) = three_panes();
+        let other = PaneId::alloc();
+        ws.push_tab(2, "o".into(), other, fake("o"));
+        ws.activate_pane(p[0]);
+        ws.toggle_zoom(0);
+        ws.active = 1; // the user moved to the second tab while the connect waited
+        let n = PaneId::alloc();
+        let t = ws
+            .split_pane(p[0], Axis::Horizontal, n, fake("late"))
+            .expect("target is here");
+        assert_eq!(t, 0);
+        assert!(
+            !split_shows_tab(ws.active, t),
+            "the root does not switch to it"
+        );
+        assert!(split_shows_tab(0, t));
+        assert_eq!(ws.active, 1, "the shown tab did not change");
+        assert_eq!(
+            ws.active_pane_id(),
+            Some(other),
+            "the keyboard's pane did not change"
+        );
+        assert_eq!(ws.tabs[0].active, n, "it is its own tab's active pane");
+        assert_eq!(ws.tabs[0].zoomed, None);
+        ws.check().expect("consistent");
     }
 }
