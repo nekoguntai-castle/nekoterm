@@ -26,8 +26,8 @@
 # architectures, several GB) into a cache (XWIN_CACHE_DIR, default
 # ~/.cache/cargo-xwin) and accepts the licences on your behalf. The sysroot is
 # a repackaging of Microsoft's CRT and SDK published on GitHub by the
-# trcrsired/windows-msvc-sysroot project (cargo-xwin takes its latest release;
-# scripts/ci/xwin-sysroot.sha256 records the checksum a run is verified against),
+# trcrsired/windows-msvc-sysroot project (this script pins the release by URL and
+# scripts/ci/xwin-sysroot.sha256 records both that URL and the checksum a run is verified against),
 # and Microsoft's terms apply to it:
 #   https://go.microsoft.com/fwlink/?LinkId=2086102  (Visual Studio / MSVC)
 #   https://go.microsoft.com/fwlink/?LinkId=2086103  (Windows SDK)
@@ -41,7 +41,8 @@
 #   XWIN_CACHE_DIR                      cache location (cargo-xwin's own variable)
 #   NEKOTERM_ACCEPT_MS_SDK_LICENSE=1    allow the first download, see above
 #   CROSS_SKIP_CLIPPY=1                 only `check`, no clippy
-#   CROSS_VERIFY_SYSROOT=0              skip the sysroot checksum (local runs only; CI always checks)
+#   CROSS_VERIFY_SYSROOT=0              skip the sysroot checksum and cache-release check (local runs only; CI always checks)
+#   XWIN_MSVC_SYSROOT_DOWNLOAD_URL      sysroot release to download (default: the pinned "url" line)
 #   CROSS_BUILD=1                       also `cargo xwin build -p nekoterm` (debug) per target
 #   CARGO_TARGET_DIR                    use a RAM disk or a scratch directory for the (large) output
 #
@@ -82,6 +83,24 @@ for target in "${TARGETS[@]}"; do
 done
 # Used by scripts/ci/test-cross-gate.sh: stop after the gate.
 [ "${CROSS_GATE_ONLY:-0}" = "1" ] && { echo "cross-windows: licence gate passed for ${TARGETS[*]}"; exit 0; }
+
+# The sysroot release is pinned by URL (the "url" line of scripts/ci/xwin-sysroot.sha256), not
+# left to cargo-xwin. Without it cargo-xwin asks the GitHub API for the newest release and, when
+# that call fails (rate limit, or a GITHUB_TOKEN that is not a GitHub token, as on Forgejo
+# runners), silently falls back to a release built into cargo-xwin: two machines then get
+# different sysroots from the same command. XWIN_MSVC_SYSROOT_DOWNLOAD_URL is cargo-xwin's own
+# override; set it yourself to try another release.
+PIN_FILE="$ROOT/scripts/ci/xwin-sysroot.sha256"
+PINNED_URL=$(sed -n 's/^url[[:space:]][[:space:]]*//p' "$PIN_FILE" | head -n1 | tr -d '[:space:]')
+[ -n "$PINNED_URL" ] || die "no 'url' line in ${PIN_FILE#"$ROOT"/}"
+export XWIN_MSVC_SYSROOT_DOWNLOAD_URL=${XWIN_MSVC_SYSROOT_DOWNLOAD_URL:-$PINNED_URL}
+# cargo-xwin reuses any finished cache and writes the URL it downloaded into DONE: a cache from
+# another release is reported here, by name, before the checksum check would fail on it.
+if [ "${CROSS_VERIFY_SYSROOT:-1}" != "0" ] && [ -f "$SYSROOT/DONE" ]; then
+  CACHED_URL=$(tr -d '[:space:]' <"$SYSROOT/DONE")
+  [ "$CACHED_URL" = "$XWIN_MSVC_SYSROOT_DOWNLOAD_URL" ] ||
+    die "the Windows SDK cache at $SYSROOT holds $CACHED_URL, not the pinned $XWIN_MSVC_SYSROOT_DOWNLOAD_URL. Delete that directory to download the pinned release, or set CROSS_VERIFY_SYSROOT=0 to use it anyway (local runs only)."
+fi
 
 # llvm-lib is the archiver for the C dependencies (ring, sqlite).
 export AR_aarch64_pc_windows_msvc=${AR_aarch64_pc_windows_msvc:-llvm-lib}
