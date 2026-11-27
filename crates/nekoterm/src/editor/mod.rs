@@ -1810,33 +1810,57 @@ impl BookmarkEditor {
                     }),
                 )
             };
-        c = c.child(form_row(
-            "X11 forwarding",
-            None,
-            segmented(
-                "x11",
+        if let Some(why) = crate::x11::platform_reason() {
+            // Not offered on this platform: the control is shown disabled (not clickable, dim) and
+            // the stored setting is left as it is.
+            c = c.child(form_row(
+                "X11 forwarding",
+                None,
+                div()
+                    .id("x11-unavailable")
+                    .px(px(10.0))
+                    .py(px(4.0))
+                    .text_size(px(13.0))
+                    .text_color(hsla(p.text_dim))
+                    .child("Off"),
                 &p,
-                vec![
-                    x11_pick("Off", nekoterm_store::model::X11Mode::Off, cx),
-                    x11_pick("Restricted", nekoterm_store::model::X11Mode::Restricted, cx),
-                    x11_pick("Trusted", nekoterm_store::model::X11Mode::Trusted, cx),
-                ],
-            ),
-            &p,
-        ));
-        for mode in [
-            nekoterm_store::model::X11Mode::Off,
-            nekoterm_store::model::X11Mode::Restricted,
-            nekoterm_store::model::X11Mode::Trusted,
-        ] {
-            let on = m.x11 == mode;
+            ));
             c = c.child(
                 div()
                     .pl(px(202.0))
                     .text_size(px(11.0))
-                    .text_color(hsla(if on { p.text } else { p.text_dim }))
-                    .child(crate::x11::mode_sentence(mode)),
+                    .text_color(hsla(p.text_dim))
+                    .child(format!("{why}.")),
             );
+        } else {
+            c = c.child(form_row(
+                "X11 forwarding",
+                None,
+                segmented(
+                    "x11",
+                    &p,
+                    vec![
+                        x11_pick("Off", nekoterm_store::model::X11Mode::Off, cx),
+                        x11_pick("Restricted", nekoterm_store::model::X11Mode::Restricted, cx),
+                        x11_pick("Trusted", nekoterm_store::model::X11Mode::Trusted, cx),
+                    ],
+                ),
+                &p,
+            ));
+            for mode in [
+                nekoterm_store::model::X11Mode::Off,
+                nekoterm_store::model::X11Mode::Restricted,
+                nekoterm_store::model::X11Mode::Trusted,
+            ] {
+                let on = m.x11 == mode;
+                c = c.child(
+                    div()
+                        .pl(px(202.0))
+                        .text_size(px(11.0))
+                        .text_color(hsla(if on { p.text } else { p.text_dim }))
+                        .child(crate::x11::mode_sentence(mode)),
+                );
+            }
         }
         c = c.child(self.row("Terminal type", "term", None));
         c = c.child(section_title("Startup", &p));

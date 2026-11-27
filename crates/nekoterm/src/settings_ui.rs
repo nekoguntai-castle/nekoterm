@@ -783,27 +783,9 @@ impl SettingsDialog {
     /// delayed settings writes) so a connection that asks right after is asked, not waved through.
     fn revoke_x11_host(&mut self, fingerprint: String, cx: &mut Context<Self>) {
         crate::x11::revoke(&mut self.s, &fingerprint);
-        with_store(
-            cx,
-            move |svc| {
-                svc.store()
-                    .update_settings(|s| {
-                        crate::x11::revoke(s, &fingerprint);
-                    })
-                    .map(|_| ())
-            },
-            |_this, r, cx| {
-                if let Some(Err(e)) = r {
-                    cx.emit(AppRequest::Toast(
-                        ToastLevel::Error,
-                        format!(
-                            "Could not save settings: {}",
-                            crate::app::describe_store_error(&e)
-                        ),
-                    ));
-                }
-            },
-        );
+        // The root applies it to its own copy at once and writes the store (and says so when the
+        // write fails): the list that decides for the next connection is the root's.
+        cx.emit(AppRequest::RevokeX11Host(fingerprint));
         cx.notify();
     }
 
@@ -1992,7 +1974,16 @@ impl SettingsDialog {
         ];
         // Hosts allowed trusted X11 forwarding: each bound to the host key it was allowed for.
         let mut hosts = div().flex().flex_col().gap(px(4.0));
-        let recs = crate::x11::records(&self.s);
+        let key_holder = crate::app::services(cx);
+        let ephemeral;
+        let trust_key = match &key_holder {
+            Some(svc) => svc.trust_key(),
+            None => {
+                ephemeral = crate::binding_trust::TrustKey::ephemeral();
+                &ephemeral
+            }
+        };
+        let recs = crate::x11::records(&self.s, trust_key);
         if recs.is_empty() {
             hosts = hosts.child(message(
                 "None. NekoTerm asks before the first trusted X11 forward to each host.",
@@ -2000,7 +1991,7 @@ impl SettingsDialog {
             ));
         }
         for (i, r) in recs.iter().enumerate() {
-            let Some((fp, label)) = crate::x11::parse_record(r) else {
+            let Some((fp, label)) = crate::x11::parse_record(trust_key, r) else {
                 continue;
             };
             let fp = fp.to_string();
@@ -2034,7 +2025,7 @@ impl SettingsDialog {
             .flex()
             .flex_col()
             .child(section_title("Trusted X11 hosts", p))
-            .child(message("Hosts you allowed to forward X11 in trusted mode (full access to your X session). Each is tied to the host key it was allowed for. Revoking asks again at the next trusted connection.", p.text_dim))
+            .child(message("Hosts you allowed to forward X11 in trusted mode (full access to your X session). Each is tied to the host key it was allowed for. Revoking asks again at the next trusted connection; connections that are open now keep their mode until you reconnect.", p.text_dim))
             .child(hosts)
             .child(section_title("Saved passwords", p))
             .child(form_row("Storage", Some("Automatic prefers the system keychain and falls back to the vault".into()), segmented("secret-backend", p, segs), p))

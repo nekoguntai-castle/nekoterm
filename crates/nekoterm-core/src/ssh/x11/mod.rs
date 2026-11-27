@@ -397,6 +397,28 @@ fn hex(bytes: &[u8]) -> Zeroizing<String> {
 }
 
 impl Inner {
+    /// Count one more session as forwarding (the request is about to go out). `None`: the user
+    /// stopped forwarding while the checks before this ran (they await: the display, the local
+    /// X server, the restricted authorization), so this session goes on without it. The halt
+    /// flag is read under the same lock that counts, so a stop either comes first (nothing is
+    /// armed) or finds the session armed and closes what it opens. An authorization that the
+    /// checks made after the stop is dropped here: it would otherwise be held open for nothing.
+    fn arm(self: &Arc<Self>) -> Option<X11Grant> {
+        let mut c = lock(&self.core);
+        if c.halted {
+            drop(c);
+            *lock(&self.restricted) = None;
+            return None;
+        }
+        c.armed += 1;
+        self.emit(X11Event::Requested);
+        Some(X11Grant {
+            inner: self.clone(),
+            confirmed: false,
+            released: false,
+        })
+    }
+
     fn emit(&self, e: X11Event) {
         let _ = self.events.send(e);
     }
@@ -914,15 +936,8 @@ impl X11Forwarder {
         }
         // Armed before the request goes out: a server that opens a channel right after
         // answering must find forwarding on. The grant undoes it on every way out but success.
-        let mut grant = {
-            let mut c = lock(&i.core);
-            c.armed += 1;
-            i.emit(X11Event::Requested);
-            X11Grant {
-                inner: i.clone(),
-                confirmed: false,
-                released: false,
-            }
+        let Some(mut grant) = i.arm() else {
+            return Ok(None);
         };
         let sent = async {
             channel
@@ -972,8 +987,10 @@ impl X11Forwarder {
     pub(crate) fn incoming(&self, channel: Channel<Msg>) -> bool {
         let i = &self.inner;
         // The task set is locked before the state is judged and stays locked until the channel
-        // is in it, so `halt` (which sets the flag and then empties the set) either refuses this
-        // channel or finds it in the set.
+        // is in it. `halt` sets the flag first; every serving task watches the halt signal and
+        // closes its channel, and a task spawned after the signal sees it at once. A channel
+        // that arrives after the flag is refused here; one that arrived before it is already
+        // serving and gets the signal. None is left open either way.
         let mut set = lock(&i.conns);
         {
             let mut c = lock(&i.core);
@@ -1235,6 +1252,35 @@ mod tests {
         assert_eq!(*lock(&f.inner.timeout), None);
         o.forward_x11 = false;
         assert!(X11Forwarder::from_options(&o).expect("ok").is_none());
+    }
+
+    #[tokio::test]
+    async fn a_stop_during_the_checks_is_not_overtaken_by_arming() {
+        let f = forwarder();
+        let i = &f.inner;
+        // Not stopped: a session is armed, as before.
+        let grant = i.arm().expect("armed");
+        assert_eq!(lock(&i.core).armed, 1);
+        drop(grant);
+        assert_eq!(lock(&i.core).armed, 0);
+        // Stopped while the checks ran, and the checks then made an authorization: arming
+        // refuses, drops it, and nothing is counted.
+        f.halt();
+        let (a, _b) = tokio::io::duplex(64);
+        let (_rd, wr) = tokio::io::split(Box::new(a) as Box<dyn LocalIo>);
+        *lock(&i.restricted) = Some(Restricted {
+            generation: 1,
+            cookie: Zeroizing::new(vec![1; 16]),
+            _generator: wr,
+            monitor: tokio::spawn(async {}),
+        });
+        assert!(i.arm().is_none());
+        assert!(
+            lock(&i.restricted).is_none(),
+            "the authorization was dropped"
+        );
+        assert_eq!(lock(&i.core).armed, 0);
+        assert_eq!(f.status().state, X11State::Halted);
     }
 
     fn forwarder() -> Arc<X11Forwarder> {

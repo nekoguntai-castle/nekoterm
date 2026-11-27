@@ -272,6 +272,9 @@ pub enum AppRequest {
         new_tab: bool,
     },
     Toast(ToastLevel, String),
+    /// Settings: forget a host that was allowed trusted X11 forwarding (by host key fingerprint).
+    /// The root applies it to its own copy of the list at once and writes the store.
+    RevokeX11Host(String),
     /// Bookmarks, groups, themes or history changed: reload what shows them.
     BookmarksChanged,
     ThemesChanged,

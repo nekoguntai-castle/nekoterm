@@ -721,15 +721,21 @@ struct Remote {
     _session: ShellSession,
     port: u16,
     fake: Vec<u8>,
+    /// The shell ended, with this status (`None` while it runs).
+    ended: Arc<std::sync::Mutex<Option<ShellEnd>>>,
 }
 
 async fn remote_display(c: &SshConnection) -> Remote {
+    remote_display_then(c, "sleep 600").await
+}
+
+/// Like [`remote_display`], with `after` run once the display is ready (it ends the session).
+async fn remote_display_then(c: &SshConnection, after: &str) -> Remote {
     let mut o = c.shell_defaults();
     o.pty = false;
-    o.command = Some(
-        "echo D=$DISPLAY; for i in 1 2 3 4 5 6; do xauth list \"$DISPLAY\" 2>&1 | grep MIT && break; sleep 0.5; done; echo READY; sleep 600"
-            .into(),
-    );
+    o.command = Some(format!(
+        "echo D=$DISPLAY; for i in 1 2 3 4 5 6; do xauth list \"$DISPLAY\" 2>&1 | grep MIT && break; sleep 0.5; done; echo READY; {after}"
+    ));
     let (s, mut rx) = c.open_shell(&o).await.expect("shell");
     let mut out = String::new();
     while !out.contains("READY") {
@@ -739,7 +745,15 @@ async fn remote_display(c: &SshConnection) -> Remote {
         }
     }
     // Keep reading so the session never stalls on output.
-    tokio::spawn(async move { while rx.recv().await.is_some() {} });
+    let ended = Arc::new(std::sync::Mutex::new(None));
+    let e2 = ended.clone();
+    tokio::spawn(async move {
+        while let Some(ev) = rx.recv().await {
+            if let ShellEvent::End(end) = ev {
+                *e2.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(end);
+            }
+        }
+    });
     let d = field(&out, "D=");
     // localhost:10.0
     let n: u16 = d
@@ -756,6 +770,7 @@ async fn remote_display(c: &SshConnection) -> Remote {
         _session: s,
         port: 6000 + n,
         fake: unhex(cookie),
+        ended,
     }
 }
 
@@ -837,6 +852,43 @@ async fn ending_the_session_ends_forwarding() {
         ev.seen
     );
     assert_eq!(c.x11_status().unwrap().state, X11State::Ended);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_that_ends_with_a_failure_leaves_its_window_open_until_forwarding_is_halted() {
+    let fx = fx!();
+    let _serial = remote_lock().await;
+    let x = FakeX::start(Mode::Sink).await;
+    let auth = x.auth(&random16());
+    let (c, _ev) = fixture_conn(fx, &x.display(), &auth.path, true).await;
+    // The shell exits with status 1 a moment after the display is ready.
+    let r = remote_display_then(&c, "sleep 3; exit 1").await;
+    let _client = raw_client(&c, &r).await;
+    assert!(until(10, || x.conns.load(SeqCst) == 1).await);
+    assert!(until(10, || c.x11_status().unwrap().open_windows == 1).await);
+    assert!(
+        until(20, || r
+            .ended
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some())
+        .await,
+        "the shell did not end"
+    );
+    // The engine on its own keeps an open window after the session ends (its documented
+    // "ended, windows open" state). The app does not want that: it halts when the session ends.
+    assert_ne!(c.x11_status().unwrap().state, X11State::Halted);
+    c.x11_halt();
+    assert!(
+        until(10, || c.x11_status().unwrap().open_windows == 0).await,
+        "{:?}",
+        c.x11_status()
+    );
+    assert!(
+        until(10, || x.closed.load(SeqCst) == 1).await,
+        "the local X connection was left open after the halt"
+    );
+    assert_eq!(c.x11_status().unwrap().state, X11State::Halted);
 }
 
 #[tokio::test(flavor = "multi_thread")]
