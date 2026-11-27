@@ -150,6 +150,21 @@ mod tests {
     }
 
     #[test]
+    fn registry_lists_exactly_these_options() {
+        use nekoterm_store::settings_registry::{Kind, find};
+        let Kind::Choice(choices) = find(KEY).expect("registered").kind else {
+            panic!("not a choice")
+        };
+        let listed: Vec<(&str, &str)> = choices.iter().map(|c| (c.value, c.label)).collect();
+        let ours: Vec<(&str, &str)> = OPTIONS.iter().map(|(b, l)| (serialize(*b), *l)).collect();
+        assert_eq!(listed, ours);
+        assert_eq!(
+            find(KEY).unwrap().default.effective_json(),
+            serde_json::json!(serialize(Backdrop::None))
+        );
+    }
+
+    #[test]
     fn default_is_none() {
         assert_eq!(chosen(&AppSettings::default()), Backdrop::None);
         assert_eq!(effective(&AppSettings::default()), Backdrop::None);
