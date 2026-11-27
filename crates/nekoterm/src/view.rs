@@ -201,8 +201,29 @@ pub fn pick_font(available: &[String]) -> Font {
     f
 }
 
+/// Something the user typed into a terminal, in a form every other terminal can encode for itself
+/// (broadcast typing: each receiving pane applies its own cursor-key, keypad and bracketed-paste
+/// modes, never the sender's).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Typed {
+    /// A key the terminal turned into bytes (text, Enter, Ctrl+C, arrows, ...).
+    Key {
+        key: String,
+        key_char: Option<String>,
+        mods: Mods,
+    },
+    /// Text the user committed (IME, dead keys).
+    Text(String),
+}
+
 pub enum ViewEvent {
     TitleChanged,
+    /// The user typed this into the view and the view sent it on. Nothing acts on it unless
+    /// broadcast typing is on.
+    Typed(Typed),
+    /// The user asked to paste this text (Ctrl+Shift+V, Shift+Insert). The host answers with
+    /// [`TerminalView::paste_text`] for this view and, under broadcast typing, for the others.
+    PasteRequested(String),
     /// A message from NekoTerm itself about this session (log trouble, link state). It is shown
     /// in chrome by whoever hosts the view, never drawn into the grid, so output cannot forge it.
     Notice(String),
@@ -814,6 +835,12 @@ impl TerminalView {
         {
             return;
         }
+        self.send_text(text, cx);
+        cx.emit(ViewEvent::Typed(Typed::Text(text.to_string())));
+    }
+
+    /// Write typed text to the session (no keyboard-owner check: the caller decided).
+    fn send_text(&mut self, text: &str, cx: &mut Context<Self>) {
         if let Some(t) = &self.terminal {
             t.type_input(text.as_bytes());
         }
@@ -823,6 +850,69 @@ impl TerminalView {
         {
             cx.notify();
         }
+    }
+
+    /// Encode a key with THIS terminal's modes and send it. False when the key sends nothing.
+    fn send_key(
+        &mut self,
+        key: &str,
+        key_char: Option<&str>,
+        m: Mods,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let mode = self.mode();
+        let Some(t) = &self.terminal else {
+            return false;
+        };
+        let Some(bytes) = key_to_bytes(
+            key,
+            key_char,
+            m,
+            mode.contains(TermMode::APP_CURSOR),
+            mode.contains(TermMode::APP_KEYPAD),
+        ) else {
+            return false;
+        };
+        t.type_input(&bytes);
+        let mut term = t.term.lock();
+        if term.grid().display_offset() != 0 {
+            term.scroll_display(Scroll::Bottom);
+            cx.notify();
+        }
+        if term.selection.take().is_some() {
+            cx.notify();
+        }
+        true
+    }
+
+    /// Typing another pane received under broadcast. Encoded with this terminal's own modes; a
+    /// pane that ended or has no session ignores it. Never re-emitted (no echo between panes).
+    pub fn receive_typed(&mut self, typed: &Typed, cx: &mut Context<Self>) {
+        if self.ended.is_some() || self.terminal.is_none() {
+            return;
+        }
+        match typed {
+            Typed::Key {
+                key,
+                key_char,
+                mods,
+            } => {
+                self.send_key(key, key_char.as_deref(), *mods, cx);
+            }
+            Typed::Text(text) if !text.is_empty() => self.send_text(text, cx),
+            Typed::Text(_) => {}
+        }
+    }
+
+    /// Paste `text` into this session with this terminal's bracketed-paste mode.
+    pub fn paste_text(&mut self, text: &str, cx: &mut Context<Self>) {
+        if self.ended.is_some() {
+            return;
+        }
+        let Some(t) = &self.terminal else { return };
+        let bracketed = t.term.lock().mode().contains(TermMode::BRACKETED_PASTE);
+        t.type_input(&paste_bytes(text, bracketed));
+        self.scroll_to_bottom(cx);
     }
 
     fn on_key_down(&mut self, ev: &KeyDownEvent, _w: &mut Window, cx: &mut Context<Self>) {
@@ -868,24 +958,12 @@ impl TerminalView {
                 return;
             }
         }
-        let mode = self.mode();
-        let Some(t) = &self.terminal else { return };
-        if let Some(bytes) = key_to_bytes(
-            &ks.key,
-            ks.key_char.as_deref(),
-            m,
-            mode.contains(TermMode::APP_CURSOR),
-            mode.contains(TermMode::APP_KEYPAD),
-        ) {
-            t.type_input(&bytes);
-            let mut term = t.term.lock();
-            if term.grid().display_offset() != 0 {
-                term.scroll_display(Scroll::Bottom);
-                cx.notify();
-            }
-            if term.selection.take().is_some() {
-                cx.notify();
-            }
+        if self.send_key(&ks.key, ks.key_char.as_deref(), m, cx) {
+            cx.emit(ViewEvent::Typed(Typed::Key {
+                key: ks.key.clone(),
+                key_char: ks.key_char.clone(),
+                mods: m,
+            }));
             cx.stop_propagation();
         }
     }
@@ -899,13 +977,14 @@ impl TerminalView {
     }
 
     fn paste(&mut self, cx: &mut Context<Self>) {
-        let Some(t) = &self.terminal else { return };
+        if self.terminal.is_none() {
+            return;
+        }
         let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) else {
             return;
         };
-        let bracketed = t.term.lock().mode().contains(TermMode::BRACKETED_PASTE);
-        t.type_input(&paste_bytes(&text, bracketed));
-        self.scroll_to_bottom(cx);
+        // The host decides who receives it (this pane, or all panes of a broadcast).
+        cx.emit(ViewEvent::PasteRequested(text));
     }
 
     /// Send one mouse report to the application. Returns whether anything was sent.

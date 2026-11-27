@@ -18,7 +18,7 @@ use super::status::{StreamStatus, login_text, status_text};
 use crate::session::SessionEnd;
 use crate::theme::Theme;
 use crate::ui::palette::{self, Palette, hsla};
-use crate::view::{TermSettings, TerminalView, ViewEvent, estimate_grid_for};
+use crate::view::{TermSettings, TerminalView, Typed, ViewEvent, estimate_grid_for};
 use gpui::AppContext as _;
 use gpui::{
     AnyElement, App, Context, Entity, EventEmitter, FocusHandle, Focusable, InteractiveElement,
@@ -49,6 +49,10 @@ pub fn next_baud(now: u32, step: i32) -> Option<u32> {
 
 pub enum StreamEvent {
     TitleChanged,
+    /// The terminal inside sent what the user typed (broadcast typing may pass it on).
+    Typed(Typed),
+    /// The user asked to paste this text into the terminal inside.
+    PasteRequested(String),
     /// A clean end: close the pane (and its tab when it was the last).
     Close,
     /// The connection came up (last-used and history).
@@ -203,6 +207,19 @@ impl StreamView {
             Some(t) => t.read(cx).title.clone(),
             None => crate::ui::display::title_text(&self.plan.label, self.plan.kind.label()),
         }
+    }
+
+    /// Telnet login automation is still answering prompts (the pane is not at its terminal yet),
+    /// or the transport is not up: typed input would be refused or would collide with the answers.
+    pub fn at_terminal(&self) -> bool {
+        use nekoterm_core::telnet::LoginState;
+        self.ended.is_none()
+            && self.status.connected
+            && !self.status.link_down
+            && !matches!(
+                self.status.login,
+                Some(LoginState::Waiting | LoginState::WaitingForEcho | LoginState::Sending)
+            )
     }
 
     pub fn handles(&self, cx: &App) -> Vec<FocusHandle> {
@@ -425,6 +442,8 @@ impl StreamView {
         self._sub = Some(
             cx.subscribe_in(&view, window, |this, _v, ev, _window, cx| match ev {
                 ViewEvent::TitleChanged => cx.emit(StreamEvent::TitleChanged),
+                ViewEvent::Typed(t) => cx.emit(StreamEvent::Typed(t.clone())),
+                ViewEvent::PasteRequested(t) => cx.emit(StreamEvent::PasteRequested(t.clone())),
                 ViewEvent::Notice(n) => this.note(n.clone(), false, cx),
                 ViewEvent::Ended(end) => this.on_end(end.clone(), cx),
             }),
