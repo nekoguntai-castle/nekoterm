@@ -126,18 +126,23 @@ Each item is also listed as a `// UNTESTED on Windows:` note at the top of the f
 `x86_64-pc-windows-msvc` (`scripts/ci/cross-windows.sh`). The telnet engine is plain `std::net` and has no
 Windows-specific code.
 
-Run on the Windows ARM64 test machine: `cargo test -p nekoterm-core --all-features` passes (lib 233; session log 10 + 9;
+Run on the Windows ARM64 test machine: `cargo test -p nekoterm-core --all-features` passes (lib 233; session log 10 + 9 + 3 (held files);
 unified sessions 4; telnet 27, against loopback servers written in the tests: option negotiation, NAWS, IAC escaping,
 CR-NUL, binary mode, negotiation floods; the SSH test binaries pass with the container fixture skipped). The Docker
 telnet tests and the serial PTY tests are Unix-only and did not run; nothing has run against a real serial device.
 
-Log rotation with another program holding a log file open, measured (rotation at 300 bytes, keep 2): with a reader
-that opens with read/write sharing but **without** delete sharing, on `name.log` or `name.log.1`, rotation fails with
-"The process cannot access the file because it is being used by another process. (os error 32)", the logger stops
-for good and every later chunk is lost (17 of 18 in the test); the error shows only in the logger's statistics. With
-the holder on `name.log`, the shift has already moved `name.log.1` to `name.log.2` when the last rename fails, leaving
-no `name.log.1`. A reader that also allows delete sharing does not disturb rotation. Proposed changes to `log/mod.rs`
-are in `docs/TRACKER.md` (Follow-ups).
+Log rotation with another program holding a log file open (rotation at 300 bytes, keep 2). Measured before the fix: a
+reader that opens with read/write sharing but **without** delete sharing, on `name.log` or `name.log.1`, made rotation
+fail with "The process cannot access the file because it is being used by another process. (os error 32)"; the logger
+stopped for good and every later chunk was lost (17 of 18 in the test); with the holder on `name.log` the shift had
+already moved `name.log.1` to `name.log.2`, leaving no `name.log.1`. A reader that also allows delete sharing never
+disturbed rotation. Now (`log/rotate.rs`): a rename that fails with error 5, 32 or 33 (or access denied) is retried
+for up to 300 ms in total per rotation (error 5 only once, it can be a real denial); the shift is all-or-nothing (the oldest file is parked under `name.log.rotating` and every step is
+undone if one fails, so no gap in the numbering); if rotation still fails the logger keeps appending to the current
+file (it grows past the limit), records the error in `LogStats::error` and tries again after another 64 KiB or one
+second; a successful rotation clears the error. Tested with holders on `name.log` and on `name.log.1` in
+`tests/session_log_held.rs` (nothing lost, no gap, rotation resumes after release). Showing the error in the UI is
+still open (`docs/TRACKER.md`).
 
 What to expect, and check, on the real machine:
 
@@ -162,8 +167,9 @@ What to expect, and check, on the real machine:
 * **Log files.** The text/raw session log is created with the directory's inherited ACL; there is no 0600
   mode, no `O_NOFOLLOW`, and no hard-link count check (only "is a regular file" is checked). A log file that a
   different local user can already write to can be appended to by that user. Rotation renames `name.log` to
-  `name.log.1`, and **fails while another process holds a rotated file open** (an editor, a viewer, an indexer):
-  the logger then stops with an error rather than writing past its size limit.
+  `name.log.1`. While another process holds a log file open without delete sharing (an editor, a viewer, an indexer),
+  rotation is retried briefly, then skipped: the log keeps growing past its size limit, with the error in the stats,
+  until the file is released.
   Closing handles promptly and sharing modes (`FILE_SHARE_DELETE`) are the Windows engineer's to decide;
   `std::fs::File` opens with read/write/delete sharing, which is what rotation relies on.
 * **Port names.** `COM10` and above need the `\\.\COM10` form; `serialport` adds it. `SerialSession::port_name`
