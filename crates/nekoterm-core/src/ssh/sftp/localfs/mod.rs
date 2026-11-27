@@ -266,8 +266,17 @@ pub(crate) fn nanos_of(m: &std::fs::Metadata) -> Option<u32> {
 }
 
 /// Identity of an open file.
+#[cfg(not(windows))]
 pub(crate) fn file_id(f: &File) -> Option<(u64, u64)> {
     f.metadata().ok().and_then(|m| id_of(&m))
+}
+
+/// Identity of an open file (see `windows::handle_id`). The handle needs read-attributes access;
+/// the writers are opened with it. Std has no stable file index, so `id_of` of a `Metadata` stays
+/// `None`: only a handle (or a path, see `Dir::lstat`) has one.
+#[cfg(windows)]
+pub(crate) fn file_id(f: &File) -> Option<(u64, u64)> {
+    os::handle_id(f)
 }
 
 /// What `fstat` of an open file says, in our terms.
@@ -716,5 +725,89 @@ mod tests {
         // A probe of a case-sensitive directory says so, and leaves nothing behind.
         assert_eq!(dir.probe_case_insensitive(), Some(false));
         assert_eq!(std::fs::read_dir(t.path()).unwrap().count(), 0);
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+    use std::io::Write;
+
+    fn dir() -> (tempfile::TempDir, Dir) {
+        let t = tempfile::tempdir().unwrap();
+        let d = Dir::open_root(t.path()).unwrap();
+        (t, d)
+    }
+
+    /// A local file has an identity on Windows too (a resume continues only a file whose identity
+    /// was recorded): the same for two handles of one file, different for another file.
+    #[test]
+    fn open_file_has_a_stable_identity() {
+        let t = tempfile::tempdir().unwrap();
+        let (a, b) = (t.path().join("a"), t.path().join("b"));
+        std::fs::write(&a, b"x").unwrap();
+        std::fs::write(&b, b"x").unwrap();
+        let ia = file_id(&File::open(&a).unwrap());
+        assert!(ia.is_some());
+        assert_eq!(ia, file_id(&File::open(&a).unwrap()));
+        assert_ne!(ia, file_id(&File::open(&b).unwrap()));
+    }
+
+    /// The id of the writer handle (write access only, as the engine opens it) is the id `lstat`
+    /// reports, so that a listing and the ledger agree.
+    #[test]
+    fn writer_id_equals_lstat_id() {
+        let (_t, d) = dir();
+        let name = OsStr::new("w");
+        let mut f = d.create_new(name).unwrap();
+        f.write_all(b"abc").unwrap();
+        let from_create = file_id(&f);
+        assert!(from_create.is_some(), "no id from the creating handle");
+        let g = d.open_write(name).unwrap();
+        assert_eq!(file_id(&g), from_create);
+        assert_eq!(d.lstat(name).unwrap().unwrap().id, from_create);
+    }
+
+    /// Delete and create again at the same name: another file, another id (NTFS).
+    #[test]
+    fn recreated_file_has_another_id() {
+        let (t, d) = dir();
+        let name = OsStr::new("r");
+        drop(d.create_new(name).unwrap());
+        let first = d.lstat(name).unwrap().unwrap().id;
+        std::fs::remove_file(t.path().join("r")).unwrap();
+        drop(d.create_new(name).unwrap());
+        let second = d.lstat(name).unwrap().unwrap().id;
+        assert!(first.is_some() && second.is_some());
+        assert_ne!(first, second);
+    }
+
+    /// A planted hard link is not a plain file of ours.
+    #[test]
+    fn a_hard_link_is_refused() {
+        let (t, d) = dir();
+        let name = OsStr::new("h");
+        let f = d.create_new(name).unwrap();
+        assert!(is_plain_own_file(&f));
+        std::fs::hard_link(t.path().join("h"), t.path().join("h2")).unwrap();
+        assert!(!is_plain_own_file(&f));
+        assert!(!is_plain_own_file(&d.open_write(name).unwrap()));
+    }
+
+    /// A symbolic link at the name is neither followed nor given the identity of its target.
+    /// (Skipped where the process may not create symbolic links.)
+    #[test]
+    fn a_symlink_is_not_followed() {
+        let (t, d) = dir();
+        let target = t.path().join("target");
+        std::fs::write(&target, b"x").unwrap();
+        if std::os::windows::fs::symlink_file(&target, t.path().join("l")).is_err() {
+            eprintln!("skipped: symbolic links need a privilege this process lacks");
+            return;
+        }
+        let m = d.lstat(OsStr::new("l")).unwrap().unwrap();
+        assert_eq!(m.kind, Kind::Symlink);
+        assert_eq!(m.id, None);
+        assert!(d.open_write(OsStr::new("l")).is_err());
     }
 }

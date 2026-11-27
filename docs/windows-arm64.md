@@ -281,6 +281,20 @@ console tree and a console program that ignores the close event die on both; no 
 `OpenConsole.exe` is left; an aborted application leaves no shell and no console job; ProxyCommand's tree
 dies with its guard. `kill()` to `Closed` takes 5 to 11 ms, the same as before.
 
+Measured leak window (the `close_tests` flake): the tests used to close the tab as soon as the process existed. With a
+second `cargo build` running (and Bitdefender active) 2 of 15 runs failed, and none of 15 without load: `ping.exe`
+from `start /b` outlived the close. In the captured failure it was 12 ms old at the close, its parent (a console `cmd`)
+was gone, and it was still running 60 s later, so it is a leak and not a slow teardown. Ages at the close in 25 runs
+were 4 to 48 ms. The console host only ends clients that have registered with it; a program that is created under the
+console but registers after `ClosePseudoConsole` is never ended, and its parent being gone means no job or tree walk
+of ours can find it. This is the window described above, not a second bug: a user who closes a tab within about 50 ms
+of starting a program can leave that program running. It was not closed in the product: the only catch-all is a job
+holding every descendant, which kills the GUI programs that must survive. The tests now wait until the program is 1 s
+old (`settle` in `win_close_tests.rs`) instead of until it exists. After that: 0 failures in 60 runs of the close
+tests and 0 in 80 runs of the nested test under the same load, but 1 failure in an earlier series of 30 (the same
+test, programs older than 1 s, no diagnostics were on). That one is unexplained; if it is a second race it is about
+1 run in 170 under load.
+
 ## File permissions on Windows
 
 Unix creates `known_hosts` 0600 and its directory 0700. Windows has no mode bits, so
