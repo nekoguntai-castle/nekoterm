@@ -129,6 +129,9 @@ pub struct SettingInfo {
     pub page: Option<Page>,
     pub title: &'static str,
     pub description: &'static str,
+    /// Extra words the search matches besides the title and description ("transparent" finds
+    /// the window backdrop). Lower case.
+    pub keywords: &'static [&'static str],
 }
 
 impl SettingInfo {
@@ -201,6 +204,203 @@ pub fn find(key: &str) -> Option<&'static SettingInfo> {
 /// The settings stored in one row of the `settings` table (several for a grouped row).
 pub fn for_row(row: &str) -> impl Iterator<Item = &'static SettingInfo> + '_ {
     REGISTRY.iter().filter(move |s| s.row == row)
+}
+
+impl Page {
+    /// The name the settings window shows for the page.
+    pub fn label(self) -> &'static str {
+        match self {
+            Page::General => "General",
+            Page::Terminal => "Terminal",
+            Page::Logging => "Logging",
+            Page::Themes => "Themes",
+            Page::Keybindings => "Keybindings",
+            Page::Secrets => "Secrets",
+        }
+    }
+}
+
+fn settings_map(s: &AppSettings) -> serde_json::Map<String, Value> {
+    match serde_json::to_value(s) {
+        Ok(Value::Object(m)) => m,
+        _ => serde_json::Map::new(),
+    }
+}
+
+/// Two stored values are the same; numbers compare by value (`14` and `14.0` are equal).
+fn same_json(a: &Value, b: &Value) -> bool {
+    match (a.as_f64(), b.as_f64()) {
+        (Some(x), Some(y)) => x == y,
+        _ => a == b,
+    }
+}
+
+impl SettingInfo {
+    /// The stored value in `map` (a serialised `AppSettings`); `null` when nothing is stored.
+    fn stored_in(&self, map: &serde_json::Map<String, Value>) -> Value {
+        let row = map.get(self.row).unwrap_or(&Value::Null);
+        match self.field {
+            Some(f) => row.get(f).cloned().unwrap_or(Value::Null),
+            None => row.clone(),
+        }
+    }
+
+    /// The stored value, `null` when nothing is stored (an absent `ui.*` key, an unset option).
+    pub fn stored_value(&self, s: &AppSettings) -> Value {
+        self.stored_in(&settings_map(s))
+    }
+
+    /// Whether the settings window offers "Reset to default" and "Revert" for it: it has a
+    /// control, and it is not a value whose change has side effects the window handles itself
+    /// (the key bindings list has its own per-action reset; the secret storage choice warns that
+    /// saved passwords are not moved, so it is never changed silently).
+    pub fn is_resettable(&self) -> bool {
+        self.page.is_some() && self.kind != Kind::ChordMap && self.key != "secret_backend"
+    }
+
+    fn differs_in(&self, map: &serde_json::Map<String, Value>) -> bool {
+        let mut v = self.stored_in(map);
+        if v.is_null() {
+            v = self.default.effective_json();
+        }
+        !same_json(&v, &self.default.effective_json())
+    }
+
+    /// Whether the value differs from the default (an absent key counts as its effective default).
+    pub fn is_changed(&self, s: &AppSettings) -> bool {
+        self.differs_in(&settings_map(s))
+    }
+
+    /// Write `value` (`None` removes an extra key) into `s`. Returns false and leaves `s`
+    /// untouched when the result would not be valid settings.
+    fn write(&self, s: &mut AppSettings, value: Option<Value>) -> bool {
+        if is_extra_key(self.row) {
+            match value {
+                None | Some(Value::Null) => {
+                    s.extra.remove(self.row);
+                }
+                Some(v) => {
+                    s.extra.insert(self.row.to_string(), v);
+                }
+            }
+            return true;
+        }
+        let mut map = settings_map(s);
+        let v = value.unwrap_or(Value::Null);
+        match self.field {
+            Some(f) => match map.get_mut(self.row).and_then(Value::as_object_mut) {
+                Some(o) => {
+                    o.insert(f.to_string(), v);
+                }
+                None => return false,
+            },
+            None => {
+                map.insert(self.row.to_string(), v);
+            }
+        }
+        match serde_json::from_value::<AppSettings>(Value::Object(map)) {
+            Ok(n) => {
+                *s = n;
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    /// Put the default back. A key held in `extra` is removed (its default is absence); a typed
+    /// row gets the registry default.
+    pub fn reset(&self, s: &mut AppSettings) -> bool {
+        match self.default {
+            DefaultValue::Absent(_) => self.write(s, None),
+            d => self.write(s, Some(d.to_json())),
+        }
+    }
+
+    /// Copy this setting's stored value from `src` into `dst` (an absent value removes the key).
+    pub fn copy_from(&self, src: &AppSettings, dst: &mut AppSettings) -> bool {
+        let v = self.stored_value(src);
+        if v.is_null() && !matches!(self.default, DefaultValue::Absent(_) | DefaultValue::Unset) {
+            return false;
+        }
+        self.write(dst, Some(v))
+    }
+}
+
+/// The settings that differ between `before` and `now` and can be reverted. Empty when nothing
+/// changed, in which case a revert must write nothing.
+pub fn changed_between(before: &AppSettings, now: &AppSettings) -> Vec<&'static SettingInfo> {
+    let (a, b) = (settings_map(before), settings_map(now));
+    all()
+        .iter()
+        .filter(|i| i.is_resettable() && !same_json(&i.stored_in(&a), &i.stored_in(&b)))
+        .collect()
+}
+
+/// Restore the given settings from `before` into `target`. Returns how many were written.
+pub fn restore(
+    list: &[&'static SettingInfo],
+    before: &AppSettings,
+    target: &mut AppSettings,
+) -> usize {
+    list.iter().filter(|i| i.copy_from(before, target)).count()
+}
+
+fn score_text(hay: &str, token: &str, whole: u32, word: u32, any: u32) -> u32 {
+    let hay = hay.to_lowercase();
+    if hay == token {
+        whole
+    } else if hay
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|w| w.starts_with(token))
+    {
+        word
+    } else if hay.contains(token) {
+        any
+    } else {
+        0
+    }
+}
+
+/// How well one query word matches a setting: title beats keyword beats page name beats
+/// description. 0 = no match. Case-insensitive.
+fn token_score(i: &SettingInfo, token: &str) -> u32 {
+    let t = score_text(i.title, token, 100, 60, 40);
+    let k = i
+        .keywords
+        .iter()
+        .map(|k| score_text(k, token, 55, 45, 30))
+        .max()
+        .unwrap_or(0);
+    let p = i.page.map_or(0, |p| score_text(p.label(), token, 10, 8, 5));
+    let d = score_text(i.description, token, 0, 12, 10);
+    t.max(k).max(p).max(d)
+}
+
+/// Settings that have a control and match every word of `query` (in the title, keywords, page
+/// name or description), best match first; ties keep the registry order. Empty for a blank query.
+pub fn search(query: &str) -> Vec<&'static SettingInfo> {
+    let tokens: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
+    if tokens.is_empty() {
+        return Vec::new();
+    }
+    let mut hits: Vec<(u32, usize, &'static SettingInfo)> = Vec::new();
+    for (n, i) in all().iter().enumerate().filter(|(_, i)| i.page.is_some()) {
+        let mut total = 0;
+        let mut ok = true;
+        for t in &tokens {
+            let s = token_score(i, t);
+            if s == 0 {
+                ok = false;
+                break;
+            }
+            total += s;
+        }
+        if ok {
+            hits.push((total, n, i));
+        }
+    }
+    hits.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    hits.into_iter().map(|h| h.2).collect()
 }
 
 const GLOBAL: &[Scope] = &[Scope::Global];
@@ -303,6 +503,7 @@ const fn row(
         page,
         title,
         description,
+        keywords: &[],
     }
 }
 
@@ -329,6 +530,7 @@ const fn field(
         page: Some(Page::Logging),
         title,
         description,
+        keywords: &[],
     }
 }
 
@@ -343,6 +545,10 @@ impl SettingInfo {
     }
     const fn ui_range(mut self, min: f64, max: f64) -> Self {
         self.ui_range = Some((min, max));
+        self
+    }
+    const fn keywords(mut self, k: &'static [&'static str]) -> Self {
+        self.keywords = k;
         self
     }
     const fn connection(mut self) -> Self {
@@ -361,7 +567,8 @@ static REGISTRY: &[SettingInfo] = &[
         "Ask before closing a window with open sessions",
         "",
     )
-    .portable(),
+    .portable()
+    .keywords(&["quit", "exit", "warn", "confirmation", "close window"]),
     row(
         "history_enabled",
         Kind::Bool,
@@ -370,7 +577,8 @@ static REGISTRY: &[SettingInfo] = &[
         "Remember connections and quick-connect entries",
         "",
     )
-    .portable(),
+    .portable()
+    .keywords(&["recent", "remember", "privacy", "suggestions"]),
     row(
         "history_max_connections",
         Kind::Int {
@@ -382,7 +590,8 @@ static REGISTRY: &[SettingInfo] = &[
         "Connections kept",
         "",
     )
-    .portable(),
+    .portable()
+    .keywords(&["recent", "limit", "history"]),
     row(
         "history_max_quick_connect",
         Kind::Int {
@@ -394,7 +603,8 @@ static REGISTRY: &[SettingInfo] = &[
         "Quick-connect entries kept",
         "",
     )
-    .portable(),
+    .portable()
+    .keywords(&["recent", "limit", "history"]),
     // Terminal page
     row(
         "font_family",
@@ -402,10 +612,11 @@ static REGISTRY: &[SettingInfo] = &[
         DefaultValue::Text("monospace"),
         Some(Page::Terminal),
         "Font family",
-        "installed fonts; monospace-looking names first",
+        "Installed fonts are listed with monospace ones first",
     )
     .portable()
-    .connection(),
+    .connection()
+    .keywords(&["typeface", "monospace", "text"]),
     row(
         "font_size",
         Kind::Float {
@@ -419,25 +630,38 @@ static REGISTRY: &[SettingInfo] = &[
     )
     .ui_range(6.0, 72.0)
     .portable()
-    .connection(),
+    .connection()
+    .keywords(&["zoom", "text size", "bigger", "smaller"]),
     row(
         "theme_id",
         Kind::Text,
         DefaultValue::Text(DEFAULT_DARK_ID),
         Some(Page::Terminal),
         "Theme",
-        "previewed on the active terminal until you press Apply",
+        "A theme you pick is previewed on the active terminal until you press Apply",
     )
     .portable()
-    .connection(),
+    .connection()
+    .keywords(&["colors", "colours", "dark", "light", "palette", "scheme"]),
     row(
         "ui.window_backdrop",
         Kind::Choice(BACKDROPS),
         DefaultValue::Absent(&DefaultValue::Text("none")),
         Some(Page::Terminal),
+        // Implementation note: absent means None; the window accepts the same choices.
         "Window backdrop",
-        "a system material behind a slightly see-through terminal background; absent means None",
-    ),
+        "A system material (Mica or Acrylic) behind a slightly see-through terminal background; None keeps the window opaque",
+    )
+    .keywords(&[
+        "transparent",
+        "transparency",
+        "mica",
+        "acrylic",
+        "blur",
+        "see-through",
+        "translucent",
+        "opacity",
+    ]),
     row(
         "cursor_style",
         Kind::Choice(CURSOR_STYLES),
@@ -446,7 +670,8 @@ static REGISTRY: &[SettingInfo] = &[
         "Cursor",
         "",
     )
-    .portable(),
+    .portable()
+    .keywords(&["block", "beam", "underline", "caret"]),
     row(
         "cursor_blink",
         Kind::Bool,
@@ -455,7 +680,8 @@ static REGISTRY: &[SettingInfo] = &[
         "Blinking cursor",
         "",
     )
-    .portable(),
+    .portable()
+    .keywords(&["blink", "flash", "caret"]),
     row(
         "scrollback_lines",
         Kind::Int {
@@ -465,10 +691,11 @@ static REGISTRY: &[SettingInfo] = &[
         DefaultValue::Int(10_000),
         Some(Page::Terminal),
         "Scrollback lines",
-        "the window accepts 0 to 1,000,000",
+        "How many lines you can scroll back through, 0 to 1,000,000",
     )
     .ui_range(0.0, 1_000_000.0)
-    .portable(),
+    .portable()
+    .keywords(&["history", "buffer", "scroll"]),
     row(
         "copy_on_select",
         Kind::Bool,
@@ -477,23 +704,26 @@ static REGISTRY: &[SettingInfo] = &[
         "Copy selection to the clipboard automatically",
         "",
     )
-    .portable(),
+    .portable()
+    .keywords(&["clipboard", "copy", "selection", "paste"]),
     row(
         "default_shell",
         Kind::Text,
         DefaultValue::Unset,
         Some(Page::Terminal),
         "Shell",
-        "empty uses the system default; this machine only",
-    ),
+        "Leave empty to use the system default. Applies to this computer only",
+    )
+    .keywords(&["bash", "zsh", "powershell", "pwsh", "cmd", "program"]),
     row(
         "default_shell_args",
         Kind::TextList,
         DefaultValue::EmptyList,
         Some(Page::Terminal),
         "Shell arguments",
-        "this machine only",
-    ),
+        "Applies to this computer only",
+    )
+    .keywords(&["arguments", "flags", "login", "options"]),
     // Logging page: one stored row, `session_log`, holding these fields
     field(
         "session_log",
@@ -503,7 +733,8 @@ static REGISTRY: &[SettingInfo] = &[
         DefaultValue::Text("off"),
         "New sessions",
         "A bookmark can override this",
-    ),
+    )
+    .keywords(&["log", "record", "transcript", "text", "raw"]),
     field(
         "session_log",
         "session_log.timestamps",
@@ -512,7 +743,8 @@ static REGISTRY: &[SettingInfo] = &[
         DefaultValue::Bool(false),
         "Time stamps",
         "Text logs: start each line with the time it arrived (UTC)",
-    ),
+    )
+    .keywords(&["log", "time", "clock", "date"]),
     field(
         "session_log",
         "session_log.directory",
@@ -520,8 +752,9 @@ static REGISTRY: &[SettingInfo] = &[
         Kind::Text,
         DefaultValue::Text(""),
         "Folder",
-        "empty uses the default NekoTerm folder",
-    ),
+        "Leave empty to use NekoTerm's own logs folder",
+    )
+    .keywords(&["log", "folder", "path", "where"]),
     field(
         "session_log",
         "session_log.pattern",
@@ -529,8 +762,9 @@ static REGISTRY: &[SettingInfo] = &[
         Kind::Text,
         DefaultValue::Text(DEFAULT_LOG_PATTERN),
         "File name",
-        "{date} {time} {host} {title} {kind}",
-    ),
+        "Use {date}, {time}, {host}, {title} and {kind} in the name",
+    )
+    .keywords(&["log", "file name", "template"]),
     field(
         "session_log",
         "session_log.rotate_mib",
@@ -541,8 +775,9 @@ static REGISTRY: &[SettingInfo] = &[
         },
         DefaultValue::Int(10),
         "Rotate at (MiB)",
-        "0 = never",
-    ),
+        "0 means never",
+    )
+    .keywords(&["log", "size", "limit", "rotation"]),
     field(
         "session_log",
         "session_log.keep",
@@ -551,7 +786,8 @@ static REGISTRY: &[SettingInfo] = &[
         DefaultValue::Int(5),
         "Rotated files kept",
         "At least 1 while rotation is on",
-    ),
+    )
+    .keywords(&["log", "rotation", "old files", "backups"]),
     field(
         "session_log",
         "session_log.log_input",
@@ -561,7 +797,8 @@ static REGISTRY: &[SettingInfo] = &[
         "Log what I type",
         "Also write my keystrokes to the log",
     )
-    .secret(),
+    .secret()
+    .keywords(&["log", "keystrokes", "typing", "password"]),
     // Keybindings page
     row(
         "keybindings",
@@ -569,9 +806,10 @@ static REGISTRY: &[SettingInfo] = &[
         DefaultValue::EmptyMap,
         Some(Page::Keybindings),
         "Keybindings",
-        "action name to key chord; only changes from the built-in keys are stored",
+        "Your changes to the built-in keyboard shortcuts",
     )
-    .portable(),
+    .portable()
+    .keywords(&["shortcuts", "keys", "hotkeys", "chords", "bindings"]),
     // Secrets page
     row(
         "secret_backend",
@@ -579,9 +817,17 @@ static REGISTRY: &[SettingInfo] = &[
         DefaultValue::Text("auto"),
         Some(Page::Secrets),
         "Storage",
-        "Automatic prefers the system keychain and falls back to the vault",
+        "Automatic prefers the system keychain and falls back to the built-in vault",
     )
-    .secret(),
+    .secret()
+    .keywords(&[
+        "password",
+        "passwords",
+        "keychain",
+        "vault",
+        "credentials",
+        "storage",
+    ]),
     row(
         "auto_lock_minutes",
         Kind::Int {
@@ -591,10 +837,11 @@ static REGISTRY: &[SettingInfo] = &[
         DefaultValue::Int(DEFAULT_AUTO_LOCK_MINUTES as i64),
         Some(Page::Secrets),
         "Auto-lock the vault after",
-        "minutes idle; 0 = never",
+        "Minutes idle before the vault locks; 0 means never",
     )
     .ui_range(0.0, 1440.0)
-    .secret(),
+    .secret()
+    .keywords(&["lock", "idle", "timeout", "password", "vault"]),
     // No control: decisions and window state
     row(
         "secret_backend_resolved",
@@ -602,7 +849,7 @@ static REGISTRY: &[SettingInfo] = &[
         DefaultValue::Unset,
         None,
         "Resolved secret storage",
-        "the backend Automatic settled on, decided once per machine",
+        "The storage Automatic chose on this computer",
     )
     .secret(),
     row(
@@ -614,7 +861,7 @@ static REGISTRY: &[SettingInfo] = &[
         DefaultValue::Absent(&DefaultValue::Float(260.0)),
         None,
         "Sidebar width",
-        "window state; the view clamps it. Absent means 260",
+        "Width of the bookmark sidebar",
     ),
     row(
         "ui.sidebar_visible",
@@ -622,7 +869,7 @@ static REGISTRY: &[SettingInfo] = &[
         DefaultValue::Absent(&DefaultValue::Bool(true)),
         None,
         "Sidebar visible",
-        "window state. Absent means visible",
+        "Whether the bookmark sidebar is shown",
     ),
     row(
         "ui.expanded_groups",
@@ -630,7 +877,7 @@ static REGISTRY: &[SettingInfo] = &[
         DefaultValue::Absent(&DefaultValue::EmptyList),
         None,
         "Expanded sidebar groups",
-        "window state: keys of the groups shown open",
+        "Which bookmark groups are open in the sidebar",
     ),
     row(
         "ui.confirmed_bindings",
@@ -638,7 +885,7 @@ static REGISTRY: &[SettingInfo] = &[
         DefaultValue::Absent(&DefaultValue::EmptyList),
         None,
         "Confirmed keyboard shortcuts",
-        "keyed records of imported shortcuts the user allowed to open a bookmark",
+        "Imported keyboard shortcuts you allowed to open a bookmark",
     )
     .secret(),
 ];
@@ -1015,5 +1262,185 @@ mod tests {
         assert!(!c("font_size", Value::Null));
         assert!(c("keybindings", json!({"new_tab": "ctrl-t"})));
         assert!(!c("keybindings", json!({"new_tab": 1})));
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::field_reassign_with_default)]
+mod search_reset_tests {
+    use super::*;
+
+    fn keys(q: &str) -> Vec<&'static str> {
+        search(q).iter().map(|i| i.key).collect()
+    }
+
+    fn info(key: &str) -> &'static SettingInfo {
+        find(key).expect("registered")
+    }
+
+    #[test]
+    fn search_matches_title_keyword_and_description_case_insensitively() {
+        assert_eq!(keys("Font size")[0], "font_size");
+        assert_eq!(keys("FONT SIZE")[0], "font_size");
+        assert_eq!(keys("transparent")[0], "ui.window_backdrop");
+        assert_eq!(keys("TRANSPARENT")[0], "ui.window_backdrop");
+        assert!(keys("rotation").contains(&"session_log.keep"));
+        assert!(keys("font zzzz").is_empty());
+        assert!(keys("   ").is_empty());
+        assert!(keys("nonexistentthing").is_empty());
+    }
+
+    #[test]
+    fn search_ranks_title_above_keyword_above_description() {
+        // Keyword-only hits keep the registry order.
+        assert_eq!(keys("caret"), vec!["cursor_style", "cursor_blink"]);
+        // A title word beats a keyword or description hit.
+        assert_eq!(keys("shell")[0], "default_shell");
+        assert_eq!(keys("backdrop")[0], "ui.window_backdrop");
+        // Every word has to match.
+        assert_eq!(keys("log kept"), vec!["session_log.keep"]);
+        // "vault" is a title word of the auto-lock row and only a keyword of the storage row,
+        // which comes first in the registry: the title match wins.
+        let k = keys("vault");
+        assert_eq!(k, vec!["auto_lock_minutes", "secret_backend"]);
+    }
+
+    #[test]
+    fn search_skips_settings_without_a_control() {
+        assert!(search("sidebar").is_empty());
+        assert!(!keys("resolved").contains(&"secret_backend_resolved"));
+    }
+
+    #[test]
+    fn default_detection_for_each_kind() {
+        let mut s = AppSettings::default();
+        for i in all().iter().filter(|i| i.page.is_some()) {
+            assert!(!i.is_changed(&s), "{} changed on defaults", i.key);
+        }
+        s.cursor_blink = true;
+        assert!(info("cursor_blink").is_changed(&s), "bool");
+        s.scrollback_lines = 5;
+        assert!(info("scrollback_lines").is_changed(&s), "int");
+        s.font_size = 14.0;
+        assert!(!info("font_size").is_changed(&s), "float equal to default");
+        s.font_size = 15.5;
+        assert!(info("font_size").is_changed(&s), "float");
+        s.default_shell = Some("x".into());
+        assert!(info("default_shell").is_changed(&s), "text");
+        s.default_shell = None;
+        assert!(!info("default_shell").is_changed(&s), "unset option");
+        s.cursor_style = crate::settings::CursorStyle::Beam;
+        assert!(info("cursor_style").is_changed(&s), "choice");
+        s.default_shell_args = vec!["-l".into()];
+        assert!(info("default_shell_args").is_changed(&s), "list");
+        s.keybindings.insert("a".into(), "b".into());
+        assert!(info("keybindings").is_changed(&s), "chord map");
+        s.session_log.keep = 9;
+        assert!(info("session_log.keep").is_changed(&s), "grouped field");
+        assert!(!info("session_log.rotate_mib").is_changed(&s));
+        // An extra: absent is the default, and so is a stored value equal to the effective one.
+        let mut e = AppSettings::default();
+        let b = info("ui.window_backdrop");
+        assert!(!b.is_changed(&e));
+        e.extra.insert("ui.window_backdrop".into(), json!("none"));
+        assert!(!b.is_changed(&e));
+        e.extra.insert("ui.window_backdrop".into(), json!("mica"));
+        assert!(b.is_changed(&e));
+    }
+
+    #[test]
+    fn reset_of_a_typed_field_and_a_grouped_field() {
+        let mut s = AppSettings::default();
+        s.scrollback_lines = 5;
+        s.default_shell = Some("zsh".into());
+        s.session_log.keep = 9;
+        s.session_log.log_input = true;
+        assert!(info("scrollback_lines").reset(&mut s));
+        assert_eq!(s.scrollback_lines, 10_000);
+        assert!(info("default_shell").reset(&mut s));
+        assert_eq!(s.default_shell, None);
+        assert!(info("session_log.keep").reset(&mut s));
+        assert_eq!(s.session_log.keep, 5);
+        assert!(s.session_log.log_input, "a sibling field is untouched");
+    }
+
+    #[test]
+    fn reset_of_an_extra_removes_the_key() {
+        let mut s = AppSettings::default();
+        s.extra
+            .insert("ui.window_backdrop".into(), json!("acrylic"));
+        s.extra.insert("ui.sidebar_width".into(), json!(300.0));
+        assert!(info("ui.window_backdrop").reset(&mut s));
+        assert!(!s.extra.contains_key("ui.window_backdrop"));
+        assert!(s.extra.contains_key("ui.sidebar_width"), "other keys stay");
+    }
+
+    #[test]
+    fn some_settings_are_not_resettable() {
+        assert!(!info("keybindings").is_resettable());
+        assert!(!info("secret_backend").is_resettable());
+        assert!(!info("ui.sidebar_width").is_resettable());
+        assert!(info("font_size").is_resettable());
+    }
+
+    #[test]
+    fn revert_restores_the_exact_prior_values() {
+        let mut before = AppSettings::default();
+        before.font_size = 12.0;
+        before.default_shell = Some("fish".into());
+        before
+            .extra
+            .insert("ui.window_backdrop".into(), json!("mica"));
+        before.keybindings.insert("new_tab".into(), "alt-1".into());
+        let mut now = before.clone();
+        now.font_size = 20.0;
+        now.default_shell = None;
+        now.session_log.keep = 2;
+        now.extra.remove("ui.window_backdrop");
+        now.extra.insert("ui.sidebar_width".into(), json!(400.0));
+        now.keybindings.insert("close_tab".into(), "alt-2".into());
+        let plan = changed_between(&before, &now);
+        let mut names: Vec<_> = plan.iter().map(|i| i.key).collect();
+        names.sort();
+        assert_eq!(
+            names,
+            vec![
+                "default_shell",
+                "font_size",
+                "session_log.keep",
+                "ui.window_backdrop"
+            ]
+        );
+        let mut target = now.clone();
+        assert_eq!(restore(&plan, &before, &mut target), 4);
+        assert_eq!(target.font_size, 12.0);
+        assert_eq!(target.default_shell.as_deref(), Some("fish"));
+        assert_eq!(target.session_log.keep, before.session_log.keep);
+        assert_eq!(target.extra["ui.window_backdrop"], json!("mica"));
+        assert_eq!(
+            target.extra["ui.sidebar_width"],
+            json!(400.0),
+            "no control: left alone"
+        );
+        assert!(
+            target.keybindings.contains_key("close_tab"),
+            "bindings: left alone"
+        );
+    }
+
+    #[test]
+    fn revert_removes_an_extra_that_was_absent_and_writes_nothing_when_unchanged() {
+        let before = AppSettings::default();
+        let mut now = before.clone();
+        assert!(changed_between(&before, &now).is_empty());
+        let mut t = now.clone();
+        assert_eq!(restore(&changed_between(&before, &now), &before, &mut t), 0);
+        assert_eq!(t, now);
+        now.extra.insert("ui.window_backdrop".into(), json!("mica"));
+        let plan = changed_between(&before, &now);
+        assert_eq!(plan.len(), 1);
+        restore(&plan, &before, &mut now);
+        assert!(now.extra.is_empty());
+        assert_eq!(now, before);
     }
 }
