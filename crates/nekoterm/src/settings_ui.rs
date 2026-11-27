@@ -1503,7 +1503,7 @@ impl SettingsDialog {
             )))
             .child(self.setting_row("ui.window_backdrop", form_row(
                 "Window backdrop",
-                Some("a system material behind a slightly see-through terminal background; default None".into()),
+                Some("A system material (Mica or Acrylic) behind a slightly see-through terminal background; None keeps the window opaque".into()),
                 bd_col,
                 p,
             ), p, cx))

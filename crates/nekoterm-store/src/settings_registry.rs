@@ -612,7 +612,7 @@ static REGISTRY: &[SettingInfo] = &[
         DefaultValue::Text("monospace"),
         Some(Page::Terminal),
         "Font family",
-        "installed fonts; monospace-looking names first",
+        "Installed fonts are listed with monospace ones first",
     )
     .portable()
     .connection()
@@ -638,7 +638,7 @@ static REGISTRY: &[SettingInfo] = &[
         DefaultValue::Text(DEFAULT_DARK_ID),
         Some(Page::Terminal),
         "Theme",
-        "previewed on the active terminal until you press Apply",
+        "A theme you pick is previewed on the active terminal until you press Apply",
     )
     .portable()
     .connection()
@@ -648,8 +648,9 @@ static REGISTRY: &[SettingInfo] = &[
         Kind::Choice(BACKDROPS),
         DefaultValue::Absent(&DefaultValue::Text("none")),
         Some(Page::Terminal),
+        // Implementation note: absent means None; the window accepts the same choices.
         "Window backdrop",
-        "a system material behind a slightly see-through terminal background; absent means None",
+        "A system material (Mica or Acrylic) behind a slightly see-through terminal background; None keeps the window opaque",
     )
     .keywords(&[
         "transparent",
@@ -690,7 +691,7 @@ static REGISTRY: &[SettingInfo] = &[
         DefaultValue::Int(10_000),
         Some(Page::Terminal),
         "Scrollback lines",
-        "the window accepts 0 to 1,000,000",
+        "How many lines you can scroll back through, 0 to 1,000,000",
     )
     .ui_range(0.0, 1_000_000.0)
     .portable()
@@ -711,7 +712,7 @@ static REGISTRY: &[SettingInfo] = &[
         DefaultValue::Unset,
         Some(Page::Terminal),
         "Shell",
-        "empty uses the system default; this machine only",
+        "Leave empty to use the system default. Applies to this computer only",
     )
     .keywords(&["bash", "zsh", "powershell", "pwsh", "cmd", "program"]),
     row(
@@ -720,7 +721,7 @@ static REGISTRY: &[SettingInfo] = &[
         DefaultValue::EmptyList,
         Some(Page::Terminal),
         "Shell arguments",
-        "this machine only",
+        "Applies to this computer only",
     )
     .keywords(&["arguments", "flags", "login", "options"]),
     // Logging page: one stored row, `session_log`, holding these fields
@@ -751,7 +752,7 @@ static REGISTRY: &[SettingInfo] = &[
         Kind::Text,
         DefaultValue::Text(""),
         "Folder",
-        "empty uses the default NekoTerm folder",
+        "Leave empty to use NekoTerm's own logs folder",
     )
     .keywords(&["log", "folder", "path", "where"]),
     field(
@@ -761,7 +762,7 @@ static REGISTRY: &[SettingInfo] = &[
         Kind::Text,
         DefaultValue::Text(DEFAULT_LOG_PATTERN),
         "File name",
-        "{date} {time} {host} {title} {kind}",
+        "Use {date}, {time}, {host}, {title} and {kind} in the name",
     )
     .keywords(&["log", "file name", "template"]),
     field(
@@ -774,7 +775,7 @@ static REGISTRY: &[SettingInfo] = &[
         },
         DefaultValue::Int(10),
         "Rotate at (MiB)",
-        "0 = never",
+        "0 means never",
     )
     .keywords(&["log", "size", "limit", "rotation"]),
     field(
@@ -805,7 +806,7 @@ static REGISTRY: &[SettingInfo] = &[
         DefaultValue::EmptyMap,
         Some(Page::Keybindings),
         "Keybindings",
-        "action name to key chord; only changes from the built-in keys are stored",
+        "Your changes to the built-in keyboard shortcuts",
     )
     .portable()
     .keywords(&["shortcuts", "keys", "hotkeys", "chords", "bindings"]),
@@ -816,7 +817,7 @@ static REGISTRY: &[SettingInfo] = &[
         DefaultValue::Text("auto"),
         Some(Page::Secrets),
         "Storage",
-        "Automatic prefers the system keychain and falls back to the vault",
+        "Automatic prefers the system keychain and falls back to the built-in vault",
     )
     .secret()
     .keywords(&[
@@ -836,7 +837,7 @@ static REGISTRY: &[SettingInfo] = &[
         DefaultValue::Int(DEFAULT_AUTO_LOCK_MINUTES as i64),
         Some(Page::Secrets),
         "Auto-lock the vault after",
-        "minutes idle; 0 = never",
+        "Minutes idle before the vault locks; 0 means never",
     )
     .ui_range(0.0, 1440.0)
     .secret()
@@ -848,7 +849,7 @@ static REGISTRY: &[SettingInfo] = &[
         DefaultValue::Unset,
         None,
         "Resolved secret storage",
-        "the backend Automatic settled on, decided once per machine",
+        "The storage Automatic chose on this computer",
     )
     .secret(),
     row(
@@ -860,7 +861,7 @@ static REGISTRY: &[SettingInfo] = &[
         DefaultValue::Absent(&DefaultValue::Float(260.0)),
         None,
         "Sidebar width",
-        "window state; the view clamps it. Absent means 260",
+        "Width of the bookmark sidebar",
     ),
     row(
         "ui.sidebar_visible",
@@ -868,7 +869,7 @@ static REGISTRY: &[SettingInfo] = &[
         DefaultValue::Absent(&DefaultValue::Bool(true)),
         None,
         "Sidebar visible",
-        "window state. Absent means visible",
+        "Whether the bookmark sidebar is shown",
     ),
     row(
         "ui.expanded_groups",
@@ -876,7 +877,7 @@ static REGISTRY: &[SettingInfo] = &[
         DefaultValue::Absent(&DefaultValue::EmptyList),
         None,
         "Expanded sidebar groups",
-        "window state: keys of the groups shown open",
+        "Which bookmark groups are open in the sidebar",
     ),
     row(
         "ui.confirmed_bindings",
@@ -884,7 +885,7 @@ static REGISTRY: &[SettingInfo] = &[
         DefaultValue::Absent(&DefaultValue::EmptyList),
         None,
         "Confirmed keyboard shortcuts",
-        "keyed records of imported shortcuts the user allowed to open a bookmark",
+        "Imported keyboard shortcuts you allowed to open a bookmark",
     )
     .secret(),
 ];
