@@ -1,0 +1,7 @@
+# SHA-256 of the Windows sysroot (MSVC CRT + Windows SDK repackaging) that cargo-xwin downloads,
+# as computed by scripts/ci/verify-xwin-sysroot.sh: a hash over the sorted "sha256sum" listing of
+# every regular file in $XWIN_CACHE_DIR/windows-msvc-sysroot/windows-msvc-sysroot.
+#
+# Bootstrap / update: with the line below absent or stale, the cross-windows CI job fails right
+# after the download and prints the computed value. Review it, put it below as the only
+# non-comment line, commit. The CI cache is keyed on this file.

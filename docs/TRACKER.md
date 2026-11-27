@@ -23,7 +23,7 @@ Last full update: 2026-11-26, by the Linux coordinating session.
 | App shell | sidebar, connection editor, quick connect, settings, themes with preview, key bindings, saved passwords (lock, auto-lock, reveal), import and export; `ssh_config` per-host blocks for bookmarks; Quit (Ctrl+Shift+Q); one instance per profile; each saved secret carries a keyed digest of its destination and value |
 | Telnet, serial, session logging | engines only (`nekoterm-core`: `telnet/`, `serial/`, `log/`), behind one session interface (`stream/`); no screens yet |
 | Windows groundwork | compiles for `aarch64-pc-windows-msvc` and `x86_64-pc-windows-msvc`; on-device verification in progress by the Windows session |
-| CI | format check (rustfmt defaults, a gate), lint, tests, selftest, container tests for SSH and telnet; `cross-windows` job is manual-only (it downloads a third-party repackaging of Microsoft's SDK, unpinned) |
+| CI | format check (rustfmt defaults, a gate), lint, tests, selftest, container tests for SSH and telnet; `cross-windows` job (Windows ARM64 and x64 compile and clippy from Linux) runs on every pull request and push; its Microsoft SDK sysroot is verified against a recorded checksum |
 
 Rules the code enforces, each written at the top of the file named:
 - Focus: one derived keyboard owner, one function moves focus (`crates/nekoterm/src/ui/focus.rs`).
@@ -90,7 +90,7 @@ Web and mobile are a separate future project.
 - Windows: core and app keep two NTSTATUS name tables with different wording (`nekoterm-core` `stream/session.rs`, `crates/nekoterm/src/session.rs`); one shared table in core.
 - Selftest timing (`crates/nekoterm/src/selftest.rs`): keystroke latency is measured by polling with gpui's 1 ms timer, which on Windows fires far less often, so Windows reports about 15 ms too much per step (real keystroke to paint start 19 ms, reported 34 ms). Record timestamps where the events happen (write, last parse, paint) instead. Details in `docs/windows-arm64.md` ("Keystroke latency and first frame").
 - First frame (`crates/nekoterm`): starting the PTY spawn and shell discovery on a thread before `Application::run`, like the store prefetch, would save about 80 ms on Windows (first frame 444-455 ms after `main`, of which gpui/D3D11 init is about 310 ms).
-- The `cross-windows` CI job: owner decision pending (enable as is, pin the SDK download to a release and checksum, or keep manual now that a Windows machine builds natively).
+- The `cross-windows` CI job is enabled and pinned (owner decision): cargo-xwin 0.24.1, sysroot content checked against `scripts/ci/xwin-sysroot.sha256`. Open until merged: the first CI run prints the checksum (the file has no value yet); commit it. To move to a newer sysroot, replace the value deliberately (see the file header).
 
 ## Never verified anywhere
 
