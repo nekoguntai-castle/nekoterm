@@ -249,19 +249,19 @@ impl SettingsDialog {
             .flex()
             .flex_col()
             .child(section_title("Session logs", p))
-            .child(form_row("New sessions", Some("A bookmark can override this. \"Start / stop logging this tab\" in the command palette logs one tab.".into()), segmented("log-mode", p, modes), p))
+            .child(self.setting_row("session_log.mode", form_row("New sessions", Some("A bookmark can override this. \"Start / stop logging this tab\" in the command palette logs one tab.".into()), segmented("log-mode", p, modes), p), p, cx))
             .child(div().text_size(px(11.0)).text_color(hsla(p.text_dim)).child("Text: what the terminal showed, without escape sequences. Raw: the bytes as received."))
             .child(div().text_size(px(11.0)).text_color(hsla(p.text_dim)).child("A change applies to sessions started after it: tabs that are open keep what they started with, and a reconnect or a restarted shell counts as a new session. \"Stop logging this tab\" is remembered for that tab."))
-            .child(form_row("Time stamps", Some("Text logs.".into()), checkbox("log-ts", "Start each line with the time it arrived (UTC)", ts, true, p, cx.listener(move |this, _e, _w, cx| this.queue("session_log.timestamps", move |s| s.session_log.timestamps = !ts, cx))), p))
+            .child(self.setting_row("session_log.timestamps", form_row("Time stamps", Some("Text logs.".into()), checkbox("log-ts", "Start each line with the time it arrived (UTC)", ts, true, p, cx.listener(move |this, _e, _w, cx| this.queue("session_log.timestamps", move |s| s.session_log.timestamps = !ts, cx))), p), p, cx))
             .child(section_title("Files", p))
-            .child(form_row("Folder", None, dir_col, p))
-            .child(form_row("File name", Some("{date} {time} {host} {title} {kind}".into()), pat_col, p))
-            .child(form_row("Rotate at (MiB)", Some("0 = never".into()), self.log_ui.rotate.clone(), p))
-            .child(form_row("Rotated files kept", Some("At least 1".into()), self.log_ui.keep.clone(), p))
+            .child(self.setting_row("session_log.directory", form_row("Folder", None, dir_col, p), p, cx))
+            .child(self.setting_row("session_log.pattern", form_row("File name", Some("{date} {time} {host} {title} {kind}".into()), pat_col, p), p, cx))
+            .child(self.setting_row("session_log.rotate_mib", form_row("Rotate at (MiB)", Some("0 = never".into()), self.log_ui.rotate.clone(), p), p, cx))
+            .child(self.setting_row("session_log.keep", form_row("Rotated files kept", Some("At least 1".into()), self.log_ui.keep.clone(), p), p, cx))
             .child(div().text_size(px(11.0)).text_color(hsla(p.text_dim)).child("Every session writes its own file. When the name is already taken (two tabs to the same host, or an earlier log), a short unique part is added: name-3fa09c.log. Rotation is per session: a full file becomes name.log.1, the older ones shift up."))
             .child(div().flex().py(px(4.0)).child(button("log-open", "Open the log folder", ButtonKind::Secondary, true, p, cx.listener(|this, _e, _w, cx| this.open_log_dir(cx)))))
             .child(section_title("Typed input", p))
-            .child(form_row("Log what I type", None, checkbox("log-input", "Also write my keystrokes to the log", inp, true, p, cx.listener(move |this, _e, _w, cx| this.queue("session_log.log_input", move |s| s.session_log.log_input = !inp, cx))), p));
+            .child(self.setting_row("session_log.log_input", form_row("Log what I type", None, checkbox("log-input", "Also write my keystrokes to the log", inp, true, p, cx.listener(move |this, _e, _w, cx| this.queue("session_log.log_input", move |s| s.session_log.log_input = !inp, cx))), p), p, cx));
         if inp {
             c = c.child(message("Warning: what you type is written to the log file in plain text. It is skipped while the terminal hides it. Protected: a local shell on Linux and macOS while it hides typing itself (sudo, read -s), NekoTerm's own password prompts, and telnet logins NekoTerm automates. Everywhere else protection is by the wording of the prompt only (the word password, passphrase or passcode on the prompt line) and can miss: that includes inside programs that take over the terminal (ssh to another host, tmux, screen), telnet, serial, and a local shell on Windows. Not protected: a password typed before its prompt appears, a prompt worded differently, and secrets typed into a program that shows them.", p.danger));
         } else {
