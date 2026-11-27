@@ -207,6 +207,13 @@ key ctrl+shift+p 0.8; $XI type "start / stop"; sleep 0.4; key Return 1.0
 $XI type 'echo K_WHILE_STOPPED'; key Return 1.0
 $XI type 'kill -TERM $$'; key Return 1.5
 shot k01-shell-killed
+# Starting a log on a session that has ended is refused: no empty file, a toast says why.
+NFILES=$(ls "$LOGS" | wc -l)
+key ctrl+shift+p 0.8; $XI type "start / stop"; sleep 0.4
+shot k01b-palette-row-says-session-ended
+key Return 1.0
+shot k01c-toast-session-has-ended
+check "K: logging is not started on an ended tab: no file is created" '[ "$(ls "$LOGS" | wc -l)" = "$NFILES" ]'
 key Return 2.0
 $XI type 'echo K_AFTER_RESTART'; key Return 1.5
 shot k02-shell-restarted
