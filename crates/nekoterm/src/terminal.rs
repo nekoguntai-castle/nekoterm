@@ -972,6 +972,72 @@ mod tests {
         finish(term);
     }
 
+    /// Not a gate: `cargo test --release -p nekoterm log_cost -- --ignored --nocapture` prints the
+    /// parser throughput on a 64 MiB flood with logging off, raw and text.
+    #[test]
+    #[ignore]
+    fn log_cost() {
+        use nekoterm_core::stream::SessionKind;
+        let chunk: Vec<u8> = (0..65_536u32)
+            .map(|i| if i % 80 == 79 { b'\n' } else { b'a' + (i % 26) as u8 })
+            .collect();
+        let d = tempfile::tempdir().unwrap();
+        for (name, cfg) in [
+            ("off", None),
+            (
+                "raw",
+                Some(nekoterm_core::log::LogConfig::new(d.path().join("r.log")).unique()),
+            ),
+            (
+                "text",
+                Some(
+                    nekoterm_core::log::LogConfig::new(d.path().join("t.log"))
+                        .text()
+                        .unique(),
+                ),
+            ),
+        ] {
+            let session = Arc::new(KindSession {
+                kind: SessionKind::Pty,
+                hidden: Mutex::new(None),
+            });
+            let (out, rx) = channel();
+            let connected = Connected {
+                session,
+                events: Box::new(FakeEvents(rx)),
+            };
+            let log = cfg.map(nekoterm_core::log::SessionLog::open_background);
+            let (term, _wake) = Terminal::start_logged(
+                connected,
+                120,
+                40,
+                Arc::new(Theme::default()),
+                EmuOptions::default(),
+                log,
+            )
+            .expect("start");
+            let total = 64 * 1024 * 1024u64;
+            let t = Instant::now();
+            for _ in 0..(total / chunk.len() as u64) {
+                out.send(SessionEvent::Output(Bytes::copy_from_slice(&chunk)))
+                    .expect("alive");
+            }
+            wait_bytes(&term, total);
+            let secs = t.elapsed().as_secs_f64();
+            let dropped = lock(&term.shared.log)
+                .as_ref()
+                .map(|l| l.stats().dropped_bytes)
+                .unwrap_or(0);
+            println!(
+                "log {name}: {:.1} MB/s through the parser, {dropped} bytes dropped by the log",
+                total as f64 / 1e6 / secs
+            );
+            if term.shared.logging.load(Ordering::SeqCst) {
+                finish(term);
+            }
+        }
+    }
+
     #[test]
     fn parser_time_excludes_the_wait_for_the_lock() {
         let mut r = rig();
