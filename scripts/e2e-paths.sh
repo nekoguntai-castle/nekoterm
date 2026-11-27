@@ -130,7 +130,7 @@ key Return 3.0
 shot 29-master-changed
 click 781 207 0.8
 shot 30-delete-saved-password-confirm
-key Return 2.0
+key Tab 0.3; key Return 2.0
 shot 31-saved-password-deleted
 key Escape 0.8
 check "the manager flows left the app running" alive

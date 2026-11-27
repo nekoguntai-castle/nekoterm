@@ -573,6 +573,8 @@ impl UnlockDialog {
             message: "This permanently deletes every saved password and key passphrase. Bookmarks are kept. This cannot be undone.".into(),
             confirm_label: "Delete saved passwords".into(),
             danger: true,
+            unattended: false,
+            details: Vec::new(),
             then,
         })));
     }
@@ -1191,6 +1193,8 @@ impl SecretsManagerDialog {
             message: format!("Delete the saved {} for \"{}\"? You will be asked for them again at the next login.", self.rows.iter().find(|r| r.owner == owner).map_or(String::new(), SecretRow::kinds_text), self.rows.iter().find(|r| r.owner == owner).map_or("", |r| r.title.as_str())),
             confirm_label: "Delete".into(),
             danger: true,
+            unattended: false,
+            details: Vec::new(),
             then,
         })));
     }
