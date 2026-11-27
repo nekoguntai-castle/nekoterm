@@ -731,7 +731,9 @@ mod tests {
         assert!(!e.reviewed);
         // A reviewed command edited in the app stays reviewed with its new text; a rename keeps it.
         let r = s.create_quick_command(&input("mine", "ls")).unwrap();
-        let e = s.update_quick_command(&r.id, &input("mine", "ls -l")).unwrap();
+        let e = s
+            .update_quick_command(&r.id, &input("mine", "ls -l"))
+            .unwrap();
         assert!(e.reviewed && e.text == "ls -l");
         let e = s
             .update_quick_command(&r.id, &input("renamed", "ls -l"))
@@ -804,7 +806,10 @@ mod tests {
             .unwrap();
         let got = s.get_quick_command(&q.id).unwrap();
         assert_eq!(got.check(), Err(QuickCommandError::TextBadChar));
-        assert_eq!(s.create_quick_command(&input("ok", "ls")).unwrap().check(), Ok(()));
+        assert_eq!(
+            s.create_quick_command(&input("ok", "ls")).unwrap().check(),
+            Ok(())
+        );
     }
 
     #[test]

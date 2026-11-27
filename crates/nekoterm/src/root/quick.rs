@@ -7,7 +7,8 @@
 //! line or an error: it appears only in the confirmation dialog, whose job is to show it.
 
 use super::*;
-use crate::quick_run::{self, Answer, Decision, Facts, Gate};
+use crate::quick_review;
+use crate::quick_run::{self, Decision, Facts, FinishFacts, Gate, Outcome};
 use nekoterm_store::quick_commands::has_line_break;
 use nekoterm_store::{Error as StoreError, QuickCommand};
 
@@ -43,6 +44,14 @@ fn lookup(
 }
 
 impl Root {
+    /// The token of the session running in pane `id` now (see `TerminalView::session_token`).
+    fn quick_session(&self, id: PaneId, cx: &gpui::App) -> u64 {
+        self.ws
+            .pane(id)
+            .and_then(|p| p.view.terminal(cx))
+            .map_or(0, |t| t.read(cx).session_token())
+    }
+
     /// What state the pane is in for receiving a quick command.
     fn quick_gate(&self, id: PaneId, cx: &gpui::App) -> Gate {
         let Some(p) = self.ws.pane(id) else {
@@ -144,21 +153,24 @@ impl Root {
         cx: &mut Context<Self>,
     ) {
         if self.ws.active_pane_id() != Some(src) {
-            if let Some(m) = quick_run::answer_message(&q.name, Answer::PaneChanged) {
+            if let Some(m) = quick_run::answer_message(&q.name, quick_run::Answer::PaneChanged) {
                 self.toast(ToastLevel::Info, m, cx);
             }
             return;
         }
         let (go, skipped) = self.quick_targets(src, cx);
         let fp = q.fingerprint();
+        let session = self.quick_session(src, cx);
         let facts = Facts {
             gate: self.quick_gate(src, cx),
             others: go.len() - 1,
             has_break: has_line_break(&q.text),
             enter: q.enter,
-            lines: q.lines(),
+            lines: quick_review::line_total(&q.text),
+            chars: q.text.chars().count(),
             reviewed: q.reviewed,
             shown: approved.as_deref() == Some(fp.as_str()),
+            damaged: q.check().is_err(),
         };
         match quick_run::decide(&facts) {
             Decision::Refuse(r) => {
@@ -178,7 +190,9 @@ impl Root {
                     then: std::rc::Rc::new(move |window, cx| {
                         let (id, fp, name, go) = (id.clone(), fp.clone(), name.clone(), go.clone());
                         this.update(cx, |r, cx| {
-                            r.finish_quick_command(id, fp, name, src, go, skipped, window, cx)
+                            r.finish_quick_command(
+                                id, fp, name, src, session, go, skipped, window, cx,
+                            )
                         })
                     }),
                 };
@@ -197,6 +211,7 @@ impl Root {
         shown: String,
         name: String,
         src: PaneId,
+        session: u64,
         planned: Vec<PaneId>,
         skipped: usize,
         window: &mut Window,
@@ -225,51 +240,54 @@ impl Root {
                     }
                 };
                 let now_fp = q.as_ref().map(QuickCommand::fingerprint);
-                let a = quick_run::answer_check(
-                    &shown,
-                    now_fp.as_deref(),
-                    root.ws.active_pane_id() == Some(src),
-                );
-                if let Some(m) = quick_run::answer_message(&name, a) {
-                    root.toast(ToastLevel::Info, m, cx);
-                    return;
-                }
-                let Some(q) = q else { return };
-                // The source pane must still be ready (a prompt may have appeared meanwhile).
-                if let Decision::Refuse(why) = quick_run::decide(&Facts {
-                    gate: root.quick_gate(src, cx),
-                    others: 0,
-                    has_break: false,
-                    enter: false,
-                    lines: 1,
-                    reviewed: true,
-                    shown: true,
-                }) {
-                    root.toast(
-                        ToastLevel::Info,
-                        quick_run::refusal_message(&q.name, why),
-                        cx,
-                    );
-                    return;
-                }
-                let mut go = vec![src];
-                let mut skipped = skipped;
                 if planned.len() > 1 {
                     // Broadcast may have changed while the question was open.
                     root.broadcast_reconcile(true, cx);
-                    let now = root.broadcast_targets(cx);
-                    for p in planned.iter().filter(|p| **p != src) {
-                        if now.contains(p) && root.quick_gate(*p, cx) == Gate::Ready {
-                            go.push(*p);
-                        } else {
-                            skipped += 1;
+                }
+                let broadcast_now = if planned.len() > 1 {
+                    root.broadcast_targets(cx)
+                } else {
+                    Vec::new()
+                };
+                let gates: std::collections::HashMap<PaneId, Gate> = planned
+                    .iter()
+                    .map(|p| (*p, root.quick_gate(*p, cx)))
+                    .collect();
+                let session_now = root
+                    .ws
+                    .pane(src)
+                    .and_then(|p| p.view.terminal(cx))
+                    .map(|t| t.read(cx).session_token());
+                let gate_of = |p: PaneId| gates.get(&p).copied().unwrap_or(Gate::NotAtTerminal);
+                let outcome = quick_run::finish(&FinishFacts {
+                    shown: &shown,
+                    now: now_fp.as_deref(),
+                    damaged: q.as_ref().is_some_and(|q| q.check().is_err()),
+                    src,
+                    active: root.ws.active_pane_id(),
+                    session_then: session,
+                    session_now,
+                    src_gate: gate_of(src),
+                    planned: &planned,
+                    skipped,
+                    broadcast_now: &broadcast_now,
+                    gate_of: &gate_of,
+                });
+                match outcome {
+                    Outcome::Stop(a) => {
+                        if let Some(m) = quick_run::answer_message(&name, a) {
+                            root.toast(ToastLevel::Info, m, cx);
                         }
                     }
-                    if !now.contains(&src) {
-                        go = vec![src];
+                    Outcome::Refuse(why) => {
+                        root.toast(ToastLevel::Info, quick_run::refusal_message(&name, why), cx)
+                    }
+                    Outcome::Send { panes, skipped } => {
+                        if let Some(q) = q {
+                            root.deliver_quick(&q, &panes, skipped, cx);
+                        }
                     }
                 }
-                root.deliver_quick(&q, &go, skipped, cx);
             },
         );
     }
@@ -289,7 +307,11 @@ impl Root {
         }
         let name = crate::ui::display::display_text(&q.name, 60);
         if go.len() > 1 || skipped > 0 {
-            let mut m = format!("Quick command \"{name}\" sent to {} panes.", go.len());
+            let mut m = format!(
+                "Quick command \"{name}\" sent to {} pane{}.",
+                go.len(),
+                if go.len() == 1 { "" } else { "s" }
+            );
             if skipped > 0 {
                 m.push_str(&format!(
                     " {skipped} other pane(s) were skipped: not ready for text."
@@ -412,10 +434,11 @@ impl Root {
                 let spec = app::ConfirmSpec {
                     title: "Run this keyboard shortcut?".into(),
                     message: format!(
-                        "{} is bound to run the quick command \"{}\". The binding came from imported or edited settings, not from the Settings dialog. It sends the text below{}. Run it now and allow this shortcut?",
+                        "{} is bound to run the quick command \"{}\". The binding came from imported or edited settings, not from the Settings dialog. It sends the text below{}. The whole text is listed ({}); scroll to read all of it. Run it now and allow this shortcut?",
                         chord.pretty(),
                         crate::ui::display::display_text(&q.name, 60),
                         if q.enter { " and presses Enter" } else { "" },
+                        quick_review::summary(&q.text),
                     ),
                     confirm_label: "Run and allow".into(),
                     danger: true,

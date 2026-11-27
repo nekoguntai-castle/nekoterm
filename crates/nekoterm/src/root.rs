@@ -4174,6 +4174,10 @@ impl Root {
             return;
         };
         cx.stop_propagation();
+        // A held key repeats: an action that reaches beyond the window runs once per press.
+        if action.on_key_press(ev.is_held) == crate::actions::KeyPress::IgnoreRepeat {
+            return;
+        }
         if action.is_external() {
             self.run_bound_external(chord, action, window, cx);
         } else {
