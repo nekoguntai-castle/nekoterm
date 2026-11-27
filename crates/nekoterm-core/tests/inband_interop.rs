@@ -28,6 +28,8 @@ struct Term {
     session: Arc<dyn ByteSession>,
     text: Vec<u8>,
     events: Vec<TransferEvent>,
+    /// The id of the latest offer or transfer event.
+    id: TransferId,
     _conn: Option<SshConnection>,
     dir: String,
 }
@@ -103,6 +105,7 @@ impl Term {
         let (session, rx) = traced(session, rx);
         let ib = attach(session.clone(), rx, opts);
         let mut t = Term {
+            id: 0,
             ib,
             session,
             text: Vec::new(),
@@ -148,12 +151,13 @@ impl Term {
     fn take(&mut self, ev: InbandEvent) {
         match ev {
             InbandEvent::Session(SessionEvent::Data(b)) => self.text.extend_from_slice(&b),
-            InbandEvent::Transfer(t) => {
+            InbandEvent::Transfer { id, event: t } => {
                 if std::env::var_os("INBAND_TRACE").is_some()
                     && !matches!(t, TransferEvent::Progress { .. })
                 {
-                    eprintln!("[{:>7.3}] [event] {t:?}", stamp());
+                    eprintln!("[{:>7.3}] [event] #{id} {t:?}", stamp());
                 }
+                self.id = id;
                 self.events.push(t)
             }
             _ => {}
@@ -333,10 +337,10 @@ async fn download(
     t.events.clear();
     t.send(&format!("{cmd}\r")).await;
     start_ok(t, protocol, Direction::Download, 30).await;
-    assert!(t.ib.control.accept(Role::Receive(Box::new(DirSink::new(
-        dest.path(),
-        collision
-    )))));
+    assert!(t.ib.control.accept(
+        t.id,
+        Role::Receive(Box::new(DirSink::new(dest.path(), collision)))
+    ));
     let fin = t.wait_final(180).await;
     if let TransferEvent::Finished { files_ok, .. } = &fin {
         assert_eq!(*files_ok as usize, expect.len(), "{:?}", t.events);
@@ -377,7 +381,7 @@ async fn upload(
     t.events.clear();
     t.send(&format!("{cmd}\r")).await;
     start_ok(t, protocol, Direction::Upload, 30).await;
-    assert!(t.ib.control.accept(Role::Send(outs)));
+    assert!(t.ib.control.accept(t.id, Role::Send(outs)));
     t.wait_final(180).await
 }
 
@@ -563,7 +567,7 @@ async fn zmodem_64_mib_both_ways() {
         let t0 = Instant::now();
         assert!(
             t.ib.control
-                .accept(Role::Send(vec![DirSource::file(&p).unwrap()]))
+                .accept(t.id, Role::Send(vec![DirSource::file(&p).unwrap()]))
         );
         finished(&t.wait_final(300).await, 1);
         eprintln!("zmodem {via:?} upload 64 MiB: {:?}", t0.elapsed());
@@ -581,17 +585,17 @@ async fn zmodem_download_cancel_leaves_nothing_and_the_next_attempt_starts_from_
         t.events.clear();
         t.send("sz -- res.bin\r").await;
         start_ok(&mut t, Protocol::Zmodem, Direction::Download, 30).await;
-        assert!(t.ib.control.accept(Role::Receive(Box::new(DirSink::new(
-            dest.path(),
-            Collision::Rename
-        )))));
+        assert!(t.ib.control.accept(
+            t.id,
+            Role::Receive(Box::new(DirSink::new(dest.path(), Collision::Rename)))
+        ));
         assert!(
             t.pump_until(60, |t| t.events.iter().any(
                 |e| matches!(e, TransferEvent::Progress { bytes, .. } if *bytes > (3 << 20))
             ))
             .await
         );
-        t.ib.control.cancel();
+        t.ib.control.cancel(t.id);
         let fin = t.wait_final(30).await;
         assert!(
             matches!(fin, TransferEvent::Cancelled { by_user: true }),
@@ -607,10 +611,10 @@ async fn zmodem_download_cancel_leaves_nothing_and_the_next_attempt_starts_from_
         t.events.clear();
         t.send("sz -- res.bin\r").await;
         start_ok(&mut t, Protocol::Zmodem, Direction::Download, 30).await;
-        assert!(t.ib.control.accept(Role::Receive(Box::new(DirSink::new(
-            dest.path(),
-            Collision::Rename
-        )))));
+        assert!(t.ib.control.accept(
+            t.id,
+            Role::Receive(Box::new(DirSink::new(dest.path(), Collision::Rename)))
+        ));
         let fin = t.wait_final(120).await;
         finished(&fin, 1);
         assert!(
@@ -653,7 +657,7 @@ async fn zmodem_upload_resume_continues_a_shorter_remote_file() {
         t.wait_offer(30).await;
         let mut f = DirSource::file(&p).unwrap();
         f.meta.resume = true;
-        assert!(t.ib.control.accept(Role::Send(vec![f])));
+        assert!(t.ib.control.accept(t.id, Role::Send(vec![f])));
         finished(&t.wait_final(120).await, 1);
         t.sane().await;
         assert_eq!(t.remote_sha("up-res.bin").await, sha256_hex(&d), "{via:?}");
@@ -684,10 +688,10 @@ async fn zmodem_cancel_from_both_sides_leaves_a_usable_terminal() {
         t.events.clear();
         t.send("sz -- c.bin\r").await;
         start_ok(&mut t, Protocol::Zmodem, Direction::Download, 30).await;
-        t.ib.control.accept(Role::Receive(Box::new(DirSink::new(
-            dest.path(),
-            Collision::Rename,
-        ))));
+        t.ib.control.accept(
+            t.id,
+            Role::Receive(Box::new(DirSink::new(dest.path(), Collision::Rename))),
+        );
         assert!(
             t.pump_until(60, |t| t
                 .events
@@ -695,7 +699,7 @@ async fn zmodem_cancel_from_both_sides_leaves_a_usable_terminal() {
                 .any(|e| matches!(e, TransferEvent::Progress { .. })))
                 .await
         );
-        t.ib.control.cancel();
+        t.ib.control.cancel(t.id);
         assert!(matches!(
             t.wait_final(30).await,
             TransferEvent::Cancelled { by_user: true }
@@ -706,10 +710,10 @@ async fn zmodem_cancel_from_both_sides_leaves_a_usable_terminal() {
         t.events.clear();
         t.send("sz -- c.bin\r").await;
         start_ok(&mut t, Protocol::Zmodem, Direction::Download, 30).await;
-        t.ib.control.accept(Role::Receive(Box::new(DirSink::new(
-            dest.path(),
-            Collision::Rename,
-        ))));
+        t.ib.control.accept(
+            t.id,
+            Role::Receive(Box::new(DirSink::new(dest.path(), Collision::Rename))),
+        );
         assert!(
             t.pump_until(60, |t| t
                 .events
@@ -734,10 +738,10 @@ async fn zmodem_cancel_from_both_sides_leaves_a_usable_terminal() {
         t.events.clear();
         t.send("sz -- c.bin\r").await;
         start_ok(&mut t, Protocol::Zmodem, Direction::Download, 30).await;
-        t.ib.control.accept(Role::Receive(Box::new(DirSink::new(
-            dest.path(),
-            Collision::Rename,
-        ))));
+        t.ib.control.accept(
+            t.id,
+            Role::Receive(Box::new(DirSink::new(dest.path(), Collision::Rename))),
+        );
         assert!(
             t.pump_until(60, |t| t
                 .events
@@ -769,7 +773,7 @@ async fn zmodem_cancel_from_both_sides_leaves_a_usable_terminal() {
         t.send("rz -y\r").await;
         t.wait_offer(30).await;
         t.ib.control
-            .accept(Role::Send(vec![DirSource::file(&p).unwrap()]));
+            .accept(t.id, Role::Send(vec![DirSource::file(&p).unwrap()]));
         assert!(
             t.pump_until(60, |t| t
                 .events
@@ -777,7 +781,7 @@ async fn zmodem_cancel_from_both_sides_leaves_a_usable_terminal() {
                 .any(|e| matches!(e, TransferEvent::Progress { .. })))
                 .await
         );
-        t.ib.control.cancel();
+        t.ib.control.cancel(t.id);
         assert!(matches!(
             t.wait_final(30).await,
             TransferEvent::Cancelled { by_user: true }
@@ -788,7 +792,7 @@ async fn zmodem_cancel_from_both_sides_leaves_a_usable_terminal() {
         t.send("rz -y\r").await;
         t.wait_offer(30).await;
         t.ib.control
-            .accept(Role::Send(vec![DirSource::file(&p).unwrap()]));
+            .accept(t.id, Role::Send(vec![DirSource::file(&p).unwrap()]));
         assert!(
             t.pump_until(60, |t| t
                 .events
@@ -819,7 +823,7 @@ async fn a_signature_in_ordinary_output_is_shown_when_declined() {
         let from = t.text.len();
         t.send("cat sig.txt; echo __CATD\"ONE\"\r").await;
         t.wait_offer(15).await;
-        t.ib.control.decline(false);
+        t.ib.control.decline(t.id, false);
         // The second signature may be offered as well.
         loop {
             if t.pump_until(5, |t| {
@@ -831,7 +835,7 @@ async fn a_signature_in_ordinary_output_is_shown_when_declined() {
                 break;
             }
             if t.events.iter().filter(|e| is_offer(e)).count() >= 2 {
-                t.ib.control.decline(false);
+                t.ib.control.decline(t.id, false);
             }
             if t.text.len() > from + 100_000 {
                 break;
@@ -879,10 +883,13 @@ async fn xmodem_variants_download_and_upload() {
             } else {
                 kind
             });
-            assert!(t.ib.control.start(
-                proto,
-                Role::Receive(Box::new(DirSink::new(dest.path(), Collision::Rename)))
-            ));
+            t.id =
+                t.ib.control
+                    .start(
+                        proto,
+                        Role::Receive(Box::new(DirSink::new(dest.path(), Collision::Rename))),
+                    )
+                    .expect("driver gone");
             let fin = t.wait_final(60).await;
             finished(&fin, 1);
             // XMODEM keeps the padding of the last block: the data is a prefix of the file.
@@ -911,10 +918,10 @@ async fn xmodem_variants_download_and_upload() {
             let cmd = format!("rx {flags} xup-{len}{}", flags.trim());
             t.send(&format!("{cmd}\r")).await;
             wait_echo(&mut t, &cmd).await;
-            assert!(
+            t.id =
                 t.ib.control
                     .start(proto, Role::Send(vec![DirSource::file(&p).unwrap()]))
-            );
+                    .expect("driver gone");
             finished(&t.wait_final(60).await, 1);
             t.sane().await;
             let name = format!("xup-{len}{}", flags.trim());
@@ -946,10 +953,13 @@ async fn ymodem_batch_download_and_upload() {
         let cmd = "sb -- 'y one' y-two.bin 'y thrée' y0";
         t.send(&format!("{cmd}\r")).await;
         wait_echo(&mut t, cmd).await;
-        assert!(t.ib.control.start(
-            Protocol::Ymodem { g: false },
-            Role::Receive(Box::new(DirSink::new(dest.path(), Collision::Rename)))
-        ));
+        t.id =
+            t.ib.control
+                .start(
+                    Protocol::Ymodem { g: false },
+                    Role::Receive(Box::new(DirSink::new(dest.path(), Collision::Rename))),
+                )
+                .expect("driver gone");
         let fin = t.wait_final(60).await;
         finished(&fin, 4);
         for (n, sha) in &expect {
@@ -973,10 +983,10 @@ async fn ymodem_batch_download_and_upload() {
         t.events.clear();
         t.send("rb -y\r").await;
         wait_echo(&mut t, "rb -y").await;
-        assert!(
+        t.id =
             t.ib.control
                 .start(Protocol::Ymodem { g: false }, Role::Send(outs))
-        );
+                .expect("driver gone");
         finished(&t.wait_final(60).await, 3);
         t.sane().await;
         for (n, d) in &files {
@@ -1051,9 +1061,12 @@ async fn trzsz_directories_and_cancel() {
         t.events.clear();
         t.send("tsz -d tree\r").await;
         start_ok(&mut t, Protocol::Trzsz, Direction::Download, 30).await;
-        t.ib.control.accept(Role::Receive(Box::new(
-            DirSink::new(dest.path(), Collision::Rename).allow_directories(true),
-        )));
+        t.ib.control.accept(
+            t.id,
+            Role::Receive(Box::new(
+                DirSink::new(dest.path(), Collision::Rename).allow_directories(true),
+            )),
+        );
         finished(&t.wait_final(60).await, 4);
         t.sane().await;
         fn walk(p: &std::path::Path, base: &std::path::Path, out: &mut Vec<(String, String)>) {
@@ -1092,17 +1105,17 @@ async fn trzsz_directories_and_cancel() {
         t.events.clear();
         t.send("tsz -b -- tc.bin\r").await;
         start_ok(&mut t, Protocol::Trzsz, Direction::Download, 30).await;
-        t.ib.control.accept(Role::Receive(Box::new(DirSink::new(
-            dest.path(),
-            Collision::Rename,
-        ))));
+        t.ib.control.accept(
+            t.id,
+            Role::Receive(Box::new(DirSink::new(dest.path(), Collision::Rename))),
+        );
         assert!(
             t.pump_until(60, |t| t.events.iter().any(
                 |e| matches!(e, TransferEvent::Progress { bytes, .. } if *bytes > 100_000)
             ))
             .await
         );
-        t.ib.control.cancel();
+        t.ib.control.cancel(t.id);
         assert!(matches!(
             t.wait_final(30).await,
             TransferEvent::Cancelled { by_user: true }
@@ -1113,7 +1126,7 @@ async fn trzsz_directories_and_cancel() {
         t.events.clear();
         t.send("tsz -- tc.bin\r").await;
         start_ok(&mut t, Protocol::Trzsz, Direction::Download, 30).await;
-        t.ib.control.decline(true);
+        t.ib.control.decline(t.id, true);
         assert!(matches!(
             t.wait_final(30).await,
             TransferEvent::Cancelled { by_user: true }
@@ -1173,6 +1186,7 @@ async fn zmodem_with_a_lossy_pipe_against_lrzsz() {
             },
         );
         let mut t = Term {
+            id: 0,
             ib,
             session,
             text: Vec::new(),
@@ -1327,11 +1341,11 @@ async fn throughput_64_mib() {
                 if manual {
                     wait_echo(&mut t, cmd).await;
                     t0 = Instant::now();
-                    assert!(t.ib.control.start(proto, role));
+                    t.id = t.ib.control.start(proto, role).expect("driver gone");
                 } else {
                     t.wait_offer(30).await;
                     t0 = Instant::now();
-                    assert!(t.ib.control.accept(role));
+                    assert!(t.ib.control.accept(t.id, role));
                 }
                 let fin = t.wait_final(900).await;
                 let el = t0.elapsed();
