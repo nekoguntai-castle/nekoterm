@@ -143,9 +143,18 @@ check "Cancel pasted nothing more ($(wc -c < "$(fileof pf 3)") bytes in pane 3, 
 key ctrl+shift+v 1.0
 key Tab 0.4; key Return 1.0
 shot b06-paste-done
-check "one answer pasted into all three, pane 1 in normal mode: $(cat "$(fileof pf 1)")" 'grep -qF "L1^ML2" "$(fileof pf 1)"'
-check "pane 2 (bracketed paste on) got the bracket: $(cat "$(fileof pf 2)" | tr -d "\n")" 'grep -qF "^[[200~L1" "$(fileof pf 2)" && grep -qF "L2^[[201~" "$(fileof pf 2)"'
-check "pane 3 got it too (once more, after its first)" '[ "$(grep -o L1 "$(fileof pf 3)" | wc -l)" -ge 2 ]'
+check "one answer pasted into all three, pane 1 (normal mode) exactly: $(cat "$(fileof pf 1)")" '[ "$(cat "$(fileof pf 1)")" = "L1^ML2" ]'
+check "pane 2 (bracketed paste on) got the bracket, exactly" '[ "$(cat "$(fileof pf 2)")" = $'"'"'^[[200~L1\nL2^[[201~'"'"' ]'
+check "pane 3 got it once more after its first, exactly: $(cat "$(fileof pf 3)")" '[ "$(cat "$(fileof pf 3)")" = "L1^ML2L1^ML2" ]'
+# One line plus its newline to three panes also asks (a console without bracketed paste would run it).
+kill "$CLIP" 2>/dev/null
+python3 "$ROOT/scripts/xclip.py" 120 $'ONE\n' & CLIP=$!
+sleep 1.0
+SZ1=$(wc -c < "$(fileof pf 1)"); SZ3=$(wc -c < "$(fileof pf 3)")
+key ctrl+shift+v 1.0
+shot b06b-one-line-asks
+key Escape 0.8
+check "a single line with its newline asked too: Cancel left the panes as they were ($SZ1 $SZ3 bytes)" '[ "$(wc -c < "$(fileof pf 1)")" = "$SZ1" ] && [ "$(wc -c < "$(fileof pf 3)")" = "$SZ3" ]'
 kill "$CLIP" 2>/dev/null
 key ctrl+c 0.8
 run "stty sane" 0.4
@@ -190,23 +199,34 @@ shot b11-prompt-pane-excluded
 check "the receiving panes and the bar are drawn ($(bcpx b11-prompt-pane-excluded) px)" '[ "$(bcpx b11-prompt-pane-excluded)" -gt 5000 ]'
 check "the two shells ran the command ($(cnt bc 5), $(cnt bc 6))" '[ "$(cnt bc 5)" = 1 ] && [ "$(cnt bc 6)" = 1 ]'
 check "sshd saw no login attempt from the prompt pane (failed $F0 -> $(failed), accepted $A0 -> $(accepted))" '[ "$(failed)" = "$F0" ] && [ "$(accepted)" = "$A0" ]'
-# A key typed in the prompt itself must reach neither shell; then it answers its own prompt at once
-# (Ctrl+A replaces what was typed, the password, Enter) and is back at its terminal.
+# Nothing broadcast went into the prompt's field: the real password, typed there, logs in (a field
+# that held broadcast text would make it wrong). What is typed in the prompt reaches no shell.
 key alt+shift+Left 0.6
-$XI type "PROMPTONLY"; sleep 0.5
-shot b14-typed-in-the-prompt
-key ctrl+a 0.3; $XI type "$PASSWORD"; key Return 4.0
+$XI type "$PASSWORD"; key Return 4.0
 shot b15a-prompt-answered
-check "the pane took its own prompt's answer and logged in (accepted $A0 -> $(accepted))" '[ "$(accepted)" = $((A0 + 1)) ]'
-# Ctrl+C now goes to all three (the pane receives again) and ends the two raw readers.
-key ctrl+c 0.8
-check "text typed in the prompt reached neither shell ($(cat "$(fileof pr 5)" 2>/dev/null) | $(cat "$(fileof pr 6)" 2>/dev/null))" '! grep -q PROMPTONLY "$(fileof pr 5)" "$(fileof pr 6)" 2>/dev/null'
-check "...and no failed login attempt was made with it (failed $(failed))" '[ "$(failed)" = "$F0" ]'
-run "stty sane; echo M6B > /tmp/batch-$RID-m6" 1.5
-shot b15b-back-at-its-terminal-receives
-check "the pane that was excluded receives now (file inside the container)" 'docker exec "$BASTION_CONTAINER" sh -c "cat /tmp/batch-$RID-m6" 2>/dev/null | grep -q M6B'
-check "...and so do the two local shells" '[ -s /tmp/batch-$RID-m6 ]'
+check "the field was empty: the password alone logged in (accepted $A0 -> $(accepted))" '[ "$(accepted)" = $((A0 + 1)) ]'
+# The pane is at its terminal again but it LEFT the broadcast: what it types goes to it alone.
+run "echo M6B > /tmp/batch-$RID-m6" 1.5
+shot b15b-left-the-broadcast-does-not-rejoin
+check "the pane that left types alone: it ran the command (file inside the container)" 'docker exec "$BASTION_CONTAINER" sh -c "cat /tmp/batch-$RID-m6" 2>/dev/null | grep -q M6B'
+check "...and the two local shells, still members, did not get it" '[ ! -e /tmp/batch-$RID-m6 ]'
 docker exec "$BASTION_CONTAINER" rm -f "/tmp/batch-$RID-m6" >/dev/null 2>&1
+# Ctrl+C typed there reaches no member either: their raw readers still run and take what is typed.
+key ctrl+c 0.6
+key alt+shift+Right 0.6
+$XI type "ALIVE5"; sleep 0.6
+check "the readers in the local shells were not interrupted (Ctrl+C stayed in the pane that left)" 'grep -q ALIVE5 "$(fileof pr 5)"'
+key ctrl+c 0.8
+check "what was typed in the prompt reached neither shell, and no password in their files" '! grep -q "$PASSWORD" "$(fileof pr 5)" "$(fileof pr 6)" 2>/dev/null'
+check "...and no failed login attempt (failed $(failed))" '[ "$(failed)" = "$F0" ]'
+run "stty sane" 0.5
+# Starting broadcast again takes the pane in: off, on.
+palette "broadcast typing to this" 0.5
+palette "broadcast typing to this" 0.5
+run "echo M6C > /tmp/batch-$RID-m6c" 1.5
+shot b15c-restarted-includes-it
+check "started again, the pane is a member: the local shell and the container both ran it" '[ -s /tmp/batch-$RID-m6c ] && docker exec "$BASTION_CONTAINER" sh -c "cat /tmp/batch-$RID-m6c" 2>/dev/null | grep -q M6C'
+docker exec "$BASTION_CONTAINER" rm -f "/tmp/batch-$RID-m6c" >/dev/null 2>&1
 
 # --- 7. all tabs
 palette "broadcast typing to all"
@@ -234,6 +254,44 @@ check "the bar is still there ($(bcpx b18-new-tab-not-joined) px)" '[ "$(bcpx b1
 $XI click $((WX+962)) $((WY+47)); sleep 0.8
 shot b19-stopped-by-the-button
 check "the bar's Stop button ended it ($(bcpx b19-stopped-by-the-button) px)" '[ "$(bcpx b19-stopped-by-the-button)" = 0 ]'
+
+# --- 8. a background tab closes while a tab-scope broadcast runs, and a pane made later does not join
+key ctrl+shift+d 1.5
+ident 8
+key ctrl+shift+t 1.5
+ident 10
+run "sleep 14; exit" 0.3
+key ctrl+shift+Tab 1.0
+palette "broadcast typing to this" 0.5
+key ctrl+shift+s 1.5
+ident 9
+shot b21-late-pane-this-pane-only
+key alt+shift+Up 0.6
+for _ in $(seq 40); do pid_alive "$OUT/pid10" || break; sleep 0.5; done
+sleep 1.0
+shot b22-background-tab-closed
+check "the background tab's shell exited (it closed)" '! pid_alive "$OUT/pid10"'
+check "the broadcast of the shown tab is still on ($(bcpx b22-background-tab-closed) px)" '[ "$(bcpx b22-background-tab-closed)" -gt 2000 ]'
+run "echo M10 >> \"$OUT/bc.\$(tty | tr / _)\"" 1.2
+check "it reached its two members and not the pane made after it began ($(cnt bc 7), $(cnt bc 8), $(cnt bc 9))" '[ "$(cnt bc 7)" = 2 ] && [ "$(cnt bc 8)" = 1 ] && [ "$(cnt bc 9)" = 0 ]'
+key ctrl+Tab 1.0
+shot b23-switched-tabs
+check "showing another tab ended the tab-scope broadcast ($(bcpx b23-switched-tabs) px)" '[ "$(bcpx b23-switched-tabs)" = 0 ]'
+key ctrl+shift+Tab 1.0
+
+# --- 9. a secret typed in a no-echo pane is not broadcast to a pane that would show it
+run "read -s S; echo got-\$S > \"$OUT/secret.out\"" 0.6
+palette "broadcast typing to this" 0.5
+$XI type "SECRETXYZ"; key Return 1.0
+shot b24-secret-not-broadcast
+check "the typing pane got its own secret" 'grep -qx "got-SECRETXYZ" "$OUT/secret.out"'
+check "the broadcast ended: the two others left, and no broadcast colour is left ($(bcpx b24-secret-not-broadcast) px)" '[ "$(bcpx b24-secret-not-broadcast)" = 0 ]'
+key alt+shift+Left 0.6
+run "history | grep -c SECRET[X]YZ > \"$OUT/h7\"" 0.8
+key alt+shift+Right 0.5; key alt+shift+Down 0.6
+run "history | grep -c SECRET[X]YZ > \"$OUT/h9\"" 0.8
+check "neither plain shell saw the secret (history counts: $(cat "$OUT/h7") $(cat "$OUT/h9"))" '[ "$(cat "$OUT/h7")" = 0 ] && [ "$(cat "$OUT/h9")" = 0 ]'
+shot b25-after-secret
 check "no password in the app log" '! grep -aq "$PASSWORD" "$OUT/app.log"'
 check "the app did not crash" '! grep -aiq "panicked" "$OUT/app.log"'
 check "the app is running" alive

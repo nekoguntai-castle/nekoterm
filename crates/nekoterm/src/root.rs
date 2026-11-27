@@ -120,7 +120,7 @@ impl Pane {
             }
             Pane::Stream(v) => {
                 let s = v.read(cx);
-                s.at_terminal() && s.terminal_view().is_some_and(|t| t.read(cx).session_live())
+                s.at_terminal(cx) && s.terminal_view().is_some_and(|t| t.read(cx).session_live())
             }
         }
     }
@@ -1277,14 +1277,16 @@ impl Root {
         let sub = cx.subscribe_in(&view, window, move |this, _v, ev, window, cx| match ev {
             ViewEvent::TitleChanged => this.pane_title_changed(id, window, cx),
             ViewEvent::Typed(t) => this.typed_in(id, t, cx),
-            ViewEvent::PasteRequested(text) => this.paste_in(id, text.clone(), window, cx),
+            ViewEvent::PasteRequested { text, hidden } => {
+                this.paste_in(id, text.clone(), *hidden, window, cx)
+            }
             // A local pane has no notice bar: NekoTerm's own messages about it are toasts.
             ViewEvent::Notice(n) => this.pane_notice(id, n.clone(), cx),
             // A clean exit (status 0) or a close we asked for closes the pane (and its tab when
             // it was the last); anything else (a shell that failed to start, a crash, a signal)
             // keeps it with a status line.
             ViewEvent::Ended(end) if end.is_clean() => this.close_pane(id, window, cx),
-            ViewEvent::Ended(_) => {}
+            ViewEvent::Ended(_) => this.broadcast_reconcile(true, cx),
         });
         self.push_tab(
             id,
@@ -1360,7 +1362,9 @@ impl Root {
         let sub = cx.subscribe_in(&view, window, move |this, v, ev, window, cx| match ev {
             SshEvent::TitleChanged => this.pane_title_changed(id, window, cx),
             SshEvent::Typed(t) => this.typed_in(id, t, cx),
-            SshEvent::PasteRequested(text) => this.paste_in(id, text.clone(), window, cx),
+            SshEvent::PasteRequested { text, hidden } => {
+                this.paste_in(id, text.clone(), *hidden, window, cx)
+            }
             SshEvent::Close => this.close_pane(id, window, cx),
             SshEvent::Established => {
                 if let Some(b) = v.read(cx).bookmark_id().map(str::to_string) {
@@ -1459,7 +1463,9 @@ impl Root {
         let sub = cx.subscribe_in(&view, window, move |this, v, ev, window, cx| match ev {
             StreamEvent::TitleChanged => this.pane_title_changed(id, window, cx),
             StreamEvent::Typed(t) => this.typed_in(id, t, cx),
-            StreamEvent::PasteRequested(text) => this.paste_in(id, text.clone(), window, cx),
+            StreamEvent::PasteRequested { text, hidden } => {
+                this.paste_in(id, text.clone(), *hidden, window, cx)
+            }
             StreamEvent::Close => this.close_pane(id, window, cx),
             StreamEvent::Established => {
                 if let Some(b) = v.read(cx).bookmark_id().map(str::to_string) {
@@ -1771,6 +1777,8 @@ impl Root {
     /// tab owns the keyboard. A pane in a background tab just gets its attention marker (derived at
     /// render time).
     fn pane_wants_focus(&mut self, pane: PaneId, window: &mut Window, cx: &mut Context<Self>) {
+        // A prompt appearing, a connect finishing, a session ending: who is at a terminal changed.
+        self.broadcast_reconcile(true, cx);
         if self.ws.pane(pane).is_none() {
             return;
         }
@@ -1789,6 +1797,7 @@ impl Root {
 
     /// A pane's session said something worth a toast. A pane that is gone says nothing.
     fn pane_notice(&mut self, pane: PaneId, text: String, cx: &mut Context<Self>) {
+        self.broadcast_reconcile(true, cx);
         if self.ws.pane(pane).is_some() {
             self.toast(ToastLevel::Warning, text, cx);
         }
@@ -1797,6 +1806,7 @@ impl Root {
     /// A pane's title changed: record it on that pane (sanitised at the boundary) and let the
     /// strip follow the tab's active pane.
     fn pane_title_changed(&mut self, pane: PaneId, window: &mut Window, cx: &mut Context<Self>) {
+        self.broadcast_reconcile(true, cx);
         let Some(raw) = self.ws.pane(pane).map(|p| p.view.title(cx)) else {
             return;
         };
@@ -1808,6 +1818,7 @@ impl Root {
     /// Connect a pane's session again. A bookmark pane loads its secrets afresh (and asks for an
     /// unlock if the vault is locked); a quick-connect pane has none.
     fn connect_pane_again(&mut self, pane: PaneId, window: &mut Window, cx: &mut Context<Self>) {
+        self.broadcast_reconcile(true, cx);
         let Some(ps) = self.ws.pane(pane) else {
             return;
         };
@@ -1998,7 +2009,7 @@ impl Root {
         }
         let was = self.ws.active;
         self.ws.active = idx;
-        self.broadcast_reconcile();
+        self.broadcast_reconcile(true, cx);
         if was != idx && self.preview.is_some() {
             // A theme preview belongs to the tab it was shown on.
             self.preview = None;
@@ -2142,13 +2153,20 @@ impl Root {
         // One batch: the tab and all its panes leave the workspace together (nothing is re-laid-out
         // or resized on the way out), their sessions end when the states drop, and sizes, titles
         // and focus are settled once, for what is left.
+        let typing_in = (idx == self.ws.active)
+            .then(|| self.ws.active_pane_id())
+            .flatten();
         let removed = self.ws.close_tab(idx);
         if removed.is_empty() {
             return;
         }
         let ids: Vec<PaneId> = removed.iter().map(|(id, _)| *id).collect();
         drop(removed);
-        self.broadcast_reconcile();
+        // The active index is not fixed until `after_tab_removed`: the tab rule waits for it.
+        if let Some(a) = typing_in {
+            self.broadcast_active_closed(a, cx);
+        }
+        self.broadcast_reconcile(false, cx);
         for id in ids {
             self.pending.drop_pane(id);
         }
@@ -2184,7 +2202,12 @@ impl Root {
         // The tree, the map, the active pane and the zoom were updated together by the
         // workspace; dropping the state ends the session and releases the view.
         drop(state);
-        self.broadcast_reconcile();
+        if was_active {
+            self.broadcast_active_closed(id, cx);
+        }
+        // A tab that went with its last pane leaves the active index stale until
+        // `after_tab_removed` fixes it (it reconciles again with the tab rule on).
+        self.broadcast_reconcile(false, cx);
         self.pending.drop_pane(id);
         self.sync_unlock_dialog(window, cx);
         match fate {
@@ -2819,6 +2842,41 @@ impl Root {
             );
             return;
         }
+        // An action that opens nothing (starting broadcast typing): the record carries a fixed word
+        // for what it does; without the record it asks, saying what it does.
+        if let Some(word) = action.fixed_fingerprint() {
+            let rec = binding_trust::record(&chord, &action, word);
+            if binding_trust::records(&self.settings).contains(&rec) {
+                return self.run_action(action, window, cx);
+            }
+            let this = cx.entity();
+            let spec = app::ConfirmSpec {
+                title: "Run this keyboard shortcut?".into(),
+                message: format!(
+                    "{} is bound to start broadcast typing: what you type will also be sent to the other panes ({}). The binding came from imported or edited settings, not from the Settings dialog. Run it now and allow this shortcut?",
+                    chord.pretty(),
+                    match &action {
+                        Action::ToggleBroadcast {
+                            scope: broadcast::Scope::All,
+                        } => "in every tab",
+                        _ => "in this tab",
+                    },
+                ),
+                confirm_label: "Run and allow".into(),
+                danger: true,
+                unattended: true,
+                details: Vec::new(),
+                then: std::rc::Rc::new(move |window, cx| {
+                    let (rec, action) = (rec.clone(), action.clone());
+                    this.update(cx, |r, cx| {
+                        r.remember_binding(rec, cx);
+                        r.run_action(action, window, cx);
+                    })
+                }),
+            };
+            self.open_dialog(DialogKind::Confirm(spec), window, cx);
+            return;
+        }
         let Some(id) = action.bookmark_id().map(str::to_string) else {
             self.toast(
                 ToastLevel::Error,
@@ -3226,20 +3284,31 @@ impl Root {
             .collect()
     }
 
-    fn broadcast_reconcile(&mut self) {
-        let live = self.all_panes();
-        for gone in self
-            .broadcast
-            .members()
-            .iter()
-            .filter(|m| !live.contains(m))
-            .copied()
-            .collect::<Vec<_>>()
-        {
-            self.broadcast.pane_closed(gone);
+    /// Keep the set true to the world (`Broadcast::reconcile`): closed panes are dropped, a member
+    /// that is not at its terminal any more leaves for good, and broadcast ends (with a word) when
+    /// the set is below two or scope Tab is not the shown tab. `check_tab` is false while the
+    /// workspace is between two states (a tab was removed and the active index is not fixed yet).
+    fn broadcast_reconcile(&mut self, check_tab: bool, cx: &mut Context<Self>) {
+        if !self.broadcast.is_on() {
+            return;
         }
-        let (tab, panes) = self.shown_tab_panes();
-        self.broadcast.shown_tab_changed(tab, &panes);
+        let eligible = self.eligible_panes(cx);
+        let ended =
+            broadcast::reconcile_workspace(&mut self.broadcast, &self.ws, &eligible, check_tab);
+        self.broadcast_ended(ended, cx);
+    }
+
+    fn broadcast_active_closed(&mut self, id: PaneId, cx: &mut Context<Self>) {
+        let ended = self.broadcast.active_closed(id);
+        self.broadcast_ended(ended, cx);
+    }
+
+    /// Say why broadcast ended by itself.
+    fn broadcast_ended(&mut self, ended: Option<broadcast::Ended>, cx: &mut Context<Self>) {
+        if let Some(e) = ended {
+            self.toast(ToastLevel::Info, e.message().into(), cx);
+        }
+        cx.notify();
     }
 
     /// Who receives a keystroke typed in the active pane (the active pane included); empty
@@ -3252,21 +3321,61 @@ impl Root {
         broadcast::targets(&self.broadcast, &shown, active, &self.eligible_panes(cx))
     }
 
+    /// The other receivers of what `src` typed, and what to do with each: when the source's gate
+    /// said the input is hidden (a password), only receivers whose own gate says hidden now get
+    /// it, the others drop it and leave. Returns the panes to deliver to (still members).
+    fn broadcast_receivers(
+        &mut self,
+        src: PaneId,
+        source_hidden: bool,
+        targets: &[PaneId],
+        cx: &mut Context<Self>,
+    ) -> Vec<PaneId> {
+        let receivers: Vec<(PaneId, bool)> = targets
+            .iter()
+            .filter(|id| **id != src)
+            .map(|id| {
+                let hidden = self
+                    .ws
+                    .pane(*id)
+                    .and_then(|p| p.view.terminal(cx))
+                    .is_some_and(|t| t.read(cx).input_hidden());
+                (*id, hidden)
+            })
+            .collect();
+        let plan = broadcast::plan_delivery(source_hidden, &receivers);
+        if !plan.leave.is_empty() {
+            let ended = self.broadcast.leave(&plan.leave);
+            self.toast(
+                ToastLevel::Info,
+                "A password was typed: panes that were not asking for one left the broadcast."
+                    .into(),
+                cx,
+            );
+            self.broadcast_ended(ended, cx);
+        }
+        plan.deliver
+            .into_iter()
+            .filter(|id| self.broadcast.contains(*id))
+            .collect()
+    }
+
     /// The pane `src` sent what the user typed; under broadcast the other receivers get it too,
     /// each encoding it with its own terminal modes.
     fn typed_in(&mut self, src: PaneId, typed: &crate::view::Typed, cx: &mut Context<Self>) {
         if !self.broadcast.is_on() {
             return;
         }
-        self.broadcast_reconcile();
+        self.broadcast_reconcile(true, cx);
         // Only what the active pane's own keyboard sent is broadcast.
         if self.ws.active_pane_id() != Some(src) {
             return;
         }
-        for id in self.broadcast_targets(cx) {
-            if id == src {
-                continue;
-            }
+        let targets = self.broadcast_targets(cx);
+        if targets.len() < 2 {
+            return;
+        }
+        for id in self.broadcast_receivers(src, typed.hidden(), &targets, cx) {
             if let Some(t) = self.ws.pane(id).and_then(|p| p.view.terminal(cx)) {
                 t.update(cx, |v, cx| v.receive_typed(typed, cx));
             }
@@ -3275,9 +3384,17 @@ impl Root {
 
     /// The pane `src` asked to paste `text`. Without broadcast it goes to `src`; under broadcast
     /// to every receiver (each applies its own bracketed-paste mode), after one question when it
-    /// has several lines.
-    fn paste_in(&mut self, src: PaneId, text: String, window: &mut Window, cx: &mut Context<Self>) {
-        self.broadcast_reconcile();
+    /// has a line break and several panes get it. A secret goes only where the receiver's own gate
+    /// says hidden, as typed input does.
+    fn paste_in(
+        &mut self,
+        src: PaneId,
+        text: String,
+        hidden: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.broadcast_reconcile(true, cx);
         let targets = if self.ws.active_pane_id() == Some(src) {
             self.broadcast_targets(cx)
         } else {
@@ -3287,20 +3404,22 @@ impl Root {
             self.paste_into(&[src], &text, cx);
             return;
         }
-        if !broadcast::paste_needs_question(&text, targets.len()) {
-            self.paste_into(&targets, &text, cx);
+        let mut go = vec![src];
+        go.extend(self.broadcast_receivers(src, hidden, &targets, cx));
+        if go.len() < 2 || !broadcast::paste_needs_question(&text, go.len()) {
+            self.paste_into(&go, &text, cx);
             return;
         }
         let this = cx.entity();
         let spec = app::ConfirmSpec {
             title: "Paste into several panes?".into(),
-            message: broadcast::paste_question(broadcast::paste_lines(&text), targets.len()),
+            message: broadcast::paste_question(broadcast::paste_lines(&text), go.len()),
             confirm_label: "Paste".into(),
             danger: true,
             unattended: false,
             details: Vec::new(),
             then: std::rc::Rc::new(move |_window, cx| {
-                let (text, planned) = (text.clone(), targets.clone());
+                let (text, planned) = (text.clone(), go.clone());
                 this.update(cx, |r, cx| r.finish_broadcast_paste(&text, &planned, cx))
             }),
         };
@@ -3308,10 +3427,10 @@ impl Root {
     }
 
     /// The question was answered "Paste". Broadcast may have changed while it was open: the paste
-    /// goes only to panes that were promised it AND still receive now (never to one that joined or
-    /// became eligible meanwhile), and nothing is pasted when broadcast ended.
+    /// goes only to panes that were promised it AND still receive now (a pane that left, ended or
+    /// came back meanwhile is not a member any more), and nothing is pasted when broadcast ended.
     fn finish_broadcast_paste(&mut self, text: &str, planned: &[PaneId], cx: &mut Context<Self>) {
-        self.broadcast_reconcile();
+        self.broadcast_reconcile(true, cx);
         let now = self.broadcast_targets(cx);
         let go: Vec<PaneId> = planned
             .iter()
@@ -3356,11 +3475,18 @@ impl Root {
     ) {
         let (tab, shown) = self.shown_tab_panes();
         let all = self.all_panes();
+        let eligible = self.eligible_panes(cx);
         // Started and Stopped need no word here: the bar in the window says it.
-        if self.broadcast.toggle(scope, tab, &shown, &all) == broadcast::Toggled::NeedsTwoPanes {
+        if self.broadcast.toggle(scope, tab, &shown, &all, &eligible)
+            == broadcast::Toggled::NeedsTwoPanes
+        {
             let why = match scope {
-                broadcast::Scope::Tab => "Broadcast needs a tab with at least two panes.",
-                broadcast::Scope::All => "Broadcast needs at least two panes in the window.",
+                broadcast::Scope::Tab => {
+                    "Broadcast needs a tab with at least two panes that are at their terminal."
+                }
+                broadcast::Scope::All => {
+                    "Broadcast needs at least two panes at their terminal in the window."
+                }
             };
             self.toast(ToastLevel::Info, why.into(), cx);
         }
@@ -4174,7 +4300,8 @@ impl Root {
             } else {
                 None
             };
-            let receiving = self.broadcast.contains(id) && eligible.contains(&id);
+            let receiving =
+                broadcast::shows_receiving(&self.broadcast, id, Some(active), &eligible);
             if let Some(color) = mark {
                 cell = cell.child(
                     div()
@@ -4200,8 +4327,11 @@ impl Root {
                         .border_2()
                         .border_color(hsla(bc)),
                 );
-            } else if self.broadcast.contains(id) {
-                // In the set but not receiving (a prompt, ended, connecting): said on the pane.
+            } else if self.broadcast.left().contains(&id)
+                || (self.broadcast.contains(id) && !eligible.contains(&id))
+            {
+                // In the set once, not receiving now (a prompt, ended, connecting) and not coming
+                // back: said on the pane.
                 cell = cell.child(
                     div()
                         .absolute()
@@ -4215,7 +4345,7 @@ impl Root {
                         .border_color(hsla(bc))
                         .text_size(px(11.0))
                         .text_color(hsla(p.text))
-                        .child("Not receiving typing"),
+                        .child("Left the broadcast"),
                 );
             }
             area = area.child(cell);
@@ -4263,7 +4393,13 @@ impl Root {
         let p = self.palette;
         let (_, shown) = self.shown_tab_panes();
         let zoomed = self.ws.tabs.get(self.ws.active).and_then(|t| t.zoomed);
-        let sum = broadcast::summary(&self.broadcast, &shown, zoomed, &self.eligible_panes(cx));
+        let sum = broadcast::summary(
+            &self.broadcast,
+            &shown,
+            zoomed,
+            &self.eligible_panes(cx),
+            self.ws.active_pane_id(),
+        );
         let bc = nekoterm_store::Color::new(
             broadcast::COLOUR.0,
             broadcast::COLOUR.1,

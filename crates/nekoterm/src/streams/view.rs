@@ -52,7 +52,10 @@ pub enum StreamEvent {
     /// The terminal inside sent what the user typed (broadcast typing may pass it on).
     Typed(Typed),
     /// The user asked to paste this text into the terminal inside.
-    PasteRequested(String),
+    PasteRequested {
+        text: String,
+        hidden: bool,
+    },
     /// A clean end: close the pane (and its tab when it was the last).
     Close,
     /// The connection came up (last-used and history).
@@ -209,17 +212,27 @@ impl StreamView {
         }
     }
 
-    /// Telnet login automation is still answering prompts (the pane is not at its terminal yet),
-    /// or the transport is not up: typed input would be refused or would collide with the answers.
-    pub fn at_terminal(&self) -> bool {
-        use nekoterm_core::telnet::LoginState;
-        self.ended.is_none()
-            && self.status.connected
-            && !self.status.link_down
-            && !matches!(
-                self.status.login,
-                Some(LoginState::Waiting | LoginState::WaitingForEcho | LoginState::Sending)
-            )
+    /// The pane is at its terminal: the session is up and no login automation or dead link is in
+    /// the way (`status::at_terminal`). Read from the live shared status of the session, the same
+    /// source the input gate uses, not from the copy the view keeps for drawing (which can be a
+    /// frame behind).
+    pub fn at_terminal(&self, cx: &App) -> bool {
+        if self.ended.is_some() {
+            return false;
+        }
+        let Some(shared) = self
+            .term
+            .as_ref()
+            .and_then(|t| t.read(cx).terminal().map(|t| t.shared.clone()))
+        else {
+            return false;
+        };
+        let st = shared
+            .stream
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        super::status::at_terminal(&st, self.plan.has_login_automation())
     }
 
     pub fn handles(&self, cx: &App) -> Vec<FocusHandle> {
@@ -443,7 +456,12 @@ impl StreamView {
             cx.subscribe_in(&view, window, |this, _v, ev, _window, cx| match ev {
                 ViewEvent::TitleChanged => cx.emit(StreamEvent::TitleChanged),
                 ViewEvent::Typed(t) => cx.emit(StreamEvent::Typed(t.clone())),
-                ViewEvent::PasteRequested(t) => cx.emit(StreamEvent::PasteRequested(t.clone())),
+                ViewEvent::PasteRequested { text, hidden } => {
+                    cx.emit(StreamEvent::PasteRequested {
+                        text: text.clone(),
+                        hidden: *hidden,
+                    })
+                }
                 ViewEvent::Notice(n) => this.note(n.clone(), false, cx),
                 ViewEvent::Ended(end) => this.on_end(end.clone(), cx),
             }),

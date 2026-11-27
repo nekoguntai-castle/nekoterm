@@ -1,29 +1,34 @@
 //! Broadcast typing: what you type in the active pane also goes to other panes.
 //!
-//! One value, [`Broadcast`], per window (the root keeps it next to the [`Workspace`]); a pure
-//! function, [`targets`], decides who receives a keystroke; everything else (borders, the bar) is
-//! derived from the same value by [`summary`].
+//! One value, [`Broadcast`], per window (the root keeps it next to the [`Workspace`]); pure
+//! functions decide who receives a keystroke ([`targets`]), what happens to a receiver when the
+//! typing is a secret ([`plan_delivery`]) and what the bar says ([`summary`], [`bar_text`]).
 //!
 //! Rules this module enforces (and tests):
-//! * The set is an explicit list of pane ids taken when broadcast starts (scope `Tab`: the panes of
-//!   the shown tab; scope `All`: every pane of the window). A pane created later is NOT in it: it
-//!   joins only by starting broadcast again. Pane ids are never reused, so a stale id can never
-//!   name another pane.
-//! * Scope `Tab` follows the shown tab: switching tabs takes the new tab's panes as the set.
-//! * Broadcast is on only while the set has two or more panes. Closing panes shrinks the set; at
-//!   one pane (or switching to a tab with one pane under scope `Tab`) it turns itself off, and
-//!   nothing brings it back.
-//! * A pane in the set receives only while it is *eligible* (its session is live and at its
-//!   terminal: no prompt of the app, not ended, not connecting). An ineligible member stays in
-//!   the set, is shown as excluded, and receives again when it becomes eligible.
-//! * A key typed while the active pane is not eligible (or not in the set) goes to that pane only.
+//! * The set is a list of pane ids taken ONCE, when broadcast starts: scope `Tab` takes the
+//!   eligible panes of the shown tab, scope `All` the eligible panes of the window. It is never
+//!   taken again, by anything. A pane created later is not in it (starting broadcast again takes
+//!   it). Pane ids are never reused, so a stale id can never name another pane.
+//! * Scope `Tab` belongs to the tab it was started in: showing another tab ENDS it.
+//! * A member that stops being eligible (a prompt of the app appears, the link is down, the
+//!   session is reconnecting or ended) LEAVES the set for good ([`Broadcast::reconcile`]): it does
+//!   not rejoin when it comes back, so half a command typed meanwhile plus Enter never lands in a
+//!   pane that returned. Starting broadcast again includes it. A pane that left is listed in
+//!   [`Broadcast::left`] (the chip "Left the broadcast") until broadcast ends.
+//! * Broadcast is on only while the set has two or more panes; below that it ends, and so does it
+//!   when the pane being typed in closes. Whenever it ends by itself the root says why
+//!   ([`Ended::message`]).
+//! * A secret (typed where the source pane's gate says the input is hidden: a no-echo password) goes
+//!   only to receivers whose OWN gate says hidden at that moment; every other receiver drops it
+//!   and leaves ([`plan_delivery`]).
+//! * A key typed while the active pane is not a member goes to that pane alone.
 
-use super::panes::PaneId;
+use super::panes::{PaneId, Workspace};
 
 /// How far broadcast reaches.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Scope {
-    /// The panes of the shown tab; follows the shown tab.
+    /// The panes of the tab it was started in.
     Tab,
     /// Every terminal pane of the window, in every tab.
     All,
@@ -34,22 +39,43 @@ pub enum Scope {
 pub enum Toggled {
     Started(Scope),
     Stopped,
-    /// Fewer than two panes in that scope: nothing started.
+    /// Fewer than two panes at their terminal in that scope: nothing started.
     NeedsTwoPanes,
+}
+
+/// Why broadcast ended by itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ended {
+    /// Fewer than two panes are left in the set.
+    TooFew,
+    /// Scope `Tab` and another tab is shown.
+    SwitchedTab,
+    /// The pane being typed in closed.
+    ActivePaneClosed,
+}
+
+impl Ended {
+    pub fn message(self) -> &'static str {
+        match self {
+            Ended::TooFew => "Broadcast stopped: fewer than two panes are left in it.",
+            Ended::SwitchedTab => "Broadcast stopped: you switched tabs.",
+            Ended::ActivePaneClosed => "Broadcast stopped: the pane you were typing in closed.",
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Broadcast {
     scope: Option<Scope>,
-    /// Scope `Tab`: the tab (by its id) the set was taken from. The set is taken again only when
-    /// another tab is shown, never because the shown tab got a new pane.
+    /// Scope `Tab`: the id of the tab it was started in.
     tab: Option<u64>,
     /// The members, in the order they were given. At least two while `scope` is `Some`.
     set: Vec<PaneId>,
+    /// Members that stopped being eligible (alive, not receiving, not coming back).
+    left: Vec<PaneId>,
 }
 
 impl Broadcast {
-    /// On (two or more panes in the set).
     pub fn is_on(&self) -> bool {
         self.scope.is_some()
     }
@@ -66,11 +92,24 @@ impl Broadcast {
         self.is_on() && self.set.contains(&id)
     }
 
-    fn begin(&mut self, scope: Scope, tab: u64, panes: &[PaneId]) -> bool {
+    /// Panes that left the broadcast and are still open.
+    pub fn left(&self) -> &[PaneId] {
+        if self.is_on() { &self.left } else { &[] }
+    }
+
+    fn begin(&mut self, scope: Scope, tab: u64, panes: &[PaneId], eligible: &[PaneId]) -> bool {
         let mut set: Vec<PaneId> = Vec::with_capacity(panes.len());
+        // Panes in scope that are not at their terminal now (a prompt, ended) are not taken in and
+        // are shown as not part of it.
+        let mut left: Vec<PaneId> = Vec::new();
         for p in panes {
-            if !set.contains(p) {
+            if set.contains(p) || left.contains(p) {
+                continue;
+            }
+            if eligible.contains(p) {
                 set.push(*p);
+            } else {
+                left.push(*p);
             }
         }
         if set.len() < 2 {
@@ -80,17 +119,20 @@ impl Broadcast {
         self.scope = Some(scope);
         self.tab = (scope == Scope::Tab).then_some(tab);
         self.set = set;
+        self.left = left;
         true
     }
 
-    /// The toggle actions. The same scope while on stops; the other scope while on switches to it.
-    /// `tab`: the id of the shown tab and `shown_tab` its panes; `all`: every pane of the window.
+    /// The toggle actions. The same scope while on stops; the other scope while on starts that one
+    /// afresh. `tab`: id of the shown tab and `shown_tab` its panes; `all`: every pane; only the
+    /// `eligible` ones join.
     pub fn toggle(
         &mut self,
         scope: Scope,
         tab: u64,
         shown_tab: &[PaneId],
         all: &[PaneId],
+        eligible: &[PaneId],
     ) -> Toggled {
         if self.scope == Some(scope) {
             self.stop();
@@ -100,7 +142,7 @@ impl Broadcast {
             Scope::Tab => shown_tab,
             Scope::All => all,
         };
-        if self.begin(scope, tab, panes) {
+        if self.begin(scope, tab, panes, eligible) {
             Toggled::Started(scope)
         } else {
             Toggled::NeedsTwoPanes
@@ -113,32 +155,95 @@ impl Broadcast {
         self.scope = None;
         self.tab = None;
         self.set.clear();
+        self.left.clear();
         was
     }
 
-    /// A pane is gone. Ends broadcast when the set falls below two.
-    pub fn pane_closed(&mut self, id: PaneId) {
-        self.set.retain(|p| *p != id);
-        if self.set.len() < 2 {
-            self.stop();
+    /// Keep the set true to the world; the one place members are removed. `live`: every pane that
+    /// exists; `eligible`: those at their terminal now; `shown_tab`: the id of the shown tab, or
+    /// `None` while the workspace is between two states (a tab was just removed and the active
+    /// index is not fixed yet): the tab rule is then not evaluated.
+    /// Gone members are dropped; members that are not eligible leave for good; then broadcast ends
+    /// when scope `Tab` is not the shown tab or fewer than two members remain.
+    pub fn reconcile(
+        &mut self,
+        live: &[PaneId],
+        eligible: &[PaneId],
+        shown_tab: Option<u64>,
+    ) -> Option<Ended> {
+        if !self.is_on() {
+            return None;
         }
+        self.set.retain(|p| live.contains(p));
+        self.left.retain(|p| live.contains(p));
+        let gone: Vec<PaneId> = self
+            .set
+            .iter()
+            .filter(|p| !eligible.contains(p))
+            .copied()
+            .collect();
+        self.set.retain(|p| eligible.contains(p));
+        self.left.extend(gone);
+        self.check_end(shown_tab)
     }
 
-    /// Tab `tab` is shown, with these panes. Scope `Tab` takes that tab's panes as the set when
-    /// it is a different tab from the one the set came from (and ends when it has one pane).
-    /// Scope `All`, and the same tab with new panes in it, are left alone.
-    pub fn shown_tab_changed(&mut self, tab: u64, shown_tab: &[PaneId]) {
-        if self.scope == Some(Scope::Tab) && self.tab != Some(tab) {
-            self.begin(Scope::Tab, tab, shown_tab);
+    /// Members whose input gate disagreed with the source's: they leave now.
+    pub fn leave(&mut self, ids: &[PaneId]) -> Option<Ended> {
+        if !self.is_on() {
+            return None;
         }
+        for id in ids {
+            if let Some(i) = self.set.iter().position(|p| p == id) {
+                self.set.remove(i);
+                self.left.push(*id);
+            }
+        }
+        self.check_end(None)
     }
+
+    /// The pane `id` closed while it was the active one. Ends broadcast when it was a member.
+    pub fn active_closed(&mut self, id: PaneId) -> Option<Ended> {
+        if self.contains(id) {
+            self.stop();
+            return Some(Ended::ActivePaneClosed);
+        }
+        None
+    }
+
+    fn check_end(&mut self, shown_tab: Option<u64>) -> Option<Ended> {
+        if self.scope == Some(Scope::Tab) && shown_tab.is_some_and(|t| Some(t) != self.tab) {
+            self.stop();
+            return Some(Ended::SwitchedTab);
+        }
+        if self.set.len() < 2 {
+            self.stop();
+            return Some(Ended::TooFew);
+        }
+        None
+    }
+}
+
+/// [`Broadcast::reconcile`] over a workspace. The tab rule is evaluated only when `check_tab` is
+/// set and the workspace's active index is valid.
+pub fn reconcile_workspace<S>(
+    b: &mut Broadcast,
+    ws: &Workspace<S>,
+    eligible: &[PaneId],
+    check_tab: bool,
+) -> Option<Ended> {
+    let live: Vec<PaneId> = ws.tabs.iter().flat_map(|t| t.layout.leaves()).collect();
+    let shown = if check_tab {
+        ws.tabs.get(ws.active).map(|t| t.id)
+    } else {
+        None
+    };
+    b.reconcile(&live, eligible, shown)
 }
 
 /// The panes that receive one keystroke typed in `active`: the members that are eligible, in
 /// member order, the active pane among them. Empty when broadcast is off, when `active` is not
-/// eligible (it shows a prompt, ended, ...) or not a member, and, under scope `Tab`, when the
-/// active pane or a member is not in the shown tab. Empty means "the active pane alone, as without
-/// broadcast".
+/// eligible or not a member, and, under scope `Tab`, when the active pane or a member is not in
+/// the shown tab. Empty means "the active pane alone, as without broadcast".
 pub fn targets(
     b: &Broadcast,
     shown_tab: &[PaneId],
@@ -159,17 +264,42 @@ pub fn targets(
         .collect()
 }
 
+/// What to do with the other receivers of typing from `source`. `source_hidden`: the source
+/// pane's input gate says what is being typed is hidden (a no-echo password). `receivers`: every
+/// other target with whether ITS gate says hidden now.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct Plan {
+    pub deliver: Vec<PaneId>,
+    /// They would echo, run, log or remember a secret: nothing is sent and they leave.
+    pub leave: Vec<PaneId>,
+}
+
+pub fn plan_delivery(source_hidden: bool, receivers: &[(PaneId, bool)]) -> Plan {
+    let mut p = Plan::default();
+    for (id, hidden) in receivers {
+        if !source_hidden || *hidden {
+            p.deliver.push(*id);
+        } else {
+            p.leave.push(*id);
+        }
+    }
+    p
+}
+
 /// What the bar and the borders say, derived from the same inputs as [`targets`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Summary {
-    /// Panes that receive now (eligible members).
+    /// Panes that receive what is typed now.
     pub receiving: usize,
-    /// Members that are paused (a prompt, ended, connecting).
-    pub paused: Vec<PaneId>,
+    /// Panes that left and are still open.
+    pub left: usize,
     /// Receivers not on screen because the shown tab is zoomed.
     pub hidden_by_zoom: usize,
     /// Receivers in tabs that are not shown.
     pub other_tabs: usize,
+    /// The active pane is not in the broadcast (a pane made after it began): typing goes to it alone
+    /// and no member receives.
+    pub active_outside: bool,
 }
 
 pub fn summary(
@@ -177,11 +307,19 @@ pub fn summary(
     shown_tab: &[PaneId],
     zoomed: Option<PaneId>,
     eligible: &[PaneId],
+    active: Option<PaneId>,
 ) -> Summary {
-    let mut s = Summary::default();
+    let mut s = Summary {
+        left: b.left().len(),
+        ..Summary::default()
+    };
+    if !active.is_some_and(|a| b.contains(a)) {
+        s.active_outside = true;
+        return s;
+    }
     for p in b.members() {
         if !eligible.contains(p) {
-            s.paused.push(*p);
+            s.left += 1;
             continue;
         }
         s.receiving += 1;
@@ -194,10 +332,24 @@ pub fn summary(
     s
 }
 
+/// Does a pane show the receiving border? Only while what is typed in the active pane reaches the
+/// members.
+pub fn shows_receiving(
+    b: &Broadcast,
+    id: PaneId,
+    active: Option<PaneId>,
+    eligible: &[PaneId],
+) -> bool {
+    b.contains(id) && eligible.contains(&id) && active.is_some_and(|a| b.contains(a))
+}
+
 /// The sentence in the bar.
 pub fn bar_text(scope: Scope, s: &Summary) -> String {
+    if s.active_outside {
+        return "Typing goes to this pane only: it is not in the broadcast".to_string();
+    }
     let n = s.receiving;
-    let mut t = format!("Typing goes to {n} pane{}", if n == 1 { "" } else { "s" },);
+    let mut t = format!("Typing goes to {n} pane{}", if n == 1 { "" } else { "s" });
     let mut notes = Vec::new();
     if scope == Scope::All {
         notes.push("all tabs".to_string());
@@ -208,8 +360,8 @@ pub fn bar_text(scope: Scope, s: &Summary) -> String {
     if s.hidden_by_zoom > 0 {
         notes.push(format!("{} hidden by zoom", s.hidden_by_zoom));
     }
-    if !s.paused.is_empty() {
-        notes.push(format!("{} paused", s.paused.len()));
+    if s.left > 0 {
+        notes.push(format!("{} left", s.left));
     }
     if !notes.is_empty() {
         t.push_str(" (");
@@ -226,13 +378,15 @@ pub const COLOUR: (u8, u8, u8) = (0xd9, 0x46, 0xef);
 /// The paste question's text: said once for all receivers.
 pub fn paste_question(lines: usize, panes: usize) -> String {
     format!(
-        "Paste {lines} lines into {panes} panes? Each line is sent to every one of them, and a line break runs it."
+        "Paste {lines} line{} into {panes} panes? Each is sent to every one of them, and a line break runs it.",
+        if lines == 1 { "" } else { "s" }
     )
 }
 
-/// Is this paste worth asking about: several lines going to several panes.
+/// Is this paste worth asking about: any line break in it (a trailing one runs the line on a
+/// console without bracketed paste) going to several panes.
 pub fn paste_needs_question(text: &str, receivers: usize) -> bool {
-    receivers > 1 && text.trim_end_matches(['\r', '\n']).contains(['\r', '\n'])
+    receivers > 1 && text.contains(['\r', '\n'])
 }
 
 /// Number of lines a paste has (at least one).
@@ -246,6 +400,8 @@ pub fn paste_lines(text: &str) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui::panes::Axis;
+    use crate::ui::tabs::after_close;
 
     fn ids(n: usize) -> Vec<PaneId> {
         (0..n).map(|_| PaneId::alloc()).collect()
@@ -253,7 +409,7 @@ mod tests {
 
     fn on(scope: Scope, set: &[PaneId]) -> Broadcast {
         let mut b = Broadcast::default();
-        assert_eq!(b.toggle(scope, 1, set, set), Toggled::Started(scope));
+        assert_eq!(b.toggle(scope, 1, set, set, set), Toggled::Started(scope));
         b
     }
 
@@ -271,18 +427,10 @@ mod tests {
     }
 
     #[test]
-    fn a_pane_with_a_prompt_or_ended_does_not_receive() {
+    fn a_pane_that_is_not_eligible_does_not_receive_and_a_key_typed_in_it_goes_nowhere_else() {
         let p = ids(3);
         let b = on(Scope::Tab, &p);
-        let eligible = [p[0], p[2]];
-        assert_eq!(targets(&b, &p, p[0], &eligible), vec![p[0], p[2]]);
-    }
-
-    #[test]
-    fn a_key_typed_in_a_prompt_pane_goes_to_nobody_else() {
-        let p = ids(3);
-        let b = on(Scope::Tab, &p);
-        // The active pane shows a prompt: not eligible.
+        assert_eq!(targets(&b, &p, p[0], &[p[0], p[2]]), vec![p[0], p[2]]);
         assert!(targets(&b, &p, p[1], &[p[0], p[2]]).is_empty());
     }
 
@@ -299,38 +447,47 @@ mod tests {
         let shown = &p[..2];
         let all = on(Scope::All, &p);
         assert_eq!(targets(&all, shown, p[0], &p), p);
-        // A Tab set that still holds a pane of another tab (it should not, but the function
-        // does not rely on that).
-        let mut tab = Broadcast::default();
-        tab.toggle(Scope::Tab, 1, &p, &p);
+        let tab = on(Scope::Tab, &p);
         assert_eq!(targets(&tab, shown, p[0], &p), vec![p[0], p[1]]);
         assert!(targets(&tab, shown, p[3], &p).is_empty());
     }
 
     #[test]
-    fn it_needs_two_panes_to_start() {
-        let p = ids(2);
+    fn it_needs_two_eligible_panes_to_start() {
+        let p = ids(3);
         let mut b = Broadcast::default();
-        assert_eq!(b.toggle(Scope::Tab, 1, &p[..1], &p), Toggled::NeedsTwoPanes);
-        assert!(!b.is_on());
         assert_eq!(
-            b.toggle(Scope::All, 1, &p[..1], &p),
+            b.toggle(Scope::Tab, 1, &p[..1], &p, &p),
+            Toggled::NeedsTwoPanes
+        );
+        // Three panes but only one is at its terminal.
+        assert_eq!(
+            b.toggle(Scope::All, 1, &p, &p, &p[..1]),
+            Toggled::NeedsTwoPanes
+        );
+        assert!(!b.is_on());
+        // A pane at a prompt is not taken in.
+        assert_eq!(
+            b.toggle(Scope::All, 1, &p, &p, &p[1..]),
             Toggled::Started(Scope::All)
         );
+        assert_eq!(b.members(), &p[1..]);
+        // ...and is shown as not part of it.
+        assert_eq!(b.left(), &[p[0]]);
     }
 
     #[test]
-    fn toggling_the_same_scope_stops_and_the_other_switches() {
+    fn toggling_the_same_scope_stops_and_the_other_starts_afresh() {
         let p = ids(3);
         let mut b = Broadcast::default();
-        b.toggle(Scope::Tab, 1, &p[..2], &p);
+        b.toggle(Scope::Tab, 1, &p[..2], &p, &p);
         assert_eq!(b.members(), &p[..2]);
         assert_eq!(
-            b.toggle(Scope::All, 1, &p[..2], &p),
+            b.toggle(Scope::All, 1, &p[..2], &p, &p),
             Toggled::Started(Scope::All)
         );
         assert_eq!(b.members(), &p[..]);
-        assert_eq!(b.toggle(Scope::All, 1, &p[..2], &p), Toggled::Stopped);
+        assert_eq!(b.toggle(Scope::All, 1, &p[..2], &p, &p), Toggled::Stopped);
         assert!(!b.is_on() && b.members().is_empty());
     }
 
@@ -338,50 +495,76 @@ mod tests {
     fn closing_down_to_one_pane_ends_it_and_it_does_not_come_back() {
         let p = ids(3);
         let mut b = on(Scope::All, &p);
-        b.pane_closed(p[0]);
-        assert!(b.is_on());
-        b.pane_closed(p[1]);
+        assert_eq!(b.reconcile(&p[1..], &p[1..], Some(1)), None);
+        assert_eq!(b.reconcile(&p[2..], &p[2..], Some(1)), Some(Ended::TooFew));
         assert!(!b.is_on());
-        // A new pane (or any later change) does not revive it.
-        b.shown_tab_changed(2, &p);
-        assert!(!b.is_on());
+        assert_eq!(b.reconcile(&p, &p, Some(2)), None);
         assert!(targets(&b, &p, p[2], &p).is_empty());
     }
 
     #[test]
-    fn scope_tab_follows_the_shown_tab_and_ends_on_a_single_pane_tab() {
-        let p = ids(5);
-        let mut b = on(Scope::Tab, &p[..2]);
-        b.shown_tab_changed(2, &p[2..5]);
-        assert_eq!(b.members(), &p[2..5]);
-        b.shown_tab_changed(3, &p[4..5]);
-        assert!(!b.is_on());
-        b.shown_tab_changed(4, &p);
-        assert!(!b.is_on(), "once ended it stays ended");
-    }
-
-    #[test]
-    fn a_new_pane_in_the_same_tab_does_not_join_scope_tab() {
-        let p = ids(3);
-        let mut b = on(Scope::Tab, &p[..2]);
-        // The shown tab (id 1) now has a third pane: the set is not taken again.
-        b.shown_tab_changed(1, &p);
-        assert_eq!(b.members(), &p[..2]);
-    }
-
-    #[test]
-    fn scope_all_ignores_tab_switches() {
+    fn a_member_that_stops_being_eligible_leaves_for_good() {
         let p = ids(4);
-        let mut b = on(Scope::All, &p);
-        b.shown_tab_changed(9, &p[..1]);
+        let mut b = on(Scope::Tab, &p);
+        // p[1] shows a prompt.
+        assert_eq!(b.reconcile(&p, &[p[0], p[2], p[3]], Some(1)), None);
+        assert_eq!(b.members(), &[p[0], p[2], p[3]]);
+        assert_eq!(b.left(), &[p[1]]);
+        // It comes back: it does not rejoin.
+        assert_eq!(b.reconcile(&p, &p, Some(1)), None);
+        assert_eq!(b.members(), &[p[0], p[2], p[3]]);
+        assert_eq!(targets(&b, &p, p[0], &p), vec![p[0], p[2], p[3]]);
+        // Starting again includes it and clears the chip.
+        b.stop();
+        b.toggle(Scope::Tab, 1, &p, &p, &p);
         assert_eq!(b.members(), &p[..]);
+        assert!(b.left().is_empty());
     }
 
     #[test]
-    fn a_pane_created_later_is_not_a_member() {
+    fn leaving_below_two_ends_it_with_a_reason() {
         let p = ids(3);
-        let b = on(Scope::All, &p[..2]);
-        assert!(!b.contains(p[2]));
+        let mut b = on(Scope::Tab, &p[..2]);
+        assert_eq!(b.reconcile(&p, &[p[0]], Some(1)), Some(Ended::TooFew));
+        assert!(!b.is_on() && b.left().is_empty());
+    }
+
+    #[test]
+    fn scope_tab_ends_when_another_tab_is_shown_and_all_does_not() {
+        let p = ids(4);
+        let mut b = on(Scope::Tab, &p[..2]);
+        assert_eq!(b.reconcile(&p, &p, Some(1)), None);
+        assert_eq!(b.reconcile(&p, &p, Some(2)), Some(Ended::SwitchedTab));
+        let mut all = on(Scope::All, &p);
+        assert_eq!(all.reconcile(&p, &p, Some(7)), None);
+        assert!(all.is_on());
+    }
+
+    #[test]
+    fn the_tab_rule_waits_while_the_shown_tab_is_unknown() {
+        let p = ids(2);
+        let mut b = on(Scope::Tab, &p);
+        assert_eq!(b.reconcile(&p, &p, None), None);
+        assert!(b.is_on());
+    }
+
+    #[test]
+    fn the_active_pane_closing_ends_it_when_it_was_a_member() {
+        let p = ids(4);
+        let mut b = on(Scope::All, &p[..3]);
+        assert_eq!(b.active_closed(p[3]), None);
+        assert!(b.is_on());
+        assert_eq!(b.active_closed(p[0]), Some(Ended::ActivePaneClosed));
+        assert!(!b.is_on());
+    }
+
+    #[test]
+    fn a_pane_created_later_is_not_a_member_and_a_same_tab_split_does_not_join() {
+        let p = ids(3);
+        let mut b = on(Scope::Tab, &p[..2]);
+        // The shown tab (id 1) now has a third pane.
+        assert_eq!(b.reconcile(&p, &p, Some(1)), None);
+        assert_eq!(b.members(), &p[..2]);
         assert!(targets(&b, &p, p[2], &p).is_empty());
         assert_eq!(targets(&b, &p, p[0], &p), p[..2].to_vec());
     }
@@ -389,21 +572,51 @@ mod tests {
     #[test]
     fn duplicate_ids_are_one_member() {
         let p = ids(2);
-        let mut b = Broadcast::default();
         let dup = [p[0], p[0]];
-        assert_eq!(b.toggle(Scope::Tab, 1, &dup, &dup), Toggled::NeedsTwoPanes);
+        let mut b = Broadcast::default();
+        assert_eq!(
+            b.toggle(Scope::Tab, 1, &dup, &dup, &dup),
+            Toggled::NeedsTwoPanes
+        );
     }
 
     #[test]
-    fn the_summary_counts_receivers_paused_hidden_and_other_tabs() {
+    fn a_secret_goes_only_to_receivers_whose_own_gate_says_hidden() {
+        let p = ids(4);
+        let rx = [(p[0], true), (p[1], false), (p[2], true), (p[3], false)];
+        let plan = plan_delivery(true, &rx);
+        assert_eq!(plan.deliver, vec![p[0], p[2]]);
+        assert_eq!(plan.leave, vec![p[1], p[3]]);
+        // Not a secret: everybody gets it, whatever their own state.
+        let plan = plan_delivery(false, &rx);
+        assert_eq!(plan.deliver, p);
+        assert!(plan.leave.is_empty());
+    }
+
+    #[test]
+    fn receivers_that_leave_over_a_secret_are_gone_for_good() {
+        let p = ids(3);
+        let mut b = on(Scope::Tab, &p);
+        let plan = plan_delivery(true, &[(p[1], false), (p[2], false)]);
+        assert_eq!(b.leave(&plan.leave), Some(Ended::TooFew));
+        assert!(!b.is_on());
+        let mut b = on(Scope::Tab, &p);
+        assert_eq!(b.leave(&[p[2]]), None);
+        assert_eq!(b.members(), &p[..2]);
+        assert_eq!(b.left(), &[p[2]]);
+    }
+
+    #[test]
+    fn the_summary_counts_receivers_left_hidden_and_other_tabs() {
         let p = ids(5);
         let b = on(Scope::All, &p);
         let shown = &p[..3];
-        // p[1] paused; zoom on p[0] hides p[2]; p[3], p[4] are in another tab.
+        // p[1] is not eligible (not yet reconciled); zoom on p[0] hides p[2]; p[3], p[4] are
+        // in another tab.
         let eligible = [p[0], p[2], p[3], p[4]];
-        let s = summary(&b, shown, Some(p[0]), &eligible);
+        let s = summary(&b, shown, Some(p[0]), &eligible, Some(p[0]));
         assert_eq!(s.receiving, 4);
-        assert_eq!(s.paused, vec![p[1]]);
+        assert_eq!(s.left, 1);
         assert_eq!(s.hidden_by_zoom, 1);
         assert_eq!(s.other_tabs, 2);
         let t = bar_text(Scope::All, &s);
@@ -412,28 +625,242 @@ mod tests {
             t.contains("1 hidden by zoom") && t.contains("2 in other tabs"),
             "{t}"
         );
-        assert!(t.contains("1 paused") && t.contains("all tabs"), "{t}");
+        assert!(t.contains("1 left") && t.contains("all tabs"), "{t}");
     }
 
     #[test]
     fn the_bar_says_one_pane_in_the_singular() {
         let s = Summary {
             receiving: 1,
-            paused: vec![PaneId::alloc()],
+            left: 1,
             ..Summary::default()
         };
-        assert_eq!(bar_text(Scope::Tab, &s), "Typing goes to 1 pane (1 paused)");
+        assert_eq!(bar_text(Scope::Tab, &s), "Typing goes to 1 pane (1 left)");
     }
 
     #[test]
-    fn a_paste_asks_only_when_it_has_several_lines_and_several_receivers() {
+    fn when_the_active_pane_is_not_a_member_the_bar_and_the_borders_say_this_pane_only() {
+        let p = ids(3);
+        let b = on(Scope::Tab, &p[..2]);
+        let s = summary(&b, &p, None, &p, Some(p[2]));
+        assert!(s.active_outside && s.receiving == 0);
+        assert_eq!(
+            bar_text(Scope::Tab, &s),
+            "Typing goes to this pane only: it is not in the broadcast"
+        );
+        assert!(!shows_receiving(&b, p[0], Some(p[2]), &p));
+        assert!(!shows_receiving(&b, p[1], Some(p[2]), &p));
+        // Typing in a member: the members show it.
+        assert!(shows_receiving(&b, p[0], Some(p[1]), &p));
+        assert!(!shows_receiving(&b, p[2], Some(p[1]), &p));
+        // A member that is not eligible shows no receiving border.
+        assert!(!shows_receiving(&b, p[0], Some(p[1]), &[p[1]]));
+    }
+
+    #[test]
+    fn a_paste_asks_for_any_line_break_with_several_receivers() {
         assert!(paste_needs_question("a\nb", 2));
         assert!(paste_needs_question("a\r\nb\r\n", 3));
+        // One line plus its newline: a console without bracketed paste would run it.
+        assert!(paste_needs_question("one line\n", 3));
+        assert!(paste_needs_question("one line\r", 2));
         assert!(!paste_needs_question("a\nb", 1));
-        assert!(!paste_needs_question("one line\n", 3));
         assert!(!paste_needs_question("one line", 3));
         assert_eq!(paste_lines("a\nb\nc\n"), 3);
         assert_eq!(paste_lines("a"), 1);
         assert!(paste_question(3, 4).contains("3 lines into 4 panes"));
+        assert!(paste_question(1, 4).contains("1 line into 4 panes"));
+    }
+
+    // ---- the workspace-level sequences (ported from the review's probe, Root's order of calls)
+
+    /// A workspace the way Root changes it: `close` is ws.close_pane, a reconcile with the tab
+    /// rule off (the active index is not fixed yet), the fix of the active index, a reconcile
+    /// with it on.
+    struct Sim {
+        ws: Workspace<()>,
+        b: Broadcast,
+        next_tab: u64,
+    }
+
+    impl Sim {
+        fn new() -> Sim {
+            Sim {
+                ws: Workspace::default(),
+                b: Broadcast::default(),
+                next_tab: 10,
+            }
+        }
+        fn everyone(&self) -> Vec<PaneId> {
+            self.ws
+                .tabs
+                .iter()
+                .flat_map(|t| t.layout.leaves())
+                .collect()
+        }
+        fn rec(&mut self, check_tab: bool) -> Option<Ended> {
+            let e = self.everyone();
+            reconcile_workspace(&mut self.b, &self.ws, &e, check_tab)
+        }
+        fn tab(&mut self, n: usize) -> Vec<PaneId> {
+            let first = PaneId::alloc();
+            let id = self.next_tab;
+            self.next_tab += 1;
+            self.ws.push_tab(id, "t".into(), first, ());
+            let mut out = vec![first];
+            let mut last = first;
+            for _ in 1..n {
+                let p = PaneId::alloc();
+                self.ws.split_pane(last, Axis::Horizontal, p, ()).unwrap();
+                out.push(p);
+                last = p;
+            }
+            out
+        }
+        fn select(&mut self, i: usize) -> Option<Ended> {
+            self.ws.active = i;
+            self.rec(true)
+        }
+        fn start(&mut self, scope: Scope) -> Toggled {
+            let (tab, shown) = self
+                .ws
+                .tabs
+                .get(self.ws.active)
+                .map(|t| (t.id, t.layout.leaves()))
+                .unwrap_or_default();
+            let all = self.everyone();
+            self.b.toggle(scope, tab, &shown, &all, &all)
+        }
+        fn split(&mut self, target: PaneId) -> Option<PaneId> {
+            let p = PaneId::alloc();
+            self.ws.split_pane(target, Axis::Vertical, p, ())?;
+            self.rec(true);
+            Some(p)
+        }
+        fn close(&mut self, id: PaneId) {
+            let was_active = self.ws.active_pane_id() == Some(id);
+            let Some((_, fate)) = self.ws.close_pane(id) else {
+                return;
+            };
+            if was_active {
+                self.b.active_closed(id);
+            }
+            self.rec(false);
+            if let crate::ui::panes::TabFate::Removed { tab, .. } = fate {
+                if self.ws.is_empty() {
+                    return;
+                }
+                let a = after_close(self.ws.active, tab, self.ws.tabs.len());
+                self.select(a);
+            }
+        }
+    }
+
+    #[test]
+    fn closing_a_background_tab_does_not_take_the_set_again() {
+        let mut s = Sim::new();
+        let _b_tab = s.tab(1);
+        let a_tab = s.tab(2);
+        let _c_tab = s.tab(2);
+        s.select(1);
+        assert_eq!(s.start(Scope::Tab), Toggled::Started(Scope::Tab));
+        assert_eq!(s.b.members(), &a_tab[..]);
+        // A pane created in the broadcast tab after it began.
+        let late = s.split(a_tab[1]).unwrap();
+        assert_eq!(s.b.members(), &a_tab[..]);
+        // The background tab before it closes (its shell exited): the active index shifts.
+        let b_pane = s.ws.tabs[0].layout.first_leaf();
+        s.close(b_pane);
+        assert!(s.b.is_on(), "an unrelated background tab closed");
+        assert_eq!(s.b.members(), &a_tab[..]);
+        assert!(
+            !s.b.contains(late),
+            "a pane created after broadcast began joined"
+        );
+    }
+
+    #[test]
+    fn closing_a_background_tab_after_the_broadcast_tab_changes_nothing_either() {
+        let mut s = Sim::new();
+        let a_tab = s.tab(2);
+        let c_tab = s.tab(2);
+        s.select(0);
+        s.start(Scope::Tab);
+        // The tab after it closes entirely.
+        s.close(c_tab[0]);
+        s.close(c_tab[1]);
+        assert!(s.b.is_on());
+        assert_eq!(s.b.members(), &a_tab[..]);
+    }
+
+    #[test]
+    fn a_pane_made_after_broadcast_began_never_receives_whatever_happens() {
+        // A small deterministic random walk over splits, closes, tab switches and new tabs.
+        let mut seed = 0x2545_f491_4f6c_dd1d_u64;
+        let mut rnd = |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        for round in 0..200 {
+            let mut s = Sim::new();
+            let n_tabs = 1 + rnd(3);
+            for _ in 0..n_tabs {
+                let n = 1 + rnd(3);
+                s.tab(n);
+            }
+            let scope = if round % 2 == 0 {
+                Scope::Tab
+            } else {
+                Scope::All
+            };
+            s.select(rnd(n_tabs));
+            if s.start(scope) != Toggled::Started(scope) {
+                continue;
+            }
+            let at_start: Vec<PaneId> = s.b.members().to_vec();
+            for _ in 0..40 {
+                match rnd(5) {
+                    0 => {
+                        let all = s.everyone();
+                        if !all.is_empty() {
+                            let t = all[rnd(all.len())];
+                            s.split(t);
+                        }
+                    }
+                    1 => {
+                        let all = s.everyone();
+                        if !all.is_empty() {
+                            let t = all[rnd(all.len())];
+                            s.close(t);
+                        }
+                    }
+                    2 => {
+                        if !s.ws.tabs.is_empty() {
+                            let i = rnd(s.ws.tabs.len());
+                            s.select(i);
+                        }
+                    }
+                    3 => {
+                        s.tab(1 + rnd(2));
+                        let last = s.ws.tabs.len() - 1;
+                        s.select(last);
+                    }
+                    _ => {
+                        let a = s.ws.active;
+                        s.ws.toggle_zoom(a);
+                    }
+                }
+                for m in s.b.members() {
+                    assert!(at_start.contains(m), "round {round}: a late pane joined");
+                }
+                if s.b.is_on() {
+                    assert!(s.b.members().len() >= 2);
+                    let live = s.everyone();
+                    assert!(s.b.members().iter().all(|m| live.contains(m)));
+                }
+            }
+        }
     }
 }

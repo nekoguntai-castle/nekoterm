@@ -314,7 +314,10 @@ pub enum SshEvent {
     /// The terminal inside sent what the user typed (broadcast typing may pass it on).
     Typed(Typed),
     /// The user asked to paste this text into the terminal inside.
-    PasteRequested(String),
+    PasteRequested {
+        text: String,
+        hidden: bool,
+    },
     /// Clean exit: close the pane (and its tab when it was the last).
     Close,
     /// Login succeeded (for last-used, use count and history).
@@ -976,8 +979,11 @@ impl SshView {
                         cx.subscribe_in(&view, window, |this, _v, ev, _window, cx| match ev {
                             ViewEvent::TitleChanged => cx.emit(SshEvent::TitleChanged),
                             ViewEvent::Typed(t) => cx.emit(SshEvent::Typed(t.clone())),
-                            ViewEvent::PasteRequested(t) => {
-                                cx.emit(SshEvent::PasteRequested(t.clone()))
+                            ViewEvent::PasteRequested { text, hidden } => {
+                                cx.emit(SshEvent::PasteRequested {
+                                    text: text.clone(),
+                                    hidden: *hidden,
+                                })
                             }
                             ViewEvent::Notice(n) => {
                                 crate::ui::display::push_notice(&mut this.notices, n);
