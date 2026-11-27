@@ -9,6 +9,7 @@
 #
 #   cargo xwin check  --workspace --all-targets      (tests and benches compile)
 #   cargo xwin clippy --workspace --all-targets -- -D warnings
+#   cargo xwin clippy -p nekoterm-core --features "inband ssh" --all-targets -- -D warnings
 #
 # and FAILS if any warning is reported in our own crates (`--> crates/...`),
 # in addition to any compile error. This only proves the code COMPILES for
@@ -115,6 +116,8 @@ for target in "${TARGETS[@]}"; do
   run cargo xwin check --cross-compiler clang --target "$target" --workspace --all-targets || FAILED=1
   if [ "${CROSS_SKIP_CLIPPY:-0}" != "1" ]; then
     run cargo xwin clippy --cross-compiler clang --target "$target" --workspace --all-targets -- -D warnings || FAILED=1
+    # The in-band transfer engine is behind a feature the workspace build does not enable.
+    run cargo xwin clippy --cross-compiler clang --target "$target" -p nekoterm-core --features "inband ssh" --all-targets -- -D warnings || FAILED=1
   fi
   if [ "${CROSS_BUILD:-0}" = "1" ]; then
     run cargo xwin build --cross-compiler clang --target "$target" -p nekoterm || FAILED=1
