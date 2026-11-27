@@ -2680,19 +2680,9 @@ impl Root {
             cx.stop_propagation();
             return;
         }
-        // Esc ends a keychain wait that is showing, unless something else owns Esc (a menu, the
-        // palette, a dialog, the quick-connect bar, the sidebar, a prompt in the tab). The
-        // terminal keeps the keyboard: this does not move focus.
-        if esc_cancels_keychain_wait(
-            self.keychain_waiting,
-            owner,
-            &ks.key,
-            m.control || m.alt || m.shift,
-        ) {
-            self.cancel_keychain_wait(cx);
-            cx.stop_propagation();
-            return;
-        }
+        // Plain Esc is never taken here: with the terminal as the keyboard owner it belongs to
+        // the program in it (an editor, a pager). A keychain wait is ended by the bar's Cancel
+        // button or the "Cancel waiting for the system keychain" action.
         if state.blocks_content() || (!m.control && !m.alt) && !is_function_key(&ks.key) {
             return;
         }
@@ -2761,14 +2751,6 @@ impl Root {
             )
             .into_any_element()
     }
-}
-
-/// Does this key press end the keychain wait? Only a plain Esc while the waiting bar is showing,
-/// and only when the terminal is the layer that owns the keyboard: a menu, the palette, a dialog,
-/// the quick-connect bar, the sidebar and a prompt in the tab each use Esc for themselves
-/// (`ui/focus.rs`), and the bar must not take it from them.
-fn esc_cancels_keychain_wait(waiting: bool, owner: Layer, key: &str, modified: bool) -> bool {
-    waiting && key == "escape" && !modified && owner == Layer::Terminal
 }
 
 fn is_function_key(k: &str) -> bool {
@@ -2991,19 +2973,7 @@ impl Render for Root {
         for m in &self.modals {
             root = root.child(crate::ui::modal::backdrop(m.view.clone()));
         }
-        // "Esc to cancel" is only said where Esc really does it (see `esc_cancels_keychain_wait`);
-        // over a dialog or a text field the button and the palette action are the way.
-        let esc_works = esc_cancels_keychain_wait(
-            self.keychain_waiting,
-            self.focus_state(window, cx).owner(),
-            "escape",
-            false,
-        );
-        let wait_text = if esc_works {
-            "Waiting for the system keychain. If it shows an unlock dialog, unlock it there. Esc to cancel."
-        } else {
-            "Waiting for the system keychain. If it shows an unlock dialog, unlock it there."
-        };
+        let wait_text = "Waiting for the system keychain. If it shows an unlock dialog, unlock it there. Press Cancel, or use the command palette (\"Cancel waiting for the system keychain\").";
         if self.keychain_waiting {
             root = root.child(
                 div()
@@ -3064,28 +3034,27 @@ impl Render for Root {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn esc_cancels_the_keychain_wait_only_where_nothing_else_owns_esc() {
-        use super::{Layer, esc_cancels_keychain_wait as f};
-        assert!(f(true, Layer::Terminal, "escape", false));
-        assert!(
-            !f(false, Layer::Terminal, "escape", false),
-            "no bar, no cancel"
+    fn plain_esc_is_never_bound_so_it_reaches_the_terminal_while_the_keychain_bar_shows() {
+        // The key handler only consumes a key that the keymap binds (or a dialog/sidebar owner
+        // takes): with the terminal owning the keyboard and the bar showing, Esc is neither.
+        let k = crate::actions::Keymap::from_overrides(&Default::default());
+        assert_eq!(
+            k.lookup(&crate::actions::Chord::from_key(
+                "escape", false, false, false
+            )),
+            None
         );
-        assert!(
-            !f(true, Layer::Terminal, "escape", true),
-            "Ctrl/Alt/Shift+Esc is not Esc"
-        );
-        assert!(!f(true, Layer::Terminal, "a", false));
-        for owner in [
-            Layer::Menu,
-            Layer::Palette,
-            Layer::Modal(1),
-            Layer::QuickConnect,
-            Layer::Sidebar,
-            Layer::SshPrompt,
-        ] {
-            assert!(!f(true, owner, "escape", false), "{owner:?} owns Esc");
+        for a in crate::actions::listed() {
+            for d in a.defaults() {
+                assert_ne!(*d, "escape", "{a:?} must not take plain Esc");
+            }
         }
+        assert!(
+            crate::actions::Action::CancelKeychainWait
+                .defaults()
+                .is_empty(),
+            "the cancel action has no default chord: the Cancel button and the palette are the way"
+        );
     }
 
     use super::*;

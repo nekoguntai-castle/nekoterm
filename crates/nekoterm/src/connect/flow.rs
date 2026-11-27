@@ -212,6 +212,10 @@ pub fn prepare(
             bookmark_title: bookmark.title.clone(),
         },
         Ok(l) => {
+            // The keychain answered: a later failure is news again (the once-per-session note).
+            if secrets.kind() == BackendKind::Keychain {
+                reset_keychain_note();
+            }
             notes.extend(l.unbound);
             Prepared::Ssh {
                 bookmark: Box::new(bookmark),
