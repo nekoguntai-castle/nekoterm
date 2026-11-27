@@ -48,7 +48,7 @@
 <g class="t s">
 <rect x="36" y="458" width="14" height="10" class="hit" stroke="#0dbc79"/><text x="58" y="467">Tabs, "+", menu: normal client area, mouse goes to the app.</text>
 <rect x="36" y="478" width="14" height="10" class="hit" stroke="#3b8eea"/><text x="58" y="487">Empty strip: WindowControlArea::Drag (caption). Double-click maximizes, right-click opens the system menu.</text>
-<rect x="36" y="498" width="14" height="10" class="hit" stroke="#e0a040"/><text x="58" y="507">Min / Max / Close: WindowControlArea::Min / Max / Close. Max maps to HTMAXBUTTON so Snap Layouts appear on hover (gpui: read; on the test machine: not tried).</text>
+<rect x="36" y="498" width="14" height="10" class="hit" stroke="#e0a040"/><text x="58" y="507">Min / Max / Close: WindowControlArea::Min / Max / Close. Max maps to HTMAXBUTTON so Snap Layouts appear on hover (gpui: read; on the Windows test machine: not tried).</text>
 </g>
 <text x="36" y="538" class="h t">B. Setting: "Title bar" = Custom (default) | System</text>
 <rect x="36" y="550" width="560" height="30" fill="#2a2a2a"/><text x="48" y="570" class="t s">System title bar: "NekoTerm" + caption buttons   (30 px row)</text>
