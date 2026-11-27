@@ -527,6 +527,12 @@ mod tests {
     #[test]
     fn a_failed_exchange_back_leaves_the_other_file_at_the_temporary_name_and_says_so() {
         use std::os::unix::fs::PermissionsExt;
+        // The failure is forced with a directory that is not writable, which does not stop root (CI's
+        // containers run as root). The same outcome with a forced error is covered by the two tests below.
+        if unsafe { libc::geteuid() } == 0 {
+            eprintln!("not run as root: a read-only directory does not stop root");
+            return;
+        }
         let t = tempfile::tempdir().unwrap();
         let dir = Dir::open_root(t.path()).unwrap();
         put(t.path(), "final", b"ABC");
