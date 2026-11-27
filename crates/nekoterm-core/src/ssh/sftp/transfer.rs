@@ -1917,8 +1917,9 @@ pub(crate) async fn remove_old_probes(temps: &TempFiles, c: &SftpClient) {
 }
 
 /// Create the remote temporary file `p` that did not exist: `CREATE | EXCLUSIVE`, so a link or a file planted
-/// at the (predictable, visible) name is never written through. When the name is taken, that name is
-/// removed (a link is removed, not its target) and the create is tried again, a few times: the name is ours.
+/// at the (predictable, visible) name is never written through. When the name is taken, it is removed (a link
+/// is removed, not its target) and the create is tried again, a few times, only if `may_remove`: the caller
+/// found the ledger's own file there. Anything else is `Conflict`, untouched (the caller uses another name).
 async fn fresh_remote(
     c: &SftpClient,
     p: &RemotePath,

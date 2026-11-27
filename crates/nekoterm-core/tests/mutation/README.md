@@ -45,6 +45,15 @@ are gone). The rules the reduced engine relies on, and the mutation of each:
   `f6_end_check_removed`, `p2` for the local reader's own short-source check); a local publish checks that the
   temporary name is still our file and takes a published link away (`t4`, `t5`); a remote directory that folds case
   is found out (`c1`).
+* review 6: a resume starts at the contiguous acknowledged end the ledger recorded, never at the size of the file
+  (`r5`, `r7`), and only for a file the ledger records (`r3`); a file at a temporary name that the ledger does not
+  record is never removed (`r6`, `r2`); a displaced file that cannot be given back is kept under a name that is not
+  one of ours and reported (`d1`, `d2`); the case probe file has the form `find_orphans` lists and is forgotten only
+  when it is gone (`q1`, `q2`); a remote temporary name is looked at before the publish (`w1`) and a replace sends
+  `posix-rename` directly (`w2`). The random test's server answers some pipelined writes with "connection lost" and
+  drops others silently before losing the connection (seeds of an Upload that draw it from their own generator), which
+  is what `r5` and `r7` need; the checker accepts an empty probe file only after a connection was lost at a publish
+  of that chain.
 
 `UNIT=1` runs the lib unit tests and the regression tests (`sftp_simple`, `sftp_review`, `sftp_review2`,
 `sftp_review3`, `sftp_hostile`, `sftp_review5`, `sftp_review5_fixes`). The table is from one run of the whole set at 150 seeds

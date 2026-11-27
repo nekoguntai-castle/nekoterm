@@ -172,8 +172,8 @@ impl ClientProvider for Provider {
                     return Hook::Reply(vec![status(r.id, FX_PERMISSION_DENIED)]);
                 }
                 // Review 6: a pipelined write goes wrong while the ones behind it succeed. Every 37th write to a
-                // temporary file either is answered "connection lost" (a transient error: the queue tries again,
-                // and the file has a hole above the contiguous end), or is silently not executed and the
+                // temporary file either is answered "failure" (that file fails and keeps its partial file, which has
+                // a hole above the contiguous end; the chain asks again), or is silently not executed and the
                 // connection dies a moment later (it was queued in a worker when the connection died). The next
                 // attempt must not resume past the hole (the partial file's size is the highest offset written).
                 if write_faults
@@ -183,7 +183,7 @@ impl ClientProvider for Provider {
                     let k = writes.fetch_add(1, Ordering::SeqCst);
                     if k % 37 == 36 {
                         if (k / 37) % 2 == 0 {
-                            return Hook::Reply(vec![status(r.id, 7)]);
+                            return Hook::Reply(vec![status(r.id, FX_FAILURE)]);
                         }
                         lost.lock()
                             .unwrap()
@@ -457,7 +457,7 @@ fn lost_in(world: &World, st: &Static) -> bool {
             .lock()
             .unwrap()
             .iter()
-            .any(|p| p.starts_with(&prefix))
+            .any(|p| p == "*" || p.starts_with(&prefix))
 }
 
 fn temp_like(rel: &str, n: u64) -> String {
@@ -862,6 +862,9 @@ async fn run_seed_inner(seed: u64, log_out: Arc<Mutex<Vec<String>>>) -> Result<(
                             let leaf = rel.rsplit('/').next().unwrap_or(rel);
                             // (A probe whose removal a lost connection cut short is an empty hidden file, see `check_chain`.)
                             if is_partial_name(leaf.as_bytes())
+                                // (A write fault fails a file for good; its partial file stays, and a transfer
+                                // started from nothing (a new ledger) never removes what an old ledger left.)
+                                && !world.write_faults
                                 && !probe_leftover(leaf, &snap1[rel], lost_in(&world, &statics[ci]))
                                 && statics[ci].want(rel).is_none()
                                 && !user_names.contains(rel)
@@ -1016,6 +1019,8 @@ async fn run_seed_inner(seed: u64, log_out: Arc<Mutex<Vec<String>>>) -> Result<(
                 if kind != Kind::LocalToLocal {
                     let h = world.handles.lock().unwrap().last().cloned();
                     if let Some(h) = h {
+                        // (Which chain the connection served is not known: "*" is every chain.)
+                        world.lost.lock().unwrap().push("*".into());
                         h.kill();
                     }
                 }
@@ -1189,6 +1194,7 @@ async fn run_seed_inner(seed: u64, log_out: Arc<Mutex<Vec<String>>>) -> Result<(
             }
             if let Some(TransferState::Failed { error }) = q.state(*id)
                 && !expect_fail
+                && !world.write_faults
             {
                 return Err(format!("chain {} {id:?}: Failed: {error}", c.st.name));
             }
@@ -1276,6 +1282,7 @@ async fn run_seed_inner(seed: u64, log_out: Arc<Mutex<Vec<String>>>) -> Result<(
             user: &user_log,
             answers: &answers,
             lost: lost_in(&world, &c.st),
+            write_faults: world.write_faults,
         })
         .map_err(&ctx)?;
         // Every file reported completed is there, complete (unless the user touched that name since).
@@ -1556,6 +1563,9 @@ struct Check<'a> {
     answers: &'a [Ans],
     /// A connection was lost at a publish of this chain.
     lost: bool,
+    /// The server fails some writes for good (a file keeps its partial file; the chain went on with a new
+    /// ledger, which never removes the old ledger's file: see `Chain::fresh`).
+    write_faults: bool,
 }
 
 fn check_chain(k: &Check) -> Result<(), String> {
@@ -1679,6 +1689,7 @@ fn check_chain(k: &Check) -> Result<(), String> {
                     // (A probe that a lost connection interrupted leaves an empty hidden file until the next probe or clean-up of
                     // its ledger; `f5_a_probe_interrupted_by_a_lost_connection_is_cleaned_up_later` covers the removal.)
                     _ if probe_leftover(leaf, v, k.lost) => {}
+                    _ if is_partial_name(leaf.as_bytes()) && k.write_faults && k.c.fresh > 0 => {}
                     _ if is_partial_name(leaf.as_bytes()) => {
                         return Err(format!(
                             "temporary files left: {name} ({} bytes, starts {:?})",
