@@ -71,25 +71,25 @@ start_app() {
 }
 stop_app() { kill $APP 2>/dev/null; wait $APP 2>/dev/null; kill $POKER 2>/dev/null; sleep 0.8; }
 
-# --- 1. every Settings section
+# --- 1. every Settings section (the search field and its row add 40 px above the section list and pane, so every click position inside Settings is 40 px lower than before)
 start_app
 key ctrl+comma 1.2
 shot 01-settings-general
-click 159 147; shot 02-settings-terminal
-click 161 182; shot 03-settings-logging
-click 161 217; shot 03b-settings-themes
-click 173 252; shot 04-settings-keybindings
-click 159 287; shot 05-settings-secrets
+click 159 187; shot 02-settings-terminal
+click 161 222; shot 03-settings-logging
+click 161 257; shot 03b-settings-themes
+click 173 292; shot 04-settings-keybindings
+click 159 327; shot 05-settings-secrets
 key Escape 0.8
 
 # --- 2. keybinding capture
-key ctrl+comma 1.0; click 173 217
-click 762 139 0.4; shot 06-capturing
+key ctrl+comma 1.0; click 173 257
+click 762 179 0.4; shot 06-capturing
 key ctrl+shift+w 0.6; shot 07-conflict
-click 514 162; shot 08-kept-old-binding
-click 762 139 0.4; key alt+x 0.6; shot 09-terminal-chord-warning
-click 320 181; shot 10-bound-anyway
-click 835 165; shot 11-reset-restores-default
+click 514 202; shot 08-kept-old-binding
+click 762 179 0.4; key alt+x 0.6; shot 09-terminal-chord-warning
+click 320 221; shot 10-bound-anyway
+click 835 205; shot 11-reset-restores-default
 $XI move $((WX+560)) $((WY+400)); $XI wheel down 6; sleep 0.6; shot 12-scrolled-to-settings-row
 click 762 194 0.4; key BackSpace 0.8; shot 13-cannot-unbind-settings
 $XI move $((WX+560)) $((WY+400)); $XI wheel down 6; sleep 0.6
@@ -251,8 +251,8 @@ NEKOTERM_DATA_DIR="$OUT/notadir/sub" start_app
 shot 39-store-could-not-open
 click 352 434 1.5
 shot 40-temporary-profile-banner
-key ctrl+comma 1.0; click 159 287; shot 41-temporary-secrets-settings
-click 614 149 0.8; shot 42-backend-cannot-change
+key ctrl+comma 1.0; click 159 327; shot 41-temporary-secrets-settings
+click 614 189 0.8; shot 42-backend-cannot-change
 key Escape 0.8
 stop_app
 
