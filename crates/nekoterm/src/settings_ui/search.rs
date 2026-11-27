@@ -11,6 +11,10 @@
 //! search field. Up/Down move the selection in the results, Enter opens the selected one, Esc
 //! clears the search and, with nothing to clear, closes the dialog. Focus only moves inside the
 //! dialog, in direct response to the user's keys (the rule in `ui/focus.rs`).
+//!
+//! Limit: the redirect works from the key event's text (`key_char`). Input that arrives with no
+//! key event (Unicode injection, an IME commit) goes to the focused element's text input, so while
+//! a section button or checkbox has the keyboard it is dropped rather than redirected.
 
 use super::{SettingsDialog, Write};
 use crate::app::{AppRequest, SettingsSection};
@@ -110,29 +114,7 @@ impl SettingsDialog {
         let ks = &ev.keystroke;
         let m = ks.modifiers;
         let in_input = self.text_input_focused(window, cx);
-        // TEMPORARY trace (NEKOTERM_PERF=1): what reaches the dialog's key handler.
-        crate::stats::trace(&format!(
-            "settings-key key={:?} key_char={:?} ctrl={} alt={} shift={} platform={} text_field_focused={} focused_is_dialog_root={}",
-            ks.key,
-            ks.key_char,
-            m.control,
-            m.alt,
-            m.shift,
-            m.platform,
-            in_input,
-            window.focused(cx).is_some_and(|f| f == self.focus),
-        ));
         let typed = typed_char(ks.key_char.as_deref(), m.control, m.alt, m.platform);
-        crate::stats::trace(&format!(
-            "settings-key-redirect decision={}",
-            if in_input {
-                "none (a text field has the keyboard)"
-            } else if typed.is_some() {
-                "redirect to search"
-            } else {
-                "none (typed_char returned None)"
-            }
-        ));
         if !in_input && let Some(t) = typed {
             // Focus moves to the search field and the text the key carries is inserted here;
             // the key is consumed so the platform does not also deliver it (to nothing, or twice).
