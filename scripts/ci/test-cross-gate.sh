@@ -61,6 +61,12 @@ ln -s windows.h "$S/include/link.h"
 vcheck 0 "a symlink (the Windows.h fix) does not change the hash" "$TMP/good.sha256"
 echo c >"$S/lib/extra.lib"
 vcheck 1 "an added file is a mismatch" "$TMP/good.sha256"
+# An empty or missing sysroot is a setup error, never a value to record.
+E="$TMP/empty"; mkdir -p "$E"
+bash "$VERIFY" "$E" "$TMP/none.sha256" >"$TMP/out" 2>&1; got=$?
+if [ "$got" -ne 2 ]; then echo "FAIL: an empty sysroot is refused (exit $got, wanted 2)"; fail=1; else echo "ok:   an empty sysroot is refused"; fi
+bash "$VERIFY" "$TMP/does-not-exist" "$TMP/none.sha256" >"$TMP/out" 2>&1; got=$?
+if [ "$got" -ne 2 ]; then echo "FAIL: a missing sysroot is refused (exit $got, wanted 2)"; fail=1; else echo "ok:   a missing sysroot is refused"; fi
 
 [ "$fail" -eq 0 ] && echo "test-cross-gate: OK"
 exit "$fail"

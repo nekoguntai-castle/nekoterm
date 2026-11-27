@@ -22,6 +22,8 @@ FILE=${2:-$(cd "$(dirname "$0")" && pwd)/xwin-sysroot.sha256}
 
 want=$(grep -E '^[0-9a-f]{64}[[:space:]]*$' "$FILE" 2>/dev/null | head -n1 | tr -d '[:space:]')
 got=$(cd "$DIR" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum | cut -d' ' -f1)
+n=$(cd "$DIR" && find . -type f | wc -l)
+[ "$n" -gt 0 ] || { echo "verify-xwin-sysroot: no files under $DIR" >&2; exit 2; }
 [ -n "$got" ] || { echo "verify-xwin-sysroot: could not hash $DIR" >&2; exit 2; }
 
 if [ -z "$want" ]; then
