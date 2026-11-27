@@ -26,9 +26,9 @@ pub struct SafeName {
 }
 
 const C0_NAMES: [&str; 32] = [
-    "NUL", "SOH", "STX", "ETX", "EOT", "ENQ", "ACK", "BEL", "BS", "HT", "LF", "VT", "FF", "CR", "SO",
-    "SI", "DLE", "DC1", "DC2", "DC3", "DC4", "NAK", "SYN", "ETB", "CAN", "EM", "SUB", "ESC", "FS",
-    "GS", "RS", "US",
+    "NUL", "SOH", "STX", "ETX", "EOT", "ENQ", "ACK", "BEL", "BS", "HT", "LF", "VT", "FF", "CR",
+    "SO", "SI", "DLE", "DC1", "DC2", "DC3", "DC4", "NAK", "SYN", "ETB", "CAN", "EM", "SUB", "ESC",
+    "FS", "GS", "RS", "US",
 ];
 
 /// Control, bidi, zero-width and other invisible characters. These never reach the screen as
@@ -121,10 +121,7 @@ pub fn safe_name(raw: &[u8]) -> SafeName {
         altered = true;
         out.push('\u{2026}');
     }
-    SafeName {
-        text: out,
-        altered,
-    }
+    SafeName { text: out, altered }
 }
 
 /// Text of a message built from a path or name for the status line, toasts and dialogs.
@@ -712,7 +709,11 @@ pub fn format_mtime(t: Option<u32>) -> String {
     let d = doy - (153 * mp + 2) / 5 + 1;
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let y = if m <= 2 { y + 1 } else { y };
-    format!("{y:04}-{m:02}-{d:02} {:02}:{:02}", rem / 3600, (rem % 3600) / 60)
+    format!(
+        "{y:04}-{m:02}-{d:02} {:02}:{:02}",
+        rem / 3600,
+        (rem % 3600) / 60
+    )
 }
 
 /// `YYYY-MM-DD` in UTC.
@@ -786,12 +787,14 @@ pub fn format_mode(kind: FileType, mode: Option<u32>) -> String {
         return format!("{t}?????????");
     };
     let bit = |mask: u32, c: char| if m & mask != 0 { c } else { '-' };
-    let x = |mask: u32, special: u32, lower: char, upper: char| match (m & mask != 0, m & special != 0) {
-        (true, true) => lower,
-        (false, true) => upper,
-        (true, false) => 'x',
-        (false, false) => '-',
-    };
+    let x =
+        |mask: u32, special: u32, lower: char, upper: char| match (m & mask != 0, m & special != 0)
+        {
+            (true, true) => lower,
+            (false, true) => upper,
+            (true, false) => 'x',
+            (false, false) => '-',
+        };
     format!(
         "{t}{}{}{}{}{}{}{}{}{}",
         bit(0o400, 'r'),
@@ -860,21 +863,40 @@ mod tests {
     use super::*;
 
     fn e(name: &str, kind: FileType, size: u64, mtime: u32) -> FileEntry {
-        FileEntry::new(name.as_bytes().to_vec(), kind, Some(size), Some(mtime), Some(0o644))
+        FileEntry::new(
+            name.as_bytes().to_vec(),
+            kind,
+            Some(size),
+            Some(mtime),
+            Some(0o644),
+        )
     }
 
     fn names(l: &Listing) -> Vec<String> {
-        (0..l.len()).map(|r| l.at(r).map(|e| e.shown.clone()).unwrap_or_default()).collect()
+        (0..l.len())
+            .map(|r| l.at(r).map(|e| e.shown.clone()).unwrap_or_default())
+            .collect()
     }
 
     #[test]
     fn an_escape_sequence_and_a_right_to_left_override_are_drawn_as_inert_text() {
         let s = safe_name(b"a\x1b[31mred\xe2\x80\xaefdp.exe\x07");
         assert!(s.altered);
-        assert!(!s.text.chars().any(|c| c.is_control()), "no control character survives: {:?}", s.text);
-        assert!(!s.text.contains('\u{202E}'), "the override is shown, not obeyed");
+        assert!(
+            !s.text.chars().any(|c| c.is_control()),
+            "no control character survives: {:?}",
+            s.text
+        );
+        assert!(
+            !s.text.contains('\u{202E}'),
+            "the override is shown, not obeyed"
+        );
         assert!(s.text.contains("U+202E"));
-        assert!(s.text.contains("\u{27E6}ESC\u{27E7}"), "ESC is named: {:?}", s.text);
+        assert!(
+            s.text.contains("\u{27E6}ESC\u{27E7}"),
+            "ESC is named: {:?}",
+            s.text
+        );
         assert!(s.text.contains("\u{27E6}BEL\u{27E7}"), "BEL too");
     }
 
@@ -901,7 +923,14 @@ mod tests {
 
     #[test]
     fn zero_width_and_tag_characters_do_not_pass() {
-        for c in ['\u{200B}', '\u{2066}', '\u{FEFF}', '\u{E0041}', '\u{00AD}', '\u{2028}'] {
+        for c in [
+            '\u{200B}',
+            '\u{2066}',
+            '\u{FEFF}',
+            '\u{E0041}',
+            '\u{00AD}',
+            '\u{2028}',
+        ] {
             let raw = format!("a{c}b");
             let s = safe_name(raw.as_bytes());
             assert!(s.altered, "{c:?}");
@@ -916,7 +945,13 @@ mod tests {
         let g = l.begin(false);
         assert!(l.batch(
             g,
-            vec![FileEntry::new(raw.clone(), FileType::File, Some(1), Some(1), Some(0o644))]
+            vec![FileEntry::new(
+                raw.clone(),
+                FileType::File,
+                Some(1),
+                Some(1),
+                Some(0o644)
+            )]
         ));
         l.finish(g, 0);
         let mut sel = Selection::default();
@@ -928,36 +963,59 @@ mod tests {
     fn sorting_puts_folders_first_and_flips_with_the_direction() {
         let mut l = Listing::default();
         let g = l.begin(false);
-        l.batch(g, vec![
-            e("b.txt", FileType::File, 5, 10),
-            e("A.txt", FileType::File, 50, 5),
-            e("zdir", FileType::Dir, 0, 1),
-            e("c.txt", FileType::File, 500, 20),
-        ]);
+        l.batch(
+            g,
+            vec![
+                e("b.txt", FileType::File, 5, 10),
+                e("A.txt", FileType::File, 50, 5),
+                e("zdir", FileType::Dir, 0, 1),
+                e("c.txt", FileType::File, 500, 20),
+            ],
+        );
         l.finish(g, 0);
-        assert_eq!(names(&l), ["zdir", "A.txt", "b.txt", "c.txt"], "case-folded name order");
-        l.set_sort(SortSpec { key: SortKey::Name, descending: true });
-        assert_eq!(names(&l), ["zdir", "c.txt", "b.txt", "A.txt"], "folders stay first");
-        l.set_sort(SortSpec { key: SortKey::Size, descending: true });
+        assert_eq!(
+            names(&l),
+            ["zdir", "A.txt", "b.txt", "c.txt"],
+            "case-folded name order"
+        );
+        l.set_sort(SortSpec {
+            key: SortKey::Name,
+            descending: true,
+        });
+        assert_eq!(
+            names(&l),
+            ["zdir", "c.txt", "b.txt", "A.txt"],
+            "folders stay first"
+        );
+        l.set_sort(SortSpec {
+            key: SortKey::Size,
+            descending: true,
+        });
         assert_eq!(names(&l), ["zdir", "c.txt", "A.txt", "b.txt"]);
-        l.set_sort(SortSpec { key: SortKey::Time, descending: false });
+        l.set_sort(SortSpec {
+            key: SortKey::Time,
+            descending: false,
+        });
         assert_eq!(names(&l), ["zdir", "A.txt", "b.txt", "c.txt"]);
     }
 
     #[test]
     fn a_header_click_flips_or_switches() {
         let s = SortSpec::default();
-        assert_eq!(s.toggled(SortKey::Name).descending, true);
+        assert!(s.toggled(SortKey::Name).descending);
         let t = s.toggled(SortKey::Size);
         assert_eq!((t.key, t.descending), (SortKey::Size, true));
-        assert_eq!(t.toggled(SortKey::Size).descending, false);
+        assert!(!t.toggled(SortKey::Size).descending);
     }
 
     #[test]
     fn hidden_files_are_filtered_and_counted() {
         let mut l = Listing::default();
         let g = l.begin(false);
-        l.batch(g, vec![e(".a", FileType::File, 1, 1), e("b", FileType::File, 1, 1)]);
+        l.batch(
+            g,
+            vec![e(".a", FileType::File, 1, 1), e("b", FileType::File, 1, 1)],
+        );
         l.finish(g, 0);
         assert_eq!(names(&l), ["b"]);
         assert_eq!(l.hidden_count(), 1);
@@ -978,7 +1036,11 @@ mod tests {
         assert!(!l.finish(slow, 0), "its end is stale too");
         assert!(!l.fail(slow, "late".into()));
         assert_eq!(names(&l), ["new"]);
-        assert_eq!(l.state, LoadState::Loading, "the current listing is still running");
+        assert_eq!(
+            l.state,
+            LoadState::Loading,
+            "the current listing is still running"
+        );
         assert!(l.finish(fast, 0));
         assert_eq!(l.state, LoadState::Done);
         // After it is done nothing more is accepted for it either.
@@ -989,11 +1051,23 @@ mod tests {
     fn a_refresh_keeps_the_old_rows_until_the_new_listing_is_complete() {
         let mut l = Listing::default();
         let g = l.begin(false);
-        l.batch(g, vec![e("one", FileType::File, 1, 1), e("two", FileType::File, 1, 1)]);
+        l.batch(
+            g,
+            vec![
+                e("one", FileType::File, 1, 1),
+                e("two", FileType::File, 1, 1),
+            ],
+        );
         l.finish(g, 0);
         let g2 = l.begin(true);
         assert_eq!(names(&l), ["one", "two"], "still shown while loading");
-        l.batch(g2, vec![e("two", FileType::File, 1, 1), e("three", FileType::File, 1, 1)]);
+        l.batch(
+            g2,
+            vec![
+                e("two", FileType::File, 1, 1),
+                e("three", FileType::File, 1, 1),
+            ],
+        );
         assert_eq!(names(&l), ["one", "two"], "not mixed half way");
         l.finish(g2, 0);
         assert_eq!(names(&l), ["three", "two"]);
@@ -1022,11 +1096,14 @@ mod tests {
     fn selection_follows_names_through_a_refresh_and_prunes_what_vanished() {
         let mut l = Listing::default();
         let g = l.begin(false);
-        l.batch(g, vec![
-            e("a", FileType::File, 1, 1),
-            e("b", FileType::File, 1, 1),
-            e("c", FileType::File, 1, 1),
-        ]);
+        l.batch(
+            g,
+            vec![
+                e("a", FileType::File, 1, 1),
+                e("b", FileType::File, 1, 1),
+                e("c", FileType::File, 1, 1),
+            ],
+        );
         l.finish(g, 0);
         let mut s = Selection::default();
         s.click(0, Mods::None, &l);
@@ -1034,10 +1111,21 @@ mod tests {
         assert_eq!(s.names_in_order(&l), vec![b"a".to_vec(), b"c".to_vec()]);
         // Refresh: "a" is gone, "d" arrived.
         let g2 = l.begin(true);
-        l.batch(g2, vec![e("b", FileType::File, 1, 1), e("c", FileType::File, 1, 1), e("d", FileType::File, 1, 1)]);
+        l.batch(
+            g2,
+            vec![
+                e("b", FileType::File, 1, 1),
+                e("c", FileType::File, 1, 1),
+                e("d", FileType::File, 1, 1),
+            ],
+        );
         l.finish(g2, 0);
         s.prune(&l);
-        assert_eq!(s.names_in_order(&l), vec![b"c".to_vec()], "the vanished entry is not operated on");
+        assert_eq!(
+            s.names_in_order(&l),
+            vec![b"c".to_vec()],
+            "the vanished entry is not operated on"
+        );
         assert_eq!(s.count(), 1);
     }
 
@@ -1045,7 +1133,12 @@ mod tests {
     fn shift_selects_a_range_and_ctrl_a_everything_drawn() {
         let mut l = Listing::default();
         let g = l.begin(false);
-        l.batch(g, (0..6).map(|i| e(&format!("f{i}"), FileType::File, 1, 1)).collect());
+        l.batch(
+            g,
+            (0..6)
+                .map(|i| e(&format!("f{i}"), FileType::File, 1, 1))
+                .collect(),
+        );
         l.finish(g, 0);
         let mut s = Selection::default();
         s.click(1, Mods::None, &l);
@@ -1066,7 +1159,10 @@ mod tests {
     fn select_all_skips_hidden_rows_and_operations_only_see_what_is_drawn() {
         let mut l = Listing::default();
         let g = l.begin(false);
-        l.batch(g, vec![e(".h", FileType::File, 1, 1), e("v", FileType::File, 1, 1)]);
+        l.batch(
+            g,
+            vec![e(".h", FileType::File, 1, 1), e("v", FileType::File, 1, 1)],
+        );
         l.finish(g, 0);
         let mut s = Selection::default();
         s.select_all(&l);
@@ -1078,7 +1174,13 @@ mod tests {
         let l = {
             let mut l = Listing::default();
             let g = l.begin(false);
-            l.batch(g, ["alpha", "apple", "banana", "Berry", "cherry"].iter().map(|n| e(n, FileType::File, 1, 1)).collect());
+            l.batch(
+                g,
+                ["alpha", "apple", "banana", "Berry", "cherry"]
+                    .iter()
+                    .map(|n| e(n, FileType::File, 1, 1))
+                    .collect(),
+            );
             l.finish(g, 0);
             l
         };
@@ -1088,7 +1190,11 @@ mod tests {
         tf.push('b', t0);
         assert_eq!(tf.find(None, l.len(), at), Some(2));
         tf.push('e', t0 + Duration::from_millis(300));
-        assert_eq!(tf.find(Some(2), l.len(), at), Some(3), "'be' matches Berry, case-folded");
+        assert_eq!(
+            tf.find(Some(2), l.len(), at),
+            Some(3),
+            "'be' matches Berry, case-folded"
+        );
         // After a pause the buffer starts again.
         tf.push('a', t0 + Duration::from_millis(3000));
         assert_eq!(tf.find(Some(3), l.len(), at), Some(0), "wraps around");
@@ -1152,14 +1258,28 @@ mod tests {
         assert_eq!(Layout::for_width(365.0), Layout::Narrow);
         assert_eq!(Layout::for_width(480.0), Layout::Medium);
         assert_eq!(Layout::for_width(900.0), Layout::Wide);
-        for (w, l) in [(365.0_f32, Layout::for_width(365.0)), (480.0, Layout::for_width(480.0)), (700.0, Layout::for_width(700.0))] {
+        for (w, l) in [
+            (365.0_f32, Layout::for_width(365.0)),
+            (480.0, Layout::for_width(480.0)),
+            (700.0, Layout::for_width(700.0)),
+        ] {
             // icon, three columns, five gaps, padding: what is left is the name's.
             let fixed = 12.0 + l.size_w() + l.time_w() + l.mode_w() + 30.0 + 12.0;
-            assert!(w - fixed >= 150.0, "{l:?} at {w}: the name has {}", w - fixed);
+            assert!(
+                w - fixed >= 150.0,
+                "{l:?} at {w}: the name has {}",
+                w - fixed
+            );
         }
         assert_eq!(Layout::Narrow.time_text(Some(1_700_000_000)), "2023-11-14");
-        assert_eq!(Layout::Medium.mode_text(FileType::File, Some(0o100_644)), "0644");
-        assert_eq!(Layout::Wide.mode_text(FileType::Dir, Some(0o755)), "drwxr-xr-x");
+        assert_eq!(
+            Layout::Medium.mode_text(FileType::File, Some(0o100_644)),
+            "0644"
+        );
+        assert_eq!(
+            Layout::Wide.mode_text(FileType::Dir, Some(0o755)),
+            "drwxr-xr-x"
+        );
     }
 
     #[test]

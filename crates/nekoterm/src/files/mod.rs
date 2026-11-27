@@ -29,22 +29,21 @@ use futures::StreamExt;
 use futures::channel::{mpsc, oneshot};
 use futures::future::BoxFuture;
 use gpui::{
-    AnyElement, App, AppContext as _, ClickEvent, ClipboardItem, Context, Entity, EventEmitter, ExternalPaths,
-    FocusHandle, Focusable, InteractiveElement, IntoElement, KeyDownEvent, ParentElement,
-    PathPromptOptions, Render, ScrollHandle, StatefulInteractiveElement, Styled, Subscription,
-    Task, UniformListScrollHandle, Window, div, px,
+    AnyElement, App, AppContext as _, ClickEvent, ClipboardItem, Context, Entity, EventEmitter,
+    ExternalPaths, FocusHandle, Focusable, InteractiveElement, IntoElement, KeyDownEvent,
+    ParentElement, PathPromptOptions, Render, ScrollHandle, StatefulInteractiveElement, Styled,
+    Subscription, Task, UniformListScrollHandle, Window, div, px,
 };
 use model::{
-    FileEntry, Listing, LoadState, Mods, Selection, SortKey, TypeFind, breadcrumbs,
-    Layout, check_new_name, copyable_path, format_eta, format_rate, format_size, path_text,
-    safe_text,
-};
-use nekoterm_core::ssh::sftp::{
-    ClientProvider, ConflictDecision, ConflictPolicy, ConflictRequest, EndpointId, FileType,
-    Location, LocalNameRules, QueueEvent, RemotePath, SftpClient, SftpError,
-    TransferId, TransferOptions, TransferQueue, TransferSpec, sanitize_component,
+    FileEntry, Layout, Listing, LoadState, Mods, Selection, SortKey, TypeFind, breadcrumbs,
+    check_new_name, copyable_path, format_eta, format_rate, format_size, path_text, safe_text,
 };
 use nekoterm_core::ssh::runtime;
+use nekoterm_core::ssh::sftp::{
+    ClientProvider, ConflictDecision, ConflictPolicy, ConflictRequest, EndpointId, FileType,
+    LocalNameRules, Location, QueueEvent, RemotePath, SftpClient, SftpError, TransferId,
+    TransferOptions, TransferQueue, TransferSpec, sanitize_component,
+};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -96,11 +95,17 @@ struct Slot(Mutex<Option<SftpClient>>);
 
 impl Slot {
     fn get(&self) -> Option<SftpClient> {
-        let g = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let g = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         g.clone().filter(|c| !c.is_closed())
     }
     fn set(&self, c: Option<SftpClient>) {
-        *self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = c;
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = c;
     }
 }
 
@@ -331,11 +336,18 @@ impl FilesView {
     }
 
     pub fn title(&self) -> String {
-        format!("Files \u{2014} {}:{}", self.host, path_text(self.cwd.as_bytes()))
+        format!(
+            "Files \u{2014} {}:{}",
+            self.host,
+            path_text(self.cwd.as_bytes())
+        )
     }
 
     pub fn handles(&self, cx: &App) -> Vec<FocusHandle> {
-        vec![self.focus.clone(), self.path_field.read(cx).focus_handle(cx)]
+        vec![
+            self.focus.clone(),
+            self.path_field.read(cx).focus_handle(cx),
+        ]
     }
 
     /// The conflict dialog that is open for this pane, if any (the root closes it with the pane).
@@ -377,7 +389,10 @@ impl FilesView {
                 }
             }
             Msg::Home(Err(e)) => {
-                self.say(format!("Could not find the home folder: {}", plain_error(&e)), true);
+                self.say(
+                    format!("Could not find the home folder: {}", plain_error(&e)),
+                    true,
+                );
                 if self.cwd.is_empty() {
                     self.start_list(RemotePath::from("/"), false, cx);
                 }
@@ -404,7 +419,10 @@ impl FilesView {
                 if !self.listing.finish(gn, rejected) {
                     return;
                 }
-                crate::stats::trace(&format!("files-list-done entries={}", self.listing.received));
+                crate::stats::trace(&format!(
+                    "files-list-done entries={}",
+                    self.listing.received
+                ));
                 self.list_finished(cx);
             }
             Msg::Cut(gn) => {
@@ -475,11 +493,18 @@ impl FilesView {
             Msg::LinkTarget { name, path, result } => match result {
                 Ok(true) => self.go(path, cx),
                 Ok(false) => self.say(
-                    format!("\"{}\" is a link to a file. Select it and use Download.", safe_text(&name)),
+                    format!(
+                        "\"{}\" is a link to a file. Select it and use Download.",
+                        safe_text(&name)
+                    ),
                     false,
                 ),
                 Err(e) => self.say(
-                    format!("\"{}\" could not be followed: {}", safe_text(&name), plain_error(&e)),
+                    format!(
+                        "\"{}\" could not be followed: {}",
+                        safe_text(&name),
+                        plain_error(&e)
+                    ),
                     true,
                 ),
             },
@@ -509,7 +534,10 @@ impl FilesView {
             );
         } else if self.listing.stopped {
             self.say(
-                format!("Listing stopped: {} entries were read.", self.listing.received),
+                format!(
+                    "Listing stopped: {} entries were read.",
+                    self.listing.received
+                ),
                 false,
             );
         } else if self.listing.rejected > 0 {
@@ -518,7 +546,11 @@ impl FilesView {
                     "{} name{} from the server could not be used and {} left out.",
                     self.listing.rejected,
                     plural(self.listing.rejected as u64),
-                    if self.listing.rejected == 1 { "was" } else { "were" }
+                    if self.listing.rejected == 1 {
+                        "was"
+                    } else {
+                        "were"
+                    }
                 ),
                 true,
             );
@@ -779,7 +811,9 @@ impl FilesView {
                         self.find.push(c, Instant::now());
                         let from = cur;
                         let l = &self.listing;
-                        let hit = self.find.find(from, len, |r| l.at(r).map(|e| e.fold.as_str()));
+                        let hit = self
+                            .find
+                            .find(from, len, |r| l.at(r).map(|e| e.fold.as_str()));
                         if let Some(r) = hit {
                             self.move_cursor(r, false, cx);
                         }
@@ -810,6 +844,7 @@ impl FilesView {
 
     fn new_folder_prompt(&mut self, cx: &mut Context<Self>) {
         let this = cx.weak_entity();
+        let dir = self.cwd.clone();
         self.prompt(
             PromptSpec {
                 title: "New folder".into(),
@@ -817,23 +852,29 @@ impl FilesView {
                 initial: String::new(),
                 confirm_label: "Create".into(),
                 then: Rc::new(move |name, _w, cx| {
-                    let _ = this.update(cx, |v, cx| v.make_folder(name, cx));
+                    let dir = dir.clone();
+                    let _ = this.update(cx, |v, cx| v.make_folder(dir, name, cx));
                 }),
             },
             cx,
         );
     }
 
-    fn make_folder(&mut self, name: String, cx: &mut Context<Self>) {
+    /// `dir` is the folder that was shown when the question was asked: the answer may come after
+    /// the user went somewhere else, and must not act on a same-named item there.
+    fn make_folder(&mut self, dir: RemotePath, name: String, cx: &mut Context<Self>) {
         let name = name.trim().to_string();
         if let Err(why) = check_new_name(&name) {
             self.toast(ToastLevel::Warning, why.into(), cx);
             return;
         }
-        let path = self.cwd.join(name.as_bytes());
-        self.run_op("Create folder", Some(name.into_bytes()), cx, move |c| async move {
-            c.mkdir(path, None).await
-        });
+        let path = dir.join(name.as_bytes());
+        self.run_op(
+            "Create folder",
+            Some(name.into_bytes()),
+            cx,
+            move |c| async move { c.mkdir(path, None).await },
+        );
     }
 
     fn rename_prompt(&mut self, cx: &mut Context<Self>) {
@@ -859,6 +900,7 @@ impl FilesView {
         };
         let this = cx.weak_entity();
         let from = e.raw.clone();
+        let dir = self.cwd.clone();
         self.prompt(
             PromptSpec {
                 title: "Rename".into(),
@@ -866,22 +908,22 @@ impl FilesView {
                 initial,
                 confirm_label: "Rename".into(),
                 then: Rc::new(move |name, _w, cx| {
-                    let from = from.clone();
-                    let _ = this.update(cx, |v, cx| v.rename_to(from, name, cx));
+                    let (from, dir) = (from.clone(), dir.clone());
+                    let _ = this.update(cx, |v, cx| v.rename_to(dir, from, name, cx));
                 }),
             },
             cx,
         );
     }
 
-    fn rename_to(&mut self, from: Vec<u8>, to: String, cx: &mut Context<Self>) {
+    fn rename_to(&mut self, dir: RemotePath, from: Vec<u8>, to: String, cx: &mut Context<Self>) {
         let to = to.trim().to_string();
         if let Err(why) = check_new_name(&to) {
             self.toast(ToastLevel::Warning, why.into(), cx);
             return;
         }
         // The item may have vanished since the dialog opened: the server says so.
-        let (a, b) = (self.cwd.join(&from), self.cwd.join(to.as_bytes()));
+        let (a, b) = (dir.join(&from), dir.join(to.as_bytes()));
         self.run_op("Rename", Some(to.into_bytes()), cx, move |c| async move {
             c.rename(a, b, false).await
         });
@@ -928,13 +970,19 @@ impl FilesView {
             .map(|raw| {
                 let dir = self.listing.find(raw).is_some_and(|e| e.is_dir());
                 crate::binding_trust::DetailLine {
-                    label: if dir { "Folder (with everything in it)" } else { "File" }.into(),
+                    label: if dir {
+                        "Folder (with everything in it)"
+                    } else {
+                        "File"
+                    }
+                    .into(),
                     text: safe_text(raw),
                     danger: dir,
                 }
             })
             .collect();
         let this = cx.weak_entity();
+        let dir = self.cwd.clone();
         let spec = ConfirmSpec {
             title: format!("Delete {n} item{}?", plural(n as u64)),
             message: format!(
@@ -947,14 +995,14 @@ impl FilesView {
             unattended: false,
             details,
             then: Rc::new(move |_w, cx| {
-                let names = names.clone();
-                let _ = this.update(cx, |v, cx| v.start_delete(names, cx));
+                let (names, dir) = (names.clone(), dir.clone());
+                let _ = this.update(cx, |v, cx| v.start_delete(dir, names, cx));
             }),
         };
         cx.emit(FilesEvent::App(AppRequest::Open(DialogKind::Confirm(spec))));
     }
 
-    fn start_delete(&mut self, names: Vec<Vec<u8>>, cx: &mut Context<Self>) {
+    fn start_delete(&mut self, dir: RemotePath, names: Vec<Vec<u8>>, cx: &mut Context<Self>) {
         let Some(client) = self.slot.get() else {
             self.toast(ToastLevel::Warning, "Not connected.".into(), cx);
             return;
@@ -962,7 +1010,7 @@ impl FilesView {
         self.delete_seq += 1;
         let id = self.delete_seq;
         let counts = Arc::new(ops::DeleteCounts::default());
-        let paths: Vec<RemotePath> = names.iter().map(|n| self.cwd.join(n)).collect();
+        let paths: Vec<RemotePath> = names.iter().map(|n| dir.join(n)).collect();
         let (c2, tx) = (counts.clone(), self.tx.clone());
         let task = runtime::spawn(async move {
             let mut result = Ok(());
@@ -993,7 +1041,9 @@ impl FilesView {
     fn tick_while_deleting(&mut self, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
             loop {
-                cx.background_executor().timer(Duration::from_millis(200)).await;
+                cx.background_executor()
+                    .timer(Duration::from_millis(200))
+                    .await;
                 let alive = this.update(cx, |v, cx| {
                     cx.notify();
                     v.delete.is_some()
@@ -1013,7 +1063,11 @@ impl FilesView {
                 format!(
                     "Delete cancelled after {removed} item{} were removed{}.",
                     plural(removed),
-                    if failed > 0 { format!(" ({failed} could not be)") } else { String::new() }
+                    if failed > 0 {
+                        format!(" ({failed} could not be)")
+                    } else {
+                        String::new()
+                    }
                 ),
                 false,
             );
@@ -1036,7 +1090,11 @@ impl FilesView {
                 .collect()
         };
         let exact = text.iter().all(|(_, e)| *e);
-        let joined = text.into_iter().map(|(t, _)| t).collect::<Vec<_>>().join("\n");
+        let joined = text
+            .into_iter()
+            .map(|(t, _)| t)
+            .collect::<Vec<_>>()
+            .join("\n");
         cx.write_to_clipboard(ClipboardItem::new_string(joined));
         self.toast(
             if exact { ToastLevel::Info } else { ToastLevel::Warning },
@@ -1101,22 +1159,33 @@ impl FilesView {
     fn download_selected(&mut self, cx: &mut Context<Self>) {
         let names = self.selected();
         if names.is_empty() {
-            self.toast(ToastLevel::Info, "Select what to download first.".into(), cx);
+            self.toast(
+                ToastLevel::Info,
+                "Select what to download first.".into(),
+                cx,
+            );
             return;
         }
+        let from = self.cwd.clone();
         self.pick_folder(
             "Download here",
             "Folder on this computer to save into:",
             Box::new(move |v, mut dirs, cx| {
                 if let Some(dir) = dirs.pop() {
-                    v.download_to(names, dir, cx)
+                    v.download_to(from, names, dir, cx)
                 }
             }),
             cx,
         );
     }
 
-    fn download_to(&mut self, names: Vec<Vec<u8>>, dir: PathBuf, cx: &mut Context<Self>) {
+    fn download_to(
+        &mut self,
+        from: RemotePath,
+        names: Vec<Vec<u8>>,
+        dir: PathBuf,
+        cx: &mut Context<Self>,
+    ) {
         if !dir.is_dir() {
             self.toast(
                 ToastLevel::Warning,
@@ -1140,7 +1209,7 @@ impl FilesView {
                     continue;
                 }
             };
-            let remote = self.cwd.join(&raw);
+            let remote = from.join(&raw);
             self.enqueue(
                 batch,
                 Direction::Download,
@@ -1153,8 +1222,8 @@ impl FilesView {
         cx.notify();
     }
 
-    fn upload_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
-        if paths.is_empty() || self.cwd.is_empty() {
+    fn upload_paths(&mut self, into: RemotePath, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        if paths.is_empty() || into.is_empty() {
             return;
         }
         let batch = self.new_batch();
@@ -1170,12 +1239,15 @@ impl FilesView {
             if check_new_name(&name).is_err() {
                 self.toast(
                     ToastLevel::Warning,
-                    format!("\"{}\" has a name the server cannot take.", safe_text(name.as_bytes())),
+                    format!(
+                        "\"{}\" has a name the server cannot take.",
+                        safe_text(name.as_bytes())
+                    ),
                     cx,
                 );
                 continue;
             }
-            let remote = self.cwd.join(name.as_bytes());
+            let remote = into.join(name.as_bytes());
             self.enqueue(
                 batch,
                 Direction::Upload,
@@ -1255,28 +1327,30 @@ impl FilesView {
     }
 
     fn upload_files_picker(&mut self, cx: &mut Context<Self>) {
+        let into = self.cwd.clone();
         self.pick(
             false,
             true,
             "Upload",
             "Path of a file on this computer to upload:",
-            Box::new(|v, ps, cx| v.upload_checked(ps, cx)),
+            Box::new(move |v, ps, cx| v.upload_checked(into, ps, cx)),
             cx,
         );
     }
 
     fn upload_folder_picker(&mut self, cx: &mut Context<Self>) {
+        let into = self.cwd.clone();
         self.pick(
             true,
             false,
             "Upload",
             "Path of a folder on this computer to upload:",
-            Box::new(|v, ps, cx| v.upload_checked(ps, cx)),
+            Box::new(move |v, ps, cx| v.upload_checked(into, ps, cx)),
             cx,
         );
     }
 
-    fn upload_checked(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+    fn upload_checked(&mut self, into: RemotePath, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
         let mut ok = Vec::new();
         for p in paths {
             if p.exists() {
@@ -1292,7 +1366,7 @@ impl FilesView {
         if let Some(d) = ok.first().and_then(|p| p.parent()) {
             self.last_dir = Some(d.to_path_buf());
         }
-        self.upload_paths(ok, cx);
+        self.upload_paths(into, ok, cx);
     }
 
     fn pause(&mut self, id: TransferId, cx: &mut Context<Self>) {
@@ -1479,7 +1553,9 @@ impl FilesView {
         }
         self.conflict_retry = true;
         cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(Duration::from_millis(400)).await;
+            cx.background_executor()
+                .timer(Duration::from_millis(400))
+                .await;
             let _ = this.update(cx, |v, cx| {
                 v.conflict_retry = false;
                 v.show_next_conflict(cx);
@@ -1588,12 +1664,24 @@ impl FilesView {
                 let selected = self.sel.is_selected(&e.raw);
                 let is_cursor = cursor.as_deref() == Some(e.raw.as_slice());
                 let bg = if selected {
-                    if focused { hsla(p.selected) } else { hsla(p.hover) }
+                    if focused {
+                        hsla(p.selected)
+                    } else {
+                        hsla(p.hover)
+                    }
                 } else {
                     gpui::transparent_black()
                 };
-                let fg = if selected && focused { p.selected_text } else { p.text };
-                let dim = if selected && focused { p.selected_text } else { p.text_dim };
+                let fg = if selected && focused {
+                    p.selected_text
+                } else {
+                    p.text
+                };
+                let dim = if selected && focused {
+                    p.selected_text
+                } else {
+                    p.text_dim
+                };
                 let me = me.clone();
                 let mut name = div()
                     .flex_1()
@@ -1695,13 +1783,16 @@ impl FilesView {
         label: &str,
         key: SortKey,
         width: Option<f32>,
-        right: bool,
         p: &Palette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let s = self.listing.sort();
         let arrow = if s.key == key {
-            if s.descending { " \u{25BE}" } else { " \u{25B4}" }
+            if s.descending {
+                " \u{25BE}"
+            } else {
+                " \u{25B4}"
+            }
         } else {
             ""
         };
@@ -1721,7 +1812,8 @@ impl FilesView {
             Some(w) => c.w(px(w)),
             None => c.flex_1().min_w(px(0.0)),
         };
-        if right {
+        // Sizes line up on their right edge.
+        if key == SortKey::Size {
             c = c.flex().justify_end();
         }
         c.into_any_element()
@@ -1794,11 +1886,10 @@ impl FilesView {
                 line = line.child(div().text_color(hsla(p.warn)).child("Connecting..."))
             }
             Link::Down(why) => {
-                line = line.child(
-                    div()
-                        .text_color(hsla(p.danger))
-                        .child(format!("Offline: {}", crate::ui::display::display_text(why, 80))),
-                )
+                line = line.child(div().text_color(hsla(p.danger)).child(format!(
+                    "Offline: {}",
+                    crate::ui::display::display_text(why, 80)
+                )))
             }
         }
         line.into_any_element()
@@ -1844,7 +1935,10 @@ impl FilesView {
                     .id("files-transfers-toggle")
                     .flex_1()
                     .cursor_pointer()
-                    .child(format!("{} {summary}", if open { "\u{25BE}" } else { "\u{25B8}" }))
+                    .child(format!(
+                        "{} {summary}",
+                        if open { "\u{25BE}" } else { "\u{25B8}" }
+                    ))
                     .on_click(cx.listener(|this, _e: &ClickEvent, _w, cx| {
                         this.panel_open = !this.panel_open;
                         if this.panel_open {
@@ -1894,7 +1988,10 @@ impl FilesView {
                     .px(px(8.0))
                     .text_size(px(11.0))
                     .text_color(hsla(p.text_dim))
-                    .child(format!("{} older transfers are not shown.", rows.len() - 200)),
+                    .child(format!(
+                        "{} older transfers are not shown.",
+                        rows.len() - 200
+                    )),
             );
         }
         panel.child(list).into_any_element()
@@ -1965,7 +2062,13 @@ impl FilesView {
             .items_center()
             .gap(px(6.0))
             .child(div().flex_none().child(r.direction.arrow()))
-            .child(div().flex_1().min_w(px(0.0)).truncate().child(r.name.clone()))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .truncate()
+                    .child(r.name.clone()),
+            )
             .child(
                 div()
                     .flex_none()
@@ -1997,7 +2100,11 @@ impl FilesView {
                     div()
                         .h(px(4.0))
                         .rounded(px(2.0))
-                        .bg(hsla(if r.state == RowState::Failed { p.danger } else { p.accent }))
+                        .bg(hsla(if r.state == RowState::Failed {
+                            p.danger
+                        } else {
+                            p.accent
+                        }))
                         .w(gpui::relative(frac.unwrap_or(0.0) as f32)),
                 );
             col = col.child(bar);
@@ -2019,7 +2126,10 @@ impl FilesView {
                 && r.state == RowState::Running
                 && r.files_total.is_some_and(|t| t > 1)
             {
-                detail.push_str(&format!(" \u{b7} {}", crate::ui::display::display_text(c, 60)));
+                detail.push_str(&format!(
+                    " \u{b7} {}",
+                    crate::ui::display::display_text(c, 60)
+                ));
             }
             col = col.child(
                 div()
@@ -2030,7 +2140,12 @@ impl FilesView {
             );
         }
         if let Some(e) = &r.error {
-            col = col.child(div().text_size(px(11.0)).text_color(hsla(color)).child(e.clone()));
+            col = col.child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(hsla(color))
+                    .child(e.clone()),
+            );
         }
         for n in r.notes.iter().take(3) {
             col = col.child(
@@ -2058,22 +2173,17 @@ fn plural(n: u64) -> &'static str {
 }
 
 fn expand_home(t: &str) -> PathBuf {
-    if t == "~" || t.starts_with("~/") {
-        if let Ok(h) = std::env::var("HOME") {
-            return PathBuf::from(h).join(t.trim_start_matches('~').trim_start_matches('/'));
-        }
+    if (t == "~" || t.starts_with("~/"))
+        && let Ok(h) = std::env::var("HOME")
+    {
+        return PathBuf::from(h).join(t.trim_start_matches('~').trim_start_matches('/'));
     }
     PathBuf::from(t)
 }
 
 /// The listing task: resolve the path, read the folder in batches and send them on, a few times
 /// a second at most, so a big folder does not make the UI thread build millions of rows.
-async fn list_task(
-    client: SftpClient,
-    path: RemotePath,
-    gn: u64,
-    tx: mpsc::UnboundedSender<Msg>,
-) {
+async fn list_task(client: SftpClient, path: RemotePath, gn: u64, tx: mpsc::UnboundedSender<Msg>) {
     let send = |m: Msg| {
         let _ = tx.unbounded_send(m);
     };
@@ -2172,10 +2282,19 @@ impl Render for FilesView {
                 &p,
                 cx.listener(|this, _e: &ClickEvent, _w, cx| this.go_home(cx)),
             ))
-            .child(div().flex_1().min_w(px(80.0)).child(self.path_field.clone()))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(80.0))
+                    .child(self.path_field.clone()),
+            )
             .child(self.small_button(
                 "files-hidden",
-                if self.listing.show_hidden() { "Hidden: shown" } else { "Hidden: off" },
+                if self.listing.show_hidden() {
+                    "Hidden: shown"
+                } else {
+                    "Hidden: off"
+                },
                 true,
                 &p,
                 cx.listener(|this, _e: &ClickEvent, _w, cx| {
@@ -2263,7 +2382,11 @@ impl Render for FilesView {
                         .cursor_pointer()
                         .px(px(2.0))
                         .text_color(hsla(p.accent))
-                        .child(if i == 0 { "/".to_string() } else { format!("{text}/") })
+                        .child(if i == 0 {
+                            "/".to_string()
+                        } else {
+                            format!("{text}/")
+                        })
                         .on_click(cx.listener(move |this, _e: &ClickEvent, _w, cx| {
                             this.go(target.clone(), cx)
                         })),
@@ -2282,18 +2405,35 @@ impl Render for FilesView {
             .border_b_1()
             .border_color(hsla(p.border))
             .child(div().w(px(12.0)).flex_none())
-            .child(self.header_cell("files-h-name", "Name", SortKey::Name, None, false, &p, cx))
-            .child(self.header_cell("files-h-size", "Size", SortKey::Size, Some(layout.size_w()), true, &p, cx))
+            .child(self.header_cell("files-h-name", "Name", SortKey::Name, None, &p, cx))
             .child(self.header_cell(
-                "files-h-time",
-                if layout == Layout::Narrow { "Date (UTC)" } else { "Modified (UTC)" },
-                SortKey::Time,
-                Some(layout.time_w()),
-                false,
+                "files-h-size",
+                "Size",
+                SortKey::Size,
+                Some(layout.size_w()),
                 &p,
                 cx,
             ))
-            .child(div().w(px(layout.mode_w())).flex_none().text_size(px(11.0)).text_color(hsla(p.text_dim)).child("Mode"));
+            .child(self.header_cell(
+                "files-h-time",
+                if layout == Layout::Narrow {
+                    "Date (UTC)"
+                } else {
+                    "Modified (UTC)"
+                },
+                SortKey::Time,
+                Some(layout.time_w()),
+                &p,
+                cx,
+            ))
+            .child(
+                div()
+                    .w(px(layout.mode_w()))
+                    .flex_none()
+                    .text_size(px(11.0))
+                    .text_color(hsla(p.text_dim))
+                    .child("Mode"),
+            );
 
         let body: AnyElement = if rows == 0 {
             let msg = match &self.listing.state {
@@ -2360,7 +2500,8 @@ impl Render for FilesView {
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::on_key))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _w, cx| {
-                this.upload_paths(paths.paths().to_vec(), cx)
+                let into = this.cwd.clone();
+                this.upload_paths(into, paths.paths().to_vec(), cx)
             }))
             .child(measure)
             .child(nav)

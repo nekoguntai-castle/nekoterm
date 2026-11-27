@@ -6,10 +6,10 @@
 //! when taken); nothing secret is logged or written to disk. Saved passwords from a
 //! bookmark are supplied by the [`SavedSecretsPrompter`] so only missing answers are asked.
 
-use crate::files::{FilesEvent, FilesView};
 use crate::connect::{
     SavedSecrets, SavedSecretsPrompter, SharedCapture, TypedCapture, forward_failures,
 };
+use crate::files::{FilesEvent, FilesView};
 use crate::session::SessionEnd;
 use crate::ssh_session;
 use crate::theme::Theme;
@@ -179,7 +179,10 @@ enum UiMsg {
         Vec<String>,
     ),
     /// A Files pane's connection and SFTP session are ready (or why not).
-    FilesConnected(Result<(Arc<SshConnection>, SftpClient), SshError>, Vec<String>),
+    FilesConnected(
+        Result<(Arc<SshConnection>, SftpClient), SshError>,
+        Vec<String>,
+    ),
     /// The connection under a Files pane was lost.
     Lost(String),
 }
@@ -1135,7 +1138,9 @@ impl SshView {
                 cx.emit(SshEvent::TitleChanged);
                 cx.notify();
             }
-            UiMsg::FilesConnected(Err(e), _) => self.on_msg(UiMsg::Connected(Err(e), 0, 0, Vec::new()), window, cx),
+            UiMsg::FilesConnected(Err(e), _) => {
+                self.on_msg(UiMsg::Connected(Err(e), 0, 0, Vec::new()), window, cx)
+            }
             UiMsg::Lost(why) => {
                 // The banner already says "connection lost".
                 let why = why
@@ -1194,12 +1199,7 @@ impl SshView {
 
     /// A connection with an SFTP session is up: show it in the browser (made on the first one) and
     /// watch the connection so that its loss is noticed.
-    fn attach_files(
-        &mut self,
-        conn: Arc<SshConnection>,
-        sftp: SftpClient,
-        cx: &mut Context<Self>,
-    ) {
+    fn attach_files(&mut self, conn: Arc<SshConnection>, sftp: SftpClient, cx: &mut Context<Self>) {
         if self.files.is_none() {
             let host = self.start.opts.target.host.clone();
             let made = nekoterm_core::ssh::sftp::TransferQueue::new(Default::default());

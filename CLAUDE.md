@@ -49,6 +49,7 @@ scripts/e2e-secrets.sh                     # secrets lifecycle (lock, unlock que
 scripts/e2e-panes.sh                       # split panes (split, focus, divider drag, keyboard resize, zoom, close, exit, close tab, split with the same bookmark); needs the SSH fixture; not in CI
 scripts/e2e-batch.sh                       # broadcast typing (bar, borders, per-pane key encoding, paste question, prompt panes excluded, scope all tabs); needs the SSH fixture; not in CI
 scripts/e2e-bindings.sh                    # imported keyboard shortcuts that open a bookmark ask before their first run; no SSH fixture needed
+scripts/e2e-sftp-browser.sh                 # Files pane (SFTP): transfers, conflicts, resume, cancel, reconnect; needs the SSH fixture
 scripts/e2e-paths.sh                       # settings, keybindings, manager, auto-lock, temporary profile (about 6 minutes); needs the SSH fixture
 scripts/e2e-telnet.sh                      # telnet tabs: quick connect, saved-password login automation, lock/unlock variants, resize, remote close, reconnect; needs the telnet fixture
 scripts/e2e-serial.sh                      # serial tabs on a pty pair: open, type, echo, unplug/replug notices, bar controls, close

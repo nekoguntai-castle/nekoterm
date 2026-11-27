@@ -93,10 +93,11 @@ impl Render for ConflictDialog {
                 "\"{}\" already exists in the destination.",
                 crate::ui::display::display_text(c.destination.as_str(), 200)
             )))
-            .child(div().text_color(hsla(p.text_dim)).child(describe_sizes(
-                c.source_size,
-                c.destination_size,
-            )))
+            .child(
+                div()
+                    .text_color(hsla(p.text_dim))
+                    .child(describe_sizes(c.source_size, c.destination_size)),
+            )
             .child(div().text_color(hsla(p.text_dim)).child(format!(
                 "New file modified {} (UTC). Existing file modified {} (UTC).",
                 format_mtime(c.source_mtime),

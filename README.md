@@ -385,6 +385,10 @@ screenshots to inspect by eye.
 `.itermcolors` import, vault lock/unlock, export, import with dry run, edit, delete, restart persistence) against the docker fixture with
 a throwaway `NEKOTERM_DATA_DIR`; it saves numbered screenshots to `target/e2e-app`.
 
+`scripts/e2e-sftp-browser.sh [dir]` drives the Files pane against the SSH fixture (upload, download, conflict, pause/resume, cancel,
+reconnect in the middle of a transfer, delete, a hostile file name, a 5,000-entry folder, a bookmark with a saved password); it checks
+checksums and temporary files on both sides and saves numbered screenshots to `target/e2e-sftp-browser`.
+
 Each script starts the app on its own temporary profile (its own `NEKOTERM_DATA_DIR`), so several can run at once; a second launch on
 one profile would be handed over to the first (see "One instance per profile").
 `scripts/e2e-focus.sh`, `scripts/e2e-secrets.sh` and `scripts/e2e-paths.sh` are regression scripts of the same kind (they need the

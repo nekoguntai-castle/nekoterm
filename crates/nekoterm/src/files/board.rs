@@ -4,8 +4,8 @@
 
 use super::model::{format_size, safe_text};
 use nekoterm_core::ssh::sftp::{
-    FileEvent, QueueEvent, SftpError, SkipReason, StatusCode, TransferId,
-    TransferResult, TransferState,
+    FileEvent, QueueEvent, SftpError, SkipReason, StatusCode, TransferId, TransferResult,
+    TransferState,
 };
 use std::collections::VecDeque;
 use std::time::Duration;
@@ -45,7 +45,10 @@ impl RowState {
         )
     }
     pub fn can_pause(&self) -> bool {
-        matches!(self, RowState::Queued | RowState::Running | RowState::Retrying)
+        matches!(
+            self,
+            RowState::Queued | RowState::Running | RowState::Retrying
+        )
     }
     pub fn can_resume(&self) -> bool {
         matches!(self, RowState::Paused)
@@ -126,7 +129,11 @@ impl Row {
     pub fn fraction(&self) -> Option<f64> {
         let t = self.bytes_total?;
         if t == 0 {
-            return Some(if self.state == RowState::Completed { 1.0 } else { 0.0 });
+            return Some(if self.state == RowState::Completed {
+                1.0
+            } else {
+                0.0
+            });
         }
         Some((self.bytes_done as f64 / t as f64).clamp(0.0, 1.0))
     }
@@ -190,7 +197,10 @@ impl Board {
     }
 
     pub fn failed(&self) -> usize {
-        self.rows.iter().filter(|r| r.state == RowState::Failed).count()
+        self.rows
+            .iter()
+            .filter(|r| r.state == RowState::Failed)
+            .count()
     }
 
     /// Apply one event of the queue.
@@ -261,7 +271,10 @@ impl Board {
                 r.rate = progress.rate;
                 r.eta = progress.eta;
                 r.elapsed = progress.elapsed;
-                r.current = progress.current.as_ref().map(|c| safe_text(c.as_str().as_bytes()));
+                r.current = progress
+                    .current
+                    .as_ref()
+                    .map(|c| safe_text(c.as_str().as_bytes()));
                 out.changed = true;
             }
             QueueEvent::Retrying {
@@ -289,12 +302,18 @@ impl Board {
                 };
                 match event {
                     FileEvent::Failed { path, error } => {
-                        r.note(format!("{}: {}", safe_text(path.as_str().as_bytes()), plain_error(error)));
+                        r.note(format!(
+                            "{}: {}",
+                            safe_text(path.as_str().as_bytes()),
+                            plain_error(error)
+                        ));
                         out.changed = true;
                     }
                     FileEvent::Skipped { path, reason } => {
                         let why = match reason {
-                            SkipReason::Existing | SkipReason::UserSkipped => "left as it was (skipped)",
+                            SkipReason::Existing | SkipReason::UserSkipped => {
+                                "left as it was (skipped)"
+                            }
                             SkipReason::Symlink => "a link, not copied",
                             SkipReason::LinkNameTaken => "a link whose name is taken, not copied",
                             SkipReason::FinishedEarlier => return out,
@@ -325,7 +344,11 @@ impl Board {
         let Some(r) = self.row_mut(id) else { return };
         if let TransferResult::Tree { report, .. } = result {
             for (what, e) in &report.failures {
-                r.note(format!("{}: {}", safe_text(what.as_str().as_bytes()), plain_error(e)));
+                r.note(format!(
+                    "{}: {}",
+                    safe_text(what.as_str().as_bytes()),
+                    plain_error(e)
+                ));
             }
             if report.failures_total as usize > report.failures.len() {
                 r.note(format!(
@@ -574,7 +597,6 @@ impl<R: Clone> ConflictQueue<R> {
     pub fn len(&self) -> usize {
         self.waiting.len()
     }
-
 }
 
 /// The text a conflict dialog shows about the two files.
@@ -623,7 +645,10 @@ mod tests {
         let mut b = Board::default();
         b.add(row(1));
         assert!(b.apply(&state(1, TransferState::Running, 1)).changed);
-        assert_eq!(b.row(TransferId(1)).map(|r| r.state.clone()), Some(RowState::Running));
+        assert_eq!(
+            b.row(TransferId(1)).map(|r| r.state.clone()),
+            Some(RowState::Running)
+        );
         b.apply(&progress(1, 1, 50, 100));
         assert_eq!(b.row(TransferId(1)).and_then(Row::fraction), Some(0.5));
         b.apply(&state(1, TransferState::Completed, 1));
@@ -633,7 +658,13 @@ mod tests {
         // Nothing moves it out of the terminal state: a late progress, a late run, a late failure.
         b.apply(&progress(1, 1, 10, 100));
         b.apply(&state(1, TransferState::Running, 2));
-        let late = b.apply(&state(1, TransferState::Failed { error: SftpError::Cancelled }, 2));
+        let late = b.apply(&state(
+            1,
+            TransferState::Failed {
+                error: SftpError::Cancelled,
+            },
+            2,
+        ));
         assert!(!late.changed && !late.failed_now);
         let r = b.row(TransferId(1)).unwrap();
         assert_eq!((r.state.clone(), r.bytes_done), (RowState::Completed, 100));
@@ -662,7 +693,10 @@ mod tests {
         ));
         assert!(a.failed_now);
         let r = b.row(TransferId(1)).unwrap();
-        assert_eq!(r.error.as_deref(), Some("The connection to the server was lost."));
+        assert_eq!(
+            r.error.as_deref(),
+            Some("The connection to the server was lost.")
+        );
         assert!(r.state.can_retry());
         assert_eq!(b.failed(), 1);
         assert!(!b.apply(&state(1, TransferState::Cancelled, 1)).failed_now);
@@ -683,7 +717,13 @@ mod tests {
         // The queue puts it back in Queued: the row keeps saying it is retrying.
         b.apply(&state(1, TransferState::Queued, 1));
         assert_eq!(b.row(TransferId(1)).unwrap().state, RowState::Retrying);
-        assert!(b.row(TransferId(1)).unwrap().error.as_deref().is_some_and(|e| e.contains("Trying again in 2 s")));
+        assert!(
+            b.row(TransferId(1))
+                .unwrap()
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("Trying again in 2 s"))
+        );
         b.apply(&state(1, TransferState::Running, 2));
         let r = b.row(TransferId(1)).unwrap();
         assert_eq!(r.state, RowState::Running);
@@ -697,7 +737,10 @@ mod tests {
         b.apply(&state(1, TransferState::Running, 1));
         b.apply(&state(1, TransferState::Cancelled, 1));
         assert!(b.row(TransferId(1)).unwrap().cleaning);
-        assert!(b.clear_finished().is_empty(), "a row whose partial files are still being removed stays");
+        assert!(
+            b.clear_finished().is_empty(),
+            "a row whose partial files are still being removed stays"
+        );
         b.apply(&QueueEvent::CleanedUp { id: TransferId(1) });
         assert_eq!(b.clear_finished(), vec![TransferId(1)]);
         assert!(b.rows.is_empty());
@@ -728,14 +771,27 @@ mod tests {
     #[test]
     fn closing_asks_only_while_something_is_unfinished() {
         let mut rows = vec![row(1), row(2), row(3), row(4)];
-        assert!(matches!(close_decision(&rows), CloseDecision::Ask { queued: 4, .. }));
+        assert!(matches!(
+            close_decision(&rows),
+            CloseDecision::Ask { queued: 4, .. }
+        ));
         rows[0].state = RowState::Running;
         rows[1].state = RowState::Paused;
         rows[2].state = RowState::Completed;
         rows[3].state = RowState::Failed;
         let d = close_decision(&rows);
-        assert_eq!(d, CloseDecision::Ask { running: 1, queued: 0, paused: 1 });
-        assert!(d.describe().starts_with("2 transfers are not finished (1 running, 1 paused)"));
+        assert_eq!(
+            d,
+            CloseDecision::Ask {
+                running: 1,
+                queued: 0,
+                paused: 1
+            }
+        );
+        assert!(
+            d.describe()
+                .starts_with("2 transfers are not finished (1 running, 1 paused)")
+        );
         rows[0].state = RowState::Cancelled;
         rows[1].state = RowState::Completed;
         assert_eq!(close_decision(&rows), CloseDecision::Close);
@@ -745,7 +801,11 @@ mod tests {
     #[test]
     fn conflict_questions_open_one_at_a_time_in_order() {
         let mut q: ConflictQueue<()> = ConflictQueue::default();
-        let p = |t, r| Pending { transfer: TransferId(t), request_id: r, request: () };
+        let p = |t, r| Pending {
+            transfer: TransferId(t),
+            request_id: r,
+            request: (),
+        };
         q.push(p(1, 10));
         q.push(p(2, 11));
         q.push(p(2, 11)); // a repeated event is not asked twice
@@ -768,7 +828,11 @@ mod tests {
     #[test]
     fn an_answer_for_the_batch_takes_the_waiting_questions_of_that_batch_only() {
         let mut q: ConflictQueue<()> = ConflictQueue::default();
-        let p = |t, r| Pending { transfer: TransferId(t), request_id: r, request: () };
+        let p = |t, r| Pending {
+            transfer: TransferId(t),
+            request_id: r,
+            request: (),
+        };
         for (t, r) in [(1, 10), (2, 11), (3, 12), (2, 13)] {
             q.push(p(t, r));
         }
@@ -776,7 +840,10 @@ mod tests {
         assert_eq!(q.clone_shown().map(|p| p.request_id), Some(10));
         // Transfers 1 and 2 are one batch: the one on screen stays, the other of the batch goes.
         let taken = q.take_matching(|w| w.transfer.0 <= 2);
-        assert_eq!(taken.iter().map(|w| w.request_id).collect::<Vec<_>>(), vec![11, 13]);
+        assert_eq!(
+            taken.iter().map(|w| w.request_id).collect::<Vec<_>>(),
+            vec![11, 13]
+        );
         assert_eq!(q.len(), 2, "the shown one and the other batch's");
         assert!(q.closed(10));
         assert_eq!(q.next_to_show().map(|p| p.request_id), Some(12));
@@ -784,7 +851,13 @@ mod tests {
 
     #[test]
     fn plain_errors_do_not_leak_protocol_words() {
-        let e = SftpError::Partial { failed: 2, first: Box::new(SftpError::Timeout { op: "read" }) };
-        assert_eq!(plain_error(&e), "2 items could not be copied. First problem: The connection to the server was lost.");
+        let e = SftpError::Partial {
+            failed: 2,
+            first: Box::new(SftpError::Timeout { op: "read" }),
+        };
+        assert_eq!(
+            plain_error(&e),
+            "2 items could not be copied. First problem: The connection to the server was lost."
+        );
     }
 }
