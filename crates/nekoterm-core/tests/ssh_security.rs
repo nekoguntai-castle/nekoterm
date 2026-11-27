@@ -307,6 +307,26 @@ async fn channels_opened_by_the_server_are_capped() {
 
 // ---------------------------------------------------------------- forwards
 
+#[cfg(windows)]
+fn listening_on_all_interfaces(port: u16) -> bool {
+    // No /proc here: `netstat -an` lists a wildcard listener as `0.0.0.0:<port>` or `[::]:<port>`.
+    let out = match std::process::Command::new("netstat")
+        .args(["-an", "-p", "TCP"])
+        .output()
+    {
+        Ok(o) => String::from_utf8_lossy(&o.stdout).into_owned(),
+        Err(_) => return false,
+    };
+    let (v4, v6) = (format!("0.0.0.0:{port}"), format!("[::]:{port}"));
+    out.lines().any(|l| {
+        let mut c = l.split_whitespace();
+        let local = c.nth(1).unwrap_or("");
+        let state = c.nth(1).unwrap_or("");
+        state == "LISTENING" && (local == v4 || local == v6)
+    })
+}
+
+#[cfg(not(windows))]
 fn listening_on_all_interfaces(port: u16) -> bool {
     let want = format!(":{port:04X}");
     ["/proc/net/tcp", "/proc/net/tcp6"].iter().any(|f| {
