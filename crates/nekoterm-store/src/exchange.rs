@@ -645,11 +645,25 @@ impl Store {
         if let Err(e) = result {
             // The database side rolled back; put the external store back as it was.
             if let Some(store) = opts.secrets {
-                for (k, prev) in undo.into_iter().rev() {
-                    let _ = match prev {
-                        Some(p) => store.set(&k, &p),
-                        None => store.delete(&k).map(|_| ()),
-                    };
+                let failed = restore_external_secrets(store, undo);
+                if !failed.is_empty() {
+                    // The database rolled back, but these entries still hold imported values
+                    // whose binding rows are gone: they would be refused from now on. Say so.
+                    let mut bookmarks: Vec<String> = Vec::new();
+                    for k in &failed {
+                        let title = self
+                            .get_bookmark(&k.owner)
+                            .map(|b| b.title)
+                            .unwrap_or_else(|_| k.owner.clone());
+                        if !bookmarks.contains(&title) {
+                            bookmarks.push(title);
+                        }
+                    }
+                    return Err(Error::ImportRestoreFailed {
+                        cause: e.to_string(),
+                        keys: failed,
+                        bookmarks,
+                    });
                 }
             }
             return Err(e);
@@ -661,6 +675,40 @@ impl Store {
         }
         Ok(report)
     }
+}
+
+/// Put the external store back as it was before the import (newest change first). The previous
+/// values were kept in memory (zeroised on drop) for this. A second pass retries what failed for a
+/// reason other than the keychain not answering; once it is not answering (or the user cancelled
+/// the wait) nothing more is asked of it. Returns the keys that could not be restored.
+fn restore_external_secrets(
+    store: &dyn SecretStore,
+    undo: Vec<(SecretKey, Option<SecretString>)>,
+) -> Vec<SecretKey> {
+    let mut pending: Vec<(SecretKey, Option<SecretString>)> = undo.into_iter().rev().collect();
+    for _pass in 0..2 {
+        let mut again = Vec::new();
+        let mut gave_up = false;
+        for (k, prev) in pending {
+            if gave_up {
+                again.push((k, prev));
+                continue;
+            }
+            let r = match &prev {
+                Some(p) => store.set(&k, p),
+                None => store.delete(&k).map(|_| ()),
+            };
+            if let Err(e) = r {
+                gave_up = matches!(e, Error::KeychainNotAnswering | Error::KeychainCancelled);
+                again.push((k, prev));
+            }
+        }
+        pending = again;
+        if pending.is_empty() || gave_up {
+            break;
+        }
+    }
+    pending.into_iter().map(|(k, _)| k).collect()
 }
 
 #[derive(Default)]

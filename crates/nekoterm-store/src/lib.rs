@@ -21,6 +21,7 @@ pub mod exchange;
 pub mod history;
 pub mod itermcolors;
 pub mod keychain;
+pub(crate) mod keychain_live;
 pub mod lease;
 pub mod migrations;
 pub mod model;
