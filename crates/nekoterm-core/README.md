@@ -500,6 +500,10 @@ at once, default 4), destinations are created, links handled by `SymlinkPolicy::
   makes the name unguessable, but it is visible in a listing). A temporary file left by an earlier run of the program, or by another ledger, is **not** continued and **not** removed (the file is copied again under the next name; `find_orphans`
   lists such files). There is no way to continue a file the user made, and no policy for it: a user's partial file at the destination is just an existing file and the conflict policy decides. A tail
   check that could not be made because the session died fails the attempt for a retry; it does not decide that the file is not ours. The tail check is a size-plus-sample check, not a hash.
+* *A limit of local identity*: a local temporary file is recognised by its device and inode number. A file that
+  is removed and created again at the same name can be given the same inode number by the file system, and then
+  counts as ours. (Seen in a CI container; the test for "replaced by another file" now renames the new file over the
+  old one, so that both exist at once.)
 * *Who owns a remote temporary file* (the one rule; every other place says "ours" in this sense). SFTP v3 gives a remote
   file no identity, so the ledger's claim to a remote file at a temporary name rests on three things, all of which must hold
   for the engine to remove it, write to it again or continue it: (1) the ledger records the name and the name is not marked

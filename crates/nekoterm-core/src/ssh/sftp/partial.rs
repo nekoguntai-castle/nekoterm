@@ -1511,9 +1511,10 @@ mod tests {
         std::fs::write(d.path().join(t), b"12345").unwrap();
         led.begin_temp(&f, "i", dest(&dir, t), f.clone(), None);
         led.set_id(&f, id_of(&d.path().join(t)));
-        // Replaced by another file: another inode.
-        std::fs::remove_file(d.path().join(t)).unwrap();
-        std::fs::write(d.path().join(t), b"USER!").unwrap();
+        // Replaced by another file: another inode. (Renamed over it, so both files exist at once: a
+        // file created after a removal can be given the removed file's inode number again.)
+        std::fs::write(d.path().join("other"), b"USER!").unwrap();
+        std::fs::rename(d.path().join("other"), d.path().join(t)).unwrap();
         let r = led.remove_all(B).await;
         assert_eq!((r.removed, r.failed), (0, 0), "{r:?}");
         assert_eq!(std::fs::read(d.path().join(t)).unwrap(), b"USER!");
