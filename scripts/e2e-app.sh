@@ -36,6 +36,12 @@ Host *
 CFG
 export NEKOTERM_SSH_CONFIG="$OUT/ssh_config" NEKOTERM_KNOWN_HOSTS="$OUT/known_hosts" NEKOTERM_DATA_DIR="$DATA" NEKOTERM_EXPORT_DIR="$OUT/exports" NEKOTERM_PERF=1
 unset SSH_AUTH_SOCK
+# The first save resolves the secret backend (Automatic) by probing the system keychain. A developer's
+# keyring that is locked shows its own unlock dialog and the app then (rightly) waits for it, which this
+# script cannot answer, and the probe would write to the real keyring. So the script runs without a
+# session bus (no keychain: the vault is used at once, as on CI); set NEKOTERM_E2E_REAL_BUS=1 to keep
+# the real one. The waiting state itself is shown by scripts/e2e-keychain-wait.sh.
+[ "${NEKOTERM_E2E_REAL_BUS:-0}" = 1 ] || export DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent
 export VK_ICD_FILENAMES=${VK_ICD_FILENAMES:-/usr/share/vulkan/icd.d/lvp_icd.json}
 N=$((90 + RANDOM % 500)); while [ -e "/tmp/.X11-unix/X$N" ]; do N=$((N + 1)); done
 export DISPLAY=:$N
@@ -93,10 +99,12 @@ $XI move $((WX+500)) $((WY+300)); $XI wheel down 7; sleep 0.6
 shot 08-editor-scrolled-password
 $XI click $((WX+595)) $((WY+427)); sleep 0.3; $XI type "$PASSWORD"; sleep 0.3
 shot 09-editor-password-typed-masked
-key ctrl+Return 2.0
+# The first save resolves the secret backend (no keychain here, so the vault).
+key ctrl+Return 5.0
 shot 10-saved-but-vault-not-created
 # First run with the vault backend: the password needs a master password. The editor says so and offers Unlock.
-$XI click $((WX+903)) $((WY+551)); sleep 1.2
+# (the editor wraps a long message, so the Unlock button sits at the right edge of the dialog)
+$XI click $((WX+785)) $((WY+553)); sleep 1.2
 shot 11-create-master-password
 $XI type "correct horse battery staple"; sleep 0.3; key Tab 0.3; $XI type "correct horse battery staple"; sleep 0.5
 shot 12-master-password-strength
