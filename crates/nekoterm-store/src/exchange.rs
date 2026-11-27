@@ -23,6 +23,7 @@ use crate::bookmarks::{
 use crate::crypto::{self, KdfParams};
 use crate::error::{Error, Result};
 use crate::model::{Bookmark, Extra, Group, JumpHost, Risk, Session};
+use crate::quick_commands::{self, QuickCommand, QuickCommandInput};
 use crate::secrets::{
     describe_destination, describe_session_destination, secret_keys_for_bookmark,
     unbound_secret_keys, BackendKind, BackendState, SecretKey, SecretStore, SecretString,
@@ -90,6 +91,9 @@ pub struct ExportDoc {
     pub bookmarks: Vec<Bookmark>,
     #[serde(default)]
     pub themes: Vec<Theme>,
+    /// Saved snippets of text. The "reviewed" mark is not part of a file (see `quick_commands`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub quick_commands: Vec<QuickCommand>,
     #[serde(default)]
     pub settings: Map<String, Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -108,6 +112,7 @@ impl ExportDoc {
             groups: vec![],
             bookmarks: vec![],
             themes: vec![],
+            quick_commands: vec![],
             settings: Map::new(),
             secrets: None,
             extra: Extra::new(),
@@ -209,6 +214,7 @@ pub struct ImportReport {
     pub groups: Counts,
     pub bookmarks: Counts,
     pub themes: Counts,
+    pub quick_commands: Counts,
     pub settings: Counts,
     pub secrets_imported: usize,
     /// Imported bookmarks that run or type something (one entry per bookmark and kind of
@@ -235,6 +241,7 @@ impl ImportReport {
             "group" => &mut self.groups,
             "bookmark" => &mut self.bookmarks,
             "theme" => &mut self.themes,
+            "quick command" => &mut self.quick_commands,
             _ => &mut self.settings,
         }
     }
@@ -303,10 +310,16 @@ impl ImportReport {
     }
 
     pub fn total_changes(&self) -> usize {
-        [self.groups, self.bookmarks, self.themes, self.settings]
-            .iter()
-            .map(|c| c.created + c.updated + c.duplicated)
-            .sum()
+        [
+            self.groups,
+            self.bookmarks,
+            self.themes,
+            self.quick_commands,
+            self.settings,
+        ]
+        .iter()
+        .map(|c| c.created + c.updated + c.duplicated)
+        .sum()
     }
 }
 
@@ -436,6 +449,7 @@ impl Store {
         doc.groups = self.list_groups()?;
         doc.bookmarks = self.list_bookmarks()?;
         doc.themes = self.list_user_themes()?;
+        doc.quick_commands = self.list_quick_commands()?;
         doc.settings = self.settings_map()?;
         // Only the allow-list leaves the machine.
         doc.settings
@@ -1211,6 +1225,9 @@ fn apply(
         }
     }
 
+    // ---- quick commands -------------------------------------------------------
+    apply_quick_commands(tx, doc, strat, report)?;
+
     // ---- settings -----------------------------------------------------------
     if opts.include_settings {
         let now = now_ms();
@@ -1272,6 +1289,109 @@ fn apply(
                 report.record("setting", k, k, a);
             }
         }
+    }
+    Ok(())
+}
+
+/// Merge the document's quick commands by id. Imported text is never trusted: a created command
+/// is unreviewed, an overwritten one stays reviewed only when its text and Enter flag did not
+/// change (the mark follows the content), and the mark in a file is ignored. New commands go to
+/// the end of the list in document order; an overwrite keeps the command's place. Names are not
+/// unique, so two commands with one name round-trip as two. A command that breaks a limit is
+/// skipped with a warning naming it (never its text). Warnings name each kind once.
+fn apply_quick_commands(
+    tx: &Connection,
+    doc: &ExportDoc,
+    strat: MergeStrategy,
+    report: &mut ImportReport,
+) -> Result<()> {
+    let mut to_review = 0usize;
+    let mut seen: HashSet<&str> = HashSet::new();
+    for q in &doc.quick_commands {
+        let shown = crate::util::shown_name(&q.name);
+        let input = QuickCommandInput {
+            name: q.name.clone(),
+            text: q.text.clone(),
+            enter: q.enter,
+            description: q.description.clone(),
+        };
+        let v = match input.validated() {
+            Ok(v) => v,
+            Err(e) => {
+                report
+                    .warnings
+                    .push(format!("quick command {shown:?} skipped: {e}"));
+                report.record("quick command", &q.id, &shown, Action::Invalid);
+                continue;
+            }
+        };
+        // A document that lists one id twice: the first wins, the rest are skipped.
+        if q.id.is_empty() || q.id.chars().count() > 128 || !seen.insert(q.id.as_str()) {
+            report.warnings.push(format!(
+                "quick command {shown:?} skipped: its id is missing or repeated"
+            ));
+            report.record("quick command", &q.id, &shown, Action::Invalid);
+            continue;
+        }
+        let existing = quick_commands::get_raw(tx, &q.id)?;
+        let action = match (existing.is_some(), strat) {
+            (false, _) => Action::Created,
+            (true, MergeStrategy::Skip) => Action::Skipped,
+            (true, MergeStrategy::Overwrite) => Action::Updated,
+            (true, MergeStrategy::Duplicate) => Action::Duplicated,
+        };
+        if action == Action::Skipped {
+            report.record("quick command", &q.id, &shown, action);
+            continue;
+        }
+        let res: Result<String> = (|| match (&existing, action) {
+            (Some(old), Action::Updated) => {
+                quick_commands::update_raw(tx, &q.id, &v)?;
+                if old.text != v.text || old.enter != v.enter {
+                    to_review += 1;
+                }
+                Ok(q.id.clone())
+            }
+            _ => {
+                let id = if action == Action::Duplicated {
+                    new_id()
+                } else {
+                    q.id.clone()
+                };
+                let name = if action == Action::Duplicated {
+                    quick_commands::copy_name(tx, &v.name)?
+                } else {
+                    v.name.clone()
+                };
+                let n = QuickCommand {
+                    id: id.clone(),
+                    name,
+                    text: v.text.clone(),
+                    enter: v.enter,
+                    description: v.description.clone(),
+                    sort_order: quick_commands::next_order_raw(tx)?,
+                    reviewed: false,
+                };
+                quick_commands::insert_raw(tx, &n, false)?;
+                to_review += 1;
+                Ok(id)
+            }
+        })();
+        match res {
+            Ok(id) => report.record("quick command", &id, &shown, action),
+            Err(Error::QuickCommand(e)) => {
+                report
+                    .warnings
+                    .push(format!("quick command {shown:?} skipped: {e}"));
+                report.record("quick command", &q.id, &shown, Action::Invalid);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    if to_review > 0 {
+        report.warnings.push(format!(
+            "{to_review} quick command(s) came from the file and ask for your review before their first run"
+        ));
     }
     Ok(())
 }
