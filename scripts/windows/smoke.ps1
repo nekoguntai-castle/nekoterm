@@ -6,7 +6,7 @@
   1. Startup: launches the exe N times (throwaway data dir), measures time from process
      creation to a visible top-level window, working set / private bytes (MiB) at 1 s and 5 s,
      and the peak working set; closes each run with WM_CLOSE (kills after a timeout).
-  2. Selftest (opt-in with -RunSelftest; currently fails, see docs): `nekoterm --selftest <dir>` with Git Bash seeded as the
+  2. Selftest (opt-in with -RunSelftest): `nekoterm --selftest <dir>` with Git Bash seeded as the
      default shell in the throwaway profile; collects result.json.
   3. SSH: `nekoterm ssh -i <key> user@host` against a private known_hosts; passes when the
      process holds an ESTABLISHED TCP connection to host:22 and the server lists a new login
@@ -20,7 +20,11 @@
   Exit code: 0 all requested stages passed, 1 a stage failed, 2 setup problem.
 
 .EXAMPLE
-  pwsh -File scripts\windows\smoke.ps1 -Exe <cargo target dir>\release\nekoterm.exe
+  pwsh -File scripts\windows\smoke.ps1 -Exe <cargo target dir>\release\nekoterm.exe -SshTarget user@test-host
+
+  The SSH stage needs a test server: -SshTarget user@host (or the NEKOTERM_SMOKE_SSH_TARGET
+  environment variable) and a key that logs in without a prompt (-SshKey). Without a target the
+  stage is skipped with a note.
 #>
 #requires -Version 7
 [CmdletBinding()]
@@ -28,9 +32,10 @@ param(
     [string]$Exe = (Join-Path $env:USERPROFILE '.nekoterm-target\release\nekoterm.exe'),
     [string]$ScratchDir = (Join-Path ([IO.Path]::GetTempPath()) 'nekoterm-smoke'),
     [string]$ResultsDir = '',
+    [string]$DataDir = '',
     [int]$Runs = 3,
     [string]$Bash = 'C:\Program Files\Git\bin\bash.exe',
-    [string]$SshTarget = 'user@test-host',
+    [string]$SshTarget = $env:NEKOTERM_SMOKE_SSH_TARGET,
     [string]$SshKey = (Join-Path $env:USERPROFILE '.ssh\nekoterm_test'),
     [switch]$SkipStartup,
     [switch]$RunSelftest,
@@ -223,7 +228,7 @@ if (-not $SkipStartup) {
     Write-Host "== startup ($Runs runs) =="
     if ($Runs -lt 1) { $failures.Add("startup: -Runs must be at least 1 (got $Runs)") }
     else {
-        $data = Join-Path $ScratchDir 'data-startup'
+        $data = if ($DataDir) { $DataDir } else { Join-Path $ScratchDir 'data-startup' }
         Reset-Dir $data
         $env1 = $baseEnv + @{ NEKOTERM_DATA_DIR = $data }
         $profileOk = $false
@@ -316,18 +321,20 @@ if ($RunSelftest) {
             $code = if ($run.Proc.HasExited) { $run.Proc.ExitCode } else { $null }
             $resFile = Join-Path $out 'result.json'
             if (Test-Path $resFile) {
-                $res = Get-Content $resFile -Raw | ConvertFrom-Json
-                if ($res.PSObject.Properties.Name -contains 'error') { $failures.Add("selftest: $($res.error)") }
+                # Hashtable: the per-thread CPU map has an unnamed thread (empty key), which a PSObject cannot hold.
+                $res = Get-Content $resFile -Raw | ConvertFrom-Json -AsHashtable
+                if ($res.ContainsKey('error')) { $failures.Add("selftest: $($res['error'])") }
                 else {
                     $keys = 'time_to_first_frame_ms', 'flood_mb_per_s_wall', 'flood_mb_per_s_parser_only', 'flood_wall_seconds', 'frames_during_flood',
                             'last_parse_to_next_frame_ms', 'keystroke_to_parsed_ms_median', 'keystroke_to_frame_ms_median', 'keystroke_to_frame_ms_max',
                             'keystroke_samples', 'flood_cpu_seconds', 'frames_during_idle', 'idle_cpu_seconds', 'total_cpu_seconds'
                     $show = [ordered]@{}
-                    foreach ($k in $keys) { if ($res.PSObject.Properties.Name -contains $k) { $show[$k] = $res.$k } }
+                    foreach ($k in $keys) { if ($res.ContainsKey($k)) { $show[$k] = $res[$k] } }
                     $show['peak_working_set_mib (external)'] = [math]::Round($peak, 1)
-                    $show['peak_rss_kib (app; 0 = Linux-only counter)'] = $res.peak_rss_kib
+                    $show['peak_rss_kib (app)'] = $res['peak_rss_kib']
                     $show.GetEnumerator() | ForEach-Object { '{0,-46} {1}' -f $_.Key, $_.Value } | Write-Host
-                    if ($res.keystroke_samples -lt 6) { $failures.Add("selftest: only $($res.keystroke_samples)/12 keystroke samples") }
+                    $ks = if ($res.ContainsKey('keystroke_samples')) { $res['keystroke_samples'] } else { 0 }
+                    if ($ks -lt 6) { $failures.Add("selftest: only $ks/12 keystroke samples") }
                     $summary['selftest'] = [ordered]@{ exit = $code; metrics = $show; raw = $res }
                 }
             } else {
@@ -340,7 +347,10 @@ if ($RunSelftest) {
 }
 
 # ------------------------------------------------------------------ 3. ssh
-if (-not $SkipSsh) {
+if (-not $SkipSsh -and -not $SshTarget) {
+    Write-Host '== ssh: skipped (no -SshTarget and NEKOTERM_SMOKE_SSH_TARGET not set) =='
+    $summary['ssh'] = [ordered]@{ skipped = 'no target given' }
+} elseif (-not $SkipSsh) {
     Write-Host "== ssh ($SshTarget) =="
     $user, $hostName = $SshTarget.Split('@', 2)
     $script:SshExe = $null
