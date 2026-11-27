@@ -21,7 +21,7 @@ changed or confirmed them, the result section says so.
 | SSH on Windows | `crates/nekoterm-core/src/ssh/` | russh with the `ring` backend (all platforms); agent over the OpenSSH named pipe or Pageant compiles, UNTESTED; known_hosts locking uses `File::try_lock` (LockFileEx), UNTESTED |
 | Application manifest | `crates/nekoterm/build.rs`, `crates/nekoterm/windows/nekoterm.manifest`, `windows/manifest_res.rs` | embedded in both cross-built MSVC executables (verified by reading the PE resource table, not by running); the `.res` byte layout has a Linux unit test; GNU targets embed nothing and the build warns |
 | GUI subsystem | `crates/nekoterm/src/main.rs` | `windows_subsystem = "windows"` in release builds only (debug keeps the console); the cross-built release exe has subsystem GUI, debug has CUI |
-| Cross-check script | `scripts/ci/cross-windows.sh` | check + clippy for both targets, fails on warnings in our crates; the licence gate is per architecture (`scripts/ci/test-cross-gate.sh` tests it); CI runs it for both targets in the `cross-windows` job (Debian 13 container, LLVM 19, cargo-xwin pinned by `scripts/ci/setup-xwin.sh`) |
+| Cross-check script | `scripts/ci/cross-windows.sh` | check + clippy for both targets, fails on warnings in our crates; the licence gate is per architecture (`scripts/ci/test-cross-gate.sh` tests it); CI runs it for both targets on every pull request and push in the `cross-windows` job (Debian 13 container, LLVM 19, cargo-xwin pinned by `scripts/ci/setup-xwin.sh`, the downloaded sysroot checked against `scripts/ci/xwin-sysroot.sha256`) |
 
 Not done at all: Windows packaging/installer, code signing, a Windows test script
 (`scripts/` are Linux/Xvfb only), the selftest flood on Windows (`selftest.rs` types
@@ -119,11 +119,26 @@ Each item is also listed as a `// UNTESTED on Windows:` note at the top of the f
     see "Long paths with `LongPathsEnabled` off" below. With it on: not tested.
 15. **Secrets and permissions** (see next section).
 
-## Telnet, serial ports and session logs on Windows (nothing here has run)
+## Telnet, serial ports and session logs on Windows
 
 `src/telnet/`, `src/serial/`, `src/log/` and `src/stream/` compile for `aarch64-pc-windows-msvc` and
 `x86_64-pc-windows-msvc` (`scripts/ci/cross-windows.sh`). The telnet engine is plain `std::net` and has no
-Windows-specific code. What to expect, and check, on the real machine:
+Windows-specific code.
+
+Run on the Windows ARM64 test machine: `cargo test -p nekoterm-core --all-features` passes (lib 233; session log 10 + 9;
+unified sessions 4; telnet 27, against loopback servers written in the tests: option negotiation, NAWS, IAC escaping,
+CR-NUL, binary mode, negotiation floods; the SSH test binaries pass with the container fixture skipped). The Docker
+telnet tests and the serial PTY tests are Unix-only and did not run; nothing has run against a real serial device.
+
+Log rotation with another program holding a log file open, measured (rotation at 300 bytes, keep 2): with a reader
+that opens with read/write sharing but **without** delete sharing, on `name.log` or `name.log.1`, rotation fails with
+"The process cannot access the file because it is being used by another process. (os error 32)", the logger stops
+for good and every later chunk is lost (17 of 18 in the test); the error shows only in the logger's statistics. With
+the holder on `name.log`, the shift has already moved `name.log.1` to `name.log.2` when the last rename fails, leaving
+no `name.log.1`. A reader that also allows delete sharing does not disturb rotation. Proposed changes to `log/mod.rs`
+are in `docs/TRACKER.md` (Follow-ups).
+
+What to expect, and check, on the real machine:
 
 * **Serial writes.** Unix opens the port with `O_NONBLOCK`, so a write that the device does not accept returns
   at once and the 100 ms retry loop keeps `close()` responsive. Windows has no such path: a write blocks for the
