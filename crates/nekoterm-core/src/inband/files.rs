@@ -227,7 +227,9 @@ pub struct DirSink {
 struct Cur {
     file: File,
     tmp: PathBuf,
-    id: FileId,
+    /// `None` when the filesystem gives no usable identity: the temporary file is then never
+    /// removed by name, because it is not provably still ours.
+    id: Option<FileId>,
     final_dir: PathBuf,
     /// The name the file was announced under (after the hidden-name rule).
     wanted: String,
@@ -457,11 +459,11 @@ pub fn list_leftover_temp_files(dir: impl AsRef<Path>) -> io::Result<Vec<PathBuf
 /// Remove `path` only if it is still the file with identity `id` (a temporary file we created):
 /// something else that took the name since is left alone. Best effort (there is a short window
 /// between the check and the removal; the name is random, so nothing else is likely to use it).
-fn remove_if_ours(path: &Path, id: FileId) {
-    if let Ok(md) = fs::symlink_metadata(path)
-        && md.file_type().is_file()
-        && fsys::file_id(&md) == id
-    {
+/// With no known identity (`None`: the filesystem reports none) nothing is removed, since the
+/// file is not provably ours.
+fn remove_if_ours(path: &Path, id: Option<FileId>) {
+    let Some(id) = id else { return };
+    if fsys::id_of_path(path).is_ok_and(|now| now == Some(id)) {
         let _ = fs::remove_file(path);
     }
 }
@@ -471,7 +473,10 @@ fn remove_if_ours(path: &Path, id: FileId) {
 fn clamp_mtime(t: i64) -> std::time::SystemTime {
     let now = std::time::SystemTime::now();
     let secs = u64::try_from(t).unwrap_or(0);
-    (std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs.min(1 << 40))).min(now)
+    // A value past the range of `SystemTime` (narrower on Windows) counts as "now".
+    std::time::UNIX_EPOCH
+        .checked_add(std::time::Duration::from_secs(secs))
+        .map_or(now, |t| t.min(now))
 }
 
 impl FileSink for DirSink {
@@ -542,8 +547,8 @@ impl FileSink for DirSink {
                 Err(e) => return Err(e),
             }
         };
-        let id = match file.metadata() {
-            Ok(md) => fsys::file_id(&md),
+        let id = match fsys::id_of_file(&file) {
+            Ok(id) => id,
             Err(e) => {
                 drop(file);
                 let _ = fs::remove_file(&tmp);
