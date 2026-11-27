@@ -1,0 +1,96 @@
+#!/usr/bin/env bash
+# Run the in-band transfer tests of nekoterm-core on a docker-socket runner:
+#   * the unit tests of src/inband (protocol machines, detector, names, CRCs) and the trzsz
+#     reference-tool checks that are `#[ignore]`d for plain `cargo test` because they need Docker;
+#   * tests/inband_driver.rs (the driver against a scripted remote, no Docker);
+#   * tests/inband_random.rs (randomised pipe faults with a hash checker, no Docker);
+#   * tests/inband_interop.rs against the real tools (lrzsz, trzsz) in a throwaway container
+#     started by crates/nekoterm-core/tests/fixture/inband-fixture.sh, over a PTY and over SSH.
+# Fails if the fixture cannot start, if any test is skipped (the tests skip, and pass, when
+# NEKOTERM_INBAND_TESTS=skip; in CI that must be an error) or if no interop test ran at all.
+#
+# Same pattern as scripts/ci/telnet-tests.sh: the fixture runs with the docker-publish-all.sh
+# wrapper as its runtime so its published port binds 0.0.0.0, we forward it to the job's own
+# 127.0.0.1 with socat, and the tests call `inband-fixture.sh start` again, which finds the
+# container running.
+#
+# Optional: INBAND_TEST_REPEAT=N runs the interop and random suites N more times and reports
+# failures out of runs.
+set -euo pipefail
+
+ROOT=$(cd "$(dirname "$0")/../.." && pwd)
+FIXTURE=$ROOT/crates/nekoterm-core/tests/fixture/inband-fixture.sh
+LOG=${INBAND_TEST_LOG:-$ROOT/target/inband-tests.log}
+
+if [ ! -f "$FIXTURE" ]; then
+  echo "inband-tests: $FIXTURE does not exist on this branch; nothing to run" >&2
+  exit 0
+fi
+
+export NEKOTERM_FIXTURE_RUNTIME=$ROOT/scripts/ci/docker-publish-all.sh
+mkdir -p "$ROOT/target"
+
+stop() {
+  bash "$FIXTURE" stop >/dev/null 2>&1 || true
+}
+trap stop EXIT
+# A fixture left behind under the same name would be reused by `start` and might be unreachable
+# from here. Always begin from nothing.
+stop
+
+env_out=$(bash "$FIXTURE" start) || { echo "inband-tests: fixture failed to start" >&2; exit 1; }
+echo "$env_out" | grep -E '^(INBAND_SSH_PORT|INBAND_RUNTIME)'
+ports=$(echo "$env_out" | sed -n 's/^INBAND_SSH_PORT=//p')
+if [ -z "$ports" ]; then
+  echo "inband-tests: the fixture did not report a port" >&2
+  exit 1
+fi
+# shellcheck disable=SC2086
+"$ROOT/scripts/ci/forward-ports.sh" $ports
+
+# Without NEKOTERM_INBAND_TESTS=skip a missing fixture makes the tests fail instead of skip.
+unset NEKOTERM_INBAND_TESTS
+
+FEATURES="inband ssh"
+: >"$LOG"
+set +e
+{
+  cargo test --release -p nekoterm-core --features "$FEATURES" --lib inband --no-fail-fast -- --nocapture
+  cargo test --release -p nekoterm-core --features "$FEATURES" --lib inband::trzsz --no-fail-fast -- --ignored --nocapture --test-threads 1
+  cargo test --release -p nekoterm-core --features "$FEATURES" --test inband_driver --test inband_random --no-fail-fast -- --nocapture
+  cargo test --release -p nekoterm-core --features "$FEATURES" --test inband_interop --no-fail-fast -- --nocapture --test-threads 1
+} 2>&1 | tee -a "$LOG"
+status=${PIPESTATUS[0]}
+set -e
+[ "$status" -eq 0 ] || exit "$status"
+if grep -E 'test result: FAILED' "$LOG"; then
+  echo "inband-tests: failures" >&2
+  exit 1
+fi
+
+if grep -E 'SKIPPED|^SKIP[: (]' "$LOG"; then
+  echo "inband-tests: tests were skipped; the fixture must be available in CI" >&2
+  exit 1
+fi
+# Guard against the interop binary compiling to nothing (feature off, renamed, cfg'd out).
+ran=$(awk '/Running tests\/inband_interop/ { t = 1; next } /Running / { t = 0 }
+  t && /^test result: ok\./ { n += $4 } END { print n + 0 }' "$LOG")
+if [ "$ran" -eq 0 ]; then
+  echo "inband-tests: no in-band interop test ran" >&2
+  exit 1
+fi
+
+repeat=${INBAND_TEST_REPEAT:-0}
+failed=0
+for i in $(seq 1 "$repeat"); do
+  if ! cargo test --release -p nekoterm-core --features "$FEATURES" --test inband_interop --test inband_random -- --test-threads 1 >"$ROOT/target/inband-repeat.log" 2>&1; then
+    failed=$((failed + 1))
+    echo "inband-tests: repeat $i failed" >&2
+    grep -E '^test .*FAILED|panicked' "$ROOT/target/inband-repeat.log" | head -n 20 >&2
+  fi
+done
+if [ "$repeat" -gt 0 ]; then
+  echo "inband-tests: the interop and random suites failed $failed of $repeat repeats"
+  [ "$failed" -eq 0 ] || exit 1
+fi
+echo "inband-tests: $ran in-band interop tests ran, none skipped"

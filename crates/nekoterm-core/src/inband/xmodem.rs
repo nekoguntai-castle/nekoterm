@@ -1,0 +1,2667 @@
+//! XMODEM (checksum, CRC-16, 1K) and YMODEM (batch, and YMODEM-G streaming), written from
+//! Chuck Forsberg's public XMODEM and YMODEM documents.
+//!
+//! Wire format: `SOH|STX, n, !n, data (128|1024), check` where the check is a one-byte additive
+//! checksum or CRC-16/XMODEM (big endian). The receiver opens with `C` (CRC), `NAK` (checksum) or
+//! `G` (YMODEM-G streaming); the sender ends a file with `EOT`; the receiver answers the first
+//! `EOT` with `NAK` and the second with `ACK` (protection against a line-noise `EOT`); YMODEM
+//! sends a block 0 per file (`name NUL size mtime-octal ...`) and an all-zero block 0 to end the
+//! batch; after the `ACK` of a file's `EOT` a YMODEM receiver prompts again with `C`/`G`.
+//! `CAN CAN` aborts in either direction.
+//!
+//! These protocols cannot escape anything: the pipe must carry all 256 byte values unchanged
+//! (the driver warns when [`PipeProps`] says it does not; `props` is otherwise ignored here).
+//!
+//! # Behaviours for the edge cases
+//!
+//! * XMODEM has no file name: a download is announced as `xmodem.bin`; the sink decides the final
+//!   name. The size is unknown, so the padding of the last block (`0x1A`, or whatever the sender
+//!   used) is kept: the file is a whole number of blocks long. YMODEM files are trimmed to the
+//!   announced size.
+//! * Sizes the remote announces are hints. [`Limits::max_file_bytes`], `max_batch_bytes` and
+//!   `max_files` are enforced on what actually arrives; an announced size above a limit ends the
+//!   transfer at the header. A YMODEM file that delivers more than its announced size plus one
+//!   block ends the transfer.
+//! * An unsafe YMODEM file name (empty after cleaning, `..`, too long) refuses that one file
+//!   (`FileResult::Failed(BadName)`); the receiver keeps the protocol alive and discards the
+//!   file's data. A name with path parts is reduced to its leaf by [`sanitize_name`].
+//! * Receiver `Skip`: YMODEM discards the rest of the current file's data (the protocol runs on,
+//!   the sink's partial is closed with `finish(false)`); before a file starts it skips the next
+//!   file. XMODEM cannot skip, so `Skip` there cancels (as does a sink answering `SinkOpen::Skip`
+//!   for the one XMODEM file, with `Cancelled { by_user: false }`).
+//! * Sender `Skip`: the current file ends early with `EOT` (the receiver keeps a truncated
+//!   file; this is all these protocols can do); before a YMODEM file starts, the next file is
+//!   not sent; for XMODEM before data starts it cancels.
+//! * A sender with more than one file in XMODEM, no file, or more than `max_files` fails with
+//!   `Mismatch`/`LimitExceeded` before sending anything.
+//! * Any abort the machine decides on sends `CAN CAN`; a remote `CAN CAN` is not answered.
+//! * A block number that is neither the expected one nor the previous one ends the transfer
+//!   (the spec's rule); a bad check or a lost frame is `NAK`ed and retried, at most
+//!   [`Limits::max_retries`] times in a row. YMODEM-G aborts on the first error.
+//! * The second `EOT` only counts when nothing else arrived since the first; XMODEM still cannot
+//!   tell a file cut short by two adjacent noise `EOT` bytes from a complete one (it has no size
+//!   or whole-file check): use YMODEM or ZMODEM over a noisy line.
+//! * More than 64 KiB of non-protocol bytes without a valid frame in between is a flood and
+//!   ends the transfer.
+
+use super::common::{Batch, Watchdog, earliest};
+use super::crc::crc16_xmodem;
+use super::*;
+use std::collections::VecDeque;
+use std::io;
+
+const SOH: u8 = 0x01;
+const STX: u8 = 0x02;
+const EOT: u8 = 0x04;
+const ACK: u8 = 0x06;
+const NAK: u8 = 0x15;
+const CAN: u8 = 0x18;
+const SUB: u8 = 0x1A;
+const CRC_CHAR: u8 = b'C';
+const G_CHAR: u8 = b'G';
+
+/// Non-protocol bytes tolerated between valid frames.
+const GARBAGE_CAP: usize = 64 * 1024;
+/// A burst of YMODEM-G blocks per `pump`.
+const BURST: usize = 64 * 1024;
+const XMODEM_NAME: &str = "xmodem.bin";
+
+fn checksum(data: &[u8]) -> u8 {
+    data.iter().fold(0u8, |a, &b| a.wrapping_add(b))
+}
+
+fn frame_len(hdr: u8, crc: bool) -> usize {
+    3 + if hdr == STX { 1024 } else { 128 } + if crc { 2 } else { 1 }
+}
+
+/// Append one block to `dst`: header, number, complement, data padded to `size`, check.
+fn push_frame(dst: &mut Vec<u8>, hdr: u8, num: u8, data: &[u8], size: usize, pad: u8, crc: bool) {
+    dst.extend_from_slice(&[hdr, num, !num]);
+    let start = dst.len();
+    dst.extend_from_slice(data);
+    dst.resize(start + size, pad);
+    let chk = if crc {
+        crc16_xmodem(&dst[start..]).to_be_bytes().to_vec()
+    } else {
+        vec![checksum(&dst[start..])]
+    };
+    dst.extend_from_slice(&chk);
+}
+
+// ================================================================================================
+// Receiver
+// ================================================================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RState {
+    /// YMODEM: waiting for a block 0.
+    AwaitHeader,
+    /// Waiting for data block `expected` (or EOT).
+    Data,
+}
+
+struct RFile {
+    size: Option<u64>,
+    written: u64,
+    raw: u64,
+    /// The data is thrown away (skipped, refused or failed file).
+    discard: bool,
+    /// `FileDone` was already emitted for it.
+    reported: bool,
+}
+
+/// Receives one XMODEM file or a YMODEM batch.
+pub struct Receiver {
+    limits: Limits,
+    sink: Box<dyn FileSink>,
+    ymodem: bool,
+    g: bool,
+    crc: bool,
+    kind: XmodemKind,
+    state: RState,
+    started: bool,
+    buf: Vec<u8>,
+    cans: u8,
+    garbage: usize,
+    expected: u8,
+    eot_seen: bool,
+    file: Option<RFile>,
+    skip_next: bool,
+    batch: Batch,
+    wd: Watchdog,
+    retries: u32,
+    got_any: bool,
+    prompt: Option<u8>,
+    next_retry: Option<Instant>,
+    phase: Phase,
+    rest: Vec<u8>,
+    protocol: Protocol,
+}
+
+impl Receiver {
+    pub fn new(
+        protocol: Protocol,
+        kind: XmodemKind,
+        _props: PipeProps,
+        limits: Limits,
+        sink: Box<dyn FileSink>,
+        start: Instant,
+    ) -> Receiver {
+        let ymodem = matches!(protocol, Protocol::Ymodem { .. });
+        let g = matches!(protocol, Protocol::Ymodem { g: true });
+        let crc = ymodem || kind != XmodemKind::Checksum;
+        let wd = Watchdog::new(start, limits.stall_timeout);
+        Receiver {
+            limits,
+            sink,
+            ymodem,
+            g,
+            crc,
+            kind,
+            state: if ymodem {
+                RState::AwaitHeader
+            } else {
+                RState::Data
+            },
+            started: false,
+            buf: Vec::with_capacity(1100),
+            cans: 0,
+            garbage: 0,
+            expected: if ymodem { 0 } else { 1 },
+            eot_seen: false,
+            file: None,
+            skip_next: false,
+            batch: Batch::new(),
+            wd,
+            retries: 0,
+            got_any: false,
+            prompt: None,
+            next_retry: None,
+            phase: Phase::Running,
+            rest: Vec::new(),
+            protocol,
+        }
+    }
+
+    fn start_char(&self) -> u8 {
+        if self.g {
+            G_CHAR
+        } else if self.crc {
+            CRC_CHAR
+        } else {
+            NAK
+        }
+    }
+
+    fn set_prompt(&mut self, io: &Io, p: Option<u8>) {
+        self.prompt = p;
+        self.next_retry = Some(io.now + self.limits.retry_timeout);
+    }
+
+    fn begin(&mut self, io: &mut Io) {
+        if !self.started {
+            self.started = true;
+            self.wd.touch(io.now);
+            let c = self.start_char();
+            io.out.push(c);
+            self.set_prompt(io, Some(c));
+        }
+    }
+
+    // ---- ending ----
+
+    fn end(&mut self, io: &mut Io, ev: TransferEvent, phase: Phase, can: bool) {
+        if self.phase != Phase::Running {
+            return;
+        }
+        if can {
+            io.out.extend_from_slice(&[CAN, CAN]);
+        }
+        io.events.push(ev);
+        self.phase = phase;
+        self.buf.clear();
+        self.prompt = None;
+        self.next_retry = None;
+    }
+
+    fn close_file_failed(&mut self, io: &mut Io, reason: &FailReason) {
+        if let Some(f) = self.file.take()
+            && !f.reported
+        {
+            let _ = self.sink.finish(false);
+            self.batch.end_file(io, FileResult::Failed(reason.clone()));
+        }
+    }
+
+    fn abort(&mut self, io: &mut Io, reason: FailReason, can: bool) {
+        if self.phase != Phase::Running {
+            return;
+        }
+        self.close_file_failed(io, &reason);
+        self.end(io, TransferEvent::Failed(reason), Phase::Aborted, can);
+    }
+
+    fn cancel(&mut self, io: &mut Io, by_user: bool) {
+        if self.phase != Phase::Running {
+            return;
+        }
+        self.close_file_failed(io, &FailReason::Protocol("cancelled".into()));
+        self.end(
+            io,
+            TransferEvent::Cancelled { by_user },
+            Phase::Aborted,
+            true,
+        );
+    }
+
+    fn finish_ok(&mut self, io: &mut Io) {
+        let ev = self.batch.finished();
+        self.end(io, ev, Phase::Done, false);
+    }
+
+    // ---- files ----
+
+    /// Open the sink for a file. False when the transfer ended in here.
+    fn open_file(
+        &mut self,
+        io: &mut Io,
+        name: String,
+        size: Option<u64>,
+        mtime: Option<i64>,
+    ) -> bool {
+        if let Err(r) = self.batch.within_limits(&self.limits, size.unwrap_or(0)) {
+            self.abort(io, r, true);
+            return false;
+        }
+        self.batch.start_file(io, &name, size, 0);
+        let meta = FileMeta {
+            name,
+            size,
+            mtime,
+            ..FileMeta::default()
+        };
+        let outcome = if self.skip_next {
+            self.skip_next = false;
+            Ok(SinkOpen::Skip)
+        } else {
+            self.sink.open(&meta, false)
+        };
+        let mut f = RFile {
+            size,
+            written: 0,
+            raw: 0,
+            discard: false,
+            reported: false,
+        };
+        match outcome {
+            Ok(SinkOpen::Fresh) => {
+                self.file = Some(f);
+                true
+            }
+            Ok(SinkOpen::Skip) => {
+                f.discard = true;
+                f.reported = true;
+                self.batch.end_file(io, FileResult::Skipped);
+                self.file = Some(f);
+                if self.ymodem {
+                    true
+                } else {
+                    self.cancel(io, false);
+                    false
+                }
+            }
+            Ok(SinkOpen::Resume(_)) => self.refuse_file(
+                io,
+                f,
+                FailReason::Io("the sink offered a resume this protocol cannot do".into()),
+            ),
+            Err(e) => self.refuse_file(io, f, FailReason::Io(e.to_string())),
+        }
+    }
+
+    /// The file cannot be taken: report it, discard its data; XMODEM (one file) ends.
+    fn refuse_file(&mut self, io: &mut Io, mut f: RFile, reason: FailReason) -> bool {
+        f.discard = true;
+        f.reported = true;
+        self.batch.end_file(io, FileResult::Failed(reason.clone()));
+        self.file = Some(f);
+        if self.ymodem {
+            true
+        } else {
+            self.abort(io, reason, true);
+            false
+        }
+    }
+
+    /// Account for and store one block's data. False when the transfer ended in here.
+    fn process_data(&mut self, io: &mut Io, data: &[u8]) -> bool {
+        let max_file = self.limits.max_file_bytes;
+        let verdict = match self.file.as_mut() {
+            None => return true,
+            Some(f) => {
+                f.raw = f.raw.saturating_add(data.len() as u64);
+                let take = match f.size {
+                    Some(s) => (data.len() as u64).min(s.saturating_sub(f.written)),
+                    None => data.len() as u64,
+                } as usize;
+                let raw_cap = f.size.unwrap_or(max_file).saturating_add(1024);
+                if f.raw > raw_cap {
+                    Err(match f.size {
+                        Some(_) => FailReason::Protocol("more data than announced".into()),
+                        None => {
+                            FailReason::LimitExceeded(format!("file larger than {max_file} bytes"))
+                        }
+                    })
+                } else if f.written.saturating_add(take as u64) > max_file {
+                    Err(FailReason::LimitExceeded(format!(
+                        "file larger than {max_file} bytes"
+                    )))
+                } else if let Err(r) = self
+                    .batch
+                    .within_limits(&self.limits, f.written + take as u64)
+                {
+                    Err(r)
+                } else if f.discard || take == 0 {
+                    Ok(())
+                } else {
+                    match self.sink.write(&data[..take]) {
+                        Ok(()) => {
+                            f.written += take as u64;
+                            Ok(())
+                        }
+                        Err(e) => Err(FailReason::Io(e.to_string())),
+                    }
+                }
+            }
+        };
+        match verdict {
+            Ok(()) => {
+                if let Some(f) = &self.file
+                    && !f.discard
+                {
+                    let w = f.written;
+                    self.batch.progress(io, w);
+                }
+                true
+            }
+            Err(r) => {
+                self.abort(io, r, true);
+                false
+            }
+        }
+    }
+
+    // ---- input ----
+
+    fn bad(&mut self, io: &mut Io, why: &str) {
+        if self.g {
+            self.abort(io, FailReason::Protocol(why.into()), true);
+            return;
+        }
+        self.retries += 1;
+        if self.retries > self.limits.max_retries {
+            self.abort(io, FailReason::TooManyErrors, true);
+            return;
+        }
+        io.out.push(NAK);
+        self.set_prompt(io, Some(NAK));
+    }
+
+    fn good(&mut self, io: &Io) {
+        self.retries = 0;
+        self.got_any = true;
+        self.garbage = 0;
+        self.wd.touch(io.now);
+    }
+
+    fn on_frame(&mut self, io: &mut Io, f: &[u8]) {
+        let size = if f[0] == STX { 1024 } else { 128 };
+        let (n, nc) = (f[1], f[2]);
+        let (Some(data), Some(chk)) = (f.get(3..3 + size), f.get(3 + size..)) else {
+            return;
+        };
+        let check_ok = if self.crc {
+            chk.len() == 2 && crc16_xmodem(data) == u16::from_be_bytes([chk[0], chk[1]])
+        } else {
+            chk.len() == 1 && checksum(data) == chk[0]
+        };
+        if n != !nc || !check_ok {
+            self.bad(io, "bad block");
+            return;
+        }
+        match self.state {
+            RState::AwaitHeader => {
+                if n != 0 {
+                    self.bad(io, "expected a header block");
+                    return;
+                }
+                self.good(io);
+                self.eot_seen = false;
+                self.on_header(io, data);
+            }
+            RState::Data => {
+                if n == self.expected {
+                    self.good(io);
+                    self.eot_seen = false;
+                    if self.file.is_none()
+                        && !self.ymodem
+                        && !self.open_file(io, XMODEM_NAME.to_string(), None, None)
+                    {
+                        return;
+                    }
+                    if !self.process_data(io, data) {
+                        return;
+                    }
+                    self.expected = self.expected.wrapping_add(1);
+                    if self.g {
+                        self.prompt = None;
+                        self.next_retry = None;
+                    } else {
+                        io.out.push(ACK);
+                        self.set_prompt(io, Some(NAK));
+                    }
+                } else if n == self.expected.wrapping_sub(1) {
+                    // The sender missed our ACK: acknowledge again, store nothing.
+                    if self.g {
+                        self.abort(
+                            io,
+                            FailReason::Protocol("repeated block in a streaming transfer".into()),
+                            true,
+                        );
+                        return;
+                    }
+                    self.retries += 1;
+                    if self.retries > self.limits.max_retries {
+                        self.abort(io, FailReason::TooManyErrors, true);
+                        return;
+                    }
+                    io.out.push(ACK);
+                    if self.ymodem && self.expected == 1 {
+                        let c = self.start_char();
+                        io.out.push(c);
+                        self.set_prompt(io, Some(c));
+                    }
+                } else {
+                    self.abort(
+                        io,
+                        FailReason::Protocol("block number out of sequence".into()),
+                        true,
+                    );
+                }
+            }
+        }
+    }
+
+    fn on_header(&mut self, io: &mut Io, data: &[u8]) {
+        let end = data.iter().position(|&b| b == 0).unwrap_or(data.len());
+        let name_raw = &data[..end];
+        if name_raw.is_empty() {
+            io.out.push(ACK);
+            self.finish_ok(io);
+            return;
+        }
+        let info: &[u8] = if end < data.len() {
+            let r = &data[end + 1..];
+            &r[..r.iter().position(|&b| b == 0).unwrap_or(r.len())]
+        } else {
+            &[]
+        };
+        let text = String::from_utf8_lossy(info);
+        let mut it = text.split_ascii_whitespace();
+        let size = it.next().and_then(|s| s.parse::<u64>().ok());
+        let mtime = it
+            .next()
+            .and_then(|s| i64::from_str_radix(s, 8).ok())
+            .filter(|&m| m > 0);
+        let ok = match sanitize_name(name_raw) {
+            Ok(name) => self.open_file(io, name, size, mtime),
+            Err(e) => {
+                if let Err(r) = self.batch.within_limits(&self.limits, size.unwrap_or(0)) {
+                    self.abort(io, r, true);
+                    return;
+                }
+                self.batch.start_file(io, "(unsafe name refused)", size, 0);
+                let f = RFile {
+                    size,
+                    written: 0,
+                    raw: 0,
+                    discard: true,
+                    reported: true,
+                };
+                self.batch
+                    .end_file(io, FileResult::Failed(FailReason::BadName(e.to_string())));
+                self.file = Some(f);
+                true
+            }
+        };
+        if !ok {
+            return;
+        }
+        self.state = RState::Data;
+        self.expected = 1;
+        io.out.push(ACK);
+        let c = self.start_char();
+        io.out.push(c);
+        self.set_prompt(io, Some(c));
+    }
+
+    fn on_eot(&mut self, io: &mut Io) {
+        self.cans = 0;
+        if self.state == RState::AwaitHeader {
+            // A late EOT (our ACK was lost, or noise): ask for the header again.
+            self.bad(io, "EOT where a header was expected");
+            if self.phase == Phase::Running && !self.g {
+                let c = self.start_char();
+                io.out.push(c);
+                self.set_prompt(io, Some(c));
+            }
+            return;
+        }
+        self.wd.touch(io.now);
+        if !self.eot_seen {
+            self.eot_seen = true;
+            io.out.push(NAK);
+            self.set_prompt(io, Some(NAK));
+            return;
+        }
+        // Second EOT: the file is complete.
+        if self.file.is_none()
+            && !self.ymodem
+            && !self.open_file(io, XMODEM_NAME.to_string(), None, None)
+        {
+            return;
+        }
+        if let Some(f) = self.file.take()
+            && !f.reported
+        {
+            match f.size {
+                Some(s) if f.written < s => {
+                    let _ = self.sink.finish(false);
+                    self.batch.end_file(
+                        io,
+                        FileResult::Failed(FailReason::Protocol(
+                            "file shorter than announced".into(),
+                        )),
+                    );
+                }
+                _ => match self.sink.finish(true) {
+                    Ok(stored_as) => self.batch.end_file(
+                        io,
+                        FileResult::Done {
+                            bytes: f.written,
+                            stored_as,
+                        },
+                    ),
+                    Err(e) => {
+                        self.file = Some(RFile {
+                            reported: false,
+                            ..f
+                        });
+                        self.abort(io, FailReason::Io(e.to_string()), true);
+                        return;
+                    }
+                },
+            }
+        }
+        self.eot_seen = false;
+        io.out.push(ACK);
+        if self.ymodem {
+            self.state = RState::AwaitHeader;
+            self.expected = 0;
+            let c = self.start_char();
+            io.out.push(c);
+            self.set_prompt(io, Some(c));
+        } else {
+            self.finish_ok(io);
+        }
+    }
+}
+
+impl Machine for Receiver {
+    fn protocol(&self) -> Protocol {
+        self.protocol
+    }
+
+    fn input(&mut self, io: &mut Io, data: &[u8]) {
+        let mut pos = 0;
+        while pos < data.len() {
+            if self.phase != Phase::Running {
+                self.rest.extend_from_slice(&data[pos..]);
+                return;
+            }
+            if self.buf.is_empty() {
+                let b = data[pos];
+                pos += 1;
+                match b {
+                    SOH | STX => {
+                        self.cans = 0;
+                        self.eot_seen = false;
+                        self.buf.push(b);
+                    }
+                    EOT => self.on_eot(io),
+                    CAN => {
+                        self.cans += 1;
+                        if self.cans >= 2 {
+                            self.abort(io, FailReason::RemoteCancelled(String::new()), false);
+                        }
+                    }
+                    _ => {
+                        // Anything between the two EOTs means the first was noise.
+                        self.cans = 0;
+                        self.eot_seen = false;
+                        self.garbage += 1;
+                        if self.garbage > GARBAGE_CAP {
+                            self.abort(
+                                io,
+                                FailReason::Protocol("flood of non-protocol bytes".into()),
+                                true,
+                            );
+                        }
+                    }
+                }
+                continue;
+            }
+            let need = frame_len(self.buf[0], self.crc);
+            let take = need.saturating_sub(self.buf.len()).min(data.len() - pos);
+            self.buf.extend_from_slice(&data[pos..pos + take]);
+            pos += take;
+            if self.buf.len() >= need {
+                let f = std::mem::take(&mut self.buf);
+                self.on_frame(io, &f);
+                if self.buf.is_empty() {
+                    self.buf = f;
+                    self.buf.clear();
+                }
+            }
+        }
+    }
+
+    fn tick(&mut self, io: &mut Io) {
+        if self.phase != Phase::Running {
+            return;
+        }
+        if !self.started {
+            self.begin(io);
+            return;
+        }
+        if self.wd.expired(io.now) {
+            self.abort(io, FailReason::Stalled, true);
+            return;
+        }
+        if self.next_retry.is_some_and(|t| io.now >= t) {
+            // A half-received frame that stopped coming is dropped.
+            self.buf.clear();
+            if let Some(p) = self.prompt {
+                self.retries += 1;
+                if self.retries > self.limits.max_retries {
+                    let r = if self.got_any {
+                        FailReason::TooManyErrors
+                    } else {
+                        FailReason::Stalled
+                    };
+                    self.abort(io, r, true);
+                    return;
+                }
+                if !self.got_any
+                    && self.kind == XmodemKind::Crc
+                    && !self.ymodem
+                    && self.crc
+                    && self.retries >= 3
+                {
+                    // Nobody answers `C`: the sender may only know the checksum.
+                    self.crc = false;
+                    self.prompt = Some(NAK);
+                    io.out.push(NAK);
+                } else {
+                    io.out.push(p);
+                }
+            }
+            self.next_retry = Some(io.now + self.limits.retry_timeout);
+        }
+    }
+
+    fn pump(&mut self, io: &mut Io) {
+        if self.phase == Phase::Running {
+            self.begin(io);
+        }
+    }
+
+    fn control(&mut self, io: &mut Io, c: Control) {
+        if self.phase != Phase::Running {
+            return;
+        }
+        match c {
+            Control::Cancel => self.cancel(io, true),
+            Control::Skip => {
+                if !self.ymodem {
+                    self.cancel(io, true);
+                    return;
+                }
+                match self.file.as_mut() {
+                    Some(f) if !f.reported => {
+                        f.discard = true;
+                        f.reported = true;
+                        let _ = self.sink.finish(false);
+                        self.batch.end_file(io, FileResult::Skipped);
+                    }
+                    Some(_) => {}
+                    None => self.skip_next = true,
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn deadline(&self) -> Option<Instant> {
+        if self.phase != Phase::Running {
+            return None;
+        }
+        if !self.started {
+            return Some(self.wd.deadline());
+        }
+        earliest(Some(self.wd.deadline()), self.next_retry)
+    }
+
+    fn phase(&self) -> Phase {
+        self.phase
+    }
+
+    fn take_rest(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.rest)
+    }
+
+    fn wants_pump(&self) -> bool {
+        self.phase == Phase::Running && !self.started
+    }
+}
+
+// ================================================================================================
+// Sender
+// ================================================================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SState {
+    /// Waiting for the receiver's `C`, `NAK` or `G`.
+    WaitStart,
+    /// Block 0 sent, waiting for its ACK.
+    HeaderSent,
+    /// Block 0 acknowledged, waiting for the receiver's prompt before the data.
+    AwaitDataStart,
+    /// Ready to send the next block (or EOT).
+    Data,
+    /// A block is out, waiting for its ACK.
+    WaitAck,
+    /// EOT sent.
+    EotSent,
+    /// YMODEM: the file is acknowledged; waiting for the prompt for the next block 0.
+    AwaitNextHeader,
+    /// The empty block 0 is out.
+    FinalHeaderSent,
+}
+
+struct SFile {
+    source: Box<dyn FileSource>,
+    ahead: Vec<u8>,
+    eof: bool,
+    /// Bytes framed so far (including the block waiting for its ACK).
+    sent: u64,
+    acked: u64,
+}
+
+impl SFile {
+    fn fill(&mut self) -> io::Result<()> {
+        while !self.eof && self.ahead.len() < 1024 {
+            let have = self.ahead.len();
+            self.ahead.resize(1024, 0);
+            let n = self.source.read(&mut self.ahead[have..])?;
+            self.ahead.truncate(have + n);
+            if n == 0 {
+                self.eof = true;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Sends one XMODEM file or a YMODEM batch.
+pub struct Sender {
+    protocol: Protocol,
+    kind: XmodemKind,
+    limits: Limits,
+    /// The pipe loses nothing (PTY, SSH, telnet in binary mode): nothing is retried blindly.
+    reliable: bool,
+    ymodem: bool,
+    g: bool,
+    crc: bool,
+    queue: VecDeque<OutFile>,
+    cur: Option<SFile>,
+    state: SState,
+    begun: bool,
+    blk: u8,
+    last: Vec<u8>,
+    pending: usize,
+    eot_naks: u32,
+    retries: u32,
+    cans: u8,
+    resend_at: Option<Instant>,
+    skip_cur: bool,
+    skip_next: bool,
+    batch: Batch,
+    wd: Watchdog,
+    phase: Phase,
+    rest: Vec<u8>,
+}
+
+impl Sender {
+    pub fn new(
+        protocol: Protocol,
+        kind: XmodemKind,
+        props: PipeProps,
+        limits: Limits,
+        files: Vec<OutFile>,
+        start: Instant,
+    ) -> Sender {
+        let reliable = props.eight_bit && !props.escape_ctl;
+        let ymodem = matches!(protocol, Protocol::Ymodem { .. });
+        let wd = Watchdog::new(start, limits.stall_timeout);
+        Sender {
+            protocol,
+            kind,
+            limits,
+            reliable,
+            ymodem,
+            g: false,
+            crc: true,
+            queue: files.into(),
+            cur: None,
+            state: SState::WaitStart,
+            begun: false,
+            blk: 0,
+            last: Vec::with_capacity(1100),
+            pending: 0,
+            eot_naks: 0,
+            retries: 0,
+            cans: 0,
+            resend_at: None,
+            skip_cur: false,
+            skip_next: false,
+            batch: Batch::new(),
+            wd,
+            phase: Phase::Running,
+            rest: Vec::new(),
+        }
+    }
+
+    fn end(&mut self, io: &mut Io, ev: TransferEvent, phase: Phase, can: bool) {
+        if self.phase != Phase::Running {
+            return;
+        }
+        if can {
+            io.out.extend_from_slice(&[CAN, CAN]);
+        }
+        io.events.push(ev);
+        self.phase = phase;
+        self.resend_at = None;
+    }
+
+    fn abort(&mut self, io: &mut Io, reason: FailReason, can: bool) {
+        if self.phase != Phase::Running {
+            return;
+        }
+        if self.cur.take().is_some() {
+            self.batch.end_file(io, FileResult::Failed(reason.clone()));
+        }
+        self.end(io, TransferEvent::Failed(reason), Phase::Aborted, can);
+    }
+
+    fn cancel(&mut self, io: &mut Io) {
+        if self.phase != Phase::Running {
+            return;
+        }
+        if self.cur.take().is_some() {
+            self.batch.end_file(
+                io,
+                FileResult::Failed(FailReason::Protocol("cancelled".into())),
+            );
+        }
+        self.end(
+            io,
+            TransferEvent::Cancelled { by_user: true },
+            Phase::Aborted,
+            true,
+        );
+    }
+
+    /// Check the job once, before the first byte. False when it ended.
+    fn ensure_begun(&mut self, io: &mut Io) -> bool {
+        if self.phase != Phase::Running {
+            return false;
+        }
+        if self.begun {
+            return true;
+        }
+        self.begun = true;
+        self.wd.touch(io.now);
+        let n = self.queue.len();
+        let bad = if n == 0 {
+            Some(FailReason::Mismatch("no files to send".into()))
+        } else if !self.ymodem && n != 1 {
+            Some(FailReason::Mismatch("XMODEM sends exactly one file".into()))
+        } else if self.queue.iter().any(|f| f.meta.is_dir) {
+            Some(FailReason::Mismatch(
+                "directories cannot be sent with this protocol".into(),
+            ))
+        } else if n as u64 > u64::from(self.limits.max_files) {
+            Some(FailReason::LimitExceeded(format!(
+                "more than {} files",
+                self.limits.max_files
+            )))
+        } else {
+            None
+        };
+        if let Some(r) = bad {
+            self.end(io, TransferEvent::Failed(r), Phase::Aborted, false);
+            return false;
+        }
+        true
+    }
+
+    /// `b` cannot be an answer to the last EOT (or closing header) of a pipe that loses nothing.
+    fn receiver_left(&self, b: u8) -> bool {
+        let waiting = match self.state {
+            SState::EotSent => self.reliable && !self.ymodem,
+            SState::FinalHeaderSent => true,
+            _ => false,
+        };
+        waiting && !matches!(b, ACK | NAK | CAN | CRC_CHAR | G_CHAR)
+    }
+
+    /// End the transfer as complete: the last EOT or the closing header got no answer.
+    fn finish_unanswered(&mut self, io: &mut Io) {
+        self.file_over(io);
+        let ev = self.batch.finished();
+        self.end(io, ev, Phase::Done, false);
+    }
+
+    fn resendable(&self) -> bool {
+        matches!(
+            self.state,
+            SState::HeaderSent | SState::WaitAck | SState::EotSent | SState::FinalHeaderSent
+        )
+    }
+
+    fn arm(&mut self, io: &Io) {
+        self.resend_at = Some(io.now + self.limits.retry_timeout);
+    }
+
+    /// Send block 0 of the next file, or the empty one that ends the batch.
+    fn send_next_header(&mut self, io: &mut Io) {
+        if self.skip_next {
+            self.skip_next = false;
+            if let Some(of) = self.queue.pop_front() {
+                self.batch.start_file(io, &of.meta.name, of.meta.size, 0);
+                self.batch.end_file(io, FileResult::Skipped);
+            }
+        }
+        self.last.clear();
+        match self.queue.pop_front() {
+            Some(of) => {
+                let m = &of.meta;
+                self.batch.start_file(io, &m.name, m.size, 0);
+                let mut h = m.name.as_bytes().to_vec();
+                h.push(0);
+                if let Some(s) = m.size {
+                    h.extend_from_slice(s.to_string().as_bytes());
+                    if let Some(t) = m.mtime.filter(|&t| t > 0) {
+                        h.extend_from_slice(format!(" {t:o}").as_bytes());
+                    }
+                }
+                let (hdr, size) = if h.len() <= 128 {
+                    (SOH, 128)
+                } else {
+                    (STX, 1024)
+                };
+                push_frame(&mut self.last, hdr, 0, &h, size, 0, self.crc);
+                self.cur = Some(SFile {
+                    source: of.source,
+                    ahead: Vec::new(),
+                    eof: false,
+                    sent: 0,
+                    acked: 0,
+                });
+                self.state = SState::HeaderSent;
+            }
+            None => {
+                push_frame(&mut self.last, SOH, 0, &[], 128, 0, self.crc);
+                self.state = SState::FinalHeaderSent;
+            }
+        }
+        io.out.extend_from_slice(&self.last);
+        self.blk = 1;
+        self.eot_naks = 0;
+        self.arm(io);
+    }
+
+    /// The receiver asked for data: XMODEM begins its one file, YMODEM sends block 0.
+    fn begin_file(&mut self, io: &mut Io) {
+        if self.ymodem {
+            self.send_next_header(io);
+        } else if let Some(of) = self.queue.pop_front() {
+            self.batch.start_file(io, &of.meta.name, of.meta.size, 0);
+            self.cur = Some(SFile {
+                source: of.source,
+                ahead: Vec::new(),
+                eof: false,
+                sent: 0,
+                acked: 0,
+            });
+            self.blk = 1;
+            self.state = SState::Data;
+        }
+    }
+
+    fn file_over(&mut self, io: &mut Io) {
+        if let Some(f) = self.cur.take() {
+            let r = if self.skip_cur {
+                FileResult::Skipped
+            } else {
+                FileResult::Done {
+                    bytes: f.sent,
+                    stored_as: None,
+                }
+            };
+            self.batch.end_file(io, r);
+        }
+        self.skip_cur = false;
+    }
+
+    fn send_eot(&mut self, io: &mut Io) {
+        io.out.push(EOT);
+        self.last.clear();
+        self.last.push(EOT);
+        self.state = SState::EotSent;
+        self.arm(io);
+    }
+
+    /// Frame the next block of data into the output. False when the transfer ended.
+    fn data_block(&mut self, io: &mut Io) -> bool {
+        let skip = self.skip_cur;
+        let (crc, one_k) = (self.crc, self.kind == XmodemKind::OneK);
+        let Some(f) = self.cur.as_mut() else {
+            self.send_eot(io);
+            return true;
+        };
+        if let Err(e) = f.fill() {
+            self.abort(io, FailReason::Io(e.to_string()), true);
+            return false;
+        }
+        if skip || f.ahead.is_empty() {
+            self.send_eot(io);
+            return true;
+        }
+        let big = one_k && crc && f.ahead.len() >= 1024;
+        let n = if big { 1024 } else { f.ahead.len().min(128) };
+        let (hdr, size) = if big { (STX, 1024) } else { (SOH, 128) };
+        let pad = if self.ymodem { 0 } else { SUB };
+        let chunk: Vec<u8> = f.ahead.drain(..n).collect();
+        f.sent += n as u64;
+        self.pending = n;
+        self.last.clear();
+        push_frame(&mut self.last, hdr, self.blk, &chunk, size, pad, crc);
+        io.out.extend_from_slice(&self.last);
+        true
+    }
+
+    fn resend(&mut self, io: &mut Io) {
+        self.retries += 1;
+        let cap = if self.state == SState::EotSent {
+            self.limits.max_retries.min(2)
+        } else {
+            self.limits.max_retries
+        };
+        if self.retries > cap {
+            self.abort(io, FailReason::TooManyErrors, true);
+            return;
+        }
+        io.out.extend_from_slice(&self.last);
+        self.arm(io);
+    }
+
+    fn on_byte(&mut self, io: &mut Io, b: u8) {
+        if b == CAN {
+            self.cans += 1;
+            if self.cans >= 2 {
+                self.abort(io, FailReason::RemoteCancelled(String::new()), false);
+            }
+            return;
+        }
+        self.cans = 0;
+        match (self.state, b) {
+            (SState::WaitStart, CRC_CHAR | NAK | G_CHAR) => {
+                match b {
+                    CRC_CHAR => self.crc = true,
+                    NAK => self.crc = false,
+                    _ if self.ymodem => {
+                        self.crc = true;
+                        self.g = true;
+                    }
+                    _ => return,
+                }
+                self.wd.touch(io.now);
+                self.retries = 0;
+                self.begin_file(io);
+            }
+            (SState::HeaderSent, ACK) => {
+                self.wd.touch(io.now);
+                self.retries = 0;
+                self.resend_at = None;
+                self.state = SState::AwaitDataStart;
+            }
+            (SState::HeaderSent | SState::WaitAck | SState::FinalHeaderSent, NAK) => {
+                if self.g {
+                    self.abort(
+                        io,
+                        FailReason::Protocol("the receiver reported an error".into()),
+                        true,
+                    );
+                } else {
+                    self.resend(io);
+                }
+            }
+            (SState::AwaitDataStart, CRC_CHAR | G_CHAR | NAK) => {
+                self.wd.touch(io.now);
+                if b == G_CHAR {
+                    self.g = true;
+                }
+                self.state = SState::Data;
+            }
+            (SState::WaitAck, ACK) => {
+                self.wd.touch(io.now);
+                self.retries = 0;
+                self.resend_at = None;
+                self.blk = self.blk.wrapping_add(1);
+                let n = self.pending as u64;
+                self.pending = 0;
+                if let Some(f) = self.cur.as_mut() {
+                    f.acked += n;
+                    let a = f.acked;
+                    self.batch.progress(io, a);
+                }
+                self.state = SState::Data;
+            }
+            (SState::Data, NAK) if self.g => {
+                self.abort(
+                    io,
+                    FailReason::Protocol("the receiver reported an error".into()),
+                    true,
+                );
+            }
+            (SState::EotSent, NAK) => {
+                // The first NAK to an EOT is the protocol's own double check.
+                self.eot_naks += 1;
+                if self.eot_naks > 1 {
+                    self.resend(io);
+                } else {
+                    io.out.extend_from_slice(&self.last);
+                    self.arm(io);
+                }
+            }
+            (SState::EotSent, ACK) => {
+                self.wd.touch(io.now);
+                self.retries = 0;
+                self.resend_at = None;
+                self.file_over(io);
+                if self.ymodem {
+                    self.state = SState::AwaitNextHeader;
+                } else {
+                    let ev = self.batch.finished();
+                    self.end(io, ev, Phase::Done, false);
+                }
+            }
+            (SState::AwaitNextHeader, CRC_CHAR | G_CHAR) => {
+                self.wd.touch(io.now);
+                self.send_next_header(io);
+            }
+            (SState::FinalHeaderSent, ACK) => {
+                let ev = self.batch.finished();
+                self.end(io, ev, Phase::Done, false);
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Machine for Sender {
+    fn protocol(&self) -> Protocol {
+        self.protocol
+    }
+
+    fn input(&mut self, io: &mut Io, data: &[u8]) {
+        if !self.ensure_begun(io) && self.phase == Phase::Running {
+            return;
+        }
+        for (i, &b) in data.iter().enumerate() {
+            if self.phase != Phase::Running {
+                self.rest.extend_from_slice(&data[i..]);
+                return;
+            }
+            if self.receiver_left(b) {
+                // Text where a one-byte answer was due: the receiver has exited without answering (lrz's
+                // `rx` and `rb` were seen to) and this is the shell's. Every block was acknowledged, so
+                // the file or batch is complete, and the text belongs to the terminal, not to us.
+                self.finish_unanswered(io);
+                self.rest.extend_from_slice(&data[i..]);
+                return;
+            }
+            self.on_byte(io, b);
+        }
+    }
+
+    fn tick(&mut self, io: &mut Io) {
+        if !self.ensure_begun(io) {
+            return;
+        }
+        // Every file is acknowledged and only the closing empty header is unanswered. A receiver is
+        // allowed to leave right after reading it (lrz's `rb` was seen to exit before its ACK reached
+        // us); resending binary to a shell prompt would only do harm: the batch is complete.
+        if self.state == SState::FinalHeaderSent && self.resend_at.is_some_and(|t| io.now >= t) {
+            self.finish_unanswered(io);
+            return;
+        }
+        // The same for the EOT of a last file (XMODEM, or the last YMODEM file) on a pipe that loses
+        // nothing: the receiver was seen to leave without answering (lrz's `rx`), and an EOT is Ctrl-D,
+        // which logs a shell out when it arrives at a prompt. Every block was acknowledged: the file is
+        // complete. Pipes that can lose bytes still retry (at most twice, see `resend`).
+        if self.state == SState::EotSent
+            && self.reliable
+            && !self.ymodem
+            && self.resend_at.is_some_and(|t| io.now >= t)
+        {
+            self.finish_unanswered(io);
+            return;
+        }
+        if self.wd.expired(io.now) {
+            self.abort(io, FailReason::Stalled, true);
+            return;
+        }
+        if self.resendable() && self.resend_at.is_some_and(|t| io.now >= t) {
+            self.resend(io);
+        }
+    }
+
+    fn pump(&mut self, io: &mut Io) {
+        if !self.ensure_begun(io) || self.state != SState::Data {
+            return;
+        }
+        if self.g {
+            let start = io.out.len();
+            while self.phase == Phase::Running
+                && self.state == SState::Data
+                && io.out.len() - start < BURST
+            {
+                let before = io.out.len();
+                if !self.data_block(io) {
+                    return;
+                }
+                if self.state == SState::Data && io.out.len() > before {
+                    // Streaming: no ACK is coming; the block is as good as acknowledged.
+                    self.blk = self.blk.wrapping_add(1);
+                    let n = self.pending as u64;
+                    self.pending = 0;
+                    if let Some(f) = self.cur.as_mut() {
+                        f.acked += n;
+                        let a = f.acked;
+                        self.batch.progress(io, a);
+                    }
+                }
+            }
+        } else if self.data_block(io) && self.state == SState::Data {
+            self.state = SState::WaitAck;
+            self.arm(io);
+        }
+    }
+
+    fn control(&mut self, io: &mut Io, c: Control) {
+        if self.phase != Phase::Running {
+            return;
+        }
+        match c {
+            Control::Cancel => self.cancel(io),
+            Control::Skip => {
+                if self.cur.is_some() {
+                    self.skip_cur = true;
+                } else if self.ymodem {
+                    self.skip_next = true;
+                } else {
+                    self.cancel(io);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn deadline(&self) -> Option<Instant> {
+        if self.phase != Phase::Running {
+            return None;
+        }
+        let r = if self.resendable() {
+            self.resend_at
+        } else {
+            None
+        };
+        earliest(Some(self.wd.deadline()), r)
+    }
+
+    fn phase(&self) -> Phase {
+        self.phase
+    }
+
+    fn take_rest(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.rest)
+    }
+
+    fn wants_pump(&self) -> bool {
+        self.phase == Phase::Running && self.state == SState::Data
+    }
+}
+
+// ================================================================================================
+// Tests
+// ================================================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::super::testkit::*;
+    use super::*;
+
+    const ALL: [Protocol; 5] = [
+        Protocol::Xmodem(XmodemKind::Checksum),
+        Protocol::Xmodem(XmodemKind::Crc),
+        Protocol::Xmodem(XmodemKind::OneK),
+        Protocol::Ymodem { g: false },
+        Protocol::Ymodem { g: true },
+    ];
+    const SIZES: [usize; 9] = [0, 1, 127, 128, 129, 1023, 1024, 1025, 100_000];
+
+    fn kind_of(p: Protocol) -> XmodemKind {
+        match p {
+            Protocol::Xmodem(k) => k,
+            _ => XmodemKind::OneK,
+        }
+    }
+
+    fn pair(p: Protocol, files: Vec<OutFile>, sink: &MemSink, limits: Limits) -> Sim {
+        let now = Instant::now();
+        let s = Sender::new(p, kind_of(p), PipeProps::CLEAN, limits.clone(), files, now);
+        let r = Receiver::new(
+            p,
+            kind_of(p),
+            PipeProps::CLEAN,
+            limits,
+            Box::new(sink.clone()),
+            now,
+        );
+        Sim::new(Box::new(s), Box::new(r), Chunking::Whole)
+    }
+
+    fn with_chunking(p: Protocol, files: Vec<OutFile>, sink: &MemSink, ch: Chunking) -> Sim {
+        let mut sim = pair(p, files, sink, Limits::default());
+        sim_set_chunking(&mut sim, ch);
+        sim
+    }
+
+    fn sim_set_chunking(sim: &mut Sim, ch: Chunking) {
+        // Rebuild with the requested chunking, keeping the machines.
+        let a = std::mem::replace(&mut sim.a.m, Box::new(Dummy));
+        let b = std::mem::replace(&mut sim.b.m, Box::new(Dummy));
+        *sim = Sim::new(a, b, ch);
+    }
+
+    #[test]
+    fn a_lost_final_ack_does_not_fail_a_complete_batch() {
+        // The receiver may leave right after the closing empty header, before its ACK reaches us.
+        let p = Protocol::Ymodem { g: false };
+        let files = || {
+            vec![
+                MemSource::file("a", data(300, 1)),
+                MemSource::file("b", data(5, 2)),
+            ]
+        };
+        let mut sim = with_chunking(p, files(), &MemSink::new(), Chunking::Whole);
+        let total = sim.run(1_000_000).b_to_a;
+        let sink = MemSink::new();
+        let mut sim = with_chunking(p, files(), &sink, Chunking::Whole).faults_b_to_a(Faults {
+            die_after: total - 1,
+            ..Faults::default()
+        });
+        let o = sim.run(1_000_000);
+        assert!(!o.stuck);
+        assert!(
+            matches!(
+                final_event(&o.a_events),
+                Some(TransferEvent::Finished { files_ok: 2, .. })
+            ),
+            "{:?}",
+            final_event(&o.a_events)
+        );
+        assert_eq!(sink.taken().len(), 2);
+        // And it ended within one retry period, not after the stall timeout.
+        assert!(
+            o.elapsed < Limits::default().stall_timeout,
+            "{:?}",
+            o.elapsed
+        );
+    }
+
+    #[test]
+    fn an_unanswered_eot_never_reaches_a_shell_twice() {
+        // EOT is Ctrl-D: sent to a shell prompt (the receiver having left) it logs the shell out.
+        let p = Protocol::Xmodem(XmodemKind::Crc);
+        let run = |props: PipeProps, die: Option<usize>| {
+            let now = Instant::now();
+            let s = Sender::new(
+                p,
+                kind_of(p),
+                props,
+                Limits::default(),
+                vec![MemSource::file("a", data(200, 1))],
+                now,
+            );
+            let r = Receiver::new(
+                p,
+                kind_of(p),
+                PipeProps::CLEAN,
+                Limits::default(),
+                Box::new(MemSink::new()),
+                now,
+            );
+            let mut sim = Sim::new(Box::new(s), Box::new(r), Chunking::Whole);
+            if let Some(d) = die {
+                sim = sim.faults_b_to_a(Faults {
+                    die_after: d,
+                    ..Faults::default()
+                });
+            }
+            sim.run(1_000_000)
+        };
+        let clean = run(PipeProps::CLEAN, None);
+        assert!(!clean.stuck);
+        // The receiver answers everything except the EOTs: its output stops after the last block's ACK.
+        let dead = clean.b_to_a - 2;
+        // A pipe that loses nothing: no EOT is repeated; every block was acknowledged, so the file counts.
+        let o = run(PipeProps::CLEAN, Some(dead));
+        assert!(
+            matches!(
+                final_event(&o.a_events),
+                Some(TransferEvent::Finished { files_ok: 1, .. })
+            ),
+            "{:?}",
+            final_event(&o.a_events)
+        );
+        assert!(
+            o.a_to_b < clean.a_to_b,
+            "one EOT only: {} vs {}",
+            o.a_to_b,
+            clean.a_to_b
+        );
+        // A pipe that can lose bytes retries, but at most twice.
+        let o = run(PipeProps::CAUTIOUS, Some(dead));
+        assert!(
+            matches!(
+                final_event(&o.a_events),
+                Some(TransferEvent::Failed(FailReason::TooManyErrors))
+            ),
+            "{:?}",
+            final_event(&o.a_events)
+        );
+        // Clean: blocks + 2 EOT; here: blocks + 3 EOT (the first and two retries) + the CAN CAN of the abort.
+        assert!(
+            o.a_to_b <= clean.a_to_b + 3,
+            "{} vs {}",
+            o.a_to_b,
+            clean.a_to_b
+        );
+    }
+
+    struct Dummy;
+    impl Machine for Dummy {
+        fn protocol(&self) -> Protocol {
+            Protocol::Zmodem
+        }
+        fn input(&mut self, _: &mut Io, _: &[u8]) {}
+        fn tick(&mut self, _: &mut Io) {}
+        fn pump(&mut self, _: &mut Io) {}
+        fn control(&mut self, _: &mut Io, _: Control) {}
+        fn deadline(&self) -> Option<Instant> {
+            None
+        }
+        fn phase(&self) -> Phase {
+            Phase::Done
+        }
+        fn take_rest(&mut self) -> Vec<u8> {
+            Vec::new()
+        }
+        fn wants_pump(&self) -> bool {
+            false
+        }
+    }
+
+    fn data(n: usize, seed: u64) -> Vec<u8> {
+        Rng::new(seed).bytes(n)
+    }
+
+    fn assert_clean_roundtrip(p: Protocol, n: usize, ch: Chunking) {
+        let orig = data(n, 42 + n as u64);
+        let sink = MemSink::new();
+        let mut sim = with_chunking(p, vec![MemSource::file("a b.bin", orig.clone())], &sink, ch);
+        let o = sim.run(60_000_000);
+        let label = format!("{p} n={n} {ch:?}");
+        assert!(!o.stuck, "{label}: stuck");
+        assert_eq!(final_count(&o.a_events), 1, "{label}");
+        assert_eq!(final_count(&o.b_events), 1, "{label}");
+        assert!(
+            matches!(
+                final_event(&o.a_events),
+                Some(TransferEvent::Finished { files_ok: 1, .. })
+            ),
+            "{label}: sender {:?}",
+            final_event(&o.a_events)
+        );
+        assert!(
+            matches!(
+                final_event(&o.b_events),
+                Some(TransferEvent::Finished { files_ok: 1, .. })
+            ),
+            "{label}: receiver {:?}",
+            final_event(&o.b_events)
+        );
+        let got = sink.taken();
+        assert_eq!(got.len(), 1, "{label}");
+        assert!(got[0].complete, "{label}");
+        if matches!(p, Protocol::Ymodem { .. }) {
+            assert_eq!(got[0].meta.name, "a b.bin");
+            assert_eq!(got[0].meta.size, Some(n as u64));
+            assert_eq!(got[0].meta.mtime, Some(1_700_000_000));
+            assert_eq!(got[0].data, orig, "{label}");
+        } else {
+            assert_eq!(got[0].meta.name, XMODEM_NAME);
+            let blocks = n.div_ceil(128) * 128;
+            assert_eq!(got[0].data.len(), blocks, "{label}");
+            assert_eq!(&got[0].data[..n], &orig[..], "{label}");
+            assert!(got[0].data[n..].iter().all(|&b| b == SUB), "{label}");
+        }
+    }
+
+    #[test]
+    fn roundtrip_all_variants_sizes_and_chunkings() {
+        for p in ALL {
+            for n in SIZES {
+                for ch in [
+                    Chunking::Whole,
+                    Chunking::Bytes,
+                    Chunking::Random {
+                        seed: 3 + n as u64,
+                        max: 300,
+                    },
+                ] {
+                    assert_clean_roundtrip(p, n, ch);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn checksum_wire_vector() {
+        // XMODEM, checksum: after the receiver's NAK the sender emits SOH 01 FE, "A" padded with
+        // 127 x 0x1A, and the byte sum mod 256: 0x41 + 127 * 0x1A = 3367 = 13 * 256 + 39 = 0x27.
+        let now = Instant::now();
+        let mut s = Sender::new(
+            Protocol::Xmodem(XmodemKind::Checksum),
+            XmodemKind::Checksum,
+            PipeProps::CLEAN,
+            Limits::default(),
+            vec![MemSource::file("x", b"A".to_vec())],
+            now,
+        );
+        let (mut out, mut ev) = (Vec::new(), Vec::new());
+        let mut io = Io {
+            out: &mut out,
+            events: &mut ev,
+            now,
+        };
+        s.input(&mut io, &[NAK]);
+        s.pump(&mut io);
+        let mut want = vec![SOH, 0x01, 0xFE, b'A'];
+        want.extend(std::iter::repeat_n(SUB, 127));
+        want.push(0x27);
+        assert_eq!(out, want);
+        // EOT after the ACK.
+        out.clear();
+        let mut io = Io {
+            out: &mut out,
+            events: &mut ev,
+            now,
+        };
+        s.input(&mut io, &[ACK]);
+        s.pump(&mut io);
+        assert_eq!(out, [EOT]);
+    }
+
+    #[test]
+    fn crc_wire_vector_and_receiver_accepts_it() {
+        // A block of 128 zero bytes has CRC-16 0x0000 (the register stays 0): SOH 01 FE 00*128 00 00.
+        let mut blk = vec![SOH, 0x01, 0xFE];
+        blk.extend(std::iter::repeat_n(0u8, 128));
+        blk.extend_from_slice(&[0, 0]);
+        let sink = MemSink::new();
+        let now = Instant::now();
+        let mut r = Receiver::new(
+            Protocol::Xmodem(XmodemKind::Crc),
+            XmodemKind::Crc,
+            PipeProps::CLEAN,
+            Limits::default(),
+            Box::new(sink.clone()),
+            now,
+        );
+        let mut h = Harness::new(now);
+        h.pump(&mut r);
+        assert_eq!(h.take_out(), [b'C']);
+        h.input(&mut r, &blk);
+        assert_eq!(h.take_out(), [ACK]);
+        h.input(&mut r, &[EOT]);
+        assert_eq!(h.take_out(), [NAK]);
+        h.input(&mut r, &[EOT, b'$', b' ']);
+        assert_eq!(h.take_out(), [ACK]);
+        assert_eq!(r.phase(), Phase::Done);
+        assert_eq!(r.take_rest(), b"$ ");
+        let got = sink.taken();
+        assert_eq!(got[0].data, vec![0u8; 128]);
+        // The sender produces the same bytes with a known CRC: "123456789" padded with SUB.
+        let mut s = Sender::new(
+            Protocol::Xmodem(XmodemKind::Crc),
+            XmodemKind::Crc,
+            PipeProps::CLEAN,
+            Limits::default(),
+            vec![MemSource::file("x", b"123456789".to_vec())],
+            now,
+        );
+        let mut h = Harness::new(now);
+        h.input(&mut s, b"C");
+        h.pump(&mut s);
+        let out = h.take_out();
+        assert_eq!(&out[..3], [SOH, 1, 0xFE]);
+        let c = crc16_xmodem(&out[3..131]);
+        assert_eq!(out[131..], c.to_be_bytes());
+        // And the check value of the CRC itself is the published one.
+        assert_eq!(crc16_xmodem(b"123456789"), 0x31C3);
+    }
+
+    /// Drive one machine by hand.
+    struct Harness {
+        out: Vec<u8>,
+        ev: Vec<TransferEvent>,
+        now: Instant,
+    }
+    impl Harness {
+        fn new(now: Instant) -> Harness {
+            Harness {
+                out: Vec::new(),
+                ev: Vec::new(),
+                now,
+            }
+        }
+        fn io(&mut self) -> Io<'_> {
+            Io {
+                out: &mut self.out,
+                events: &mut self.ev,
+                now: self.now,
+            }
+        }
+        fn input(&mut self, m: &mut dyn Machine, d: &[u8]) {
+            let mut io = self.io();
+            m.input(&mut io, d);
+        }
+        fn pump(&mut self, m: &mut dyn Machine) {
+            let mut io = self.io();
+            m.pump(&mut io);
+        }
+        fn tick(&mut self, m: &mut dyn Machine) {
+            let mut io = self.io();
+            m.tick(&mut io);
+        }
+        fn control(&mut self, m: &mut dyn Machine, c: Control) {
+            let mut io = self.io();
+            m.control(&mut io, c);
+        }
+        fn take_out(&mut self) -> Vec<u8> {
+            std::mem::take(&mut self.out)
+        }
+        fn finals(&self) -> Vec<&TransferEvent> {
+            self.ev
+                .iter()
+                .filter(|e| {
+                    matches!(
+                        e,
+                        TransferEvent::Finished { .. }
+                            | TransferEvent::Cancelled { .. }
+                            | TransferEvent::Failed(_)
+                    )
+                })
+                .collect()
+        }
+    }
+
+    fn rx(p: Protocol, limits: Limits) -> (Receiver, MemSink, Harness) {
+        let sink = MemSink::new();
+        let now = Instant::now();
+        let r = Receiver::new(
+            p,
+            kind_of(p),
+            PipeProps::CLEAN,
+            limits,
+            Box::new(sink.clone()),
+            now,
+        );
+        (r, sink, Harness::new(now))
+    }
+
+    fn block(num: u8, payload: &[u8], crc: bool, pad: u8) -> Vec<u8> {
+        let mut v = Vec::new();
+        push_frame(&mut v, SOH, num, payload, 128, pad, crc);
+        v
+    }
+
+    fn header_block(name: &[u8], info: &str) -> Vec<u8> {
+        let mut h = name.to_vec();
+        h.push(0);
+        h.extend_from_slice(info.as_bytes());
+        block(0, &h, true, 0)
+    }
+
+    #[test]
+    fn ymodem_batch_of_three() {
+        let files = vec![
+            (b"my file.txt".to_vec(), data(5, 1)),
+            ("日本語 🐈.bin".as_bytes().to_vec(), data(1500, 2)),
+            (b"empty".to_vec(), Vec::new()),
+        ];
+        for g in [false, true] {
+            for ch in [
+                Chunking::Whole,
+                Chunking::Bytes,
+                Chunking::Random { seed: 9, max: 200 },
+            ] {
+                let sink = MemSink::new();
+                let outs = files
+                    .iter()
+                    .map(|(n, d)| {
+                        let mut f = MemSource::file(&String::from_utf8_lossy(n), d.clone());
+                        f.meta.mtime = Some(1_234_567_890);
+                        f
+                    })
+                    .collect();
+                let mut sim = with_chunking(Protocol::Ymodem { g }, outs, &sink, ch);
+                let o = sim.run(10_000_000);
+                assert!(!o.stuck);
+                assert!(
+                    matches!(
+                        final_event(&o.a_events),
+                        Some(TransferEvent::Finished { files_ok: 3, .. })
+                    ),
+                    "{:?}",
+                    final_event(&o.a_events)
+                );
+                assert!(matches!(
+                    final_event(&o.b_events),
+                    Some(TransferEvent::Finished {
+                        files_ok: 3,
+                        files_failed: 0,
+                        ..
+                    })
+                ));
+                let got = sink.taken();
+                assert_eq!(got.len(), 3);
+                for (g, (n, d)) in got.iter().zip(&files) {
+                    assert_eq!(g.meta.name.as_bytes(), &n[..]);
+                    assert_eq!(&g.data, d);
+                    assert_eq!(g.meta.size, Some(d.len() as u64));
+                    assert_eq!(g.meta.mtime, Some(1_234_567_890));
+                }
+                let done: Vec<_> = o
+                    .b_events
+                    .iter()
+                    .filter(|e| matches!(e, TransferEvent::FileDone { .. }))
+                    .collect();
+                assert_eq!(done.len(), 3);
+            }
+        }
+    }
+
+    #[test]
+    fn faults_never_deliver_wrong_data() {
+        let orig = data(20_000, 5);
+        let mut completed = 0;
+        for p in [
+            Protocol::Xmodem(XmodemKind::Crc),
+            Protocol::Xmodem(XmodemKind::OneK),
+            Protocol::Xmodem(XmodemKind::Checksum),
+            Protocol::Ymodem { g: false },
+            Protocol::Ymodem { g: true },
+        ] {
+            for seed in 1..=12u64 {
+                let sink = MemSink::new();
+                // Rates per protocol: about one damaged block in five for the 128-byte kinds,
+                // fewer errors per byte for 1K blocks, and almost none for the streaming kind,
+                // which gives up at the first error by design.
+                let k = match p {
+                    Protocol::Xmodem(XmodemKind::Crc | XmodemKind::Checksum) => 10,
+                    Protocol::Ymodem { g: true } => 1,
+                    _ => 2,
+                };
+                let faults = |s| Faults {
+                    drop_ppm: 40 * k,
+                    corrupt_ppm: 80 * k,
+                    garbage_ppm: 20 * k,
+                    seed: s,
+                    ..Faults::default()
+                };
+                let mut sim = pair(
+                    p,
+                    vec![MemSource::file("f", orig.clone())],
+                    &sink,
+                    Limits::default(),
+                )
+                .faults_a_to_b(faults(seed))
+                .faults_b_to_a(faults(seed + 100));
+                let o = sim.run(5_000_000);
+                assert!(!o.stuck, "{p} seed {seed}: stuck");
+                assert!(
+                    o.elapsed < Duration::from_secs(3600),
+                    "{p} seed {seed}: {:?}",
+                    o.elapsed
+                );
+                assert_eq!(final_count(&o.b_events), 1, "{p} seed {seed}");
+                if std::env::var("XM_DEBUG").is_ok() {
+                    eprintln!(
+                        "{p} seed {seed}: sender {:?} receiver {:?} t={:?}",
+                        final_event(&o.a_events),
+                        final_event(&o.b_events),
+                        o.elapsed
+                    );
+                }
+                for f in sink.taken() {
+                    // The one-byte checksum misses about 1 in 256 damaged blocks (a dropped byte
+                    // plus a garbage byte can even cancel out): only bounded time is asserted for it.
+                    if f.complete && p != Protocol::Xmodem(XmodemKind::Checksum) {
+                        completed += 1;
+                        assert_eq!(
+                            &f.data[..orig.len().min(f.data.len())],
+                            &orig[..orig.len().min(f.data.len())],
+                            "{p} seed {seed}: wrong bytes"
+                        );
+                        if matches!(p, Protocol::Ymodem { .. }) {
+                            assert_eq!(f.data, orig, "{p} seed {seed}");
+                        } else {
+                            assert!(
+                                f.data.len() >= orig.len(),
+                                "{p} seed {seed}: short {} of {}",
+                                f.data.len(),
+                                orig.len()
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            completed > 15,
+            "faults were mild enough that many runs should complete: {completed}"
+        );
+    }
+
+    #[test]
+    fn dead_link_ends_in_bounded_time() {
+        let sink = MemSink::new();
+        let mut sim = pair(
+            Protocol::Ymodem { g: false },
+            vec![MemSource::file("f", data(50_000, 8))],
+            &sink,
+            Limits::default(),
+        )
+        .faults_b_to_a(Faults {
+            die_after: 5,
+            ..Faults::default()
+        });
+        let o = sim.run(1_000_000);
+        assert!(!o.stuck);
+        assert!(matches!(
+            final_event(&o.a_events),
+            Some(TransferEvent::Failed(_))
+        ));
+        assert!(o.elapsed <= Duration::from_secs(120));
+    }
+
+    // ---- hostile peers ----
+
+    #[test]
+    fn garbage_flood_ends_the_transfer() {
+        let (mut r, _s, mut h) = rx(Protocol::Xmodem(XmodemKind::Crc), Limits::default());
+        h.pump(&mut r);
+        h.take_out();
+        for _ in 0..50 {
+            h.input(&mut r, &[0xAA; 4096]);
+        }
+        assert_eq!(r.phase(), Phase::Aborted);
+        assert!(matches!(
+            h.finals()[0],
+            TransferEvent::Failed(FailReason::Protocol(_))
+        ));
+        assert_eq!(h.take_out(), [CAN, CAN]);
+        // The rest of the flood is handed back, not eaten.
+        assert!(!r.take_rest().is_empty());
+    }
+
+    #[test]
+    fn endless_eot_is_bounded() {
+        let (mut r, _s, mut h) = rx(Protocol::Ymodem { g: false }, Limits::default());
+        h.pump(&mut r);
+        h.take_out();
+        for _ in 0..1000 {
+            h.input(&mut r, &[EOT]);
+        }
+        assert_eq!(r.phase(), Phase::Aborted);
+        assert!(matches!(
+            h.finals()[0],
+            TransferEvent::Failed(FailReason::TooManyErrors)
+        ));
+        // XMODEM: NAK, ACK, done; the other EOTs are the terminal's.
+        let (mut r, _s, mut h) = rx(Protocol::Xmodem(XmodemKind::Crc), Limits::default());
+        h.pump(&mut r);
+        h.input(&mut r, &[EOT; 10]);
+        assert_eq!(r.phase(), Phase::Done);
+        assert_eq!(r.take_rest(), vec![EOT; 8]);
+    }
+
+    #[test]
+    fn oversize_announced_size_and_real_overflow() {
+        let (mut r, sink, mut h) = rx(Protocol::Ymodem { g: false }, Limits::default());
+        h.pump(&mut r);
+        h.take_out();
+        h.input(&mut r, &header_block(b"big", "1000000000000 0"));
+        assert!(
+            matches!(
+                h.finals()[0],
+                TransferEvent::Failed(FailReason::LimitExceeded(_))
+            ),
+            "{:?}",
+            h.finals()
+        );
+        assert_eq!(h.take_out(), [CAN, CAN]);
+        assert!(sink.taken().is_empty());
+        // XMODEM: size unknown; the cap applies to what arrives.
+        let (mut r, sink, mut h) = rx(
+            Protocol::Xmodem(XmodemKind::Crc),
+            Limits {
+                max_file_bytes: 1000,
+                ..Limits::default()
+            },
+        );
+        h.pump(&mut r);
+        let mut n = 1u8;
+        while r.phase() == Phase::Running && n < 40 {
+            h.input(&mut r, &block(n, &[7; 128], true, SUB));
+            n += 1;
+        }
+        assert!(
+            matches!(
+                h.finals()[0],
+                TransferEvent::Failed(FailReason::LimitExceeded(_))
+            ),
+            "{:?}",
+            h.finals()
+        );
+        assert!(n <= 10, "stopped after {n} blocks");
+        assert!(
+            sink.taken()
+                .iter()
+                .all(|f| !f.complete && f.data.len() <= 1000)
+        );
+        // YMODEM: announces 10 bytes, sends and sends.
+        let (mut r, _s, mut h) = rx(Protocol::Ymodem { g: false }, Limits::default());
+        h.pump(&mut r);
+        h.input(&mut r, &header_block(b"liar", "10 0"));
+        let mut n = 1u8;
+        while r.phase() == Phase::Running && n < 40 {
+            h.input(&mut r, &block(n, &[7; 128], true, 0));
+            n += 1;
+        }
+        assert!(
+            matches!(
+                h.finals()[0],
+                TransferEvent::Failed(FailReason::Protocol(_))
+            ),
+            "{:?}",
+            h.finals()
+        );
+        assert!(n < 12);
+    }
+
+    #[test]
+    fn batch_limits() {
+        let (mut r, _s, mut h) = rx(
+            Protocol::Ymodem { g: false },
+            Limits {
+                max_files: 2,
+                ..Limits::default()
+            },
+        );
+        h.pump(&mut r);
+        for i in 0..3 {
+            if r.phase() != Phase::Running {
+                break;
+            }
+            h.input(&mut r, &header_block(format!("f{i}").as_bytes(), "1 0"));
+            h.input(&mut r, &block(1, b"x", true, 0));
+            h.input(&mut r, &[EOT, EOT]);
+        }
+        assert!(
+            matches!(
+                h.finals()[0],
+                TransferEvent::Failed(FailReason::LimitExceeded(_))
+            ),
+            "{:?}",
+            h.finals()
+        );
+        let (mut r, _s, mut h) = rx(
+            Protocol::Ymodem { g: false },
+            Limits {
+                max_batch_bytes: 100,
+                ..Limits::default()
+            },
+        );
+        h.pump(&mut r);
+        h.input(&mut r, &header_block(b"f", "500 0"));
+        assert!(matches!(
+            h.finals()[0],
+            TransferEvent::Failed(FailReason::LimitExceeded(_))
+        ));
+    }
+
+    #[test]
+    fn hostile_names_are_sanitised_or_refused() {
+        let (mut r, sink, mut h) = rx(Protocol::Ymodem { g: false }, Limits::default());
+        h.pump(&mut r);
+        h.input(&mut r, &header_block(b"../../etc/passwd", "3 0"));
+        h.input(&mut r, &block(1, b"abc", true, 0));
+        h.input(&mut r, &[EOT, EOT]);
+        // A name with nothing safe in it: refused, protocol continues, data discarded.
+        h.input(&mut r, &header_block(b"..", "3 0"));
+        h.input(&mut r, &block(1, b"xyz", true, 0));
+        h.input(&mut r, &[EOT, EOT]);
+        h.input(&mut r, &header_block(b"", ""));
+        assert_eq!(r.phase(), Phase::Done);
+        let got = sink.taken();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].meta.name, "passwd");
+        assert_eq!(got[0].data, b"abc");
+        assert!(h.ev.iter().any(|e| matches!(
+            e,
+            TransferEvent::FileDone {
+                result: FileResult::Failed(FailReason::BadName(_)),
+                ..
+            }
+        )));
+        assert!(matches!(
+            h.finals()[0],
+            TransferEvent::Finished {
+                files_ok: 1,
+                files_failed: 1,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn duplicate_blocks_are_stored_once_and_jumps_abort() {
+        let (mut r, sink, mut h) = rx(Protocol::Xmodem(XmodemKind::Crc), Limits::default());
+        h.pump(&mut r);
+        h.take_out();
+        let b1 = block(1, b"one", true, SUB);
+        h.input(&mut r, &b1);
+        h.input(&mut r, &b1);
+        assert_eq!(h.take_out(), [ACK, ACK]);
+        h.input(&mut r, &block(2, b"two", true, SUB));
+        h.take_out();
+        h.input(&mut r, &[EOT, EOT]);
+        let got = sink.taken();
+        assert_eq!(got[0].data.len(), 256);
+        assert_eq!(&got[0].data[..3], b"one");
+        assert_eq!(&got[0].data[128..131], b"two");
+        // A jump.
+        let (mut r, sink, mut h) = rx(Protocol::Xmodem(XmodemKind::Crc), Limits::default());
+        h.pump(&mut r);
+        h.take_out();
+        h.input(&mut r, &block(1, b"one", true, SUB));
+        h.take_out();
+        h.input(&mut r, &block(5, b"jump", true, SUB));
+        assert!(matches!(
+            h.finals()[0],
+            TransferEvent::Failed(FailReason::Protocol(_))
+        ));
+        assert_eq!(h.take_out(), [CAN, CAN]);
+        assert!(sink.taken().iter().all(|f| !f.complete));
+    }
+
+    #[test]
+    fn bad_crc_is_nakked_and_retried_to_a_limit() {
+        let (mut r, _s, mut h) = rx(
+            Protocol::Xmodem(XmodemKind::Crc),
+            Limits {
+                max_retries: 3,
+                ..Limits::default()
+            },
+        );
+        h.pump(&mut r);
+        h.take_out();
+        let mut bad = block(1, b"x", true, SUB);
+        let l = bad.len();
+        bad[l - 1] ^= 1;
+        h.input(&mut r, &bad);
+        assert_eq!(h.take_out(), [NAK]);
+        h.input(&mut r, &block(1, b"x", true, SUB));
+        assert_eq!(h.take_out(), [ACK]);
+        for _ in 0..4 {
+            h.input(&mut r, &bad.clone());
+        }
+        assert!(matches!(
+            h.finals()[0],
+            TransferEvent::Failed(FailReason::TooManyErrors)
+        ));
+    }
+
+    #[test]
+    fn remote_can_aborts_even_split_across_chunks() {
+        for split in [false, true] {
+            let (mut r, _s, mut h) = rx(Protocol::Xmodem(XmodemKind::Crc), Limits::default());
+            h.pump(&mut r);
+            h.take_out();
+            if split {
+                h.input(&mut r, &[CAN]);
+                assert_eq!(r.phase(), Phase::Running);
+                h.input(&mut r, &[CAN, b'x']);
+            } else {
+                h.input(&mut r, &[CAN, CAN, b'x']);
+            }
+            assert_eq!(r.phase(), Phase::Aborted);
+            assert!(matches!(
+                h.finals()[0],
+                TransferEvent::Failed(FailReason::RemoteCancelled(_))
+            ));
+            assert!(h.take_out().is_empty(), "a remote cancel is not answered");
+            assert_eq!(r.take_rest(), b"x");
+        }
+        // A single CAN between frames is noise.
+        let (mut r, _s, mut h) = rx(Protocol::Xmodem(XmodemKind::Crc), Limits::default());
+        h.pump(&mut r);
+        h.input(&mut r, &[CAN, b'q', CAN]);
+        assert_eq!(r.phase(), Phase::Running);
+    }
+
+    #[test]
+    fn local_cancel_sends_exactly_two_can() {
+        let (mut r, _s, mut h) = rx(Protocol::Ymodem { g: false }, Limits::default());
+        h.pump(&mut r);
+        h.take_out();
+        h.control(&mut r, Control::Cancel);
+        assert_eq!(h.take_out(), [CAN, CAN]);
+        assert!(matches!(
+            h.finals()[0],
+            TransferEvent::Cancelled { by_user: true }
+        ));
+        h.control(&mut r, Control::Cancel);
+        h.tick(&mut r);
+        assert_eq!(h.finals().len(), 1);
+        assert!(h.take_out().is_empty());
+        // Sender.
+        let now = Instant::now();
+        let mut s = Sender::new(
+            Protocol::Xmodem(XmodemKind::Crc),
+            XmodemKind::Crc,
+            PipeProps::CLEAN,
+            Limits::default(),
+            vec![MemSource::file("a", vec![1; 500])],
+            now,
+        );
+        let mut h = Harness::new(now);
+        h.input(&mut s, b"C");
+        h.pump(&mut s);
+        h.take_out();
+        h.control(&mut s, Control::Cancel);
+        assert_eq!(h.take_out(), [CAN, CAN]);
+        assert!(matches!(
+            h.finals()[0],
+            TransferEvent::Cancelled { by_user: true }
+        ));
+        assert!(h.ev.iter().any(|e| matches!(
+            e,
+            TransferEvent::FileDone {
+                result: FileResult::Failed(_),
+                ..
+            }
+        )));
+    }
+
+    #[test]
+    fn receiver_skip_discards_the_current_file_and_continues() {
+        let (mut r, sink, mut h) = rx(Protocol::Ymodem { g: false }, Limits::default());
+        h.pump(&mut r);
+        h.input(&mut r, &header_block(b"a", "300 0"));
+        h.input(&mut r, &block(1, &[1; 128], true, 0));
+        h.control(&mut r, Control::Skip);
+        h.input(&mut r, &block(2, &[2; 128], true, 0));
+        h.input(&mut r, &block(3, &[3; 44], true, 0));
+        h.input(&mut r, &[EOT, EOT]);
+        h.input(&mut r, &header_block(b"b", "2 0"));
+        h.input(&mut r, &block(1, b"hi", true, 0));
+        h.input(&mut r, &[EOT, EOT]);
+        h.input(&mut r, &header_block(b"", ""));
+        assert_eq!(r.phase(), Phase::Done);
+        assert!(matches!(
+            h.finals()[0],
+            TransferEvent::Finished {
+                files_ok: 1,
+                files_skipped: 1,
+                ..
+            }
+        ));
+        let got = sink.taken();
+        assert!(!got[0].complete);
+        assert_eq!(got[1].data, b"hi");
+        // Skip before a file: the next one is skipped without being opened for writing.
+        let (mut r, sink, mut h) = rx(Protocol::Ymodem { g: false }, Limits::default());
+        h.pump(&mut r);
+        h.control(&mut r, Control::Skip);
+        h.input(&mut r, &header_block(b"a", "2 0"));
+        h.input(&mut r, &block(1, b"hi", true, 0));
+        h.input(&mut r, &[EOT, EOT]);
+        h.input(&mut r, &header_block(b"", ""));
+        assert!(sink.taken().is_empty());
+        assert!(matches!(
+            h.finals()[0],
+            TransferEvent::Finished {
+                files_skipped: 1,
+                ..
+            }
+        ));
+        // XMODEM cannot skip: it cancels.
+        let (mut r, _s, mut h) = rx(Protocol::Xmodem(XmodemKind::Crc), Limits::default());
+        h.pump(&mut r);
+        h.take_out();
+        h.control(&mut r, Control::Skip);
+        assert_eq!(h.take_out(), [CAN, CAN]);
+    }
+
+    #[test]
+    fn sink_skip_and_error() {
+        let sink = MemSink::new();
+        sink.skip.lock().map(|mut s| s.push("a".into())).ok();
+        let now = Instant::now();
+        let mut r = Receiver::new(
+            Protocol::Ymodem { g: false },
+            XmodemKind::OneK,
+            PipeProps::CLEAN,
+            Limits::default(),
+            Box::new(sink.clone()),
+            now,
+        );
+        let mut h = Harness::new(now);
+        h.pump(&mut r);
+        h.input(&mut r, &header_block(b"a", "2 0"));
+        h.input(&mut r, &block(1, b"hi", true, 0));
+        h.input(&mut r, &[EOT, EOT]);
+        h.input(&mut r, &header_block(b"", ""));
+        assert!(matches!(
+            h.finals()[0],
+            TransferEvent::Finished {
+                files_skipped: 1,
+                ..
+            }
+        ));
+        // A full disk fails the transfer.
+        let mut sink = MemSink::new();
+        sink.fail_after = Some(10);
+        let mut r = Receiver::new(
+            Protocol::Xmodem(XmodemKind::Crc),
+            XmodemKind::Crc,
+            PipeProps::CLEAN,
+            Limits::default(),
+            Box::new(sink),
+            now,
+        );
+        let mut h = Harness::new(now);
+        h.pump(&mut r);
+        h.input(&mut r, &block(1, &[1; 128], true, SUB));
+        assert!(matches!(
+            h.finals()[0],
+            TransferEvent::Failed(FailReason::Io(_))
+        ));
+    }
+
+    #[test]
+    fn receiver_prompt_repeats_and_falls_back_to_checksum() {
+        let (mut r, _s, mut h) = rx(Protocol::Xmodem(XmodemKind::Crc), Limits::default());
+        h.pump(&mut r);
+        assert_eq!(h.take_out(), [b'C']);
+        let mut seen = Vec::new();
+        for _ in 0..5 {
+            h.now += Duration::from_secs(5);
+            h.tick(&mut r);
+            seen.extend(h.take_out());
+        }
+        assert_eq!(&seen[..2], [b'C', b'C']);
+        assert!(seen.contains(&NAK), "falls back to checksum: {seen:?}");
+        // Silent forever: bounded.
+        let (mut r, _s, mut h) = rx(Protocol::Ymodem { g: true }, Limits::default());
+        h.pump(&mut r);
+        assert_eq!(h.take_out(), [b'G']);
+        let mut n = 0;
+        while r.phase() == Phase::Running && n < 1000 {
+            h.now += Duration::from_secs(5);
+            h.tick(&mut r);
+            n += 1;
+        }
+        assert!(
+            matches!(h.finals()[0], TransferEvent::Failed(FailReason::Stalled)),
+            "{:?}",
+            h.finals()
+        );
+    }
+
+    #[test]
+    fn receiver_is_independent_of_chunking() {
+        // Record what a real sender says to a receiver, then feed it in different cuts.
+        let orig = data(5000, 77);
+        let sink = MemSink::new();
+        let mut sim = with_chunking(
+            Protocol::Ymodem { g: false },
+            vec![
+                MemSource::file("f", orig.clone()),
+                MemSource::file("g", data(300, 78)),
+            ],
+            &sink,
+            Chunking::Whole,
+        );
+        sim.keep_log = true;
+        let o = sim.run(1_000_000);
+        assert!(!o.stuck);
+        let wire = sim.log_a_to_b.clone();
+        let mut results = Vec::new();
+        for ch in [vec![wire.len()], vec![1], vec![7], vec![1, 1029, 2, 500]] {
+            let sink = MemSink::new();
+            let (mut r, _s2, mut h) = rx(Protocol::Ymodem { g: false }, Limits::default());
+            r.sink = Box::new(sink.clone());
+            h.pump(&mut r);
+            let mut pos = 0;
+            let mut i = 0;
+            while pos < wire.len() {
+                let n = ch[i % ch.len()].min(wire.len() - pos);
+                h.input(&mut r, &wire[pos..pos + n]);
+                pos += n;
+                i += 1;
+            }
+            let evs: Vec<_> =
+                h.ev.iter()
+                    .filter(|e| !matches!(e, TransferEvent::Progress { .. }))
+                    .cloned()
+                    .collect();
+            results.push((
+                h.out.clone(),
+                evs,
+                sink.taken()
+                    .into_iter()
+                    .map(|f| (f.meta.name, f.data))
+                    .collect::<Vec<_>>(),
+            ));
+        }
+        for r in &results[1..] {
+            assert_eq!(r, &results[0]);
+        }
+        assert_eq!(results[0].2[0].1, orig);
+    }
+
+    // ---- sender corner cases ----
+
+    #[test]
+    fn sender_rejects_bad_jobs() {
+        let now = Instant::now();
+        let two = vec![MemSource::file("a", vec![1]), MemSource::file("b", vec![2])];
+        let mut s = Sender::new(
+            Protocol::Xmodem(XmodemKind::Crc),
+            XmodemKind::Crc,
+            PipeProps::CLEAN,
+            Limits::default(),
+            two,
+            now,
+        );
+        let mut h = Harness::new(now);
+        h.input(&mut s, b"C");
+        assert!(matches!(
+            h.finals()[0],
+            TransferEvent::Failed(FailReason::Mismatch(_))
+        ));
+        assert!(h.out.is_empty());
+        let mut s = Sender::new(
+            Protocol::Ymodem { g: false },
+            XmodemKind::OneK,
+            PipeProps::CLEAN,
+            Limits::default(),
+            vec![],
+            now,
+        );
+        let mut h = Harness::new(now);
+        h.pump(&mut s);
+        assert!(matches!(
+            h.finals()[0],
+            TransferEvent::Failed(FailReason::Mismatch(_))
+        ));
+        let many: Vec<_> = (0..3)
+            .map(|i| MemSource::file(&format!("f{i}"), vec![1]))
+            .collect();
+        let mut s = Sender::new(
+            Protocol::Ymodem { g: false },
+            XmodemKind::OneK,
+            PipeProps::CLEAN,
+            Limits {
+                max_files: 2,
+                ..Limits::default()
+            },
+            many,
+            now,
+        );
+        let mut h = Harness::new(now);
+        h.pump(&mut s);
+        assert!(matches!(
+            h.finals()[0],
+            TransferEvent::Failed(FailReason::LimitExceeded(_))
+        ));
+    }
+
+    #[test]
+    fn sender_remote_cancel_and_silence() {
+        let now = Instant::now();
+        let mk = || {
+            Sender::new(
+                Protocol::Ymodem { g: false },
+                XmodemKind::OneK,
+                PipeProps::CLEAN,
+                Limits::default(),
+                vec![MemSource::file("a", vec![1; 3000])],
+                now,
+            )
+        };
+        let mut s = mk();
+        let mut h = Harness::new(now);
+        h.input(&mut s, b"C");
+        h.take_out();
+        h.input(&mut s, &[CAN, CAN]);
+        assert!(matches!(
+            h.finals()[0],
+            TransferEvent::Failed(FailReason::RemoteCancelled(_))
+        ));
+        assert!(h.out.is_empty());
+        // A receiver that said C and then went silent: resends, then fails, in bounded time.
+        let mut s = mk();
+        let mut h = Harness::new(now);
+        h.input(&mut s, b"C");
+        let first = h.take_out();
+        let mut resent = 0;
+        let mut n = 0;
+        while s.phase() == Phase::Running && n < 100 {
+            h.now += Duration::from_secs(5);
+            h.tick(&mut s);
+            if h.take_out() == first {
+                resent += 1;
+            }
+            n += 1;
+        }
+        assert!(resent >= 1);
+        assert!(
+            matches!(
+                h.finals()[0],
+                TransferEvent::Failed(FailReason::Stalled | FailReason::TooManyErrors)
+            ),
+            "{:?}",
+            h.finals()
+        );
+        // A sender that gets no start at all is bounded too.
+        let mut s = mk();
+        let mut h = Harness::new(now);
+        h.pump(&mut s);
+        h.now += Duration::from_secs(31);
+        h.tick(&mut s);
+        assert!(matches!(
+            h.finals()[0],
+            TransferEvent::Failed(FailReason::Stalled)
+        ));
+    }
+
+    #[test]
+    fn sender_skip_ends_the_file_early_and_g_streams_without_acks() {
+        let now = Instant::now();
+        let mut s = Sender::new(
+            Protocol::Ymodem { g: false },
+            XmodemKind::OneK,
+            PipeProps::CLEAN,
+            Limits::default(),
+            vec![
+                MemSource::file("a", vec![1; 5000]),
+                MemSource::file("b", vec![2; 10]),
+            ],
+            now,
+        );
+        let mut h = Harness::new(now);
+        h.input(&mut s, b"C");
+        h.input(&mut s, &[ACK]);
+        h.input(&mut s, b"C");
+        h.pump(&mut s);
+        h.take_out();
+        h.control(&mut s, Control::Skip);
+        h.input(&mut s, &[ACK]);
+        h.pump(&mut s);
+        assert_eq!(h.take_out(), [EOT]);
+        h.input(&mut s, &[NAK]);
+        assert_eq!(h.take_out(), [EOT]);
+        h.input(&mut s, &[ACK, b'C']);
+        let hdr = h.take_out();
+        assert_eq!(hdr[0], SOH);
+        assert_eq!(&hdr[3..5], b"b\0");
+        assert!(h.ev.iter().any(|e| matches!(
+            e,
+            TransferEvent::FileDone {
+                result: FileResult::Skipped,
+                ..
+            }
+        )));
+        // G: one pump yields several blocks without any ACK, bounded by the burst size.
+        let mut s = Sender::new(
+            Protocol::Ymodem { g: true },
+            XmodemKind::OneK,
+            PipeProps::CLEAN,
+            Limits::default(),
+            vec![MemSource::file("a", vec![1; 300_000])],
+            now,
+        );
+        let mut h = Harness::new(now);
+        h.input(&mut s, b"G");
+        h.input(&mut s, &[ACK]);
+        h.input(&mut s, b"G");
+        h.take_out();
+        h.pump(&mut s);
+        let n = h.take_out().len();
+        assert!((BURST..BURST + 2048).contains(&n), "{n}");
+        assert!(s.wants_pump());
+        // A NAK in streaming mode is an error.
+        h.input(&mut s, &[NAK]);
+        assert!(matches!(
+            h.finals()[0],
+            TransferEvent::Failed(FailReason::Protocol(_))
+        ));
+    }
+
+    #[test]
+    fn rest_after_sender_done() {
+        let now = Instant::now();
+        let mut s = Sender::new(
+            Protocol::Xmodem(XmodemKind::Crc),
+            XmodemKind::Crc,
+            PipeProps::CLEAN,
+            Limits::default(),
+            vec![MemSource::file("a", vec![])],
+            now,
+        );
+        let mut h = Harness::new(now);
+        h.input(&mut s, b"C");
+        h.pump(&mut s);
+        assert_eq!(h.take_out(), [EOT]);
+        h.input(&mut s, &[NAK]);
+        h.input(&mut s, &[ACK, b'$']);
+        assert_eq!(s.phase(), Phase::Done);
+        assert_eq!(s.take_rest(), b"$");
+    }
+    #[test]
+    fn a_receiver_that_leaves_without_answering_hands_its_text_back() {
+        // lrz's `rx` was seen to exit without answering the last EOT; its shell's prompt follows.
+        let now = Instant::now();
+        let mk = |p: Protocol, props: PipeProps| {
+            Sender::new(
+                p,
+                XmodemKind::Crc,
+                props,
+                Limits::default(),
+                vec![MemSource::file("a", vec![])],
+                now,
+            )
+        };
+        let mut s = mk(Protocol::Xmodem(XmodemKind::Crc), PipeProps::CLEAN);
+        let mut h = Harness::new(now);
+        h.input(&mut s, b"C");
+        h.pump(&mut s);
+        assert_eq!(h.take_out(), [EOT]);
+        h.input(&mut s, b"\r\n$ ");
+        assert_eq!(s.phase(), Phase::Done);
+        assert!(
+            matches!(h.finals()[0], TransferEvent::Finished { files_ok: 1, .. }),
+            "{:?}",
+            h.finals()
+        );
+        assert_eq!(s.take_rest(), b"\r\n$ ");
+        // A pipe that may lose bytes: text is noise there; the EOT is repeated instead.
+        let mut s = mk(Protocol::Xmodem(XmodemKind::Crc), PipeProps::CAUTIOUS);
+        let mut h = Harness::new(now);
+        h.input(&mut s, b"C");
+        h.pump(&mut s);
+        h.take_out();
+        h.input(&mut s, b"$");
+        assert_eq!(s.phase(), Phase::Running);
+    }
+}
