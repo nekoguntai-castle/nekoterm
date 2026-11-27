@@ -552,6 +552,25 @@ pub(crate) fn is_ours(id: Option<(u64, u64)>, info: &Info) -> bool {
     info.kind == FileType::File && (id.is_none() || info.id.is_none() || id == info.id)
 }
 
+/// Is `info` the temporary file this ledger made at `target`? A remote file has no identity to compare
+/// (the entry, the name and the checks of the transfer stand for it); a **local** file is ours only with a
+/// recorded identity that matches, never when none was recorded (the entry was made, the file not yet
+/// opened, or the open failed: whatever is at the name then is somebody else's).
+pub(crate) fn owned(target: &Dest, id: Option<(u64, u64)>, info: &Info) -> bool {
+    match target {
+        Dest::Remote(..) => is_ours(id, info),
+        Dest::Local { .. } => {
+            info.kind == FileType::File
+                && match (id, info.id) {
+                    (Some(a), Some(b)) => a == b,
+                    (None, Some(_)) => false,
+                    // (A platform that gives no identity at all.)
+                    (_, None) => true,
+                }
+        }
+    }
+}
+
 /// What [`TempFiles::remove_all`] did.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CleanupReport {
@@ -717,16 +736,19 @@ impl TempFiles {
         let mut g = self.lock();
         let k = key_of(dst);
         g.drop_done(hk(dst));
-        // (What identifies the file is recorded again once it is created, `set_own`: until then
-        // nothing identifies it, and a clean-up that races the creation must not compare with the old file.)
-        let (id, mut publishing) = (None, None);
+        // (What identifies the file is recorded again once it is created, `set_id`. Until then the identity of
+        // the same name's earlier file stays: a local file without a recorded identity is not ours, so whatever
+        // else appears at the name while an open fails is never taken for it.)
+        let (mut id, mut publishing) = (None, None);
         match g.files.remove(&k) {
             Some(FileState::Temp {
                 temp: old,
                 publishing: p,
+                id: old_id,
                 ..
             }) if old.key_bytes() == temp.key_bytes() => {
                 publishing = p;
+                id = old_id;
             }
             Some(s @ FileState::Temp { .. }) => {
                 g.superseded.push(s);
@@ -1291,7 +1313,7 @@ async fn remove_target(target: Dest, id: Option<(u64, u64)>) -> Removal {
         Ok(None) => return Removal::Missing,
         Err(_) => return Removal::Failed,
         // Not the file we made (invariant 2): somebody else touched it.
-        Ok(Some(i)) if !is_ours(id, &i) => return Removal::NotOurs,
+        Ok(Some(i)) if !owned(&target, id, &i) => return Removal::NotOurs,
         Ok(Some(_)) => {}
     }
     match target.remove_file().await {
@@ -1388,6 +1410,11 @@ mod tests {
             dest(&dir, ".a.0123456789abcdef.nekopart"),
             dest(&dir, "a"),
             None,
+        );
+        // (A local file is the ledger's only with the identity recorded when it was made.)
+        led.set_id(
+            &dest(&dir, "a"),
+            id_of(&d.path().join(".a.0123456789abcdef.nekopart")),
         );
         led.finish(&dest(&dir, "c"), "i", b"c".to_vec(), stamp(1, None));
         led.keep(&dest(&dir, "e"), "i", Some(stamp(1, None)));
@@ -1603,7 +1630,9 @@ mod tests {
         std::fs::write(d.path().join(t1), b"old source").unwrap();
         std::fs::write(d.path().join(t2), b"new source").unwrap();
         led.begin_temp(&x, "src one", dest(&dir, t1), x.clone(), None);
+        led.set_id(&x, id_of(&d.path().join(t1)));
         led.begin_temp(&x, "src two", dest(&dir, t2), x.clone(), None);
+        led.set_id(&x, id_of(&d.path().join(t2)));
         assert_eq!(led.live_count(), 2);
         // A sweep removes the first at once.
         led.sweep_superseded(&[]).await;
@@ -1617,7 +1646,9 @@ mod tests {
         std::fs::write(d.path().join(t3), b"3").unwrap();
         std::fs::write(d.path().join(t4), b"4").unwrap();
         led.begin_temp(&x, "src three", dest(&dir, t3), x.clone(), None);
+        led.set_id(&x, id_of(&d.path().join(t3)));
         led.begin_temp(&x, "src four", dest(&dir, t4), x.clone(), None);
+        led.set_id(&x, id_of(&d.path().join(t4)));
         let r = led.remove_all(B).await;
         assert_eq!(r.removed, 3, "{r:?}");
         assert_eq!(std::fs::read_dir(d.path()).unwrap().count(), 0);
@@ -1635,9 +1666,12 @@ mod tests {
         // A blocking operation of the dropped run that is still going: it creates the temp file after a while.
         let guard = led.inflight().enter();
         let path = d.path().join(".f.0123456789abcdef.nekopart");
+        let (led2, fk) = (led.clone(), dest(&dir, "f"));
         let worker = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(400));
-            std::fs::write(path, b"late").unwrap();
+            std::fs::write(&path, b"late").unwrap();
+            // (The blocking work records the identity of what it made itself, as the engine's does.)
+            led2.set_id(&fk, id_of(&path));
             drop(guard);
         });
         let t = std::time::Instant::now();
@@ -1781,6 +1815,7 @@ mod tests {
                     0 if matches!(model[i], M::None | M::Temp) => {
                         led.begin_temp(&f, "i", dest(&dir, &tname(i)), f.clone(), None);
                         std::fs::write(d.path().join(tname(i)), b"partial").unwrap();
+                        led.set_id(&f, id_of(&d.path().join(tname(i))));
                         model[i] = M::Temp;
                     }
                     2 if model[i] == M::Temp => {

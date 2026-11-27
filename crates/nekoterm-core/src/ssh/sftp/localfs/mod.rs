@@ -600,6 +600,48 @@ mod tests {
         );
     }
 
+    /// Review 7: the name a displaced file is given is cut at a character boundary (it is shown to the user and
+    /// must be text if the name was), and stays within the limit of a name.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn the_displaced_name_of_a_long_multi_byte_name_is_still_text_and_fits() {
+        use std::os::unix::ffi::OsStrExt;
+        // 80 characters of 3 bytes: 240 bytes, so the cut falls inside a character.
+        let long: String = "\u{65e5}".repeat(80);
+        let n = unix::displaced_name(OsStr::new(&long));
+        let s = n.to_str().expect("the displaced name is not text");
+        assert!(n.as_bytes().len() <= 255, "{} bytes", n.as_bytes().len());
+        let (stem, suffix) = s.split_once(".displaced-").expect("suffix");
+        assert!(long.starts_with(stem) && !stem.is_empty(), "{stem}");
+        assert_eq!(suffix.len(), 8);
+        // And through a real publish: the user's file is there under that name.
+        let t = tempfile::tempdir().unwrap();
+        let dir = Dir::open_root(t.path()).unwrap();
+        put(t.path(), &long, b"ABC");
+        let about = dir.lstat(OsStr::new(&long)).unwrap().unwrap();
+        let tmp = ".x.0123456789abcdef.nekopart";
+        put(t.path(), tmp, b"NEW");
+        let (root, l2) = (t.path().to_path_buf(), long.clone());
+        unix::BEFORE_SWAP.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move || {
+                std::fs::remove_file(root.join(&l2)).unwrap();
+                std::fs::write(root.join(&l2), b"THE USER'S NEWER FILE").unwrap();
+            }));
+        });
+        unix::GIVE_BACK_FAILS.with(|c| c.set(true));
+        let r = dir.publish(OsStr::new(tmp), OsStr::new(&long), Some(&about));
+        unix::BEFORE_SWAP.with(|h| *h.borrow_mut() = None);
+        unix::GIVE_BACK_FAILS.with(|c| c.set(false));
+        let Publish::NotRestored(Some(kept)) = r.unwrap() else {
+            panic!("expected the displaced file to be kept under a name of its own");
+        };
+        assert!(kept.to_str().is_some(), "not text: {kept:?}");
+        assert_eq!(
+            std::fs::read(t.path().join(&kept)).unwrap(),
+            b"THE USER'S NEWER FILE"
+        );
+    }
+
     /// Replacing is allowed only for the file the answer was about (invariants 4 and 5).
     #[test]
     fn publishing_replaces_only_the_file_that_was_decided_about() {

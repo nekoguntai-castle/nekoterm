@@ -503,7 +503,7 @@ pub(super) fn is_plain_own_file(f: &File) -> bool {
 
 /// `<final name>.displaced-<8 random hex digits>`, cut so that it fits in a name. Never a name of ours
 /// (`is_partial_name` does not match it).
-fn displaced_name(to: &OsStr) -> OsString {
+pub(super) fn displaced_name(to: &OsStr) -> OsString {
     use std::hash::{BuildHasher, Hasher};
     use std::os::unix::ffi::OsStringExt;
     let mut h = std::collections::hash_map::RandomState::new().build_hasher();
@@ -513,8 +513,13 @@ fn displaced_name(to: &OsStr) -> OsString {
             .map_or(0, |d| d.as_nanos()),
     );
     let suffix = format!(".displaced-{:08x}", h.finish() as u32);
-    let keep = to.as_bytes().len().min(255 - suffix.len());
-    let mut v = to.as_bytes()[..keep].to_vec();
+    let name = to.as_bytes();
+    let mut keep = name.len().min(255 - suffix.len());
+    // (Never in the middle of a character: a name cut there is not text any more.)
+    while keep > 0 && keep < name.len() && (name[keep] & 0xC0) == 0x80 {
+        keep -= 1;
+    }
+    let mut v = name[..keep].to_vec();
     v.extend_from_slice(suffix.as_bytes());
     OsString::from_vec(v)
 }
