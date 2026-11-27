@@ -25,6 +25,8 @@
 #   9. A 5,000-entry folder lists and scrolls (screenshots, time from the PERF trace).
 #  10. The connection is killed in the middle of a 30 MB download: the partial file stays, Enter
 #      reconnects the pane (password prompt), the transfer finishes from the partial file.
+#  12. Closing the pane with a transfer running asks first; yes cancels it and no temporary file is left.
+#  13. Quitting with a transfer running asks first, cancels, and the app exits after the clean-up.
 #  11. A bookmark with a saved password (seeded vault): "Open files" in its sidebar menu opens a Files
 #      pane through the ordinary bookmark flow (unlock dialog), and an upload through it works.
 set -u
@@ -33,6 +35,7 @@ set -u
 [ "${NEKOTERM_E2E_REAL_BUS:-0}" = 1 ] || export DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 OUT=${1:-$ROOT/target/e2e-sftp-browser}
+OUT=$(realpath -m "$OUT")   # absolute: the seeding step runs from another directory
 rm -rf "$OUT"; mkdir -p "$OUT/local" "$OUT/dl" "$OUT/dl2"
 eval "$(bash "$ROOT/crates/nekoterm-core/tests/fixture/fixture.sh" start)" || { echo "fixture failed"; exit 1; }
 cat > "$OUT/ssh_config" <<CFG
@@ -211,6 +214,34 @@ check "no temporary file is left after the retry" '[ -z "$(ls -a "$OUT/dl3" | gr
 shot s28-after-reconnect-transfer
 RATE=$(grep "files-transfer-done" "$OUT/app.log" | tail -4)
 echo "info: transfers:"; echo "$RATE"
+
+# ---- 12. closing the pane with a transfer running asks first; yes cancels it and the engine removes the
+#          partial file (the app waits for that, at most 5 seconds)
+k ctrl+u 1.0
+$XI type "$OUT/local/big-up.bin"; $XI key Return; sleep 3
+k ctrl+shift+x 1.0
+shot s29-close-pane-asks
+k Tab 0.4
+k Return 4.0
+shot s29b-pane-closed
+check "close with a running transfer: no temporary file and no result file on the server" '[ -z "$(srv "ls -a /home/tester/e2e | grep -E \"big-up|nekopart\"")" ]'
+check "the app is alive after closing the pane" 'alive'
+
+# ---- 13. quitting with a transfer running asks first, cancels, waits for the clean-up and exits
+k ctrl+shift+p 0.6
+$XI type 'Open files for this host'; sleep 0.6
+$XI key Return; sleep 2.5
+$XI type "$PASSWORD"; $XI key Return; sleep 3.5
+k ctrl+u 1.0
+$XI type "$OUT/local/big-up.bin"; $XI key Return; sleep 3
+k ctrl+shift+q 1.0
+shot s29c-quit-asks
+k Tab 0.4
+k Return 0.5
+until_ok '! alive' 15
+check "quit with a running transfer: the app exited after the confirmation" '! alive'
+check "quit: no temporary file and no result file on the server" '[ -z "$(srv "ls -a /home/tester | grep -E \"big-up|nekopart\"")" ]'
+APP=""
 stop_app
 
 # ---- 11. a bookmark: "Open files" from the sidebar menu uses the ordinary bookmark flow (vault unlock,
@@ -225,14 +256,17 @@ echo "=== phase 11" >> "$OUT/app.log"
 accepted() { docker exec "$BASTION_CONTAINER" sh -c "grep -c 'Accepted password' /tmp/sshd_2201.conf.log 2>/dev/null || true" | tr -d '\r\n'; }
 A0=$(accepted)
 start_app
+sleep 4   # the sidebar fills a moment after the window opens (more slowly on a busy machine)
 shot s30-bookmarks
 click 100 86 3 0.8
 shot s31-bookmark-menu
-click "${MENU_FILES_X:-100}" "${MENU_FILES_Y:-155}" 1 3
+click "${MENU_FILES_X:-150}" "${MENU_FILES_Y:-155}" 1 3
 shot s32-unlock-for-files
 $XI type "$MASTER"; $XI key Return; sleep 4
 shot s33-files-from-bookmark
 check "a Files pane opened from the bookmark with its saved password: the server saw a new login ($A0 -> $(accepted))" '[ "$(accepted)" -gt "$A0" ]'
+# Nothing is typed unless the pane is there (the keys would go to a local shell).
+if [ "$(accepted)" -gt "$A0" ]; then
 k ctrl+u 1.0
 $XI type "$OUT/local/up.bin"; $XI key Return; sleep 1
 until_ok '[ "$(srv_sha /home/tester/up.bin)" = "$(local_sha "$OUT/local/up.bin")" ]' 25
@@ -256,6 +290,9 @@ if [ -n "$LINE" ]; then
   EL=$(echo "$LINE" | sed 's/.*elapsed_ms=\([0-9]*\).*/\1/'); T=$(echo "$LINE" | awk '{print $NF}')
   RENDERS=$(awk -v t="$T" -v e="$EL" '/PERF files-render/ && $NF >= t - e - 100 && $NF <= t + 100 {n++} END {print n+0}' "$OUT/phase11.log")
   echo "info: 300 MB download through the UI: ${EL} ms by the engine's clock = $(( 314572800 / 1000 / (EL + 1) )) MB/s; $RENDERS redraws of the pane while it ran ($(( RENDERS * 1000 / (EL + 1) )) per second)"
+fi
+else
+  echo "FAIL: no Files pane came up, so the upload and the 300 MB download were not tried"; FAIL=1
 fi
 # Close the pane with the app: nothing is running, so no question.
 check "no password in the app log (bookmark phase)" '! grep -aq "$PASSWORD" "$OUT/app.log"'
