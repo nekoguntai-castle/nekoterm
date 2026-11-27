@@ -16,10 +16,10 @@ fn user_version(path: &std::path::Path) -> u32 {
 
 #[test]
 fn migrations_are_numbered_without_gaps() {
-    assert_eq!(MIGRATIONS.len(), 5);
+    assert_eq!(MIGRATIONS.len(), 6);
     assert_eq!(MIGRATIONS[0].version, 1);
     assert_eq!(MIGRATIONS[1].version, 2);
-    assert_eq!(migrations::latest_version(), 5);
+    assert_eq!(migrations::latest_version(), 6);
     assert!(MIGRATIONS[0].apply.is_none());
 }
 
@@ -31,8 +31,8 @@ fn fresh_database_gets_the_whole_schema_and_works() {
     Connection::open(&path).unwrap();
     assert_eq!(user_version(&path), 0);
     let s = Store::open(&path).unwrap();
-    assert_eq!(s.schema_version().unwrap(), 5);
-    assert_eq!(user_version(&path), 5);
+    assert_eq!(s.schema_version().unwrap(), 6);
+    assert_eq!(user_version(&path), 6);
     // Every table works.
     let v = s
         .vault()
@@ -77,7 +77,7 @@ fn reopening_keeps_data_and_version() {
     };
     for _ in 0..3 {
         let s = Store::open(&path).unwrap();
-        assert_eq!(s.schema_version().unwrap(), 5);
+        assert_eq!(s.schema_version().unwrap(), 6);
         assert_eq!(s.get_bookmark(&id).unwrap().title, "keep");
         assert_eq!(s.settings().unwrap().font_size, 21.0);
     }
@@ -120,7 +120,7 @@ fn failed_migration_rolls_back_and_keeps_old_version() {
         .unwrap()
         .execute_batch("DROP TABLE vault_secrets;")
         .unwrap();
-    assert_eq!(Store::open(&path).unwrap().schema_version().unwrap(), 5);
+    assert_eq!(Store::open(&path).unwrap().schema_version().unwrap(), 6);
 }
 
 #[test]
@@ -138,7 +138,7 @@ fn a_database_from_a_newer_build_is_refused_untouched() {
             err,
             nekoterm_store::Error::SchemaTooNew {
                 found: 99,
-                supported: 5
+                supported: 6
             }
         ),
         "{err:?}"
@@ -168,6 +168,7 @@ fn schema_has_expected_tables_and_no_removed_ones() {
             "history_connections",
             "history_quick_connect",
             "profile_meta",
+            "quick_commands",
             "secret_bindings",
             "settings",
             "themes",
@@ -213,7 +214,7 @@ fn migration_5_makes_old_telnet_and_serial_rows_first_class() {
         c.execute("INSERT INTO vault_secrets(owner, slot, nonce, ct, updated_at) VALUES ('t', 'password', x'00', x'00', 1)", []).unwrap();
     }
     let s = Store::open(&path).unwrap();
-    assert_eq!(s.schema_version().unwrap(), 5);
+    assert_eq!(s.schema_version().unwrap(), 6);
     let sums = s.list_summaries().unwrap();
     let get = |id: &str| sums.iter().find(|b| b.id == id).unwrap().clone();
     assert_eq!(
@@ -299,4 +300,46 @@ impl nekoterm_store::secrets::SecretStore for Held {
     fn delete(&self, _: &nekoterm_store::secrets::SecretKey) -> nekoterm_store::Result<bool> {
         Ok(self.0.lock().unwrap().take().is_some())
     }
+}
+
+/// A database written by the build before quick commands (schema 5) opens, keeps everything it
+/// had, and gets an empty, working quick-commands table.
+#[test]
+fn migration_6_adds_quick_commands_to_a_version_5_database() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("v5.db");
+    {
+        let mut c = Connection::open(&path).unwrap();
+        migrations::migrate_to(&mut c, 5).unwrap();
+        assert_eq!(user_version(&path), 5);
+        let has: i64 = c
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE name = 'quick_commands'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(has, 0, "the table is new in version 6");
+        c.execute(
+            "INSERT INTO settings(key, value, updated_at) VALUES ('font_size', '19.0', 1)",
+            [],
+        )
+        .unwrap();
+    }
+    let s = Store::open(&path).unwrap();
+    assert_eq!(s.schema_version().unwrap(), 6);
+    assert_eq!(s.settings().unwrap().font_size, 19.0, "old data kept");
+    assert!(s.list_quick_commands().unwrap().is_empty());
+    let q = s
+        .create_quick_command(&nekoterm_store::QuickCommandInput {
+            name: "n".into(),
+            text: "ls".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(q.reviewed);
+    drop(s);
+    // Reopening changes nothing.
+    let s = Store::open(&path).unwrap();
+    assert_eq!(s.list_quick_commands().unwrap().len(), 1);
 }

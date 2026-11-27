@@ -137,6 +137,28 @@ CREATE TABLE secret_bindings (
         sql: "",
         apply: Some(telnet_serial_rows),
     },
+    Migration {
+        version: 6,
+        name: "quick commands",
+        sql: "
+CREATE TABLE quick_commands (
+    id          TEXT PRIMARY KEY,
+    name        TEXT NOT NULL,
+    text        TEXT NOT NULL,
+    enter       INTEGER NOT NULL DEFAULT 0,
+    description TEXT NOT NULL DEFAULT '',
+    sort_order  INTEGER NOT NULL DEFAULT 0,
+    -- Fingerprint of the text and Enter flag the user has looked at, or NULL (never reviewed). The
+    -- command counts as reviewed only while this equals the fingerprint of its CURRENT content, so
+    -- a change that forgets to touch it cannot leave a stale 'reviewed' behind.
+    reviewed_fp TEXT,
+    created_at  INTEGER NOT NULL,
+    updated_at  INTEGER NOT NULL
+);
+CREATE INDEX quick_commands_order ON quick_commands(sort_order);
+",
+        apply: None,
+    },
 ];
 
 /// Migration 5: telnet and serial bookmarks are first-class now. Rows of those kinds written
