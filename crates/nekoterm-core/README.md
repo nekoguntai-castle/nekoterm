@@ -525,6 +525,11 @@ Measured (Linux x86_64, release build, loopback; limits stated):
   | XMODEM-1K, 8 MiB | 0.1 | 0.1 | 13.9 | 5.3 |
   | YMODEM `sb -k`, 8 MiB | 0.1 | 0.1 | 14.5 | 1.1 |
 
+  Re-measured around the review fixes (ZMODEM only, 64 MiB, three runs each on a machine under heavy load, so absolute
+  numbers vary by about 10 %): before PTY down 169-184 / up 69.5, SSH down 207-217 / up 163-172 MB/s; after PTY down 187-200 /
+  up 69.3-69.9, SSH down 214-223 / up 167-171 MB/s; CPU seconds and peak RSS unchanged (0.4-0.5 s, 12 MiB). The fixes cost
+  nothing measurable on a clean pipe (the restart and bad-header changes only act after an error).
+
   Reference: `sz` talking to `rz` through a Python byte copier on two PTYs, 64 MiB: 198 MB/s. `sx -k`/`rx` 8 MiB: 6.6 MB/s; `sb` (128-byte
   blocks) to `rb` 8 MiB: 0.3 MB/s. The Python trzsz tools against each other did not finish 64 MiB in 400 s through that copier, so
   there is no trzsz reference figure. XMODEM and YMODEM acknowledge every block and are bound by the round trip (the
