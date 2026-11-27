@@ -102,16 +102,17 @@ impl InputGate {
             _ => prompt,
         };
         // The line ends: the next prompt is a new one.
-        if data
+        let ends = data
             .iter()
-            .any(|b| matches!(b, b'\r' | b'\n' | 0x03 | 0x04))
-        {
+            .any(|b| matches!(b, b'\r' | b'\n' | 0x03 | 0x04));
+        if ends {
             lock(&self.tail).clear();
         }
         if hidden {
-            Decision::Hidden {
-                first: !self.stretch.swap(true, Ordering::SeqCst),
-            }
+            // A hidden line is one stretch: the next hidden line (a second password attempt)
+            // gets its own marker even when nothing was logged in between.
+            let first = !self.stretch.swap(!ends, Ordering::SeqCst);
+            Decision::Hidden { first }
         } else {
             self.stretch.store(false, Ordering::SeqCst);
             Decision::Log
