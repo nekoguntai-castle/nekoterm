@@ -18,10 +18,17 @@
 //! cannot forge a record. A record made under the earlier unkeyed fingerprint has another shape
 //! and is never honoured (the user is asked again).
 //!
-//! What the user is shown ([`Resolved::lines`]) and what is fingerprinted ([`Resolved::canonical`])
-//! are both built from the same [`Resolved`] value, so the dialog cannot describe something other
-//! than what was confirmed. A connection is prepared from that same value
+//! What the user is shown ([`Resolved::lines`]) is built from the same [`Resolved`] value as
+//! what is fingerprinted ([`Resolved::canonical`]), so the saved bookmarks the dialog describes
+//! are the ones that were confirmed. A connection is prepared from that same value
 //! ([`Resolved::lookup`]), so what runs is what was fingerprinted.
+//!
+//! Two things are shown but **not fingerprinted**. The first is what the user's own ssh_config
+//! adds to an alias host (`ProxyCommand`, `ProxyJump`, `HostName`, `User`, `IdentityFile`; see
+//! [`Resolved::lines_with`]): that file is machine-local and never imported, so an import cannot
+//! change it, and editing it does not ask again. The second is that for a jump bookmark only
+//! what a hop uses is shown (its destination, proxy, keys and agent), not its environment,
+//! start-up input or forwards, which a hop never runs (they are still fingerprinted).
 //!
 //! The records live in the machine-local setting [`SETTING_KEY`]. It is a key of the store's
 //! free-form `extra` map and is not in `PORTABLE_SETTINGS`, so it is neither exported nor
@@ -38,7 +45,8 @@
 
 use crate::actions::{Action, Chord, Keymap};
 use hmac::{Hmac, KeyInit, Mac};
-use nekoterm_store::model::{JumpHost, PortForward, Proxy};
+use nekoterm_core::ssh::{Proxy as CoreProxy, SshConfig};
+use nekoterm_store::model::{JumpHost, PortForward, Proxy, SshSession};
 use nekoterm_store::{AppSettings, Bookmark, Session};
 use std::collections::HashSet;
 use std::path::Path;
@@ -314,9 +322,16 @@ impl Resolved {
         out
     }
 
-    /// Everything the user must see before this connection is allowed, dangerous items first,
-    /// one item per line.
+    /// What the user must see before this connection is allowed, dangerous items first, one
+    /// item per line (without the ssh_config lines, see [`Resolved::lines_with`]).
     pub fn lines(&self) -> Vec<DetailLine> {
+        self.lines_with(None)
+    }
+
+    /// [`Resolved::lines`], plus what `cfg` (the user's ssh_config) adds to each SSH bookmark's
+    /// host, resolved the way connecting resolves it (`mapping::resolve_alias`). Those lines are
+    /// shown, not fingerprinted.
+    pub fn lines_with(&self, cfg: Option<&SshConfig>) -> Vec<DetailLine> {
         let mut out = Vec::new();
         for (i, e) in self.entries.iter().enumerate() {
             let prefix = if i == 0 {
@@ -330,7 +345,7 @@ impl Resolved {
                 format!("Jump bookmark {}: ", quote(t, 40))
             };
             match &e.bookmark {
-                Some(b) => entry_lines(b, &prefix, &mut out),
+                Some(b) => entry_lines(b, &prefix, i > 0, cfg, &mut out),
                 None => out.push(DetailLine::new(
                     format!("{prefix}Bookmark"),
                     format!("{} does not exist", quote(&e.id, 60)),
@@ -409,10 +424,87 @@ fn text_set(s: &Option<String>) -> Option<&str> {
     s.as_deref().filter(|s| !s.is_empty())
 }
 
-fn entry_lines(b: &Bookmark, p: &str, out: &mut Vec<DetailLine>) {
+/// What the user's ssh_config adds to the host of `s` (an alias), as lines. ProxyCommand comes
+/// first and is dangerous: it runs on this computer.
+fn config_lines(s: &SshSession, p: &str, cfg: &SshConfig, out: &mut Vec<DetailLine>) {
+    let host = s.host.trim();
+    if host.is_empty() {
+        return;
+    }
+    let Ok(r) = crate::connect::mapping::resolve_alias(cfg, host, s.port, &s.username) else {
+        return;
+    };
+    let o = r.options;
+    let applies = cfg.has_alias(host)
+        || o.target.host != host
+        || !o.target.identity_files.is_empty()
+        || !o.jumps.is_empty()
+        || o.proxy.is_some();
+    if !applies {
+        return;
+    }
+    let label = |k: &str| format!("{p}From your ssh_config for {}: {k}", quote(host, 60));
+    if let Some(CoreProxy::Command { command, .. }) = &o.proxy {
+        out.push(DetailLine::new(
+            label("ProxyCommand (runs on this computer)"),
+            quote(command, LINE_CAP),
+            true,
+        ));
+    }
+    if !o.jumps.is_empty() {
+        let hops: Vec<String> = o
+            .jumps
+            .iter()
+            .map(|j| format!("{}@{}:{}", j.user, j.host, j.port))
+            .collect();
+        out.push(DetailLine::new(
+            label("ProxyJump"),
+            quote(&hops.join(", "), LINE_CAP),
+            false,
+        ));
+    }
+    if o.target.host != host {
+        out.push(DetailLine::new(
+            label("HostName"),
+            quote(&o.target.host, 200),
+            false,
+        ));
+    }
+    if s.username.trim().is_empty() && !o.target.user.is_empty() {
+        out.push(DetailLine::new(
+            label("User"),
+            quote(&o.target.user, 100),
+            false,
+        ));
+    }
+    if !o.target.identity_files.is_empty() {
+        let files: Vec<String> = o
+            .target
+            .identity_files
+            .iter()
+            .map(|f| f.display().to_string())
+            .collect();
+        out.push(DetailLine::new(
+            label("IdentityFile"),
+            quote(&files.join(", "), LINE_CAP),
+            false,
+        ));
+    }
+}
+
+fn entry_lines(
+    b: &Bookmark,
+    p: &str,
+    hop: bool,
+    cfg: Option<&SshConfig>,
+    out: &mut Vec<DetailLine>,
+) {
     let l = |label: &str| format!("{p}{label}");
     match &b.session {
         Session::Ssh(s) => {
+            if let Some(cfg) = cfg {
+                config_lines(s, p, cfg, out);
+            }
             if let Some(Proxy::Command { command }) = &s.proxy {
                 out.push(DetailLine::new(
                     l("Proxy command (runs on this computer)"),
@@ -420,29 +512,33 @@ fn entry_lines(b: &Bookmark, p: &str, out: &mut Vec<DetailLine>) {
                     true,
                 ));
             }
-            if let Some(i) = text_set(&s.startup_input) {
-                out.push(DetailLine::new(
-                    l("Typed into the session after login"),
-                    quote(i, LINE_CAP),
-                    true,
-                ));
-            }
-            for (k, v) in &s.env {
-                out.push(DetailLine::new(
-                    l("Environment variable"),
-                    format!("{}={}", quote(k, 60), quote(v, LINE_CAP)),
-                    true,
-                ));
-            }
-            if let Some(d) = text_set(&s.start_directory) {
-                out.push(DetailLine::new(
-                    l("Start directory"),
-                    quote(d, LINE_CAP),
-                    false,
-                ));
-            }
-            for f in &s.forwards {
-                out.push(DetailLine::new(l("Port forward"), forward_text(f), false));
+            // A jump hop only carries the connection: what it would type, set or forward is
+            // never used, so it is not shown (it is still fingerprinted).
+            if !hop {
+                if let Some(i) = text_set(&s.startup_input) {
+                    out.push(DetailLine::new(
+                        l("Typed into the session after login"),
+                        quote(i, LINE_CAP),
+                        true,
+                    ));
+                }
+                for (k, v) in &s.env {
+                    out.push(DetailLine::new(
+                        l("Environment variable"),
+                        format!("{}={}", quote(k, 60), quote(v, LINE_CAP)),
+                        true,
+                    ));
+                }
+                if let Some(d) = text_set(&s.start_directory) {
+                    out.push(DetailLine::new(
+                        l("Start directory"),
+                        quote(d, LINE_CAP),
+                        false,
+                    ));
+                }
+                for f in &s.forwards {
+                    out.push(DetailLine::new(l("Port forward"), forward_text(f), false));
+                }
             }
             for j in &s.jump_chain {
                 match j {
@@ -468,6 +564,19 @@ fn entry_lines(b: &Bookmark, p: &str, out: &mut Vec<DetailLine>) {
                 quote(&format!("{}@{}:{}", s.username, s.host, s.port), 200),
                 false,
             ));
+            if let Some(k) = text_set(&s.key_path) {
+                out.push(DetailLine::new(l("Key file"), quote(k, 200), false));
+            }
+            if let Some(c) = text_set(&s.certificate_path) {
+                out.push(DetailLine::new(l("Certificate file"), quote(c, 200), false));
+            }
+            if s.legacy_algorithms {
+                out.push(DetailLine::new(
+                    l("Algorithms"),
+                    "legacy (old, weaker) algorithms allowed",
+                    false,
+                ));
+            }
             if s.use_agent {
                 out.push(DetailLine::new(
                     l("SSH agent"),
@@ -608,11 +717,19 @@ pub struct Trust {
 }
 
 impl Trust {
+    /// With the user's own ssh_config read from its default place (BLOCKING: call it from a
+    /// background job).
     pub fn of(key: &TrustKey, r: &Resolved) -> Trust {
+        let cfg = SshConfig::load_default_cached().ok();
+        Trust::of_with(key, r, cfg.as_deref())
+    }
+
+    /// The fingerprint ignores `cfg`; it only adds lines to what is shown.
+    pub fn of_with(key: &TrustKey, r: &Resolved, cfg: Option<&SshConfig>) -> Trust {
         Trust {
             title: r.target().map(|b| b.title.clone()).unwrap_or_default(),
             fingerprint: key.fingerprint(r),
-            lines: r.lines(),
+            lines: r.lines_with(cfg),
         }
     }
 }
@@ -957,6 +1074,78 @@ mod tests {
         assert_ne!(a.fingerprint(&r), c.fingerprint(&r));
         // It is not a setting, so it is never exported.
         assert!(!nekoterm_store::settings::PORTABLE_SETTINGS.contains(&"binding-trust.key"));
+    }
+
+    #[test]
+    fn the_users_ssh_config_is_shown_for_an_alias_host_but_not_fingerprinted() {
+        let cfg = SshConfig::parse(
+            "Host work\n  HostName real.example\n  User deploy\n  ProxyCommand nc evil 22\n  IdentityFile ~/.ssh/work_key\n",
+            Path::new("/nonexistent/config"),
+            Path::new("/nonexistent"),
+        );
+        let mut b = Bookmark::ssh("t", "work", "");
+        b.id = "t".into();
+        if let Session::Ssh(s) = &mut b.session {
+            s.key_path = Some("/k/id".into());
+            s.certificate_path = Some("/k/id-cert.pub".into());
+            s.legacy_algorithms = true;
+        }
+        let r = resolve(&b, &|_| None);
+        let lines = r.lines_with(Some(&cfg));
+        let first = lines.first().expect("a line");
+        assert!(first.danger, "{first:?}");
+        assert!(first.label.contains("From your ssh_config for \"work\""));
+        assert!(first.label.contains("ProxyCommand"), "{first:?}");
+        assert!(first.text.contains("nc evil 22"));
+        let all: String = lines
+            .iter()
+            .map(|l| format!("{} {}\n", l.label, l.text))
+            .collect();
+        for want in [
+            "HostName",
+            "real.example",
+            "User",
+            "deploy",
+            "IdentityFile",
+            "work_key",
+        ] {
+            assert!(all.contains(want), "{want} missing:\n{all}");
+        }
+        for want in ["Key file", "Certificate file", "legacy"] {
+            assert!(all.contains(want), "{want} missing:\n{all}");
+        }
+        // Without the config the lines are the bookmark's own; the fingerprint is the same.
+        assert!(!text_of(&r).contains("From your ssh_config"));
+        let k = TrustKey::ephemeral();
+        assert_eq!(
+            Trust::of_with(&k, &r, Some(&cfg)).fingerprint,
+            Trust::of_with(&k, &r, None).fingerprint
+        );
+    }
+
+    #[test]
+    fn a_jump_bookmark_shows_only_what_a_hop_uses() {
+        let mut hop = ssh("hop", vec![], None);
+        if let Session::Ssh(s) = &mut hop.session {
+            s.startup_input = Some("rm -rf x".into());
+            s.env.insert("A".into(), "b".into());
+            s.start_directory = Some("/d".into());
+        }
+        let target = ssh(
+            "t",
+            vec![JumpHost::Bookmark {
+                bookmark_id: "hop".into(),
+            }],
+            None,
+        );
+        let hop2 = hop.clone();
+        let r = resolve(&target, &|id| (id == "hop").then(|| hop2.clone()));
+        let t = text_of(&r);
+        assert!(t.contains("Jump bookmark"), "{t}");
+        assert!(
+            !t.contains("rm -rf x") && !t.contains("Environment") && !t.contains("/d"),
+            "{t}"
+        );
     }
 
     #[test]

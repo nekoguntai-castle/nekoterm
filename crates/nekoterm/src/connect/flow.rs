@@ -76,7 +76,11 @@ pub fn prepare(
         Err(e) => return Prepared::Failed(crate::app::describe_store_error(&e)),
     };
     let resolved = binding_trust::resolve(&bookmark, &|id| store.get_bookmark(id).ok());
-    let trust = Box::new(Trust::of(services.trust_key(), &resolved));
+    let trust = Box::new(Trust::of_with(
+        services.trust_key(),
+        &resolved,
+        defaults.config.as_deref(),
+    ));
     if let Some(want) = expect
         && want != trust.fingerprint
     {
