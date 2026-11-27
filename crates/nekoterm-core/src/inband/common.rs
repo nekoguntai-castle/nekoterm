@@ -122,6 +122,27 @@ impl Batch {
             files_skipped: self.skipped,
             files_failed: self.failed,
             bytes: self.bytes,
+            confirmed: true,
+        }
+    }
+
+    /// The batch ended, but the receiver never acknowledged the end (XMODEM and YMODEM senders).
+    pub fn finished_unconfirmed(&self) -> TransferEvent {
+        match self.finished() {
+            TransferEvent::Finished {
+                files_ok,
+                files_skipped,
+                files_failed,
+                bytes,
+                ..
+            } => TransferEvent::Finished {
+                files_ok,
+                files_skipped,
+                files_failed,
+                bytes,
+                confirmed: false,
+            },
+            other => other,
         }
     }
 
@@ -170,6 +191,15 @@ impl Watchdog {
     pub fn deadline(&self) -> Instant {
         self.last + self.stall
     }
+}
+
+/// A remote's modification time, never later than now (the remote's claim is not trusted: a file
+/// from the future sorts first for ever and confuses build tools).
+pub(crate) fn sane_mtime(t: i64) -> i64 {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64);
+    t.min(now)
 }
 
 /// The earlier of two optional instants.

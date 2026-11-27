@@ -834,9 +834,9 @@ fn act_json(confirm: bool, binary_ok: bool) -> String {
     s
 }
 
-/// Make remote text safe and short for a message: printable characters only, 200 at most.
+/// Make remote text safe and short for a message: no control, format or bidi characters, 200 at most.
 fn tidy(s: &str) -> String {
-    s.chars().filter(|c| !c.is_control()).take(200).collect()
+    super::names::display_text(s, super::names::MAX_TEXT_CHARS)
 }
 
 /// Configuration a test server announces.
@@ -1350,7 +1350,14 @@ impl Trz {
     fn after_cfg(&mut self, io: &mut Io) {
         let directory = self.cfg.as_ref().is_some_and(|c| c.directory);
         match &mut self.path {
-            Path::Recv(_) => self.st = St::RNum,
+            Path::Recv(_) => {
+                if directory {
+                    // trzsz says so only after the accept: tell the caller, who can stop it, or
+                    // whose sink (default: refuses directories) will fail the entries.
+                    io.events.push(TransferEvent::CarriesDirectories);
+                }
+                self.st = St::RNum;
+            }
             Path::Send(s) => {
                 if s.files.len() > self.limits.max_files as usize {
                     return self.fail(
@@ -2785,7 +2792,10 @@ mod tests {
         let (out, _) = feed(m, b"\x1b7::TRZSZ:TRANSFER:S:1.1.7:1:0\r\n", now);
         assert!(out.starts_with(b"#ACT:"));
         let (_, ev) = feed(m, &line_out("CFG", &enc_str(cfg.as_bytes())), now);
-        assert!(ev.is_empty(), "{ev:?}");
+        assert!(
+            ev.iter().all(|e| *e == TransferEvent::CarriesDirectories),
+            "{ev:?}"
+        );
     }
 
     #[test]
@@ -2997,6 +3007,42 @@ mod tests {
             "{ev:?}"
         );
         assert_eq!(final_count(&ev), 1);
+    }
+
+    #[test]
+    fn remote_text_loses_bidi_and_format_characters_and_is_capped() {
+        let (mut m, _s, now) = recv_machine();
+        handshake(&mut m, now, "{}");
+        let text = format!(
+            "a\u{202e}b\u{200b}c\u{feff}d\u{2066}e\u{00ad}f{}",
+            "x".repeat(500)
+        );
+        let (_, ev) = feed(&mut m, &line_out("fail", &enc_str(text.as_bytes())), now);
+        let Some(TransferEvent::Failed(FailReason::RemoteCancelled(t))) = ev.last() else {
+            panic!("{ev:?}");
+        };
+        assert!(t.starts_with("abcdefxxx"), "{t:?}");
+        assert!(
+            !t.chars()
+                .any(|c| "\u{202e}\u{200b}\u{feff}\u{2066}\u{00ad}".contains(c))
+        );
+        assert!(t.chars().count() <= 201, "{}", t.chars().count());
+    }
+
+    #[test]
+    fn a_directory_batch_is_reported_as_soon_as_the_remote_says_so() {
+        let (mut m, _s, now) = recv_machine();
+        let (out, _) = feed(&mut m, b"\x1b7::TRZSZ:TRANSFER:S:1.1.7:1:0\r\n", now);
+        assert!(out.starts_with(b"#ACT:"));
+        let (_, ev) = feed(
+            &mut m,
+            &line_out("CFG", &enc_str(br#"{"directory":true}"#)),
+            now,
+        );
+        assert_eq!(ev, vec![TransferEvent::CarriesDirectories]);
+        // A plain file batch says nothing of the kind.
+        let (mut m, _s, now) = recv_machine();
+        handshake(&mut m, now, "{}");
     }
 
     #[test]

@@ -505,8 +505,10 @@ impl Task {
             f(m.as_mut(), &mut io);
         }
         let phase = m.phase();
-        if phase == Phase::Aborted {
-            // Whatever was still waiting to be written is protocol data nobody wants any more.
+        if phase == Phase::Aborted || m.take_purge() {
+            // Whatever was still waiting to be written is protocol data nobody wants any more
+            // (the transfer ended, or the sender restarted from an earlier position). What this
+            // call produced is queued after the bump and goes out.
             self.epoch.fetch_add(1, Ordering::AcqRel);
         }
         self.queue(out);

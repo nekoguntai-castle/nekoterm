@@ -971,14 +971,15 @@ fn zrpos_beyond_the_file_and_endless_zrpos_fail() {
         },
         &z,
     );
-    for _ in 0..50 {
+    // The same position over and over, each time well after the restart could have arrived.
+    for i in 0..50u32 {
         let mut z = Vec::new();
         write_hex_header(&mut z, ZRPOS, 0u32.to_le_bytes());
         s.input(
             &mut Io {
                 out: &mut out,
                 events: &mut ev,
-                now: t0,
+                now: t0 + Duration::from_secs(u64::from(i)),
             },
             &z,
         );
@@ -1000,6 +1001,44 @@ fn big_files_are_refused_not_wrapped() {
         e,
         TransferEvent::FileDone {
             result: FileResult::Failed(FailReason::LimitExceeded(_)),
+            ..
+        }
+    )));
+}
+
+#[test]
+fn a_refused_name_reaches_the_event_without_control_or_bidi_characters() {
+    let t0 = Instant::now();
+    let mut r = Receiver::new(
+        PipeProps::CLEAN,
+        Limits::default(),
+        Box::new(MemSink::new()),
+        t0,
+    );
+    // Too long, so it is refused; it starts with a right-to-left override and has a bell and a
+    // zero-width space inside.
+    let mut name = "\u{202e}evil\x07\u{200b}".as_bytes().to_vec();
+    name.extend(std::iter::repeat_n(b'a', 300));
+    let (_, ev) = feed_receiver(&mut r, &zfile(&name, 10), t0);
+    let shown = ev
+        .iter()
+        .find_map(|e| match e {
+            TransferEvent::FileStarted { name, .. } => Some(name.clone()),
+            _ => None,
+        })
+        .expect("the refused file is reported");
+    assert!(shown.starts_with("evilaaa"), "{shown:?}");
+    assert!(
+        !shown
+            .chars()
+            .any(|c| c.is_control() || "\u{202e}\u{200b}".contains(c)),
+        "{shown:?}"
+    );
+    assert!(shown.chars().count() <= 41, "{}", shown.chars().count());
+    assert!(ev.iter().any(|e| matches!(
+        e,
+        TransferEvent::FileDone {
+            result: FileResult::Failed(FailReason::BadName(_)),
             ..
         }
     )));
@@ -1122,4 +1161,91 @@ fn a_new_zdata_header_follows_every_zcrcw() {
         }
     }
     assert!(checked >= 3, "{checked}");
+}
+
+/// A sender that is past the first request: ZRINIT, ZRPOS(0), a few bursts.
+fn running_sender(t0: Instant) -> Sender {
+    let mut s = Sender::new(
+        PipeProps::CLEAN,
+        Limits::default(),
+        vec![MemSource::file("w", vec![1; 400_000])],
+        t0,
+    );
+    let (mut out, mut ev) = (Vec::new(), Vec::new());
+    let mut z = Vec::new();
+    write_hex_header(&mut z, ZRINIT, [0, 0, 0, CANFDX | CANOVIO | CANFC32]);
+    write_hex_header(&mut z, ZRPOS, 0u32.to_le_bytes());
+    s.input(
+        &mut Io {
+            out: &mut out,
+            events: &mut ev,
+            now: t0,
+        },
+        &z,
+    );
+    for _ in 0..3 {
+        out.clear();
+        s.pump(&mut Io {
+            out: &mut out,
+            events: &mut ev,
+            now: t0,
+        });
+    }
+    s
+}
+
+fn zrpos(s: &mut Sender, pos: u32, now: Instant) {
+    let (mut out, mut ev) = (Vec::new(), Vec::new());
+    let mut z = Vec::new();
+    write_hex_header(&mut z, ZRPOS, pos.to_le_bytes());
+    s.input(
+        &mut Io {
+            out: &mut out,
+            events: &mut ev,
+            now,
+        },
+        &z,
+    );
+}
+
+fn burst(s: &mut Sender, now: Instant) -> Vec<u8> {
+    let (mut out, mut ev) = (Vec::new(), Vec::new());
+    s.pump(&mut Io {
+        out: &mut out,
+        events: &mut ev,
+        now,
+    });
+    out
+}
+
+#[test]
+fn a_duplicate_zrpos_for_the_restart_in_flight_is_ignored_and_does_not_halve_again() {
+    let t0 = Instant::now();
+    let t1 = t0 + Duration::from_secs(1);
+    // One error, then the burst after the restart.
+    let mut a = running_sender(t0);
+    zrpos(&mut a, 1000, t1);
+    assert!(
+        a.take_purge(),
+        "a restart asks the driver to drop what is queued"
+    );
+    let once = burst(&mut a, t1);
+    // The same error reported three times while the restart is on its way.
+    let mut b = running_sender(t0);
+    zrpos(&mut b, 1000, t1);
+    assert!(b.take_purge());
+    for k in 1..=3 {
+        zrpos(&mut b, 1000, t1 + Duration::from_millis(50 * k));
+        assert!(!b.take_purge(), "a duplicate must not restart again");
+    }
+    let thrice = burst(&mut b, t1 + Duration::from_millis(200));
+    assert!(!once.is_empty());
+    assert_eq!(
+        once, thrice,
+        "duplicates changed what is sent (halved again or restarted)"
+    );
+    // After the restart had time to arrive, the same position is a new error again.
+    zrpos(&mut b, 1000, t1 + Duration::from_secs(2));
+    assert!(b.take_purge());
+    assert!(burst(&mut b, t1 + Duration::from_secs(2)).len() < once.len());
 }
