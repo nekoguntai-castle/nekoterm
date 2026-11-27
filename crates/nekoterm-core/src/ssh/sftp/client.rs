@@ -1077,6 +1077,25 @@ impl SftpClient {
         }
     }
 
+    /// `posix-rename` and nothing else: no look at the target, no `realpath`. For the engine, which has
+    /// looked at the target itself a moment ago and whose source is its own temporary name (never the
+    /// target); [`SftpClient::rename`] is the entry point for everybody else.
+    pub(crate) async fn posix_rename_direct(
+        &self,
+        from: &RemotePath,
+        to: &RemotePath,
+    ) -> Result<(), SftpError> {
+        if !self.sh().ext.posix_rename {
+            return Err(SftpError::ReplaceUnavailable { path: to.display() });
+        }
+        let r = self
+            .extended("posix-rename", b"posix-rename@openssh.com", |w| {
+                w.string(from.as_bytes()).string(to.as_bytes());
+            })
+            .await?;
+        Self::want_ok("posix-rename", Some(from), r)
+    }
+
     /// A plain `SSH_FXP_RENAME` with no look at the target first (the probe asks the server what it does).
     pub(crate) async fn rename_plain(
         &self,

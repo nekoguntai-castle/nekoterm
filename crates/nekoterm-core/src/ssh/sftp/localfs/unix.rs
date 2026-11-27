@@ -5,7 +5,7 @@
 //! we hold.
 
 use super::{Kind, Meta, Publish};
-use std::ffi::{CStr, CString, OsStr};
+use std::ffi::{CStr, CString, OsStr, OsString};
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -54,6 +54,8 @@ thread_local! {
     pub(super) static BEFORE_SWAP: std::cell::RefCell<Option<Box<dyn Fn()>>> = const { std::cell::RefCell::new(None) };
     /// Runs right after the exchange succeeded, before what was displaced is looked at.
     pub(super) static AFTER_EXCHANGE: std::cell::RefCell<Option<Box<dyn Fn()>>> = const { std::cell::RefCell::new(None) };
+    /// Makes the exchange that gives a displaced file back fail (the renames that follow still work).
+    pub(super) static GIVE_BACK_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 impl DirInner {
@@ -281,9 +283,25 @@ impl DirInner {
                 }
                 // Somebody else's file: put it back. If that fails it stays at the temporary name, which
                 // is not ours any more: said to the caller, never deleted.
-                return Ok(match self.exchange(&a, &b) {
+                #[cfg(test)]
+                let back = if GIVE_BACK_FAILS.with(std::cell::Cell::get) {
+                    Err(io::Error::from_raw_os_error(libc::EIO))
+                } else {
+                    self.exchange(&a, &b)
+                };
+                #[cfg(not(test))]
+                let back = self.exchange(&a, &b);
+                return Ok(match back {
                     Ok(()) => Publish::Exists(displaced),
-                    Err(_) => Publish::NotRestored,
+                    Err(_) => {
+                        // Not left at a name that looks like ours (a later start would delete it): given a
+                        // name that says what it is. If even that fails it stays, and the caller says so.
+                        let kept = displaced_name(to);
+                        let moved = component(&kept)
+                            .and_then(|k| self.rename_noreplace(&a, &k))
+                            .unwrap_or(false);
+                        Publish::NotRestored(moved.then_some(kept))
+                    }
                 });
             }
             Err(e) if e.raw_os_error() == Some(libc::ENOENT) => {
@@ -481,4 +499,22 @@ pub(super) fn is_plain_own_file(f: &File) -> bool {
         Ok(m) => m.is_file() && m.nlink() == 1 && m.uid() == unsafe { libc::geteuid() },
         Err(_) => false,
     }
+}
+
+/// `<final name>.displaced-<8 random hex digits>`, cut so that it fits in a name. Never a name of ours
+/// (`is_partial_name` does not match it).
+fn displaced_name(to: &OsStr) -> OsString {
+    use std::hash::{BuildHasher, Hasher};
+    use std::os::unix::ffi::OsStringExt;
+    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+    h.write_u128(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos()),
+    );
+    let suffix = format!(".displaced-{:08x}", h.finish() as u32);
+    let keep = to.as_bytes().len().min(255 - suffix.len());
+    let mut v = to.as_bytes()[..keep].to_vec();
+    v.extend_from_slice(suffix.as_bytes());
+    OsString::from_vec(v)
 }

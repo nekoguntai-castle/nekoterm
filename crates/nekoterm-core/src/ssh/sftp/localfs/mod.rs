@@ -58,15 +58,17 @@ impl Meta {
 }
 
 /// What publishing a finished temporary file under its final name did.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Publish {
     Done,
     /// Something is at the final name that the caller did not expect (or was not allowed to
     /// replace); nothing was changed. `None`: it vanished meanwhile.
     Exists(Option<Meta>),
     /// Our file is at the final name, but the file it displaced (somebody else's) could not be given
-    /// back and sits at the temporary name. That name is not ours and must never be deleted.
-    NotRestored,
+    /// back. It was renamed (no-replace) to the name inside: a name that is not one of our temporary
+    /// names and says what it is. `None`: even that failed and the file sits at our temporary name,
+    /// which is not ours and must never be deleted.
+    NotRestored(Option<std::ffi::OsString>),
 }
 
 /// Blocking file system work of one transfer that is still running on the blocking pool. A
@@ -534,12 +536,52 @@ mod tests {
         unix::BEFORE_SWAP.with(|h| *h.borrow_mut() = None);
         unix::AFTER_EXCHANGE.with(|h| *h.borrow_mut() = None);
         std::fs::set_permissions(t.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-        assert!(matches!(r.unwrap(), Publish::NotRestored));
+        assert!(matches!(r.unwrap(), Publish::NotRestored(None)));
         assert_eq!(std::fs::read(t.path().join("final")).unwrap(), b"NEW");
         assert_eq!(
             std::fs::read(t.path().join("tmp")).unwrap(),
             b"THE USER'S NEWER FILE",
             "the other file must be where the failed exchange left it, untouched"
+        );
+    }
+
+    /// Review 6: when the displaced file cannot be given back it is moved (no-replace) to
+    /// `<final>.displaced-<hex>`, a name that is not one of our temporary names, so no later start of ours
+    /// removes it and `find_orphans` does not offer it for deletion. Our temporary name is free again.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn a_displaced_file_that_cannot_be_given_back_is_kept_under_a_name_that_says_so() {
+        let t = tempfile::tempdir().unwrap();
+        let dir = Dir::open_root(t.path()).unwrap();
+        put(t.path(), "final", b"ABC");
+        let about = dir.lstat(OsStr::new("final")).unwrap().unwrap();
+        let tmp = ".final.0123456789abcdef.nekopart";
+        put(t.path(), tmp, b"NEW");
+        let root = t.path().to_path_buf();
+        unix::BEFORE_SWAP.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move || {
+                std::fs::remove_file(root.join("final")).unwrap();
+                std::fs::write(root.join("final"), b"THE USER'S NEWER FILE").unwrap();
+            }));
+        });
+        unix::GIVE_BACK_FAILS.with(|c| c.set(true));
+        let r = dir.publish(OsStr::new(tmp), OsStr::new("final"), Some(&about));
+        unix::BEFORE_SWAP.with(|h| *h.borrow_mut() = None);
+        unix::GIVE_BACK_FAILS.with(|c| c.set(false));
+        let Publish::NotRestored(Some(kept)) = r.unwrap() else {
+            panic!("expected the displaced file to be kept under a name of its own");
+        };
+        let kept_s = kept.to_string_lossy().into_owned();
+        assert!(kept_s.starts_with("final.displaced-"), "{kept_s}");
+        assert!(!crate::ssh::sftp::is_partial_name(kept_s.as_bytes()));
+        assert_eq!(std::fs::read(t.path().join("final")).unwrap(), b"NEW");
+        assert_eq!(
+            std::fs::read(t.path().join(&kept_s)).unwrap(),
+            b"THE USER'S NEWER FILE"
+        );
+        assert!(
+            !t.path().join(tmp).exists(),
+            "our temporary name is free again"
         );
     }
 

@@ -400,6 +400,11 @@ pub(crate) enum FileState {
         decided: Option<Decision>,
         id: Option<(u64, u64)>,
         publishing: Option<Stamp>,
+        /// The contiguous end of what was acknowledged as written to the temporary file: every byte
+        /// below it was written and confirmed, whatever the size of the file says (pipelined writes
+        /// leave holes above it after a failed write or a lost connection). A resume starts at the
+        /// smaller of this and the file's size, and only because the ledger has this record.
+        acked: u64,
     },
     /// Not stored: what a clean-up found out about a `Temp` entry whose file had been published
     /// (it is entered as finished by [`TempFiles::adopt`]).
@@ -604,6 +609,8 @@ struct Inner {
     /// Probe files (the rename probe, the case probe) that exist or may exist on a server: removed when the
     /// probe ends, and by the next probe or the clean-up when a lost connection ended it half way.
     probes: Vec<Dest>,
+    /// See [`TempFiles::displaced_files`].
+    displaced: Vec<(Untrusted, Untrusted)>,
 }
 
 /// What one transfer remembers across attempts (see the module notes). Cheap to clone; clones
@@ -736,8 +743,45 @@ impl TempFiles {
                 decided,
                 id,
                 publishing,
+                acked: 0,
             },
         );
+    }
+
+    /// The contiguous acknowledged end of the temporary file of `dst` (see `FileState::Temp::acked`).
+    pub(crate) fn set_acked(&self, dst: &Dest, end: u64) {
+        if let Some(FileState::Temp { acked, .. }) = self.lock().files.get_mut(&key_of(dst)) {
+            *acked = end;
+        }
+    }
+
+    /// Does the ledger (an entry, or a superseded one) record `name` as a temporary file of ours? The
+    /// inner value is the identity recorded for it, when there is one.
+    pub(crate) fn owns_temp(&self, name: &Dest) -> Option<Option<(u64, u64)>> {
+        let g = self.lock();
+        let k = name.key_bytes();
+        g.files
+            .values()
+            .chain(g.superseded.iter())
+            .find_map(|s| match s {
+                FileState::Temp { temp, id, .. } if temp.key_bytes() == k => Some(*id),
+                _ => None,
+            })
+    }
+
+    /// A user's file that a failed exchange displaced was kept under `kept` (or, when even that failed, is
+    /// still at `kept`, our temporary name).
+    pub(crate) fn note_displaced(&self, final_name: Untrusted, kept: Untrusted) {
+        let mut g = self.lock();
+        if g.displaced.len() < MAX_LIST {
+            g.displaced.push((final_name, kept));
+        }
+    }
+
+    /// The user's files that were displaced by a publish and could not be put back: `(the name that
+    /// was being published, where the displaced file is now)`. A UI must tell the user.
+    pub fn displaced_files(&self) -> Vec<(Untrusted, Untrusted)> {
+        self.lock().displaced.clone()
     }
 
     /// Record what identifies the temporary file just created. No effect in any other state.
@@ -880,6 +924,7 @@ impl TempFiles {
     /// again by every attempt, so it is not summed.
     pub(crate) fn absorb_report(&self, a: &TreeReport, walk_skipped: u64) -> TreeReport {
         let mut g = self.lock();
+        let g = &mut *g;
         let c = &mut g.carry;
         c.files_completed += a.files_completed;
         c.bytes += a.bytes;
@@ -919,7 +964,18 @@ impl TempFiles {
             failures: c.failures.clone(),
             failures_total: c.failures_total,
             renamed: c.renamed.clone(),
-            warnings: c.warnings.clone(),
+            warnings: {
+                let mut w = c.warnings.clone();
+                for (name, kept) in &g.displaced {
+                    w.push(Untrusted::line(
+                        &format!(
+                            "a file of yours at {name} was displaced and could not be put back: it is at {kept}"
+                        ),
+                        300,
+                    ));
+                }
+                w
+            },
         }
     }
 
@@ -1670,6 +1726,25 @@ mod tests {
         led.clear_failure("bad");
         let r3 = led.absorb_report(&TreeReport::default(), 0);
         assert_eq!((r3.failures_total, r3.failures.len()), (0, 0));
+    }
+
+    /// Review 6: the user's file that a failed give-back displaced is reported (and kept for a UI to ask for).
+    #[test]
+    fn a_displaced_file_is_reported_in_the_outcome() {
+        let led = TempFiles::new();
+        led.note_displaced(
+            Untrusted::line("/d/final", 100),
+            Untrusted::line("/d/final.displaced-0badcafe", 100),
+        );
+        let r = led.absorb_report(&TreeReport::default(), 0);
+        assert!(
+            r.warnings
+                .iter()
+                .any(|w| w.as_str().contains("/d/final.displaced-0badcafe")),
+            "{:?}",
+            r.warnings
+        );
+        assert_eq!(led.displaced_files().len(), 1);
     }
 
     /// Randomised: a ledger and real files, driven by a long random sequence of begin / finish /
