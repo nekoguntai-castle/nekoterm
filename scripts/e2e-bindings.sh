@@ -12,7 +12,7 @@
 #      shortcuts were not applied; Settings > Keybindings shows them with a Remove button, and the
 #      bookmark's title with its id.
 #   3. Ctrl+Alt+J asks before its first run, naming the chord, the bookmark and what it runs; Esc
-#      cancels (nothing runs); Enter runs it. The next press runs it without asking.
+#      cancels (nothing runs); Tab to the button then Enter runs it. The next press runs it without asking.
 #   4. A refused chord does nothing (Ctrl+D reaches the shell).
 #   5. The confirmation is stored machine-locally (never in an export).
 #   6. A shortcut for an SSH bookmark that carries a ProxyCommand and typed input (with a line
@@ -33,6 +33,9 @@ rm -rf "$OUT"; mkdir -p "$OUT"
 DATA="$OUT/data"
 export NEKOTERM_DATA_DIR="$DATA" NEKOTERM_SSH_CONFIG="$OUT/none" NEKOTERM_KNOWN_HOSTS="$OUT/known_hosts" SHELL=/bin/bash
 unset SSH_AUTH_SOCK
+# The throwaway profile must never reach the real OS keychain (the secret-service probe can also block a
+# connect for as long as that service does). No session bus: the app falls back to its own vault.
+export DBUS_SESSION_BUS_ADDRESS=unix:path="$OUT/no-session-bus"
 export VK_ICD_FILENAMES=${VK_ICD_FILENAMES:-/usr/share/vulkan/icd.d/lvp_icd.json}
 N=$((90 + RANDOM % 500)); while [ -e "/tmp/.X11-unix/X$N" ]; do N=$((N + 1)); done
 export DISPLAY=:$N
@@ -75,7 +78,7 @@ doc = {
         "id": "bm-proxy", "title": "Proxy And Input", "group_id": None,
         "session": {"type": "ssh", "host": "127.0.0.1", "port": 1, "username": "e2e",
                     "proxy": {"kind": "command", "command": "touch '%s'; exit 1" % sys.argv[3]},
-                    "startup_input": "echo one\necho two", "env": {"LD_PRELOAD": "/tmp/e2e.so"}},
+                    "startup_input": "echo one", "env": {"LD_PRELOAD": "/tmp/e2e.so"}},
     }, {
         "id": "bm-hop", "title": "Plain Hop", "group_id": None,
         "session": {"type": "ssh", "host": "127.0.0.1", "port": 1, "username": "hop"},
@@ -136,7 +139,7 @@ key Escape 1.0
 shot 07-after-cancel
 check "cancelling ran nothing" '[ ! -e "$MARK" ]'
 key ctrl+alt+j 1.5
-key Return 3.0
+key Tab 0.4; key Return 3.0
 shot 08-confirmed-and-run
 check "confirming ran the bookmark" '[ -e "$MARK" ]'
 check "the confirmation is stored on this machine" '[ "$(dbq "SELECT count(*) FROM settings WHERE key = '"'"'ui.confirmed_bindings'"'"' AND value LIKE '"'"'%ctrl-alt-j open_bookmark:id=bm-e2e%'"'"'")" = 1 ]'
@@ -158,6 +161,17 @@ check "after a restart the confirmed shortcut still runs without asking" '[ -e "
 stop_app
 
 # --- 6. the dialog shows a ProxyCommand and typed input; Enter right after the chord runs nothing
+# (A line break in typed input is refused by an import, so it is put in behind the store's back,
+# as a hand edit of the database would.)
+python3 - "$DATA/nekoterm.db" <<'PY'
+import json, sqlite3, sys
+c = sqlite3.connect(sys.argv[1])
+(raw,) = c.execute("SELECT data FROM bookmarks WHERE id = 'bm-proxy'").fetchone()
+d = json.loads(raw)
+d["session"]["startup_input"] = "echo one\necho two"
+c.execute("UPDATE bookmarks SET data = ? WHERE id = 'bm-proxy'", (json.dumps(d),))
+c.commit()
+PY
 rm -f "$PMARK"
 start_app
 $XI key ctrl+alt+k; sleep 0.05; $XI key Return; sleep 0.05; $XI key Return; sleep 0.05; $XI key space

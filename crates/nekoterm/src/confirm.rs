@@ -92,6 +92,12 @@ impl ConfirmDialog {
         }
     }
 
+    /// A button "click" made by a key (Enter or Space released on a focused button) within the
+    /// grace period of a dangerous dialog: the key was typed before the dialog existed.
+    fn keyboard_click_too_early(&self, e: &gpui::ClickEvent) -> bool {
+        self.spec.danger && e.is_keyboard() && in_grace(self.opened, std::time::Instant::now())
+    }
+
     /// Runs before the buttons see a key (capture phase): a dangerous dialog ignores keys typed
     /// right after it appeared. Esc still cancels.
     fn on_key_capture(&mut self, ev: &KeyDownEvent, _w: &mut Window, cx: &mut Context<Self>) {
@@ -154,7 +160,12 @@ impl Render for ConfirmDialog {
                     ButtonKind::Secondary,
                     true,
                     &p,
-                    cx.listener(|_t, _e, _w, cx| cx.emit(AppRequest::CloseDialog)),
+                    cx.listener(|this, e: &gpui::ClickEvent, _w, cx| {
+                        // The key-up of a key typed before the dialog appeared must not click.
+                        if !this.keyboard_click_too_early(e) {
+                            cx.emit(AppRequest::CloseDialog)
+                        }
+                    }),
                 )
                 .track_focus(&self.cancel_focus),
             )
@@ -169,7 +180,11 @@ impl Render for ConfirmDialog {
                     },
                     true,
                     &p,
-                    cx.listener(|this, _e, window, cx| this.confirm(window, cx)),
+                    cx.listener(|this, e: &gpui::ClickEvent, window, cx| {
+                        if !this.keyboard_click_too_early(e) {
+                            this.confirm(window, cx)
+                        }
+                    }),
                 )
                 .track_focus(&self.confirm_focus),
             )
