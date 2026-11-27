@@ -716,6 +716,9 @@ impl SettingsDialog {
     /// The fingerprint a confirmation of this binding is bound to; `None` while the bookmark's
     /// info has not loaded (or the bookmark does not exist).
     fn fingerprint_of(&self, a: &Action) -> Option<String> {
+        if let Some(word) = a.fixed_fingerprint() {
+            return Some(word.to_string());
+        }
         a.bookmark_id()
             .and_then(|id| self.bookmarks.as_ref()?.get(id)?.as_ref())
             .map(|i| i.fingerprint.clone())

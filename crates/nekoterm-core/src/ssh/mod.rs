@@ -26,6 +26,7 @@ mod names;
 mod options;
 mod prompter;
 pub mod runtime;
+pub mod sftp;
 mod shell;
 mod transport;
 mod util;

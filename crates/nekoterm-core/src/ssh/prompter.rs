@@ -94,7 +94,7 @@ pub const MAX_INSTRUCTION_LINES: usize = 12;
 pub const MAX_LINE_CHARS: usize = 200;
 pub const MAX_PROMPTS: usize = 8;
 
-fn is_hidden_char(c: char) -> bool {
+pub(crate) fn is_hidden_char(c: char) -> bool {
     // Bidi embedding/override/isolate, zero-width and joiner characters, BOM, line and
     // paragraph separators, interlinear annotation and tag characters.
     matches!(c,

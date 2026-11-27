@@ -10,14 +10,14 @@ use super::handler::{ClientHandler, Deadline, HandlerError, LossSignal};
 use super::known_hosts;
 use super::names;
 use super::options::{ConnectOptions, Endpoint, ForwardSpec};
-use super::prompter::{Hop, Progress, Prompter, Untrusted};
+use super::prompter::{Hop, Progress, Prompter};
 use super::shell::{self, ShellEvent, ShellOptions, ShellSession};
 use super::transport::{self, BoxStream};
 use super::util::expand_tilde;
 use super::x11::{X11Event, X11Forwarder, X11Status};
 use russh::client::{self, Handle};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{mpsc, watch};
 
@@ -31,6 +31,10 @@ pub struct SshConnection {
     forwards: Arc<ForwardRegistry>,
     x11: Option<Arc<X11Forwarder>>,
     defaults: ShellOptions,
+    /// `host:port` of the server (the host key was verified under this name).
+    peer: String,
+    /// The SHA-256 fingerprint of the host key the server presented and we accepted.
+    host_key: Option<String>,
 }
 
 fn default_known_hosts_path() -> PathBuf {
@@ -157,6 +161,7 @@ impl SshConnection {
                 None => (ep.host.clone(), ep.port),
             };
             let known = known_hosts::known_algorithms(&known_path, &key_host, key_port);
+            let seen_key = Arc::new(Mutex::new(None));
             let handler = ClientHandler {
                 prompter: prompter.clone(),
                 hop: hop.clone(),
@@ -173,34 +178,32 @@ impl SshConnection {
                 x11: if is_last { x11.clone() } else { None },
                 banner_bytes: 0,
                 banners: 0,
+                seen_key: seen_key.clone(),
             };
             prompter.progress(Progress::Handshake {
                 host: ep.host.clone(),
             });
-            let handshake = deadline
+            let shaken = deadline
                 .run(
                     "SSH handshake",
                     client::connect_stream(client_config(opts, &known), transport, handler),
                 )
                 .await
                 .map_err(wrap)?;
-            let mut handle = match handshake {
+            let mut handle = match shaken {
                 Ok(h) => h,
                 Err(e) => {
-                    let e: SshError = HandlerError::into(e);
-                    // The stderr reader runs as its own task: let it finish (briefly) so the
-                    // tail holds what the command wrote before it died.
-                    let tail = match &proxy_stderr {
-                        Some(t) => Some(t.read(Duration::from_millis(250)).await),
+                    let e: SshError = (e as HandlerError).into();
+                    // The proxy's last words may still be in flight (see `ProxyDiag::explain`).
+                    let note = match &proxy_stderr {
+                        Some(d) => d.explain().await,
                         None => None,
-                    }
-                    .map(|g| Untrusted::line(g.trim(), 400).as_str().to_string())
-                    .filter(|t| !t.is_empty());
-                    return Err(wrap(match (e, tail) {
+                    };
+                    return Err(wrap(match (e, note) {
                         (
                             SshError::ConnectionLost(m) | SshError::Protocol(m) | SshError::Io(m),
                             Some(t),
-                        ) => SshError::Proxy(format!("{m}; ProxyCommand said: {t}")),
+                        ) => SshError::Proxy(format!("{m}; {t}")),
                         (e, _) => e,
                     }));
                 }
@@ -224,6 +227,11 @@ impl SshConnection {
                     _hops: handles,
                     loss: loss_rx,
                     forwards,
+                    peer: format!("{}:{}", ep.host, ep.port),
+                    host_key: seen_key
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .clone(),
                     x11,
                     defaults: ShellOptions {
                         pty: true,
@@ -262,6 +270,18 @@ impl SshConnection {
             handles.push(handle);
         }
         Err(SshError::Config("empty connection chain".into()))
+    }
+
+    /// `host:port` this connection was made to.
+    pub fn peer(&self) -> &str {
+        &self.peer
+    }
+
+    /// The fingerprint (`SHA256:...`) of the host key the server presented, which was accepted
+    /// (known, or confirmed by the user). Part of the identity of an SFTP session, so a
+    /// partial file is only continued against the same server key.
+    pub fn host_key_fingerprint(&self) -> Option<&str> {
+        self.host_key.as_deref()
     }
 
     /// Defaults for [`SshConnection::open_shell`] taken from the connect options.

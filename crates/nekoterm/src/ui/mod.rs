@@ -3,6 +3,7 @@
 //! The kit is an API surface with its own unit tests: some widgets (radio, list navigation,
 //! menu clamping, ...) are offered to screens that do not need them yet.
 #![allow(dead_code)]
+pub mod broadcast;
 pub mod display;
 pub mod focus;
 pub mod list;
