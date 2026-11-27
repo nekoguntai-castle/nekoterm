@@ -131,6 +131,12 @@ fn telnet(rest: &str) -> Result<StreamPlan, String> {
             .filter(|p| *p > 0)
             .ok_or_else(|| "The port must be 1 to 65535.".to_string())?,
     };
+    telnet_plan(host, port)
+}
+
+/// A telnet plan for a host and port that are already separated (a checked link): the host is
+/// dialled as it is given.
+pub fn telnet_plan(host: String, port: u16) -> Result<StreamPlan, String> {
     let s = TelnetSession {
         host,
         port,

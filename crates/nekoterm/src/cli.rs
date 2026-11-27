@@ -1,0 +1,304 @@
+//! The command line of the launcher forms: `nekoterm [URL]`, `--bookmark`, `--connect`,
+//! `--help`, `--version`, and `--` to end options. A pure parser: it opens nothing and prints
+//! nothing; `main` acts on the result.
+//!
+//! Nothing here can carry a password, a key passphrase, a command to run on the remote host or a
+//! ProxyCommand: the only values are a link, a bookmark name and a `user@host[:port]`, all held
+//! to the strict forms of [`crate::deep_link`]. Error messages are one line and never repeat the
+//! argument they refuse (it may hold a password someone typed by mistake).
+//!
+//! The older forms (`nekoterm ssh ...`, `telnet`, `serial`, `--selftest`) are handled by `main`
+//! before this parser is used.
+
+use crate::deep_link::{self, Open};
+use std::fmt;
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Cli {
+    Help,
+    Version,
+    /// Start (or hand over to the running instance) with at most one thing to open.
+    Run(Option<Open>),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum CliError {
+    /// An option NekoTerm does not have. `Some` holds it only when it is a plain `--name`.
+    UnknownOption(Option<String>),
+    MissingValue(&'static str),
+    /// More than one of a link, `--bookmark` and `--connect`, or two links.
+    OnlyOne,
+    /// A refused value; the text says why, never what.
+    Refused(String),
+}
+
+impl fmt::Display for CliError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            CliError::UnknownOption(Some(o)) => write!(f, "unknown option {o} (see --help)"),
+            CliError::UnknownOption(None) => write!(f, "unknown option (see --help)"),
+            CliError::MissingValue(o) => write!(f, "{o} needs a value"),
+            CliError::OnlyOne => write!(
+                f,
+                "give one thing to open: a link, --bookmark or --connect (see --help)"
+            ),
+            CliError::Refused(why) => write!(f, "{why}"),
+        }
+    }
+}
+
+pub const HELP: &str = "\
+usage: nekoterm [URL]
+       nekoterm --bookmark <name-or-id>
+       nekoterm --connect <user@host[:port]>
+       nekoterm ssh [-p port] [-l user] [-i identity-file] <[user@]host[:port] | config-alias>
+       nekoterm telnet <host[:port]>
+       nekoterm serial <port> [baud]
+       nekoterm --selftest <output-dir>
+
+  URL                  ssh://[user@]host[:port] or telnet://host[:port]. A link comes from outside
+                       NekoTerm, so the window asks before it connects (default: Cancel).
+  --bookmark <name>    open a saved bookmark (its exact title, or its id)
+  --connect <target>   connect over SSH to user@host[:port]
+  --                   end of options
+  -h, --help           show this help and exit
+  -V, --version        show the version and exit
+
+Passwords, key passphrases, commands to run and proxy commands cannot be given on the command
+line or in a link; NekoTerm asks for them itself. If NekoTerm is already running for this
+profile, the request is handed to that window.
+";
+
+pub fn version_text() -> String {
+    format!("nekoterm {}", env!("CARGO_PKG_VERSION"))
+}
+
+fn plain_option_name(a: &str) -> Option<String> {
+    let ok = a.len() <= 24
+        && a.starts_with("--")
+        && a.len() > 2
+        && a[2..].bytes().all(|b| b.is_ascii_lowercase() || b == b'-');
+    ok.then(|| a.to_string())
+}
+
+fn refuse(e: impl fmt::Display) -> CliError {
+    CliError::Refused(e.to_string())
+}
+
+/// Parse the arguments after the program name.
+pub fn parse<I, S>(args: I) -> Result<Cli, CliError>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut it = args.into_iter();
+    let mut open: Option<Open> = None;
+    let set = |o: Open, open: &mut Option<Open>| -> Result<(), CliError> {
+        if open.is_some() {
+            return Err(CliError::OnlyOne);
+        }
+        *open = Some(o);
+        Ok(())
+    };
+    let mut options_ended = false;
+    while let Some(a) = it.next() {
+        let a = a.as_ref();
+        if options_ended || !a.starts_with('-') || a == "-" {
+            set(Open::Url(checked_url(a)?), &mut open)?;
+            continue;
+        }
+        // `--name=value` is the same as `--name value`.
+        let (name, inline) = match a.split_once('=') {
+            Some((n, v)) if n.starts_with("--") => (n, Some(v.to_string())),
+            _ => (a, None),
+        };
+        match name {
+            "--" if inline.is_none() => options_ended = true,
+            "-h" | "--help" if inline.is_none() => return Ok(Cli::Help),
+            "-V" | "--version" if inline.is_none() => return Ok(Cli::Version),
+            "--bookmark" => {
+                let v = match inline {
+                    Some(v) => v,
+                    None => it
+                        .next()
+                        .map(|s| s.as_ref().to_string())
+                        .ok_or(CliError::MissingValue("--bookmark"))?,
+                };
+                deep_link::check_bookmark_name(&v).map_err(refuse)?;
+                set(Open::Bookmark(v), &mut open)?;
+            }
+            "--connect" => {
+                let v = match inline {
+                    Some(v) => v,
+                    None => it
+                        .next()
+                        .map(|s| s.as_ref().to_string())
+                        .ok_or(CliError::MissingValue("--connect"))?,
+                };
+                deep_link::parse_connect(&v).map_err(|e| refuse(format!("--connect: {e}")))?;
+                set(Open::Connect(v), &mut open)?;
+            }
+            _ => {
+                // An option that was not understood might be a password typed into the wrong
+                // place (`--password=...`): it is never echoed unless it is a plain `--name`.
+                return Err(CliError::UnknownOption(plain_option_name(name)));
+            }
+        }
+    }
+    Ok(Cli::Run(open))
+}
+
+fn checked_url(a: &str) -> Result<String, CliError> {
+    deep_link::parse_url(a).map_err(|e| refuse(format!("not opened: {e}")))?;
+    Ok(a.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn p(args: &[&str]) -> Result<Cli, CliError> {
+        parse(args.iter().copied())
+    }
+    fn refused(args: &[&str]) -> CliError {
+        match p(args) {
+            Ok(c) => panic!("{args:?} should be refused, got {c:?}"),
+            Err(e) => e,
+        }
+    }
+
+    #[test]
+    fn accepted_forms() {
+        assert_eq!(p(&[]), Ok(Cli::Run(None)));
+        assert_eq!(p(&["--help"]), Ok(Cli::Help));
+        assert_eq!(p(&["-h"]), Ok(Cli::Help));
+        assert_eq!(p(&["--version"]), Ok(Cli::Version));
+        assert_eq!(p(&["-V"]), Ok(Cli::Version));
+        assert_eq!(
+            p(&["ssh://u@h:22"]),
+            Ok(Cli::Run(Some(Open::Url("ssh://u@h:22".into()))))
+        );
+        assert_eq!(
+            p(&["telnet://h"]),
+            Ok(Cli::Run(Some(Open::Url("telnet://h".into()))))
+        );
+        assert_eq!(
+            p(&["--bookmark", "My server"]),
+            Ok(Cli::Run(Some(Open::Bookmark("My server".into()))))
+        );
+        assert_eq!(
+            p(&["--bookmark=abc"]),
+            Ok(Cli::Run(Some(Open::Bookmark("abc".into()))))
+        );
+        assert_eq!(
+            p(&["--connect", "u@h:2200"]),
+            Ok(Cli::Run(Some(Open::Connect("u@h:2200".into()))))
+        );
+        assert_eq!(
+            p(&["--connect=h"]),
+            Ok(Cli::Run(Some(Open::Connect("h".into()))))
+        );
+        // `--` ends options: what follows is a link even if it looked like an option.
+        assert_eq!(
+            p(&["--", "ssh://h"]),
+            Ok(Cli::Run(Some(Open::Url("ssh://h".into()))))
+        );
+        // Help after the options still wins when it comes before `--`.
+        assert_eq!(p(&["--help", "--bogus"]), Ok(Cli::Help));
+    }
+
+    #[test]
+    fn refused_forms() {
+        assert_eq!(
+            refused(&["--bogus"]),
+            CliError::UnknownOption(Some("--bogus".into()))
+        );
+        assert_eq!(refused(&["-x"]), CliError::UnknownOption(None));
+        assert_eq!(
+            refused(&["--bookmark"]),
+            CliError::MissingValue("--bookmark")
+        );
+        assert_eq!(refused(&["--connect"]), CliError::MissingValue("--connect"));
+        assert_eq!(
+            refused(&["--bookmark", "a", "--connect", "h"]),
+            CliError::OnlyOne
+        );
+        assert_eq!(refused(&["ssh://a", "ssh://b"]), CliError::OnlyOne);
+        assert_eq!(refused(&["--connect", "h", "ssh://a"]), CliError::OnlyOne);
+        // After `--` an option-looking word is not an option, and is not a link either.
+        assert!(matches!(refused(&["--", "--help"]), CliError::Refused(_)));
+        assert!(matches!(refused(&["-"]), CliError::Refused(_)));
+        for bad in [
+            "http://h",
+            "ssh://u:pw@h",
+            "ssh://h/;rm -rf",
+            "ssh://h/x",
+            "ssh://-oProxyCommand=x",
+            "ssh://h?x=1",
+            "host",
+        ] {
+            assert!(matches!(refused(&[bad]), CliError::Refused(_)), "{bad}");
+        }
+        for bad in [
+            "u:pw@h",
+            "-oProxyCommand=x",
+            "-u@h",
+            "u@-h",
+            "u@h/x",
+            "ssh://h",
+            "",
+        ] {
+            assert!(
+                matches!(refused(&["--connect", bad]), CliError::Refused(_)),
+                "{bad:?}"
+            );
+        }
+        for bad in ["", "  ", "a\nb"] {
+            assert!(
+                matches!(refused(&["--bookmark", bad]), CliError::Refused(_)),
+                "{bad:?}"
+            );
+        }
+        assert!(matches!(
+            refused(&["--bookmark", &"x".repeat(1000)]),
+            CliError::Refused(_)
+        ));
+    }
+
+    #[test]
+    fn nothing_can_carry_a_secret_or_a_command() {
+        for opt in [
+            "--password",
+            "--password=hunter2",
+            "--passphrase=hunter2",
+            "--command=ls",
+            "--exec=ls",
+            "--proxy-command=nc",
+            "--ProxyCommand=nc",
+            "--identity=hunter2",
+            "-e",
+            "-o",
+        ] {
+            let e = refused(&[opt]);
+            assert!(matches!(e, CliError::UnknownOption(_)), "{opt}: {e:?}");
+            assert!(!e.to_string().contains("hunter2"), "{e}");
+        }
+        // The value of an option that exists is checked too.
+        let e = refused(&["--connect", "user:hunter2@host"]);
+        assert!(!e.to_string().contains("hunter2"), "{e}");
+        let e = refused(&["ssh://user:hunter2@host"]);
+        assert!(!e.to_string().contains("hunter2"), "{e}");
+        assert!(
+            e.to_string()
+                .contains("passwords in links are not accepted")
+        );
+    }
+
+    #[test]
+    fn help_and_version_text() {
+        assert!(
+            HELP.contains("--bookmark") && HELP.contains("--connect") && HELP.contains("--version")
+        );
+        assert!(version_text().starts_with("nekoterm "));
+    }
+}
