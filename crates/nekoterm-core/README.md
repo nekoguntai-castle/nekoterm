@@ -249,7 +249,7 @@ superset"). Anything russh 0.65.4 does not implement (blowfish, arcfour, `sntrup
 
 ### X11 forwarding
 
-Engine only (`src/ssh/x11/`); there is no screen for it yet, so the app forces `forward_x11 = false` whatever ssh_config says (see "Before the app switches it on" below). Set `ConnectOptions::forward_x11` (ssh_config `ForwardX11`) and every
+Engine in `src/ssh/x11/`; the app's use of it is described under "What the app does with it" below. Set `ConnectOptions::forward_x11` (ssh_config `ForwardX11`) and every
 shell or command session of the connection sends `x11-req` before its shell, as `ssh -X` does.
 
 ```rust
@@ -343,13 +343,16 @@ connection that made it and every user of it are gone), or open channels without
 without the fake cookie (closed before the X server is touched). Text from the server (the originator address of an X11 channel) is not
 used or shown. Windows that were open when the session ended keep working until their programs close them (`EndedWindowsOpen`).
 
-**Before the app switches it on.** The app forces `forward_x11 = false` for every bookmark and quick connect (`force_x11_off` in
-`crates/nekoterm/src/connect/mapping.rs`, also applied in `ssh_view::resolve`), because ssh_config's `Host * / ForwardX11 yes` is common and
-nothing in the app shows it. Remove that call only together with a screen that shows: a per-tab indicator that says whether forwarding is
-trusted or restricted (and `Unavailable` / refused-by-server with the reason); where the setting came from (this bookmark, ssh_config
-file and line, command line); a first-use confirmation for **trusted** mode, per host, before the first trusted request to it; the number
-of windows open (and "ended, N windows open"); and refusals, rate limited (`ChannelRefused` then the summed `ChannelsRefused`), not one
-line per attempt.
+**What the app does with it** (`crates/nekoterm/src/x11.rs`, `x11_dialog.rs`, `ssh_view.rs`). The setting is per bookmark: off (default),
+restricted or trusted. A bookmark whose own setting is off takes `ForwardX11` / `ForwardX11Trusted` from the user's ssh_config block for
+its host (the pane says so); quick connect never forwards. Plans and resolved options still leave `connect::mapping` with `forward_x11 = false`
+(`force_x11_off`); the tab switches it on at connect time only when there is a local display (`ssh::x11::local_display`; unset `DISPLAY`
+is skipped with the reason shown, the session still connects) and starts **restricted**. For trusted, the app waits until the target's host
+key is verified (`SshConnection::host_key_fingerprint`, the final hop's key), asks (or finds the key in its remembered list), and only
+then calls `SshConnection::x11_set_trusted(true)`, which works until the first session has asked for forwarding and not after. Restricted
+never asks. "Stop forwarding" is `SshConnection::x11_halt()`: the flag is set, every serving task closes its channel properly, later
+channels are refused (`X11Refusal::Halted`, state `X11State::Halted`), later sessions on the connection do not request forwarding; a channel
+the server opens at the same moment is either refused or closed.
 
 **Per OS.** Linux: Xorg, or Xwayland on a Wayland desktop (Xwayland may not provide the SECURITY extension; where it does not, `-X` is refused with the error above and
 `-Y` must be chosen on purpose; `$DISPLAY` is set by the session). macOS: needs XQuartz (`$DISPLAY` is a launchd socket path, handled as
