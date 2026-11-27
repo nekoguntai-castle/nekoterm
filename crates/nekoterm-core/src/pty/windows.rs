@@ -1,6 +1,8 @@
 //! Windows backend: ConPTY (`CreatePseudoConsole`) with a pipe pair, the child
 //! started by `CreateProcessW` with `PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE`, a job
-//! object (`KILL_ON_JOB_CLOSE`) for tree kill, and four threads per session.
+//! object (`KILL_ON_JOB_CLOSE` + `SILENT_BREAKAWAY_OK`) that holds only the shell, and four
+//! threads per session. Closing the pseudoconsole ends the console programs attached to it; programs that
+//! left the console (GUI programs, `start cmd`) are not touched: docs/windows-arm64.md, "Closing a tab".
 //!
 //! This file is only the Win32 half: handles, the ConPTY entry points, process
 //! creation and the [`Os`] implementation. The lifecycle (exit handling, the close
@@ -26,10 +28,11 @@
 //!    killed through the job after the grace period), no leftover `conhost.exe` /
 //!    `OpenConsole.exe` / shell processes, and no hang inside `ClosePseudoConsole` while
 //!    the consumer has stopped reading (the reader keeps draining and discarding).
-//! 4. Tree kill: closing a session whose shell started a child (`ping -t`) leaves no
-//!    orphan (job object); dropping the `Session` has the same effect (job handle closed).
-//!    GUI programs started from the shell are killed too: see docs/windows-arm64.md,
-//!    "open design decision".
+//! 4. Close: closing a session whose shell started a console child (`ping -t`) leaves no
+//!    orphan (the console host ends every program still attached when the pseudoconsole
+//!    closes); dropping the `Session` has the same effect. GUI programs started from the
+//!    shell (`start`, `code .`) keep running: see docs/windows-arm64.md, "Closing a tab".
+//!    Tests: `win_close_tests.rs`.
 //! 5. Resize: `resize(100, 30)` is seen by the child (`mode con`, `$Host.UI.RawUI.WindowSize`);
 //!    a zero size is clamped to 1x1 (both backends) and must not fail.
 //! 6. Backpressure: `type bigfile` with a consumer that stops reading blocks the reader
@@ -84,7 +87,8 @@ use windows_sys::Win32::System::Threading::{
     UpdateProcThreadAttribute, WaitForSingleObject,
 };
 
-use crate::winjob::{OwnedHandle, assign, last_error, new_kill_on_close_job};
+use crate::winjob::{OwnedHandle, assign, last_error, new_job};
+use windows_sys::Win32::System::JobObjects::JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK;
 
 /// UTF-16 with a terminating NUL, units exactly as the OS string holds them.
 fn os_wide_nul(s: &std::ffi::OsStr) -> Vec<u16> {
@@ -327,7 +331,8 @@ impl Drop for Pcon {
 // The Os implementation
 // ---------------------------------------------------------------------------
 
-/// The child process and the job that holds it and everything it starts.
+/// The child process and the job that holds it (and only it: children break away silently, so a
+/// program the shell started is not ended by the job, only by the console closing).
 struct WinOs {
     process: OwnedHandle,
     job: OwnedHandle,
@@ -478,7 +483,10 @@ fn long_paths_enabled() -> bool {
 }
 /// Start the child on `console`, in a new job. No fallback here: a failure is final.
 fn launch(console: &Console, prep: &mut Prepared) -> Result<(OwnedHandle, OwnedHandle), String> {
-    let job = new_kill_on_close_job()?;
+    // Silent breakaway: the shell is in the job, what it starts is not. The job is the crash guard for the
+    // shell (it dies with the last handle) and what ends a shell that ignores the console closing; the
+    // programs still attached to the console are ended by the console host, the others are left alone.
+    let job = new_job(JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK)?;
     let mut attrs = AttrList::with_pseudoconsole(console.pcon.hpc)?;
     // SAFETY: zeroed STARTUPINFOEXW is a valid starting point (plain integers and null pointers).
     let mut si: STARTUPINFOEXW = unsafe { std::mem::zeroed() };
@@ -714,14 +722,15 @@ impl Session {
     }
 
     /// Close the session: close the pseudoconsole (the shell gets the console-close event),
-    /// terminate the job after [`CLOSE_GRACE`](super::CLOSE_GRACE) if it is still alive, and deliver
+    /// terminate the shell through its job after [`CLOSE_GRACE`](super::CLOSE_GRACE) if it is still alive, and deliver
     /// `Event::Exit(State::Closed)`. Safe to call more than once. A session whose child already
     /// exited keeps its real exit state.
     pub fn kill(&self) {
         self.engine.kill();
     }
 
-    /// Like [`Session::kill`] but terminates the whole process tree at once (shutdown).
+    /// Like [`Session::kill`] but terminates the shell at once (shutdown). Console programs it started end
+    /// when the console closes, which also happens when the application exits right after this call.
     pub fn kill_hard(&self) {
         self.engine.kill_hard();
     }
@@ -885,3 +894,7 @@ mod tests {
         assert!(err.contains("LongPathsEnabled"), "{err}");
     }
 }
+
+#[cfg(test)]
+#[path = "win_close_tests.rs"]
+mod close_tests;
