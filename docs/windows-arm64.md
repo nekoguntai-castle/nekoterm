@@ -37,7 +37,7 @@ Probably, in roughly this order. None of these was observed; they come from read
 2. **GPU / shaders.** Release builds need `fxc.exe` (see "Release shaders"); a blank window or a dying process on virtual GPUs (see "Known risks").
 3. **The Store PowerShell 7 may not be found.** Its entry is an App Execution Alias, `%LOCALAPPDATA%\Microsoft\WindowsApps\pwsh.exe`, a reparse point (`IO_REPARSE_TAG_APPEXECLINK`). Discovery and `prepare()` decide existence with `Path::is_file()`; whether that returns true for such an alias is **unverified** (std's metadata call may fail on it). If `pwsh` is missing from the menu on a machine that has it from the Store, this is the first suspect; use `GetFileAttributesW` / `symlink_metadata` or accept the alias path without a file check. Whether `CreateProcessW` can start the alias with `PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE` is also unverified.
 4. **Output at the end of a session.** The exit path (record the exit, close the pseudoconsole on a helper thread, keep reading until EOF) relies on the output pipe ending after `ClosePseudoConsole`. How and when conhost flushes its last frame differs between Windows builds; that is what the helper thread and the drain bound (`Timing::exit_quiet`, 1.5 s of silence after the later of the last output and the exit; `exit_max`, 4 s) are for. If the end of a session is slow, the pipe never reached EOF.
-5. **GUI programs die with the tab** (`start notepad`, `code .`): see "Open design decision".
+5. **Programs started from a tab**: console programs attached to the tab end with it, GUI programs and programs with their own console (visible, hidden or minimised) keep running; see "Closing a tab".
 6. **ProxyCommand and `%d`.** Tokens substituted into a `cmd.exe` command line must be ASCII and free of cmd metacharacters, so a non-ASCII host alias, user name or home directory (`C:\Users\José`) is refused with a message, and a home directory with a space cannot be used as `%d`.
 7. **`pwsh`/`cmd` in `PATH` with relative entries** (`.`, `bin`) are skipped by design.
 8. Antivirus / SmartScreen on an unsigned binary that loads a sideloaded DLL.
@@ -58,9 +58,9 @@ Each item is also listed as a `// UNTESTED on Windows:` note at the top of the f
    pseudoconsole on a helper thread and keeps consuming until the output pipe ends; nothing is discarded on this
    path. Watch that the pipe really reaches EOF after the close (otherwise the session ends only after
    `Timing::exit_quiet`: a slow exit) and tune `Timing` in `win_pump.rs` if needed.
-4. **Close and tree kill**: `kill()` -> `Closed` within 2 s; no leftover `OpenConsole.exe` /
-   `conhost.exe` / shell / grandchild (`ping -t`) processes; dropping a `Session` kills the tree
-   (job object `KILL_ON_JOB_CLOSE`); closing while the consumer has stopped reading does not
+4. **Close: attached programs end, detached ones stay**: `kill()` -> `Closed` within 2 s; no leftover `OpenConsole.exe` /
+   `conhost.exe` / shell / grandchild (`ping -t`) processes; dropping a `Session` has the same effect
+   (the console host ends what is attached; GUI programs started with `start` keep running, see "Closing a tab"); closing while the consumer has stopped reading does not
    deadlock (the reader keeps draining and discarding; `ClosePseudoConsole` runs on its own thread, so even a
    console that never closes still gets the final event, after the grace period and `TerminateJobObject`).
 5. **Resize** reaches the child (`mode con`, `$Host.UI.RawUI.WindowSize`); a zero size is clamped to 1 on both
@@ -126,18 +126,23 @@ Each item is also listed as a `// UNTESTED on Windows:` note at the top of the f
 `x86_64-pc-windows-msvc` (`scripts/ci/cross-windows.sh`). The telnet engine is plain `std::net` and has no
 Windows-specific code.
 
-Run on the Windows ARM64 test machine: `cargo test -p nekoterm-core --all-features` passes (lib 233; session log 10 + 9;
+Run on the Windows ARM64 test machine: `cargo test -p nekoterm-core --all-features` passes (lib 233; session log 10 + 9 + 3 (held files);
 unified sessions 4; telnet 27, against loopback servers written in the tests: option negotiation, NAWS, IAC escaping,
 CR-NUL, binary mode, negotiation floods; the SSH test binaries pass with the container fixture skipped). The Docker
 telnet tests and the serial PTY tests are Unix-only and did not run; nothing has run against a real serial device.
 
-Log rotation with another program holding a log file open, measured (rotation at 300 bytes, keep 2): with a reader
-that opens with read/write sharing but **without** delete sharing, on `name.log` or `name.log.1`, rotation fails with
-"The process cannot access the file because it is being used by another process. (os error 32)", the logger stops
-for good and every later chunk is lost (17 of 18 in the test); the error shows only in the logger's statistics. With
-the holder on `name.log`, the shift has already moved `name.log.1` to `name.log.2` when the last rename fails, leaving
-no `name.log.1`. A reader that also allows delete sharing does not disturb rotation. Proposed changes to `log/mod.rs`
-are in `docs/TRACKER.md` (Follow-ups).
+Log rotation with another program holding a log file open (rotation at 300 bytes, keep 2). Measured before the fix: a
+reader that opens with read/write sharing but **without** delete sharing, on `name.log` or `name.log.1`, made rotation
+fail with "The process cannot access the file because it is being used by another process. (os error 32)"; the logger
+stopped for good and every later chunk was lost (17 of 18 in the test); with the holder on `name.log` the shift had
+already moved `name.log.1` to `name.log.2`, leaving no `name.log.1`. A reader that also allows delete sharing never
+disturbed rotation. Now (`log/rotate.rs`): a rename that fails with error 5, 32 or 33 (or access denied) is retried
+for up to 300 ms in total per rotation (error 5 only once, it can be a real denial); the shift is all-or-nothing (the oldest file is parked under `name.log.rotating` and every step is
+undone if one fails, so no gap in the numbering); if rotation still fails the logger keeps appending to the current
+file (it grows past the limit), records the error in `LogStats::error` and tries again after another 64 KiB or one
+second; a successful rotation clears the error. Tested with holders on `name.log` and on `name.log.1` in
+`tests/session_log_held.rs` (nothing lost, no gap, rotation resumes after release). Showing the error in the UI is
+still open (`docs/TRACKER.md`).
 
 What to expect, and check, on the real machine:
 
@@ -162,29 +167,68 @@ What to expect, and check, on the real machine:
 * **Log files.** The text/raw session log is created with the directory's inherited ACL; there is no 0600
   mode, no `O_NOFOLLOW`, and no hard-link count check (only "is a regular file" is checked). A log file that a
   different local user can already write to can be appended to by that user. Rotation renames `name.log` to
-  `name.log.1`, and **fails while another process holds a rotated file open** (an editor, a viewer, an indexer):
-  the logger then stops with an error rather than writing past its size limit.
+  `name.log.1`. While another process holds a log file open without delete sharing (an editor, a viewer, an indexer),
+  rotation is retried briefly, then skipped: the log keeps growing past its size limit, with the error in the stats,
+  until the file is released.
   Closing handles promptly and sharing modes (`FILE_SHARE_DELETE`) are the Windows engineer's to decide;
   `std::fs::File` opens with read/write/delete sharing, which is what rotation relies on.
 * **Port names.** `COM10` and above need the `\\.\COM10` form; `serialport` adds it. `SerialSession::port_name`
   reports what the caller passed.
 
-## Open design decision: GUI programs started from a tab
+## Closing a tab: what ends and what keeps running
 
-Every session's shell runs in a job object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, which is how a closed or dropped
-tab leaves no process behind. The side effect: a GUI program the user started from the shell (`start notepad`, `code .`,
-`explorer .`) is a member of the job too (children inherit it) and is **killed when the tab closes**. Windows Terminal
-does not do that. The current behaviour is kept on purpose, and the choice is the Windows engineer's:
+Decision (the owner's): when a local tab closes, `kill()` and `Drop` alike, the programs **still attached to the
+tab's pseudoconsole end, and nothing else does**. A program that went into its own window keeps running: a GUI
+program started with `start`, `code .`, `explorer .`, and a console program in its own console (`start cmd`), including
+one that is hidden or minimised (`start /min cmd`, `Start-Process -WindowStyle Hidden`, `ssh -f`). Nothing here was
+compared with another terminal; how Windows Terminal or others behave is not measured. A background console job of the shell (`start /b ping -t 127.0.0.1`, a console
+child) is attached and dies.
 
-* keep it (predictable, no orphans; surprising for GUI programs);
-* `JOB_OBJECT_LIMIT_BREAKAWAY_OK`: a process may leave the job only if its creator passes `CREATE_BREAKAWAY_FROM_JOB`;
-  whether the programs behind `start` / `explorer` / `code` do (unverified) decides if this changes anything on its own.
-  `JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK` makes every child of a job member break away without asking (then background
-  children such as `ping -t` survive a close too, which the tree-kill check in step 4 would flag);
-* no job at all: on close, terminate only the console process tree (enumerate descendants of the shell's pid at close
-  time and `TerminateProcess` those that still share the pseudoconsole), leaving detached GUI programs alone.
+How it works (`pty/windows.rs`, `winjob.rs`):
 
-Decide it with `kill()` and `Drop` in mind: both end in the same close sequence.
+* The close sequence is unchanged: `ClosePseudoConsole` on a helper thread, wait for the shell, and after
+  `CLOSE_GRACE` terminate the shell through its job. What changed is the job. It is still
+  `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, now with `JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK`, so it holds the shell and
+  nothing the shell starts. Before, every descendant was in the job and the job handle closing (the `Session`
+  dropping) killed the GUI programs too.
+* The console host (`conhost.exe` or the sideloaded `OpenConsole.exe`) ends every client still attached to its
+  console when the pseudoconsole closes or its pipes break. Measured on Windows 11 ARM64 with both ConPTY
+  implementations (kernel32 and the sideloaded pair): `ping -t` as a background job, a console child and
+  its own console child, and a console program that handles `CTRL_CLOSE_EVENT` and ignores it are all gone within
+  about 15 ms of `Closed`. A GUI-subsystem program is not attached to the console and is not touched. A console child
+  that ignores the close event is ended by the console host's teardown, not by NekoTerm; NekoTerm only closes the
+  pseudoconsole and ends the shell.
+* Crash of NekoTerm: the pipes break, the console host ends the attached programs (tested by aborting a process
+  that owns a session and a background `ping -t`), and the job ends the shell. Detached programs stay.
+* ProxyCommand is unchanged: its job has no breakaway, so `cmd.exe` and the proxy program under it die with the
+  transport.
+
+Alternatives weighed:
+
+* *Keep the whole-tree job* (the previous behaviour): no orphans, but a GUI program started from a tab dies with it.
+* `JOB_OBJECT_LIMIT_BREAKAWAY_OK`: a child leaves the job only when its creator asks with `CREATE_BREAKAWAY_FROM_JOB`.
+  `cmd`'s `start` and `explorer` are believed not to pass it (not measured; this is why the option was not taken).
+* No job at all, kill by the console's process list (`AttachConsole` + `GetConsoleProcessList` in a helper process):
+  exact, but it needs a helper process or a re-exec hook in the application and an attach per close. The console
+  host already does this work, so it is not built. Telling attached from detached by walking the process tree
+  and the image subsystem is wrong for `start cmd` (a console program in its own window).
+
+Trade-off and what is left: the shell's own children are no longer killed by us but by the console host, so the
+guarantee "no console program left behind" rests on the host finishing its teardown. If `ClosePseudoConsole`
+never returns (the case the grace period exists for), the shell is still terminated through the job but an attached
+console child could survive until the host ends. That has not been seen. `kill_hard()` ends the shell at once and
+leaves its console children to the console closing, which also happens when the application exits right after.
+A program that calls `FreeConsole()` or is started detached (`DETACHED_PROCESS`) is not attached and survives.
+The guarantee rests on the console host and was measured only on Windows 11 ARM64 (build 28000), with kernel32's
+ConPTY and the sideloaded pair; other Windows builds and the x64 build are not measured. A program started within
+milliseconds of the close may not yet be attached to the console; the tests wait 1 s after starting programs before
+closing, and a program started inside that window has no guaranteed outcome.
+
+Tests (`pty/win_close_tests.rs`, Windows only, no window opens: the GUI-subsystem program is `wscript.exe //B`
+running a script that sleeps): a GUI program survives `kill()` and `Drop`; a background console job, a nested
+console tree and a console program that ignores the close event die on both; no new `conhost.exe` /
+`OpenConsole.exe` is left; an aborted application leaves no shell and no console job; ProxyCommand's tree
+dies with its guard. `kill()` to `Closed` takes 5 to 11 ms, the same as before.
 
 ## File permissions on Windows
 
@@ -299,6 +343,7 @@ Shared interfaces (`State`, `Event`, `SpawnOptions`, `Session`'s method set, `Sh
 `platform` function names) change in a PR of their own, first.
 
 * `crates/nekoterm-core/src/pty/windows.rs`
+* `crates/nekoterm-core/src/pty/win_close_tests.rs` (tests of what a closed tab leaves running)
 * `crates/nekoterm-core/src/pty/win_pump.rs` and `win_pump/tests.rs` (compiled everywhere; the Windows engineer owns the behaviour, and the fake in the tests is where a real finding about ConPTY should be encoded first)
 * `crates/nekoterm-core/src/pty/win_cmdline.rs` (compiled everywhere; Windows engineer owns the behaviour)
 * `crates/nekoterm-core/src/winjob.rs`
@@ -464,5 +509,7 @@ It writes `NekoTerm-<version>-windows-<arch>.zip` and a `.sha256` (version from 
 Checked on the ARM64 device (build 28000, Windows PowerShell 5.1 and 7): package build, mixed-pair refusal, install into a redirected folder, upgrade, uninstall with and without `-RemoveUserData`, and a start of the installed exe (window title "pwsh - NekoTerm", `conpty.dll` loaded from the install folder with an `OpenConsole.exe` child, so `Sideloaded`). Not run: the real Start Menu, the HKCU entry, an elevated refusal, the x64 package.
 
 **Release script.** `scripts/windows/release.ps1 -ConptyDir <extracted nupkg dir> [-Arch arm64|x64|all] [-OutDir <dir>] [-Smoke] [-SshTarget user@host] [-SkipBuild]` does the whole chain in one PowerShell 7 session: it checks the prerequisites (Build Tools with the MSVC tools for the target, found through `vswhere` or the standard Build Tools folder; clang-cl; the newest Windows SDK `fxc.exe`, exported as `GPUI_FXC_PATH` unless that is already set; the Rust target of the toolchain in `rust-toolchain.toml`; the ConPTY package folder), lists everything missing and exits 2 without downloading or installing anything, then enters the Visual Studio developer environment for the target (`vcvarsall.bat`, in-process, undone afterwards), runs `cargo build --release -p nekoterm --target <triple>` (honours `CARGO_TARGET_DIR`) and `package.ps1`, and with `-Smoke` extracts the zip to a temporary folder and runs `smoke.ps1` against the extracted `nekoterm.exe` (the SSH stage only with `-SshTarget` or `NEKOTERM_SMOKE_SSH_TARGET`). It ends with a summary (exe size, zip, SHA-256, build time, smoke result) and exits 1 if any step failed. `-Arch all` builds both; an arm64 package is not smoke-tested on an x64 host.
+
+**Install smoke.** `scripts/windows/install-smoke.ps1 -Zip <zip> [-InstallerShell powershell|pwsh] [-ScratchDir <dir>] [-SkipSmoke] [-Upgrade] [-KeepWork]` (or `release.ps1 -InstallSmoke`) tests the installed package end to end in a throwaway folder. `install.ps1` runs under Windows PowerShell 5.1 (default) or pwsh with `-InstallDir`, a redirected `-StartMenuDir` and `-NoRegistry`, so the real `%LOCALAPPDATA%\Programs`, Start Menu and HKCU are not used; at the end the script compares the real install folder (tree hashes), the real shortcut and the real uninstall entry (`InstallLocation`, `DisplayVersion`) with their state before. It checks `install-manifest.txt` (header, version, arch, every listed file present and identical to the zip, no unlisted file on disk) and that the shortcut targets the installed exe with that exe as `IconLocation`. It runs `smoke.ps1` (startup stage, 1 run, no SSH, `-DataDir` set to the throwaway profile) against the installed exe, then launches the installed exe once more and requires that its only `conpty.dll` module is the installed one and that its `OpenConsole.exe` child runs from the install folder (the app and any leftover `OpenConsole.exe` are ended and waited for before the uninstall). Last it runs the installed `uninstall.ps1 -Quiet` (with `NEKOTERM_DATA_DIR` pointing at the throwaway profile) and asserts that the install folder and shortcut are gone and the profile is unchanged (sizes and SHA-256). That last check proves only that a plain uninstall, without `-RemoveUserData`, leaves data alone. It writes `install-smoke-<shell>-<timestamp>.json` to `<ScratchDir>\results`, removes the throwaway folders unless `-KeepWork`, and exits 1 on a failed check and 2 on a setup error (the JSON is still written). `-SkipSmoke` leaves out the `smoke.ps1` step: the app opens 3 short windows per run, 1 with it. `release.ps1 -InstallSmoke` runs the 5.1 pass in full with `-Upgrade` and a pwsh pass with `-SkipSmoke` (5 windows), also when `-Smoke` failed. Not covered: the HKCU entry (`-NoRegistry`), the real Start Menu. **Upgrade in place** (`-Upgrade`, before the uninstall): package B is built from the extracted package A (same binaries, `version.txt` changed, `licenses\upgrade-extra.txt` added, `licenses\ConPTY-MIT-LICENSE.txt` removed). B is installed over the installed A with the same throwaway folders (under the chosen installer shell) and the script checks: exit 0, manifest shows the new version, the added file is present and the removed one gone, every listed file matches B, no `.new-*` or `.old-*` sibling folder, the data folder is unchanged (hashes), and the shortcut still targets the exe. It then starts the installed exe and runs the installer for B again, which must exit non-zero with "NekoTerm is running from ... Close it and run the installer again." and name the test app's process id, and leave the install tree unchanged. The binaries in B are the same as in A, so only `version.txt` and the manifest show the swap. It adds one app launch (two if the earlier launches left no profile). Not covered by it: the HKCU entry and the real Start Menu.
 
 **Licence notices are not finished.** The package carries only the microsoft/terminal MIT text. OpenConsole's third-party notices and the licences of NekoTerm's Rust dependencies are not bundled yet and must be before a public release; the owner has not decided NekoTerm's own licence and the repo has no `LICENSE`. The exe is unsigned (SmartScreen warns) and so are the scripts (Windows PowerShell 5.1 may need `-ExecutionPolicy Bypass`).
