@@ -411,7 +411,7 @@ separator after `~`/`%d`, exit-status text, known_hosts line endings / held-open
 | Release app: SSH tab (`nekoterm ssh -i key user@host`) → TCP connection up | at most 0.7-1.6 s after the window (upper bound, 100 ms poll); the server sees the login |
 | Release build time (`cargo build --release -p nekoterm`, warm dependencies) | 4 min 17 s; `nekoterm.exe` 13.0 MB |
 | x64 release build on the ARM64 machine (`--target x86_64-pc-windows-msvc`, VS dev shell `-Arch amd64 -HostArch arm64`, cold) | 4 min 37 s; `nekoterm.exe` 14.9 MB; packaged with the x64 ConPTY pair, 7.08 MB zip |
-| `--selftest`, release ARM64, Git Bash as the shell (n=2) | first frame 393-530 ms; flood 16.8-20.2 MB/s wall (the ConPTY/conhost cap, see the ConPTY section), parser alone 93-95 MB/s; keystroke to frame as reported 34-35 ms median, max 49-50 ms, but see the latency budget below: the selftest's polling inflates it; idle 0 frames, 0.00-0.03 s CPU per 3 s; peak 105-111 MiB |
+| `--selftest`, release ARM64, Git Bash as the shell (n=2) | first frame 393-530 ms; flood 16.8-20.2 MB/s wall (the ConPTY/conhost cap, see the ConPTY section), parser alone 93-95 MB/s; keystroke to parsed 9.2 and 17.4 ms, to paint start 19.8 and 21.9 ms median (max 35-37 ms; measured with timestamps, see the latency budget below); idle 0 frames, 0.00-0.03 s CPU per 3 s; peak 105-111 MiB |
 | x64 app under emulation, from the extracted x64 package (`smoke.ps1`, n=3) | window 477-496 ms (median 490); first frame 529-623 ms; idle 107 MiB working set / 154 MiB private; SSH login seen by the server; x64 `conpty.dll` loaded and `OpenConsole.exe` started from the package folder |
 
 ### Keystroke latency and first frame
@@ -427,9 +427,8 @@ build, Git Bash `-i` unless noted, 60 Hz display.
 | Parser done → paint start | 5.7 and 15.6 ms in two runs (expected 0-16.7, 8.3 on average) | same |
 | Keystroke write → paint start | 19.2-19.5 ms | same |
 
-The selftest reports about 15 ms more per step (17.9-20.4 ms to parsed, 31-35 ms to paint) because it polls with
-gpui's 1 ms timer, which on Windows fires far less often (inferred from the gap; the timer's resolution was not
-measured directly). Of the real 19 ms, most is gpui's frame scheduling: on Windows a repaint waits for the next vblank
+The selftest now records these timestamps itself (write time, end of the parser's batch, start of the next paint) instead of timing a 1 ms polling loop, which on Windows fires far less often and used to add about 15 ms per step (it reported 17.9-20.4 ms to parsed and 31-35 ms to paint). Two runs after the change: 9.2 and 17.4 ms to parsed, 19.8 and 21.9 ms to paint start (medians, n=12; the spread is the shell's own echo timing).
+Of the real 19 ms, most is gpui's frame scheduling: on Windows a repaint waits for the next vblank
 (the VSyncProvider thread calls `DwmFlush`, then invalidates the window), and scan-out can take up to one more vblank
 after paint start (not measured). `pty/coalesce.rs` adds no delay to a single echo (the first read after idle flushes at
 once). Windows PowerShell 5.1 echoes about 16 ms after the key on kernel32 because PSReadLine hides the cursor first
@@ -441,10 +440,17 @@ DirectWrite; window and renderer about 35 ms; store open under 1 ms (prefetched)
 77-93 ms (`Session::spawn` 43-65 ms, of which `CreatePseudoConsole` about 25 ms, plus shell discovery); spawn to first
 terminal frame 7-9 ms. The first sideloaded `CreatePseudoConsole` in a process took 247 ms once, 26 ms afterwards.
 
-Changes that would help, outside the Windows-owned files: the selftest should record real timestamps instead of
-polling, and the PTY spawn and shell discovery could start on a thread before `Application::run` (as the store
-prefetch does) to save about 80 ms of the first frame (both `crates/nekoterm`). The vsync wait and the D3D11 device
-creation are gpui's.
+The PTY spawn and shell discovery now start on a thread before `Application::run` (`root::prefetch_shell`,
+like the store prefetch): the first tab takes that shell when the loaded settings still ask for the default shell
+(no `default_shell`, no `default_shell_args`) and no command-line request opens the first tab; it is resized to the
+real grid first (the prefetch starts at 80x24). With any other setting the prefetched shell is dropped, which kills
+it, and the tab spawns the configured one as before; a failed prefetch falls back the same way. Measured with
+`smoke.ps1`, 2 x 3 launches each, release ARM64, medians: first frame 394 and 420 ms on `main`, 334 and 336 ms
+with the prefetch (about 60-85 ms); `window_ms` 347 and 361 vs 347 and 349 (the window opens before the tab).
+Checked: with `default_shell = cmd.exe` the tab runs `cmd.exe` and no PowerShell remains; the selftest with Git
+Bash seeded passes. The prefetch is Windows-only (`SHELL_PREFETCH`): ConPTY repaints on the resize, but on Unix
+output written before the resize (a `PROMPT_SP` line, a right prompt, a MOTD) would stay at the wrong width. The first
+tab waits at most 250 ms for a prefetch still starting, then spawns itself. The vsync wait and the D3D11 device creation are gpui's.
 
 ### Long paths with `LongPathsEnabled` off
 
@@ -465,10 +471,22 @@ ends with a hint giving the length and, if LongPathsEnabled is not 1 in the regi
 original OS error text is kept). Tested for the working directory; the program-path and `PATH` cases go through the
 same code but were not rerun with the hint.
 
+### Keyboard and mouse in the window
+
+Release build, cmd.exe tab. Input was sent with `SendInput` to the NekoTerm window only (the run stops if any other
+window takes the foreground), and only the window's client area was captured.
+
+- Typing (`echo` plus Enter), editing keys (Backspace), non-ASCII text (`é`, CJK, an emoji, sent as Unicode
+  key events) and Ctrl+C at a running `ping -t` all reached the shell and showed as expected.
+- Selection and copy: a left-button drag over an output line highlights exactly that text. The drag alone does not
+  copy (no copy-on-select by default). Ctrl+Shift+C put exactly `nekoterm-copy-check-42` on the clipboard, and
+  Ctrl+Shift+V pasted it back into the shell unchanged.
+
 ### Not run on the device
 
-Anything in the GUI beyond the window appearing, an SSH tab logging in and the scripted `--selftest` session (input, IME,
-selection); password and keyboard-interactive auth; telnet, serial, session
+Anything in the GUI beyond the window appearing, an SSH tab logging in, the scripted `--selftest` session and the
+keyboard and mouse checks above (IME, multi-line or block selection, right-click, scrollback selection);
+password and keyboard-interactive auth; telnet, serial, session
 logging, SFTP; long paths with the policy on; FAT/exFAT and network-share volumes for the DACL code; an x64 build on
 real x64 hardware.
 
@@ -516,6 +534,6 @@ Checked on the ARM64 device (build 28000, Windows PowerShell 5.1 and 7): package
 
 **Release script.** `scripts/windows/release.ps1 -ConptyDir <extracted nupkg dir> [-Arch arm64|x64|all] [-OutDir <dir>] [-Smoke] [-SshTarget user@host] [-SkipBuild]` does the whole chain in one PowerShell 7 session: it checks the prerequisites (Build Tools with the MSVC tools for the target, found through `vswhere` or the standard Build Tools folder; clang-cl; the newest Windows SDK `fxc.exe`, exported as `GPUI_FXC_PATH` unless that is already set; the Rust target of the toolchain in `rust-toolchain.toml`; the ConPTY package folder), lists everything missing and exits 2 without downloading or installing anything, then enters the Visual Studio developer environment for the target (`vcvarsall.bat`, in-process, undone afterwards), runs `cargo build --release -p nekoterm --target <triple>` (honours `CARGO_TARGET_DIR`) and `package.ps1`, and with `-Smoke` extracts the zip to a temporary folder and runs `smoke.ps1` against the extracted `nekoterm.exe` (the SSH stage only with `-SshTarget` or `NEKOTERM_SMOKE_SSH_TARGET`). It ends with a summary (exe size, zip, SHA-256, build time, smoke result) and exits 1 if any step failed. `-Arch all` builds both; an arm64 package is not smoke-tested on an x64 host.
 
-**Install smoke.** `scripts/windows/install-smoke.ps1 -Zip <zip> [-InstallerShell powershell|pwsh] [-ScratchDir <dir>] [-SkipSmoke] [-KeepWork]` (or `release.ps1 -InstallSmoke`) tests the installed package end to end in a throwaway folder. `install.ps1` runs under Windows PowerShell 5.1 (default) or pwsh with `-InstallDir`, a redirected `-StartMenuDir` and `-NoRegistry`, so the real `%LOCALAPPDATA%\Programs`, Start Menu and HKCU are not used; at the end the script compares the real install folder (tree hashes), the real shortcut and the real uninstall entry (`InstallLocation`, `DisplayVersion`) with their state before. It checks `install-manifest.txt` (header, version, arch, every listed file present and identical to the zip, no unlisted file on disk) and that the shortcut targets the installed exe with that exe as `IconLocation`. It runs `smoke.ps1` (startup stage, 1 run, no SSH, `-DataDir` set to the throwaway profile) against the installed exe, then launches the installed exe once more and requires that its only `conpty.dll` module is the installed one and that its `OpenConsole.exe` child runs from the install folder (the app and any leftover `OpenConsole.exe` are ended and waited for before the uninstall). Last it runs the installed `uninstall.ps1 -Quiet` (with `NEKOTERM_DATA_DIR` pointing at the throwaway profile) and asserts that the install folder and shortcut are gone and the profile is unchanged (sizes and SHA-256). That last check proves only that a plain uninstall, without `-RemoveUserData`, leaves data alone. It writes `install-smoke-<shell>-<timestamp>.json` to `<ScratchDir>\results`, removes the throwaway folders unless `-KeepWork`, and exits 1 on a failed check and 2 on a setup error (the JSON is still written). `-SkipSmoke` leaves out the `smoke.ps1` step: the app opens 3 short windows per run, 1 with it. `release.ps1 -InstallSmoke` runs the 5.1 pass in full and a pwsh pass with `-SkipSmoke` (4 windows), also when `-Smoke` failed. Not covered: the HKCU entry (`-NoRegistry`), the real Start Menu, upgrade in place.
+**Install smoke.** `scripts/windows/install-smoke.ps1 -Zip <zip> [-InstallerShell powershell|pwsh] [-ScratchDir <dir>] [-SkipSmoke] [-Upgrade] [-KeepWork]` (or `release.ps1 -InstallSmoke`) tests the installed package end to end in a throwaway folder. `install.ps1` runs under Windows PowerShell 5.1 (default) or pwsh with `-InstallDir`, a redirected `-StartMenuDir` and `-NoRegistry`, so the real `%LOCALAPPDATA%\Programs`, Start Menu and HKCU are not used; at the end the script compares the real install folder (tree hashes), the real shortcut and the real uninstall entry (`InstallLocation`, `DisplayVersion`) with their state before. It checks `install-manifest.txt` (header, version, arch, every listed file present and identical to the zip, no unlisted file on disk) and that the shortcut targets the installed exe with that exe as `IconLocation`. It runs `smoke.ps1` (startup stage, 1 run, no SSH, `-DataDir` set to the throwaway profile) against the installed exe, then launches the installed exe once more and requires that its only `conpty.dll` module is the installed one and that its `OpenConsole.exe` child runs from the install folder (the app and any leftover `OpenConsole.exe` are ended and waited for before the uninstall). Last it runs the installed `uninstall.ps1 -Quiet` (with `NEKOTERM_DATA_DIR` pointing at the throwaway profile) and asserts that the install folder and shortcut are gone and the profile is unchanged (sizes and SHA-256). That last check proves only that a plain uninstall, without `-RemoveUserData`, leaves data alone. It writes `install-smoke-<shell>-<timestamp>.json` to `<ScratchDir>\results`, removes the throwaway folders unless `-KeepWork`, and exits 1 on a failed check and 2 on a setup error (the JSON is still written). `-SkipSmoke` leaves out the `smoke.ps1` step: the app opens 3 short windows per run, 1 with it. `release.ps1 -InstallSmoke` runs the 5.1 pass in full with `-Upgrade` and a pwsh pass with `-SkipSmoke` (5 windows), also when `-Smoke` failed. Not covered: the HKCU entry (`-NoRegistry`), the real Start Menu. **Upgrade in place** (`-Upgrade`, before the uninstall): package B is built from the extracted package A (same binaries, `version.txt` changed, `licenses\upgrade-extra.txt` added, `licenses\ConPTY-MIT-LICENSE.txt` removed). B is installed over the installed A with the same throwaway folders (under the chosen installer shell) and the script checks: exit 0, manifest shows the new version, the added file is present and the removed one gone, every listed file matches B, no `.new-*` or `.old-*` sibling folder, the data folder is unchanged (hashes), and the shortcut still targets the exe. It then starts the installed exe and runs the installer for B again, which must exit non-zero with "NekoTerm is running from ... Close it and run the installer again." and name the test app's process id, and leave the install tree unchanged. The binaries in B are the same as in A, so only `version.txt` and the manifest show the swap. It adds one app launch (two if the earlier launches left no profile). Not covered by it: the HKCU entry and the real Start Menu.
 
 **Licence notices are not finished.** The package carries only the microsoft/terminal MIT text. OpenConsole's third-party notices and the licences of NekoTerm's Rust dependencies are not bundled yet and must be before a public release; the owner has not decided NekoTerm's own licence and the repo has no `LICENSE`. The exe is unsigned (SmartScreen warns) and so are the scripts (Windows PowerShell 5.1 may need `-ExecutionPolicy Bypass`).

@@ -85,8 +85,16 @@ pub struct LogConfig {
     pub keep: usize,
     /// Bytes that may wait for the writer thread before chunks are dropped.
     pub queue_bytes: usize,
+    /// Create the file with create-new semantics: when `path` is taken, a short unique part is
+    /// added before the extension (`name-3fa09c.log`) until a free name is found. A session never
+    /// appends to a file another session (or an earlier run) wrote.
+    pub unique: bool,
+    /// Create the folder when it is missing. Only a folder created here is restricted to the
+    /// owner; a folder that already exists is never touched (its permissions stay as they are).
+    pub create_dir: bool,
     log_input: bool,
     stall: Option<Duration>,
+    open_stall: Option<Duration>,
 }
 
 impl LogConfig {
@@ -98,9 +106,29 @@ impl LogConfig {
             max_bytes: 0,
             keep: 3,
             queue_bytes: 8 * 1024 * 1024,
+            unique: false,
+            create_dir: false,
             log_input: false,
             stall: None,
+            open_stall: None,
         }
+    }
+    /// See [`LogConfig::unique`].
+    pub fn unique(mut self) -> LogConfig {
+        self.unique = true;
+        self
+    }
+    /// See [`LogConfig::create_dir`].
+    pub fn create_dir(mut self) -> LogConfig {
+        self.create_dir = true;
+        self
+    }
+    /// Test hook: make the opening of the file (on the writer thread) take this long, like a hung
+    /// network share.
+    #[doc(hidden)]
+    pub fn debug_open_stall(mut self, d: Duration) -> LogConfig {
+        self.open_stall = Some(d);
+        self
     }
     pub fn text(mut self) -> LogConfig {
         self.mode = LogMode::Text;
@@ -147,6 +175,16 @@ pub struct LogStats {
     pub error: Option<String>,
 }
 
+/// Where a log is: still being opened (the writer thread is creating the folder and the file; output
+/// is queued meanwhile), writing, or stopped by an error.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LogState {
+    Opening,
+    Running,
+    /// Logging stopped for this reason (disk full, permission, rotation refused, could not open).
+    Failed(String),
+}
+
 #[derive(Default)]
 struct Counters {
     bytes_in: AtomicU64,
@@ -163,6 +201,8 @@ struct Counters {
 enum Item {
     /// Bytes and the time they were queued.
     Data(Vec<u8>, SystemTime),
+    /// A line written by the caller (a marker such as "input not logged"), on a line of its own.
+    Note(String),
     /// Where the first drop of an episode happened; the writer reads `unreported` when it gets here.
     Marker,
 }
@@ -181,6 +221,12 @@ struct Inner {
     c: Counters,
     error: Mutex<Option<String>>,
     cap: usize,
+    /// The file being written (the planned path until the writer has opened it).
+    path: Mutex<PathBuf>,
+    /// The writer has the file open.
+    opened: AtomicBool,
+    /// Called (on the writer thread) when the file has opened or logging has stopped on an error.
+    on_change: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     /// Set by the writer thread when it has flushed and closed the file.
     done: Mutex<bool>,
     done_cv: Condvar,
@@ -196,10 +242,23 @@ pub struct SessionLog {
 }
 
 impl SessionLog {
-    /// Create (or append to) the log file and start the writer thread.
+    /// Create (or append to) the log file on the calling thread, then start the writer thread. An
+    /// error opening the file is returned.
     pub fn open(cfg: LogConfig) -> io::Result<SessionLog> {
-        let file = open_private(&cfg.path, false)?;
-        let size = file.metadata().map(|m| m.len()).unwrap_or(0);
+        let (file, path) = open_session_file(&cfg)?;
+        Ok(Self::start(cfg, Some((file, path))))
+    }
+
+    /// Start logging at once and open the file on the writer thread: neither the folder creation nor
+    /// the open can block the caller (a network share that hangs stalls the writer only). Output
+    /// is queued meanwhile (bounded by [`LogConfig::queue_bytes`], like any queue); when the open
+    /// fails, [`state`](Self::state) reports it, what was queued is dropped and later output is
+    /// counted as dropped.
+    pub fn open_background(cfg: LogConfig) -> SessionLog {
+        Self::start(cfg, None)
+    }
+
+    fn start(cfg: LogConfig, opened: Option<(File, PathBuf)>) -> SessionLog {
         let inner = Arc::new(Inner {
             q: Mutex::new(Queue {
                 items: VecDeque::new(),
@@ -211,14 +270,17 @@ impl SessionLog {
             c: Counters::default(),
             error: Mutex::new(None),
             cap: cfg.queue_bytes.max(1),
+            path: Mutex::new(cfg.path.clone()),
+            opened: AtomicBool::new(false),
+            on_change: Mutex::new(None),
             done: Mutex::new(false),
             done_cv: Condvar::new(),
         });
         let log_input = cfg.log_input;
-        let w = Writer {
+        let mut w = Writer {
             cfg,
-            file: Some(file),
-            size,
+            file: None,
+            size: 0,
             line: Line::default(),
             stripper: Stripper::new(),
             utf8: Utf8Clean::new(),
@@ -226,17 +288,75 @@ impl SessionLog {
             stamp: SystemTime::now(),
             rotation_failed: None,
         };
+        let pending = match opened {
+            Some((f, p)) => {
+                w.adopt(f, p, &inner);
+                false
+            }
+            None => true,
+        };
         let i2 = inner.clone();
         // Detached on purpose: the handle is dropped, the thread ends by itself after it has
         // flushed (see `Drop`).
-        std::thread::Builder::new()
+        let spawned = std::thread::Builder::new()
             .name("session-log".into())
             .spawn(move || {
+                if pending {
+                    w.open_now(&i2);
+                }
                 w.run(&i2);
                 *lock(&i2.done) = true;
                 i2.done_cv.notify_all();
-            })?;
-        Ok(SessionLog { inner, log_input })
+            });
+        if let Err(e) = spawned {
+            *lock(&inner.error) = Some(format!("could not start the log writer: {e}"));
+            inner.c.stopped.store(true, Ordering::Relaxed);
+            *lock(&inner.done) = true;
+        }
+        SessionLog { inner, log_input }
+    }
+
+    /// The file this log writes (the planned name until the writer thread has opened it; a name
+    /// with a unique part when the planned one was taken).
+    pub fn path(&self) -> PathBuf {
+        lock(&self.inner.path).clone()
+    }
+
+    /// Call `f` (from the writer thread, so keep it short) whenever [`state`](Self::state) changes
+    /// from `Opening`. If it already has, `f` is called at once.
+    pub fn on_change(&self, f: Arc<dyn Fn() + Send + Sync>) {
+        *lock(&self.inner.on_change) = Some(f.clone());
+        if self.state() != LogState::Opening {
+            f();
+        }
+    }
+
+    /// Does this log record what the user types?
+    pub fn logs_input(&self) -> bool {
+        self.log_input
+    }
+
+    pub fn state(&self) -> LogState {
+        if let Some(e) = lock(&self.inner.error).clone() {
+            LogState::Failed(e)
+        } else if self.inner.opened.load(Ordering::Acquire) {
+            LogState::Running
+        } else {
+            LogState::Opening
+        }
+    }
+
+    /// Write `text` on a line of its own (control characters removed), in order with the data
+    /// before and after it. Used for markers; not counted as data.
+    pub fn note(&self, text: &str) {
+        let clean: String = text.chars().filter(|c| !c.is_control()).take(200).collect();
+        let mut q = lock(&self.inner.q);
+        if q.closed || self.inner.c.stopped.load(Ordering::Relaxed) {
+            return;
+        }
+        q.items.push_back(Item::Note(clean));
+        drop(q);
+        self.inner.cv.notify_one();
     }
 
     fn push(&self, bytes: &[u8]) {
@@ -361,6 +481,119 @@ impl Drop for SessionLog {
 // ---------------------------------------------------------------------------
 // Files
 // ---------------------------------------------------------------------------
+
+fn changed(inner: &Inner) {
+    let f = lock(&inner.on_change).clone();
+    if let Some(f) = f {
+        f();
+    }
+}
+
+/// Make sure the folder exists. A folder that is already there is left exactly as it is; one made
+/// here is restricted to the owner (its missing parents are created with the default permissions).
+fn ensure_dir(dir: &Path) -> io::Result<()> {
+    match std::fs::metadata(dir) {
+        Ok(m) if m.is_dir() => return Ok(()),
+        Ok(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "the log folder is not a folder",
+            ));
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    if let Some(parent) = dir.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    match std::fs::create_dir(dir) {
+        Ok(()) => {
+            crate::platform::restrict_dir(dir);
+            Ok(())
+        }
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+/// `dir/name.ext` -> `dir/name-<token>.ext`.
+fn with_unique_part(path: &Path, token: &str) -> PathBuf {
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let new = match name.rfind('.') {
+        Some(i) if i > 0 => format!("{}-{token}{}", &name[..i], &name[i..]),
+        _ => format!("{name}-{token}"),
+    };
+    path.with_file_name(new)
+}
+
+fn unique_token() -> String {
+    use std::hash::{BuildHasher, Hasher};
+    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+    h.write_u32(std::process::id());
+    h.write_u128(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0),
+    );
+    format!("{:06x}", h.finish() & 0xff_ffff)
+}
+
+/// Create the folder if asked to and open the file the config names: with `unique`, a file that
+/// does not exist yet (create-new), under a name with a unique part when the planned one is taken.
+fn open_session_file(cfg: &LogConfig) -> io::Result<(File, PathBuf)> {
+    if cfg.create_dir
+        && let Some(dir) = cfg.path.parent()
+        && !dir.as_os_str().is_empty()
+    {
+        ensure_dir(dir)?;
+    }
+    if !cfg.unique {
+        return open_private(&cfg.path, false).map(|f| (f, cfg.path.clone()));
+    }
+    let mut path = cfg.path.clone();
+    for _ in 0..32 {
+        // A name is taken by the file itself and by an earlier session's rotated files
+        // (`name.log.1`, ...): rotation shifts and deletes those, so it must only ever find its own.
+        if !rotated_siblings_exist(&path) {
+            match open_private(&path, true) {
+                Ok(f) => return Ok((f, path)),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e),
+            }
+        }
+        path = with_unique_part(&cfg.path, &unique_token());
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "no free log file name",
+    ))
+}
+
+/// Does the folder hold a rotated file of this name (`name.log.<anything>`)? An unreadable folder
+/// answers no: opening the file then reports the real problem.
+fn rotated_siblings_exist(path: &Path) -> bool {
+    let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
+        return false;
+    };
+    let dir = if dir.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        dir
+    };
+    let mut prefix = name.to_os_string();
+    prefix.push(".");
+    let prefix = prefix.to_string_lossy().into_owned();
+    std::fs::read_dir(dir).is_ok_and(|rd| {
+        rd.flatten()
+            .any(|e| e.file_name().to_string_lossy().starts_with(&prefix))
+    })
+}
 
 /// Open for append, creating with mode 0600. `exclusive`: the file must not exist yet.
 ///
@@ -499,10 +732,10 @@ impl Writer {
                 let mut q = lock(&inner.q);
                 loop {
                     if let Some(it) = q.items.pop_front() {
-                        if let Item::Data(d, _) = &it {
-                            q.bytes -= d.len();
-                        } else {
-                            q.marker_queued = false;
+                        match &it {
+                            Item::Data(d, _) => q.bytes -= d.len(),
+                            Item::Marker => q.marker_queued = false,
+                            Item::Note(_) => {}
                         }
                         break Some(it);
                     }
@@ -529,6 +762,7 @@ impl Writer {
                     self.stamp = stamp;
                     self.data(&d, &mut stripped, inner);
                 }
+                Some(Item::Note(t)) => self.note_line(&t, inner),
                 Some(Item::Marker) => {
                     let n = inner.c.unreported.swap(0, Ordering::Relaxed);
                     if n > 0 {
@@ -561,6 +795,42 @@ impl Writer {
         *lock(&inner.error) = Some(e.to_string());
         inner.c.stopped.store(true, Ordering::Relaxed);
         self.file = None;
+        // Nothing more will be written: what waits in the queue goes (and is counted), so a log
+        // that never opened does not hold megabytes.
+        let mut q = lock(&inner.q);
+        let mut lost = 0u64;
+        for it in q.items.drain(..) {
+            if let Item::Data(d, _) = it {
+                lost += d.len() as u64;
+                inner.c.dropped_chunks.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        q.bytes = 0;
+        q.marker_queued = false;
+        inner.c.dropped_bytes.fetch_add(lost, Ordering::Relaxed);
+        drop(q);
+        changed(inner);
+    }
+
+    /// Take over a file that is open.
+    fn adopt(&mut self, f: File, path: PathBuf, inner: &Inner) {
+        self.size = f.metadata().map(|m| m.len()).unwrap_or(0);
+        self.file = Some(f);
+        *lock(&inner.path) = path.clone();
+        self.cfg.path = path;
+        inner.opened.store(true, Ordering::Release);
+        changed(inner);
+    }
+
+    /// Create the folder and open the file (on the writer thread).
+    fn open_now(&mut self, inner: &Inner) {
+        if let Some(d) = self.cfg.open_stall {
+            std::thread::sleep(d);
+        }
+        match open_session_file(&self.cfg) {
+            Ok((f, p)) => self.adopt(f, p, inner),
+            Err(e) => self.fail(e, inner),
+        }
     }
 
     fn data(&mut self, d: &[u8], scratch: &mut Vec<u8>, inner: &Inner) {
@@ -597,6 +867,17 @@ impl Writer {
         let m = format!(
             "[nekoterm-log: {n} escape sequence(s) longer than the limit were abandoned]\n"
         );
+        self.write(m.as_bytes(), None, inner);
+    }
+
+    fn note_line(&mut self, text: &str, inner: &Inner) {
+        if self.file.is_none() {
+            return;
+        }
+        if self.cfg.mode == LogMode::Text {
+            self.finish_open_line(inner);
+        }
+        let m = format!("{text}\n");
         self.write(m.as_bytes(), None, inner);
     }
 

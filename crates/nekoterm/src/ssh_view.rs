@@ -68,6 +68,16 @@ pub fn strip_target_password(target: &str) -> String {
 
 /// Resolve the target through `~/.ssh/config` into connection options, and a label for the tab.
 pub fn resolve(args: &SshArgs) -> Result<(ConnectOptions, String), String> {
+    resolve_in(args, || {
+        SshConfig::load_default_cached().map_err(|e| e.to_string())
+    })
+}
+
+/// [`resolve`] with the config supplied by `load` (called after the target is checked).
+fn resolve_in(
+    args: &SshArgs,
+    load: impl FnOnce() -> Result<Arc<SshConfig>, String>,
+) -> Result<(ConnectOptions, String), String> {
     let (u, host, p) = parse_target(args.target.trim());
     if host.is_empty() {
         return Err("no host given".into());
@@ -79,11 +89,15 @@ pub fn resolve(args: &SshArgs) -> Result<(ConnectOptions, String), String> {
     }
     let user = args.user.clone().or(u);
     let port = args.port.or(p);
-    let cfg = SshConfig::load_default_cached().map_err(|e| e.to_string())?;
+    let cfg = load()?;
     let r = cfg
         .resolve(&host, user.as_deref(), port)
         .map_err(|e| e.to_string())?;
     let mut opts = r.options;
+    // X11 forwarding is off for now whatever ssh_config says (`Host * / ForwardX11 yes` is common):
+    // the app has no screen that shows it, which mode it is in, or asks before trusted access.
+    // See "X11 forwarding" in crates/nekoterm-core/README.md for what that screen must show.
+    crate::connect::mapping::force_x11_off(&mut opts);
     if !args.identity_files.is_empty() {
         opts.target.identity_files = args.identity_files.clone();
     }
@@ -344,6 +358,8 @@ const VISIBLE_LOG_LINES: usize = 40;
 const BANNER_LINES_PER_MESSAGE: usize = 40;
 
 pub struct SshView {
+    /// Which requests may restart a live session (shared rule, see `streams::restart`).
+    restart_guard: crate::streams::restart::RestartGuard,
     start: SshStart,
     settings: TermSettings,
     theme: Arc<Theme>,
@@ -453,6 +469,7 @@ impl SshView {
             .map(|n| crate::ui::display::message_text(n))
             .collect();
         let mut v = SshView {
+            restart_guard: Default::default(),
             start,
             settings,
             theme,
@@ -504,8 +521,21 @@ impl SshView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.restart_allowed() {
+            return;
+        }
         self.start = start;
         self.start_connect(saved, window, cx);
+    }
+
+    /// The Reconnect action asked for a new session in place of this one.
+    pub fn mark_reconnect(&mut self) {
+        self.restart_guard.request();
+    }
+
+    /// A tab that ended or failed may be restarted; a live one only by a request made for it.
+    fn restart_allowed(&self) -> bool {
+        self.restart_guard.allows(self.is_failed_or_ended())
     }
 
     /// Connect again with the same options (a quick-connect tab, which has no saved secrets).
@@ -515,6 +545,9 @@ impl SshView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.restart_allowed() {
+            return;
+        }
         self.start_connect(saved, window, cx);
     }
 
@@ -658,6 +691,11 @@ impl SshView {
         cx.notify();
     }
 
+    /// The logging settings for the next session of this tab (a reconnect). The running log stays.
+    pub fn set_log_spec(&mut self, spec: Option<crate::streams::logging::LogSpec>) {
+        self.settings.log = spec;
+    }
+
     fn push_log(&mut self, l: LogLine) {
         if self.log.len() >= MAX_LOG_LINES {
             self.log.pop_front();
@@ -697,6 +735,7 @@ impl SshView {
     }
 
     fn start_connect(&mut self, saved: SavedSecrets, window: &mut Window, cx: &mut Context<Self>) {
+        self.restart_guard.new_attempt();
         // Dropping the previous terminal/connection releases everything it held.
         self.term = None;
         self._term_sub = None;
@@ -922,15 +961,19 @@ impl SshView {
                     Some(
                         cx.subscribe_in(&view, window, |this, _v, ev, _window, cx| match ev {
                             ViewEvent::TitleChanged => cx.emit(SshEvent::TitleChanged),
+                            ViewEvent::Notice(n) => {
+                                crate::ui::display::push_notice(&mut this.notices, n);
+                                cx.notify();
+                            }
                             ViewEvent::Ended(end) => this.on_end(end.clone(), cx),
                         }),
                     );
                 self.term = Some(view);
                 self.state = State::Running;
                 for f in failures {
-                    let f = crate::ui::display::message_text(&f);
-                    self.notices.push(f.clone());
-                    cx.emit(SshEvent::Notice(f));
+                    if let Some(f) = crate::ui::display::push_notice(&mut self.notices, &f) {
+                        cx.emit(SshEvent::Notice(f));
+                    }
                 }
                 let typed = self
                     .capture
@@ -941,8 +984,9 @@ impl SshView {
                     let n =
                         "The saved password was refused by the server; the one you typed was used."
                             .to_string();
-                    self.notices.push(n.clone());
-                    cx.emit(SshEvent::Notice(n));
+                    if let Some(n) = crate::ui::display::push_notice(&mut self.notices, &n) {
+                        cx.emit(SshEvent::Notice(n));
+                    }
                 }
                 // Offer to save only the password of the attempt that logged in: the latest method
                 // the core announced must be "password" (a wrong password followed by a key or agent
@@ -1523,6 +1567,31 @@ mod tests {
             );
         }
         assert!(!should_offer_save(true, None, true));
+    }
+
+    #[test]
+    fn ssh_config_cannot_switch_x11_forwarding_on_for_quick_connect() {
+        let cfg = Arc::new(SshConfig::parse(
+            "Host *\n  ForwardX11 yes\n  ForwardX11Trusted yes\n",
+            std::path::Path::new("config"),
+            std::path::Path::new("."),
+        ));
+        // The config itself says yes (so the test would notice if the mapping stopped mattering).
+        assert!(
+            cfg.resolve("h", None, None)
+                .expect("ok")
+                .options
+                .forward_x11
+        );
+        let (o, _) = resolve_in(
+            &SshArgs {
+                target: "u@h".into(),
+                ..SshArgs::default()
+            },
+            || Ok(cfg.clone()),
+        )
+        .expect("resolve");
+        assert!(!o.forward_x11);
     }
 
     #[test]

@@ -38,7 +38,9 @@ if not dpy:
 NAMES = {" ": "space", "\n": "Return", "-": "minus", ".": "period", "/": "slash", "_": "underscore",
          ":": "colon", "'": "apostrophe", '"': "quotedbl", "$": "dollar", "(": "parenleft",
          ")": "parenright", "+": "plus", "=": "equal", ";": "semicolon", "|": "bar", "~": "asciitilde",
-         "*": "asterisk", "@": "at", "#": "numbersign", "!": "exclam", "[": "bracketleft", "]": "bracketright"}
+         "*": "asterisk", "@": "at", "#": "numbersign", "!": "exclam", "[": "bracketleft", "]": "bracketright",
+         "\\": "backslash", "%": "percent", "&": "ampersand", "<": "less", ">": "greater", "{": "braceleft",
+         "}": "braceright", "^": "asciicircum", "`": "grave", ",": "comma", "?": "question"}
 
 
 def keycode(name):
@@ -74,7 +76,7 @@ def type_text(text):
             tap(ch)
         elif ch in NAMES:
             # shifted symbols
-            shifted = ch in '_:"$()+|~*@#!'
+            shifted = ch in '_:"$()+|~*@#!%&<>{}^?'
             tap(NAMES[ch], ["Shift_L"] if shifted else [])
         else:
             sys.exit(f"cannot type {ch!r}")

@@ -15,6 +15,8 @@ use std::collections::BTreeMap;
 pub enum Kind {
     Ssh,
     Local,
+    Telnet,
+    Serial,
     /// A session type this version does not know; shown read-only ("not supported by this
     /// version"), never connected, never rewritten.
     Other(String),
@@ -96,6 +98,8 @@ pub struct FormModel {
     // Local
     pub shell: String,
     pub args: String,
+    // telnet, serial and logging (see `streams::form`)
+    pub st: crate::streams::form::StreamForm,
     // overrides
     pub theme_id: Option<String>,
     pub font_family: String,
@@ -241,6 +245,7 @@ impl FormModel {
             env: Vec::new(),
             shell: String::new(),
             args: String::new(),
+            st: Default::default(),
             theme_id: b.terminal.theme_id.clone(),
             font_family: b.terminal.font_family.clone().unwrap_or_default(),
             font_size: b
@@ -373,6 +378,19 @@ impl FormModel {
                 m.startup_input = l.startup_input.clone().unwrap_or_default();
                 m.env = l.env.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
             }
+            Session::Telnet(t) => {
+                m.kind = Kind::Telnet;
+                m.host = t.host.clone();
+                m.port = t.port.to_string();
+                m.username = t.login_user().to_string();
+                m.term = t.term.clone();
+                m.env = t.env.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+                m.st.load_telnet(t);
+            }
+            Session::Serial(s) => {
+                m.kind = Kind::Serial;
+                m.st.load_serial(s);
+            }
             other => {
                 m.kind = Kind::Other(other.kind_str());
                 let v = serde_json::to_value(other).unwrap_or_default();
@@ -395,7 +413,25 @@ impl FormModel {
                 m.other_info = info;
             }
         }
+        m.st.load_log(b.log.as_ref());
         m
+    }
+
+    /// Change the kind of a new bookmark, moving the port to the new kind's default when it still
+    /// holds the old kind's default.
+    pub fn set_kind(&mut self, k: Kind) {
+        let default_port = |k: &Kind| match k {
+            Kind::Ssh => "22",
+            Kind::Telnet => "23",
+            _ => "",
+        };
+        if self.port.trim() == default_port(&self.kind) || self.port.trim().is_empty() {
+            let p = default_port(&k);
+            if !p.is_empty() {
+                self.port = p.into();
+            }
+        }
+        self.kind = k;
     }
 
     /// Write the form into `b`, keeping every field the form does not own (unknown `extra`
@@ -418,6 +454,7 @@ impl FormModel {
         b.terminal.theme_id = self.theme_id.clone();
         b.terminal.font_family = opt(&self.font_family);
         b.terminal.font_size = self.font_size.trim().parse::<f32>().ok();
+        b.log = self.st.log_overrides(b.log.take());
         let env: BTreeMap<String, String> = self
             .env
             .iter()
@@ -452,6 +489,35 @@ impl FormModel {
                 l.startup_input = opt(&self.startup_input);
                 l.env = env;
                 b.session = Session::Local(l);
+            }
+            Kind::Telnet => {
+                let mut t = match std::mem::replace(
+                    &mut b.session,
+                    Session::Local(LocalSession::default()),
+                ) {
+                    Session::Telnet(t) => t,
+                    _ => nekoterm_store::model::TelnetSession::default(),
+                };
+                self.st.apply_telnet(
+                    &mut t,
+                    &self.host,
+                    &self.port,
+                    &self.term,
+                    &self.username,
+                    env,
+                );
+                b.session = Session::Telnet(t);
+            }
+            Kind::Serial => {
+                let mut s = match std::mem::replace(
+                    &mut b.session,
+                    Session::Local(LocalSession::default()),
+                ) {
+                    Session::Serial(s) => s,
+                    _ => nekoterm_store::model::SerialSession::default(),
+                };
+                self.st.apply_serial(&mut s);
+                b.session = Session::Serial(s);
             }
             Kind::Other(_) => {}
         }
@@ -579,7 +645,7 @@ impl FormModel {
             "args" => &self.args,
             "font_family" => &self.font_family,
             "font_size" => &self.font_size,
-            _ => return self.list_text(id),
+            _ => return self.st.get_text(id).or_else(|| self.list_text(id)),
         };
         Some(t.clone())
     }
@@ -610,7 +676,11 @@ impl FormModel {
             "args" => self.args = v,
             "font_family" => self.font_family = v,
             "font_size" => self.font_size = v,
-            _ => self.set_list_text(id, v),
+            _ => {
+                if !self.st.set_text(id, &v) {
+                    self.set_list_text(id, v)
+                }
+            }
         }
     }
 
@@ -644,6 +714,11 @@ impl FormModel {
         .iter()
         .map(|s| s.to_string())
         .collect();
+        v.extend(
+            crate::streams::form::StreamForm::TEXT_IDS
+                .iter()
+                .map(|s| s.to_string()),
+        );
         for (i, h) in self.jumps.iter().enumerate() {
             if !h.is_ref {
                 for f in ["host", "port", "user", "key"] {
@@ -936,11 +1011,12 @@ pub fn validate_form_with(m: &FormModel, alias_known: bool) -> Vec<FieldError> {
         let id = format!("env.{i}.k");
         if k.is_empty() {
             out.push(err(id, "Name the variable."));
-        } else if !k
-            .chars()
-            .next()
-            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
-            || !k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        } else if m.kind != Kind::Telnet
+            && (!k
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+                || !k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
         {
             out.push(err(
                 id,
@@ -957,6 +1033,23 @@ pub fn validate_form_with(m: &FormModel, alias_known: bool) -> Vec<FieldError> {
             }
         }
         Kind::Ssh => validate_ssh(m, alias_known, &mut out),
+        Kind::Telnet => {
+            for (id, msg) in crate::streams::form::telnet_problems(
+                &m.host,
+                &m.port,
+                &m.term,
+                &m.username,
+                &m.env,
+                m.st.login,
+            ) {
+                out.push(err(id, msg));
+            }
+        }
+        Kind::Serial => {
+            for (id, msg) in crate::streams::form::serial_problems(&m.st) {
+                out.push(err(id, msg));
+            }
+        }
         Kind::Other(_) => {}
     }
     out
@@ -1685,6 +1778,51 @@ mod tests {
         );
         l.args = "'open".into();
         assert!(has(&validate_form(&l), "args"));
+    }
+
+    #[test]
+    fn telnet_environment_names_are_checked_in_the_field() {
+        let mut m = FormModel::from_bookmark(&Bookmark::new(
+            "t",
+            Session::Telnet(nekoterm_store::model::TelnetSession {
+                host: "h".into(),
+                ..Default::default()
+            }),
+        ));
+        assert_eq!(m.kind, Kind::Telnet);
+        m.env = vec![
+            ("DISPLAY".into(), ":0".into()),
+            ("A=B".into(), "1".into()),
+            ("A B".into(), "1".into()),
+            ("n\u{e9}".into(), "1".into()),
+            ("x-y".into(), "1".into()),
+            ("X".repeat(65), "1".into()),
+        ];
+        let e = validate_form(&m);
+        assert!(!has(&e, "env.0.k"));
+        for i in 1..=3 {
+            assert!(has(&e, &format!("env.{i}.k")), "row {i}: {e:?}");
+        }
+        assert!(has(&e, "env.5.k"));
+        // What the engine accepts is accepted here: not only POSIX shell names.
+        assert!(!has(&e, "env.4.k"), "{e:?}");
+        let msg = |i: usize| {
+            e.iter()
+                .find(|x| x.id == format!("env.{i}.k"))
+                .map(|x| x.message.clone())
+                .unwrap_or_default()
+        };
+        assert!(msg(1).contains("="), "{}", msg(1));
+        assert!(msg(2).contains("spaces"), "{}", msg(2));
+        // Every name the form lets through is one the store accepts: saving cannot fail on it.
+        m.env.retain(|(k, _)| k == "DISPLAY" || k == "x-y");
+        assert!(!has_blocking(&validate_form(&m)));
+        let mut b = Bookmark::new("t", Session::Telnet(Default::default()));
+        m.apply_to(&mut b);
+        match &b.session {
+            Session::Telnet(t) => assert!(t.problem().is_none(), "{:?}", t.problem()),
+            _ => panic!("not telnet"),
+        }
     }
 
     #[test]

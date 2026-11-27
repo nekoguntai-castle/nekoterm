@@ -46,7 +46,11 @@ scripts/e2e-ssh.sh
 scripts/e2e-app.sh                         # application shell; needs the SSH fixture, uses a throwaway NEKOTERM_DATA_DIR
 scripts/e2e-focus.sh                       # keyboard ownership (dialogs over a live shell, background prompts); needs the SSH fixture
 scripts/e2e-secrets.sh                     # secrets lifecycle (lock, unlock queue, save offer, quick-connect password); needs the SSH fixture
+scripts/e2e-bindings.sh                    # imported keyboard shortcuts that open a bookmark ask before their first run; no SSH fixture needed
 scripts/e2e-paths.sh                       # settings, keybindings, manager, auto-lock, temporary profile (about 6 minutes); needs the SSH fixture
+scripts/e2e-telnet.sh                      # telnet tabs: quick connect, saved-password login automation, lock/unlock variants, resize, remote close, reconnect; needs the telnet fixture
+scripts/e2e-serial.sh                      # serial tabs on a pty pair: open, type, echo, unplug/replug notices, bar controls, close
+scripts/e2e-logging.sh                     # session logs: text/raw, no escapes in text, typed secrets absent (telnet and a local shell), start-up tabs log, one file per tab, rotation, folder modes, stop/start; needs the telnet fixture
 crates/nekoterm-core/tests/fixture/fixture.sh stop
 crates/nekoterm-core/tests/fixture/telnet-fixture.sh stop
 ```

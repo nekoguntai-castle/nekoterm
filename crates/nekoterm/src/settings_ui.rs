@@ -2,10 +2,14 @@
 //! Every change is written straight to the store (debounced for typed values); the root
 //! listens to the store's settings subscription and applies it live to all terminals.
 
-use crate::actions::{ACTIONS, Action, BindError, Chord, Keymap, info};
+mod logging;
+
+use crate::actions::{Action, BindError, Chord, Keymap};
 use crate::app::{
     AppRequest, ConfirmSpec, DialogKind, KeymapGlobal, PromptSpec, SettingsSection, with_store,
 };
+use crate::binding_trust::{self, Trust};
+use crate::ui::display::display_text;
 use crate::ui::modal::{ModalKey, dialog_key, modal_frame};
 use crate::ui::number::{NumberEvent, NumberField};
 use crate::ui::palette::{self, Palette, contrast, hsla};
@@ -23,7 +27,7 @@ use gpui::{
 };
 use nekoterm_store::settings::{AppSettings, CursorStyle, SecretBackendChoice};
 use nekoterm_store::{Color, Theme};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -33,6 +37,7 @@ use std::time::Duration;
 pub const SECTIONS: &[(SettingsSection, &str)] = &[
     (SettingsSection::General, "General"),
     (SettingsSection::Terminal, "Terminal"),
+    (SettingsSection::Logging, "Logging"),
     (SettingsSection::Themes, "Themes"),
     (SettingsSection::Keybindings, "Keybindings"),
     (SettingsSection::Secrets, "Secrets"),
@@ -337,6 +342,7 @@ pub struct SettingsDialog {
     export_path: Entity<TextField>,
     themes_msg: Option<(bool, String)>,
     selected_theme: String,
+    log_ui: logging::LogUi,
     // keybindings
     keymap: Keymap,
     capture: Option<Action>,
@@ -344,6 +350,13 @@ pub struct SettingsDialog {
     /// A chord that terminal programs rely on, waiting for "Bind anyway".
     pending_warn: Option<(Action, String)>,
     key_msg: Option<String>,
+    /// What the bookmarks named by the keybindings are (title, what they run), once read.
+    /// `None` until the read finishes; a bookmark that does not exist maps to `None`.
+    bookmarks: Option<HashMap<String, Option<Trust>>>,
+    /// The stored keybindings as this dialog last knew them (when it opened, then as last saved):
+    /// a save applies only what the user changed here on top of what is stored now, so a change
+    /// made elsewhere meanwhile (an import) is not overwritten.
+    kb_base: BTreeMap<String, String>,
     _subs: Vec<Subscription>,
 }
 
@@ -369,6 +382,7 @@ impl SettingsDialog {
         cx: &mut Context<Self>,
     ) -> SettingsDialog {
         let s: AppSettings = (*crate::app::settings(cx)).clone();
+        let kb_base = s.keybindings.clone();
         let p = palette::current(cx);
         let fonts = order_fonts(&window.text_system().all_font_names());
         let mut subs: Vec<Subscription> = Vec::new();
@@ -586,6 +600,7 @@ impl SettingsDialog {
             }),
         );
 
+        let log_ui = logging::LogUi::new(&s, cx);
         let keymap = cx
             .try_global::<KeymapGlobal>()
             .map(|k| k.0.clone())
@@ -593,7 +608,7 @@ impl SettingsDialog {
         let selected_theme = s.theme_id.clone();
         let focus = cx.focus_handle();
         window.focus(&focus);
-        SettingsDialog {
+        let mut dialog = SettingsDialog {
             section,
             s,
             focus,
@@ -618,13 +633,98 @@ impl SettingsDialog {
             export_path,
             themes_msg: None,
             selected_theme,
+            log_ui,
             keymap,
             capture: None,
             conflict: None,
             pending_warn: None,
             key_msg: None,
+            bookmarks: None,
+            kb_base,
             _subs: subs,
+        };
+        dialog.load_bookmark_info(cx);
+        dialog
+    }
+
+    /// Read the bookmarks the keybindings open, to show their titles instead of bare ids.
+    fn load_bookmark_info(&mut self, cx: &mut Context<Self>) {
+        let ids: Vec<String> = self
+            .keymap
+            .rows()
+            .iter()
+            .filter_map(|a| a.bookmark_id().map(str::to_string))
+            .collect();
+        if ids.is_empty() {
+            self.bookmarks = Some(HashMap::new());
+            return;
         }
+        with_store(
+            cx,
+            move |svc| {
+                ids.into_iter()
+                    .map(|id| {
+                        let store = svc.store();
+                        let info = store.get_bookmark(&id).ok().map(|b| {
+                            let r = binding_trust::resolve(&b, &|i| store.get_bookmark(i).ok());
+                            Trust::of(svc.trust_key(), &r)
+                        });
+                        (id, info)
+                    })
+                    .collect::<HashMap<_, _>>()
+            },
+            |this, r, cx| {
+                this.bookmarks = Some(r.unwrap_or_default());
+                cx.notify();
+            },
+        );
+    }
+
+    /// The fingerprint a confirmation of this binding is bound to; `None` while the bookmark's
+    /// info has not loaded (or the bookmark does not exist).
+    fn fingerprint_of(&self, a: &Action) -> Option<String> {
+        a.bookmark_id()
+            .and_then(|id| self.bookmarks.as_ref()?.get(id)?.as_ref())
+            .map(|i| i.fingerprint.clone())
+    }
+
+    /// The bookmark's info had not loaded when the binding was made: read it now and write the
+    /// confirmation record when it arrives (a record with no fingerprint would never match and
+    /// the binding would ask on its first use).
+    fn record_when_known(&mut self, chord: Chord, action: Action, cx: &mut Context<Self>) {
+        let Some(id) = action.bookmark_id().map(str::to_string) else {
+            return;
+        };
+        with_store(
+            cx,
+            move |svc| {
+                let store = svc.store();
+                let b = store.get_bookmark(&id).ok()?;
+                let r = binding_trust::resolve(&b, &|i| store.get_bookmark(i).ok());
+                Some((id, Trust::of(svc.trust_key(), &r)))
+            },
+            move |this, r, cx| {
+                let Some((id, info)) = r.flatten() else {
+                    return;
+                };
+                let rec = binding_trust::record(&chord, &action, &info.fingerprint);
+                this.bookmarks
+                    .get_or_insert_with(HashMap::new)
+                    .insert(id, Some(info));
+                // Only while the binding is still the one the user made.
+                let (c2, a2) = (chord.to_string_canonical(), action.text());
+                this.queue(
+                    "binding-record",
+                    move |s| {
+                        if s.keybindings.get(&a2) == Some(&c2) {
+                            binding_trust::apply(s, std::slice::from_ref(&rec));
+                        }
+                    },
+                    cx,
+                );
+                this.flush(cx);
+            },
+        );
     }
 
     // ------------------------------------------------------------- writing
@@ -888,6 +988,8 @@ impl SettingsDialog {
             ),
             confirm_label: "Delete".into(),
             danger: true,
+            unattended: false,
+            details: Vec::new(),
             then: std::rc::Rc::new(move |_w, cx| {
                 let id = id.clone();
                 me.update(cx, |_d, cx| {
@@ -933,9 +1035,29 @@ impl SettingsDialog {
 
     // ----------------------------------------------------------- keybindings
 
-    fn persist_keymap(&mut self, cx: &mut Context<Self>) {
+    /// Save the keymap. `bound`: a binding the user has just made here, which counts as
+    /// confirmed (an action that asks before its first run from an imported binding does not
+    /// ask about this one).
+    fn persist_keymap(&mut self, bound: Option<(&Action, &str)>, cx: &mut Context<Self>) {
         let o = self.keymap.overrides();
-        self.queue("keybindings", move |s| s.keybindings = o.clone(), cx);
+        let base = std::mem::replace(&mut self.kb_base, o.clone());
+        let mut add: Vec<String> = Vec::new();
+        if let Some((a, c)) = bound.filter(|(a, _)| a.is_external())
+            && let Some(c) = Chord::parse(c)
+        {
+            match self.fingerprint_of(a) {
+                Some(fp) => add.push(binding_trust::record(&c, a, &fp)),
+                None => self.record_when_known(c, a.clone(), cx),
+            }
+        }
+        self.queue(
+            "keybindings",
+            move |s| {
+                s.keybindings = merge_keybindings(&base, &o, &s.keybindings);
+                binding_trust::apply(s, &add);
+            },
+            cx,
+        );
         self.flush(cx);
     }
 
@@ -949,23 +1071,23 @@ impl SettingsDialog {
             }
             Capture::Unbind => {
                 self.capture = None;
-                match self.keymap.unbind(action) {
+                match self.keymap.unbind(&action) {
                     Ok(()) => {
-                        self.key_msg = Some(format!("\"{}\" is now unbound.", info(action).title));
-                        self.persist_keymap(cx);
+                        self.key_msg = Some(format!("\"{}\" is now unbound.", action.title()));
+                        self.persist_keymap(None, cx);
                     }
                     Err(e) => self.key_msg = Some(e.to_string()),
                 }
             }
             Capture::Chord(c) => {
                 let s = c.to_string_canonical();
-                match self.keymap.rebind(action, &s) {
+                match self.keymap.rebind(&action, &s) {
                     Ok(_) => {
                         self.capture = None;
                         self.conflict = None;
                         self.key_msg =
-                            Some(format!("\"{}\" is now {}.", info(action).title, c.pretty()));
-                        self.persist_keymap(cx);
+                            Some(format!("\"{}\" is now {}.", action.title(), c.pretty()));
+                        self.persist_keymap(Some((&action, &s)), cx);
                     }
                     Err(BindError::TerminalNeeds(why)) => {
                         // Valid, but a program in the terminal wants this key: ask first.
@@ -979,12 +1101,12 @@ impl SettingsDialog {
                     Err(BindError::Conflict(other)) => {
                         self.capture = None;
                         self.key_msg =
-                            Some(BindError::Conflict(other).to_string().replace(
+                            Some(BindError::Conflict(other.clone()).to_string().replace(
                                 "already used",
                                 &format!("{} is already used", c.pretty()),
                             ));
                         self.conflict = Some(PendingConflict {
-                            action,
+                            action: action.clone(),
                             chord: s,
                             other,
                         });
@@ -1007,22 +1129,22 @@ impl SettingsDialog {
     /// The user accepted the warning about a chord terminal programs use.
     fn bind_anyway(&mut self, cx: &mut Context<Self>) {
         if let Some((action, chord)) = self.pending_warn.take() {
-            match self.keymap.rebind_confirmed(action, &chord) {
+            match self.keymap.rebind_confirmed(&action, &chord) {
                 Ok(_) => {
                     self.key_msg = Some(format!(
                         "\"{}\" is now {}.",
-                        info(action).title,
+                        action.title(),
                         Chord::parse(&chord).map_or(chord.clone(), |c| c.pretty())
                     ));
-                    self.persist_keymap(cx);
+                    self.persist_keymap(Some((&action, &chord)), cx);
                 }
                 Err(BindError::Conflict(other)) => {
+                    self.key_msg = Some(BindError::Conflict(other.clone()).to_string());
                     self.conflict = Some(PendingConflict {
-                        action,
+                        action: action.clone(),
                         chord,
                         other,
                     });
-                    self.key_msg = Some(BindError::Conflict(other).to_string());
                 }
                 Err(e) => self.key_msg = Some(e.to_string()),
             }
@@ -1032,20 +1154,20 @@ impl SettingsDialog {
 
     fn replace_conflict(&mut self, cx: &mut Context<Self>) {
         if let Some(c) = self.conflict.take() {
-            if let Err(e) = self.keymap.unbind(c.other) {
+            if let Err(e) = self.keymap.unbind(&c.other) {
                 // The other action must keep its shortcut (settings, palette): keep the old binding.
                 self.key_msg = Some(e.to_string());
                 cx.notify();
                 return;
             }
-            match self.keymap.rebind_confirmed(c.action, &c.chord) {
+            match self.keymap.rebind_confirmed(&c.action, &c.chord) {
                 Ok(_) => {
                     self.key_msg = Some(format!(
                         "\"{}\" now uses it; \"{}\" is unbound.",
-                        info(c.action).title,
-                        info(c.other).title
+                        c.action.title(),
+                        c.other.title()
                     ));
-                    self.persist_keymap(cx);
+                    self.persist_keymap(Some((&c.action, &c.chord)), cx);
                 }
                 Err(e) => self.key_msg = Some(e.to_string()),
             }
@@ -1077,6 +1199,7 @@ impl SettingsDialog {
         ] {
             f.update(cx, |f, _| f.set_palette(p));
         }
+        self.log_ui.push_palette(p, cx);
         let opts = theme_options(cx);
         let cur = self.theme.read(cx).selected().map(str::to_string);
         self.theme.update(cx, |s, cx| {
@@ -1215,6 +1338,70 @@ impl SettingsDialog {
         if let Some(w) = &self.font_warn {
             font_col = font_col.child(message(w.clone(), p.warn));
         }
+        let chosen = crate::backdrop_setting::chosen(&self.s);
+        let mut bd_segs: Vec<AnyElement> = Vec::new();
+        let mut bd_reasons: Vec<String> = Vec::new();
+        for (b, label, why) in crate::backdrop_setting::options() {
+            if let Some(why) = why {
+                // Unsupported here: shown but not clickable, with the reason below.
+                if !bd_reasons.contains(&why) {
+                    bd_reasons.push(why);
+                }
+                bd_segs.push(
+                    div()
+                        .id(gpui::SharedString::from(format!("bd-{label}")))
+                        .px(px(10.0))
+                        .py(px(4.0))
+                        .text_size(px(13.0))
+                        .bg(hsla(p.input_bg))
+                        .text_color(hsla(p.text_dim))
+                        .opacity(0.5)
+                        .child(label)
+                        .into_any_element(),
+                );
+                continue;
+            }
+            bd_segs.push(segment(
+                gpui::SharedString::from(format!("bd-{label}")),
+                label,
+                chosen == b,
+                p,
+                cx.listener(move |this, _e, _w, cx| {
+                    this.queue(
+                        crate::backdrop_setting::KEY,
+                        move |s| {
+                            if b == nekoterm_core::platform::backdrop::Backdrop::None {
+                                s.extra.remove(crate::backdrop_setting::KEY);
+                            } else {
+                                s.extra.insert(
+                                    crate::backdrop_setting::KEY.to_string(),
+                                    crate::backdrop_setting::serialize(b).into(),
+                                );
+                            }
+                        },
+                        cx,
+                    )
+                }),
+            ));
+        }
+        let mut bd_col =
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .child(segmented("window-backdrop", p, bd_segs));
+        if !bd_reasons.is_empty() {
+            bd_col = bd_col.child(message(
+                format!("Unavailable: {}", bd_reasons.join("; ")),
+                p.text_dim,
+            ));
+        }
+        if let Some(why) = cx
+            .try_global::<crate::backdrop_setting::Failure>()
+            .and_then(|f| f.0.clone())
+        {
+            bd_col = bd_col.child(message(format!("Could not apply: {why}"), p.warn));
+        }
         let mut shell_col = div()
             .flex()
             .flex_col()
@@ -1260,6 +1447,12 @@ impl SettingsDialog {
                     this.apply_theme(id, cx);
                 }),
             )))
+            .child(form_row(
+                "Window backdrop",
+                Some("a system material behind a slightly see-through terminal background; default None".into()),
+                bd_col,
+                p,
+            ))
             .child(form_row(
                 "Cursor",
                 None,
@@ -1503,15 +1696,48 @@ impl SettingsDialog {
             .child(right)
     }
 
+    /// The name of a keybinding row. An action that opens a bookmark shows the bookmark's title
+    /// (or that it is missing) with the id as secondary text. All of it is untrusted text.
+    fn row_title(&self, a: &Action, p: &Palette) -> Div {
+        let flag = self.keymap.terminal_flag(a).map(|_| {
+            div()
+                .text_size(px(11.0))
+                .text_color(hsla(p.warn))
+                .child("a key terminal programs use")
+        });
+        let Some(id) = a.bookmark_id() else {
+            return div()
+                .flex_1()
+                .child(display_text(&a.title(), 80))
+                .children(flag);
+        };
+        let name = match self.bookmarks.as_ref().map(|m| m.get(id)) {
+            None => "Open bookmark".to_string(),
+            Some(Some(Some(i))) => format!("Open bookmark \"{}\"", display_text(&i.title, 60)),
+            Some(_) => "Open bookmark (missing bookmark)".to_string(),
+        };
+        div()
+            .flex_1()
+            .min_w(px(0.0))
+            .child(name)
+            .child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(hsla(p.text_dim))
+                    .child(format!("id {}", display_text(id, 60))),
+            )
+            .children(flag)
+    }
+
     fn render_keys(&mut self, p: &Palette, cx: &mut Context<Self>) -> Div {
         let mut col = div().flex().flex_col().gap(px(1.0));
         col = col.child(div().text_size(px(12.0)).text_color(hsla(p.text_dim)).pb(px(6.0)).child("Choose Change, then press the new key combination. Esc cancels; Backspace or Delete unbinds."));
         for c in self.keymap.conflicts() {
             col = col.child(message(
                 format!(
-                    "Conflict: \"{}\" and \"{}\" both use {}.",
-                    info(c.0).title,
-                    info(c.1).title,
+                    "Conflict: \"{}\" and \"{}\" both use {}; neither runs until one is changed.",
+                    display_text(&c.0.title(), 60),
+                    display_text(&c.1.title(), 60),
                     c.2.pretty()
                 ),
                 p.danger,
@@ -1556,7 +1782,7 @@ impl SettingsDialog {
             );
         }
         if let Some(c) = &self.conflict {
-            let other = info(c.other).title;
+            let other = c.other.title();
             col = col.child(
                 div()
                     .flex()
@@ -1584,15 +1810,74 @@ impl SettingsDialog {
                     )),
             );
         }
-        for i in ACTIONS {
-            let a = i.action;
-            let capturing = self.capture == Some(a);
+        for (i, pr) in self.keymap.problems().iter().enumerate() {
+            let key = pr.key.clone();
+            let over = pr.over_limit;
+            let text = if over > 0 {
+                display_text(&pr.reason, 160)
+            } else {
+                format!(
+                    "Not applied, kept as stored: \"{}\" = \"{}\" ({}).",
+                    display_text(&pr.key, 70),
+                    display_text(&pr.value, 30),
+                    display_text(&pr.reason, 120)
+                )
+            };
+            let mut row = div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .child(div().flex_1().min_w(px(0.0)).child(message(text, p.warn)));
+            if over > 0 {
+                row = row.child(button(
+                    gpui::ElementId::Name(format!("key-problem-remove-all-{i}").into()),
+                    format!("Remove all {over}"),
+                    ButtonKind::Ghost,
+                    true,
+                    p,
+                    cx.listener(move |this, _e, _w, cx| {
+                        this.keymap.remove_over_limit();
+                        this.key_msg = None;
+                        this.persist_keymap(None, cx);
+                    }),
+                ));
+            } else {
+                row = row.child(button(
+                    gpui::ElementId::Name(format!("key-problem-remove-{i}").into()),
+                    "Remove",
+                    ButtonKind::Ghost,
+                    true,
+                    p,
+                    cx.listener(move |this, _e, _w, cx| {
+                        this.keymap.remove_problem(&key);
+                        this.key_msg = None;
+                        this.persist_keymap(None, cx);
+                    }),
+                ));
+            }
+            col = col.child(row);
+        }
+        let hidden = self.keymap.problem_count() - self.keymap.problems().len();
+        if hidden > 0 {
+            col = col.child(message(
+                format!(
+                    "{hidden} more stored keybindings were not applied; they are kept as stored."
+                ),
+                p.warn,
+            ));
+        }
+        let overrides = self.keymap.overrides();
+        for a in self.keymap.rows() {
+            let id = a.text();
+            let capturing = self.capture.as_ref() == Some(&a);
             let label = if capturing {
                 "Press keys...".to_string()
             } else {
-                self.keymap.label(a).unwrap_or_else(|| "unbound".into())
+                self.keymap.label(&a).unwrap_or_else(|| "unbound".into())
             };
-            let changed = self.keymap.overrides().contains_key(i.id);
+            let changed = overrides.contains_key(&id);
+            let (a_change, a_reset) = (a.clone(), a.clone());
             col = col.child(
                 div()
                     .flex()
@@ -1600,7 +1885,7 @@ impl SettingsDialog {
                     .items_center()
                     .gap(px(8.0))
                     .py(px(2.0))
-                    .child(div().flex_1().child(i.title))
+                    .child(self.row_title(&a, p))
                     .child(
                         div()
                             .w(px(150.0))
@@ -1608,16 +1893,16 @@ impl SettingsDialog {
                             .child(label),
                     )
                     .child(button(
-                        gpui::ElementId::Name(format!("key-change-{}", i.id).into()),
+                        gpui::ElementId::Name(format!("key-change-{id}").into()),
                         if capturing { "Cancel" } else { "Change" },
                         ButtonKind::Secondary,
                         true,
                         p,
                         cx.listener(move |this, _e, _w, cx| {
-                            this.capture = if this.capture == Some(a) {
+                            this.capture = if this.capture.as_ref() == Some(&a_change) {
                                 None
                             } else {
-                                Some(a)
+                                Some(a_change.clone())
                             };
                             this.conflict = None;
                             this.pending_warn = None;
@@ -1626,15 +1911,15 @@ impl SettingsDialog {
                         }),
                     ))
                     .child(button(
-                        gpui::ElementId::Name(format!("key-reset-{}", i.id).into()),
+                        gpui::ElementId::Name(format!("key-reset-{id}").into()),
                         "Reset",
                         ButtonKind::Ghost,
                         changed,
                         p,
                         cx.listener(move |this, _e, _w, cx| {
-                            this.keymap.reset(a);
+                            this.keymap.reset(&a_reset);
                             this.key_msg = None;
-                            this.persist_keymap(cx);
+                            this.persist_keymap(None, cx);
                         }),
                     )),
             );
@@ -1685,7 +1970,7 @@ impl SettingsDialog {
     }
 
     fn on_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(a) = self.capture {
+        if let Some(a) = self.capture.clone() {
             self.capture_key(a, ev, cx);
             cx.stop_propagation();
             return;
@@ -1698,6 +1983,26 @@ impl SettingsDialog {
 }
 
 use gpui::Div;
+
+/// The stored keybindings after a save: what is stored now (`current`) with only the changes the
+/// dialog made applied (`new` against `base`, the bindings the dialog last knew). With nothing
+/// changed elsewhere this is `new`; a binding added or changed elsewhere meanwhile survives.
+pub fn merge_keybindings(
+    base: &BTreeMap<String, String>,
+    new: &BTreeMap<String, String>,
+    current: &BTreeMap<String, String>,
+) -> BTreeMap<String, String> {
+    let mut out = current.clone();
+    for (k, v) in new {
+        if base.get(k) != Some(v) {
+            out.insert(k.clone(), v.clone());
+        }
+    }
+    for k in base.keys().filter(|k| !new.contains_key(*k)) {
+        out.remove(k);
+    }
+    out
+}
 
 impl Render for SettingsDialog {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1744,6 +2049,7 @@ impl Render for SettingsDialog {
         let pane = match self.section {
             SettingsSection::General => self.render_general(&p, cx),
             SettingsSection::Terminal => self.render_terminal(&p, cx),
+            SettingsSection::Logging => self.render_logging(&p, cx),
             SettingsSection::Themes => self.render_themes(&p, cx),
             SettingsSection::Keybindings => self.render_keys(&p, cx),
             SettingsSection::Secrets => self.render_secrets(&p, cx),
@@ -1960,14 +2266,14 @@ mod tests {
             panic!("chord")
         };
         assert_eq!(
-            km.validate(Action::NewTab, &c.to_string_canonical()),
+            km.validate(&Action::NewTab, &c.to_string_canonical()),
             Err(BindError::Conflict(Action::CloseTab))
         );
         let Capture::Chord(c) = chord_from_keystroke("c", true, false, false) else {
             panic!("chord")
         };
         assert_eq!(
-            km.validate(Action::NewTab, &c.to_string_canonical()),
+            km.validate(&Action::NewTab, &c.to_string_canonical()),
             Err(BindError::ReservedByTerminal)
         );
     }
@@ -1990,5 +2296,36 @@ mod tests {
             step_section(SettingsSection::Secrets, 1),
             SettingsSection::Secrets
         );
+    }
+}
+
+#[cfg(test)]
+mod merge_tests {
+    use super::merge_keybindings;
+    use std::collections::BTreeMap;
+
+    fn m(v: &[(&str, &str)]) -> BTreeMap<String, String> {
+        v.iter()
+            .map(|(a, b)| (a.to_string(), b.to_string()))
+            .collect()
+    }
+
+    /// Settings opened with one set of keybindings; an import wrote others; the dialog saves its
+    /// own change: the import's bindings must survive.
+    #[test]
+    fn a_save_keeps_bindings_changed_elsewhere_since_the_dialog_opened() {
+        let base = m(&[("new_tab", "alt-1")]);
+        let new = m(&[("new_tab", "alt-1"), ("close_tab", "alt-2")]);
+        let stored_now = m(&[("new_tab", "alt-1"), ("open_bookmark:id=x", "ctrl-alt-j")]);
+        let merged = merge_keybindings(&base, &new, &stored_now);
+        assert_eq!(
+            merged.get("open_bookmark:id=x").map(String::as_str),
+            Some("ctrl-alt-j")
+        );
+        assert_eq!(merged.get("close_tab").map(String::as_str), Some("alt-2"));
+        // Nothing changed elsewhere: the result is exactly the dialog's list.
+        assert_eq!(merge_keybindings(&base, &new, &base), new);
+        // A reset in the dialog removes the stored entry.
+        assert!(!merge_keybindings(&new, &base, &new).contains_key("close_tab"));
     }
 }

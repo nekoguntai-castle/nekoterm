@@ -3,9 +3,9 @@
 //! plug in by providing the same two traits.
 
 use bytes::Bytes;
-use nekoterm_core::{Event, SpawnSpec, State};
+use nekoterm_core::SpawnSpec;
+use nekoterm_core::stream::{ByteSession, StateChange};
 use std::sync::Arc;
-use std::sync::mpsc::{Sender, channel};
 
 /// Why a session ended. Every session reports exactly one of these, last.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -31,6 +31,16 @@ impl SessionEnd {
     /// A normal end (status 0 or closed by us): the tab may close by itself.
     pub fn is_clean(&self) -> bool {
         matches!(self, SessionEnd::Exited(0) | SessionEnd::ClosedLocally)
+    }
+
+    /// The reason for a banner that already says "Disconnected" or "Connection failed": a failure
+    /// is its own text, everything else is [`SessionEnd::describe`]. Every session kind's end text
+    /// comes from these two functions (the exit-status formatter goes into `describe`).
+    pub fn reason(&self) -> String {
+        match self {
+            SessionEnd::Failed(why) | SessionEnd::Lost(why) => why.clone(),
+            other => other.describe(),
+        }
     }
 
     /// One line for the status bar of a tab that stays open.
@@ -68,9 +78,16 @@ pub fn ntstatus_text(code: u32) -> String {
 }
 
 /// What a session produces.
+#[derive(Debug, Clone, PartialEq)]
 pub enum SessionEvent {
     /// Bytes from the remote side, in order.
     Output(Bytes),
+    /// Local echo of what the user typed (serial with local echo): drawn, never logged as output.
+    Echo(Bytes),
+    /// A message from NekoTerm itself (a link lost, a device refused): drawn as NekoTerm's own line.
+    Notice(String),
+    /// The connection or what was negotiated over it changed.
+    State(StateChange),
     /// The session is over, and why. Nothing follows.
     End(SessionEnd),
 }
@@ -79,10 +96,30 @@ pub enum SessionEvent {
 pub trait Session: Send + Sync {
     /// Queue bytes for the remote side.
     fn write(&self, data: &[u8]);
+    /// What the user typed (keys, text, paste): like `write`, and the session may echo it locally.
+    /// Returns whether the input was accepted for sending (a session that is still connecting, or
+    /// whose queue is full, refuses it); only accepted input may be logged.
+    fn typed(&self, data: &[u8]) -> bool {
+        self.write(data);
+        true
+    }
     /// Tell the remote side the window size changed.
     fn resize(&self, cols: u16, rows: u16);
     /// Terminate the session. Safe to call more than once.
     fn close(&self);
+    /// The unified session behind this one (per-kind controls: serial lines, telnet state).
+    fn byte_session(&self) -> Option<Arc<dyn ByteSession>> {
+        None
+    }
+    /// Which transport this is (`None` for a session without a unified one, e.g. in tests).
+    fn kind(&self) -> Option<nekoterm_core::stream::SessionKind> {
+        self.byte_session().map(|b| b.kind())
+    }
+    /// A local PTY: does the terminal hide what is typed right now (echo off in line mode)?
+    /// `None`: not a PTY, or not knowable on this platform. See `streams::gate`.
+    fn input_hidden(&self) -> Option<bool> {
+        None
+    }
 }
 
 /// The read side of a session. `recv` blocks until the next event and returns
@@ -106,11 +143,8 @@ pub struct Connected {
     pub events: Box<dyn EventSource>,
 }
 
-/// A shell on a local PTY.
-pub struct LocalSession {
-    pty: nekoterm_core::Session,
-    input: Sender<Bytes>,
-}
+/// A shell on a local PTY, through the unified session (`nekoterm_core::stream::spawn_pty`).
+pub struct LocalSession;
 
 impl LocalSession {
     /// Start the user's default shell.
@@ -118,54 +152,20 @@ impl LocalSession {
         Self::spawn_spec(SpawnSpec::default_shell(cols, rows))
     }
 
-    /// Start `spec` on a PTY.
+    /// Start `spec` on a PTY. A shell that cannot start is an error here (the tab shows it), not a
+    /// session that ends at once.
     pub fn spawn_spec(spec: SpawnSpec) -> Result<Connected, String> {
         let shell = spec.exec.clone();
-        let (pty, rx) = nekoterm_core::Session::spawn("tab", spec)
-            .map_err(|e| format!("could not start {shell}: {e}"))?;
-        // Unbounded hand-off so write() never blocks the UI thread; a
-        // forwarder thread applies the PTY's bounded-queue backpressure.
-        let (input, input_rx) = channel::<Bytes>();
-        let fwd = pty.input_tx.clone();
-        std::thread::Builder::new()
-            .name("pty-input".into())
-            .spawn(move || {
-                while let Ok(b) = input_rx.recv() {
-                    if fwd.blocking_send(b).is_err() {
-                        break;
-                    }
-                }
-            })
-            .map_err(|e| format!("could not start input thread: {e}"))?;
-        let session = Arc::new(LocalSession { pty, input });
-        Ok(Connected {
-            session,
-            events: Box::new(LocalEvents(rx)),
-        })
+        let (byte, rx) = nekoterm_core::stream::spawn_pty("tab", spec);
+        if let nekoterm_core::stream::SessionState::Ended(
+            nekoterm_core::stream::SessionEnd::Failed(why),
+        ) = byte.state()
+        {
+            return Err(format!("could not start {shell}: {why}"));
+        }
+        crate::streams::adapter::connected(byte, rx, crate::streams::adapter::Flavour::Local)
     }
 }
-
-impl Session for LocalSession {
-    fn write(&self, data: &[u8]) {
-        let _ = self.input.send(Bytes::copy_from_slice(data));
-    }
-
-    fn resize(&self, cols: u16, rows: u16) {
-        let _ = self.pty.resize(cols, rows);
-    }
-
-    fn close(&self) {
-        self.pty.kill();
-    }
-}
-
-impl Drop for LocalSession {
-    fn drop(&mut self) {
-        self.pty.kill();
-    }
-}
-
-struct LocalEvents(tokio::sync::mpsc::Receiver<Event>);
 
 /// Name of a signal number for the status line ("TERM", "KILL", ...), the number when unknown.
 /// Windows has no signals (the core never reports `State::Signaled` there), so only the number is shown.
@@ -195,36 +195,6 @@ pub fn signal_name(n: i32) -> String {
     name.to_string()
 }
 
-/// How a local session's final state is shown to the rest of the app.
-pub fn end_from_state(s: State) -> SessionEnd {
-    match s {
-        State::Exited(c) => SessionEnd::Exited(c),
-        State::Signaled(sig) => SessionEnd::Signaled(signal_name(sig)),
-        State::Terminated(code) => SessionEnd::Terminated(code),
-        State::Closed => SessionEnd::ClosedLocally,
-        State::Failed(why) => SessionEnd::Failed(why),
-        // Not final: the core never sends these in an Exit event.
-        State::Running | State::Closing => SessionEnd::ClosedByRemote,
-    }
-}
-
-fn map_event(ev: Event) -> SessionEvent {
-    match ev {
-        Event::Data(b) => SessionEvent::Output(b),
-        Event::Exit(s) => SessionEvent::End(end_from_state(s)),
-    }
-}
-
-impl EventSource for LocalEvents {
-    fn recv(&mut self) -> Option<SessionEvent> {
-        self.0.blocking_recv().map(map_event)
-    }
-
-    fn try_recv(&mut self) -> Option<SessionEvent> {
-        self.0.try_recv().ok().map(map_event)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -245,6 +215,7 @@ mod tests {
             match c.events.recv() {
                 Some(SessionEvent::Output(b)) => out.extend_from_slice(&b),
                 Some(SessionEvent::End(e)) => return (String::from_utf8_lossy(&out).into(), e),
+                Some(_) => {}
                 None => panic!("events ended without an End"),
             }
         }
@@ -283,7 +254,12 @@ mod tests {
         c.session.close();
         loop {
             match c.events.recv() {
-                Some(SessionEvent::Output(_)) => {}
+                Some(
+                    SessionEvent::Output(_)
+                    | SessionEvent::Echo(_)
+                    | SessionEvent::Notice(_)
+                    | SessionEvent::State(_),
+                ) => {}
                 Some(SessionEvent::End(e)) => {
                     assert_eq!(e, SessionEnd::ClosedLocally);
                     assert!(e.is_clean(), "a close we asked for closes the tab");
@@ -292,34 +268,6 @@ mod tests {
                 None => panic!("no End event after close()"),
             }
         }
-    }
-
-    #[test]
-    fn local_end_states_keep_their_reason() {
-        assert_eq!(end_from_state(State::Exited(0)), SessionEnd::Exited(0));
-        assert_eq!(end_from_state(State::Exited(127)), SessionEnd::Exited(127));
-        assert_eq!(
-            end_from_state(State::Signaled(15)),
-            SessionEnd::Signaled("TERM".into())
-        );
-        assert_eq!(
-            end_from_state(State::Signaled(9)),
-            SessionEnd::Signaled("KILL".into())
-        );
-        assert_eq!(
-            end_from_state(State::Signaled(40)),
-            SessionEnd::Signaled("40".into())
-        );
-        assert_eq!(
-            end_from_state(State::Terminated(0xC000_013A)),
-            SessionEnd::Terminated(0xC000_013A)
-        );
-        assert_eq!(end_from_state(State::Exited(-1)), SessionEnd::Exited(-1));
-        assert_eq!(end_from_state(State::Closed), SessionEnd::ClosedLocally);
-        assert_eq!(
-            end_from_state(State::Failed("x".into())),
-            SessionEnd::Failed("x".into())
-        );
     }
 
     #[test]

@@ -44,6 +44,10 @@ pub struct Behavior {
     pub banner: Option<String>,
     /// A keyboard-interactive round: name, instructions, prompts `(text, echo)`.
     pub kbd: Option<KbdRound>,
+    /// Answer an `x11-req` with failure instead of success.
+    pub deny_x11: bool,
+    /// Wait this long (ms) before answering an `x11-req`.
+    pub x11_reply_delay_ms: u64,
 }
 
 /// What the server asks of the client after login.
@@ -63,6 +67,8 @@ struct Shared {
     held: Mutex<Vec<Channel<Msg>>>,
     forwards: Mutex<Vec<(String, u32)>>,
     answers: Mutex<Vec<Vec<String>>>,
+    /// `(protocol, cookie, screen)` of every `x11-req` the client made.
+    x11_requests: Mutex<Vec<(String, String, u32)>>,
 }
 
 pub struct Hostile {
@@ -214,6 +220,53 @@ impl server::Handler for Srv {
         Ok(())
     }
 
+    async fn channel_open_session(
+        &mut self,
+        _channel: Channel<Msg>,
+        reply: russh::server::ChannelOpenHandle,
+        _session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        reply.accept().await;
+        Ok(())
+    }
+
+    async fn x11_request(
+        &mut self,
+        channel: ChannelId,
+        _single_connection: bool,
+        x11_auth_protocol: &str,
+        x11_auth_cookie: &str,
+        x11_screen_number: u32,
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        self.shared.x11_requests.lock().unwrap().push((
+            x11_auth_protocol.to_string(),
+            x11_auth_cookie.to_string(),
+            x11_screen_number,
+        ));
+        if self.behavior.x11_reply_delay_ms > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(
+                self.behavior.x11_reply_delay_ms,
+            ))
+            .await;
+        }
+        if self.behavior.deny_x11 {
+            session.channel_failure(channel)?;
+        } else {
+            session.channel_success(channel)?;
+        }
+        Ok(())
+    }
+
+    async fn shell_request(
+        &mut self,
+        channel: ChannelId,
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        session.channel_success(channel)?;
+        Ok(())
+    }
+
     async fn tcpip_forward(
         &mut self,
         address: &str,
@@ -302,6 +355,21 @@ impl Hostile {
             }
             Err(e) => Err(e.to_string()),
         }
+    }
+
+    /// `(protocol, cookie, screen)` of every `x11-req` the client sent.
+    pub fn x11_requests(&self) -> Vec<(String, String, u32)> {
+        self.shared.x11_requests.lock().unwrap().clone()
+    }
+
+    /// Open an X11 channel toward the client and hand it to the caller (not kept). `Err` is the
+    /// client's refusal.
+    pub async fn open_x11_channel(&self) -> Result<Channel<Msg>, String> {
+        self.wait_logged_in().await;
+        let h = self.shared.handle.lock().unwrap().clone().expect("handle");
+        h.channel_open_x11("203.0.113.9", 6000)
+            .await
+            .map_err(|e| e.to_string())
     }
 
     /// `(address, port)` of every `tcpip-forward` request the client made.
