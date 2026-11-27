@@ -891,10 +891,13 @@ impl Root {
         let Some(initial) = self.initial.take() else {
             return;
         };
+        // A start with a link, `--bookmark`, `--connect`, `ssh` ... opens what was asked for
+        // instead of the default local shell (the shell was not prefetched either, see `main`).
+        let asked = !initial.is_empty();
         self.open_requests(initial, window, cx);
         // Always taken, so a prefetched shell the settings do not allow is killed right away.
         let prefetched = take_prefetched_shell();
-        if self.ws.is_empty() {
+        if self.ws.is_empty() && !asked {
             let usable = prefetch_usable(&self.settings);
             self.new_local_with(
                 None,
@@ -2083,6 +2086,7 @@ impl Root {
                 // the tab has when the answer comes (one that was split off meanwhile included,
                 // one that closed meanwhile is simply gone). One dialog covers every pane.
                 unattended: false,
+                quiet_period: false,
                 alt: None,
                 details: details
                     .into_iter()
@@ -2129,6 +2133,7 @@ impl Root {
                 confirm_label: "Close pane".into(),
                 danger: true,
                 unattended: false,
+                quiet_period: false,
                 alt: None,
                 details: Vec::new(),
                 then: std::rc::Rc::new(move |window, cx| {
@@ -2156,6 +2161,7 @@ impl Root {
                 confirm_label: "Quit".into(),
                 danger: true,
                 unattended: false,
+                quiet_period: false,
                 alt: None,
                 details: Vec::new(),
                 then: std::rc::Rc::new(|_window, cx| cx.quit()),
@@ -2884,6 +2890,7 @@ impl Root {
                 confirm_label: "Run and allow".into(),
                 danger: true,
                 unattended: true,
+                quiet_period: false,
                 alt: None,
                 details: Vec::new(),
                 then: std::rc::Rc::new(move |window, cx| {
@@ -2970,6 +2977,7 @@ impl Root {
                     confirm_label: "Run and allow".into(),
                     danger: true,
                     unattended: true,
+                    quiet_period: false,
                     alt: None,
                     details: trust.lines.clone(),
                     then: std::rc::Rc::new(move |window, cx| {
@@ -3112,6 +3120,7 @@ impl Root {
                             confirm_label: "Reconnect".into(),
                             danger: true,
                             unattended: false,
+                            quiet_period: false,
                             alt: None,
                             details: Vec::new(),
                             then: std::rc::Rc::new(move |window, cx| {
@@ -3439,6 +3448,7 @@ impl Root {
             confirm_label: "Paste".into(),
             danger: true,
             unattended: false,
+            quiet_period: false,
             alt: None,
             details: Vec::new(),
             then: std::rc::Rc::new(move |_window, cx| {
@@ -3927,6 +3937,7 @@ impl Root {
                     confirm_label: if splitting { "Split" } else { "Reconnect" }.into(),
                     danger: true,
                     unattended: true,
+                    quiet_period: false,
                     alt: None,
                     details: trust.lines.clone(),
                     then: std::rc::Rc::new(move |window, cx| {

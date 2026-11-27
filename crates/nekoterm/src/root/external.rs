@@ -13,10 +13,25 @@
 //!   held until the store is open (start-up) and are never dropped without a toast.
 //!
 //! Every text is parsed here with the strict parsers of `deep_link`, whoever sent it.
+//!
+//! **What the question shows is the value that is dialled.** The checked, typed [`Target`]
+//! (scheme, host, the port only if the link gave one, user) goes from the parser to the connect
+//! call without ever being turned back into text and parsed again. It is resolved ONCE, with
+//! exactly the function the ordinary connect path uses (`SshStart::from_args_in`, which applies
+//! ssh_config), and the text of the question is built from that resolved value, which is also
+//! the value the Connect button hands to `open_ssh`. An SSH target only ever goes to SSH; only a
+//! telnet target goes to the stream path. No text is sniffed for what it "looks like".
 
 use super::*;
-use crate::deep_link::{self, NameLookup, Open, Target};
+use crate::binding_trust::DetailLine;
+use crate::deep_link::{self, NameLookup, Open, Scheme, Target};
+use crate::ssh_view::SshArgs;
 use std::collections::VecDeque;
+
+/// The longest destination (`user@host:port`) the question shows in full. A longer one (only
+/// possible through an ssh_config `HostName`) is refused instead of being cut: the destination
+/// the user must read is never abbreviated.
+pub const MAX_SHOWN: usize = 340;
 
 /// How many requests may wait behind the one being asked about.
 pub const MAX_WAITING: usize = 8;
@@ -62,20 +77,109 @@ impl ExternalQueue {
     }
 }
 
-/// The question's text. The destination is the checked ASCII form; `redirect` says where
-/// ssh_config really sends the name when that is not the name itself.
-pub fn question(t: &Target, redirect: Option<&str>) -> String {
+/// Where a request really connects: the resolved value, not what the link said.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Dialled {
+    /// SSH only: the user ssh_config and the link settle on.
+    pub user: Option<String>,
+    pub host: String,
+    pub port: u16,
+}
+
+impl Dialled {
+    /// `[user@]host:port`, an IPv6 host in brackets.
+    pub fn text(&self) -> String {
+        let user = self
+            .user
+            .as_ref()
+            .map(|u| format!("{u}@"))
+            .unwrap_or_default();
+        if self.host.contains(':') {
+            format!("{user}[{}]:{}", self.host, self.port)
+        } else {
+            format!("{user}{}:{}", self.host, self.port)
+        }
+    }
+}
+
+/// A checked target, resolved once. What is shown ([`Resolved::dialled`]) and what is connected
+/// (the contents) are the same value.
+#[derive(Clone)]
+pub enum Resolved {
+    Ssh(Box<crate::ssh_view::SshStart>),
+    Telnet { host: String, port: u16 },
+}
+
+impl Resolved {
+    pub fn dialled(&self) -> Dialled {
+        match self {
+            Resolved::Ssh(s) => Dialled {
+                user: Some(s.opts.target.user.clone()),
+                host: s.opts.target.host.clone(),
+                port: s.opts.target.port,
+            },
+            Resolved::Telnet { host, port } => Dialled {
+                user: None,
+                host: host.clone(),
+                port: *port,
+            },
+        }
+    }
+}
+
+/// The arguments the ordinary SSH connect path takes for a checked target. The port is passed
+/// only when the link gave one: an explicit port (even 22) overrides ssh_config's `Port`, an
+/// absent one does not, exactly as for a typed `ssh host` and `ssh host -p 22`.
+pub fn ssh_args(t: &Target) -> SshArgs {
+    SshArgs {
+        target: t.host_for_display(),
+        port: t.port,
+        user: t.user.clone(),
+        identity_files: Vec::new(),
+    }
+}
+
+/// Resolve a checked target once: SSH through ssh_config (`load` supplies it), telnet as it is.
+pub fn resolve_target(
+    t: &Target,
+    load: impl FnOnce() -> Result<std::sync::Arc<nekoterm_core::ssh::SshConfig>, String>,
+) -> Result<Resolved, String> {
+    let r = match t.scheme {
+        Scheme::Ssh => Resolved::Ssh(Box::new(crate::ssh_view::SshStart::from_args_in(
+            &ssh_args(t),
+            load,
+        )?)),
+        Scheme::Telnet => Resolved::Telnet {
+            host: t.host.clone(),
+            port: t.port_or_default(),
+        },
+    };
+    if r.dialled().text().len() > MAX_SHOWN {
+        return Err("the destination is too long to show in full".into());
+    }
+    Ok(r)
+}
+
+/// The question's text and its extra lines. The first sentence names what is dialled; when the
+/// name in the link is sent elsewhere by ssh_config, a line of its own says so (it is not part
+/// of the sentence, so the 500-character limit of the message cannot cut it).
+pub fn question(t: &Target, d: &Dialled) -> (String, Vec<DetailLine>) {
     let mut m = format!(
         "Open a connection to {}? This link came from outside NekoTerm.",
-        t.display()
+        d.text()
     );
-    if let Some(r) = redirect {
-        m.push_str(&format!(" Your ssh_config sends this name to {r}."));
-    }
-    if t.scheme == deep_link::Scheme::Telnet {
+    if t.scheme == Scheme::Telnet {
         m.push_str(" Telnet is not encrypted.");
     }
-    m
+    let mut lines = Vec::new();
+    if d.host != t.host || d.port != t.port_or_default() {
+        lines.push(DetailLine {
+            label: "Your ssh_config sends the name in the link elsewhere".into(),
+            text: format!("{} is dialled as {}", t.display(), d.text()),
+            danger: false,
+        });
+    }
+    (m, lines)
 }
 
 impl Root {
@@ -99,6 +203,13 @@ impl Root {
                 cx,
             );
             return;
+        }
+        if matches!(self.phase, Phase::Failed(_)) {
+            self.toast(
+                ToastLevel::Warning,
+                "This request waits for NekoTerm's data, which could not be opened; it is held until the store is open. See the message on screen.".into(),
+                cx,
+            );
         }
         self.pump_external(window, cx);
     }
@@ -134,27 +245,17 @@ impl Root {
             cx,
             move || {
                 let bookmarks = svc.store().list_bookmarks().unwrap_or_default();
-                let redirect = match t.scheme {
-                    deep_link::Scheme::Ssh => {
-                        let (h, p, _) = crate::connect::resolved_destination(
-                            &t.host,
-                            t.port_or_default(),
-                            t.user.as_deref().unwrap_or(""),
-                        );
-                        (h != t.host || p != t.port_or_default()).then(|| {
-                            if h.contains(':') {
-                                format!("[{h}]:{p}")
-                            } else {
-                                format!("{h}:{p}")
-                            }
-                        })
-                    }
-                    deep_link::Scheme::Telnet => None,
-                };
-                (deep_link::matching_bookmark(&bookmarks, &t), redirect)
+                let resolved = resolve_target(&t, || {
+                    nekoterm_core::ssh::SshConfig::load_default_cached().map_err(|e| e.to_string())
+                });
+                (deep_link::matching_bookmark(&bookmarks, &t), resolved)
             },
-            move |root: &mut Root, (bookmark, redirect), window, cx| {
-                root.ask_about_link(target, bookmark, redirect, window, cx);
+            move |root: &mut Root, (bookmark, resolved), window, cx| match resolved {
+                Ok(resolved) => root.ask_about_link(target, resolved, bookmark, window, cx),
+                Err(e) => {
+                    root.toast(ToastLevel::Warning, format!("A link was refused: {e}."), cx);
+                    root.external.finish();
+                }
             },
         );
     }
@@ -162,13 +263,12 @@ impl Root {
     fn ask_about_link(
         &mut self,
         target: Target,
+        resolved: Resolved,
         bookmark: Option<(String, String)>,
-        redirect: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let this = cx.entity();
-        let text = target.quick_text();
         let alt = bookmark.map(|(id, title)| {
             let this = cx.entity();
             app::ConfirmAlt {
@@ -182,19 +282,24 @@ impl Root {
                 }),
             }
         });
+        let (message, details) = question(&target, &resolved.dialled());
+        let shown = target.clone();
         let spec = app::ConfirmSpec {
             title: "Open a link?".into(),
-            message: question(&target, redirect.as_deref()),
+            message,
             confirm_label: "Connect".into(),
             // Danger: focus starts on Cancel, Enter alone never confirms, and keys typed in the
             // first moments are ignored (the window may have been busy with something else).
             danger: true,
             unattended: true,
+            // Raised by external input: Connect and the bookmark choice also wait for a quiet
+            // period without key presses, so typing under the dialog cannot reach them.
+            quiet_period: true,
             alt,
-            details: Vec::new(),
+            details,
             then: Rc::new(move |window, cx| {
-                let text = text.clone();
-                this.update(cx, |r, cx| r.open_connect(text, window, cx))
+                let (t, r) = (shown.clone(), resolved.clone());
+                this.update(cx, |r_, cx| r_.open_resolved(&t, r, window, cx))
             }),
         };
         self.link_modal = Some(self.next_modal);
@@ -220,52 +325,61 @@ impl Root {
         });
     }
 
-    /// `user@host[:port]` or `telnet://host:port`: the ordinary quick-connect path (history,
-    /// ssh_config, host-key and password prompts). Re-checked with the strict parsers first.
+    /// `--connect user@host[:port]`: the user's own command; SSH only, through the ordinary
+    /// quick-connect path (ssh_config, host-key and password prompts). Re-checked with the strict
+    /// parser first; the checked target is resolved once and that value is dialled.
     fn open_connect(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
-        let is_telnet = text.starts_with("telnet://");
-        let checked = if is_telnet {
-            deep_link::parse_url(&text)
-        } else {
-            deep_link::parse_connect(&text)
+        let target = match deep_link::parse_connect(&text) {
+            Ok(t) => t,
+            Err(e) => {
+                self.toast(
+                    ToastLevel::Warning,
+                    format!("A connection request was refused: {e}."),
+                    cx,
+                );
+                return;
+            }
         };
-        if let Err(e) = checked {
-            self.toast(
-                ToastLevel::Warning,
-                format!("A connection request was refused: {e}."),
-                cx,
-            );
-            return;
+        let resolved = resolve_target(&target, || {
+            nekoterm_core::ssh::SshConfig::load_default_cached().map_err(|e| e.to_string())
+        });
+        match resolved {
+            Ok(r) => self.open_resolved(&target, r, window, cx),
+            Err(e) => self.toast(ToastLevel::Warning, e, cx),
         }
-        let t = text.clone();
+    }
+
+    /// Connect to a target that was resolved once: SSH goes to SSH, telnet to the stream path.
+    fn open_resolved(
+        &mut self,
+        t: &Target,
+        r: Resolved,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let history = t.quick_text();
         app::with_store(
             cx,
             move |s| {
-                let _ = s.store().record_quick_connect(&t);
+                let _ = s.store().record_quick_connect(&history);
             },
             |_, _, _| {},
         );
-        if let Some(r) = crate::streams::quick::parse(&text) {
-            match r {
-                Ok(plan) => self.open_stream(plan, window, cx),
-                Err(e) => self.toast(ToastLevel::Warning, e, cx),
-            }
-            return;
-        }
-        let args = SshArgs {
-            target: text,
-            ..SshArgs::default()
-        };
-        match SshStart::from_args(&args) {
-            Ok(start) => self.open_ssh(
-                start,
+        match r {
+            Resolved::Ssh(start) => self.open_ssh(
+                *start,
                 SavedSecrets::default(),
                 TerminalOverrides::default(),
                 None,
                 window,
                 cx,
             ),
-            Err(e) => self.toast(ToastLevel::Warning, e, cx),
+            Resolved::Telnet { host, port } => {
+                match crate::streams::quick::telnet_plan(host, port) {
+                    Ok(plan) => self.open_stream(plan, window, cx),
+                    Err(e) => self.toast(ToastLevel::Warning, e, cx),
+                }
+            }
         }
     }
 
@@ -387,18 +501,150 @@ mod tests {
         assert_eq!(q.len(), MAX_WAITING);
     }
 
+    use nekoterm_core::ssh::SshConfig;
+    use std::sync::Arc;
+
+    fn config(text: &str) -> Arc<SshConfig> {
+        Arc::new(SshConfig::parse(
+            text,
+            std::path::Path::new("config"),
+            std::path::Path::new("."),
+        ))
+    }
+
+    const PROD: &str = "Host prod\n  HostName 10.0.0.5\n  Port 2200\n  User deploy\n";
+
+    fn resolved(link: &str, cfg: &str) -> (Target, Resolved) {
+        let t = deep_link::parse_url(link).expect("link");
+        let cfg = config(cfg);
+        let r = resolve_target(&t, || Ok(cfg)).expect("resolve");
+        (t, r)
+    }
+
+    #[test]
+    fn what_the_question_shows_is_what_is_dialled_with_an_ssh_config_redirect() {
+        // The link names no port: ssh_config's Port applies, and that is what is shown and dialled.
+        let (t, r) = resolved("ssh://prod", PROD);
+        let d = r.dialled();
+        assert_eq!(d.text(), "deploy@10.0.0.5:2200");
+        let Resolved::Ssh(start) = &r else {
+            panic!("ssh")
+        };
+        let o = &start.opts.target;
+        assert_eq!(
+            (o.host.as_str(), o.port, o.user.as_str()),
+            ("10.0.0.5", 2200, "deploy")
+        );
+        let (m, lines) = question(&t, &d);
+        assert!(m.contains("deploy@10.0.0.5:2200"), "{m}");
+        assert_eq!(lines.len(), 1, "the redirect is on a line of its own");
+        assert!(
+            lines[0]
+                .text
+                .contains("prod:22 is dialled as deploy@10.0.0.5:2200")
+        );
+
+        // An explicit :22 overrides the config's Port, and the question says 22.
+        let (t, r) = resolved("ssh://prod:22", PROD);
+        let d = r.dialled();
+        assert_eq!(d.text(), "deploy@10.0.0.5:22");
+        let Resolved::Ssh(start) = &r else {
+            panic!("ssh")
+        };
+        assert_eq!(start.opts.target.port, 22);
+        assert!(question(&t, &d).0.contains("deploy@10.0.0.5:22?"));
+
+        // An explicit user wins over the config's User.
+        let (_, r) = resolved("ssh://alice@prod", PROD);
+        assert_eq!(r.dialled().text(), "alice@10.0.0.5:2200");
+
+        // No redirect, no extra line.
+        let (t, r) = resolved("ssh://alice@other.example:2222", PROD);
+        let d = r.dialled();
+        assert_eq!(d.text(), "alice@other.example:2222");
+        assert!(question(&t, &d).1.is_empty());
+    }
+
+    #[test]
+    fn an_ssh_target_only_ever_goes_to_ssh() {
+        let cfg = || Ok(config(""));
+        for (link, host, port) in [
+            ("ssh://serial", "serial", 22),
+            ("ssh://SERIAL:9600", "serial", 9600),
+            ("ssh://telnet", "telnet", 22),
+            ("ssh://u@serial:22", "serial", 22),
+        ] {
+            let t = deep_link::parse_url(link).expect("link");
+            let r = resolve_target(&t, cfg).expect("resolve");
+            assert!(
+                matches!(r, Resolved::Ssh(_)),
+                "{link} must be an SSH target"
+            );
+            let d = r.dialled();
+            assert_eq!((d.host.as_str(), d.port), (host, port), "{link}");
+        }
+        // `--connect serial:9600` is host "serial", port 9600, over SSH.
+        let t = deep_link::parse_connect("serial:9600").expect("connect");
+        let r = resolve_target(&t, cfg).expect("resolve");
+        assert!(matches!(r, Resolved::Ssh(_)));
+        assert_eq!(
+            (r.dialled().host.as_str(), r.dialled().port),
+            ("serial", 9600)
+        );
+        // Only a telnet target is a telnet connection.
+        let t = deep_link::parse_url("telnet://router.lan:2323").expect("link");
+        let r = resolve_target(&t, cfg).expect("resolve");
+        assert!(
+            matches!(&r, Resolved::Telnet { host, port } if host == "router.lan" && *port == 2323)
+        );
+    }
+
     #[test]
     fn the_question_shows_the_exact_destination_and_where_it_came_from() {
-        let t = deep_link::parse_url("ssh://alice@Host.Example:2222").expect("link");
-        let q = question(&t, None);
+        let (t, r) = resolved("ssh://alice@Host.Example:2222", "");
+        let (m, lines) = question(&t, &r.dialled());
         assert_eq!(
-            q,
+            m,
             "Open a connection to alice@host.example:2222? This link came from outside NekoTerm."
         );
-        let q = question(&t, Some("10.0.0.5:22"));
-        assert!(q.contains("Your ssh_config sends this name to 10.0.0.5:22."));
-        let t = deep_link::parse_url("telnet://[::1]").expect("link");
-        assert!(question(&t, None).contains("[::1]:23? This link came from outside NekoTerm."));
-        assert!(question(&t, None).contains("not encrypted"));
+        assert!(lines.is_empty());
+        let (t, r) = resolved("telnet://[::1]", "");
+        let (m, _) = question(&t, &r.dialled());
+        assert!(m.contains("[::1]:23? This link came from outside NekoTerm."));
+        assert!(m.contains("not encrypted"));
+    }
+
+    #[test]
+    fn the_longest_accepted_link_is_shown_in_full_and_a_longer_destination_is_refused() {
+        let host = format!("{0}.{0}.{0}.{1}", "a".repeat(63), "b".repeat(61));
+        assert_eq!(host.len(), 253);
+        let user = "u".repeat(64);
+        let t = deep_link::parse_url(&format!("ssh://{user}@{host}:65535")).expect("link");
+        let r = resolve_target(&t, || Ok(config(""))).expect("resolve");
+        let (m, _) = question(&t, &r.dialled());
+        assert!(m.len() < 500, "{} characters", m.len());
+        assert!(
+            m.contains(&format!("{user}@{host}:65535?")),
+            "shown in full"
+        );
+        // A HostName from ssh_config that would not fit is refused, not cut.
+        let t = deep_link::parse_url("ssh://prod").expect("link");
+        let cfg = config(&format!(
+            "Host prod\n  HostName {}\n",
+            "h".repeat(60) + &".example".repeat(40)
+        ));
+        assert!(resolve_target(&t, || Ok(cfg)).is_err());
+    }
+
+    #[test]
+    fn a_multi_argument_break_out_stays_an_error() {
+        for text in [
+            "ssh://x\" --bookmark \"prod",
+            "ssh://x --bookmark prod",
+            "ssh://x\"--bookmark\"prod",
+        ] {
+            assert!(deep_link::parse_url(text).is_err(), "{text}");
+            assert!(deep_link::parse_connect(text).is_err(), "{text}");
+        }
     }
 }

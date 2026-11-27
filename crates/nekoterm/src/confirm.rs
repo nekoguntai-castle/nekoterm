@@ -57,8 +57,65 @@ pub fn confirm_click_in_grace(
     danger && in_grace(opened, now)
 }
 
+/// How long a dialog raised by external input ([`ConfirmSpec::quiet_period`]) must have seen no key
+/// press before its non-default buttons answer.
+pub const QUIET_PERIOD: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// The buttons of a confirm dialog, as far as the quiet-period rule is concerned.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GateButton {
+    /// Cancel (and Escape): always works at once.
+    Cancel,
+    /// The confirm button.
+    Confirm,
+    /// The second choice ([`ConfirmSpec::alt`]).
+    Alt,
+}
+
+/// The quiet-period rule for a dialog that something outside the user's hands raised. Keys the
+/// user was already typing (into a terminal underneath, say) can land on the dialog; so every key
+/// press restarts the wait, and the buttons that act (Connect, the alt choice) answer only once
+/// the dialog has seen [`QUIET_PERIOD`] with no key press. The first key that arrives after such a
+/// pause arms the dialog, so "pause, Tab, Return" works while continuous typing never gets
+/// through. A mouse click needs only the pause. Pure: the caller passes the time.
+#[derive(Clone, Copy, Debug)]
+pub struct QuietGate {
+    enabled: bool,
+    last_key: std::time::Instant,
+    armed: bool,
+}
+
+impl QuietGate {
+    /// A gate for a dialog opened at `opened`; with `enabled` false every button answers always.
+    pub fn new(enabled: bool, opened: std::time::Instant) -> QuietGate {
+        QuietGate {
+            enabled,
+            last_key: opened,
+            armed: false,
+        }
+    }
+
+    fn quiet_at(&self, now: std::time::Instant) -> bool {
+        now.saturating_duration_since(self.last_key) >= QUIET_PERIOD
+    }
+
+    /// Record a key press (any key, Escape included) at `now`.
+    pub fn key(&mut self, now: std::time::Instant) {
+        if self.quiet_at(now) {
+            self.armed = true;
+        }
+        self.last_key = now.max(self.last_key);
+    }
+
+    /// Does `button` answer a key or a click at `now`?
+    pub fn allows(&self, button: GateButton, now: std::time::Instant) -> bool {
+        !self.enabled || button == GateButton::Cancel || self.armed || self.quiet_at(now)
+    }
+}
+
 pub struct ConfirmDialog {
     spec: ConfirmSpec,
+    gate: QuietGate,
     focus: FocusHandle,
     /// The Cancel button: where a dangerous dialog starts.
     cancel_focus: FocusHandle,
@@ -92,18 +149,26 @@ impl ConfirmDialog {
             // Default focus is Cancel: a stray Enter or Space cannot confirm.
             window.focus(&cancel_focus);
         }
+        let opened = std::time::Instant::now();
         ConfirmDialog {
+            gate: QuietGate::new(spec.quiet_period, opened),
             spec,
             focus: cx.focus_handle(),
             cancel_focus,
             confirm_focus,
             alt_focus,
             scroll: ScrollHandle::new(),
-            opened: std::time::Instant::now(),
+            opened,
         }
     }
 
     fn confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self
+            .gate
+            .allows(GateButton::Confirm, std::time::Instant::now())
+        {
+            return;
+        }
         let then = self.spec.then.clone();
         cx.emit(AppRequest::CloseDialog);
         window.defer(cx, move |window, cx| then(window, cx));
@@ -113,6 +178,9 @@ impl ConfirmDialog {
         let Some(alt) = self.spec.alt.clone() else {
             return;
         };
+        if !self.gate.allows(GateButton::Alt, std::time::Instant::now()) {
+            return;
+        }
         cx.emit(AppRequest::CloseDialog);
         window.defer(cx, move |window, cx| (alt.then)(window, cx));
     }
@@ -145,6 +213,7 @@ impl ConfirmDialog {
     /// Runs before the buttons see a key (capture phase): a dangerous dialog ignores keys typed
     /// right after it appeared. Esc still cancels.
     fn on_key_capture(&mut self, ev: &KeyDownEvent, _w: &mut Window, cx: &mut Context<Self>) {
+        self.gate.key(std::time::Instant::now());
         if key_in_grace(
             self.spec.danger,
             self.spec.unattended,
@@ -418,6 +487,59 @@ mod tests {
         assert!(confirm_click_in_grace(true, t, ms(100)));
         assert!(!confirm_click_in_grace(true, t, ms(500)));
         assert!(!confirm_click_in_grace(false, t, ms(100)));
+    }
+
+    #[test]
+    fn continuous_typing_never_activates_connect_but_a_pause_then_tab_return_does() {
+        let t = Instant::now();
+        let ms = |n| t + Duration::from_millis(n);
+        let mut g = QuietGate::new(true, t);
+        // Keys 300 ms apart for six seconds: Tab, Return and the rest all land while typing.
+        for i in 1..=20 {
+            g.key(ms(i * 300));
+            assert!(
+                !g.allows(GateButton::Confirm, ms(i * 300)),
+                "key {i} must not reach Connect"
+            );
+            assert!(!g.allows(GateButton::Alt, ms(i * 300)));
+            assert!(g.allows(GateButton::Cancel, ms(i * 300)));
+        }
+        // Typing stops at 6.0 s: a click 1 s later is fine, 0.999 s later is not.
+        assert!(!g.allows(GateButton::Confirm, ms(6000 + 999)));
+        assert!(g.allows(GateButton::Confirm, ms(6000 + 1000)));
+        // A key half a second after the last one restarts the wait and arms nothing.
+        let mut g2 = g;
+        g2.key(ms(6500));
+        assert!(!g2.allows(GateButton::Confirm, ms(6500)));
+        // After a pause: Tab arms, Return right after goes through.
+        g.key(ms(7500));
+        assert!(g.allows(GateButton::Confirm, ms(7600)));
+        g.key(ms(7600));
+        assert!(g.allows(GateButton::Confirm, ms(7600)));
+    }
+
+    #[test]
+    fn the_alt_button_obeys_the_same_quiet_period() {
+        let t = Instant::now();
+        let ms = |n| t + Duration::from_millis(n);
+        let mut g = QuietGate::new(true, t);
+        g.key(ms(300));
+        g.key(ms(700));
+        assert!(!g.allows(GateButton::Alt, ms(800)));
+        assert!(!QuietGate::new(true, t).allows(GateButton::Alt, ms(999)));
+        assert!(QuietGate::new(true, t).allows(GateButton::Alt, ms(1000)));
+        g.key(ms(2000));
+        g.key(ms(2050));
+        assert!(g.allows(GateButton::Alt, ms(2060)));
+    }
+
+    #[test]
+    fn a_dialog_that_did_not_opt_in_has_no_quiet_period() {
+        let t = Instant::now();
+        let mut g = QuietGate::new(false, t);
+        g.key(t);
+        assert!(g.allows(GateButton::Confirm, t));
+        assert!(g.allows(GateButton::Alt, t));
     }
 
     #[test]
