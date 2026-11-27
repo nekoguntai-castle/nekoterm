@@ -21,6 +21,10 @@
 .PARAMETER OutDir     Where the zip and .sha256 are written. Default: <repo>\dist.
 .PARAMETER Smoke      Run scripts\windows\smoke.ps1 against the packaged exe. The target must run on this
                       machine (arm64 packages cannot be smoke-tested on an x64 host).
+.PARAMETER InstallSmoke  Run scripts\windows\install-smoke.ps1 on the zip: install.ps1 into a throwaway folder (redirected
+                      Start Menu, no registry), manifest and shortcut checks, smoke.ps1 and a ConPTY module check against the
+                      INSTALLED exe, uninstall.ps1, and a check that user data is untouched. Installer side runs under Windows
+                      PowerShell 5.1 (full) and under pwsh (install/uninstall and the ConPTY check only). Opens 4 short windows.
 .PARAMETER SshTarget  user@host for the smoke SSH stage (default: $env:NEKOTERM_SMOKE_SSH_TARGET; without
                       one the stage is skipped).
 .PARAMETER SshKey     Private key for the smoke SSH stage (smoke.ps1's default when omitted).
@@ -33,6 +37,7 @@ param(
     [Parameter(Mandatory)][string]$ConptyDir,
     [string]$OutDir = '',
     [switch]$Smoke,
+    [switch]$InstallSmoke,
     [string]$SshTarget = $env:NEKOTERM_SMOKE_SSH_TARGET,
     [string]$SshKey = '',
     [switch]$SkipBuild
@@ -219,7 +224,7 @@ $envBackup = @{}
 foreach ($e in Get-ChildItem Env:) { $envBackup[$e.Name] = $e.Value }
 
 foreach ($a in $Arches) {
-    $r = [ordered]@{ Arch = $a; Exe = $null; ExeMB = $null; Zip = $null; Sha256 = $null; BuildSec = $null; Smoke = 'not requested'; Failed = $null }
+    $r = [ordered]@{ Arch = $a; Exe = $null; ExeMB = $null; Zip = $null; Sha256 = $null; BuildSec = $null; Smoke = 'not requested'; InstallSmoke = 'not requested'; Failed = $null }
     $results.Add($r)
     try {
         $exe = Join-Path $targetRoot "$($Triples[$a])\release\nekoterm.exe"
@@ -248,6 +253,9 @@ foreach ($a in $Arches) {
         $r.Zip = $zip.FullName
         $r.Sha256 = Get-Sha256 $zip.FullName
 
+        # A failed smoke does not stop the install smoke (they test different things); it is rethrown after it.
+        $smokeErr = $null
+        try {
         if ($Smoke) {
             Step "Smoke $a"
             if ($a -eq 'arm64' -and $HostArch -eq 'x64') {
@@ -268,6 +276,27 @@ foreach ($a in $Arches) {
                 } finally { Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue }
             }
         }
+        } catch { $smokeErr = $_ }
+
+        if ($InstallSmoke) {
+            Step "Install smoke $a"
+            if ($a -eq 'arm64' -and $HostArch -eq 'x64') {
+                $r.InstallSmoke = 'SKIPPED: an arm64 package cannot run on this x64 host'
+                Write-Warning $r.InstallSmoke
+            } else {
+                $isDir = Join-Path ([IO.Path]::GetTempPath()) ('nekoterm-install-smoke-' + [guid]::NewGuid().ToString('N'))
+                try {
+                    $isScript = Join-Path $PSScriptRoot 'install-smoke.ps1'
+                    & $pwshExe -NoProfile -File $isScript -Zip $zip.FullName -ScratchDir (Join-Path $isDir 'ps51') -InstallerShell powershell -Upgrade
+                    $c1 = $LASTEXITCODE
+                    & $pwshExe -NoProfile -File $isScript -Zip $zip.FullName -ScratchDir (Join-Path $isDir 'pwsh') -InstallerShell pwsh -SkipSmoke
+                    $c2 = $LASTEXITCODE
+                    if ($c1 -ne 0 -or $c2 -ne 0) { $r.InstallSmoke = "FAILED (5.1 exit $c1, pwsh exit $c2)"; throw "install-smoke.ps1 failed" }
+                    $r.InstallSmoke = 'passed (installer under Windows PowerShell 5.1 and pwsh)'
+                } finally { Remove-Item -LiteralPath $isDir -Recurse -Force -ErrorAction SilentlyContinue }
+            }
+        }
+        if ($smokeErr) { throw $smokeErr }
     } catch {
         $r.Failed = $_.Exception.Message
         Write-Host "FAILED ($a): $($r.Failed)" -ForegroundColor Red
@@ -286,6 +315,7 @@ foreach ($r in $results) {
     if ($r.Zip) { Write-Host ("    zip     {0}`n    sha256  {1}" -f $r.Zip, $r.Sha256) }
     Write-Host ("    build   {0}" -f $(if ($null -ne $r.BuildSec) { "$($r.BuildSec) s" } else { 'not run' }))
     Write-Host ("    smoke   {0}" -f $r.Smoke)
+    Write-Host ("    install {0}" -f $r.InstallSmoke)
     if ($r.Failed) { $bad++ }
 }
 exit $(if ($bad) { 1 } else { 0 })
