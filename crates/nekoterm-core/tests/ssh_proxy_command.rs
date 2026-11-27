@@ -70,16 +70,25 @@ async fn a_silent_failing_proxy_command_reports_its_exit_status() {
     }
 }
 
-/// How many live processes have `marker` on their command line.
+/// How many live processes have `marker` on their command line. Read from `/proc`, so the test needs no
+/// `pgrep` (a CI image may not have it); this process itself is not counted.
 fn alive(marker: &str) -> usize {
-    let out = std::process::Command::new("pgrep")
-        .arg("-f")
-        .arg(marker)
-        .output()
-        .expect("pgrep");
-    String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .filter(|l| !l.trim().is_empty())
+    let me = std::process::id().to_string();
+    let Ok(dir) = std::fs::read_dir("/proc") else {
+        return 0;
+    };
+    dir.flatten()
+        .filter(|e| {
+            let name = e.file_name();
+            let name = name.to_string_lossy();
+            name.bytes().all(|b| b.is_ascii_digit()) && name != me.as_str()
+        })
+        .filter(|e| {
+            std::fs::read(e.path().join("cmdline")).is_ok_and(|c| {
+                let line = String::from_utf8_lossy(&c).replace('\0', " ");
+                line.contains(marker)
+            })
+        })
         .count()
 }
 
