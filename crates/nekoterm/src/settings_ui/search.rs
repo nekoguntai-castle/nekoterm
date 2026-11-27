@@ -55,34 +55,18 @@ pub fn step_selection(cur: usize, len: usize, delta: isize) -> usize {
     (cur as isize + delta).clamp(0, len as isize - 1) as usize
 }
 
-/// The text a key press types into the search field when no text field has the keyboard.
-/// Letters and digits only (Space and Enter belong to the focused button or checkbox), and
-/// never with Ctrl, Alt or the platform key held.
-pub fn typed_char(
-    key: &str,
-    key_char: Option<&str>,
-    ctrl: bool,
-    alt: bool,
-    platform: bool,
-    shift: bool,
-) -> Option<String> {
+/// The text a key press types into the search field when no text field has the keyboard: only
+/// what the key event itself carries (`key_char`), so a key with no text does nothing. Letters
+/// and digits only (Space and Enter belong to the focused button or checkbox), and never with
+/// Ctrl, Alt or the platform key held.
+pub fn typed_char(key_char: Option<&str>, ctrl: bool, alt: bool, platform: bool) -> Option<String> {
     if ctrl || alt || platform {
         return None;
     }
-    let text = match key_char {
-        Some(c) => c.to_string(),
-        None if key.chars().count() == 1 => {
-            if shift {
-                key.to_uppercase()
-            } else {
-                key.to_string()
-            }
-        }
-        None => return None,
-    };
+    let text = key_char?;
     let mut it = text.chars();
     match (it.next(), it.next()) {
-        (Some(c), None) if c.is_alphanumeric() => Some(text),
+        (Some(c), None) if c.is_alphanumeric() => Some(text.to_string()),
         _ => None,
     }
 }
@@ -126,21 +110,13 @@ impl SettingsDialog {
         let ks = &ev.keystroke;
         let m = ks.modifiers;
         if !self.text_input_focused(window, cx)
-            && typed_char(
-                &ks.key,
-                ks.key_char.as_deref(),
-                m.control,
-                m.alt,
-                m.platform,
-                m.shift,
-            )
-            .is_some()
+            && let Some(t) = typed_char(ks.key_char.as_deref(), m.control, m.alt, m.platform)
         {
-            // Only move the keyboard. The key is not consumed: the platform's text input (the
-            // character message that follows the key press, or IME commit text) delivers the
-            // text to the field. Needs checking on screen.
+            // Focus moves to the search field and the text the key carries is inserted here;
+            // the key is consumed so the platform does not also deliver it (to nothing, or twice).
+            self.search.update(cx, |f, cx| f.insert_text(&t, cx));
             self.search.read(cx).focus(window);
-            return false;
+            return true;
         }
         if !self.results.is_empty() && !m.control && !m.alt {
             let d = match ks.key.as_str() {
@@ -556,18 +532,16 @@ mod tests {
 
     #[test]
     fn only_plain_letters_and_digits_go_to_the_search_field() {
-        let t = |k, c, ctrl, alt, shift| typed_char(k, c, ctrl, alt, false, shift);
-        assert_eq!(t("a", Some("a"), false, false, false), Some("a".into()));
-        assert_eq!(t("a", Some("A"), false, false, true), Some("A".into()));
-        assert_eq!(t("a", None, false, false, true), Some("A".into()));
-        assert_eq!(t("7", None, false, false, false), Some("7".into()));
-        assert_eq!(t("a", Some("a"), true, false, false), None, "Ctrl");
-        assert_eq!(t("a", Some("a"), false, true, false), None, "Alt");
-        assert_eq!(typed_char("a", Some("a"), false, false, true, false), None);
-        assert_eq!(t("space", Some(" "), false, false, false), None);
-        assert_eq!(t("enter", None, false, false, false), None);
-        assert_eq!(t("escape", None, false, false, false), None);
-        assert_eq!(t("up", None, false, false, false), None);
-        assert_eq!(t("tab", Some("\t"), false, false, false), None);
+        let t = |c, ctrl, alt| typed_char(c, ctrl, alt, false);
+        assert_eq!(t(Some("a"), false, false), Some("a".into()));
+        assert_eq!(t(Some("A"), false, false), Some("A".into()));
+        assert_eq!(t(Some("7"), false, false), Some("7".into()));
+        assert_eq!(t(None, false, false), None, "a key with no text");
+        assert_eq!(t(Some("a"), true, false), None, "Ctrl");
+        assert_eq!(t(Some("a"), false, true), None, "Alt");
+        assert_eq!(typed_char(Some("a"), false, false, true), None);
+        assert_eq!(t(Some(" "), false, false), None);
+        assert_eq!(t(Some("	"), false, false), None);
+        assert_eq!(t(Some("ab"), false, false), None);
     }
 }
