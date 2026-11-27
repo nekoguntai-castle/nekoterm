@@ -2,19 +2,16 @@
 //!
 //! The standard library has no named pipes, and a Unix socket is not what Windows programs use,
 //! so the running instance listens on `127.0.0.1` on a port the system picks and writes
-//! `<port> <token>` to `nekoterm.handoff` in the data folder (a folder under the user's profile,
-//! which other users cannot read).
+//! `<port> <token>` to `nekoterm.handoff` in the data folder.
 //!
 //! Any program can open a port, so the file alone is not enough to trust whatever answers on it:
 //! a later launch first sends a random nonce and expects `HMAC(token, nonce)` back (proof that
 //! the listener read the file's token), and only then sends the request carrying the token. The
 //! token itself is never sent to an unverified listener. The file is written to a temporary name
 //! and renamed over `nekoterm.handoff` (a reader never sees half of it) and removed when the
-//! listener is dropped. This file is compiled for Windows and has not been run there (see
-//! `docs/windows-arm64.md`).
+//! listener is dropped. The temporary file gets the owner-only DACL (`platform::restrict_file`)
+//! before the token is written into it. Run on Windows 11 ARM64: see `docs/windows-arm64.md`.
 
-use std::collections::hash_map::RandomState;
-use std::hash::{BuildHasher, Hasher};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -31,26 +28,25 @@ pub type Conn = TcpStream;
 const FILE: &str = "nekoterm.handoff";
 const CHALLENGE_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// 128 random bits as hex, from the operating system's seed of the hasher.
-fn random_token() -> String {
-    let mut s = String::new();
-    for _ in 0..2 {
-        let mut h = RandomState::new().build_hasher();
-        h.write_u64(std::process::id().into());
-        s.push_str(&format!("{:016x}", h.finish()));
-    }
-    s
+/// 128 random bits as hex, from the operating system's random source.
+fn random_token() -> io::Result<String> {
+    let mut b = [0u8; 16];
+    getrandom::fill(&mut b).map_err(|e| io::Error::other(format!("random source: {e}")))?;
+    Ok(b.iter().map(|x| format!("{x:02x}")).collect())
 }
 
 pub fn listen(data_dir: &Path) -> io::Result<(Listener, String)> {
     let inner = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))?;
     let port = inner.local_addr()?.port();
-    let token = random_token();
+    let token = random_token()?;
     let file = data_dir.join(FILE);
     let tmp = data_dir.join(format!("{FILE}.tmp"));
-    std::fs::write(&tmp, format!("{port} {token}\n"))?;
-    // Replaces an older file in one step.
-    std::fs::rename(&tmp, &file)?;
+    write_private(&tmp, &format!("{port} {token}\n"))?;
+    // Replaces an older file in one step (the protected DACL travels with the file).
+    if let Err(e) = std::fs::rename(&tmp, &file) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
     Ok((
         Listener {
             inner,
@@ -59,6 +55,20 @@ pub fn listen(data_dir: &Path) -> io::Result<(Listener, String)> {
         },
         token,
     ))
+}
+
+/// Create `path` empty, give it the owner-only DACL, and only then put `text` in it, so the token
+/// is never in a file other accounts can read (the data folder may inherit access for others
+/// from its parent). A file that cannot be protected is removed and the error returned.
+fn write_private(path: &Path, text: &str) -> io::Result<()> {
+    let mut f = std::fs::File::create(path)?;
+    let done =
+        nekoterm_core::platform::restrict_file(path).and_then(|()| f.write_all(text.as_bytes()));
+    drop(f);
+    if done.is_err() {
+        let _ = std::fs::remove_file(path);
+    }
+    done
 }
 
 impl Listener {
@@ -107,7 +117,7 @@ pub fn connect(data_dir: &Path) -> io::Result<(Conn, String)> {
     )?;
     c.set_read_timeout(Some(CHALLENGE_TIMEOUT))?;
     c.set_write_timeout(Some(CHALLENGE_TIMEOUT))?;
-    let nonce = random_token();
+    let nonce = random_token()?;
     writeln!(c, "{nonce}")?;
     let mut line = String::new();
     BufReader::new((&c).take(256)).read_line(&mut line)?;
@@ -133,4 +143,58 @@ pub fn wake(data_dir: &Path) -> io::Result<()> {
 pub fn set_timeouts(c: &Conn, t: Duration) -> io::Result<()> {
     c.set_read_timeout(Some(t))?;
     c.set_write_timeout(Some(t))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The hand-over file carries the token, so only the owner (plus SYSTEM and Administrators)
+    /// may be able to read it, even when the folder it is in grants others access.
+    #[test]
+    fn the_handoff_file_has_the_owner_only_dacl() {
+        let dir = tempfile::tempdir().expect("dir");
+        let (_l, _token) = listen(dir.path()).expect("listen");
+        let out = std::process::Command::new("icacls")
+            .arg(dir.path().join(FILE))
+            .output()
+            .expect("icacls");
+        let text = String::from_utf8_lossy(&out.stdout).to_string();
+        // Three allowed principals, none inherited ("(I)") from the folder.
+        let aces = text.matches(":(").count();
+        assert_eq!(aces, 3, "{text}");
+        assert!(!text.contains("(I)"), "{text}");
+        assert!(
+            !text.contains("Everyone") && !text.contains("Users:"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn the_listener_is_on_loopback_and_tokens_differ() {
+        let dir = tempfile::tempdir().expect("dir");
+        let (l, token) = listen(dir.path()).expect("listen");
+        assert!(l.inner.local_addr().expect("addr").ip().is_loopback());
+        assert_eq!(token.len(), 32);
+        assert_ne!(random_token().expect("t"), random_token().expect("t"));
+    }
+
+    #[test]
+    fn a_wrong_nonce_answer_is_not_accepted_as_the_instance() {
+        let dir = tempfile::tempdir().expect("dir");
+        let (_l, _t) = listen(dir.path()).expect("listen");
+        // A file whose token the listener does not hold: the client refuses to send the request.
+        let (port, _) = address(dir.path()).expect("file");
+        std::fs::write(
+            dir.path().join(FILE),
+            format!("{port} {}\n", "0".repeat(32)),
+        )
+        .expect("w");
+        let acceptor = std::thread::spawn({
+            let l = _l;
+            move || l.accept().map(drop)
+        });
+        assert!(connect(dir.path()).is_err());
+        let _ = acceptor.join();
+    }
 }

@@ -21,7 +21,7 @@
 //! The hand-over channel is one backend module per OS: `unix.rs` (a Unix domain socket, mode
 //! 0600, in the data folder or, when the path would be too long for a socket, in the runtime
 //! directory) and `windows.rs` (a loopback TCP port with a random token in a file only the user
-//! can read; compiled for Windows, not run: see `docs/windows-arm64.md`). The request is one JSON line, the
+//! can read; run on Windows: see `docs/windows-arm64.md`). The request is one JSON line, the
 //! answer is `ok` or a sentence.
 
 use crate::ssh_view::SshArgs;

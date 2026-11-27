@@ -81,7 +81,7 @@ Web and mobile are a separate future project.
 - Serial: `unplug_and_replug_reconnects_and_drops_input_while_away` and the reconnect e2e step were harness faults (a symlink left pointing at a freed pty number; any process given the number was attached), fixed; the other tests in `serial_pty.rs` that reopen a bare `/dev/pts/N` after an unplug (`reconnect_gives_up_after_the_limit`) still have the same exposure for a few hundred milliseconds.
 - Telnet: a line feed within 100 ms after a carriage return at a chunk boundary is dropped (heuristic for split CR LF); a Ctrl+J typed that fast after Enter is swallowed.
 - Saved passwords from before the keyed digest read as "enter it once more"; the old shared keychain entry `meta:binding/key` is not migrated or removed.
-- Single instance on Windows (loopback port plus token file) compiles and has never run.
+- Single instance on Windows: run on the device (hand-over, separate profiles, stale file after a kill, token file ACL, loopback bind, wrong token); the tab opening in the first instance was not observed (`docs/windows-arm64.md`, "Single instance").
 - `ssh_config`: a change of the file between the store's cache warm-up and its use inside one operation uses the older snapshot (fails safe: the secret is refused).
 - Secrets manager: the "will not be used" row is cramped; a tab notice can sit partly under a dialog.
 - Serial: nothing has run against real hardware (baud, parity, control lines, USB unplug and identity).
@@ -94,7 +94,7 @@ Web and mobile are a separate future project.
 - Tests that fail only on a heavily loaded machine (each passes when run alone; causes not all known): `serial_pty::unplug_and_replug_reconnects_and_drops_input_while_away` and `scripts/e2e-serial.sh` at the replug step (being investigated on `feat/telnet-serial-ui`); `openpty failed` in the serial tests; `scripts/e2e-focus.sh` (two checks failed once, then passed three times).
 - One CI container-job failure was traced to the `ssh_config` cache trusting file timestamps (fixed); the cause was inferred, because Forgejo offers no API for job logs.
 - A keychain entry written under the old shared key (before the per-profile key) is not migrated: such a saved password is refused and must be entered once more.
-- Single instance per profile has never been run on Windows.
+- Single instance per profile on Windows: not covered, a second Windows user on the same profile, a reused stale port, a first instance stuck in start-up.
 
 ## Never verified anywhere
 
