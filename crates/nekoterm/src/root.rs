@@ -2991,6 +2991,19 @@ impl Render for Root {
         for m in &self.modals {
             root = root.child(crate::ui::modal::backdrop(m.view.clone()));
         }
+        // "Esc to cancel" is only said where Esc really does it (see `esc_cancels_keychain_wait`);
+        // over a dialog or a text field the button and the palette action are the way.
+        let esc_works = esc_cancels_keychain_wait(
+            self.keychain_waiting,
+            self.focus_state(window, cx).owner(),
+            "escape",
+            false,
+        );
+        let wait_text = if esc_works {
+            "Waiting for the system keychain. If it shows an unlock dialog, unlock it there. Esc to cancel."
+        } else {
+            "Waiting for the system keychain. If it shows an unlock dialog, unlock it there."
+        };
         if self.keychain_waiting {
             root = root.child(
                 div()
@@ -3015,7 +3028,7 @@ impl Render for Root {
                             .border_color(hsla(p.accent))
                             .text_size(px(13.0))
                             .text_color(hsla(p.text))
-                            .child("Waiting for the system keychain. If it shows an unlock dialog, unlock it there. Esc to cancel.")
+                            .child(wait_text)
                             .child(crate::ui::widgets::button(
                                 "keychain-wait-cancel",
                                 "Cancel",
