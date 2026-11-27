@@ -2024,6 +2024,11 @@ impl SettingsDialog {
     }
 
     fn on_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        // TEMPORARY trace: the dialog root received a key press.
+        crate::stats::trace(&format!(
+            "settings-on_key key={:?} key_char={:?}",
+            ev.keystroke.key, ev.keystroke.key_char
+        ));
         if let Some(a) = self.capture.clone() {
             self.capture_key(a, ev, cx);
             cx.stop_propagation();
