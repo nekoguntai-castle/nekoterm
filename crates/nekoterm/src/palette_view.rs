@@ -145,12 +145,33 @@ pub fn filter_entries(query: &str, quick: &[QuickEntry]) -> Vec<Entry> {
     v.into_iter().map(|(_, _, e)| e).collect()
 }
 
+/// How many rows the palette draws at once.
+pub const VISIBLE_ROWS: usize = 12;
+
+/// The first row to draw so that `selected` is on screen: `first` stays where it is while the
+/// selection is inside the window (the list does not jump), and moves just enough when it is
+/// not (a wrap from the first row to the last, or the other way). Never past the point where the
+/// window would run beyond the list. For `len > 0` and `selected < len` the result `f` always
+/// satisfies `f <= selected < f + cap` and `f + cap <= len.max(cap)`.
+pub fn scroll_into_view(first: usize, selected: usize, len: usize, cap: usize) -> usize {
+    let cap = cap.max(1);
+    let mut f = first;
+    if selected < f {
+        f = selected;
+    } else if selected >= f + cap {
+        f = selected + 1 - cap;
+    }
+    f.min(len.saturating_sub(cap))
+}
+
 pub struct CommandPalette {
     field: Entity<TextField>,
     focus: FocusHandle,
     results: Vec<Entry>,
     quick: Vec<QuickEntry>,
     selected: usize,
+    /// The first row drawn (see [`scroll_into_view`]).
+    first: usize,
     /// The active tab's session has ended: "Start / stop logging" says it cannot run.
     log_ended: bool,
     _sub: Subscription,
@@ -175,6 +196,7 @@ impl CommandPalette {
                     let q = f.read(cx).text().to_string();
                     this.results = filter_entries(&q, &this.quick);
                     this.selected = 0;
+                    this.first = 0;
                     cx.notify();
                 }
                 FieldEvent::Submit => this.run_selected(cx),
@@ -188,6 +210,7 @@ impl CommandPalette {
             results: filter_entries("", &[]),
             quick: Vec::new(),
             selected: 0,
+            first: 0,
             log_ended,
             _sub: sub,
         }
@@ -203,6 +226,7 @@ impl CommandPalette {
         self.selected = keep
             .and_then(|k| self.results.iter().position(|r| *r == k))
             .unwrap_or(0);
+        self.first = scroll_into_view(self.first, self.selected, self.results.len(), VISIBLE_ROWS);
         cx.notify();
     }
 
@@ -221,6 +245,8 @@ impl CommandPalette {
                 if !self.results.is_empty() {
                     self.selected = (self.selected + 1) % self.results.len();
                 }
+                self.first =
+                    scroll_into_view(self.first, self.selected, self.results.len(), VISIBLE_ROWS);
                 cx.stop_propagation();
                 cx.notify();
             }
@@ -228,6 +254,8 @@ impl CommandPalette {
                 if !self.results.is_empty() {
                     self.selected = (self.selected + self.results.len() - 1) % self.results.len();
                 }
+                self.first =
+                    scroll_into_view(self.first, self.selected, self.results.len(), VISIBLE_ROWS);
                 cx.stop_propagation();
                 cx.notify();
             }
@@ -244,7 +272,7 @@ impl Render for CommandPalette {
             .try_global::<KeymapGlobal>()
             .map(|k| k.0.clone())
             .unwrap_or_default();
-        let mut list = div().flex().flex_col().max_h(px(360.0)).overflow_hidden();
+        let mut list = div().flex().flex_col().overflow_hidden();
         if self.results.is_empty() {
             list = list.child(
                 div()
@@ -253,7 +281,16 @@ impl Render for CommandPalette {
                     .child("No matching command"),
             );
         }
-        for (i, a) in self.results.iter().take(14).enumerate() {
+        // The selected row is always among the rows drawn.
+        let first = scroll_into_view(self.first, self.selected, self.results.len(), VISIBLE_ROWS);
+        let total = self.results.len();
+        for (i, a) in self
+            .results
+            .iter()
+            .enumerate()
+            .skip(first)
+            .take(VISIBLE_ROWS)
+        {
             let sel = i == self.selected;
             let right = match a {
                 Entry::Action(x) => keymap.label(x).unwrap_or_default(),
@@ -286,6 +323,17 @@ impl Render for CommandPalette {
                     .child(div().text_color(hsla(p.text_dim)).child(right)),
             );
         }
+        if total > VISIBLE_ROWS {
+            let last = (first + VISIBLE_ROWS).min(total);
+            list = list.child(
+                div()
+                    .px(px(10.0))
+                    .py(px(3.0))
+                    .text_size(px(11.0))
+                    .text_color(hsla(p.text_dim))
+                    .child(format!("Rows {}-{} of {total}", first + 1, last)),
+            );
+        }
         div()
             .id("command-palette")
             .track_focus(&self.focus)
@@ -310,6 +358,43 @@ impl Render for CommandPalette {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_selected_row_is_always_in_the_rows_drawn() {
+        // Every list length and window size, walked through every wrap in both directions.
+        for len in 1..40usize {
+            for cap in [1usize, 2, 5, 14] {
+                let mut first = 0;
+                let mut sel = 0usize;
+                // Down past the end (wraps to the first), then Up past the start (wraps to the
+                // last), then a mixed walk.
+                let mut moves: Vec<bool> = vec![true; len + 2];
+                moves.extend(vec![false; len + 2]);
+                moves.extend((0..200).map(|i| (i * 7 + i / 3) % 5 < 2));
+                for down in moves {
+                    sel = if down {
+                        (sel + 1) % len
+                    } else {
+                        (sel + len - 1) % len
+                    };
+                    first = scroll_into_view(first, sel, len, cap);
+                    assert!(
+                        first <= sel && sel < first + cap,
+                        "len {len} cap {cap} sel {sel} first {first}"
+                    );
+                    assert!(first + cap <= len.max(cap), "window runs past the list");
+                }
+            }
+        }
+        // The wrap that was not drawn: Up from the first row of a long list lands on the last row,
+        // and the window shows it.
+        let first = scroll_into_view(0, 99, 100, VISIBLE_ROWS);
+        assert_eq!(first, 100 - VISIBLE_ROWS);
+        // Inside the window the list does not move.
+        assert_eq!(scroll_into_view(10, 12, 100, VISIBLE_ROWS), 10);
+        // A short list never scrolls.
+        assert_eq!(scroll_into_view(0, 3, 5, VISIBLE_ROWS), 0);
+    }
 
     #[test]
     fn empty_query_lists_everything_in_registry_order() {

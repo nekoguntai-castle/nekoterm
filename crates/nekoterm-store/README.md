@@ -396,20 +396,30 @@ description and a position. No placeholders: the text is sent as stored. API: `l
 `mark_quick_command_reviewed`.
 
 * **Bounded in the store, with typed errors** (`QuickCommandError`): name 100 characters, text
-  16 KiB, description 300 characters, 500 commands. A breach is refused, never cut. The text may hold
+  16 KiB and 200 lines (so the question before a run lists a bounded number of rows and needs no
+  virtual list), description 300 characters, 500 commands. A breach is refused, never cut. The app
+  checks the text again when it runs one (`QuickCommand::check`): a text read from the database
+  that breaks these rules is "damaged" and is not sent. The text may hold
   tabs and line breaks (stored as `\n`) and no other control character. An import skips an invalid
   or surplus item with a warning that names it.
 * **The text is never in an error, a warning, a log line or `Debug` output** (a snippet may hold a
   secret the user typed into it): the errors name limits, `Debug` prints the name and the size.
   The text is not encrypted: it is stored and exported as plain text, and the editor says so.
-* **Ids are random UUIDs and never reused.** Deleting frees nothing; a binding or palette entry that
-  still names a deleted id gets `Error::NotFound`. A file can bring an id back only by carrying it.
+* **Ids are never reused by the app.** They are random UUIDs; deleting frees nothing, and a binding
+  or palette entry that still names a deleted id gets `Error::NotFound`. An import can bring a
+  deleted id back (a file carries its own ids), and then the command is unreviewed. Ids read from a
+  file follow the rules of action ids (`util::valid_id`: 1 to 128 characters, no control, bidi,
+  zero-width or tag characters); one that does not is skipped with a warning.
 * **The reviewed mark follows the content.** Text that came from a file must be looked at before
   its first run. The column `reviewed_fp` holds the fingerprint (SHA-256 of the text and the Enter
   flag) of the content the user has looked at, and a command *is* reviewed only while that equals the
   fingerprint of its current content (`QuickCommand::reviewed`). There is no second flag that could
   go stale: a text changed by anything that does not also record the new fingerprint is unreviewed
-  by construction. Creating or editing in the app records it (the user is looking at it). Duplicating
+  by construction. Creating in the app records it (the user is looking at it). Editing in the app
+  does not review what it did not change: when the text and the Enter flag are as they were
+  (a rename, a new description) the mark is left exactly as it was; when they change, the new
+  content is reviewed only if the command was reviewed before, so an imported (unreviewed) command
+  stays unreviewed however it is edited and its first run shows the escaped question. Duplicating
   copies the original's state. `mark_quick_command_reviewed(id, shown)` is compare-and-set: it marks
   only when the content still has the fingerprint that was shown, so an edit or import between the
   question and the answer marks nothing.
@@ -419,7 +429,9 @@ description and a position. No placeholders: the text is sent as stored. API: `l
   only if text and Enter flag did not change), `Duplicate` makes a copy with a new id and a
   "name (copy)" name. New commands go to the end of the list in file order, always unreviewed. Names
   are not unique: two commands with one name round-trip as two. The report counts them
-  (`ImportReport::quick_commands`) and says how many ask for review.
+  (`ImportReport::quick_commands`) and say how many are unreviewed after the import
+  (`ImportReport::quick_unreviewed`: counted after the writes, so an overwrite that changed nothing
+  of a reviewed command does not count).
 
 ## Export / import format
 

@@ -607,6 +607,23 @@ impl std::fmt::Display for ParseError {
     }
 }
 
+/// What a matched shortcut does with this press.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyPress {
+    Run,
+    /// A repeat of a held key for an action that does something beyond the window: swallowed.
+    IgnoreRepeat,
+}
+
+/// The one decision about key repeat: pure so a test can prove it for every action.
+pub fn key_press(held: bool, external: bool) -> KeyPress {
+    if held && external {
+        KeyPress::IgnoreRepeat
+    } else {
+        KeyPress::Run
+    }
+}
+
 fn kind_by_id(id: &str) -> Option<&'static KindInfo> {
     KINDS.iter().find(|k| k.id == id)
 }
@@ -792,6 +809,14 @@ impl Action {
     /// Does this action do something beyond the window (see [`KindInfo::external`])?
     pub fn is_external(&self) -> bool {
         self.kind().is_some_and(|k| k.external)
+    }
+
+    /// What a key press that matched this action leads to. Key repeat (`held`: the key is being
+    /// held down and the system repeats it) never runs an `external` action: one press is one
+    /// run, whatever the repeat rate. The repeat is still taken (it does not reach the terminal as
+    /// a typed character).
+    pub fn on_key_press(&self, held: bool) -> KeyPress {
+        key_press(held, self.is_external())
     }
 
     /// For an `external` action that does not open a bookmark: the fixed word that stands for what
@@ -3274,6 +3299,35 @@ mod tests {
         let d = describe_stored("toggle_broadcast_tab", "ctrl-alt-b");
         assert!(d.external, "{d:?}");
         assert!(!describe_stored("stop_broadcast", "ctrl-alt-b").external);
+    }
+
+    #[test]
+    fn a_held_key_never_repeats_an_external_action() {
+        assert_eq!(key_press(false, true), KeyPress::Run);
+        assert_eq!(key_press(true, true), KeyPress::IgnoreRepeat);
+        // Ordinary actions keep their repeat (font size, tab cycling).
+        assert_eq!(key_press(true, false), KeyPress::Run);
+        assert_eq!(key_press(false, false), KeyPress::Run);
+        // Every kind, through the real classification: external kinds ignore a repeat.
+        for k in KINDS {
+            let want = if k.external {
+                KeyPress::IgnoreRepeat
+            } else {
+                KeyPress::Run
+            };
+            assert_eq!(key_press(true, k.external), want, "{}", k.id);
+        }
+        let q = Action::RunQuickCommand { id: "x".into() };
+        assert_eq!(q.on_key_press(true), KeyPress::IgnoreRepeat);
+        assert_eq!(q.on_key_press(false), KeyPress::Run);
+        assert_eq!(Action::NewTab.on_key_press(true), KeyPress::Run);
+        assert_eq!(
+            Action::ToggleBroadcast {
+                scope: BroadcastScope::All
+            }
+            .on_key_press(true),
+            KeyPress::IgnoreRepeat
+        );
     }
 
     #[test]

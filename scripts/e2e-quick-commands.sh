@@ -21,6 +21,14 @@
 #      unreviewed; after the answer it is reviewed); a chord bound to it in the file asks first with
 #      the text; a chord bound to a command that is not there says so and offers to remove itself.
 #   7. Delete in Settings asks first and removes the command.
+#   8. A held chord runs once: one press is one run, a 2 s hold with the system's key repeat on is
+#      still one more run, not dozens.
+#   9. The palette's Up on the empty query wraps to the last row, which is then on screen (the
+#      colour of the highlighted row is among the colours of the list), and Enter runs THAT one.
+#  10. The question lists a text whose tail is far to the right (300 spaces, then more) and a text
+#      of 199 long lines (the largest the store accepts) without losing the app's responsiveness.
+#  11. A program that asks for a hidden answer (`read -s`) after the question was shown: the answer
+#      "Run" sends nothing. A session that ended while the question was open: nothing is sent.
 # The shots must be looked at by eye; the checks are the facts the script can see.
 set -u
 [ "${NEKOTERM_E2E_REAL_BUS:-0}" = 1 ] || export DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent
@@ -119,6 +127,17 @@ palette "run quick command two lines" 1.2
 key Tab 0.4; key Return 1.5
 shot q07-two-lines-ran
 check "confirmed: both lines ran (pasted as one block, Enter at the end)" 'waitfile "$OUT/m2a" && waitfile "$OUT/m2b"'
+# A program that asks for a hidden answer after the question was shown: "Run" sends nothing.
+rm -f "$OUT/m2a" "$OUT/m2b"
+$XI type 'sleep 7; read -s -p "hidden answer: " HID'; key Return 0.5
+palette "run quick command two lines" 1.2
+shot q07b-asks-while-the-shell-sleeps
+sleep 7.5
+key Tab 0.4; key Return 1.5
+shot q07c-hidden-answer-refused
+sleep 1
+check "the program asked for a hidden answer meanwhile: nothing was sent" '[ ! -e "$OUT/m2a" ] && [ ! -e "$OUT/m2b" ]'
+$XI type "x"; key Return 1.0
 
 # --- 3. broadcast
 open_quick
@@ -149,8 +168,12 @@ $XI type "yes"; sleep 0.3; key Return 3.5
 $XI type "$PASSWORD"; key Return 4.0
 $XI type "echo SSH-READY-\$((6*7))"; key Return 1.5
 shot q11-ssh-logged-in
+palette "run quick command two lines" 1.2
+shot q11b-asks-on-the-ssh-pane
 docker exec "$BASTION_CONTAINER" sh -c "pkill -9 -f 'sshd-session.*tester'" >/dev/null 2>&1
 sleep 3
+key Tab 0.4; key Return 1.5         # "Run" for a session that ended while the question was open
+shot q11c-ended-while-asking-refused
 key Return 2.0                      # reconnect: the password prompt comes
 shot q12-password-prompt
 F0=$(failed); A0=$(accepted); L0=$(bclines)
@@ -182,10 +205,17 @@ doc = {
         {"id": "q-imp", "name": "imported one", "description": "from a file", "enter": True,
          "text": "touch %s/imp1\ntouch %s/imp2" % (out, out)},
         {"id": "q-imp2", "name": "second imported", "text": "echo hello"},
+        {"id": "q-rep", "name": "repeat counter", "enter": True, "text": "echo R >> %s/rep" % out},
+        {"id": "q-wide", "name": "wide", "enter": True,
+         "text": "echo ok" + " " * 300 + "; touch %s/wide" % out},
+        {"id": "q-big", "name": "big", "enter": False,
+         "text": "\n".join(("echo %03d # " % i).ljust(80, "x") for i in range(199))},
+        {"id": "q-zzz", "name": "zzz last one", "enter": True, "text": "echo Z >> %s/last" % out},
     ],
     "settings": {"keybindings": {
         "run_quick_command:id=q-imp": "ctrl-alt-q",
         "run_quick_command:id=q-gone": "ctrl-alt-g",
+        "run_quick_command:id=q-rep": "ctrl-alt-r",
     }},
 }
 json.dump(doc, open(sys.argv[1], "w"))
@@ -203,6 +233,7 @@ check "the preview changed nothing" '[ "$(dbq "SELECT count(*) FROM quick_comman
 stop_app
 NEKOTERM_IMPORT_FILE="$OUT/export.json" cargo test -q --release -p nekoterm seed_import_file -- --ignored >"$OUT/seed2.log" 2>&1 || { cat "$OUT/seed2.log"; exit 1; }
 check "both imported commands are stored and neither is reviewed" '[ "$(dbq "SELECT count(*) FROM quick_commands WHERE id LIKE '"'"'q-imp%'"'"' AND reviewed_fp IS NULL")" = 2 ]'
+check "the wide, big and last ones are stored too (the biggest text the store accepts)" '[ "$(dbq "SELECT count(*) FROM quick_commands WHERE id IN ('"'"'q-wide'"'"','"'"'q-big'"'"','"'"'q-zzz'"'"','"'"'q-rep'"'"')")" = 4 ]'
 start_app
 open_quick
 shot q17-settings-imported-marked
@@ -227,6 +258,63 @@ shot q20-bound-to-a-missing-command
 key Return 1.2
 check "Remove shortcut took the stale binding out of the settings" '[ "$(dbq "SELECT count(*) FROM settings WHERE key = '"'"'keybindings'"'"' AND value LIKE '"'"'%q-gone%'"'"'")" = 0 ]'
 check "...and left the other" '[ "$(dbq "SELECT count(*) FROM settings WHERE key = '"'"'keybindings'"'"' AND value LIKE '"'"'%q-imp%'"'"'")" = 1 ]'
+
+# --- 8. a held chord runs once
+# First review the command through the palette (asks: imported), then the chord's own first-run
+# dialog (Run and allow), then a single press, then a 2 s hold with auto-repeat on.
+xset -display "$DISPLAY" r on 2>/dev/null; xset -display "$DISPLAY" r rate 300 30 2>/dev/null
+palette "run quick command repeat counter" 1.2
+key Tab 0.4; key Return 1.5
+reps() { cat "$OUT/rep" 2>/dev/null | wc -l; }
+check "reviewed through the palette: one run ($(reps))" '[ "$(reps)" = 1 ]'
+key ctrl+alt+r 1.8
+shot q24-chord-first-run-dialog
+key Tab 0.4; key Return 1.5
+check "the chord's first-run dialog ran it and allowed the binding ($(reps))" '[ "$(reps)" = 2 ]'
+key ctrl+alt+r 1.0
+check "one short press is one run ($(reps))" '[ "$(reps)" = 3 ]'
+python3 - <<'PY'
+import ctypes, time
+x11 = ctypes.cdll.LoadLibrary("libX11.so.6"); xt = ctypes.cdll.LoadLibrary("libXtst.so.6")
+x11.XOpenDisplay.restype = ctypes.c_void_p
+d = ctypes.c_void_p(x11.XOpenDisplay(None))
+def kc(n): return x11.XKeysymToKeycode(d, x11.XStringToKeysym(n.encode()))
+def p(k, down): xt.XTestFakeKeyEvent(d, k, 1 if down else 0, 0); x11.XFlush(d)
+c, a, r = kc("Control_L"), kc("Alt_L"), kc("r")
+p(c, True); p(a, True); p(r, True); time.sleep(2.0); p(r, False); p(a, False); p(c, False)
+x11.XSync(d, 0)
+PY
+sleep 1.5
+check "holding the chord for 2 s is one run, not one per repeat ($(reps), want 4)" '[ "$(reps)" = 4 ]'
+
+# --- 9. palette: Up wraps to the last row and that row is on screen
+rm -f "$OUT/last"
+key ctrl+shift+p 0.8
+shot q25-palette-open
+python3 "$ROOT/scripts/xband.py" "$OUT/q25-palette-open.png" $((WX + 500)) > "$OUT/bands-before.txt"
+key Up 0.6
+shot q26-palette-after-up
+python3 "$ROOT/scripts/xband.py" "$OUT/q26-palette-after-up.png" $((WX + 500)) > "$OUT/bands-after.txt"
+check "the list shows a highlighted row after Up (bands before: $(tr '\n' ' ' < "$OUT/bands-before.txt"); after: $(tr '\n' ' ' < "$OUT/bands-after.txt"))" '[ -s "$OUT/bands-before.txt" ] && [ "$(comm -23 <(sort "$OUT/bands-before.txt") <(sort "$OUT/bands-after.txt") | wc -l)" = 0 ]'
+key Return 1.2
+shot q27-up-enter-asks-for-the-last-one
+key Tab 0.4; key Return 1.5
+check "Up then Enter ran the LAST entry (the one the highlight was on)" 'waitfile "$OUT/last"'
+
+# --- 10. the whole text is reachable: a tail after 300 spaces, and the biggest text the store takes
+rm -f "$OUT/wide"
+palette "run quick command wide" 1.2
+shot q28-wide-line-wrapped-in-rows
+key Escape 1.0
+check "the wide command's question did not send anything" '[ ! -e "$OUT/wide" ]'
+palette "run quick command big" 1.5
+shot q29-largest-text-listed
+check "the app is responsive with 199 lines of 80 characters in the question" 'alive'
+key Escape 1.0
+shot q30-closed-again
+key ctrl+shift+p 0.8
+check "and the palette opens again at once" 'alive'
+key Escape 0.8
 
 # --- 7. delete in Settings asks first
 open_quick
