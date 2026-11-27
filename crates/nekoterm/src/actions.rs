@@ -615,6 +615,44 @@ pub enum KeyPress {
     IgnoreRepeat,
 }
 
+/// The modifiers of a press, as (control, alt, shift).
+pub type ModKeys = (bool, bool, bool);
+
+/// Finds the repeats of a held key. gpui reports `KeyDownEvent::is_held` only on Wayland: on X11 a
+/// held key arrives as a stream of ordinary presses (the releases the server generates between
+/// them are dropped), so the app tracks it itself. A press of the key that is already down
+/// (no release seen since, same modifiers) is a repeat. gpui's X11 backend can lose a key
+/// release that arrives in the same batch as the release of a modifier (a chord let go all at
+/// once by a script; a person's fingers rarely do), so a release that never comes must not
+/// lock the key out: a press that follows the last one by more than [`KeyRepeat::WINDOW`] counts
+/// as new. The window is longer than the initial repeat delay of the systems' own settings
+/// (500 to 660 ms by default, 1 s at most) so a real hold is always recognised; the price is that
+/// pressing the same shortcut again within that time after a lost release is taken for a repeat.
+#[derive(Debug, Default)]
+pub struct KeyRepeat {
+    down: Option<(String, ModKeys, std::time::Instant)>,
+}
+
+impl KeyRepeat {
+    pub const WINDOW: std::time::Duration = std::time::Duration::from_millis(1000);
+
+    /// A press of `key` with `mods` at `now`: is it a repeat of a press that is still held?
+    pub fn press(&mut self, key: &str, mods: ModKeys, now: std::time::Instant) -> bool {
+        let repeat = self.down.as_ref().is_some_and(|(k, m, at)| {
+            k == key && *m == mods && now.saturating_duration_since(*at) < Self::WINDOW
+        });
+        self.down = Some((key.to_string(), mods, now));
+        repeat
+    }
+
+    /// `key` was released.
+    pub fn release(&mut self, key: &str) {
+        if self.down.as_ref().is_some_and(|(k, _, _)| k == key) {
+            self.down = None;
+        }
+    }
+}
+
 /// The one decision about key repeat: pure so a test can prove it for every action.
 pub fn key_press(held: bool, external: bool) -> KeyPress {
     if held && external {
@@ -3299,6 +3337,43 @@ mod tests {
         let d = describe_stored("toggle_broadcast_tab", "ctrl-alt-b");
         assert!(d.external, "{d:?}");
         assert!(!describe_stored("stop_broadcast", "ctrl-alt-b").external);
+    }
+
+    #[test]
+    fn a_key_that_stays_down_is_a_repeat_until_it_is_released() {
+        use std::time::{Duration, Instant};
+        let t = Instant::now();
+        let ms = |n| t + Duration::from_millis(n);
+        let ca = (true, true, false);
+        let mut k = KeyRepeat::default();
+        // The press, then the stream of repeats after the initial delay.
+        assert!(!k.press("r", ca, ms(0)));
+        for i in 1..60 {
+            assert!(k.press("r", ca, ms(600 + i * 33)), "repeat {i}");
+        }
+        // Released: the next press is a new one, and a second hold again repeats.
+        k.release("r");
+        assert!(!k.press("r", ca, ms(3000)));
+        assert!(k.press("r", ca, ms(3600)));
+        // Another key's release does not end it; another key's press replaces it.
+        k.release("x");
+        assert!(k.press("r", ca, ms(3633)));
+        assert!(!k.press("x", ca, ms(3700)));
+        assert!(!k.press("r", ca, ms(3733)));
+        // The same key with other modifiers is another press.
+        assert!(!k.press("r", (true, false, false), ms(3766)));
+        // A release that never arrives does not lock the key out: after the window it is new,
+        // and a stream of repeats keeps the window open (each repeat renews it).
+        let mut k = KeyRepeat::default();
+        assert!(!k.press("r", ca, ms(0)));
+        assert!(!k.press("r", ca, ms(1000)));
+        assert!(!k.press("r", ca, ms(2500)));
+        // Quick separate presses with their releases are never repeats.
+        let mut k = KeyRepeat::default();
+        for i in 0..5 {
+            assert!(!k.press("r", ca, ms(i * 120)));
+            k.release("r");
+        }
     }
 
     #[test]
