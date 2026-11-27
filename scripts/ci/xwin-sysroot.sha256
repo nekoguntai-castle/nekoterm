@@ -2,7 +2,15 @@
 # as computed by scripts/ci/verify-xwin-sysroot.sh: a hash over the sorted "sha256sum" listing of
 # every regular file in $XWIN_CACHE_DIR/windows-msvc-sysroot/windows-msvc-sysroot.
 #
-# Bootstrap / update: with the line below absent or stale, the cross-windows CI job fails right
-# after the download and prints the computed value. Review it, put it below as the only
-# non-comment line, commit. The CI cache is keyed on this file.
+#
+# The "url" line pins the release: scripts/ci/cross-windows.sh hands it to cargo-xwin
+# (XWIN_MSVC_SYSROOT_DOWNLOAD_URL). Unpinned, cargo-xwin asks the GitHub API for the newest release
+# and silently falls back to a release built into it when that call fails; that is how CI and a
+# Linux machine ended up with different sysroots (CI: this 2026-01-16 fallback; the machine: the
+# newest, 2026-11-06, a2e89695...). The checksum below is the 2026-01-16 tree.
+#
+# Update: change the url line to another release and delete the checksum line; the cross-windows
+# job then fails right after the download and prints the computed value. Review it, put it back
+# as the checksum line, commit. The CI cache is keyed on this file, so both changes re-download.
+url https://github.com/trcrsired/windows-msvc-sysroot/releases/download/2026-01-16/windows-msvc-sysroot.tar.xz
 b11febd3fa27b29ef3b163dc403ebc61c0a15a5927eefe60880ced2014c3c2f5

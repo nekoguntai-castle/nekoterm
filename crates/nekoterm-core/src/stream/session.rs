@@ -102,12 +102,34 @@ pub fn exit_status_text(code: i32) -> String {
     }
 }
 
+/// The well-known name of a Windows NTSTATUS exit code, if there is one.
+pub fn ntstatus_name(code: u32) -> Option<&'static str> {
+    match code {
+        0xC000_013A => Some("interrupted by Ctrl+C"),
+        0xC000_0005 => Some("access violation"),
+        0xC000_0142 => Some("DLL initialization failed"),
+        0xC000_0135 => Some("DLL not found"),
+        0xC000_00FD => Some("stack overflow"),
+        0xC000_0409 => Some("fast fail / stack buffer overrun"),
+        _ => None,
+    }
+}
+
+/// A Windows NTSTATUS exit code as text: `0xC000013A, interrupted by Ctrl+C`, or just
+/// `0xC1234567` for a code without a name.
+pub fn ntstatus_text(code: u32) -> String {
+    match ntstatus_name(code) {
+        Some(n) => format!("0x{code:08X}, {n}"),
+        None => format!("0x{code:08X}"),
+    }
+}
+
 impl std::fmt::Display for SessionEnd {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             SessionEnd::Exited(c) => write!(f, "exited with status {}", exit_status_text(*c)),
             SessionEnd::Signaled(s) => write!(f, "killed by signal {s}"),
-            SessionEnd::Terminated(c) => write!(f, "terminated abnormally (NTSTATUS {c:#010x})"),
+            SessionEnd::Terminated(c) => write!(f, "terminated abnormally ({})", ntstatus_text(*c)),
             SessionEnd::ClosedLocally => write!(f, "closed"),
             SessionEnd::ClosedByRemote => write!(f, "connection closed by the remote side"),
             SessionEnd::Failed(m) => write!(f, "{m}"),
@@ -587,6 +609,36 @@ mod exit_text_tests {
             SessionEnd::Exited(-2146232797)
                 .to_string()
                 .contains("0x80131623")
+        );
+    }
+
+    #[test]
+    fn ntstatus_names_and_text() {
+        assert_eq!(ntstatus_name(0xC000_013A), Some("interrupted by Ctrl+C"));
+        assert_eq!(ntstatus_name(0xC000_0005), Some("access violation"));
+        assert_eq!(
+            ntstatus_name(0xC000_0142),
+            Some("DLL initialization failed")
+        );
+        assert_eq!(ntstatus_name(0xC000_0135), Some("DLL not found"));
+        assert_eq!(ntstatus_name(0xC000_00FD), Some("stack overflow"));
+        assert_eq!(
+            ntstatus_name(0xC000_0409),
+            Some("fast fail / stack buffer overrun")
+        );
+        assert_eq!(ntstatus_name(0xC123_4567), None);
+        assert_eq!(
+            ntstatus_text(0xC000_013A),
+            "0xC000013A, interrupted by Ctrl+C"
+        );
+        assert_eq!(ntstatus_text(0xC123_4567), "0xC1234567");
+        assert_eq!(
+            SessionEnd::Terminated(0xC000_013A).to_string(),
+            "terminated abnormally (0xC000013A, interrupted by Ctrl+C)"
+        );
+        assert_eq!(
+            SessionEnd::Terminated(0xC123_4567).to_string(),
+            "terminated abnormally (0xC1234567)"
         );
     }
 
