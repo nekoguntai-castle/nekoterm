@@ -154,6 +154,53 @@ serial) drive the terminal through one interface (`nekoterm_core::stream`: `Byte
 * `scripts/e2e-telnet.sh`, `scripts/e2e-serial.sh` (a pseudo-terminal pair stands in for the device) and `scripts/e2e-logging.sh` drive
   these tabs headlessly. Real serial hardware, DTR/RTS/BREAK on a wire and real USB unplugging are not verified.
 
+### Files (SFTP browser and transfers)
+
+A **Files pane** is a pane like any other (it splits, zooms, closes and takes focus through the same actions) that browses one folder of
+a server over SFTP. Open it with the action **Open files for this host** (command palette; no default chord, bind one in Settings), which
+splits the active SSH pane along its longer edge, or with **Open files** in an SSH bookmark's menu in the sidebar (next to the active SSH
+pane, else in a tab of its own). From a pane that is not SSH the action says so and shows the sidebar. The pane makes **its own SSH
+connection** through the ordinary connect flow (host key question, vault unlock, password and keyboard-interactive prompts all appear in
+the pane or as the usual unlock dialog); it does not borrow the terminal's connection. Its title is `Files — host:/path`, it is never a
+receiver of broadcast typing and never at a terminal, and a failed transfer or a prompt in a pane nobody is looking at marks its tab.
+
+* **Listing**: one column, virtualised (`uniform_list`), streamed in batches with a visible count and a Cancel; sorted by name, size or
+  time (header click, folders first); hidden files toggle; path bar (Enter goes there, Ctrl+L focuses it, `~` is the home folder) with
+  clickable breadcrumbs, Up, Refresh, Home. Keys (list focused): arrows, PageUp/Down, Home/End (Shift extends), Enter opens a folder (a
+  link is followed only after the server says it points at a folder), Backspace up, type a name to jump to it (a pause of one second starts
+  a new prefix; the same letter again steps to the next name), F5 refresh, F2 rename, F7 new folder, Delete, Ctrl+A, Ctrl+D download,
+  Ctrl+U upload, Esc cancels a listing or a delete, else clears the selection. Click, Ctrl+click and Shift+click select.
+  **Bound**: a folder shows its first 100,000 entries; the pane says the rest are not listed (the engine stops at 1,000,000). A
+  refresh keeps the old rows until the new listing is complete; a listing that returns after you went elsewhere is dropped (a
+  generation counter); a selection follows names, so it survives a refresh and a sort, and a name that vanished leaves it.
+* **Names are untrusted**: control characters are drawn as their pictures (ESC as `␛`), bidi controls and other invisible characters as
+  `⟦U+202E⟧`, bytes that are not UTF-8 as `\xNN`, and the row says "unusual name". Selecting, downloading, deleting and renaming use the
+  real bytes; renaming such a name does not start from its drawn text; Copy path copies the drawn spelling, never the real bytes, when
+  they are unusual. Times are UTC.
+* **Operations**: Download (folder picker, or a typed-path dialog where the platform has no picker: no D-Bus portal, a headless session),
+  Upload files / Upload folder (same), files dropped from the desktop onto the pane upload (gpui 0.2.2 delivers `ExternalPaths` on X11,
+  Wayland, Windows and macOS; not exercised here, XTest cannot start an XDND drag), New folder, Rename (never replaces), Delete
+  (a danger confirmation naming the count, folders with everything in them; the count is shown as it goes and Esc or Cancel stops
+  it after the item in flight), Copy path. An operation on an entry that vanished reports the server's answer.
+* **Transfers** use the engine's queue (two at a time per pane): a strip at the bottom lists queued, running, paused, retrying, done,
+  failed and cancelled transfers with direction, name, bytes, rate, estimated time, files done, per-item Pause, Resume, Cancel, Retry
+  (a failed transfer continues from its partial file; a cancelled one starts again), Clear, and Cancel all. A failure says why in plain
+  words; finished items stay until cleared; skipped links, failed files and renamed files of a tree are listed under the item. Progress
+  redraws at most ten times a second. **Conflicts**: the policy is "ask" (never replace unasked); one dialog at a time, never over
+  another dialog (it waits for it), default Skip (Enter or Esc), also Keep both, Overwrite and Cancel transfer, with "do the same for
+  the other conflicts of this batch". A temporary file `.name.<id>.nekopart` is how every file is written (see the core README).
+* **Closing**: closing a pane, a tab or the app with unfinished transfers asks first; on yes every transfer is cancelled through the
+  engine and the app waits at most **5 seconds** for it to remove the partial files before it exits (the engine's own clean-up has a
+  10 second bound, so a very slow server can leave a hidden `.nekopart` file, which the next listing shows when hidden files are on).
+  A pane closed while the app goes on is cleaned up by a detached task with a 10 second bound.
+* **Connection lost**: the pane keeps its listing, selection and the transfer queue (with the ledgers of the partial files) and shows
+  "Offline"; the banner offers Enter to reconnect; a transfer that was running fails as transient and retries by itself up to four
+  times, then shows Retry; after the reconnect the listing is read again and Retry resumes.
+* Not in this version: a local-side browser, dragging between panes, editing remote files, a permissions editor, bookmarks of remote
+  folders, sync/compare, sharing the terminal's connection, transfers shared with in-band transfer, a global transfer window.
+  Partial files do not survive a restart of the app (the ledger is in memory; the key mixed into their names is random per run).
+* `scripts/e2e-sftp-browser.sh` drives all of this headlessly against the SSH fixture (see its header).
+
 ### Application shell
 
 * **One instance per profile.** A profile is the data folder. The first NekoTerm takes an exclusive lock on `nekoterm.lock` in it
@@ -397,6 +444,6 @@ Partial / missing:
 - the SSH agent forwarding, X11, compression and explicit cipher lists of a bookmark are stored but not applied by the SSH core yet (the tab says so)
 - double, dotted and dashed underlines are drawn as a single underline
 - no font size change, no preferences, no theme file loading yet (the `Theme` struct is the single place to add it)
-- SSH: SFTP engine and transfer queue in the core (no UI yet); no agent forwarding, bookmarks or saved passwords in the bare `--ssh` mode; no GUI for port forwards (the core API has them)
+- SSH: SFTP engine and transfer queue in the core, with the Files pane on top of them (see "Files" above; version 1: one remote listing, no local-side browser); no agent forwarding, bookmarks or saved passwords in the bare `--ssh` mode; no GUI for port forwards (the core API has them)
 - telnet and serial: no connect-timeout or keepalive setting in the editor (the engine has them), no zmodem; serial never ran on real hardware
 - macOS and Windows are untested; Windows has a ConPTY backend, shell discovery, an embedded manifest and Windows paths that compile but never ran (`docs/windows-arm64.md`)

@@ -23,6 +23,10 @@
 #   8. A file whose name holds an escape sequence and a right-to-left override is listed as harmless
 #      text (screenshot).
 #   9. A 5,000-entry folder lists and scrolls (screenshots, time from the PERF trace).
+#  10. The connection is killed in the middle of a 30 MB download: the partial file stays, Enter
+#      reconnects the pane (password prompt), the transfer finishes from the partial file.
+#  11. A bookmark with a saved password (seeded vault): "Open files" in its sidebar menu opens a Files
+#      pane through the ordinary bookmark flow (unlock dialog), and an upload through it works.
 set -u
 # Never reach the developer's real keyring from a test (a locked one waits for an unlock dialog);
 # NEKOTERM_E2E_REAL_BUS=1 keeps the session bus.
@@ -127,12 +131,12 @@ $XI type 'big30'; sleep 0.5
 k ctrl+d 1.0
 $XI type "$OUT/dl"; $XI key Return; sleep 3
 shot s13-big-download-running
-click "${BTN_PAUSE_X:-640}" "${BTN_PAUSE_Y:-585}" 1 1.5
+click "${BTN_PAUSE_X:-912}" "${BTN_PAUSE_Y:-485}" 1 1.5
 PART=$(ls "$OUT"/dl/.big30.bin.*.nekopart 2>/dev/null | head -1)
 S1=$(size_of "$PART"); sleep 2.5; S2=$(size_of "$PART")
 shot s14-paused
 check "pause: a partial file exists and it stopped growing ($S1 -> $S2)" '[ -n "$PART" ] && [ "$S1" -gt 0 ] && [ "$S1" = "$S2" ] && [ ! -e "$OUT/dl/big30.bin" ]'
-click "${BTN_PAUSE_X:-640}" "${BTN_PAUSE_Y:-585}" 1 1.0
+click "${BTN_PAUSE_X:-912}" "${BTN_PAUSE_Y:-485}" 1 1.0
 until_ok '[ -e "$OUT/dl/big30.bin" ]' 40
 shot s15-resumed-done
 check "resume: the file completed with the same SHA-256" '[ "$(local_sha "$OUT/dl/big30.bin")" = "$(srv_sha /home/tester/e2e/big30.bin)" ]'
@@ -141,12 +145,12 @@ check "no temporary file is left in the download folder" '[ -z "$(ls -a "$OUT/dl
 # ---- 6. cancel in the middle, both directions
 k ctrl+d 1.0
 $XI type "$OUT/dl2"; $XI key Return; sleep 3
-click "${BTN_CANCEL_X:-690}" "${BTN_CANCEL_Y:-585}" 1 2.5
+click "${BTN_CANCEL_X:-967}" "${BTN_CANCEL_Y:-485}" 1 2.5
 shot s16-download-cancelled
 check "cancel (download): no temporary file and no result file" '[ -z "$(ls -a "$OUT/dl2" | grep -v "^\.\.\?$")" ]'
 k ctrl+u 1.0
 $XI type "$OUT/local/big-up.bin"; $XI key Return; sleep 3
-click "${BTN_CANCEL_X:-690}" "${BTN_CANCEL_Y:-585}" 1 3
+click "${BTN_CANCEL_X:-967}" "${BTN_CANCEL_Y:-485}" 1 3
 shot s17-upload-cancelled
 check "cancel (upload): no temporary file and no result file on the server" '[ -z "$(srv "ls -a /home/tester/e2e | grep -E \"big-up|nekopart\"")" ]'
 
@@ -175,14 +179,87 @@ k End 1.0
 shot s22-5000-entries-end
 k Prior 0.5; k Prior 0.5
 shot s23-5000-entries-pageup
-MS=$(awk '/PERF files-list-start/{s=$3} /PERF files-list-done entries=5000/{print $3-s; exit}' "$OUT/app.log")
+MS=$(awk '/PERF files-list-start/{s=$NF} /PERF files-list-done entries=5000/{printf "%.0f", $NF-s; exit}' "$OUT/app.log")
 echo "info: listing 5000 entries took ${MS:-?} ms (PERF trace, software rendering)"
 check "the 5000-entry listing completed" 'grep -q "files-list-done entries=5000" "$OUT/app.log"'
 
-# ---- end
-RATE=$(grep "files-transfer-done" "$OUT/app.log" | tail -3)
+# ---- 10. the connection is lost in the middle of a transfer: the pane keeps its queue, reconnects,
+#         and the transfer finishes from its partial file
+mkdir -p "$OUT/dl3"
+k ctrl+l 0.5
+$XI type '/home/tester/e2e'; $XI key Return; sleep 1.5
+$XI type 'big30'; sleep 0.5
+k ctrl+d 1.0
+$XI type "$OUT/dl3"; $XI key Return; sleep 4
+docker exec "$BASTION_CONTAINER" sh -c "pkill -9 -f 'sshd-session.*tester'" >/dev/null 2>&1
+sleep 4
+shot s24-connection-lost
+PART3=$(ls "$OUT"/dl3/.big30.bin.*.nekopart 2>/dev/null | head -1)
+check "connection lost: the partial file is still there and nothing was published" '[ -n "$PART3" ] && [ ! -e "$OUT/dl3/big30.bin" ]'
+k Return 3.0
+shot s25-reconnect-password-prompt
+$XI type "$PASSWORD"; $XI key Return; sleep 4
+shot s26-reconnected
+if ! until_ok '[ -e "$OUT/dl3/big30.bin" ]' 25; then
+  # The automatic retries ran out while the pane was offline: Retry continues from the partial file.
+  click "${BTN_RETRY_X:-918}" "${BTN_PAUSE_Y:-485}" 1 2
+  shot s27-after-retry-click
+fi
+until_ok '[ -e "$OUT/dl3/big30.bin" ]' 40
+check "reconnect: the transfer finished with the same SHA-256" '[ "$(local_sha "$OUT/dl3/big30.bin")" = "$(srv_sha /home/tester/e2e/big30.bin)" ]'
+check "no temporary file is left after the retry" '[ -z "$(ls -a "$OUT/dl3" | grep nekopart)" ]'
+shot s28-after-reconnect-transfer
+RATE=$(grep "files-transfer-done" "$OUT/app.log" | tail -4)
 echo "info: transfers:"; echo "$RATE"
+stop_app
+
+# ---- 11. a bookmark: "Open files" from the sidebar menu uses the ordinary bookmark flow (vault unlock,
+#          saved password), next to the SSH pane of the same bookmark
+NEKOTERM_DATA_DIR="$OUT/data2" NEKOTERM_SEED_PORT="$PORT_MODERN" NEKOTERM_SEED_PASSWORD="$PASSWORD" \
+  cargo test -q --release -p nekoterm seed_vault_bookmarks -- --ignored >"$OUT/seed.log" 2>&1 || { cat "$OUT/seed.log"; FAIL=1; }
+export NEKOTERM_DATA_DIR="$OUT/data2"
+APP_ARGS=""
+unset NEKOTERM_FILES_RATE_LIMIT
+srv 'head -c 314572800 /dev/urandom > ~/e2e/big300.bin'
+echo "=== phase 11" >> "$OUT/app.log"
+accepted() { docker exec "$BASTION_CONTAINER" sh -c "grep -c 'Accepted password' /tmp/sshd_2201.conf.log 2>/dev/null || true" | tr -d '\r\n'; }
+A0=$(accepted)
+start_app
+shot s30-bookmarks
+click 100 86 3 0.8
+shot s31-bookmark-menu
+click "${MENU_FILES_X:-100}" "${MENU_FILES_Y:-155}" 1 3
+shot s32-unlock-for-files
+$XI type "$MASTER"; $XI key Return; sleep 4
+shot s33-files-from-bookmark
+check "a Files pane opened from the bookmark with its saved password: the server saw a new login ($A0 -> $(accepted))" '[ "$(accepted)" -gt "$A0" ]'
+k ctrl+u 1.0
+$XI type "$OUT/local/up.bin"; $XI key Return; sleep 1
+until_ok '[ "$(srv_sha /home/tester/up.bin)" = "$(local_sha "$OUT/local/up.bin")" ]' 25
+check "upload through the bookmark's Files pane: same SHA-256" '[ "$(srv_sha /home/tester/up.bin)" = "$(local_sha "$OUT/local/up.bin")" ]'
+shot s34-bookmark-files-after-upload
+# A transfer with no rate limit, measured through the UI: 300 MB down (the PERF trace has the bytes, the
+# engine's own running time and every redraw of the pane, which gives the redraws per second while it ran).
+mkdir -p "$OUT/dl4"
+k ctrl+l 0.5
+$XI type '/home/tester/e2e'; $XI key Return; sleep 1.5
+$XI type 'big300'; sleep 0.5
+k ctrl+d 1.0
+$XI type "$OUT/dl4"; $XI key Return; sleep 3
+until_ok '[ -e "$OUT/dl4/big300.bin" ]' 60
+sleep 1
+shot s35-300mb-download-done
+check "300 MB download through the UI: same SHA-256" '[ "$(local_sha "$OUT/dl4/big300.bin")" = "$(srv_sha /home/tester/e2e/big300.bin)" ]'
+awk '/=== phase 11/{p=1} p' "$OUT/app.log" > "$OUT/phase11.log"
+LINE=$(grep "files-transfer-done bytes=314572800" "$OUT/phase11.log" | tail -1)
+if [ -n "$LINE" ]; then
+  EL=$(echo "$LINE" | sed 's/.*elapsed_ms=\([0-9]*\).*/\1/'); T=$(echo "$LINE" | awk '{print $NF}')
+  RENDERS=$(awk -v t="$T" -v e="$EL" '/PERF files-render/ && $NF >= t - e - 100 && $NF <= t + 100 {n++} END {print n+0}' "$OUT/phase11.log")
+  echo "info: 300 MB download through the UI: ${EL} ms by the engine's clock = $(( 314572800 / 1000 / (EL + 1) )) MB/s; $RENDERS redraws of the pane while it ran ($(( RENDERS * 1000 / (EL + 1) )) per second)"
+fi
+# Close the pane with the app: nothing is running, so no question.
+check "no password in the app log (bookmark phase)" '! grep -aq "$PASSWORD" "$OUT/app.log"'
+check "the app did not crash" '! grep -aiq "panicked" "$OUT/app.log"'
 check "the app is alive at the end" 'alive'
-check "no password in the app log (end)" '! grep -q "$PASSWORD" "$OUT/app.log"'
 stop_app
 exit $FAIL
