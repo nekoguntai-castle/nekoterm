@@ -64,6 +64,9 @@ pub(crate) enum Publish {
     /// Something is at the final name that the caller did not expect (or was not allowed to
     /// replace); nothing was changed. `None`: it vanished meanwhile.
     Exists(Option<Meta>),
+    /// Our file is at the final name, but the file it displaced (somebody else's) could not be given
+    /// back and sits at the temporary name. That name is not ours and must never be deleted.
+    NotRestored,
 }
 
 /// Blocking file system work of one transfer that is still running on the blocking pool. A

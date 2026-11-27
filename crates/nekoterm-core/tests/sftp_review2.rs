@@ -572,9 +572,10 @@ async fn item6_the_tree_report_is_cumulative_and_finished_files_are_not_reannoun
     assert_eq!(completed_events, 12);
 }
 
-/// Item 6: an "apply to all" answer lasts across a pause.
+/// Item 6 (review 5 changed it): an "apply to all" answer is about the attempt it was given in, so a pause
+/// and resume asks again (the files may have changed since the user looked); the second answer then covers the rest.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn item6_an_apply_to_all_answer_survives_a_pause() {
+async fn item6_an_apply_to_all_answer_does_not_survive_a_pause() {
     let d = tempfile::tempdir().unwrap();
     let (src, dst) = (d.path().join("src"), d.path().join("dst"));
     std::fs::create_dir(&src).unwrap();
@@ -613,7 +614,7 @@ async fn item6_an_apply_to_all_answer_survives_a_pause() {
             _ => {}
         }
     }
-    assert_eq!(asked, 1, "the answer to all was forgotten at the pause");
+    assert_eq!(asked, 2, "a sticky answer must be asked again after a pause");
     for i in 0..8 {
         assert_eq!(
             std::fs::read(dst.join(format!("f{i}"))).unwrap(),

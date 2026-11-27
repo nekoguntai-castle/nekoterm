@@ -113,6 +113,8 @@ pub struct Extensions {
     pub statvfs: bool,
     pub fsync: bool,
     pub limits: bool,
+    /// `hardlink@openssh.com`: a link that fails when the target exists.
+    pub hardlink: bool,
 }
 
 /// `statvfs@openssh.com` result. Counts are in units of `fragment_size`.
@@ -225,6 +227,9 @@ struct Shared {
     identity: String,
     aborts: Mutex<Vec<AbortHandle>>,
     closed: AtomicBool,
+    /// What the one-time probe found: does a plain `SSH_FXP_RENAME` replace an existing target on this
+    /// server? `None`: not probed yet.
+    rename_replaces: Mutex<Option<bool>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -391,6 +396,7 @@ impl SftpClient {
                 .unwrap_or_else(|| "stream".to_string()),
             aborts: Mutex::new(Vec::new()),
             closed: AtomicBool::new(false),
+            rename_replaces: Mutex::new(None),
             opts,
         });
 
@@ -538,6 +544,14 @@ impl SftpClient {
     }
     pub fn extensions(&self) -> &Extensions {
         &self.sh().ext
+    }
+    /// Does a plain rename replace an existing target on this server (the result of the probe the
+    /// transfer engine makes once per session before its first no-replace publish)? `None`: not probed.
+    pub fn rename_replaces(&self) -> Option<bool> {
+        *lock(&self.sh().rename_replaces)
+    }
+    pub(crate) fn set_rename_replaces(&self, v: bool) {
+        *lock(&self.sh().rename_replaces) = Some(v);
     }
     /// A stable name for the server (see [`SftpOptions::identity`]).
     pub fn identity(&self) -> &str {
@@ -989,10 +1003,13 @@ impl SftpClient {
     ///
     /// * `overwrite = false`: fails with [`SftpError::Exists`] when `to` exists (checked first,
     ///   and again when the server refuses, so the error is clear whatever the server says);
-    /// * `overwrite = true` with `posix-rename@openssh.com`: atomic replace;
-    /// * `overwrite = true` without it: an existing *file* at `to` is removed first, which is
-    ///   not atomic (a crash between the two steps leaves no file at `to`); an existing
-    ///   directory is never removed ([`SftpError::Exists`]).
+    /// * `overwrite = true` with `posix-rename@openssh.com`: atomic replace, refused with
+    ///   [`SftpError::Exists`] when `to` is the same file as `from` (the same path written another
+    ///   way, a link to it, a case-insensitive server): a replace of a file by itself must never
+    ///   delete it. A rename that changes only the case of the last name goes through as a plain
+    ///   rename (no overwrite);
+    /// * `overwrite = true` without it: [`SftpError::ReplaceUnavailable`]. The client never removes
+    ///   `to` first: a lost connection between the steps, or a `to` that is `from`, would lose the file.
     pub async fn rename(
         &self,
         from: impl Into<RemotePath>,
@@ -1000,19 +1017,39 @@ impl SftpClient {
         overwrite: bool,
     ) -> Result<(), SftpError> {
         let (from, to) = (from.into(), to.into());
-        if overwrite && self.sh().ext.posix_rename {
-            let r = self
-                .extended("posix-rename", b"posix-rename@openssh.com", |w| {
-                    w.string(from.as_bytes()).string(to.as_bytes());
-                })
-                .await?;
-            return Self::want_ok("posix-rename", Some(&from), r);
-        }
-        if let Some(a) = self.try_lstat(&to).await? {
-            if !overwrite || a.is_dir() {
-                return Err(SftpError::Exists { path: to.display() });
+        let mut plain_only = false;
+        if overwrite {
+            if !self.sh().ext.posix_rename {
+                return Err(SftpError::ReplaceUnavailable { path: to.display() });
             }
-            self.remove_file(&to).await?;
+            if let Some(a) = self.try_lstat(&to).await? {
+                // `to` exists (as far as the server can say). Is it `from`?
+                let rf = self.realpath(from.clone()).await?;
+                let rt = self.realpath(to.clone()).await?;
+                if rf == rt {
+                    let lower = |x: &[u8]| String::from_utf8_lossy(x).to_lowercase();
+                    let case_only = from.parent() == to.parent()
+                        && matches!((from.file_name(), to.file_name()),
+                            (Some(x), Some(y)) if x != y && lower(x) == lower(y));
+                    if !case_only {
+                        return Err(SftpError::Exists { path: to.display() });
+                    }
+                    plain_only = true;
+                } else if a.is_dir() {
+                    return Err(SftpError::Exists { path: to.display() });
+                }
+            }
+            if !plain_only {
+                let r = self
+                    .extended("posix-rename", b"posix-rename@openssh.com", |w| {
+                        w.string(from.as_bytes()).string(to.as_bytes());
+                    })
+                    .await?;
+                return Self::want_ok("posix-rename", Some(&from), r);
+            }
+        }
+        if !plain_only && self.try_lstat(&to).await?.is_some() {
+            return Err(SftpError::Exists { path: to.display() });
         }
         let r = self
             .request("rename", |id| {
@@ -1023,8 +1060,55 @@ impl SftpClient {
             .await?;
         match Self::want_ok("rename", Some(&from), r) {
             Err(e) if e.status_code() == Some(StatusCode::FAILURE) => {
-                if matches!(self.try_lstat(&to).await, Ok(Some(_))) {
+                if !plain_only && matches!(self.try_lstat(&to).await, Ok(Some(_))) {
                     Err(SftpError::Exists { path: to.display() })
+                } else {
+                    Err(e)
+                }
+            }
+            other => other,
+        }
+    }
+
+    /// A plain `SSH_FXP_RENAME` with no look at the target first (the probe asks the server what it does).
+    pub(crate) async fn rename_plain(
+        &self,
+        from: &RemotePath,
+        to: &RemotePath,
+    ) -> Result<(), SftpError> {
+        let r = self
+            .request("rename", |id| {
+                let mut w = Wr::new(FXP_RENAME, from.as_bytes().len() + to.as_bytes().len() + 16);
+                w.u32(id).string(from.as_bytes()).string(to.as_bytes());
+                w.finish()
+            })
+            .await?;
+        Self::want_ok("rename", Some(from), r)
+    }
+
+    /// `hardlink@openssh.com`: make `new` another name of `existing`. Fails (it never replaces) when
+    /// `new` exists; [`SftpError::Exists`] then, whatever the server's status says.
+    pub(crate) async fn hardlink(
+        &self,
+        existing: &RemotePath,
+        new: &RemotePath,
+    ) -> Result<(), SftpError> {
+        if !self.sh().ext.hardlink {
+            return Err(SftpError::Unsupported {
+                what: "hardlink@openssh.com",
+            });
+        }
+        let r = self
+            .extended("hardlink", b"hardlink@openssh.com", |w| {
+                w.string(existing.as_bytes()).string(new.as_bytes());
+            })
+            .await?;
+        match Self::want_ok("hardlink", Some(existing), r) {
+            Err(e) if e.status_code() == Some(StatusCode::FAILURE) => {
+                if matches!(self.try_lstat(new).await, Ok(Some(_))) {
+                    Err(SftpError::Exists {
+                        path: new.display(),
+                    })
                 } else {
                     Err(e)
                 }
@@ -1191,6 +1275,7 @@ fn parse_version(frame: &[u8]) -> Result<Extensions, SftpError> {
             (b"statvfs@openssh.com", b"2") => ext.statvfs = true,
             (b"fsync@openssh.com", b"1") => ext.fsync = true,
             (b"limits@openssh.com", b"1") => ext.limits = true,
+            (b"hardlink@openssh.com", b"1") => ext.hardlink = true,
             _ => {}
         }
     }

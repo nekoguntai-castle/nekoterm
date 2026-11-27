@@ -525,12 +525,10 @@ async fn rename_without_the_posix_extension_says_exists_clearly() {
     assert_eq!(*log.lock().unwrap(), vec![FXP_LSTAT]);
     log.lock().unwrap().clear();
     // The server saying "Failure" to a rename is also turned into "exists" when the target is there.
-    // Overwrite without posix-rename: remove the old file, then rename.
-    s.rename("/a", "/b", true).await.unwrap();
-    assert_eq!(
-        *log.lock().unwrap(),
-        vec![FXP_LSTAT, FXP_REMOVE, FXP_RENAME]
-    );
+    // Overwrite without posix-rename is refused: the client never removes the target first (review 5).
+    let e = s.rename("/a", "/b", true).await.unwrap_err();
+    assert!(matches!(e, SftpError::ReplaceUnavailable { .. }), "{e}");
+    assert_eq!(*log.lock().unwrap(), Vec::<u8>::new());
     // A statvfs / fsync the server did not offer is "unsupported", not a protocol error.
     assert!(matches!(
         s.statvfs("/").await,
@@ -546,7 +544,10 @@ async fn rename_uses_the_posix_extension_when_offered() {
         let (a, b, c) = serve(
             handler(move |r| {
                 l2.lock().unwrap().push(r.ty);
-                vec![status(r.id, 0, "")]
+                match r.ty {
+                    FXP_LSTAT => vec![status(r.id, 2, "no such file")],
+                    _ => vec![status(r.id, 0, "")],
+                }
             }),
             &[("posix-rename@openssh.com", "1")],
             SftpOptions::default(),
@@ -555,7 +556,8 @@ async fn rename_uses_the_posix_extension_when_offered() {
         (a, b, c.unwrap())
     };
     s.rename("/a", "/b", true).await.unwrap();
-    assert_eq!(*log.lock().unwrap(), vec![FXP_EXTENDED]);
+    // (A look at the target first: replacing a file by itself must never delete it.)
+    assert_eq!(*log.lock().unwrap(), vec![FXP_LSTAT, FXP_EXTENDED]);
 }
 
 #[tokio::test(flavor = "multi_thread")]

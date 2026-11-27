@@ -22,7 +22,7 @@
 //! file announced as size 0 (or without a size) is read until EOF but never beyond
 //! [`TransferOptions::max_unknown_size`].
 
-use super::client::SftpClient;
+use super::client::{SftpClient, SftpFile};
 use super::error::SftpError;
 use super::localfs;
 use super::partial::{
@@ -32,7 +32,7 @@ use super::partial::{
 use super::path::{LocalNameRules, NameSet, RemotePath, with_suffix};
 use super::progress::Tracker;
 use super::pump::{PumpEnd, Reader, Writer, pump};
-use super::wire::{Attrs, FileType, OpenFlags, StatusCode};
+use super::wire::{Attrs, FileType, OpenFlags};
 use crate::ssh::Untrusted;
 use futures_util::future::{BoxFuture, FutureExt};
 use std::collections::{HashMap, HashSet};
@@ -707,6 +707,9 @@ pub enum SkipReason {
     FinishedEarlier,
     /// The user skipped this file ([`FileControl::skip`]).
     UserSkipped,
+    /// A symbolic link of the source tree whose name is taken at the destination (a file, a
+    /// directory or another link). A link never replaces anything, whatever the conflict policy.
+    LinkNameTaken,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1044,6 +1047,62 @@ const MAX_PASSES: usize = 6;
 enum Pass {
     Done(FileOutcome),
     Again,
+    /// The source is not what the caller's facts said (it changed before the copy began, or while it was
+    /// read, and nothing was published): go again from the start with these facts.
+    Replan(Info),
+}
+
+/// How many times a file is started again because its source changed, before it fails with
+/// [`SftpError::SourceChanged`].
+const MAX_REPLANS: usize = 2;
+
+fn differs<T: PartialEq>(a: Option<T>, b: Option<T>) -> bool {
+    matches!((a, b), (Some(x), Some(y)) if x != y)
+}
+
+/// Did the source change between these two looks (size, modification time; only what both know)?
+fn source_moved(a: &Info, b: &Info) -> bool {
+    differs(a.size, b.size) || differs(a.mtime, b.mtime) || differs(a.nanos, b.nanos)
+}
+
+/// `base` with the size and times of `seen`.
+fn replanned(base: &Info, seen: &Info) -> Info {
+    Info {
+        size: seen.size.or(base.size),
+        mtime: seen.mtime.or(base.mtime),
+        nanos: seen.nanos,
+        ..base.clone()
+    }
+}
+
+/// What the open source handle says it is (`fstat`; a server that cannot say: `None`, the check is
+/// skipped there). A lost session is an error.
+async fn reader_info(r: &Reader) -> Result<Option<Info>, SftpError> {
+    match r {
+        Reader::Local(f) => match f.metadata().await {
+            Ok(m) => Ok(Some(Info::from_meta(&m))),
+            Err(_) => Ok(None),
+        },
+        Reader::Remote(f) => match f.fstat().await {
+            Ok(a) => Ok(Some(Info::from_attrs(&a))),
+            Err(e) if e.lost_session() || e.is_transient() => Err(e),
+            Err(_) => Ok(None),
+        },
+    }
+}
+
+/// The source at the end of a read, if it is not what it was at the start.
+async fn source_changed(
+    reader: &Reader,
+    at_open: &Option<Info>,
+) -> Result<Option<Info>, SftpError> {
+    let Some(first) = at_open else {
+        return Ok(None);
+    };
+    Ok(reader_info(reader)
+        .await?
+        .filter(|now| source_moved(first, now))
+        .map(|now| replanned(first, &now)))
 }
 
 /// Transfer one file from `src` to `dst`. `src_info` is what the caller knows of the source;
@@ -1058,15 +1117,30 @@ pub(crate) async fn transfer_file(
     names: Option<&Arc<Mutex<NameSet>>>,
     follow_src: bool,
 ) -> Result<FileOutcome, SftpError> {
-    for _ in 0..MAX_PASSES {
-        match transfer_pass(run, src, dst, src_info, names, follow_src).await? {
+    let (mut passes, mut replans) = (0, 0);
+    let mut info = src_info.clone();
+    loop {
+        match transfer_pass(run, src, dst, &info, names, follow_src).await? {
             Pass::Done(o) => return Ok(o),
-            Pass::Again => {}
+            Pass::Again => {
+                passes += 1;
+                if passes >= MAX_PASSES {
+                    return Err(SftpError::Conflict {
+                        path: dst.display(),
+                    });
+                }
+            }
+            Pass::Replan(i) => {
+                replans += 1;
+                if replans > MAX_REPLANS {
+                    return Err(SftpError::SourceChanged {
+                        path: src.display(),
+                    });
+                }
+                info = i;
+            }
         }
     }
-    Err(SftpError::Conflict {
-        path: dst.display(),
-    })
 }
 
 async fn transfer_pass(
@@ -1159,9 +1233,26 @@ async fn transfer_pass(
         } else {
             fin.lstat().await?
         };
-        if now.as_ref().is_some_and(|i| st.matches(i))
-            && dst.sibling(&temp.name_bytes()).lstat().await?.is_none()
-        {
+        let tdest = dst.sibling(&temp.name_bytes());
+        let tinfo = if now.as_ref().is_some_and(|i| st.matches(i)) {
+            tdest.lstat().await?
+        } else {
+            None
+        };
+        // Our file may have two names: the link that publishes it worked and the removal of the
+        // temporary name did not. The same inode (locally), or the same stamp (a server has no inode),
+        // is our own published copy: finish by removing the temporary name, it is not a conflict.
+        let two_names = match (&tinfo, &now) {
+            (Some(t), Some(n)) if t.kind == FileType::File => match (t.id, n.id) {
+                (Some(a), Some(b)) => a == b,
+                _ => st.matches(t),
+            },
+            _ => false,
+        };
+        if now.as_ref().is_some_and(|i| st.matches(i)) && (tinfo.is_none() || two_names) {
+            if two_names {
+                tdest.remove_file().await?;
+            }
             run.temps
                 .finish(dst, &ident_req, fin.name_bytes(), st.clone());
             let size = st.size.unwrap_or(0);
@@ -1256,8 +1347,39 @@ async fn transfer_pass(
         });
     }
 
+    // A server whose plain rename replaces cannot publish a new file without risking one nobody decided
+    // about, unless it has a hard link to publish with: found out (once per session) before anything is written.
+    if replace.is_none()
+        && let Dest::Remote(c, fp) = &final_dst
+    {
+        if let Some(dir) = fp.parent() {
+            ensure_rename_probe(c, &dir).await?;
+        }
+        if c.rename_replaces() == Some(true) && !c.extensions().hardlink {
+            let _ = run.temps.remove_partial_of(dst).await;
+            return Err(SftpError::NoReplaceUnavailable {
+                path: final_dst.display(),
+            });
+        }
+    }
+
     // 2. Open the source.
     let reader = open_reader(src, follow_src).await?;
+    // What the open handle says the source is: the listing may be stale (the file was rewritten since).
+    // Not what the caller was told: plan again with the handle's facts. Looked at again at the end of the read.
+    let at_open = match reader_info(&reader).await {
+        Ok(i) => i,
+        Err(e) => {
+            close_reader(&reader).await;
+            return Err(e);
+        }
+    };
+    if let Some(h) = &at_open
+        && source_moved(src_info, h)
+    {
+        close_reader(&reader).await;
+        return Ok(Pass::Replan(replanned(src_info, h)));
+    }
 
     // 3. Where does writing start, and under which name? Always a temporary file beside the final
     // name; the final name is only ever written by the publishing rename.
@@ -1302,7 +1424,10 @@ async fn transfer_pass(
             let mut bump = 0u32;
             loop {
                 let t = temp_name(&final_dst.name_bytes(), &ident, bump);
+                let cand = final_dst.sibling(&t);
                 match names {
+                    // (Somebody else's file sits at this name since a failed exchange: never ours again.)
+                    _ if run.temps.is_not_ours(&cand) => bump += 1,
                     Some(ns)
                         if !ns
                             .lock()
@@ -1311,7 +1436,7 @@ async fn transfer_pass(
                     {
                         bump += 1
                     }
-                    _ => break final_dst.sibling(&t),
+                    _ => break cand,
                 }
             }
         }
@@ -1337,23 +1462,26 @@ async fn transfer_pass(
         final_dst.clone(),
         decided.clone(),
     );
-    let (writer, start, id) = match open_writer(&temp, start, expect_id).await {
-        Ok(w) => w,
-        // Something is at our temporary name that we did not make, and appeared meanwhile: ask again.
-        Err(SftpError::Conflict { .. }) => return Ok(Pass::Again),
-        // The directory or the server does not let us create the temporary name. The destination is
-        // not touched: there is no other way a file is written.
-        Err(SftpError::AtomicUnavailable { .. }) => {
-            if start == 0 {
-                run.temps.discard(dst);
+    let (writer, start, id) =
+        match open_writer(&temp, start, expect_id, run.temps.remote_seen(dst)).await {
+            Ok(w) => w,
+            // Something is at our temporary name that we did not make, and appeared meanwhile: ask again.
+            Err(SftpError::Conflict { .. }) => return Ok(Pass::Again),
+            // The directory or the server does not let us create the temporary name. The destination is
+            // not touched: there is no other way a file is written.
+            Err(SftpError::AtomicUnavailable { .. }) => {
+                if start == 0 {
+                    run.temps.discard(dst);
+                }
+                return Err(SftpError::AtomicUnavailable {
+                    path: final_dst.display(),
+                });
             }
-            return Err(SftpError::AtomicUnavailable {
-                path: final_dst.display(),
-            });
-        }
-        Err(e) => return Err(e),
-    };
+            Err(e) => return Err(e),
+        };
     run.temps.set_id(dst, id);
+    // (What a remote temporary file looked like when a pause left it is a fact for the next open only.)
+    run.temps.set_remote_seen(dst, None);
     // A partial file of ours that this entry replaced (another source, another name) goes now, not never.
     let sessions: Vec<SftpClient> = match &final_dst {
         Dest::Remote(c, _) => vec![c.clone()],
@@ -1367,9 +1495,45 @@ async fn transfer_pass(
     let mut bytes_written = start;
     let res = pump(run, &reader, &writer, start, size, &mut bytes_written).await;
 
+    // A source that changed while it was read is a mixed or short copy: not published (see `source_changed`).
+    let res = match res {
+        Ok(PumpEnd::Done) => match source_changed(&reader, &at_open).await {
+            Ok(None) => Ok(PumpEnd::Done),
+            Ok(Some(i)) => {
+                close_writer(&writer).await;
+                close_reader(&reader).await;
+                let _ = run.temps.remove_partial_of(dst).await;
+                return Ok(Pass::Replan(i));
+            }
+            Err(e) => Err(e),
+        },
+        // A source that got shorter is a source that changed.
+        Err(SftpError::SizeMismatch { .. })
+            if matches!(source_changed(&reader, &at_open).await, Ok(Some(_))) =>
+        {
+            let moved = source_changed(&reader, &at_open).await;
+            close_writer(&writer).await;
+            close_reader(&reader).await;
+            let _ = run.temps.remove_partial_of(dst).await;
+            if let Ok(Some(i)) = moved {
+                return Ok(Pass::Replan(i));
+            }
+            return Err(SftpError::SourceChanged {
+                path: src.display(),
+            });
+        }
+        other => other,
+    };
     match res {
         Ok(PumpEnd::Done) => {}
         Ok(PumpEnd::Stopped(sig)) => {
+            if sig != Signal::Cancel
+                && let Writer::Remote(f) = &writer
+                && let Ok(a) = f.fstat().await
+                && let Some(size) = a.size
+            {
+                run.temps.set_remote_seen(dst, Some((size, a.mtime)));
+            }
             close_writer(&writer).await;
             close_reader(&reader).await;
             if sig == Signal::Cancel {
@@ -1424,7 +1588,12 @@ async fn transfer_pass(
         // the finished temporary file stays (the ledger has it), and the question is asked again.
         Ok(Fin::Exists) => Ok(Pass::Again),
         Err(e) => {
-            if !o.keep_partial_on_failure || matches!(e, SftpError::ReplaceUnavailable { .. }) {
+            if !o.keep_partial_on_failure
+                || matches!(
+                    e,
+                    SftpError::ReplaceUnavailable { .. } | SftpError::NoReplaceUnavailable { .. }
+                )
+            {
                 let _ = run.temps.remove_partial_of(dst).await;
             }
             Err(e)
@@ -1503,6 +1672,7 @@ async fn open_writer(
     target: &Dest,
     start: u64,
     expect_id: Option<(u64, u64)>,
+    remote_seen: Option<(u64, Option<u32>)>,
 ) -> Result<(Writer, u64, Option<(u64, u64)>), SftpError> {
     match target {
         Dest::Local { dir, name } => {
@@ -1580,38 +1750,81 @@ async fn open_writer(
                     e
                 }
             };
-            let resumed = if start > 0 {
+            // A resume continues a regular file that lstat shows (a link is never continued), and the
+            // open handle must be that same file: the same size and modification time as lstat saw,
+            // and, after a pause, what the ledger recorded when it left the file. The open itself cannot
+            // refuse links in SFTP v3, so this comparison is the guard; what it cannot see is a hard link
+            // to somebody's file planted at the name with identical size and time (a directory that
+            // other accounts can write to is trusted: see the README).
+            let mut resumed = None;
+            if start > 0
+                && let Some(a) = c.try_lstat(p).await?
+                && a.file_type() == FileType::File
+            {
                 match c.open_file(p, OpenFlags::WRITE, &Attrs::default()).await {
-                    Ok(f) => Some(f),
-                    Err(e) if e.is_no_such_file() => None,
+                    Ok(f) => {
+                        let h = match f.fstat().await {
+                            Ok(h) => h,
+                            Err(e) => {
+                                let _ = f.close().await;
+                                return Err(e);
+                            }
+                        };
+                        let same = matches!(h.file_type(), FileType::File | FileType::Unknown)
+                            && h.size == a.size
+                            && h.mtime == a.mtime
+                            && remote_seen.is_none_or(|(sz, mt)| {
+                                h.size == Some(sz) && (mt.is_none() || h.mtime == mt)
+                            });
+                        if same {
+                            resumed = Some(f);
+                        } else {
+                            let _ = f.close().await;
+                        }
+                    }
+                    Err(e) if e.is_no_such_file() => {}
                     Err(e) => return Err(refused(e)),
                 }
-            } else {
-                None
-            };
+            }
             let (f, start) = match resumed {
                 Some(f) => (f, start),
-                None => {
-                    let attrs = Attrs {
-                        permissions: Some(0o600),
-                        ..Attrs::default()
-                    };
-                    let f = c
-                        .open_file(
-                            p,
-                            OpenFlags::WRITE
-                                .or(OpenFlags::CREATE)
-                                .or(OpenFlags::TRUNCATE),
-                            &attrs,
-                        )
-                        .await
-                        .map_err(refused)?;
-                    (f, 0)
-                }
+                None => (fresh_remote(c, p).await.map_err(refused)?, 0),
             };
             Ok((Writer::Remote(f), start, None))
         }
     }
+}
+
+/// Create the remote temporary file `p` that did not exist: `CREATE | EXCLUSIVE`, so a link or a file planted
+/// at the (predictable, visible) name is never written through. When the name is taken, that name is
+/// removed (a link is removed, not its target) and the create is tried again, a few times: the name is ours.
+async fn fresh_remote(c: &SftpClient, p: &RemotePath) -> Result<SftpFile, SftpError> {
+    let attrs = Attrs {
+        permissions: Some(0o600),
+        ..Attrs::default()
+    };
+    let flags = OpenFlags::WRITE
+        .or(OpenFlags::CREATE)
+        .or(OpenFlags::EXCLUSIVE);
+    for _ in 0..4 {
+        let e = match c.open_file(p, flags, &attrs).await {
+            Ok(f) => return Ok(f),
+            Err(e) => e,
+        };
+        if e.lost_session() || e.is_transient() {
+            return Err(e);
+        }
+        match c.try_lstat(p).await? {
+            // Not there: the refusal is about something else (permission, a full disk).
+            None => return Err(e),
+            Some(a) if a.file_type() == FileType::Dir => {
+                return Err(SftpError::Exists { path: p.display() });
+            }
+            // A file, or a link (removing it does not touch what it points at), or a thing we cannot name.
+            Some(_) => c.remove_file(p).await.map_err(|_| e)?,
+        }
+    }
+    Err(SftpError::Conflict { path: p.display() })
 }
 
 async fn close_writer(w: &Writer) {
@@ -1773,29 +1986,35 @@ async fn finish(
                 Ok((seen, published))
             })
             .await;
-            match r.map_err(|e| SftpError::local("finish", &shown, &e))? {
+            let (seen, published) = match r.map_err(|e| SftpError::local("finish", &shown, &e))? {
                 (_, localfs::Publish::Exists(_)) => {
                     run.temps.set_publishing(p.dst, None);
-                    Ok(Fin::Exists)
+                    return Ok(Fin::Exists);
                 }
-                (seen, localfs::Publish::Done) => Ok(Fin::Done(match seen {
-                    Some(m) => Stamp {
-                        kind: FileType::File,
-                        size: Some(m.size),
-                        mtime: m.mtime,
-                        id: m.id,
-                        nanos: m.nanos,
-                    },
-                    // Could not read it back: a stamp that matches nothing, so it is looked at again.
-                    None => Stamp {
-                        kind: FileType::File,
-                        size: None,
-                        mtime: None,
-                        id: None,
-                        nanos: None,
-                    },
-                })),
+                (seen, pb) => (seen, pb),
+            };
+            if published == localfs::Publish::NotRestored {
+                // The exchange put our file at the final name but could not give the displaced file back: it
+                // sits at our temporary name, and it is somebody's. Never ours again, never deleted.
+                run.temps.mark_not_ours(target);
             }
+            Ok(Fin::Done(match seen {
+                Some(m) => Stamp {
+                    kind: FileType::File,
+                    size: Some(m.size),
+                    mtime: m.mtime,
+                    id: m.id,
+                    nanos: m.nanos,
+                },
+                // Could not read it back: a stamp that matches nothing, so it is looked at again.
+                None => Stamp {
+                    kind: FileType::File,
+                    size: None,
+                    mtime: None,
+                    id: None,
+                    nanos: None,
+                },
+            }))
         }
         Writer::Remote(f) => {
             let attrs = Attrs {
@@ -1804,20 +2023,13 @@ async fn finish(
                 mtime: if o.preserve_mtime { src.mtime } else { None },
                 ..Attrs::default()
             };
+            // (Only through the handle. A server that refuses `fsetstat` on a handle fails the file unless
+            // `lenient_attributes` is set: setting them by path could land on a link planted at the name.)
             if let Err(e) = f.set_attrs(&attrs).await
                 && !o.lenient_attributes
             {
-                // Some servers refuse fsetstat on a handle: try the path of the file we own.
-                let (Dest::Remote(c, tp), true) =
-                    (target, e.status_code() == Some(StatusCode::OP_UNSUPPORTED))
-                else {
-                    let _ = f.close().await;
-                    return Err(e);
-                };
-                if let Err(e2) = c.set_attrs(tp, &attrs).await {
-                    let _ = f.close().await;
-                    return Err(e2);
-                }
+                let _ = f.close().await;
+                return Err(e);
             }
             if o.fsync {
                 match f.fsync().await {
@@ -1855,33 +2067,25 @@ async fn finish(
 }
 
 /// Publish the remote temporary file `tp` as `fp`. `Ok(false)`: something is at `fp` that was not
-/// decided about (nothing was changed). Without `p.replace` nothing at `fp` is ever replaced
-/// (a plain `SSH_FXP_RENAME` fails when the target exists); with it only the file it describes is,
-/// by `posix-rename`. A server without it cannot replace a file atomically (the only way left is to remove
-/// the file first, or move it aside and hope the connection survives), so that is refused with
-/// [`SftpError::ReplaceUnavailable`] (a transfer notices before it writes: see `transfer_pass`).
+/// decided about (nothing was changed). Without `p.replace` nothing at `fp` is ever replaced (see
+/// [`publish_new`]); with it only the file it describes is, by `posix-rename`. A server without it
+/// cannot replace a file atomically (the only way left is to remove the file first, or move it aside
+/// and hope the connection survives), so that is refused with [`SftpError::ReplaceUnavailable`] (a
+/// transfer notices before it writes: see `transfer_pass`).
 async fn remote_publish(
     p: &Publishing<'_>,
     c: &SftpClient,
     tp: &RemotePath,
     fp: &RemotePath,
 ) -> Result<bool, SftpError> {
-    let plain = async {
-        match c.rename(tp.clone(), fp.clone(), false).await {
-            Ok(()) => Ok(true),
-            Err(SftpError::Exists { .. }) => Ok(false),
-            Err(e) => Err(e),
-        }
-    };
     let Some(st) = p.replace else {
-        return plain.await;
+        return publish_new(c, tp, fp).await;
     };
     match c.try_lstat(fp).await?.map(|a| Info::from_attrs(&a)) {
-        None => return plain.await,
+        None => return publish_new(c, tp, fp).await,
         Some(i) if !st.matches(&i) || i.kind != FileType::File => return Ok(false),
         Some(_) => {}
     }
-    drop(plain);
     if c.extensions().posix_rename {
         c.rename(tp.clone(), fp.clone(), true).await?;
         return Ok(true);
@@ -1889,6 +2093,100 @@ async fn remote_publish(
     Err(SftpError::ReplaceUnavailable {
         path: Dest::Remote(c.clone(), fp.clone()).display(),
     })
+}
+
+/// Publish under a name nobody decided about: it must fail if the name is taken. A plain
+/// `SSH_FXP_RENAME` does that on most servers; some replace, which the session probe finds out
+/// ([`ensure_rename_probe`]). There the file is published with `hardlink@openssh.com` (which fails when
+/// the target exists) and the temporary name is removed; without it the file fails
+/// ([`SftpError::NoReplaceUnavailable`]) rather than risk replacing a file.
+async fn publish_new(c: &SftpClient, tp: &RemotePath, fp: &RemotePath) -> Result<bool, SftpError> {
+    if let Some(dir) = fp.parent() {
+        ensure_rename_probe(c, &dir).await?;
+    }
+    if c.rename_replaces() == Some(true) {
+        if !c.extensions().hardlink {
+            return Err(SftpError::NoReplaceUnavailable {
+                path: Dest::Remote(c.clone(), fp.clone()).display(),
+            });
+        }
+        return match c.hardlink(tp, fp).await {
+            Ok(()) => {
+                // Our file has two names until this works; if it does not, the next attempt recognises
+                // its own published copy and finishes by removing the temporary name.
+                c.remove_file(tp).await?;
+                Ok(true)
+            }
+            Err(SftpError::Exists { .. }) => Ok(false),
+            Err(e) => Err(e),
+        };
+    }
+    match c.rename(tp.clone(), fp.clone(), false).await {
+        Ok(()) => Ok(true),
+        Err(SftpError::Exists { .. }) => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+fn probe_name() -> Vec<u8> {
+    use std::hash::{BuildHasher, Hasher};
+    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+    h.write_u128(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos()),
+    );
+    // (The form of our temporary names, so a probe file that survives is listed by `find_orphans`.)
+    format!(".probe.{:016x}.nekopart", h.finish()).into_bytes()
+}
+
+/// Once per session: does a plain rename onto an existing file replace it? Two temporary files of ours are
+/// created in `dir` (which holds our temporary file already: it is writable), one is renamed onto the
+/// other with the plain rename, the answer is recorded on the session, and both are removed. Nothing of
+/// anybody else's is involved. When the files cannot be made (no permission) nothing is recorded and the
+/// next publish asks again; only a lost session is an error.
+async fn ensure_rename_probe(c: &SftpClient, dir: &RemotePath) -> Result<(), SftpError> {
+    if c.rename_replaces().is_some() {
+        return Ok(());
+    }
+    let (a, b) = (dir.join(&probe_name()), dir.join(&probe_name()));
+    let attrs = Attrs {
+        permissions: Some(0o600),
+        ..Attrs::default()
+    };
+    let flags = OpenFlags::WRITE
+        .or(OpenFlags::CREATE)
+        .or(OpenFlags::EXCLUSIVE);
+    let mut outcome: Result<Option<bool>, SftpError> = Ok(None);
+    let mut made = 0;
+    for n in [&a, &b] {
+        match c.open_file(n, flags, &attrs).await {
+            Ok(f) => {
+                let _ = f.close().await;
+                made += 1;
+            }
+            Err(e) if e.lost_session() || e.is_transient() => {
+                outcome = Err(e);
+                break;
+            }
+            Err(_) => break,
+        }
+    }
+    if made == 2 && outcome.is_ok() {
+        outcome = match c.rename_plain(&a, &b).await {
+            Ok(()) => Ok(Some(true)),
+            Err(e) if e.lost_session() || e.is_transient() => Err(e),
+            Err(_) => Ok(Some(false)),
+        };
+    }
+    // (Removal is best effort: a name left behind is ours, hidden, and listed by `find_orphans`.)
+    for n in [&a, &b] {
+        let _ = c.remove_file(n).await;
+    }
+    if let Some(r) = outcome? {
+        c.set_rename_replaces(r);
+    }
+    Ok(())
 }
 
 #[cfg(all(test, unix))]

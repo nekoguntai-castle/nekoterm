@@ -13,8 +13,8 @@ use super::error::SftpError;
 use super::localfs;
 use super::path::{LocalNameRules, NameSet, RemotePath, check_remote_name, sanitize_component};
 use super::transfer::{
-    ConflictPolicy, Dest, FileEvent, FileOutcome, Info, LocalChild, Place, RemoteNames, Run,
-    Signal, SkipReason, SymlinkPolicy, transfer_file,
+    Dest, FileEvent, FileOutcome, Info, LocalChild, Place, RemoteNames, Run, Signal, SkipReason,
+    SymlinkPolicy, transfer_file,
 };
 use super::wire::FileType;
 use crate::ssh::Untrusted;
@@ -859,7 +859,6 @@ async fn copy_link(
     dst: &Dest,
     shown: &Untrusted,
 ) -> Result<(), SftpError> {
-    let o = &*ctx.run.opts;
     // Read the link's text.
     let text: Vec<u8> = match src {
         Place::LocalIn(c) => match localfs::link_text(&c.path()) {
@@ -892,20 +891,19 @@ async fn copy_link(
             .warn(format!("link with an unusable target skipped: {shown}"));
         return Ok(());
     }
-    // Something already there: replace only when the user said overwrite, and only a file or
-    // a link (never a directory). The name is this entry's own (reserved in the directory's
-    // name set), so no sibling's file or temporary file can be what is replaced.
+    // A link never replaces anything: if the name is taken (a file, a directory, another link: the
+    // user's, or an earlier copy) the link is skipped under every conflict policy, and that is
+    // reported. Nothing is removed here. The create below fails if something appears in between.
     match dst.lstat().await {
-        Ok(Some(ex)) => {
-            if o.conflict == ConflictPolicy::Overwrite && ex.kind != FileType::Dir {
-                if let Err(e) = dst.remove_file().await {
-                    ctx.rep().fail(shown.clone(), e);
-                    return Ok(());
-                }
-            } else {
-                ctx.walk_skip();
-                return Ok(());
-            }
+        Ok(Some(_)) => {
+            ctx.walk_skip();
+            ctx.rep()
+                .warn(format!("link {shown} not created: the name is taken"));
+            ctx.run.emit(FileEvent::Skipped {
+                path: shown.clone(),
+                reason: SkipReason::LinkNameTaken,
+            });
+            return Ok(());
         }
         Ok(None) => {}
         Err(e) if !e.is_transient() && !e.ends_session() => {
