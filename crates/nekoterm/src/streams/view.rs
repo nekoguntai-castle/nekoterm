@@ -18,7 +18,7 @@ use super::status::{StreamStatus, login_text, status_text};
 use crate::session::SessionEnd;
 use crate::theme::Theme;
 use crate::ui::palette::{self, Palette, hsla};
-use crate::view::{TermSettings, TerminalView, ViewEvent, estimate_grid_for};
+use crate::view::{TermSettings, TerminalView, Typed, ViewEvent, estimate_grid_for};
 use gpui::AppContext as _;
 use gpui::{
     AnyElement, App, Context, Entity, EventEmitter, FocusHandle, Focusable, InteractiveElement,
@@ -49,6 +49,13 @@ pub fn next_baud(now: u32, step: i32) -> Option<u32> {
 
 pub enum StreamEvent {
     TitleChanged,
+    /// The terminal inside sent what the user typed (broadcast typing may pass it on).
+    Typed(Typed),
+    /// The user asked to paste this text into the terminal inside.
+    PasteRequested {
+        text: String,
+        hidden: bool,
+    },
     /// A clean end: close the pane (and its tab when it was the last).
     Close,
     /// The connection came up (last-used and history).
@@ -203,6 +210,29 @@ impl StreamView {
             Some(t) => t.read(cx).title.clone(),
             None => crate::ui::display::title_text(&self.plan.label, self.plan.kind.label()),
         }
+    }
+
+    /// The pane is at its terminal: the session is up and no login automation or dead link is in
+    /// the way (`status::at_terminal`). Read from the live shared status of the session, the same
+    /// source the input gate uses, not from the copy the view keeps for drawing (which can be a
+    /// frame behind).
+    pub fn at_terminal(&self, cx: &App) -> bool {
+        if self.ended.is_some() {
+            return false;
+        }
+        let Some(shared) = self
+            .term
+            .as_ref()
+            .and_then(|t| t.read(cx).terminal().map(|t| t.shared.clone()))
+        else {
+            return false;
+        };
+        let st = shared
+            .stream
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        super::status::at_terminal(&st, self.plan.has_login_automation())
     }
 
     pub fn handles(&self, cx: &App) -> Vec<FocusHandle> {
@@ -425,6 +455,13 @@ impl StreamView {
         self._sub = Some(
             cx.subscribe_in(&view, window, |this, _v, ev, _window, cx| match ev {
                 ViewEvent::TitleChanged => cx.emit(StreamEvent::TitleChanged),
+                ViewEvent::Typed(t) => cx.emit(StreamEvent::Typed(t.clone())),
+                ViewEvent::PasteRequested { text, hidden } => {
+                    cx.emit(StreamEvent::PasteRequested {
+                        text: text.clone(),
+                        hidden: *hidden,
+                    })
+                }
                 ViewEvent::Notice(n) => this.note(n.clone(), false, cx),
                 ViewEvent::Ended(end) => this.on_end(end.clone(), cx),
             }),

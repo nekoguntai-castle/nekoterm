@@ -60,6 +60,23 @@ impl StreamStatus {
     }
 }
 
+/// Is the stream at its terminal, so that typed input reaches the program and not a login
+/// automation or a dead link? `login_planned`: the plan has a login automation (a user name or a
+/// saved password to answer with). Then the pane is at its terminal only once the automation
+/// reached a state it will not leave; before it has said anything (`login == None`) it is not.
+pub fn at_terminal(st: &StreamStatus, login_planned: bool) -> bool {
+    if !st.connected || st.link_down {
+        return false;
+    }
+    if login_planned {
+        return st.login_finished();
+    }
+    !matches!(
+        st.login,
+        Some(LoginState::Waiting | LoginState::WaitingForEcho | LoginState::Sending)
+    )
+}
+
 pub fn login_text(l: LoginState) -> &'static str {
     match l {
         LoginState::Waiting => "waiting for the login prompt",
@@ -119,5 +136,42 @@ mod tests {
         s.apply(&StateChange::Login(LoginState::Done));
         assert!(s.login_finished());
         assert!(status_text(&s, false).ends_with("login answered"));
+    }
+
+    #[test]
+    fn a_stream_is_at_its_terminal_only_when_up_and_past_any_login_automation() {
+        let mut s = StreamStatus::default();
+        // Not connected yet.
+        assert!(!at_terminal(&s, false));
+        s.apply(&StateChange::Connecting);
+        assert!(!at_terminal(&s, false));
+        s.apply(&StateChange::Connected);
+        // No login plan: up is enough (serial, plain telnet).
+        assert!(at_terminal(&s, false));
+        // A login plan: before the automation said anything the pane is NOT at its terminal
+        // (the status copy has login == None until the first event).
+        assert_eq!(s.login, None);
+        assert!(!at_terminal(&s, true));
+        for l in [
+            LoginState::Waiting,
+            LoginState::WaitingForEcho,
+            LoginState::Sending,
+        ] {
+            s.apply(&StateChange::Login(l));
+            assert!(!at_terminal(&s, true), "{l:?}");
+            assert!(!at_terminal(&s, false), "{l:?}");
+        }
+        for l in [
+            LoginState::Done,
+            LoginState::Cancelled,
+            LoginState::TimedOut,
+            LoginState::GaveUp,
+            LoginState::Refused,
+        ] {
+            s.apply(&StateChange::Login(l));
+            assert!(at_terminal(&s, true), "{l:?}");
+        }
+        s.apply(&StateChange::LinkDown);
+        assert!(!at_terminal(&s, true) && !at_terminal(&s, false));
     }
 }
