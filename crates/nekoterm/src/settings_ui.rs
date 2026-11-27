@@ -3,6 +3,7 @@
 //! listens to the store's settings subscription and applies it live to all terminals.
 
 mod logging;
+mod search;
 
 use crate::actions::{Action, BindError, Chord, Keymap};
 use crate::app::{
@@ -27,8 +28,10 @@ use gpui::{
 };
 use nekoterm_store::settings::{AppSettings, CursorStyle, SecretBackendChoice};
 use nekoterm_store::{Color, Theme};
+use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -357,6 +360,18 @@ pub struct SettingsDialog {
     /// a save applies only what the user changed here on top of what is stored now, so a change
     /// made elsewhere meanwhile (an import) is not overwritten.
     kb_base: BTreeMap<String, String>,
+    // search, changed markers, revert (settings_ui/search.rs)
+    search: Entity<TextField>,
+    results: Vec<&'static nekoterm_store::settings_registry::SettingInfo>,
+    sel: usize,
+    /// The settings as they were when the dialog opened, for "Revert changes made since Settings
+    /// opened".
+    snapshot: AppSettings,
+    /// The row a search result opened, highlighted for a moment.
+    highlight: Option<&'static str>,
+    highlight_task: Option<Task<()>>,
+    /// The row key still waiting to be scrolled into view (read when the row is painted).
+    scroll_to: Rc<Cell<Option<&'static str>>>,
     _subs: Vec<Subscription>,
 }
 
@@ -600,6 +615,16 @@ impl SettingsDialog {
             }),
         );
 
+        let search =
+            cx.new(|cx| TextField::new("settings-search", cx).placeholder("Search settings"));
+        subs.push(
+            cx.subscribe(&search, |this, _f, ev: &FieldEvent, cx| match ev {
+                FieldEvent::Changed => this.search_changed(cx),
+                FieldEvent::Submit => this.open_selected_result(cx),
+                FieldEvent::Cancel => this.escape(cx),
+            }),
+        );
+        let snapshot = s.clone();
         let log_ui = logging::LogUi::new(&s, cx);
         let keymap = cx
             .try_global::<KeymapGlobal>()
@@ -607,7 +632,8 @@ impl SettingsDialog {
             .unwrap_or_else(|| Keymap::from_overrides(&s.keybindings));
         let selected_theme = s.theme_id.clone();
         let focus = cx.focus_handle();
-        window.focus(&focus);
+        let search_focus = search.read(cx).focus_handle(cx);
+        window.focus(&search_focus);
         let mut dialog = SettingsDialog {
             section,
             s,
@@ -641,6 +667,13 @@ impl SettingsDialog {
             key_msg: None,
             bookmarks: None,
             kb_base,
+            search,
+            results: Vec::new(),
+            sel: 0,
+            snapshot,
+            highlight: None,
+            highlight_task: None,
+            scroll_to: Rc::new(Cell::new(None)),
             _subs: subs,
         };
         dialog.load_bookmark_info(cx);
@@ -758,6 +791,11 @@ impl SettingsDialog {
             return;
         }
         let writes: Vec<Write> = self.pending.drain().map(|(_, w)| w).collect();
+        self.write_all(writes, cx);
+    }
+
+    /// One store call that applies `writes` in order.
+    fn write_all(&mut self, writes: Vec<Write>, cx: &mut Context<Self>) {
         with_store(
             cx,
             move |svc| {
@@ -1199,6 +1237,7 @@ impl SettingsDialog {
             &self.shell_args,
             &self.import_path,
             &self.export_path,
+            &self.search,
         ] {
             f.update(cx, |f, _| f.set_palette(p));
         }
@@ -1221,42 +1260,57 @@ impl SettingsDialog {
             .flex()
             .flex_col()
             .child(section_title("General", p))
-            .child(checkbox(
-                "confirm-close",
-                "Ask before closing a window with open sessions",
-                confirm,
-                true,
+            .child(self.setting_row(
+                "confirm_on_close",
+                checkbox(
+                    "confirm-close",
+                    "Ask before closing a window with open sessions",
+                    confirm,
+                    true,
+                    p,
+                    cx.listener(move |this, _e, _w, cx| {
+                        this.queue(
+                            "confirm_on_close",
+                            move |s| s.confirm_on_close = !confirm,
+                            cx,
+                        )
+                    }),
+                ),
                 p,
-                cx.listener(move |this, _e, _w, cx| {
-                    this.queue(
-                        "confirm_on_close",
-                        move |s| s.confirm_on_close = !confirm,
-                        cx,
-                    )
-                }),
+                cx,
             ))
             .child(section_title("History", p))
-            .child(checkbox(
-                "history-enabled",
-                "Remember connections and quick-connect entries",
-                hist,
-                true,
+            .child(self.setting_row(
+                "history_enabled",
+                checkbox(
+                    "history-enabled",
+                    "Remember connections and quick-connect entries",
+                    hist,
+                    true,
+                    p,
+                    cx.listener(move |this, _e, _w, cx| {
+                        this.queue("history_enabled", move |s| s.history_enabled = !hist, cx)
+                    }),
+                ),
                 p,
-                cx.listener(move |this, _e, _w, cx| {
-                    this.queue("history_enabled", move |s| s.history_enabled = !hist, cx)
-                }),
+                cx,
             ))
-            .child(form_row(
-                "Connections kept",
-                None,
-                self.hist_conn.clone(),
+            .child(self.setting_row(
+                "history_max_connections",
+                form_row("Connections kept", None, self.hist_conn.clone(), p),
                 p,
+                cx,
             ))
-            .child(form_row(
-                "Quick-connect entries kept",
-                None,
-                self.hist_quick.clone(),
+            .child(self.setting_row(
+                "history_max_quick_connect",
+                form_row(
+                    "Quick-connect entries kept",
+                    None,
+                    self.hist_quick.clone(),
+                    p,
+                ),
                 p,
+                cx,
             ))
             .child(
                 div()
@@ -1425,20 +1479,20 @@ impl SettingsDialog {
             .flex()
             .flex_col()
             .child(section_title("Font", p))
-            .child(form_row(
+            .child(self.setting_row("font_family", form_row(
                 "Font family",
                 Some("installed fonts; monospace-looking names first".into()),
                 font_col,
                 p,
-            ))
-            .child(form_row("Font size", None, self.size.clone(), p))
+            ), p, cx))
+            .child(self.setting_row("font_size", form_row("Font size", None, self.size.clone(), p), p, cx))
             .child(section_title("Appearance", p))
-            .child(form_row(
+            .child(self.setting_row("theme_id", form_row(
                 "Theme",
                 Some("previewed on the active terminal until you press Apply".into()),
                 self.theme.clone(),
                 p,
-            ))
+            ), p, cx))
             .child(div().flex().justify_end().child(button(
                 "theme-apply-general",
                 "Apply theme",
@@ -1450,19 +1504,19 @@ impl SettingsDialog {
                     this.apply_theme(id, cx);
                 }),
             )))
-            .child(form_row(
+            .child(self.setting_row("ui.window_backdrop", form_row(
                 "Window backdrop",
-                Some("a system material behind a slightly see-through terminal background; default None".into()),
+                Some("A system material (Mica or Acrylic) behind a slightly see-through terminal background; None keeps the window opaque".into()),
                 bd_col,
                 p,
-            ))
-            .child(form_row(
+            ), p, cx))
+            .child(self.setting_row("cursor_style", form_row(
                 "Cursor",
                 None,
                 segmented("cursor-style", p, segs),
                 p,
-            ))
-            .child(checkbox(
+            ), p, cx))
+            .child(self.setting_row("cursor_blink", checkbox(
                 "cursor-blink",
                 "Blinking cursor",
                 blink,
@@ -1471,15 +1525,15 @@ impl SettingsDialog {
                 cx.listener(move |this, _e, _w, cx| {
                     this.queue("cursor_blink", move |s| s.cursor_blink = !blink, cx)
                 }),
-            ))
+            ), p, cx))
             .child(section_title("Behaviour", p))
-            .child(form_row(
+            .child(self.setting_row("scrollback_lines", form_row(
                 "Scrollback lines",
                 Some("0 to 1,000,000".into()),
                 self.scrollback.clone(),
                 p,
-            ))
-            .child(checkbox(
+            ), p, cx))
+            .child(self.setting_row("copy_on_select", checkbox(
                 "copy-on-select",
                 "Copy selection to the clipboard automatically",
                 cos,
@@ -1488,9 +1542,9 @@ impl SettingsDialog {
                 cx.listener(move |this, _e, _w, cx| {
                     this.queue("copy_on_select", move |s| s.copy_on_select = !cos, cx)
                 }),
-            ))
+            ), p, cx))
             .child(section_title("Shell integration", p))
-            .child(checkbox(
+            .child(self.setting_row("ui.shell_new_in_cwd", checkbox(
                 "shell-new-in-cwd",
                 "New tab and split open in the pane's working directory",
                 crate::shell_ui::new_in_cwd(&self.s),
@@ -1513,7 +1567,7 @@ impl SettingsDialog {
                         cx,
                     )
                 }),
-            ))
+            ), p, cx))
             .child(form_row(
                 "Directory and prompt marks",
                 Some("off until you add a few lines to your shell; NekoTerm never changes it".into()),
@@ -1530,13 +1584,13 @@ impl SettingsDialog {
                 p,
             ))
             .child(section_title("Local shell (this machine only)", p))
-            .child(form_row(
+            .child(self.setting_row("default_shell", form_row(
                 "Shell",
                 Some("empty uses the system default".into()),
                 shell_col,
                 p,
-            ))
-            .child(form_row("Shell arguments", None, args_col, p))
+            ), p, cx))
+            .child(self.setting_row("default_shell_args", form_row("Shell arguments", None, args_col, p), p, cx))
     }
 
     fn render_themes(&mut self, p: &Palette, cx: &mut Context<Self>) -> Div {
@@ -2006,9 +2060,9 @@ impl SettingsDialog {
             .flex()
             .flex_col()
             .child(section_title("Saved passwords", p))
-            .child(form_row("Storage", Some("Automatic prefers the system keychain and falls back to the vault".into()), segmented("secret-backend", p, segs), p))
+            .child(self.setting_row("secret_backend", form_row("Storage", Some("Automatic prefers the system keychain and falls back to the vault".into()), segmented("secret-backend", p, segs), p), p, cx))
             .child(message("Changing the storage does not move existing saved passwords; open the saved-passwords manager to review them.", p.warn))
-            .child(form_row("Auto-lock the vault after", Some("minutes idle; 0 = never".into()), self.auto_lock.clone(), p))
+            .child(self.setting_row("auto_lock_minutes", form_row("Auto-lock the vault after", Some("minutes idle; 0 = never".into()), self.auto_lock.clone(), p), p, cx))
             .child(div().py(px(8.0)).child(button("open-secrets", "Open saved passwords...", ButtonKind::Secondary, true, p, cx.listener(|_this, _e, _w, cx| cx.emit(AppRequest::Open(DialogKind::SecretsManager))))))
     }
 
@@ -2018,8 +2072,12 @@ impl SettingsDialog {
             cx.stop_propagation();
             return;
         }
+        if self.search_key(ev, window, cx) {
+            cx.stop_propagation();
+            return;
+        }
         if dialog_key(ev, window, cx) == Some(ModalKey::Cancel) {
-            self.close(cx);
+            self.escape(cx);
             cx.stop_propagation();
         }
     }
@@ -2073,6 +2131,7 @@ impl Render for SettingsDialog {
                 .cursor_pointer()
                 .on_click(cx.listener(move |this, _e, _w, cx| {
                     this.section = sec;
+                    this.clear_search(cx);
                     cx.notify();
                 }))
                 .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, window, cx| {
@@ -2082,6 +2141,7 @@ impl Render for SettingsDialog {
                         _ => return,
                     };
                     this.section = step_section(this.section, d);
+                    this.clear_search(cx);
                     cx.stop_propagation();
                     cx.notify();
                     let _ = window;
@@ -2089,27 +2149,39 @@ impl Render for SettingsDialog {
                 .child(*name);
             nav = nav.child(crate::ui::widgets::focus_ring(item, &p));
         }
-        let pane = match self.section {
-            SettingsSection::General => self.render_general(&p, cx),
-            SettingsSection::Terminal => self.render_terminal(&p, cx),
-            SettingsSection::Logging => self.render_logging(&p, cx),
-            SettingsSection::Themes => self.render_themes(&p, cx),
-            SettingsSection::Keybindings => self.render_keys(&p, cx),
-            SettingsSection::Secrets => self.render_secrets(&p, cx),
-        };
+        let searching = !self.search.read(cx).text().is_empty();
         let right = scroll_container("settings-pane", &self.scroll, &p)
             .flex_1()
             .min_w(px(0.0))
             .h_full()
-            .pr(px(8.0))
-            .child(pane);
+            .pr(px(8.0));
+        let right = if searching {
+            right.children(self.render_results(&p, cx))
+        } else {
+            let pane = match self.section {
+                SettingsSection::General => self.render_general(&p, cx),
+                SettingsSection::Terminal => self.render_terminal(&p, cx),
+                SettingsSection::Logging => self.render_logging(&p, cx),
+                SettingsSection::Themes => self.render_themes(&p, cx),
+                SettingsSection::Keybindings => self.render_keys(&p, cx),
+                SettingsSection::Secrets => self.render_secrets(&p, cx),
+            };
+            right.child(pane)
+        };
+        let header = self.render_header(&p, cx);
         let body = div()
             .flex()
-            .flex_row()
-            .gap(px(14.0))
-            .h(px(440.0))
-            .child(nav)
-            .child(right)
+            .flex_col()
+            .child(header)
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .gap(px(14.0))
+                    .h(px(400.0))
+                    .child(nav)
+                    .child(right),
+            )
             .into_any_element();
         let footer = button(
             "settings-close",

@@ -140,20 +140,392 @@ pub(super) fn copy_permissions(
     file.set_permissions(std::fs::Permissions::from_mode(reference.mode() & 0o7777))
 }
 
-/// Windows needs a job object to make a ProxyCommand's whole process tree die with the
-/// connection; on Unix `kill_on_drop` is the existing behaviour.
+/// A ProxyCommand runs in a process group of its own (`shell_command`), and this guard ends the
+/// whole group when the transport is dropped: `sh -c "a; b"` and a `ssh -W` started by a
+/// wrapper script are grandchildren that `kill_on_drop` (which only signals the shell) never
+/// reached. Windows does the same with a job object. A proxy that calls `setsid` or `setpgid`
+/// leaves the group and escapes (as with OpenSSH).
+///
+/// One owner of the leader's life: a thread started with the guard blocks in
+/// `waitid(WEXITED | WNOWAIT)`, which reports the exit without reaping. It then kills what is
+/// left of the group, reaps the leader and publishes the exit status (`ChildWaiter`); the
+/// child handle is a plain `std` one that is never waited on (see `ProxyChild`), so nothing else can reap the pid.
+/// Every signal, and the reaping, happens under one mutex, and nothing is signalled once the
+/// leader has been reaped: the pid may be somebody else's by then. Dropping the guard (the
+/// stream is gone) waits `term_after` so a command that is exiting by itself can say why it
+/// failed, then `SIGTERM`, and after `kill_after` `SIGKILL` for what ignored it; if the leader
+/// died in between, the owner thread has already sent `SIGKILL` to the group and reaped it.
 #[cfg(feature = "ssh")]
-pub(crate) struct ChildGuard;
+pub(crate) struct ChildGuard {
+    shared: std::sync::Arc<Shared>,
+    term_after: std::time::Duration,
+    kill_after: std::time::Duration,
+}
 
 #[cfg(feature = "ssh")]
-pub(super) fn guard_child(_child: &tokio::process::Child) -> Result<ChildGuard, String> {
-    Ok(ChildGuard)
+struct Shared {
+    pgid: libc::pid_t,
+    /// True once the leader has been reaped; signals are only sent while it is false.
+    reaped: std::sync::Mutex<bool>,
+    /// Signals sent by the drop path (for tests).
+    drop_signals: std::sync::atomic::AtomicUsize,
+    /// `Some(Some(raw wait status))` once reaped, `Some(None)` if the status is unknown.
+    status: tokio::sync::watch::Sender<Option<Option<i32>>>,
+}
+
+#[cfg(feature = "ssh")]
+const TERM_AFTER: std::time::Duration = std::time::Duration::from_millis(400);
+#[cfg(feature = "ssh")]
+const KILL_AFTER: std::time::Duration = std::time::Duration::from_millis(300);
+
+/// Reports how the proxy ended; independent of the guard, which is gone when the stream drops.
+#[cfg(feature = "ssh")]
+pub(crate) struct ChildWaiter {
+    rx: tokio::sync::watch::Receiver<Option<Option<i32>>>,
+}
+
+#[cfg(feature = "ssh")]
+impl ChildWaiter {
+    /// The exit status, once the owner thread has reaped the leader.
+    pub(crate) async fn wait(
+        &mut self,
+        _child: &mut ProxyChild,
+    ) -> std::io::Result<std::process::ExitStatus> {
+        use std::os::unix::process::ExitStatusExt;
+        let v = self
+            .rx
+            .wait_for(|v| v.is_some())
+            .await
+            .map_err(|_| std::io::Error::other("the process owner is gone"))?;
+        match *v {
+            Some(Some(raw)) => Ok(std::process::ExitStatus::from_raw(raw)),
+            _ => Err(std::io::Error::other(
+                "the exit status of the process is unknown",
+            )),
+        }
+    }
+
+    /// Nothing to do: dropping the guard ends the group (and the owner thread reaps it).
+    pub(crate) async fn kill(&mut self, _child: &mut ProxyChild) {}
+}
+
+/// The process of a ProxyCommand: a plain `std` child. A tokio `Child` registers a pidfd with the
+/// reactor and, dropped, would `waitpid` (through its orphan queue) a pid we already reaped, which may be
+/// somebody else's by then; keeping it alive for ever (`mem::forget`) leaked one pidfd and one reactor
+/// registration per proxied connection. A std child holds nothing but the pid number: nothing to
+/// close and nothing that waits. Only its pipes are wrapped for tokio ([`spawn_proxy`]).
+#[cfg(feature = "ssh")]
+pub(crate) type ProxyChild = std::process::Child;
+
+/// Spawn a ProxyCommand: the process, and its pipes made ready for tokio.
+#[cfg(feature = "ssh")]
+pub(super) fn spawn_proxy(mut command: tokio::process::Command) -> std::io::Result<super::Proxy> {
+    let child = command.as_std_mut().spawn();
+    let mut child = child?;
+    let pipes = (|| -> std::io::Result<_> {
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| std::io::Error::other("ProxyCommand has no stdin"))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| std::io::Error::other("ProxyCommand has no stdout"))?;
+        Ok((
+            tokio::process::ChildStdin::from_std(stdin)?,
+            tokio::process::ChildStdout::from_std(stdout)?,
+            child
+                .stderr
+                .take()
+                .map(tokio::process::ChildStderr::from_std)
+                .transpose()?,
+        ))
+    })();
+    match pipes {
+        Ok((stdin, stdout, stderr)) => Ok(super::Proxy {
+            child,
+            stdin,
+            stdout,
+            stderr,
+        }),
+        Err(e) => {
+            // A std child is not killed when dropped: end the group we just made, and reap.
+            // SAFETY: our own just-spawned child, and the group it leads.
+            unsafe { libc::killpg(child.id() as libc::pid_t, libc::SIGKILL) };
+            let _ = child.kill();
+            let _ = child.wait();
+            Err(e)
+        }
+    }
+}
+
+/// Done with the child after its exit was observed through the `ChildWaiter` (the owner thread has reaped
+/// it): dropping a std child does nothing.
+#[cfg(feature = "ssh")]
+pub(super) fn release_child(child: ProxyChild) {
+    drop(child);
+}
+
+#[cfg(feature = "ssh")]
+pub(super) fn guard_child(child: &ProxyChild) -> Result<(ChildGuard, ChildWaiter), String> {
+    guard_child_with(child, TERM_AFTER, KILL_AFTER)
+}
+
+#[cfg(feature = "ssh")]
+fn guard_child_with(
+    child: &ProxyChild,
+    term_after: std::time::Duration,
+    kill_after: std::time::Duration,
+) -> Result<(ChildGuard, ChildWaiter), String> {
+    let pid = child.id();
+    let pgid = libc::pid_t::try_from(pid).map_err(|_| "process id out of range".to_string())?;
+    let (tx, rx) = tokio::sync::watch::channel(None);
+    let shared = std::sync::Arc::new(Shared {
+        pgid,
+        reaped: std::sync::Mutex::new(false),
+        drop_signals: std::sync::atomic::AtomicUsize::new(0),
+        status: tx,
+    });
+    let owner = shared.clone();
+    std::thread::Builder::new()
+        .name("proxy-owner".into())
+        .spawn(move || owner.own())
+        .map_err(|e| {
+            // A std child is not killed when dropped: do not leave the proxy running.
+            // SAFETY: the group of our own just-spawned child.
+            unsafe { libc::killpg(pgid, libc::SIGKILL) };
+            format!("cannot start the process owner: {e}")
+        })?;
+    Ok((
+        ChildGuard {
+            shared,
+            term_after,
+            kill_after,
+        },
+        ChildWaiter { rx },
+    ))
+}
+
+#[cfg(feature = "ssh")]
+impl Shared {
+    /// Wait for the leader to exit without reaping it, end the rest of the group, reap, publish.
+    fn own(&self) {
+        let pid = self.pgid;
+        loop {
+            // SAFETY: an all-zero siginfo_t is a valid out-parameter for waitid.
+            let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+            // SAFETY: blocks until our child `pid` has exited; WNOWAIT leaves it unreaped.
+            let r = unsafe {
+                libc::waitid(
+                    libc::P_PID,
+                    pid as libc::id_t,
+                    &mut info,
+                    libc::WEXITED | libc::WNOWAIT,
+                )
+            };
+            if r == 0 {
+                break;
+            }
+            if std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+                // Not ours any more (ECHILD): nothing may be signalled.
+                *self.reaped.lock().unwrap_or_else(|e| e.into_inner()) = true;
+                let _ = self.status.send(Some(None));
+                return;
+            }
+        }
+        let mut reaped = self.reaped.lock().unwrap_or_else(|e| e.into_inner());
+        // The leader is a zombie that we still own, so the group id is still ours: end whatever
+        // is left of the group (grandchildren that ignored SIGTERM or outlived the shell).
+        // SAFETY: killpg only sends a signal; an empty group gives ESRCH.
+        unsafe { libc::killpg(pid, libc::SIGKILL) };
+        let mut raw = 0;
+        let got = loop {
+            // SAFETY: reaping our own, already exited child.
+            let r = unsafe { libc::waitpid(pid, &mut raw, 0) };
+            if r == pid {
+                break Some(raw);
+            }
+            if r < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            break None;
+        };
+        *reaped = true;
+        drop(reaped);
+        let _ = self.status.send(Some(got));
+    }
+
+    /// Signal the group unless the leader was reaped; the lock makes the check and the signal
+    /// atomic with the reaping in `own`.
+    fn signal_group(&self, sig: libc::c_int) -> bool {
+        let reaped = self.reaped.lock().unwrap_or_else(|e| e.into_inner());
+        if *reaped {
+            return false;
+        }
+        self.drop_signals
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        // SAFETY: the leader is not reaped, so the pid and its group are still ours.
+        unsafe { libc::killpg(self.pgid, sig) };
+        true
+    }
+}
+
+#[cfg(feature = "ssh")]
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let shared = self.shared.clone();
+        let (term_after, kill_after) = (self.term_after, self.kill_after);
+        let spawned = std::thread::Builder::new()
+            .name("proxy-reaper".into())
+            .spawn({
+                let shared = shared.clone();
+                move || {
+                    std::thread::sleep(term_after);
+                    if shared.signal_group(libc::SIGTERM) {
+                        std::thread::sleep(kill_after);
+                        shared.signal_group(libc::SIGKILL);
+                    }
+                }
+            });
+        if spawned.is_err() {
+            // No thread: signal at once rather than leak the tree.
+            shared.signal_group(libc::SIGKILL);
+        }
+    }
+}
+
+#[cfg(all(test, feature = "ssh"))]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    fn spawn(line: &str) -> ProxyChild {
+        let mut c = shell_command(line).expect("command");
+        c.stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        c.as_std_mut().spawn().expect("spawn")
+    }
+
+    fn guarded(line: &str) -> (ProxyChild, ChildGuard, ChildWaiter) {
+        let child = spawn(line);
+        let (g, w) = guard_child_with(&child, Duration::from_millis(60), Duration::from_millis(60))
+            .expect("guard");
+        (child, g, w)
+    }
+
+    /// State letter of /proc/<pid>/stat, None when the process is gone.
+    fn proc_state(pid: i32) -> Option<char> {
+        let s = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        s.rsplit(')')
+            .next()?
+            .split_whitespace()
+            .next()?
+            .chars()
+            .next()
+    }
+
+    async fn read_pid(path: &std::path::Path) -> i32 {
+        let end = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Ok(s) = std::fs::read_to_string(path)
+                && let Ok(p) = s.trim().parse::<i32>()
+            {
+                return p;
+            }
+            assert!(Instant::now() < end, "no pid file");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// A proxy that exits by itself is reaped at once; dropping the guard long afterwards
+    /// signals nothing (the pid, and its group id, may belong to somebody else by then).
+    #[tokio::test]
+    async fn a_proxy_that_exited_by_itself_is_never_signalled_on_drop() {
+        let (mut child, guard, mut waiter) = guarded("exit 4");
+        let st = waiter.wait(&mut child).await.expect("status");
+        assert_eq!(st.code(), Some(4));
+        let shared = guard.shared.clone();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        drop(guard);
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert_eq!(
+            shared
+                .drop_signals
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+        release_child(child);
+    }
+
+    /// Dropping while the proxy runs ends the whole group, a grandchild that ignores SIGTERM
+    /// included, and leaves no zombie.
+    #[tokio::test]
+    async fn dropping_the_guard_kills_and_reaps_the_whole_group() {
+        let dir = tempfile::tempdir().unwrap();
+        let gpid_file = dir.path().join("gpid");
+        let line = format!(
+            "(trap '' TERM; exec sleep 61231) & echo $! > {}; wait",
+            gpid_file.display()
+        );
+        let (mut child, guard, mut waiter) = guarded(&line);
+        let leader = child.id() as i32;
+        let gpid = read_pid(&gpid_file).await;
+        // Let the subshell install its trap.
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let shared = guard.shared.clone();
+        drop(guard);
+        let st = tokio::time::timeout(Duration::from_secs(5), waiter.wait(&mut child))
+            .await
+            .expect("timely")
+            .expect("status");
+        assert!(!st.success());
+        release_child(child);
+        assert!(
+            shared
+                .drop_signals
+                .load(std::sync::atomic::Ordering::SeqCst)
+                >= 1
+        );
+        let end = Instant::now() + Duration::from_secs(5);
+        while proc_state(gpid).is_some_and(|s| s != 'Z') {
+            assert!(Instant::now() < end, "grandchild {gpid} survived");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(proc_state(leader), None, "the leader was not reaped");
+    }
+
+    /// The owner reaps only its own pid: an unrelated child of ours stays waitable by its own
+    /// handle, through an exit by itself and through a kill.
+    #[tokio::test]
+    async fn the_guard_never_reaps_an_unrelated_child() {
+        let mut other = std::process::Command::new("sh")
+            .arg("-c")
+            .arg("exit 5")
+            .spawn()
+            .expect("unrelated");
+        let (mut c1, g1, mut w1) = guarded("exit 0");
+        w1.wait(&mut c1).await.expect("status");
+        drop(g1);
+        let (mut c2, g2, mut w2) = guarded("exec sleep 61232");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        drop(g2);
+        w2.wait(&mut c2).await.expect("status");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        release_child(c1);
+        release_child(c2);
+        assert_eq!(other.wait().expect("still ours").code(), Some(5));
+    }
 }
 
 #[cfg(feature = "ssh")]
 pub(super) fn shell_command(line: &str) -> Result<tokio::process::Command, String> {
     let mut c = tokio::process::Command::new("sh");
     c.arg("-c").arg(line);
+    // Its own process group, so the whole tree can be signalled (see `ChildGuard`). There is no
+    // controlling terminal to fight over in a GUI program; a proxy that prompts on /dev/tty
+    // needs `ssh -W` run with its own pty handling or key/agent authentication.
+    c.process_group(0);
     Ok(c)
 }
 

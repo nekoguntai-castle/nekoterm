@@ -449,6 +449,6 @@ Partial / missing:
 - the SSH agent forwarding, X11, compression and explicit cipher lists of a bookmark are stored but not applied by the SSH core yet (the tab says so)
 - double, dotted and dashed underlines are drawn as a single underline
 - no font size change, no preferences, no theme file loading yet (the `Theme` struct is the single place to add it)
-- SSH: no SFTP, X11 or agent forwarding, zmodem, bookmarks or saved passwords yet; no GUI for port forwards (the core API has them)
+- SSH: SFTP engine and transfer queue in the core (no UI yet); no agent forwarding, bookmarks or saved passwords in the bare `--ssh` mode; no GUI for port forwards (the core API has them)
 - telnet and serial: no connect-timeout or keepalive setting in the editor (the engine has them), no zmodem; serial never ran on real hardware
 - macOS and Windows are untested; Windows has a ConPTY backend, shell discovery, an embedded manifest and Windows paths that compile but never ran (`docs/windows-arm64.md`)
