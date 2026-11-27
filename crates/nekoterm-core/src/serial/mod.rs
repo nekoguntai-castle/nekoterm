@@ -750,6 +750,22 @@ impl SerialSession {
         self.ctl.discarded.load(Ordering::Relaxed)
     }
 
+    /// The DTR level as last set (by the options or [`set_dtr`](Self::set_dtr)); `None` while the
+    /// driver's own level is untouched. This is what a reconnect re-applies.
+    pub fn dtr(&self) -> Option<bool> {
+        *lock(&self.ctl.dtr)
+    }
+
+    /// The RTS level as last set; see [`dtr`](Self::dtr).
+    pub fn rts(&self) -> Option<bool> {
+        *lock(&self.ctl.rts)
+    }
+
+    /// The baud rate in force: the one opened with, or the last one set. A reconnect reopens with it.
+    pub fn baud_rate(&self) -> u32 {
+        lock(&self.ctl.settings).baud
+    }
+
     pub fn set_dtr(&self, level: bool) -> io::Result<()> {
         self.ctl.with_port(|p| p.write_data_terminal_ready(level))?;
         *lock(&self.ctl.dtr) = Some(level);

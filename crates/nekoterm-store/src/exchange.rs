@@ -1097,11 +1097,18 @@ fn unbind_changed_destination(
     plan: &mut Plan,
     report: &mut ImportReport,
 ) -> Result<()> {
-    let (od, nd) = (
+    let (mut od, mut nd) = (
         describe_session_destination(&old.session),
         describe_session_destination(&new.session),
     );
     let moved = |a: &str, b: &str| a.to_lowercase() != b.to_lowercase();
+    // The same `user@host:port` over another protocol is another destination (the saved secrets are
+    // bound to the protocol too): say so, naming both.
+    let (ok, nk) = (old.session.kind_str(), new.session.kind_str());
+    if ok != nk {
+        od = format!("{ok} {od}");
+        nd = format!("{nk} {nd}");
+    }
     if moved(&od, &nd) {
         report.host_changes.push(HostChange {
             id: new.id.clone(),

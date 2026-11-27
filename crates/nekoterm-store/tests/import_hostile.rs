@@ -640,3 +640,62 @@ fn a_real_run_that_differs_from_the_confirmed_preview_is_refused_and_rolled_back
     assert!(applied.same_effect(&preview));
     assert!(tv.get(&SecretKey::password("known-id")).unwrap().is_none());
 }
+
+fn telnet_over_ssh_doc(extra_login: serde_json::Value) -> String {
+    doc_of(json!([{
+        "id": "known-id", "title": "prod", "session": {"type": "telnet", "host": "prod.example.com", "port": 23,
+            "login": extra_login}
+    }]))
+}
+
+#[test]
+fn a_protocol_switch_with_the_same_address_text_is_reported_and_drops_the_secrets() {
+    let s = Store::open_in_memory().unwrap();
+    let v = vault_of(&s);
+    let mut b = Bookmark::ssh("prod", "prod.example.com", "deploy");
+    b.id = "known-id".into();
+    if let Session::Ssh(x) = &mut b.session {
+        x.port = 23;
+    }
+    let b = s.create_bookmark(b).unwrap();
+    v.set(&SecretKey::password(&b.id), &"PASSWORD-FOR-PROD".into())
+        .unwrap();
+    let opts = |dry_run| ImportOptions {
+        strategy: MergeStrategy::Overwrite,
+        dry_run,
+        secrets: Some(&v),
+        ..Default::default()
+    };
+    let doc = telnet_over_ssh_doc(json!({"username": "deploy"}));
+    let dry = s.import_json(&doc, &opts(true)).unwrap();
+    assert!(dry.needs_confirmation());
+    assert_eq!(dry.host_changes.len(), 1, "{:?}", dry.host_changes);
+    assert_eq!(dry.host_changes[0].old, "ssh deploy@prod.example.com:23");
+    assert_eq!(dry.host_changes[0].new, "telnet deploy@prod.example.com:23");
+    assert_eq!(dry.secrets_dropped.len(), 1);
+    let real = s.import_json(&doc, &opts(false)).unwrap();
+    assert_eq!(real.host_changes, dry.host_changes);
+    assert_eq!(v.list_keys().unwrap().len(), 0);
+}
+
+#[test]
+fn a_telnet_login_that_skips_the_echo_check_is_flagged_in_the_preview() {
+    let s = Store::open_in_memory().unwrap();
+    let opts = ImportOptions {
+        dry_run: true,
+        ..Default::default()
+    };
+    let doc = telnet_over_ssh_doc(json!({"username": "u", "require_remote_echo": false}));
+    let r = s.import_json(&doc, &opts).unwrap();
+    assert!(
+        r.risky
+            .iter()
+            .any(|x| x.what == Risk::PasswordWithoutEchoCheck),
+        "{:?}",
+        r.risky
+    );
+    assert!(r.needs_confirmation());
+    let safe = telnet_over_ssh_doc(json!({"username": "u"}));
+    let r = s.import_json(&safe, &opts).unwrap();
+    assert!(r.risky.is_empty(), "{:?}", r.risky);
+}

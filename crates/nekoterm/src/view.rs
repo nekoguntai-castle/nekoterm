@@ -194,6 +194,9 @@ pub fn pick_font(available: &[String]) -> Font {
 
 pub enum ViewEvent {
     TitleChanged,
+    /// A message from NekoTerm itself about this session (log trouble, link state). It is shown
+    /// in chrome by whoever hosts the view, never drawn into the grid, so output cannot forge it.
+    Notice(String),
     /// The session is over (emitted once), with the reason.
     Ended(SessionEnd),
 }
@@ -711,6 +714,17 @@ impl TerminalView {
         if t.shared.title_dirty.swap(false, SeqCst) {
             self.title = resolve_title(t.shared.title(), &self.default_title);
             cx.emit(ViewEvent::TitleChanged);
+        }
+        // One place drains the queue, for every kind of tab; the host decides where it shows.
+        let fresh = std::mem::take(
+            &mut *t
+                .shared
+                .notices
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        for n in fresh {
+            cx.emit(ViewEvent::Notice(n));
         }
         if t.shared.exited.load(SeqCst) && !self.ended_sent {
             self.ended_sent = true;

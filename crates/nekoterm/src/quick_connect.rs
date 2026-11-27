@@ -182,7 +182,7 @@ impl Render for QuickConnect {
                     .child(
                         div()
                             .text_color(hsla(p.text_dim))
-                            .child("SSH quick connect"),
+                            .child(crate::streams::quick::label_for(&self.text(cx))),
                     )
                     .child(div().flex_1().child(self.field.clone()))
                     .child(button(

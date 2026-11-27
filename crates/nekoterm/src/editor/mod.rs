@@ -153,6 +153,36 @@ struct TypedSecrets {
     hops: Vec<(String, Zeroizing<String>)>,
 }
 
+/// Which typed secrets belong to a bookmark of this kind: SSH has all of them, a telnet login has
+/// only its password, nothing else has any.
+fn secrets_belong(kind: &Kind) -> (bool, bool, bool, bool) {
+    match kind {
+        Kind::Ssh => (true, true, true, true),
+        Kind::Telnet => (true, false, false, false),
+        _ => (false, false, false, false),
+    }
+}
+
+impl TypedSecrets {
+    /// Drop what does not belong to a bookmark of `kind`: a secret typed for one kind is never saved
+    /// under another.
+    fn retain_for(&mut self, kind: &Kind) {
+        let (pw, pp, proxy, hops) = secrets_belong(kind);
+        if !pw {
+            self.password = None;
+        }
+        if !pp {
+            self.passphrase = None;
+        }
+        if !proxy {
+            self.proxy_password = None;
+        }
+        if !hops {
+            self.hops.clear();
+        }
+    }
+}
+
 fn is_unlock_error(e: &nekoterm_store::Error) -> bool {
     use nekoterm_store::Error as E;
     matches!(e, E::VaultLocked | E::VaultNotInitialised | E::VaultChanged)
@@ -702,7 +732,43 @@ impl BookmarkEditor {
                 t.hops.push((h.id.clone(), v));
             }
         }
+        t.retain_for(&self.m.kind);
         t
+    }
+
+    /// Choose another kind for a new bookmark. Typed secrets that do not belong to it (an SSH password
+    /// or passphrase, a proxy or jump host password) are cleared, with one line saying so.
+    fn switch_kind(&mut self, k: Kind, window: &mut Window, cx: &mut Context<Self>) {
+        self.sync(cx);
+        let (pw, pp, proxy, hops) = secrets_belong(&k);
+        let mut cleared = false;
+        for (keep, f) in [
+            (pw, &self.password),
+            (pp, &self.passphrase),
+            (proxy, &self.proxy_password),
+        ] {
+            if !keep && !f.read(cx).text().is_empty() {
+                f.update(cx, |f, cx| f.clear(cx));
+                cleared = true;
+            }
+        }
+        if !hops {
+            for f in self.hop_pw.values() {
+                if !f.read(cx).text().is_empty() {
+                    f.update(cx, |f, cx| f.clear(cx));
+                    cleared = true;
+                }
+            }
+        }
+        self.m.set_kind(k);
+        self.rebuild(window, cx);
+        if cleared {
+            cx.emit(AppRequest::Toast(
+                ToastLevel::Info,
+                "Typed passwords and passphrases were cleared: they belong to the other type of bookmark."
+                    .into(),
+            ));
+        }
     }
 
     fn secrets_dirty(&self, cx: &gpui::App) -> bool {
@@ -1384,9 +1450,7 @@ impl BookmarkEditor {
                                 self.m.kind == Kind::Ssh,
                                 &p,
                                 cx.listener(|this, _e, w, cx| {
-                                    this.sync(cx);
-                                    this.m.set_kind(Kind::Ssh);
-                                    this.rebuild(w, cx);
+                                    this.switch_kind(Kind::Ssh, w, cx);
                                 }),
                             ),
                             segment(
@@ -1395,9 +1459,7 @@ impl BookmarkEditor {
                                 self.m.kind == Kind::Local,
                                 &p,
                                 cx.listener(|this, _e, w, cx| {
-                                    this.sync(cx);
-                                    this.m.set_kind(Kind::Local);
-                                    this.rebuild(w, cx);
+                                    this.switch_kind(Kind::Local, w, cx);
                                 }),
                             ),
                             segment(
@@ -1406,9 +1468,7 @@ impl BookmarkEditor {
                                 self.m.kind == Kind::Telnet,
                                 &p,
                                 cx.listener(|this, _e, w, cx| {
-                                    this.sync(cx);
-                                    this.m.set_kind(Kind::Telnet);
-                                    this.rebuild(w, cx);
+                                    this.switch_kind(Kind::Telnet, w, cx);
                                 }),
                             ),
                             segment(
@@ -1417,9 +1477,7 @@ impl BookmarkEditor {
                                 self.m.kind == Kind::Serial,
                                 &p,
                                 cx.listener(|this, _e, w, cx| {
-                                    this.sync(cx);
-                                    this.m.set_kind(Kind::Serial);
-                                    this.rebuild(w, cx);
+                                    this.switch_kind(Kind::Serial, w, cx);
                                 }),
                             ),
                         ],
@@ -2271,6 +2329,39 @@ mod tests {
             created_at: 0,
             updated_at: 0,
             extra: Default::default(),
+        }
+    }
+
+    #[test]
+    fn typed_secrets_that_do_not_belong_to_the_kind_are_not_kept() {
+        let mk = || TypedSecrets {
+            password: Some(Zeroizing::new("pw".into())),
+            passphrase: Some(Zeroizing::new("pp".into())),
+            proxy_password: Some(Zeroizing::new("px".into())),
+            hops: vec![("h".into(), Zeroizing::new("hp".into()))],
+        };
+        let mut t = mk();
+        t.retain_for(&Kind::Ssh);
+        assert!(
+            t.password.is_some()
+                && t.passphrase.is_some()
+                && t.proxy_password.is_some()
+                && t.hops.len() == 1
+        );
+        let mut t = mk();
+        t.retain_for(&Kind::Telnet);
+        assert!(t.password.is_some(), "a telnet login password is its own");
+        assert!(t.passphrase.is_none() && t.proxy_password.is_none() && t.hops.is_empty());
+        for k in [Kind::Serial, Kind::Local] {
+            let mut t = mk();
+            t.retain_for(&k);
+            assert!(
+                t.password.is_none()
+                    && t.passphrase.is_none()
+                    && t.proxy_password.is_none()
+                    && t.hops.is_empty(),
+                "{k:?}"
+            );
         }
     }
 

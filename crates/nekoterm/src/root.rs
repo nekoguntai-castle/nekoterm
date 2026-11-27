@@ -885,6 +885,8 @@ impl Root {
             cx.new(|cx| TerminalView::new_launch(settings, theme, t, launch, cols, rows, cx));
         let sub = cx.subscribe_in(&view, window, move |this, _v, ev, window, cx| match ev {
             ViewEvent::TitleChanged => this.refresh_titles(window, cx),
+            // A local tab has no notice bar: NekoTerm's own messages about it are toasts.
+            ViewEvent::Notice(n) => this.toast(ToastLevel::Warning, n.clone(), cx),
             // A clean exit (status 0) or a close we asked for closes the tab; anything else
             // (a shell that failed to start, a crash, a signal) keeps it with a status line.
             ViewEvent::Ended(end) if end.is_clean() => this.close_tab_by_id(id, window, cx),
@@ -1015,6 +1017,21 @@ impl Root {
         });
         let title = view.read(cx).title(cx);
         self.push_tab(Pane::Stream(view), title, bookmark_id, ov, sub, window, cx);
+    }
+
+    /// Run `f` on the active tab when it is a telnet or serial tab (the palette's bar actions).
+    fn with_stream(
+        &mut self,
+        cx: &mut Context<Self>,
+        f: impl FnOnce(&mut StreamView, &mut Context<StreamView>),
+    ) {
+        if let Some(Tab {
+            pane: Pane::Stream(v),
+            ..
+        }) = self.tabs.get(self.active)
+        {
+            v.update(cx, f);
+        }
     }
 
     /// Start or stop logging the active tab.
@@ -1283,6 +1300,8 @@ impl Root {
             return;
         };
         if let Pane::Stream(v) = &t.pane {
+            // Only a request made now may restart this tab if it is still alive when the answer comes.
+            v.update(cx, |v, _| v.mark_reconnect());
             match t.bookmark_id.clone() {
                 Some(b) => self.connect_bookmark(b, Dest::Tab(tab_id), window, cx),
                 None => {
@@ -2052,6 +2071,14 @@ impl Root {
             Action::LockVault => self.lock_vault(false, cx),
             Action::ToggleLogging => self.toggle_logging(cx),
             Action::OpenLogFolder => self.open_log_folder(cx),
+            Action::SerialToggleDtr => self.with_stream(cx, |v, cx| v.toggle_dtr(cx)),
+            Action::SerialToggleRts => self.with_stream(cx, |v, cx| v.toggle_rts(cx)),
+            Action::SerialSendBreak => self.with_stream(cx, |v, cx| v.send_break(cx)),
+            Action::SerialBaudUp => self.with_stream(cx, |v, cx| v.step_baud(1, cx)),
+            Action::SerialBaudDown => self.with_stream(cx, |v, cx| v.step_baud(-1, cx)),
+            Action::TelnetDetails => self.with_stream(cx, |v, cx| v.toggle_details(cx)),
+            Action::DismissNotices => self.with_stream(cx, |v, cx| v.dismiss_notices(cx)),
+            Action::NoticeHistory => self.with_stream(cx, |v, cx| v.toggle_notice_history(cx)),
             Action::Quit => self.request_quit(window, cx),
             Action::Reconnect => {
                 if let Some(t) = self
@@ -2187,7 +2214,13 @@ impl Root {
                                 this.close_quick_connect(window, cx);
                                 this.open_stream(plan, window, cx);
                             }
-                            Err(e) => q.update(cx, |q, cx| q.set_error(Some(e), cx)),
+                            Err(e) => q.update(cx, |q, cx| {
+                                // A refused address does not stay on screen with its credentials.
+                                if let Some(shown) = crate::streams::quick::redacted(text) {
+                                    q.set_text(&shown, cx);
+                                }
+                                q.set_error(Some(e), cx)
+                            }),
                         }
                         return;
                     }
