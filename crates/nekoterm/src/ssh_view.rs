@@ -1137,6 +1137,10 @@ impl SshView {
             }
             UiMsg::FilesConnected(Err(e), _) => self.on_msg(UiMsg::Connected(Err(e), 0, 0, Vec::new()), window, cx),
             UiMsg::Lost(why) => {
+                // The banner already says "connection lost".
+                let why = why
+                    .strip_prefix("connection lost: ")
+                    .map_or(why.clone(), str::to_string);
                 if matches!(self.state, State::Running) && self.files_mode {
                     self.files_down(&why, cx);
                     self.state = State::Ended(SessionEnd::Lost(why));

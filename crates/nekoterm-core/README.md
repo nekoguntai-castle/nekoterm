@@ -629,6 +629,8 @@ Partial files of a source that changed (another mtime or size) are not found aga
 (only permission bits of local directories, after their contents). A tree restarted after a pause or failure walks again and skips what its ledger says it finished (and that is still in place).
 Two *sessions* to one server cannot be recognised as the same server by the same-file check (only one session can).
 
+**First UI on the engine (the Files pane, `crates/nekoterm/src/files/`).** No engine change was needed. Things the UI does with it that the engine does not: one `TransferQueue` per pane with a `ClientProvider` that hands out the pane's *current* session (a transient `ConnectionLost` while the pane is offline), so the queue entries and their `TempFiles` ledgers outlive a reconnect and `requeue` resumes from the partial file; `TransferOptions::conflict = Ask` always (a `ConflictRequest` is kept by the pane until answered or closed, one dialog at a time, "apply to all" answers kept per batch); a random `resume_key` per run (the ledgers do not survive a restart, so a per-installation key would only matter for `find_orphans`); `shutdown(5 s)` when a pane or the app closes with transfers running. `remove_all` reports only when it is done, so the pane has its own small recursive delete (`files/ops.rs`: links removed never followed, counters read while it runs, cancel by dropping the future) built on the public single-request calls. Hostile names are drawn through the UI's own `safe_name` (control and bidi characters made visible) rather than the engine's `display()` (which removes them).
+
 ### Measured
 
 Docker loopback (OpenSSH 10 `sftp-server` in an alpine container, 24-core Linux host, local files on the host's disk), release build, `tests/sftp_bench.rs`

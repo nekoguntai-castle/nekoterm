@@ -25,6 +25,12 @@ pub struct SafeName {
     pub altered: bool,
 }
 
+const C0_NAMES: [&str; 32] = [
+    "NUL", "SOH", "STX", "ETX", "EOT", "ENQ", "ACK", "BEL", "BS", "HT", "LF", "VT", "FF", "CR", "SO",
+    "SI", "DLE", "DC1", "DC2", "DC3", "DC4", "NAK", "SYN", "ETB", "CAN", "EM", "SUB", "ESC", "FS",
+    "GS", "RS", "US",
+];
+
 /// Control, bidi, zero-width and other invisible characters. These never reach the screen as
 /// themselves: an override could reorder the neighbouring columns and an escape could do worse
 /// somewhere else.
@@ -37,8 +43,8 @@ fn is_invisible(c: char) -> bool {
 
 /// Make `raw` (the bytes of a name, which SFTP does not promise are text) fit to draw:
 ///
-/// * a control character below U+0020 becomes its picture (U+2400 block: ESC is the glyph for ESC),
-///   DEL its picture, a C1 control `⟦U+0085⟧`;
+/// * a control character below U+0020 becomes its name in brackets (`⟦ESC⟧`, `⟦BEL⟧`, `⟦LF⟧`: plain
+///   letters, so no font can fail to draw it), DEL `⟦DEL⟧`, a C1 control `⟦U+0085⟧`;
 /// * a bidi control or other invisible character becomes `⟦U+202E⟧`: visible and inert;
 /// * a byte that is not UTF-8 becomes `\xNN`;
 /// * more than [`MAX_NAME_CHARS`] characters are cut.
@@ -70,11 +76,12 @@ pub fn safe_name(raw: &[u8]) -> SafeName {
             let ok = if c.is_control() {
                 altered = true;
                 match c as u32 {
-                    0..=0x1f => {
-                        let p = char::from_u32(0x2400 + c as u32).unwrap_or('?');
-                        push(p.encode_utf8(&mut buf), &mut out, 1)
+                    n @ 0..=0x1f => {
+                        let s = format!("\u{27E6}{}\u{27E7}", C0_NAMES[n as usize]);
+                        let l = s.chars().count();
+                        push(&s, &mut out, l)
                     }
-                    0x7f => push("\u{2421}", &mut out, 1),
+                    0x7f => push("\u{27E6}DEL\u{27E7}", &mut out, 5),
                     n => {
                         let s = format!("\u{27E6}U+{n:04X}\u{27E7}");
                         let l = s.chars().count();
@@ -708,6 +715,64 @@ pub fn format_mtime(t: Option<u32>) -> String {
     format!("{y:04}-{m:02}-{d:02} {:02}:{:02}", rem / 3600, (rem % 3600) / 60)
 }
 
+/// `YYYY-MM-DD` in UTC.
+pub fn format_date(t: Option<u32>) -> String {
+    let full = format_mtime(t);
+    full.split(' ').next().unwrap_or("-").to_string()
+}
+
+/// `0644` (the permission bits, setuid and friends in the first digit).
+pub fn format_mode_octal(mode: Option<u32>) -> String {
+    mode.map_or("----".to_string(), |m| format!("{:04o}", m & 0o7777))
+}
+
+/// How much of a row is drawn at a pane width: the name always gets what is left, so a narrow
+/// pane drops detail from the right instead of squeezing the name to nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Layout {
+    /// Size, date and time, `drwxr-xr-x`.
+    Wide,
+    /// Size, date and time, `0644`.
+    Medium,
+    /// Size, date only, `0644`.
+    Narrow,
+}
+
+impl Layout {
+    pub fn for_width(w: f32) -> Layout {
+        if w >= 560.0 {
+            Layout::Wide
+        } else if w >= 430.0 {
+            Layout::Medium
+        } else {
+            Layout::Narrow
+        }
+    }
+    pub fn size_w(self) -> f32 {
+        if self == Layout::Wide { 64.0 } else { 56.0 }
+    }
+    pub fn time_w(self) -> f32 {
+        if self == Layout::Narrow { 68.0 } else { 108.0 }
+    }
+    pub fn mode_w(self) -> f32 {
+        if self == Layout::Wide { 76.0 } else { 34.0 }
+    }
+    pub fn time_text(self, t: Option<u32>) -> String {
+        if self == Layout::Narrow {
+            format_date(t)
+        } else {
+            format_mtime(t)
+        }
+    }
+    pub fn mode_text(self, kind: FileType, mode: Option<u32>) -> String {
+        if self == Layout::Wide {
+            format_mode(kind, mode)
+        } else {
+            format_mode_octal(mode)
+        }
+    }
+}
+
 /// `drwxr-xr-x`.
 pub fn format_mode(kind: FileType, mode: Option<u32>) -> String {
     let t = match kind {
@@ -809,8 +874,8 @@ mod tests {
         assert!(!s.text.chars().any(|c| c.is_control()), "no control character survives: {:?}", s.text);
         assert!(!s.text.contains('\u{202E}'), "the override is shown, not obeyed");
         assert!(s.text.contains("U+202E"));
-        assert!(s.text.contains('\u{241B}'), "ESC is drawn as its picture");
-        assert!(s.text.contains('\u{2407}'), "BEL too");
+        assert!(s.text.contains("\u{27E6}ESC\u{27E7}"), "ESC is named: {:?}", s.text);
+        assert!(s.text.contains("\u{27E6}BEL\u{27E7}"), "BEL too");
     }
 
     #[test]
@@ -1079,6 +1144,22 @@ mod tests {
         assert_eq!(format_mode(FileType::Unknown, None), "??????????");
         assert_eq!(format_eta(Some(Duration::from_secs(75))), "1m 15s");
         assert_eq!(format_eta(None), "-");
+    }
+
+    #[test]
+    fn a_narrow_pane_drops_detail_and_the_name_keeps_room() {
+        assert_eq!(Layout::for_width(0.0), Layout::Narrow);
+        assert_eq!(Layout::for_width(365.0), Layout::Narrow);
+        assert_eq!(Layout::for_width(480.0), Layout::Medium);
+        assert_eq!(Layout::for_width(900.0), Layout::Wide);
+        for (w, l) in [(365.0_f32, Layout::for_width(365.0)), (480.0, Layout::for_width(480.0)), (700.0, Layout::for_width(700.0))] {
+            // icon, three columns, five gaps, padding: what is left is the name's.
+            let fixed = 12.0 + l.size_w() + l.time_w() + l.mode_w() + 30.0 + 12.0;
+            assert!(w - fixed >= 150.0, "{l:?} at {w}: the name has {}", w - fixed);
+        }
+        assert_eq!(Layout::Narrow.time_text(Some(1_700_000_000)), "2023-11-14");
+        assert_eq!(Layout::Medium.mode_text(FileType::File, Some(0o100_644)), "0644");
+        assert_eq!(Layout::Wide.mode_text(FileType::Dir, Some(0o755)), "drwxr-xr-x");
     }
 
     #[test]

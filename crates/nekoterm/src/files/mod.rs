@@ -36,8 +36,8 @@ use gpui::{
 };
 use model::{
     FileEntry, Listing, LoadState, Mods, Selection, SortKey, TypeFind, breadcrumbs,
-    check_new_name, copyable_path, format_eta, format_mode, format_mtime, format_rate,
-    format_size, path_text, safe_text,
+    Layout, check_new_name, copyable_path, format_eta, format_rate, format_size, path_text,
+    safe_text,
 };
 use nekoterm_core::ssh::sftp::{
     ClientProvider, ConflictDecision, ConflictPolicy, ConflictRequest, EndpointId, FileType,
@@ -192,6 +192,10 @@ pub struct FilesView {
     refocus: bool,
     /// A name to select once the listing that follows an operation is complete.
     want_select: Option<Vec<u8>>,
+    /// Every transfer was told to stop and the engine is removing the partial files.
+    shutting_down: bool,
+    /// The pane's width as last painted (decides how many columns a row has).
+    width: Rc<std::cell::Cell<f32>>,
 }
 
 impl EventEmitter<FilesEvent> for FilesView {}
@@ -283,6 +287,8 @@ impl FilesView {
             status: None,
             refocus: false,
             want_select: None,
+            shutting_down: false,
+            width: Rc::new(std::cell::Cell::new(0.0)),
         }
     }
 
@@ -332,6 +338,11 @@ impl FilesView {
         vec![self.focus.clone(), self.path_field.read(cx).focus_handle(cx)]
     }
 
+    /// The conflict dialog that is open for this pane, if any (the root closes it with the pane).
+    pub fn open_dialog_entity(&self) -> Option<gpui::EntityId> {
+        self.conflict_dialog.as_ref().map(|(d, _)| d.entity_id())
+    }
+
     pub fn close_decision(&self) -> CloseDecision {
         close_decision(&self.board.rows)
     }
@@ -339,6 +350,7 @@ impl FilesView {
     /// Cancel every transfer and wait (at most `bound`) for the engine to remove the partial
     /// files. The answer says whether everything was cleaned up in time.
     pub fn shutdown(&mut self, bound: Duration) -> oneshot::Receiver<bool> {
+        self.shutting_down = true;
         let (tx, rx) = oneshot::channel();
         let q = self.queue.clone();
         let spawned = runtime::spawn(async move {
@@ -666,6 +678,11 @@ impl FilesView {
     }
 
     fn on_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        // Keys typed in the path bar bubble up to here: they are the bar's, not the list's (and
+        // stopping them would keep the typed text from reaching the bar).
+        if !self.focus.is_focused(window) {
+            return;
+        }
         let ks = &ev.keystroke;
         let m = ks.modifiers;
         if m.platform {
@@ -792,7 +809,7 @@ impl FilesView {
     }
 
     fn new_folder_prompt(&mut self, cx: &mut Context<Self>) {
-        let this = cx.entity();
+        let this = cx.weak_entity();
         self.prompt(
             PromptSpec {
                 title: "New folder".into(),
@@ -800,7 +817,7 @@ impl FilesView {
                 initial: String::new(),
                 confirm_label: "Create".into(),
                 then: Rc::new(move |name, _w, cx| {
-                    this.update(cx, |v, cx| v.make_folder(name, cx));
+                    let _ = this.update(cx, |v, cx| v.make_folder(name, cx));
                 }),
             },
             cx,
@@ -840,7 +857,7 @@ impl FilesView {
         } else {
             (e.shown.clone(), "New name:".to_string())
         };
-        let this = cx.entity();
+        let this = cx.weak_entity();
         let from = e.raw.clone();
         self.prompt(
             PromptSpec {
@@ -850,7 +867,7 @@ impl FilesView {
                 confirm_label: "Rename".into(),
                 then: Rc::new(move |name, _w, cx| {
                     let from = from.clone();
-                    this.update(cx, |v, cx| v.rename_to(from, name, cx));
+                    let _ = this.update(cx, |v, cx| v.rename_to(from, name, cx));
                 }),
             },
             cx,
@@ -917,7 +934,7 @@ impl FilesView {
                 }
             })
             .collect();
-        let this = cx.entity();
+        let this = cx.weak_entity();
         let spec = ConfirmSpec {
             title: format!("Delete {n} item{}?", plural(n as u64)),
             message: format!(
@@ -931,7 +948,7 @@ impl FilesView {
             details,
             then: Rc::new(move |_w, cx| {
                 let names = names.clone();
-                this.update(cx, |v, cx| v.start_delete(names, cx));
+                let _ = this.update(cx, |v, cx| v.start_delete(names, cx));
             }),
         };
         cx.emit(FilesEvent::App(AppRequest::Open(DialogKind::Confirm(spec))));
@@ -1211,7 +1228,7 @@ impl FilesView {
     }
 
     fn typed_path(&mut self, label: &'static str, then: FolderCb, cx: &mut Context<Self>) {
-        let this = cx.entity();
+        let this = cx.weak_entity();
         let cell: Rc<RefCell<Option<FolderCb>>> = Rc::new(RefCell::new(Some(then)));
         let initial = self
             .last_dir
@@ -1229,7 +1246,7 @@ impl FilesView {
                     let path = expand_home(text.trim());
                     let cb = cell.borrow_mut().take();
                     if let Some(cb) = cb {
-                        this.update(cx, |v, cx| cb(v, vec![path], cx));
+                        let _ = this.update(cx, |v, cx| cb(v, vec![path], cx));
                     }
                 }),
             },
@@ -1564,6 +1581,7 @@ impl FilesView {
         p: Palette,
     ) -> Vec<AnyElement> {
         let cursor = self.sel.cursor_name().map(<[u8]>::to_vec);
+        let layout = Layout::for_width(self.width.get());
         range
             .filter_map(|ix| {
                 let e = self.listing.at(ix)?;
@@ -1607,18 +1625,19 @@ impl FilesView {
                     )
                     .child(name);
                 if e.altered {
+                    // The drawn text is not the name: say so (the marks in it are the evidence).
                     row = row.child(
                         div()
                             .flex_none()
-                            .text_size(px(11.0))
+                            .text_size(px(12.0))
                             .text_color(hsla(p.warn))
-                            .child("unusual name"),
+                            .child("\u{26A0}"),
                     );
                 }
                 row = row
                     .child(
                         div()
-                            .w(px(64.0))
+                            .w(px(layout.size_w()))
                             .flex_none()
                             .text_size(px(12.0))
                             .text_color(hsla(dim))
@@ -1632,19 +1651,19 @@ impl FilesView {
                     )
                     .child(
                         div()
-                            .w(px(112.0))
+                            .w(px(layout.time_w()))
                             .flex_none()
                             .text_size(px(12.0))
                             .text_color(hsla(dim))
-                            .child(format_mtime(e.mtime)),
+                            .child(layout.time_text(e.mtime)),
                     )
                     .child(
                         div()
-                            .w(px(76.0))
+                            .w(px(layout.mode_w()))
                             .flex_none()
                             .text_size(px(11.0))
                             .text_color(hsla(dim))
-                            .child(format_mode(e.kind, e.mode)),
+                            .child(layout.mode_text(e.kind, e.mode)),
                     );
                 if is_cursor && focused {
                     row = row.border_1().border_color(hsla(p.focus_ring));
@@ -2122,6 +2141,7 @@ impl Render for FilesView {
         let one_sel = self.sel.count() == 1;
         let connected = self.link == Link::Up;
         let rows = self.listing.len();
+        let layout = Layout::for_width(self.width.get());
 
         let nav = div()
             .flex()
@@ -2263,9 +2283,17 @@ impl Render for FilesView {
             .border_color(hsla(p.border))
             .child(div().w(px(12.0)).flex_none())
             .child(self.header_cell("files-h-name", "Name", SortKey::Name, None, false, &p, cx))
-            .child(self.header_cell("files-h-size", "Size", SortKey::Size, Some(64.0), true, &p, cx))
-            .child(self.header_cell("files-h-time", "Modified (UTC)", SortKey::Time, Some(112.0), false, &p, cx))
-            .child(div().w(px(76.0)).flex_none().text_size(px(11.0)).text_color(hsla(p.text_dim)).child("Mode"));
+            .child(self.header_cell("files-h-size", "Size", SortKey::Size, Some(layout.size_w()), true, &p, cx))
+            .child(self.header_cell(
+                "files-h-time",
+                if layout == Layout::Narrow { "Date (UTC)" } else { "Modified (UTC)" },
+                SortKey::Time,
+                Some(layout.time_w()),
+                false,
+                &p,
+                cx,
+            ))
+            .child(div().w(px(layout.mode_w())).flex_none().text_size(px(11.0)).text_color(hsla(p.text_dim)).child("Mode"));
 
         let body: AnyElement = if rows == 0 {
             let msg = match &self.listing.state {
@@ -2306,8 +2334,24 @@ impl Render for FilesView {
                 .into_any_element()
         };
 
+        // The pane's own width, measured when painted; a change draws the rows again.
+        let (cell, me_w) = (self.width.clone(), me.clone());
+        let measure = gpui::canvas(
+            move |b, window, cx| {
+                let w = f32::from(b.size.width);
+                if (cell.get() - w).abs() > 1.0 {
+                    cell.set(w);
+                    let me = me_w.clone();
+                    window.defer(cx, move |_w, cx| me.update(cx, |_, cx| cx.notify()));
+                }
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .size_full();
         div()
             .id("files-view")
+            .relative()
             .size_full()
             .flex()
             .flex_col()
@@ -2318,6 +2362,7 @@ impl Render for FilesView {
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _w, cx| {
                 this.upload_paths(paths.paths().to_vec(), cx)
             }))
+            .child(measure)
             .child(nav)
             .child(actions)
             .child(crumbs)
@@ -2332,7 +2377,9 @@ impl Drop for FilesView {
     fn drop(&mut self) {
         // The pane is gone. Transfers that are still running are cancelled and the engine removes
         // their partial files on its own, with a bound; nothing waits here.
-        if self.board.unfinished() > 0 || self.board.rows.iter().any(|r| r.cleaning) {
+        if !self.shutting_down
+            && (self.board.unfinished() > 0 || self.board.rows.iter().any(|r| r.cleaning))
+        {
             let q = self.queue.clone();
             let _ = runtime::spawn(async move {
                 let _ = q.shutdown(Duration::from_secs(10)).await;

@@ -2234,8 +2234,12 @@ impl Root {
 
     /// A closed file browser's transfers were cancelled: remember the clean-up so that quitting
     /// waits for it (bounded).
-    fn track_cleanup(&mut self, view: &Pane, cx: &mut Context<Self>) {
+    fn track_cleanup(&mut self, view: &Pane, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(f) = view.files(cx) {
+            // Its conflict question dies with it: the dialog must not stay behind with no owner.
+            if let Some(eid) = f.read(cx).open_dialog_entity() {
+                self.handle_request(AppRequest::CloseDialogOf(eid), None, window, cx);
+            }
             let rx = f.update(cx, |f, _| f.shutdown(crate::files::SHUTDOWN_BOUND));
             self.cleanups.push(rx);
         }
@@ -2280,7 +2284,7 @@ impl Root {
         }
         let ids: Vec<PaneId> = removed.iter().map(|(id, _)| *id).collect();
         for (_, st) in &removed {
-            self.track_cleanup(&st.view, cx);
+            self.track_cleanup(&st.view, window, cx);
         }
         drop(removed);
         // The active index is not fixed until `after_tab_removed`: the tab rule waits for it.
@@ -2323,7 +2327,7 @@ impl Root {
         // The tree, the map, the active pane and the zoom were updated together by the
         // workspace; dropping the state ends the session and releases the view. A file browser's
         // transfers are cancelled first (its clean-up is remembered for a quit that follows).
-        self.track_cleanup(&state.view, cx);
+        self.track_cleanup(&state.view, window, cx);
         drop(state);
         if was_active {
             self.broadcast_active_closed(id, cx);
