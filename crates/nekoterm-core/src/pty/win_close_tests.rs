@@ -84,7 +84,7 @@ fn terminate(pid: u32) {
     }
 }
 
-fn wait_for<T>(what: &str, within: Duration, mut f: impl FnMut() -> Option<T>) -> T {
+pub(super) fn wait_for<T>(what: &str, within: Duration, mut f: impl FnMut() -> Option<T>) -> T {
     let end = Instant::now() + within;
     loop {
         if let Some(v) = f() {
@@ -136,7 +136,7 @@ fn child_named(parent: u32, name: &str) -> Option<u32> {
 
 /// The `conhost.exe` / `OpenConsole.exe` processes this test process started (their parent is
 /// the process that created the pseudoconsole), which is what a session's console host is.
-fn our_console_hosts() -> Vec<u32> {
+pub(super) fn our_console_hosts() -> Vec<u32> {
     let me = std::process::id();
     processes()
         .into_iter()
@@ -146,7 +146,7 @@ fn our_console_hosts() -> Vec<u32> {
 }
 
 /// No console host of ours that appeared after `before` is left.
-fn no_console_host_left(before: &[u32]) {
+pub(super) fn no_console_host_left(before: &[u32]) {
     wait_for("console hosts to end", Duration::from_secs(10), || {
         our_console_hosts()
             .iter()
@@ -203,7 +203,7 @@ fn final_event(rx: &mut tokio::sync::mpsc::Receiver<Event>, t0: Instant) -> (Sta
     }
 }
 
-fn lock() -> std::sync::MutexGuard<'static, ()> {
+pub(super) fn lock() -> std::sync::MutexGuard<'static, ()> {
     SERIAL.lock().unwrap_or_else(|e| e.into_inner())
 }
 

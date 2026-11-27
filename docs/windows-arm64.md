@@ -405,7 +405,7 @@ separator after `~`/`%d`, exit-status text, known_hosts line endings / held-open
 | Release app: SSH tab (`nekoterm ssh -i key user@host`) → TCP connection up | at most 0.7-1.6 s after the window (upper bound, 100 ms poll); the server sees the login |
 | Release build time (`cargo build --release -p nekoterm`, warm dependencies) | 4 min 17 s; `nekoterm.exe` 13.0 MB |
 | x64 release build on the ARM64 machine (`--target x86_64-pc-windows-msvc`, VS dev shell `-Arch amd64 -HostArch arm64`, cold) | 4 min 37 s; `nekoterm.exe` 14.9 MB; packaged with the x64 ConPTY pair, 7.08 MB zip |
-| `--selftest`, release ARM64, Git Bash as the shell (n=2) | first frame 393-530 ms; flood 16.8-20.2 MB/s wall (the ConPTY/conhost cap, see the ConPTY section), parser alone 93-95 MB/s; keystroke to frame as reported 34-35 ms median, max 49-50 ms, but see the latency budget below: the selftest's polling inflates it; idle 0 frames, 0.00-0.03 s CPU per 3 s; peak 105-111 MiB |
+| `--selftest`, release ARM64, Git Bash as the shell (n=2) | first frame 393-530 ms; flood 16.8-20.2 MB/s wall (the ConPTY/conhost cap, see the ConPTY section), parser alone 93-95 MB/s; keystroke to parsed 9.2 and 17.4 ms, to paint start 19.8 and 21.9 ms median (max 35-37 ms; measured with timestamps, see the latency budget below); idle 0 frames, 0.00-0.03 s CPU per 3 s; peak 105-111 MiB |
 | x64 app under emulation, from the extracted x64 package (`smoke.ps1`, n=3) | window 477-496 ms (median 490); first frame 529-623 ms; idle 107 MiB working set / 154 MiB private; SSH login seen by the server; x64 `conpty.dll` loaded and `OpenConsole.exe` started from the package folder |
 
 ### Keystroke latency and first frame
@@ -421,9 +421,8 @@ build, Git Bash `-i` unless noted, 60 Hz display.
 | Parser done → paint start | 5.7 and 15.6 ms in two runs (expected 0-16.7, 8.3 on average) | same |
 | Keystroke write → paint start | 19.2-19.5 ms | same |
 
-The selftest reports about 15 ms more per step (17.9-20.4 ms to parsed, 31-35 ms to paint) because it polls with
-gpui's 1 ms timer, which on Windows fires far less often (inferred from the gap; the timer's resolution was not
-measured directly). Of the real 19 ms, most is gpui's frame scheduling: on Windows a repaint waits for the next vblank
+The selftest now records these timestamps itself (write time, end of the parser's batch, start of the next paint) instead of timing a 1 ms polling loop, which on Windows fires far less often and used to add about 15 ms per step (it reported 17.9-20.4 ms to parsed and 31-35 ms to paint). Two runs after the change: 9.2 and 17.4 ms to parsed, 19.8 and 21.9 ms to paint start (medians, n=12; the spread is the shell's own echo timing).
+Of the real 19 ms, most is gpui's frame scheduling: on Windows a repaint waits for the next vblank
 (the VSyncProvider thread calls `DwmFlush`, then invalidates the window), and scan-out can take up to one more vblank
 after paint start (not measured). `pty/coalesce.rs` adds no delay to a single echo (the first read after idle flushes at
 once). Windows PowerShell 5.1 echoes about 16 ms after the key on kernel32 because PSReadLine hides the cursor first
@@ -435,10 +434,17 @@ DirectWrite; window and renderer about 35 ms; store open under 1 ms (prefetched)
 77-93 ms (`Session::spawn` 43-65 ms, of which `CreatePseudoConsole` about 25 ms, plus shell discovery); spawn to first
 terminal frame 7-9 ms. The first sideloaded `CreatePseudoConsole` in a process took 247 ms once, 26 ms afterwards.
 
-Changes that would help, outside the Windows-owned files: the selftest should record real timestamps instead of
-polling, and the PTY spawn and shell discovery could start on a thread before `Application::run` (as the store
-prefetch does) to save about 80 ms of the first frame (both `crates/nekoterm`). The vsync wait and the D3D11 device
-creation are gpui's.
+The PTY spawn and shell discovery now start on a thread before `Application::run` (`root::prefetch_shell`,
+like the store prefetch): the first tab takes that shell when the loaded settings still ask for the default shell
+(no `default_shell`, no `default_shell_args`) and no command-line request opens the first tab; it is resized to the
+real grid first (the prefetch starts at 80x24). With any other setting the prefetched shell is dropped, which kills
+it, and the tab spawns the configured one as before; a failed prefetch falls back the same way. Measured with
+`smoke.ps1`, 2 x 3 launches each, release ARM64, medians: first frame 394 and 420 ms on `main`, 334 and 336 ms
+with the prefetch (about 60-85 ms); `window_ms` 347 and 361 vs 347 and 349 (the window opens before the tab).
+Checked: with `default_shell = cmd.exe` the tab runs `cmd.exe` and no PowerShell remains; the selftest with Git
+Bash seeded passes. The prefetch is Windows-only (`SHELL_PREFETCH`): ConPTY repaints on the resize, but on Unix
+output written before the resize (a `PROMPT_SP` line, a right prompt, a MOTD) would stay at the wrong width. The first
+tab waits at most 250 ms for a prefetch still starting, then spawns itself. The vsync wait and the D3D11 device creation are gpui's.
 
 ### Long paths with `LongPathsEnabled` off
 
