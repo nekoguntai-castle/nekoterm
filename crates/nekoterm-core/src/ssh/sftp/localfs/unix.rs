@@ -52,6 +52,8 @@ fn cvt_retry(mut f: impl FnMut() -> libc::c_int) -> io::Result<libc::c_int> {
 #[cfg(test)]
 thread_local! {
     pub(super) static BEFORE_SWAP: std::cell::RefCell<Option<Box<dyn Fn()>>> = const { std::cell::RefCell::new(None) };
+    /// Runs right after the exchange succeeded, before what was displaced is looked at.
+    pub(super) static AFTER_EXCHANGE: std::cell::RefCell<Option<Box<dyn Fn()>>> = const { std::cell::RefCell::new(None) };
 }
 
 impl DirInner {
@@ -266,6 +268,12 @@ impl DirInner {
         // Swap, then look at what was displaced: the check is made on the file that really left.
         match self.exchange(&a, &b) {
             Ok(()) => {
+                #[cfg(test)]
+                AFTER_EXCHANGE.with(|h| {
+                    if let Some(f) = &*h.borrow() {
+                        f();
+                    }
+                });
                 let displaced = self.lstat(from)?;
                 if displaced.is_some_and(|d| d.same_file(expect)) {
                     cvt_retry(|| unsafe { libc::unlinkat(fd, a.as_ptr(), 0) })?;

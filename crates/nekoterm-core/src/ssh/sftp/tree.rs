@@ -645,6 +645,16 @@ fn walk<'a>(
             Err(end) => return Ok(end),
         };
         let names = Arc::new(Mutex::new(NameSet::new()));
+        // A remote directory that folds case: `A` and `a` of one tree are one name there (a reported
+        // collision), not two files of which the second silently replaces our own copy of the first.
+        if let DstDir::Remote(c, p) = &dst
+            && super::transfer::remote_folds_case(c, p).await == Some(true)
+        {
+            names
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .fold_case();
+        }
         loop {
             let sig = run.ctl.signal();
             if sig != Signal::Run {

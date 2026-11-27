@@ -1795,6 +1795,32 @@ async fn open_writer(
     }
 }
 
+/// Does this remote directory treat names that differ only in case as one file (a Windows or macOS
+/// server, a case-insensitive volume)? Asked of the directory, once, when a tree enters it: a file with a
+/// lower-case name of ours is created and its upper-case spelling is looked up; the probe file is
+/// removed. `None` when it cannot be tried (a directory we cannot write in): the rules stay as they were.
+pub(crate) async fn remote_folds_case(c: &SftpClient, dir: &RemotePath) -> Option<bool> {
+    let name = String::from_utf8(probe_name())
+        .ok()?
+        .replace(".probe.", ".nekocase-");
+    let (lower, upper) = (
+        dir.join(name.as_bytes()),
+        dir.join(name.to_uppercase().as_bytes()),
+    );
+    let attrs = Attrs {
+        permissions: Some(0o600),
+        ..Attrs::default()
+    };
+    let flags = OpenFlags::WRITE
+        .or(OpenFlags::CREATE)
+        .or(OpenFlags::EXCLUSIVE);
+    let f = c.open_file(&lower, flags, &attrs).await.ok()?;
+    let _ = f.close().await;
+    let same = c.try_lstat(&upper).await.ok().map(|a| a.is_some());
+    let _ = c.remove_file(&lower).await;
+    same
+}
+
 /// Create the remote temporary file `p` that did not exist: `CREATE | EXCLUSIVE`, so a link or a file planted
 /// at the (predictable, visible) name is never written through. When the name is taken, that name is
 /// removed (a link is removed, not its target) and the create is tried again, a few times: the name is ours.
@@ -2315,5 +2341,99 @@ mod tests {
         names.sort();
         assert_eq!(names, ["hookme-publish", "hookme-publish (1)", "src"]);
         assert_eq!(std::fs::read(&dst).unwrap(), b"USER");
+    }
+
+    /// What the engine would use for `out` from `src` (size 5000, mtime 1_000_000), to set a scene by hand.
+    async fn scene(
+        d: &Path,
+        conflict: ConflictPolicy,
+    ) -> (Run, Place, Dest, Info, PathBuf, String) {
+        let src = d.join("src");
+        std::fs::write(&src, vec![7u8; 5000]).unwrap();
+        let info = Info {
+            kind: FileType::File,
+            size: Some(5000),
+            mtime: Some(1_000_000),
+            mode: Some(0o644),
+            id: None,
+            nanos: None,
+        };
+        let mut run = run_for_tests();
+        run.opts = Arc::new(TransferOptions {
+            conflict,
+            name_rules: LocalNameRules::UNIX,
+            ..TransferOptions::default()
+        });
+        let out = d.join("out");
+        let dst = Dest::for_place(&Place::Local(out.clone()), true, &Arc::default())
+            .await
+            .unwrap();
+        let place = Place::Local(src);
+        let ident = identity(
+            &dst.name_bytes(),
+            &place.key_bytes(),
+            info.size,
+            info.mtime,
+            &place.server(),
+            b"",
+        );
+        let tname = String::from_utf8(temp_name(&dst.name_bytes(), &ident, 0)).unwrap();
+        (run, place, dst, info, out, tname)
+    }
+
+    /// Review 5: the link that publishes a file worked and removing the temporary name did not: the
+    /// file has two names. The next attempt must see its own published copy (same inode) and finish by
+    /// removing the temporary name; it is not a conflict (with "keep both" it used to become `out (1)`).
+    #[tokio::test]
+    async fn a_file_with_two_names_after_a_failed_unlink_is_finished_not_a_conflict() {
+        let d = tempfile::tempdir().unwrap();
+        let (run, place, dst, info, out, tname) = scene(d.path(), ConflictPolicy::Rename).await;
+        let tpath = d.path().join(&tname);
+        std::fs::write(&tpath, vec![7u8; 5000]).unwrap();
+        std::fs::hard_link(&tpath, &out).unwrap();
+        let st = Stamp::of(&Info::from_meta(&std::fs::metadata(&out).unwrap()));
+        run.temps.begin_temp(
+            &dst,
+            &identity(
+                &dst.name_bytes(),
+                &place.key_bytes(),
+                info.size,
+                info.mtime,
+                &place.server(),
+                b"",
+            ),
+            dst.sibling(tname.as_bytes()),
+            dst.clone(),
+            None,
+        );
+        run.temps.set_publishing(&dst, Some(st));
+        let r = transfer_file(&run, &place, &dst, &info, None, false)
+            .await
+            .unwrap();
+        assert!(matches!(r, FileOutcome::Completed { .. }), "{r:?}");
+        assert!(!tpath.exists(), "the second name was not removed");
+        assert!(!d.path().join("out (1)").exists(), "a conflict with itself");
+        assert_eq!(std::fs::read(&out).unwrap(), vec![7u8; 5000]);
+    }
+
+    /// Review 5: after a failed exchange-back somebody else's file sits at our temporary name. The
+    /// ledger has marked the name; the next attempt takes another one, never deletes that file, and the
+    /// clean-up report counts it.
+    #[tokio::test]
+    async fn a_name_that_holds_somebody_elses_file_is_never_reused_or_removed() {
+        let d = tempfile::tempdir().unwrap();
+        let (run, place, dst, info, out, tname) = scene(d.path(), ConflictPolicy::Overwrite).await;
+        let tpath = d.path().join(&tname);
+        std::fs::write(&tpath, b"SOMEBODY ELSE'S FILE").unwrap();
+        run.temps.mark_not_ours(&dst.sibling(tname.as_bytes()));
+        let r = transfer_file(&run, &place, &dst, &info, None, false)
+            .await
+            .unwrap();
+        assert!(matches!(r, FileOutcome::Completed { .. }), "{r:?}");
+        assert_eq!(std::fs::read(&out).unwrap(), vec![7u8; 5000]);
+        assert_eq!(std::fs::read(&tpath).unwrap(), b"SOMEBODY ELSE'S FILE");
+        let rep = run.temps.remove_all(Duration::from_secs(5)).await;
+        assert_eq!(rep.foreign, 1, "{rep:?}");
+        assert_eq!(std::fs::read(&tpath).unwrap(), b"SOMEBODY ELSE'S FILE");
     }
 }
