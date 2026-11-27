@@ -20,6 +20,7 @@ use crate::connect::SavedSecrets;
 use crate::connect::flow::{self, Prepared};
 use crate::palette_view::CommandPalette;
 use crate::quick_connect::{QuickConnect, QuickEvent};
+use crate::session::Connected;
 use crate::sidebar::Sidebar;
 use crate::ssh_view::{OfferResult, SshArgs, SshEvent, SshStart, SshView};
 use crate::streams::{StreamEvent, StreamPlan, StreamView, logging::LogMeta};
@@ -276,6 +277,10 @@ pub struct Root {
     initial: Option<Vec<Initial>>,
     fonts: Vec<String>,
     settings: Arc<AppSettings>,
+    /// The window backdrop in effect (the window starts opaque, so `None`).
+    backdrop: nekoterm_core::platform::backdrop::Backdrop,
+    /// Why the chosen backdrop is not in force, when it is not.
+    backdrop_failure: Option<String>,
     themes: Arc<Vec<StoreTheme>>,
     theme_cache: HashMap<String, Arc<Theme>>,
     preview: Option<String>,
@@ -390,6 +395,96 @@ fn take_prefetched_store() -> Option<StoreRx> {
     PREFETCHED_STORE.lock().ok().and_then(|mut g| g.take())
 }
 
+/// Prefetch the first shell only on Windows. The shell starts at a guessed grid and is resized
+/// once the window size is known. ConPTY repaints on a resize, so that is invisible there; on Unix
+/// whatever the shell wrote before the resize (a zsh `PROMPT_SP` line, right prompts, a MOTD)
+/// would stay in the grid at the wrong width.
+const SHELL_PREFETCH: bool = cfg!(windows);
+
+/// How long the first tab waits for a prefetch that is still starting. A fresh spawn costs about
+/// 80 ms on Windows, so waiting longer than that is never better than spawning again.
+const PREFETCH_WAIT: Duration = Duration::from_millis(250);
+
+/// Size the prefetched shell starts at; the tab resizes it once the real grid is known.
+const PREFETCH_GRID: (u16, u16) = (80, 24);
+
+type ShellRx = std::sync::mpsc::Receiver<Result<Connected, String>>;
+
+static PREFETCHED_SHELL: std::sync::Mutex<Option<ShellRx>> = std::sync::Mutex::new(None);
+
+/// Start the default shell now, on its own thread (shell discovery and the PTY spawn take about
+/// 80 ms on Windows), while gpui starts. The first tab takes it if the loaded settings still ask
+/// for the default shell (`prefetch_usable`); otherwise it is dropped, which kills it. Call once,
+/// early in `main`, and only when no command-line request opens the first tab.
+pub fn prefetch_shell() {
+    if !SHELL_PREFETCH {
+        return;
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    let started = std::thread::Builder::new()
+        .name("shell-prefetch".into())
+        .spawn(move || {
+            // The very spec a plain new tab gets under default settings (see `prefetch_usable`).
+            let spec = flow::local_spawn_spec(
+                None,
+                &AppSettings::default(),
+                PREFETCH_GRID.0,
+                PREFETCH_GRID.1,
+            );
+            let r = crate::session::LocalSession::spawn_spec(spec);
+            match &r {
+                Ok(_) => crate::stats::trace("shell-prefetched"),
+                // Not fatal: the first tab spawns normally. Shown with NEKOTERM_PERF=1.
+                Err(e) => crate::stats::trace(&format!("shell-prefetch-failed: {e}")),
+            }
+            // If nobody wants the result any more the send fails and dropping it kills the shell.
+            let _ = tx.send(r);
+        });
+    if started.is_ok()
+        && let Ok(mut g) = PREFETCHED_SHELL.lock()
+    {
+        *g = Some(rx);
+    }
+}
+
+/// Take the prefetched shell, waiting for it if it is still starting (a fresh spawn would take
+/// as long). `None` when there is none or it failed: the caller then spawns normally.
+fn take_prefetched_shell() -> Option<Connected> {
+    let rx = PREFETCHED_SHELL.lock().ok().and_then(|mut g| g.take())?;
+    match rx.recv_timeout(PREFETCH_WAIT) {
+        Ok(Ok(c)) => Some(c),
+        // A failure was already reported by the prefetch thread.
+        Ok(Err(_)) => None,
+        Err(_) => {
+            crate::stats::trace("shell-prefetch-timeout");
+            None
+        }
+    }
+}
+
+/// Drop an unused prefetched shell (kills it); for the end of the app.
+pub fn discard_prefetched_shell() {
+    if let Some(rx) = PREFETCHED_SHELL.lock().ok().and_then(|mut g| g.take()) {
+        drop(rx.try_recv());
+    }
+}
+
+/// Can a shell started with the default profile serve a tab under these settings?
+/// This must mirror `flow::local_spawn_spec(None, settings, ..)`: every setting that feeds the
+/// spec there (shell, arguments, and any future one) must be checked here too; the test
+/// `plain_local_spec_equals_the_default_shell_spec` pins the other half.
+fn prefetch_usable(s: &AppSettings) -> bool {
+    s.default_shell
+        .as_deref()
+        .is_none_or(|x| x.trim().is_empty())
+        && s.default_shell_args.is_empty()
+}
+
+/// The prefetched value if it is usable; otherwise it is dropped here and there is none.
+fn hand_over<T>(prefetched: Option<T>, usable: bool) -> Option<T> {
+    prefetched.filter(|_| usable)
+}
+
 fn load_opened(store: Store, path: &std::path::Path) -> Result<Opened, OpenFailure> {
     let fail = |e: nekoterm_store::Error| OpenFailure {
         path: path.to_path_buf(),
@@ -433,6 +528,8 @@ impl Root {
             initial: None,
             fonts,
             settings,
+            backdrop: nekoterm_core::platform::backdrop::Backdrop::None,
+            backdrop_failure: None,
             themes,
             theme_cache: HashMap::new(),
             preview: None,
@@ -686,8 +783,19 @@ impl Root {
             return;
         };
         self.open_requests(initial, window, cx);
+        // Always taken, so a prefetched shell the settings do not allow is killed right away.
+        let prefetched = take_prefetched_shell();
         if self.ws.is_empty() {
-            self.new_local_tab(window, cx);
+            let usable = prefetch_usable(&self.settings);
+            self.new_local_with(
+                None,
+                None,
+                TerminalOverrides::default(),
+                None,
+                hand_over(prefetched, usable),
+                window,
+                cx,
+            );
         }
     }
 
@@ -732,6 +840,20 @@ impl Root {
             self.preview = None;
         }
         self.settings = settings.clone();
+        // Apply the chosen backdrop; also retry one that failed earlier. What is in force (not what was
+        // asked for) drives the root fill and the terminal opacity.
+        let want = crate::backdrop_setting::effective(&settings);
+        if want != self.backdrop || self.backdrop_failure.is_some() {
+            let done = crate::backdrop_setting::apply_to_window(window, want);
+            self.backdrop = done.in_force;
+            if done.failure != self.backdrop_failure {
+                self.backdrop_failure = done.failure;
+                cx.set_global(crate::backdrop_setting::Failure(
+                    self.backdrop_failure.clone(),
+                ));
+                cx.refresh_windows();
+            }
+        }
         self.themes = themes.clone();
         self.theme_cache.clear();
         cx.set_global(SettingsGlobal(settings.clone()));
@@ -746,6 +868,13 @@ impl Root {
         self.apply_to_panes(window, cx);
         self.schedule_auto_lock(cx);
         cx.notify();
+    }
+
+    /// Terminal settings for a tab; the background opacity follows the backdrop in force.
+    fn term_settings(&self, ov: &TerminalOverrides) -> TermSettings {
+        let mut s = appearance::term_settings(&self.settings, ov, &self.fonts);
+        s.bg_alpha = crate::backdrop_setting::terminal_bg_alpha(self.backdrop);
+        s
     }
 
     fn refresh_palette(&mut self, cx: &mut Context<Self>) {
@@ -772,8 +901,9 @@ impl Root {
         let in_active_tab = self.ws.tab_index_of(pane) == Some(self.ws.active);
         let ps = self.ws.pane(pane)?;
         let ov = ps.overrides.clone();
-        let mut s = appearance::term_settings(&self.settings, &ov, &self.fonts);
-        s.log = ps.log.spec(&self.settings.session_log);
+        let log = ps.log.spec(&self.settings.session_log);
+        let mut s = self.term_settings(&ov);
+        s.log = log;
         let id = appearance::theme_id_for(
             &self.settings.theme_id,
             ov.theme_id.as_deref(),
@@ -857,7 +987,15 @@ impl Root {
     }
 
     fn new_local_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.new_local_with(None, None, TerminalOverrides::default(), None, window, cx);
+        self.new_local_with(
+            None,
+            None,
+            TerminalOverrides::default(),
+            None,
+            None,
+            window,
+            cx,
+        );
     }
 
     fn new_local_with(
@@ -866,9 +1004,16 @@ impl Root {
         bookmark_id: Option<String>,
         ov: TerminalOverrides,
         log_overrides: Option<nekoterm_store::model::LogOverrides>,
+        prefetched: Option<Connected>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // A prefetched shell is the plain default shell: no bookmark, no per-tab overrides.
+        debug_assert!(
+            prefetched.is_none()
+                || (local.is_none() && bookmark_id.is_none() && ov == TerminalOverrides::default()),
+            "a prefetched shell can only serve a plain default local tab"
+        );
         let id = PaneId::alloc();
         let title = local
             .as_ref()
@@ -881,7 +1026,7 @@ impl Root {
             title: title.clone(),
             stopped: false,
         };
-        let mut settings = appearance::term_settings(&self.settings, &ov, &self.fonts);
+        let mut settings = self.term_settings(&ov);
         settings.log = meta.spec(&self.settings.session_log);
         let tid =
             appearance::theme_id_for(&self.settings.theme_id, ov.theme_id.as_deref(), None, true)
@@ -901,8 +1046,9 @@ impl Root {
             post_input: post,
         };
         let t = title.clone();
-        let view =
-            cx.new(|cx| TerminalView::new_launch(settings, theme, t, launch, cols, rows, cx));
+        let view = cx.new(|cx| {
+            TerminalView::new_launch(settings, theme, t, launch, prefetched, cols, rows, cx)
+        });
         let sub = cx.subscribe_in(&view, window, move |this, _v, ev, window, cx| match ev {
             ViewEvent::TitleChanged => this.pane_title_changed(id, window, cx),
             // A local pane has no notice bar: NekoTerm's own messages about it are toasts.
@@ -943,7 +1089,7 @@ impl Root {
             title: start.label.clone(),
             stopped: false,
         };
-        let mut settings = appearance::term_settings(&self.settings, &ov, &self.fonts);
+        let mut settings = self.term_settings(&ov);
         settings.log = meta.spec(&self.settings.session_log);
         let tid =
             appearance::theme_id_for(&self.settings.theme_id, ov.theme_id.as_deref(), None, true)
@@ -1022,7 +1168,7 @@ impl Root {
             title: plan.label.clone(),
             stopped: false,
         };
-        let mut settings = appearance::term_settings(&self.settings, &ov, &self.fonts);
+        let mut settings = self.term_settings(&ov);
         settings.log = meta.spec(&self.settings.session_log);
         let tid =
             appearance::theme_id_for(&self.settings.theme_id, ov.theme_id.as_deref(), None, true)
@@ -2642,6 +2788,7 @@ impl Root {
                         Some(bookmark.id.clone()),
                         bookmark.terminal.clone(),
                         bookmark.log.clone(),
+                        None,
                         window,
                         cx,
                     );
@@ -2977,7 +3124,14 @@ impl Render for Root {
             .relative()
             .flex()
             .flex_col()
-            .bg(hsla(p.bg))
+            // With a window backdrop the material shows through where the terminal fill is translucent.
+            .bg(
+                if self.backdrop == nekoterm_core::platform::backdrop::Backdrop::None {
+                    hsla(p.bg)
+                } else {
+                    gpui::transparent_black()
+                },
+            )
             .on_mouse_down(
                 gpui::MouseButton::Left,
                 cx.listener(|this, _e, _w, cx| this.touch(cx)),
@@ -3030,6 +3184,56 @@ fn preview_survives_close(closed_tab: usize, active_tab: usize) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    struct Flag(std::sync::Arc<std::sync::atomic::AtomicBool>);
+    impl Drop for Flag {
+        fn drop(&mut self) {
+            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn prefetched_shell_is_used_only_for_the_default_shell() {
+        let mut s = AppSettings::default();
+        assert!(prefetch_usable(&s));
+        s.default_shell = Some("  ".into());
+        assert!(prefetch_usable(&s), "a blank shell means the default");
+        s.default_shell = Some("cmd.exe".into());
+        assert!(!prefetch_usable(&s));
+        s.default_shell = None;
+        s.default_shell_args = vec!["-l".into()];
+        assert!(!prefetch_usable(&s));
+    }
+
+    #[test]
+    fn plain_local_spec_equals_the_default_shell_spec() {
+        let a = nekoterm_core::SpawnSpec::default_shell(80, 24);
+        let b = flow::local_spawn_spec(None, &AppSettings::default(), 80, 24);
+        assert_eq!(a.exec, b.exec);
+        // Not equal to the profile's own arguments (e.g. PowerShell's `-NoLogo`): the tab path
+        // replaces them with `default_shell_args`, so the prefetch must use `local_spawn_spec` too.
+        assert_eq!(b.args, AppSettings::default().default_shell_args);
+        assert_eq!(a.cwd, b.cwd);
+        assert_eq!(a.env, b.env);
+    }
+
+    #[test]
+    fn hand_over_keeps_a_match_and_drops_a_mismatch() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let dropped = std::sync::Arc::new(AtomicBool::new(false));
+        let kept = hand_over(Some(Flag(dropped.clone())), true);
+        assert!(kept.is_some());
+        assert!(!dropped.load(Ordering::SeqCst), "a match is not killed");
+        drop(kept);
+        assert!(dropped.load(Ordering::SeqCst));
+
+        let dropped = std::sync::Arc::new(AtomicBool::new(false));
+        assert!(hand_over(Some(Flag(dropped.clone())), false).is_none());
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "a mismatch is dropped at once"
+        );
+        assert!(hand_over::<Flag>(None, true).is_none());
+    }
 
     #[test]
     fn a_theme_preview_does_not_pass_to_the_tab_that_takes_the_closed_ones_place() {

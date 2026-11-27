@@ -58,6 +58,7 @@ pub fn term_settings(
         cursor_blink: s.cursor_blink,
         copy_on_select: s.copy_on_select,
         log: None,
+        bg_alpha: 1.0, // the root sets it from the window backdrop actually in force
     }
 }
 
