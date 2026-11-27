@@ -30,7 +30,7 @@ cleanup() { kill "${POKER:-0}" 2>/dev/null; kill "$XVFB" 2>/dev/null; }
 trap cleanup EXIT
 for _ in $(seq 50); do [ -e "/tmp/.X11-unix/X$N" ] && break; sleep 0.1; done
 
-"$BIN" --selftest "$OUT" >"$OUT/app.log" 2>&1 &
+"$BIN" ${NEKOTERM_SELFTEST_ARGS:-} --selftest "$OUT" >"$OUT/app.log" 2>&1 &
 APP=$!
 
 find_window() { xwininfo -root -tree 2>/dev/null | grep -E '1000x640' | grep -oE '0x[0-9a-f]+' | head -1; }

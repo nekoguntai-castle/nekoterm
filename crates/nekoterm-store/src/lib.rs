@@ -27,6 +27,7 @@ pub mod model;
 pub mod secrets;
 pub mod settings;
 pub mod store;
+pub mod stream_model;
 pub mod theme;
 pub mod util;
 pub mod vault;

@@ -235,3 +235,27 @@ fn drop_flushes_like_finish() {
     }
     assert_eq!(read(&p), b"unfinished line\n");
 }
+
+#[test]
+fn a_new_session_never_takes_over_an_earlier_sessions_rotated_files() {
+    let d = dir();
+    let p = d.path().join("s.log");
+    // An earlier session's log was deleted, but its rotated files remain.
+    std::fs::write(d.path().join("s.log.1"), b"earlier session, newest rotated").unwrap();
+    std::fs::write(d.path().join("s.log.2"), b"earlier session, older rotated").unwrap();
+    let log = SessionLog::open(LogConfig::new(&p).unique().rotate(500, 2)).unwrap();
+    assert_ne!(log.path(), p, "the name is taken by its rotated siblings");
+    for i in 0..20u8 {
+        log.output(&[b'a' + i; 100]);
+    }
+    let st = log.finish();
+    assert!(st.rotations >= 1, "{st:?}");
+    assert_eq!(
+        read(&d.path().join("s.log.1")),
+        b"earlier session, newest rotated"
+    );
+    assert_eq!(
+        read(&d.path().join("s.log.2")),
+        b"earlier session, older rotated"
+    );
+}

@@ -417,7 +417,12 @@ fn unplug_and_replug_reconnects_and_drops_input_while_away() {
     assert!(c.wait_contains(b"one", T));
     assert_eq!(s.link(), Link::Up);
 
+    // The device node vanishes with the device (udev removes /dev/ttyUSB0). A symlink left pointing at
+    // the old pty number would be reopened by the session as soon as ANY process (another test, a
+    // shell) is given that number, and the session would attach to a stranger's terminal: input and
+    // output of an unrelated pty, interleaved with ours. That was the 1-in-30 failure under load.
     p1.unplug();
+    std::fs::remove_file(&link).unwrap();
     let t0 = Instant::now();
     while s.link() != Link::Down && t0.elapsed() < T {
         std::thread::sleep(Duration::from_millis(10));
@@ -446,7 +451,6 @@ fn unplug_and_replug_reconnects_and_drops_input_while_away() {
 
     // Replug: a new pty behind the same name.
     let p2 = Pty::new();
-    std::fs::remove_file(&link).unwrap();
     std::os::unix::fs::symlink(&p2.path, &link).unwrap();
     let t0 = Instant::now();
     while s.link() != Link::Up && t0.elapsed() < T {

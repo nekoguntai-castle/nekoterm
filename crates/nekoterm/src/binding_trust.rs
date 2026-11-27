@@ -623,6 +623,34 @@ fn entry_lines(
                 ));
             }
         }
+        Session::Telnet(t) => {
+            out.push(DetailLine::new(
+                l("Connects to (telnet, not encrypted)"),
+                quote(&format!("{}:{}", t.host, t.port), 200),
+                true,
+            ));
+            if let Some(login) = &t.login {
+                out.push(DetailLine::new(
+                    l("Logs in as (sends the saved password, unencrypted)"),
+                    quote(&login.username, 100),
+                    true,
+                ));
+            }
+            for (k, v) in &t.env {
+                out.push(DetailLine::new(
+                    l("Environment variable (sent to the server)"),
+                    format!("{}={}", quote(k, 60), quote(v, LINE_CAP)),
+                    true,
+                ));
+            }
+        }
+        Session::Serial(x) => {
+            out.push(DetailLine::new(
+                l("Opens the serial device"),
+                format!("{} at {} baud", quote(&x.port, 200), x.baud),
+                false,
+            ));
+        }
         Session::Unknown(_) => out.push(DetailLine::new(
             l("Session"),
             "a kind this version does not know (it will not connect)",
@@ -801,6 +829,58 @@ mod tests {
     use super::*;
     use nekoterm_store::model::{InlineHost, LocalSession, SshSession};
     use std::collections::BTreeMap;
+
+    /// A shortcut that opens a telnet or serial bookmark shows where it goes, and a changed
+    /// destination changes the fingerprint (so it asks again).
+    #[test]
+    fn telnet_and_serial_bookmarks_are_described_and_fingerprinted() {
+        use nekoterm_store::stream_model::{SerialSession, TelnetSession};
+        let key = TrustKey::ephemeral();
+        let telnet = |host: &str| {
+            Bookmark::new(
+                "t",
+                Session::Telnet(TelnetSession {
+                    host: host.into(),
+                    ..Default::default()
+                }),
+            )
+        };
+        let a = telnet("router.example");
+        let ra = resolve(&a, &|_| None);
+        let text: Vec<String> = ra
+            .lines()
+            .iter()
+            .map(|l| format!("{} {}", l.label, l.text))
+            .collect();
+        assert!(
+            text.iter()
+                .any(|l| l.contains("telnet, not encrypted") && l.contains("router.example:23")),
+            "{text:?}"
+        );
+        let mut b = telnet("router.example");
+        b.id = a.id.clone();
+        if let Session::Telnet(t) = &mut b.session {
+            t.host = "other.example".into();
+        }
+        let rb = resolve(&b, &|_| None);
+        assert_ne!(
+            Trust::of_with(&key, &ra, None).fingerprint,
+            Trust::of_with(&key, &rb, None).fingerprint
+        );
+        let s = Bookmark::new(
+            "s",
+            Session::Serial(SerialSession {
+                port: "/dev/ttyUSB0".into(),
+                ..Default::default()
+            }),
+        );
+        let text: Vec<String> = resolve(&s, &|_| None)
+            .lines()
+            .iter()
+            .map(|l| format!("{} {}", l.label, l.text))
+            .collect();
+        assert!(text.iter().any(|l| l.contains("/dev/ttyUSB0")), "{text:?}");
+    }
 
     fn local(shell: &str) -> Bookmark {
         Bookmark::new(

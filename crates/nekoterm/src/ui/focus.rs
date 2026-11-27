@@ -4,13 +4,17 @@
 //!
 //! 1. **One owner.** Exactly one [`Layer`] owns the keyboard at any time. It is *derived*
 //!    from state ([`FocusState::owner`]); it is never stored as a flag of its own.
-//! 2. **One mover.** Exactly one function moves gpui focus *between layers and tabs*:
-//!    `Root::apply_focus`, called only from `Root::sync_focus`. The root runs `sync_focus`
+//! 2. **One mover.** Exactly one function moves gpui focus *between layers and panes*:
+//!    `Root::apply_focus`, called only from `Root::sync_focus`. "The active pane" is always the
+//!    active pane of the active tab (`Workspace::active_pane`, ui/panes.rs): a tab may hold
+//!    several panes, and a pane that is not that one (in another tab, or a sibling in the
+//!    active tab) never owns the keyboard. The root runs `sync_focus`
 //!    after every state change and, as a safety net, one frame after any frame in which the
 //!    focus is not where the owner says it should be ([`needs_move`]). Nothing else in
 //!    the application calls `window.focus` for another layer's handle: a background view
-//!    (a tab that is not shown, a finished background connect, a timer) *asks* by emitting an
-//!    event, and the root grants it only when the view is the derived owner.
+//!    (a pane that is not the active one, a finished background connect, a timer) *asks* by
+//!    emitting an event carrying its pane id, and the root grants it only when that pane is the
+//!    active pane and the derived owner allows it.
 //!    Widgets still move focus *inside their own layer* in direct response to the user's
 //!    mouse or keys (Tab between fields, clicking a field, arrow keys in a list); that is
 //!    the only other place `window.focus` appears.
@@ -21,8 +25,9 @@
 //!    the terminal sees it. A key that arrives while the real focus sits on a layer that is
 //!    not the owner is dropped by the root instead of replayed (replaying a key from inside the
 //!    root's own key handler re-enters the root and panics).
-//! 4. **A prompt in another tab does not take the keyboard.** The `SshPrompt` layer exists
-//!    only for the *active* tab; a background tab shows an attention marker instead.
+//! 4. **A prompt in another pane does not take the keyboard.** The `SshPrompt` layer exists
+//!    only for the *active pane of the active tab*; a background tab (any of its panes) shows an
+//!    attention marker instead.
 //! 5. **True modals are modal; an in-tab prompt is not.** The menu, the palette and dialogs
 //!    own the keyboard whatever the user clicks. A prompt inside the active tab (password,
 //!    passphrase, host key) is part of that tab's content, not of the window: when the user
@@ -51,7 +56,7 @@ pub enum Layer {
     QuickConnect,
     /// The bookmark sidebar (keyboard navigation), while the user has the keyboard there.
     Sidebar,
-    /// A password / host-key prompt inside the active tab.
+    /// A password / host-key prompt inside the active pane of the active tab.
     SshPrompt,
     /// The active terminal.
     Terminal,
@@ -64,7 +69,7 @@ pub struct FocusState {
     pub palette_open: bool,
     /// Open modals, bottom to top.
     pub modals: Vec<u64>,
-    /// A prompt in the *active* tab (a prompt in another tab never counts).
+    /// A prompt in the active pane of the *active* tab (a prompt in any other pane never counts).
     pub ssh_prompt_in_active_tab: bool,
     pub quick_connect_open: bool,
     /// The user moved focus into the sidebar (click or shortcut) and has not left it.
