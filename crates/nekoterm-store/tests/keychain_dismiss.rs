@@ -30,9 +30,16 @@ fn a_dismissed_unlock_dialog_is_a_cancel_and_persists_nothing() {
     let key = SecretKey::new("owner", "password");
     let r = kc.set(&key, &"s".into());
     assert!(matches!(r, Err(Error::KeychainCancelled)), "{r:?}");
-    // (A read of an entry that does not exist never needs the unlock.)
+    // A read of an entry that does not exist needs no unlock. One that does exist is behind the
+    // dismissed prompt: store it while the fake is unlocked, lock it again, then read it.
+    assert!(matches!(kc.get(&key), Ok(None)));
+    _fake.unlock_now();
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    kc.set(&key, &"s".into()).unwrap();
+    _fake.relock();
+    std::thread::sleep(std::time::Duration::from_millis(300));
     let r = kc.get(&key);
-    assert!(!matches!(r, Err(Error::KeychainUnavailable(_))), "{r:?}");
+    assert!(matches!(r, Err(Error::KeychainCancelled)), "{r:?}");
 
     // Automatic, nothing resolved: nothing is decided, nothing is written, and it can be asked
     // again.

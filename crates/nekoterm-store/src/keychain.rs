@@ -197,6 +197,8 @@ enum St<T> {
 }
 
 struct Slot<T> {
+    /// Which operation this is (see [`LongState::abandoned`]).
+    id: u64,
     st: Mutex<St<T>>,
     cv: Condvar,
 }
@@ -217,8 +219,21 @@ struct LongState {
     /// The last real operation was cancelled or ran out of time and its helper thread has not
     /// returned yet: the keychain is waiting for the user's unlock dialog. At most one exists:
     /// while it does, every new real operation is refused at once.
-    abandoned: bool,
+    ///
+    /// Holds the id of the given-up operation and when it was given up. The flag is cleared when
+    /// the helper thread returns (only if the id still matches), or by [`Guard::is_abandoned`]
+    /// once [`ABANDON_CEILING`] has passed: a keyring that died with its dialog open never lets
+    /// the thread return, and without a ceiling every call would be refused until restart.
+    abandoned: Option<(u64, Instant)>,
 }
+
+/// The longest a given-up operation counts as still waiting for the desktop's dialog. After it,
+/// calls are attempted again even if the helper thread never returned. Safe because every write
+/// carries a per-key sequence number (`KEYS`): a stale write that lands late is dropped when a
+/// newer write to the same key exists, so it cannot undo what the newer calls did.
+pub const ABANDON_CEILING: Duration = Duration::from_secs(600);
+
+static OP_ID: AtomicU64 = AtomicU64::new(1);
 
 struct BusyGuard(Arc<Mutex<LongState>>);
 
@@ -244,7 +259,7 @@ impl Drop for BusyGuard {
 ///   [`Error::KeychainCancelled`] and does **not** trip the breaker: a slow human is not a broken
 ///   service. While it waits it is listed in [`waiting_for`]. Real operations run one at a time,
 ///   and **at most one given-up operation exists**: while it is still running (the unlock dialog
-///   is open) every new real operation returns [`Error::KeychainCancelled`] at once, without a
+///   is open) every new real operation returns [`Error::KeychainStillWaiting`] at once, without a
 ///   thread and without showing a wait; when it ends, either way, operations work again. The
 ///   `keyring` crate serialises its D-Bus calls behind one process-wide lock (taken per call, not
 ///   per operation), and a call blocked on an unlock dialog holds it, so anything started meanwhile
@@ -257,6 +272,8 @@ pub struct Guard {
     epoch: Arc<AtomicU64>,
     long: Arc<Mutex<LongState>>,
     alive_at: Mutex<Option<Instant>>,
+    /// See [`ABANDON_CEILING`]; shorter in tests.
+    ceiling: Duration,
 }
 
 impl Default for Guard {
@@ -272,6 +289,15 @@ impl Guard {
             epoch: Arc::new(AtomicU64::new(0)),
             long: Arc::new(Mutex::new(LongState::default())),
             alive_at: Mutex::new(None),
+            ceiling: ABANDON_CEILING,
+        }
+    }
+
+    /// A guard whose given-up operations stop counting after `ceiling` (tests).
+    pub fn with_abandon_ceiling(ceiling: Duration) -> Guard {
+        Guard {
+            ceiling,
+            ..Guard::new()
         }
     }
 
@@ -302,11 +328,18 @@ impl Guard {
         usize::from(self.is_abandoned())
     }
 
+    /// Is a given-up operation still (believed to be) waiting for the user? False again after the
+    /// ceiling, whether or not its helper thread ever returned.
     pub fn is_abandoned(&self) -> bool {
-        self.long
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .abandoned
+        let mut st = self.long.lock().unwrap_or_else(|e| e.into_inner());
+        match st.abandoned {
+            Some((_, since)) if since.elapsed() >= self.ceiling => {
+                st.abandoned = None;
+                false
+            }
+            Some(_) => true,
+            None => false,
+        }
     }
 
     fn forget_alive(&self) {
@@ -320,10 +353,12 @@ impl Guard {
         is_long: bool,
     ) -> Result<Arc<Slot<T>>> {
         let slot = Arc::new(Slot {
+            id: OP_ID.fetch_add(1, Ordering::SeqCst),
             st: Mutex::new(St::Waiting),
             cv: Condvar::new(),
         });
         let s = slot.clone();
+        let id = slot.id;
         let (tripped, epoch, long) = (self.tripped.clone(), self.epoch.clone(), self.long.clone());
         let spawned = std::thread::Builder::new()
             .name("nekoterm-keychain".into())
@@ -338,12 +373,17 @@ impl Guard {
                         epoch.fetch_add(1, Ordering::SeqCst);
                     }
                     if let Some(l) = late {
-                        l(r);
+                        // A panic in the late handler must not keep the flag set.
+                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| l(r)));
                     }
                     // Only now may a new real operation start: the take-back above (if any) is
                     // done, so it cannot meet a half-finished one.
                     if is_long {
-                        long.lock().unwrap_or_else(|e| e.into_inner()).abandoned = false;
+                        let mut st = long.lock().unwrap_or_else(|e| e.into_inner());
+                        // Not a newer given-up operation's flag, if the ceiling cleared ours.
+                        if st.abandoned.is_some_and(|(i, _)| i == id) {
+                            st.abandoned = None;
+                        }
                     }
                 } else {
                     *g = St::Done(r);
@@ -380,7 +420,7 @@ impl Guard {
                     self.long
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
-                        .abandoned = true;
+                        .abandoned = Some((slot.id, Instant::now()));
                 }
                 return if cancelled {
                     Waited::Cancelled
@@ -441,7 +481,7 @@ impl Guard {
     ) -> Result<T> {
         // An earlier operation is still waiting for the unlock dialog: nothing new is started.
         if self.is_abandoned() {
-            return Err(Error::KeychainCancelled);
+            return Err(Error::KeychainStillWaiting);
         }
         if self.is_tripped() {
             return Err(Error::KeychainNotAnswering);
@@ -468,7 +508,7 @@ impl Guard {
 
     /// `f` under `long`, cancellable, registered as a visible wait; never trips. One real
     /// operation runs at a time (a second caller waits its turn, visibly, and a Cancel ends it
-    /// too); while a given-up one is still running this returns [`Error::KeychainCancelled`] at
+    /// too); while a given-up one is still running this returns [`Error::KeychainStillWaiting`] at
     /// once, with no thread and no wait shown.
     pub fn run_long<T: Send + 'static>(
         &self,
@@ -477,7 +517,7 @@ impl Guard {
         late: Option<Late<T>>,
     ) -> Result<T> {
         if self.is_abandoned() {
-            return Err(Error::KeychainCancelled);
+            return Err(Error::KeychainStillWaiting);
         }
         let cancel_gen = CANCEL_GEN.load(Ordering::SeqCst);
         let _reg = WaitReg::new();
@@ -485,8 +525,17 @@ impl Guard {
         loop {
             {
                 let mut st = self.long.lock().unwrap_or_else(|e| e.into_inner());
-                if st.abandoned {
-                    return Err(Error::KeychainCancelled);
+                if st
+                    .abandoned
+                    .is_some_and(|(_, t)| t.elapsed() < self.ceiling)
+                {
+                    // Queued behind the call that was just cancelled: this one was cancelled with
+                    // it. Otherwise an earlier call is still waiting on the desktop's dialog.
+                    return Err(if CANCEL_GEN.load(Ordering::SeqCst) != cancel_gen {
+                        Error::KeychainCancelled
+                    } else {
+                        Error::KeychainStillWaiting
+                    });
                 }
                 if !st.busy {
                     st.busy = true;
@@ -616,7 +665,7 @@ impl Keychain {
         long: Duration,
     ) -> Result<()> {
         if guard.is_abandoned() {
-            return Err(Error::KeychainCancelled);
+            return Err(Error::KeychainStillWaiting);
         }
         ACTIVATION_PENDING.store(false, Ordering::SeqCst);
         let has_live = live.is_some();
@@ -1069,7 +1118,7 @@ mod tests {
                 },
                 None,
             );
-            assert!(matches!(r, Err(Error::KeychainCancelled)), "{r:?}");
+            assert!(matches!(r, Err(Error::KeychainStillWaiting)), "{r:?}");
             assert!(t.elapsed() < Duration::from_millis(80), "{:?}", t.elapsed());
             assert!(waiting_for().is_none(), "no wait is shown");
         }
@@ -1083,6 +1132,66 @@ mod tests {
         assert!(!g.is_abandoned());
         let r = g.run_long(Duration::from_secs(5), || Ok(4), None);
         assert_eq!(r.unwrap(), 4);
+    }
+
+    #[test]
+    fn a_given_up_call_that_never_returns_stops_blocking_after_the_ceiling() {
+        let _l = WAIT_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let g = Guard::with_abandon_ceiling(Duration::from_millis(300));
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let r: Result<()> = g.run_long(
+            Duration::from_millis(50),
+            move || {
+                // The keyring died with its dialog open: this only ends at the very end.
+                let _ = release_rx.recv_timeout(Duration::from_secs(30));
+                Ok(())
+            },
+            None,
+        );
+        assert!(matches!(r, Err(Error::KeychainCancelled)), "{r:?}");
+        assert!(g.is_abandoned());
+        let r = g.run_long(Duration::from_secs(5), || Ok(1), None);
+        assert!(matches!(r, Err(Error::KeychainStillWaiting)), "{r:?}");
+        std::thread::sleep(Duration::from_millis(350));
+        assert!(!g.is_abandoned(), "cleared by the ceiling");
+        let r = g.run_long(Duration::from_secs(5), || Ok(2), None);
+        assert_eq!(r.unwrap(), 2, "calls are attempted again");
+        // The old helper finally returning must not clear a newer given-up call's flag.
+        let r: Result<()> = g.run_long(
+            Duration::from_millis(50),
+            || {
+                std::thread::sleep(Duration::from_millis(250));
+                Ok(())
+            },
+            None,
+        );
+        assert!(matches!(r, Err(Error::KeychainCancelled)), "{r:?}");
+        assert!(g.is_abandoned());
+        let _ = release_tx.send(());
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(
+            g.is_abandoned(),
+            "the newer flag is not the old one's to clear"
+        );
+        wait_until(|| !g.is_abandoned());
+    }
+
+    #[test]
+    fn a_panic_in_the_late_handler_still_clears_the_flag() {
+        let _l = WAIT_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let g = Guard::new();
+        let r: Result<()> = g.run_long(
+            Duration::from_millis(50),
+            || {
+                std::thread::sleep(Duration::from_millis(200));
+                Ok(())
+            },
+            Some(Box::new(|_| panic!("late handler failed"))),
+        );
+        assert!(matches!(r, Err(Error::KeychainCancelled)), "{r:?}");
+        assert!(g.is_abandoned());
+        wait_until(|| !g.is_abandoned());
+        assert!(!g.is_abandoned());
     }
 
     #[test]

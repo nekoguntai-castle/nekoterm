@@ -119,7 +119,7 @@ fn an_unlock_that_takes_seconds_succeeds_and_never_trips_the_breaker() {
     );
     let t = Instant::now();
     let r = store.secret_store().map(|h| h.kind());
-    assert!(matches!(r, Err(Error::KeychainCancelled)), "{r:?}");
+    assert!(matches!(r, Err(Error::KeychainStillWaiting)), "{r:?}");
     assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
     assert!(keychain::waiting_for().is_none(), "no wait is shown for it");
     assert_eq!(store.settings().unwrap().secret_backend_resolved, None);

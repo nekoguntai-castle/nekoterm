@@ -524,7 +524,9 @@ impl Store {
                     // choice is not made while an unlock is pending, and a cancel or a timeout
                     // fixes nothing for good (the question comes again next time) rather than
                     // quietly moving the user to the vault.
-                    Err(Error::KeychainCancelled) => return Err(Error::KeychainCancelled),
+                    Err(e @ (Error::KeychainCancelled | Error::KeychainStillWaiting)) => {
+                        return Err(e)
+                    }
                     Err(_) => BackendKind::Vault,
                 },
             },

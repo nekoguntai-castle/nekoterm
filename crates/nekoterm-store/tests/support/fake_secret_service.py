@@ -295,7 +295,15 @@ def relock():
     return True
 
 
+def unlock_now():
+    # SIGUSR2: the collection is unlocked without any prompt (a test uses it to store an entry in
+    # `dismiss` mode, then locks it again with SIGUSR1).
+    state["locked"] = False
+    return True
+
+
 GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGUSR1, relock)
+GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGUSR2, unlock_now)
 print("ready", flush=True)
 try:
     GLib.MainLoop().run()
