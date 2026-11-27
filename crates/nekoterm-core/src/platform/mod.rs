@@ -21,6 +21,7 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
+pub mod backdrop;
 #[cfg(unix)]
 mod unix;
 #[cfg(unix)]
