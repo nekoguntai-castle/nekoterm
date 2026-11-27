@@ -19,6 +19,7 @@ use crate::binding_trust;
 use crate::connect::PlanDefaults;
 use crate::connect::SavedSecrets;
 use crate::connect::flow::{self, Prepared};
+use crate::files::board;
 use crate::palette_view::CommandPalette;
 use crate::quick_connect::{QuickConnect, QuickEvent};
 use crate::session::Connected;
@@ -31,7 +32,6 @@ use crate::ui::focus::{
     ActiveContainer, FocusState, Intent, KeyboardGate, Layer, Place, needs_move,
 };
 use crate::ui::palette::{Palette, hsla};
-use crate::files::board;
 use crate::ui::panes::{self, Axis, PaneEntry, PaneId, TabFate, Workspace};
 use crate::ui::split::{clamp_sidebar, splitter_handle};
 use crate::ui::tabs::{TAB_BAR_HEIGHT, TabSpec, after_close, next_tab, tab_strip};
@@ -2186,9 +2186,7 @@ impl Root {
                 danger: true,
                 unattended: false,
                 details: Vec::new(),
-                then: std::rc::Rc::new(move |_window, cx| {
-                    this.update(cx, |r, cx| r.quit_now(cx))
-                }),
+                then: std::rc::Rc::new(move |_window, cx| this.update(cx, |r, cx| r.quit_now(cx))),
             };
             self.open_dialog(DialogKind::Confirm(spec), window, cx);
         } else {
@@ -2716,9 +2714,7 @@ impl Root {
             AppRequest::ThemesChanged => self.reload_settings(Vec::new(), window, cx),
             AppRequest::ThemePreview(id) => self.set_preview(id, window, cx),
             AppRequest::Run(a) => self.run_action(a, window, cx),
-            AppRequest::OpenFiles { bookmark_id } => {
-                self.open_files(Some(bookmark_id), window, cx)
-            }
+            AppRequest::OpenFiles { bookmark_id } => self.open_files(Some(bookmark_id), window, cx),
             AppRequest::VaultUnlocked => {
                 let fs: Vec<_> = self
                     .modals
