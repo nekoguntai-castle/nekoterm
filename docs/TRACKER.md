@@ -95,6 +95,7 @@ Web and mobile are a separate future project.
 - One CI container-job failure was traced to the `ssh_config` cache trusting file timestamps (fixed); the cause was inferred, because Forgejo offers no API for job logs.
 - A keychain entry written under the old shared key (before the per-profile key) is not migrated: such a saved password is refused and must be entered once more.
 - Single instance per profile on Windows: not covered, a second Windows user on the same profile, a reused stale port, a first instance stuck in start-up.
+- Windows: `nekoterm-store` test `secrets_no_leak::backend_choice_setting_and_automatic_fallback` fails on Windows on `main` (line 199: the automatic backend is not the keychain although `Keychain::probe()` succeeds, or the reverse). Left alone while `fix/keychain-probe-timeout` is open on that code.
 
 ## Never verified anywhere
 
