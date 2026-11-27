@@ -818,13 +818,15 @@ async fn a_signature_in_ordinary_output_is_shown_when_declined() {
     let fx = ifx!();
     for via in BOTH {
         let mut t = Term::open(fx, via, opts()).await;
-        t.run("printf 'before\\n**\\030B00000000000000\\r\\212\\021middle ::TRZSZ:TRANSFER:R:1.1.5:1\\r\\nafter\\n' > sig.txt").await;
+        t.run("printf 'before\\n**\\030B00000000000000\\r\\212\\021middle ::TRZSZ:TRANS''FER:R:1.1.5:1\\r\\nafter\\n' > sig.txt").await;
         t.events.clear();
         let from = t.text.len();
         t.send("cat sig.txt; echo __CATD\"ONE\"\r").await;
         t.wait_offer(15).await;
         t.ib.control.decline(t.id, false);
-        // The second signature may be offered as well.
+        // (The command line is typed with the trzsz signature split by an empty string: the
+        // terminal echoes what is typed, and an echoed signature would be offered too.) After a
+        // decline the rest of the output is not offered again, so the first decline is the only one.
         loop {
             if t.pump_until(5, |t| {
                 t.text[from..].windows(10).any(|w| w == b"__CATDONE\r")
@@ -834,9 +836,11 @@ async fn a_signature_in_ordinary_output_is_shown_when_declined() {
             {
                 break;
             }
-            if t.events.iter().filter(|e| is_offer(e)).count() >= 2 {
-                t.ib.control.decline(t.id, false);
-            }
+            assert_eq!(
+                t.events.iter().filter(|e| is_offer(e)).count(),
+                1,
+                "no second offer after a decline"
+            );
             if t.text.len() > from + 100_000 {
                 break;
             }

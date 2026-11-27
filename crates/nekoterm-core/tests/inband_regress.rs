@@ -540,6 +540,7 @@ async fn a_failed_write_of_one_transfer_does_not_block_the_next() {
 
 // ----- item 5: a remote that floods and never reads -------------------------------------------------
 
+#[cfg(target_os = "linux")]
 fn rss_bytes() -> u64 {
     let s = std::fs::read_to_string("/proc/self/statm").unwrap_or_default();
     s.split_whitespace()
