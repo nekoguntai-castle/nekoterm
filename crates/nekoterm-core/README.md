@@ -247,9 +247,95 @@ Legacy mode (`legacy_algorithms = true`) offers all of the above, then adds:
 `ssh::algorithms::names(legacy)` returns exactly these lists (a unit test pins "modern has no SHA-1/CBC/ssh-rsa/ssh-dss, legacy is a
 superset"). Anything russh 0.65.4 does not implement (blowfish, arcfour, `sntrup761x25519`, pre-auth `zlib`, ...) is not offered in either mode.
 
+### X11 forwarding
+
+Engine only (`src/ssh/x11/`); there is no screen for it yet. Set `ConnectOptions::forward_x11` (ssh_config `ForwardX11`) and every
+shell or command session of the connection sends `x11-req` before its shell, as `ssh -X` does.
+
+```rust
+let mut o = ConnectOptions::new("host", 22, "me");
+o.forward_x11 = true;                  // ForwardX11 yes
+o.forward_x11_trusted = false;         // ForwardX11Trusted: false is `ssh -X` (restricted), true is `ssh -Y`
+o.forward_x11_timeout_secs = None;     // ForwardX11Timeout: None = OpenSSH default, Some(0) = never
+o.x11_display = None;                  // None = $DISPLAY (Windows: localhost:0 when unset)
+o.x11_xauthority = None;               // None = $XAUTHORITY, else ~/.Xauthority
+let conn = SshConnection::connect(&o, prompter).await?;
+let mut events = conn.x11_events().unwrap();   // tokio broadcast::Receiver<X11Event>, subscribe before the first shell
+let (shell, rx) = conn.open_shell(&conn.shell_defaults()).await?;   // sends the request
+conn.x11_status();                     // Option<X11Status>: poll instead of (or besides) the events
+```
+
+* **What a UI can show.** `X11Event`: `Requested`, `Active`, `RefusedByServer` (the session goes on without forwarding),
+  `Unavailable(why)` (no display, bad display name), `Windows { open }` ("N windows open": X connections, about one per application),
+  `ChannelRefused(X11Refusal)` (`NotRequested`, `TooManyChannels`, `Expired`, `WrongCookie`, `WrongProtocol`, `MalformedSetup`,
+  `SetupTimeout`, `NoLocalServer` ("refused: no local X server"), `AuthFile`, `LocalServerDenied`), `Ended`. `X11Status` carries the state
+  (`NotRequested | Requested | Active | RefusedByServer | Unavailable | Ended | Stopped`), open and total windows, the number of refused
+  channels, the last refusal and bytes each way. `X11Refusal` implements `Display` for the text; `LocalServerDenied` carries the local
+  server's own wording as `Untrusted`. The events channel is bounded (64): a subscriber that falls behind loses the oldest, `x11_status()` is the truth.
+* **Parsed from ssh_config:** `ForwardX11`, `ForwardX11Trusted`, `ForwardX11Timeout` (`90`, `20m`, `1h30m`; a value that does not parse is
+  a warning), `XAuthLocation` (recorded and unused: no `xauth` program is ever started). CLI meaning to document in a UI: `-X` is
+  `ForwardX11 yes` with `ForwardX11Trusted no`, `-Y` is both `yes`. `ForwardX11Trusted` defaults to `no` here as in OpenSSH.
+* **Local X server.** From the display name: `:N` / `unix:N` is the platform's local transport (Unix: the Linux abstract socket, then
+  `/tmp/.X11-unix/XN`; Windows: TCP `localhost:6000+N`), `host:N` and `[v6]:N` is TCP to `host:6000+N`, `/path/name:N` (macOS launchd
+  style) is that Unix socket. The platform choice lives in one seam, `platform::connect_local_x11`.
+* **Authentication spoofing.** The server is given only a random 128-bit *fake* cookie (`MIT-MAGIC-COOKIE-1`). On every X11 channel the
+  first bytes must be an X connection setup that parses (either byte order, padding, name and data at most 256 bytes each, finished
+  within 10 s) and carries exactly the fake cookie (constant-time comparison). Only then is the local X server contacted, with the real
+  cookie put in the setup's place; bytes the client pipelined behind its setup follow unchanged. Anything else closes the channel and is
+  reported; the X server never sees it. The real cookie comes from the Xauthority file read at that moment (format parsed in
+  `x11/xauth.rs`: `Local`, `LocalHost`, `Wild`, `Internet`, `Internet6` families, display number, first match wins as in libXau),
+  never cached, held in zeroed memory, absent from every `Debug`, error and log. No matching entry: the setup goes out without
+  authorization, and a server that requires one answers "failed", which is reported as `LocalServerDenied { had_cookie: false }`.
+  A damaged or unreadable authority file is `AuthFile` and the channel is refused.
+* **Restricted mode (`-X`, `ForwardX11Trusted no`, the default) is implemented**, without `xauth` or an X library: at the first session
+  the engine speaks the X SECURITY extension itself (`QueryExtension`, then `SecurityGenerateAuthorization`, untrusted, with the timeout)
+  and uses the cookie it gets. If the local server has no SECURITY extension, or refuses, `open_shell` fails with an error that says
+  so and names `ForwardX11Trusted yes`; it never falls back to trusted behaviour. The server revokes a generated cookie when the
+  connection that made it closes (measured), so that one connection is held open until the SSH connection ends.
+* **Limits.** 64 X11 channels open at once (`MAX_X11_CHANNELS`; the 65th is refused), each bounded by the 4 MiB channel window, setup within
+  10 s (`X11_SETUP_TIMEOUT`), `ForwardX11Timeout` (untrusted default 20 minutes, trusted default none): later channels are refused
+  with `Expired` and the generated cookie expires with it. A channel arriving when no live session requested forwarding is rejected (`NotRequested`).
+* **Flow control** is the other forwards' discipline: window goes back to the server only after the bytes were written to the local X
+  server, and the local server is read only while the server's window has room. A remote client that never reads, or a local server that
+  never reads, stalls only that channel.
+
+**Security model.** With `-Y` (trusted) a program on the remote host that can read the user's `~/.Xauthority` entry (or the fake cookie in
+the remote session) has the full power of the local user's X session: it can read the screen and every window, log keystrokes (including
+passwords typed into other windows), inject keystrokes and mouse input (so run commands in a local terminal), and set the clipboard. Use it
+only for hosts as trusted as the local machine. With `-X` (restricted) the X server enforces, per the SECURITY extension, that these
+clients cannot do the dangerous part of that: they cannot read or change other clients' windows or properties, capture the keyboard or
+screen, or use XTEST/RECORD (tested: `XTEST` is hidden from them). They can still draw windows (a fake password prompt is possible),
+exhaust server resources and see their own windows. SECURITY is old and OpenSSH's own manual says `-X` is not a guarantee. What the remote
+host can *never* do in either mode: obtain the real cookie (it is never sent), keep access after the SSH session ends (the fake cookie
+is useless without the SSH channel, and a restricted cookie dies with the connection), or open channels without having been asked
+(rejected before they exist) or without the fake cookie (closed before the X server is touched). Text from the server (the originator
+address of an X11 channel) is not used or shown.
+
+**Per OS.** Linux: Xorg, or Xwayland on a Wayland desktop (Xwayland may not provide the SECURITY extension; where it does not, `-X` is refused with the error above and
+`-Y` must be chosen on purpose; `$DISPLAY` is set by the session). macOS: needs XQuartz (`$DISPLAY` is a launchd socket path, handled as
+a Unix socket). Windows: needs an X server application (VcXsrv, X410, ...) that listens on TCP
+`localhost:6000+N` with access allowed for the local user; `$DISPLAY` is normally unset, so `localhost:0` is assumed; these servers use no
+Xauthority file by default (the setup is then sent without authorization), and it is not known which implement SECURITY, so `-X` may need `-Y` there.
+The remote host needs `X11Forwarding yes` in `sshd_config` and `xauth` installed.
+
+**Measured** (Linux x86_64, release build, loopback to a docker sshd on the same machine, Xvfb with software rendering; indicative):
+a 32-byte round trip through the forward has a median of 124-136 us (p99 207-275 us) against 77-83 us for a plain `direct-tcpip` echo
+channel to the same host, i.e. about 45-55 us added by the sshd proxy channel and this relay; bulk bytes toward the X server run at
+280-289 MB/s (256 MiB in 0.93-0.96 s, RSS +5-7 MB). A client flooding a server that reads nothing is stopped after about 14 MiB (RSS +6 MB)
+and a local server flooding a client that reads nothing after about 12 MiB (RSS flat); everything accepted arrives once the reader resumes.
+32 concurrent `xdpyinfo` clients all succeed. Not measured: server-to-client bulk rate, a real remote WAN link (latency there is
+dominated by the network, not this relay), many windows of a real toolkit application, GPU-accelerated or shared-memory (MIT-SHM, DRI) paths
+(those cannot be forwarded, as with OpenSSH).
+
+**Unverified.** Run on Linux only. Nothing here has run on macOS (XQuartz socket form and cookie matching are written from the format, not
+tested; whether XQuartz provides SECURITY is not known), or on Windows at run time (it cross-compiles; the TCP path to a Windows X server, `COMPUTERNAME` for `Local` entries and
+VcXsrv/X410 behaviour are untested). Restricted mode was checked against Xvfb (xorg-server) only; Xwayland, XQuartz, VcXsrv and X410 may
+differ. OpenSSH's `sshd` was the only remote server tried. `single-connection` is not used. X authorization protocols other than
+`MIT-MAGIC-COOKIE-1` (XDM-AUTHORIZATION-1, MIT-KERBEROS) are not supported. No UI shows any of this yet.
+
 ### Not implemented (this milestone)
 
-SFTP, X11 forwarding, agent forwarding, zmodem, bookmarks and saved passwords. The seams are there: `SshConnection::open_session_channel_owned()`
+SFTP, agent forwarding, zmodem, bookmarks and saved passwords. The seams are there: `SshConnection::open_session_channel_owned()`
 returns a `SessionChannel` for `request_subsystem("sftp")` (then `into_stream()`), `open_direct_tcpip`, and `ConnectOptions` is serde.
 
 ### Tests
@@ -257,7 +343,7 @@ returns a `SessionChannel` for `request_subsystem("sftp")` (then `into_stream()`
 `cargo test --release -p nekoterm-core --features ssh` (the GUI crate enables the feature, so `cargo test --workspace` runs it too).
 The docker-based integration tests (`tests/ssh_auth.rs`, `ssh_session.rs`, `ssh_network.rs`, `ssh_isolation.rs`, `ssh_leaks.rs`) need docker (or
 podman: `NEKOTERM_FIXTURE_RUNTIME=podman`). **A missing fixture is a test failure**, so a runner without docker cannot pass vacuously; set
-`NEKOTERM_SSH_TESTS=skip` to skip those tests on purpose (they then print SKIPPED and pass). `tests/ssh_security.rs` needs no docker: it runs a
+`NEKOTERM_SSH_TESTS=skip` to skip those tests on purpose (they then print SKIPPED and pass). `tests/ssh_x11.rs` forwards real `xdpyinfo` clients from the fixture to an Xvfb the test starts (install `xvfb`), and attacks the X11 side with the hostile server and a fake X server (most of those need neither docker nor Xvfb; the one that runs a real X server skips with the rest); `tests/ssh_security.rs` needs no docker: it runs a
 small hostile server built on russh's server side (impersonating keyboard-interactive prompts, banner floods, X11/agent/session channel
 opens, forwarded-tcpip routing and caps, forwards after connection loss, SOCKS limits). `tests/fixture/fixture.sh start|stop|env` builds an alpine OpenSSH image, generates
 throwaway keys under `target/ssh-fixture/` (never touching `~/.ssh`), and runs:
