@@ -69,7 +69,7 @@ TrustedUserCAKeys /etc/fixture-ssh/ca.pub
 AuthorizedKeysFile /home/tester/.ssh/authorized_keys
 '
   # 2201: modern defaults, everything on.
-  printf '%sPort 2201\nPidFile /run/sshd-2201.pid\nPasswordAuthentication yes\nKbdInteractiveAuthentication yes\nPubkeyAuthentication yes\nMaxAuthTries 6\n' "$common" > bastion/sshd_2201.conf
+  printf '%sPort 2201\nX11Forwarding yes\nPidFile /run/sshd-2201.pid\nPasswordAuthentication yes\nKbdInteractiveAuthentication yes\nPubkeyAuthentication yes\nMaxAuthTries 6\n' "$common" > bastion/sshd_2201.conf
   # 2202: legacy algorithms only.
   printf '%sPort 2202\nPidFile /run/sshd-2202.pid\nPasswordAuthentication yes\nKbdInteractiveAuthentication no\nKexAlgorithms diffie-hellman-group14-sha1\nCiphers aes128-cbc\nMACs hmac-sha1\nHostKeyAlgorithms ssh-rsa\nPubkeyAcceptedAlgorithms ssh-rsa\n' "$common" > bastion/sshd_2202.conf
   # 2203: publickey then keyboard-interactive (partial success).

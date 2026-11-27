@@ -23,8 +23,9 @@ case "${1:-build}" in
   build) pkgs=("${build[@]}") ;;
   selftest) pkgs=("${build[@]}" "${runtime[@]}") ;;
   # socat forwards fixture ports to the job's 127.0.0.1; ssh-keygen is used by
-  # the SSH fixture; nc is the ProxyCommand the tests use; nekoterm-core alone needs no X11/Wayland dev packages.
-  docker) pkgs=(build-essential pkg-config libssl-dev socat openssh-client netcat-openbsd) ;;
+  # the SSH fixture; nc is the ProxyCommand the tests use; xvfb is the local X server of the X11 forwarding tests;
+  # nekoterm-core alone needs no X11/Wayland dev packages.
+  docker) pkgs=(build-essential pkg-config libssl-dev socat openssh-client netcat-openbsd xvfb) ;;
   cross) pkgs=("${cross[@]}") ;;
   *) echo "usage: $0 build|selftest|docker|cross" >&2; exit 2 ;;
 esac

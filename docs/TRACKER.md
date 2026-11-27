@@ -23,6 +23,7 @@ Last full update: 2026-11-26, by the Linux coordinating session.
 | App shell | sidebar, connection editor, quick connect, settings, themes with preview, key bindings, saved passwords (lock, auto-lock, reveal), import and export; `ssh_config` per-host blocks for bookmarks; Quit (Ctrl+Shift+Q); one instance per profile; each saved secret carries a keyed digest of its destination and value |
 | Telnet, serial, session logging | engines only (`nekoterm-core`: `telnet/`, `serial/`, `log/`), behind one session interface (`stream/`); no screens yet |
 | Windows groundwork | compiles for `aarch64-pc-windows-msvc` and `x86_64-pc-windows-msvc`; on-device verification in progress by the Windows session |
+| X11 forwarding engine | engine only (`nekoterm-core`, `ssh/x11/`): the remote side gets a fake cookie, each connection must present it before the local X server is contacted; untrusted mode by default, never falls back to trusted; a shell never fails because of X11. Forced off in the app (whatever `ssh_config` says) until there is a screen for it |
 | CI | format check (rustfmt defaults, a gate), lint, tests, selftest, container tests for SSH and telnet; `cross-windows` job (Windows ARM64 and x64 compile and clippy from Linux) runs on every pull request and push; its Microsoft SDK sysroot is verified against a recorded checksum |
 
 Rules the code enforces, each written at the top of the file named:
@@ -61,7 +62,7 @@ The owner set this order on 2026-11-26. Take items top to bottom; items in one g
    - Deep links (`ssh://`, `telnet://`) and command-line launch
    - Translations
    - Auto-update (needs an owner decision: where releases are published)
-3. **X11 forwarding**
+3. **X11 forwarding UI** (the engine is merged and off in the app): per-tab indicator with trusted/restricted, where the setting came from, a confirmation before the first trusted use per host, window count, rate-limited refusals; then stop forcing it off
 4. **macOS**
 5. **Remote desktop**: RDP, VNC, SPICE (owner: last but one; decide after using the rest)
 6. **AI assistant, MCP server, widgets** (owner: very last; needs decisions on provider and key handling)
@@ -88,7 +89,6 @@ Web and mobile are a separate future project.
 - Windows: `session::tests::local_end_states_keep_their_reason` in `crates/nekoterm` fails on Windows (`Signaled("15")` vs `Signaled("TERM")`, no signal names there); passes on Linux. Crate is the Linux session's.
 - Windows: core and app keep two NTSTATUS name tables with different wording (`nekoterm-core` `stream/session.rs`, `crates/nekoterm/src/session.rs`); one shared table in core.
 - Session log rotation, UI part (`crates/nekoterm`): `nekoterm-core` now keeps logging when a rotation fails (a program holds a log file open on Windows) and puts the error in `LogStats::error` (cleared when a later rotation succeeds). Show that error to the user; nothing reads it yet.
-- Selftest timing (`crates/nekoterm/src/selftest.rs`): keystroke latency is measured by polling with gpui's 1 ms timer, which on Windows fires far less often, so Windows reports about 15 ms too much per step (real keystroke to paint start 19 ms, reported 34 ms). Record timestamps where the events happen (write, last parse, paint) instead. Details in `docs/windows-arm64.md` ("Keystroke latency and first frame").
 - First frame (`crates/nekoterm`): starting the PTY spawn and shell discovery on a thread before `Application::run`, like the store prefetch, would save about 80 ms on Windows (first frame 444-455 ms after `main`, of which gpui/D3D11 init is about 310 ms).
 - Windows: programs with their own hidden console (`start /min cmd`, `Start-Process -WindowStyle Hidden`, `ssh -f`) survive a closed tab by design and are invisible to the user afterwards. The session does not track or observe "console children gone", so a stuck console host teardown would go unnoticed (`docs/windows-arm64.md`, "Closing a tab").
 - The `cross-windows` CI job is enabled and pinned (owner decision): cargo-xwin 0.24.1, sysroot content checked against `scripts/ci/xwin-sysroot.sha256`. This pins by detection, not by selecting a version: when the CI cache is evicted or its key changes, the job downloads upstream's newest sysroot, and if upstream has moved, every PR's cross-windows job fails until someone accepts the new value. Expect that occasionally; the fix is a one-line change of the recorded value after reviewing it (see the file header).
