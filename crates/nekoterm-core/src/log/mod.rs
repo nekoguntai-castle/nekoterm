@@ -26,28 +26,34 @@
 //! * **Timestamps** are taken when the chunk is queued (arrival), not when the writer thread
 //!   gets to it, so a slow disk does not smear them. A line continued in a new file after
 //!   rotation starts with the timestamp of the line again.
-//! * **Rotation.** When the file would exceed [`LogConfig::max_bytes`] it becomes `name.1`
-//!   (older ones shift up, `keep` files at most) and a new file starts.
+//! * **Rotation.** When the file would exceed [`LogConfig::max_bytes`] it becomes `name.log.1`
+//!   (older ones shift up, `keep` files at most) and a new file starts. The shift is
+//!   all-or-nothing: if a step fails, the earlier ones are undone, so there is never a gap in
+//!   the numbering. A rename that fails because another program holds a file open (Windows
+//!   sharing errors) is retried for a fraction of a second. If rotation still fails, logging
+//!   goes on in the current file, which then grows past the limit; the error is in
+//!   [`LogStats::error`] and rotation is tried again after another 64 KiB or one second,
+//!   whichever comes first. Writes between attempts are not slowed.
 //! * **Files** (Unix): opened with mode 0600, never through a symbolic link (`O_NOFOLLOW`), never
 //!   blocking on a FIFO. After opening, the file must be a regular file owned by the current user
 //!   with a single hard link, otherwise the open fails; its mode is set to 0600 (an old 0644 log
 //!   becomes private). Rotation only touches `name.N` files that pass the same checks and
-//!   refuses (the logger stops with an error) when one does not, so a planted link cannot make
-//!   the logger delete or overwrite somebody else's file. On Windows only the "regular file"
-//!   check exists: the file inherits the directory's ACL, there is no no-follow open and no
-//!   link count check, and rotation fails (and stops the logger) while another process holds a
-//!   rotated file open.
+//!   refuses (that rotation fails with an error, see above) when one does not, so a planted link
+//!   cannot make the logger delete or overwrite somebody else's file. On Windows only the
+//!   "regular file" check exists: the file inherits the directory's ACL, there is no no-follow
+//!   open and no link count check.
 //! * **Dropping** a [`SessionLog`] never waits for the disk: the writer thread is detached and
 //!   finishes on its own. [`SessionLog::finish`] waits (for a hung disk that can be a long time);
 //!   [`SessionLog::finish_timeout`] gives up after a limit.
 //! * **Errors** (disk full, path gone) stop the logging and are reported in the stats; they
-//!   never reach the session.
+//!   never reach the session. A failed rotation does not stop the logging (see above).
 //! * **Echo of a typed password.** If the *server* echoes what you type (a telnet server that
 //!   did not turn echo off, a device with remote echo), the echo is session output and is
 //!   logged like any other output. Local echo ([`crate::stream::SessionEvent::Echo`]) is not
 //!   output: [`SessionLog::event`] ignores it, and typed input is logged only when
 //!   [`LogConfig::log_input`] was set.
 
+mod rotate;
 pub mod strip;
 
 use crate::stream::SessionEvent;
@@ -74,7 +80,7 @@ pub struct LogConfig {
     pub timestamps: bool,
     /// Rotate when the file would grow beyond this many bytes. 0 = never.
     pub max_bytes: u64,
-    /// Rotated files to keep (`name.1` .. `name.N`).
+    /// Rotated files to keep (`name.log.1` .. `name.log.N`).
     pub keep: usize,
     /// Bytes that may wait for the writer thread before chunks are dropped.
     pub queue_bytes: usize,
@@ -135,7 +141,8 @@ pub struct LogStats {
     pub rotations: u64,
     /// Escape sequences abandoned for being too long (text mode).
     pub overlong_sequences: u64,
-    /// The I/O error that stopped logging, if any.
+    /// The I/O error that stopped logging, or the last failed rotation (logging goes on in the
+    /// current file, past the size limit; cleared when a later rotation succeeds).
     pub error: Option<String>,
 }
 
@@ -216,6 +223,7 @@ impl SessionLog {
             utf8: Utf8Clean::new(),
             utf8_out: Utf8Clean::new(),
             stamp: SystemTime::now(),
+            rotation_failed: None,
         };
         let i2 = inner.clone();
         // Detached on purpose: the handle is dropped, the thread ends by itself after it has
@@ -463,6 +471,9 @@ struct Line {
 /// Longest line held before it is written without a newline.
 const MAX_LINE: usize = 64 * 1024;
 const IDLE_FLUSH: Duration = Duration::from_secs(1);
+/// After a failed rotation: try again once this much more was written, or this much time passed.
+const RETRY_BYTES: u64 = 64 * 1024;
+const RETRY_AFTER: Duration = Duration::from_secs(1);
 
 struct Writer {
     cfg: LogConfig,
@@ -474,6 +485,9 @@ struct Writer {
     utf8_out: Utf8Clean,
     /// Arrival time of the item being processed.
     stamp: SystemTime,
+    /// The last rotation failed: file size and time then. Rotation is not tried again until the
+    /// file has grown by [`RETRY_BYTES`] or [`RETRY_AFTER`] has passed.
+    rotation_failed: Option<(u64, Instant)>,
 }
 
 impl Writer {
@@ -714,12 +728,27 @@ impl Writer {
         if self.cfg.max_bytes > 0
             && self.size > 0
             && self.size + data.len() as u64 > self.cfg.max_bytes
+            && self.rotation_due()
         {
-            if let Err(e) = self.rotate(inner) {
-                self.fail(e, inner);
-                return;
+            let mut rotated = false;
+            match self.rotate(inner) {
+                Ok(()) => {
+                    rotated = true;
+                    self.rotation_failed = None;
+                    *lock(&inner.error) = None;
+                }
+                Err(e) => {
+                    if self.file.is_none() {
+                        // The current file could not be reopened: nothing to append to.
+                        self.fail(e, inner);
+                        return;
+                    }
+                    // Keep appending to the current file; try again later.
+                    *lock(&inner.error) = Some(e.to_string());
+                    self.rotation_failed = Some((self.size, Instant::now()));
+                }
             }
-            if let Some(p) = after_rotation {
+            if rotated && let Some(p) = after_rotation {
                 let mut v = p.to_vec();
                 v.extend_from_slice(data);
                 joined = v;
@@ -739,15 +768,19 @@ impl Writer {
         }
     }
 
+    fn rotation_due(&self) -> bool {
+        match self.rotation_failed {
+            None => true,
+            Some((size, at)) => self.size >= size + RETRY_BYTES || at.elapsed() >= RETRY_AFTER,
+        }
+    }
+
+    /// On `Err` the current file is open again and unchanged (`self.file` is `None` only when it
+    /// could not be reopened).
     fn rotate(&mut self, inner: &Inner) -> io::Result<()> {
         if let Some(f) = self.file.as_mut() {
             f.flush()?;
         }
-        let name = |n: usize| -> PathBuf {
-            let mut s = self.cfg.path.clone().into_os_string();
-            s.push(format!(".{n}"));
-            PathBuf::from(s)
-        };
         // Check everything before touching anything.
         if let Some(f) = self.file.as_ref()
             && !path_is_file(&self.cfg.path, f)
@@ -758,19 +791,13 @@ impl Writer {
             ));
         }
         for n in 1..=self.cfg.keep {
-            rotation_target_ok(&name(n))?;
+            rotation_target_ok(&rotate::numbered(&self.cfg.path, n))?;
         }
         self.file = None;
-        if self.cfg.keep == 0 {
-            std::fs::remove_file(&self.cfg.path)?;
-        } else {
-            let _ = std::fs::remove_file(name(self.cfg.keep));
-            for n in (1..self.cfg.keep).rev() {
-                if name(n).exists() {
-                    std::fs::rename(name(n), name(n + 1))?;
-                }
-            }
-            std::fs::rename(&self.cfg.path, name(1))?;
+        if let Err(e) = rotate::shift(&self.cfg.path, self.cfg.keep, &mut rotate::RealOps) {
+            // Nothing was changed: carry on with the file we had.
+            self.file = open_private(&self.cfg.path, false).ok();
+            return Err(e);
         }
         self.file = Some(open_private(&self.cfg.path, true)?);
         self.size = 0;
