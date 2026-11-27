@@ -223,8 +223,15 @@ mod tests {
         assert!(match_score("NEW", "new local tab").is_some());
         let v = filter_actions("sidebar");
         assert!(v.contains(&Action::ToggleSidebar));
+        // A scattered match elsewhere ("Focus pane ..." holds f, o, n, t in order) is found too,
+        // but the three font-size actions, whose word starts with the query, come first.
         let v = filter_actions("font");
-        assert_eq!(v.len(), 3, "increase, decrease, reset");
+        assert!(
+            v.iter()
+                .take(3)
+                .all(|a| matches!(a, Action::ChangeFontSize { .. })),
+            "increase, decrease, reset first: {v:?}"
+        );
         // A prefix beats a scattered match.
         assert!(
             match_score("new", "New bookmark").unwrap()

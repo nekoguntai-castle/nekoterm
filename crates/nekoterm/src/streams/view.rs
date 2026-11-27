@@ -49,7 +49,7 @@ pub fn next_baud(now: u32, step: i32) -> Option<u32> {
 
 pub enum StreamEvent {
     TitleChanged,
-    /// A clean end: close the tab.
+    /// A clean end: close the pane (and its tab when it was the last).
     Close,
     /// The connection came up (last-used and history).
     Established,
@@ -104,6 +104,9 @@ pub fn middle_ellipsis(text: &str, max: usize) -> String {
 const HISTORY_CAP: usize = 200;
 
 pub struct StreamView {
+    /// The size of the pane this view sits in (set by the root whenever the layout changes). A
+    /// session that starts or restarts begins with it, never with another pane's size.
+    pane_size: Option<gpui::Size<gpui::Pixels>>,
     plan: StreamPlan,
     settings: TermSettings,
     theme: Arc<Theme>,
@@ -147,10 +150,12 @@ impl StreamView {
         plan: StreamPlan,
         settings: TermSettings,
         theme: Arc<Theme>,
+        pane_size: Option<gpui::Size<gpui::Pixels>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> StreamView {
         let mut v = StreamView {
+            pane_size,
             notices: plan
                 .notices
                 .iter()
@@ -242,10 +247,15 @@ impl StreamView {
         }
     }
 
-    fn content_size(window: &Window, cx: &App) -> gpui::Size<gpui::Pixels> {
-        let full = cx
-            .try_global::<crate::app::ContentArea>()
-            .map(|c| c.0)
+    /// The pane's size changed (layout change); a later (re)start begins with it.
+    pub fn set_pane_size(&mut self, size: gpui::Size<gpui::Pixels>) {
+        self.pane_size = Some(size);
+    }
+
+    fn content_size(&self, window: &Window, cx: &App) -> gpui::Size<gpui::Pixels> {
+        let full = self
+            .pane_size
+            .or_else(|| cx.try_global::<crate::app::ContentArea>().map(|c| c.0))
             .unwrap_or_else(|| {
                 let vp = window.viewport_size();
                 gpui::size(
@@ -358,7 +368,7 @@ impl StreamView {
         self.restart_guard.new_attempt();
         self.resends_password = self.plan.telnet.as_ref().is_some_and(|t| t.login.is_some())
             && self.plan.password.is_some();
-        let content = Self::content_size(window, cx);
+        let content = self.content_size(window, cx);
         let (cols, rows) = estimate_grid_for(
             window,
             &self.settings.font,
@@ -616,10 +626,10 @@ impl StreamView {
             .filter(|d| !d.is_zero());
         let action = |verb: &str| match wait {
             Some(d) => format!(
-                "Enter will {verb} in {} s, Ctrl+Shift+W closes the tab.",
+                "Enter will {verb} in {} s, Ctrl+Shift+X closes this pane.",
                 d.as_secs() + 1
             ),
-            None => format!("Press Enter to {verb}, Ctrl+Shift+W to close the tab."),
+            None => format!("Press Enter to {verb}, Ctrl+Shift+X to close this pane."),
         };
         let (mut msg, color) = if self.status.connected {
             (
