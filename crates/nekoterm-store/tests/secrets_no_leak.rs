@@ -191,6 +191,11 @@ fn backend_choice_setting_and_automatic_fallback() {
     assert_eq!(st.kind(), BackendKind::Vault);
     assert_eq!(st.state().unwrap(), BackendState::NotInitialised);
 
+    // The rest talks to the real OS keychain: only on request (see CLAUDE.md).
+    if !nekoterm_store::keychain::real_keychain_tests_enabled() {
+        eprintln!("SKIPPED real keychain part: set NEKOTERM_REAL_KEYCHAIN_TESTS=1 to run it");
+        return;
+    }
     // Automatic: keychain exactly when a real probe works, otherwise the vault.
     s.update_settings(|c| c.secret_backend = SecretBackendChoice::Auto)
         .unwrap();

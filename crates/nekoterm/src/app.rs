@@ -27,6 +27,12 @@ impl Global for Services {}
 
 impl Services {
     pub fn new(store: Store) -> Services {
+        // Unit tests never reach the OS keychain: the default `Auto` choice would probe it (and
+        // can prompt, unlock or hang). A test about the keychain sets its own choice.
+        #[cfg(test)]
+        let _ = store.update_settings(|s| {
+            s.secret_backend = nekoterm_store::settings::SecretBackendChoice::Vault
+        });
         Services {
             store,
             secret: Arc::new(Mutex::new(None)),
