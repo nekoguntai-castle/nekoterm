@@ -398,7 +398,12 @@ pub(crate) fn pin_vault_if_unresolved(conn: &rusqlite::Connection) -> Result<()>
         .unwrap_or_default();
     let resolved: Option<BackendKind> =
         read("secret_backend_resolved")?.and_then(|v| serde_json::from_value(v).ok());
-    if choice == SecretBackendChoice::Auto && resolved.is_none() {
+    // Not while the last probe found a keyring that the bus can start on demand but that did not
+    // start in time: that is "no keychain for now", and the next start asks again.
+    if choice == SecretBackendChoice::Auto
+        && resolved.is_none()
+        && !crate::keychain::activation_pending()
+    {
         conn.execute(
             "INSERT INTO settings(key, value, updated_at) VALUES ('secret_backend_resolved', ?1, ?2)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
@@ -484,9 +489,10 @@ impl Store {
                     // secrets while the old ones sit in the vault.
                     // The same for a keychain that is not running (nothing owns its name on the
                     // bus; the probe never starts one): it may be started later.
+                    // And for a keyring the bus can start on demand that did not start in time.
                     Err(Error::KeychainNotAnswering | Error::KeychainNotRunning) => {
-                        transient_vault =
-                            matches!(self.vault().state(), Ok(BackendState::NotInitialised));
+                        transient_vault = crate::keychain::activation_pending()
+                            || matches!(self.vault().state(), Ok(BackendState::NotInitialised));
                         BackendKind::Vault
                     }
                     // The service is alive but the user has not (or not yet) unlocked it: the

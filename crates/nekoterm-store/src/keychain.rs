@@ -27,6 +27,27 @@ pub const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 /// the call blocks until the user is done with it. Expiry does **not** trip the breaker.
 pub const UNLOCK_TIMEOUT: Duration = Duration::from_secs(120);
 
+/// How long the probe gives a keyring that the bus can start on demand (D-Bus activation) to
+/// start and answer. Not a breaker deadline: running out of it trips nothing.
+pub const ACTIVATION_TIMEOUT: Duration = Duration::from_secs(10);
+
+static ACTIVATION_MS: AtomicU64 = AtomicU64::new(10_000);
+/// The last probe found the keyring activatable but it did not start in time.
+static ACTIVATION_PENDING: AtomicBool = AtomicBool::new(false);
+
+/// Change the activation deadline (tests only).
+#[doc(hidden)]
+pub fn set_activation_timeout_for_tests(d: Duration) {
+    ACTIVATION_MS.store(d.as_millis() as u64, Ordering::SeqCst);
+}
+
+/// The last probe found a keyring the bus can start on demand, and it did not start within the
+/// activation deadline: "no keychain for now". `Auto` then uses the vault for this run without
+/// fixing the choice (the next start asks again).
+pub fn activation_pending() -> bool {
+    ACTIVATION_PENDING.load(Ordering::SeqCst)
+}
+
 /// How long the explicit "Try again" gives a keyring that is installed but not running to be
 /// started by the bus and to answer.
 pub const START_TIMEOUT: Duration = Duration::from_secs(10);
@@ -597,6 +618,7 @@ impl Keychain {
         if guard.is_abandoned() {
             return Err(Error::KeychainCancelled);
         }
+        ACTIVATION_PENDING.store(false, Ordering::SeqCst);
         let has_live = live.is_some();
         let exercise = move || {
             let service = "nekoterm-probe";
@@ -614,10 +636,38 @@ impl Keychain {
         };
         match live {
             Some(l) => {
-                guard.run(short, l)?;
+                match guard.run(short, l) {
+                    Err(Error::KeychainNotRunning) => Self::start_if_activatable(guard, short)?,
+                    r => r?,
+                }
                 guard.run_long(long, exercise, None)
             }
             None => guard.run(short, exercise),
+        }
+    }
+
+    /// Nobody owns the keyring's name. If the bus can start it on demand (a lazily started
+    /// keyring), ask again allowing that, for at most the activation deadline: a reply means it
+    /// is alive. No reply in time is [`Error::KeychainNotRunning`] with [`activation_pending`]
+    /// set, and trips nothing (a slow start is not a wedged service). Not activatable is
+    /// [`Error::KeychainNotRunning`] at once.
+    fn start_if_activatable(guard: &Guard, short: Duration) -> Result<()> {
+        if !guard.run(short, || Ok(crate::keychain_live::name_activatable()))? {
+            return Err(Error::KeychainNotRunning);
+        }
+        let Some(starting) = crate::keychain_live::liveness_starting() else {
+            return Err(Error::KeychainNotRunning);
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(starting());
+        });
+        match rx.recv_timeout(Duration::from_millis(ACTIVATION_MS.load(Ordering::SeqCst))) {
+            Ok(r) => r,
+            Err(_) => {
+                ACTIVATION_PENDING.store(true, Ordering::SeqCst);
+                Err(Error::KeychainNotRunning)
+            }
         }
     }
 
@@ -642,7 +692,8 @@ impl Keychain {
                     None => Err(Error::KeychainNotRunning),
                 },
                 r => r,
-            },
+            }
+            .inspect(|_| ACTIVATION_PENDING.store(false, Ordering::SeqCst)),
             None => Self::probe(),
         }
     }
