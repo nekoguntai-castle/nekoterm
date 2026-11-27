@@ -220,16 +220,6 @@ impl server::Handler for Srv {
         Ok(())
     }
 
-    async fn channel_open_session(
-        &mut self,
-        _channel: Channel<Msg>,
-        reply: russh::server::ChannelOpenHandle,
-        _session: &mut Session,
-    ) -> Result<(), Self::Error> {
-        reply.accept().await;
-        Ok(())
-    }
-
     async fn x11_request(
         &mut self,
         channel: ChannelId,
