@@ -232,7 +232,7 @@ and act one step under the key's lock. `Keychain::retry_probe()` (the app's "Try
 `KeychainStillWaiting` and trips nothing while a given-up call is outstanding; otherwise it closes
 the breaker and asks the liveness call again (and, with no keyring running, once more in the way
 that lets the bus start one, 10 s). `keychain::breaker_epoch()` changes whenever the breaker closes
-so cached handles can be dropped. Windows and macOS have no non-prompting call in the crates in use: there
+so cached handles can be dropped. With nobody owning the keyring's name the probe asks the bus whether the name is activatable (`ListActivatableNames`, starts nothing): if not, `KeychainNotRunning` at once; if so (a lazily started keyring) it asks again allowing the start under `keychain::ACTIVATION_TIMEOUT` (10 s, no breaker), and a reply means alive. No reply in time sets `keychain::activation_pending()`: `auto` uses the vault for this run and `pin_vault_if_unresolved` does not pin, so the next start asks again. Windows and macOS have no non-prompting call in the crates in use: there
 the probe (write, read, delete) keeps its short deadline as before and operations get the long
 cancellable one. In `auto` mode with nothing resolved yet, a silent keychain uses the vault for
 now and the choice is persisted **by the vault itself** in the same transaction that creates it or
@@ -253,7 +253,7 @@ removes the orphaned entries. The wrapped handle from `Store::secret_store` pani
 
 Tests never use the real keychain unless `NEKOTERM_REAL_KEYCHAIN_TESTS=1`. `tests/keychain_hang.rs`
 reproduces a silent service on a private session bus (`dbus-daemon` plus
-`tests/support/fake_secret_service.py`), and `tests/keychain_unlock.rs` a locked keyring whose unlock takes seconds; `tests/keychain_dismiss.rs`, `keychain_abandoned.rs` and `keychain_not_running.rs` the dismissed dialog, the abandoned call and a bus with no keyring; all of them run on `tests/support/private-bus.conf` (no service directories, a private runtime dir and home, so a real keyring can never be activated) and are skipped where the tools are missing, except when `CI` is set (then they fail; `scripts/ci/apt-deps.sh test` installs them).
+`tests/support/fake_secret_service.py`), and `tests/keychain_unlock.rs` a locked keyring whose unlock takes seconds; `tests/keychain_dismiss.rs`, `keychain_abandoned.rs` and `keychain_not_running.rs` the dismissed dialog, the abandoned call and a bus with no keyring; `keychain_activation.rs` a keyring the bus starts on demand (fast, too slow, not activatable; the private bus gets one service directory inside the test's temp dir whose activation file runs the fake service); all of them run on `tests/support/private-bus.conf` (no service directories except, in `keychain_activation.rs`, the one in the test's temp dir; a private runtime dir and home, so a real keyring can never be activated) and are skipped where the tools are missing, except when `CI` is set (then they fail; `scripts/ci/apt-deps.sh test` installs them).
 
 Caveats: the keychain probe talks to D-Bus/the OS and may show an unlock prompt,
 so call `secret_store()` from a background thread. The `String`s a

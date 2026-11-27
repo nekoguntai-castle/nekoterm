@@ -24,6 +24,7 @@ import os
 import signal
 import subprocess
 import sys
+import time
 
 import dbus
 import dbus.lowlevel
@@ -282,6 +283,9 @@ class Prompt(dbus.service.Object):
 prompt = Prompt(bus, PROMPT)
 service = Service(bus, SVC)
 collection = Collection(bus, COLL)
+# Started by D-Bus activation the service may be slow to take its name (a keyring that needs a
+# while to start): FAKE_START_DELAY seconds, set by the activation wrapper in the test's temp dir.
+time.sleep(float(os.environ.get("FAKE_START_DELAY", "0")))
 name = dbus.service.BusName("org.freedesktop.secrets", bus)
 
 

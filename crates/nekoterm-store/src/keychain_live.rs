@@ -10,7 +10,8 @@
 //!   `org.freedesktop.secrets`, on a **fresh** session bus connection (never the connection the
 //!   `keyring` crate holds behind its process-wide mutex, so a stuck operation cannot block it).
 //!   The call carries the bus's no-auto-start flag, so NekoTerm never starts a keyring daemon just
-//!   to look: a service that is not running is [`Error::KeychainNotRunning`] at once, no session
+//!   to look: a service that is not running is [`Error::KeychainNotRunning`] at once (the caller then asks
+//!   [`name_activatable`] and, if the bus can start it, asks again allowing the start), no session
 //!   bus is [`Error::KeychainUnavailable`], and one that is there but does not answer makes the
 //!   caller's deadline expire. The explicit "Try again" uses the starting variant.
 //! * Windows and macOS: no call of that kind exists in the crates in use. [`liveness`] returns
@@ -34,6 +35,21 @@ mod imp {
     /// (what "Try again" asks for explicitly); it can take a few seconds.
     pub fn liveness_starting() -> Option<fn() -> Result<()>> {
         Some(check_starting)
+    }
+
+    /// Could the bus start the secret service on demand (is `org.freedesktop.secrets` among the
+    /// names it can activate)? `ListActivatableNames` starts nothing. Any failure to ask is "no".
+    pub fn name_activatable() -> bool {
+        let Ok(conn) = zbus::blocking::Connection::session() else {
+            return false;
+        };
+        let Ok(proxy) = zbus::blocking::fdo::DBusProxy::new(&conn) else {
+            return false;
+        };
+        proxy
+            .list_activatable_names()
+            .map(|v| v.iter().any(|n| n.as_str() == SERVICE))
+            .unwrap_or(false)
     }
 
     fn check_quiet() -> Result<()> {
@@ -117,8 +133,12 @@ mod imp {
     pub fn liveness_starting() -> Option<fn() -> Result<()>> {
         None
     }
+
+    pub fn name_activatable() -> bool {
+        false
+    }
 }
 
 /// The non-prompting liveness calls of this platform, if there are any: the quiet one (never
 /// starts a service) and the one "Try again" uses (may start it).
-pub(crate) use imp::{liveness, liveness_starting};
+pub(crate) use imp::{liveness, liveness_starting, name_activatable};
