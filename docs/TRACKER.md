@@ -126,5 +126,7 @@ State these as unverified in any PR that touches them, until someone has run the
 | Idle | 0 frames, 0.003–0.004 s CPU per 3 s |
 | Peak memory | about 153 MB |
 | 5,000 bookmarks | 129 MB idle, 133 MB after a search; search keystroke to painted 5–23 ms |
+| Files pane: list 5,000 entries | 41–50 ms from the request to the last batch (three runs, loopback to the docker fixture; the list is virtualised, so drawing does not depend on the count) |
+| Files pane: 300 MB download through the UI | 1.1–1.9 s by the engine's clock (166–282 MB/s, two runs), 8 redraws of the pane per second while it ran; the engine's own test on the same machine: 0.82 s down (384 MB/s), 1.03 s up (305 MB/s) for the same size; single runs, about 10–25 % spread, a busy machine |
 
 Windows ARM64 numbers are recorded by the Windows session in `docs/windows-arm64.md`.
