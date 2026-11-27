@@ -68,6 +68,16 @@ pub fn strip_target_password(target: &str) -> String {
 
 /// Resolve the target through `~/.ssh/config` into connection options, and a label for the tab.
 pub fn resolve(args: &SshArgs) -> Result<(ConnectOptions, String), String> {
+    resolve_in(args, || {
+        SshConfig::load_default_cached().map_err(|e| e.to_string())
+    })
+}
+
+/// [`resolve`] with the config supplied by `load` (called after the target is checked).
+fn resolve_in(
+    args: &SshArgs,
+    load: impl FnOnce() -> Result<Arc<SshConfig>, String>,
+) -> Result<(ConnectOptions, String), String> {
     let (u, host, p) = parse_target(args.target.trim());
     if host.is_empty() {
         return Err("no host given".into());
@@ -79,11 +89,15 @@ pub fn resolve(args: &SshArgs) -> Result<(ConnectOptions, String), String> {
     }
     let user = args.user.clone().or(u);
     let port = args.port.or(p);
-    let cfg = SshConfig::load_default_cached().map_err(|e| e.to_string())?;
+    let cfg = load()?;
     let r = cfg
         .resolve(&host, user.as_deref(), port)
         .map_err(|e| e.to_string())?;
     let mut opts = r.options;
+    // X11 forwarding is off for now whatever ssh_config says (`Host * / ForwardX11 yes` is common):
+    // the app has no screen that shows it, which mode it is in, or asks before trusted access.
+    // See "X11 forwarding" in crates/nekoterm-core/README.md for what that screen must show.
+    crate::connect::mapping::force_x11_off(&mut opts);
     if !args.identity_files.is_empty() {
         opts.target.identity_files = args.identity_files.clone();
     }
@@ -1523,6 +1537,31 @@ mod tests {
             );
         }
         assert!(!should_offer_save(true, None, true));
+    }
+
+    #[test]
+    fn ssh_config_cannot_switch_x11_forwarding_on_for_quick_connect() {
+        let cfg = Arc::new(SshConfig::parse(
+            "Host *\n  ForwardX11 yes\n  ForwardX11Trusted yes\n",
+            std::path::Path::new("config"),
+            std::path::Path::new("."),
+        ));
+        // The config itself says yes (so the test would notice if the mapping stopped mattering).
+        assert!(
+            cfg.resolve("h", None, None)
+                .expect("ok")
+                .options
+                .forward_x11
+        );
+        let (o, _) = resolve_in(
+            &SshArgs {
+                target: "u@h".into(),
+                ..SshArgs::default()
+            },
+            || Ok(cfg.clone()),
+        )
+        .expect("resolve");
+        assert!(!o.forward_x11);
     }
 
     #[test]
