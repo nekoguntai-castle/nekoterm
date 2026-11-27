@@ -184,7 +184,7 @@ Done for `known_hosts`: a directory we create, the new file, the lock file and e
 with one carrying the protected DACL (`copy_permissions` is a no-op on Windows). Tests read the DACL
 back (`cargo test -p nekoterm-core --lib` on Windows).
 
-Details that the device run added (PR 5 review): the Win32 security calls get a `\\?\` path, so a
+Details that the device run added (review of the DACL change): the Win32 security calls get a `\\?\` path, so a
 known_hosts deeper than 260 characters is protected too (without it they failed with error 123 and
 known_hosts there could not be written at all); an existing **empty** known_hosts (left by a crash between
 create and restrict) is restricted like a new one; on a volume without persistent ACLs (FAT/exFAT,
@@ -306,21 +306,21 @@ raw output was not kept); items 8-15 and the other numbers from harness output k
 
 | Item | Result |
 |---|---|
-| 1 Starts | Debug and release builds start, manifest embedded (gpui `windows-manifest` feature off, PR 1), window renders on the N1X. Release builds natively with `GPUI_FXC_PATH` set to the SDK's `bin\10.0.26100.0\arm64\fxc.exe` |
+| 1 Starts | Debug and release builds start, manifest embedded (gpui `windows-manifest` feature off), window renders on the N1X. Release builds natively with `GPUI_FXC_PATH` set to the SDK's `bin\10.0.26100.0\arm64\fxc.exe` |
 | 2-5, 7 ConPTY | Spawn, input, `exit 7` → `Exited(7)`, output tail, resize (0×0 clamped), kill → `Closed`, drop kills the tree (no leftover conhost/OpenConsole/shell/`ping -t`), close with a stalled consumer, backpressure: all pass |
 | 6 Sideload | Works with the matched pair; see the ConPTY section for the mismatched-pair finding |
-| 8 Command lines | Rerun on main after PR 2: 0 failures. A spaced or non-ASCII argument reaches a `.cmd` intact; arguments with cmd metacharacters are refused |
-| 9 Exit codes | `exit -1` → `Exited(-1)`; access violation, fast fail, stack overflow, Ctrl+C on `ping.exe` → `Terminated(0xC...)`. `[Environment]::FailFast` in pwsh exits with 0x80131623, which is `Exited`, not `Terminated`; since PR 8 it is shown as `-2146232797 (0x80131623, .NET fail-fast)` (unit tests; the harness prints its own status line and still shows the decimal). `pwsh -c ping -t` plus Ctrl+C ends `Exited(1)`: pwsh catches the Ctrl+C and returns ping's code |
+| 8 Command lines | Rerun after the batch-quoting fix: 0 failures. A spaced or non-ASCII argument reaches a `.cmd` intact; arguments with cmd metacharacters are refused |
+| 9 Exit codes | `exit -1` → `Exited(-1)`; access violation, fast fail, stack overflow, Ctrl+C on `ping.exe` → `Terminated(0xC...)`. `[Environment]::FailFast` in pwsh exits with 0x80131623, which is `Exited`, not `Terminated`; it is shown as `-2146232797 (0x80131623, .NET fail-fast)` (unit tests; the harness prints its own status line and still shows the decimal). `pwsh -c ping -t` plus Ctrl+C ends `Exited(1)`: pwsh catches the Ctrl+C and returns ping's code |
 | 10 Handle inheritance | 40 sessions with 27-33 unlocked child creations per round alongside: every session ended normally, process exit → Exit event lag max 3.6 ms, none slow |
 | 11 Shell discovery | pwsh (Store alias: `is_file()` is true), Windows PowerShell, cmd, WSL (Debian), Git Bash found and start. `default_profile()` started no `wsl.exe` or shell in 21,199 calls (the 1 ms process poller saw only four `git.exe`, which it cannot attribute; the harness counts that as a failure) |
 | 12 SSH | Key auth, known_hosts accept/decline/replace, ssh_config with BOM/CRLF and `Include`, OpenSSH agent pipe (default, explicit, `//./pipe/` form) and Pageant: pass. Password auth not run (needs a person) |
 | 13 ProxyCommand | `ssh.exe -W` through cmd.exe connects; drop and disconnect leave no `ssh.exe`/`cmd.exe`; metacharacter, non-ASCII and fullwidth host names refused |
 | 14 Long paths | Policy off: see below. Policy on: not tested (admin) |
-| 15 Permissions | known_hosts, its lock file and its directory: protected DACL with exactly user, SYSTEM, Administrators (`icacls`; outside the profile in PR 5's run, and at 300-322 character paths on main). Vault: not done |
+| 15 Permissions | known_hosts, its lock file and its directory: protected DACL with exactly user, SYSTEM, Administrators (`icacls`; outside the profile in the first run, and at 300-322 character paths on main). Vault: not done |
 
-Findings from the run that became fixes: PR 1 (duplicate manifest), PR 2 (batch quoting), PR 4 (agent failure
-reason in the auth error), PR 5 (DACL, long paths, crash leftovers), PR 6 (errors escaped once), PR 7 (one path
-separator after `~`/`%d`), PR 8 (exit-status text), PR 11 (known_hosts line endings, held-open replace, hidden lock file).
+Findings from the run that became fixes: duplicate manifest, batch quoting, agent failure
+reason in the auth error, DACL (long paths, crash leftovers), errors escaped once, one path
+separator after `~`/`%d`, exit-status text, known_hosts line endings / held-open replace / hidden lock file.
 
 ### Measured
 
@@ -343,7 +343,40 @@ separator after `~`/`%d`), PR 8 (exit-status text), PR 11 (known_hosts line endi
 | Release app: SSH tab (`nekoterm ssh -i key user@host`) → TCP connection up | at most 0.7-1.6 s after the window (upper bound, 100 ms poll); the server sees the login |
 | Release build time (`cargo build --release -p nekoterm`, warm dependencies) | 4 min 17 s; `nekoterm.exe` 13.0 MB |
 | x64 release build on the ARM64 machine (`--target x86_64-pc-windows-msvc`, VS dev shell `-Arch amd64 -HostArch arm64`, cold) | 4 min 37 s; `nekoterm.exe` 14.9 MB; packaged with the x64 ConPTY pair, 7.08 MB zip |
+| `--selftest`, release ARM64, Git Bash as the shell (n=2) | first frame 393-530 ms; flood 16.8-20.2 MB/s wall (the ConPTY/conhost cap, see the ConPTY section), parser alone 93-95 MB/s; keystroke to frame as reported 34-35 ms median, max 49-50 ms, but see the latency budget below: the selftest's polling inflates it; idle 0 frames, 0.00-0.03 s CPU per 3 s; peak 105-111 MiB |
 | x64 app under emulation, from the extracted x64 package (`smoke.ps1`, n=3) | window 477-496 ms (median 490); first frame 529-623 ms; idle 107 MiB working set / 154 MiB private; SSH login seen by the server; x64 `conpty.dll` loaded and `OpenConsole.exe` started from the package folder |
+
+### Keystroke latency and first frame
+
+Profiled with throwaway instrumentation (not committed) and small ConPTY test programs outside the repo; release
+build, Git Bash `-i` unless noted, 60 Hz display.
+
+| Stage | Median | How measured |
+|---|---|---|
+| Raw ConPTY echo, no NekoTerm code (kernel32 / sideloaded) | bash 2.1-3.2 ms (p90 up to 17: bash's own echo is sometimes late), cmd 0.3-0.4 ms; sideloaded 1.7 ms | own program, n=30 per run, several runs |
+| Through `nekoterm-core` `Session` (reader, pump, coalescer) | bash 2.1-3.6 ms; the pump adds about 0.1 ms (50-170 µs per hop) | n=3×30; timestamps inside the pump |
+| Keystroke write → parser done, in the app | 3.7-5.2 ms | true timestamps added to the selftest, n=12 ×2 |
+| Parser done → paint start | 5.7 and 15.6 ms in two runs (expected 0-16.7, 8.3 on average) | same |
+| Keystroke write → paint start | 19.2-19.5 ms | same |
+
+The selftest reports about 15 ms more per step (17.9-20.4 ms to parsed, 31-35 ms to paint) because it polls with
+gpui's 1 ms timer, which on Windows fires far less often (inferred from the gap; the timer's resolution was not
+measured directly). Of the real 19 ms, most is gpui's frame scheduling: on Windows a repaint waits for the next vblank
+(the VSyncProvider thread calls `DwmFlush`, then invalidates the window), and scan-out can take up to one more vblank
+after paint start (not measured). `pty/coalesce.rs` adds no delay to a single echo (the first read after idle flushes at
+once). Windows PowerShell 5.1 echoes about 16 ms after the key on kernel32 because PSReadLine hides the cursor first
+and echoes later; that is the shell. Nothing in the Windows-owned PTY code is worth changing for latency.
+
+First frame, 444-455 ms after `main` (3 launches; process creation to `main` 22-25 ms warm, 209 ms cold): gpui
+platform init about 305-320 ms, mostly creating the Direct3D 11 device (`D3D11CreateDevice` 120-140 ms on its own) plus
+DirectWrite; window and renderer about 35 ms; store open under 1 ms (prefetched); `Root::new` to the PTY spawned
+77-93 ms (`Session::spawn` 43-65 ms, of which `CreatePseudoConsole` about 25 ms, plus shell discovery); spawn to first
+terminal frame 7-9 ms. The first sideloaded `CreatePseudoConsole` in a process took 247 ms once, 26 ms afterwards.
+
+Changes that would help, outside the Windows-owned files: the selftest should record real timestamps instead of
+polling, and the PTY spawn and shell discovery could start on a thread before `Application::run` (as the store
+prefetch does) to save about 80 ms of the first frame (both `crates/nekoterm`). The vsync wait and the D3D11 device
+creation are gpui's.
 
 ### Long paths with `LongPathsEnabled` off
 
@@ -353,7 +386,7 @@ manifest's `longPathAware`. Measured with directories of 250-400 characters:
 | Case | Result |
 |---|---|
 | Files through `std::fs` (config, Include, IdentityFile, known_hosts content) | Work: Rust's std adds `\\?\` itself |
-| known_hosts append (creating the directory) / replace, 312-322 characters | Work on main, with the protected DACL on the file and directory (before PR 5's fix: error 123, nothing written) |
+| known_hosts append (creating the directory) / replace, 312-322 characters | Work on main, with the protected DACL on the file and directory (before the long-path fix in the DACL code: error 123, nothing written) |
 | Local tab with a working directory of 259 characters or more (cmd, pwsh) | Fails: `CreateProcessW failed: The directory name is invalid. (os error 267)`. 258 characters works (measured 254-261) |
 | Program or `.cmd` file whose path is over 260 characters | Fails: `The system cannot find the path specified. (os error 3)` |
 | `PATH` entry over 260 characters | Our lookup finds the program (std handles long paths), then `CreateProcessW` fails with error 3 as for a long program path; cmd's own lookup does not search it ("not recognized") |
@@ -366,8 +399,8 @@ same code but were not rerun with the hint.
 
 ### Not run on the device
 
-`--selftest` (flood throughput, keystroke-to-frame; see "Smoke test" for why it cannot run yet); anything in the GUI beyond the window appearing and an SSH tab logging in (input, IME,
-selection, rendering speed, keystroke-to-frame); password and keyboard-interactive auth; telnet, serial, session
+Anything in the GUI beyond the window appearing, an SSH tab logging in and the scripted `--selftest` session (input, IME,
+selection); password and keyboard-interactive auth; telnet, serial, session
 logging, SFTP; long paths with the policy on; FAT/exFAT and network-share volumes for the DACL code; an x64 build on
 real x64 hardware.
 
@@ -392,12 +425,10 @@ Runs against a throwaway profile (`NEKOTERM_DATA_DIR` under `-ScratchDir`, defau
   `NEKOTERM_SSH_CONFIG` (the `ssh.exe` pre-check calls pass the same private config with `-F`, so `~/.ssh/config`
   is not read); passes when the process holds an ESTABLISHED connection to host:22 and, within 10 s, `who` on the
   server shows one more login from this machine's address (`who` lines containing `(<ip>)`). The connect time is an
-  upper bound (100 ms poll). If pinning or the pre-count fails, the app is not launched for this stage. Defaults: `user@test-host`, key `~\.ssh\nekoterm_test`.
-* **Selftest** (`-RunSelftest`, off by default because it cannot pass yet): the first tab is created before the store
-  is read, so the `default_shell` setting is ignored for it and the typed POSIX commands go to PowerShell. The script
-  already seeds Git Bash as `default_shell` so it works once the first tab honours the setting.
-  `stats::proc_status_kib` / `thread_cpu` are Linux-only, so `peak_rss_kib` is 0 on Windows; the script adds an
-  external peak working set instead.
+  upper bound (100 ms poll). If pinning or the pre-count fails, the app is not launched for this stage. The target comes from `-SshTarget user@host` or `NEKOTERM_SMOKE_SSH_TARGET` (no default; without one the stage is skipped); the key defaults to `~\.ssh\nekoterm_test`.
+* **Selftest** (`-RunSelftest`, off by default because it takes about a minute): seeds Git Bash as `default_shell` in
+  the scratch profile, runs `nekoterm --selftest <dir>` and prints the main numbers from its `result.json` plus an
+  external peak working set. The result is read as a hashtable because the per-thread CPU map has an unnamed thread.
 
 ## Packaging
 

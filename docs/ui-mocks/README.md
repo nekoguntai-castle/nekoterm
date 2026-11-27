@@ -17,6 +17,6 @@ Static SVG mocks for work-list item 4 in `docs/ui-design.md`. Not pixel specs: t
 4. Toolbar label mode is bar-wide here. Per-item labels needed?
 5. Broadcast: set picked from the pane header menu and the pill's "Edit set". Is a separate picker dialog wanted? Should disconnected panes be skipped silently (mock) or block the send?
 6. Pane header: one fixed layout. Should it collapse to a thin line (title only) at small sizes, or be hideable when a pane is alone in the tab?
-7. Snap Layouts on the custom bar is unverified on the test machine (item 10 verifies it).
+7. Snap Layouts on the custom bar is unverified on the Windows test machine (item 10 verifies it).
 8. Icons are placeholders (text glyphs); the 16 px outline icon set is not chosen.
 9. Floating panes (item 14) and snap zones are not drawn; pane headers will need a float/dock control then.
