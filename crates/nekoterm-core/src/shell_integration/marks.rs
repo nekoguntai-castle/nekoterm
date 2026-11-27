@@ -104,7 +104,11 @@ impl MarkTracker {
     pub fn event(&mut self, kind: MarkKind, exit: Option<i32>, pos: Pos) {
         match kind {
             MarkKind::PromptStart => {
-                while self.records.back().is_some_and(|r| r.prompt.line >= pos.line) {
+                while self
+                    .records
+                    .back()
+                    .is_some_and(|r| r.prompt.line >= pos.line)
+                {
                     self.records.pop_back();
                 }
                 // The previous prompt never ran anything: this one replaces it.

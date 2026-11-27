@@ -9,7 +9,6 @@ use crate::session::{Connected, LocalSession, SessionEnd};
 use crate::snapshot::{Snapshot, grid_point, selection_cols};
 use crate::stats;
 use crate::terminal::{EmuOptions, Terminal};
-use nekoterm_core::shell_integration::WorkingDir;
 use crate::theme::{Theme, hsla};
 use alacritty_terminal::grid::Scroll;
 use alacritty_terminal::index::{Point as GridPoint, Side};
@@ -25,6 +24,7 @@ use gpui::{
     Size, StrikethroughStyle, Styled, TextRun, UTF16Selection, UnderlineStyle, Window, canvas, div,
     fill, outline, point, px, size,
 };
+use nekoterm_core::shell_integration::WorkingDir;
 use std::ops::Range;
 use std::sync::Arc;
 use std::time::Instant;
@@ -1572,22 +1572,33 @@ fn paint_grid(
 ) {
     stats::note_paint();
     let bg_alpha = view.read(cx).settings.bg_alpha;
-    let (font, font_size, theme, focus, term, shared, layout, marked, mut frame, blinking, blink_on) = view
-        .update(cx, |v, _| {
-            (
-                v.font.clone(),
-                v.font_size,
-                v.theme.clone(),
-                v.focus.clone(),
-                v.terminal.as_ref().map(|t| t.term.clone()),
-                v.terminal.as_ref().map(|t| t.shared.clone()),
-                v.layout(),
-                v.marked.clone(),
-                std::mem::take(&mut v.frame),
-                v.blink_task.is_some(),
-                v.blink.visible(true),
-            )
-        });
+    let (
+        font,
+        font_size,
+        theme,
+        focus,
+        term,
+        shared,
+        layout,
+        marked,
+        mut frame,
+        blinking,
+        blink_on,
+    ) = view.update(cx, |v, _| {
+        (
+            v.font.clone(),
+            v.font_size,
+            v.theme.clone(),
+            v.focus.clone(),
+            v.terminal.as_ref().map(|t| t.term.clone()),
+            v.terminal.as_ref().map(|t| t.shared.clone()),
+            v.layout(),
+            v.marked.clone(),
+            std::mem::take(&mut v.frame),
+            v.blink_task.is_some(),
+            v.blink.visible(true),
+        )
+    });
     window.paint_quad(fill(bounds, with_alpha(hsla(theme.background), bg_alpha)));
     let (Some(term), Some(shared), Some(layout)) = (term, shared, layout) else {
         view.update(cx, |v, _| v.frame = frame);

@@ -1302,13 +1302,18 @@ impl Root {
         let (cols, rows) = estimate_grid_for(window, &settings.font, settings.font_size, size);
         let app_settings = self.settings.clone();
         let ls = local.as_ref().map(|(l, _)| l.clone());
+        let has_own_dir = ls
+            .as_ref()
+            .and_then(|l| l.start_directory.as_deref())
+            .is_some_and(|d| !d.trim().is_empty());
         let post = ls.as_ref().and_then(flow::local_post_input);
         let launch = LocalLaunch {
             spec: Arc::new(move |c, r| {
                 let mut spec = flow::local_spawn_spec(ls.as_ref(), &app_settings, c, r);
-                // A bookmark's own start directory wins over the directory of the pane we came from.
-                if spec.cwd.is_none() {
-                    spec.cwd = start_dir.clone();
+                // A bookmark's own start directory wins over the directory of the pane we came from
+                // (the plain spec already holds the home directory, so look at the bookmark itself).
+                if !has_own_dir && let Some(d) = &start_dir {
+                    spec.cwd = Some(d.clone());
                 }
                 spec
             }),
@@ -1854,10 +1859,10 @@ impl Root {
         let Some(raw) = self.ws.pane(pane).map(|p| p.view.title(cx)) else {
             return;
         };
-        let label = self
-            .ws
-            .pane(pane)
-            .map_or_else(|| crate::ui::display::tab_title_text(&raw, "tab"), |p| p.view.label(cx));
+        let label = self.ws.pane(pane).map_or_else(
+            || crate::ui::display::tab_title_text(&raw, "tab"),
+            |p| p.view.label(cx),
+        );
         self.ws.set_title(pane, label);
         self.finish_title_refresh(window, cx);
     }
@@ -3083,9 +3088,7 @@ impl Root {
             Action::PreviousPrompt => self.jump_prompt(true, cx),
             Action::NextPrompt => self.jump_prompt(false, cx),
             Action::CopyLastOutput => self.copy_last_output(cx),
-            Action::ShowShellIntegration => {
-                self.open_dialog(DialogKind::ShellSetup, window, cx)
-            }
+            Action::ShowShellIntegration => self.open_dialog(DialogKind::ShellSetup, window, cx),
             Action::QuickConnect => self.open_quick_connect(None, window, cx),
             Action::ToggleSidebar => self.set_sidebar_visible(!self.sidebar_visible, window, cx),
             Action::FocusSidebar => {

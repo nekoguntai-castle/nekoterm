@@ -22,8 +22,8 @@ use alacritty_terminal::grid::{Dimensions, Scroll};
 use alacritty_terminal::index::{Column, Line};
 use alacritty_terminal::term::cell::{Cell, Flags};
 use alacritty_terminal::term::{Term, TermMode};
-use nekoterm_core::shell_integration::marks::{LineId, MarkKind, MarkTracker, Pos};
 use nekoterm_core::shell_integration::WorkingDir;
+use nekoterm_core::shell_integration::marks::{LineId, MarkKind, MarkTracker, Pos};
 use std::collections::HashMap;
 
 /// Most bytes of output one "copy output of last command" takes.
@@ -206,7 +206,10 @@ fn wrapped<T>(term: &Term<T>, row: i64) -> bool {
     let Ok(row) = i32::try_from(row) else {
         return false;
     };
-    cols > 0 && term.grid()[Line(row)][Column(cols - 1)].flags.contains(Flags::WRAPLINE)
+    cols > 0
+        && term.grid()[Line(row)][Column(cols - 1)]
+            .flags
+            .contains(Flags::WRAPLINE)
 }
 
 impl LogicalLines {
@@ -401,9 +404,8 @@ mod tests {
         fn resize(&mut self, cols: usize, rows: usize) {
             let anchors = self.st.anchors(&self.term);
             self.term.resize(Dims(cols, rows));
-            match anchors {
-                Some(a) => self.st.restore(&self.term, a),
-                None => {}
+            if let Some(a) = anchors {
+                self.st.restore(&self.term, a);
             }
         }
 
@@ -451,12 +453,19 @@ mod tests {
             r.command(&format!("c{i}"), 1, 0);
         }
         let recs = r.st.marks.records().len();
-        assert!(recs >= 2 && recs <= 8, "only what the history holds: {recs}");
+        assert!(
+            recs >= 2 && recs <= 8,
+            "only what the history holds: {recs}"
+        );
         let last = recs - 1;
         assert_eq!(r.prompt_row_text(last), "$ c39");
         assert_eq!(r.prompt_row_text(0), format!("$ c{}", 40 - recs));
         assert!(r.st.sync(&r.term));
-        assert_eq!(r.st.marks.records().len(), recs, "a second sync changes nothing");
+        assert_eq!(
+            r.st.marks.records().len(),
+            recs,
+            "a second sync changes nothing"
+        );
     }
 
     #[test]
@@ -470,12 +479,22 @@ mod tests {
         for _ in 0..50 {
             r.feed(b"line\r\n");
         }
-        assert!(r.st.gutter(&r.term).is_empty(), "no gutter while it is shown");
-        assert!(!r.st.jump(&mut r.term, true), "no jumping inside a full-screen program");
+        assert!(
+            r.st.gutter(&r.term).is_empty(),
+            "no gutter while it is shown"
+        );
+        assert!(
+            !r.st.jump(&mut r.term, true),
+            "no jumping inside a full-screen program"
+        );
         r.feed(b"\x1b[?1049l");
         let after: Vec<_> = r.st.marks.records().iter().copied().collect();
         assert_eq!(before, after);
-        assert_eq!(r.prompt_row_text(0), "$ one", "the line numbers still match");
+        assert_eq!(
+            r.prompt_row_text(0),
+            "$ one",
+            "the line numbers still match"
+        );
     }
 
     #[test]
@@ -556,7 +575,7 @@ mod tests {
         let first = r.st.marks.records()[1].prompt.line;
         let want = line_of_id(&r.term, first) + 6;
         assert_eq!(failed_row, Some(want as usize));
-        assert_eq!(r.top_text().len() > 0, true);
+        assert!(!r.top_text().is_empty());
     }
 
     #[test]
@@ -632,7 +651,8 @@ mod tests {
                     let got = r.prompt_row_text(n);
                     // the prompt row starts the text; a narrow screen can cut the line
                     assert!(
-                        want.starts_with(got.as_str()) || got.starts_with(&want[..want.len().min(got.len())]),
+                        want.starts_with(got.as_str())
+                            || got.starts_with(&want[..want.len().min(got.len())]),
                         "{cols}x{rows}: record {n} is on {got:?}, wanted {want:?}"
                     );
                 }

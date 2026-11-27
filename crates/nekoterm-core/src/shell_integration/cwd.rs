@@ -125,7 +125,11 @@ pub fn parse_osc7(payload: &[u8], local_host: &str) -> Option<WorkingDir> {
         [b'/', d, b':', ..] if d.is_ascii_alphabetic() => path[1..].to_string(),
         _ => path,
     };
-    absolute(&path).then_some(WorkingDir { host, path, altered })
+    absolute(&path).then_some(WorkingDir {
+        host,
+        path,
+        altered,
+    })
 }
 
 /// OSC 9;9: the text after `9;9;`, a path (optionally in double quotes). It has no host, so it
@@ -316,7 +320,11 @@ mod tests {
         let w = p7("file:///tmp/a%0Ab%1B%5Bc%00d%7F").expect("parsed");
         assert_eq!(w.path, "/tmp/ab[cd");
         assert!(w.altered);
-        assert_eq!(w.local_path(true), None, "an altered path is never started in");
+        assert_eq!(
+            w.local_path(true),
+            None,
+            "an altered path is never started in"
+        );
         // A raw escape byte and C1 controls too.
         let w = parse_osc7(b"file:///x\x1by\xC2\x9Bz", "box").expect("parsed");
         assert_eq!(w.path, "/xyz");
@@ -369,7 +377,10 @@ mod tests {
 
     #[test]
     fn drive_paths() {
-        assert_eq!(p7("file:///C:/Users/me").expect("parsed").path, "C:/Users/me");
+        assert_eq!(
+            p7("file:///C:/Users/me").expect("parsed").path,
+            "C:/Users/me"
+        );
         assert_eq!(
             parse_osc9_9(b"\"C:\\Users\\me\"").expect("parsed").path,
             "C:\\Users\\me"

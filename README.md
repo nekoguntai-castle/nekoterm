@@ -16,6 +16,7 @@ layer is a small Rust library shared by every front end.
 | `crates/nekoterm-store` | SQLite persistence: bookmarks and groups, settings, secrets (OS keychain or encrypted vault), themes, history, import/export (see its README) |
 | `crates/nekoterm-core` | UI-agnostic library: local PTY sessions, SSH client sessions (`ssh` feature, built on russh), telnet, serial and log engines (see its README) |
 | `third_party/xattr` | patched copy of `xattr` 0.2.3 (see "Build" below) |
+| `third_party/alacritty_terminal` | `alacritty_terminal` 0.26.0 plus two counters on the grid (lines scrolled into history, resets) that command marks need (`NEKOTERM.md` there) |
 | `third_party/russh` | `russh` 0.65.4 plus a small patch for per-channel flow control (`NEKOTERM.md` and `NEKOTERM.patch` there) |
 
 ## Build
@@ -309,6 +310,47 @@ serial) drive the terminal through one interface (`nekoterm_core::stream`: `Byte
 * **Allocator**: glibc is limited to one malloc arena (`alloc_tuning.rs`). Typing a search with 5,000 bookmarks used to grow the
   resident set by about 20 MB that never came back (not a leak: the row list is built on a worker thread and freed on the UI thread,
   and each worker thread kept its own arena); it is now about 3 MB.
+
+### Shell integration
+
+What a shell tells the terminal about itself, through escape sequences programs already send. **Nothing is injected into your
+shell**: it is off until you add a few lines to your shell's start-up file, and NekoTerm never edits that file.
+
+* **Working directory per pane.** From OSC 7 (`file://host/path`) and OSC 9;9 (a plain path). A local pane that never sent one is read
+  from the operating system (the foreground process's directory; Linux only for now, other systems show no directory). The window
+  title becomes `NekoTerm — <directory of the active pane>` (a local home is written `~`, a remote path as `host:path`; without a
+  directory it is just `NekoTerm`). A tab's strip title is unchanged, except that a local tab whose shell reported a directory and
+  set no title of its own shows the directory's last name. **A new tab and a split open in the active pane's directory** when it is a
+  local pane, its directory was reported as one on this machine and exists (Settings, Terminal, "New tab and split open in the
+  pane's working directory"; on by default; the stored key is `ui.shell_new_in_cwd`). A path reported with another host name (an
+  `ssh` session inside a local shell sends its own host) is a remote path: it is shown as `host:path` and never used as a local one,
+  and neither is an SSH, telnet or serial pane's. The text is untrusted: it is bounded (4 KiB path, 255-byte host), must be
+  UTF-8, loses control and direction-changing characters (a path that lost any is shown but never started in), and is only ever
+  displayed. OSC 9;9 has no host, so a program on the far side of an `ssh` that sends it is taken for local; a hostile one can only
+  change the title and where a new local shell starts if that directory exists here.
+* **Command marks.** From OSC 133 A (prompt starts), B (command line starts), C (output starts) and D (command ended, with its exit
+  status). At most 2,000 marks per pane, tied to scrollback lines: they survive scrolling, go when the line leaves the scrollback,
+  survive a resize (found again by logical line), and are forgotten on a reset (`ESC c`). The alternate screen (`vim`, `less`)
+  neither creates nor moves marks, and shows none; a resize while one is shown forgets the marks. Marks out of order are ignored
+  rather than guessed (rules in `nekoterm_core::shell_integration::marks`).
+  * a thin mark in the left edge at each prompt line, red when that command's exit status was not 0;
+  * **Scroll to the previous / next prompt** (default `Alt+Shift+PageUp` / `Alt+Shift+PageDown`; the view's top line is the
+    reference, and after the last prompt "next" goes to the bottom). Why these chords: no other default uses them, the keybinding check
+    that flags terminal-program chords does not flag them, and desktop environments leave them alone; `Ctrl+Shift+Up/Down` would
+    be flagged (Ctrl with arrows moves by words in shells);
+  * **Copy the output of the last command** (command palette, no default chord): between the last C and D, at most 1 MiB.
+* **Setting it up.** Palette or Settings, "Show shell integration setup": the snippet for bash, zsh and fish with a Copy button. The
+  files are `assets/shell-integration/nekoterm.bash`, `.zsh` and `.fish`; source one at the end of your rc file (`source
+  /path/to/nekoterm.bash`). They send OSC 7 and OSC 133 only, once per shell, and only in an interactive shell. Over SSH the remote
+  shell needs them too (the remote host name in OSC 7 is what makes the path remote). fish 4.0 and newer send both themselves, so
+  the fish file does nothing there. The zsh and fish files were written without a zsh or fish to run them: unverified.
+* **Limits.** A program can send its directory as often as it likes: the window title is rebuilt at most four times a second per
+  pane, and the last report is always delivered. The window title follows the active pane only; panes in other tabs keep their state and
+  are read when their tab is shown. A mark sent inside a synchronized update (mode 2026) is placed at the cursor of the last flush, which can be a
+  line off. Not in this version: selecting a command's output with a click, a sticky prompt line, command
+  duration badges, and any automatic injection.
+* Code: `nekoterm_core::shell_integration` (parsing, the byte scanner, the mark state machine), `crates/nekoterm/src/shell_state.rs`
+  (marks on the grid), `shell_ui.rs` (titles, setting, dialog), `scripts/e2e-shell-integration.sh`.
 
 The widget kit (`crates/nekoterm/src/ui/`) is in-house because gpui 0.2.2 ships few widgets: text input (selection, clipboard, IME,
 masked), multi-line text area, buttons, checkbox, radio, segmented control, select, number field, virtual list and tree, scroll

@@ -11,8 +11,8 @@ use alacritty_terminal::sync::FairMutex;
 use alacritty_terminal::term::{Config, Term};
 use alacritty_terminal::vte::ansi::{CursorShape, CursorStyle, Processor, Rgb};
 use bytes::Bytes;
-use nekoterm_core::shell_integration::{OscScanner, ShellEvent};
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
+use nekoterm_core::shell_integration::{OscScanner, ShellEvent};
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -871,7 +871,10 @@ mod tests {
         while r.term.shared.bytes.load(Ordering::Relaxed) < n && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(2));
         }
-        assert!(r.term.shared.bytes.load(Ordering::Relaxed) >= n, "parser did not catch up");
+        assert!(
+            r.term.shared.bytes.load(Ordering::Relaxed) >= n,
+            "parser did not catch up"
+        );
     }
 
     #[test]
@@ -884,7 +887,9 @@ mod tests {
             let sh = lock(&r.term.shared.shell);
             assert_eq!(
                 sh.cwd,
-                Some(nekoterm_core::shell_integration::WorkingDir::local("/tmp/a b"))
+                Some(nekoterm_core::shell_integration::WorkingDir::local(
+                    "/tmp/a b"
+                ))
             );
             assert_eq!(sh.marks.records().len(), 1);
             assert!(sh.marks.records()[0].failed());
@@ -934,14 +939,25 @@ mod tests {
     #[test]
     fn a_resize_keeps_the_marks_with_their_lines() {
         let mut r = rig();
-        let msg = "\x1b]133;A\x07$ one\r\n\x1b]133;C\x07o\r\n\x1b]133;D;0\x07\x1b]133;A\x07$ two\r\n";
+        let msg =
+            "\x1b]133;A\x07$ one\r\n\x1b]133;C\x07o\r\n\x1b]133;D;0\x07\x1b]133;A\x07$ two\r\n";
         r.send(msg);
         wait_parsed(&r, msg.len() as u64);
-        let before: Vec<_> = lock(&r.term.shared.shell).marks.records().iter().map(|m| m.prompt.line).collect();
+        let before: Vec<_> = lock(&r.term.shared.shell)
+            .marks
+            .records()
+            .iter()
+            .map(|m| m.prompt.line)
+            .collect();
         assert_eq!(before.len(), 2);
         r.term.resize(30, 10);
         r.term.resize(80, 24);
-        let after: Vec<_> = lock(&r.term.shared.shell).marks.records().iter().map(|m| m.prompt.line).collect();
+        let after: Vec<_> = lock(&r.term.shared.shell)
+            .marks
+            .records()
+            .iter()
+            .map(|m| m.prompt.line)
+            .collect();
         assert_eq!(after.len(), 2);
         assert_eq!(after[1] - after[0], before[1] - before[0]);
     }
