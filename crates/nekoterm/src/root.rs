@@ -3715,8 +3715,8 @@ impl Root {
                 }
             }
             Prepared::Local { bookmark, .. } => {
-                if let nekoterm_store::Session::Local(l) = &bookmark.session {
-                    if let Some(pane) = self.new_local_at(
+                if let nekoterm_store::Session::Local(l) = &bookmark.session
+                    && let Some(pane) = self.new_local_at(
                         Some((l.clone(), bookmark.title.clone())),
                         Some(bookmark.id.clone()),
                         bookmark.terminal.clone(),
@@ -3725,26 +3725,26 @@ impl Root {
                         dest.placement(),
                         window,
                         cx,
-                    ) {
-                        self.note_opened_fingerprint(pane, fingerprint);
-                        // Used, and so recorded, only when the pane really opened (a split that
-                        // had no room or no target opened nothing).
-                        let id = bookmark.id.clone();
-                        let title = bookmark.title.clone();
-                        app::with_store(
-                            cx,
-                            move |s| {
-                                let _ = s.store().touch_bookmark(&id);
-                                let _ = s.store().record_connection(
-                                    Some(&id),
-                                    &title,
-                                    "local",
-                                    "local shell",
-                                );
-                            },
-                            |root, _, cx| root.sidebar.update(cx, |s, cx| s.reload(cx)),
-                        );
-                    }
+                    )
+                {
+                    self.note_opened_fingerprint(pane, fingerprint);
+                    // Used, and so recorded, only when the pane really opened (a split that
+                    // had no room or no target opened nothing).
+                    let id = bookmark.id.clone();
+                    let title = bookmark.title.clone();
+                    app::with_store(
+                        cx,
+                        move |s| {
+                            let _ = s.store().touch_bookmark(&id);
+                            let _ = s.store().record_connection(
+                                Some(&id),
+                                &title,
+                                "local",
+                                "local shell",
+                            );
+                        },
+                        |root, _, cx| root.sidebar.update(cx, |s, cx| s.reload(cx)),
+                    );
                 }
             }
             Prepared::NeedsUnlock { bookmark_title } => {
