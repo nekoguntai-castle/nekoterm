@@ -408,6 +408,8 @@ pub struct SshView {
     /// connection alive.
     x11_conn: Option<std::sync::Weak<SshConnection>>,
     x11_popover: bool,
+    /// The trusted question of this pane waits behind another dialog (said once in the log).
+    x11_waiting: bool,
 }
 
 /// How long the "save password?" notice stays (the secret is dropped when it goes).
@@ -535,6 +537,27 @@ impl SshView {
         cx.notify();
     }
 
+    /// The root says whether this pane's trusted question waits behind another dialog. The pane
+    /// says so once, so the user knows what the connection waits for.
+    pub fn set_x11_waiting(&mut self, waiting: bool, cx: &mut Context<Self>) {
+        if waiting && !self.x11_waiting {
+            self.log_ours(crate::x11::WAITING_TEXT);
+            cx.notify();
+        }
+        self.x11_waiting = waiting;
+    }
+
+    /// Forwarding never outlives what the user can see and stop: the chip and its Stop button are
+    /// shown while the session runs, so when the session ends (any status) the connection stops
+    /// forwarding and closes its open X11 channels. The shell's output stays in the tab, the
+    /// connection stays only as long as the terminal holds it, and it forwards nothing.
+    fn halt_x11_on_end(&mut self) {
+        crate::x11::halt_on_end(self.x11_conn.as_ref());
+        if let Some(c) = self.x11_conn.as_ref().and_then(std::sync::Weak::upgrade) {
+            self.x11.status = c.x11_status();
+        }
+    }
+
     /// The chip and, when opened, the popover (bottom right of the pane).
     fn x11_chip(&self, pal: &Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
         if !matches!(self.state, State::Running) || !self.x11.shows_chip() {
@@ -622,6 +645,7 @@ impl SshView {
             x11,
             x11_conn: None,
             x11_popover: false,
+            x11_waiting: false,
             pane_size,
             restart_guard: Default::default(),
             start,
@@ -930,9 +954,16 @@ impl SshView {
         self.x11 = crate::x11::PaneX11::new(plan);
         self.x11_conn = None;
         self.x11_popover = false;
+        self.x11_waiting = false;
         self.x11.display = crate::x11::display_name();
         // No host key yet and nothing remembered: restricted goes ahead, trusted will ask.
-        let before = crate::x11::decide(plan.mode, self.x11.display.is_some(), &[], None);
+        let before = crate::x11::decide(
+            plan.mode,
+            crate::x11::platform_reason(),
+            self.x11.display.is_some(),
+            &[],
+            None,
+        );
         let forward = matches!(
             before,
             crate::x11::Decision::Restricted | crate::x11::Decision::Ask
@@ -940,6 +971,7 @@ impl SshView {
         self.x11.outcome = match before {
             crate::x11::Decision::Off => crate::x11::Outcome::Off,
             crate::x11::Decision::NoDisplay => crate::x11::Outcome::NoDisplay,
+            crate::x11::Decision::Unsupported(why) => crate::x11::Outcome::Unsupported(why),
             _ => crate::x11::Outcome::Restricted,
         };
         // Restricted until the host key is known; only `x11_set_trusted` (after the answer) changes it.
@@ -947,6 +979,7 @@ impl SshView {
         opts.forward_x11_trusted = false;
         let want_trusted = before == crate::x11::Decision::Ask;
         let host_label = format!("{}:{}", opts.target.host, opts.target.port);
+        let title = self.start.label.clone();
         let post_login = self.start.post_login.clone();
         let (tx, mut rx) = mpsc::unbounded::<UiMsg>();
         let inner: Arc<dyn Prompter> = Arc::new(GuiPrompter { tx: tx.clone() });
@@ -971,6 +1004,7 @@ impl SshView {
                                 let (reply, answer) = oneshot::channel();
                                 let ask = crate::x11::AskRequest {
                                     key,
+                                    title,
                                     label: host_label,
                                     reply: crate::x11::AskReply::new(reply),
                                 };
@@ -1175,6 +1209,7 @@ impl SshView {
             }
             UiMsg::Prompt(req) => self.make_prompt(req, window, cx),
             UiMsg::X11Ask(ask) => {
+                self.x11_waiting = false;
                 self.log_ours("Waiting for your answer about trusted X11 forwarding...");
                 cx.emit(SshEvent::X11Ask(ask));
                 cx.notify();
@@ -1279,6 +1314,7 @@ impl SshView {
         if matches!(self.state, State::Ended(_) | State::Closed) {
             return;
         }
+        self.halt_x11_on_end();
         if end.is_clean() {
             self.state = State::Closed;
             cx.emit(SshEvent::Close);

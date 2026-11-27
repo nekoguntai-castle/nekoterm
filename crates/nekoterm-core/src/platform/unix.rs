@@ -84,6 +84,11 @@ pub(super) fn shell_command(line: &str) -> Result<tokio::process::Command, Strin
     Ok(c)
 }
 
+/// X11 forwarding is offered here.
+pub(super) fn x11_unavailable_reason() -> Option<&'static str> {
+    None
+}
+
 /// Local X server by display number: the abstract socket first (Linux, as libX11 does), then the
 /// filesystem socket.
 #[cfg(feature = "ssh")]

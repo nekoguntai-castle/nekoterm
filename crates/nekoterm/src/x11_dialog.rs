@@ -8,7 +8,7 @@ use crate::confirm::{confirm_click_in_grace, key_in_grace};
 use crate::ui::modal::{ModalKey, dialog_key, modal_frame};
 use crate::ui::palette::{self, hsla};
 use crate::ui::widgets::{ButtonKind, button};
-use crate::x11::Answer;
+use crate::x11::{Answer, allow_writes};
 use gpui::{
     Context, EventEmitter, FocusHandle, Focusable, InteractiveElement, IntoElement, KeyDownEvent,
     ParentElement, Render, Styled, Window, div, px,
@@ -21,7 +21,14 @@ pub struct X11TrustDialog {
     restricted_focus: FocusHandle,
     allow_focus: FocusHandle,
     opened: std::time::Instant,
+    answered: bool,
+    /// Closes the dialog when nobody waits for its answer any more (the attempt was cancelled,
+    /// the pane was closed).
+    _watch: gpui::Task<()>,
 }
+
+/// How often the dialog checks that its request is still wanted.
+const WATCH_EVERY: std::time::Duration = std::time::Duration::from_millis(250);
 
 impl EventEmitter<AppRequest> for X11TrustDialog {}
 
@@ -36,7 +43,25 @@ impl X11TrustDialog {
         let cancel_focus = cx.focus_handle().tab_stop(true);
         // Default focus is Cancel: a stray Enter or Space cannot allow anything.
         window.focus(&cancel_focus);
+        let watch = cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(WATCH_EVERY).await;
+                let keep_going = this.update(cx, |d, cx| {
+                    if d.answered || !d.spec.ask.reply.is_gone() {
+                        return true;
+                    }
+                    d.answered = true;
+                    cx.emit(AppRequest::CloseDialog);
+                    false
+                });
+                if !keep_going.unwrap_or(false) {
+                    break;
+                }
+            }
+        });
         X11TrustDialog {
+            answered: false,
+            _watch: watch,
             spec,
             focus: cx.focus_handle(),
             cancel_focus,
@@ -47,7 +72,12 @@ impl X11TrustDialog {
     }
 
     fn answer(&mut self, a: Answer, window: &mut Window, cx: &mut Context<Self>) {
-        if a == Answer::TrustedAllowed {
+        if self.answered {
+            return;
+        }
+        self.answered = true;
+        // "Allow" on a request nobody waits for any more writes nothing.
+        if allow_writes(a, self.spec.ask.reply.is_gone()) {
             // Remembered before the dialog closes, so the next waiting question already sees it.
             let allow = self.spec.allow.clone();
             allow(window, cx);
@@ -92,6 +122,7 @@ impl Drop for X11TrustDialog {
 impl Render for X11TrustDialog {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette::current(cx);
+        let title = crate::ui::display::display_text(&self.spec.ask.title, 80);
         let label = crate::ui::display::display_text(&self.spec.ask.label, 80);
         let key = crate::ui::display::display_text(&self.spec.ask.key, 80);
         let body = div()
@@ -100,7 +131,7 @@ impl Render for X11TrustDialog {
             .gap(px(8.0))
             .text_color(hsla(p.text))
             .child(div().child(format!(
-                "\"{label}\" is set to forward X11 in trusted mode. A trusted forward lets programs on that host read the screen and the keystrokes of every X11 application on this computer, including passwords you type into them, and type for you. Allow it only for a host you trust as much as this computer."
+                "The bookmark \"{title}\" ({label}) is set to forward X11 in trusted mode. A trusted forward lets programs on that host read the screen and the keystrokes of every X11 application on this computer, including passwords you type into them, and type for you. Allow it only for a host you trust as much as this computer."
             )))
             .child(div().text_color(hsla(p.text_dim)).child(
                 "Restricted forwarding limits this and needs no question. Your answer applies to this host key only: if the host presents another key, you are asked again.",

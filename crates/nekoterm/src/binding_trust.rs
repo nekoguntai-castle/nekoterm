@@ -171,6 +171,18 @@ impl TrustKey {
         Some(TrustKey(zeroize::Zeroizing::new(out)))
     }
 
+    /// A keyed tag (hex) over `data`, separated from every other use of the key by `domain`.
+    pub fn mac(&self, domain: &[u8], data: &[u8]) -> String {
+        let Ok(mut m) = <Hmac<sha2::Sha256> as KeyInit>::new_from_slice(&self.0[..]) else {
+            // A 32-byte key is always accepted; an unreachable arm whose tag never matches.
+            return "invalid".into();
+        };
+        m.update(domain);
+        m.update(data);
+        let tag = m.finalize().into_bytes();
+        tag.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
     /// The keyed fingerprint of `r`.
     pub fn fingerprint(&self, r: &Resolved) -> String {
         let Ok(mut m) = <Hmac<sha2::Sha256> as KeyInit>::new_from_slice(&self.0[..]) else {
