@@ -60,6 +60,31 @@ pub(crate) struct ChildGuard {
     _job: crate::winjob::OwnedHandle,
 }
 
+/// The process of a ProxyCommand: the tokio child (waited on and killed through it on Windows).
+#[cfg(feature = "ssh")]
+pub(crate) type ProxyChild = tokio::process::Child;
+
+#[cfg(feature = "ssh")]
+pub(super) fn spawn_proxy(mut command: tokio::process::Command) -> std::io::Result<super::Proxy> {
+    command.kill_on_drop(true);
+    let mut child = command.spawn()?;
+    let stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| std::io::Error::other("ProxyCommand has no stdin"))?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| std::io::Error::other("ProxyCommand has no stdout"))?;
+    let stderr = child.stderr.take();
+    Ok(super::Proxy {
+        child,
+        stdin,
+        stdout,
+        stderr,
+    })
+}
+
 #[cfg(feature = "ssh")]
 pub(super) fn guard_child(
     child: &tokio::process::Child,

@@ -55,8 +55,8 @@ pub(super) fn copy_permissions(
 ///
 /// One owner of the leader's life: a thread started with the guard blocks in
 /// `waitid(WEXITED | WNOWAIT)`, which reports the exit without reaping. It then kills what is
-/// left of the group, reaps the leader and publishes the exit status (`ChildWaiter`); the tokio
-/// `Child` is never waited on (`release_child` forgets it), so nothing else can reap the pid.
+/// left of the group, reaps the leader and publishes the exit status (`ChildWaiter`); the
+/// child handle is a plain `std` one that is never waited on (see `ProxyChild`), so nothing else can reap the pid.
 /// Every signal, and the reaping, happens under one mutex, and nothing is signalled once the
 /// leader has been reaped: the pid may be somebody else's by then. Dropping the guard (the
 /// stream is gone) waits `term_after` so a command that is exiting by itself can say why it
@@ -96,7 +96,7 @@ impl ChildWaiter {
     /// The exit status, once the owner thread has reaped the leader.
     pub(crate) async fn wait(
         &mut self,
-        _child: &mut tokio::process::Child,
+        _child: &mut ProxyChild,
     ) -> std::io::Result<std::process::ExitStatus> {
         use std::os::unix::process::ExitStatusExt;
         let v = self
@@ -113,32 +113,78 @@ impl ChildWaiter {
     }
 
     /// Nothing to do: dropping the guard ends the group (and the owner thread reaps it).
-    pub(crate) async fn kill(&mut self, _child: &mut tokio::process::Child) {}
+    pub(crate) async fn kill(&mut self, _child: &mut ProxyChild) {}
 }
 
-/// The tokio `Child` must not be waited on or dropped normally: tokio would `waitpid` a pid we
-/// already reaped (and which may be somebody else's by then). Its stdio was taken out already.
+/// The process of a ProxyCommand: a plain `std` child. A tokio `Child` registers a pidfd with the
+/// reactor and, dropped, would `waitpid` (through its orphan queue) a pid we already reaped, which may be
+/// somebody else's by then; keeping it alive for ever (`mem::forget`) leaked one pidfd and one reactor
+/// registration per proxied connection. A std child holds nothing but the pid number: nothing to
+/// close and nothing that waits. Only its pipes are wrapped for tokio ([`spawn_proxy`]).
 #[cfg(feature = "ssh")]
-pub(super) fn release_child(child: tokio::process::Child) {
-    std::mem::forget(child);
+pub(crate) type ProxyChild = std::process::Child;
+
+/// Spawn a ProxyCommand: the process, and its pipes made ready for tokio.
+#[cfg(feature = "ssh")]
+pub(super) fn spawn_proxy(mut command: tokio::process::Command) -> std::io::Result<super::Proxy> {
+    let child = command.as_std_mut().spawn();
+    let mut child = child?;
+    let pipes = (|| -> std::io::Result<_> {
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| std::io::Error::other("ProxyCommand has no stdin"))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| std::io::Error::other("ProxyCommand has no stdout"))?;
+        Ok((
+            tokio::process::ChildStdin::from_std(stdin)?,
+            tokio::process::ChildStdout::from_std(stdout)?,
+            child
+                .stderr
+                .take()
+                .map(tokio::process::ChildStderr::from_std)
+                .transpose()?,
+        ))
+    })();
+    match pipes {
+        Ok((stdin, stdout, stderr)) => Ok(super::Proxy {
+            child,
+            stdin,
+            stdout,
+            stderr,
+        }),
+        Err(e) => {
+            // A std child is not killed when dropped: end the group we just made, and reap.
+            // SAFETY: our own just-spawned child, and the group it leads.
+            unsafe { libc::killpg(child.id() as libc::pid_t, libc::SIGKILL) };
+            let _ = child.kill();
+            let _ = child.wait();
+            Err(e)
+        }
+    }
+}
+
+/// Done with the child after its exit was observed through the `ChildWaiter` (the owner thread has reaped
+/// it): dropping a std child does nothing.
+#[cfg(feature = "ssh")]
+pub(super) fn release_child(child: ProxyChild) {
+    drop(child);
 }
 
 #[cfg(feature = "ssh")]
-pub(super) fn guard_child(
-    child: &tokio::process::Child,
-) -> Result<(ChildGuard, ChildWaiter), String> {
+pub(super) fn guard_child(child: &ProxyChild) -> Result<(ChildGuard, ChildWaiter), String> {
     guard_child_with(child, TERM_AFTER, KILL_AFTER)
 }
 
 #[cfg(feature = "ssh")]
 fn guard_child_with(
-    child: &tokio::process::Child,
+    child: &ProxyChild,
     term_after: std::time::Duration,
     kill_after: std::time::Duration,
 ) -> Result<(ChildGuard, ChildWaiter), String> {
-    let pid = child
-        .id()
-        .ok_or_else(|| "the process has already ended".to_string())?;
+    let pid = child.id();
     let pgid = libc::pid_t::try_from(pid).map_err(|_| "process id out of range".to_string())?;
     let (tx, rx) = tokio::sync::watch::channel(None);
     let shared = std::sync::Arc::new(Shared {
@@ -151,7 +197,12 @@ fn guard_child_with(
     std::thread::Builder::new()
         .name("proxy-owner".into())
         .spawn(move || owner.own())
-        .map_err(|e| format!("cannot start the process owner: {e}"))?;
+        .map_err(|e| {
+            // A std child is not killed when dropped: do not leave the proxy running.
+            // SAFETY: the group of our own just-spawned child.
+            unsafe { libc::killpg(pgid, libc::SIGKILL) };
+            format!("cannot start the process owner: {e}")
+        })?;
     Ok((
         ChildGuard {
             shared,
@@ -255,15 +306,15 @@ mod tests {
     use super::*;
     use std::time::{Duration, Instant};
 
-    fn spawn(line: &str) -> tokio::process::Child {
+    fn spawn(line: &str) -> ProxyChild {
         let mut c = shell_command(line).expect("command");
         c.stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null());
-        c.spawn().expect("spawn")
+        c.as_std_mut().spawn().expect("spawn")
     }
 
-    fn guarded(line: &str) -> (tokio::process::Child, ChildGuard, ChildWaiter) {
+    fn guarded(line: &str) -> (ProxyChild, ChildGuard, ChildWaiter) {
         let child = spawn(line);
         let (g, w) = guard_child_with(&child, Duration::from_millis(60), Duration::from_millis(60))
             .expect("guard");
@@ -325,7 +376,7 @@ mod tests {
             gpid_file.display()
         );
         let (mut child, guard, mut waiter) = guarded(&line);
-        let leader = child.id().unwrap() as i32;
+        let leader = child.id() as i32;
         let gpid = read_pid(&gpid_file).await;
         // Let the subshell install its trap.
         tokio::time::sleep(Duration::from_millis(150)).await;
