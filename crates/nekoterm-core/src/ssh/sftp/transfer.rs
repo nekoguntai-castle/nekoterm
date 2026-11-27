@@ -1353,7 +1353,7 @@ async fn transfer_pass(
         && let Dest::Remote(c, fp) = &final_dst
     {
         if let Some(dir) = fp.parent() {
-            ensure_rename_probe(c, &dir).await?;
+            ensure_rename_probe(&run.temps, c, &dir).await?;
         }
         if c.rename_replaces() == Some(true) && !c.extensions().hardlink {
             let _ = run.temps.remove_partial_of(dst).await;
@@ -1799,7 +1799,25 @@ async fn open_writer(
 /// server, a case-insensitive volume)? Asked of the directory, once, when a tree enters it: a file with a
 /// lower-case name of ours is created and its upper-case spelling is looked up; the probe file is
 /// removed. `None` when it cannot be tried (a directory we cannot write in): the rules stay as they were.
-pub(crate) async fn remote_folds_case(c: &SftpClient, dir: &RemotePath) -> Option<bool> {
+pub(crate) async fn remote_folds_case(
+    temps: &TempFiles,
+    c: &SftpClient,
+    dir: &RemotePath,
+) -> Option<bool> {
+    // (Detached like the rename probe.)
+    let guard = temps.inflight().enter();
+    let (t, c2, d) = (temps.clone(), c.clone(), dir.clone());
+    tokio::spawn(async move {
+        let _guard = guard;
+        let _gate = c2.probe_gate().await;
+        case_probe(&t, &c2, &d).await
+    })
+    .await
+    .unwrap_or(None)
+}
+
+async fn case_probe(temps: &TempFiles, c: &SftpClient, dir: &RemotePath) -> Option<bool> {
+    remove_old_probes(temps, c).await;
     let name = String::from_utf8(probe_name())
         .ok()?
         .replace(".probe.", ".nekocase-");
@@ -1814,11 +1832,36 @@ pub(crate) async fn remote_folds_case(c: &SftpClient, dir: &RemotePath) -> Optio
     let flags = OpenFlags::WRITE
         .or(OpenFlags::CREATE)
         .or(OpenFlags::EXCLUSIVE);
+    let probe = Dest::Remote(c.clone(), lower.clone());
+    temps.note_probe(probe.clone());
     let f = c.open_file(&lower, flags, &attrs).await.ok()?;
     let _ = f.close().await;
     let same = c.try_lstat(&upper).await.ok().map(|a| a.is_some());
-    let _ = c.remove_file(&lower).await;
+    if matches!(
+        c.remove_file(&lower).await,
+        Ok(()) | Err(SftpError::Status { .. })
+    ) {
+        temps.forget_probe(&probe);
+    }
     same
+}
+
+/// Probe files an earlier probe left (its connection was lost between creating and removing them): removed
+/// through this session when it is the same server, otherwise left for the clean-up.
+pub(crate) async fn remove_old_probes(temps: &TempFiles, c: &SftpClient) {
+    for d in temps.take_probes() {
+        match &d {
+            Dest::Remote(old, p) if old.identity() == c.identity() => {
+                let cl = if old.is_closed() { c } else { old };
+                match cl.remove_file(p.clone()).await {
+                    Ok(()) => {}
+                    Err(e) if e.is_no_such_file() => {}
+                    Err(_) => temps.note_probe(d.clone()),
+                }
+            }
+            _ => temps.note_probe(d.clone()),
+        }
+    }
 }
 
 /// Create the remote temporary file `p` that did not exist: `CREATE | EXCLUSIVE`, so a link or a file planted
@@ -1998,7 +2041,33 @@ async fn finish(
                         }),
                     );
                 }
+                // The temporary name must still be the file we wrote: somebody may have put a link or another
+                // file there since (publishing renames the *name*, so it would publish the replacement). If
+                // not, nothing is published and the file is started again. (A look and a rename are two
+                // steps, and the time between them is all that is left.)
+                if let Some(m) = &seen {
+                    let still = matches!(
+                        d.lstat(&tname)?,
+                        Some(n) if n.kind == localfs::Kind::File && (m.id.is_none() || n.id == m.id)
+                    );
+                    if !still {
+                        return Ok((seen, localfs::Publish::Exists(None)));
+                    }
+                }
                 let published = d.publish(&tname, &fname, replace.as_ref())?;
+                // What is at the final name must be the file we wrote. A link swapped in at the temporary
+                // name after the look above was published by the rename; the link (never what it points
+                // at) is taken away again and the file is started again. (Only a link: anything else at the
+                // name may be somebody's new file.)
+                if published == localfs::Publish::Done
+                    && let Some(m) = &seen
+                    && m.id.is_some()
+                    && let Some(n) = d.lstat(&fname)?
+                    && n.kind == localfs::Kind::Symlink
+                {
+                    let _ = d.remove_file(&fname);
+                    return Ok((seen, localfs::Publish::Exists(None)));
+                }
                 #[cfg(test)]
                 {
                     let hook = AFTER_LOCAL_PUBLISH.lock().unwrap().clone();
@@ -2105,10 +2174,10 @@ async fn remote_publish(
     fp: &RemotePath,
 ) -> Result<bool, SftpError> {
     let Some(st) = p.replace else {
-        return publish_new(c, tp, fp).await;
+        return publish_new(&p.run.temps, c, tp, fp).await;
     };
     match c.try_lstat(fp).await?.map(|a| Info::from_attrs(&a)) {
-        None => return publish_new(c, tp, fp).await,
+        None => return publish_new(&p.run.temps, c, tp, fp).await,
         Some(i) if !st.matches(&i) || i.kind != FileType::File => return Ok(false),
         Some(_) => {}
     }
@@ -2126,9 +2195,14 @@ async fn remote_publish(
 /// ([`ensure_rename_probe`]). There the file is published with `hardlink@openssh.com` (which fails when
 /// the target exists) and the temporary name is removed; without it the file fails
 /// ([`SftpError::NoReplaceUnavailable`]) rather than risk replacing a file.
-async fn publish_new(c: &SftpClient, tp: &RemotePath, fp: &RemotePath) -> Result<bool, SftpError> {
+async fn publish_new(
+    temps: &TempFiles,
+    c: &SftpClient,
+    tp: &RemotePath,
+    fp: &RemotePath,
+) -> Result<bool, SftpError> {
     if let Some(dir) = fp.parent() {
-        ensure_rename_probe(c, &dir).await?;
+        ensure_rename_probe(temps, c, &dir).await?;
     }
     if c.rename_replaces() == Some(true) {
         if !c.extensions().hardlink {
@@ -2171,11 +2245,46 @@ fn probe_name() -> Vec<u8> {
 /// other with the plain rename, the answer is recorded on the session, and both are removed. Nothing of
 /// anybody else's is involved. When the files cannot be made (no permission) nothing is recorded and the
 /// next publish asks again; only a lost session is an error.
-async fn ensure_rename_probe(c: &SftpClient, dir: &RemotePath) -> Result<(), SftpError> {
+async fn ensure_rename_probe(
+    temps: &TempFiles,
+    c: &SftpClient,
+    dir: &RemotePath,
+) -> Result<(), SftpError> {
     if c.rename_replaces().is_some() {
         return Ok(());
     }
+    // Detached, and counted in the ledger's in-flight work: a cancel that drops the caller does not drop the
+    // probe half way (two stray files), and the clean-up that follows waits for it.
+    let guard = temps.inflight().enter();
+    let (t, c2, d) = (temps.clone(), c.clone(), dir.clone());
+    tokio::spawn(async move {
+        let _guard = guard;
+        let _gate = c2.probe_gate().await;
+        // (Another file probed while this one waited?)
+        if c2.rename_replaces().is_some() {
+            return Ok(());
+        }
+        rename_probe(&t, &c2, &d).await
+    })
+    .await
+    .unwrap_or(Ok(()))
+}
+
+async fn rename_probe(
+    temps: &TempFiles,
+    c: &SftpClient,
+    dir: &RemotePath,
+) -> Result<(), SftpError> {
+    remove_old_probes(temps, c).await;
     let (a, b) = (dir.join(&probe_name()), dir.join(&probe_name()));
+    let (da, db) = (
+        Dest::Remote(c.clone(), a.clone()),
+        Dest::Remote(c.clone(), b.clone()),
+    );
+    // (Noted before they exist, forgotten once removed: a connection that dies in between leaves them to
+    // the next probe or the clean-up.)
+    temps.note_probe(da.clone());
+    temps.note_probe(db.clone());
     let attrs = Attrs {
         permissions: Some(0o600),
         ..Attrs::default()
@@ -2206,8 +2315,16 @@ async fn ensure_rename_probe(c: &SftpClient, dir: &RemotePath) -> Result<(), Sft
         };
     }
     // (Removal is best effort: a name left behind is ours, hidden, and listed by `find_orphans`.)
+    let mut removed = true;
     for n in [&a, &b] {
-        let _ = c.remove_file(n).await;
+        removed &= match c.remove_file(n).await {
+            Ok(()) => true,
+            Err(e) => e.is_no_such_file(),
+        };
+    }
+    if removed {
+        temps.forget_probe(&da);
+        temps.forget_probe(&db);
     }
     if let Some(r) = outcome? {
         c.set_rename_replaces(r);

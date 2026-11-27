@@ -239,6 +239,10 @@ async fn run_body(
             });
         }
     };
+    // A probe that a lost connection interrupted earlier in this transfer left empty hidden files: removed now.
+    if let Place::Remote(c, _) = dst {
+        super::transfer::remove_old_probes(&run.temps, c).await;
+    }
     tracker.flush();
     Ok(result)
 }
