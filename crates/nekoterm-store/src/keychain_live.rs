@@ -9,9 +9,10 @@
 //! * Linux: `ReadAlias("default")` and a read of that collection's `Locked` property on
 //!   `org.freedesktop.secrets`, on a **fresh** session bus connection (never the connection the
 //!   `keyring` crate holds behind its process-wide mutex, so a stuck operation cannot block it).
-//!   A service that is not installed or not running is
-//!   [`Error::KeychainUnavailable`]; one that is there but does not answer makes the caller's
-//!   deadline expire.
+//!   The call carries the bus's no-auto-start flag, so NekoTerm never starts a keyring daemon just
+//!   to look: a service that is not running is [`Error::KeychainNotRunning`] at once, no session
+//!   bus is [`Error::KeychainUnavailable`], and one that is there but does not answer makes the
+//!   caller's deadline expire. The explicit "Try again" uses the starting variant.
 //! * Windows and macOS: no call of that kind exists in the crates in use. [`liveness`] returns
 //!   `None` and the caller keeps the earlier behaviour: the probe (write, read back, delete a
 //!   throw-away entry) under the short deadline, and operations under the long cancellable one.
@@ -23,15 +24,33 @@ mod imp {
     const SERVICE: &str = "org.freedesktop.secrets";
     const PATH: &str = "/org/freedesktop/secrets";
 
+    /// The check that never starts a keyring daemon: a service that is not running is
+    /// [`Error::KeychainNotRunning`] at once.
     pub fn liveness() -> Option<fn() -> Result<()>> {
-        Some(check)
+        Some(check_quiet)
+    }
+
+    /// The same check, but the bus may start the service if it is installed and not running
+    /// (what "Try again" asks for explicitly); it can take a few seconds.
+    pub fn liveness_starting() -> Option<fn() -> Result<()>> {
+        Some(check_starting)
+    }
+
+    fn check_quiet() -> Result<()> {
+        check(false)
+    }
+
+    fn check_starting() -> Result<()> {
+        check(true)
     }
 
     /// `Service.ReadAlias("default")` and the `Locked` property of what it names: answered by the
     /// daemon's own main loop (a bare `Peer.Ping` is answered by the bus library even when the
     /// daemon's main loop is wedged, which is the failure being detected) and never opens a
     /// prompt. Any reply, even an error one, proves the service is alive; only silence does not.
-    fn check() -> Result<()> {
+    /// Without `start` the call carries the no-auto-start flag, so the bus does not start a
+    /// keyring daemon for it.
+    fn check(start: bool) -> Result<()> {
         let conn = zbus::blocking::Connection::session()
             .map_err(|_| Error::KeychainUnavailable("no desktop session bus".into()))?;
         let svc =
@@ -39,10 +58,17 @@ mod imp {
                 .map_err(|_| {
                     Error::KeychainUnavailable("the secret service is not reachable".into())
                 })?;
-        let path: zbus::zvariant::OwnedObjectPath = match svc.call("ReadAlias", &("default",)) {
-            Ok(p) => p,
-            Err(e) => return alive_or_missing(e),
+        let flags = if start {
+            Default::default()
+        } else {
+            zbus::proxy::MethodFlags::NoAutoStart.into()
         };
+        let path: zbus::zvariant::OwnedObjectPath =
+            match svc.call_with_flags("ReadAlias", flags, &("default",)) {
+                Ok(Some(p)) => p,
+                Ok(None) => return Ok(()),
+                Err(e) => return alive_or_missing(e, start),
+            };
         if path.as_str() == "/" {
             return Ok(());
         }
@@ -55,18 +81,20 @@ mod imp {
         .map_err(|_| Error::KeychainUnavailable("the secret service is not reachable".into()))?;
         match props.call_method("Get", &("org.freedesktop.Secret.Collection", "Locked")) {
             Ok(_) => Ok(()),
-            Err(e) => alive_or_missing(e),
+            Err(e) => alive_or_missing(e, start),
         }
     }
 
-    fn alive_or_missing(e: zbus::Error) -> Result<()> {
+    fn alive_or_missing(e: zbus::Error, started: bool) -> Result<()> {
         match e {
             zbus::Error::MethodError(name, ..) => {
                 let n = name.as_str();
                 if n.ends_with("ServiceUnknown") || n.ends_with("NameHasNoOwner") {
-                    Err(Error::KeychainUnavailable(
-                        "no secret service is running".into(),
-                    ))
+                    Err(if started {
+                        Error::KeychainUnavailable("no secret service is installed".into())
+                    } else {
+                        Error::KeychainNotRunning
+                    })
                 } else {
                     Ok(())
                 }
@@ -85,7 +113,12 @@ mod imp {
     pub fn liveness() -> Option<fn() -> Result<()>> {
         None
     }
+
+    pub fn liveness_starting() -> Option<fn() -> Result<()>> {
+        None
+    }
 }
 
-/// The non-prompting liveness call of this platform, if there is one.
-pub(crate) use imp::liveness;
+/// The non-prompting liveness calls of this platform, if there are any: the quiet one (never
+/// starts a service) and the one "Try again" uses (may start it).
+pub(crate) use imp::{liveness, liveness_starting};

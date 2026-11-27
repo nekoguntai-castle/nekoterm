@@ -325,7 +325,20 @@ impl fmt::Debug for Resolved {
 }
 
 impl Resolved {
+    /// `check` below takes the store's connection mutex, and a keychain call can wait for the
+    /// user for minutes: so no call through this handle may run while the thread holds the
+    /// connection (inside `with_conn` / `with_tx`). A violation would deadlock; it panics in a
+    /// debug build and fails with an error in a release build.
     fn check(&self) -> Result<()> {
+        if store_lock_held() {
+            debug_assert!(
+                false,
+                "a secret store call was made while the database connection is held"
+            );
+            return Err(Error::Invalid(
+                "a secret store call was made while the database connection is held".into(),
+            ));
+        }
         let (choice, resolved) = self.store.backend_pointers()?;
         let current = match choice {
             SecretBackendChoice::Vault => BackendKind::Vault,
@@ -457,7 +470,9 @@ impl Store {
                     // vault for now, but persist that only once the vault exists (and so may hold
                     // secrets), because a keychain that recovers later would otherwise take new
                     // secrets while the old ones sit in the vault.
-                    Err(Error::KeychainNotAnswering) => {
+                    // The same for a keychain that is not running (nothing owns its name on the
+                    // bus; the probe never starts one): it may be started later.
+                    Err(Error::KeychainNotAnswering | Error::KeychainNotRunning) => {
                         transient_vault =
                             matches!(self.vault().state(), Ok(BackendState::NotInitialised));
                         BackendKind::Vault
@@ -476,8 +491,33 @@ impl Store {
         if resolved == BackendKind::Keychain && crate::keychain::not_answering() {
             return Err(Error::KeychainNotAnswering);
         }
+        // The probe may have taken minutes (an unlock dialog): the user can have pinned the vault
+        // or switched the choice meanwhile. Write the resolution only if both the choice and the
+        // stored resolution are still what they were when the probe started, and decide that
+        // inside the writing transaction; otherwise the probe's result is dropped and what is
+        // stored wins.
+        let mut resolved = resolved;
         if s.secret_backend_resolved != Some(resolved) && !transient_vault {
-            self.update_settings(|c| c.secret_backend_resolved = Some(resolved))?;
+            let (choice0, resolved0) = (s.secret_backend, s.secret_backend_resolved);
+            let mut stored = None;
+            self.update_settings(|c| {
+                stored = Some((c.secret_backend, c.secret_backend_resolved));
+                if c.secret_backend == choice0 && c.secret_backend_resolved == resolved0 {
+                    c.secret_backend_resolved = Some(resolved);
+                }
+            })?;
+            if let Some((choice, res)) = stored {
+                if (choice, res) != (choice0, resolved0) {
+                    resolved = match choice {
+                        SecretBackendChoice::Vault => BackendKind::Vault,
+                        SecretBackendChoice::Keychain => BackendKind::Keychain,
+                        SecretBackendChoice::Auto => res.unwrap_or(resolved),
+                    };
+                    if resolved == BackendKind::Keychain && crate::keychain::not_answering() {
+                        return Err(Error::KeychainNotAnswering);
+                    }
+                }
+            }
         }
         let inner: Arc<dyn SecretStore> = match resolved {
             BackendKind::Keychain => Arc::new(crate::keychain::Keychain::new()),

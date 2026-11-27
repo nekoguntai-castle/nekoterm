@@ -7,6 +7,11 @@ python3-gi and the openssl command line tool (the last only for the "unlock-dela
         Owns org.freedesktop.secrets and never answers a method call, like a wedged
         gnome-keyring (it does not even answer org.freedesktop.DBus.Peer.Ping).
 
+    fake_secret_service.py dismiss
+        As unlock-delay, but Unlock hands back a prompt that the user dismisses at once (the
+        desktop's own unlock dialog closed with Cancel): the collection stays locked and every
+        read or write fails with "prompt dismissed".
+
     fake_secret_service.py unlock-delay SECONDS
         A small working service: it answers Ping and property reads at once, its default
         collection starts locked, and Unlock blocks for SECONDS (as a real keyring does while the
@@ -227,6 +232,9 @@ class Service(Props):
     @dbus.service.method(IFACE, in_signature="ao", out_signature="aoo", async_callbacks=("ok", "err"))
     def Unlock(self, objects, ok, err):
         state["unlock_calls"] += 1
+        if mode == "dismiss" and state["locked"]:
+            ok(dbus.Array([], signature="o"), dbus.ObjectPath(PROMPT))
+            return
         objs = dbus.Array([dbus.ObjectPath(str(o)) for o in objects], signature="o")
         if not state["locked"]:
             ok(objs, dbus.ObjectPath("/"))
@@ -246,6 +254,32 @@ class Service(Props):
         return dbus.Array([], signature="o"), dbus.ObjectPath("/")
 
 
+PROMPT = "/org/freedesktop/secrets/prompt/p1"
+
+
+class Prompt(dbus.service.Object):
+    """The unlock dialog, dismissed by the user as soon as it is shown."""
+
+    IFACE = "org.freedesktop.Secret.Prompt"
+
+    @dbus.service.method(IFACE, in_signature="s", out_signature="")
+    def Prompt(self, window_id):
+        GLib.timeout_add(200, self.finish)
+
+    def finish(self):
+        self.Completed(True, dbus.String(""))
+        return False
+
+    @dbus.service.method(IFACE, in_signature="", out_signature="")
+    def Dismiss(self):
+        pass
+
+    @dbus.service.signal(IFACE, signature="bv")
+    def Completed(self, dismissed, result):
+        pass
+
+
+prompt = Prompt(bus, PROMPT)
 service = Service(bus, SVC)
 collection = Collection(bus, COLL)
 name = dbus.service.BusName("org.freedesktop.secrets", bus)

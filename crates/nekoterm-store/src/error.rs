@@ -71,6 +71,16 @@ pub enum Error {
     /// is **not** marked broken; nothing was decided or changed.
     #[error("waiting for the system keychain was cancelled or ran out of time")]
     KeychainCancelled,
+    /// An earlier call was given up on (cancelled or out of time) and the keychain has not
+    /// finished it yet, so it is still showing its unlock dialog; nothing else is asked of it
+    /// until it does. Returned by "try again" (calls made meanwhile get `KeychainCancelled`).
+    #[error("the system keychain is still waiting for its unlock dialog")]
+    KeychainStillWaiting,
+    /// No secret service owns its name on the session bus right now (it is installed but not
+    /// started yet, or not installed). Nothing was started to find out. In `Auto` this decides
+    /// nothing for good; "try again" may start it.
+    #[error("the system keychain is not running")]
+    KeychainNotRunning,
     #[error("OS keychain error: {0}")]
     Keychain(String),
     #[error("unsupported export format: {0}")]
