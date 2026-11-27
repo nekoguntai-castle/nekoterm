@@ -2117,9 +2117,9 @@ static LOCAL_PUBLISH_STAGE: std::sync::Mutex<Option<StageHook>> = std::sync::Mut
 
 /// Test hook: for a final name, what a publish does just before its exchange (see
 /// `localfs::arm_failed_give_back`); one entry per test, keyed by name.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 type SwapHook = std::sync::Arc<dyn Fn() + Send + Sync>;
-#[cfg(test)]
+#[cfg(all(test, unix))]
 static FAIL_GIVE_BACK_FOR: std::sync::Mutex<Vec<(String, SwapHook)>> =
     std::sync::Mutex::new(Vec::new());
 
@@ -2225,7 +2225,7 @@ async fn finish(
                 }
                 #[cfg(test)]
                 stage_hook(&fname, "after_check");
-                #[cfg(test)]
+                #[cfg(all(test, unix))]
                 {
                     let armed = FAIL_GIVE_BACK_FOR
                         .lock()
@@ -2238,7 +2238,7 @@ async fn finish(
                     }
                 }
                 let published = d.publish(&tname, &fname, replace.as_ref())?;
-                #[cfg(test)]
+                #[cfg(all(test, unix))]
                 localfs::disarm_failed_give_back();
                 // What is at the final name must be the file we wrote. A link swapped in at the temporary
                 // name after the look above was published by the rename; the link (never what it points
@@ -2866,6 +2866,7 @@ mod tests {
     /// Review 6: the exchange of a decided replace displaced a file of the user's that is not the one the answer was
     /// about, and giving it back failed. It is kept under `<final>.displaced-<hex>` (a name no start of ours deletes
     /// and `find_orphans` does not list), our file is at the final name, and the ledger says where the user's file is.
+    #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_user_file_that_a_failed_give_back_displaced_is_kept_and_reported() {
         use super::super::engine::{TransferHooks, TransferResult, run_transfer_with};
