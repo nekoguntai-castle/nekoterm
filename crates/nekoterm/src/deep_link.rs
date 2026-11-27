@@ -381,7 +381,9 @@ pub fn matching_bookmark(
                     && s.username.trim() == t.user.as_deref().unwrap_or("")
             }
             (Session::Telnet(s), Scheme::Telnet) => {
-                s.host.trim().eq_ignore_ascii_case(&t.host) && s.port == t.port_or_default()
+                s.host.trim().eq_ignore_ascii_case(&t.host)
+                    && s.port == t.port_or_default()
+                    && s.login.is_none()
             }
             _ => false,
         })
@@ -593,6 +595,32 @@ mod tests {
             None,
             "another kind never matches"
         );
+    }
+
+    #[test]
+    fn a_telnet_link_matches_only_a_telnet_bookmark_without_a_login() {
+        use nekoterm_store::model::{TelnetLogin, TelnetSession};
+        let mk = |title: &str, login: bool| {
+            nekoterm_store::Bookmark::new(
+                title,
+                nekoterm_store::Session::Telnet(TelnetSession {
+                    host: "r.lan".into(),
+                    port: 23,
+                    login: login.then(|| TelnetLogin {
+                        username: "tester".into(),
+                        require_remote_echo: true,
+                        extra: Default::default(),
+                    }),
+                    ..Default::default()
+                }),
+            )
+        };
+        let list = vec![mk("With login", true), mk("Plain", false)];
+        assert_eq!(
+            matching_bookmark(&list, &ok("telnet://r.lan")).map(|(_, t)| t),
+            Some("Plain".into())
+        );
+        assert_eq!(matching_bookmark(&list[..1], &ok("telnet://r.lan")), None);
     }
 
     #[test]
