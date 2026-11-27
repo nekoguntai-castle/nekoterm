@@ -1419,7 +1419,7 @@ async fn transfer_pass(
     // through, the next `-N` name is used.
     let mut reuse_name = reuse.as_ref().map(|(n, _, _)| n.clone());
     let mut bump = 0u32;
-    let (temp, at_temp, is_reused) = loop {
+    let (temp, at_temp, start, expect_id) = loop {
         let (t, reused) = match reuse_name.take() {
             Some(n) => (n, true),
             None => {
@@ -1447,34 +1447,49 @@ async fn transfer_pass(
             }
         }
         match cand.lstat().await? {
-            None => break (cand, None, reused),
+            None => break (cand, None, 0, None),
             Some(i) => match run.temps.owns_temp(&cand) {
-                // (A temporary file longer than the whole source was extended by somebody: not continued, not
-                // removed; the copy starts under the next name.)
-                Some(_) if matches!((i.size, size), (Some(have), Some(total)) if have > total) => {
+                // The ledger knows the name, and the file is what it wrote so far (a regular file, with the identity
+                // recorded where there is one, and not longer than the source: somebody who extended it made it
+                // theirs).
+                Some(id)
+                    if owned(&cand, id, &i)
+                        && !matches!((i.size, size), (Some(have), Some(total)) if have > total) =>
+                {
+                    let mut start = 0u64;
+                    let mut expect_id: Option<(u64, u64)> = None;
+                    if reused
+                        && let Some((_, rid, acked)) = &reuse
+                        && let Some(total) = size
+                        // A local file is continued only if its identity was recorded (a remote one has none).
+                        && (rid.is_some() || matches!(cand, Dest::Remote(..)))
+                        // The file's size is the highest offset written; what was acknowledged is what the ledger
+                        // recorded (every write below it succeeded): the resume starts at the smaller of the two.
+                        && let Some(have) = i.size.map(|h| h.min(*acked)).filter(|h| *h > 0 && *h <= total)
+                    {
+                        if tail_matches(src, &cand, have, o.resume_check_bytes).await? {
+                            start = have;
+                            expect_id = *rid;
+                        } else {
+                            // The bytes at the name are not the ones we wrote: it is somebody's now, and left as it is.
+                            run.temps.disown_temp(dst, &cand);
+                            continue;
+                        }
+                    }
+                    break (cand, Some((i, id)), start, expect_id);
+                }
+                // Recorded as ours, but not what we wrote (another kind of file, another identity, longer than the
+                // source): never removed or continued, by this attempt or by any later one; the copy starts under
+                // the next name. (Marked and dropped from the ledger, so that nothing supersedes or sweeps it.)
+                Some(_) => {
+                    run.temps.disown_temp(dst, &cand);
                     continue;
                 }
-                Some(id) if owned(&cand, id, &i) => break (cand, Some((i, id)), reused),
-                _ => continue,
+                // Not recorded: not ours, left alone.
+                None => continue,
             },
         }
     };
-    let mut start = 0u64;
-    let mut expect_id: Option<(u64, u64)> = None;
-    if is_reused
-        && let Some((_, rid, acked)) = &reuse
-        && let Some(total) = size
-        // A local file is continued only if its identity was recorded (a remote one has none to record).
-        && (rid.is_some() || matches!(temp, Dest::Remote(..)))
-        && let Some((p, _)) = &at_temp
-        // The file's size is the highest offset written; what was acknowledged is what the ledger recorded
-        // (every write below it succeeded): the resume starts at the smaller of the two.
-        && let Some(have) = p.size.map(|h| h.min(*acked)).filter(|h| *h > 0 && *h <= total)
-        && tail_matches(src, &temp, have, o.resume_check_bytes).await?
-    {
-        start = have;
-        expect_id = *rid;
-    }
     // What may be removed at the temporary name to start it again: only the file the ledger records as ours.
     let owned = at_temp.as_ref().map(|(_, id)| *id);
 
@@ -1487,12 +1502,15 @@ async fn transfer_pass(
         decided.clone(),
     );
     run.temps.set_acked(dst, start);
+    // The most this engine will write to the name: a remote file larger than that is not ours.
+    let bound = size.unwrap_or(o.max_unknown_size);
+    run.temps.set_bound(dst, bound);
     let (writer, start, id) = match open_writer(
         &temp,
         (&run.temps, dst),
         start,
         expect_id,
-        owned,
+        owned.map(|id| (id, bound)),
         run.temps.remote_seen(dst),
     )
     .await
@@ -1501,8 +1519,7 @@ async fn transfer_pass(
         // Something is at our temporary name that we did not make, and appeared meanwhile: it is never
         // touched, the name is not used again, and the file asks again (with the next name).
         Err(SftpError::Conflict { .. }) => {
-            run.temps.discard(dst);
-            run.temps.mark_not_ours(&temp);
+            run.temps.disown_temp(dst, &temp);
             return Ok(Pass::Again);
         }
         // The directory or the server does not let us create the temporary name. The destination is
@@ -1613,6 +1630,7 @@ async fn transfer_pass(
         run,
         dst,
         replace: replace.as_ref(),
+        wrote: bytes_written,
     };
     let fin = finish(&ctx, writer, &temp, &final_dst, src_info).await;
     close_reader(&reader).await;
@@ -1729,7 +1747,7 @@ async fn open_writer(
     record: (&TempFiles, &Dest),
     start: u64,
     expect_id: Option<(u64, u64)>,
-    owned: Option<Option<(u64, u64)>>,
+    owned: Option<(Option<(u64, u64)>, u64)>,
     remote_seen: Option<(u64, Option<u32>)>,
 ) -> Result<(Writer, u64, Option<(u64, u64)>), SftpError> {
     match target {
@@ -1749,7 +1767,7 @@ async fn open_writer(
                         // there is not ours.)
                         Some(m)
                             if m.kind == localfs::Kind::File
-                                && owned.is_some_and(|id| match (id, m.id) {
+                                && owned.is_some_and(|(id, _)| match (id, m.id) {
                                     (Some(a), Some(b)) => a == b,
                                     (None, Some(_)) => false,
                                     (_, None) => true,
@@ -1844,8 +1862,11 @@ async fn open_writer(
             let mut resumed = None;
             if start > 0
                 && let Some(a) = c.try_lstat(p).await?
-                && a.file_type() == FileType::File
             {
+                // (Not a regular file any more: not ours, and left alone.)
+                if a.file_type() != FileType::File {
+                    return Err(SftpError::Conflict { path: p.display() });
+                }
                 match c.open_file(p, OpenFlags::WRITE, &Attrs::default()).await {
                     Ok(f) => {
                         let h = match f.fstat().await {
@@ -1864,7 +1885,9 @@ async fn open_writer(
                         if same {
                             resumed = Some(f);
                         } else {
+                            // Not the file we looked at, or not what a pause left: somebody's, left alone.
                             let _ = f.close().await;
+                            return Err(SftpError::Conflict { path: p.display() });
                         }
                     }
                     Err(e) if e.is_no_such_file() => {}
@@ -1874,7 +1897,9 @@ async fn open_writer(
             let (f, start) = match resumed {
                 Some(f) => (f, start),
                 None => (
-                    fresh_remote(c, p, owned.is_some()).await.map_err(refused)?,
+                    fresh_remote(c, p, owned.map(|(_, b)| b))
+                        .await
+                        .map_err(refused)?,
                     0,
                 ),
             };
@@ -1954,12 +1979,13 @@ pub(crate) async fn remove_old_probes(temps: &TempFiles, c: &SftpClient) {
 
 /// Create the remote temporary file `p` that did not exist: `CREATE | EXCLUSIVE`, so a link or a file planted
 /// at the (predictable, visible) name is never written through. When the name is taken, it is removed (a link
-/// is removed, not its target) and the create is tried again, a few times, only if `may_remove`: the caller
-/// found the ledger's own file there. Anything else is `Conflict`, untouched (the caller uses another name).
+/// is removed, not its target) and the create is tried again, a few times, only if `limit` is given (the caller
+/// found the ledger's own file there) and the file is a regular file no larger than that (the largest size the
+/// engine itself writes to the name). Anything else is `Conflict`, untouched (the caller uses another name).
 async fn fresh_remote(
     c: &SftpClient,
     p: &RemotePath,
-    may_remove: bool,
+    limit: Option<u64>,
 ) -> Result<SftpFile, SftpError> {
     let attrs = Attrs {
         permissions: Some(0o600),
@@ -1982,10 +2008,16 @@ async fn fresh_remote(
             Some(a) if a.file_type() == FileType::Dir => {
                 return Err(SftpError::Exists { path: p.display() });
             }
-            // Somebody else's: left alone (the caller uses another name).
-            Some(_) if !may_remove => return Err(SftpError::Conflict { path: p.display() }),
-            // The ledger's own file (or a link put in its place, which is removed, not its target).
-            Some(_) => c.remove_file(p).await.map_err(|_| e)?,
+            // The ledger's own file, as far as a remote file can be told: a regular file of at most the size the
+            // engine writes to this name.
+            Some(a)
+                if a.file_type() == FileType::File
+                    && matches!((a.size, limit), (Some(s), Some(l)) if s <= l) =>
+            {
+                c.remove_file(p).await.map_err(|_| e)?
+            }
+            // Anything else (a link, a larger file, no limit): somebody else's, left alone (the caller uses another name).
+            Some(_) => return Err(SftpError::Conflict { path: p.display() }),
         }
     }
     Err(SftpError::Conflict { path: p.display() })
@@ -2054,6 +2086,8 @@ struct Publishing<'a> {
     dst: &'a Dest,
     /// The file the answer was about: the only one that may be replaced.
     replace: Option<&'a Stamp>,
+    /// How many bytes this engine wrote to the temporary file and had acknowledged (what the file must measure).
+    wrote: u64,
 }
 
 /// How a finished file ended up.
@@ -2306,17 +2340,17 @@ async fn finish(
                 }
             };
             f.close().await?;
-            // The temporary file must be exactly as long as the source: more means somebody extended it (a resume
-            // refuses such a file, this catches it between our last write and now), less means it was cut.
+            // The temporary file must be exactly as long as what this engine wrote and had acknowledged (not the
+            // source's stat size, which a file under /proc or a log reports as 0): more means somebody extended it
+            // (a resume refuses such a file, this catches it between our last write and now), less means it was cut.
             let refuse = |why: &'static str| {
                 // Not ours any more: never published, never removed (by this or a later attempt), the copy goes on
                 // under another name.
                 let _ = why;
                 run.temps.set_publishing(p.dst, None);
-                run.temps.discard(p.dst);
-                run.temps.mark_not_ours(target);
+                run.temps.disown_temp(p.dst, target);
             };
-            if matches!((src.size, stamp.size), (Some(want), Some(have)) if want != have) {
+            if matches!(stamp.size, Some(have) if have != p.wrote) {
                 refuse("size");
                 return Ok(Fin::Exists);
             }

@@ -64,14 +64,14 @@ M = {
     # ---- our own temporary file: resume and clean-up -------------------------------------
     "r1_resume_without_tail_check": (
         "transfer.rs",
-        "        && tail_matches(src, &temp, have, o.resume_check_bytes).await?\n    {\n        start = have;",
-        "        && true\n    {\n        start = have;",
+        "                        if tail_matches(src, &cand, have, o.resume_check_bytes).await? {",
+        "                        if true {",
         "our temporary file is continued without comparing its tail with the source",
     ),
     "r2_resume_without_identity": (
         "transfer.rs",
         [
-            ("                Some(id) if owned(&cand, id, &i) => break (cand, Some((i, id)), reused),", "                Some(id) => break (cand, Some((i, id)), reused),"),
+            ("                    if owned(&cand, id, &i)\n", "                    if true\n"),
             ("                        Ok(f)\n                            if expect_id\n                                .is_some_and(|e| localfs::file_id(&f).is_some_and(|i| i != e))\n                                || !localfs::is_plain_own_file(&f) =>\n", "                        Ok(f) if false =>\n"),
         ],
         None,
@@ -88,8 +88,8 @@ M = {
     ),
     "r5_resume_at_the_file_size": (
         "transfer.rs",
-        "        && let Some(have) = p.size.map(|h| h.min(*acked)).filter(|h| *h > 0 && *h <= total)",
-        "        && let Some(have) = p.size.map(|h| h.max(*acked * 0)).filter(|h| *h > 0 && *h <= total)",
+        "                        && let Some(have) = i.size.map(|h| h.min(*acked)).filter(|h| *h > 0 && *h <= total)",
+        "                        && let Some(have) = i.size.map(|h| h.max(*acked * 0)).filter(|h| *h > 0 && *h <= total)",
         "review 6: a resume starts at the size of the temporary file, not at the end of what was acknowledged (pipelined writes leave holes above it)",
     ),
     "r6_unrecorded_file_removed": (
@@ -215,7 +215,7 @@ M = {
     "f1_resume_follows_links": (
         "transfer.rs",
         [
-            ("                && a.file_type() == FileType::File\n            {\n                match c.open_file(p, OpenFlags::WRITE, &Attrs::default()).await {", "            {\n                match c.open_file(p, OpenFlags::WRITE, &Attrs::default()).await {"),
+            ("                if a.file_type() != FileType::File {\n                    return Err(SftpError::Conflict { path: p.display() });\n                }\n", ""),
             ("                        let same = matches!(h.file_type(), FileType::File | FileType::Unknown)\n", "                        let same = true\n                            || matches!(h.file_type(), FileType::File | FileType::Unknown)\n"),
         ],
         None,
@@ -351,15 +351,15 @@ M = {
     # ---- review 7 -------------------------------------------------------------------------------------------
     "s1_refusal_keeps_the_entry": (
         "transfer.rs",
-        "                run.temps.discard(p.dst);\n                run.temps.mark_not_ours(target);",
-        "                let _ = target;",
+        "                run.temps.set_publishing(p.dst, None);\n                run.temps.disown_temp(p.dst, target);",
+        "                run.temps.set_publishing(p.dst, None);\n                let _ = target;",
         "review 7: when the look at the remote temporary name refuses, the ledger still records the name as ours (a retry or a clean-up removes the file that was swapped in)",
     ),
     "s2_extended_temp_continued_and_published": (
         "transfer.rs",
         [
-            ("                Some(_) if matches!((i.size, size), (Some(have), Some(total)) if have > total) => {\n                    continue;\n                }\n", ""),
-            ("            if matches!((src.size, stamp.size), (Some(want), Some(have)) if want != have) {", "            if false && matches!((src.size, stamp.size), (Some(want), Some(have)) if want != have) {"),
+            ("                        && !matches!((i.size, size), (Some(have), Some(total)) if have > total) =>\n", "                        =>\n"),
+            ("            if matches!(stamp.size, Some(have) if have != p.wrote) {", "            if false && matches!(stamp.size, Some(have) if have != p.wrote) {"),
         ],
         None,
         "review 7: a remote temporary file longer than the source is continued and published with the trailing bytes (both guards removed: the resume refusal and the size check before the publish; either alone covers the other for an extension between two attempts)",
@@ -402,6 +402,29 @@ M = {
         "                        if !(e.lost_session() || e.is_transient()) {\n                            run.temps.set_publishing(p.dst, None);\n                        }",
         "",
         "review 7: the record of a publish in progress stays after a refusal that did not publish (no test: the record is not visible outside the crate)",
+    ),
+    # ---- review 8 -------------------------------------------------------------------------------------------
+    "u1_no_disown_no_bound_no_guard": (
+        "partial.rs",
+        [
+            ("        Dest::Remote(..) => size_within(bound, info.size),", "        Dest::Remote(..) => true,"),
+            ("            .chain(g.not_ours.iter().cloned())\n            .collect()", "            .collect()"),
+            ("        g.not_ours.insert(n.clone());\n        let k = key_of(dst);", "        let k = key_of(dst);\n        let _ = &n;\n        return;"),
+        ],
+        None,
+        "review 8: a file at a recorded name that is not what we wrote is neither disowned nor protected by the size bound nor by the not-ours list (all three guards removed; each alone is covered by the others)",
+    ),
+    "u3_removal_ignores_not_ours": (
+        "partial.rs",
+        "            .chain(g.not_ours.iter().cloned())\n            .collect()",
+        "            .collect()",
+        "review 8: the removal paths no longer refuse a name marked not ours (the entry or a superseded one still records it)",
+    ),
+    "u5_finish_compares_the_stat_size": (
+        "transfer.rs",
+        "            if matches!(stamp.size, Some(have) if have != p.wrote) {",
+        "            if matches!((src.size, stamp.size), (Some(want), Some(have)) if want != have) {",
+        "review 8: the temporary file is compared with the stat size of the source, not with what was written (a source that reports size 0 and has content is refused)",
     ),
 }
 
