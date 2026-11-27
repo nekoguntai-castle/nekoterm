@@ -48,6 +48,13 @@ def main():
             if fd is not None:
                 os.close(fd)
         master = slave = None
+        # The device node goes with the device. A symlink left pointing at the old pty number would be
+        # reopened by the app as soon as any other process gets that number (another script's shell, a
+        # test), and the app would attach to a stranger's terminal.
+        try:
+            os.remove(link)
+        except FileNotFoundError:
+            pass
 
     plug()
     print("READY", flush=True)

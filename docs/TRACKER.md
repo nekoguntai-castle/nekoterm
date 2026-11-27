@@ -77,8 +77,9 @@ Web and mobile are a separate future project.
 - `scripts/e2e.sh` failed once on mouse reports under load (right press, wheel) and passed on three reruns; unexplained.
 - `scripts/e2e-ssh.sh` "cancelling the password prompt" failed once; unexplained.
 - SFTP: small-file downloads became about 6 % slower with the per-file safety checks; not profiled. Resume identity and the host key fingerprint; per-request deadline for a server that trickles bytes.
+- Telnet: connect timeout and TCP keepalive exist in the engine (`TelnetOptions`) but have no bookmark or editor fields (an additive store change with serde defaults, a form row each, and the plan).
+- Serial: `unplug_and_replug_reconnects_and_drops_input_while_away` and the reconnect e2e step were harness faults (a symlink left pointing at a freed pty number; any process given the number was attached), fixed; the other tests in `serial_pty.rs` that reopen a bare `/dev/pts/N` after an unplug (`reconnect_gives_up_after_the_limit`) still have the same exposure for a few hundred milliseconds.
 - Telnet: a line feed within 100 ms after a carriage return at a chunk boundary is dropped (heuristic for split CR LF); a Ctrl+J typed that fast after Enter is swallowed.
-- Serial: `serial_pty::unplug_and_replug_reconnects_and_drops_input_while_away` failed once in about 30 runs under load (data sent right after a reconnect did not arrive): find out whether bytes are discarded just after reconnect.
 - Saved passwords from before the keyed digest read as "enter it once more"; the old shared keychain entry `meta:binding/key` is not migrated or removed.
 - Single instance on Windows (loopback port plus token file) compiles and has never run.
 - `ssh_config`: a change of the file between the store's cache warm-up and its use inside one operation uses the older snapshot (fails safe: the secret is refused).

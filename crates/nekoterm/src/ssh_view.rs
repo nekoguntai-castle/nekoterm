@@ -927,6 +927,10 @@ impl SshView {
                     Some(
                         cx.subscribe_in(&view, window, |this, _v, ev, _window, cx| match ev {
                             ViewEvent::TitleChanged => cx.emit(SshEvent::TitleChanged),
+                            ViewEvent::Notice(n) => {
+                                this.notices.push(n.clone());
+                                cx.notify();
+                            }
                             ViewEvent::Ended(end) => this.on_end(end.clone(), cx),
                         }),
                     );

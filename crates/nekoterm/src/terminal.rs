@@ -82,6 +82,9 @@ pub struct Shared {
     pub stream: Mutex<crate::streams::status::StreamStatus>,
     /// `stream` changed since the UI last looked.
     pub stream_dirty: AtomicBool,
+    /// Messages from NekoTerm itself, waiting for the tab to show them in its notice bar (never in
+    /// the grid). Bounded; the oldest are dropped.
+    pub notices: Mutex<Vec<String>>,
     /// The session log of this tab, when logging. Output is handed to it from the parser thread
     /// (it never blocks: a full queue drops and counts).
     pub log: Mutex<Option<nekoterm_core::log::SessionLog>>,
@@ -116,6 +119,7 @@ impl Shared {
             last_parse_ns: AtomicU64::new(0),
             stream: Mutex::new(Default::default()),
             stream_dirty: AtomicBool::new(false),
+            notices: Mutex::new(Vec::new()),
             log: Mutex::new(None),
             logging: AtomicBool::new(false),
             log_input: AtomicBool::new(false),
@@ -190,6 +194,22 @@ impl Shared {
 
     pub fn title(&self) -> Option<String> {
         lock(&self.title).clone()
+    }
+
+    /// Queue a message from NekoTerm for the tab's notice bar and wake the UI.
+    pub fn push_notice(&self, text: String) {
+        if text.is_empty() {
+            return;
+        }
+        {
+            let mut n = lock(&self.notices);
+            if n.len() >= 50 {
+                n.remove(0);
+            }
+            n.push(text);
+        }
+        self.stream_dirty.store(true, Ordering::SeqCst);
+        self.notify.mark();
     }
 }
 
@@ -380,7 +400,7 @@ impl Terminal {
         {
             self.shared.log_typed(&*self.session, data);
         }
-        self.session.write(data);
+        self.session.typed(data);
     }
 
     /// Swap the palette used for OSC colour queries.
@@ -453,7 +473,7 @@ fn parse_loop(
             }
         }
         if shared.logging.load(Ordering::Relaxed) {
-            tell_log_trouble(&shared, &mut batch);
+            tell_log_trouble(&shared);
         }
         if !batch.is_empty() {
             parse_batch(&mut processor, &term, &shared, &batch);
@@ -492,14 +512,11 @@ fn take_event(ev: SessionEvent, batch: &mut Vec<Bytes>, shared: &Shared) -> usiz
             batch.push(b);
             n
         }
+        // NekoTerm's own voice never enters the grid (remote bytes could draw the same thing there):
+        // it goes to the tab's notice bar, which only this program draws into.
         SessionEvent::Notice(t) => {
-            if t.is_empty() {
-                return 0;
-            }
-            let b = crate::streams::status::notice_bytes(&t);
-            let n = b.len();
-            batch.push(b);
-            n
+            shared.push_notice(t);
+            0
         }
         SessionEvent::State(sc) => {
             lock(&shared.stream).apply(&sc);
@@ -514,7 +531,7 @@ fn take_event(ev: SessionEvent, batch: &mut Vec<Bytes>, shared: &Shared) -> usiz
 /// The log has a problem: say so once, in the tab, as NekoTerm's own line. A log that stopped on an
 /// error says why (disk full, permission, rotation refused, could not open); only a log that is
 /// still running and lost output because the writer fell behind says "cannot keep up".
-fn tell_log_trouble(shared: &Shared, batch: &mut Vec<Bytes>) {
+fn tell_log_trouble(shared: &Shared) {
     use std::sync::atomic::Ordering::SeqCst;
     if shared.log_drop_told.load(SeqCst) && shared.log_fail_told.load(SeqCst) {
         return;
@@ -528,14 +545,13 @@ fn tell_log_trouble(shared: &Shared, batch: &mut Vec<Bytes>) {
     };
     if let Some(e) = error {
         if !shared.log_fail_told.swap(true, SeqCst) {
-            batch.push(crate::streams::status::notice_bytes(&format!(
-                "Session logging stopped: {e}"
-            )));
+            shared.push_notice(format!("Session logging stopped: {e}"));
         }
     } else if dropped > 0 && !shared.log_drop_told.swap(true, SeqCst) {
-        batch.push(crate::streams::status::notice_bytes(
-            "The session log cannot keep up (slow disk?): some output was not written to it.",
-        ));
+        shared.push_notice(
+            "The session log cannot keep up (slow disk?): some output was not written to it."
+                .into(),
+        );
     }
 }
 
@@ -678,6 +694,34 @@ mod tests {
         r.send("!");
         r.next_wake();
         assert!(crate::snapshot::screen_text(&r.term.term.lock()).starts_with("hello world!"));
+    }
+
+    #[test]
+    fn a_notice_goes_to_the_notice_queue_and_never_into_the_grid() {
+        let mut r = rig();
+        r.send("before ");
+        r.out
+            .send(SessionEvent::Notice(
+                "The saved password was not used: type it again below.".into(),
+            ))
+            .expect("parser alive");
+        r.send("after");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while r.term.shared.bytes.load(Ordering::Relaxed) < 12 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        r.next_wake();
+        let screen = crate::snapshot::screen_text(&r.term.term.lock());
+        assert!(screen.starts_with("before after"), "{screen:?}");
+        assert!(
+            !screen.contains("NekoTerm") && !screen.contains("saved password"),
+            "NekoTerm's voice must not be drawable by anything that writes into the grid: {screen:?}"
+        );
+        assert_eq!(
+            *lock(&r.term.shared.notices),
+            ["The saved password was not used: type it again below."]
+        );
+        assert!(r.term.shared.stream_dirty.load(Ordering::SeqCst));
     }
 
     #[test]

@@ -29,6 +29,15 @@ pub enum Action {
     Reconnect,
     ToggleLogging,
     OpenLogFolder,
+    /// Serial and telnet tabs: what the status bar offers with the mouse, for the keyboard.
+    SerialToggleDtr,
+    SerialToggleRts,
+    SerialSendBreak,
+    SerialBaudUp,
+    SerialBaudDown,
+    TelnetDetails,
+    DismissNotices,
+    NoticeHistory,
     /// Leave the application (asks first while sessions are running, like closing a tab does).
     Quit,
 }
@@ -181,6 +190,54 @@ pub const ACTIONS: &[ActionInfo] = &[
         action: Action::OpenLogFolder,
         id: "open_log_folder",
         title: "Open the log folder",
+        defaults: &[],
+    },
+    ActionInfo {
+        action: Action::SerialToggleDtr,
+        id: "serial_toggle_dtr",
+        title: "Serial: toggle DTR",
+        defaults: &[],
+    },
+    ActionInfo {
+        action: Action::SerialToggleRts,
+        id: "serial_toggle_rts",
+        title: "Serial: toggle RTS",
+        defaults: &[],
+    },
+    ActionInfo {
+        action: Action::SerialSendBreak,
+        id: "serial_send_break",
+        title: "Serial: send BREAK",
+        defaults: &[],
+    },
+    ActionInfo {
+        action: Action::SerialBaudUp,
+        id: "serial_baud_up",
+        title: "Serial: next faster baud rate",
+        defaults: &[],
+    },
+    ActionInfo {
+        action: Action::SerialBaudDown,
+        id: "serial_baud_down",
+        title: "Serial: next slower baud rate",
+        defaults: &[],
+    },
+    ActionInfo {
+        action: Action::TelnetDetails,
+        id: "telnet_details",
+        title: "Telnet: show negotiated options",
+        defaults: &[],
+    },
+    ActionInfo {
+        action: Action::DismissNotices,
+        id: "dismiss_notices",
+        title: "Dismiss this tab's notices",
+        defaults: &[],
+    },
+    ActionInfo {
+        action: Action::NoticeHistory,
+        id: "notice_history",
+        title: "Show this tab's notice history",
         defaults: &[],
     },
     ActionInfo {

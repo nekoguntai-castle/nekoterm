@@ -96,6 +96,10 @@ pub enum SessionEvent {
 pub trait Session: Send + Sync {
     /// Queue bytes for the remote side.
     fn write(&self, data: &[u8]);
+    /// What the user typed (keys, text, paste): like `write`, and the session may echo it locally.
+    fn typed(&self, data: &[u8]) {
+        self.write(data);
+    }
     /// Tell the remote side the window size changed.
     fn resize(&self, cols: u16, rows: u16);
     /// Terminate the session. Safe to call more than once.
