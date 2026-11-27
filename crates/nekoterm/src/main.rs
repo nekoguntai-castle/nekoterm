@@ -21,6 +21,7 @@ mod confirm;
 mod connect;
 mod dialogs;
 mod editor;
+mod files;
 mod import_export;
 mod keys;
 mod mouse;

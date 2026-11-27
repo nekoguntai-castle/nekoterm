@@ -27,6 +27,8 @@ unicode-segmentation = "1"
 # The hand-over challenge (single_instance): a keyed hash, as the store uses.
 hmac = "0.13"
 sha2 = "0.11"
+# The key mixed into the names of partly copied files (files/mod.rs).
+getrandom = "0.4"
 
 [dev-dependencies]
 tempfile = "3"
@@ -36,5 +38,4 @@ libc = "0.2.191"
 
 [target.'cfg(windows)'.dependencies]
 raw-window-handle = "0.6"
-getrandom = "0.4"
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Diagnostics_ToolHelp", "Win32_System_ProcessStatus", "Win32_System_Threading"] }

@@ -31,6 +31,7 @@ use crate::ui::focus::{
     ActiveContainer, FocusState, Intent, KeyboardGate, Layer, Place, needs_move,
 };
 use crate::ui::palette::{Palette, hsla};
+use crate::files::board;
 use crate::ui::panes::{self, Axis, PaneEntry, PaneId, TabFate, Workspace};
 use crate::ui::split::{clamp_sidebar, splitter_handle};
 use crate::ui::tabs::{TAB_BAR_HEIGHT, TabSpec, after_close, next_tab, tab_strip};
@@ -132,6 +133,17 @@ impl Pane {
             Pane::Stream(v) => v.update(cx, |v, _| v.set_log_spec(spec)),
         }
     }
+    /// The file browser, when this pane is one and it is up.
+    fn files(&self, cx: &gpui::App) -> Option<Entity<crate::files::FilesView>> {
+        match self {
+            Pane::Ssh(v) => v.read(cx).files_view(),
+            _ => None,
+        }
+    }
+    /// A file browser with a transfer that failed and nobody has looked at yet.
+    fn files_attention(&self, cx: &gpui::App) -> bool {
+        self.files(cx).is_some_and(|f| f.read(cx).has_attention())
+    }
     /// The terminal inside, once there is one.
     fn terminal(&self, cx: &gpui::App) -> Option<Entity<TerminalView>> {
         match self {
@@ -228,6 +240,9 @@ enum Dest {
         target: PaneId,
         axis: Axis,
     },
+    /// A Files pane (the SFTP browser) of the bookmark, placed like a connect. It makes its own
+    /// connection through the same flow (trust, unlock, password prompts).
+    Files(Placement),
 }
 
 /// Where a new pane goes in the workspace.
@@ -237,6 +252,14 @@ enum Placement {
     Split { target: PaneId, axis: Axis },
 }
 
+/// The pane a split goes next to, for either kind of split.
+fn split_target(dest: &Dest) -> Option<PaneId> {
+    match dest {
+        Dest::Split { target, .. } | Dest::Files(Placement::Split { target, .. }) => Some(*target),
+        _ => None,
+    }
+}
+
 impl Dest {
     fn placement(&self) -> Placement {
         match self {
@@ -244,6 +267,7 @@ impl Dest {
                 target: *target,
                 axis: *axis,
             },
+            Dest::Files(p) => *p,
             _ => Placement::NewTab,
         }
     }
@@ -292,6 +316,7 @@ impl PendingQueue {
             q.dest != Dest::Pane(id)
                 && q.dest != Dest::SaveOffer(id)
                 && !matches!(q.dest, Dest::Split { target, .. } if target == id)
+                && !matches!(q.dest, Dest::Files(Placement::Split { target, .. }) if target == id)
         });
     }
     /// The pane's save offer is gone: its wait has no purpose any more.
@@ -385,6 +410,9 @@ pub struct Root {
     _subs: Vec<Subscription>,
     _tasks: Vec<Task<()>>,
     _sidebar_sub: Option<Subscription>,
+    /// File browsers that were closed with transfers running: the app waits (a bounded time) for
+    /// the engine to remove their partial files before it exits.
+    cleanups: Vec<futures::channel::oneshot::Receiver<bool>>,
 }
 
 /// The idle minutes after which the vault locks (0 = never).
@@ -651,6 +679,7 @@ impl Root {
             _subs: Vec::new(),
             _tasks: Vec::new(),
             _sidebar_sub: None,
+            cleanups: Vec::new(),
         };
         root._sidebar_sub = Some(cx.subscribe_in(
             &sidebar,
@@ -1403,6 +1432,8 @@ impl Root {
                 this.pending.drop_offer(id);
                 this.sync_unlock_dialog(window, cx);
             }
+            // The file browser inside asks for a dialog or a toast.
+            SshEvent::App(r) => this.handle_request(r.clone(), None, window, cx),
         });
         self.push_tab(
             id,
@@ -2035,10 +2066,11 @@ impl Root {
             .filter(|(_, p)| p.view.is_live(cx))
             .map(|(_, p)| p.title.clone())
             .collect();
-        if self.settings.confirm_on_close && !live.is_empty() {
+        let transfers = self.transfers_note(&panes, cx);
+        if (self.settings.confirm_on_close && !live.is_empty()) || transfers.is_some() {
             let this = cx.entity();
             let n = panes.len();
-            let (message, details) = if n == 1 {
+            let (mut message, details) = if n == 1 {
                 (
                     format!("\"{title}\" still has a running session. Closing the tab ends it."),
                     Vec::new(),
@@ -2059,6 +2091,9 @@ impl Root {
                     live.clone(),
                 )
             };
+            if let Some(note) = &transfers {
+                message = format!("{message} {note}");
+            }
             let spec = app::ConfirmSpec {
                 title: "Close this tab?".into(),
                 message,
@@ -2103,13 +2138,17 @@ impl Root {
         }
         let Some(ps) = self.ws.pane(id) else { return };
         let (title, live) = (ps.title.clone(), ps.view.is_live(cx));
-        if self.settings.confirm_on_close && live {
+        let transfers = self.transfers_note(&[id], cx);
+        if (self.settings.confirm_on_close && live) || transfers.is_some() {
             let this = cx.entity();
             let spec = app::ConfirmSpec {
                 title: "Close this pane?".into(),
-                message: format!(
-                    "\"{title}\" still has a running session. Closing the pane ends it."
-                ),
+                message: match &transfers {
+                    Some(note) => format!("\"{title}\": {note}"),
+                    None => format!(
+                        "\"{title}\" still has a running session. Closing the pane ends it."
+                    ),
+                },
                 confirm_label: "Close pane".into(),
                 danger: true,
                 unattended: false,
@@ -2128,24 +2167,103 @@ impl Root {
     /// the way closing one tab does.
     fn request_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let live = self.ws.panes().filter(|(_, p)| p.view.is_live(cx)).count();
-        if self.settings.confirm_on_close && live > 0 {
+        let all: Vec<PaneId> = self.ws.panes().map(|(id, _)| id).collect();
+        let transfers = self.transfers_note(&all, cx);
+        if (self.settings.confirm_on_close && live > 0) || transfers.is_some() {
+            let this = cx.entity();
+            let mut message = match live {
+                0 => String::new(),
+                1 => "One session is still running. Quitting ends it.".to_string(),
+                n => format!("{n} sessions are still running. Quitting ends them."),
+            };
+            if let Some(note) = &transfers {
+                message = format!("{message} {note}").trim().to_string();
+            }
             let spec = app::ConfirmSpec {
                 title: "Quit NekoTerm?".into(),
-                message: if live == 1 {
-                    "One session is still running. Quitting ends it.".into()
-                } else {
-                    format!("{live} sessions are still running. Quitting ends them.")
-                },
+                message,
                 confirm_label: "Quit".into(),
                 danger: true,
                 unattended: false,
                 details: Vec::new(),
-                then: std::rc::Rc::new(|_window, cx| cx.quit()),
+                then: std::rc::Rc::new(move |_window, cx| {
+                    this.update(cx, |r, cx| r.quit_now(cx))
+                }),
             };
             self.open_dialog(DialogKind::Confirm(spec), window, cx);
         } else {
-            cx.quit();
+            self.quit_now(cx);
         }
+    }
+
+    /// What closing `panes` does to unfinished transfers of their file browsers, as one sentence
+    /// (None when nothing is unfinished).
+    fn transfers_note(&self, panes: &[PaneId], cx: &gpui::App) -> Option<String> {
+        let (mut running, mut queued, mut paused) = (0, 0, 0);
+        for id in panes {
+            let d = self
+                .ws
+                .pane(*id)
+                .and_then(|p| p.view.files(cx))
+                .map(|f| f.read(cx).close_decision());
+            if let Some(board::CloseDecision::Ask {
+                running: r,
+                queued: q,
+                paused: p,
+            }) = d
+            {
+                running += r;
+                queued += q;
+                paused += p;
+            }
+        }
+        if running + queued + paused == 0 {
+            return None;
+        }
+        let ask = board::CloseDecision::Ask {
+            running,
+            queued,
+            paused,
+        };
+        Some(format!(
+            "{} The app waits at most {} seconds for that.",
+            ask.describe(),
+            crate::files::SHUTDOWN_BOUND.as_secs()
+        ))
+    }
+
+    /// A closed file browser's transfers were cancelled: remember the clean-up so that quitting
+    /// waits for it (bounded).
+    fn track_cleanup(&mut self, view: &Pane, cx: &mut Context<Self>) {
+        if let Some(f) = view.files(cx) {
+            let rx = f.update(cx, |f, _| f.shutdown(crate::files::SHUTDOWN_BOUND));
+            self.cleanups.push(rx);
+        }
+    }
+
+    /// Exit. Transfers of file browsers still open are cancelled first and the engine gets a
+    /// bounded time ([`crate::files::SHUTDOWN_BOUND`]) to remove the partly copied files; closed
+    /// browsers' clean-ups are waited for too.
+    fn quit_now(&mut self, cx: &mut Context<Self>) {
+        let ids: Vec<PaneId> = self.ws.panes().map(|(id, _)| id).collect();
+        let mut waits = std::mem::take(&mut self.cleanups);
+        for id in ids {
+            if let Some(f) = self.ws.pane(id).and_then(|p| p.view.files(cx)) {
+                waits.push(f.update(cx, |f, _| f.shutdown(crate::files::SHUTDOWN_BOUND)));
+            }
+        }
+        if waits.is_empty() {
+            cx.quit();
+            return;
+        }
+        let bound = crate::files::SHUTDOWN_BOUND + Duration::from_secs(1);
+        cx.spawn(async move |_this, cx| {
+            let all = Box::pin(futures::future::join_all(waits));
+            let timer = Box::pin(cx.background_executor().timer(bound));
+            futures::future::select(all, timer).await;
+            let _ = cx.update(|cx| cx.quit());
+        })
+        .detach();
     }
 
     /// Close a tab: each of its panes closes, and the last one takes the tab with it.
@@ -2161,6 +2279,9 @@ impl Root {
             return;
         }
         let ids: Vec<PaneId> = removed.iter().map(|(id, _)| *id).collect();
+        for (_, st) in &removed {
+            self.track_cleanup(&st.view, cx);
+        }
         drop(removed);
         // The active index is not fixed until `after_tab_removed`: the tab rule waits for it.
         if let Some(a) = typing_in {
@@ -2178,7 +2299,7 @@ impl Root {
     /// the last tab, else pick the tab that is shown now.
     fn after_tab_removed(&mut self, tab: usize, window: &mut Window, cx: &mut Context<Self>) {
         if self.ws.is_empty() {
-            cx.quit();
+            self.quit_now(cx);
             return;
         }
         // A theme preview belongs to the tab it was shown on: when that tab is the one that
@@ -2200,7 +2321,9 @@ impl Root {
             return;
         };
         // The tree, the map, the active pane and the zoom were updated together by the
-        // workspace; dropping the state ends the session and releases the view.
+        // workspace; dropping the state ends the session and releases the view. A file browser's
+        // transfers are cancelled first (its clean-up is remembered for a quit that follows).
+        self.track_cleanup(&state.view, cx);
         drop(state);
         if was_active {
             self.broadcast_active_closed(id, cx);
@@ -2589,6 +2712,9 @@ impl Root {
             AppRequest::ThemesChanged => self.reload_settings(Vec::new(), window, cx),
             AppRequest::ThemePreview(id) => self.set_preview(id, window, cx),
             AppRequest::Run(a) => self.run_action(a, window, cx),
+            AppRequest::OpenFiles { bookmark_id } => {
+                self.open_files(Some(bookmark_id), window, cx)
+            }
             AppRequest::VaultUnlocked => {
                 let fs: Vec<_> = self
                     .modals
@@ -3012,6 +3138,7 @@ impl Root {
             Action::SplitPaneSameBookmark { direction } => {
                 self.split_active(direction, true, window, cx)
             }
+            Action::OpenFiles => self.open_files(None, window, cx),
             Action::ClosePane => {
                 if let Some(id) = self.ws.active_pane_id() {
                     self.request_close_pane(id, window, cx);
@@ -3172,6 +3299,83 @@ impl Root {
         }
     }
 
+    /// Open the file browser (a Files pane). With a bookmark (from the sidebar's menu) it goes
+    /// next to the active SSH pane, or in a tab of its own when the active pane is not SSH. Without
+    /// one (the action) it is for the active SSH pane's own host and needs that pane; any other
+    /// pane is told to use a bookmark. The browser makes its own connection through the ordinary
+    /// flow (trust, unlock and password prompts).
+    fn open_files(
+        &mut self,
+        bookmark: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let active = self.ws.active_pane().map(|(id, ps)| {
+            (
+                id,
+                matches!(ps.view, Pane::Ssh(_)),
+                ps.bookmark_id.clone(),
+                ps.overrides.clone(),
+                match &ps.view {
+                    Pane::Ssh(v) => Some(v.clone()),
+                    _ => None,
+                },
+            )
+        });
+        let Some((target, is_ssh, pane_bookmark, overrides, view)) = active else {
+            return;
+        };
+        if bookmark.is_none() && !is_ssh {
+            self.toast(
+                ToastLevel::Info,
+                "Files open for an SSH pane. Use \"Open files\" in a bookmark's menu in the sidebar to pick a host."
+                    .into(),
+                cx,
+            );
+            self.set_sidebar_visible(true, window, cx);
+            return;
+        }
+        // Beside the active SSH pane when it fits; else in a tab.
+        let mut at = Placement::NewTab;
+        if is_ssh && let Some(tab) = self.ws.tab_index_of(target) {
+            if self.ws.end_zoom(tab) {
+                self.apply_sizes(window, cx);
+                cx.notify();
+            }
+            let area = self.tile_box(window);
+            if let Some(rect) = self.ws.tabs[tab].layout.rect_of(area, target) {
+                let axis = SplitDirection::Auto.axis(rect);
+                if tiles::can_split(rect, axis) {
+                    at = Placement::Split { target, axis };
+                } else if bookmark.is_none() {
+                    self.toast(
+                        ToastLevel::Info,
+                        "There is not enough room to split this pane.".into(),
+                        cx,
+                    );
+                    return;
+                }
+            }
+        }
+        match bookmark.or(pane_bookmark) {
+            Some(b) => self.connect_bookmark(b, Dest::Files(at), window, cx),
+            None => {
+                // A quick-connect pane has no bookmark: its own options (no saved secrets) again.
+                let Some(v) = view else { return };
+                let start = v.read(cx).start_for_files();
+                self.open_ssh_at(
+                    start,
+                    SavedSecrets::default(),
+                    overrides,
+                    None,
+                    at,
+                    window,
+                    cx,
+                );
+            }
+        }
+    }
+
     /// Move the keyboard to another pane of the active tab (ends the zoom first, so the move is
     /// made in the tiled layout). At the edge nothing moves.
     fn focus_pane_move(
@@ -3228,6 +3432,16 @@ impl Root {
             .panes_of(tab)
             .into_iter()
             .filter(|(_, p)| p.view.has_prompt(cx))
+            .map(|(id, _)| id)
+            .collect()
+    }
+
+    /// Panes of tab `tab` that want a look: a prompt, or a file browser with a failed transfer.
+    fn attention_panes(&self, tab: usize, cx: &gpui::App) -> Vec<PaneId> {
+        self.ws
+            .panes_of(tab)
+            .into_iter()
+            .filter(|(_, p)| p.view.has_prompt(cx) || p.view.files_attention(cx))
             .map(|(id, _)| id)
             .collect()
     }
@@ -3847,8 +4061,8 @@ impl Root {
     ) {
         // A split whose target pane closed while this waited (a slow prepare, a dialog) goes nowhere:
         // say so now, before an unlock dialog or a "bookmark changed" question is put up for it.
-        if let Dest::Split { target, .. } = &dest
-            && self.ws.pane(*target).is_none()
+        if let Some(target) = split_target(&dest)
+            && self.ws.pane(target).is_none()
         {
             if let Prepared::Stream(plan) = r {
                 plan.release_password();
@@ -3879,6 +4093,7 @@ impl Root {
         let reference = match &dest {
             Dest::Pane(id) => Some(*id),
             Dest::Split { target, .. } => Some(*target),
+            Dest::Files(Placement::Split { target, .. }) => Some(*target),
             _ => None,
         };
         if let (Some(tab_id), None, Some(trust)) = (reference, &expect, r.trust()) {
@@ -3888,7 +4103,7 @@ impl Root {
             {
                 let (fp, id, again) =
                     (trust.fingerprint.clone(), bookmark_id.clone(), dest.clone());
-                let splitting = matches!(dest, Dest::Split { .. });
+                let splitting = split_target(&dest).is_some();
                 let this = cx.entity();
                 let spec = app::ConfirmSpec {
                     title: "This bookmark changed".into(),
@@ -3917,6 +4132,20 @@ impl Root {
             }
         }
         let fingerprint = r.trust().map(|t| t.fingerprint.clone());
+        // Files need an SSH login: any other kind of bookmark says so.
+        if matches!(dest, Dest::Files(_))
+            && matches!(r, Prepared::Stream(_) | Prepared::Local { .. })
+        {
+            if let Prepared::Stream(plan) = r {
+                plan.release_password();
+            }
+            self.toast(
+                ToastLevel::Info,
+                "Files need an SSH bookmark. This one is not SSH.".into(),
+                cx,
+            );
+            return;
+        }
         match r {
             Prepared::Ssh {
                 bookmark,
@@ -3940,6 +4169,7 @@ impl Root {
                     bookmark_id: Some(bookmark.id.clone()),
                     destination,
                     notices,
+                    files: matches!(dest, Dest::Files(_)),
                 };
                 // The secrets move into the one connection attempt; nothing here keeps them.
                 let existing = match dest {
@@ -3960,7 +4190,7 @@ impl Root {
                         }
                         _ => None,
                     },
-                    Dest::NewTab | Dest::SaveOffer(_) | Dest::Split { .. } => None,
+                    Dest::NewTab | Dest::SaveOffer(_) | Dest::Split { .. } | Dest::Files(_) => None,
                 };
                 match existing {
                     Some((pane, v)) => {
@@ -4021,7 +4251,7 @@ impl Root {
                         }
                         _ => None,
                     },
-                    Dest::NewTab | Dest::SaveOffer(_) | Dest::Split { .. } => None,
+                    Dest::NewTab | Dest::SaveOffer(_) | Dest::Split { .. } | Dest::Files(_) => None,
                 };
                 match existing {
                     Some((pane, v)) => {
@@ -4451,6 +4681,7 @@ impl Render for Root {
         }
         crate::ui::modal::set_max_height(f32::from(window.viewport_size().height) * 0.92);
         let modal_open = !self.modals.is_empty();
+        cx.set_global(crate::files::ModalsOpen(modal_open));
         self.toasts.update(cx, |t, _| {
             t.set_palette(p);
             t.set_anchor(crate::ui::toast::anchor_for(modal_open));
@@ -4474,7 +4705,7 @@ impl Render for Root {
                 attention: panes::tab_attention(
                     i == self.ws.active,
                     t.active,
-                    &self.prompt_panes(i, cx),
+                    &self.attention_panes(i, cx),
                 ),
             })
             .collect();
@@ -4835,6 +5066,34 @@ mod tests {
             "an identical request is not queued twice"
         );
         assert_eq!(q.len(), 2);
+    }
+
+    #[test]
+    fn a_files_pane_waiting_for_an_unlock_goes_with_its_target_pane_and_places_like_a_split() {
+        let at = |t: usize| Placement::Split {
+            target: pid(t),
+            axis: Axis::Horizontal,
+        };
+        assert_eq!(Dest::Files(at(1)).placement(), at(1));
+        assert_eq!(
+            Dest::Files(Placement::NewTab).placement(),
+            Placement::NewTab
+        );
+        assert_eq!(split_target(&Dest::Files(at(2))), Some(pid(2)));
+        assert_eq!(split_target(&Dest::Files(Placement::NewTab)), None);
+        assert_eq!(split_target(&Dest::NewTab), None);
+        let mut q = PendingQueue::default();
+        assert!(q.push(pend("a", Dest::Files(at(1)))));
+        assert!(q.push(pend("b", Dest::Files(at(2)))));
+        assert!(q.push(pend("c", Dest::Files(Placement::NewTab))));
+        q.drop_pane(pid(1));
+        assert_eq!(
+            q.take_all(),
+            vec![
+                pend("b", Dest::Files(at(2))),
+                pend("c", Dest::Files(Placement::NewTab))
+            ]
+        );
     }
 
     #[test]

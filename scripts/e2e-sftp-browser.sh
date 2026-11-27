@@ -1,0 +1,188 @@
+#!/bin/bash
+# GUI end-to-end test for the Files pane (SFTP browser and transfer strip), headless (Xvfb +
+# lavapipe) against the docker SSH fixture, with synthetic XTest input and a THROWAWAY data
+# directory. The session bus is hidden (DBUS_SESSION_BUS_ADDRESS), so the platform file picker
+# is not available and the typed-path dialog is what the script drives.
+#
+#   scripts/e2e-sftp-browser.sh [output-dir]      (default: target/e2e-sftp-browser)
+#
+# Scenarios (what is checked is the file on the server or on disk, never the window alone;
+# the screenshots must still be looked at by eye):
+#   1. `nekoterm ssh fixture`, a folder made through the terminal, then "Open files for this host"
+#      (palette): the Files pane opens as a split with its own login (password prompt), lists the
+#      home folder; type-to-find and Enter go into the new folder.
+#   2. Upload a local file (Ctrl+U, typed path): its SHA-256 on the server equals the local one.
+#   3. Download it back (Ctrl+D, typed folder): the SHA-256 equals.
+#   4. A name conflict: the same download again asks; Enter (Skip is the default) keeps the old file
+#      byte for byte, and no "keep both" copy appears.
+#   5. A 30 MB download, rate limited so it can be paused: paused (the partial file stops growing),
+#      resumed, completed with a matching SHA-256.
+#   6. Cancel in the middle of a 30 MB download and of a 30 MB upload: no temporary file is left on
+#      either side.
+#   7. Delete a folder with files: the confirmation (Tab, Return), then the folder is gone.
+#   8. A file whose name holds an escape sequence and a right-to-left override is listed as harmless
+#      text (screenshot).
+#   9. A 5,000-entry folder lists and scrolls (screenshots, time from the PERF trace).
+set -u
+# Never reach the developer's real keyring from a test (a locked one waits for an unlock dialog);
+# NEKOTERM_E2E_REAL_BUS=1 keeps the session bus.
+[ "${NEKOTERM_E2E_REAL_BUS:-0}" = 1 ] || export DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+OUT=${1:-$ROOT/target/e2e-sftp-browser}
+rm -rf "$OUT"; mkdir -p "$OUT/local" "$OUT/dl" "$OUT/dl2"
+eval "$(bash "$ROOT/crates/nekoterm-core/tests/fixture/fixture.sh" start)" || { echo "fixture failed"; exit 1; }
+cat > "$OUT/ssh_config" <<CFG
+Host fixture
+  HostName 127.0.0.1
+  Port $PORT_MODERN
+  User tester
+Host *
+  PreferredAuthentications password
+  IdentityAgent none
+  IdentitiesOnly yes
+CFG
+export NEKOTERM_SSH_CONFIG="$OUT/ssh_config" NEKOTERM_KNOWN_HOSTS="$OUT/known_hosts"
+unset SSH_AUTH_SOCK
+# The engine's own limiter makes a 30 MB transfer last about ten seconds, long enough to pause.
+export NEKOTERM_FILES_RATE_LIMIT=${NEKOTERM_FILES_RATE_LIMIT:-3000000}
+export NEKOTERM_PERF=1
+APP_ARGS="ssh fixture"
+. "$ROOT/scripts/lib-e2e.sh"
+cleanup_extra() { bash "$ROOT/crates/nekoterm-core/tests/fixture/fixture.sh" stop >/dev/null 2>&1; }
+
+srv() { docker exec -i -u tester "$BASTION_CONTAINER" sh -c "$1"; }
+srv_sha() { srv "sha256sum '$1' 2>/dev/null" | cut -d' ' -f1; }
+local_sha() { sha256sum "$1" 2>/dev/null | cut -d' ' -f1; }
+# Wait until a command succeeds, up to N seconds.
+until_ok() { for _ in $(seq $(( ${2:-20} * 5 ))); do eval "$1" >/dev/null 2>&1 && return 0; sleep 0.2; done; return 1; }
+size_of() { stat -c %s "$1" 2>/dev/null || echo 0; }
+# Press a key and give the app time.
+k() { key "$1" "${2:-0.5}"; }
+# Click at window-relative coordinates.
+click() { $XI click $((WX+$1)) $((WY+$2)) "${3:-1}"; sleep "${4:-0.6}"; }
+
+# ---- local and server fixtures
+head -c 1048576 /dev/urandom > "$OUT/local/up.bin"
+head -c 31457280 /dev/urandom > "$OUT/local/big-up.bin"
+srv 'rm -rf ~/e2e ~/made-here; mkdir -p ~/e2e/many ~/e2e/doomed/sub ~/e2e/evil; head -c 31457280 /dev/urandom > ~/e2e/big30.bin'
+srv 'cd ~/e2e/doomed && echo a > a.txt && echo b > sub/b.txt && echo c > sub/c.txt'
+srv "cd ~/e2e/many && awk 'BEGIN{for(i=1;i<=5000;i++) printf \"file-%05d.txt\\n\", i}' | xargs -n 500 touch"
+srv "cd ~/e2e/evil && touch \"\$(printf 'esc\\033[31mred\\342\\200\\256gpj.exe')\" plain.txt"
+check "the fixture has 5000 entries in the big folder" '[ "$(srv "ls ~/e2e/many | wc -l")" = 5000 ]'
+
+start_app
+shot s00-first-window
+$XI type 'yes'; $XI key Return; sleep 1.5
+$XI type "$PASSWORD"; $XI key Return; sleep 3
+# ---- 1. a folder made through the terminal, then Files for this host
+$XI type 'mkdir ~/made-here && echo hello > ~/made-here/note.txt && echo MADE-OK'; $XI key Return; sleep 1
+shot s01-terminal
+k ctrl+shift+p 0.6
+$XI type 'Open files for this host'; sleep 0.6
+shot s02-palette
+$XI key Return; sleep 2.5
+shot s03-files-password-prompt
+$XI type "$PASSWORD"; $XI key Return; sleep 3.5
+shot s04-files-home
+k F5 1.0
+$XI type 'made'; sleep 0.5
+shot s05-find-made-here
+k Return 1.5
+shot s06-inside-made-here
+check "the app log has no password" '! grep -q "$PASSWORD" "$OUT/app.log"'
+
+# ---- 2. upload (typed path: the platform picker is not there)
+k ctrl+u 1.0
+shot s07-upload-path-dialog
+$XI type "$OUT/local/up.bin"; $XI key Return; sleep 1
+until_ok '[ "$(srv_sha /home/tester/made-here/up.bin)" = "$(local_sha "$OUT/local/up.bin")" ]' 25
+check "upload: the file on the server has the same SHA-256" '[ "$(srv_sha /home/tester/made-here/up.bin)" = "$(local_sha "$OUT/local/up.bin")" ]'
+shot s08-after-upload
+check "no temporary file is left on the server after the upload" '[ -z "$(srv "find /home/tester -name \"*.nekopart\"")" ]'
+
+# ---- 3. download it back
+k F5 1.0
+$XI type 'up.bin'; sleep 0.5
+k ctrl+d 1.0
+shot s09-download-path-dialog
+$XI type "$OUT/dl"; $XI key Return; sleep 1
+until_ok '[ "$(local_sha "$OUT/dl/up.bin")" = "$(local_sha "$OUT/local/up.bin")" ]' 25
+check "download: the file has the same SHA-256" '[ "$(local_sha "$OUT/dl/up.bin")" = "$(local_sha "$OUT/local/up.bin")" ]'
+shot s10-after-download
+
+# ---- 4. a conflict asks; Skip (the default) keeps the old file
+STAMP=$(stat -c %Y-%s "$OUT/dl/up.bin")
+k ctrl+d 1.0
+$XI type "$OUT/dl"; $XI key Return; sleep 2
+shot s11-conflict-dialog
+k Return 2.0
+check "conflict: Skip left the old file as it was" '[ "$(stat -c %Y-%s "$OUT/dl/up.bin")" = "$STAMP" ] && [ "$(local_sha "$OUT/dl/up.bin")" = "$(local_sha "$OUT/local/up.bin")" ]'
+check "conflict: no copy was made beside it" '[ "$(ls "$OUT/dl" | wc -l)" = 1 ]'
+shot s12-after-skip
+
+# ---- 5. a 30 MB download, paused and resumed
+k ctrl+l 0.5
+$XI type '/home/tester/e2e'; $XI key Return; sleep 1.5
+$XI type 'big30'; sleep 0.5
+k ctrl+d 1.0
+$XI type "$OUT/dl"; $XI key Return; sleep 3
+shot s13-big-download-running
+click "${BTN_PAUSE_X:-640}" "${BTN_PAUSE_Y:-585}" 1 1.5
+PART=$(ls "$OUT"/dl/.big30.bin.*.nekopart 2>/dev/null | head -1)
+S1=$(size_of "$PART"); sleep 2.5; S2=$(size_of "$PART")
+shot s14-paused
+check "pause: a partial file exists and it stopped growing ($S1 -> $S2)" '[ -n "$PART" ] && [ "$S1" -gt 0 ] && [ "$S1" = "$S2" ] && [ ! -e "$OUT/dl/big30.bin" ]'
+click "${BTN_PAUSE_X:-640}" "${BTN_PAUSE_Y:-585}" 1 1.0
+until_ok '[ -e "$OUT/dl/big30.bin" ]' 40
+shot s15-resumed-done
+check "resume: the file completed with the same SHA-256" '[ "$(local_sha "$OUT/dl/big30.bin")" = "$(srv_sha /home/tester/e2e/big30.bin)" ]'
+check "no temporary file is left in the download folder" '[ -z "$(ls -a "$OUT/dl" | grep nekopart)" ]'
+
+# ---- 6. cancel in the middle, both directions
+k ctrl+d 1.0
+$XI type "$OUT/dl2"; $XI key Return; sleep 3
+click "${BTN_CANCEL_X:-690}" "${BTN_CANCEL_Y:-585}" 1 2.5
+shot s16-download-cancelled
+check "cancel (download): no temporary file and no result file" '[ -z "$(ls -a "$OUT/dl2" | grep -v "^\.\.\?$")" ]'
+k ctrl+u 1.0
+$XI type "$OUT/local/big-up.bin"; $XI key Return; sleep 3
+click "${BTN_CANCEL_X:-690}" "${BTN_CANCEL_Y:-585}" 1 3
+shot s17-upload-cancelled
+check "cancel (upload): no temporary file and no result file on the server" '[ -z "$(srv "ls -a /home/tester/e2e | grep -E \"big-up|nekopart\"")" ]'
+
+# ---- 7. delete a folder with files (the danger dialog: Tab, then Return)
+k ctrl+l 0.5
+$XI type '/home/tester/e2e'; $XI key Return; sleep 1.5
+$XI type 'doomed'; sleep 0.5
+k Delete 1.0
+shot s18-delete-confirmation
+k Tab 0.4
+k Return 2.5
+check "delete: the folder with its files is gone" '[ -z "$(srv "ls -d /home/tester/e2e/doomed 2>/dev/null")" ]'
+shot s19-after-delete
+
+# ---- 8. a hostile name
+k ctrl+l 0.5
+$XI type '/home/tester/e2e/evil'; $XI key Return; sleep 2
+shot s20-hostile-name
+check "the app is still running after listing the hostile name" 'alive'
+
+# ---- 9. 5,000 entries
+k ctrl+l 0.5
+$XI type '/home/tester/e2e/many'; $XI key Return; sleep 4
+shot s21-5000-entries
+k End 1.0
+shot s22-5000-entries-end
+k Prior 0.5; k Prior 0.5
+shot s23-5000-entries-pageup
+MS=$(awk '/PERF files-list-start/{s=$3} /PERF files-list-done entries=5000/{print $3-s; exit}' "$OUT/app.log")
+echo "info: listing 5000 entries took ${MS:-?} ms (PERF trace, software rendering)"
+check "the 5000-entry listing completed" 'grep -q "files-list-done entries=5000" "$OUT/app.log"'
+
+# ---- end
+RATE=$(grep "files-transfer-done" "$OUT/app.log" | tail -3)
+echo "info: transfers:"; echo "$RATE"
+check "the app is alive at the end" 'alive'
+check "no password in the app log (end)" '! grep -q "$PASSWORD" "$OUT/app.log"'
+stop_app
+exit $FAIL
