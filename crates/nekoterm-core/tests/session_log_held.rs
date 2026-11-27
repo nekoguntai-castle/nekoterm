@@ -88,7 +88,10 @@ fn held_while_logging(hold_current: bool) {
         sent += 1;
     }
     let st = wait_written(&log, sent as u64 * CHUNK as u64);
-    assert!(st.rotations >= 2 && st.error.is_none(), "{st:?}");
+    assert!(
+        st.rotations >= 2 && st.error.is_none() && st.rotation_error.is_none(),
+        "{st:?}"
+    );
     assert!(numbered(&p, 1).exists() && numbered(&p, 2).exists());
     let rotations_before = st.rotations;
 
@@ -105,7 +108,10 @@ fn held_while_logging(hold_current: bool) {
     }
     let st = wait_written(&log, sent as u64 * CHUNK as u64);
     assert_eq!(st.dropped_bytes, 0, "{st:?}");
-    assert!(st.error.is_some(), "the failure must be visible: {st:?}");
+    assert!(
+        st.rotation_error.is_some() && st.error.is_none(),
+        "the failure must be visible: {st:?}"
+    );
     assert_eq!(st.rotations, rotations_before, "{st:?}");
     assert_no_gap(&p, keep);
     assert!(numbered(&p, 1).exists(), "name.log.1 vanished");
@@ -123,7 +129,7 @@ fn held_while_logging(hold_current: bool) {
     }
     let st = wait_written(&log, sent as u64 * CHUNK as u64);
     assert!(st.rotations > rotations_before, "{st:?}");
-    assert!(st.error.is_none(), "{st:?}");
+    assert!(st.rotation_error.is_none() && st.error.is_none(), "{st:?}");
     let st = log.finish();
     assert_eq!(st.dropped_bytes, 0, "{st:?}");
     assert_no_gap(&p, keep);
@@ -158,6 +164,9 @@ fn a_holder_with_delete_sharing_does_not_disturb_rotation() {
         log.output(&chunk(i));
     }
     let st = log.finish();
-    assert!(st.error.is_none() && st.rotations >= 3, "{st:?}");
+    assert!(
+        st.error.is_none() && st.rotation_error.is_none() && st.rotations >= 3,
+        "{st:?}"
+    );
     assert_no_gap(&p, 2);
 }

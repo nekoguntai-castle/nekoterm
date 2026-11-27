@@ -55,6 +55,8 @@ crates/nekoterm-core/tests/fixture/fixture.sh stop
 crates/nekoterm-core/tests/fixture/telnet-fixture.sh stop
 ```
 
+Tests never touch a developer's real OS keychain: `cargo test --workspace` must not prompt, unlock or write to it. App unit tests build `Services::new`, which forces the vault backend under `cfg(test)`; store tests use the vault or an in-memory external store. The few tests that exercise the real keychain run only with `NEKOTERM_REAL_KEYCHAIN_TESTS=1`. `nekoterm-store/tests/keychain_hang.rs` and `keychain_unlock.rs` start their own private D-Bus bus with a fake secret service (silent, or locked with a slow unlock; needs `dbus-daemon`, python3-dbus, python3-gi, openssl; skipped otherwise, but failing when `CI` is set). `scripts/e2e-keychain-wait.sh` shows the "Waiting for the system keychain" state against the same fake.
+
 No personal names anywhere in the repository (files, commit messages, PR text): write "the owner". Contributors in vendored `third_party/` files are upstream's and stay.
 
 No `unwrap()`/`expect()` on runtime input. Secrets never reach logs, errors, `Debug` output or disk in plaintext. Text supplied by a server is untrusted and must be shown as such.

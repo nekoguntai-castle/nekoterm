@@ -51,29 +51,15 @@ impl SessionEnd {
                 nekoterm_core::stream::exit_status_text(*c)
             ),
             SessionEnd::Signaled(s) => format!("killed by signal {s}"),
-            SessionEnd::Terminated(c) => format!("terminated abnormally ({})", ntstatus_text(*c)),
+            SessionEnd::Terminated(c) => format!(
+                "terminated abnormally ({})",
+                nekoterm_core::stream::ntstatus_text(*c)
+            ),
             SessionEnd::ClosedLocally => "closed".into(),
             SessionEnd::ClosedByRemote => "closed by the remote side".into(),
             SessionEnd::Lost(why) => format!("connection lost: {why}"),
             SessionEnd::Failed(why) => format!("session failed: {why}"),
         }
-    }
-}
-
-/// A Windows NTSTATUS exit code as text: `0xC000013A (interrupted by Ctrl+C)`.
-pub fn ntstatus_text(code: u32) -> String {
-    let name = match code {
-        0xC000_013A => Some("interrupted by Ctrl+C"),
-        0xC000_0005 => Some("access violation"),
-        0xC000_0142 => Some("DLL initialization failed"),
-        0xC000_0135 => Some("DLL not found"),
-        0xC000_00FD => Some("stack overflow"),
-        0xC000_0409 => Some("fast fail / stack buffer overrun"),
-        _ => None,
-    };
-    match name {
-        Some(n) => format!("0x{code:08X}, {n}"),
-        None => format!("0x{code:08X}"),
     }
 }
 

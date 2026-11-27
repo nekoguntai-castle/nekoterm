@@ -3949,6 +3949,7 @@ dependencies = [
  "alacritty_terminal",
  "bytes",
  "futures",
+ "getrandom 0.4.3",
  "gpui",
  "hmac 0.13.0",
  "libc",
@@ -4009,6 +4010,7 @@ dependencies = [
  "thiserror 2.0.21",
  "uuid",
  "windows-sys 0.61.2",
+ "zbus",
  "zeroize",
 ]
 
