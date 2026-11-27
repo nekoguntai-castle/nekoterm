@@ -55,6 +55,8 @@ pub struct TermSettings {
     pub cursor_style: nekoterm_store::settings::CursorStyle,
     pub cursor_blink: bool,
     pub copy_on_select: bool,
+    /// Opacity of the default background fill (below 1 only with a window backdrop on).
+    pub bg_alpha: f32,
 }
 
 impl Default for TermSettings {
@@ -66,6 +68,7 @@ impl Default for TermSettings {
             cursor_style: nekoterm_store::settings::CursorStyle::Block,
             cursor_blink: false,
             copy_on_select: false,
+            bg_alpha: 1.0,
         }
     }
 }
@@ -83,6 +86,12 @@ impl TermSettings {
             },
         }
     }
+}
+
+/// `c` with its opacity set to `a` (a window backdrop lets the default background show through).
+fn with_alpha(mut c: gpui::Hsla, a: f32) -> gpui::Hsla {
+    c.a = a;
+    c
 }
 
 /// Should the cursor blink timer exist right now? Every condition must hold, so an
@@ -1115,7 +1124,7 @@ impl Render for TerminalView {
                 cx.observe_window_activation(window, |v, window, cx| v.sync_blink(window, cx)),
             );
         }
-        let bg = hsla(self.theme.background);
+        let bg = with_alpha(hsla(self.theme.background), self.settings.bg_alpha);
         if let Some(err) = &self.error {
             return div()
                 .id("terminal-error")
@@ -1251,22 +1260,34 @@ fn paint_grid(
     cx: &mut App,
 ) {
     stats::note_paint();
-    let (font, font_size, theme, focus, term, layout, marked, mut frame, blinking, blink_on) = view
-        .update(cx, |v, _| {
-            (
-                v.font.clone(),
-                v.font_size,
-                v.theme.clone(),
-                v.focus.clone(),
-                v.terminal.as_ref().map(|t| t.term.clone()),
-                v.layout(),
-                v.marked.clone(),
-                std::mem::take(&mut v.frame),
-                v.blink_task.is_some(),
-                v.blink.visible(true),
-            )
-        });
-    window.paint_quad(fill(bounds, hsla(theme.background)));
+    let (
+        font,
+        font_size,
+        theme,
+        focus,
+        term,
+        layout,
+        marked,
+        mut frame,
+        blinking,
+        blink_on,
+        bg_alpha,
+    ) = view.update(cx, |v, _| {
+        (
+            v.font.clone(),
+            v.font_size,
+            v.theme.clone(),
+            v.focus.clone(),
+            v.terminal.as_ref().map(|t| t.term.clone()),
+            v.layout(),
+            v.marked.clone(),
+            std::mem::take(&mut v.frame),
+            v.blink_task.is_some(),
+            v.blink.visible(true),
+            v.settings.bg_alpha,
+        )
+    });
+    window.paint_quad(fill(bounds, with_alpha(hsla(theme.background), bg_alpha)));
     let (Some(term), Some(layout)) = (term, layout) else {
         view.update(cx, |v, _| v.frame = frame);
         return;

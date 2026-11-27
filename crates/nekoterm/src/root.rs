@@ -229,6 +229,8 @@ pub struct Root {
     initial: Option<Vec<Initial>>,
     fonts: Vec<String>,
     settings: Arc<AppSettings>,
+    /// The window backdrop in effect (the window starts opaque, so `None`).
+    backdrop: nekoterm_core::platform::backdrop::Backdrop,
     themes: Arc<Vec<StoreTheme>>,
     theme_cache: HashMap<String, Arc<Theme>>,
     preview: Option<String>,
@@ -387,6 +389,7 @@ impl Root {
             initial: None,
             fonts,
             settings,
+            backdrop: nekoterm_core::platform::backdrop::Backdrop::None,
             themes,
             theme_cache: HashMap::new(),
             preview: None,
@@ -668,6 +671,11 @@ impl Root {
             self.preview = None;
         }
         self.settings = settings.clone();
+        let backdrop = crate::backdrop_setting::effective(&settings);
+        if backdrop != self.backdrop {
+            self.backdrop = backdrop;
+            crate::backdrop_setting::apply_to_window(window, backdrop);
+        }
         self.themes = themes.clone();
         self.theme_cache.clear();
         cx.set_global(SettingsGlobal(settings.clone()));
@@ -2460,7 +2468,14 @@ impl Render for Root {
             .relative()
             .flex()
             .flex_col()
-            .bg(hsla(p.bg))
+            // With a window backdrop the material shows through where the terminal fill is translucent.
+            .bg(
+                if self.backdrop == nekoterm_core::platform::backdrop::Backdrop::None {
+                    hsla(p.bg)
+                } else {
+                    gpui::transparent_black()
+                },
+            )
             .on_mouse_down(
                 gpui::MouseButton::Left,
                 cx.listener(|this, _e, _w, cx| this.touch(cx)),
