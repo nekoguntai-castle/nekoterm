@@ -32,7 +32,7 @@
 //!   the numbering. A rename that fails because another program holds a file open (Windows
 //!   sharing errors) is retried, 300 ms in total at most. If the files still cannot be shifted, logging
 //!   goes on in the current file, which then grows past the limit; the error is in
-//!   [`LogStats::error`] and rotation is tried again after another 64 KiB or one second,
+//!   [`LogStats::rotation_error`] and rotation is tried again after another 64 KiB or one second,
 //!   whichever comes first. Writes between attempts are not slowed.
 //! * **Files** (Unix): opened with mode 0600, never through a symbolic link (`O_NOFOLLOW`), never
 //!   blocking on a FIFO. After opening, the file must be a regular file owned by the current user
@@ -170,9 +170,11 @@ pub struct LogStats {
     pub rotations: u64,
     /// Escape sequences abandoned for being too long (text mode).
     pub overlong_sequences: u64,
-    /// The I/O error that stopped logging, or the last failed rotation (logging goes on in the
-    /// current file, past the size limit; cleared when a later rotation succeeds).
+    /// The I/O error that stopped logging (the log is dead; later output is dropped).
     pub error: Option<String>,
+    /// The last failed rotation. Logging goes on in the current file, past the size limit; cleared
+    /// when a later rotation succeeds.
+    pub rotation_error: Option<String>,
 }
 
 /// Where a log is: still being opened (the writer thread is creating the folder and the file; output
@@ -220,6 +222,8 @@ struct Inner {
     cv: Condvar,
     c: Counters,
     error: Mutex<Option<String>>,
+    /// The last failed rotation (logging goes on); see [`LogStats::rotation_error`].
+    rotation_error: Mutex<Option<String>>,
     cap: usize,
     /// The file being written (the planned path until the writer has opened it).
     path: Mutex<PathBuf>,
@@ -269,6 +273,7 @@ impl SessionLog {
             cv: Condvar::new(),
             c: Counters::default(),
             error: Mutex::new(None),
+            rotation_error: Mutex::new(None),
             cap: cfg.queue_bytes.max(1),
             path: Mutex::new(cfg.path.clone()),
             opened: AtomicBool::new(false),
@@ -421,6 +426,7 @@ impl SessionLog {
             rotations: c.rotations.load(Ordering::Relaxed),
             overlong_sequences: c.overlong.load(Ordering::Relaxed),
             error: lock(&self.inner.error).clone(),
+            rotation_error: lock(&self.inner.rotation_error).clone(),
         }
     }
 
@@ -1017,12 +1023,12 @@ impl Writer {
                 Ok(Rotation::Done) => {
                     rotated = true;
                     self.rotation_failed = None;
-                    *lock(&inner.error) = None;
+                    *lock(&inner.rotation_error) = None;
                 }
                 Ok(Rotation::Failed(e)) => {
                     // The files could not be shifted: keep appending to the current file and
                     // try again later.
-                    *lock(&inner.error) = Some(e.to_string());
+                    *lock(&inner.rotation_error) = Some(e.to_string());
                     self.rotation_failed = Some((self.size, Instant::now()));
                 }
                 Err(e) => {
