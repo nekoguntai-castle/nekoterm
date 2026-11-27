@@ -447,6 +447,18 @@ impl Store {
         self.secret_store_with_probe(&crate::keychain::Keychain::probe)
     }
 
+    /// The handle the application gets from [`Store::secret_store`], around `inner` instead of
+    /// the real keychain (for tests that must drive the wrapped handle without reaching the OS).
+    /// The store's settings decide whether it is still current, as for the real one.
+    #[doc(hidden)]
+    pub fn wrap_secret_store_for_tests(&self, inner: Arc<dyn SecretStore>) -> Arc<dyn SecretStore> {
+        Arc::new(Resolved {
+            store: self.clone(),
+            own: inner.kind(),
+            inner,
+        })
+    }
+
     /// As [`Store::secret_store`] with a custom keychain probe (for tests).
     pub fn secret_store_with_probe(
         &self,
