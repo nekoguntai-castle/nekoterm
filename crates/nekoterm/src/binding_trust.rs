@@ -80,40 +80,74 @@ impl TrustKey {
     }
 
     /// The key of the data directory `dir`, created (owner-only) when missing or damaged.
+    ///
+    /// The key is written whole to a temporary file in the same directory (owner-only, synced)
+    /// and published with a hard link, which fails when the name exists: the key file is never
+    /// seen empty or half written, and of two instances starting together the loser reads the
+    /// winner's file. A file counts as damaged only when it still has the wrong length after a
+    /// short retry (3 tries, 50 ms apart); then it is replaced.
     pub fn load_or_create(dir: &Path) -> std::io::Result<TrustKey> {
         let path = dir.join(KEY_FILE);
-        if let Some(k) = Self::read(&path) {
-            return Ok(k);
+        for attempt in 0..2 {
+            let (found, damaged) = Self::read_retry(&path);
+            if let Some(k) = found {
+                return Ok(k);
+            }
+            // Only a file seen with the wrong length is removed: one that is merely missing
+            // may have been published by another instance a moment ago.
+            if attempt == 0 && damaged {
+                let _ = std::fs::remove_file(&path);
+            }
+            let key = Self::ephemeral();
+            match Self::publish(dir, &path, &key) {
+                Ok(()) => return Ok(key),
+                // Someone else published first: read theirs on the next pass.
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
         }
-        // A damaged file is replaced. `create_new` so two instances starting together end up
-        // with the same key (the loser reads the winner's file).
-        if path.exists() {
-            let _ = std::fs::remove_file(&path);
+        Self::read_retry(&path).0.ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, "the key file is damaged")
+        })
+    }
+
+    /// The key in `path`, and whether the file exists but is damaged (wrong length after 3 tries).
+    fn read_retry(path: &Path) -> (Option<TrustKey>, bool) {
+        for i in 0..3 {
+            if let Some(k) = Self::read(path) {
+                return (Some(k), false);
+            }
+            if !path.exists() {
+                return (None, false);
+            }
+            if i < 2 {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
         }
-        let key = Self::ephemeral();
+        (None, true)
+    }
+
+    /// Write `key` to a temporary file and link it to `path`; `AlreadyExists` when `path` exists.
+    fn publish(dir: &Path, path: &Path, key: &TrustKey) -> std::io::Result<()> {
+        use std::io::Write;
         let hex: String = key.0.iter().map(|b| format!("{b:02x}")).collect();
+        let nonce: u64 = nekoterm_store::util::random_bytes::<8>()
+            .map(u64::from_le_bytes)
+            .unwrap_or_else(|_| u64::from(std::process::id()));
+        let tmp = dir.join(format!("{KEY_FILE}.{}.{nonce:x}.tmp", std::process::id()));
         let mut opts = std::fs::OpenOptions::new();
         opts.write(true).create_new(true);
         nekoterm_core::platform::private_file(&mut opts);
-        match opts.open(&path) {
-            Ok(mut f) => {
-                use std::io::Write;
-                nekoterm_core::platform::restrict_file(&path)?;
-                f.write_all(hex.as_bytes())?;
-                f.sync_all()?;
-                Ok(key)
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                for _ in 0..20 {
-                    if let Some(k) = Self::read(&path) {
-                        return Ok(k);
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(25));
-                }
-                Err(e)
-            }
-            Err(e) => Err(e),
-        }
+        let mut f = opts.open(&tmp)?;
+        let written = (|| {
+            nekoterm_core::platform::restrict_file(&tmp)?;
+            f.write_all(hex.as_bytes())?;
+            f.sync_all()
+        })();
+        drop(f);
+        let linked = written.and_then(|()| std::fs::hard_link(&tmp, path));
+        let _ = std::fs::remove_file(&tmp);
+        linked
     }
 
     fn read(path: &Path) -> Option<TrustKey> {
@@ -923,6 +957,43 @@ mod tests {
         assert_ne!(a.fingerprint(&r), c.fingerprint(&r));
         // It is not a setting, so it is never exported.
         assert!(!nekoterm_store::settings::PORTABLE_SETTINGS.contains(&"binding-trust.key"));
+    }
+
+    #[test]
+    fn instances_starting_together_end_with_one_key() {
+        let r = resolve(&local("/bin/sh"), &|_| None);
+        for round in 0..40 {
+            let d = tempfile::tempdir().expect("tmp");
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+            let handles: Vec<_> = (0..8)
+                .map(|_| {
+                    let (dir, b) = (d.path().to_path_buf(), barrier.clone());
+                    std::thread::spawn(move || {
+                        b.wait();
+                        TrustKey::load_or_create(&dir)
+                    })
+                })
+                .collect();
+            let fps: Vec<String> = handles
+                .into_iter()
+                .map(|h| {
+                    let k = h.join().expect("thread").expect("key");
+                    k.fingerprint(&r)
+                })
+                .collect();
+            let on_disk = TrustKey::load_or_create(d.path()).expect("disk");
+            assert!(
+                fps.iter().all(|f| *f == on_disk.fingerprint(&r)),
+                "round {round}: instances ended with different keys"
+            );
+            // No temporary file is left behind.
+            let names: Vec<_> = std::fs::read_dir(d.path())
+                .expect("dir")
+                .filter_map(|e| e.ok())
+                .map(|e| e.file_name())
+                .collect();
+            assert_eq!(names.len(), 1, "{names:?}");
+        }
     }
 
     #[test]
