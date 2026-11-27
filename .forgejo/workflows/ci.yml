@@ -101,12 +101,13 @@ jobs:
   # Nothing here runs a Windows binary. Runs in the same Debian 13 image as the
   # selftest job because its LLVM 19 packages are new enough (the script needs
   # >= 17); Ubuntu 22.04's are LLVM 14.
-  # Manual only (workflow_dispatch) until the repository owner decides whether to
-  # accept the sysroot this job downloads: a third-party repackaging of
-  # Microsoft's CRT and SDK, fetched unpinned. See scripts/ci/cross-windows.sh.
+  # Runs on every pull request and push (and by hand). The sysroot this job
+  # downloads is a third-party repackaging of Microsoft's CRT and SDK; its content is
+  # pinned by scripts/ci/xwin-sysroot.sha256 (checked by
+  # scripts/ci/verify-xwin-sysroot.sh) and cached on that file, and cargo-xwin by
+  # scripts/ci/setup-xwin.sh. To update the sysroot, see the header of the checksum file.
   cross-windows:
     name: cross-windows
-    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     container:
       image: docker.io/library/debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
@@ -149,15 +150,15 @@ jobs:
             ${{ runner.os }}-cross-cargo-
 
       # The MSVC CRT and Windows SDK sysroot that cargo-xwin downloads (several
-      # GB). Keyed on the cargo-xwin pin only: the download does not depend on
-      # our code, so a source change never fetches it again, and the sysroot
-      # stays the one the last green run used (cargo-xwin otherwise takes the
-      # latest release of it).
+      # GB). Keyed on the cargo-xwin pin and the recorded sysroot checksum only: the
+      # download does not depend on our code, so a source change never fetches it
+      # again. cross-windows.sh verifies the restored or downloaded tree against the
+      # checksum, so a stale or different cache fails instead of being used.
       - name: Restore Windows SDK cache
         uses: https://data.forgejo.org/actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ~/.cache/cargo-xwin
-          key: ${{ runner.os }}-xwin-sdk-${{ hashFiles('scripts/ci/setup-xwin.sh') }}
+          key: ${{ runner.os }}-xwin-sdk-${{ hashFiles('scripts/ci/setup-xwin.sh', 'scripts/ci/xwin-sysroot.sha256') }}
 
       # Compiled output for both targets; keyed on the dependency set.
       - name: Restore target cache
@@ -176,6 +177,9 @@ jobs:
 
       - name: Install cargo-xwin
         run: scripts/ci/setup-xwin.sh
+
+      - name: Test the licence gate and the sysroot checksum check
+        run: scripts/ci/test-cross-gate.sh
 
       - name: Cross-check for Windows
         run: |
