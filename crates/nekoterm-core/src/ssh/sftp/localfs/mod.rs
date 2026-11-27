@@ -332,6 +332,12 @@ pub(crate) fn is_plain_own_file(f: &File) -> bool {
     os::is_plain_own_file(f)
 }
 
+/// Did the open refuse because a symbolic link stands at the name (`O_NOFOLLOW`: `ELOOP`)? A link that
+/// appeared between the look and the create of a temporary name: the name is ours, so it is looked at again.
+pub(crate) fn refused_a_link(e: &io::Error) -> bool {
+    os::refused_a_link(e)
+}
+
 /// Open a file for reading by path. With `nofollow` a symlink at `path` is an error.
 pub(crate) fn open_read(path: &Path, nofollow: bool) -> io::Result<File> {
     os::open_read(path, nofollow)

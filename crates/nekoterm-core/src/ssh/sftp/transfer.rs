@@ -1689,9 +1689,13 @@ async fn open_writer(
                         Some(_) => d.remove_file(&n)?,
                         None => {}
                     }
+                    #[cfg(test)]
+                    open_temp_hook(&n);
                     Ok((d.create_new(&n)?, 0))
                 };
                 let (f, s) = if start > 0 {
+                    #[cfg(test)]
+                    open_temp_hook(&n);
                     match d.open_write(&n) {
                         Ok(f)
                             if expect_id
@@ -1703,6 +1707,8 @@ async fn open_writer(
                         }
                         Ok(f) => (f, start),
                         Err(e) if e.kind() == std::io::ErrorKind::NotFound => fresh(d)?,
+                        // A link where the partial file was (the open never follows one): not ours, started again.
+                        Err(e) if localfs::refused_a_link(&e) => fresh(d)?,
                         Err(e) => return Err(e),
                     }
                 } else {
@@ -1982,6 +1988,18 @@ static AFTER_LOCAL_PUBLISH: std::sync::Mutex<Option<PublishHook>> = std::sync::M
 type StageHook = std::sync::Arc<dyn Fn(&std::ffi::OsStr, &str) + Send + Sync>;
 #[cfg(test)]
 static LOCAL_PUBLISH_STAGE: std::sync::Mutex<Option<StageHook>> = std::sync::Mutex::new(None);
+
+/// Test hook: runs between the look at a new local temporary name and the exclusive create of it.
+#[cfg(test)]
+static OPEN_TEMP: std::sync::Mutex<Option<StageHook>> = std::sync::Mutex::new(None);
+
+#[cfg(test)]
+fn open_temp_hook(name: &std::ffi::OsStr) {
+    let hook = OPEN_TEMP.lock().unwrap().clone();
+    if let Some(h) = hook {
+        h(name, "create");
+    }
+}
 
 #[cfg(test)]
 fn stage_hook(name: &std::ffi::OsStr, stage: &str) {
@@ -2661,5 +2679,92 @@ mod tests {
             names.sort();
             assert_eq!(names, [name.as_str(), "src", "victim"], "{stage}");
         }
+    }
+
+    /// A link appears at our partial file's name between the look (a regular file, ours) and the open that
+    /// continues it (which never follows a link: `ELOOP`): the name is ours, so the file is started again
+    /// (the link is removed, never followed) instead of failing. Found by the randomised test.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_link_that_replaces_the_partial_file_before_the_resume_opens_it_is_removed() {
+        use super::super::engine::{TransferHooks, TransferResult, run_transfer_with};
+        let d = tempfile::tempdir().unwrap();
+        let (src, dst) = (d.path().join("src"), d.path().join("hookresume"));
+        std::fs::write(&src, vec![3u8; 3_000_000]).unwrap();
+        let victim = d.path().join("victim");
+        std::fs::write(&victim, b"VICTIM").unwrap();
+        let temps = TempFiles::new();
+        let opts = |rate: Option<u64>| TransferOptions {
+            name_rules: LocalNameRules::UNIX,
+            rate_limit: rate,
+            progress_interval: Duration::from_millis(10),
+            ..TransferOptions::default()
+        };
+        // First attempt: paused when a part of the file is written.
+        let ctl = ControlToken::new();
+        let first = tokio::spawn({
+            let (s, t, c, h) = (
+                src.clone(),
+                dst.clone(),
+                ctl.clone(),
+                TransferHooks {
+                    temps: temps.clone(),
+                    ..TransferHooks::default()
+                },
+            );
+            let o = opts(Some(1_000_000));
+            async move { run_transfer_with(&Place::Local(s), &Place::Local(t), o, c, h).await }
+        });
+        let partial = |d: &Path| {
+            std::fs::read_dir(d)
+                .unwrap()
+                .flatten()
+                .find(|e| {
+                    let n = e.file_name().to_string_lossy().into_owned();
+                    n.starts_with(".hookresume.") && n.ends_with(".nekopart")
+                })
+                .and_then(|e| e.metadata().ok())
+                .map_or(0, |m| m.len())
+        };
+        let end = std::time::Instant::now() + Duration::from_secs(20);
+        while partial(d.path()) < 300_000 {
+            assert!(std::time::Instant::now() < end, "no partial file");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        ctl.pause();
+        let r1 = first.await.unwrap().unwrap();
+        assert!(
+            matches!(r1, TransferResult::File(FileOutcome::Paused)),
+            "{r1:?}"
+        );
+        // The link appears right before the second attempt opens the partial file.
+        let once = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (dir, v2) = (d.path().to_path_buf(), victim.clone());
+        *OPEN_TEMP.lock().unwrap() = Some(Arc::new(move |n, _| {
+            let n = n.to_string_lossy().into_owned();
+            if n.starts_with(".hookresume.")
+                && !once.swap(true, std::sync::atomic::Ordering::SeqCst)
+            {
+                std::fs::remove_file(dir.join(&n)).unwrap();
+                std::os::unix::fs::symlink(&v2, dir.join(&n)).unwrap();
+            }
+        }));
+        let r = run_transfer_with(
+            &Place::Local(src),
+            &Place::Local(dst.clone()),
+            opts(None),
+            ControlToken::new(),
+            TransferHooks {
+                temps,
+                ..TransferHooks::default()
+            },
+        )
+        .await;
+        *OPEN_TEMP.lock().unwrap() = None;
+        assert!(
+            matches!(r, Ok(TransferResult::File(FileOutcome::Completed { .. }))),
+            "{r:?}"
+        );
+        assert_eq!(std::fs::read(&dst).unwrap(), vec![3u8; 3_000_000]);
+        assert_eq!(std::fs::read(&victim).unwrap(), b"VICTIM");
     }
 }

@@ -295,3 +295,7 @@ fn replace_file(to: &Path, from: &Path) -> io::Result<()> {
     }
     Ok(())
 }
+
+pub(super) fn refused_a_link(_e: &io::Error) -> bool {
+    false
+}

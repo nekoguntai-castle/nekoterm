@@ -470,6 +470,10 @@ impl DirInner {
     }
 }
 
+pub(super) fn refused_a_link(e: &io::Error) -> bool {
+    e.raw_os_error() == Some(libc::ELOOP)
+}
+
 pub(super) fn is_plain_own_file(f: &File) -> bool {
     use std::os::unix::fs::MetadataExt;
     match f.metadata() {

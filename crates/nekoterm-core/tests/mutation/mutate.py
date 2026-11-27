@@ -275,6 +275,12 @@ M = {
         "            && false\n            && super::transfer::remote_folds_case(&run.temps, c, p).await == Some(true)",
         "a remote directory that folds case is treated as case-sensitive (A and a collide silently)",
     ),
+    "e1_link_at_partial_file_fails_the_resume": (
+        "transfer.rs",
+        "                        Err(e) if localfs::refused_a_link(&e) => fresh(d)?,\n",
+        "",
+        "a link that replaces our local partial file between the look and the open that continues it fails the file (ELOOP) instead of starting it again",
+    ),
     "c2_probe_leftovers_never_swept": (
         "transfer.rs",
         "    for d in temps.take_probes() {\n        match &d {",

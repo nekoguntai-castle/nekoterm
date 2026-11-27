@@ -401,6 +401,11 @@ async fn run_seed(seed: u64) -> Result<(), String> {
     r.map_err(|e| format!("{e}\n--- events ---\n{}", log.lock().unwrap().join("\n")))
 }
 
+/// An empty file of a probe (the rename probe, the case probe) whose removal a lost connection cut short.
+fn probe_leftover(leaf: &str, content: &[u8]) -> bool {
+    content.is_empty() && (leaf.starts_with(".probe.") || leaf.starts_with(".nekocase-"))
+}
+
 fn temp_like(rel: &str, n: u64) -> String {
     let (dir, name) = rel.rsplit_once('/').map_or(("", rel), |(d, n)| (d, n));
     let hex = format!(
@@ -799,7 +804,7 @@ async fn run_seed_inner(seed: u64, log_out: Arc<Mutex<Vec<String>>>) -> Result<(
                             let leaf = rel.rsplit('/').next().unwrap_or(rel);
                             // (A probe whose removal a lost connection cut short is an empty hidden file, see `check_chain`.)
                             if is_partial_name(leaf.as_bytes())
-                                && !(leaf.starts_with(".probe.") && snap1[rel].is_empty())
+                                && !probe_leftover(leaf, &snap1[rel])
                                 && statics[ci].want(rel).is_none()
                                 && !user_names.contains(rel)
                             {
@@ -1612,7 +1617,7 @@ fn check_chain(k: &Check) -> Result<(), String> {
                     }
                     // (A probe that a lost connection interrupted leaves an empty hidden file until the next probe or clean-up of
                     // its ledger; `f5_a_probe_interrupted_by_a_lost_connection_is_cleaned_up_later` covers the removal.)
-                    _ if leaf.starts_with(".probe.") && v.is_empty() => {}
+                    _ if probe_leftover(leaf, v) => {}
                     _ if is_partial_name(leaf.as_bytes()) => {
                         return Err(format!(
                             "temporary files left: {name} ({} bytes, starts {:?})",
