@@ -1181,16 +1181,20 @@ fn k4_a_keychain_that_is_alive_but_locked_decides_nothing_while_the_unlock_is_pe
         !s.auto_choice_waiting_for_keychain(),
         "a cancelled unlock is not a silent keychain"
     );
-    // Even with a vault around (and nothing resolved), a cancel does not move the user anywhere.
+    // With a vault around (and nothing resolved) the vault is chosen and pinned before any
+    // probe, so a keychain question (or its cancel) cannot split the passwords.
     let s3 = Store::open_in_memory().unwrap();
     vault_of(&s3);
     s3.update_settings(|c| c.secret_backend_resolved = None)
         .unwrap();
-    assert!(matches!(
-        s3.secret_store_with_probe(&probe),
-        Err(Error::KeychainCancelled)
-    ));
-    assert_eq!(s3.settings().unwrap().secret_backend_resolved, None);
+    let before = calls.load(Ordering::SeqCst);
+    let h = s3.secret_store_with_probe(&probe).unwrap();
+    assert_eq!(h.kind(), BackendKind::Vault);
+    assert_eq!(calls.load(Ordering::SeqCst), before, "no probe was made");
+    assert_eq!(
+        s3.settings().unwrap().secret_backend_resolved,
+        Some(BackendKind::Vault)
+    );
     let s2 = Store::open_in_memory().unwrap();
     s2.update_settings(|c| c.secret_backend = SecretBackendChoice::Keychain)
         .unwrap();

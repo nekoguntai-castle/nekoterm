@@ -225,11 +225,18 @@ fn save_blocking(
         message: if keychain_wait_ended(&e) {
             // One coherent message for a cancelled wait (the describe text for it says "nothing
             // was changed", which is not true of a save that wrote the bookmark).
+            let why = if matches!(e, nekoterm_store::Error::KeychainStillWaiting) {
+                "the system keychain is still waiting for its unlock dialog"
+            } else {
+                "waiting for the system keychain was cancelled"
+            };
             if typed_count == 0 {
-                "The bookmark was saved. Its old saved passwords could not be cleaned up, because waiting for the system keychain was cancelled; they will not be used.".to_string()
+                format!(
+                    "The bookmark was saved. Its old saved passwords could not be cleaned up, because {why}; they will not be used."
+                )
             } else {
                 format!(
-                    "The bookmark was saved. Its {} not saved, because waiting for the system keychain was cancelled.",
+                    "The bookmark was saved. Its {} not saved, because {why}.",
                     if only_password {
                         "password was"
                     } else {
@@ -2355,6 +2362,32 @@ mod tests {
             !e.message.contains("Nothing was changed"),
             "no clash: {}",
             e.message
+        );
+        assert!(e.saved.is_some());
+    }
+
+    #[test]
+    fn a_keychain_still_waiting_for_its_dialog_says_so_not_cancelled() {
+        let svc = crate::app::Services::new(nekoterm_store::Store::open_in_memory().unwrap());
+        let b = nekoterm_store::Bookmark::ssh("web", "web.example.com", "deploy");
+        let typed = TypedSecrets {
+            password: Some(Zeroizing::new("hunter2".to_string())),
+            ..Default::default()
+        };
+        let r = save_blocking(
+            Some(svc.clone()),
+            b,
+            false,
+            typed,
+            (false, false, false),
+            &|_| Err(nekoterm_store::Error::KeychainStillWaiting),
+        );
+        let Err(e) = r else {
+            panic!("the save must report the waiting keychain");
+        };
+        assert_eq!(
+            e.message,
+            "The bookmark was saved. Its password was not saved, because the system keychain is still waiting for its unlock dialog."
         );
         assert!(e.saved.is_some());
     }
