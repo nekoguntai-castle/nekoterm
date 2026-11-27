@@ -86,7 +86,6 @@ Web and mobile are a separate future project.
 - Secrets manager: the "will not be used" row is cramped; a tab notice can sit partly under a dialog.
 - Serial: nothing has run against real hardware (baud, parity, control lines, USB unplug and identity).
 - The patched russh copy in `third_party/russh` (window adjust on consumption, not on receipt) is not upstreamed. Posting it to the public project needs the owner's go-ahead.
-- Windows: `session::tests::local_end_states_keep_their_reason` in `crates/nekoterm` fails on Windows (`Signaled("15")` vs `Signaled("TERM")`, no signal names there); passes on Linux. Crate is the Linux session's.
 - Windows: core and app keep two NTSTATUS name tables with different wording (`nekoterm-core` `stream/session.rs`, `crates/nekoterm/src/session.rs`); one shared table in core.
 - Session log rotation, UI part (`crates/nekoterm`): `nekoterm-core` now keeps logging when a rotation fails (a program holds a log file open on Windows) and puts the error in `LogStats::error` (cleared when a later rotation succeeds). Show that error to the user; nothing reads it yet.
 - Windows: programs with their own hidden console (`start /min cmd`, `Start-Process -WindowStyle Hidden`, `ssh -f`) survive a closed tab by design and are invisible to the user afterwards. The session does not track or observe "console children gone", so a stuck console host teardown would go unnoticed (`docs/windows-arm64.md`, "Closing a tab").
