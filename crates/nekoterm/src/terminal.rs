@@ -95,8 +95,7 @@ pub struct Shared {
     /// When typed input may be recorded (`streams::gate`).
     gate: crate::streams::gate::InputGate,
     /// This log's trouble was already shown in the tab (once each, reset when a log starts).
-    log_drop_told: AtomicBool,
-    log_fail_told: AtomicBool,
+    log_told: Mutex<LogTold>,
     cols: AtomicU16,
     rows: AtomicU16,
 }
@@ -124,8 +123,7 @@ impl Shared {
             logging: AtomicBool::new(false),
             log_input: AtomicBool::new(false),
             gate: Default::default(),
-            log_drop_told: AtomicBool::new(false),
-            log_fail_told: AtomicBool::new(false),
+            log_told: Mutex::new(LogTold::default()),
             cols: AtomicU16::new(cols),
             rows: AtomicU16::new(rows),
         }
@@ -141,8 +139,7 @@ impl Shared {
             }
         }));
         self.gate.reset();
-        self.log_drop_told.store(false, Ordering::SeqCst);
-        self.log_fail_told.store(false, Ordering::SeqCst);
+        *lock(&self.log_told) = LogTold::default();
         self.log_input.store(log.logs_input(), Ordering::SeqCst);
         *lock(&self.log) = Some(log);
         self.logging.store(true, Ordering::SeqCst);
@@ -547,30 +544,70 @@ fn take_event(ev: SessionEvent, batch: &mut Vec<Bytes>, shared: &Shared) -> usiz
     }
 }
 
-/// The log has a problem: say so once, in the tab, as NekoTerm's own line. A log that stopped on an
-/// error says why (disk full, permission, rotation refused, could not open); only a log that is
-/// still running and lost output because the writer fell behind says "cannot keep up".
-fn tell_log_trouble(shared: &Shared) {
-    use std::sync::atomic::Ordering::SeqCst;
-    if shared.log_drop_told.load(SeqCst) && shared.log_fail_told.load(SeqCst) {
-        return;
+/// What the user was already told about the current log, so each trouble is shown once.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct LogTold {
+    /// "Cannot keep up" (output dropped while the log runs).
+    dropped: bool,
+    /// The log stopped on an error.
+    stopped: bool,
+    /// The current rotation failure episode (reset when a rotation succeeds and the error clears).
+    rotation: bool,
+}
+
+/// Decide which notices the log's current state calls for, and mark them told. A stop is always
+/// told once, even after a rotation failure. A rotation failure (logging goes on in the current
+/// file) is told once per episode; it ends when the error clears. Only a log that is still running
+/// and lost output because the writer fell behind says "cannot keep up".
+fn log_notices(
+    told: &mut LogTold,
+    stop: Option<&str>,
+    rotation: Option<&str>,
+    dropped_bytes: u64,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    if rotation.is_none() {
+        told.rotation = false;
+    } else if !told.rotation {
+        told.rotation = true;
+        if let Some(e) = rotation {
+            out.push(format!(
+                "Session log could not be rotated ({e}); still writing to the current file."
+            ));
+        }
     }
-    let (error, dropped) = match lock(&shared.log).as_ref() {
-        Some(l) => {
-            let st = l.stats();
-            (st.error, st.dropped_bytes)
+    if let Some(e) = stop {
+        if !told.stopped {
+            told.stopped = true;
+            out.push(format!("Session logging stopped: {e}"));
         }
-        None => return,
-    };
-    if let Some(e) = error {
-        if !shared.log_fail_told.swap(true, SeqCst) {
-            shared.push_notice(format!("Session logging stopped: {e}"));
-        }
-    } else if dropped > 0 && !shared.log_drop_told.swap(true, SeqCst) {
-        shared.push_notice(
+    } else if dropped_bytes > 0 && !told.dropped {
+        told.dropped = true;
+        out.push(
             "The session log cannot keep up (slow disk?): some output was not written to it."
                 .into(),
         );
+    }
+    out
+}
+
+/// The log has a problem: say so, in the tab, as NekoTerm's own line (see [`log_notices`]).
+fn tell_log_trouble(shared: &Shared) {
+    if lock(&shared.log_told).stopped {
+        return;
+    }
+    let st = match lock(&shared.log).as_ref() {
+        Some(l) => l.stats(),
+        None => return,
+    };
+    let notices = log_notices(
+        &mut lock(&shared.log_told),
+        st.error.as_deref(),
+        st.rotation_error.as_deref(),
+        st.dropped_bytes,
+    );
+    for n in notices {
+        shared.push_notice(n);
     }
 }
 
@@ -1027,6 +1064,53 @@ mod tests {
     }
 
     #[test]
+    fn a_rotation_failure_is_told_once_per_episode() {
+        let mut t = LogTold::default();
+        let n = log_notices(&mut t, None, Some("in use"), 0);
+        assert_eq!(n.len(), 1, "{n:?}");
+        assert!(
+            n[0].contains("could not be rotated") && n[0].contains("in use"),
+            "{n:?}"
+        );
+        assert!(!n[0].contains("stopped"), "{n:?}");
+        // Still failing: nothing more.
+        assert!(log_notices(&mut t, None, Some("in use"), 0).is_empty());
+        // A later rotation succeeded: the episode is over, nothing is said.
+        assert!(log_notices(&mut t, None, None, 0).is_empty());
+        // Failing again: told again.
+        let n = log_notices(&mut t, None, Some("in use"), 0);
+        assert_eq!(n.len(), 1, "{n:?}");
+    }
+
+    #[test]
+    fn a_stop_after_a_rotation_failure_is_still_told() {
+        let mut t = LogTold::default();
+        assert_eq!(log_notices(&mut t, None, Some("in use"), 0).len(), 1);
+        let n = log_notices(&mut t, Some("disk full"), Some("in use"), 0);
+        assert_eq!(n, vec!["Session logging stopped: disk full".to_string()]);
+        assert!(log_notices(&mut t, Some("disk full"), Some("in use"), 0).is_empty());
+        // A stop with no earlier rotation failure.
+        let mut t = LogTold::default();
+        let n = log_notices(&mut t, Some("disk full"), None, 0);
+        assert_eq!(n, vec!["Session logging stopped: disk full".to_string()]);
+    }
+
+    #[test]
+    fn drops_alone_say_cannot_keep_up_once() {
+        let mut t = LogTold::default();
+        assert!(log_notices(&mut t, None, None, 0).is_empty());
+        let n = log_notices(&mut t, None, None, 10);
+        assert_eq!(n.len(), 1, "{n:?}");
+        assert!(n[0].contains("cannot keep up"), "{n:?}");
+        assert!(log_notices(&mut t, None, None, 20).is_empty());
+        // After a stop the drops are expected: no "cannot keep up".
+        let mut t = LogTold::default();
+        let n = log_notices(&mut t, Some("x"), None, 99);
+        assert_eq!(n.len(), 1, "{n:?}");
+        assert!(n[0].contains("stopped"), "{n:?}");
+    }
+
+    #[test]
     fn a_log_that_cannot_open_says_why_and_is_not_called_slow() {
         use nekoterm_core::stream::SessionKind;
         let d = tempfile::tempdir().unwrap();
@@ -1083,8 +1167,7 @@ mod tests {
             .attach_log(nekoterm_core::log::SessionLog::open_background(
                 nekoterm_core::log::LogConfig::new(d2.path().join("ok.log")),
             ));
-        assert!(!term.shared.log_fail_told.load(Ordering::SeqCst));
-        assert!(!term.shared.log_drop_told.load(Ordering::SeqCst));
+        assert_eq!(*lock(&term.shared.log_told), LogTold::default());
         finish(term);
     }
 
