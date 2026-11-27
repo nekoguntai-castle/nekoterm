@@ -23,7 +23,7 @@ Last full update: 2026-11-26, by the Linux coordinating session.
 | App shell | sidebar, connection editor, quick connect, settings, themes with preview, key bindings, saved passwords (lock, auto-lock, reveal), import and export; `ssh_config` per-host blocks for bookmarks; Quit (Ctrl+Shift+Q); one instance per profile; each saved secret carries a keyed digest of its destination and value |
 | Telnet, serial, session logging | engines only (`nekoterm-core`: `telnet/`, `serial/`, `log/`), behind one session interface (`stream/`); no screens yet |
 | Windows groundwork | compiles for `aarch64-pc-windows-msvc` and `x86_64-pc-windows-msvc`; on-device verification in progress by the Windows session |
-| CI | format check (rustfmt defaults, a gate), lint, tests, selftest, container tests for SSH and telnet; `cross-windows` job is manual-only (it downloads a third-party repackaging of Microsoft's SDK, unpinned) |
+| CI | format check (rustfmt defaults, a gate), lint, tests, selftest, container tests for SSH and telnet; `cross-windows` job (Windows ARM64 and x64 compile and clippy from Linux) runs on every pull request and push; its Microsoft SDK sysroot is verified against a recorded checksum |
 
 Rules the code enforces, each written at the top of the file named:
 - Focus: one derived keyboard owner, one function moves focus (`crates/nekoterm/src/ui/focus.rs`).
@@ -54,7 +54,7 @@ The owner set this order on 2026-11-26. Take items top to bottom; items in one g
    - Split panes (data model and pane-id routing done on `feat/pane-ids`: `ui/panes.rs`, one pane per tab for now; UI not built: no split actions, no layout renderer, no resizing, no `Place::Pane`)
    - Quick commands / snippets (to be designed: the earlier storage for them was removed on purpose)
    - Batch input (send input to several tabs)
-   - Shell integration (working directory, command marks)
+   - Shell integration (working directory, command marks); with the working directory known, the window title becomes "NekoTerm — <working directory of the active tab>"
    - In-band transfer UI (waits for the engine)
 2. **Around the app**
    - Sync (needs an owner decision: what it syncs to)
@@ -86,12 +86,17 @@ Web and mobile are a separate future project.
 - Secrets manager: the "will not be used" row is cramped; a tab notice can sit partly under a dialog.
 - Serial: nothing has run against real hardware (baud, parity, control lines, USB unplug and identity).
 - The patched russh copy in `third_party/russh` (window adjust on consumption, not on receipt) is not upstreamed. Posting it to the public project needs the owner's go-ahead.
-- "Programs started from a tab die with the tab" on Windows (job object behaviour): design choice to confirm with the owner.
 - Windows: `session::tests::local_end_states_keep_their_reason` in `crates/nekoterm` fails on Windows (`Signaled("15")` vs `Signaled("TERM")`, no signal names there); passes on Linux. Crate is the Linux session's.
 - Windows: core and app keep two NTSTATUS name tables with different wording (`nekoterm-core` `stream/session.rs`, `crates/nekoterm/src/session.rs`); one shared table in core.
+- Session log rotation, UI part (`crates/nekoterm`): `nekoterm-core` now keeps logging when a rotation fails (a program holds a log file open on Windows) and puts the error in `LogStats::error` (cleared when a later rotation succeeds). Show that error to the user; nothing reads it yet.
 - Selftest timing (`crates/nekoterm/src/selftest.rs`): keystroke latency is measured by polling with gpui's 1 ms timer, which on Windows fires far less often, so Windows reports about 15 ms too much per step (real keystroke to paint start 19 ms, reported 34 ms). Record timestamps where the events happen (write, last parse, paint) instead. Details in `docs/windows-arm64.md` ("Keystroke latency and first frame").
 - First frame (`crates/nekoterm`): starting the PTY spawn and shell discovery on a thread before `Application::run`, like the store prefetch, would save about 80 ms on Windows (first frame 444-455 ms after `main`, of which gpui/D3D11 init is about 310 ms).
-- The `cross-windows` CI job: owner decision pending (enable as is, pin the SDK download to a release and checksum, or keep manual now that a Windows machine builds natively).
+- Windows: programs with their own hidden console (`start /min cmd`, `Start-Process -WindowStyle Hidden`, `ssh -f`) survive a closed tab by design and are invisible to the user afterwards. The session does not track or observe "console children gone", so a stuck console host teardown would go unnoticed (`docs/windows-arm64.md`, "Closing a tab").
+- The `cross-windows` CI job is enabled and pinned (owner decision): cargo-xwin 0.24.1, sysroot content checked against `scripts/ci/xwin-sysroot.sha256`. This pins by detection, not by selecting a version: when the CI cache is evicted or its key changes, the job downloads upstream's newest sysroot, and if upstream has moved, every PR's cross-windows job fails until someone accepts the new value. Expect that occasionally; the fix is a one-line change of the recorded value after reviewing it (see the file header).
+- Tests that fail only on a heavily loaded machine (each passes when run alone; causes not all known): `serial_pty::unplug_and_replug_reconnects_and_drops_input_while_away` and `scripts/e2e-serial.sh` at the replug step (being investigated on `feat/telnet-serial-ui`); `openpty failed` in the serial tests; `scripts/e2e-focus.sh` (two checks failed once, then passed three times).
+- One CI container-job failure was traced to the `ssh_config` cache trusting file timestamps (fixed); the cause was inferred, because Forgejo offers no API for job logs.
+- A keychain entry written under the old shared key (before the per-profile key) is not migrated: such a saved password is refused and must be entered once more.
+- Single instance per profile has never been run on Windows.
 
 ## Never verified anywhere
 

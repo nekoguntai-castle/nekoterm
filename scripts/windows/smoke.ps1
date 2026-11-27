@@ -32,6 +32,7 @@ param(
     [string]$Exe = (Join-Path $env:USERPROFILE '.nekoterm-target\release\nekoterm.exe'),
     [string]$ScratchDir = (Join-Path ([IO.Path]::GetTempPath()) 'nekoterm-smoke'),
     [string]$ResultsDir = '',
+    [string]$DataDir = '',
     [int]$Runs = 3,
     [string]$Bash = 'C:\Program Files\Git\bin\bash.exe',
     [string]$SshTarget = $env:NEKOTERM_SMOKE_SSH_TARGET,
@@ -227,7 +228,7 @@ if (-not $SkipStartup) {
     Write-Host "== startup ($Runs runs) =="
     if ($Runs -lt 1) { $failures.Add("startup: -Runs must be at least 1 (got $Runs)") }
     else {
-        $data = Join-Path $ScratchDir 'data-startup'
+        $data = if ($DataDir) { $DataDir } else { Join-Path $ScratchDir 'data-startup' }
         Reset-Dir $data
         $env1 = $baseEnv + @{ NEKOTERM_DATA_DIR = $data }
         $profileOk = $false
