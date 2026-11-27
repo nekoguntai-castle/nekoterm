@@ -71,7 +71,8 @@ impl Fake {
         }
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(dir.join("run"), std::fs::Permissions::from_mode(0o700));
+            let _ =
+                std::fs::set_permissions(dir.join("run"), std::fs::Permissions::from_mode(0o700));
         }
         // The private bus configuration has no service directories at all (see the file), so
         // the bus can never activate a real keyring.
@@ -103,7 +104,10 @@ impl Fake {
         }
         // Prove the bus cannot start anything: no activatable org.freedesktop.secrets.
         assert!(
-            !fake.activatable_names().iter().any(|n| n.contains("secrets")),
+            !fake
+                .activatable_names()
+                .iter()
+                .any(|n| n.contains("secrets")),
             "the private test bus must have no activatable secret service"
         );
         let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))

@@ -4,7 +4,8 @@
 //! Entries are stored under service `nekoterm`, user `<owner>/<slot>`.
 //! Keychains cannot be enumerated here, so cleanup iterates the known slots.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
@@ -25,6 +26,10 @@ pub const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 /// service has proved it is alive. Long, because a locked keyring shows its own unlock dialog and
 /// the call blocks until the user is done with it. Expiry does **not** trip the breaker.
 pub const UNLOCK_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// How long the explicit "Try again" gives a keyring that is installed but not running to be
+/// started by the bus and to answer.
+pub const START_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// A wait for the keychain shows up in [`waiting_for`] once it has lasted this long.
 pub const WAIT_NOTICE_AFTER: Duration = Duration::from_secs(1);
@@ -99,27 +104,66 @@ pub fn take_late_notices() -> Vec<LateNotice> {
     std::mem::take(&mut *LATE.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
-type SetSeq = Vec<((String, SecretKey), u64)>;
-static SET_SEQ: Mutex<SetSeq> = Mutex::new(Vec::new());
+// ---- the order of writes and deletes of one key ------------------------------------------------
 
-/// Number a write of `key`; a late completion is taken back only while no newer write of the
-/// same key has begun.
-fn next_set_seq(service: &str, key: &SecretKey) -> u64 {
-    let mut g = SET_SEQ.lock().unwrap_or_else(|e| e.into_inner());
-    let id = (service.to_string(), key.clone());
-    let n = WAIT_ID.fetch_add(1, Ordering::SeqCst);
-    match g.iter_mut().find(|(k, _)| *k == id) {
-        Some((_, v)) => *v = n,
-        None => g.push((id, n)),
-    }
-    n
+/// Every write and every delete of a key gets a number, taken here under one lock. A call that
+/// was given up on keeps running on its helper thread and can land long after newer calls: it may
+/// act only while its number is still the latest of the key, and the check and the act are one
+/// step under the key's own lock, so a newer call can never be undone by an older one.
+struct KeySlot {
+    latest: AtomicU64,
+    /// Held while a helper thread checks the number and acts.
+    act: Mutex<()>,
 }
 
-fn is_latest_set(service: &str, key: &SecretKey, n: u64) -> bool {
-    let g = SET_SEQ.lock().unwrap_or_else(|e| e.into_inner());
-    g.iter()
-        .find(|((s, k), _)| s == service && k == key)
-        .is_some_and(|(_, v)| *v == n)
+type KeyMap = HashMap<(String, SecretKey), Arc<KeySlot>>;
+static KEYS: LazyLock<Mutex<KeyMap>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+#[derive(Clone)]
+struct KeyOp {
+    slot: Arc<KeySlot>,
+    n: u64,
+    prev: u64,
+}
+
+impl KeyOp {
+    fn begin(service: &str, key: &SecretKey) -> KeyOp {
+        let slot = {
+            let mut g = KEYS.lock().unwrap_or_else(|e| e.into_inner());
+            g.entry((service.to_string(), key.clone()))
+                .or_insert_with(|| {
+                    Arc::new(KeySlot {
+                        latest: AtomicU64::new(0),
+                        act: Mutex::new(()),
+                    })
+                })
+                .clone()
+        };
+        // One counter, so two callers never get the same number and the later one wins.
+        let n = WAIT_ID.fetch_add(1, Ordering::SeqCst);
+        let prev = slot.latest.swap(n, Ordering::SeqCst);
+        KeyOp { slot, n, prev }
+    }
+
+    /// The call never reached the keychain (it was refused at once): give the number back, unless
+    /// a newer call has taken one meanwhile.
+    fn release(&self) {
+        let _ = self.slot.latest.compare_exchange(
+            self.n,
+            self.prev,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        );
+    }
+
+    /// Run `act` only if no newer call has begun for the key; `None` when one has.
+    fn act_if_latest<T>(&self, act: impl FnOnce() -> T) -> Option<T> {
+        let _g = self.slot.act.lock().unwrap_or_else(|e| e.into_inner());
+        if self.slot.latest.load(Ordering::SeqCst) != self.n {
+            return None;
+        }
+        Some(act())
+    }
 }
 
 // ---- the guard --------------------------------------------------------------------------------
@@ -144,6 +188,25 @@ enum Waited<T> {
 
 type Late<T> = Box<dyn FnOnce(Result<T>) + Send>;
 
+/// Which real operation is in progress, and whether one was given up on and is still running.
+#[derive(Debug, Default)]
+struct LongState {
+    /// A real operation is waiting on its helper thread (one at a time).
+    busy: bool,
+    /// The last real operation was cancelled or ran out of time and its helper thread has not
+    /// returned yet: the keychain is waiting for the user's unlock dialog. At most one exists:
+    /// while it does, every new real operation is refused at once.
+    abandoned: bool,
+}
+
+struct BusyGuard(Arc<Mutex<LongState>>);
+
+impl Drop for BusyGuard {
+    fn drop(&mut self) {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).busy = false;
+    }
+}
+
 /// Runs blocking OS keychain calls on a helper thread and stops waiting at a deadline, because
 /// the underlying call (a D-Bus round trip to the secret service on Linux) cannot be cancelled.
 ///
@@ -158,12 +221,20 @@ type Late<T> = Box<dyn FnOnce(Result<T>) + Send>;
 /// * [`Guard::run_op`]: the real operation, which may need the user to unlock the keyring and so
 ///   runs under a long deadline that the user can also cancel. Expiry or cancel gives
 ///   [`Error::KeychainCancelled`] and does **not** trip the breaker: a slow human is not a broken
-///   service. While it waits it is listed in [`waiting_for`].
+///   service. While it waits it is listed in [`waiting_for`]. Real operations run one at a time,
+///   and **at most one given-up operation exists**: while it is still running (the unlock dialog
+///   is open) every new real operation returns [`Error::KeychainCancelled`] at once, without a
+///   thread and without showing a wait; when it ends, either way, operations work again. The
+///   `keyring` crate serialises its D-Bus calls behind one process-wide lock (taken per call, not
+///   per operation), and a call blocked on an unlock dialog holds it, so anything started meanwhile
+///   would only queue behind the dialog and need a Cancel of its own.
 #[derive(Debug)]
 pub struct Guard {
     tripped: Arc<AtomicBool>,
-    /// Helper threads whose caller gave up and which have not returned yet.
-    stuck: Arc<AtomicUsize>,
+    /// Goes up whenever the breaker closes (by a reset or by itself), so a cached handle that was
+    /// refused while it was open can be thrown away.
+    epoch: Arc<AtomicU64>,
+    long: Arc<Mutex<LongState>>,
     alive_at: Mutex<Option<Instant>>,
 }
 
@@ -177,7 +248,8 @@ impl Guard {
     pub fn new() -> Guard {
         Guard {
             tripped: Arc::new(AtomicBool::new(false)),
-            stuck: Arc::new(AtomicUsize::new(0)),
+            epoch: Arc::new(AtomicU64::new(0)),
+            long: Arc::new(Mutex::new(LongState::default())),
             alive_at: Mutex::new(None),
         }
     }
@@ -192,14 +264,28 @@ impl Guard {
     }
 
     pub fn reset(&self) {
-        self.tripped.store(false, Ordering::SeqCst);
+        if self.tripped.swap(false, Ordering::SeqCst) {
+            self.epoch.fetch_add(1, Ordering::SeqCst);
+        }
         self.forget_alive();
     }
 
-    /// Calls that were given up on and have not returned (they hold the keyring crate's process
-    /// wide lock, so a new real operation would queue behind them).
+    /// Changes whenever the breaker closes (see the field).
+    pub fn epoch(&self) -> u64 {
+        self.epoch.load(Ordering::SeqCst)
+    }
+
+    /// Is a real operation that was given up on still running (1) or not (0)? It holds the
+    /// keyring crate's process-wide call lock while it waits for the unlock dialog.
     pub fn stuck(&self) -> usize {
-        self.stuck.load(Ordering::SeqCst)
+        usize::from(self.is_abandoned())
+    }
+
+    pub fn is_abandoned(&self) -> bool {
+        self.long
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .abandoned
     }
 
     fn forget_alive(&self) {
@@ -210,12 +296,14 @@ impl Guard {
         &self,
         f: impl FnOnce() -> Result<T> + Send + 'static,
         late: Option<Late<T>>,
+        is_long: bool,
     ) -> Result<Arc<Slot<T>>> {
         let slot = Arc::new(Slot {
             st: Mutex::new(St::Waiting),
             cv: Condvar::new(),
         });
-        let (s, tripped, stuck) = (slot.clone(), self.tripped.clone(), self.stuck.clone());
+        let s = slot.clone();
+        let (tripped, epoch, long) = (self.tripped.clone(), self.epoch.clone(), self.long.clone());
         let spawned = std::thread::Builder::new()
             .name("nekoterm-keychain".into())
             .spawn(move || {
@@ -224,13 +312,17 @@ impl Guard {
                 let mut g = s.st.lock().unwrap_or_else(|e| e.into_inner());
                 if matches!(*g, St::Abandoned) {
                     drop(g);
-                    stuck.fetch_sub(1, Ordering::SeqCst);
                     // It answered after all: the service is alive.
-                    if r.is_ok() {
-                        tripped.store(false, Ordering::SeqCst);
+                    if r.is_ok() && tripped.swap(false, Ordering::SeqCst) {
+                        epoch.fetch_add(1, Ordering::SeqCst);
                     }
                     if let Some(l) = late {
                         l(r);
+                    }
+                    // Only now may a new real operation start: the take-back above (if any) is
+                    // done, so it cannot meet a half-finished one.
+                    if is_long {
+                        long.lock().unwrap_or_else(|e| e.into_inner()).abandoned = false;
                     }
                 } else {
                     *g = St::Done(r);
@@ -243,8 +335,13 @@ impl Guard {
         Ok(slot)
     }
 
-    fn wait<T>(&self, slot: &Slot<T>, timeout: Duration, cancellable: bool) -> Waited<T> {
-        let gen = CANCEL_GEN.load(Ordering::SeqCst);
+    fn wait<T>(
+        &self,
+        slot: &Slot<T>,
+        timeout: Duration,
+        cancel_gen: Option<u64>,
+        is_long: bool,
+    ) -> Waited<T> {
         let deadline = Instant::now() + timeout;
         let mut g = slot.st.lock().unwrap_or_else(|e| e.into_inner());
         loop {
@@ -253,11 +350,17 @@ impl Guard {
                     return Waited::Done(r);
                 }
             }
-            let cancelled = cancellable && CANCEL_GEN.load(Ordering::SeqCst) != gen;
+            let cancelled = cancel_gen.is_some_and(|c| CANCEL_GEN.load(Ordering::SeqCst) != c);
             let now = Instant::now();
             if cancelled || now >= deadline {
                 *g = St::Abandoned;
-                self.stuck.fetch_add(1, Ordering::SeqCst);
+                if is_long {
+                    // Under the slot lock, so the helper thread cannot finish between the two.
+                    self.long
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .abandoned = true;
+                }
                 return if cancelled {
                     Waited::Cancelled
                 } else {
@@ -284,8 +387,8 @@ impl Guard {
         if self.is_tripped() {
             return Err(Error::KeychainNotAnswering);
         }
-        let slot = self.start(f, None)?;
-        match self.wait(&slot, timeout, false) {
+        let slot = self.start(f, None, false)?;
+        match self.wait(&slot, timeout, None, false) {
             Waited::Done(r) => r,
             Waited::TimedOut | Waited::Cancelled => {
                 self.trip();
@@ -315,6 +418,10 @@ impl Guard {
         f: impl FnOnce() -> Result<T> + Send + 'static,
         late: Option<Late<T>>,
     ) -> Result<T> {
+        // An earlier operation is still waiting for the unlock dialog: nothing new is started.
+        if self.is_abandoned() {
+            return Err(Error::KeychainCancelled);
+        }
         if self.is_tripped() {
             return Err(Error::KeychainNotAnswering);
         }
@@ -338,16 +445,41 @@ impl Guard {
         Ok(())
     }
 
-    /// `f` under `long`, cancellable, registered as a visible wait; never trips.
+    /// `f` under `long`, cancellable, registered as a visible wait; never trips. One real
+    /// operation runs at a time (a second caller waits its turn, visibly, and a Cancel ends it
+    /// too); while a given-up one is still running this returns [`Error::KeychainCancelled`] at
+    /// once, with no thread and no wait shown.
     pub fn run_long<T: Send + 'static>(
         &self,
         long: Duration,
         f: impl FnOnce() -> Result<T> + Send + 'static,
         late: Option<Late<T>>,
     ) -> Result<T> {
-        let slot = self.start(f, late)?;
+        if self.is_abandoned() {
+            return Err(Error::KeychainCancelled);
+        }
+        let cancel_gen = CANCEL_GEN.load(Ordering::SeqCst);
         let _reg = WaitReg::new();
-        match self.wait(&slot, long, true) {
+        let gate_deadline = Instant::now() + long;
+        loop {
+            {
+                let mut st = self.long.lock().unwrap_or_else(|e| e.into_inner());
+                if st.abandoned {
+                    return Err(Error::KeychainCancelled);
+                }
+                if !st.busy {
+                    st.busy = true;
+                    break;
+                }
+            }
+            if CANCEL_GEN.load(Ordering::SeqCst) != cancel_gen || Instant::now() >= gate_deadline {
+                return Err(Error::KeychainCancelled);
+            }
+            std::thread::sleep(POLL);
+        }
+        let _busy = BusyGuard(self.long.clone());
+        let slot = self.start(f, late, true)?;
+        match self.wait(&slot, long, Some(cancel_gen), true) {
             Waited::Done(r) => r,
             Waited::TimedOut | Waited::Cancelled => Err(Error::KeychainCancelled),
         }
@@ -371,10 +503,26 @@ pub fn not_answering() -> bool {
     BREAKER.is_tripped()
 }
 
+/// Goes up whenever the breaker closes, by an explicit retry or by itself (a call that had been
+/// given up on answered after all). A handle that was cached while it was open should be dropped.
+pub fn breaker_epoch() -> u64 {
+    BREAKER.epoch()
+}
+
+/// Is a given-up keychain operation still running, so that the keychain is waiting for its unlock
+/// dialog and every new call is refused at once?
+pub fn still_waiting_for_dialog() -> bool {
+    BREAKER.is_abandoned()
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct Keychain {
     service: String,
 }
+
+/// What `map_err` says for "storage not accessible": the keyring crate's `NoStorageAccess`, which
+/// is also what a dismissed unlock prompt becomes.
+const NO_ACCESS: &str = "storage not accessible";
 
 /// Map keyring errors without ever formatting variants that carry secret bytes
 /// (`BadEncoding`, `BadDataFormat`).
@@ -384,7 +532,7 @@ fn map_err(e: keyring::Error) -> Error {
         K::NoDefaultStore => {
             Error::KeychainUnavailable("no credential store on this platform".into())
         }
-        K::NoStorageAccess(p) => Error::KeychainUnavailable(format!("storage not accessible: {p}")),
+        K::NoStorageAccess(p) => Error::KeychainUnavailable(format!("{NO_ACCESS}: {p}")),
         K::PlatformFailure(p) => Error::Keychain(format!("platform failure: {p}")),
         K::NoEntry => Error::Keychain("no such entry".into()),
         K::BadEncoding(_) | K::BadDataFormat(..) => {
@@ -393,6 +541,19 @@ fn map_err(e: keyring::Error) -> Error {
         K::TooLong(what, n) => Error::Keychain(format!("{what} longer than {n}")),
         K::Ambiguous(_) => Error::Keychain("ambiguous entry".into()),
         _ => Error::Keychain("keychain operation failed".into()),
+    }
+}
+
+/// After the liveness call has shown the service is alive, "no storage access" is not "there is no
+/// keychain": it is what the desktop's own unlock dialog being dismissed (or refused) looks like.
+/// That is a cancelled wait, which decides nothing and persists nothing, not an unavailable
+/// keychain (which `Auto` would answer by fixing the choice on the vault for good).
+fn after_liveness<T>(alive_was_checked: bool, r: Result<T>) -> Result<T> {
+    match r {
+        Err(Error::KeychainUnavailable(m)) if alive_was_checked && m.starts_with(NO_ACCESS) => {
+            Err(Error::KeychainCancelled)
+        }
+        r => r,
     }
 }
 
@@ -414,9 +575,10 @@ impl Keychain {
     /// throw-away entry. Where the platform has a non-prompting liveness call (Linux), that call
     /// comes first under [`PROBE_TIMEOUT`] and is the only thing that can make the keychain "not
     /// answering"; the write that follows may wait for the user to unlock the keyring (up to
-    /// [`UNLOCK_TIMEOUT`], cancellable) and then fails with [`Error::KeychainCancelled`], which is
-    /// neither "unavailable" nor "silent". Elsewhere the whole probe runs under the short deadline.
-    /// Errors mean "use the vault instead" except those two.
+    /// [`UNLOCK_TIMEOUT`], cancellable) and then fails with [`Error::KeychainCancelled`] (also
+    /// when the user dismisses the keyring's own dialog), which is neither "unavailable" nor
+    /// "silent". Elsewhere the whole probe runs under the short deadline. Errors mean "use the
+    /// vault instead" except those two and [`Error::KeychainNotRunning`].
     pub fn probe() -> Result<()> {
         Self::probe_with(
             &BREAKER,
@@ -432,12 +594,16 @@ impl Keychain {
         short: Duration,
         long: Duration,
     ) -> Result<()> {
-        let exercise = || {
+        if guard.is_abandoned() {
+            return Err(Error::KeychainCancelled);
+        }
+        let has_live = live.is_some();
+        let exercise = move || {
             let service = "nekoterm-probe";
             let key = SecretKey::new(format!("probe-{}", new_id()), "probe");
             let value = SecretString::new("probe-value");
-            raw_set(service, &key, &value)?;
-            let back = raw_get(service, &key);
+            after_liveness(has_live, raw_set(service, &key, &value))?;
+            let back = after_liveness(has_live, raw_get(service, &key));
             let _ = raw_delete(service, &key);
             match back? {
                 Some(v) if v == value => Ok(()),
@@ -456,27 +622,32 @@ impl Keychain {
     }
 
     /// The explicit "try again": close the circuit breaker and ask the service whether it is
-    /// alive. On Linux that is the non-prompting liveness call on a **fresh** bus connection. It
-    /// cannot rescue a call that is still stuck: the `keyring` crate serialises every operation
-    /// behind one process-wide lock and a stuck call holds it, so while one is outstanding this
-    /// stays "not answering" (it clears by itself when that call returns, and the message tells
-    /// the user to restart NekoTerm if the keychain was restarted).
+    /// alive. On Linux that is the non-prompting liveness call on a **fresh** bus connection; if
+    /// no keyring is running it is asked once more in the way that lets the bus start one (the
+    /// user asked for this, so starting it is fine; it gets [`START_TIMEOUT`]).
+    ///
+    /// While a call that was given up on is still running (the keychain's unlock dialog is open)
+    /// nothing is asked and nothing is tripped: the answer is [`Error::KeychainStillWaiting`]. The
+    /// keychain is waiting for the user, which is not the same as being broken; the dialog
+    /// finishing clears it by itself.
     pub fn retry_probe() -> Result<()> {
+        if BREAKER.is_abandoned() {
+            return Err(Error::KeychainStillWaiting);
+        }
         BREAKER.reset();
         match crate::keychain_live::liveness() {
-            Some(l) => {
-                BREAKER.run(PROBE_TIMEOUT, l)?;
-                if BREAKER.stuck() > 0 {
-                    BREAKER.trip();
-                    return Err(Error::KeychainNotAnswering);
-                }
-                Ok(())
-            }
+            Some(l) => match BREAKER.run(PROBE_TIMEOUT, l) {
+                Err(Error::KeychainNotRunning) => match crate::keychain_live::liveness_starting() {
+                    Some(s) => BREAKER.run(START_TIMEOUT, s),
+                    None => Err(Error::KeychainNotRunning),
+                },
+                r => r,
+            },
             None => Self::probe(),
         }
     }
 
-    /// Calls given up on that have not returned yet (see [`Guard::stuck`]).
+    /// Given-up calls that have not returned yet: 0 or 1 (see [`Guard::stuck`]).
     pub fn stuck_calls() -> usize {
         BREAKER.stuck()
     }
@@ -532,46 +703,81 @@ impl SecretStore for Keychain {
 
     fn set(&self, key: &SecretKey, value: &SecretString) -> Result<()> {
         let (service, key, value) = (self.service_name(), key.clone(), value.clone());
-        let seq = next_set_seq(&service, &key);
+        let live = crate::keychain_live::liveness();
+        let has_live = live.is_some();
+        let op = KeyOp::begin(&service, &key);
+        let started = Arc::new(AtomicBool::new(false));
+        let run = {
+            let (op, started, service, key) =
+                (op.clone(), started.clone(), service.clone(), key.clone());
+            move || {
+                started.store(true, Ordering::SeqCst);
+                op.act_if_latest(|| after_liveness(has_live, raw_set(&service, &key, &value)))
+                    .unwrap_or_else(|| {
+                        Err(Error::Keychain(
+                            "a newer change of this entry took over".into(),
+                        ))
+                    })
+            }
+        };
         // A write that lands after its caller was told it failed would replace the previous good
         // value while no binding digest was written for it, and so make the old password
-        // unusable without a word. Take it back (unless a newer write of the key has begun) and
+        // unusable without a word. Take it back (unless a newer call for the key has begun) and
         // say so.
-        let (s2, k2) = (service.clone(), key.clone());
-        let late: Late<()> = Box::new(move |r| {
-            if r.is_ok() && is_latest_set(&s2, &k2, seq) {
-                let unverified = raw_delete(&s2, &k2).is_err();
-                LATE.lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .push(LateNotice {
-                        key: k2,
-                        unverified,
-                    });
-            }
-        });
-        BREAKER.run_op(
-            crate::keychain_live::liveness(),
-            move || raw_set(&service, &key, &value),
-            Some(late),
-        )
+        let late: Late<()> = {
+            let (op, service, key) = (op.clone(), service.clone(), key.clone());
+            Box::new(move |r| {
+                if r.is_ok() {
+                    if let Some(deleted) = op.act_if_latest(|| raw_delete(&service, &key)) {
+                        LATE.lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push(LateNotice {
+                                key,
+                                unverified: deleted.is_err(),
+                            });
+                    }
+                }
+            })
+        };
+        let r = BREAKER.run_op(live, run, Some(late));
+        if !started.load(Ordering::SeqCst) {
+            op.release();
+        }
+        r
     }
 
     fn get(&self, key: &SecretKey) -> Result<Option<SecretString>> {
         let (service, key) = (self.service_name(), key.clone());
+        let live = crate::keychain_live::liveness();
+        let has_live = live.is_some();
         BREAKER.run_op(
-            crate::keychain_live::liveness(),
-            move || raw_get(&service, &key),
+            live,
+            move || after_liveness(has_live, raw_get(&service, &key)),
             None,
         )
     }
 
     fn delete(&self, key: &SecretKey) -> Result<bool> {
         let (service, key) = (self.service_name(), key.clone());
-        BREAKER.run_op(
-            crate::keychain_live::liveness(),
-            move || raw_delete(&service, &key),
-            None,
-        )
+        let live = crate::keychain_live::liveness();
+        let has_live = live.is_some();
+        let op = KeyOp::begin(&service, &key);
+        let started = Arc::new(AtomicBool::new(false));
+        let run = {
+            let (op, started) = (op.clone(), started.clone());
+            move || {
+                started.store(true, Ordering::SeqCst);
+                // A delete that was given up on and lands after a newer write of the key does
+                // nothing.
+                op.act_if_latest(|| after_liveness(has_live, raw_delete(&service, &key)))
+                    .unwrap_or(Ok(false))
+            }
+        };
+        let r = BREAKER.run_op(live, run, None);
+        if !started.load(Ordering::SeqCst) {
+            op.release();
+        }
+        r
     }
 }
 
