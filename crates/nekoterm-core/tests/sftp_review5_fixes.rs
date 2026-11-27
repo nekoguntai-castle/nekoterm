@@ -399,6 +399,7 @@ fn assert_one_version(got: &[u8], versions: &[Vec<u8>], what: &str) {
 /// the file is started again and ends as the new version; always: it fails with `SourceChanged` after two
 /// new tries, and no copy and no hidden file is left. Both directions.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::needless_late_init)]
 async fn f6_a_source_that_changes_during_the_read_is_never_published_mixed() {
     for change in [Change::Rewrite, Change::Grow, Change::Shrink] {
         for always in [false, true] {

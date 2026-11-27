@@ -137,10 +137,6 @@ impl DirInner {
             other => other,
         })
     }
-    pub(super) fn rename(&self, from: &OsStr, to: &OsStr) -> io::Result<()> {
-        let (a, b) = (self.at(from)?, self.at(to)?);
-        retrying(|| std::fs::rename(&a, &b))
-    }
     /// Publish `from` as `to`.
     ///
     /// * Nothing decided (`replace == None`): `MoveFileExW(from, to, 0)`, which fails if the target exists

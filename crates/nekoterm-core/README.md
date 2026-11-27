@@ -202,6 +202,8 @@ What a hostile party can and cannot do:
   connection by sending a lot of data.
 * **A ProxyCommand's process tree**: on Unix the command runs in a process group of its own and the whole group gets SIGTERM, then SIGKILL, when the transport is dropped (a compound
   command such as `a; b`, or a wrapper script, leaves no grandchild behind). One owner thread per proxy observes the leader's exit without reaping it (`waitid` with `WNOWAIT`), kills what is left of the group, then reaps it, so nothing is ever signalled or waited on after the pid was reaped (it could belong to somebody else by then), and the leader is reaped even if the runtime that owned it has shut down. A proxy that calls `setsid` or `setpgid` leaves the group and escapes the kill, as with OpenSSH. On Windows a job object does the same.
+  The process is a plain `std` child and only its pipes are wrapped for tokio (a tokio child registers a pidfd with the reactor and could not be dropped after the owner thread reaped it: it used to be leaked, one pidfd and one reactor
+  registration per proxied connection; `proxied_connections_leak_no_descriptors` opens 200 and counts descriptors).
   A command that needs the terminal (a password prompt on `/dev/tty`) cannot have it: it is not in the foreground group.
 * **A proxy** (SOCKS5, HTTP CONNECT, ProxyCommand) sees the TCP stream of the first hop only; SSH host key verification still applies,
   so it can deny service but not impersonate the server. HTTP Basic proxy credentials are sent in clear (as the protocol says).
@@ -288,7 +290,7 @@ q.pause_all(); q.resume_all(); q.cancel_all(); q.remove_endpoint(ep)?; q.shutdow
 ```
 
 **Surface.** `SftpClient`: `realpath`, `home`, `stat`, `lstat`, `try_stat`, `try_lstat`, `set_attrs`, `chmod`, `chown`, `set_times`, `truncate`, `readlink`,
-`link_target` (lazy: text plus what it resolves to), `symlink`, `mkdir`, `mkdir_all`, `remove_file`, `remove_dir`, `rename(from, to, overwrite)`, `statvfs`, `read_dir`
+`link_target` (lazy: text plus what it resolves to), `symlink`, `mkdir`, `mkdir_all`, `remove_file`, `remove_dir`, `rename(from, to, overwrite)` (never removes the target first: with `overwrite` and no `posix-rename` it is `ReplaceUnavailable`; a target that is the source - the same path written another way, a link, a case-folding server - is `Exists`, except a rename that only changes the case of the last name, which is a plain rename), `statvfs`, `read_dir`
 (`DirReader::next_batch`), `list_dir`, `open_file` / `open_read` -> `SftpFile` (`read_at`, `write_at`, `write_all_at`, `fstat`, `set_attrs`, `fsync`, `close`),
 `limits()`, `extensions()`, `identity()`, `same_session()`, `close()` (requests then fail with `SftpError::SessionClosed`, not `Cancelled`). `SftpClient::from_stream` runs the protocol over any byte stream (tests, a local `sftp-server`).
 
@@ -313,18 +315,32 @@ instead of provoking refusals.
 **Transfers** (`run_transfer`, `TransferQueue`). A `Place` is a local path or a remote path on a session; upload, download and remote-to-remote copy are the same code
 (read from one, write to the other, streamed through the client). A directory source is walked (listing streamed, a bounded channel of file jobs, `tree_concurrency` files
 at once, default 4), destinations are created, links handled by `SymlinkPolicy::{Skip, CopyLink, Follow}` (follow: loops cut by canonical-path ancestry and `max_depth`, `max_tree_entries`).
+**A link never replaces anything**: with `CopyLink`, a link whose name is taken at the destination (a file, a directory or another link) is skipped under every conflict policy, counted in
+`TreeReport::files_skipped`, announced as `FileEvent::Skipped` with `SkipReason::LinkNameTaken` and noted in `TreeReport::warnings`; a free name gets the link (the create fails if something appears meanwhile). Nothing is removed first.
 * *Memory*: per file about `2.5 x pipeline_bytes` (10 MiB at the defaults: reads in flight, the channel to the writer, writes in flight) regardless of file size, chunk size or either
   side's speed; a slow local disk or remote stops the reader. A short reply is appended to *its own* chunk slot and only the rest of that slot is asked for again, so a server answering
   one byte at a time cannot multiply requests or buffers. The test is progress per reply, not a count: after 64 replies to one slot they must average at least 512 bytes, so a server that announces
   1 MiB reads and answers 1 KiB is slow but fine and a byte-at-a-time flood is a protocol error. A tree multiplies by `tree_concurrency`.
-* *Temporary file, then rename (the only way a file is written)*: data goes to a temporary name `.NAME.ID.nekopart` in the same directory (created `0600` locally, remote create mode `0600`), then
-  mtime and permissions are applied **on the open file** (`fchmod`/`futimens`, never by path), then it is **published** under the final name (local: the no-replace rename of the OS,
-  `renameat2(RENAME_NOREPLACE)` / `renameatx_np(RENAME_EXCL)` / link-then-unlink, in the same directory, then the directory is synced when `fsync` is on; remote: a plain `SSH_FXP_RENAME`, which
-  fails if the target exists). Publishing never replaces a file that was not decided about: "exists" at that moment is a new conflict and is decided again. A file the answer *was* about is replaced
-  by `renameat2(RENAME_EXCHANGE)` and a look at what was displaced (given back if it is not that file; other OSes: look, then rename), or remotely by `posix-rename@openssh.com` after a fresh `lstat`
-  of the target. **A server without `posix-rename` cannot replace a file atomically, so on such a server replacing an existing file is refused**: that file fails with `SftpError::ReplaceUnavailable` before
-  anything is written (not transient: a retry cannot help), the file is untouched, and the other files of a tree go on; `Skip`, `Rename` (keep both) and an `Ask` answered with either work as everywhere.
-  (The only ways left would be to remove the file first or to move it aside and rename the new one into place, and a lost connection between the steps loses the original or leaves it under a hidden name.)
+  **The ledger of a tree** keeps one packed entry per finished or kept file for the whole run (a resumed tree must not copy them again): 816 bytes each as a general state value, **120 bytes each packed**
+  (resident set, Linux, `ledger_memory_for_a_million_finished_files`, run by hand: 120 MB for 1,000,000 files; the hash table doubles its size, so the figure is 60 to 120 MB between 500,000 and 1,000,000 files and
+  about 240 MB at 2,000,000). The key is a 64-bit hash of the destination, never trusted alone: an entry is honoured only while its identity (a SHA-1 over name, source, size, time, server) and the file's own stamp
+  (size, time, device, inode) match what is there. Beyond about two million files in one tree a UI should split the transfer.
+* *Temporary file, then rename (the only way a file is written)*: data goes to a temporary name `.NAME.ID.nekopart` in the same directory, then
+  mtime and permissions are applied **on the open file** (`fchmod`/`futimens`/`fsetstat` on the handle, never by path: a server that refuses `fsetstat` on a handle fails the file unless `lenient_attributes`), then it is **published**
+  under the final name. The temporary name is created **exclusively** (locally `O_EXCL`; remotely `CREATE | EXCL`, mode `0600`): whatever is at that name (a leftover, a link, a file planted by another account that can write the
+  directory) is removed - a link is removed, never followed - and the create is tried again, at most four times, then the pass fails (`Conflict`; six passes fail the file). The name is ours.
+  *What publishing does, per platform.* Publishing a name nobody decided about **never replaces**: "exists" at that moment is a new conflict, decided again.
+
+  | | a new name (nothing decided) | replacing the file the answer was about | remaining gap |
+  |---|---|---|---|
+  | Linux | `renameat2(RENAME_NOREPLACE)`; without it (old kernel, file system) link-then-unlink, and on a file system with no hard links (FAT) a look and a rename (not atomic) | `renameat2(RENAME_EXCHANGE)`, then a look at what left: if it is not the file decided about it is given back (`Exists`); if giving back fails our file stays at the final name and the other file stays at the temporary name, which is recorded as no longer ours (`CleanupReport::foreign`, never deleted, never reused) | a failed give-back; link-then-unlink that fails after the link leaves our file with two names (recognised next time by its inode and finished by removing the temporary name) |
+  | macOS | `renameatx_np(RENAME_EXCL)` | `renameatx_np(RENAME_SWAP)` and the same look (**not compiled or run: there is no macOS machine here**; the code mirrors the Linux path through one `exchange` function) | as Linux |
+  | Windows | `MoveFileExW(from, to, 0)`, which fails if the target exists (mapped to "exists") | a look at the target, then `ReplaceFileW` (**compile-checked for `aarch64-pc-windows-msvc`, never run**) | between the look and `ReplaceFileW` another process can change the target; Windows has no call that names the file it may replace |
+  | remote | plain `SSH_FXP_RENAME`, which fails if the target exists, **after a once-per-session probe**: two temporary files of ours are made in the destination directory of the first publish and one is renamed onto the other; if the server replaced, the session is marked "rename replaces" and a new name is then published with `hardlink@openssh.com` (fails if the target exists) followed by removing the temporary name; a server that replaces and has no hard link fails the file with `NoReplaceUnavailable` before anything is written | `posix-rename@openssh.com` after a fresh `lstat` of the target; **without it replacing is refused** (`ReplaceUnavailable`, before anything is written) | between our `lstat` and the rename another account can change the target (one round trip); a hard link followed by a failed removal leaves two names (recognised next time by the stamp) |
+
+  The probe files are named like our temporary files (`.probe.<16 hex>.nekopart`), are recorded in the ledger before they exist, and a probe that a lost connection interrupted leaves them for the next probe, the end of the transfer
+  or the clean-up of that ledger (`find_orphans` lists them otherwise). A local publish also looks, just before the rename, whether the temporary name is still the file we wrote (same inode) and, after it, takes a link away again
+  that was swapped in between (the link only, never its target): the file is then started again.
   The user's file is never removed before the new one is in place. **The destination file is never opened for writing, truncated or appended to.** There is
   no in-place mode and no fallback to one: if the directory or the server refuses the temporary name (permission denied, a server that rejects hidden names) that file fails with
   `SftpError::AtomicUnavailable` and nothing at the destination is touched.
@@ -334,22 +350,45 @@ at once, default 4), destinations are created, links handled by `SymlinkPolicy::
   equal to one is renamed), and a partial file of a *different* source has a different name and is never continued. `is_partial_name` accepts only the exact form
   `.NAME.<16 hex>[-N].nekopart` (a user's `.foo.nekopart` is not ours). The GUI layer should keep one random `resume_key` per installation (default empty = predictable name; changing the key
   abandons old partial files).
+* *The source is looked at again*: the open source handle is `fstat`ed at the start (its size and time must match the listing's; otherwise the file is planned again with the handle's facts) and again when the last byte was
+  read. If size or modification time changed meanwhile (a file being saved, a log, a disk image in use), **nothing is published**: the partial copy is removed and the file starts again, at most twice more, then it fails with
+  `SftpError::SourceChanged`. A source that got shorter is the same case. The same for a local and a remote source, both directions. **What this cannot see**: a rewrite that leaves size and modification time
+  as they were (time has one-second resolution over SFTP, and local file systems round too); copy such a file only when nothing writes to it.
 * *Resume (our own temporary file only)*: a pause followed by a resume, or a retry after a failure or a lost connection, continues the temporary file **its own ledger** made (the queue entry keeps
   the ledger across attempts, `requeue` included). It is continued only if the ledger still has the entry for this source, the file is still a regular single-link file of ours with the device and inode
   recorded from the handle when it was created (locally; SFTP v3 has no such identity for a remote file, there the entry, the name and the tail check stand for it), its size is not larger than the
   source and its last `resume_check_bytes` (64 KiB) equal the same range of the source; anything else restarts it from nothing (the temporary name is ours: whatever is there is replaced, never
-  written through). A temporary file left by an earlier run of the program, or by another ledger, is **not** continued (it is removed and started again when the same name comes up; `find_orphans`
+  written through). **Remote resume** opens the partial file for writing, which SFTP v3 cannot make refuse a link, so the guard is a comparison: `lstat` must show a regular file, and the open handle must be that same file
+  (`fstat`: regular, the same size and modification time as `lstat` saw, and, after a pause, what the ledger recorded when the file was left); anything else is removed and started again. What remains possible: another account that
+  can write the directory puts a *hard link* to a file of the user's at the name with the same size and time as ours. **Resuming in a directory other accounts can write to trusts that directory** (the unpredictable `resume_key`
+  makes the name unguessable, but it is visible in a listing). A temporary file left by an earlier run of the program, or by another ledger, is **not** continued (it is removed and started again when the same name comes up; `find_orphans`
   lists such files). There is no way to continue a file the user made, and no policy for it: a user's partial file at the destination is just an existing file and the conflict policy decides. A tail
   check that could not be made because the session died fails the attempt for a retry; it does not decide that the file is not ours. The tail check is a size-plus-sample check, not a hash.
 * *What each mode can and cannot destroy* (the user's file at the destination, `U`):
-  `Skip`: `U` is never touched (read for its stamp only). `Rename`: `U` is never touched; the new file goes to the first free `name (N)`. `Ask`: as the answer says (Skip, Rename or Overwrite; an answer
-  is about the file that was there when it was given, and a file that changed since is asked about again). `Overwrite`: `U` is replaced, **only by a complete new copy and only by the file that
-  was there when the decision was made** (a file that appeared, or changed, meanwhile is a new conflict); there is no moment at which `U` is half written, and a cancel, a failure or a lost connection
-  leaves `U` as it was (the new copy is a hidden temporary that is removed on cancel and kept for a retry on failure or pause). On a server without `posix-rename` `Overwrite` of an existing file is refused (see above), so `U` is untouched there too. What none of them can do: truncate, append to or write through `U`; remove a file that was not made by this transfer (a clean-up removes only the temporary of a `Temp` entry that still
-  has the identity recorded for it, never a `Finished` file, never a name that merely looks like a temporary); replace a directory with a file. What they cannot prevent: another process changing
-  `U` between our last look and the rename (the OS rename that does not replace, and the exchange-and-check one, narrow that to one system call; a remote server gets a `lstat` and then the rename);
-  a user's rewrite *in place* of a finished copy, with the same size, inside one tick of the file system's clock after our own last write to it (a copy made without `preserve_mtime`), looks like our own file to every check of size, time and inode, so a resumed tree takes it for finished (the user's newer content then stays, nothing is lost; a stat-based check cannot do better); a crash of the program leaves the hidden temporary file (listed by `find_orphans`, never deleted by itself); a remote file has no identity to compare, so for it "still the file we made" means
-  name, entry and tail check.
+
+  | mode | what happens to `U` | the new file |
+  |---|---|---|
+  | `Skip` | never touched (read for its stamp only) | not copied |
+  | `Rename` (keep both) | never touched | goes to the first free `name (N)` |
+  | `Ask` | as the answer says (Skip, Rename or Overwrite); an answer is about the file that was there when it was given, a file that changed since is asked about again; an "apply to all" answer lasts **one attempt** (pause, retry, requeue and "transfer again" ask again) | as the answer says |
+  | `Overwrite` | replaced **only by a complete new copy and only if it is still the file the decision was about** (a file that appeared or changed meanwhile is a new conflict); no moment at which `U` is half written; a cancel, a failure or a lost connection leaves `U` as it was. A server without `posix-rename`: refused, `U` untouched | published by the decided replace |
+  | a link of the source tree (`CopyLink`) | never touched, whatever the policy: the link is skipped (`SkipReason::LinkNameTaken`) | - |
+
+  What none of them can do: truncate, append to or write through `U`; remove a file that was not made by this transfer (a clean-up removes only the temporary of a `Temp` entry that still
+  has the identity recorded for it, never a `Finished` file, never a name that merely looks like a temporary); replace a directory with a file; replace a link or a file with a link.
+  **What they cannot prevent**: another process changing `U` between our last look and the rename (the OS rename that does not replace, and the exchange-and-check one, narrow that to one system call; a remote server gets a `lstat` and then the rename;
+  Windows has a look and then `ReplaceFileW`); a user's rewrite *in place* of a finished copy, with the same size, inside one tick of the file system's clock after our own last write to it (a copy made without `preserve_mtime`), looks like our own file
+  to every check of size, time and inode, so a resumed tree takes it for finished (the user's newer content then stays, nothing is lost; a stat-based check cannot do better); a source rewritten with the same size and time during its read (see above);
+  a crash of the program, which leaves the hidden temporary file (listed by `find_orphans`, never deleted by itself); a remote file has no identity to compare, so for it "still the file we made" means name, entry, tail check and the handle comparison;
+  a hard link planted at a remote temporary name by an account that can write the directory (see Resume); a link swapped in at a local temporary name in the microseconds between the look and the rename (it is taken away again afterwards,
+  but it exists for that moment).
+* *What a UI must not get wrong* (the engine is only as safe as its caller):
+  1. **Keep each `ConflictRequest` until it is answered.** A request dropped without an answer is answered Skip; a dialog must hold the request (and close on `ConflictClosed`), not the transfer.
+  2. **A terminal event does not mean the clean-up is done.** `Cancelled`/`Failed` come first; the partial files are removed afterwards (`QueueEvent::CleanedUp`, `wait_cleaned`); do not start the same destination, delete the folder or show "finished" before it.
+  3. **Show warnings and skipped links.** `TreeReport::warnings`, `TreeReport::failures`, `files_skipped` and `FileEvent::Skipped` (`LinkNameTaken`, `Existing`, `UserSkipped`) are the only way the user learns that something was not copied.
+  4. **Never delete orphans automatically.** `find_orphans` lists hidden temporary files left by a crash (and empty `.probe.*` files left by an interrupted probe); show them, let the user decide. `CleanupReport::foreign` names are somebody else's files: never delete.
+  5. **Keep one random `resume_key` per installation** (`TransferOptions::resume_key`); the default is a predictable temporary name.
+  6. A conflict answer given with "apply to all" covers the current attempt only: the UI should not promise more.
 * *Ledger*: `TempFiles` (kept by each queue entry, or passed to `run_transfer_with`) is a small state machine **keyed by destination** (`ssh/sftp/partial.rs` has the diagram and the invariants):
   `Absent -> Temp -> Finished`, plus `Kept` (the user said skip). What the ledger *believes* is a recorded fact that is checked again when it is used: **"this file is ours"** (the
   file was created by this transfer; identity from the open handle), **"this answer still applies"** (a `Decision` carries a stamp of what it was about: kind, size, modification time
@@ -359,7 +398,7 @@ at once, default 4), destinations are created, links handled by `SymlinkPolicy::
   clean-up removes only the hidden temp of a `Temp` entry: **never a `Finished` file, never anything it did not make, never a user's file**. A partial file whose entry is replaced by the entry of
   another file (the source changed between attempts) is removed with the other leftovers, not forgotten. A publishing rename whose answer was lost (a cancel, a dropped connection) is recognised on the
   next attempt (the temporary file is gone and the final name looks like what was being published). The ledger also
-  carries what must not be per attempt: the cumulative `TreeReport` and the "apply to all" answer. A clean-up uses a fresh session from the endpoint's provider for files on a session that has closed
+  carries what must not be per attempt: the cumulative `TreeReport`. (The "apply to all" answer is held in it too but **cleared at the start of every attempt**: it was an answer about the files the user saw then.) A clean-up uses a fresh session from the endpoint's provider for files on a session that has closed
   (bounded, detached) and **waits for the transfer's own in-flight local file operations** (they are counted per transfer, not slept for) before it looks; `CleanupReport::may_leave_file` says so when the
   bound ran out first. `find_orphans(place)` / `find_orphans_in_tree` list leftovers by their exact name (after a crash the ledger is gone) and never delete.
 * *Continue or again*: `requeue(id)` continues a `Failed` or `Cancelled` transfer from its ledger (partial files found, finished files not copied again, skipped files stay skipped); for a `Completed`
@@ -378,6 +417,8 @@ at once, default 4), destinations are created, links handled by `SymlinkPolicy::
   for the rest of the transfer). Questions are asked one at a time per transfer. A question left unanswered for `QueueConfig::conflict_timeout`, or whose request was dropped without an answer, is answered Skip (a consumer that shows a dialog must keep the request until the user answers); a pause withdraws the question and it is asked again on resume. A panic in the resolver fails that file. A directory is never replaced by a file.
 * *Case*: whether two names that differ only in case are one file is asked of the destination directory (a file is created with a lower-case name and looked up in upper case), not assumed from the
   OS: a download to a FAT, exFAT or SMB mount on Linux folds case like a Mac would (`A` and `a` become `A` and `a (2)`, instead of one replacing the other). The probe leaves nothing behind.
+  A **remote** directory is asked the same way, once when a tree enters it (a probe file with a lower-case name, its upper-case spelling looked up, the probe removed): on a server that folds case `A` and `a` of one tree are a
+  reported collision (renamed for a remote source, refused for a local one), not a silent replacement of our own copy. Where the probe cannot be made (a directory we cannot write in) the rules stay case-sensitive.
 * *Same file*: a copy onto itself, or a tree into itself, is refused after resolving paths (`realpath`, `a//b`, `./`, `..`, links); the queue compares local destinations by what their components are (device and
   inode of every existing component, so a bind mount or a second path to one volume is the same place; names folded when the file system folds case) and remote ones lexically (no `realpath` at enqueue time; two
   sessions to one server are compared by path only); the queue refuses a destination equal to, inside or containing another
@@ -426,10 +467,10 @@ interruptible by pause and cancel. A tree with failed items ends `Failed { SftpE
   data longer than asked or empty, a NAME claiming more entries than bytes: all typed errors. No reply for `request_timeout` (60 s) while requests are outstanding fails the session (`Timeout`, transient).
 * Server text in errors (`SftpError::Status.message`, `path`) is `Untrusted`, 200 characters.
 
-**Errors.** `SftpError::{Status{op, code, message, path}, Unsupported, Protocol, Timeout, ConnectionLost, Ssh, Local, InvalidName, Limit, Exists, Conflict, AtomicUnavailable, ReplaceUnavailable, SizeMismatch, Cancelled, SessionClosed, Internal, Partial}`; `status_code()`,
+**Errors.** `SftpError::{Status{op, code, message, path}, Unsupported, Protocol, Timeout, ConnectionLost, Ssh, Local, InvalidName, Limit, Exists, Conflict, AtomicUnavailable, ReplaceUnavailable, NoReplaceUnavailable, SourceChanged, SizeMismatch, Cancelled, SessionClosed, Internal, Partial}`; `status_code()`,
 `is_no_such_file()`, `is_permission_denied()` (also true for `AtomicUnavailable`, which only arises from a refusal for want of permission), `is_transient()`. `StatusCode` keeps unknown server values.
 
-**Limits and what is not there.** SFTP versions above 3 and the `copy-data`, `hardlink@openssh.com`, `lsetstat` extensions are not used. mtime has one-second resolution and a 32-bit range. A server that does not
+**Limits and what is not there.** SFTP versions above 3 and the `copy-data` and `lsetstat` extensions are not used (`hardlink@openssh.com` only to publish on a server whose rename replaces). mtime has one-second resolution and a 32-bit range. A server that does not
 implement `fsetstat` on a handle (rare) leaves the final mtime/mode unset (best effort). The Windows local side compiles and is unit-tested only through its pure rules; it has never run (see `docs/windows-arm64.md`).
 Partial files of a source that changed (another mtime or size) are not found again by a later transfer and stay where they are (they are recognisable by `is_partial_name`). Directory modification times are not preserved
 (only permission bits of local directories, after their contents). A tree restarted after a pause or failure walks again and skips what its ledger says it finished (and that is still in place).
@@ -542,11 +583,11 @@ without the extension. System tools were measured with default settings plus the
 ## SFTP tests
 
 `tests/sftp.rs` (docker fixture: every operation, both directions, trees, symlink policies, hostile names on a real server, quota/permission errors, conflicts, resume after a cut connection, queue retry through a reconnecting provider),
-`tests/sftp_review2.rs` and `tests/sftp_review3.rs` (no docker; the second and third review: one test per item of their briefs, each seen failing on the code it was written against), `tests/sftp_simple.rs` (no docker; the
+`tests/sftp_review2.rs` and `tests/sftp_review3.rs` (no docker; the second and third review: one test per item of their briefs, each seen failing on the code it was written against), `tests/sftp_review5.rs` and `tests/sftp_review5_fixes.rs` (no docker; the fifth review: the four reproductions, then one test per fix: a link at a remote temporary name, in a resume, and swapped in between the look and the open; links under every policy; `rename` onto itself and without `posix-rename`; the rename probe, a server that replaces with and without a hard link, a probe interrupted by a lost connection; a source rewritten, grown or shortened during the read and between the listing and the open, both directions; "apply to all" not surviving an attempt; a case-folding remote directory), `tests/sftp_simple.rs` (no docker; the
 regression tests of the simplification pass: a lost publishing answer followed by a cancel, a server without `posix-rename` refusing a replace, and resuming our own temporary file only: another ledger's, a changed tail and a
 replaced file are not continued, a remote file changed since the answer is not replaced, a file skipped at its question loses the partial file of an earlier attempt), `tests/sftp_bench_compare.rs` (docker, ignored: the four throughput numbers that matter, for running on two builds one after the other), `tests/sftp_random.rs` (no docker; long random
-sequences of pause, resume, cancel, requeue, transfer again, connection loss, skipped files and conflict answers on trees, local to local, upload and download against the scripted server, now **with
-the user acting on the destination during pauses** (delete a file, replace it by one of the same or another size, create `x (1)`, create a name that looks like a temporary), pre-existing files at
+sequences of pause, resume, cancel, requeue, transfer again, connection loss, skipped files and conflict answers on trees, local to local, upload and download against the scripted server, **with
+the user acting on the destination during pauses and, since review 5, while a pass runs** (create the name being copied, plant a symbolic link at a visible temporary name that points at a sentinel file outside the destination, which must never change; the destination must hold no link the test did not plant), a server whose plain rename replaces (with and without `hardlink@openssh.com`), sources rewritten while they are copied (every destination file is one complete version, never a mix), no blanket excuse for an "Overwrite all" (it covers what the user did before the answer and within the attempt it was given in), and the original scenarios: (delete a file, replace it by one of the same or another size, create `x (1)`, create a name that looks like a temporary), pre-existing files at
 destinations, at `x (1)` and at temporary-looking names, a server that refuses hidden names and one without `posix-rename` (where a replace of an existing file must fail and leave it alone), names that
 collide in case or look like temporaries, and a checker that knows the conflict policy and every answer given: under Skip the user's file is byte for byte unchanged, under Rename both exist, only
 Overwrite may replace and then only by the complete copy, and what the user did last is what survives unless a decision made after it says otherwise; `CleanedUp` is checked directly
