@@ -311,7 +311,7 @@ pub enum State {
 
 pub enum SshEvent {
     TitleChanged,
-    /// Clean exit: close the tab.
+    /// Clean exit: close the pane (and its tab when it was the last).
     Close,
     /// Login succeeded (for last-used, use count and history).
     Established,
@@ -358,6 +358,9 @@ const VISIBLE_LOG_LINES: usize = 40;
 const BANNER_LINES_PER_MESSAGE: usize = 40;
 
 pub struct SshView {
+    /// The size of the pane this view sits in (set by the root whenever the layout changes). A
+    /// session that starts or restarts begins with it, never with another pane's size.
+    pane_size: Option<gpui::Size<gpui::Pixels>>,
     /// Which requests may restart a live session (shared rule, see `streams::restart`).
     restart_guard: crate::streams::restart::RestartGuard,
     start: SshStart,
@@ -460,6 +463,7 @@ impl SshView {
         saved: SavedSecrets,
         settings: TermSettings,
         theme: Arc<Theme>,
+        pane_size: Option<gpui::Size<gpui::Pixels>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> SshView {
@@ -469,6 +473,7 @@ impl SshView {
             .map(|n| crate::ui::display::message_text(n))
             .collect();
         let mut v = SshView {
+            pane_size,
             restart_guard: Default::default(),
             start,
             settings,
@@ -722,9 +727,14 @@ impl SshView {
         }
     }
 
-    fn content_size(window: &Window, cx: &App) -> gpui::Size<gpui::Pixels> {
-        cx.try_global::<crate::app::ContentArea>()
-            .map(|c| c.0)
+    /// The pane's size changed (layout change); a later (re)start begins with it.
+    pub fn set_pane_size(&mut self, size: gpui::Size<gpui::Pixels>) {
+        self.pane_size = Some(size);
+    }
+
+    fn content_size(&self, window: &Window, cx: &App) -> gpui::Size<gpui::Pixels> {
+        self.pane_size
+            .or_else(|| cx.try_global::<crate::app::ContentArea>().map(|c| c.0))
             .unwrap_or_else(|| {
                 let vp = window.viewport_size();
                 gpui::size(
@@ -755,7 +765,7 @@ impl SshView {
             .iter()
             .map(|n| crate::ui::display::message_text(n))
             .collect();
-        let content = Self::content_size(window, cx);
+        let content = self.content_size(window, cx);
         let (cols, rows) = estimate_grid_for(
             window,
             &self.settings.font,
@@ -1306,14 +1316,14 @@ impl SshView {
         let (msg, color) = match &self.state {
             State::Ended(end) => (
                 format!(
-                    "Disconnected: {}. Press Enter to reconnect, Ctrl+Shift+W to close the tab.",
+                    "Disconnected: {}. Press Enter to reconnect, Ctrl+Shift+X to close this pane.",
                     end.describe()
                 ),
                 t.ansi[11],
             ),
             State::Failed(why) => (
                 format!(
-                    "Connection failed: {why}. Press Enter to retry, Ctrl+Shift+W to close the tab."
+                    "Connection failed: {why}. Press Enter to retry, Ctrl+Shift+X to close this pane."
                 ),
                 t.ansi[9],
             ),
