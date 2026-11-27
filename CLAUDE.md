@@ -49,7 +49,7 @@ scripts/e2e-secrets.sh                     # secrets lifecycle (lock, unlock que
 scripts/e2e-paths.sh                       # settings, keybindings, manager, auto-lock, temporary profile (about 6 minutes); needs the SSH fixture
 scripts/e2e-telnet.sh                      # telnet tabs: quick connect, saved-password login automation, lock/unlock variants, resize, remote close, reconnect; needs the telnet fixture
 scripts/e2e-serial.sh                      # serial tabs on a pty pair: open, type, echo, unplug/replug notices, bar controls, close
-scripts/e2e-logging.sh                     # session logs: text/raw, no escapes in text, typed password absent, rotation, private mode, stop/start; needs the telnet fixture
+scripts/e2e-logging.sh                     # session logs: text/raw, no escapes in text, typed secrets absent (telnet and a local shell), start-up tabs log, one file per tab, rotation, folder modes, stop/start; needs the telnet fixture
 crates/nekoterm-core/tests/fixture/fixture.sh stop
 crates/nekoterm-core/tests/fixture/telnet-fixture.sh stop
 ```

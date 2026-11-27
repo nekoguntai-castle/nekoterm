@@ -28,7 +28,7 @@ seed() { # seed [VAR=value ...]: write the stream bookmarks into the throwaway d
   ( cd "$ROOT" && env "$@" NEKOTERM_DATA_DIR="$DATA" cargo test -q --release -p nekoterm seed_stream_bookmarks -- --ignored >"$OUT/seed.log" 2>&1 ) || { cat "$OUT/seed.log"; exit 1; }
 }
 start_app() {
-  "$BIN" >>"$OUT/app.log" 2>&1 & APP=$!
+  "$BIN" ${APP_ARGS:-} >>"$OUT/app.log" 2>&1 & APP=$!
   W=""; for _ in $(seq 150); do W=$(xwininfo -root -tree | grep -E '1000x640' | grep -oE '0x[0-9a-f]+' | head -1); [ -n "$W" ] && break; sleep 0.1; done
   [ -z "$W" ] && { echo "no window"; cat "$OUT/app.log"; exit 1; }
   ( while kill -0 $APP 2>/dev/null; do xprop -id "$W" -set WM_NAME poke 2>/dev/null; sleep 0.1; done ) & POKER=$!

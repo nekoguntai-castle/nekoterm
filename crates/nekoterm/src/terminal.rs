@@ -791,6 +791,187 @@ mod tests {
         assert!(session.closed.load(Ordering::SeqCst));
     }
 
+    /// A session of a given kind whose terminal settings the test controls.
+    struct KindSession {
+        kind: nekoterm_core::stream::SessionKind,
+        hidden: Mutex<Option<bool>>,
+    }
+
+    impl Session for KindSession {
+        fn write(&self, _data: &[u8]) {}
+        fn resize(&self, _cols: u16, _rows: u16) {}
+        fn close(&self) {}
+        fn kind(&self) -> Option<nekoterm_core::stream::SessionKind> {
+            Some(self.kind)
+        }
+        fn input_hidden(&self) -> Option<bool> {
+            *lock(&self.hidden)
+        }
+    }
+
+    fn logged(
+        kind: nekoterm_core::stream::SessionKind,
+        cfg: nekoterm_core::log::LogConfig,
+    ) -> (Terminal, Arc<KindSession>, Sender<SessionEvent>) {
+        let session = Arc::new(KindSession {
+            kind,
+            hidden: Mutex::new(None),
+        });
+        let (out, rx) = channel();
+        let connected = Connected {
+            session: session.clone(),
+            events: Box::new(FakeEvents(rx)),
+        };
+        let log = nekoterm_core::log::SessionLog::open_background(cfg);
+        let (term, _wake) = Terminal::start_logged(
+            connected,
+            40,
+            10,
+            Arc::new(Theme::default()),
+            EmuOptions::default(),
+            Some(log),
+        )
+        .expect("start");
+        (term, session, out)
+    }
+
+    fn wait_bytes(term: &Terminal, n: u64) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while term.shared.bytes.load(Ordering::Relaxed) < n && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    fn finish(term: Terminal) {
+        let log = term.shared.detach_log().expect("a log");
+        let _ = log.finish_timeout(Duration::from_secs(5));
+    }
+
+    #[test]
+    fn a_password_typed_at_a_remote_prompt_is_not_logged_but_commands_are() {
+        use nekoterm_core::stream::SessionKind;
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("ssh.log");
+        let (term, _s, out) = logged(
+            SessionKind::Ssh,
+            nekoterm_core::log::LogConfig::new(&path).text().log_input(),
+        );
+        let send = |s: &str| {
+            out.send(SessionEvent::Output(Bytes::copy_from_slice(s.as_bytes())))
+                .expect("parser alive")
+        };
+        send("$ ");
+        wait_bytes(&term, 2);
+        term.type_input(b"sudo ls\r");
+        send("\r\n[sudo] password for me: ");
+        wait_bytes(&term, 27);
+        // Typed one key at a time, and a pasted second attempt.
+        for k in [&b"h"[..], b"u", b"n", b"t", b"e", b"r", b"2", b"\r"] {
+            term.type_input(k);
+        }
+        send("\r\nSorry, try again.\r\n[sudo] password for me: ");
+        wait_bytes(&term, 70);
+        term.type_input(b"pasted-secret\r");
+        send("\r\nfile\r\n$ ");
+        wait_bytes(&term, 80);
+        term.type_input(b"whoami\r");
+        finish(term);
+        let got = std::fs::read_to_string(&path).unwrap();
+        assert!(!got.contains("hunter2"), "{got}");
+        assert!(!got.contains("pasted-secret"), "{got}");
+        assert!(got.contains("sudo ls"), "{got}");
+        assert!(got.contains("whoami"), "{got}");
+        assert_eq!(
+            got.matches(crate::streams::gate::MARKER).count(),
+            2,
+            "one marker per stretch, not per key: {got}"
+        );
+    }
+
+    #[test]
+    fn a_local_shell_hiding_input_is_not_logged_and_the_marker_comes_once() {
+        use nekoterm_core::stream::SessionKind;
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("local.log");
+        let (term, s, out) = logged(
+            SessionKind::Pty,
+            nekoterm_core::log::LogConfig::new(&path).text().log_input(),
+        );
+        // The prompt text does not matter when the terminal settings are known.
+        out.send(SessionEvent::Output(Bytes::from_static(b"Password: ")))
+            .expect("parser alive");
+        wait_bytes(&term, 10);
+        *lock(&s.hidden) = Some(false);
+        term.type_input(b"visible1");
+        *lock(&s.hidden) = Some(true);
+        term.type_input(b"secret-a");
+        term.type_input(b"secret-b");
+        *lock(&s.hidden) = Some(false);
+        term.type_input(b"visible2");
+        finish(term);
+        let got = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            got.contains("visible1") && got.contains("visible2"),
+            "{got}"
+        );
+        assert!(!got.contains("secret"), "{got}");
+        assert_eq!(got.matches(crate::streams::gate::MARKER).count(), 1);
+    }
+
+    #[test]
+    fn a_log_that_cannot_open_says_why_and_is_not_called_slow() {
+        use nekoterm_core::stream::SessionKind;
+        let d = tempfile::tempdir().unwrap();
+        // A parent that is a file: the folder cannot be made.
+        let blocker = d.path().join("blocker");
+        std::fs::write(&blocker, "x").unwrap();
+        let (term, _s, out) = logged(
+            SessionKind::Ssh,
+            nekoterm_core::log::LogConfig::new(blocker.join("sub/x.log"))
+                .unique()
+                .create_dir(),
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !matches!(
+            crate::streams::logging::LogStatus::of(&term.shared),
+            crate::streams::logging::LogStatus::Failed(..)
+        ) && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        out.send(SessionEvent::Output(Bytes::from_static(b"hello")))
+            .expect("parser alive");
+        wait_bytes(&term, 5);
+        // The notice is drawn by the parser thread after it saw the failure.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut screen = String::new();
+        while Instant::now() < deadline {
+            screen = crate::snapshot::screen_text(&term.term.lock());
+            if screen.contains("Session logging stopped") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(screen.contains("Session logging stopped"), "{screen}");
+        assert!(!screen.contains("cannot keep up"), "{screen}");
+        let crate::streams::logging::LogStatus::Failed(_, why) =
+            crate::streams::logging::LogStatus::of(&term.shared)
+        else {
+            panic!("the status must carry the engine's reason");
+        };
+        assert!(!why.is_empty());
+        // A new log starts clean: nothing told yet, no failure.
+        let d2 = tempfile::tempdir().unwrap();
+        term.shared.detach_log();
+        term.shared
+            .attach_log(nekoterm_core::log::SessionLog::open_background(
+                nekoterm_core::log::LogConfig::new(d2.path().join("ok.log")),
+            ));
+        assert!(!term.shared.log_fail_told.load(Ordering::SeqCst));
+        assert!(!term.shared.log_drop_told.load(Ordering::SeqCst));
+        finish(term);
+    }
+
     #[test]
     fn parser_time_excludes_the_wait_for_the_lock() {
         let mut r = rig();
