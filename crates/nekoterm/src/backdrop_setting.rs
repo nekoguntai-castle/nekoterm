@@ -69,27 +69,59 @@ pub fn terminal_bg_alpha(b: Backdrop) -> f32 {
     }
 }
 
+/// What a backdrop request came to: the backdrop in force and, when the request could not be
+/// honoured, why.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Settled {
+    pub in_force: Backdrop,
+    pub failure: Option<String>,
+}
+
+/// Turn the result of trying to apply `b` into what is in force: on failure the window is
+/// opaque (`None`) again and the reason is kept.
+pub fn settle(b: Backdrop, result: Result<(), String>) -> Settled {
+    match result {
+        Ok(()) => Settled {
+            in_force: b,
+            failure: None,
+        },
+        Err(why) => Settled {
+            in_force: Backdrop::None,
+            failure: Some(why),
+        },
+    }
+}
+
+/// Set by the root: why the chosen backdrop is not in force, if it is not (settings page).
+pub struct Failure(pub Option<String>);
+impl gpui::Global for Failure {}
+
 /// Switch `window` to `b`: gpui's window background first (Transparent for a material, Opaque
 /// for none), then the system backdrop, which has to come after any background change.
-pub fn apply_to_window(window: &mut gpui::Window, b: Backdrop) {
+/// Returns what is in force afterwards; on any failure the window is made opaque again.
+pub fn apply_to_window(window: &mut gpui::Window, b: Backdrop) -> Settled {
     window.set_background_appearance(if b == Backdrop::None {
         gpui::WindowBackgroundAppearance::Opaque
     } else {
         gpui::WindowBackgroundAppearance::Transparent
     });
-    let Some(hwnd) = hwnd_of(window) else {
-        return;
+    let result = match hwnd_of(window) {
+        None => Err("could not get the window handle".to_string()),
+        Some(hwnd) => match backdrop::apply(hwnd, b) {
+            Ok(backdrop::Outcome::Applied) => Ok(()),
+            Ok(backdrop::Outcome::AccentNotDisabled) => {
+                eprintln!("nekoterm: window backdrop set, but it may not be visible");
+                Ok(())
+            }
+            Err(e) => Err(e.to_string()),
+        },
     };
-    match backdrop::apply(hwnd, b) {
-        Ok(backdrop::Outcome::Applied) => {}
-        Ok(backdrop::Outcome::AccentNotDisabled) => {
-            eprintln!("nekoterm: window backdrop set, but it may not be visible");
-        }
-        Err(e) => {
-            eprintln!("nekoterm: could not set the window backdrop: {e}");
-            window.set_background_appearance(gpui::WindowBackgroundAppearance::Opaque);
-        }
+    let settled = settle(b, result);
+    if let Some(why) = &settled.failure {
+        eprintln!("nekoterm: could not set the window backdrop: {why}");
+        window.set_background_appearance(gpui::WindowBackgroundAppearance::Opaque);
     }
+    settled
 }
 
 #[cfg(windows)]
@@ -163,6 +195,17 @@ mod tests {
             Backdrop::None
         };
         assert_eq!(effective(&s), want);
+    }
+
+    #[test]
+    fn a_failed_apply_leaves_the_window_opaque() {
+        let ok = settle(Backdrop::Acrylic, Ok(()));
+        assert_eq!(ok.in_force, Backdrop::Acrylic);
+        assert_eq!(ok.failure, None);
+        let bad = settle(Backdrop::Acrylic, Err("nope".into()));
+        assert_eq!(bad.in_force, Backdrop::None);
+        assert_eq!(bad.failure.as_deref(), Some("nope"));
+        assert_eq!(terminal_bg_alpha(bad.in_force), 1.0);
     }
 
     #[test]

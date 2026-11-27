@@ -1260,33 +1260,22 @@ fn paint_grid(
     cx: &mut App,
 ) {
     stats::note_paint();
-    let (
-        font,
-        font_size,
-        theme,
-        focus,
-        term,
-        layout,
-        marked,
-        mut frame,
-        blinking,
-        blink_on,
-        bg_alpha,
-    ) = view.update(cx, |v, _| {
-        (
-            v.font.clone(),
-            v.font_size,
-            v.theme.clone(),
-            v.focus.clone(),
-            v.terminal.as_ref().map(|t| t.term.clone()),
-            v.layout(),
-            v.marked.clone(),
-            std::mem::take(&mut v.frame),
-            v.blink_task.is_some(),
-            v.blink.visible(true),
-            v.settings.bg_alpha,
-        )
-    });
+    let bg_alpha = view.read(cx).settings.bg_alpha;
+    let (font, font_size, theme, focus, term, layout, marked, mut frame, blinking, blink_on) = view
+        .update(cx, |v, _| {
+            (
+                v.font.clone(),
+                v.font_size,
+                v.theme.clone(),
+                v.focus.clone(),
+                v.terminal.as_ref().map(|t| t.term.clone()),
+                v.layout(),
+                v.marked.clone(),
+                std::mem::take(&mut v.frame),
+                v.blink_task.is_some(),
+                v.blink.visible(true),
+            )
+        });
     window.paint_quad(fill(bounds, with_alpha(hsla(theme.background), bg_alpha)));
     let (Some(term), Some(layout)) = (term, layout) else {
         view.update(cx, |v, _| v.frame = frame);

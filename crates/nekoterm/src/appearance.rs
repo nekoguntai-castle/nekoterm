@@ -57,7 +57,7 @@ pub fn term_settings(
         cursor_style: s.cursor_style,
         cursor_blink: s.cursor_blink,
         copy_on_select: s.copy_on_select,
-        bg_alpha: crate::backdrop_setting::terminal_bg_alpha(crate::backdrop_setting::effective(s)),
+        bg_alpha: 1.0, // the root sets it from the window backdrop actually in force
     }
 }
 

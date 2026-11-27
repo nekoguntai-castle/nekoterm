@@ -231,6 +231,8 @@ pub struct Root {
     settings: Arc<AppSettings>,
     /// The window backdrop in effect (the window starts opaque, so `None`).
     backdrop: nekoterm_core::platform::backdrop::Backdrop,
+    /// Why the chosen backdrop is not in force, when it is not.
+    backdrop_failure: Option<String>,
     themes: Arc<Vec<StoreTheme>>,
     theme_cache: HashMap<String, Arc<Theme>>,
     preview: Option<String>,
@@ -390,6 +392,7 @@ impl Root {
             fonts,
             settings,
             backdrop: nekoterm_core::platform::backdrop::Backdrop::None,
+            backdrop_failure: None,
             themes,
             theme_cache: HashMap::new(),
             preview: None,
@@ -671,10 +674,19 @@ impl Root {
             self.preview = None;
         }
         self.settings = settings.clone();
-        let backdrop = crate::backdrop_setting::effective(&settings);
-        if backdrop != self.backdrop {
-            self.backdrop = backdrop;
-            crate::backdrop_setting::apply_to_window(window, backdrop);
+        // Apply the chosen backdrop; also retry one that failed earlier. What is in force (not what was
+        // asked for) drives the root fill and the terminal opacity.
+        let want = crate::backdrop_setting::effective(&settings);
+        if want != self.backdrop || self.backdrop_failure.is_some() {
+            let done = crate::backdrop_setting::apply_to_window(window, want);
+            self.backdrop = done.in_force;
+            if done.failure != self.backdrop_failure {
+                self.backdrop_failure = done.failure;
+                cx.set_global(crate::backdrop_setting::Failure(
+                    self.backdrop_failure.clone(),
+                ));
+                cx.refresh_windows();
+            }
         }
         self.themes = themes.clone();
         self.theme_cache.clear();
@@ -690,6 +702,13 @@ impl Root {
         self.apply_to_tabs(window, cx);
         self.schedule_auto_lock(cx);
         cx.notify();
+    }
+
+    /// Terminal settings for a tab; the background opacity follows the backdrop in force.
+    fn term_settings(&self, ov: &TerminalOverrides) -> TermSettings {
+        let mut s = appearance::term_settings(&self.settings, ov, &self.fonts);
+        s.bg_alpha = crate::backdrop_setting::terminal_bg_alpha(self.backdrop);
+        s
     }
 
     fn refresh_palette(&mut self, cx: &mut Context<Self>) {
@@ -712,7 +731,7 @@ impl Root {
 
     fn tab_look(&mut self, i: usize) -> (TermSettings, Arc<Theme>) {
         let ov = self.tabs[i].overrides.clone();
-        let s = appearance::term_settings(&self.settings, &ov, &self.fonts);
+        let s = self.term_settings(&ov);
         let id = appearance::theme_id_for(
             &self.settings.theme_id,
             ov.theme_id.as_deref(),
@@ -805,7 +824,7 @@ impl Root {
             .as_ref()
             .map(|(_, t)| t.clone())
             .unwrap_or_else(shell_name);
-        let settings = appearance::term_settings(&self.settings, &ov, &self.fonts);
+        let settings = self.term_settings(&ov);
         let tid =
             appearance::theme_id_for(&self.settings.theme_id, ov.theme_id.as_deref(), None, true)
                 .to_string();
@@ -845,7 +864,7 @@ impl Root {
         cx: &mut Context<Self>,
     ) {
         let id = self.next_id;
-        let settings = appearance::term_settings(&self.settings, &ov, &self.fonts);
+        let settings = self.term_settings(&ov);
         let tid =
             appearance::theme_id_for(&self.settings.theme_id, ov.theme_id.as_deref(), None, true)
                 .to_string();
