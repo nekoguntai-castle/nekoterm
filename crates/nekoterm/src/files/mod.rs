@@ -1159,6 +1159,8 @@ impl FilesView {
             confirm_label: format!("Delete {n}"),
             danger: true,
             unattended: false,
+            quiet_period: false,
+            alt: None,
             details,
             then: Rc::new(move |_w, cx| {
                 let (items, folder) = (items.clone(), folder.clone());
@@ -1429,6 +1431,8 @@ impl FilesView {
                 confirm_label: "Put the files into it".into(),
                 danger: false,
                 unattended: false,
+                quiet_period: false,
+                alt: None,
                 details: Vec::new(),
                 then: Rc::new(move |_w, cx| {
                     let (from, merge) = (from.clone(), merge.clone());
