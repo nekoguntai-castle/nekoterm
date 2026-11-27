@@ -28,10 +28,11 @@ fn lookup(
             let fp = q.fingerprint();
             // The user just looked at exactly this content and allowed it: that is the review.
             // Compare-and-set on what was shown, so an edit since then marks nothing.
-            if approved == Some(fp.as_str()) && !q.reviewed {
-                if let Ok(true) = store.mark_quick_command_reviewed(id, &fp) {
-                    q.reviewed = true;
-                }
+            if approved == Some(fp.as_str())
+                && !q.reviewed
+                && let Ok(true) = store.mark_quick_command_reviewed(id, &fp)
+            {
+                q.reviewed = true;
             }
             let bound = svc.trust_key().quick_command_fingerprint(id, &fp);
             Ok((q, bound))
@@ -327,7 +328,8 @@ impl Root {
             ),
             confirm_label: "Remove shortcut".into(),
             danger: false,
-            unattended: false,
+            // Started by a key: Tab does not move focus for a moment.
+            unattended: true,
             details: Vec::new(),
             then: std::rc::Rc::new(move |_window, cx| {
                 let action = action.clone();

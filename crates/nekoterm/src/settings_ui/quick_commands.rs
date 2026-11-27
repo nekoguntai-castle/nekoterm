@@ -565,11 +565,17 @@ impl SettingsDialog {
         let has_break =
             nekoterm_store::quick_commands::has_line_break(self.quick.text.read(cx).text());
         let text_len = self.quick.text.read(cx).text().len();
-        let mut text_col = div().flex().flex_col().gap(px(2.0)).child(
-            div()
-                .font_family("monospace")
-                .child(self.quick.text.clone()),
-        );
+        // The terminal's own font (the best installed monospace font for the default setting):
+        // the generic name "monospace" is not resolved by the text system on its own.
+        let family = crate::appearance::font_for_setting(&self.s.font_family, &self.fonts).family;
+        self.quick
+            .text
+            .update(cx, |f, cx| f.set_family(Some(family), cx));
+        let mut text_col = div()
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .child(self.quick.text.clone());
         text_col = text_col.child(
             div()
                 .text_size(px(11.0))
