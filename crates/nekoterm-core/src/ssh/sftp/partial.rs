@@ -405,6 +405,10 @@ pub(crate) enum FileState {
         /// leave holes above it after a failed write or a lost connection). A resume starts at the
         /// smaller of this and the file's size, and only because the ledger has this record.
         acked: u64,
+        /// The largest size this engine itself writes to the name (the source's size, or the limit for a
+        /// source of unknown size). A **remote** file is removed only while it is no larger than this: a
+        /// larger file at the name is somebody else's. Unknown: nothing is removed.
+        bound: Option<u64>,
     },
     /// Not stored: what a clean-up found out about a `Temp` entry whose file had been published
     /// (it is entered as finished by [`TempFiles::adopt`]).
@@ -569,6 +573,23 @@ pub(crate) fn owned(target: &Dest, id: Option<(u64, u64)>, info: &Info) -> bool 
                 }
         }
     }
+}
+
+/// The remote ownership rule, in one place: a remote file has no identity to compare, so it is the ledger's
+/// only if (1) the ledger records the name and the name is not marked not ours, (2) it is a regular file, and (3)
+/// its size is no larger than the largest size the engine itself writes to that name (`bound`; unknown, or a
+/// size the server does not report: not ours). A file of that kind and of the same or a smaller size can still
+/// be somebody else's; nothing over SFTP v3 can tell.
+fn within_bound(target: &Dest, bound: Option<u64>, info: &Info) -> bool {
+    match target {
+        Dest::Local { .. } => true,
+        Dest::Remote(..) => size_within(bound, info.size),
+    }
+}
+
+/// A size is within the bound only when both are known and it is not larger.
+fn size_within(bound: Option<u64>, size: Option<u64>) -> bool {
+    matches!((size, bound), (Some(s), Some(b)) if s <= b)
 }
 
 /// What [`TempFiles::remove_all`] did.
@@ -739,16 +760,18 @@ impl TempFiles {
         // (What identifies the file is recorded again once it is created, `set_id`. Until then the identity of
         // the same name's earlier file stays: a local file without a recorded identity is not ours, so whatever
         // else appears at the name while an open fails is never taken for it.)
-        let (mut id, mut publishing) = (None, None);
+        let (mut id, mut publishing, mut bound) = (None, None, None);
         match g.files.remove(&k) {
             Some(FileState::Temp {
                 temp: old,
                 publishing: p,
                 id: old_id,
+                bound: old_bound,
                 ..
             }) if old.key_bytes() == temp.key_bytes() => {
                 publishing = p;
                 id = old_id;
+                bound = old_bound;
             }
             Some(s @ FileState::Temp { .. }) => {
                 g.superseded.push(s);
@@ -766,8 +789,31 @@ impl TempFiles {
                 id,
                 publishing,
                 acked: 0,
+                bound,
             },
         );
+    }
+
+    /// The largest size the engine itself will write to the temporary file of `dst` (see `FileState::Temp::bound`).
+    pub(crate) fn set_bound(&self, dst: &Dest, size: u64) {
+        if let Some(FileState::Temp { bound, .. }) = self.lock().files.get_mut(&key_of(dst)) {
+            *bound = Some(bound.map_or(size, |b| b.max(size)));
+        }
+    }
+
+    /// The file at `name` is not what the engine wrote: the name is marked not ours (no removal path touches it
+    /// again) and every record of it is dropped, the entry of `dst` and the superseded ones, so that nothing
+    /// can later supersede or sweep it.
+    pub(crate) fn disown_temp(&self, dst: &Dest, name: &Dest) {
+        let mut g = self.lock();
+        let n = name.key_bytes();
+        g.not_ours.insert(n.clone());
+        let k = key_of(dst);
+        if matches!(g.files.get(&k), Some(FileState::Temp { temp, .. }) if temp.key_bytes() == n) {
+            g.files.remove(&k);
+        }
+        g.superseded
+            .retain(|s| !matches!(s, FileState::Temp { temp, .. } if temp.key_bytes() == n));
     }
 
     /// The contiguous acknowledged end of the temporary file of `dst` (see `FileState::Temp::acked`).
@@ -1051,9 +1097,10 @@ impl TempFiles {
     }
 
     /// The temporary files current entries write to.
+    /// The names no removal may touch: the temporary files current entries write to, and the names marked not ours.
     fn temps_in_use(&self) -> HashSet<Vec<u8>> {
-        self.lock()
-            .files
+        let g = self.lock();
+        g.files
             .values()
             .filter_map(|s| {
                 if let FileState::Temp { temp, .. } = s {
@@ -1062,6 +1109,7 @@ impl TempFiles {
                     None
                 }
             })
+            .chain(g.not_ours.iter().cloned())
             .collect()
     }
 
@@ -1182,7 +1230,7 @@ impl TempFiles {
         let work = async move {
             let live = live;
             for (k, s) in items {
-                let (o, published) = remove_partial(s, &live, &HashSet::new()).await;
+                let (o, published) = remove_partial(s, &live, &me.temps_in_use()).await;
                 // A publishing rename whose answer was lost and then cancelled: the file is in place under
                 // its final name. That is a finished file, which the next attempt must know (it would
                 // otherwise find a conflict with its own copy and keep both).
@@ -1277,14 +1325,15 @@ async fn remove_partial(
             final_,
             id,
             publishing,
+            bound,
             ..
         } => {
             // (Not a temporary file that another entry uses now: an old entry of the same name, left over, must
-            // not delete the file a later attempt is writing.)
+            // not delete the file a later attempt is writing; and never a name marked not ours.)
             let r = if in_use.contains(&temp.key_bytes()) {
                 Removal::NotOurs
             } else {
-                remove_target(reach(temp, live), id).await
+                remove_target(reach(temp, live), id, bound).await
             };
             let mut done = None;
             if r == Removal::Missing
@@ -1305,7 +1354,7 @@ async fn remove_partial(
     }
 }
 
-async fn remove_target(target: Dest, id: Option<(u64, u64)>) -> Removal {
+async fn remove_target(target: Dest, id: Option<(u64, u64)>, bound: Option<u64>) -> Removal {
     if !target.is_usable() {
         return Removal::Unreachable;
     }
@@ -1313,7 +1362,9 @@ async fn remove_target(target: Dest, id: Option<(u64, u64)>) -> Removal {
         Ok(None) => return Removal::Missing,
         Err(_) => return Removal::Failed,
         // Not the file we made (invariant 2): somebody else touched it.
-        Ok(Some(i)) if !owned(&target, id, &i) => return Removal::NotOurs,
+        Ok(Some(i)) if !owned(&target, id, &i) || !within_bound(&target, bound, &i) => {
+            return Removal::NotOurs;
+        }
         Ok(Some(_)) => {}
     }
     match target.remove_file().await {
@@ -1532,6 +1583,59 @@ mod tests {
         let r = led.remove_all(B).await;
         assert_eq!(r.removed, 1, "{r:?}");
         assert!(!d.path().join(t).exists());
+    }
+
+    /// Review 8: every way of removing a partial file refuses a name that is marked not ours, even when an entry
+    /// (or a superseded one) still records it: the removal of one destination, the sweep of superseded entries and
+    /// the clean-up.
+    #[tokio::test]
+    async fn no_removal_path_touches_a_name_marked_not_ours() {
+        for path in 0..3 {
+            let d = tempfile::tempdir().unwrap();
+            let dir = open(d.path());
+            let led = TempFiles::new();
+            let x = dest(&dir, "x");
+            let t = ".x.0123456789abcdef.nekopart";
+            std::fs::write(d.path().join(t), b"somebody's file").unwrap();
+            led.begin_temp(&x, "i", dest(&dir, t), x.clone(), None);
+            led.set_id(&x, id_of(&d.path().join(t)));
+            led.mark_not_ours(&dest(&dir, t));
+            match path {
+                0 => {
+                    led.remove_partial_of(&x).await;
+                }
+                1 => {
+                    // Another name for the same destination supersedes the entry; the sweep must leave the file.
+                    led.begin_temp(
+                        &x,
+                        "j",
+                        dest(&dir, ".x.2222222222222222.nekopart"),
+                        x.clone(),
+                        None,
+                    );
+                    led.sweep_superseded(&[]).await;
+                }
+                _ => {
+                    led.remove_all(B).await;
+                }
+            }
+            assert_eq!(
+                std::fs::read(d.path().join(t)).unwrap(),
+                b"somebody's file",
+                "removal path {path} removed a name marked not ours"
+            );
+        }
+    }
+
+    /// Review 8: the size bound of a remote removal (the largest size the engine writes to the name): unknown on
+    /// either side means not ours.
+    #[test]
+    fn a_remote_removal_needs_a_known_size_within_the_bound() {
+        assert!(size_within(Some(5), Some(5)));
+        assert!(size_within(Some(5), Some(0)));
+        assert!(!size_within(Some(5), Some(6)));
+        assert!(!size_within(None, Some(1)));
+        assert!(!size_within(Some(5), None));
     }
 
     /// Invariant 7: finishing replaces a temp, so a later clean-up cannot name the final file.

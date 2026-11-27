@@ -500,6 +500,18 @@ at once, default 4), destinations are created, links handled by `SymlinkPolicy::
   makes the name unguessable, but it is visible in a listing). A temporary file left by an earlier run of the program, or by another ledger, is **not** continued and **not** removed (the file is copied again under the next name; `find_orphans`
   lists such files). There is no way to continue a file the user made, and no policy for it: a user's partial file at the destination is just an existing file and the conflict policy decides. A tail
   check that could not be made because the session died fails the attempt for a retry; it does not decide that the file is not ours. The tail check is a size-plus-sample check, not a hash.
+* *Who owns a remote temporary file* (the one rule; every other place says "ours" in this sense). SFTP v3 gives a remote
+  file no identity, so the ledger's claim to a remote file at a temporary name rests on three things, all of which must hold
+  for the engine to remove it, write to it again or continue it: (1) the ledger records the name and the name is not marked
+  not ours; (2) it is a regular file (a link, a directory or anything else is never touched); (3) its size is no larger than the
+  largest size the engine itself writes to that name (the size of the source, or the limit for a source of unknown size; recorded in
+  the entry), and a size the server does not report counts as larger. Whenever the engine decides that a file at one of its
+  recorded names is not what it wrote (not a regular file, longer than it could have written, tail that does not match, not
+  the file the handle opened, a name that no longer measures what was written, a swapped name at the publish), the name is marked not
+  ours and every record of it is dropped (the entry and any superseded one), so no later attempt, sweep or clean-up removes it, and the
+  copy goes on under the next temporary name. **What this cannot see**: a regular file of the same size or a smaller one that
+  somebody put at the name; the engine removes it as its own. The README text elsewhere that says "ours" for a remote file means
+  this and nothing more. A local file is ours only with the device and inode recorded when it was created.
 * *What each mode can and cannot destroy* (the user's file at the destination, `U`):
 
   | mode | what happens to `U` | the new file |

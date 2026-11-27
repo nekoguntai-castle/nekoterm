@@ -273,6 +273,26 @@ async fn r7_a_temporary_file_extended_by_a_third_party_is_never_published_with_j
             got.len(),
             got.iter().zip(&data).position(|(a, b)| a != b)
         );
+        // The extended file is somebody's: it is still there, longer than the source and not rewritten, after
+        // the attempt and after the clean-up.
+        let _ = temps.remove_all(Duration::from_secs(5)).await;
+        let left: Vec<String> = mem
+            .all()
+            .into_iter()
+            .filter(|p| p.ends_with(".nekopart") && !p.contains(".probe."))
+            .collect();
+        assert_eq!(
+            left.len(),
+            1,
+            "between_attempts={between_attempts}: {:?}",
+            mem.all()
+        );
+        let theirs = mem.read(&left[0]).unwrap_or_default();
+        assert!(
+            theirs.len() > n && theirs[n..].iter().any(|b| *b == 0xEE || *b == b'J'),
+            "between_attempts={between_attempts}: the extended file was removed or rewritten ({} bytes)",
+            theirs.len()
+        );
     }
 }
 

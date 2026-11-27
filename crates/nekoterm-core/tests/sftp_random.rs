@@ -371,15 +371,26 @@ fn snapshot(world: &World, c: &Static) -> BTreeMap<String, Vec<u8>> {
     out
 }
 
-/// `a/b (2).bin` -> `a/b.bin` (what "keep both" makes of a name).
-/// Did the user rewrite, while a pass ran, the very name that "keep both" gave the copy of `rel`? The engine
+/// Did the user rewrite, while a pass ran, the very name that "keep both" gave the copy of `rel`, the name the
+/// engine reported for its copy (`reported`: the destinations of the `Completed` events of the chain)? The engine
 /// had looked at that name before the act, made the copy there, and what the user left is what survives; a
-/// rewrite while the chain was paused is not an excuse (the next pass looks again).
-fn copy_rewritten_live(user: &[UserEv], chain: usize, rel: &str) -> bool {
-    user.iter()
-        .any(|u| u.chain == chain && u.live && base_of_renamed(&u.name).as_deref() == Some(rel))
+/// rewrite while the chain was paused is not an excuse (the next pass looks again), nor is a write to a name
+/// that looks like a copy but is not the one the engine reported.
+fn copy_rewritten_live(
+    user: &[UserEv],
+    chain: usize,
+    rel: &str,
+    reported: &HashSet<String>,
+) -> bool {
+    user.iter().any(|u| {
+        u.chain == chain
+            && u.live
+            && base_of_renamed(&u.name).as_deref() == Some(rel)
+            && reported.contains(&u.name)
+    })
 }
 
+/// `a/b (2).bin` -> `a/b.bin` (what "keep both" makes of a name).
 fn base_of_renamed(rel: &str) -> Option<String> {
     let (dir, name) = rel.rsplit_once('/').map_or(("", rel), |(d, n)| (d, n));
     let (stem, ext) = match name.rfind('.') {
@@ -1385,6 +1396,12 @@ async fn run_seed_inner(seed: u64, log_out: Arc<Mutex<Vec<String>>>) -> Result<(
                 .iter()
                 .filter_map(|p| c.st.rel_of(p))
                 .collect(),
+            reported: c
+                .ids
+                .iter()
+                .flat_map(|id| seen.completed.get(id).cloned().unwrap_or_default())
+                .filter_map(|d| c.st.rel_of(&d))
+                .collect(),
             injected_failed: {
                 let mut n: HashMap<String, usize> = HashMap::new();
                 for id in &c.ids {
@@ -1696,6 +1713,8 @@ struct Check<'a> {
     write_faults: bool,
     /// The temporary files (relative to the chain's destination) that an injected fault hit.
     faulted: HashSet<String>,
+    /// The names (relative to the chain's destination) the engine reported for the files it completed.
+    reported: HashSet<String>,
     /// The files (final names) whose last event, over the chain's transfers, was `Failed`.
     failed_last: HashSet<String>,
     /// How many times each file failed with the injected write error, over the chain's transfers: each such
@@ -1912,7 +1931,7 @@ fn check_chain(k: &Check) -> Result<(), String> {
                     if k.policy == ConflictPolicy::Rename
                         && !has_copy
                         && !live
-                        && !copy_rewritten_live(k.user, c.idx, rel)
+                        && !copy_rewritten_live(k.user, c.idx, rel, &k.reported)
                     {
                         return Err(format!(
                             "completed with \"keep both\", but there is no copy beside the user's {rel}"
@@ -2003,8 +2022,9 @@ async fn random_operations_never_lose_or_corrupt_a_file() {
     );
 }
 
-/// The checker's own rule for a copy that the user rewrote (seed 50374): a live write to the name the engine
-/// gave its copy excuses a missing copy beside the user's file, a write while paused does not.
+/// The checker's own rule for a copy that the user rewrote (seed 50374): a live write to the very name the engine
+/// reported for its copy excuses a missing copy beside the user's file; a write while paused, or to another name,
+/// does not.
 #[test]
 fn a_copy_rewritten_live_is_excused_and_one_rewritten_while_paused_is_not() {
     let ev = |live: bool, name: &str, chain: usize| UserEv {
@@ -2015,21 +2035,36 @@ fn a_copy_rewritten_live_is_excused_and_one_rewritten_while_paused_is_not() {
         epoch: 1,
         live,
     };
-    assert!(copy_rewritten_live(&[ev(true, "d1/f0 (1)", 0)], 0, "d1/f0"));
+    let reported: HashSet<String> = ["d1/f0 (1)".to_string()].into();
+    assert!(copy_rewritten_live(
+        &[ev(true, "d1/f0 (1)", 0)],
+        0,
+        "d1/f0",
+        &reported
+    ));
     assert!(!copy_rewritten_live(
         &[ev(false, "d1/f0 (1)", 0)],
         0,
-        "d1/f0"
+        "d1/f0",
+        &reported
     ));
-    // (Another chain, or another file, is no excuse.)
+    // (Another chain, or another file, is no excuse; neither is a write to a name the engine did not report.)
     assert!(!copy_rewritten_live(
         &[ev(true, "d1/f0 (1)", 1)],
         0,
-        "d1/f0"
+        "d1/f0",
+        &reported
     ));
     assert!(!copy_rewritten_live(
         &[ev(true, "d1/f1 (1)", 0)],
         0,
-        "d1/f0"
+        "d1/f0",
+        &reported
+    ));
+    assert!(!copy_rewritten_live(
+        &[ev(true, "d1/f0 (2)", 0)],
+        0,
+        "d1/f0",
+        &reported
     ));
 }
