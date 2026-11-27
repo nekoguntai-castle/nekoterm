@@ -601,3 +601,41 @@ async fn a_remote_that_floods_and_never_reads_cannot_grow_the_write_queue() {
     );
     drop(flood);
 }
+
+// ----- item 9: a sender started by hand waits for the receiver ---------------------------------------
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sender_started_by_hand_types_nothing_until_the_receiver_asks() {
+    for protocol in [
+        Protocol::Xmodem(XmodemKind::Checksum),
+        Protocol::Xmodem(XmodemKind::Crc),
+        Protocol::Ymodem { g: false },
+    ] {
+        let (session, tx, rx, mut wrx) = fake_session();
+        let ib = attach(session, rx, InbandOptions::default());
+        let outs = vec![MemSource::file("a", vec![5u8; 3000])];
+        ib.control.start(protocol, Role::Send(outs)).unwrap();
+        // The shell echoes the command and prints a prompt: no file byte may follow them.
+        tx.send(SessionEvent::Data(Bytes::from_static(b"sb a\r\n")))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert!(
+            wrx.try_recv().is_err(),
+            "{protocol}: bytes were typed before the receiver's C or NAK"
+        );
+        // The receiver asks: now the first block goes out.
+        let ask: &[u8] = if protocol == Protocol::Xmodem(XmodemKind::Checksum) {
+            &[0x15]
+        } else {
+            b"C"
+        };
+        tx.send(SessionEvent::Data(Bytes::copy_from_slice(ask)))
+            .await
+            .unwrap();
+        let got = tokio::time::timeout(Duration::from_secs(5), wrx.recv())
+            .await
+            .unwrap_or_else(|_| panic!("{protocol}: nothing was sent after the receiver asked"));
+        assert!(got.is_some());
+    }
+}

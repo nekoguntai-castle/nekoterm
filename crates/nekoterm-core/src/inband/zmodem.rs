@@ -669,6 +669,8 @@ pub struct Receiver {
     retries: u32,
     /// Bad headers in a row (a good header ends the run).
     bad_run: u32,
+    /// A header that started while waiting for the sender's `OO` is being read.
+    oo_hdr: bool,
     cur: Option<Cur>,
     discard: bool,
     skip_next: bool,
@@ -699,6 +701,7 @@ impl Receiver {
             retry_at: None,
             retries: 0,
             bad_run: 0,
+            oo_hdr: false,
             cur: None,
             discard: false,
             skip_next: false,
@@ -1085,7 +1088,18 @@ impl Machine for Receiver {
         let out_start = io.out.len();
         while i < data.len() && self.phase == Phase::Running {
             if let Rx::Oo { seen } = self.st {
-                // The sender's `OO`. Anything else is the terminal's.
+                // The sender's `OO`. A header that begins here is the sender repeating its ZFIN
+                // (our answer had not reached it yet): the answer is on its way, so it is read and
+                // dropped, and the sender's `OO` is still awaited. (Finishing at once would leave
+                // the sender running, reading the user's next command as its own input.)
+                if seen == 0 && (self.oo_hdr || zhdr_start(&data[i..])) {
+                    self.oo_hdr = true;
+                    if self.parser.step(data, &mut i).is_some() {
+                        self.oo_hdr = false;
+                    }
+                    continue;
+                }
+                // Anything else is the terminal's.
                 let b = data[i];
                 if seen == 0 && matches!(b, b'\r' | b'\n' | 0x8a | 0x11) {
                     // The tail of the sender's ZFIN header.
@@ -1229,6 +1243,16 @@ struct Out {
     eof: bool,
     /// ZCRC requests answered for this file.
     zcrc: u32,
+}
+
+/// True when `d` begins like a ZMODEM header (`**` ZDLE), or is a prefix of one.
+fn zhdr_start(d: &[u8]) -> bool {
+    let sig = b"**\x18";
+    if d.len() >= sig.len() {
+        d.starts_with(sig)
+    } else {
+        sig.starts_with(d)
+    }
 }
 
 /// A repeated ZRPOS for the position we restarted from within this long is ignored.
