@@ -16,6 +16,7 @@ layer is a small Rust library shared by every front end.
 | `crates/nekoterm-store` | SQLite persistence: bookmarks and groups, settings, secrets (OS keychain or encrypted vault), themes, history, import/export (see its README) |
 | `crates/nekoterm-core` | UI-agnostic library: local PTY sessions, SSH client sessions (`ssh` feature, built on russh), telnet, serial and log engines (see its README) |
 | `third_party/xattr` | patched copy of `xattr` 0.2.3 (see "Build" below) |
+| `third_party/alacritty_terminal` | `alacritty_terminal` 0.26.0 plus two counters on the grid (lines scrolled into history, resets) that command marks need (`NEKOTERM.md` there) |
 | `third_party/russh` | `russh` 0.65.4 plus a small patch for per-channel flow control (`NEKOTERM.md` and `NEKOTERM.patch` there) |
 
 ## Build
@@ -393,6 +394,57 @@ serial) drive the terminal through one interface (`nekoterm_core::stream`: `Byte
 * **Allocator**: glibc is limited to one malloc arena (`alloc_tuning.rs`). Typing a search with 5,000 bookmarks used to grow the
   resident set by about 20 MB that never came back (not a leak: the row list is built on a worker thread and freed on the UI thread,
   and each worker thread kept its own arena); it is now about 3 MB.
+
+### Shell integration
+
+What a shell tells the terminal about itself, through escape sequences programs already send. **Nothing is injected into your
+shell**: it is off until you add a few lines to your shell's start-up file, and NekoTerm never edits that file.
+
+* **Working directory per pane.** **Terminal output never chooses a directory NekoTerm acts on.** What a program prints (OSC 7
+  `file://host/path`, OSC 9;9 a plain path) is only ever *shown*; where a new tab or split starts comes only from the operating system.
+  * *Where a new tab or split starts* (Settings, Terminal, "New tab and split open in the pane's working directory"; on by default;
+    the stored key is `ui.shell_new_in_cwd`): the directory of the pane's foreground process group (the shell at its prompt, or the
+    program it started), read from the OS (`/proc` on Linux). Where the OS source is not there yet, **on Windows and macOS, new
+    tabs and splits start in the default directory, exactly as before this feature** (listed in the tracker as remaining). Nothing
+    that a program printed is used: `cat` of a file, an `ssh` session or a container shell cannot decide it. The directory is not
+    looked up on disk by the interface (a dead network mount cannot freeze it): the spawn checks it with a time limit and falls
+    back to the default directory when it is not a directory, when it does not answer, or when the shell cannot enter it.
+  * *What the window title and the tab show* (`NekoTerm — <directory of the active pane>`; a local home is written `~`, a remote
+    path as `host:path`; a tab's strip title is unchanged, except that a local tab whose shell set no title of its own shows the
+    directory's last name). For a local pane on Linux: while the shell is the foreground (it is at its prompt) the OS directory,
+    whatever was reported, so `cd` shows even in a shell without the snippet; while another program is in the foreground (`ssh`,
+    `tmux`, a container shell) the last report received since that program became the foreground, else that program's OS
+    directory. A report cannot outlive the program that printed it. An SSH, telnet or serial pane, and a local pane on a platform
+    without the OS source, show the last report as text only.
+  * *Untrusted text.* Bounded (4 KiB path, 255-byte host), UTF-8 only, control and direction-changing characters removed, never run
+    or expanded. Network-style paths (`\\host\share`, `//host/share`, `\\?\`, `\\.\`) are refused outright: on Windows even
+    naming one to the OS opens a connection to that host. The type that holds a reported directory has no method that gives a
+    filesystem path (a test enforces it).
+* **Command marks.** From OSC 133 A (prompt starts), B (command line starts), C (output starts) and D (command ended, with its exit
+  status). At most 2,000 marks per pane, tied to scrollback lines: they survive scrolling, go when the line leaves the scrollback,
+  survive a resize (found again by logical line), and are forgotten on a reset (`ESC c`). The alternate screen (`vim`, `less`)
+  neither creates nor moves marks, and shows none; a resize while one is shown forgets the marks. Marks out of order are ignored
+  rather than guessed (rules in `nekoterm_core::shell_integration::marks`).
+  * a thin mark in the left edge at each prompt line, red when that command's exit status was not 0;
+  * **Scroll to the previous / next prompt** (default `Alt+Shift+PageUp` / `Alt+Shift+PageDown`; the view's top line is the
+    reference, and after the last prompt "next" goes to the bottom). Why these chords: no other default uses them, the keybinding check
+    that flags terminal-program chords does not flag them, and desktop environments leave them alone; `Ctrl+Shift+Up/Down` would
+    be flagged (Ctrl with arrows moves by words in shells);
+  * **Copy the output of the last command** (command palette, no default chord): between the last C and D, at most 1 MiB.
+* **Setting it up.** Palette or Settings, "Show shell integration setup": the snippet for bash, zsh and fish with a Copy button. The
+  files are `assets/shell-integration/nekoterm.bash`, `.zsh` and `.fish`; source one at the end of your rc file (`source
+  /path/to/nekoterm.bash`). They send OSC 7 and OSC 133 only, once per shell, and only in an interactive shell. Over SSH the remote
+  shell needs them too (the remote host name in OSC 7 is what makes the path remote). The bash file adds one entry first and one last in `PROMPT_COMMAND` (string or array), so prompt tools that rebuild `PS1` keep their marks; it works under `set -u` and is tested under a real interactive bash by `scripts/test-shell-snippets.sh`. fish 4.0 and newer send both themselves, so
+  the fish file does nothing there. The zsh and fish files were written without a zsh or fish to run them: **unverified**.
+* **Limits.** A program can send its directory as often as it likes: the window title is rebuilt at most four times a second per
+  pane, and the last report is always delivered. The window title follows the active pane only; panes in other tabs keep their state and
+  are read when their tab is shown. A mark sent inside a synchronized update (mode 2026) ends the update early, is placed, and the
+  update begins again, so it lands on its own row. Rows moved down inside the screen (insert line `CSI L`, reverse index at the
+  top of the screen) keep the line numbers they had, so a mark can then name the row the text left (a known limit; scrolling and
+  resizing are followed). Over a pane started without the snippet there are no marks at all, only the directory. Not in this version: selecting a command's output with a click, a sticky prompt line, command
+  duration badges, and any automatic injection.
+* Code: `nekoterm_core::shell_integration` (parsing, the byte scanner, the mark state machine), `crates/nekoterm/src/shell_state.rs`
+  (marks on the grid), `shell_ui.rs` (titles, setting, dialog), `scripts/e2e-shell-integration.sh`.
 
 The widget kit (`crates/nekoterm/src/ui/`) is in-house because gpui 0.2.2 ships few widgets: text input (selection, clipboard, IME,
 masked), multi-line text area, buttons, checkbox, radio, segmented control, select, number field, virtual list and tree, scroll

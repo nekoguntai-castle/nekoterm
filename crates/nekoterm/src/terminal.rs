@@ -12,6 +12,7 @@ use alacritty_terminal::term::{Config, Term};
 use alacritty_terminal::vte::ansi::{CursorShape, CursorStyle, Processor, Rgb};
 use bytes::Bytes;
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
+use nekoterm_core::shell_integration::{OscScanner, ShellEvent};
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -71,6 +72,11 @@ pub struct Shared {
     /// Title set by the shell (OSC 0/2); `None` after a reset.
     pub title: Mutex<Option<String>>,
     pub title_dirty: AtomicBool,
+    /// The working directory and command marks the program reported (shell integration). The
+    /// terminal lock is always taken before this one, never the other way round.
+    pub shell: Mutex<crate::shell_state::ShellState>,
+    /// The reported working directory changed since the UI last looked.
+    pub shell_dirty: AtomicBool,
     /// Bytes fed to the parser, nanoseconds spent inside it, and nanoseconds
     /// the parser thread waited for the terminal lock (the UI holds it while drawing).
     pub bytes: AtomicU64,
@@ -112,6 +118,8 @@ impl Shared {
             end: Mutex::new(None),
             title: Mutex::new(None),
             title_dirty: AtomicBool::new(false),
+            shell: Mutex::new(Default::default()),
+            shell_dirty: AtomicBool::new(false),
             bytes: AtomicU64::new(0),
             parse_ns: AtomicU64::new(0),
             lock_wait_ns: AtomicU64::new(0),
@@ -210,6 +218,27 @@ impl Shared {
 
     pub fn title(&self) -> Option<String> {
         lock(&self.title).clone()
+    }
+
+    /// An event of shell integration found in the output: apply it to what the emulator has
+    /// parsed so far (the caller holds the terminal lock and has fed everything up to it).
+    fn shell_event(&self, term: &Term<Listener>, ev: ShellEvent, session: &dyn Session) {
+        match ev {
+            ShellEvent::Cwd(w) => {
+                // Which program is in the foreground now: the report is shown only while it is.
+                let group = session
+                    .local_pid()
+                    .and_then(nekoterm_core::platform::foreground_group);
+                let new = crate::shell_state::Reported { dir: w, group };
+                let mut st = lock(&self.shell);
+                // The same directory again (a prompt hook sends it every time) is not a change.
+                if st.cwd.as_ref() != Some(&new) {
+                    st.cwd = Some(new);
+                    self.shell_dirty.store(true, Ordering::SeqCst);
+                }
+            }
+            ShellEvent::Mark { kind, exit } => lock(&self.shell).mark(term, kind, exit),
+        }
     }
 
     /// Queue a message from NekoTerm for the tab's notice bar and wake the UI.
@@ -457,10 +486,26 @@ impl Terminal {
         self.size = (cols, rows);
         self.shared.cols.store(cols, Ordering::Relaxed);
         self.shared.rows.store(rows, Ordering::Relaxed);
-        self.term.lock().resize(Dims {
-            cols: usize::from(cols),
-            lines: usize::from(rows),
-        });
+        {
+            let mut term = self.term.lock();
+            // Reflow renumbers lines: note where the marks are, resize, put them back.
+            let mut shell = lock(&self.shared.shell);
+            let alt = term
+                .mode()
+                .contains(alacritty_terminal::term::TermMode::ALT_SCREEN);
+            let anchors = shell.anchors(&term);
+            term.resize(Dims {
+                cols: usize::from(cols),
+                lines: usize::from(rows),
+            });
+            match anchors {
+                Some(a) => shell.restore(&term, a),
+                // A full-screen program is shown: the primary screen cannot be read, so the
+                // marks (taken before it started) cannot be carried over the resize.
+                None if alt => shell.marks.clear(),
+                None => {}
+            }
+        }
         self.session.resize(cols, rows);
     }
 }
@@ -480,7 +525,7 @@ fn parse_loop(
     shared: Arc<Shared>,
     listener: Listener,
 ) {
-    let mut processor: Processor = Processor::new();
+    let mut parser = Parser::new(listener.session.clone());
     let mut batch: Vec<Bytes> = Vec::new();
     let mut end: Option<SessionEnd> = None;
     while end.is_none() {
@@ -505,7 +550,7 @@ fn parse_loop(
             tell_log_trouble(&shared);
         }
         if !batch.is_empty() {
-            parse_batch(&mut processor, &term, &shared, &batch);
+            parse_batch(&mut parser, &term, &shared, &batch);
             shared.bytes.fetch_add(total as u64, Ordering::Relaxed);
             shared
                 .last_parse_ns
@@ -625,12 +670,44 @@ fn tell_log_trouble(shared: &Shared) {
     }
 }
 
+/// The VT parser and the scanner for shell integration's escape sequences, which the emulator
+/// ignores: the scanner finds them in the bytes about to be parsed, the parser gets the bytes in
+/// pieces that end right after each one, and the event is applied then, when the emulator's
+/// cursor is where the program was when it sent it. Without such a sequence (nearly always) a
+/// slice is one piece, found by one `memchr` for ESC.
+struct Parser {
+    processor: Processor,
+    scanner: OscScanner,
+    session: Arc<dyn Session>,
+}
+
+impl Parser {
+    fn new(session: Arc<dyn Session>) -> Parser {
+        Parser {
+            session,
+            processor: Processor::new(),
+            scanner: OscScanner::new(nekoterm_core::platform::local_hostname()),
+        }
+    }
+
+    fn advance(&mut self, term: &mut Term<Listener>, shared: &Shared, data: &[u8]) {
+        let session = &*self.session;
+        crate::shell_state::feed(
+            &mut self.processor,
+            &mut self.scanner,
+            term,
+            data,
+            |term, ev| shared.shell_event(term, ev, session),
+        );
+    }
+}
+
 /// Parse `batch` under the terminal lock, releasing it whenever it has been
 /// held for [`MAX_LOCK_HOLD`] so the UI thread can take its turn (the fair
 /// lock hands it to whoever queued first). Time spent waiting for the lock is
 /// counted separately from time spent parsing.
 fn parse_batch(
-    processor: &mut Processor,
+    parser: &mut Parser,
     term: &FairMutex<Term<Listener>>,
     shared: &Shared,
     batch: &[Bytes],
@@ -644,7 +721,7 @@ fn parse_batch(
     for frame in batch {
         for slice in frame.chunks(PARSE_SLICE) {
             let t = Instant::now();
-            processor.advance(&mut *guard, slice);
+            parser.advance(&mut guard, shared, slice);
             parse += t.elapsed();
             if held_since.elapsed() >= MAX_LOCK_HOLD {
                 drop(guard);
@@ -792,6 +869,103 @@ mod tests {
             ["The saved password was not used: type it again below."]
         );
         assert!(r.term.shared.stream_dirty.load(Ordering::SeqCst));
+    }
+
+    /// Wait until the parser has taken `n` bytes (the wake-up alone can come from an earlier batch).
+    fn wait_parsed(r: &Rig, n: u64) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while r.term.shared.bytes.load(Ordering::Relaxed) < n && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(
+            r.term.shared.bytes.load(Ordering::Relaxed) >= n,
+            "parser did not catch up"
+        );
+    }
+
+    #[test]
+    fn the_parser_thread_learns_the_directory_and_the_marks_and_still_draws_the_text() {
+        let r = rig();
+        let msg = "\x1b]133;A\x07$ \x1b]133;B\x07ls\r\n\x1b]133;C\x07out\r\n\x1b]133;D;2\x07\x1b]7;file:///tmp/a%20b\x07";
+        r.send(msg);
+        wait_parsed(&r, msg.len() as u64);
+        {
+            let sh = lock(&r.term.shared.shell);
+            assert_eq!(
+                sh.cwd.as_ref().map(|r| &r.dir),
+                Some(&nekoterm_core::shell_integration::WorkingDir::local(
+                    "/tmp/a b"
+                ))
+            );
+            assert_eq!(sh.marks.records().len(), 1);
+            assert!(sh.marks.records()[0].failed());
+        }
+        assert!(r.term.shared.shell_dirty.load(Ordering::SeqCst));
+        let screen = crate::snapshot::screen_text(&r.term.term.lock());
+        let rows: Vec<_> = screen.lines().map(str::trim_end).collect();
+        assert_eq!(&rows[..2], ["$ ls", "out"], "{screen:?}");
+    }
+
+    #[test]
+    fn a_sequence_split_between_reads_works_and_the_same_directory_is_not_a_change() {
+        let r = rig();
+        r.send("\x1b]7;file:///va");
+        r.send("r/log\x07");
+        wait_parsed(&r, 20);
+        assert!(r.term.shared.shell_dirty.swap(false, Ordering::SeqCst));
+        r.send("\x1b]7;file:///var/log\x07");
+        wait_parsed(&r, 40);
+        assert!(
+            !r.term.shared.shell_dirty.load(Ordering::SeqCst),
+            "the same directory again changes nothing"
+        );
+    }
+
+    #[test]
+    fn a_hostile_report_is_text_only_and_a_huge_one_neither_hangs_nor_grows_memory() {
+        let r = rig();
+        let evil = "\x1b]7;file://evil/$(touch /tmp/nekoterm-should-not-exist)\x07";
+        r.send(evil);
+        let mut big = String::from("\x1b]7;file:///");
+        big.push_str(&"a".repeat(1 << 20));
+        big.push('\x07');
+        r.send(&big);
+        r.send("after");
+        let total = (evil.len() + big.len() + 5) as u64;
+        wait_parsed(&r, total);
+        let sh = lock(&r.term.shared.shell);
+        let w = sh.cwd.clone().expect("the first report was kept").dir;
+        assert_eq!(w.host.as_deref(), Some("evil"));
+        assert_eq!(w.path, "/$(touch /tmp/nekoterm-should-not-exist)");
+        assert!(!std::path::Path::new("/tmp/nekoterm-should-not-exist").exists());
+        drop(sh);
+        assert!(crate::snapshot::screen_text(&r.term.term.lock()).contains("after"));
+    }
+
+    #[test]
+    fn a_resize_keeps_the_marks_with_their_lines() {
+        let mut r = rig();
+        let msg =
+            "\x1b]133;A\x07$ one\r\n\x1b]133;C\x07o\r\n\x1b]133;D;0\x07\x1b]133;A\x07$ two\r\n";
+        r.send(msg);
+        wait_parsed(&r, msg.len() as u64);
+        let before: Vec<_> = lock(&r.term.shared.shell)
+            .marks
+            .records()
+            .iter()
+            .map(|m| m.prompt.line)
+            .collect();
+        assert_eq!(before.len(), 2);
+        r.term.resize(30, 10);
+        r.term.resize(80, 24);
+        let after: Vec<_> = lock(&r.term.shared.shell)
+            .marks
+            .records()
+            .iter()
+            .map(|m| m.prompt.line)
+            .collect();
+        assert_eq!(after.len(), 2);
+        assert_eq!(after[1] - after[0], before[1] - before[0]);
     }
 
     #[test]
