@@ -39,6 +39,7 @@ mod snapshot;
 mod ssh_session;
 mod ssh_view;
 mod stats;
+mod streams;
 mod terminal;
 mod theme;
 mod ui;
@@ -52,6 +53,28 @@ fn usage() {
     eprintln!(
         "       nekoterm ssh [-p port] [-l user] [-i identity-file] <[user@]host[:port] | config-alias>"
     );
+    eprintln!("       nekoterm telnet <host[:port]>");
+    eprintln!("       nekoterm serial <port> [baud]");
+}
+
+/// `nekoterm telnet host[:port]` and `nekoterm serial port [baud]`: one tab each. Returns the
+/// quick-connect text too (what is handed to a running instance).
+fn parse_stream(
+    kind: &str,
+    args: &mut impl Iterator<Item = String>,
+) -> Result<(String, streams::StreamPlan), String> {
+    let target = args
+        .next()
+        .ok_or_else(|| "no host or port given".to_string())?;
+    let text = match kind {
+        "telnet" => format!("telnet://{target}"),
+        _ => match args.next() {
+            Some(baud) => format!("serial:{target}?baud={baud}"),
+            None => format!("serial:{target}"),
+        },
+    };
+    let plan = streams::quick::parse(&text).unwrap_or_else(|| Err("not an address".into()))?;
+    Ok((text, plan))
 }
 
 /// `nekoterm ssh ...`: everything after `ssh` describes one SSH tab.
@@ -79,6 +102,7 @@ fn main() -> std::process::ExitCode {
     stats::mark_process_start();
     let mut selftest_dir: Option<PathBuf> = None;
     let mut initial: Vec<root::Initial> = Vec::new();
+    let mut stream_texts: Vec<String> = Vec::new();
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -86,6 +110,17 @@ fn main() -> std::process::ExitCode {
                 Ok(a) => initial.push(root::Initial::Ssh(a)),
                 Err(e) => {
                     eprintln!("nekoterm: ssh: {e}");
+                    usage();
+                    return std::process::ExitCode::from(2);
+                }
+            },
+            k @ ("telnet" | "serial") => match parse_stream(k, &mut args) {
+                Ok((text, p)) => {
+                    stream_texts.push(text);
+                    initial.push(root::Initial::Stream(Box::new(p)));
+                }
+                Err(e) => {
+                    eprintln!("nekoterm: {k}: {e}");
                     usage();
                     return std::process::ExitCode::from(2);
                 }
@@ -123,7 +158,7 @@ fn main() -> std::process::ExitCode {
         let ask = single_instance::Request {
             ssh: initial
                 .iter()
-                .map(|i| match i {
+                .filter_map(|i| match i {
                     root::Initial::Ssh(a) => {
                         let mut r = single_instance::SshReq::from(a);
                         // The running instance has another working directory: hand over absolute key paths.
@@ -132,10 +167,12 @@ fn main() -> std::process::ExitCode {
                             .iter()
                             .map(|p| std::path::absolute(p).unwrap_or_else(|_| p.clone()))
                             .collect();
-                        r
+                        Some(r)
                     }
+                    root::Initial::Stream(_) => None,
                 })
                 .collect(),
+            stream: stream_texts,
         };
         match dir.map(|d| single_instance::acquire(&d, &ask)) {
             Ok(single_instance::Outcome::Primary(mut g)) => {

@@ -55,6 +55,8 @@ pub struct TermSettings {
     pub cursor_style: nekoterm_store::settings::CursorStyle,
     pub cursor_blink: bool,
     pub copy_on_select: bool,
+    /// Session logging of a tab started with these settings (`None`: not logging).
+    pub log: Option<crate::streams::logging::LogSpec>,
     /// Opacity of the default background fill (below 1 only with a window backdrop on).
     pub bg_alpha: f32,
 }
@@ -68,6 +70,7 @@ impl Default for TermSettings {
             cursor_style: nekoterm_store::settings::CursorStyle::Block,
             cursor_blink: false,
             copy_on_select: false,
+            log: None,
             bg_alpha: 1.0,
         }
     }
@@ -200,6 +203,9 @@ pub fn pick_font(available: &[String]) -> Font {
 
 pub enum ViewEvent {
     TitleChanged,
+    /// A message from NekoTerm itself about this session (log trouble, link state). It is shown
+    /// in chrome by whoever hosts the view, never drawn into the grid, so output cannot forge it.
+    Notice(String),
     /// The session is over (emitted once), with the reason.
     Ended(SessionEnd),
 }
@@ -428,7 +434,6 @@ impl TerminalView {
     ) -> Self {
         let mut view = Self::blank(settings, theme.clone(), title, true, cx);
         view.local_launch = Some(launch);
-        let emu = view.settings.emu();
         let connected = match prefetched {
             Some(c) => {
                 c.session.resize(cols, rows);
@@ -436,9 +441,70 @@ impl TerminalView {
             }
             None => view.spawn_local(cols, rows),
         };
-        let started = connected.and_then(|c| Terminal::start_with(c, cols, rows, theme, emu));
+        let started = connected.and_then(|c| view.start_term(c, cols, rows, theme));
         view.install(started, cx);
         view
+    }
+
+    /// Start the emulator for a connected session, opening the tab's session log first when it has
+    /// one, so the log holds everything from the first byte.
+    fn start_term(
+        &mut self,
+        c: Connected,
+        cols: u16,
+        rows: u16,
+        theme: Arc<Theme>,
+    ) -> Result<(Terminal, futures::channel::mpsc::UnboundedReceiver<()>), String> {
+        let emu = self.settings.emu();
+        // The settings as they are when this session starts (`TermSettings::log`); opening the file
+        // happens on the log's writer thread, so nothing here can wait on a disk.
+        let log = self.settings.log.as_ref().map(|s| s.open());
+        Terminal::start_logged(c, cols, rows, theme, emu, log)
+    }
+
+    /// What this tab's log is doing, from the live log handle. A tab whose session is over shows
+    /// nothing: there is nothing left to record.
+    pub fn log_status(&self) -> crate::streams::logging::LogStatus {
+        use crate::streams::logging::LogStatus;
+        match &self.terminal {
+            Some(t) if self.session_live() => LogStatus::of(&t.shared),
+            _ => LogStatus::Off,
+        }
+    }
+
+    /// The session is attached and has not ended (the exit flag is set before `ended` is).
+    pub fn session_live(&self) -> bool {
+        self.terminal
+            .as_ref()
+            .is_some_and(|t| !t.shared.exited.load(std::sync::atomic::Ordering::SeqCst))
+            && self.ended.is_none()
+    }
+
+    /// Start logging a running tab (see `streams::logging`). The file is opened in the background.
+    pub fn start_logging(
+        &mut self,
+        spec: &crate::streams::logging::LogSpec,
+    ) -> Result<std::path::PathBuf, String> {
+        let t = self
+            .terminal
+            .as_ref()
+            .ok_or_else(|| "The tab has no running session.".to_string())?;
+        let path = spec.path();
+        crate::streams::logging::start(&t.shared, &spec.eff, &path);
+        Ok(path)
+    }
+
+    /// The logging settings for the next session this view starts (a restarted shell). A running log
+    /// is not touched: settings apply to sessions that start after the change.
+    pub fn set_log_spec(&mut self, spec: Option<crate::streams::logging::LogSpec>) {
+        self.settings.log = spec;
+    }
+
+    /// Stop logging; the file is flushed in the background.
+    pub fn stop_logging(&mut self) -> bool {
+        self.terminal
+            .as_ref()
+            .is_some_and(|t| crate::streams::logging::stop(&t.shared).is_some())
     }
 
     fn spawn_local(&self, cols: u16, rows: u16) -> Result<Connected, String> {
@@ -466,8 +532,7 @@ impl TerminalView {
         cx: &mut Context<Self>,
     ) -> Self {
         let mut view = Self::blank(settings, theme.clone(), title, false, cx);
-        let emu = view.settings.emu();
-        let started = Terminal::start_with(connected, cols, rows, theme, emu);
+        let started = view.start_term(connected, cols, rows, theme);
         view.install(started, cx);
         view
     }
@@ -485,6 +550,8 @@ impl TerminalView {
         let emu_changed = settings.emu() != self.settings.emu();
         self.font = settings.font.clone();
         self.font_size = settings.font_size;
+        // The logging spec is replaced like the rest, whatever it is (also `None`): it only decides
+        // how the *next* session of this view starts; the log of the running one is left alone.
         self.settings = settings.clone();
         if theme_changed {
             self.theme = theme.clone();
@@ -669,6 +736,17 @@ impl TerminalView {
             self.title = resolve_title(t.shared.title(), &self.default_title);
             cx.emit(ViewEvent::TitleChanged);
         }
+        // One place drains the queue, for every kind of tab; the host decides where it shows.
+        let fresh = std::mem::take(
+            &mut *t
+                .shared
+                .notices
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        for n in fresh {
+            cx.emit(ViewEvent::Notice(n));
+        }
         if t.shared.exited.load(SeqCst) && !self.ended_sent {
             self.ended_sent = true;
             let end = t
@@ -698,10 +776,10 @@ impl TerminalView {
         self.marked = None;
         self.title = self.default_title.clone();
         let theme = self.theme.clone();
-        let emu = self.settings.emu();
-        let started = self
-            .spawn_local(cols, rows)
-            .and_then(|c| Terminal::start_with(c, cols, rows, theme, emu));
+        let started = match self.spawn_local(cols, rows) {
+            Ok(c) => self.start_term(c, cols, rows, theme),
+            Err(e) => Err(e),
+        };
         self.install(started, cx);
         cx.emit(ViewEvent::TitleChanged);
         cx.notify();
@@ -737,7 +815,7 @@ impl TerminalView {
             return;
         }
         if let Some(t) = &self.terminal {
-            t.session.write(text.as_bytes());
+            t.type_input(text.as_bytes());
         }
         self.scroll_to_bottom(cx);
         if let Some(t) = &self.terminal
@@ -799,7 +877,7 @@ impl TerminalView {
             mode.contains(TermMode::APP_CURSOR),
             mode.contains(TermMode::APP_KEYPAD),
         ) {
-            t.session.write(&bytes);
+            t.type_input(&bytes);
             let mut term = t.term.lock();
             if term.grid().display_offset() != 0 {
                 term.scroll_display(Scroll::Bottom);
@@ -826,7 +904,7 @@ impl TerminalView {
             return;
         };
         let bracketed = t.term.lock().mode().contains(TermMode::BRACKETED_PASTE);
-        t.session.write(&paste_bytes(&text, bracketed));
+        t.type_input(&paste_bytes(&text, bracketed));
         self.scroll_to_bottom(cx);
     }
 

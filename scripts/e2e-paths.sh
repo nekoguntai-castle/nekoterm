@@ -76,9 +76,10 @@ start_app
 key ctrl+comma 1.2
 shot 01-settings-general
 click 159 147; shot 02-settings-terminal
-click 161 182; shot 03-settings-themes
-click 173 217; shot 04-settings-keybindings
-click 159 252; shot 05-settings-secrets
+click 161 182; shot 03-settings-logging
+click 161 217; shot 03b-settings-themes
+click 173 252; shot 04-settings-keybindings
+click 159 287; shot 05-settings-secrets
 key Escape 0.8
 
 # --- 2. keybinding capture
@@ -250,7 +251,7 @@ NEKOTERM_DATA_DIR="$OUT/notadir/sub" start_app
 shot 39-store-could-not-open
 click 352 434 1.5
 shot 40-temporary-profile-banner
-key ctrl+comma 1.0; click 159 252; shot 41-temporary-secrets-settings
+key ctrl+comma 1.0; click 159 287; shot 41-temporary-secrets-settings
 click 614 149 0.8; shot 42-backend-cannot-change
 key Escape 0.8
 stop_app

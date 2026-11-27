@@ -14,6 +14,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+pub use crate::stream_model::*;
 use crate::util::{is_false, new_id, now_ms};
 
 pub type Extra = Map<String, Value>;
@@ -46,10 +47,17 @@ pub fn default_auth_order() -> Vec<AuthMethod> {
 pub enum SessionKind {
     Local,
     Ssh,
+    Telnet,
+    Serial,
 }
 
 /// The one table of session tags (`"type"` in JSON, `kind` in SQL).
-const KINDS: &[(SessionKind, &str)] = &[(SessionKind::Local, "local"), (SessionKind::Ssh, "ssh")];
+const KINDS: &[(SessionKind, &str)] = &[
+    (SessionKind::Local, "local"),
+    (SessionKind::Ssh, "ssh"),
+    (SessionKind::Telnet, "telnet"),
+    (SessionKind::Serial, "serial"),
+];
 
 impl SessionKind {
     pub fn as_str(self) -> &'static str {
@@ -64,7 +72,8 @@ impl SessionKind {
     pub fn default_port(self) -> Option<u16> {
         match self {
             SessionKind::Ssh => Some(22),
-            SessionKind::Local => None,
+            SessionKind::Telnet => Some(23),
+            SessionKind::Local | SessionKind::Serial => None,
         }
     }
 }
@@ -359,6 +368,8 @@ pub struct LocalSession {
 pub enum Session {
     Local(LocalSession),
     Ssh(SshSession),
+    Telnet(TelnetSession),
+    Serial(SerialSession),
     /// A "type" this build does not know.
     Unknown(Value),
 }
@@ -368,6 +379,8 @@ impl Session {
         match self {
             Session::Local(_) => SessionKind::Local.as_str().into(),
             Session::Ssh(_) => SessionKind::Ssh.as_str().into(),
+            Session::Telnet(_) => SessionKind::Telnet.as_str().into(),
+            Session::Serial(_) => SessionKind::Serial.as_str().into(),
             Session::Unknown(v) => v
                 .get("type")
                 .and_then(Value::as_str)
@@ -379,13 +392,17 @@ impl Session {
         match self {
             Session::Local(_) => Some(SessionKind::Local),
             Session::Ssh(_) => Some(SessionKind::Ssh),
+            Session::Telnet(_) => Some(SessionKind::Telnet),
+            Session::Serial(_) => Some(SessionKind::Serial),
             Session::Unknown(_) => None,
         }
     }
-    /// Host name for display and search.
+    /// Host name for display and search (for a serial bookmark, the port name).
     pub fn host(&self) -> &str {
         match self {
             Session::Ssh(s) => &s.host,
+            Session::Telnet(s) => &s.host,
+            Session::Serial(s) => &s.port,
             Session::Local(_) => "",
             Session::Unknown(v) => v.get("host").and_then(Value::as_str).unwrap_or(""),
         }
@@ -393,6 +410,8 @@ impl Session {
     pub fn username(&self) -> &str {
         match self {
             Session::Ssh(s) => &s.username,
+            Session::Telnet(s) => s.login_user(),
+            Session::Serial(_) => "",
             Session::Local(_) => "",
             Session::Unknown(v) => v.get("username").and_then(Value::as_str).unwrap_or(""),
         }
@@ -412,6 +431,8 @@ impl Serialize for Session {
         let v = match self {
             Session::Local(x) => to_tagged(SessionKind::Local, x),
             Session::Ssh(x) => to_tagged(SessionKind::Ssh, x),
+            Session::Telnet(x) => to_tagged(SessionKind::Telnet, x),
+            Session::Serial(x) => to_tagged(SessionKind::Serial, x),
             Session::Unknown(v) => v.clone(),
         };
         v.serialize(s)
@@ -429,11 +450,22 @@ impl<'de> Deserialize<'de> for Session {
         let Some(kind) = SessionKind::parse(&tag) else {
             return Ok(Session::Unknown(v));
         };
+        // Telnet and serial records may have been written by other builds in another shape: one that
+        // does not fit today's stays what it was (kept verbatim, listed read-only); it never fails the list.
+        let original = v.clone();
         if let Value::Object(m) = &mut v {
             m.remove("type");
         }
         let e = |e: serde_json::Error| D::Error::custom(format!("invalid {tag} session: {e}"));
         Ok(match kind {
+            SessionKind::Telnet => match serde_json::from_value(v) {
+                Ok(x) => Session::Telnet(x),
+                Err(_) => Session::Unknown(original),
+            },
+            SessionKind::Serial => match serde_json::from_value(v) {
+                Ok(x) => Session::Serial(x),
+                Err(_) => Session::Unknown(original),
+            },
             SessionKind::Local => Session::Local(serde_json::from_value(v).map_err(e)?),
             SessionKind::Ssh => Session::Ssh(serde_json::from_value(v).map_err(e)?),
         })
@@ -452,15 +484,23 @@ pub enum Risk {
     LocalShell,
     /// Sets environment variables.
     Env,
+    /// Writes what is typed (passwords at prompts included) to a log file.
+    LogsInput,
+    /// Telnet: sends the saved password without waiting for the server to take over echo.
+    PasswordWithoutEchoCheck,
 }
 
 impl Risk {
     pub fn label(self) -> &'static str {
         match self {
+            Risk::LogsInput => "logs typed input",
             Risk::ProxyCommand => "proxy command",
             Risk::StartupInput => "startup input",
             Risk::LocalShell => "local shell",
             Risk::Env => "env",
+            Risk::PasswordWithoutEchoCheck => {
+                "login that sends the saved password without checking echo"
+            }
         }
     }
 }
@@ -495,6 +535,9 @@ pub struct Bookmark {
     pub use_count: u64,
     #[serde(default)]
     pub terminal: TerminalOverrides,
+    /// Session logging for this bookmark (`None` = the global settings).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log: Option<LogOverrides>,
     pub session: Session,
     #[serde(flatten)]
     pub extra: Extra,
@@ -516,6 +559,7 @@ impl Bookmark {
             last_used_at: None,
             use_count: 0,
             terminal: TerminalOverrides::default(),
+            log: None,
             session,
             extra: Extra::new(),
         }
@@ -567,7 +611,22 @@ impl Bookmark {
                     out.push(Risk::Env);
                 }
             }
-            Session::Unknown(_) => {}
+            Session::Telnet(t) => {
+                if !t.env.is_empty() {
+                    out.push(Risk::Env);
+                }
+                if t.login.as_ref().is_some_and(|l| !l.require_remote_echo) {
+                    out.push(Risk::PasswordWithoutEchoCheck);
+                }
+            }
+            Session::Serial(_) | Session::Unknown(_) => {}
+        }
+        if self
+            .log
+            .as_ref()
+            .is_some_and(|l| l.log_input == Some(true) && l.mode != Some(LogKind::Off))
+        {
+            out.push(Risk::LogsInput);
         }
         out
     }
@@ -751,8 +810,62 @@ mod tests {
     }
 
     #[test]
+    fn telnet_and_serial_are_known_and_never_become_unknown() {
+        let b: Bookmark = serde_json::from_value(
+            json!({"id": "1", "title": "x", "session": {"type": "telnet", "host": "h"}}),
+        )
+        .unwrap();
+        assert!(matches!(b.session, Session::Telnet(_)));
+        let b: Bookmark = serde_json::from_value(
+            json!({"id": "1", "title": "x", "session": {"type": "serial", "port": "/dev/ttyS0"}}),
+        )
+        .unwrap();
+        assert!(matches!(b.session, Session::Serial(_)));
+        assert_eq!(b.session.host(), "/dev/ttyS0");
+        // What this build writes, it reads back as the same kind.
+        for s in [
+            Session::Telnet(TelnetSession {
+                host: "h".into(),
+                ..Default::default()
+            }),
+            Session::Serial(SerialSession {
+                port: "COM1".into(),
+                ..Default::default()
+            }),
+        ] {
+            let b = Bookmark::new("t", s);
+            let back: Bookmark = serde_json::from_str(&serde_json::to_string(&b).unwrap()).unwrap();
+            assert_eq!(b, back);
+        }
+        // A record of another shape (wrong value type) is kept verbatim, not an error.
+        let odd = json!({"type": "telnet", "host": "h", "port": "twenty-three"});
+        let b: Bookmark =
+            serde_json::from_value(json!({"id": "1", "title": "x", "session": odd})).unwrap();
+        assert_eq!(serde_json::to_value(&b).unwrap()["session"], odd);
+        assert!(matches!(b.session, Session::Unknown(_)));
+    }
+
+    #[test]
+    fn logging_typed_input_is_a_named_risk() {
+        let mut b = Bookmark::new(
+            "t",
+            Session::Telnet(TelnetSession {
+                host: "h".into(),
+                ..Default::default()
+            }),
+        );
+        assert!(b.risks().is_empty());
+        b.log = Some(LogOverrides {
+            mode: Some(LogKind::Text),
+            log_input: Some(true),
+            ..Default::default()
+        });
+        assert_eq!(b.risks(), vec![Risk::LogsInput]);
+    }
+
+    #[test]
     fn the_removed_session_kinds_are_unknown_now() {
-        for tag in ["telnet", "serial", "rdp", "vnc", "spice", "ftp"] {
+        for tag in ["rdp", "vnc", "spice", "ftp"] {
             let b: Bookmark = serde_json::from_value(
                 json!({"id": "1", "title": "x", "session": {"type": tag, "host": "h"}}),
             )
@@ -780,7 +893,8 @@ mod tests {
             assert!(b.session.kind().is_some());
         }
         assert_eq!(SessionKind::parse("ssh"), Some(SessionKind::Ssh));
-        assert_eq!(SessionKind::parse("telnet"), None);
+        assert_eq!(SessionKind::parse("telnet"), Some(SessionKind::Telnet));
+        assert_eq!(SessionKind::parse("rdp"), None);
         assert_eq!(SessionKind::Local.as_str(), "local");
     }
 
