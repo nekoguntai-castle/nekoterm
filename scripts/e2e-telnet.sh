@@ -27,6 +27,8 @@ cleanup_extra() { bash "$ROOT/crates/nekoterm-core/tests/fixture/telnet-fixture.
 LOGS="$OUT/logs"
 seed NEKOTERM_SEED_TELNET_PORT="$TELNET_PORT" NEKOTERM_SEED_TELNET_PASSWORD=secret-pw NEKOTERM_SEED_LOG_DIR="$LOGS" NEKOTERM_SEED_LOG_MODE=text
 log() { echo "$LOGS/telnet_$1.log"; }
+# A reconnect is a new session and writes a new file (a name that is taken gets a unique part): search them all.
+wf() { for _ in $(seq 40); do grep -aqF -- "$2" $1 2>/dev/null && return 0; sleep 0.2; done; return 1; }
 # Kill the server side of the running session (the fixture container's telnetd child shells).
 drop_remote() { docker exec "$TELNET_CONTAINER" sh -c "pkill -9 -u tester" >/dev/null 2>&1; sleep 1.5; }
 
@@ -52,7 +54,7 @@ $XI type 'echo A_$((6*7))_UNLOGGED'; key Return 1.5
 key ctrl+shift+p 0.8; $XI type "start / stop"; sleep 0.4; key Return 1.0
 shot a03b-logging-started-again
 $XI type 'echo A_$((6*7))_LOGGED'; key Return 1.5
-check "A: after stop and start the log holds the new output" 'wait_for "$LOGA" "A_42_LOGGED" 6'
+check "A: after stop and start the log holds the new output" 'wf "$LOGS/telnet_*.log" "A_42_LOGGED"'
 check "A: what was typed and shown while logging was stopped is not in the log" '! grep -aq "A_42_UNLOGGED" "$LOGA"'
 check "A: the log has no escape sequences" '[ -n "$LOGA" ] && ! grep -aqP "\x1b" "$LOGA"'
 check "A: the typed password is not in the log (input logging is off)" '[ -z "$LOGA" ] || ! grep -aq "secret-pw" "$LOGA"'
@@ -92,7 +94,7 @@ shot c10-remote-closed
 key Return 4.0
 shot c11-reconnected
 $XI type 'echo C_AGAIN'; key Return 1.5
-check "C: after the reconnect the automation logged in again" 'wait_for "$LOGB" "C_AGAIN" 8'
+check "C: after the reconnect the automation logged in again" 'wf "$LOGS/telnet_TelnetSaved*.log" "C_AGAIN"'
 check "C: the scrollback of the first session is still in the log" 'grep -aq "B_SAVED_OK" "$LOGB"'
 
 # --- D: lock the vault, drop the session, reconnect asks for the master password
@@ -105,7 +107,7 @@ check "D: the reconnect did not log in with a password decrypted before the lock
 $XI type "$MASTER"; key Return 5.0
 shot d14-unlocked-and-reconnected
 $XI type 'echo D_AFTER_UNLOCK'; key Return 1.5
-check "D: after the unlock the tab reconnected and logged in" 'wait_for "$LOGB" "D_AFTER_UNLOCK" 8'
+check "D: after the unlock the tab reconnected and logged in" 'wf "$LOGS/telnet_TelnetSaved*.log" "D_AFTER_UNLOCK"'
 stop_app
 
 # --- E: a saved wrong password
