@@ -133,7 +133,9 @@ serial) drive the terminal through one interface (`nekoterm_core::stream`: `Byte
   after the server took over echo; since most servers announce echo for the whole session, that is a guard against a server that plainly
   does not hide input, not a proof that the password will be hidden.
 * **Serial tab**: the bar shows the link, DTR and RTS toggles, BREAK, and a baud menu (all of them also as palette actions); the values
-  shown are the live session's, so they stay right across a reconnect. A device that goes away is announced in the tab's notice bar;
+  shown are the live session's. They survive the engine's automatic replug (the tab waits for the device and attaches it again with
+  the lines and baud as they were set); a reconnect the user asks for (Enter, "Reconnect this tab") starts again from the bookmark, and
+  the bar then shows the bookmark's values. A device that goes away is announced in the tab's notice bar;
   with "reconnect" the tab waits for the device and attaches the same USB device again (a different one that took the name is refused).
   Local echo is drawn but never logged as output. A long port name is shortened in the middle, the full name is in a tooltip.
 * **Notices and the end**: NekoTerm's own messages (a link lost, input refused, a saved password not used, a log that cannot keep up)

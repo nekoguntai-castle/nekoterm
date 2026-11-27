@@ -125,10 +125,8 @@ pub struct StreamView {
     failures: u32,
     /// A reconnect would send the saved login password again.
     resends_password: bool,
-    /// Counts connection attempts of this tab; a request to reconnect names the one it was made for.
-    attempt: u64,
-    /// The attempt a deliberate reconnect (the Reconnect action) was requested for.
-    reconnect_for: Option<u64>,
+    /// Which requests may restart a live session (shared rule, see `streams::restart`).
+    restart_guard: super::restart::RestartGuard,
 }
 
 impl EventEmitter<StreamEvent> for StreamView {}
@@ -162,8 +160,7 @@ impl StreamView {
             retry_at: None,
             failures: 0,
             resends_password: false,
-            attempt: 0,
-            reconnect_for: None,
+            restart_guard: Default::default(),
             plan,
             settings,
             theme,
@@ -289,13 +286,13 @@ impl StreamView {
     /// The Reconnect action asked for a new session in place of this live one (the user confirmed).
     /// Only that request, made against this very attempt, may restart a session that is still alive.
     pub fn mark_reconnect(&mut self) {
-        self.reconnect_for = Some(self.attempt);
+        self.restart_guard.request();
     }
 
     /// A tab that ended may be restarted; a live one only by a deliberate request made for it. A late
     /// answer to an old request (an unlock that took a while) finds the tab live again and is dropped.
     fn restart_allowed(&self) -> bool {
-        self.ended.is_some() || self.reconnect_for == Some(self.attempt)
+        self.restart_guard.allows(self.ended.is_some())
     }
 
     /// Enter may reconnect now: the banner has been up long enough and any back-off has passed.
@@ -358,8 +355,7 @@ impl StreamView {
         self.established = false;
         self.popover = None;
         self.retry_at = None;
-        self.attempt += 1;
-        self.reconnect_for = None;
+        self.restart_guard.new_attempt();
         self.resends_password = self.plan.telnet.as_ref().is_some_and(|t| t.login.is_some())
             && self.plan.password.is_some();
         let content = Self::content_size(window, cx);
@@ -554,9 +550,11 @@ impl StreamView {
         }
     }
 
-    /// DTR, RTS and baud as the live session has them (one source of truth: a reconnect keeps what was
-    /// set, and the bar and the next click both read it from there). Before there is a session the plan's
-    /// values stand in; a level nobody set is shown as high, the usual level of a freshly opened port.
+    /// DTR, RTS and baud as the live session has them (one source of truth: the bar and the next click
+    /// both read it from there). The engine's automatic replug keeps what was set; a reconnect the user
+    /// asks for builds a new session from the plan (the bookmark), so what was toggled meanwhile is not
+    /// carried over. Before there is a session the plan's values stand in; a level nobody set is shown
+    /// as high, the usual level of a freshly opened port.
     fn serial_lines(&self, cx: &App) -> (bool, bool, u32) {
         let live = self.byte(cx).and_then(|b| {
             b.downcast_ref::<nekoterm_core::serial::SerialSession>()

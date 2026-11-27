@@ -344,6 +344,8 @@ const VISIBLE_LOG_LINES: usize = 40;
 const BANNER_LINES_PER_MESSAGE: usize = 40;
 
 pub struct SshView {
+    /// Which requests may restart a live session (shared rule, see `streams::restart`).
+    restart_guard: crate::streams::restart::RestartGuard,
     start: SshStart,
     settings: TermSettings,
     theme: Arc<Theme>,
@@ -453,6 +455,7 @@ impl SshView {
             .map(|n| crate::ui::display::message_text(n))
             .collect();
         let mut v = SshView {
+            restart_guard: Default::default(),
             start,
             settings,
             theme,
@@ -504,8 +507,21 @@ impl SshView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.restart_allowed() {
+            return;
+        }
         self.start = start;
         self.start_connect(saved, window, cx);
+    }
+
+    /// The Reconnect action asked for a new session in place of this one.
+    pub fn mark_reconnect(&mut self) {
+        self.restart_guard.request();
+    }
+
+    /// A tab that ended or failed may be restarted; a live one only by a request made for it.
+    fn restart_allowed(&self) -> bool {
+        self.restart_guard.allows(self.is_failed_or_ended())
     }
 
     /// Connect again with the same options (a quick-connect tab, which has no saved secrets).
@@ -515,6 +531,9 @@ impl SshView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.restart_allowed() {
+            return;
+        }
         self.start_connect(saved, window, cx);
     }
 
@@ -702,6 +721,7 @@ impl SshView {
     }
 
     fn start_connect(&mut self, saved: SavedSecrets, window: &mut Window, cx: &mut Context<Self>) {
+        self.restart_guard.new_attempt();
         // Dropping the previous terminal/connection releases everything it held.
         self.term = None;
         self._term_sub = None;
