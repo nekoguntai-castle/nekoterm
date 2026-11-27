@@ -598,7 +598,7 @@ impl Store {
                     });
                     match step {
                         Ok(prev) => undo.push((key.clone(), prev)),
-                        Err(e) => return Err(self.restore_after_failure(store, undo, e)),
+                        Err(e) => return Err(self.restore_after_failure(store, undo, e, doc)),
                     }
                 }
             }
@@ -683,7 +683,7 @@ impl Store {
         if let Err(e) = result {
             // The database side rolled back; put the external store back as it was.
             if let Some(store) = opts.secrets {
-                return Err(self.restore_after_failure(store, undo, e));
+                return Err(self.restore_after_failure(store, undo, e, doc));
             }
             return Err(e);
         }
@@ -768,6 +768,7 @@ impl Store {
         store: &dyn SecretStore,
         undo: Vec<(SecretKey, Option<SecretString>)>,
         cause: Error,
+        doc: &ExportDoc,
     ) -> Error {
         let failed = restore_external_secrets(store, undo);
         if failed.is_empty() {
@@ -777,10 +778,15 @@ impl Store {
         // rows are gone: they would be refused from now on. Say so.
         let mut bookmarks: Vec<String> = Vec::new();
         for k in &failed {
-            let title = self
-                .get_bookmark(&k.owner)
-                .map(|b| b.title)
-                .unwrap_or_else(|_| k.owner.clone());
+            // The import rolled back, so the bookmark may not exist (any more): the title the
+            // file gives it, or the one in the database, else the id.
+            let title = doc
+                .bookmarks
+                .iter()
+                .find(|b| b.id == k.owner)
+                .map(|b| b.title.clone())
+                .or_else(|| self.get_bookmark(&k.owner).ok().map(|b| b.title))
+                .unwrap_or_else(|| k.owner.clone());
             if !bookmarks.contains(&title) {
                 bookmarks.push(title);
             }

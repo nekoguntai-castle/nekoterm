@@ -1181,8 +1181,16 @@ fn k4_a_keychain_that_is_alive_but_locked_decides_nothing_while_the_unlock_is_pe
         !s.auto_choice_waiting_for_keychain(),
         "a cancelled unlock is not a silent keychain"
     );
-    // Even with a vault around, a cancel does not move the user anywhere.
-    vault_of(&s);
+    // Even with a vault around (and nothing resolved), a cancel does not move the user anywhere.
+    let s3 = Store::open_in_memory().unwrap();
+    vault_of(&s3);
+    s3.update_settings(|c| c.secret_backend_resolved = None)
+        .unwrap();
+    assert!(matches!(
+        s3.secret_store_with_probe(&probe),
+        Err(Error::KeychainCancelled)
+    ));
+    assert_eq!(s3.settings().unwrap().secret_backend_resolved, None);
     let s2 = Store::open_in_memory().unwrap();
     s2.update_settings(|c| c.secret_backend = SecretBackendChoice::Keychain)
         .unwrap();
@@ -1270,7 +1278,11 @@ fn k6_an_import_whose_undo_fails_names_the_passwords_that_must_be_entered_again(
         panic!("expected the restore failure to be reported: {r:?}");
     };
     assert!(keys.contains(&SecretKey::password("e1")), "{keys:?}");
-    assert!(!bookmarks.is_empty());
+    assert!(
+        bookmarks.contains(&"t".to_string()),
+        "the title of the bookmark whose password was lost, not its id: {bookmarks:?}"
+    );
+    assert!(!bookmarks.iter().any(|b| b == "e1"), "{bookmarks:?}");
     let text = r.as_ref().unwrap_err().to_string();
     assert!(text.contains("entered again"), "{text}");
     assert_eq!(s.count_bookmarks().unwrap(), 0, "the database rolled back");
@@ -1293,4 +1305,49 @@ fn k7_an_import_whose_undo_works_reports_the_original_error_only() {
         },
     );
     assert!(matches!(r, Err(Error::Keychain(_))), "{r:?}");
+}
+
+#[test]
+fn k8_a_probe_that_waits_does_not_overwrite_a_choice_made_meanwhile() {
+    // The user switches to the built-in vault while the probe waits for an unlock dialog.
+    let s = Store::open_in_memory().unwrap();
+    let switch = || {
+        s.update_settings(|c| c.secret_backend = SecretBackendChoice::Vault)
+            .unwrap();
+        Ok(())
+    };
+    let h = s.secret_store_with_probe(&switch).unwrap();
+    assert_eq!(h.kind(), BackendKind::Vault, "what is stored wins");
+    assert_ne!(
+        s.settings().unwrap().secret_backend_resolved,
+        Some(BackendKind::Keychain),
+        "the probe's answer was not written over the switch"
+    );
+    assert_eq!(
+        s.settings().unwrap().secret_backend,
+        SecretBackendChoice::Vault
+    );
+}
+
+#[test]
+fn k9_a_probe_that_waits_does_not_overwrite_a_resolution_pinned_meanwhile() {
+    // A vault is created (and so pins the choice) while the probe waits.
+    let s = Store::open_in_memory().unwrap();
+    let pin = || {
+        vault_of(&s);
+        assert_eq!(
+            s.settings().unwrap().secret_backend_resolved,
+            Some(BackendKind::Vault)
+        );
+        Ok(())
+    };
+    let h = s.secret_store_with_probe(&pin).unwrap();
+    assert_eq!(h.kind(), BackendKind::Vault, "the pin is respected");
+    assert_eq!(
+        s.settings().unwrap().secret_backend_resolved,
+        Some(BackendKind::Vault),
+        "still pinned"
+    );
+    // The handle is the one the settings now say: it does not report BackendChanged.
+    assert_eq!(h.state().unwrap(), BackendState::Ready);
 }

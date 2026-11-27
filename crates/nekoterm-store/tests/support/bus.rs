@@ -51,8 +51,8 @@ fn unavailable(why: &str) -> Option<Fake> {
 }
 
 impl Fake {
-    /// Start a private bus and the fake service in `mode` (`"silent"` or `"unlock-delay"` with
-    /// the delay in seconds as `arg`). `None` (after a message) when the tools are missing and
+    /// Start a private bus and the fake service in `mode` (`"silent"`, `"dismiss"`,
+    /// `"unlock-delay"` with the delay in seconds as `arg`, or `"none"`: the bus alone). `None` (after a message) when the tools are missing and
     /// `CI` is not set.
     pub fn start(mode: &str, arg: Option<&str>) -> Option<Fake> {
         // A private runtime directory, home and data directory: nothing the bus or the fake
@@ -110,6 +110,10 @@ impl Fake {
                 .any(|n| n.contains("secrets")),
             "the private test bus must have no activatable secret service"
         );
+        if mode == "none" {
+            // A bus with no secret service on it at all (and none that could be started).
+            return Some(fake);
+        }
         let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests/support/fake_secret_service.py");
         let mut cmd = Command::new("python3");
