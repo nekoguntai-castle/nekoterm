@@ -205,7 +205,8 @@ check "7: alive after a tab ended and the window was deactivated under stacked m
 check "7: no re-entrancy panic" '! grep -q "already being updated\|panicked" "$OUT/app.log"'
 key Escape 0.8
 key Escape 0.8
-key Return 1.0
+# The discard question starts on Cancel: Tab to its button, then Enter.
+key Tab 0.4; key Return 1.0
 shot 21-everything-closed
 check "7: no key typed under the stacked dialogs reached a shell" '! grep -q "stk1\|stk2\|stk3\|stk4" "$OUT/t1.txt" "$OUT/t2.txt" "$OUT/leak1.txt" "$OUT/bg.txt" 2>/dev/null'
 

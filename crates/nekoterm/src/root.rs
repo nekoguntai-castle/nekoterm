@@ -9,17 +9,19 @@
 //!   [`Root::apply_settings`] replaces as a unit.
 #![allow(clippy::type_complexity, clippy::too_many_arguments)]
 
-use crate::actions::{Action, Chord, Keymap};
+use crate::actions::{Action, Chord, FontChange, Keymap, TabDirection};
 use crate::app::{
     self, AppRequest, ContentArea, DialogKind, EditTarget, KeymapGlobal, Services, SettingsGlobal,
     SettingsSection, ThemesGlobal,
 };
 use crate::appearance;
+use crate::binding_trust;
 use crate::connect::PlanDefaults;
 use crate::connect::SavedSecrets;
 use crate::connect::flow::{self, Prepared};
 use crate::palette_view::CommandPalette;
 use crate::quick_connect::{QuickConnect, QuickEvent};
+use crate::session::Connected;
 use crate::sidebar::Sidebar;
 use crate::ssh_view::{OfferResult, SshArgs, SshEvent, SshStart, SshView};
 use crate::theme::Theme;
@@ -97,6 +99,9 @@ struct Tab {
     pane: Pane,
     title: String,
     bookmark_id: Option<String>,
+    /// The fingerprint of the resolved bookmark this tab was opened (or last connected) with; a
+    /// reconnect whose bookmark now differs asks first. `None` for tabs without a bookmark.
+    fingerprint: Option<String>,
     overrides: TerminalOverrides,
     _sub: Subscription,
 }
@@ -124,6 +129,7 @@ struct Opened {
     store: Store,
     settings: AppSettings,
     themes: Vec<StoreTheme>,
+    trust_key: Arc<binding_trust::TrustKey>,
 }
 
 struct ModalEntry {
@@ -160,6 +166,8 @@ struct PendingConnect {
     dest: Dest,
     /// The bookmark's title, for the Unlock dialog's "why".
     label: String,
+    /// The fingerprint the user confirmed, which the connection must still match when it starts.
+    expect: Option<String>,
 }
 
 /// Queue of connects waiting for an unlock (pure logic, unit tested).
@@ -229,6 +237,10 @@ pub struct Root {
     initial: Option<Vec<Initial>>,
     fonts: Vec<String>,
     settings: Arc<AppSettings>,
+    /// The window backdrop in effect (the window starts opaque, so `None`).
+    backdrop: nekoterm_core::platform::backdrop::Backdrop,
+    /// Why the chosen backdrop is not in force, when it is not.
+    backdrop_failure: Option<String>,
     themes: Arc<Vec<StoreTheme>>,
     theme_cache: HashMap<String, Arc<Theme>>,
     preview: Option<String>,
@@ -242,6 +254,9 @@ pub struct Root {
     next_modal: u64,
     /// What had focus when the next dialog was opened (taken by `push_modal`).
     prev_for_next_modal: Option<FocusHandle>,
+    /// The shortcut whose trust lookup or first-use dialog is open (`chord action`, and the
+    /// dialog's modal id once it exists): pressing it again does not stack a second dialog.
+    shortcut_pending: Option<(String, Option<u64>)>,
     /// A one-shot focus request, consumed by `sync_focus` (the only mover of focus).
     intent: Option<Intent>,
     /// A post-frame focus check is scheduled.
@@ -298,7 +313,16 @@ fn open_store() -> Result<Opened, OpenFailure> {
         newer_version: matches!(e, nekoterm_store::Error::SchemaTooNew { .. }),
         message: app::describe_store_error(&e),
     })?;
-    load_opened(store, &path)
+    let mut o = load_opened(store, &path)?;
+    // The machine-local key of the shortcut confirmations. Without a writable data directory a
+    // key for this run only is used: confirmations then never carry over (the user is asked again).
+    o.trust_key = Arc::new(
+        binding_trust::TrustKey::load_or_create(&dir).unwrap_or_else(|e| {
+            eprintln!("nekoterm: the shortcut confirmation key could not be stored: {e}");
+            binding_trust::TrustKey::ephemeral()
+        }),
+    );
+    Ok(o)
 }
 
 /// The temporary profile: an in-memory store. Its secrets must never reach the real OS
@@ -343,18 +367,119 @@ fn take_prefetched_store() -> Option<StoreRx> {
     PREFETCHED_STORE.lock().ok().and_then(|mut g| g.take())
 }
 
+/// Prefetch the first shell only on Windows. The shell starts at a guessed grid and is resized
+/// once the window size is known. ConPTY repaints on a resize, so that is invisible there; on Unix
+/// whatever the shell wrote before the resize (a zsh `PROMPT_SP` line, right prompts, a MOTD)
+/// would stay in the grid at the wrong width.
+const SHELL_PREFETCH: bool = cfg!(windows);
+
+/// How long the first tab waits for a prefetch that is still starting. A fresh spawn costs about
+/// 80 ms on Windows, so waiting longer than that is never better than spawning again.
+const PREFETCH_WAIT: Duration = Duration::from_millis(250);
+
+/// Size the prefetched shell starts at; the tab resizes it once the real grid is known.
+const PREFETCH_GRID: (u16, u16) = (80, 24);
+
+type ShellRx = std::sync::mpsc::Receiver<Result<Connected, String>>;
+
+static PREFETCHED_SHELL: std::sync::Mutex<Option<ShellRx>> = std::sync::Mutex::new(None);
+
+/// Start the default shell now, on its own thread (shell discovery and the PTY spawn take about
+/// 80 ms on Windows), while gpui starts. The first tab takes it if the loaded settings still ask
+/// for the default shell (`prefetch_usable`); otherwise it is dropped, which kills it. Call once,
+/// early in `main`, and only when no command-line request opens the first tab.
+pub fn prefetch_shell() {
+    if !SHELL_PREFETCH {
+        return;
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    let started = std::thread::Builder::new()
+        .name("shell-prefetch".into())
+        .spawn(move || {
+            // The very spec a plain new tab gets under default settings (see `prefetch_usable`).
+            let spec = flow::local_spawn_spec(
+                None,
+                &AppSettings::default(),
+                PREFETCH_GRID.0,
+                PREFETCH_GRID.1,
+            );
+            let r = crate::session::LocalSession::spawn_spec(spec);
+            match &r {
+                Ok(_) => crate::stats::trace("shell-prefetched"),
+                // Not fatal: the first tab spawns normally. Shown with NEKOTERM_PERF=1.
+                Err(e) => crate::stats::trace(&format!("shell-prefetch-failed: {e}")),
+            }
+            // If nobody wants the result any more the send fails and dropping it kills the shell.
+            let _ = tx.send(r);
+        });
+    if started.is_ok()
+        && let Ok(mut g) = PREFETCHED_SHELL.lock()
+    {
+        *g = Some(rx);
+    }
+}
+
+/// Take the prefetched shell, waiting for it if it is still starting (a fresh spawn would take
+/// as long). `None` when there is none or it failed: the caller then spawns normally.
+fn take_prefetched_shell() -> Option<Connected> {
+    let rx = PREFETCHED_SHELL.lock().ok().and_then(|mut g| g.take())?;
+    match rx.recv_timeout(PREFETCH_WAIT) {
+        Ok(Ok(c)) => Some(c),
+        // A failure was already reported by the prefetch thread.
+        Ok(Err(_)) => None,
+        Err(_) => {
+            crate::stats::trace("shell-prefetch-timeout");
+            None
+        }
+    }
+}
+
+/// Drop an unused prefetched shell (kills it); for the end of the app.
+pub fn discard_prefetched_shell() {
+    if let Some(rx) = PREFETCHED_SHELL.lock().ok().and_then(|mut g| g.take()) {
+        drop(rx.try_recv());
+    }
+}
+
+/// Can a shell started with the default profile serve a tab under these settings?
+/// This must mirror `flow::local_spawn_spec(None, settings, ..)`: every setting that feeds the
+/// spec there (shell, arguments, and any future one) must be checked here too; the test
+/// `plain_local_spec_equals_the_default_shell_spec` pins the other half.
+fn prefetch_usable(s: &AppSettings) -> bool {
+    s.default_shell
+        .as_deref()
+        .is_none_or(|x| x.trim().is_empty())
+        && s.default_shell_args.is_empty()
+}
+
+/// The prefetched value if it is usable; otherwise it is dropped here and there is none.
+fn hand_over<T>(prefetched: Option<T>, usable: bool) -> Option<T> {
+    prefetched.filter(|_| usable)
+}
+
 fn load_opened(store: Store, path: &std::path::Path) -> Result<Opened, OpenFailure> {
     let fail = |e: nekoterm_store::Error| OpenFailure {
         path: path.to_path_buf(),
         message: app::describe_store_error(&e),
         newer_version: false,
     };
-    let settings = store.settings().map_err(fail)?;
+    let mut settings = store.settings().map_err(fail)?;
+    // Confirmation records of shortcuts that are gone (or made under the old fingerprint) go now,
+    // not only when Settings next writes the list.
+    if binding_trust::apply(&mut settings.clone(), &[]) {
+        store
+            .update_settings(|st| {
+                binding_trust::apply(st, &[]);
+            })
+            .map_err(fail)?;
+        settings = store.settings().map_err(fail)?;
+    }
     let themes = store.list_themes().map_err(fail)?;
     Ok(Opened {
         store,
         settings,
         themes,
+        trust_key: Arc::new(binding_trust::TrustKey::ephemeral()),
     })
 }
 
@@ -387,6 +512,8 @@ impl Root {
             initial: None,
             fonts,
             settings,
+            backdrop: nekoterm_core::platform::backdrop::Backdrop::None,
+            backdrop_failure: None,
             themes,
             theme_cache: HashMap::new(),
             preview: None,
@@ -399,6 +526,7 @@ impl Root {
             modals: Vec::new(),
             next_modal: 1,
             prev_for_next_modal: None,
+            shortcut_pending: None,
             intent: None,
             focus_check_pending: false,
             palette_prev: None,
@@ -557,7 +685,7 @@ impl Root {
                 cx.notify();
             }
             Ok(o) => {
-                let services = Services::new(o.store.clone());
+                let services = Services::new(o.store.clone()).with_trust_key(o.trust_key.clone());
                 cx.set_global(services);
                 // Settings changes (from any view, or another thread) reach the UI through this channel.
                 let (tx, mut rx) = futures::channel::mpsc::unbounded::<Vec<String>>();
@@ -622,8 +750,18 @@ impl Root {
             return;
         };
         self.open_requests(initial, window, cx);
+        // Always taken, so a prefetched shell the settings do not allow is killed right away.
+        let prefetched = take_prefetched_shell();
         if self.tabs.is_empty() {
-            self.new_local_tab(window, cx);
+            let usable = prefetch_usable(&self.settings);
+            self.new_local_with(
+                None,
+                None,
+                TerminalOverrides::default(),
+                hand_over(prefetched, usable),
+                window,
+                cx,
+            );
         }
     }
 
@@ -660,14 +798,41 @@ impl Root {
             || !matches!(self.phase, Phase::Opening)
                 && self.keymap.overrides() != settings.keybindings
         {
+            let before = self.keymap.issue_signature();
             self.keymap = Keymap::from_overrides(&settings.keybindings);
             cx.set_global(KeymapGlobal(self.keymap.clone()));
+            // After a start or an import: say so when stored shortcuts were not applied.
+            let after = self.keymap.issue_signature();
+            if after.iter().any(|x| !before.contains(x)) {
+                self.toast(
+                    ToastLevel::Warning,
+                    format!(
+                        "{} stored keyboard shortcut(s) were not applied or clash. See Settings > Keybindings.",
+                        self.keymap.issue_count()
+                    ),
+                    cx,
+                );
+            }
         }
         // A previewed theme that has just been saved is no longer a preview.
         if self.preview.as_deref() == Some(settings.theme_id.as_str()) {
             self.preview = None;
         }
         self.settings = settings.clone();
+        // Apply the chosen backdrop; also retry one that failed earlier. What is in force (not what was
+        // asked for) drives the root fill and the terminal opacity.
+        let want = crate::backdrop_setting::effective(&settings);
+        if want != self.backdrop || self.backdrop_failure.is_some() {
+            let done = crate::backdrop_setting::apply_to_window(window, want);
+            self.backdrop = done.in_force;
+            if done.failure != self.backdrop_failure {
+                self.backdrop_failure = done.failure;
+                cx.set_global(crate::backdrop_setting::Failure(
+                    self.backdrop_failure.clone(),
+                ));
+                cx.refresh_windows();
+            }
+        }
         self.themes = themes.clone();
         self.theme_cache.clear();
         cx.set_global(SettingsGlobal(settings.clone()));
@@ -682,6 +847,13 @@ impl Root {
         self.apply_to_tabs(window, cx);
         self.schedule_auto_lock(cx);
         cx.notify();
+    }
+
+    /// Terminal settings for a tab; the background opacity follows the backdrop in force.
+    fn term_settings(&self, ov: &TerminalOverrides) -> TermSettings {
+        let mut s = appearance::term_settings(&self.settings, ov, &self.fonts);
+        s.bg_alpha = crate::backdrop_setting::terminal_bg_alpha(self.backdrop);
+        s
     }
 
     fn refresh_palette(&mut self, cx: &mut Context<Self>) {
@@ -704,7 +876,7 @@ impl Root {
 
     fn tab_look(&mut self, i: usize) -> (TermSettings, Arc<Theme>) {
         let ov = self.tabs[i].overrides.clone();
-        let s = appearance::term_settings(&self.settings, &ov, &self.fonts);
+        let s = self.term_settings(&ov);
         let id = appearance::theme_id_for(
             &self.settings.theme_id,
             ov.theme_id.as_deref(),
@@ -773,6 +945,7 @@ impl Root {
             pane,
             title,
             bookmark_id,
+            fingerprint: None,
             overrides,
             _sub: sub,
         });
@@ -781,7 +954,7 @@ impl Root {
     }
 
     fn new_local_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.new_local_with(None, None, TerminalOverrides::default(), window, cx);
+        self.new_local_with(None, None, TerminalOverrides::default(), None, window, cx);
     }
 
     fn new_local_with(
@@ -789,15 +962,22 @@ impl Root {
         local: Option<(nekoterm_store::model::LocalSession, String)>,
         bookmark_id: Option<String>,
         ov: TerminalOverrides,
+        prefetched: Option<Connected>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // A prefetched shell is the plain default shell: no bookmark, no per-tab overrides.
+        debug_assert!(
+            prefetched.is_none()
+                || (local.is_none() && bookmark_id.is_none() && ov == TerminalOverrides::default()),
+            "a prefetched shell can only serve a plain default local tab"
+        );
         let id = self.next_id;
         let title = local
             .as_ref()
             .map(|(_, t)| t.clone())
             .unwrap_or_else(shell_name);
-        let settings = appearance::term_settings(&self.settings, &ov, &self.fonts);
+        let settings = self.term_settings(&ov);
         let tid =
             appearance::theme_id_for(&self.settings.theme_id, ov.theme_id.as_deref(), None, true)
                 .to_string();
@@ -816,8 +996,9 @@ impl Root {
             post_input: post,
         };
         let t = title.clone();
-        let view =
-            cx.new(|cx| TerminalView::new_launch(settings, theme, t, launch, cols, rows, cx));
+        let view = cx.new(|cx| {
+            TerminalView::new_launch(settings, theme, t, launch, prefetched, cols, rows, cx)
+        });
         let sub = cx.subscribe_in(&view, window, move |this, _v, ev, window, cx| match ev {
             ViewEvent::TitleChanged => this.refresh_titles(window, cx),
             // A clean exit (status 0) or a close we asked for closes the tab; anything else
@@ -837,7 +1018,7 @@ impl Root {
         cx: &mut Context<Self>,
     ) {
         let id = self.next_id;
-        let settings = appearance::term_settings(&self.settings, &ov, &self.fonts);
+        let settings = self.term_settings(&ov);
         let tid =
             appearance::theme_id_for(&self.settings.theme_id, ov.theme_id.as_deref(), None, true)
                 .to_string();
@@ -959,6 +1140,7 @@ impl Root {
                             bookmark_id: bm,
                             dest: Dest::SaveOffer(tab_id),
                             label,
+                            expect: None,
                         });
                         // The offer waits only if the dialog is really open; if it could not be
                         // opened the queue was dropped and the offer is a plain offer again.
@@ -1137,6 +1319,8 @@ impl Root {
                 ),
                 confirm_label: "Close tab".into(),
                 danger: true,
+                unattended: false,
+                details: Vec::new(),
                 then: std::rc::Rc::new(move |window, cx| {
                     this.update(cx, |r, cx| r.close_tab_by_id(id, window, cx))
                 }),
@@ -1161,6 +1345,8 @@ impl Root {
                 },
                 confirm_label: "Quit".into(),
                 danger: true,
+                unattended: false,
+                details: Vec::new(),
                 then: std::rc::Rc::new(|_window, cx| cx.quit()),
             };
             self.open_dialog(DialogKind::Confirm(spec), window, cx);
@@ -1678,6 +1864,7 @@ impl Root {
         &mut self,
         bookmark_id: String,
         dest: Dest,
+        expect: Option<String>,
         title: String,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -1686,6 +1873,7 @@ impl Root {
             bookmark_id,
             dest,
             label: title.clone(),
+            expect,
         });
         let title = crate::ui::display::title_text(&title, "this bookmark");
         self.open_unlock(
@@ -1761,17 +1949,163 @@ impl Root {
                         v.update(cx, |v, cx| v.accept_offer(cx));
                     }
                 }
-                _ => self.connect_bookmark(p.bookmark_id, p.dest, window, cx),
+                _ => self.connect_bookmark_expect(p.bookmark_id, p.dest, p.expect, window, cx),
             }
         }
     }
 
+    /// An action that does something beyond the window (opens a bookmark), run from a key. A
+    /// binding the user has not confirmed (one that came from an imported file) asks first; the
+    /// confirmation is kept per chord, action and the fingerprint of what the bookmark resolves to,
+    /// jump hosts included (`binding_trust`). It fails closed: with no storage, no bookmark or no
+    /// bookmark id the action is not run, and the user is told. What runs is what was confirmed:
+    /// the fingerprint goes into the connection, which refuses a bookmark that changed meanwhile.
+    fn run_bound_external(
+        &mut self,
+        chord: Chord,
+        action: Action,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Err(e) = action.validate() {
+            self.toast(
+                ToastLevel::Error,
+                format!("\"{}\" was not run: {e}.", action.text()),
+                cx,
+            );
+            return;
+        }
+        let Some(id) = action.bookmark_id().map(str::to_string) else {
+            self.toast(
+                ToastLevel::Error,
+                format!(
+                    "\"{}\" was not run: it needs your confirmation and there is nothing to show for it.",
+                    action.text()
+                ),
+                cx,
+            );
+            return;
+        };
+        let Some(svc) = app::services(cx) else {
+            self.toast(
+                ToastLevel::Error,
+                "Storage is not available, so this shortcut was not run.".into(),
+                cx,
+            );
+            return;
+        };
+        let pending_key = format!("{} {}", chord.to_string_canonical(), action.text());
+        if let Some((k, modal)) = &self.shortcut_pending
+            && *k == pending_key
+            && (modal.is_none() || self.modals.iter().any(|m| Some(m.id) == *modal))
+        {
+            return;
+        }
+        self.shortcut_pending = Some((pending_key.clone(), None));
+        let records = binding_trust::records(&self.settings);
+        let lookup_id = id.clone();
+        app::bg_in(
+            window,
+            cx,
+            move || {
+                let store = svc.store();
+                let b = store.get_bookmark(&lookup_id).ok()?;
+                let r = binding_trust::resolve(&b, &|i| store.get_bookmark(i).ok());
+                Some(binding_trust::Trust::of(svc.trust_key(), &r))
+            },
+            move |root: &mut Root, trust, window, cx| {
+                root.shortcut_pending = None;
+                let Some(trust) = trust else {
+                    root.toast(
+                        ToastLevel::Error,
+                        format!(
+                            "\"{}\" was not run: that bookmark does not exist (any more).",
+                            action.text()
+                        ),
+                        cx,
+                    );
+                    return;
+                };
+                let fp = trust.fingerprint.clone();
+                let rec = binding_trust::record(&chord, &action, &fp);
+                if records.contains(&rec) {
+                    return root.connect_bookmark_expect(
+                        id,
+                        Dest::ActiveIfDead,
+                        Some(fp),
+                        window,
+                        cx,
+                    );
+                }
+                let this = cx.entity();
+                let spec = app::ConfirmSpec {
+                    title: "Run this keyboard shortcut?".into(),
+                    message: format!(
+                        "{} is bound to open the bookmark \"{}\". The binding came from imported or edited settings, not from the Settings dialog. Opening it does the following. Run it now and allow this shortcut?",
+                        chord.pretty(),
+                        crate::ui::display::display_text(&trust.title, 60),
+                    ),
+                    confirm_label: "Run and allow".into(),
+                    danger: true,
+                    unattended: true,
+                    details: trust.lines.clone(),
+                    then: std::rc::Rc::new(move |window, cx| {
+                        let (rec, id, fp) = (rec.clone(), id.clone(), fp.clone());
+                        this.update(cx, |r, cx| {
+                            r.remember_binding(rec, cx);
+                            r.connect_bookmark_expect(id, Dest::ActiveIfDead, Some(fp), window, cx);
+                        })
+                    }),
+                };
+                root.open_dialog(DialogKind::Confirm(spec), window, cx);
+                root.shortcut_pending = Some((pending_key, root.modals.last().map(|m| m.id)));
+            },
+        );
+    }
+
+    fn remember_binding(&self, record: String, cx: &mut Context<Self>) {
+        app::with_store(
+            cx,
+            move |s| {
+                s.store()
+                    .update_settings(|st| {
+                        binding_trust::apply(st, std::slice::from_ref(&record));
+                    })
+                    .ok()
+            },
+            |_, _, _| {},
+        );
+    }
+
     fn run_action(&mut self, a: Action, window: &mut Window, cx: &mut Context<Self>) {
+        // Arguments can come from an imported settings file: check them again before running.
+        if let Err(e) = a.validate() {
+            self.toast(
+                ToastLevel::Error,
+                format!("\"{}\" was not run: {e}.", a.text()),
+                cx,
+            );
+            return;
+        }
         match a {
             Action::NewTab => self.new_local_tab(window, cx),
             Action::CloseTab => self.request_close_tab(self.active, window, cx),
-            Action::NextTab => self.cycle(1, window, cx),
-            Action::PrevTab => self.cycle(-1, window, cx),
+            Action::CycleTab { direction } => self.cycle(
+                if direction == TabDirection::Next {
+                    1
+                } else {
+                    -1
+                },
+                window,
+                cx,
+            ),
+            // A position with no tab does nothing (`select` ignores it).
+            Action::SwitchToTab { index } => {
+                self.select(usize::from(index).saturating_sub(1), window, cx)
+            }
+            Action::OpenBookmark { id } => {
+                self.connect_bookmark(id, Dest::ActiveIfDead, window, cx)
+            }
             Action::QuickConnect => self.open_quick_connect(None, window, cx),
             Action::ToggleSidebar => self.set_sidebar_visible(!self.sidebar_visible, window, cx),
             Action::FocusSidebar => {
@@ -1801,9 +2135,11 @@ impl Root {
                 self.open_dialog(DialogKind::Settings(SettingsSection::Themes), window, cx)
             }
             Action::CommandPalette => self.open_palette(window, cx),
-            Action::FontIncrease => self.change_font_size(1.0, cx),
-            Action::FontDecrease => self.change_font_size(-1.0, cx),
-            Action::FontReset => self.set_font_size(appearance::DEFAULT_FONT_SIZE, cx),
+            Action::ChangeFontSize { change } => match change {
+                FontChange::Increase => self.change_font_size(1.0, cx),
+                FontChange::Decrease => self.change_font_size(-1.0, cx),
+                FontChange::Reset => self.set_font_size(appearance::DEFAULT_FONT_SIZE, cx),
+            },
             Action::ImportExport => self.open_dialog(DialogKind::ImportExport, window, cx),
             Action::Secrets => self.open_dialog(DialogKind::SecretsManager, window, cx),
             Action::LockVault => self.lock_vault(false, cx),
@@ -1826,6 +2162,8 @@ impl Root {
                             ),
                             confirm_label: "Reconnect".into(),
                             danger: true,
+                            unattended: false,
+                            details: Vec::new(),
                             then: std::rc::Rc::new(move |window, cx| {
                                 this.update(cx, |r, cx| r.connect_tab_again(id, window, cx))
                             }),
@@ -2032,6 +2370,19 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.connect_bookmark_expect(bookmark_id, dest, None, window, cx)
+    }
+
+    /// Connect a bookmark. With `expect` (the fingerprint the user confirmed) the connection is
+    /// refused if the bookmark or one of its jump hosts no longer matches it.
+    fn connect_bookmark_expect(
+        &mut self,
+        bookmark_id: String,
+        dest: Dest,
+        expect: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(svc) = app::services(cx) else {
             self.toast(
                 ToastLevel::Error,
@@ -2041,13 +2392,14 @@ impl Root {
             return;
         };
         let id = bookmark_id.clone();
+        let want = expect.clone();
         // ssh_config is read on the worker (cached by file stamps), once, and the plan carries what it said.
         app::bg_in(
             window,
             cx,
-            move || flow::prepare(&svc, &id, &PlanDefaults::from_ssh_config()),
+            move || flow::prepare(&svc, &id, &PlanDefaults::from_ssh_config(), want.as_deref()),
             move |root: &mut Root, r, window, cx| {
-                root.on_prepared(bookmark_id, dest, r, window, cx);
+                root.on_prepared(bookmark_id, dest, expect, r, window, cx);
                 root.sync_focus(window, cx);
             },
         );
@@ -2057,6 +2409,7 @@ impl Root {
         &mut self,
         bookmark_id: String,
         dest: Dest,
+        expect: Option<String>,
         r: Prepared,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -2071,12 +2424,48 @@ impl Root {
             },
             other => other,
         };
+        // A reconnect of a tab whose bookmark (or one of its jump hosts) is not what the tab was
+        // opened with asks first, with the same content as the first-use dialog.
+        if let (Dest::Tab(tab_id), None, Some(trust)) = (&dest, &expect, r.trust()) {
+            let opened = self
+                .tabs
+                .iter()
+                .find(|t| t.id == *tab_id)
+                .map(|t| t.fingerprint.clone());
+            if let Some(opened) = opened
+                && opened.as_deref() != Some(trust.fingerprint.as_str())
+            {
+                let (tab_id, fp, id) = (*tab_id, trust.fingerprint.clone(), bookmark_id.clone());
+                let this = cx.entity();
+                let spec = app::ConfirmSpec {
+                    title: "This bookmark changed".into(),
+                    message: format!(
+                        "\"{}\" has changed since this tab was opened. Reconnecting would run the changed version, which does the following. Reconnect only if you expect this.",
+                        crate::ui::display::title_text(&trust.title, "this bookmark")
+                    ),
+                    confirm_label: "Reconnect".into(),
+                    danger: true,
+                    unattended: true,
+                    details: trust.lines.clone(),
+                    then: std::rc::Rc::new(move |window, cx| {
+                        let (id, fp) = (id.clone(), fp.clone());
+                        this.update(cx, |r, cx| {
+                            r.connect_bookmark_expect(id, Dest::Tab(tab_id), Some(fp), window, cx)
+                        })
+                    }),
+                };
+                self.open_dialog(DialogKind::Confirm(spec), window, cx);
+                return;
+            }
+        }
+        let fingerprint = r.trust().map(|t| t.fingerprint.clone());
         match r {
             Prepared::Ssh {
                 bookmark,
                 plan,
                 saved,
                 notes,
+                ..
             } => {
                 let mut notices = notes;
                 notices.extend(plan.warnings.iter().cloned());
@@ -2101,7 +2490,7 @@ impl Root {
                             .iter()
                             .find(|t| t.id == id)
                             .and_then(|t| match &t.pane {
-                                Pane::Ssh(v) => Some(v.clone()),
+                                Pane::Ssh(v) => Some((id, v.clone())),
                                 Pane::Local(_) => None,
                             })
                     }
@@ -2109,16 +2498,20 @@ impl Root {
                         Some(Tab {
                             pane: Pane::Ssh(v),
                             bookmark_id: Some(b),
+                            id,
                             ..
                         }) if *b == bookmark.id && v.read(cx).is_failed_or_ended() => {
-                            Some(v.clone())
+                            Some((*id, v.clone()))
                         }
                         _ => None,
                     },
                     Dest::NewTab | Dest::SaveOffer(_) => None,
                 };
                 match existing {
-                    Some(v) => {
+                    Some((tab_id, v)) => {
+                        if let Some(t) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
+                            t.fingerprint = fingerprint;
+                        }
                         // The user asked for this connection (Enter on the bookmark, reconnect): the
                         // tab's content, where its prompts appear, gets the keyboard back.
                         if matches!(dest, Dest::ActiveIfDead) {
@@ -2128,18 +2521,27 @@ impl Root {
                     }
                     // A reconnect whose tab was closed while waiting for the unlock goes nowhere.
                     None if matches!(dest, Dest::Tab(_)) => {}
-                    None => self.open_ssh(start, saved, bookmark.terminal.clone(), window, cx),
+                    None => {
+                        self.open_ssh(start, saved, bookmark.terminal.clone(), window, cx);
+                        if let Some(t) = self.tabs.last_mut() {
+                            t.fingerprint = fingerprint;
+                        }
+                    }
                 }
             }
-            Prepared::Local { bookmark } => {
+            Prepared::Local { bookmark, .. } => {
                 if let nekoterm_store::Session::Local(l) = &bookmark.session {
                     self.new_local_with(
                         Some((l.clone(), bookmark.title.clone())),
                         Some(bookmark.id.clone()),
                         bookmark.terminal.clone(),
+                        None,
                         window,
                         cx,
                     );
+                    if let Some(t) = self.tabs.last_mut() {
+                        t.fingerprint = fingerprint;
+                    }
                     let id = bookmark.id.clone();
                     let title = bookmark.title.clone();
                     app::with_store(
@@ -2158,7 +2560,7 @@ impl Root {
                 }
             }
             Prepared::NeedsUnlock { bookmark_title } => {
-                self.queue_unlock(bookmark_id, dest, bookmark_title, window, cx)
+                self.queue_unlock(bookmark_id, dest, expect, bookmark_title, window, cx)
             }
             Prepared::Failed(msg) => self.toast(ToastLevel::Error, msg, cx),
         }
@@ -2212,7 +2614,11 @@ impl Root {
             return;
         };
         cx.stop_propagation();
-        self.run_action(action, window, cx);
+        if action.is_external() {
+            self.run_bound_external(chord, action, window, cx);
+        } else {
+            self.run_action(action, window, cx);
+        }
         self.sync_focus(window, cx);
     }
 
@@ -2460,7 +2866,14 @@ impl Render for Root {
             .relative()
             .flex()
             .flex_col()
-            .bg(hsla(p.bg))
+            // With a window backdrop the material shows through where the terminal fill is translucent.
+            .bg(
+                if self.backdrop == nekoterm_core::platform::backdrop::Backdrop::None {
+                    hsla(p.bg)
+                } else {
+                    gpui::transparent_black()
+                },
+            )
             .on_mouse_down(
                 gpui::MouseButton::Left,
                 cx.listener(|this, _e, _w, cx| this.touch(cx)),
@@ -2507,12 +2920,63 @@ impl Render for Root {
 #[cfg(test)]
 mod tests {
     use super::*;
+    struct Flag(std::sync::Arc<std::sync::atomic::AtomicBool>);
+    impl Drop for Flag {
+        fn drop(&mut self) {
+            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn prefetched_shell_is_used_only_for_the_default_shell() {
+        let mut s = AppSettings::default();
+        assert!(prefetch_usable(&s));
+        s.default_shell = Some("  ".into());
+        assert!(prefetch_usable(&s), "a blank shell means the default");
+        s.default_shell = Some("cmd.exe".into());
+        assert!(!prefetch_usable(&s));
+        s.default_shell = None;
+        s.default_shell_args = vec!["-l".into()];
+        assert!(!prefetch_usable(&s));
+    }
+
+    #[test]
+    fn plain_local_spec_equals_the_default_shell_spec() {
+        let a = nekoterm_core::SpawnSpec::default_shell(80, 24);
+        let b = flow::local_spawn_spec(None, &AppSettings::default(), 80, 24);
+        assert_eq!(a.exec, b.exec);
+        // Not equal to the profile's own arguments (e.g. PowerShell's `-NoLogo`): the tab path
+        // replaces them with `default_shell_args`, so the prefetch must use `local_spawn_spec` too.
+        assert_eq!(b.args, AppSettings::default().default_shell_args);
+        assert_eq!(a.cwd, b.cwd);
+        assert_eq!(a.env, b.env);
+    }
+
+    #[test]
+    fn hand_over_keeps_a_match_and_drops_a_mismatch() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let dropped = std::sync::Arc::new(AtomicBool::new(false));
+        let kept = hand_over(Some(Flag(dropped.clone())), true);
+        assert!(kept.is_some());
+        assert!(!dropped.load(Ordering::SeqCst), "a match is not killed");
+        drop(kept);
+        assert!(dropped.load(Ordering::SeqCst));
+
+        let dropped = std::sync::Arc::new(AtomicBool::new(false));
+        assert!(hand_over(Some(Flag(dropped.clone())), false).is_none());
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "a mismatch is dropped at once"
+        );
+        assert!(hand_over::<Flag>(None, true).is_none());
+    }
 
     fn pend(b: &str, d: Dest) -> PendingConnect {
         PendingConnect {
             bookmark_id: b.into(),
             dest: d,
             label: b.into(),
+            expect: None,
         }
     }
 
@@ -2674,11 +3138,13 @@ mod tests {
             bookmark_id: "a".into(),
             dest: Dest::NewTab,
             label: "alpha".into(),
+            expect: None,
         });
         q.push(PendingConnect {
             bookmark_id: "b".into(),
             dest: Dest::SaveOffer(1),
             label: "beta".into(),
+            expect: None,
         });
         assert_eq!(
             q.purposes(),
