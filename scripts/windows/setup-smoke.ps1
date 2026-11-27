@@ -1,0 +1,333 @@
+<#
+.SYNOPSIS
+  End-to-end test of NekoTerm-Setup-<version>-<arch>.exe: silent install, uninstall entry, launch, upgrade,
+  refusal while running, silent uninstall.
+
+.DESCRIPTION
+  Install goes to a throwaway folder (/dir) with a throwaway NEKOTERM_DATA_DIR. Checks:
+   1. a setup exe with one payload byte changed is refused and writes nothing;
+      /dir=<drive root> and a relative /dir are refused;
+   2. /S /desktop install: exit 0, files and install-manifest.txt, every uninstall registry value, Start menu and
+      desktop shortcuts that target the installed exe, uninstall.exe is the bare stub (no payload);
+   3. smoke.ps1 (startup stage, 1 run, no SSH) against the INSTALLED nekoterm.exe (skip with -SkipSmoke);
+   4. upgrade over the install with a setup B (other version, one file added, one removed): exit 0, new
+      DisplayVersion, manifest, no .nt-new/.nt-old leftovers, data folder unchanged;
+   5. with the installed app running: install B and uninstall are refused (exit 3, message in the log) and the
+      install tree is unchanged;
+   6. silent uninstall (uninstall.exe /uninstall /S): exit 0, install folder (including uninstall.exe itself),
+      registry entry and shortcuts gone, data folder unchanged; and a second install + uninstall /purge removes
+      only nekoterm.db (+ sidecars, exports) from its data folder.
+  The real HKCU entry and the real Start menu are used (that is the default code path) only when no NekoTerm
+  install exists on this PC; otherwise /regkey and /startmenu redirect them. Either way everything this script
+  created is removed at the end and the real state is compared with the state before.
+  The app opens a few short windows (smoke.ps1 and one launch). No NekoTerm process is left running.
+  Exit code: 0 all checks passed, 1 a check failed, 2 setup problem.
+
+.PARAMETER Setup        NekoTerm-Setup-<version>-<arch>.exe (required).
+.PARAMETER ScratchDir   Default: %TEMP%\nekoterm-setup-smoke. Results (JSON) go to <ScratchDir>\results.
+.PARAMETER BuildScript  build-setup.ps1 (default: next to this script); used to make setup B.
+.PARAMETER SmokeScript  smoke.ps1 (default: next to this script).
+.PARAMETER SkipSmoke    Leave out step 3.
+.PARAMETER KeepWork     Keep the throwaway folders.
+#>
+#requires -Version 7
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory)][string]$Setup,
+    [string]$ScratchDir = (Join-Path ([IO.Path]::GetTempPath()) 'nekoterm-setup-smoke'),
+    [string]$BuildScript = (Join-Path $PSScriptRoot 'build-setup.ps1'),
+    [string]$SmokeScript = (Join-Path $PSScriptRoot 'smoke.ps1'),
+    [switch]$SkipSmoke,
+    [switch]$KeepWork
+)
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version 3
+
+if (-not $IsWindows) { Write-Host 'setup-smoke.ps1 runs on Windows only.'; exit 2 }
+foreach ($f in $Setup, $BuildScript, $SmokeScript) { if (-not (Test-Path -LiteralPath $f)) { Write-Host "not found: $f"; exit 2 } }
+$Setup = (Resolve-Path -LiteralPath $Setup).Path
+$BuildScript = (Resolve-Path -LiteralPath $BuildScript).Path
+$SmokeScript = (Resolve-Path -LiteralPath $SmokeScript).Path
+New-Item -ItemType Directory -Force $ScratchDir | Out-Null
+$ScratchDir = (Resolve-Path -LiteralPath $ScratchDir).Path
+$ResultsDir = Join-Path $ScratchDir 'results'
+New-Item -ItemType Directory -Force $ResultsDir | Out-Null
+
+$checks = [System.Collections.Generic.List[object]]::new()
+function Check([string]$Name, [scriptblock]$Body) {
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    $ok = $false; $detail = ''
+    try { $r = & $Body; if ($r -is [string]) { $detail = $r; $ok = $true } else { $ok = [bool]$r } }
+    catch { $detail = "$_" }
+    $sw.Stop()
+    $checks.Add([pscustomobject]@{ check = $Name; passed = $ok; ms = [math]::Round($sw.Elapsed.TotalMilliseconds); detail = $detail })
+    Write-Host ("  [{0}] {1} ({2} ms){3}" -f $(if ($ok) { 'pass' } else { 'FAIL' }), $Name, [math]::Round($sw.Elapsed.TotalMilliseconds), $(if ($detail) { " - $detail" } else { '' }))
+    $ok
+}
+
+function Get-TreeHashes([string]$Dir) {
+    $h = [ordered]@{}
+    if (Test-Path -LiteralPath $Dir) {
+        foreach ($f in Get-ChildItem -LiteralPath $Dir -Recurse -File -Force | Sort-Object FullName) {
+            $h[$f.FullName.Substring($Dir.Length)] = "$($f.Length):$((Get-FileHash -LiteralPath $f.FullName -Algorithm SHA256).Hash)"
+        }
+    }
+    ($h.GetEnumerator() | ForEach-Object { "$($_.Key)=$($_.Value)" }) -join '|'
+}
+
+$logFile = Join-Path ([IO.Path]::GetTempPath()) 'NekoTerm-Setup.log'
+function Get-LogLength { if (Test-Path -LiteralPath $logFile) { (Get-Item -LiteralPath $logFile).Length } else { 0 } }
+function Get-LogSince([long]$From) {
+    if (-not (Test-Path -LiteralPath $logFile)) { return '' }
+    $b = [IO.File]::ReadAllBytes($logFile)
+    if ($From -ge $b.Length) { return '' }
+    [Text.Encoding]::UTF8.GetString($b, [int]$From, $b.Length - [int]$From)
+}
+
+# Runs the exe and waits for it; returns exit code and the log text it wrote.
+function Invoke-Setup([string]$Exe, [string[]]$SetupArgs, [hashtable]$EnvVars = @{}) {
+    $from = Get-LogLength
+    $old = @{}
+    foreach ($k in $EnvVars.Keys) { $old[$k] = [Environment]::GetEnvironmentVariable($k); [Environment]::SetEnvironmentVariable($k, $EnvVars[$k]) }
+    try {
+        $p = Start-Process -FilePath $Exe -ArgumentList $SetupArgs -Wait -PassThru
+        $code = $p.ExitCode
+    } finally { foreach ($k in $old.Keys) { [Environment]::SetEnvironmentVariable($k, $old[$k]) } }
+    [pscustomobject]@{ Code = $code; Log = (Get-LogSince $from) }
+}
+
+function Wait-Until([scriptblock]$Cond, [int]$Seconds = 20) {
+    $end = [DateTime]::UtcNow.AddSeconds($Seconds)
+    while ([DateTime]::UtcNow -lt $end) { if (& $Cond) { return $true }; Start-Sleep -Milliseconds 200 }
+    [bool](& $Cond)
+}
+
+function Get-Procs([string]$Dir) {
+    $prefix = $Dir.TrimEnd('\') + '\'
+    @(Get-Process -ErrorAction SilentlyContinue | Where-Object {
+        $p = $null; try { $p = $_.Path } catch { }
+        $p -and $p.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase) })
+}
+function Stop-Procs([string]$Dir) {
+    foreach ($p in Get-Procs $Dir) { try { $p.Kill($true) } catch { }; $p.WaitForExit(3000) | Out-Null }
+}
+
+# ---- state before ----
+$realKeyName = 'NekoTerm'
+$realKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\$realKeyName"
+$realLnk = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\NekoTerm.lnk'
+$realInstall = if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA 'Programs\NekoTerm' } else { $null }
+function Get-RealState {
+    [ordered]@{
+        key = (Test-Path -LiteralPath $realKey)
+        keyValues = $(if (Test-Path -LiteralPath $realKey) { (Get-ItemProperty -LiteralPath $realKey | ConvertTo-Json -Compress) } else { '' })
+        lnk = (Test-Path -LiteralPath $realLnk)
+        lnkTime = $(if (Test-Path -LiteralPath $realLnk) { (Get-Item -LiteralPath $realLnk).LastWriteTimeUtc.Ticks } else { 0 })
+        install = $(if ($realInstall) { Get-TreeHashes $realInstall } else { '' })
+    } | ConvertTo-Json -Compress
+}
+$realBefore = Get-RealState
+$useReal = -not ((Test-Path -LiteralPath $realKey) -or (Test-Path -LiteralPath $realLnk) -or ($realInstall -and (Test-Path -LiteralPath $realInstall)))
+
+$work = Join-Path $ScratchDir 'work'
+if (Test-Path -LiteralPath $work) { Remove-Item -LiteralPath $work -Recurse -Force }
+New-Item -ItemType Directory -Force $work | Out-Null
+$inst = Join-Path $work 'Programs\NekoTerm'
+$data = Join-Path $work 'data'
+$deskDir = Join-Path $work 'Desktop'
+$purgeData = Join-Path $work 'purge-data'
+$purgeInst = Join-Path $work 'purge-inst'
+if ($useReal) {
+    $regName = $realKeyName; $smDir = Split-Path -Parent $realLnk
+    $hooks = @()
+} else {
+    $regName = 'NekoTermSetupSmoke'; $smDir = Join-Path $work 'StartMenu'
+    $hooks = @("/regkey=$regName", "/startmenu=$smDir")
+}
+$regPath = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\$regName"
+$lnk = Join-Path $smDir 'NekoTerm.lnk'
+$deskLnk = Join-Path $deskDir 'NekoTerm.lnk'
+New-Item -ItemType Directory -Force $data, $deskDir | Out-Null
+Write-Host ("== setup smoke: {0} ({1}) ==" -f (Split-Path -Leaf $Setup), $(if ($useReal) { 'real HKCU entry and Start menu, removed afterwards' } else { 'redirected registry key and Start menu: a NekoTerm install already exists here' }))
+
+$procs = [System.Collections.Generic.List[Diagnostics.Process]]::new()
+$setupError = $null
+try {
+    $setupBytes = [IO.File]::ReadAllBytes($Setup)
+    $trailer = $setupBytes[($setupBytes.Length - 56)..($setupBytes.Length - 1)]
+    $zipLen = [int][BitConverter]::ToUInt64($trailer, 16)
+    $stubLen = $setupBytes.Length - 56 - $zipLen
+    if ([Text.Encoding]::ASCII.GetString($trailer, 0, 15) -ne 'NEKOTERMSETUPv1') { throw 'the setup exe has no payload trailer' }
+
+    # 1. refusals that must write nothing
+    $bad = Join-Path $work 'tampered-setup.exe'
+    $bytes = $setupBytes.Clone(); $bytes[$stubLen + 100] = $bytes[$stubLen + 100] -bxor 0xFF
+    [IO.File]::WriteAllBytes($bad, $bytes)
+    $badDir = Join-Path $work 'tampered-target'
+    Check 'damaged payload: refused (exit 1), checksum message in the log, nothing written' {
+        $r = Invoke-Setup $bad (@('/S', "/dir=$badDir") + $hooks)
+        $nothing = -not (Test-Path -LiteralPath $badDir) -and -not (Test-Path -LiteralPath $regPath) -and -not (Test-Path -LiteralPath $lnk)
+        if ($r.Code -eq 1 -and $r.Log -match 'checksum' -and $nothing) { "exit 1" } else { throw "exit $($r.Code), nothing written=$nothing, log: $($r.Log)" }
+    } | Out-Null
+    Check 'drive root and relative /dir are refused (exit 1)' {
+        $a = Invoke-Setup $Setup (@('/S', '/dir=C:\') + $hooks)
+        $b = Invoke-Setup $Setup (@('/S', '/dir=relative\folder') + $hooks)
+        if ($a.Code -eq 1 -and $b.Code -eq 1 -and -not (Test-Path -LiteralPath $regPath)) { 'exit 1, exit 1' } else { $false }
+    } | Out-Null
+    Check 'unknown flag is a usage error (exit 2)' { (Invoke-Setup $Setup @('/S', '/bogus')).Code -eq 2 } | Out-Null
+
+    # 2. silent install
+    $envData = @{ NEKOTERM_DATA_DIR = $data }
+    $r = Invoke-Setup $Setup (@('/S', "/dir=$inst", '/desktop', "/desktopdir=$deskDir") + $hooks) $envData
+    Check 'silent install: exit 0' { if ($r.Code -eq 0) { "log: $(($r.Log -split "`n" | Select-Object -Last 2) -join ' / ')" } else { throw "exit $($r.Code): $($r.Log)" } } | Out-Null
+    $exe = Join-Path $inst 'nekoterm.exe'
+    $manifestPath = Join-Path $inst 'install-manifest.txt'
+    $manifest = if (Test-Path -LiteralPath $manifestPath) { Get-Content -LiteralPath $manifestPath } else { @() }
+    $version = ($manifest | Where-Object { $_ -like 'version=*' } | Select-Object -First 1) -replace '^version=', ''
+    Check 'installed files match the manifest, and every file is listed' {
+        $listed = @($manifest | Where-Object { $_ -like 'file=*' } | ForEach-Object { $_.Substring(5) -replace '/', '\' })
+        $onDisk = @(Get-ChildItem -LiteralPath $inst -Recurse -File | ForEach-Object { $_.FullName.Substring($inst.Length + 1) })
+        $missing = @($listed | Where-Object { $_ -notin $onDisk }); $extra = @($onDisk | Where-Object { $_ -notin $listed })
+        foreach ($need in 'nekoterm.exe', 'conpty.dll', 'OpenConsole.exe', 'uninstall.exe') { if ($need -notin $listed) { throw "manifest lacks $need" } }
+        if ($missing.Count -eq 0 -and $extra.Count -eq 0 -and $listed.Count -ge 8) { "$($listed.Count) files, version $version" } else { throw "missing: $missing extra: $extra" }
+    } | Out-Null
+    Check 'uninstall.exe is the bare stub (no payload), much smaller than the setup' {
+        $u = [IO.File]::ReadAllBytes((Join-Path $inst 'uninstall.exe'))
+        $tailText = [Text.Encoding]::ASCII.GetString($u, [Math]::Max(0, $u.Length - 56), 15)
+        if ($tailText -ne 'NEKOTERMSETUPv1' -and $u.Length -eq $stubLen) { "$([math]::Round($u.Length/1KB)) KB vs $([math]::Round($setupBytes.Length/1KB)) KB" } else { $false }
+    } | Out-Null
+    Check 'uninstall registry entry: every required value' {
+        if (-not (Test-Path -LiteralPath $regPath)) { return $false }
+        $k = Get-ItemProperty -LiteralPath $regPath
+        $unin = Join-Path $inst 'uninstall.exe'
+        $want = [ordered]@{ DisplayName = 'NekoTerm'; DisplayVersion = $version; Publisher = 'NekoTerm'; DisplayIcon = $exe; InstallLocation = $inst
+            UninstallString = "`"$unin`" /uninstall"; QuietUninstallString = "`"$unin`" /uninstall /S" }
+        foreach ($n in $want.Keys) { if ($k.$n -ne $want[$n]) { throw "$n is '$($k.$n)', expected '$($want[$n])'" } }
+        if ($k.NoModify -ne 1 -or $k.NoRepair -ne 1) { return 'NoModify/NoRepair not 1' -and $false }
+        if ($k.EstimatedSize -lt 1000) { throw "EstimatedSize $($k.EstimatedSize)" }
+        "EstimatedSize $($k.EstimatedSize) KB"
+    } | Out-Null
+    Check 'Start menu and desktop shortcuts target the installed exe' {
+        $sh = New-Object -ComObject WScript.Shell
+        try {
+            foreach ($l in $lnk, $deskLnk) {
+                if (-not (Test-Path -LiteralPath $l)) { throw "missing $l" }
+                $s = $sh.CreateShortcut($l)
+                if ($s.TargetPath -ne $exe) { throw "$l -> $($s.TargetPath)" }
+            }
+        } finally { [void][Runtime.InteropServices.Marshal]::ReleaseComObject($sh) }
+        $true
+    } | Out-Null
+
+    # 3. app start from the installed exe
+    if (-not $SkipSmoke) {
+        Check 'smoke.ps1 against the installed exe (startup)' {
+            $out = & (Get-Process -Id $PID).Path -NoProfile -File $SmokeScript -Exe $exe -ScratchDir (Join-Path $work 'smoke') -DataDir $data -Runs 1 -SkipSsh 2>&1 | ForEach-Object { "$_" }
+            $out | Set-Content -LiteralPath (Join-Path $ResultsDir 'smoke.log') -Encoding utf8
+            if ($LASTEXITCODE -eq 0) { 'passed' } else { throw "exit $LASTEXITCODE (see results\smoke.log)" }
+        } | Out-Null
+        Stop-Procs $inst
+    }
+    $dataBefore = Get-TreeHashes $data
+
+    # 4. upgrade: setup B = zip A with another version, one file added, one removed
+    $zipA = Join-Path $work 'a.zip'
+    [IO.File]::WriteAllBytes($zipA, $setupBytes[$stubLen..($stubLen + $zipLen - 1)])
+    Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
+    $zb = [System.IO.Compression.ZipFile]::Open($zipA, 'Update')
+    try {
+        $ve = $zb.Entries | Where-Object { $_.FullName -match '/version\.txt$' } | Select-Object -First 1
+        $root = $ve.FullName -replace 'version\.txt$', ''
+        $ve.Delete()
+        $w = New-Object IO.StreamWriter($zb.CreateEntry($root + 'version.txt').Open()); $w.WriteLine('0.1.1-smoke'); $w.Dispose()
+        $w = New-Object IO.StreamWriter($zb.CreateEntry($root + 'licenses/upgrade-extra.txt').Open()); $w.WriteLine('added by the upgrade'); $w.Dispose()
+        $gone = $zb.Entries | Where-Object { $_.FullName -eq ($root + 'licenses/ConPTY-MIT-LICENSE.txt') } | Select-Object -First 1
+        if ($gone) { $gone.Delete() }
+    } finally { $zb.Dispose() }
+    $stubFile = Join-Path $work 'stub.exe'
+    [IO.File]::WriteAllBytes($stubFile, $setupBytes[0..($stubLen - 1)])
+    $archName = ($Setup -replace '^.*-(arm64|x64)\.exe$', '$1')
+    $bOut = Join-Path $work 'b'
+    & $BuildScript -Arch $archName -Zip $zipA -OutDir $bOut -Stub $stubFile | Out-Null
+    $setupB = Join-Path $bOut "NekoTerm-Setup-0.1.1-smoke-$archName.exe"
+    if (-not (Test-Path -LiteralPath $setupB)) { throw "setup B was not built: $setupB" }
+
+    $r = Invoke-Setup $setupB (@('/S', "/dir=$inst") + $hooks) $envData
+    Check 'upgrade in place: exit 0, new version in registry and manifest' {
+        $k = Get-ItemProperty -LiteralPath $regPath
+        $mf = Get-Content -LiteralPath $manifestPath
+        if ($r.Code -eq 0 -and $k.DisplayVersion -eq '0.1.1-smoke' -and ($mf -contains 'version=0.1.1-smoke')) { 'DisplayVersion 0.1.1-smoke' } else { throw "exit $($r.Code) $($r.Log)" }
+    } | Out-Null
+    Check 'upgrade: added file present, removed file gone, no .nt-new/.nt-old leftovers, desktop shortcut kept in manifest' {
+        $leftovers = @(Get-ChildItem -LiteralPath $inst -Recurse -Force | Where-Object { $_.Name -match '\.nt-(new|old)$' })
+        $mf = Get-Content -LiteralPath $manifestPath
+        if ((Test-Path (Join-Path $inst 'licenses\upgrade-extra.txt')) -and -not (Test-Path (Join-Path $inst 'licenses\ConPTY-MIT-LICENSE.txt')) -and $leftovers.Count -eq 0 -and ($mf -contains "shortcut=$deskLnk")) { 'ok' } else { $false }
+    } | Out-Null
+    Check 'upgrade: data folder unchanged' { (Get-TreeHashes $data) -eq $dataBefore } | Out-Null
+
+    # 5. refusal while the app runs from the install folder
+    $oldData = $env:NEKOTERM_DATA_DIR
+    $env:NEKOTERM_DATA_DIR = $data
+    try { $app = Start-Process -FilePath $exe -PassThru } finally { if ($null -eq $oldData) { Remove-Item Env:NEKOTERM_DATA_DIR -ErrorAction SilentlyContinue } else { $env:NEKOTERM_DATA_DIR = $oldData } }
+    $procs.Add($app)
+    $alive = Wait-Until { $app.Refresh(); -not $app.HasExited -and $app.MainWindowHandle -ne 0 } 20
+    Check 'the installed app started and shows a window' { if ($alive) { "pid $($app.Id)" } else { $false } } | Out-Null
+    $treeBefore = Get-TreeHashes $inst
+    $r = Invoke-Setup $setupB (@('/S', "/dir=$inst") + $hooks) $envData
+    Check 'install while running: refused (exit 3), message names the folder and the pid, tree unchanged' {
+        if ($r.Code -eq 3 -and $r.Log -match 'is running from' -and $r.Log -match "process id $($app.Id)\b" -and (Get-TreeHashes $inst) -eq $treeBefore) { 'exit 3' } else { throw "exit $($r.Code): $($r.Log)" }
+    } | Out-Null
+    $r = Invoke-Setup (Join-Path $inst 'uninstall.exe') @('/uninstall', '/S') $envData
+    Check 'uninstall while running: refused (exit 3), nothing removed' {
+        if ($r.Code -eq 3 -and $r.Log -match 'is running from' -and (Get-TreeHashes $inst) -eq $treeBefore -and (Test-Path -LiteralPath $regPath)) { 'exit 3' } else { throw "exit $($r.Code): $($r.Log)" }
+    } | Out-Null
+    # end the app (close, then kill) and anything it started from the install folder
+    try { [void]$app.CloseMainWindow() } catch { }
+    if (-not $app.WaitForExit(6000)) { try { $app.Kill($true) } catch { } }
+    Stop-Procs $inst
+    Check 'no process left in the install folder' { @(Get-Procs $inst).Count -eq 0 } | Out-Null
+
+    # 6. silent uninstall
+    $dataBefore = Get-TreeHashes $data
+    $r = Invoke-Setup (Join-Path $inst 'uninstall.exe') @('/uninstall', '/S') $envData
+    Check 'silent uninstall: exit 0' { if ($r.Code -eq 0) { 'exit 0' } else { throw "exit $($r.Code): $($r.Log)" } } | Out-Null
+    # uninstall.exe cannot delete itself while it runs: a helper removes it and the folder about 2 s later
+    Check 'install folder removed (including uninstall.exe), within 20 s' { Wait-Until { -not (Test-Path -LiteralPath $inst) } 20 } | Out-Null
+    Check 'registry entry and both shortcuts removed' {
+        if (-not (Test-Path -LiteralPath $regPath) -and -not (Test-Path -LiteralPath $lnk) -and -not (Test-Path -LiteralPath $deskLnk)) { 'ok' } else { $false }
+    } | Out-Null
+    Check 'data folder unchanged by the uninstall' { (Get-TreeHashes $data) -eq $dataBefore } | Out-Null
+    Check 'the temporary uninstaller copy is removed' { Wait-Until { -not (Get-ChildItem ([IO.Path]::GetTempPath()) -Filter 'NekoTerm-Uninstall-*.exe' -ErrorAction SilentlyContinue) } 10 } | Out-Null
+
+    # 6b. /purge removes only NekoTerm's own data files
+    New-Item -ItemType Directory -Force $purgeData | Out-Null
+    foreach ($n in 'nekoterm.db', 'nekoterm.db-wal', 'nekoterm-export-20260101.json', 'other.txt') { Set-Content -LiteralPath (Join-Path $purgeData $n) -Value 'x' }
+    $penv = @{ NEKOTERM_DATA_DIR = $purgeData }
+    $r = Invoke-Setup $Setup (@('/S', "/dir=$purgeInst") + $hooks) $penv
+    $r2 = Invoke-Setup (Join-Path $purgeInst 'uninstall.exe') @('/uninstall', '/S', '/purge') $penv
+    Check '/purge: database and export gone, other.txt kept; plain uninstall kept the data before' {
+        $left = @(Get-ChildItem -LiteralPath $purgeData -File | ForEach-Object Name)
+        if ($r.Code -eq 0 -and $r2.Code -eq 0 -and ($left -join ',') -eq 'other.txt') { 'left: other.txt' } else { throw "codes $($r.Code)/$($r2.Code), left: $left" }
+    } | Out-Null
+    Wait-Until { -not (Test-Path -LiteralPath $purgeInst) } 20 | Out-Null
+} catch {
+    $setupError = $_
+    Write-Host "SETUP ERROR: $_" -ForegroundColor Red
+} finally {
+    foreach ($p in $procs) { try { if (-not $p.HasExited) { $p.Kill($true) } } catch { } }
+    foreach ($d in $inst, $purgeInst) { if ($d -and (Test-Path -LiteralPath $d)) { Stop-Procs $d } }
+    # remove what this script created, even after a failure
+    $regCleanup = @($regPath)
+    foreach ($k in $regCleanup) { if (Test-Path -LiteralPath $k) { Remove-Item -LiteralPath $k -Recurse -Force -ErrorAction SilentlyContinue } }
+    foreach ($l in $lnk, $deskLnk) { if ($l -and (Test-Path -LiteralPath $l)) { Remove-Item -LiteralPath $l -Force -ErrorAction SilentlyContinue } }
+    if (-not $KeepWork) { Start-Sleep -Milliseconds 500; Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue }
+}
+
+Check 'real HKCU entry, Start menu shortcut and install folder are as before the test' { (Get-RealState) -eq $realBefore } | Out-Null
+$failed = @($checks | Where-Object { -not $_.passed })
+$stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+$summary = [ordered]@{ setup = $Setup; real_registry_used = $useReal; passed = ($failed.Count -eq 0 -and -not $setupError); checks = $checks; setup_error = $(if ($setupError) { "$setupError" } else { $null }) }
+$summary | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $ResultsDir "setup-smoke-$stamp.json") -Encoding utf8
+Write-Host ("`n{0} checks, {1} failed{2}" -f $checks.Count, $failed.Count, $(if ($setupError) { ', setup error' } else { '' }))
+if ($setupError) { exit 2 }
+exit $(if ($failed.Count) { 1 } else { 0 })
