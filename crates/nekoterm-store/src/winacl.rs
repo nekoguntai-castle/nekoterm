@@ -48,7 +48,12 @@ fn is_ours(dir: &Path) -> bool {
         }
         let own = matches!(
             name.as_str(),
-            "nekoterm.db-wal" | "nekoterm.db-shm" | "nekoterm.db-journal"
+            "nekoterm.db-wal"
+                | "nekoterm.db-shm"
+                | "nekoterm.db-journal"
+                | "nekoterm.lock"
+                | "nekoterm.handoff"
+                | "nekoterm.handoff.tmp"
         ) || (name.starts_with("nekoterm-export-") && name.ends_with(".json"));
         only_ours &= own;
     }

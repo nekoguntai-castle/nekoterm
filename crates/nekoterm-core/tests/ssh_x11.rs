@@ -61,11 +61,7 @@ fn random16() -> [u8; 16] {
 }
 
 fn getrandom_fill(b: &mut [u8]) {
-    use std::io::Read;
-    std::fs::File::open("/dev/urandom")
-        .unwrap()
-        .read_exact(b)
-        .unwrap();
+    getrandom::fill(b).expect("the operating system's random source");
 }
 
 fn unhex(s: &str) -> Vec<u8> {
@@ -1756,18 +1752,25 @@ fn a_channel_that_has_not_authenticated_is_dropped_quickly() {
 #[tokio::test(flavor = "multi_thread")]
 async fn an_authority_file_that_is_not_a_small_regular_file_is_refused_quickly() {
     let dir = tempfile::tempdir().unwrap();
-    let fifo = dir.path().join("fifo");
-    assert!(
-        Command::new("mkfifo")
-            .arg(&fifo)
-            .status()
-            .unwrap()
-            .success()
-    );
     let big = dir.path().join("big");
     std::fs::write(&big, vec![0u8; 2 * 1024 * 1024]).unwrap();
+    // A named pipe is a Unix notion (`mkfifo`); Windows has no such file to hand to the client.
+    #[cfg_attr(not(unix), allow(unused_mut, clippy::useless_vec))]
+    let mut files: Vec<(&str, PathBuf)> = vec![("2 MiB file", big)];
+    #[cfg(unix)]
+    {
+        let fifo = dir.path().join("fifo");
+        assert!(
+            Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        files.insert(0, ("fifo", fifo));
+    }
     let x = FakeX::start(Mode::Sink).await;
-    for (label, path) in [("fifo", &fifo), ("2 MiB file", &big)] {
+    for (label, path) in files.iter().map(|(l, p)| (*l, p)) {
         // Trusted: the channel is refused, promptly, and nothing is held.
         let h = Hostile::start(Behavior::default()).await;
         let o = hostile_opts(h.port, &x.display(), path);

@@ -420,6 +420,21 @@ mod tests {
         }
 
         #[test]
+        fn a_dir_holding_only_the_instance_guard_files_is_restricted() {
+            // The single-instance guard creates its lock and hand-over files before the store opens.
+            let t = tempfile::tempdir().expect("tmp");
+            let dir = t.path().join("d");
+            std::fs::create_dir(&dir).expect("mkdir");
+            for n in ["nekoterm.lock", "nekoterm.handoff", "nekoterm.handoff.tmp"] {
+                std::fs::write(dir.join(n), b"x").expect("write");
+            }
+            restrict_dir(&dir);
+            let d = dacl_of(&dir);
+            assert!(d.protected, "{d:?}");
+            assert_eq!(sorted_sids(&d), expected_sids());
+        }
+
+        #[test]
         fn restrict_dir_and_file_set_a_protected_three_sid_dacl() {
             let t = tempfile::tempdir().expect("tmp");
             let dir = t.path().join("d");

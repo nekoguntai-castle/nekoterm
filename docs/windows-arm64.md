@@ -102,7 +102,7 @@ Each item is also listed as a `// UNTESTED on Windows:` note at the top of the f
     `ERROR_PIPE_BUSY` forever).
 12b. **One instance per profile** (`crates/nekoterm/src/single_instance/`): the lock is `File::try_lock` on
     `nekoterm.lock` in the data folder (LockFileEx; released when the process ends). The hand-over channel on Windows is a loopback
-    TCP port with a random token in `nekoterm.handoff` (the standard library has no named pipes), in `windows.rs`: compiled, never
+    TCP port with a random token in `nekoterm.handoff` (the standard library has no named pipes), in `windows.rs`: run, see "Single instance" below. Original note: compiled, never
     run. A second launch should print nothing visible (the release build has no console): check that it raises the first window,
     and that with the first instance stuck the second does exit and not open the database; a GUI error box for the "refused" case is
     not written.
@@ -119,6 +119,39 @@ Each item is also listed as a `// UNTESTED on Windows:` note at the top of the f
     administrator, and NekoTerm should run without one, so the useful result is the behaviour with it **off**:
     see "Long paths with `LongPathsEnabled` off" below. With it on: not tested.
 15. **Secrets and permissions** (see next section).
+
+### Single instance
+
+Run on Windows 11 ARM64 with the release build, throwaway `NEKOTERM_DATA_DIR` profiles, windows counted and closed
+through Win32 (no input sent, no screenshots). The request itself (a new tab, a focused window) was not observed on
+screen; what was observed is the second process's exit code, its stderr line, the first process staying alive with
+one window, and the unit tests that read the request on the first instance's side.
+
+| Check | Result |
+|---|---|
+| Second plain launch | exit 0 after 50 ms, stderr "already running for this profile; the request was handed to that window", first instance alive with one window |
+| Second launch `ssh user@127.0.0.1 -p 1` | exit 0 after 39 ms, first instance alive (tab not observed) |
+| Two profiles side by side | both start (first window 318 to 369 ms), each with its own lock and hand-over file |
+| First instance killed with `Stop-Process -Force` | `nekoterm.handoff` stays behind; the next launch starts normally (window after 329 ms, no hang, no error) and a further launch hands over (exit 0); `nekoterm.handoff` is removed on a normal close |
+| Listener | `127.0.0.1` only (`Get-NetTCPConnection`) |
+| Token file | owner-only DACL (user, SYSTEM, Administrators; not inherited) after the fix below |
+| Wrong token / garbage | right challenge answer returned; request with a wrong token answered "not accepted" and no tab appeared; a client sending only garbage got the challenge answer and nothing else |
+
+Bugs found and fixed:
+
+- The hand-over file was written with the folder's inherited ACL. Under a OneDrive path that included another local
+  group with read access to the token. It is now created empty, given the protected DACL (`platform::restrict_file`),
+  and only then filled; the test `the_handoff_file_has_the_owner_only_dacl` covers it.
+- The store protects the data folder only if it holds nothing but its own files, and the lock and hand-over files
+  (created first by the single-instance guard) did not count. A fresh profile's folder, including the database, was
+  therefore never protected. `nekoterm.lock`, `nekoterm.handoff` and `nekoterm.handoff.tmp` now count as ours
+  (`nekoterm-store/src/winacl.rs`, test `a_dir_holding_only_the_instance_guard_files_is_restricted`). Observed: the
+  folder now carries the three-SID DACL after a first launch.
+- The token came from `RandomState` hasher keys; it now comes from the operating system (`getrandom`).
+
+Not covered: the tab actually opening in the first instance, a different Windows user on the same profile folder, a
+stale file whose port was reused by another program (the client refuses it after 4 s; unit test only), and a
+first instance stuck during start-up.
 
 ## Telnet, serial ports and session logs on Windows
 
@@ -174,6 +207,18 @@ What to expect, and check, on the real machine:
   `std::fs::File` opens with read/write/delete sharing, which is what rotation relies on.
 * **Port names.** `COM10` and above need the `\\.\COM10` form; `serialport` adds it. `SerialSession::port_name`
   reports what the caller passed.
+
+## In-band transfers and X11 forwarding on Windows
+
+`cargo test --release -p nekoterm-core --all-features` runs the in-band transfer engine (ZMODEM, XMODEM, trzsz,
+the file sink) and the X11 forwarding tests on Windows ARM64 (lib 398; `inband_driver` 10, `inband_fuzz` 3, `inband_random` 1, `inband_regress` 21, `inband_sink` 13, `inband_sink2` 9, `ssh_x11` 34; all pass with the SSH and telnet fixtures skipped). Three things only Windows showed: a
+remote modification time past the range of `SystemTime` (about the year 30828 there) panicked, so `clamp_mtime`
+now uses `checked_add` and falls back to "now"; the file sink identified its temporary file by creation time, which
+Windows restores for a file that reuses a deleted name (file system tunneling), so it removed someone else's file
+(now the volume serial and file index, in `inband/fsys/windows.rs`); and the X11 test helper read `/dev/urandom`
+(now the `getrandom` crate). Still gated: the X11 tests that start Xvfb or use the Docker fixture (Unix; skipped with
+`NEKOTERM_SSH_TESTS=skip`), the named-pipe case of the authority-file test (`mkfifo`, Unix only), and forwarding to
+a Windows X server such as VcXsrv, which has not been run.
 
 ## Closing a tab: what ends and what keeps running
 
