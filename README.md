@@ -1,3 +1,5 @@
+<p align="center"><img src="docs/img/nekoterm-logo.svg" alt="NekoTerm logo" width="128"></p>
+
 # NekoTerm
 
 NekoTerm is a from-scratch, performance-first, fully native terminal and SSH
