@@ -59,9 +59,16 @@ pub fn listen(data_dir: &Path) -> io::Result<(Listener, String)> {
 
 /// Create `path` empty, give it the owner-only DACL, and only then put `text` in it, so the token
 /// is never in a file other accounts can read (the data folder may inherit access for others
-/// from its parent). A file that cannot be protected is removed and the error returned.
+/// from its parent). A file that cannot be protected is removed and the error returned. Any older
+/// file or link at path is removed first, so a pre-planted one is not written through. (A data
+/// folder that other accounts can write to is outside what this can defend: they could replace the
+/// file itself.)
 fn write_private(path: &Path, text: &str) -> io::Result<()> {
-    let mut f = std::fs::File::create(path)?;
+    let _ = std::fs::remove_file(path);
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)?;
     let done =
         nekoterm_core::platform::restrict_file(path).and_then(|()| f.write_all(text.as_bytes()));
     drop(f);
@@ -72,10 +79,15 @@ fn write_private(path: &Path, text: &str) -> io::Result<()> {
 }
 
 impl Listener {
-    /// Accept a connection and answer its challenge. A client that does not send a nonce, or
-    /// stalls, is dropped (an error; the caller goes on listening).
+    /// Accept a connection (nothing is read or written yet: a client that stalls must not hold
+    /// up the next one).
     pub fn accept(&self) -> io::Result<Conn> {
-        let (mut c, _) = self.inner.accept()?;
+        self.inner.accept().map(|(c, _)| c)
+    }
+
+    /// Answer the connection's challenge. A client that does not send a nonce, or stalls, is
+    /// dropped (an error). Called on the connection's own thread.
+    pub fn greet(&self, mut c: Conn) -> io::Result<Conn> {
         c.set_read_timeout(Some(CHALLENGE_TIMEOUT))?;
         c.set_write_timeout(Some(CHALLENGE_TIMEOUT))?;
         let mut line = String::new();
@@ -88,7 +100,6 @@ impl Listener {
         Ok(c)
     }
 }
-
 impl Drop for Listener {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.file);
@@ -130,6 +141,16 @@ pub fn connect(data_dir: &Path) -> io::Result<(Conn, String)> {
     Ok((c, token))
 }
 
+/// A connection that sends nothing (tests).
+#[cfg(test)]
+pub fn silent(data_dir: &Path) -> io::Result<Conn> {
+    let (port, _) = address(data_dir)?;
+    TcpStream::connect_timeout(
+        &SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
+        Duration::from_secs(1),
+    )
+}
+
 /// Make a connection to our own port so a blocked `accept` returns (the listener is being shut down).
 pub fn wake(data_dir: &Path) -> io::Result<()> {
     let (port, _) = address(data_dir)?;
@@ -160,9 +181,9 @@ mod tests {
             .output()
             .expect("icacls");
         let text = String::from_utf8_lossy(&out.stdout).to_string();
-        // Three allowed principals, none inherited ("(I)") from the folder.
+        // The user, SYSTEM and Administrators (two when the user is SYSTEM), none inherited ("(I)").
         let aces = text.matches(":(").count();
-        assert_eq!(aces, 3, "{text}");
+        assert!((2..=3).contains(&aces), "{text}");
         assert!(!text.contains("(I)"), "{text}");
         assert!(
             !text.contains("Everyone") && !text.contains("Users:"),
@@ -192,7 +213,7 @@ mod tests {
         .expect("w");
         let acceptor = std::thread::spawn({
             let l = _l;
-            move || l.accept().map(drop)
+            move || l.accept().and_then(|c| l.greet(c)).map(drop)
         });
         assert!(connect(dir.path()).is_err());
         let _ = acceptor.join();
