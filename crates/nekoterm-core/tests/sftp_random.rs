@@ -148,6 +148,8 @@ struct World {
     /// Some pipelined writes to temporary files go wrong (see the hook in `Provider`).
     write_faults: bool,
     writes: Arc<AtomicUsize>,
+    /// The temporary files (absolute remote paths) that an injected write fault hit.
+    faults: Arc<Mutex<Vec<String>>>,
 }
 
 struct Provider(Arc<World>);
@@ -162,6 +164,7 @@ impl ClientProvider for Provider {
             );
             let lost = self.0.lost.clone();
             let (write_faults, writes) = (self.0.write_faults, self.0.writes.clone());
+            let faults = self.0.faults.clone();
             let cell: Arc<Mutex<Option<ServerHandle>>> = Arc::new(Mutex::new(None));
             let cell2 = cell.clone();
             let hook = move |r: &Req| {
@@ -184,6 +187,10 @@ impl ClientProvider for Provider {
                 {
                     let k = writes.fetch_add(1, Ordering::SeqCst);
                     if k % 3 == 2 {
+                        faults
+                            .lock()
+                            .unwrap()
+                            .push(r.path.clone().unwrap_or_default());
                         if (k / 3) % 2 == 0 {
                             return Hook::Reply(vec![status(r.id, FX_FAILURE)]);
                         }
@@ -458,6 +465,30 @@ fn probe_leftover(leaf: &str, content: &[u8], lost: bool) -> bool {
     lost && content.is_empty() && leaf.starts_with(".probe.")
 }
 
+/// Did an injected write fault hit this temporary file (a path relative to the chain's destination)?
+fn faulted(world: &World, st: &Static, rel: &str) -> bool {
+    let full = format!("{}{rel}", st.prefix());
+    world.faults.lock().unwrap().iter().any(|p| *p == full)
+}
+
+/// The final name a temporary name (`dir/.NAME.<16 hex>[-N].nekopart`) was made for.
+fn final_of_temp(rel: &str) -> Option<String> {
+    let (dir, leaf) = rel.rsplit_once('/').map_or(("", rel), |(d, n)| (d, n));
+    let inner = leaf.strip_prefix('.')?.strip_suffix(".nekopart")?;
+    let inner = match inner.rfind('-') {
+        Some(i) if inner[i + 1..].chars().all(|c| c.is_ascii_digit()) && i + 1 < inner.len() => {
+            &inner[..i]
+        }
+        _ => inner,
+    };
+    let name = inner.get(..inner.len().checked_sub(17)?)?;
+    Some(if dir.is_empty() {
+        name.to_string()
+    } else {
+        format!("{dir}/{name}")
+    })
+}
+
 /// Was a connection lost at a publish under this chain's destination?
 fn lost_in(world: &World, st: &Static) -> bool {
     let prefix = st.prefix();
@@ -554,6 +585,7 @@ async fn run_seed_inner(seed: u64, log_out: Arc<Mutex<Vec<String>>>) -> Result<(
         // (From a generator of its own: the other choices of a seed stay what they were.)
         write_faults: kind == Kind::Upload && Rng::new(seed ^ 0xFA17).chance(35),
         writes: Arc::new(AtomicUsize::new(0)),
+        faults: Arc::new(Mutex::new(Vec::new())),
     });
     world.mem.dir("/up");
     let tmp = tempfile::tempdir().map_err(|e| e.to_string())?;
@@ -738,6 +770,10 @@ async fn run_seed_inner(seed: u64, log_out: Arc<Mutex<Vec<String>>>) -> Result<(
     struct Seen {
         states: HashMap<TransferId, Vec<TransferState>>,
         completed: HashMap<TransferId, Vec<String>>,
+        /// The last event of each file of each transfer: what it was (`Started`, `Completed`, `Failed`).
+        file_last: HashMap<(TransferId, String), &'static str>,
+        /// How many times each file of each transfer failed with the injected write error.
+        injected_failed: HashMap<(TransferId, String), usize>,
         questions: usize,
         log: Vec<String>,
     }
@@ -778,15 +814,41 @@ async fn run_seed_inner(seed: u64, log_out: Arc<Mutex<Vec<String>>>) -> Result<(
                     }
                     QueueEvent::File {
                         id,
-                        event: FileEvent::Completed { destination, .. },
+                        event:
+                            FileEvent::Completed {
+                                path, destination, ..
+                            },
                         ..
-                    } => seen
-                        .lock()
-                        .unwrap()
-                        .completed
-                        .entry(id)
-                        .or_default()
-                        .push(destination.to_string()),
+                    } => {
+                        let mut g = seen.lock().unwrap();
+                        g.file_last.insert((id, path.to_string()), "Completed");
+                        g.completed
+                            .entry(id)
+                            .or_default()
+                            .push(destination.to_string());
+                    }
+                    QueueEvent::File {
+                        id,
+                        event: FileEvent::Failed { path, error },
+                        ..
+                    } => {
+                        let mut g = seen.lock().unwrap();
+                        g.file_last.insert((id, path.to_string()), "Failed");
+                        let e = format!("{error:?}");
+                        if e.contains("op: \"write\"") && e.contains("StatusCode(4)") {
+                            *g.injected_failed.entry((id, path.to_string())).or_default() += 1;
+                        }
+                    }
+                    QueueEvent::File {
+                        id,
+                        event: FileEvent::Started { path },
+                        ..
+                    } => {
+                        seen.lock()
+                            .unwrap()
+                            .file_last
+                            .insert((id, path.to_string()), "Started");
+                    }
                     QueueEvent::Conflict { request, .. } => {
                         seen.lock().unwrap().questions += 1;
                         pending
@@ -872,9 +934,9 @@ async fn run_seed_inner(seed: u64, log_out: Arc<Mutex<Vec<String>>>) -> Result<(
                             let leaf = rel.rsplit('/').next().unwrap_or(rel);
                             // (A probe whose removal a lost connection cut short is an empty hidden file, see `check_chain`.)
                             if is_partial_name(leaf.as_bytes())
-                                // (A write fault fails a file for good; its partial file stays, and a transfer
-                                // started from nothing (a new ledger) never removes what an old ledger left.)
-                                && !world.write_faults
+                                // (A write fault fails a file for good and its partial file stays: only a
+                                // temporary file that a fault hit may be there.)
+                                && !faulted(&world, &statics[ci], rel)
                                 && !probe_leftover(leaf, &snap1[rel], lost_in(&world, &statics[ci]))
                                 && statics[ci].want(rel).is_none()
                                 && !user_names.contains(rel)
@@ -1202,9 +1264,14 @@ async fn run_seed_inner(seed: u64, log_out: Arc<Mutex<Vec<String>>>) -> Result<(
                     q.state(*id)
                 ));
             }
+            // (The error of a transfer that failed on a write-fault seed is the injected one: a write the server
+            // answered with a failure.)
             if let Some(TransferState::Failed { error }) = q.state(*id)
                 && !expect_fail
-                && !world.write_faults
+                && !(world.write_faults && {
+                    let e = format!("{error:?}");
+                    e.contains("op: \"write\"") && e.contains("StatusCode(4)")
+                })
             {
                 return Err(format!("chain {} {id:?}: Failed: {error}", c.st.name));
             }
@@ -1293,6 +1360,38 @@ async fn run_seed_inner(seed: u64, log_out: Arc<Mutex<Vec<String>>>) -> Result<(
             answers: &answers,
             lost: lost_in(&world, &c.st),
             write_faults: world.write_faults,
+            faulted: world
+                .faults
+                .lock()
+                .unwrap()
+                .iter()
+                .filter_map(|p| c.st.rel_of(p))
+                .collect(),
+            injected_failed: {
+                let mut n: HashMap<String, usize> = HashMap::new();
+                for id in &c.ids {
+                    for ((i, path), k) in &seen.injected_failed {
+                        if i == id {
+                            *n.entry(path.clone()).or_default() += k;
+                        }
+                    }
+                }
+                n
+            },
+            failed_last: {
+                let mut last: HashMap<&str, &'static str> = HashMap::new();
+                for id in &c.ids {
+                    for ((i, path), kind) in &seen.file_last {
+                        if i == id {
+                            last.insert(path.as_str(), kind);
+                        }
+                    }
+                }
+                last.into_iter()
+                    .filter(|(_, k)| *k == "Failed")
+                    .map(|(p, _)| p.to_string())
+                    .collect()
+            },
         })
         .map_err(&ctx)?;
         // Every file reported completed is there, complete (unless the user touched that name since).
@@ -1577,6 +1676,13 @@ struct Check<'a> {
     /// `Failed`, or go on with a new ledger, which never removes what the old one left), and the files after it
     /// need not all have been copied.
     write_faults: bool,
+    /// The temporary files (relative to the chain's destination) that an injected fault hit.
+    faulted: HashSet<String>,
+    /// The files (final names) whose last event, over the chain's transfers, was `Failed`.
+    failed_last: HashSet<String>,
+    /// How many times each file failed with the injected write error, over the chain's transfers: each such
+    /// failure may leave one partial file (the failed file keeps it; a new ledger never removes it).
+    injected_failed: HashMap<String, usize>,
 }
 
 fn check_chain(k: &Check) -> Result<(), String> {
@@ -1610,6 +1716,7 @@ fn check_chain(k: &Check) -> Result<(), String> {
     };
     let lower: Vec<String> = c.files.iter().map(|(r, _)| r.to_lowercase()).collect();
     let mut copies: HashMap<String, usize> = HashMap::new();
+    let mut leftovers: HashMap<String, usize> = HashMap::new();
     let mut names: HashSet<&str> = k.present.keys().map(String::as_str).collect();
     names.extend(c.files.iter().map(|(r, _)| r.as_str()));
     names.extend(last.keys().copied());
@@ -1700,7 +1807,20 @@ fn check_chain(k: &Check) -> Result<(), String> {
                     // (A probe that a lost connection interrupted leaves an empty hidden file until the next probe or clean-up of
                     // its ledger; `f5_a_probe_interrupted_by_a_lost_connection_is_cleaned_up_later` covers the removal.)
                     _ if probe_leftover(leaf, v, k.lost) => {}
-                    _ if is_partial_name(leaf.as_bytes()) && k.write_faults => {}
+                    // A partial file that an injected fault left: the file failed with the injected error (the
+                    // partial file of a failed file stays, and a new ledger never removes what an old one left),
+                    // at most one for each such failure.
+                    _ if is_partial_name(leaf.as_bytes())
+                        && k.write_faults
+                        && k.faulted.contains(name)
+                        && final_of_temp(name).is_some_and(|f| {
+                            let allowed = |f: &str| k.injected_failed.get(f).copied().unwrap_or(0);
+                            let base = base_of_renamed(&f).unwrap_or_else(|| f.clone());
+                            let cap = allowed(&f).max(allowed(&base));
+                            let n = leftovers.entry(base).or_default();
+                            *n += 1;
+                            *n <= cap
+                        }) => {}
                     _ if is_partial_name(leaf.as_bytes()) => {
                         return Err(format!(
                             "temporary files left: {name} ({} bytes, starts {:?})",
@@ -1797,12 +1917,15 @@ fn check_chain(k: &Check) -> Result<(), String> {
     // all the same ("the other files of a tree go on"), unless the user skipped it.
     if matches!(k.final_state, TransferState::Failed { .. })
         && !k.deny_hidden
-        && !k.write_faults
         && !k.posix_rename
         && !k.lenient
     {
         for (rel, _) in &c.files {
             if k.c.skipped.contains(rel) || last.contains_key(rel.as_str()) {
+                continue;
+            }
+            // (A file that an injected write fault failed for good is not copied.)
+            if k.write_faults && k.failed_last.contains(rel) {
                 continue;
             }
             let has_copy = k.present.iter().any(|(n, v)| {
