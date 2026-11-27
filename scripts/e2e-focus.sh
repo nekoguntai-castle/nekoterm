@@ -74,6 +74,7 @@ shot 02-after-tab2-exit
 $XI type "zxcvb"; sleep 0.8
 check "app alive after a key was typed while Settings was open and the other tab ended" alive
 check "no re-entrancy panic in the log" '! grep -q "while it is already being updated" "$OUT/app.log"'
+key Escape 0.4   # the typed letters sit in the search field: the first Escape clears it, the second closes Settings
 key Escape 0.8
 shot 03-settings-closed
 key Return 0.8
@@ -121,6 +122,7 @@ sleep 3
 shot 10-settings-over-prompt
 $XI type "q"; sleep 0.8
 check "app alive after a key typed over a dialog while a prompt arrived" alive
+key Escape 0.4   # clears the "q" typed into the search field
 key Escape 0.8
 shot 11-prompt-after-settings-closed
 $XI type "yes"; sleep 0.2; key Return 2.0

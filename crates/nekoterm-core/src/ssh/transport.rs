@@ -12,7 +12,8 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
-use tokio::process::{Child, ChildStdin, ChildStdout};
+use tokio::process::{ChildStdin, ChildStdout};
+use tokio::sync::{oneshot, watch};
 use zeroize::Zeroizing;
 
 pub trait AsyncStream: AsyncRead + AsyncWrite + Unpin + Send {}
@@ -35,28 +36,44 @@ pub(crate) async fn tcp_connect(host: &str, port: u16) -> Result<TcpStream, SshE
     Ok(s)
 }
 
-/// What a ProxyCommand wrote to stderr (the last 4 KiB), and whether the reader has finished.
-#[derive(Clone)]
-pub struct StderrTail {
-    text: Arc<Mutex<String>>,
-    eof: tokio::sync::watch::Receiver<bool>,
+/// What a ProxyCommand said and how it ended, filled in by background tasks.
+pub(crate) struct ProxyDiag {
+    tail: Mutex<String>,
+    status: Mutex<Option<String>>,
+    stderr_eof: watch::Receiver<bool>,
+    exited: watch::Receiver<bool>,
 }
 
-impl StderrTail {
-    /// The tail, after giving the reader up to `wait` to reach the end of the command's stderr
-    /// (the command may still be running, so the wait is bounded). Without the wait the tail
-    /// could be read before the reader task had run at all.
-    pub async fn read(&self, wait: Duration) -> String {
-        let mut eof = self.eof.clone();
-        let _ = tokio::time::timeout(wait, eof.wait_for(|done| *done)).await;
-        self.text.lock().map(|g| g.clone()).unwrap_or_default()
+impl ProxyDiag {
+    /// A handshake over the command's pipes failed. The two pipes close almost together and
+    /// the tasks that copy stderr and reap the child may not have run yet: wait (briefly) for
+    /// both, then say what the command said, or how it exited.
+    pub(crate) async fn explain(&self) -> Option<String> {
+        let (mut eof, mut exited) = (self.stderr_eof.clone(), self.exited.clone());
+        let wait = async {
+            let _ = eof.wait_for(|v| *v).await;
+            let _ = exited.wait_for(|v| *v).await;
+        };
+        let _ = tokio::time::timeout(Duration::from_millis(500), wait).await;
+        let tail = self
+            .tail
+            .lock()
+            .map(|t| t.trim().to_string())
+            .unwrap_or_default();
+        if !tail.is_empty() {
+            return Some(format!(
+                "ProxyCommand said: {}",
+                super::Untrusted::line(&tail, 400).as_str()
+            ));
+        }
+        self.status.lock().ok().and_then(|s| s.clone())
     }
 }
 
-/// A fresh transport plus, for ProxyCommand, the shared tail of the command's stderr.
+/// A fresh transport plus, for ProxyCommand, what the command's stderr and exit say.
 pub(crate) struct Opened {
     pub stream: BoxStream,
-    pub stderr: Option<StderrTail>,
+    pub stderr: Option<Arc<ProxyDiag>>,
 }
 
 /// Open the first transport: direct, or through the configured proxy.
@@ -131,7 +148,7 @@ pub(crate) async fn open(
         }
         Some(Proxy::Command { command, name }) => {
             let cs = spawn_command(command, host, port, user, name.as_deref())?;
-            let stderr = Some(cs.stderr_tail.clone());
+            let stderr = Some(cs.diag.clone());
             Ok(Opened {
                 stream: Box::new(cs),
                 stderr,
@@ -359,12 +376,14 @@ pub(crate) fn expand_proxy_command(
 
 /// A child process's stdin/stdout as one duplex stream. The child is killed on drop.
 pub struct CommandStream {
-    _child: Child,
-    /// Kills the child's whole process tree when dropped (a job object on Windows).
+    /// Dropping this tells the task that owns the child to kill it.
+    _kill: oneshot::Sender<()>,
+    /// Ends the child's whole process tree when dropped: a job object on Windows, on Unix the
+    /// process group the command was started in (SIGTERM, then SIGKILL).
     _guard: crate::platform::ChildGuard,
     stdin: ChildStdin,
     stdout: ChildStdout,
-    stderr_tail: StderrTail,
+    diag: Arc<ProxyDiag>,
 }
 
 fn spawn_command(
@@ -382,62 +401,95 @@ fn spawn_command(
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
-    let mut child = {
+    let crate::platform::Proxy {
+        mut child,
+        stdin,
+        stdout,
+        stderr,
+    } = {
         // One process creation at a time with the PTY's (see `platform::spawn_lock`).
         let _spawning = crate::platform::spawn_lock();
-        command
-            .spawn()
+        crate::platform::spawn_proxy(command)
             .map_err(|e| perr(format!("cannot start ProxyCommand: {e}")))?
     };
     // Windows: a job object so that `cmd /C proxy` takes the proxy down with it. If it cannot be
     // set up the child is dropped (killed) and the connection fails rather than leak a process.
-    let guard = crate::platform::guard_child(&child)
+    let (guard, mut waiter) = crate::platform::guard_child(&child)
         .map_err(|e| perr(format!("cannot contain ProxyCommand: {e}")))?;
-    let stdin = child
-        .stdin
-        .take()
-        .ok_or_else(|| perr("ProxyCommand has no stdin"))?;
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| perr("ProxyCommand has no stdout"))?;
-    let tail = Arc::new(Mutex::new(String::new()));
-    let (eof_tx, eof_rx) = tokio::sync::watch::channel(false);
-    if let Some(mut err) = child.stderr.take() {
-        let tail = tail.clone();
-        tokio::spawn(async move {
-            let mut buf = [0u8; 1024];
-            while let Ok(n) = err.read(&mut buf).await {
-                if n == 0 {
-                    break;
-                }
-                if let Ok(mut t) = tail.lock() {
-                    t.push_str(&String::from_utf8_lossy(&buf[..n]));
-                    if t.len() > 4096 {
-                        let cut = t.len() - 4096;
-                        let cut = (cut..t.len())
-                            .find(|i| t.is_char_boundary(*i))
-                            .unwrap_or(t.len());
-                        t.drain(..cut);
+    let (eof_tx, eof_rx) = watch::channel(false);
+    let (exit_tx, exit_rx) = watch::channel(false);
+    let diag = Arc::new(ProxyDiag {
+        tail: Mutex::new(String::new()),
+        status: Mutex::new(None),
+        stderr_eof: eof_rx,
+        exited: exit_rx,
+    });
+    match stderr {
+        Some(mut err) => {
+            let d = diag.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 1024];
+                while let Ok(n) = err.read(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                    if let Ok(mut t) = d.tail.lock() {
+                        t.push_str(&String::from_utf8_lossy(&buf[..n]));
+                        if t.len() > 4096 {
+                            let cut = t.len() - 4096;
+                            let cut = (cut..t.len())
+                                .find(|i| t.is_char_boundary(*i))
+                                .unwrap_or(t.len());
+                            t.drain(..cut);
+                        }
                     }
                 }
-            }
-            // The reader has seen everything the command wrote; tell whoever wants the tail.
+                let _ = eof_tx.send(true);
+            });
+        }
+        None => {
             let _ = eof_tx.send(true);
-        });
-    } else {
-        let _ = eof_tx.send(true);
+        }
     }
-    let tail = StderrTail {
-        text: tail,
-        eof: eof_rx,
-    };
+    // The child is reaped here, so its exit status can be reported; when the stream is dropped
+    // the sender below is dropped too and the child is killed.
+    let (kill_tx, mut kill_rx) = oneshot::channel::<()>();
+    let d = diag.clone();
+    tokio::spawn(async move {
+        let record = |st: std::process::ExitStatus| {
+            if !st.success()
+                && let Ok(mut slot) = d.status.lock()
+            {
+                *slot = Some(match st.code() {
+                    Some(c) => format!("ProxyCommand exited with status {c}"),
+                    None => "ProxyCommand was terminated by a signal".to_string(),
+                });
+            }
+        };
+        tokio::select! {
+            st = waiter.wait(&mut child) => {
+                if let Ok(st) = st {
+                    record(st);
+                }
+            }
+            _ = &mut kill_rx => {
+                // The stream was dropped (usually a failed handshake): keep the status of a
+                // command that is exiting on its own; the guard ends one that is not.
+                match tokio::time::timeout(Duration::from_millis(300), waiter.wait(&mut child)).await {
+                    Ok(Ok(st)) => record(st),
+                    _ => waiter.kill(&mut child).await,
+                }
+            }
+        }
+        crate::platform::release_child(child);
+        let _ = exit_tx.send(true);
+    });
     Ok(CommandStream {
-        _child: child,
+        _kill: kill_tx,
         _guard: guard,
         stdin,
         stdout,
-        stderr_tail: tail,
+        diag,
     })
 }
 
@@ -500,14 +552,14 @@ mod tests {
         for i in 0..40 {
             let cs = spawn_command("echo proxy-said-this >&2; exit 3", "h", 22, "u", None)
                 .expect("spawn");
-            let tail = cs.stderr_tail.read(Duration::from_millis(250)).await;
-            assert_eq!(tail.trim(), "proxy-said-this", "run {i}");
+            let said = cs.diag.explain().await.unwrap_or_default();
+            assert_eq!(said, "ProxyCommand said: proxy-said-this", "run {i}");
         }
         // A command that keeps running and keeps stderr open: the wait is bounded.
         let cs = spawn_command("echo early >&2; sleep 5", "h", 22, "u", None).expect("spawn");
         let t0 = std::time::Instant::now();
-        let tail = cs.stderr_tail.read(Duration::from_millis(250)).await;
+        let said = cs.diag.explain().await.unwrap_or_default();
         assert!(t0.elapsed() < Duration::from_secs(2));
-        assert!(tail.trim() == "early" || tail.is_empty(), "{tail:?}");
+        assert!(said.is_empty() || said.contains("early"), "{said:?}");
     }
 }
