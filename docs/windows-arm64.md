@@ -465,10 +465,22 @@ ends with a hint giving the length and, if LongPathsEnabled is not 1 in the regi
 original OS error text is kept). Tested for the working directory; the program-path and `PATH` cases go through the
 same code but were not rerun with the hint.
 
+### Keyboard and mouse in the window
+
+Release build, cmd.exe tab. Input was sent with `SendInput` to the NekoTerm window only (the run stops if any other
+window takes the foreground), and only the window's client area was captured.
+
+- Typing (`echo` plus Enter), editing keys (Backspace), non-ASCII text (`é`, CJK, an emoji, sent as Unicode
+  key events) and Ctrl+C at a running `ping -t` all reached the shell and showed as expected.
+- Selection and copy: a left-button drag over an output line highlights exactly that text. The drag alone does not
+  copy (no copy-on-select by default). Ctrl+Shift+C put exactly `nekoterm-copy-check-42` on the clipboard, and
+  Ctrl+Shift+V pasted it back into the shell unchanged.
+
 ### Not run on the device
 
-Anything in the GUI beyond the window appearing, an SSH tab logging in and the scripted `--selftest` session (input, IME,
-selection); password and keyboard-interactive auth; telnet, serial, session
+Anything in the GUI beyond the window appearing, an SSH tab logging in, the scripted `--selftest` session and the
+keyboard and mouse checks above (IME, multi-line or block selection, right-click, scrollback selection);
+password and keyboard-interactive auth; telnet, serial, session
 logging, SFTP; long paths with the policy on; FAT/exFAT and network-share volumes for the DACL code; an x64 build on
 real x64 hardware.
 
