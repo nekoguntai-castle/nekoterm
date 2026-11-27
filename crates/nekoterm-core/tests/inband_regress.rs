@@ -640,3 +640,60 @@ async fn a_sender_started_by_hand_types_nothing_until_the_receiver_asks() {
         assert!(got.is_some());
     }
 }
+
+// ----- after a cancel: binary data that looks like text must not end the drain -----------------------
+
+/// The remote tool keeps sending binary frames for a while after our cancel (it has not read the
+/// abort yet). Chunks whose last bytes happen to be printable used to end the drain early: the tail
+/// was shown and every later frame went to the terminal. Now what follows the last protocol-only
+/// byte is shown only after the line has been quiet, so only the prompt appears.
+#[tokio::test(flavor = "multi_thread")]
+async fn binary_frames_after_a_cancel_never_reach_the_terminal() {
+    let (session, tx, rx, _wrx) = fake_session();
+    let mut ib = attach(session, rx, InbandOptions::default());
+    tx.send(SessionEvent::Data(Bytes::from_static(SIG)))
+        .await
+        .unwrap();
+    let s = collect(&mut ib, 5, |s| s.tx_events.iter().any(is_offer)).await;
+    let id = s.offer_id();
+    ib.control
+        .accept(id, Role::Receive(Box::new(MemSink::new())));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    ib.control.cancel(id);
+    let s = collect(&mut ib, 5, |s| s.tx_events.iter().any(is_final)).await;
+    assert!(s.tx_events.iter().any(is_final));
+    // 60 frames, 20 ms apart: random bytes (the high half is protocol-only), half of them ending
+    // in printable characters, some of them with printable runs in the middle.
+    let mut rng = nekoterm_core::inband::testkit::Rng::new(5);
+    for i in 0..60 {
+        let mut f = rng.bytes(64 + (i % 7) * 50);
+        f.push(0x80);
+        if i % 2 == 0 {
+            f.extend_from_slice(b"abc def");
+        }
+        tx.send(SessionEvent::Data(Bytes::from(f))).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // The tool exits; the shell prints its prompt.
+    tx.send(SessionEvent::Data(Bytes::from_static(
+        b"\r\nremote message\r\nuser@host:~$ ",
+    )))
+    .await
+    .unwrap();
+    let evs = drain(&mut ib, Duration::from_millis(1500)).await;
+    let shown = text_of(&evs);
+    assert!(
+        !shown.iter().any(|&b| b >= 0x80),
+        "binary reached the terminal: {} bytes shown",
+        shown.len()
+    );
+    assert!(
+        String::from_utf8_lossy(&shown).ends_with("remote message\r\nuser@host:~$ "),
+        "{:?}",
+        String::from_utf8_lossy(&shown)
+    );
+    assert!(
+        !String::from_utf8_lossy(&shown).contains("abc def"),
+        "text from inside the stream was shown"
+    );
+}

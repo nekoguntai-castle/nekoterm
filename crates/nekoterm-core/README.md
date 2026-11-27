@@ -488,7 +488,7 @@ permission bits are ignored and its modification time is clamped to the past. Te
 characters. Sizes the remote announces are hints; `Limits` caps per-file bytes,
 per-batch bytes, the file count and the number of retries, and `stall_timeout` ends a transfer that makes no progress (a
 remote that sends garbage or nothing ends in bounded time with the abort sequence sent and the terminal handed back: ZMODEM
-CAN x8 + backspaces, XMODEM CAN CAN, trzsz `fail`; protocol leftovers are swallowed for at most 3 s or until text arrives).
+CAN x8 + backspaces, XMODEM CAN CAN, trzsz `fail`; protocol leftovers are swallowed until the line has been quiet for 250 ms, at most 3 s; text after the last protocol byte is shown only then).
 A run of more than `max_retries` (10) garbage ZMODEM headers ends the transfer (`TooManyErrors`); garbage does not refresh the stall
 timer, so a remote that sends a bad header every 500 ms ends it in about 5.5 s, not after `stall_timeout`. The queue of replies
 the driver holds for the pipe is capped at 1 MiB: a remote that floods and never reads fails the transfer (`Stalled`) with
