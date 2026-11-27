@@ -20,6 +20,10 @@
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
+# The fixture's container name must carry this run's id: without it two CI runs on one docker socket
+# share a name, and one run's `stop` removes the other's container in the middle of its tests.
+# shellcheck source=scripts/ci/fixture-id.sh
+. "$ROOT/scripts/ci/fixture-id.sh"
 FIXTURE=$ROOT/crates/nekoterm-core/tests/fixture/inband-fixture.sh
 LOG=${INBAND_TEST_LOG:-$ROOT/target/inband-tests.log}
 
@@ -33,6 +37,7 @@ mkdir -p "$ROOT/target"
 
 stop() {
   bash "$FIXTURE" stop >/dev/null 2>&1 || true
+  remove_fixture_volumes
 }
 trap stop EXIT
 # A fixture left behind under the same name would be reused by `start` and might be unreachable
