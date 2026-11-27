@@ -23,6 +23,9 @@
 #      nothing runs until the user confirms with Tab, Enter.
 #   8. A tab opened from that bookmark: after the bookmark changed, Enter-to-reconnect asks
 #      ("This bookmark changed") before connecting.
+#   9. An import with an unknown key name on Settings (and the palette, Quit) keeps Ctrl+, working
+#      and Settings > Keybindings shows the problem rows; `close_tab = ctrl-shift-v` is refused
+#      (with confirm_on_close off, Ctrl+Shift+V pastes and does not close the tab).
 # The shots must be looked at by eye; the checks are the facts the script can see.
 set -u
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -238,6 +241,35 @@ key Return 1.5
 key Tab 0.4; key Return 3.0
 check "confirming the reconnect started the changed bookmark" '[ -e "$HMARK" ]'
 shot 18-reconnect-confirmed
+stop_app
+
+# --- 9. unknown keys on essential actions and a clipboard chord on a window action
+python3 - "$DATA/nekoterm.db" <<'PY'
+import json, sqlite3, sys
+c = sqlite3.connect(sys.argv[1])
+(raw,) = c.execute("SELECT value FROM settings WHERE key = 'keybindings'").fetchone()
+d = json.loads(raw)
+d.update({"settings": "ctrl-alt-nosuchkey", "command_palette": "f99", "quit": "", "close_tab": "ctrl-shift-v"})
+c.execute("UPDATE settings SET value = ? WHERE key = 'keybindings'", (json.dumps(d),))
+(raw,) = c.execute("SELECT value FROM settings WHERE key = 'confirm_on_close'").fetchone() or (None,)
+if raw is None:
+    c.execute("INSERT INTO settings(key, value, updated_at) VALUES ('confirm_on_close', 'false', 0)")
+else:
+    c.execute("UPDATE settings SET value = 'false' WHERE key = 'confirm_on_close'")
+c.commit()
+PY
+start_app
+shot 19-start-with-unusable-essentials
+key ctrl+comma 1.5
+shot 20-ctrl-comma-still-opens-settings
+check "Ctrl+, still opens Settings (the app is alive and the dialog is up)" alive
+click 159 217 1.0
+shot 21-keybindings-problem-rows
+key Escape 1.0
+key ctrl+shift+v 1.0
+shot 22-ctrl-shift-v-did-not-close-the-tab
+check "Ctrl+Shift+V did not close the tab (the chord is refused for Close tab)" alive
+check "the unusable entries are kept as stored" '[ "$(dbq "SELECT count(*) FROM settings WHERE key = '"'"'keybindings'"'"' AND value LIKE '"'"'%nosuchkey%'"'"' AND value LIKE '"'"'%f99%'"'"'")" = 1 ]'
 stop_app
 
 echo "bindings e2e: $([ $FAIL = 0 ] && echo PASSED || echo FAILED); screenshots in $OUT"

@@ -674,11 +674,51 @@ impl SettingsDialog {
         );
     }
 
-    /// The fingerprint a confirmation of this binding is bound to (`-`: bookmark unknown).
-    fn fingerprint_of(&self, a: &Action) -> String {
+    /// The fingerprint a confirmation of this binding is bound to; `None` while the bookmark's
+    /// info has not loaded (or the bookmark does not exist).
+    fn fingerprint_of(&self, a: &Action) -> Option<String> {
         a.bookmark_id()
             .and_then(|id| self.bookmarks.as_ref()?.get(id)?.as_ref())
-            .map_or("-".to_string(), |i| i.fingerprint.clone())
+            .map(|i| i.fingerprint.clone())
+    }
+
+    /// The bookmark's info had not loaded when the binding was made: read it now and write the
+    /// confirmation record when it arrives (a record with no fingerprint would never match and
+    /// the binding would ask on its first use).
+    fn record_when_known(&mut self, chord: Chord, action: Action, cx: &mut Context<Self>) {
+        let Some(id) = action.bookmark_id().map(str::to_string) else {
+            return;
+        };
+        with_store(
+            cx,
+            move |svc| {
+                let store = svc.store();
+                let b = store.get_bookmark(&id).ok()?;
+                let r = binding_trust::resolve(&b, &|i| store.get_bookmark(i).ok());
+                Some((id, Trust::of(svc.trust_key(), &r)))
+            },
+            move |this, r, cx| {
+                let Some((id, info)) = r.flatten() else {
+                    return;
+                };
+                let rec = binding_trust::record(&chord, &action, &info.fingerprint);
+                this.bookmarks
+                    .get_or_insert_with(HashMap::new)
+                    .insert(id, Some(info));
+                // Only while the binding is still the one the user made.
+                let (c2, a2) = (chord.to_string_canonical(), action.text());
+                this.queue(
+                    "binding-record",
+                    move |s| {
+                        if s.keybindings.get(&a2) == Some(&c2) {
+                            binding_trust::apply(s, std::slice::from_ref(&rec));
+                        }
+                    },
+                    cx,
+                );
+                this.flush(cx);
+            },
+        );
     }
 
     // ------------------------------------------------------------- writing
@@ -942,6 +982,7 @@ impl SettingsDialog {
             ),
             confirm_label: "Delete".into(),
             danger: true,
+            unattended: false,
             details: Vec::new(),
             then: std::rc::Rc::new(move |_w, cx| {
                 let id = id.clone();
@@ -994,14 +1035,15 @@ impl SettingsDialog {
     fn persist_keymap(&mut self, bound: Option<(&Action, &str)>, cx: &mut Context<Self>) {
         let o = self.keymap.overrides();
         let base = std::mem::replace(&mut self.kb_base, o.clone());
-        let add: Vec<String> = bound
-            .filter(|(a, _)| a.is_external())
-            .and_then(|(a, c)| {
-                let c = Chord::parse(c)?;
-                Some(binding_trust::record(&c, a, &self.fingerprint_of(a)))
-            })
-            .into_iter()
-            .collect();
+        let mut add: Vec<String> = Vec::new();
+        if let Some((a, c)) = bound.filter(|(a, _)| a.is_external())
+            && let Some(c) = Chord::parse(c)
+        {
+            match self.fingerprint_of(a) {
+                Some(fp) => add.push(binding_trust::record(&c, a, &fp)),
+                None => self.record_when_known(c, a.clone(), cx),
+            }
+        }
         self.queue(
             "keybindings",
             move |s| {

@@ -1028,6 +1028,7 @@ impl Sidebar {
                     ),
                     confirm_label: "Delete".into(),
                     danger: true,
+                    unattended: false,
                     details: Vec::new(),
                     then: Rc::new(move |_w, cx| {
                         let id = id.clone();
