@@ -1215,7 +1215,12 @@ async fn killed_connection_mid_upload_then_resume_completes_with_the_right_bytes
             bytes,
             ..
         }) => {
-            assert_eq!(resumed_from, part);
+            // The resume starts at the acknowledged end, which a killed connection can leave below the
+            // size of the temporary file (writes that reached the server but were never answered).
+            assert!(
+                resumed_from > 1_000_000 && resumed_from <= part,
+                "resumed from {resumed_from}, temporary file {part}"
+            );
             assert_eq!(bytes, 30_000_000);
         }
         o => panic!("{o:?}"),
