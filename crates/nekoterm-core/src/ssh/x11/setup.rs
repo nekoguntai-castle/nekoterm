@@ -163,7 +163,8 @@ pub(crate) fn check(setup: &Setup, fake: &[u8]) -> Verdict {
     if setup.name != COOKIE_PROTOCOL {
         return Verdict::WrongProtocol;
     }
-    // Evaluate the comparison whatever the protocol check said, so the time does not depend on it.
+    // The protocol name is not secret and a wrong one returns early, above. Only the cookie
+    // comparison needs to take the same time wherever the first differing byte is.
     if ct_eq(&setup.data, fake) {
         Verdict::Accept
     } else {
