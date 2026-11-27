@@ -979,7 +979,13 @@ mod tests {
     fn log_cost() {
         use nekoterm_core::stream::SessionKind;
         let chunk: Vec<u8> = (0..65_536u32)
-            .map(|i| if i % 80 == 79 { b'\n' } else { b'a' + (i % 26) as u8 })
+            .map(|i| {
+                if i % 80 == 79 {
+                    b'\n'
+                } else {
+                    b'a' + (i % 26) as u8
+                }
+            })
             .collect();
         let d = tempfile::tempdir().unwrap();
         for (name, cfg) in [
