@@ -14,6 +14,7 @@ use super::prompter::{Hop, Progress, Prompter, Untrusted};
 use super::shell::{self, ShellEvent, ShellOptions, ShellSession};
 use super::transport::{self, BoxStream};
 use super::util::expand_tilde;
+use super::x11::{X11Event, X11Forwarder, X11Status};
 use russh::client::{self, Handle};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -28,6 +29,7 @@ pub struct SshConnection {
     _hops: Vec<Handle<ClientHandler>>,
     loss: watch::Receiver<Option<SshError>>,
     forwards: Arc<ForwardRegistry>,
+    x11: Option<Arc<X11Forwarder>>,
     defaults: ShellOptions,
 }
 
@@ -89,6 +91,7 @@ impl SshConnection {
         let timeout = Duration::from_secs(opts.connect_timeout_secs.max(1));
         let (loss_sig, loss_rx) = LossSignal::new();
         let forwards = ForwardRegistry::new();
+        let x11 = X11Forwarder::from_options(opts)?;
 
         let hops: Vec<&Endpoint> = opts
             .jumps
@@ -167,37 +170,41 @@ impl SshConnection {
                 deadline: deadline.clone(),
                 loss: loss_sig.clone(),
                 forwards: is_last.then(|| forwards.clone()),
+                x11: if is_last { x11.clone() } else { None },
                 banner_bytes: 0,
                 banners: 0,
             };
             prompter.progress(Progress::Handshake {
                 host: ep.host.clone(),
             });
-            let mut handle = deadline
+            let handshake = deadline
                 .run(
                     "SSH handshake",
                     client::connect_stream(client_config(opts, &known), transport, handler),
                 )
                 .await
-                .map_err(wrap)?
-                .map_err(|e: HandlerError| {
-                    let e: SshError = e.into();
-                    let tail = proxy_stderr
-                        .as_ref()
-                        .and_then(|t| {
-                            t.lock()
-                                .ok()
-                                .map(|g| Untrusted::line(g.trim(), 400).as_str().to_string())
-                        })
-                        .filter(|t| !t.is_empty());
-                    wrap(match (e, tail) {
+                .map_err(wrap)?;
+            let mut handle = match handshake {
+                Ok(h) => h,
+                Err(e) => {
+                    let e: SshError = HandlerError::into(e);
+                    // The stderr reader runs as its own task: let it finish (briefly) so the
+                    // tail holds what the command wrote before it died.
+                    let tail = match &proxy_stderr {
+                        Some(t) => Some(t.read(Duration::from_millis(250)).await),
+                        None => None,
+                    }
+                    .map(|g| Untrusted::line(g.trim(), 400).as_str().to_string())
+                    .filter(|t| !t.is_empty());
+                    return Err(wrap(match (e, tail) {
                         (
                             SshError::ConnectionLost(m) | SshError::Protocol(m) | SshError::Io(m),
                             Some(t),
                         ) => SshError::Proxy(format!("{m}; ProxyCommand said: {t}")),
                         (e, _) => e,
-                    })
-                })?;
+                    }));
+                }
+            };
             let ctx = AuthCtx {
                 ep,
                 prompter: prompter.as_ref(),
@@ -209,11 +216,15 @@ impl SshConnection {
             if is_last {
                 let handle = Arc::new(handle);
                 forwards.watch(loss_rx.clone());
+                if let Some(x) = &x11 {
+                    x.watch(loss_rx.clone());
+                }
                 let conn = SshConnection {
                     handle,
                     _hops: handles,
                     loss: loss_rx,
                     forwards,
+                    x11,
                     defaults: ShellOptions {
                         pty: true,
                         term: opts.term.clone(),
@@ -268,7 +279,7 @@ impl SshConnection {
             .channel_open_session()
             .await
             .map_err(SshError::from)?;
-        shell::start(ch, opts, self.loss.clone()).await
+        shell::start(ch, opts, self.loss.clone(), self.x11.as_deref()).await
     }
 
     /// Like [`open_shell`](Self::open_shell), but the shell keeps the connection alive: it is
@@ -326,6 +337,18 @@ impl SshConnection {
         self.forwards.list()
     }
 
+    /// X11 forwarding state; `None` when `ConnectOptions::forward_x11` is off.
+    pub fn x11_status(&self) -> Option<X11Status> {
+        self.x11.as_ref().map(|x| x.status())
+    }
+
+    /// Subscribe to X11 forwarding events (requested, refused by the server, windows open,
+    /// refusals); `None` when `forward_x11` is off. Subscribe before opening the first shell to
+    /// see the request itself.
+    pub fn x11_events(&self) -> Option<tokio::sync::broadcast::Receiver<X11Event>> {
+        self.x11.as_ref().map(|x| x.subscribe())
+    }
+
     /// True once the transport is gone.
     pub fn is_closed(&self) -> bool {
         self.handle.is_closed() || self.loss.borrow().is_some()
@@ -363,6 +386,9 @@ impl SshConnection {
     /// Disconnect politely and stop all forwards.
     pub async fn disconnect(&self) {
         self.forwards.shutdown();
+        if let Some(x) = &self.x11 {
+            x.shutdown();
+        }
         let _ = self
             .handle
             .disconnect(russh::Disconnect::ByApplication, "", "en")
@@ -373,5 +399,8 @@ impl SshConnection {
 impl Drop for SshConnection {
     fn drop(&mut self) {
         self.forwards.shutdown();
+        if let Some(x) = &self.x11 {
+            x.shutdown();
+        }
     }
 }
