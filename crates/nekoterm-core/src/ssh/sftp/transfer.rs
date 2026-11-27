@@ -1792,8 +1792,7 @@ async fn open_writer(
                     open_temp_hook(&n);
                     match d.open_write(&n) {
                         Ok(f)
-                            if expect_id
-                                .is_some_and(|e| localfs::file_id(&f).is_some_and(|i| i != e))
+                            if expect_id.is_some_and(|e| localfs::file_id(&f) != Some(e))
                                 || !localfs::is_plain_own_file(&f) =>
                         {
                             // Not the file we made: left alone.
