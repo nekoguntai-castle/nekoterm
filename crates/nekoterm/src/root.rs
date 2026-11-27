@@ -344,6 +344,16 @@ fn take_prefetched_store() -> Option<StoreRx> {
     PREFETCHED_STORE.lock().ok().and_then(|mut g| g.take())
 }
 
+/// Prefetch the first shell only on Windows. The shell starts at a guessed grid and is resized
+/// once the window size is known. ConPTY repaints on a resize, so that is invisible there; on Unix
+/// whatever the shell wrote before the resize (a zsh `PROMPT_SP` line, right prompts, a MOTD)
+/// would stay in the grid at the wrong width.
+const SHELL_PREFETCH: bool = cfg!(windows);
+
+/// How long the first tab waits for a prefetch that is still starting. A fresh spawn costs about
+/// 80 ms on Windows, so waiting longer than that is never better than spawning again.
+const PREFETCH_WAIT: Duration = Duration::from_millis(250);
+
 /// Size the prefetched shell starts at; the tab resizes it once the real grid is known.
 const PREFETCH_GRID: (u16, u16) = (80, 24);
 
@@ -356,12 +366,26 @@ static PREFETCHED_SHELL: std::sync::Mutex<Option<ShellRx>> = std::sync::Mutex::n
 /// for the default shell (`prefetch_usable`); otherwise it is dropped, which kills it. Call once,
 /// early in `main`, and only when no command-line request opens the first tab.
 pub fn prefetch_shell() {
+    if !SHELL_PREFETCH {
+        return;
+    }
     let (tx, rx) = std::sync::mpsc::channel();
     let started = std::thread::Builder::new()
         .name("shell-prefetch".into())
         .spawn(move || {
-            let r = crate::session::LocalSession::spawn(PREFETCH_GRID.0, PREFETCH_GRID.1);
-            crate::stats::trace("shell-prefetched");
+            // The very spec a plain new tab gets under default settings (see `prefetch_usable`).
+            let spec = flow::local_spawn_spec(
+                None,
+                &AppSettings::default(),
+                PREFETCH_GRID.0,
+                PREFETCH_GRID.1,
+            );
+            let r = crate::session::LocalSession::spawn_spec(spec);
+            match &r {
+                Ok(_) => crate::stats::trace("shell-prefetched"),
+                // Not fatal: the first tab spawns normally. Shown with NEKOTERM_PERF=1.
+                Err(e) => crate::stats::trace(&format!("shell-prefetch-failed: {e}")),
+            }
             // If nobody wants the result any more the send fails and dropping it kills the shell.
             let _ = tx.send(r);
         });
@@ -376,7 +400,15 @@ pub fn prefetch_shell() {
 /// as long). `None` when there is none or it failed: the caller then spawns normally.
 fn take_prefetched_shell() -> Option<Connected> {
     let rx = PREFETCHED_SHELL.lock().ok().and_then(|mut g| g.take())?;
-    rx.recv_timeout(Duration::from_secs(2)).ok()?.ok()
+    match rx.recv_timeout(PREFETCH_WAIT) {
+        Ok(Ok(c)) => Some(c),
+        // A failure was already reported by the prefetch thread.
+        Ok(Err(_)) => None,
+        Err(_) => {
+            crate::stats::trace("shell-prefetch-timeout");
+            None
+        }
+    }
 }
 
 /// Drop an unused prefetched shell (kills it); for the end of the app.
@@ -387,6 +419,9 @@ pub fn discard_prefetched_shell() {
 }
 
 /// Can a shell started with the default profile serve a tab under these settings?
+/// This must mirror `flow::local_spawn_spec(None, settings, ..)`: every setting that feeds the
+/// spec there (shell, arguments, and any future one) must be checked here too; the test
+/// `plain_local_spec_equals_the_default_shell_spec` pins the other half.
 fn prefetch_usable(s: &AppSettings) -> bool {
     s.default_shell
         .as_deref()
@@ -859,6 +894,12 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // A prefetched shell is the plain default shell: no bookmark, no per-tab overrides.
+        debug_assert!(
+            prefetched.is_none()
+                || (local.is_none() && bookmark_id.is_none() && ov == TerminalOverrides::default()),
+            "a prefetched shell can only serve a plain default local tab"
+        );
         let id = self.next_id;
         let title = local
             .as_ref()
@@ -2594,6 +2635,18 @@ mod tests {
         s.default_shell = None;
         s.default_shell_args = vec!["-l".into()];
         assert!(!prefetch_usable(&s));
+    }
+
+    #[test]
+    fn plain_local_spec_equals_the_default_shell_spec() {
+        let a = nekoterm_core::SpawnSpec::default_shell(80, 24);
+        let b = flow::local_spawn_spec(None, &AppSettings::default(), 80, 24);
+        assert_eq!(a.exec, b.exec);
+        // Not equal to the profile's own arguments (e.g. PowerShell's `-NoLogo`): the tab path
+        // replaces them with `default_shell_args`, so the prefetch must use `local_spawn_spec` too.
+        assert_eq!(b.args, AppSettings::default().default_shell_args);
+        assert_eq!(a.cwd, b.cwd);
+        assert_eq!(a.env, b.env);
     }
 
     #[test]

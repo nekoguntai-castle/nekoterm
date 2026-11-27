@@ -444,7 +444,9 @@ it, and the tab spawns the configured one as before; a failed prefetch falls bac
 `smoke.ps1`, 2 x 3 launches each, release ARM64, medians: first frame 394 and 420 ms on `main`, 334 and 336 ms
 with the prefetch (about 60-85 ms); `window_ms` 347 and 361 vs 347 and 349 (the window opens before the tab).
 Checked: with `default_shell = cmd.exe` the tab runs `cmd.exe` and no PowerShell remains; the selftest with Git
-Bash seeded passes. The vsync wait and the D3D11 device creation are gpui's.
+Bash seeded passes. The prefetch is Windows-only (`SHELL_PREFETCH`): ConPTY repaints on the resize, but on Unix
+output written before the resize (a `PROMPT_SP` line, a right prompt, a MOTD) would stay at the wrong width. The first
+tab waits at most 250 ms for a prefetch still starting, then spawns itself. The vsync wait and the D3D11 device creation are gpui's.
 
 ### Long paths with `LongPathsEnabled` off
 
