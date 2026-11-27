@@ -1040,6 +1040,8 @@ impl SettingsDialog {
             confirm_label: "Delete".into(),
             danger: true,
             unattended: false,
+            quiet_period: false,
+            alt: None,
             details: Vec::new(),
             then: std::rc::Rc::new(move |_w, cx| {
                 let id = id.clone();
@@ -1553,6 +1555,46 @@ impl SettingsDialog {
                     this.queue("copy_on_select", move |s| s.copy_on_select = !cos, cx)
                 }),
             ), p, cx))
+            .child(section_title("Shell integration", p))
+            .child(self.setting_row("ui.shell_new_in_cwd", checkbox(
+                "shell-new-in-cwd",
+                "New tab and split open in the pane's working directory",
+                crate::shell_ui::new_in_cwd(&self.s),
+                true,
+                p,
+                cx.listener(move |this, _e, _w, cx| {
+                    let on = !crate::shell_ui::new_in_cwd(&this.s);
+                    this.queue(
+                        crate::shell_ui::NEW_IN_CWD_KEY,
+                        move |s| {
+                            if on {
+                                s.extra.remove(crate::shell_ui::NEW_IN_CWD_KEY);
+                            } else {
+                                s.extra.insert(
+                                    crate::shell_ui::NEW_IN_CWD_KEY.to_string(),
+                                    false.into(),
+                                );
+                            }
+                        },
+                        cx,
+                    )
+                }),
+            ), p, cx))
+            .child(form_row(
+                "Directory and prompt marks",
+                Some("off until you add a few lines to your shell; NekoTerm never changes it".into()),
+                button(
+                    "shell-setup-open",
+                    "Show shell integration setup",
+                    ButtonKind::Secondary,
+                    true,
+                    p,
+                    cx.listener(|_this, _e, _w, cx| {
+                        cx.emit(AppRequest::Open(DialogKind::ShellSetup))
+                    }),
+                ),
+                p,
+            ))
             .child(section_title("Local shell (this machine only)", p))
             .child(self.setting_row("default_shell", form_row(
                 "Shell",

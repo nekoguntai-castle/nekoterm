@@ -14,6 +14,7 @@ mod pty;
 #[cfg(feature = "serial")]
 pub mod serial;
 pub mod shell;
+pub mod shell_integration;
 mod spec;
 #[cfg(feature = "ssh")]
 pub mod ssh;

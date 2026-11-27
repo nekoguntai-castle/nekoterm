@@ -97,6 +97,67 @@ pub fn user_name() -> String {
         .unwrap_or_else(|| "user".into())
 }
 
+/// This machine's host name (what a program's OSC 7 report carries as the host of a local path).
+/// Empty when it cannot be told.
+pub fn local_hostname() -> String {
+    os::hostname().unwrap_or_default()
+}
+
+/// A directory the operating system says a local process is in. This is the only kind of
+/// directory the app starts a shell in (see the rule at the top of `shell_integration`): it is
+/// built here, from the OS, and never from text a terminal printed. A reported directory
+/// (`shell_integration::WorkingDir`) has no way to become one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OsDir(PathBuf);
+
+impl OsDir {
+    /// Only code that read the path from the operating system calls this.
+    pub fn from_os(path: PathBuf) -> OsDir {
+        OsDir(path)
+    }
+
+    pub fn as_path(&self) -> &Path {
+        &self.0
+    }
+
+    pub fn into_path(self) -> PathBuf {
+        self.0
+    }
+
+    /// The directory as text for a title (a name that is not UTF-8 is shown with replacement
+    /// characters).
+    pub fn text(&self) -> String {
+        self.0.to_string_lossy().into_owned()
+    }
+}
+
+/// What the OS says about the foreground of a local shell's terminal.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Foreground {
+    /// The terminal's foreground process group. It changes when another program is started
+    /// from the shell (and back when it ends), so it tells which program printed something.
+    pub group: u32,
+    /// The shell itself is in the foreground: it is at its prompt (or `exec`ed into something).
+    pub shell_is_foreground: bool,
+    /// The directory of the foreground program: its group's leader, else the shell.
+    pub cwd: OsDir,
+}
+
+/// The foreground of the local shell `shell_pid`'s terminal, from the OS. Only Linux can tell
+/// for now: `None` elsewhere (new tabs and splits then start in the default directory, and a
+/// reported directory is shown as it is). The caller makes sure the process is still the one
+/// it started (a pid can be reused after it ends). Reads `/proc`: cheap, and it never touches
+/// the directory it names.
+pub fn foreground(shell_pid: u32) -> Option<Foreground> {
+    os::foreground(shell_pid)
+}
+
+/// Only the foreground process group (one small read), for stamping a report with the program
+/// that was in the foreground when it arrived.
+pub fn foreground_group(shell_pid: u32) -> Option<u32> {
+    os::foreground_group(shell_pid)
+}
+
 /// `$NEKOTERM_KNOWN_HOSTS`, else `~/.ssh/known_hosts` (a relative `known_hosts` when there is no home).
 pub fn default_known_hosts() -> PathBuf {
     if let Some(p) = std::env::var_os("NEKOTERM_KNOWN_HOSTS").filter(|p| !p.is_empty()) {

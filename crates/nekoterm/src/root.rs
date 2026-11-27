@@ -9,6 +9,8 @@
 //!   [`Root::apply_settings`] replaces as a unit.
 #![allow(clippy::type_complexity, clippy::too_many_arguments)]
 
+mod external;
+
 use crate::actions::{Action, Chord, FontChange, Keymap, TabDirection};
 use crate::app::{
     self, AppRequest, ContentArea, DialogKind, EditTarget, KeymapGlobal, Services, SettingsGlobal,
@@ -69,6 +71,21 @@ impl Pane {
             Pane::Ssh(v) => v.read(cx).title(cx),
             Pane::Stream(v) => v.read(cx).title(cx),
         }
+    }
+    /// The pane's own sanitised title for the tab strip: what the shell or server set, or for a
+    /// local shell that has reported its directory and set no title, the directory's last name.
+    fn label(&self, cx: &gpui::App) -> String {
+        let t = crate::ui::display::tab_title_text(&self.title(cx), "tab");
+        if let Pane::Local(v) = self {
+            let v = v.read(cx);
+            return crate::shell_ui::tab_label(
+                &t,
+                v.title_is_default(),
+                v.shown_dir().as_ref(),
+                crate::shell_ui::home_text().as_deref(),
+            );
+        }
+        t
     }
     fn focus_handle(&self, cx: &gpui::App) -> FocusHandle {
         match self {
@@ -173,6 +190,8 @@ impl PaneEntry for PaneState {
 /// What to open when the window starts.
 pub enum Initial {
     Ssh(SshArgs),
+    /// A link, `--bookmark` or `--connect` (`root/external.rs`): links ask before they connect.
+    Open(crate::deep_link::Open),
     /// A telnet or serial tab (`nekoterm telnet ...`, `nekoterm serial ...`).
     Stream(Box<StreamPlan>),
 }
@@ -328,6 +347,10 @@ pub struct Root {
     /// Broadcast typing for this window (`ui/broadcast.rs`): which panes receive what is typed in
     /// the active one. Kept in step with `ws` by `broadcast_reconcile`.
     broadcast: Broadcast,
+    /// Requests from outside (links, `--bookmark`, `--connect`) waiting their turn.
+    external: external::ExternalQueue,
+    /// The modal id of the question about a link, while it is open.
+    link_modal: Option<u64>,
     /// Source of tab ids (strip operations only; sessions are identified by `PaneId`).
     next_id: u64,
     phase: Phase,
@@ -447,9 +470,6 @@ fn open_temporary() -> Result<Opened, String> {
         .map_err(|e| e.to_string())?;
     load_opened(store, std::path::Path::new("(memory)")).map_err(|f| f.message)
 }
-
-/// The window title. (With shell integration it will gain the active tab's working directory.)
-const WINDOW_TITLE: &str = "NekoTerm";
 
 type StoreRx = futures::channel::oneshot::Receiver<Result<Opened, OpenFailure>>;
 
@@ -618,6 +638,8 @@ impl Root {
         let mut root = Root {
             ws: Workspace::default(),
             broadcast: Broadcast::default(),
+            external: external::ExternalQueue::default(),
+            link_modal: None,
             next_id: 1,
             phase: Phase::Opening,
             initial: None,
@@ -694,6 +716,7 @@ impl Root {
         for i in initial {
             match i {
                 Initial::Stream(plan) => self.open_stream(*plan, window, cx),
+                Initial::Open(o) => self.enqueue_open(o, window, cx),
                 Initial::Ssh(args) => match SshStart::from_args(&args) {
                     Ok(start) => self.open_ssh(
                         start,
@@ -747,6 +770,8 @@ impl Root {
             }
         }
         self.open_requests(initial, window, cx);
+        // Links, bookmarks and `--connect` targets: queued (the store may not be open yet).
+        self.queue_handoff_opens(req.open, window, cx);
         self.sync_focus(window, cx);
         cx.notify();
     }
@@ -875,6 +900,8 @@ impl Root {
             }
         }
         self.open_initial(window, cx);
+        // Requests that arrived while the store was opening (a hand-over, a link on the command line).
+        self.pump_external(window, cx);
     }
 
     /// Create the start-up tab(s): one per command-line request, or one local shell. Runs once,
@@ -883,10 +910,13 @@ impl Root {
         let Some(initial) = self.initial.take() else {
             return;
         };
+        // A start with a link, `--bookmark`, `--connect`, `ssh` ... opens what was asked for
+        // instead of the default local shell (the shell was not prefetched either, see `main`).
+        let asked = !initial.is_empty();
         self.open_requests(initial, window, cx);
         // Always taken, so a prefetched shell the settings do not allow is killed right away.
         let prefetched = take_prefetched_shell();
-        if self.ws.is_empty() {
+        if self.ws.is_empty() && !asked {
             let usable = prefetch_usable(&self.settings);
             self.new_local_with(
                 None,
@@ -894,6 +924,7 @@ impl Root {
                 TerminalOverrides::default(),
                 None,
                 hand_over(prefetched, usable),
+                None,
                 window,
                 cx,
             );
@@ -1199,15 +1230,32 @@ impl Root {
     }
 
     fn new_local_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let start_dir = self.start_dir_for_new_shell(cx);
         self.new_local_with(
             None,
             None,
             TerminalOverrides::default(),
             None,
             None,
+            start_dir,
             window,
             cx,
         );
+    }
+
+    /// Where a new local shell opened from the active pane starts, when the setting is on: the
+    /// directory the operating system gives for what runs in that pane (`TerminalView::start_dir`).
+    /// Nothing a program printed is consulted, and nothing is looked up on disk here (the spawn
+    /// falls back to the default directory when it is not one). `None`: the default directory.
+    fn start_dir_for_new_shell(&self, cx: &gpui::App) -> Option<std::path::PathBuf> {
+        if !crate::shell_ui::new_in_cwd(&self.settings) {
+            return None;
+        }
+        let (_, ps) = self.ws.active_pane()?;
+        let Pane::Local(v) = &ps.view else {
+            return None;
+        };
+        v.read(cx).start_dir().map(|d| d.into_path())
     }
 
     fn new_local_with(
@@ -1217,6 +1265,7 @@ impl Root {
         ov: TerminalOverrides,
         log_overrides: Option<nekoterm_store::model::LogOverrides>,
         prefetched: Option<Connected>,
+        start_dir: Option<std::path::PathBuf>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1226,6 +1275,7 @@ impl Root {
             ov,
             log_overrides,
             prefetched,
+            start_dir,
             Placement::NewTab,
             window,
             cx,
@@ -1240,6 +1290,7 @@ impl Root {
         ov: TerminalOverrides,
         log_overrides: Option<nekoterm_store::model::LogOverrides>,
         prefetched: Option<Connected>,
+        start_dir: Option<std::path::PathBuf>,
         at: Placement,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -1272,9 +1323,21 @@ impl Root {
         let (cols, rows) = estimate_grid_for(window, &settings.font, settings.font_size, size);
         let app_settings = self.settings.clone();
         let ls = local.as_ref().map(|(l, _)| l.clone());
+        let has_own_dir = ls
+            .as_ref()
+            .and_then(|l| l.start_directory.as_deref())
+            .is_some_and(|d| !d.trim().is_empty());
         let post = ls.as_ref().and_then(flow::local_post_input);
         let launch = LocalLaunch {
-            spec: Arc::new(move |c, r| flow::local_spawn_spec(ls.as_ref(), &app_settings, c, r)),
+            spec: Arc::new(move |c, r| {
+                let mut spec = flow::local_spawn_spec(ls.as_ref(), &app_settings, c, r);
+                // A bookmark's own start directory wins over the directory of the pane we came from
+                // (the plain spec already holds the home directory, so look at the bookmark itself).
+                if !has_own_dir && let Some(d) = &start_dir {
+                    spec.cwd = Some(d.clone());
+                }
+                spec
+            }),
             post_input: post,
         };
         let t = title.clone();
@@ -1818,8 +1881,11 @@ impl Root {
         let Some(raw) = self.ws.pane(pane).map(|p| p.view.title(cx)) else {
             return;
         };
-        self.ws
-            .set_title(pane, crate::ui::display::tab_title_text(&raw, "tab"));
+        let label = self.ws.pane(pane).map_or_else(
+            || crate::ui::display::tab_title_text(&raw, "tab"),
+            |p| p.view.label(cx),
+        );
+        self.ws.set_title(pane, label);
         self.finish_title_refresh(window, cx);
     }
 
@@ -1997,16 +2063,25 @@ impl Root {
     /// active pane.
     fn refresh_titles(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         for (_, p) in self.ws.panes_mut() {
-            p.title = crate::ui::display::tab_title_text(&p.view.title(cx), "tab");
+            p.title = p.view.label(cx);
         }
         self.ws.refresh_titles();
         self.finish_title_refresh(window, cx);
     }
 
     fn finish_title_refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // The window is named after the application. A title set by the shell or the server
-        // (OSC 0/2) labels its tab only: it is untrusted text and often noise.
-        window.set_window_title(WINDOW_TITLE);
+        // The window is named after the application and the active pane's working directory. A
+        // title set by the shell or the server (OSC 0/2) labels its tab only: it is untrusted text
+        // and often noise.
+        let dir = self
+            .ws
+            .active_pane()
+            .and_then(|(_, p)| p.view.terminal(cx))
+            .and_then(|t| t.read(cx).shown_dir());
+        window.set_window_title(&crate::shell_ui::window_title(
+            dir.as_ref(),
+            crate::shell_ui::home_text().as_deref(),
+        ));
         self.sync_focus(window, cx);
         cx.notify();
     }
@@ -2076,6 +2151,8 @@ impl Root {
                 // the tab has when the answer comes (one that was split off meanwhile included,
                 // one that closed meanwhile is simply gone). One dialog covers every pane.
                 unattended: false,
+                quiet_period: false,
+                alt: None,
                 details: details
                     .into_iter()
                     .take(8)
@@ -2121,6 +2198,8 @@ impl Root {
                 confirm_label: "Close pane".into(),
                 danger: true,
                 unattended: false,
+                quiet_period: false,
+                alt: None,
                 details: Vec::new(),
                 then: std::rc::Rc::new(move |window, cx| {
                     this.update(cx, |r, cx| r.close_pane(id, window, cx))
@@ -2147,6 +2226,8 @@ impl Root {
                 confirm_label: "Quit".into(),
                 danger: true,
                 unattended: false,
+                quiet_period: false,
+                alt: None,
                 details: Vec::new(),
                 then: std::rc::Rc::new(|_window, cx| cx.quit()),
             };
@@ -2639,6 +2720,7 @@ impl Root {
         };
         let was_top = pos + 1 == self.modals.len();
         let entry = self.modals.remove(pos);
+        self.link_modal_closed(id, window, cx);
         if self.x11_modal == Some(id) {
             self.x11_modal = None;
         }
@@ -3019,6 +3101,8 @@ impl Root {
                 confirm_label: "Run and allow".into(),
                 danger: true,
                 unattended: true,
+                quiet_period: false,
+                alt: None,
                 details: Vec::new(),
                 then: std::rc::Rc::new(move |window, cx| {
                     let (rec, action) = (rec.clone(), action.clone());
@@ -3104,6 +3188,8 @@ impl Root {
                     confirm_label: "Run and allow".into(),
                     danger: true,
                     unattended: true,
+                    quiet_period: false,
+                    alt: None,
                     details: trust.lines.clone(),
                     then: std::rc::Rc::new(move |window, cx| {
                         let (rec, id, fp) = (rec.clone(), id.clone(), fp.clone());
@@ -3178,6 +3264,10 @@ impl Root {
             Action::ToggleZoom => self.toggle_zoom(window, cx),
             Action::ToggleBroadcast { scope } => self.toggle_broadcast(scope, window, cx),
             Action::StopBroadcast => self.stop_broadcast(window, cx),
+            Action::PreviousPrompt => self.jump_prompt(true, cx),
+            Action::NextPrompt => self.jump_prompt(false, cx),
+            Action::CopyLastOutput => self.copy_last_output(cx),
+            Action::ShowShellIntegration => self.open_dialog(DialogKind::ShellSetup, window, cx),
             Action::QuickConnect => self.open_quick_connect(None, window, cx),
             Action::ToggleSidebar => self.set_sidebar_visible(!self.sidebar_visible, window, cx),
             Action::FocusSidebar => {
@@ -3245,6 +3335,8 @@ impl Root {
                             confirm_label: "Reconnect".into(),
                             danger: true,
                             unattended: false,
+                            quiet_period: false,
+                            alt: None,
                             details: Vec::new(),
                             then: std::rc::Rc::new(move |window, cx| {
                                 this.update(cx, |r, cx| r.connect_pane_again(id, window, cx))
@@ -3312,18 +3404,53 @@ impl Root {
         match bookmark.filter(|_| same_bookmark) {
             Some(b) => self.connect_bookmark(b, Dest::Split { target, axis }, window, cx),
             None => {
+                let start_dir = self.start_dir_for_new_shell(cx);
                 self.new_local_at(
                     None,
                     None,
                     TerminalOverrides::default(),
                     None,
                     None,
+                    start_dir,
                     Placement::Split { target, axis },
                     window,
                     cx,
                 );
             }
         }
+    }
+
+    /// Scroll the active pane to the previous or next prompt.
+    fn jump_prompt(&mut self, back: bool, cx: &mut Context<Self>) {
+        let Some(v) = self.active_view(cx) else {
+            return;
+        };
+        if !v.update(cx, |v, cx| v.jump_prompt(back, cx)) {
+            self.toast(
+                ToastLevel::Info,
+                "No prompt mark that way. Marks come from shell integration (palette: Show shell integration setup).".into(),
+                cx,
+            );
+        }
+    }
+
+    /// Copy the output of the active pane's last finished command.
+    fn copy_last_output(&mut self, cx: &mut Context<Self>) {
+        let Some(v) = self.active_view(cx) else {
+            return;
+        };
+        let (text, level) = match v.update(cx, |v, cx| v.copy_last_output(cx)) {
+            Some(false) => ("Copied the output of the last command.", ToastLevel::Info),
+            Some(true) => (
+                "Copied the output of the last command, cut at 1 MiB.",
+                ToastLevel::Info,
+            ),
+            None => (
+                "No finished command output to copy. It needs shell integration (palette: Show shell integration setup).",
+                ToastLevel::Info,
+            ),
+        };
+        self.toast(level, text.into(), cx);
     }
 
     /// Move the keyboard to another pane of the active tab (ends the zoom first, so the move is
@@ -3571,6 +3698,8 @@ impl Root {
             confirm_label: "Paste".into(),
             danger: true,
             unattended: false,
+            quiet_period: false,
+            alt: None,
             details: Vec::new(),
             then: std::rc::Rc::new(move |_window, cx| {
                 let (text, planned) = (text.clone(), go.clone());
@@ -4058,6 +4187,8 @@ impl Root {
                     confirm_label: if splitting { "Split" } else { "Reconnect" }.into(),
                     danger: true,
                     unattended: true,
+                    quiet_period: false,
+                    alt: None,
                     details: trust.lines.clone(),
                     then: std::rc::Rc::new(move |window, cx| {
                         let (id, fp, again) = (id.clone(), fp.clone(), again.clone());
@@ -4214,6 +4345,7 @@ impl Root {
                         Some(bookmark.id.clone()),
                         bookmark.terminal.clone(),
                         bookmark.log.clone(),
+                        None,
                         None,
                         dest.placement(),
                         window,

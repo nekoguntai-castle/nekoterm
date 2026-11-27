@@ -69,6 +69,10 @@ pub fn open(root: &mut Root, kind: DialogKind, window: &mut Window, cx: &mut Con
             let d = cx.new(|cx| PromptDialog::new(spec, window, cx));
             root.push_modal(d, window, cx);
         }
+        DialogKind::ShellSetup => {
+            let d = cx.new(crate::shell_ui::ShellSetupDialog::new);
+            root.push_modal(d, window, cx);
+        }
         DialogKind::Custom { view, focus } => root.push_custom_modal(view, focus),
     }
 }
