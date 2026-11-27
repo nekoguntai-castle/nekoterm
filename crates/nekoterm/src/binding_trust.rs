@@ -311,7 +311,11 @@ impl Resolved {
                 true,
             ));
         }
-        out
+        // Dangerous items first, wherever they come from (a jump host's proxy command is as
+        // dangerous as the target's own); the order within each group is kept.
+        let (mut danger, rest): (Vec<_>, Vec<_>) = out.into_iter().partition(|l| l.danger);
+        danger.extend(rest);
+        danger
     }
 }
 
@@ -341,16 +345,14 @@ impl DetailLine {
 /// never silently).
 pub fn quote(s: &str, cap: usize) -> String {
     let mut out = String::from("\"");
-    let mut shown = 0usize;
     let mut chars = s.chars();
-    for c in chars.by_ref() {
+    for (shown, c) in chars.by_ref().enumerate() {
         if shown >= cap {
             let rest = 1 + chars.count();
             out.push('"');
             out.push_str(&format!(" \u{2026} {rest} more characters"));
             return out;
         }
-        shown += 1;
         match c {
             '\n' | '\r' | '\u{85}' | '\u{2028}' | '\u{2029}' => out.push('\u{23CE}'),
             '\t' => out.push('\u{21E5}'),
@@ -412,12 +414,7 @@ fn entry_lines(b: &Bookmark, p: &str, out: &mut Vec<DetailLine>) {
                 match j {
                     JumpHost::Inline(h) => out.push(DetailLine::new(
                         l("Jump host"),
-                        format!(
-                            "{}@{}:{}",
-                            quote(&h.username, 60),
-                            quote(&h.host, 120),
-                            h.port
-                        ),
+                        quote(&format!("{}@{}:{}", h.username, h.host, h.port), 200),
                         false,
                     )),
                     JumpHost::Bookmark { bookmark_id } => out.push(DetailLine::new(
@@ -434,12 +431,7 @@ fn entry_lines(b: &Bookmark, p: &str, out: &mut Vec<DetailLine>) {
             }
             out.push(DetailLine::new(
                 l("Connects to"),
-                format!(
-                    "{}@{}:{}",
-                    quote(&s.username, 60),
-                    quote(&s.host, 120),
-                    s.port
-                ),
+                quote(&format!("{}@{}:{}", s.username, s.host, s.port), 200),
                 false,
             ));
             if s.use_agent {
