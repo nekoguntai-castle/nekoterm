@@ -55,7 +55,7 @@ App (one store, services, settings, themes)
 | Arrange | One-shot commands on the current tab: even columns, even rows, grid, main-plus-stack (one large pane and the rest stacked, like tmux's main-vertical), cascade (moves all panes to the floating layer, offset diagonally), tile (all floating panes back into a grid). |
 | Snap | Dragging a floating pane to an edge or corner of the tab area shows snap targets: halves, quarters, thirds. Keyboard: Ctrl+Alt+arrows snap the focused pane. These are in-window regions; see the next point for screen regions. |
 | Focus and resize | Move focus by direction or in order; resize by keyboard step or dragging a divider. Unfocused panes can be dimmed (setting, with a floor so they stay readable, as Ghostty does). |
-| Broadcast | Send input to all panes in the tab or a picked set (the tracker's "Batch input"). Always visible: a coloured border plus a toolbar indicator, click to stop. |
+| Broadcast | Send input to all panes in the tab or a picked set (the tracker's "Batch input"). Always visible: a coloured border plus a toolbar indicator, click to stop. First version built: the shown tab or all tabs, a bar with Stop instead of a toolbar item, no picked set (README, "Broadcast typing"). |
 
 ### Screen regions and OS windows
 

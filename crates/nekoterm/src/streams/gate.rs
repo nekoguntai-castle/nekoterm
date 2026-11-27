@@ -59,6 +59,19 @@ pub enum Decision {
     Hidden { first: bool },
 }
 
+/// The rule: `prompt` is "the unfinished output line asks for a password".
+pub fn hidden_by(prompt: bool, f: &Facts) -> bool {
+    use nekoterm_core::stream::SessionKind as K;
+    match f.kind {
+        // The terminal's word that input is hidden counts, and so does the prompt text: a
+        // raw-mode program (tmux, `script`, ssh to another host) leaves the local pty "not
+        // hidden" while the program inside asks for a password.
+        Some(K::Pty) => f.pty_hidden.unwrap_or(false) || prompt,
+        Some(K::Telnet) => prompt || (f.remote_echo && f.login_active),
+        _ => prompt,
+    }
+}
+
 fn secret_words(line: &[u8]) -> bool {
     let l = line.to_ascii_lowercase();
     ["password", "passphrase", "passcode", "passwd"]
@@ -94,18 +107,15 @@ impl InputGate {
         secret_words(&lock(&self.tail))
     }
 
+    /// Is what is typed now hidden (a password)? No side effects: the rule [`InputGate::decide`]
+    /// uses, also asked by broadcast typing before it passes a keystroke on.
+    pub fn is_hidden(&self, f: &Facts) -> bool {
+        hidden_by(self.awaiting_secret(), f)
+    }
+
     /// Should this typed chunk be recorded?
     pub fn decide(&self, data: &[u8], f: &Facts) -> Decision {
-        use nekoterm_core::stream::SessionKind as K;
-        let prompt = self.awaiting_secret();
-        let hidden = match f.kind {
-            // The terminal's word that input is hidden counts, and so does the prompt text: a
-            // raw-mode program (tmux, `script`, ssh to another host) leaves the local pty "not
-            // hidden" while the program inside asks for a password.
-            Some(K::Pty) => f.pty_hidden.unwrap_or(false) || prompt,
-            Some(K::Telnet) => prompt || (f.remote_echo && f.login_active),
-            _ => prompt,
-        };
+        let hidden = hidden_by(self.awaiting_secret(), f);
         // The line ends: the next prompt is a new one.
         let ends = data
             .iter()
@@ -250,5 +260,25 @@ mod tests {
         assert!(g.awaiting_secret());
         g.reset();
         assert!(!g.awaiting_secret());
+    }
+
+    #[test]
+    fn is_hidden_gives_the_decision_without_changing_anything() {
+        let g = InputGate::default();
+        let mut f = facts(K::Pty);
+        assert!(!g.is_hidden(&f));
+        f.pty_hidden = Some(true);
+        assert!(g.is_hidden(&f));
+        // Asking does not end the line or start a stretch: the next decide is still the first.
+        assert!(g.is_hidden(&f));
+        assert_eq!(g.decide(b"pw", &f), Decision::Hidden { first: true });
+        // A password prompt in the output counts, with the terminal not saying hidden.
+        let g = InputGate::default();
+        let f = facts(K::Pty);
+        g.output(b"[sudo] password for me: ");
+        assert!(g.is_hidden(&f));
+        assert!(g.is_hidden(&f), "asking twice does not clear the prompt");
+        g.decide(b"\r", &f);
+        assert!(!g.is_hidden(&f));
     }
 }
