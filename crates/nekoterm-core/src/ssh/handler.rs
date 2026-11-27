@@ -128,6 +128,9 @@ pub(crate) struct ClientHandler {
     pub forwards: Option<Arc<ForwardRegistry>>,
     pub banner_bytes: usize,
     pub banners: usize,
+    /// The fingerprint of the host key this hop's server presented (set before the key is
+    /// judged; the connection only goes on when the key was accepted).
+    pub seen_key: Arc<Mutex<Option<String>>>,
 }
 
 impl ClientHandler {
@@ -141,6 +144,10 @@ impl ClientHandler {
     async fn verify(&self, key: &russh::keys::ssh_key::PublicKey) -> Result<bool, SshError> {
         let (host, port) = (self.hop.host.clone(), self.hop.port);
         let fingerprint = key.fingerprint(HashAlg::Sha256).to_string();
+        *self
+            .seen_key
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(fingerprint.clone());
         let key_type = key.algorithm().as_str().to_string();
         let checked =
             known_hosts::check_full(&self.known_hosts, &self.key_host, self.key_port, key)

@@ -297,5 +297,5 @@ Partial / missing:
 - the SSH agent forwarding, X11, compression and explicit cipher lists of a bookmark are stored but not applied by the SSH core yet (the tab says so)
 - double, dotted and dashed underlines are drawn as a single underline
 - no font size change, no preferences, no theme file loading yet (the `Theme` struct is the single place to add it)
-- SSH: no SFTP, X11 or agent forwarding, zmodem, bookmarks or saved passwords yet; no GUI for port forwards (the core API has them); no telnet or serial sessions (the `Session` / `EventSource` traits in `crates/nekoterm/src/session.rs` are the seam)
+- SSH: SFTP engine and transfer queue in the core (no UI yet); no X11 or agent forwarding, zmodem, bookmarks or saved passwords yet; no GUI for port forwards (the core API has them); no telnet or serial sessions (the `Session` / `EventSource` traits in `crates/nekoterm/src/session.rs` are the seam)
 - macOS and Windows are untested; Windows has a ConPTY backend, shell discovery, an embedded manifest and Windows paths that compile but never ran (`docs/windows-arm64.md`)

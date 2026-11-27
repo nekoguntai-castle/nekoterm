@@ -1,0 +1,1450 @@
+#![cfg(all(feature = "ssh", unix))]
+//! Randomised queue test: long random sequences of pause, resume, cancel, requeue, "transfer
+//! again", connection loss, skipped files and conflict answers on trees, local to local and
+//! against the scripted server (upload and download), several transfers at once. After every
+//! sequence the invariants of the engine are checked from the outside:
+//!
+//! * the checker knows the conflict policy and the answers given: under Skip (and an Ask that was
+//!   answered Skip) the user's file is byte for byte unchanged; under Rename the user's file is
+//!   unchanged *and* a complete copy exists beside it, once per fresh start; only Overwrite
+//!   (policy or answer) may replace a user's file, and then only by the complete copy;
+//! * the user acts during pauses (delete a file, replace it with a file of the same or another
+//!   size, create `x (1)`, create a name that looks like a temporary): what the user did last is
+//!   what must survive, unless a decision made *after* it allows replacing;
+//! * a server that refuses hidden names (every file then fails, nothing is touched) and one without
+//!   `posix-rename` (killed between the steps of a replace) are part of the scenarios;
+//! * `CleanedUp` is checked directly: when the event is seen no temporary of ours exists, and
+//!   nothing in the destination changes afterwards (snapshot, wait, compare);
+//! * no file of the user's is deleted or truncated (it is as it was, or, where the policy
+//!   replaces it, the complete new file);
+//! * every file reported `Completed` is there with the right content, and nothing else is
+//!   partial (a file at a final name is a complete copy);
+//! * no temporary file of ours is left once a cancel's clean-up has ended (and none after a
+//!   completion);
+//! * exactly one terminal event per transfer, and the states of every transfer follow the
+//!   state machine;
+//! * all slots are released (a fresh transfer runs at once) and nothing is left unfinished.
+//!
+//! `NEKOTERM_RANDOM_SEEDS` (default 16) seeds are run, starting at `NEKOTERM_RANDOM_BASE`
+//! (default 1); a failure names its seed, which replays the same operation sequence (the
+//! interleaving with the engine is the scheduler's).
+
+mod common;
+use common::scripted_sftp::*;
+use nekoterm_core::ssh::sftp::*;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+struct Rng(u64);
+impl Rng {
+    fn new(seed: u64) -> Rng {
+        Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xD1B5_4A32_D192_ED03 | 1)
+    }
+    fn next(&mut self, n: u64) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0 % n.max(1)
+    }
+    fn chance(&mut self, percent: u64) -> bool {
+        self.next(100) < percent
+    }
+}
+
+fn pat(n: usize, seed: u8) -> Vec<u8> {
+    (0..n)
+        .map(|i| {
+            (i as u8)
+                .wrapping_mul(31)
+                .wrapping_add(seed)
+                .wrapping_add((i >> 8) as u8)
+        })
+        .collect()
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Kind {
+    LocalToLocal,
+    Upload,
+    Download,
+}
+
+/// What a chain of transfers (enqueue, requeue, ...) moves. Fixed once the chain is built.
+#[derive(Clone)]
+struct Static {
+    idx: usize,
+    name: &'static str,
+    files: Vec<(String, Vec<u8>)>,
+    /// Where the destination is: a local directory or a remote path.
+    dst_local: Option<PathBuf>,
+    dst_remote: Option<String>,
+}
+
+impl Static {
+    fn prefix(&self) -> String {
+        match (&self.dst_local, &self.dst_remote) {
+            (Some(d), _) => format!("{}/", d.display()),
+            (_, Some(r)) => format!("{r}/"),
+            _ => String::new(),
+        }
+    }
+    fn rel_of(&self, destination: &str) -> Option<String> {
+        destination.strip_prefix(&self.prefix()).map(str::to_string)
+    }
+    fn want(&self, rel: &str) -> Option<&Vec<u8>> {
+        self.files.iter().find(|(r, _)| r == rel).map(|(_, d)| d)
+    }
+}
+
+struct Chain {
+    st: Static,
+    src: Location,
+    dst: Location,
+    opts: TransferOptions,
+    ids: Vec<TransferId>,
+    skipped: HashSet<String>,
+    /// How many times the chain started from nothing (a fresh ledger): each may copy a file once more.
+    fresh: usize,
+}
+
+struct World {
+    mem: Mem,
+    handles: Mutex<Vec<ServerHandle>>,
+    connects: AtomicUsize,
+    latency: Duration,
+    /// The server refuses to create names ending in `.nekopart` (permission denied).
+    deny_hidden: bool,
+    posix_rename: bool,
+    renames: Arc<AtomicUsize>,
+}
+
+struct Provider(Arc<World>);
+impl ClientProvider for Provider {
+    fn client(&self) -> futures_util::future::BoxFuture<'_, Result<SftpClient, SftpError>> {
+        Box::pin(async move {
+            self.0.connects.fetch_add(1, Ordering::SeqCst);
+            let (deny, posix, n) = (
+                self.0.deny_hidden,
+                self.0.posix_rename,
+                self.0.renames.clone(),
+            );
+            let cell: Arc<Mutex<Option<ServerHandle>>> = Arc::new(Mutex::new(None));
+            let cell2 = cell.clone();
+            let hook = move |r: &Req| {
+                if deny
+                    && r.ty == OPEN
+                    && r.path.as_deref().is_some_and(|p| p.ends_with(".nekopart"))
+                {
+                    return Hook::Reply(vec![status(r.id, FX_PERMISSION_DENIED)]);
+                }
+                // The publishing rename (also the steps of a replace without posix-rename) is where the
+                // connection is lost, in both ways that matter: before the server did it (a replace is then
+                // half done), and after (it did it, and the answer never arrived).
+                let publishing = (r.ty == RENAME
+                    || (r.ty == EXTENDED && r.ext.as_deref() == Some("posix-rename@openssh.com")))
+                    && r.path2
+                        .as_deref()
+                        .is_some_and(|p| !p.ends_with(".nekopart"));
+                if publishing {
+                    match n.fetch_add(1, Ordering::SeqCst) % 4 {
+                        0 => return Hook::Kill,
+                        1 => {
+                            let h = cell2.lock().unwrap().clone();
+                            if let Some(h) = h {
+                                tokio::spawn(async move {
+                                    tokio::time::sleep(Duration::from_millis(1)).await;
+                                    h.kill();
+                                });
+                            }
+                            return Hook::Park("lost answer".into());
+                        }
+                        _ => {}
+                    }
+                }
+                Hook::Pass
+            };
+            let (c, h) = serve(
+                &self.0.mem,
+                ServerCfg {
+                    posix_rename: posix,
+                    latency: self.0.latency,
+                    readdir_batch: 3,
+                    ..ServerCfg::default()
+                },
+                hook,
+            )
+            .await;
+            *cell.lock().unwrap() = Some(h.clone());
+            self.0.handles.lock().unwrap().push(h);
+            Ok(c)
+        })
+    }
+}
+
+fn files_local(root: &Path) -> Vec<(String, PathBuf)> {
+    let mut out = Vec::new();
+    let mut todo = vec![(root.to_path_buf(), String::new())];
+    while let Some((d, rel)) = todo.pop() {
+        let Ok(rd) = std::fs::read_dir(&d) else {
+            continue;
+        };
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let r = if rel.is_empty() {
+                name.clone()
+            } else {
+                format!("{rel}/{name}")
+            };
+            if e.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                todo.push((e.path(), r));
+            } else {
+                out.push((r, e.path()));
+            }
+        }
+    }
+    out
+}
+
+/// Every regular file at a chain's destination: relative path -> content.
+fn snapshot(world: &World, c: &Static) -> BTreeMap<String, Vec<u8>> {
+    let mut out = BTreeMap::new();
+    if let Some(d) = &c.dst_local {
+        for (rel, p) in files_local(d) {
+            out.insert(rel, std::fs::read(p).unwrap_or_default());
+        }
+    }
+    if let Some(r) = &c.dst_remote {
+        for path in world.mem.all() {
+            if let Some(rel) = path.strip_prefix(&format!("{r}/"))
+                && world.mem.kind(&path) == Some(Node::File)
+            {
+                out.insert(rel.to_string(), world.mem.read(&path).unwrap_or_default());
+            }
+        }
+    }
+    out
+}
+
+/// `a/b (2).bin` -> `a/b.bin` (what "keep both" makes of a name).
+fn base_of_renamed(rel: &str) -> Option<String> {
+    let (dir, name) = rel.rsplit_once('/').map_or(("", rel), |(d, n)| (d, n));
+    let (stem, ext) = match name.rfind('.') {
+        Some(i) if i > 0 => (&name[..i], &name[i..]),
+        _ => (name, ""),
+    };
+    let open = stem.rfind(" (")?;
+    let digits = stem[open + 2..].strip_suffix(')')?;
+    if digits.is_empty() || !digits.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let n = format!("{}{ext}", &stem[..open]);
+    Some(if dir.is_empty() {
+        n
+    } else {
+        format!("{dir}/{n}")
+    })
+}
+
+/// What the user did to a name, last write wins.
+#[derive(Clone, Debug)]
+struct UserEv {
+    seq: u64,
+    chain: usize,
+    name: String,
+    /// `None`: deleted.
+    content: Option<Vec<u8>>,
+}
+
+#[derive(Clone, Debug)]
+struct Ans {
+    seq: u64,
+    chain: usize,
+    name: String,
+    action: ConflictAction,
+    all: bool,
+}
+
+#[derive(Default)]
+struct Shared {
+    seq: AtomicU64,
+    user: Mutex<Vec<UserEv>>,
+    answers: Mutex<Vec<Ans>>,
+    violations: Mutex<Vec<String>>,
+    /// Transfers that went `Running`, per chain.
+    started: Mutex<HashMap<usize, u64>>,
+}
+
+impl Shared {
+    fn next_seq(&self) -> u64 {
+        self.seq.fetch_add(1, Ordering::SeqCst) + 1
+    }
+}
+
+fn chain_of(statics: &[Static], destination: &str) -> Option<usize> {
+    statics.iter().position(|c| {
+        let p = c.prefix();
+        destination == p.trim_end_matches('/') || destination.starts_with(&p)
+    })
+}
+
+async fn run_seed(seed: u64) -> Result<(), String> {
+    let log = Arc::new(Mutex::new(Vec::<String>::new()));
+    let r = run_seed_inner(seed, log.clone()).await;
+    r.map_err(|e| format!("{e}\n--- events ---\n{}", log.lock().unwrap().join("\n")))
+}
+
+fn temp_like(rel: &str, n: u64) -> String {
+    let (dir, name) = rel.rsplit_once('/').map_or(("", rel), |(d, n)| (d, n));
+    let hex = format!(
+        "{:016x}",
+        0x0123_4567_89ab_cdefu64 ^ (n.wrapping_mul(0x9E37_79B9_7F4A_7C15))
+    );
+    let t = format!(".{name}.{hex}.nekopart");
+    if dir.is_empty() {
+        t
+    } else {
+        format!("{dir}/{t}")
+    }
+}
+
+async fn run_seed_inner(seed: u64, log_out: Arc<Mutex<Vec<String>>>) -> Result<(), String> {
+    let mut rng = Rng::new(seed);
+    let kind = [Kind::LocalToLocal, Kind::Upload, Kind::Download][rng.next(3) as usize];
+    // Scenario: the conflict policy, and whether the user has files at the destination.
+    let scenario = rng.next(5);
+    let (policy, user_files) = match scenario {
+        0 => (
+            [
+                ConflictPolicy::Overwrite,
+                ConflictPolicy::Skip,
+                ConflictPolicy::Rename,
+                ConflictPolicy::Ask,
+            ][rng.next(4) as usize],
+            true,
+        ),
+        1 => (
+            [
+                ConflictPolicy::Skip,
+                ConflictPolicy::Rename,
+                ConflictPolicy::Ask,
+            ][rng.next(3) as usize],
+            true,
+        ),
+        2 => (
+            [ConflictPolicy::Overwrite, ConflictPolicy::Rename][rng.next(2) as usize],
+            rng.chance(60),
+        ),
+        3 => (ConflictPolicy::Ask, true),
+        _ => (
+            [
+                ConflictPolicy::Overwrite,
+                ConflictPolicy::Rename,
+                ConflictPolicy::Ask,
+            ][rng.next(3) as usize],
+            true,
+        ),
+    };
+    // Server variants (a remote destination only).
+    let deny_hidden = kind == Kind::Upload && rng.chance(15);
+    let posix_rename = !(kind == Kind::Upload && rng.chance(40));
+    // With hidden names refused no temporary file can be made: every file fails (AtomicUnavailable). On a server
+    // without `posix-rename` a file that exists cannot be replaced: that file fails (ReplaceUnavailable), the
+    // user's file untouched, and the others go on.
+    let expect_fail = deny_hidden
+        || (!posix_rename && matches!(policy, ConflictPolicy::Overwrite | ConflictPolicy::Ask));
+    let latency = Duration::from_millis(rng.next(3));
+    let world = Arc::new(World {
+        mem: Mem::new(),
+        handles: Mutex::new(Vec::new()),
+        connects: AtomicUsize::new(0),
+        latency,
+        deny_hidden,
+        posix_rename,
+        renames: Arc::new(AtomicUsize::new(0)),
+    });
+    world.mem.dir("/up");
+    let tmp = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let q = TransferQueue::new(QueueConfig {
+        max_total: 2,
+        retry: RetryPolicy {
+            max_attempts: 200,
+            base_delay: Duration::from_millis(5),
+            max_delay: Duration::from_millis(25),
+        },
+        conflict_timeout: Duration::from_secs(3),
+    })
+    .map_err(|e| e.to_string())?;
+    let ep = q.add_endpoint(Arc::new(Provider(world.clone())), 2);
+
+    // The files of one chain: a few directories, sizes that take a moment at the rate limit,
+    // names that make trouble (`g` and `g (1)`, names that look like temporaries, names that
+    // differ only in case).
+    let nfiles = 5 + rng.next(5) as usize;
+    let mut files: Vec<(String, Vec<u8>)> = Vec::new();
+    for i in 0..nfiles {
+        let dir = match rng.next(3) {
+            0 => String::new(),
+            1 => "d1/".to_string(),
+            _ => "d1/d2/".to_string(),
+        };
+        let ext = if rng.chance(50) { ".bin" } else { "" };
+        files.push((
+            format!("{dir}f{i}{ext}"),
+            pat(40_000 + rng.next(220_000) as usize, i as u8 + seed as u8),
+        ));
+    }
+    for (n, extra) in [
+        "g",
+        "g (1)",
+        "h.nekopart",
+        "d1/.k.00112233aabbccdd.nekopart",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if rng.chance(70) {
+            files.push((
+                extra.to_string(),
+                pat(3_000 + rng.next(30_000) as usize, 100 + n as u8),
+            ));
+        }
+    }
+    if rng.chance(50) {
+        files.push(("Cc.txt".to_string(), pat(5_000, 7)));
+        files.push(("cc.txt".to_string(), pat(6_000, 8)));
+    }
+    let shared = Arc::new(Shared::default());
+    let mut chains: Vec<Chain> = Vec::new();
+    for (ci, name) in ["a", "b"].into_iter().enumerate() {
+        let mut o = TransferOptions {
+            name_rules: LocalNameRules::UNIX,
+            progress_interval: Duration::from_millis(5),
+            ..TransferOptions::default()
+        };
+        o.conflict = policy;
+        o.tree_concurrency = 1 + rng.next(3) as usize;
+        o.rate_limit = Some(1_000_000 + rng.next(3_000_000));
+        o.chunk_size = [16 * 1024, 64 * 1024, 255 * 1024][rng.next(3) as usize];
+        o.preserve_mtime = rng.chance(60);
+        let mut user: Vec<(String, Vec<u8>)> = Vec::new();
+        if user_files {
+            for (rel, _) in &files {
+                if rng.chance(30) {
+                    user.push((rel.clone(), format!("USER FILE of {rel}").into_bytes()));
+                }
+                // The user's own `x (1)` and a name shaped like our temporaries (not ours).
+                if rng.chance(8) {
+                    user.push((
+                        format!("{rel} (1)"),
+                        format!("USER ONE of {rel}").into_bytes(),
+                    ));
+                }
+                if rng.chance(8) {
+                    user.push((
+                        temp_like(rel, ci as u64 + 1),
+                        format!("USER TEMPLIKE of {rel}").into_bytes(),
+                    ));
+                }
+            }
+        }
+        // Where the files come from and go to.
+        let (src, dst, dst_local, dst_remote) = match kind {
+            Kind::LocalToLocal => {
+                let s = tmp.path().join(format!("src_{name}"));
+                let d = tmp.path().join(format!("dst_{name}"));
+                (
+                    Location::Local(s),
+                    Location::Local(d.clone()),
+                    Some(d),
+                    None,
+                )
+            }
+            Kind::Upload => {
+                let s = tmp.path().join(format!("src_{name}"));
+                (
+                    Location::Local(s),
+                    Location::Remote(ep, format!("/up/{name}").as_str().into()),
+                    None,
+                    Some(format!("/up/{name}")),
+                )
+            }
+            Kind::Download => {
+                let d = tmp.path().join(format!("dst_{name}"));
+                (
+                    Location::Remote(ep, format!("/srcs/{name}").as_str().into()),
+                    Location::Local(d.clone()),
+                    Some(d),
+                    None,
+                )
+            }
+        };
+        // Create the source tree and the user's files.
+        for (rel, data) in &files {
+            match &src {
+                Location::Local(s) => {
+                    let p = s.join(rel);
+                    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+                    std::fs::write(&p, data).unwrap();
+                }
+                Location::Remote(_, rp) => world.mem.file(
+                    &format!("{}/{rel}", String::from_utf8_lossy(rp.as_bytes())),
+                    data.clone(),
+                    0o644,
+                    1_700_000_000 + ci as u32,
+                ),
+            }
+        }
+        for (rel, data) in &user {
+            match (&dst_local, &dst_remote) {
+                (Some(d), _) => {
+                    let p = d.join(rel);
+                    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+                    std::fs::write(&p, data).unwrap();
+                }
+                (_, Some(r)) => world
+                    .mem
+                    .file(&format!("{r}/{rel}"), data.clone(), 0o644, 5),
+                _ => {}
+            }
+            shared.user.lock().unwrap().push(UserEv {
+                seq: 0,
+                chain: ci,
+                name: rel.clone(),
+                content: Some(data.clone()),
+            });
+        }
+        let st = Static {
+            idx: ci,
+            name,
+            files: files.clone(),
+            dst_local,
+            dst_remote,
+        };
+        chains.push(Chain {
+            st,
+            src,
+            dst,
+            opts: o,
+            ids: Vec::new(),
+            skipped: HashSet::new(),
+            fresh: 0,
+        });
+    }
+    let statics: Arc<Vec<Static>> = Arc::new(chains.iter().map(|c| c.st.clone()).collect());
+
+    // Event collection.
+    let ev = q.events();
+    #[derive(Default, Clone)]
+    struct Seen {
+        states: HashMap<TransferId, Vec<TransferState>>,
+        completed: HashMap<TransferId, Vec<String>>,
+        questions: usize,
+        log: Vec<String>,
+    }
+    let seen = Arc::new(Mutex::new(Seen::default()));
+    let collector = {
+        let seen = seen.clone();
+        let (shared, statics, world, q) =
+            (shared.clone(), statics.clone(), world.clone(), q.clone());
+        let mut r = Rng::new(seed ^ 0xABCD);
+        tokio::spawn(async move {
+            let mut keep: Vec<ConflictRequest> = Vec::new();
+            let mut pending: HashMap<u64, String> = HashMap::new();
+            loop {
+                let e = ev.recv().await;
+                if !matches!(e, QueueEvent::Progress { .. }) {
+                    seen.lock()
+                        .unwrap()
+                        .log
+                        .push(format!("{:?}", e).chars().take(260).collect());
+                }
+                match e {
+                    QueueEvent::State { id, state, .. } => {
+                        if state == TransferState::Running
+                            && let Some(ci) = q
+                                .transfers()
+                                .iter()
+                                .find(|t| t.id == id)
+                                .and_then(|t| chain_of(&statics, &t.destination.to_string()))
+                        {
+                            *shared.started.lock().unwrap().entry(ci).or_default() += 1;
+                        }
+                        seen.lock()
+                            .unwrap()
+                            .states
+                            .entry(id)
+                            .or_default()
+                            .push(state)
+                    }
+                    QueueEvent::File {
+                        id,
+                        event: FileEvent::Completed { destination, .. },
+                        ..
+                    } => seen
+                        .lock()
+                        .unwrap()
+                        .completed
+                        .entry(id)
+                        .or_default()
+                        .push(destination.to_string()),
+                    QueueEvent::Conflict { request, .. } => {
+                        seen.lock().unwrap().questions += 1;
+                        pending
+                            .insert(request.request_id, request.conflict.destination.to_string());
+                        let choices = [
+                            ConflictAction::Skip,
+                            ConflictAction::Rename,
+                            ConflictAction::Overwrite,
+                        ];
+                        let a = choices[r.next(choices.len() as u64) as usize];
+                        if r.chance(15) {
+                            // Leave this one open for a while (it times out to skip).
+                            keep.push(request);
+                        } else {
+                            request.answer(ConflictDecision {
+                                action: a,
+                                apply_to_all: r.chance(20),
+                            });
+                        }
+                        if keep.len() > 20 {
+                            keep.remove(0);
+                        }
+                    }
+                    QueueEvent::ConflictClosed {
+                        request_id,
+                        reason: ConflictClosed::Answered(d),
+                        ..
+                    } => {
+                        if let Some(dest) = pending.remove(&request_id)
+                            && let Some(ci) = chain_of(&statics, &dest)
+                        {
+                            let name = statics[ci].rel_of(&dest).unwrap_or_default();
+                            let seq = shared.next_seq();
+                            shared.answers.lock().unwrap().push(Ans {
+                                seq,
+                                chain: ci,
+                                name,
+                                action: d.action,
+                                all: d.apply_to_all,
+                            });
+                        }
+                    }
+                    QueueEvent::CleanedUp { id } => {
+                        // The clean-up is over: no temporary of ours exists, and nothing changes any more.
+                        let Some(info) = q.transfers().into_iter().find(|t| t.id == id) else {
+                            continue;
+                        };
+                        let Some(ci) = chain_of(&statics, &info.destination.to_string()) else {
+                            continue;
+                        };
+                        let busy = {
+                            let (q, statics) = (q.clone(), statics.clone());
+                            move || {
+                                q.transfers().iter().any(|t| {
+                                    t.state == TransferState::Running
+                                        && chain_of(&statics, &t.destination.to_string())
+                                            == Some(ci)
+                                })
+                            }
+                        };
+                        if busy() {
+                            continue;
+                        }
+                        let started0 = shared
+                            .started
+                            .lock()
+                            .unwrap()
+                            .get(&ci)
+                            .copied()
+                            .unwrap_or(0);
+                        let users0 = shared.user.lock().unwrap().len();
+                        let snap1 = snapshot(&world, &statics[ci]);
+                        let user_names: HashSet<String> = shared
+                            .user
+                            .lock()
+                            .unwrap()
+                            .iter()
+                            .filter(|u| u.chain == ci)
+                            .map(|u| u.name.clone())
+                            .collect();
+                        for rel in snap1.keys() {
+                            let leaf = rel.rsplit('/').next().unwrap_or(rel);
+                            if is_partial_name(leaf.as_bytes())
+                                && statics[ci].want(rel).is_none()
+                                && !user_names.contains(rel)
+                            {
+                                shared.violations.lock().unwrap().push(format!("chain {}: {id:?} CleanedUp was announced but {rel} (a temporary of ours) is still there ({} bytes)", statics[ci].name, snap1[rel].len()));
+                            }
+                        }
+                        let (shared2, statics2, world2, busy2) =
+                            (shared.clone(), statics.clone(), world.clone(), busy.clone());
+                        tokio::spawn(async move {
+                            tokio::time::sleep(Duration::from_millis(250)).await;
+                            if busy2()
+                                || shared2
+                                    .started
+                                    .lock()
+                                    .unwrap()
+                                    .get(&ci)
+                                    .copied()
+                                    .unwrap_or(0)
+                                    != started0
+                                || shared2.user.lock().unwrap().len() != users0
+                            {
+                                return;
+                            }
+                            let snap2 = snapshot(&world2, &statics2[ci]);
+                            if snap2 != snap1 {
+                                let changed: Vec<&String> = snap1
+                                    .keys()
+                                    .chain(snap2.keys())
+                                    .filter(|k| snap1.get(*k) != snap2.get(*k))
+                                    .take(4)
+                                    .collect();
+                                shared2.violations.lock().unwrap().push(format!("chain {}: {id:?} files changed after CleanedUp was announced: {changed:?}", statics2[ci].name));
+                            }
+                        });
+                    }
+                    _ => {}
+                }
+            }
+        })
+    };
+
+    let spec_of = |c: &Chain| TransferSpec {
+        source: c.src.clone(),
+        destination: c.dst.clone(),
+        options: c.opts.clone(),
+        priority: 0,
+    };
+    for c in &mut chains {
+        let id = q.enqueue(spec_of(c)).map_err(|e| format!("enqueue: {e}"))?;
+        c.ids.push(id);
+    }
+
+    // The random operations.
+    let nops = 25 + rng.next(40);
+    for _ in 0..nops {
+        let ci = rng.next(chains.len() as u64) as usize;
+        let id = *chains[ci].ids.last().unwrap();
+        match rng.next(16) {
+            0..=2 => {
+                q.pause(id);
+            }
+            3..=5 => {
+                q.resume(id);
+            }
+            6 => {
+                q.cancel(id);
+            }
+            7 | 8 => {
+                // After a terminal state: continue it, or start it again from nothing, or (right
+                // after a cancel, clean-up maybe still running) enqueue the same thing.
+                let st = q.state(id);
+                if st.as_ref().is_some_and(|s| s.is_terminal()) {
+                    let mut fresh = st == Some(TransferState::Completed);
+                    let new = match rng.next(3) {
+                        0 => q.requeue(id),
+                        1 => {
+                            fresh = true;
+                            q.transfer_again(id)
+                        }
+                        _ => {
+                            fresh = true;
+                            q.enqueue(spec_of(&chains[ci]))
+                        }
+                    };
+                    match new {
+                        Ok(n) => {
+                            chains[ci].ids.push(n);
+                            chains[ci].fresh += usize::from(fresh);
+                        }
+                        Err(e) => {
+                            return Err(format!(
+                                "chain {} re-enqueue refused: {e}",
+                                chains[ci].st.name
+                            ));
+                        }
+                    }
+                }
+            }
+            9 | 10 => {
+                if kind != Kind::LocalToLocal {
+                    let h = world.handles.lock().unwrap().last().cloned();
+                    if let Some(h) = h {
+                        h.kill();
+                    }
+                }
+            }
+            11 => {
+                let (rel, _) =
+                    &chains[ci].st.files[rng.next(chains[ci].st.files.len() as u64) as usize];
+                let rel = rel.clone();
+                if q.skip_file(id, &rel) {
+                    chains[ci].skipped.insert(rel);
+                }
+            }
+            _ => {
+                // The user acts on the destination while the transfer is paused.
+                if q.state(id).is_some_and(|s| s.is_terminal()) {
+                    continue;
+                }
+                q.pause(id);
+                let mut paused = false;
+                for _ in 0..40 {
+                    match q.state(id) {
+                        Some(TransferState::Paused) => {
+                            paused = true;
+                            break;
+                        }
+                        Some(s) if s.is_terminal() => break,
+                        _ => tokio::time::sleep(Duration::from_millis(10)).await,
+                    }
+                }
+                if paused {
+                    user_acts(&world, &chains[ci].st, &shared, &mut rng);
+                    if rng.chance(50) {
+                        q.resume(id);
+                    }
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(3 + rng.next(30))).await;
+    }
+
+    // Settle: let every chain end. A paused one is resumed; cancelled or failed ones are
+    // continued in some cases (and must then complete), left cancelled in others.
+    for c in &mut chains {
+        let want_finish = rng.chance(70);
+        loop {
+            let id = *c.ids.last().unwrap();
+            let st = tokio::time::timeout(Duration::from_secs(90), async {
+                loop {
+                    match q.state(id) {
+                        Some(TransferState::Paused) => {
+                            q.resume(id);
+                        }
+                        Some(s) if s.is_terminal() => return s,
+                        _ => {}
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .map_err(|_| {
+                format!(
+                    "chain {}: transfer {id:?} never finished: {:?}",
+                    c.st.name,
+                    q.state(id)
+                )
+            })?;
+            match st {
+                TransferState::Completed => break,
+                TransferState::Cancelled if !want_finish => break,
+                // A server that refuses hidden names cannot make a temporary file: every file fails, every time.
+                TransferState::Failed { .. } if expect_fail => {
+                    q.wait_cleaned(id).await;
+                    break;
+                }
+                TransferState::Cancelled | TransferState::Failed { .. } => {
+                    // Wait for the clean-up of a cancel before asking again.
+                    q.wait_cleaned(id).await;
+                    let (n, fresh) = if rng.chance(50) {
+                        (q.requeue(id), false)
+                    } else {
+                        (q.enqueue(spec_of(c)), true)
+                    };
+                    c.fresh += usize::from(fresh);
+                    c.ids.push(
+                        n.map_err(|e| format!("chain {} final enqueue refused: {e}", c.st.name))?,
+                    );
+                }
+                _ => unreachable!(),
+            }
+        }
+    }
+    for c in &chains {
+        for id in &c.ids {
+            tokio::time::timeout(Duration::from_secs(30), q.wait_cleaned(*id))
+                .await
+                .map_err(|_| format!("clean-up of {id:?} never ended"))?;
+        }
+    }
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    collector.abort();
+    log_out
+        .lock()
+        .unwrap()
+        .extend(seen.lock().unwrap().log.clone());
+
+    // ---- checks -----------------------------------------------------------------------------
+    if let Some(v) = shared.violations.lock().unwrap().first() {
+        return Err(v.clone());
+    }
+    let seen = seen.lock().unwrap().clone();
+    for c in &chains {
+        for id in &c.ids {
+            let states = seen
+                .states
+                .get(id)
+                .ok_or_else(|| format!("{id:?}: no events"))?;
+            let terminals = states.iter().filter(|s| s.is_terminal()).count();
+            if terminals != 1 {
+                return Err(format!(
+                    "chain {} {id:?}: {terminals} terminal events: {states:?}",
+                    c.st.name
+                ));
+            }
+            for w in states.windows(2) {
+                if !transition_allowed(&w[0], &w[1])
+                    && !(w[0] == TransferState::Queued && w[1] == TransferState::Queued)
+                {
+                    return Err(format!(
+                        "chain {} {id:?}: illegal move {:?} -> {:?}",
+                        c.st.name, w[0], w[1]
+                    ));
+                }
+            }
+            if states.last() != q.state(*id).as_ref() {
+                return Err(format!(
+                    "chain {} {id:?}: last event {:?} but state {:?}",
+                    c.st.name,
+                    states.last(),
+                    q.state(*id)
+                ));
+            }
+            if let Some(TransferState::Failed { error }) = q.state(*id)
+                && !expect_fail
+            {
+                return Err(format!("chain {} {id:?}: Failed: {error}", c.st.name));
+            }
+        }
+    }
+    // Slots: a fresh transfer runs at once, nothing is left unfinished.
+    if q.transfers().iter().any(|t| !t.state.is_terminal()) {
+        return Err(format!(
+            "unfinished transfers: {:?}",
+            q.transfers()
+                .iter()
+                .filter(|t| !t.state.is_terminal())
+                .collect::<Vec<_>>()
+        ));
+    }
+    let (p1, p2) = (tmp.path().join("probe_in"), tmp.path().join("probe_out"));
+    std::fs::write(&p1, b"probe").unwrap();
+    let probe = q
+        .enqueue(TransferSpec {
+            source: Location::Local(p1),
+            destination: Location::Local(p2.clone()),
+            options: TransferOptions::default(),
+            priority: 0,
+        })
+        .map_err(|e| e.to_string())?;
+    let pst = tokio::time::timeout(Duration::from_secs(10), q.wait(probe))
+        .await
+        .map_err(|_| "slots were not released: a fresh transfer did not run".to_string())?;
+    if pst != Some(TransferState::Completed) || std::fs::read(&p2).ok().as_deref() != Some(b"probe")
+    {
+        return Err(format!("probe: {pst:?}"));
+    }
+
+    let user_log = shared.user.lock().unwrap().clone();
+    let answers = shared.answers.lock().unwrap().clone();
+    for c in &chains {
+        let last = *c.ids.last().unwrap();
+        let final_state = q.state(last).unwrap();
+        let present = snapshot(&world, &c.st);
+        let acts: Vec<String> = user_log
+            .iter()
+            .filter(|u| u.chain == c.st.idx && u.seq > 0)
+            .map(|u| {
+                format!(
+                    "{}:{}:{}",
+                    u.seq,
+                    u.name,
+                    u.content
+                        .as_ref()
+                        .map_or("deleted".to_string(), |d| format!("{}b", d.len()))
+                )
+            })
+            .collect();
+        let ans: Vec<String> = answers
+            .iter()
+            .filter(|a| a.chain == c.st.idx)
+            .map(|a| {
+                format!(
+                    "{}:{}:{:?}{}",
+                    a.seq,
+                    a.name,
+                    a.action,
+                    if a.all { "*" } else { "" }
+                )
+            })
+            .collect();
+        let pres: Vec<String> = present
+            .iter()
+            .map(|(n, v)| format!("{n}={}", v.len()))
+            .collect();
+        let ctx = |m: String| {
+            format!(
+                "chain {} (kind {kind:?}, policy {policy:?}, preserve_mtime {}, deny_hidden {deny_hidden}, posix_rename {posix_rename}, ids {:?}, final {final_state:?}, fresh {}, user acts {acts:?}, answers {ans:?}, present {pres:?}): {m}",
+                c.st.name, c.opts.preserve_mtime, c.ids, c.fresh
+            )
+        };
+        check_chain(&Check {
+            c,
+            policy,
+            deny_hidden,
+            posix_rename,
+            final_state: &final_state,
+            present: &present,
+            user: &user_log,
+            answers: &answers,
+        })
+        .map_err(&ctx)?;
+        // Every file reported completed is there, complete (unless the user touched that name since).
+        for id in &c.ids {
+            let mut once = HashSet::new();
+            for dest in seen.completed.get(id).cloned().unwrap_or_default() {
+                let Some(rel) = c.st.rel_of(&dest) else {
+                    return Err(ctx(format!(
+                        "{id:?}: completed destination {dest} is outside the transfer"
+                    )));
+                };
+                // The user touched this name meanwhile (deleted it, replaced it): copying it again is right.
+                if user_log
+                    .iter()
+                    .any(|u| u.chain == c.st.idx && u.name == rel && u.seq > 0)
+                {
+                    continue;
+                }
+                if !once.insert(dest.clone()) {
+                    return Err(ctx(format!("{id:?}: {dest} reported completed twice")));
+                }
+                let src_rel = if c.st.want(&rel).is_some() {
+                    rel.clone()
+                } else {
+                    base_of_renamed(&rel).unwrap_or_default()
+                };
+                let Some(want) = c.st.want(&src_rel) else {
+                    return Err(ctx(format!("{id:?}: completed {rel} is not a source file")));
+                };
+                let by_copy = base_of_renamed(&rel).and_then(|b| c.st.want(&b)).cloned();
+                match present.get(&rel) {
+                    Some(now) if now == want || by_copy.as_ref() == Some(now) => {}
+                    other => {
+                        return Err(ctx(format!(
+                            "{id:?}: reported completed, but {rel} is {} bytes (want {})",
+                            other.map_or(0, Vec::len),
+                            want.len()
+                        )));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The user does something to the destination of a chain that is paused.
+fn user_acts(world: &World, c: &Static, shared: &Shared, rng: &mut Rng) {
+    let present = snapshot(world, c);
+    // Prefer a file with a partial copy in progress, or one that is finished: those are the ones
+    // whose remembered decisions and results the action can invalidate.
+    let in_progress: Vec<String> = c
+        .files
+        .iter()
+        .filter(|(rel, _)| {
+            present.keys().any(|k| {
+                is_partial_name(k.rsplit('/').next().unwrap_or(k).as_bytes()) && temp_of(k, rel)
+            })
+        })
+        .map(|(r, _)| r.clone())
+        .collect();
+    let finished: Vec<String> = c
+        .files
+        .iter()
+        .filter(|(rel, want)| present.get(rel) == Some(want))
+        .map(|(r, _)| r.clone())
+        .collect();
+    let rel = if !in_progress.is_empty() && rng.chance(80) {
+        in_progress[rng.next(in_progress.len() as u64) as usize].clone()
+    } else if !finished.is_empty() && rng.chance(50) {
+        finished[rng.next(finished.len() as u64) as usize].clone()
+    } else {
+        c.files[rng.next(c.files.len() as u64) as usize].0.clone()
+    };
+    let want_len = c.want(&rel).map_or(10, Vec::len);
+    let n = shared.seq.load(Ordering::SeqCst) + 1;
+    let (name, content): (String, Option<Vec<u8>>) = match rng.next(6) {
+        0 => (rel.clone(), None),
+        1 | 2 => (rel.clone(), Some(vec![b'S'; want_len])),
+        3 => (rel.clone(), Some(format!("USER MUT {n}").into_bytes())),
+        4 => (
+            format!("{rel} (1)"),
+            Some(format!("USER ONE {n}").into_bytes()),
+        ),
+        _ => (
+            temp_like(&rel, 9 + n),
+            Some(format!("USER TEMPLIKE {n}").into_bytes()),
+        ),
+    };
+    // Only where the directory exists already.
+    let parent = name.rsplit_once('/').map(|(d, _)| d);
+    let parent_ok = match (&c.dst_local, &c.dst_remote) {
+        (Some(d), _) => parent.is_none_or(|p| d.join(p).is_dir()),
+        (_, Some(r)) => {
+            parent.is_none_or(|p| world.mem.kind(&format!("{r}/{p}")) == Some(Node::Dir))
+        }
+        _ => false,
+    };
+    if !parent_ok {
+        return;
+    }
+    match content {
+        Some(data) => {
+            // A new modification time, as an editor would leave.
+            let seq = shared.next_seq();
+            match (&c.dst_local, &c.dst_remote) {
+                (Some(d), _) => {
+                    // (The destination may not exist yet: then the user did nothing.)
+                    if std::fs::write(d.join(&name), &data).is_err() {
+                        return;
+                    }
+                    // An explicit, unique modification time, like the remote files get. Without it the
+                    // time is the file system's coarse clock: a same-size rewrite in place within one tick
+                    // of the engine's own last write to that file (a copy made without `preserve_mtime`)
+                    // is the same file to any look at size, time and inode, and no stat-based check can
+                    // tell the two apart (seed 2544 hit that once in about 30 replays).
+                    let _ = std::fs::File::options()
+                        .write(true)
+                        .open(d.join(&name))
+                        .and_then(|f| {
+                            f.set_modified(
+                                std::time::UNIX_EPOCH + Duration::from_secs(77_000 + seq),
+                            )
+                        });
+                }
+                (_, Some(r)) => world.mem.file(
+                    &format!("{r}/{name}"),
+                    data.clone(),
+                    0o644,
+                    77_000 + seq as u32,
+                ),
+                _ => {}
+            }
+            shared.user.lock().unwrap().push(UserEv {
+                seq,
+                chain: c.idx,
+                name,
+                content: Some(data),
+            });
+        }
+        None => {
+            if present.contains_key(&name) {
+                let seq = shared.next_seq();
+                match (&c.dst_local, &c.dst_remote) {
+                    (Some(d), _) => {
+                        let _ = std::fs::remove_file(d.join(&name));
+                    }
+                    (_, Some(r)) => {
+                        world.mem.remove(&format!("{r}/{name}"));
+                    }
+                    _ => {}
+                }
+                shared.user.lock().unwrap().push(UserEv {
+                    seq,
+                    chain: c.idx,
+                    name,
+                    content: None,
+                });
+            }
+        }
+    }
+}
+
+/// Is `k` the temporary of `rel` (same directory, `.rel.<hex>[-n].nekopart`)?
+fn temp_of(k: &str, rel: &str) -> bool {
+    let (kd, kn) = k.rsplit_once('/').map_or(("", k), |(d, n)| (d, n));
+    let (rd, rn) = rel.rsplit_once('/').map_or(("", rel), |(d, n)| (d, n));
+    kd == rd && kn.starts_with(&format!(".{rn}."))
+}
+
+struct Check<'a> {
+    c: &'a Chain,
+    policy: ConflictPolicy,
+    deny_hidden: bool,
+    posix_rename: bool,
+    final_state: &'a TransferState,
+    present: &'a BTreeMap<String, Vec<u8>>,
+    user: &'a [UserEv],
+    answers: &'a [Ans],
+}
+
+fn check_chain(k: &Check) -> Result<(), String> {
+    let c = &k.c.st;
+    // The last thing the user did to each name (the initial files count, at time 0).
+    let mut last: HashMap<&str, &UserEv> = HashMap::new();
+    for u in k.user.iter().filter(|u| u.chain == c.idx) {
+        if last.get(u.name.as_str()).is_none_or(|p| p.seq <= u.seq) {
+            last.insert(&u.name, u);
+        }
+    }
+    let ans: Vec<&Ans> = k.answers.iter().filter(|a| a.chain == c.idx).collect();
+    let sticky_replace = ans
+        .iter()
+        .any(|a| a.all && matches!(a.action, ConflictAction::Overwrite));
+    let renames_possible = k.policy == ConflictPolicy::Rename
+        || ans.iter().any(|a| a.action == ConflictAction::Rename);
+    // May the engine have replaced what the user left in `name` at time `since`?
+    let may_replace = |name: &str, since: u64| -> bool {
+        if c.want(name).is_none() || k.deny_hidden || !k.posix_rename {
+            return false;
+        }
+        match k.policy {
+            ConflictPolicy::Overwrite => true,
+            ConflictPolicy::Skip | ConflictPolicy::Rename => false,
+            ConflictPolicy::Ask => {
+                sticky_replace
+                    || ans.iter().any(|a| {
+                        a.name == name
+                            && a.seq >= since
+                            && matches!(a.action, ConflictAction::Overwrite)
+                    })
+            }
+        }
+    };
+    let lower: Vec<String> = c.files.iter().map(|(r, _)| r.to_lowercase()).collect();
+    let mut copies: HashMap<String, usize> = HashMap::new();
+    let mut names: HashSet<&str> = k.present.keys().map(String::as_str).collect();
+    names.extend(c.files.iter().map(|(r, _)| r.as_str()));
+    names.extend(last.keys().copied());
+    let mut names: Vec<&str> = names.into_iter().collect();
+    names.sort_unstable();
+    for name in names {
+        let cur = k.present.get(name);
+        let want = c.want(name);
+        match (last.get(name), want) {
+            // The user has something there (or had).
+            (Some(u), _) => match &u.content {
+                Some(cu) => {
+                    let replace = may_replace(name, u.seq);
+                    let ok = match cur {
+                        Some(v) => v == cu || (replace && want.is_some_and(|w| v == w)),
+                        // Gone: nothing the engine does removes a user's file without replacing it.
+                        None => false,
+                    };
+                    if !ok {
+                        return Err(format!(
+                            "the user's {name} (last put there at {}: {} bytes) is now {} (policy {:?}, may replace: {replace}, names like it: {:?}): {}",
+                            u.seq,
+                            cu.len(),
+                            cur.map_or("gone".to_string(), |v| format!("{} bytes", v.len())),
+                            k.policy,
+                            k.present
+                                .keys()
+                                .filter(|n| n.contains(name.trim_end_matches(" (1)")))
+                                .collect::<Vec<_>>(),
+                            if cur.is_none() {
+                                "deleted"
+                            } else if want.is_some_and(|w| cur == Some(w)) {
+                                "replaced without a decision"
+                            } else {
+                                "truncated or damaged"
+                            }
+                        ));
+                    }
+                }
+                None => {
+                    // Deleted by the user: gone, or copied again (or taken by the "keep both" copy of another file).
+                    let by_copy = renames_possible
+                        && base_of_renamed(name)
+                            .and_then(|b| c.want(&b))
+                            .is_some_and(|bw| cur == Some(bw));
+                    if let Some(v) = cur
+                        && want != Some(v)
+                        && !by_copy
+                    {
+                        return Err(format!(
+                            "{name}: deleted by the user, now {} bytes that are not the source",
+                            v.len()
+                        ));
+                    }
+                }
+            },
+            (None, Some(w)) => {
+                // A real source name that "keep both" gave to the copy of another file (`g (1)` for `g`): the
+                // real one then went elsewhere (it yields, publishing never replaces).
+                let taken_by_copy = renames_possible
+                    && base_of_renamed(name)
+                        .and_then(|b| c.want(&b))
+                        .is_some_and(|bw| cur == Some(bw));
+                if let Some(v) = cur
+                    && v != w
+                    && !taken_by_copy
+                {
+                    return Err(format!(
+                        "{name}: {} bytes, neither the source ({} bytes) nor the user's file: partial or damaged",
+                        v.len(),
+                        w.len()
+                    ));
+                }
+            }
+            (None, None) => {
+                let Some(v) = cur else { continue };
+                // Not a source name and the user never made it: a "keep both" copy, or a collision rename.
+                let leaf = name.rsplit('/').next().unwrap_or(name);
+                let base = base_of_renamed(name).filter(|b| c.want(b).is_some());
+                match base {
+                    Some(b) if c.want(&b) == Some(v) => {
+                        let collision =
+                            lower.iter().filter(|l| **l == b.to_lowercase()).count() > 1;
+                        if !renames_possible && !collision {
+                            return Err(format!(
+                                "{name}: a renamed copy of {b}, but nothing asked for \"keep both\""
+                            ));
+                        }
+                        *copies.entry(b).or_default() += 1;
+                    }
+                    _ if is_partial_name(leaf.as_bytes()) => {
+                        return Err(format!(
+                            "temporary files left: {name} ({} bytes, starts {:?})",
+                            v.len(),
+                            String::from_utf8_lossy(&v[..v.len().min(14)])
+                        ));
+                    }
+                    _ => {
+                        return Err(format!(
+                            "a file nobody asked for: {name} ({} bytes)",
+                            v.len()
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    for (b, n) in &copies {
+        if *n > 1 + k.c.fresh {
+            return Err(format!(
+                "{b} was copied {n} times under new names, but the chain started from nothing {} times",
+                k.c.fresh
+            ));
+        }
+    }
+    // A completed chain has every file (but skipped ones).
+    if *k.final_state == TransferState::Completed {
+        for (rel, want) in &c.files {
+            if k.c.skipped.contains(rel) {
+                continue;
+            }
+            let has_copy = k.present.iter().any(|(n, v)| {
+                n != rel
+                    && v == want
+                    && base_of_renamed(n).as_deref() == Some(rel.as_str())
+                    && !last.get(n.as_str()).is_some_and(|u| u.content.is_some())
+            });
+            let cur = k.present.get(rel);
+            match last
+                .get(rel.as_str())
+                .and_then(|u| u.content.as_ref().map(|cu| (u.seq, cu)))
+            {
+                Some((seq, cu)) => {
+                    let replace = may_replace(rel, seq);
+                    if replace && k.policy == ConflictPolicy::Overwrite {
+                        // The policy says overwrite: the complete copy is there.
+                        if cur != Some(want) {
+                            return Err(format!(
+                                "completed, but {rel} is {} bytes: the policy {:?} replaces what the user left there",
+                                cur.map_or(0, Vec::len),
+                                k.policy
+                            ));
+                        }
+                    } else if cur != Some(cu) && !(replace && cur == Some(want)) {
+                        return Err(format!(
+                            "completed, but the user's {rel} is not what the user left"
+                        ));
+                    }
+                    if k.policy == ConflictPolicy::Rename && !has_copy {
+                        return Err(format!(
+                            "completed with \"keep both\", but there is no copy beside the user's {rel}"
+                        ));
+                    }
+                }
+                None => match cur {
+                    None if !has_copy => return Err(format!("completed, but {rel} is missing")),
+                    // (The name may be taken by the "keep both" copy of another file; the real one then went elsewhere.)
+                    Some(now) if now != want && !(renames_possible && has_copy) => {
+                        return Err(format!("completed, but {rel} is wrong"));
+                    }
+                    _ => {}
+                },
+            }
+        }
+    }
+    // A chain that ended in failure only because a server without `posix-rename` refused to replace
+    // files that were there: every file nobody had touched (no user file at its name, ever) was copied
+    // all the same ("the other files of a tree go on"), unless the user skipped it.
+    if matches!(k.final_state, TransferState::Failed { .. }) && !k.deny_hidden && !k.posix_rename {
+        for (rel, want) in &c.files {
+            if k.c.skipped.contains(rel) || last.contains_key(rel.as_str()) {
+                continue;
+            }
+            let has_copy = k.present.iter().any(|(n, v)| {
+                n != rel && v == want && base_of_renamed(n).as_deref() == Some(rel.as_str())
+            });
+            if k.present.get(rel) != Some(want) && !has_copy {
+                return Err(format!(
+                    "the chain failed (no posix-rename), but {rel}, which nobody had a file at, was not copied"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn random_operations_never_lose_or_corrupt_a_file() {
+    let n: u64 = std::env::var("NEKOTERM_RANDOM_SEEDS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(16);
+    let base: u64 = std::env::var("NEKOTERM_RANDOM_BASE")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1);
+    let mut failures = Vec::new();
+    let mut set = tokio::task::JoinSet::new();
+    let mut next = 0;
+    let mut running = 0;
+    while next < n || running > 0 {
+        while next < n && running < 4 {
+            let seed = base + next;
+            set.spawn(async move {
+                (
+                    seed,
+                    tokio::time::timeout(Duration::from_secs(180), run_seed(seed)).await,
+                )
+            });
+            next += 1;
+            running += 1;
+        }
+        if let Some(r) = set.join_next().await {
+            running -= 1;
+            match r {
+                Ok((seed, Ok(Ok(())))) => eprintln!("seed {seed}: ok"),
+                Ok((seed, Ok(Err(e)))) => failures.push(format!("seed {seed}: {e}")),
+                Ok((seed, Err(_))) => failures.push(format!("seed {seed}: timed out")),
+                Err(e) => failures.push(format!("a seed task panicked: {e}")),
+            }
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "{} of {n} seeds failed:\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}

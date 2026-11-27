@@ -61,13 +61,38 @@ pub(crate) struct ChildGuard {
 }
 
 #[cfg(feature = "ssh")]
-pub(super) fn guard_child(child: &tokio::process::Child) -> Result<ChildGuard, String> {
+pub(super) fn guard_child(
+    child: &tokio::process::Child,
+) -> Result<(ChildGuard, ChildWaiter), String> {
     let process = child
         .raw_handle()
         .ok_or("the ProxyCommand process has already exited")?;
     let job = crate::winjob::new_kill_on_close_job()?;
     crate::winjob::assign(&job, process)?;
-    Ok(ChildGuard { _job: job })
+    Ok((ChildGuard { _job: job }, ChildWaiter))
+}
+
+/// Windows leaves waiting and killing to the tokio `Child`.
+#[cfg(feature = "ssh")]
+pub(crate) struct ChildWaiter;
+
+#[cfg(feature = "ssh")]
+impl ChildWaiter {
+    pub(crate) async fn wait(
+        &mut self,
+        child: &mut tokio::process::Child,
+    ) -> std::io::Result<std::process::ExitStatus> {
+        child.wait().await
+    }
+
+    pub(crate) async fn kill(&mut self, child: &mut tokio::process::Child) {
+        let _ = child.kill().await;
+    }
+}
+
+#[cfg(feature = "ssh")]
+pub(super) fn release_child(child: tokio::process::Child) {
+    drop(child);
 }
 
 #[cfg(feature = "ssh")]

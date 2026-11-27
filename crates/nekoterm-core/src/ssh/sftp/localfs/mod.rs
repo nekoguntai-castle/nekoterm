@@ -1,0 +1,564 @@
+//! The local side of transfers: the one seam between the SFTP code and the operating system's
+//! file API. Everything that differs per OS lives in `unix.rs` / `windows.rs`.
+//!
+//! Destination files are reached through a [`Dir`]: an open directory plus plain single-component
+//! names, so on Unix no component below the destination root is ever resolved through a
+//! symbolic link (`openat` style). All calls here block; the async wrappers run them on the
+//! blocking pool so file system latency never stalls the runtime threads.
+
+use std::ffi::{OsStr, OsString};
+use std::fs::File;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+#[cfg(unix)]
+mod unix;
+#[cfg(unix)]
+use unix as os;
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+use windows as os;
+
+/// What a directory entry is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Kind {
+    File,
+    Dir,
+    Symlink,
+    Other,
+}
+
+/// `lstat` result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Meta {
+    pub kind: Kind,
+    pub size: u64,
+    pub mtime: Option<u32>,
+    pub mode: Option<u32>,
+    /// Device and inode, where the OS has them: *which* file this is, not what it looks like.
+    pub id: Option<(u64, u64)>,
+    /// The part of the modification time below one second (an edit in the same second as our
+    /// copy is still another state of the file).
+    pub nanos: Option<u32>,
+}
+
+impl Meta {
+    /// The same file in the same state: kind, size, modification time and (where known) identity.
+    pub(crate) fn same_file(&self, o: &Meta) -> bool {
+        self.kind == o.kind
+            && self.size == o.size
+            && self.mtime == o.mtime
+            && self.nanos == o.nanos
+            && (self.id.is_none() || o.id.is_none() || self.id == o.id)
+    }
+}
+
+/// What publishing a finished temporary file under its final name did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Publish {
+    Done,
+    /// Something is at the final name that the caller did not expect (or was not allowed to
+    /// replace); nothing was changed. `None`: it vanished meanwhile.
+    Exists(Option<Meta>),
+}
+
+/// Blocking file system work of one transfer that is still running on the blocking pool. A
+/// transfer that is dropped (a prompt cancel) leaves such work behind; its clean-up waits for
+/// this to drain ([`Inflight::drained`]) instead of sleeping and hoping.
+#[derive(Default)]
+pub(crate) struct Inflight {
+    n: AtomicUsize,
+    idle: tokio::sync::Notify,
+}
+
+/// Held by a blocking closure while it runs (or waits to run).
+pub(crate) struct InflightGuard(Arc<Inflight>);
+
+impl Drop for InflightGuard {
+    fn drop(&mut self) {
+        if self.0.n.fetch_sub(1, Ordering::SeqCst) == 1 {
+            self.0.idle.notify_waiters();
+        }
+    }
+}
+
+impl Inflight {
+    pub(crate) fn enter(self: &Arc<Self>) -> InflightGuard {
+        self.n.fetch_add(1, Ordering::SeqCst);
+        InflightGuard(self.clone())
+    }
+    pub(crate) fn count(&self) -> usize {
+        self.n.load(Ordering::SeqCst)
+    }
+    /// Wait until nothing is in flight; `false` when `bound` ran out first.
+    pub(crate) async fn drained(&self, bound: Duration) -> bool {
+        let deadline = tokio::time::Instant::now() + bound;
+        loop {
+            let notified = self.idle.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.count() == 0 {
+                return true;
+            }
+            if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                return self.count() == 0;
+            }
+        }
+    }
+}
+
+/// An open directory. Cheap to share (`Arc`); see the module notes.
+pub(crate) struct Dir {
+    inner: os::DirInner,
+    path: PathBuf,
+    inflight: Arc<Inflight>,
+}
+
+impl Dir {
+    /// Open `path` (created by the caller). Links in `path` itself are followed: the user named it.
+    pub(crate) fn open_root(path: &Path) -> io::Result<Dir> {
+        Ok(Dir {
+            inner: os::DirInner::open_root(path)?,
+            path: path.to_path_buf(),
+            inflight: Arc::default(),
+        })
+    }
+    /// [`open_root`](Dir::open_root); the blocking work done through this directory (and its
+    /// children) is counted in `inflight`.
+    pub(crate) fn open_root_tracked(path: &Path, inflight: &Arc<Inflight>) -> io::Result<Dir> {
+        Ok(Dir {
+            inner: os::DirInner::open_root(path)?,
+            path: path.to_path_buf(),
+            inflight: inflight.clone(),
+        })
+    }
+    /// The child directory `name`, never through a link.
+    pub(crate) fn open_child(&self, name: &OsStr) -> io::Result<Dir> {
+        Ok(Dir {
+            inner: self.inner.open_child(name)?,
+            path: self.path.join(name),
+            inflight: self.inflight.clone(),
+        })
+    }
+    /// For display and messages only; never used to open anything.
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+    /// Start listing this directory (by the open descriptor, never by path). Entries are
+    /// fetched in batches with [`DirIter::next_batch`] so a huge directory is not held in memory.
+    pub(crate) fn list(&self) -> io::Result<DirIter> {
+        Ok(DirIter {
+            inner: self.inner.list()?,
+        })
+    }
+    pub(crate) fn mkdir(&self, name: &OsStr) -> io::Result<()> {
+        self.inner.mkdir(name)
+    }
+    pub(crate) fn lstat(&self, name: &OsStr) -> io::Result<Option<Meta>> {
+        self.inner.lstat(name)
+    }
+    /// A new file, mode 0600 on Unix, that must not exist; a link at the name is never followed.
+    pub(crate) fn create_new(&self, name: &OsStr) -> io::Result<File> {
+        self.inner.create_new(name)
+    }
+    pub(crate) fn open_write(&self, name: &OsStr) -> io::Result<File> {
+        self.inner.open_write(name)
+    }
+    pub(crate) fn open_read(&self, name: &OsStr) -> io::Result<File> {
+        self.inner.open_read(name)
+    }
+    pub(crate) fn remove_file(&self, name: &OsStr) -> io::Result<()> {
+        self.inner.remove_file(name)
+    }
+    /// Publish `from` as `to`. Without `replace` nothing at `to` is ever replaced (the OS's
+    /// no-replace rename where there is one); with `replace` only a file that still looks exactly
+    /// like that one is (on Linux the check is made on the very file that was displaced).
+    pub(crate) fn publish(
+        &self,
+        from: &OsStr,
+        to: &OsStr,
+        replace: Option<&Meta>,
+    ) -> io::Result<Publish> {
+        self.inner.publish(from, to, replace)
+    }
+    pub(crate) fn symlink(&self, target: &[u8], name: &OsStr) -> io::Result<()> {
+        self.inner.symlink(target, name)
+    }
+    /// Flush the directory entries (so a rename survives a crash). A no-op where impossible.
+    pub(crate) fn sync(&self) -> io::Result<()> {
+        self.inner.sync()
+    }
+    pub(crate) fn set_mode(&self, mode: u32) -> io::Result<()> {
+        self.inner.set_mode(mode)
+    }
+}
+
+impl Dir {
+    /// Does this directory treat names that differ only in case as the same file (a FAT, exFAT or
+    /// SMB mount on Linux, a case-insensitive volume on macOS)? Found out by creating a file with
+    /// a lower-case name and asking for it in upper case; `None` when that cannot be tried
+    /// (read-only directory): the caller keeps the rules it was given.
+    pub(crate) fn probe_case_insensitive(&self) -> Option<bool> {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.subsec_nanos());
+        let lower = format!(".nekoprobe-{:x}-{nanos:x}", std::process::id());
+        let upper = lower.to_uppercase();
+        let file = self.create_new(OsStr::new(&lower)).ok()?;
+        drop(file);
+        let same = matches!(self.lstat(OsStr::new(&upper)), Ok(Some(_)));
+        let _ = self.remove_file(OsStr::new(&lower));
+        Some(same)
+    }
+}
+
+/// Device and inode of a file, where the OS has them.
+#[cfg(unix)]
+pub(crate) fn id_of(m: &std::fs::Metadata) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    Some((m.dev(), m.ino()))
+}
+#[cfg(not(unix))]
+pub(crate) fn id_of(_m: &std::fs::Metadata) -> Option<(u64, u64)> {
+    None
+}
+
+/// The sub-second part of the modification time (local files).
+#[cfg(unix)]
+pub(crate) fn nanos_of(m: &std::fs::Metadata) -> Option<u32> {
+    use std::os::unix::fs::MetadataExt;
+    u32::try_from(m.mtime_nsec()).ok()
+}
+#[cfg(not(unix))]
+pub(crate) fn nanos_of(m: &std::fs::Metadata) -> Option<u32> {
+    let d = m
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?;
+    Some(d.subsec_nanos())
+}
+
+/// Identity of an open file.
+pub(crate) fn file_id(f: &File) -> Option<(u64, u64)> {
+    f.metadata().ok().and_then(|m| id_of(&m))
+}
+
+/// What `fstat` of an open file says, in our terms.
+pub(crate) fn meta_from_std(m: &std::fs::Metadata) -> Meta {
+    let ft = m.file_type();
+    let kind = if ft.is_symlink() {
+        Kind::Symlink
+    } else if ft.is_dir() {
+        Kind::Dir
+    } else if ft.is_file() {
+        Kind::File
+    } else {
+        Kind::Other
+    };
+    Meta {
+        kind,
+        size: m.len(),
+        mtime: mtime_secs(m),
+        mode: mode_of(m),
+        id: id_of(m),
+        nanos: nanos_of(m),
+    }
+}
+
+/// Run blocking file system work on the blocking pool.
+pub(crate) async fn blocking<T: Send + 'static>(
+    f: impl FnOnce() -> io::Result<T> + Send + 'static,
+) -> io::Result<T> {
+    match tokio::task::spawn_blocking(f).await {
+        Ok(r) => r,
+        Err(e) => Err(io::Error::other(format!("file system task failed: {e}"))),
+    }
+}
+
+/// [`blocking`], counted in `inflight` until the closure has run (also when the caller's future
+/// is dropped meanwhile: the guard lives in the closure).
+pub(crate) async fn blocking_in<T: Send + 'static>(
+    inflight: &Arc<Inflight>,
+    f: impl FnOnce() -> io::Result<T> + Send + 'static,
+) -> io::Result<T> {
+    let guard = inflight.enter();
+    blocking(move || {
+        let _g = guard;
+        f()
+    })
+    .await
+}
+
+/// `blocking` for a call on a shared directory (counted in the directory's tracker).
+pub(crate) async fn on_dir<T: Send + 'static>(
+    dir: &Arc<Dir>,
+    f: impl FnOnce(&Dir) -> io::Result<T> + Send + 'static,
+) -> io::Result<T> {
+    let d = dir.clone();
+    let guard = dir.inflight.enter();
+    blocking(move || {
+        let _g = guard;
+        f(&d)
+    })
+    .await
+}
+
+/// A directory being listed (see [`Dir::list`]).
+pub(crate) struct DirIter {
+    inner: os::DirIterInner,
+}
+
+impl DirIter {
+    /// Up to `n` more entries (`.` and `..` excluded) with their `lstat` data; empty at the end.
+    /// Entries that vanish meanwhile are left out.
+    pub(crate) fn next_batch(&mut self, dir: &Dir, n: usize) -> io::Result<Vec<(OsString, Meta)>> {
+        self.inner.next_batch(&dir.inner, n)
+    }
+}
+
+/// Is this open file a regular file with a single link that belongs to the current user? A
+/// temporary file we resume must be: a hard link planted at its predictable name is not ours
+/// to write through. Where the OS cannot tell, only "regular file" is checked.
+pub(crate) fn is_plain_own_file(f: &File) -> bool {
+    os::is_plain_own_file(f)
+}
+
+/// Open a file for reading by path. With `nofollow` a symlink at `path` is an error.
+pub(crate) fn open_read(path: &Path, nofollow: bool) -> io::Result<File> {
+    os::open_read(path, nofollow)
+}
+
+/// The permission bits (`0o7777`) of a file, where the OS has them.
+pub(crate) fn mode_of(meta: &std::fs::Metadata) -> Option<u32> {
+    os::mode_of(meta)
+}
+
+/// Set permission bits on an open file (`fchmod`); a no-op where the OS has none.
+pub(crate) fn set_file_mode(file: &File, mode: u32) -> io::Result<()> {
+    os::set_file_mode(file, mode)
+}
+
+/// The process umask (permission bits a new file will not get); 0 where there is none.
+pub(crate) fn umask() -> u32 {
+    os::umask()
+}
+
+/// The bytes a local file name is sent as: raw on Unix, UTF-8 (lossy) on Windows.
+pub(crate) fn name_bytes(name: &OsStr) -> Vec<u8> {
+    os::name_bytes(name)
+}
+
+/// A local name from bytes (raw on Unix, lossy UTF-8 on Windows).
+pub(crate) fn os_name(bytes: &[u8]) -> OsString {
+    os::os_name(bytes)
+}
+
+/// Create a symlink at `link` (a path whose parent we trust) pointing at `target`.
+#[allow(dead_code)]
+pub(crate) fn make_symlink(target: &str, link: &Path) -> io::Result<()> {
+    os::make_symlink(target, link)
+}
+
+/// The text of a local symlink.
+pub(crate) fn link_text(path: &Path) -> io::Result<Vec<u8>> {
+    let t = std::fs::read_link(path)?;
+    Ok(name_bytes(t.as_os_str()))
+}
+
+/// Modification time as seconds since the epoch (`None` outside the 32 bit SFTP v3 range).
+pub(crate) fn mtime_secs(meta: &std::fs::Metadata) -> Option<u32> {
+    let t = meta.modified().ok()?;
+    let d = t.duration_since(std::time::UNIX_EPOCH).ok()?;
+    u32::try_from(d.as_secs()).ok()
+}
+
+/// An absolute path with `.` and `..` resolved lexically (links are not looked at).
+pub(crate) fn lexical(p: &Path) -> PathBuf {
+    use std::path::Component;
+    let abs = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|d| d.join(p))
+            .unwrap_or_else(|_| p.to_path_buf())
+    };
+    let mut out = PathBuf::new();
+    for c in abs.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// Resolve the longest existing prefix of `p` through links; the rest is appended as is.
+pub(crate) fn resolve_existing(p: &Path) -> PathBuf {
+    let lex = lexical(p);
+    let mut existing = lex.clone();
+    let mut rest: Vec<OsString> = Vec::new();
+    loop {
+        match std::fs::canonicalize(&existing) {
+            Ok(c) => return rest.iter().rev().fold(c, |a, n| a.join(n)),
+            Err(_) => match (
+                existing.parent().map(Path::to_path_buf),
+                existing.file_name().map(OsStr::to_os_string),
+            ) {
+                (Some(par), Some(n)) => {
+                    rest.push(n);
+                    existing = par;
+                }
+                _ => return lex,
+            },
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    fn put(d: &Path, name: &str, data: &[u8]) {
+        std::fs::write(d.join(name), data).unwrap();
+    }
+
+    /// A rename that publishes a file never replaces one that is there (invariant 5).
+    #[test]
+    fn publishing_without_a_decision_never_replaces() {
+        let t = tempfile::tempdir().unwrap();
+        let dir = Dir::open_root(t.path()).unwrap();
+        put(t.path(), "tmp", b"NEW");
+        put(t.path(), "final", b"THE USER'S");
+        let r = dir
+            .publish(OsStr::new("tmp"), OsStr::new("final"), None)
+            .unwrap();
+        assert!(
+            matches!(r, Publish::Exists(Some(m)) if m.size == 10),
+            "{r:?}"
+        );
+        assert_eq!(
+            std::fs::read(t.path().join("final")).unwrap(),
+            b"THE USER'S"
+        );
+        assert_eq!(
+            std::fs::read(t.path().join("tmp")).unwrap(),
+            b"NEW",
+            "nothing moved"
+        );
+        // Nothing there: published.
+        assert_eq!(
+            dir.publish(OsStr::new("tmp"), OsStr::new("free"), None)
+                .unwrap(),
+            Publish::Done
+        );
+        assert_eq!(std::fs::read(t.path().join("free")).unwrap(), b"NEW");
+        assert!(!t.path().join("tmp").exists());
+    }
+
+    /// The file the answer was about is swapped for another in the window between the look and the
+    /// swap: what the swap displaced is not that file, so it is put back and the publish reports a
+    /// conflict (the user's newer file is never replaced).
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn a_file_swapped_in_between_the_look_and_the_swap_is_put_back() {
+        let t = tempfile::tempdir().unwrap();
+        let dir = Dir::open_root(t.path()).unwrap();
+        put(t.path(), "final", b"ABC");
+        let about = dir.lstat(OsStr::new("final")).unwrap().unwrap();
+        put(t.path(), "tmp", b"NEW");
+        let root = t.path().to_path_buf();
+        unix::BEFORE_SWAP.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move || {
+                std::fs::remove_file(root.join("final")).unwrap();
+                std::fs::write(root.join("final"), b"THE USER'S NEWER FILE").unwrap();
+            }));
+        });
+        let r = dir.publish(OsStr::new("tmp"), OsStr::new("final"), Some(&about));
+        unix::BEFORE_SWAP.with(|h| *h.borrow_mut() = None);
+        let r = r.unwrap();
+        assert!(matches!(r, Publish::Exists(Some(_))), "{r:?}");
+        assert_eq!(
+            std::fs::read(t.path().join("final")).unwrap(),
+            b"THE USER'S NEWER FILE"
+        );
+        assert_eq!(std::fs::read(t.path().join("tmp")).unwrap(), b"NEW");
+    }
+
+    /// Replacing is allowed only for the file the answer was about (invariants 4 and 5).
+    #[test]
+    fn publishing_replaces_only_the_file_that_was_decided_about() {
+        let t = tempfile::tempdir().unwrap();
+        let dir = Dir::open_root(t.path()).unwrap();
+        put(t.path(), "final", b"ABC");
+        let about = dir.lstat(OsStr::new("final")).unwrap().unwrap();
+        // Another file at the name now (same size): not the one decided about.
+        std::fs::remove_file(t.path().join("final")).unwrap();
+        put(t.path(), "final", b"XYZ");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        put(t.path(), "final", b"XYZ");
+        put(t.path(), "tmp", b"NEW");
+        let r = dir
+            .publish(OsStr::new("tmp"), OsStr::new("final"), Some(&about))
+            .unwrap();
+        assert!(matches!(r, Publish::Exists(Some(_))), "{r:?}");
+        assert_eq!(std::fs::read(t.path().join("final")).unwrap(), b"XYZ");
+        assert_eq!(std::fs::read(t.path().join("tmp")).unwrap(), b"NEW");
+        // The file it was about: replaced, and the old one is gone (not left under the temporary name).
+        let about = dir.lstat(OsStr::new("final")).unwrap().unwrap();
+        assert_eq!(
+            dir.publish(OsStr::new("tmp"), OsStr::new("final"), Some(&about))
+                .unwrap(),
+            Publish::Done
+        );
+        assert_eq!(std::fs::read(t.path().join("final")).unwrap(), b"NEW");
+        assert!(!t.path().join("tmp").exists());
+        // It vanished meanwhile: published as a new file.
+        put(t.path(), "tmp", b"AGAIN");
+        std::fs::remove_file(t.path().join("final")).unwrap();
+        assert_eq!(
+            dir.publish(OsStr::new("tmp"), OsStr::new("final"), Some(&about))
+                .unwrap(),
+            Publish::Done
+        );
+        assert_eq!(std::fs::read(t.path().join("final")).unwrap(), b"AGAIN");
+    }
+
+    /// The blocking-work counter: drained when the closures are done, also when their caller was dropped.
+    #[tokio::test]
+    async fn inflight_work_is_counted_until_the_closure_has_run() {
+        let inflight = Arc::new(Inflight::default());
+        let t = tempfile::tempdir().unwrap();
+        let dir = Arc::new(Dir::open_root_tracked(t.path(), &inflight).unwrap());
+        assert!(inflight.drained(Duration::from_millis(10)).await);
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let d2 = dir.clone();
+        let fut = tokio::spawn(async move {
+            on_dir(&d2, move |_| {
+                rx.recv().ok();
+                Ok(())
+            })
+            .await
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        fut.abort();
+        let _ = fut.await;
+        // The caller is gone, the closure is still running.
+        assert_eq!(inflight.count(), 1);
+        assert!(!inflight.drained(Duration::from_millis(50)).await);
+        tx.send(()).unwrap();
+        assert!(inflight.drained(Duration::from_secs(5)).await);
+        assert_eq!(inflight.count(), 0);
+        // A probe of a case-sensitive directory says so, and leaves nothing behind.
+        assert_eq!(dir.probe_case_insensitive(), Some(false));
+        assert_eq!(std::fs::read_dir(t.path()).unwrap().count(), 0);
+    }
+}

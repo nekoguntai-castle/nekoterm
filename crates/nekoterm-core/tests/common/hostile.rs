@@ -5,7 +5,7 @@
 
 use russh::keys::PrivateKey;
 use russh::server::{self, Auth, Msg, Server as _, Session};
-use russh::{Channel, MethodKind, MethodSet};
+use russh::{Channel, ChannelId, MethodKind, MethodSet};
 use std::borrow::Cow;
 use std::sync::{Arc, Mutex};
 use tokio::net::TcpListener;
@@ -23,8 +23,24 @@ LXtCwHqkuZ5NcKdY0V26AAAAEWhvc3RpbGUtdGVzdC1vbmx5AQIDBA==
 /// name, instructions, prompts `(text, echo)`
 pub type KbdRound = (String, String, Vec<(String, bool)>);
 
+/// One SFTP request as the hostile server saw it: packet type, request id, and what follows the id.
+pub struct SftpReq {
+    pub ty: u8,
+    pub id: u32,
+    pub body: Vec<u8>,
+}
+
+/// Decides what the hostile SFTP server sends back: raw frames (length prefix included, see
+/// [`sftp_frames`]), possibly none (a server that stops answering), several (unsolicited or
+/// duplicate replies) or broken ones.
+pub type SftpHandler = Arc<dyn Fn(&SftpReq) -> Vec<Vec<u8>> + Send + Sync>;
+
 #[derive(Clone, Default)]
 pub struct Behavior {
+    /// Serve the `sftp` subsystem with this handler (the version exchange is automatic).
+    pub sftp: Option<SftpHandler>,
+    /// Extensions announced in the VERSION reply: `(name, data)`.
+    pub sftp_extensions: Vec<(String, String)>,
     pub banner: Option<String>,
     /// A keyboard-interactive round: name, instructions, prompts `(text, echo)`.
     pub kbd: Option<KbdRound>,
@@ -59,6 +75,8 @@ pub struct Hostile {
 struct Srv {
     behavior: Behavior,
     shared: Arc<Shared>,
+    /// Bytes received on the SFTP channel, not yet a whole frame.
+    sftp_buf: Vec<u8>,
 }
 
 impl server::Server for Srv {
@@ -115,6 +133,82 @@ impl server::Handler for Srv {
         }
     }
 
+    async fn channel_open_session(
+        &mut self,
+        _channel: Channel<Msg>,
+        reply: russh::server::ChannelOpenHandle,
+        _session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        reply.accept().await;
+        Ok(())
+    }
+
+    async fn subsystem_request(
+        &mut self,
+        channel: ChannelId,
+        name: &str,
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        if name == "sftp" && self.behavior.sftp.is_some() {
+            session.channel_success(channel)?;
+        } else {
+            session.channel_failure(channel)?;
+        }
+        Ok(())
+    }
+
+    async fn data(
+        &mut self,
+        channel: ChannelId,
+        data: &[u8],
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        let Some(handler) = self.behavior.sftp.clone() else {
+            return Ok(());
+        };
+        self.sftp_buf.extend_from_slice(data);
+        loop {
+            if self.sftp_buf.len() < 4 {
+                return Ok(());
+            }
+            let n = u32::from_be_bytes([
+                self.sftp_buf[0],
+                self.sftp_buf[1],
+                self.sftp_buf[2],
+                self.sftp_buf[3],
+            ]) as usize;
+            if self.sftp_buf.len() < 4 + n {
+                return Ok(());
+            }
+            let frame: Vec<u8> = self.sftp_buf.drain(..4 + n).skip(4).collect();
+            let Some(&ty) = frame.first() else { continue };
+            let replies = if ty == 1 {
+                let mut body = vec![2u8, 0, 0, 0, 3];
+                for (k, v) in &self.behavior.sftp_extensions {
+                    body.extend_from_slice(&(k.len() as u32).to_be_bytes());
+                    body.extend_from_slice(k.as_bytes());
+                    body.extend_from_slice(&(v.len() as u32).to_be_bytes());
+                    body.extend_from_slice(v.as_bytes());
+                }
+                let mut f = (body.len() as u32).to_be_bytes().to_vec();
+                f.extend_from_slice(&body);
+                vec![f]
+            } else if frame.len() >= 5 {
+                let id = u32::from_be_bytes([frame[1], frame[2], frame[3], frame[4]]);
+                handler(&SftpReq {
+                    ty,
+                    id,
+                    body: frame[5..].to_vec(),
+                })
+            } else {
+                Vec::new()
+            };
+            for r in replies {
+                session.data(channel, r)?;
+            }
+        }
+    }
+
     async fn auth_succeeded(&mut self, session: &mut Session) -> Result<(), Self::Error> {
         *self.shared.handle.lock().unwrap() = Some(session.handle());
         Ok(())
@@ -161,6 +255,7 @@ impl Hostile {
         let mut srv = Srv {
             behavior,
             shared: shared.clone(),
+            sftp_buf: Vec::new(),
         };
         let task = tokio::spawn(async move {
             let _ = srv.run_on_socket(config, &listener).await;
@@ -242,4 +337,70 @@ impl Hostile {
             let _ = h.data(id, data.to_vec()).await;
         }
     }
+}
+
+/// Builders for raw SFTP v3 frames (length prefix included), for [`Behavior::sftp`] handlers.
+pub mod sftp_frames {
+    pub fn frame(ty: u8, id: u32, body: &[u8]) -> Vec<u8> {
+        let mut v = Vec::with_capacity(9 + body.len());
+        v.extend_from_slice(&((5 + body.len()) as u32).to_be_bytes());
+        v.push(ty);
+        v.extend_from_slice(&id.to_be_bytes());
+        v.extend_from_slice(body);
+        v
+    }
+    pub fn string(b: &[u8]) -> Vec<u8> {
+        let mut v = (b.len() as u32).to_be_bytes().to_vec();
+        v.extend_from_slice(b);
+        v
+    }
+    pub fn status(id: u32, code: u32, msg: &str) -> Vec<u8> {
+        let mut b = code.to_be_bytes().to_vec();
+        b.extend(string(msg.as_bytes()));
+        b.extend(string(b"en"));
+        frame(101, id, &b)
+    }
+    pub fn handle(id: u32, h: &[u8]) -> Vec<u8> {
+        frame(102, id, &string(h))
+    }
+    pub fn data(id: u32, d: &[u8]) -> Vec<u8> {
+        frame(103, id, &string(d))
+    }
+    /// Attributes with size and permissions (and mtime).
+    pub fn attrs_bytes(size: Option<u64>, perm: Option<u32>, mtime: Option<u32>) -> Vec<u8> {
+        let mut flags = 0u32;
+        let mut b = Vec::new();
+        if let Some(s) = size {
+            flags |= 1;
+            b.extend_from_slice(&s.to_be_bytes());
+        }
+        if let Some(p) = perm {
+            flags |= 4;
+            b.extend_from_slice(&p.to_be_bytes());
+        }
+        if let Some(m) = mtime {
+            flags |= 8;
+            b.extend_from_slice(&m.to_be_bytes());
+            b.extend_from_slice(&m.to_be_bytes());
+        }
+        let mut v = flags.to_be_bytes().to_vec();
+        v.extend(b);
+        v
+    }
+    pub fn attrs(id: u32, size: Option<u64>, perm: Option<u32>) -> Vec<u8> {
+        frame(105, id, &attrs_bytes(size, perm, None))
+    }
+    /// A NAME reply: `(name, size, permissions)` entries.
+    pub fn names(id: u32, entries: &[(&[u8], Option<u64>, Option<u32>)]) -> Vec<u8> {
+        let mut b = (entries.len() as u32).to_be_bytes().to_vec();
+        for (n, size, perm) in entries {
+            b.extend(string(n));
+            b.extend(string(n));
+            b.extend(attrs_bytes(*size, *perm, None));
+        }
+        frame(104, id, &b)
+    }
+    pub const DIR: u32 = 0o040_755;
+    pub const FILE: u32 = 0o100_644;
+    pub const LINK: u32 = 0o120_777;
 }

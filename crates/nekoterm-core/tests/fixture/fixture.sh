@@ -55,6 +55,7 @@ gen() {
 HostKey /etc/fixture-ssh/ssh_host_rsa_key
 HostKey /etc/fixture-ssh/ssh_host_ecdsa_key
 UsePAM yes
+Subsystem sftp /usr/lib/ssh/sftp-server
 PermitRootLogin no
 AllowTcpForwarding yes
 GatewayPorts no
@@ -94,7 +95,7 @@ start() {
   $RT network inspect $NET_INT >/dev/null 2>&1 || $RT network create --internal $NET_INT >/dev/null
   if ! running $BASTION; then
     $RT rm -f $BASTION >/dev/null 2>&1 || true
-    $RT run -d --rm --init --name $BASTION --label $LABEL -v "$DIR/bastion:/fixture:ro" \
+    $RT run -d --rm --init --name $BASTION --label $LABEL -v "$DIR/bastion:/fixture:ro" --tmpfs /quota:size=2m,mode=1777 \
       -p 127.0.0.1::2201 -p 127.0.0.1::2202 -p 127.0.0.1::2203 -p 127.0.0.1::2204 -p 127.0.0.1::2205 $IMG >/dev/null
     $RT network connect --alias bastion $NET_INT $BASTION
   fi
