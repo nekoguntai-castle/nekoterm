@@ -1,15 +1,18 @@
 //! Windows-only tests of what a closed tab leaves running (docs/windows-arm64.md, "Closing a tab").
 //!
 //! They start a real `cmd.exe` on a real pseudoconsole and look at the machine's process list,
-//! so they run one at a time (`SERIAL`). Nothing here opens a window: the GUI-subsystem program
-//! is `wscript.exe` in batch mode (`//B`) running a script that only sleeps.
+//! so they run one at a time (`SERIAL`, taken by every test that opens a session). Nothing here
+//! opens a window: the GUI-subsystem program is `wscript.exe` in batch mode (`//B`) running a
+//! script that only sleeps.
 
 use super::{Event, Session, State};
 use crate::spec::SpawnSpec;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
-use windows_sys::Win32::Foundation::{CloseHandle, WAIT_TIMEOUT};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, ERROR_INVALID_PARAMETER, GetLastError, WAIT_TIMEOUT,
+};
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
@@ -51,11 +54,17 @@ fn processes() -> Vec<Proc> {
     v
 }
 
+/// Is the process running? Only "no such process" counts as gone; any other failure to look is a test failure.
 fn alive(pid: u32) -> bool {
     // SAFETY: the handle is closed before returning.
     unsafe {
         let h = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
         if h.is_null() {
+            let e = GetLastError();
+            assert_eq!(
+                e, ERROR_INVALID_PARAMETER,
+                "OpenProcess({pid}) failed with error {e}, cannot tell whether it is gone"
+            );
             return false;
         }
         let r = WaitForSingleObject(h, 0);
@@ -97,11 +106,22 @@ fn gone(pid: u32, within: Duration) -> bool {
     true
 }
 
-/// Kills what a test started even when an assertion fails.
+/// On drop (also while a test panics): ends the given processes and everything below them in the
+/// process tree, so a timed-out discovery or a failed assertion never leaves a sleeper running.
 struct Cleanup(Vec<u32>);
 impl Drop for Cleanup {
     fn drop(&mut self) {
-        for &p in &self.0 {
+        let all = processes();
+        let mut todo = self.0.clone();
+        let mut seen = Vec::new();
+        while let Some(p) = todo.pop() {
+            if seen.contains(&p) {
+                continue;
+            }
+            seen.push(p);
+            todo.extend(all.iter().filter(|c| c.ppid == p).map(|c| c.pid));
+        }
+        for p in seen {
             terminate(p);
         }
     }
@@ -114,19 +134,37 @@ fn child_named(parent: u32, name: &str) -> Option<u32> {
         .map(|p| p.pid)
 }
 
-/// Every `conhost.exe` / `OpenConsole.exe` on the machine (pid, parent pid).
-fn console_hosts() -> Vec<(u32, u32)> {
+/// The `conhost.exe` / `OpenConsole.exe` processes this test process started (their parent is
+/// the process that created the pseudoconsole), which is what a session's console host is.
+fn our_console_hosts() -> Vec<u32> {
+    let me = std::process::id();
     processes()
         .into_iter()
-        .filter(|p| p.name == "conhost.exe" || p.name == "openconsole.exe")
-        .map(|p| (p.pid, p.ppid))
+        .filter(|p| p.ppid == me && (p.name == "conhost.exe" || p.name == "openconsole.exe"))
+        .map(|p| p.pid)
         .collect()
 }
 
-fn script(dir: &Path) -> PathBuf {
-    let p = dir.join("sleep.vbs");
-    std::fs::write(&p, "WScript.Sleep 600000\r\n").unwrap();
-    p
+/// No console host of ours that appeared after `before` is left.
+fn no_console_host_left(before: &[u32]) {
+    wait_for("console hosts to end", Duration::from_secs(10), || {
+        our_console_hosts()
+            .iter()
+            .all(|h| before.contains(h))
+            .then_some(())
+    });
+}
+
+/// The GUI-subsystem program: `wscript.exe` (batch mode, no window) and a script that sleeps.
+fn wscript() -> Option<PathBuf> {
+    let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+    let p = PathBuf::from(root).join(r"System32\wscript.exe");
+    if p.is_file() {
+        Some(p)
+    } else {
+        println!("SKIPPED: wscript.exe is not installed");
+        None
+    }
 }
 
 fn spawn_cmd() -> (Session, tokio::sync::mpsc::Receiver<Event>) {
@@ -165,34 +203,32 @@ fn final_event(rx: &mut tokio::sync::mpsc::Receiver<Event>, t0: Instant) -> (Sta
     }
 }
 
-/// No console host that appeared after `before` is left (hosts other programs own are not ours).
-fn no_console_host_left(before: &[(u32, u32)]) {
-    wait_for("console hosts to end", Duration::from_secs(10), || {
-        let left: Vec<_> = console_hosts()
-            .into_iter()
-            .filter(|h| !before.contains(h))
-            .collect();
-        left.is_empty().then_some(())
-    });
+fn lock() -> std::sync::MutexGuard<'static, ()> {
+    SERIAL.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 fn gui_program_survives(via_drop: bool) {
-    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(wscript) = wscript() else { return };
+    let _g = lock();
     let tmp = tempfile::tempdir().unwrap();
-    let vbs = script(tmp.path());
-    let before = console_hosts();
+    let js = tmp.path().join("sleep.js");
+    std::fs::write(&js, "WScript.Sleep(600000);\r\n").unwrap();
+    let before = our_console_hosts();
     let (s, mut rx) = spawn_cmd();
     let shell = s.pid();
+    let _c = Cleanup(vec![shell]); // also covers a discovery that times out
     let gui = start_and_find(
         &s,
         &format!(
-            "start \"\" \"{}\\System32\\wscript.exe\" //B //Nologo \"{}\"",
-            std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into()),
-            vbs.display()
+            "start \"\" \"{}\" //B //Nologo \"{}\"",
+            wscript.display(),
+            js.display()
         ),
         "wscript.exe",
     );
-    let _c = Cleanup(vec![gui]);
+    // Let it finish starting. A process closed within a few ms of its creation may still be registered
+    // with the console it was created under (seen: about one run in three without this wait).
+    std::thread::sleep(Duration::from_secs(1));
     let t0 = Instant::now();
     if via_drop {
         drop(s);
@@ -217,31 +253,63 @@ fn gui_program_survives(via_drop: bool) {
     terminate(gui);
 }
 
-fn console_job_dies(via_drop: bool) {
-    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-    let before = console_hosts();
+#[derive(Clone, Copy)]
+enum How {
+    Kill,
+    Drop,
+    KillHard,
+    /// The user types `exit` while the job runs.
+    Exit,
+}
+
+fn kind(h: How) -> &'static str {
+    match h {
+        How::Kill => "kill()",
+        How::Drop => "drop",
+        How::KillHard => "kill_hard()",
+        How::Exit => "exit",
+    }
+}
+
+fn console_job_dies(how: How) {
+    let _g = lock();
+    let before = our_console_hosts();
     let (s, mut rx) = spawn_cmd();
     let shell = s.pid();
+    let _c = Cleanup(vec![shell]);
     let ping = start_and_find(&s, "start /b ping -t 127.0.0.1 >nul", "ping.exe");
-    let _c = Cleanup(vec![ping]);
     let t0 = Instant::now();
-    if via_drop {
-        drop(s);
-        drop(rx);
-    } else {
-        s.kill();
-        let (st, took) = final_event(&mut rx, t0);
-        assert_eq!(st, State::Closed);
-        println!("kill() -> Closed in {took:?}");
-        drop(s); // the app drops the session after the tab closed: the job handle goes with it
+    // `s` stays alive until the checks are done for the cases that end with an event, so that
+    // nothing but the close itself (not a dropped job handle) can be what ended the job.
+    match how {
+        How::Drop => {
+            drop(s);
+            drop(rx);
+        }
+        How::Kill | How::KillHard => {
+            if matches!(how, How::Kill) {
+                s.kill();
+            } else {
+                s.kill_hard();
+            }
+            let (st, took) = final_event(&mut rx, t0);
+            assert_eq!(st, State::Closed);
+            println!("{} -> Closed in {took:?}", kind(how));
+        }
+        How::Exit => {
+            assert!(s.write_blocking(bytes::Bytes::from_static(b"exit\r\n")));
+            let (st, _) = final_event(&mut rx, t0);
+            assert_eq!(st, State::Exited(0));
+        }
     }
+    assert!(
+        gone(ping, Duration::from_secs(5)),
+        "the background console job survived the close"
+    );
+    println!("{}: ping gone after {:?}", kind(how), t0.elapsed());
     assert!(
         gone(shell, Duration::from_secs(10)),
         "the shell is still running"
-    );
-    assert!(
-        gone(ping, Duration::from_secs(10)),
-        "the background console job survived the close"
     );
     no_console_host_left(&before);
 }
@@ -258,26 +326,36 @@ fn a_gui_program_started_from_a_tab_survives_drop() {
 
 #[test]
 fn a_background_console_job_dies_on_kill() {
-    console_job_dies(false);
+    console_job_dies(How::Kill);
 }
 
 #[test]
 fn a_background_console_job_dies_on_drop() {
-    console_job_dies(true);
+    console_job_dies(How::Drop);
+}
+
+#[test]
+fn a_background_console_job_dies_on_kill_hard() {
+    console_job_dies(How::KillHard);
+}
+
+#[test]
+fn a_background_console_job_dies_when_the_shell_exits_by_itself() {
+    console_job_dies(How::Exit);
 }
 
 /// A console grandchild of a console child (`cmd /c ping -t`) dies too, and so does an
 /// idle shell with nothing running.
 #[test]
 fn a_nested_console_tree_and_an_idle_shell_die_on_kill() {
-    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _g = lock();
     let (s, mut rx) = spawn_cmd();
     let shell = s.pid();
+    let _c = Cleanup(vec![shell]);
     let sub = start_and_find(&s, "start /b cmd /c ping -t 127.0.0.1 >nul", "cmd.exe");
     let ping = wait_for("nested ping", Duration::from_secs(15), || {
         child_named(sub, "ping.exe")
     });
-    let _c = Cleanup(vec![sub, ping]);
     s.kill();
     let (st, _) = final_event(&mut rx, Instant::now());
     assert_eq!(st, State::Closed);
@@ -293,6 +371,7 @@ fn a_nested_console_tree_and_an_idle_shell_die_on_kill() {
 
     let (s, mut rx) = spawn_cmd();
     let shell = s.pid();
+    let _c = Cleanup(vec![shell]);
     std::thread::sleep(Duration::from_millis(300));
     s.kill();
     let (st, _) = final_event(&mut rx, Instant::now());
@@ -330,10 +409,11 @@ fn this_exe_name() -> String {
 
 #[test]
 fn a_console_program_that_ignores_the_close_event_is_killed_too() {
-    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _g = lock();
     let exe = std::env::current_exe().unwrap();
     let (s, mut rx) = spawn_cmd();
     let shell = s.pid();
+    let _sweep = Cleanup(vec![shell]); // also covers a discovery that times out
     let stubborn = start_and_find(
         &s,
         &format!(
@@ -379,7 +459,7 @@ fn helper_opens_a_session_and_aborts() {
 /// console children running: the pseudoconsole's pipes break and the job holding the shell closes.
 #[test]
 fn a_crash_of_the_app_leaves_no_shell_and_no_console_job() {
-    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _g = lock();
     let out = std::process::Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",
@@ -412,7 +492,7 @@ fn a_crash_of_the_app_leaves_no_shell_and_no_console_job() {
 #[cfg(feature = "ssh")]
 #[test]
 fn proxy_command_tree_dies_with_its_guard() {
-    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _g = lock();
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -424,10 +504,10 @@ fn proxy_command_tree_dies_with_its_guard() {
         let child = cmd.spawn().unwrap();
         let cmd_pid = child.id().unwrap();
         let guard = crate::platform::guard_child(&child).unwrap();
+        let _c = Cleanup(vec![cmd_pid]);
         let ping = wait_for("the proxy program", Duration::from_secs(15), || {
             child_named(cmd_pid, "ping.exe")
         });
-        let _c = Cleanup(vec![cmd_pid, ping]);
         drop(guard);
         assert!(gone(cmd_pid, Duration::from_secs(10)), "cmd.exe survived");
         assert!(

@@ -89,6 +89,7 @@ Web and mobile are a separate future project.
 - Windows: core and app keep two NTSTATUS name tables with different wording (`nekoterm-core` `stream/session.rs`, `crates/nekoterm/src/session.rs`); one shared table in core.
 - Selftest timing (`crates/nekoterm/src/selftest.rs`): keystroke latency is measured by polling with gpui's 1 ms timer, which on Windows fires far less often, so Windows reports about 15 ms too much per step (real keystroke to paint start 19 ms, reported 34 ms). Record timestamps where the events happen (write, last parse, paint) instead. Details in `docs/windows-arm64.md` ("Keystroke latency and first frame").
 - First frame (`crates/nekoterm`): starting the PTY spawn and shell discovery on a thread before `Application::run`, like the store prefetch, would save about 80 ms on Windows (first frame 444-455 ms after `main`, of which gpui/D3D11 init is about 310 ms).
+- Windows: programs with their own hidden console (`start /min cmd`, `Start-Process -WindowStyle Hidden`, `ssh -f`) survive a closed tab by design and are invisible to the user afterwards. The session does not track or observe "console children gone", so a stuck console host teardown would go unnoticed (`docs/windows-arm64.md`, "Closing a tab").
 - The `cross-windows` CI job: owner decision pending (enable as is, pin the SDK download to a release and checksum, or keep manual now that a Windows machine builds natively).
 
 ## Never verified anywhere
