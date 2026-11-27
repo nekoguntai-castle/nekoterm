@@ -16,7 +16,8 @@
 #      (The first call the save makes is a read, so that is what is abandoned; a write abandoned
 #      while it waits, which is taken back with a notice when it lands, is covered by
 #      nekoterm-store/tests/keychain_unlock.rs.)
-#   C. as B, but the wait is ended with the Esc key (the bar says "Esc to cancel").
+#   C. as B over the editor: the bar does not offer Esc there (a dialog owns it); Esc to cancel is
+#      for the terminal as the keyboard owner (unit-tested in root.rs, not driven here).
 # The shots must be looked at by eye.
 set -u
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -34,7 +35,9 @@ PASSWORD="kc-wait-pw-1"
 # (tests/support/private-bus.conf), and the bus and the fake service get a private runtime
 # directory, home and data directory: if the fake service is missing, slow or dead, nothing can be
 # activated, so a real keyring daemon is never started against the developer's keyring files.
-PRIV="$OUT/private"; mkdir -p "$PRIV/run" "$PRIV/home" "$PRIV/data"; chmod 700 "$PRIV/run"
+# (a short path under /tmp: a socket path is limited to about 100 characters)
+PRIV=$(mktemp -d /tmp/nekoterm-kcw.XXXXXX); mkdir -p "$PRIV/run" "$PRIV/home" "$PRIV/data"; chmod 700 "$PRIV/run"
+trap 'kill ${BUS:-0} ${FAKE:-0} 2>/dev/null; rm -rf "$PRIV"' EXIT
 PRIVENV=(XDG_RUNTIME_DIR="$PRIV/run" HOME="$PRIV/home" XDG_DATA_HOME="$PRIV/data")
 env -u DBUS_SESSION_BUS_ADDRESS "${PRIVENV[@]}" dbus-daemon --config-file="$ROOT/crates/nekoterm-store/tests/support/private-bus.conf" --nofork --print-address=3 3>"$OUT/bus.addr" >/dev/null 2>&1 & BUS=$!
 for _ in $(seq 50); do [ -s "$OUT/bus.addr" ] && break; sleep 0.1; done
@@ -50,7 +53,7 @@ grep -q ready "$OUT/fake.log" || { echo "the fake secret service did not start (
 N=$((90 + RANDOM % 500)); while [ -e "/tmp/.X11-unix/X$N" ]; do N=$((N + 1)); done
 export DISPLAY=:$N
 Xvfb "$DISPLAY" -screen 0 1280x800x24 >"$OUT/xvfb.log" 2>&1 & XVFB=$!
-trap 'kill ${POKER:-0} ${APP:-0} $XVFB $FAKE $BUS 2>/dev/null' EXIT
+trap 'kill ${POKER:-0} ${APP:-0} $XVFB $FAKE $BUS 2>/dev/null; rm -rf "$PRIV"' EXIT
 for _ in $(seq 50); do [ -e "/tmp/.X11-unix/X$N" ] && break; sleep 0.1; done
 XI="python3 $ROOT/scripts/xinput.py"
 FAIL=0
@@ -105,16 +108,19 @@ sleep 9
 shot b06-after-the-abandoned-call-finished
 check "B: the keychain was not marked broken (no 'did not answer' in the window log)" '! grep -aq "did not answer" "$OUT/app.log"'
 
-# --- C: locked again; Esc ends the wait too (the bar says "Esc to cancel"), nothing is saved
+# --- C: locked again; over the editor (a dialog owns Esc) the bar does not promise Esc and Esc
+# does not cancel; the palette action does ("Cancel waiting for the system keychain")
 BEFORE=$(dbc "SELECT count(*) FROM secret_bindings")
 kill -USR1 $FAKE; sleep 0.5
 new_bookmark "Third"
 key ctrl+Return 2.5
-shot c07-waiting-esc
-key Escape 1.2
-shot c08-cancelled-with-esc
-check "C: the app is still running" 'kill -0 $APP'
-check "C: Esc stored no password" '[ "$(dbc "SELECT count(*) FROM secret_bindings")" = "$BEFORE" ]'
+shot c07-waiting-no-esc-hint
+key Escape 1.0
+shot c08-esc-did-not-cancel
+check "C: Esc over a dialog did not end the wait (the bar is still there; see c08)" 'kill -0 $APP'
+$XI click "$CX" "$CY"; sleep 1.2
+shot c09-cancelled
+check "C: cancelling stored no password" '[ "$(dbc "SELECT count(*) FROM secret_bindings")" = "$BEFORE" ]'
 sleep 9
 check "C: the keychain was not marked broken" '! grep -aq "did not answer" "$OUT/app.log"'
 kill $APP 2>/dev/null; wait $APP 2>/dev/null
