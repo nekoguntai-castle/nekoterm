@@ -93,6 +93,11 @@ impl Listener {
     pub fn accept(&self) -> io::Result<Conn> {
         self.inner.accept().map(|(c, _)| c)
     }
+
+    /// Nothing to answer on a Unix socket (the file's mode is the protection).
+    pub fn greet(&self, c: Conn) -> io::Result<Conn> {
+        Ok(c)
+    }
 }
 
 impl Drop for Listener {
@@ -103,6 +108,12 @@ impl Drop for Listener {
 
 pub fn connect(data_dir: &Path) -> io::Result<(Conn, String)> {
     UnixStream::connect(socket_path(data_dir)?).map(|c| (c, String::new()))
+}
+
+/// A connection that sends nothing (tests).
+#[cfg(test)]
+pub fn silent(data_dir: &Path) -> io::Result<Conn> {
+    UnixStream::connect(socket_path(data_dir)?)
 }
 
 /// Make a connection to our own socket so a blocked `accept` returns (the listener is being shut down).
