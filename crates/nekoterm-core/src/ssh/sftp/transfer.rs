@@ -1450,11 +1450,12 @@ async fn transfer_pass(
             None => break (cand, None, 0, None),
             Some(i) => match run.temps.owns_temp(&cand) {
                 // The ledger knows the name, and the file is what it wrote so far (a regular file, with the identity
-                // recorded where there is one, and not longer than the source: somebody who extended it made it
-                // theirs).
+                // recorded where there is one, and, for a remote file, not longer than the source: somebody who
+                // extended it made it theirs).
                 Some(id)
                     if owned(&cand, id, &i)
-                        && !matches!((i.size, size), (Some(have), Some(total)) if have > total) =>
+                        && !(matches!(cand, Dest::Remote(..))
+                            && matches!((i.size, size), (Some(have), Some(total)) if have > total)) =>
                 {
                     let mut start = 0u64;
                     let mut expect_id: Option<(u64, u64)> = None;
@@ -1470,8 +1471,10 @@ async fn transfer_pass(
                         if tail_matches(src, &cand, have, o.resume_check_bytes).await? {
                             start = have;
                             expect_id = *rid;
-                        } else {
-                            // The bytes at the name are not the ones we wrote: it is somebody's now, and left as it is.
+                        } else if matches!(cand, Dest::Remote(..)) {
+                            // The bytes at the name are not the ones we wrote: it is somebody's now, and left as it
+                            // is. (A local file with the recorded identity is ours whatever it holds: it is started
+                            // again, the old file replaced.)
                             run.temps.disown_temp(dst, &cand);
                             continue;
                         }
