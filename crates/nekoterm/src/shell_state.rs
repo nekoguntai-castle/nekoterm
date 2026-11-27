@@ -454,7 +454,7 @@ mod tests {
         }
         let recs = r.st.marks.records().len();
         assert!(
-            recs >= 2 && recs <= 8,
+            (2..=8).contains(&recs),
             "only what the history holds: {recs}"
         );
         let last = recs - 1;
