@@ -49,7 +49,7 @@ pub fn next_baud(now: u32, step: i32) -> Option<u32> {
 
 pub enum StreamEvent {
     TitleChanged,
-    /// A clean end: close the tab.
+    /// A clean end: close the pane (and its tab when it was the last).
     Close,
     /// The connection came up (last-used and history).
     Established,
@@ -619,7 +619,7 @@ impl StreamView {
                 "Enter will {verb} in {} s, Ctrl+Shift+W closes the tab.",
                 d.as_secs() + 1
             ),
-            None => format!("Press Enter to {verb}, Ctrl+Shift+W to close the tab."),
+            None => format!("Press Enter to {verb}, Ctrl+Shift+X to close this pane."),
         };
         let (mut msg, color) = if self.status.connected {
             (

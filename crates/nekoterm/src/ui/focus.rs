@@ -387,6 +387,22 @@ mod tests {
     }
 
     #[test]
+    fn a_sibling_pane_holding_focus_is_stray_at_once() {
+        // Focus on a pane of the shown tab that is not the active one (a split's sibling): the
+        // keyboard has to come back to the active pane, with or without a settled frame, the same
+        // as for any other non-owner. A click makes the sibling active first (Root::pane_clicked),
+        // so what reaches this rule is only focus that nobody asked for.
+        let sibling = Place::Pane(PaneId::alloc());
+        assert!(needs_move(sibling, false));
+        assert!(needs_move(sibling, true));
+        assert_ne!(
+            sibling,
+            Place::Other,
+            "a sibling is told apart from other tabs and layers"
+        );
+    }
+
+    #[test]
     fn an_unknown_handle_is_left_alone_until_the_frame_has_settled() {
         assert!(
             !needs_move(Place::Unknown, false),

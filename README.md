@@ -206,6 +206,24 @@ serial) drive the terminal through one interface (`nekoterm_core::stream`: `Byte
   preview's exact bytes and options are what gets applied, and a file that adds commands, startup input or moved hosts needs an
   extra confirmation.
 
+* **Split panes, tiled** (`ui/panes.rs` the tree and the workspace, `ui/tiles.rs` geometry, `Root::layout_view` the renderer): a
+  tab owns a tree of splits (n-ary, a ratio per child, no split with fewer than two children, no split directly inside a
+  split of its own axis, every pane once) and names its active pane; every pane's session state is in one map keyed by pane id,
+  and the tree, the map, the active pane and the zoom are only changed together by `Workspace`
+  (`Workspace::check` states the rules; a debug build asserts them after every change). Actions: split right / down / along the
+  longer edge (a local shell with the default profile), the same three with the pane's bookmark (through the ordinary bookmark
+  flow; a bookmark that changed since the pane opened asks first, as a reconnect does), close pane, focus pane (left, right, up,
+  down, next, previous), resize pane (a percentage of the split) and zoom. Default chords (none taken by the terminal-use rules in
+  `actions.rs`): Ctrl+Shift+D split right, Ctrl+Shift+S split down, Ctrl+Shift+X close pane, Ctrl+Shift+Z zoom, Alt+Shift+arrows
+  focus, Ctrl+Alt+Shift+arrows resize; the others are in the palette. A pane is never smaller than 200 x 100 px: a split that
+  would make one is refused with a message, and a resize, a divider drag or a shrinking window keeps every pane at that minimum
+  while the space allows it. When the active pane closes (or ends) the next pane in layout order takes the keyboard, else the
+  previous one. Zoom shows the active pane at the tab's full size and ends when another pane becomes active, the zoomed pane
+  closes, one pane is left, or a split, a resize or a focus move is asked for; a hidden pane ending leaves it alone. A press on a
+  pane makes it the active one. Sizes are computed once per layout change (`Root::apply_sizes`) and sent to a terminal only when
+  its grid changes. Closing a tab asks once and says how many sessions end. Not built yet: floating panes, drag to rearrange,
+  arrange commands, snap, tear-off, broadcast input, saved layouts, dimming (`docs/TRACKER.md`).
+
 * **Keyboard ownership** (`ui/focus.rs`): exactly one layer owns the keyboard (menu, palette, topmost dialog, quick connect,
   the sidebar when the user put the keyboard there, a prompt in the active tab, terminal) and it is derived from state. True
   modals (menu, palette, dialogs) are modal; an in-tab prompt is not: a click on the sidebar or its search box gives that layer
@@ -259,7 +277,7 @@ serial) drive the terminal through one interface (`nekoterm_core::stream`: `Byte
 
 The widget kit (`crates/nekoterm/src/ui/`) is in-house because gpui 0.2.2 ships few widgets: text input (selection, clipboard, IME,
 masked), multi-line text area, buttons, checkbox, radio, segmented control, select, number field, virtual list and tree, scroll
-container, modal, context menu, tooltip, toast, tab strip and the resizable split. One focus model (`ui/focus.rs`) derives the
+container, modal, context menu, tooltip, toast, tab strip and the splitter (sidebar and panes). One focus model (`ui/focus.rs`) derives the
 single keyboard owner from state.
 
 ## Self-test and benchmarks

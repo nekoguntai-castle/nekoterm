@@ -1969,7 +1969,7 @@ impl Root {
         let Some(t) = self.ws.tabs.get(idx) else {
             return;
         };
-        let (title, panes) = (t.title.clone(), t.layout.leaves());
+        let (title, panes, tab_id) = (t.title.clone(), t.layout.leaves(), t.id);
         // Titles of the panes whose session is still running (already sanitised at the boundary).
         let live: Vec<String> = self
             .ws
@@ -2007,8 +2007,9 @@ impl Root {
                 message,
                 confirm_label: "Close tab".into(),
                 danger: true,
-                // The dialog remembers the panes, not the tab's position: a pane closed
-                // meanwhile is skipped. One dialog covers every pane of the tab.
+                // The dialog remembers the tab's identity, not its position: it closes every pane
+                // the tab has when the answer comes (one that was split off meanwhile included,
+                // one that closed meanwhile is simply gone). One dialog covers every pane.
                 unattended: false,
                 details: details
                     .into_iter()
@@ -2021,8 +2022,8 @@ impl Root {
                     .collect(),
                 then: std::rc::Rc::new(move |window, cx| {
                     this.update(cx, |r, cx| {
-                        for id in &panes {
-                            r.close_pane(*id, window, cx);
+                        if let Some(i) = r.ws.tab_index_by_id(tab_id) {
+                            r.close_tab(i, window, cx);
                         }
                     })
                 }),
@@ -2246,11 +2247,9 @@ impl Root {
                 Place::Other
             };
         }
-        let in_background_tab = false;
         let active_pane_not_owner =
             !matches!(owner, Layer::Terminal | Layer::SshPrompt) && active_handles.contains(&cur);
-        let other = in_background_tab
-            || active_pane_not_owner
+        let other = active_pane_not_owner
             || (owner != Layer::Sidebar && sidebar_has)
             || (owner != Layer::QuickConnect && quick_inside)
             || (owner != Layer::Palette && palette_inside)
@@ -4290,6 +4289,41 @@ mod tests {
             "an identical request is not queued twice"
         );
         assert_eq!(q.len(), 2);
+    }
+
+    #[test]
+    fn a_split_waiting_for_an_unlock_goes_with_its_target_pane() {
+        let split = |t: usize, axis| Dest::Split {
+            target: pid(t),
+            axis,
+        };
+        let mut q = PendingQueue::default();
+        assert!(q.push(pend("a", split(1, Axis::Horizontal))));
+        assert!(q.push(pend("b", split(2, Axis::Vertical))));
+        assert!(q.push(pend("c", Dest::Pane(pid(1)))));
+        // The target closes while the unlock dialog is up: its split and its reconnect are
+        // dropped, the other pane's split stays.
+        q.drop_pane(pid(1));
+        assert_eq!(q.take_all(), vec![pend("b", split(2, Axis::Vertical))]);
+    }
+
+    #[test]
+    fn a_destination_names_where_the_new_pane_goes() {
+        let t = pid(3);
+        assert_eq!(Dest::NewTab.placement(), Placement::NewTab);
+        assert_eq!(Dest::ActiveIfDead.placement(), Placement::NewTab);
+        assert_eq!(Dest::Pane(t).placement(), Placement::NewTab);
+        assert_eq!(
+            Dest::Split {
+                target: t,
+                axis: Axis::Vertical
+            }
+            .placement(),
+            Placement::Split {
+                target: t,
+                axis: Axis::Vertical
+            }
+        );
     }
 
     #[test]
