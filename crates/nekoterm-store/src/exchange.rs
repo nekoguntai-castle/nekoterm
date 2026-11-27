@@ -215,6 +215,10 @@ pub struct ImportReport {
     pub bookmarks: Counts,
     pub themes: Counts,
     pub quick_commands: Counts,
+    /// Of the quick commands this import wrote, how many are unreviewed afterwards (a created
+    /// one, or one whose text or Enter flag the file changed). An overwrite that changed nothing
+    /// sent leaves a reviewed command reviewed and is not counted.
+    pub quick_unreviewed: usize,
     pub settings: Counts,
     pub secrets_imported: usize,
     /// Imported bookmarks that run or type something (one entry per bookmark and kind of
@@ -1305,7 +1309,7 @@ fn apply_quick_commands(
     strat: MergeStrategy,
     report: &mut ImportReport,
 ) -> Result<()> {
-    let mut to_review = 0usize;
+    let mut touched: Vec<String> = Vec::new();
     let mut seen: HashSet<&str> = HashSet::new();
     for q in &doc.quick_commands {
         let shown = crate::util::shown_name(&q.name);
@@ -1326,9 +1330,9 @@ fn apply_quick_commands(
             }
         };
         // A document that lists one id twice: the first wins, the rest are skipped.
-        if q.id.is_empty() || q.id.chars().count() > 128 || !seen.insert(q.id.as_str()) {
+        if !crate::util::valid_id(&q.id) || !seen.insert(q.id.as_str()) {
             report.warnings.push(format!(
-                "quick command {shown:?} skipped: its id is missing or repeated"
+                "quick command {shown:?} skipped: its id is missing, repeated or has characters that are not allowed"
             ));
             report.record("quick command", &q.id, &shown, Action::Invalid);
             continue;
@@ -1347,9 +1351,8 @@ fn apply_quick_commands(
         let res: Result<String> = (|| match (&existing, action) {
             (Some(old), Action::Updated) => {
                 quick_commands::update_raw(tx, &q.id, &v)?;
-                if old.text != v.text || old.enter != v.enter {
-                    to_review += 1;
-                }
+                let _ = old;
+                touched.push(q.id.clone());
                 Ok(q.id.clone())
             }
             _ => {
@@ -1373,7 +1376,7 @@ fn apply_quick_commands(
                     reviewed: false,
                 };
                 quick_commands::insert_raw(tx, &n, false)?;
-                to_review += 1;
+                touched.push(id.clone());
                 Ok(id)
             }
         })();
@@ -1388,6 +1391,14 @@ fn apply_quick_commands(
             Err(e) => return Err(e),
         }
     }
+    // Count what is really unreviewed now (the mark follows the content), not what was written.
+    let mut to_review = 0usize;
+    for id in &touched {
+        if quick_commands::get_raw(tx, id)?.is_some_and(|q| !q.reviewed) {
+            to_review += 1;
+        }
+    }
+    report.quick_unreviewed = to_review;
     if to_review > 0 {
         report.warnings.push(format!(
             "{to_review} quick command(s) came from the file and ask for your review before their first run"
