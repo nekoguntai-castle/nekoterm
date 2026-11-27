@@ -97,7 +97,8 @@ shot 09-editor-password-typed-masked
 key ctrl+Return 5.0
 shot 10-saved-but-vault-not-created
 # First run with the vault backend: the password needs a master password. The editor says so and offers Unlock.
-$XI click $((WX+903)) $((WY+551)); sleep 1.2
+# (the editor wraps a long message, so the Unlock button sits at the right edge of the dialog)
+$XI click $((WX+785)) $((WY+553)); sleep 1.2
 shot 11-create-master-password
 $XI type "correct horse battery staple"; sleep 0.3; key Tab 0.3; $XI type "correct horse battery staple"; sleep 0.5
 shot 12-master-password-strength
