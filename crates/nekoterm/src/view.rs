@@ -1233,7 +1233,7 @@ impl Render for TerminalView {
                 self.theme.ansi[11]
             };
             let msg = format!(
-                "{}  Press Enter to restart, Ctrl+Shift+W to close the tab.",
+                "{}  Press Enter to restart, Ctrl+Shift+X to close this pane.",
                 status_line(end)
             );
             crate::banner::end_banner_sized(
