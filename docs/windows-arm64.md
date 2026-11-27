@@ -175,6 +175,18 @@ What to expect, and check, on the real machine:
 * **Port names.** `COM10` and above need the `\\.\COM10` form; `serialport` adds it. `SerialSession::port_name`
   reports what the caller passed.
 
+## In-band transfers and X11 forwarding on Windows
+
+`cargo test --release -p nekoterm-core --all-features` runs the in-band transfer engine (ZMODEM, XMODEM, trzsz,
+the file sink) and the X11 forwarding tests on Windows ARM64 (lib 398; `inband_driver` 10, `inband_fuzz` 3, `inband_random` 1, `inband_regress` 21, `inband_sink` 13, `inband_sink2` 9, `ssh_x11` 34; all pass with the SSH and telnet fixtures skipped). Three things only Windows showed: a
+remote modification time past the range of `SystemTime` (about the year 30828 there) panicked, so `clamp_mtime`
+now uses `checked_add` and falls back to "now"; the file sink identified its temporary file by creation time, which
+Windows restores for a file that reuses a deleted name (file system tunneling), so it removed someone else's file
+(now the volume serial and file index, in `inband/fsys/windows.rs`); and the X11 test helper read `/dev/urandom`
+(now the `getrandom` crate). Still gated: the X11 tests that start Xvfb or use the Docker fixture (Unix; skipped with
+`NEKOTERM_SSH_TESTS=skip`), the named-pipe case of the authority-file test (`mkfifo`, Unix only), and forwarding to
+a Windows X server such as VcXsrv, which has not been run.
+
 ## Closing a tab: what ends and what keeps running
 
 Decision (the owner's): when a local tab closes, `kill()` and `Drop` alike, the programs **still attached to the

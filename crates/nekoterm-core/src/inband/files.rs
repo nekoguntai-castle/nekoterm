@@ -458,10 +458,7 @@ pub fn list_leftover_temp_files(dir: impl AsRef<Path>) -> io::Result<Vec<PathBuf
 /// something else that took the name since is left alone. Best effort (there is a short window
 /// between the check and the removal; the name is random, so nothing else is likely to use it).
 fn remove_if_ours(path: &Path, id: FileId) {
-    if let Ok(md) = fs::symlink_metadata(path)
-        && md.file_type().is_file()
-        && fsys::file_id(&md) == id
-    {
+    if fsys::id_of_path(path).is_ok_and(|now| now == id) {
         let _ = fs::remove_file(path);
     }
 }
@@ -471,7 +468,10 @@ fn remove_if_ours(path: &Path, id: FileId) {
 fn clamp_mtime(t: i64) -> std::time::SystemTime {
     let now = std::time::SystemTime::now();
     let secs = u64::try_from(t).unwrap_or(0);
-    (std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs.min(1 << 40))).min(now)
+    // A value past the range of `SystemTime` (narrower on Windows) counts as "now".
+    std::time::UNIX_EPOCH
+        .checked_add(std::time::Duration::from_secs(secs))
+        .map_or(now, |t| t.min(now))
 }
 
 impl FileSink for DirSink {
@@ -542,8 +542,8 @@ impl FileSink for DirSink {
                 Err(e) => return Err(e),
             }
         };
-        let id = match file.metadata() {
-            Ok(md) => fsys::file_id(&md),
+        let id = match fsys::id_of_file(&file) {
+            Ok(id) => id,
             Err(e) => {
                 drop(file);
                 let _ = fs::remove_file(&tmp);
