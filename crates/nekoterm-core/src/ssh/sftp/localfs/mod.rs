@@ -266,8 +266,48 @@ pub(crate) fn nanos_of(m: &std::fs::Metadata) -> Option<u32> {
 }
 
 /// Identity of an open file.
+#[cfg(not(windows))]
 pub(crate) fn file_id(f: &File) -> Option<(u64, u64)> {
     f.metadata().ok().and_then(|m| id_of(&m))
+}
+
+/// Identity of an open file: the volume serial number and the file id (`FileIdInfo`, which also
+/// covers ReFS), or the 64-bit file index where that is not supported. The 128-bit id is folded
+/// into 64 bits (NTFS ids are 64-bit: the fold is exact there). `None` for an all-zero id (some
+/// network and FAT-family volumes): such a file is not provably ours and is not continued.
+/// (Std has no stable file index, so `id_of` of a `Metadata` stays `None`: only a handle has one.)
+#[cfg(windows)]
+pub(crate) fn file_id(f: &File) -> Option<(u64, u64)> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, FILE_ID_INFO, FileIdInfo, GetFileInformationByHandle,
+        GetFileInformationByHandleEx,
+    };
+    let handle = f.as_raw_handle() as _;
+    // SAFETY: an all-zero `FILE_ID_INFO` (integers and a byte array) is valid.
+    let mut ex: FILE_ID_INFO = unsafe { std::mem::zeroed() };
+    // SAFETY: `handle` is open for the call, and the buffer is a `FILE_ID_INFO` of the size passed.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            handle,
+            FileIdInfo,
+            std::ptr::from_mut(&mut ex).cast(),
+            std::mem::size_of::<FILE_ID_INFO>() as u32,
+        )
+    };
+    if ok != 0 {
+        let id = u128::from_le_bytes(ex.FileId.Identifier);
+        let folded = (id as u64) ^ ((id >> 64) as u64).rotate_left(17);
+        return (id != 0).then_some((ex.VolumeSerialNumber, folded));
+    }
+    // SAFETY: an all-zero struct of plain integers and file times is valid.
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: `handle` is open for the call, and `info` is a valid out-pointer.
+    if unsafe { GetFileInformationByHandle(handle, &mut info) } == 0 {
+        return None;
+    }
+    let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+    (index != 0).then_some((u64::from(info.dwVolumeSerialNumber), index))
 }
 
 /// What `fstat` of an open file says, in our terms.
@@ -716,5 +756,24 @@ mod tests {
         // A probe of a case-sensitive directory says so, and leaves nothing behind.
         assert_eq!(dir.probe_case_insensitive(), Some(false));
         assert_eq!(std::fs::read_dir(t.path()).unwrap().count(), 0);
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+
+    /// A local file has an identity on Windows too (a resume continues only a file whose identity
+    /// was recorded): the same for two handles of one file, different for another file.
+    #[test]
+    fn open_file_has_a_stable_identity() {
+        let t = tempfile::tempdir().unwrap();
+        let (a, b) = (t.path().join("a"), t.path().join("b"));
+        std::fs::write(&a, b"x").unwrap();
+        std::fs::write(&b, b"x").unwrap();
+        let ia = file_id(&File::open(&a).unwrap());
+        assert!(ia.is_some());
+        assert_eq!(ia, file_id(&File::open(&a).unwrap()));
+        assert_ne!(ia, file_id(&File::open(&b).unwrap()));
     }
 }
