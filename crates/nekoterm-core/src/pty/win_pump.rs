@@ -407,6 +407,9 @@ impl<O: Os> Core<O> {
 
     pub(crate) fn kill_hard(&self) {
         self.begin_close();
+        // Start closing the console too (on its own thread, never blocking the caller): the console
+        // host ends the programs still attached, which the job (holding only the shell) does not.
+        self.close_console_async();
         self.os.terminate_job();
     }
 

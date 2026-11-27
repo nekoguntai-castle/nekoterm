@@ -36,7 +36,7 @@ Probably, in roughly this order. None of these was observed; they come from read
 2. **GPU / shaders.** Release builds need `fxc.exe` (see "Release shaders"); a blank window or a dying process on virtual GPUs (see "Known risks").
 3. **The Store PowerShell 7 may not be found.** Its entry is an App Execution Alias, `%LOCALAPPDATA%\Microsoft\WindowsApps\pwsh.exe`, a reparse point (`IO_REPARSE_TAG_APPEXECLINK`). Discovery and `prepare()` decide existence with `Path::is_file()`; whether that returns true for such an alias is **unverified** (std's metadata call may fail on it). If `pwsh` is missing from the menu on a machine that has it from the Store, this is the first suspect; use `GetFileAttributesW` / `symlink_metadata` or accept the alias path without a file check. Whether `CreateProcessW` can start the alias with `PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE` is also unverified.
 4. **Output at the end of a session.** The exit path (record the exit, close the pseudoconsole on a helper thread, keep reading until EOF) relies on the output pipe ending after `ClosePseudoConsole`. How and when conhost flushes its last frame differs between Windows builds; that is what the helper thread and the drain bound (`Timing::exit_quiet`, 1.5 s of silence after the later of the last output and the exit; `exit_max`, 4 s) are for. If the end of a session is slow, the pipe never reached EOF.
-5. **Programs started from a tab**: console programs attached to the tab end with it, GUI programs and programs in their own window keep running; see "Closing a tab".
+5. **Programs started from a tab**: console programs attached to the tab end with it, GUI programs and programs with their own console (visible, hidden or minimised) keep running; see "Closing a tab".
 6. **ProxyCommand and `%d`.** Tokens substituted into a `cmd.exe` command line must be ASCII and free of cmd metacharacters, so a non-ASCII host alias, user name or home directory (`C:\Users\José`) is refused with a message, and a home directory with a space cannot be used as `%d`.
 7. **`pwsh`/`cmd` in `PATH` with relative entries** (`.`, `bin`) are skipped by design.
 8. Antivirus / SmartScreen on an unsigned binary that loads a sideloaded DLL.
@@ -57,7 +57,7 @@ Each item is also listed as a `// UNTESTED on Windows:` note at the top of the f
    pseudoconsole on a helper thread and keeps consuming until the output pipe ends; nothing is discarded on this
    path. Watch that the pipe really reaches EOF after the close (otherwise the session ends only after
    `Timing::exit_quiet`: a slow exit) and tune `Timing` in `win_pump.rs` if needed.
-4. **Close and tree kill**: `kill()` -> `Closed` within 2 s; no leftover `OpenConsole.exe` /
+4. **Close: attached programs end, detached ones stay**: `kill()` -> `Closed` within 2 s; no leftover `OpenConsole.exe` /
    `conhost.exe` / shell / grandchild (`ping -t`) processes; dropping a `Session` has the same effect
    (the console host ends what is attached; GUI programs started with `start` keep running, see "Closing a tab"); closing while the consumer has stopped reading does not
    deadlock (the reader keeps draining and discarding; `ClosePseudoConsole` runs on its own thread, so even a
@@ -157,8 +157,9 @@ Windows-specific code. What to expect, and check, on the real machine:
 
 Decision (the owner's): when a local tab closes, `kill()` and `Drop` alike, the programs **still attached to the
 tab's pseudoconsole end, and nothing else does**. A program that went into its own window keeps running: a GUI
-program started with `start`, `code .`, `explorer .`, and a console program in its own console (`start cmd`).
-Windows Terminal behaves the same. A background console job of the shell (`start /b ping -t 127.0.0.1`, a console
+program started with `start`, `code .`, `explorer .`, and a console program in its own console (`start cmd`), including
+one that is hidden or minimised (`start /min cmd`, `Start-Process -WindowStyle Hidden`, `ssh -f`). Nothing here was
+compared with another terminal; how Windows Terminal or others behave is not measured. A background console job of the shell (`start /b ping -t 127.0.0.1`, a console
 child) is attached and dies.
 
 How it works (`pty/windows.rs`, `winjob.rs`):
@@ -172,7 +173,9 @@ How it works (`pty/windows.rs`, `winjob.rs`):
   console when the pseudoconsole closes or its pipes break. Measured on Windows 11 ARM64 with both ConPTY
   implementations (kernel32 and the sideloaded pair): `ping -t` as a background job, a console child and
   its own console child, and a console program that handles `CTRL_CLOSE_EVENT` and ignores it are all gone within
-  about 15 ms of `Closed`. A GUI-subsystem program is not attached to the console and is not touched.
+  about 15 ms of `Closed`. A GUI-subsystem program is not attached to the console and is not touched. A console child
+  that ignores the close event is ended by the console host's teardown, not by NekoTerm; NekoTerm only closes the
+  pseudoconsole and ends the shell.
 * Crash of NekoTerm: the pipes break, the console host ends the attached programs (tested by aborting a process
   that owns a session and a background `ping -t`), and the job ends the shell. Detached programs stay.
 * ProxyCommand is unchanged: its job has no breakaway, so `cmd.exe` and the proxy program under it die with the
@@ -182,7 +185,7 @@ Alternatives weighed:
 
 * *Keep the whole-tree job* (the previous behaviour): no orphans, but a GUI program started from a tab dies with it.
 * `JOB_OBJECT_LIMIT_BREAKAWAY_OK`: a child leaves the job only when its creator asks with `CREATE_BREAKAWAY_FROM_JOB`.
-  `cmd`'s `start` and `explorer` do not, so nothing would change.
+  `cmd`'s `start` and `explorer` are believed not to pass it (not measured; this is why the option was not taken).
 * No job at all, kill by the console's process list (`AttachConsole` + `GetConsoleProcessList` in a helper process):
   exact, but it needs a helper process or a re-exec hook in the application and an attach per close. The console
   host already does this work, so it is not built. Telling attached from detached by walking the process tree
@@ -194,6 +197,10 @@ never returns (the case the grace period exists for), the shell is still termina
 console child could survive until the host ends. That has not been seen. `kill_hard()` ends the shell at once and
 leaves its console children to the console closing, which also happens when the application exits right after.
 A program that calls `FreeConsole()` or is started detached (`DETACHED_PROCESS`) is not attached and survives.
+The guarantee rests on the console host and was measured only on Windows 11 ARM64 (build 28000), with kernel32's
+ConPTY and the sideloaded pair; other Windows builds and the x64 build are not measured. A program started within
+milliseconds of the close may not yet be attached to the console; the tests wait 1 s after starting programs before
+closing, and a program started inside that window has no guaranteed outcome.
 
 Tests (`pty/win_close_tests.rs`, Windows only, no window opens: the GUI-subsystem program is `wscript.exe //B`
 running a script that sleeps): a GUI program survives `kill()` and `Drop`; a background console job, a nested
