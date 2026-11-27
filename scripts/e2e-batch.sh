@@ -16,11 +16,17 @@
 #      question names the panes, Cancel pastes nothing, Paste goes to all, each by its own
 #      bracketed-paste mode.
 #   5. A logged-in SSH pane receives broadcast text (checked inside the container).
-#   6. A pane at an SSH password prompt (a reconnect that asks again) receives nothing: no failed or accepted login attempt is
-#      logged by sshd for text broadcast with Enter, a key typed in the prompt itself reaches no
-#      other pane, and the pane says it is not receiving; once it has logged in it receives again.
+#   6. A pane at an SSH password prompt (a reconnect that asks again) receives nothing: no failed or
+#      accepted login attempt is logged by sshd for text broadcast with Enter, and the prompt's field
+#      stays empty (the real password alone logs in). Once at its terminal again the pane has LEFT the
+#      broadcast for good: what it types (and Ctrl+C) reaches no member; starting broadcast again
+#      takes it in.
 #   7. Scope all tabs: hidden tabs receive; a zoom hides panes that still receive (the bar says so);
 #      a tab created afterwards does not join; the Stop button on the bar ends it.
+#   8. A background tab closes (its shell exits) while a tab-scope broadcast runs: the broadcast is
+#      still on and a pane made after it began does not join; showing another tab ends it.
+#   9. A secret typed in a no-echo pane (`read -s`) is not broadcast to panes at a plain prompt: they
+#      leave, and their shell history never saw it.
 # Needs the SSH fixture. The shots must be looked at by eye.
 set -u
 [ "${NEKOTERM_E2E_REAL_BUS:-0}" = 1 ] || export DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent
