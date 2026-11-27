@@ -892,3 +892,7 @@ mod tests {
 #[cfg(test)]
 #[path = "win_close_tests.rs"]
 mod close_tests;
+
+#[cfg(test)]
+#[path = "win_stress_tests.rs"]
+mod stress_tests;
