@@ -30,7 +30,7 @@
 //!   (older ones shift up, `keep` files at most) and a new file starts. The shift is
 //!   all-or-nothing: if a step fails, the earlier ones are undone, so there is never a gap in
 //!   the numbering. A rename that fails because another program holds a file open (Windows
-//!   sharing errors) is retried for a fraction of a second. If rotation still fails, logging
+//!   sharing errors) is retried, 300 ms in total at most. If the files still cannot be shifted, logging
 //!   goes on in the current file, which then grows past the limit; the error is in
 //!   [`LogStats::error`] and rotation is tried again after another 64 KiB or one second,
 //!   whichever comes first. Writes between attempts are not slowed.
@@ -38,10 +38,11 @@
 //!   blocking on a FIFO. After opening, the file must be a regular file owned by the current user
 //!   with a single hard link, otherwise the open fails; its mode is set to 0600 (an old 0644 log
 //!   becomes private). Rotation only touches `name.N` files that pass the same checks and
-//!   refuses (that rotation fails with an error, see above) when one does not, so a planted link
+//!   refuses (the logger stops with an error) when one does not, so a planted link
 //!   cannot make the logger delete or overwrite somebody else's file. On Windows only the
 //!   "regular file" check exists: the file inherits the directory's ACL, there is no no-follow
-//!   open and no link count check.
+//!   open and no link count check. The same stop follows if the log path no longer names the
+//!   file being written. Only a failure of the renames themselves keeps the logger going.
 //! * **Dropping** a [`SessionLog`] never waits for the disk: the writer thread is detached and
 //!   finishes on its own. [`SessionLog::finish`] waits (for a hung disk that can be a long time);
 //!   [`SessionLog::finish_timeout`] gives up after a limit.
@@ -732,20 +733,20 @@ impl Writer {
         {
             let mut rotated = false;
             match self.rotate(inner) {
-                Ok(()) => {
+                Ok(Rotation::Done) => {
                     rotated = true;
                     self.rotation_failed = None;
                     *lock(&inner.error) = None;
                 }
-                Err(e) => {
-                    if self.file.is_none() {
-                        // The current file could not be reopened: nothing to append to.
-                        self.fail(e, inner);
-                        return;
-                    }
-                    // Keep appending to the current file; try again later.
+                Ok(Rotation::Failed(e)) => {
+                    // The files could not be shifted: keep appending to the current file and
+                    // try again later.
                     *lock(&inner.error) = Some(e.to_string());
                     self.rotation_failed = Some((self.size, Instant::now()));
+                }
+                Err(e) => {
+                    self.fail(e, inner);
+                    return;
                 }
             }
             if rotated && let Some(p) = after_rotation {
@@ -775,13 +776,15 @@ impl Writer {
         }
     }
 
-    /// On `Err` the current file is open again and unchanged (`self.file` is `None` only when it
-    /// could not be reopened).
-    fn rotate(&mut self, inner: &Inner) -> io::Result<()> {
+    /// `Err`: the logger must stop (the file cannot be trusted or reopened, or the disk failed).
+    /// `Ok(Failed)`: the shift of the files did not work and the current file is open again,
+    /// unchanged.
+    fn rotate(&mut self, inner: &Inner) -> io::Result<Rotation> {
         if let Some(f) = self.file.as_mut() {
             f.flush()?;
         }
-        // Check everything before touching anything.
+        // Check everything before touching anything. A failure here is fatal: the path was
+        // swapped, or a rotated name is somebody else's file.
         if let Some(f) = self.file.as_ref()
             && !path_is_file(&self.cfg.path, f)
         {
@@ -795,15 +798,29 @@ impl Writer {
         }
         self.file = None;
         if let Err(e) = rotate::shift(&self.cfg.path, self.cfg.keep, &mut rotate::RealOps) {
-            // Nothing was changed: carry on with the file we had.
-            self.file = open_private(&self.cfg.path, false).ok();
-            return Err(e);
+            // The files are as they were: carry on with the log we had.
+            return match open_private(&self.cfg.path, false) {
+                Ok(f) => {
+                    self.file = Some(f);
+                    Ok(Rotation::Failed(e))
+                }
+                Err(e2) => Err(io::Error::new(
+                    e2.kind(),
+                    format!("{e2} (reopening the log after a failed rotation: {e})"),
+                )),
+            };
         }
         self.file = Some(open_private(&self.cfg.path, true)?);
         self.size = 0;
         inner.c.rotations.fetch_add(1, Ordering::Relaxed);
-        Ok(())
+        Ok(Rotation::Done)
     }
+}
+
+enum Rotation {
+    Done,
+    /// Shifting the files failed (usually: another program holds one open); nothing changed.
+    Failed(io::Error),
 }
 
 /// `[YYYY-MM-DD HH:MM:SS.mmmZ] ` in UTC, without a date library.

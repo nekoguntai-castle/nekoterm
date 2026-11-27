@@ -136,7 +136,7 @@ fail with "The process cannot access the file because it is being used by anothe
 stopped for good and every later chunk was lost (17 of 18 in the test); with the holder on `name.log` the shift had
 already moved `name.log.1` to `name.log.2`, leaving no `name.log.1`. A reader that also allows delete sharing never
 disturbed rotation. Now (`log/rotate.rs`): a rename that fails with error 5, 32 or 33 (or access denied) is retried
-for up to 270 ms; the shift is all-or-nothing (the oldest file is parked under `name.log.rotating` and every step is
+for up to 300 ms in total per rotation (error 5 only once, it can be a real denial); the shift is all-or-nothing (the oldest file is parked under `name.log.rotating` and every step is
 undone if one fails, so no gap in the numbering); if rotation still fails the logger keeps appending to the current
 file (it grows past the limit), records the error in `LogStats::error` and tries again after another 64 KiB or one
 second; a successful rotation clears the error. Tested with holders on `name.log` and on `name.log.1` in
