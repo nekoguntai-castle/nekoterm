@@ -928,7 +928,7 @@ impl SshView {
                         cx.subscribe_in(&view, window, |this, _v, ev, _window, cx| match ev {
                             ViewEvent::TitleChanged => cx.emit(SshEvent::TitleChanged),
                             ViewEvent::Notice(n) => {
-                                this.notices.push(n.clone());
+                                crate::ui::display::push_notice(&mut this.notices, n);
                                 cx.notify();
                             }
                             ViewEvent::Ended(end) => this.on_end(end.clone(), cx),
@@ -937,9 +937,9 @@ impl SshView {
                 self.term = Some(view);
                 self.state = State::Running;
                 for f in failures {
-                    let f = crate::ui::display::message_text(&f);
-                    self.notices.push(f.clone());
-                    cx.emit(SshEvent::Notice(f));
+                    if let Some(f) = crate::ui::display::push_notice(&mut self.notices, &f) {
+                        cx.emit(SshEvent::Notice(f));
+                    }
                 }
                 let typed = self
                     .capture
@@ -950,8 +950,9 @@ impl SshView {
                     let n =
                         "The saved password was refused by the server; the one you typed was used."
                             .to_string();
-                    self.notices.push(n.clone());
-                    cx.emit(SshEvent::Notice(n));
+                    if let Some(n) = crate::ui::display::push_notice(&mut self.notices, &n) {
+                        cx.emit(SshEvent::Notice(n));
+                    }
                 }
                 // Offer to save only the password of the attempt that logged in: the latest method
                 // the core announced must be "password" (a wrong password followed by a key or agent

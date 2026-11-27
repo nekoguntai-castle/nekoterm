@@ -153,21 +153,28 @@ struct TypedSecrets {
     hops: Vec<(String, Zeroizing<String>)>,
 }
 
-/// Which typed secrets belong to a bookmark of this kind: SSH has all of them, a telnet login has
-/// only its password, nothing else has any.
-fn secrets_belong(kind: &Kind) -> (bool, bool, bool, bool) {
+/// Which typed secrets belong to a bookmark of this kind: SSH has all of them, a telnet bookmark
+/// has only its login password, and only while "automatic login" is ticked (the field is hidden
+/// otherwise, so a secret in it is never saved); nothing else has any.
+fn secrets_belong(kind: &Kind, telnet_login: bool) -> (bool, bool, bool, bool) {
     match kind {
         Kind::Ssh => (true, true, true, true),
-        Kind::Telnet => (true, false, false, false),
+        Kind::Telnet => (telnet_login, false, false, false),
         _ => (false, false, false, false),
     }
+}
+
+/// SSH and telnet use the same password field, but a password typed for one kind is not the
+/// other's: switching between kinds clears it.
+fn password_survives_switch(from: &Kind, to: &Kind) -> bool {
+    from == to
 }
 
 impl TypedSecrets {
     /// Drop what does not belong to a bookmark of `kind`: a secret typed for one kind is never saved
     /// under another.
-    fn retain_for(&mut self, kind: &Kind) {
-        let (pw, pp, proxy, hops) = secrets_belong(kind);
+    fn retain_for(&mut self, kind: &Kind, telnet_login: bool) {
+        let (pw, pp, proxy, hops) = secrets_belong(kind, telnet_login);
         if !pw {
             self.password = None;
         }
@@ -732,7 +739,7 @@ impl BookmarkEditor {
                 t.hops.push((h.id.clone(), v));
             }
         }
-        t.retain_for(&self.m.kind);
+        t.retain_for(&self.m.kind, self.m.st.login);
         t
     }
 
@@ -740,7 +747,9 @@ impl BookmarkEditor {
     /// or passphrase, a proxy or jump host password) are cleared, with one line saying so.
     fn switch_kind(&mut self, k: Kind, window: &mut Window, cx: &mut Context<Self>) {
         self.sync(cx);
-        let (pw, pp, proxy, hops) = secrets_belong(&k);
+        let (pw, pp, proxy, hops) = secrets_belong(&k, self.m.st.login);
+        // SSH and telnet share the password field, but a password typed for one is not the other's.
+        let pw = pw && password_survives_switch(&self.m.kind, &k);
         let mut cleared = false;
         for (keep, f) in [
             (pw, &self.password),
@@ -769,6 +778,22 @@ impl BookmarkEditor {
                     .into(),
             ));
         }
+    }
+
+    /// "Automatic login" was unticked: its password field is hidden, so what is typed in it is
+    /// cleared (it would otherwise be saved without being shown), with one line saying so.
+    fn login_unticked(&mut self, cx: &mut Context<Self>) {
+        if self.m.kind != Kind::Telnet
+            || self.m.st.login
+            || self.password.read(cx).text().is_empty()
+        {
+            return;
+        }
+        self.password.update(cx, |f, cx| f.clear(cx));
+        cx.emit(AppRequest::Toast(
+            ToastLevel::Info,
+            "The typed password was cleared: it is only used with automatic login.".into(),
+        ));
     }
 
     fn secrets_dirty(&self, cx: &gpui::App) -> bool {
@@ -2341,7 +2366,7 @@ mod tests {
             hops: vec![("h".into(), Zeroizing::new("hp".into()))],
         };
         let mut t = mk();
-        t.retain_for(&Kind::Ssh);
+        t.retain_for(&Kind::Ssh, false);
         assert!(
             t.password.is_some()
                 && t.passphrase.is_some()
@@ -2349,12 +2374,18 @@ mod tests {
                 && t.hops.len() == 1
         );
         let mut t = mk();
-        t.retain_for(&Kind::Telnet);
+        t.retain_for(&Kind::Telnet, true);
         assert!(t.password.is_some(), "a telnet login password is its own");
         assert!(t.passphrase.is_none() && t.proxy_password.is_none() && t.hops.is_empty());
+        let mut t = mk();
+        t.retain_for(&Kind::Telnet, false);
+        assert!(
+            t.password.is_none(),
+            "no automatic login: the password field is hidden, nothing is saved"
+        );
         for k in [Kind::Serial, Kind::Local] {
             let mut t = mk();
-            t.retain_for(&k);
+            t.retain_for(&k, true);
             assert!(
                 t.password.is_none()
                     && t.passphrase.is_none()
@@ -2363,6 +2394,13 @@ mod tests {
                 "{k:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_typed_password_does_not_cross_from_ssh_to_telnet_or_back() {
+        assert!(!password_survives_switch(&Kind::Ssh, &Kind::Telnet));
+        assert!(!password_survives_switch(&Kind::Telnet, &Kind::Ssh));
+        assert!(password_survives_switch(&Kind::Ssh, &Kind::Ssh));
     }
 
     #[test]

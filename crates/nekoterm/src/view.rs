@@ -449,14 +449,17 @@ impl TerminalView {
     pub fn log_status(&self) -> crate::streams::logging::LogStatus {
         use crate::streams::logging::LogStatus;
         match &self.terminal {
-            Some(t)
-                if self.ended.is_none()
-                    && !t.shared.exited.load(std::sync::atomic::Ordering::SeqCst) =>
-            {
-                LogStatus::of(&t.shared)
-            }
+            Some(t) if self.session_live() => LogStatus::of(&t.shared),
             _ => LogStatus::Off,
         }
+    }
+
+    /// The session is attached and has not ended (the exit flag is set before `ended` is).
+    pub fn session_live(&self) -> bool {
+        self.terminal
+            .as_ref()
+            .is_some_and(|t| !t.shared.exited.load(std::sync::atomic::Ordering::SeqCst))
+            && self.ended.is_none()
     }
 
     /// Start logging a running tab (see `streams::logging`). The file is opened in the background.
