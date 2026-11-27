@@ -507,7 +507,8 @@ impl Receiver {
         let mtime = it
             .next()
             .and_then(|s| i64::from_str_radix(s, 8).ok())
-            .filter(|&m| m > 0);
+            .filter(|&m| m > 0)
+            .map(super::common::sane_mtime);
         let ok = match sanitize_name(name_raw) {
             Ok(name) => self.open_file(io, name, size, mtime),
             Err(e) => {
@@ -971,10 +972,11 @@ impl Sender {
         waiting && !matches!(b, ACK | NAK | CAN | CRC_CHAR | G_CHAR)
     }
 
-    /// End the transfer as complete: the last EOT or the closing header got no answer.
+    /// End the transfer: every block was acknowledged but the last EOT or the closing header got
+    /// no answer. Reported as finished and not confirmed.
     fn finish_unanswered(&mut self, io: &mut Io) {
         self.file_over(io);
-        let ev = self.batch.finished();
+        let ev = self.batch.finished_unconfirmed();
         self.end(io, ev, Phase::Done, false);
     }
 
@@ -1488,7 +1490,11 @@ mod tests {
         assert!(
             matches!(
                 final_event(&o.a_events),
-                Some(TransferEvent::Finished { files_ok: 1, .. })
+                Some(TransferEvent::Finished {
+                    files_ok: 1,
+                    confirmed: false,
+                    ..
+                })
             ),
             "{:?}",
             final_event(&o.a_events)
@@ -1557,7 +1563,11 @@ mod tests {
         assert!(
             matches!(
                 final_event(&o.a_events),
-                Some(TransferEvent::Finished { files_ok: 1, .. })
+                Some(TransferEvent::Finished {
+                    files_ok: 1,
+                    confirmed: true,
+                    ..
+                })
             ),
             "{label}: sender {:?}",
             final_event(&o.a_events)
@@ -2478,6 +2488,71 @@ mod tests {
         assert!(matches!(
             h.finals()[0],
             TransferEvent::Failed(FailReason::LimitExceeded(_))
+        ));
+    }
+
+    #[test]
+    fn an_unacknowledged_end_is_finished_but_not_confirmed_and_the_text_goes_back() {
+        let p = Protocol::Xmodem(XmodemKind::Crc);
+        let now = Instant::now();
+        let mk = || {
+            Sender::new(
+                p,
+                kind_of(p),
+                PipeProps::CLEAN,
+                Limits::default(),
+                vec![MemSource::file("a", data(10, 1))],
+                now,
+            )
+        };
+        let reach_eot = |s: &mut Sender, h: &mut Harness| {
+            h.input(s, b"C");
+            h.pump(s); // block 1
+            h.input(s, &[ACK]);
+            h.take_out();
+            h.pump(s); // nothing left: the EOT
+            assert_eq!(h.take_out(), [EOT]);
+        };
+        // The receiver's text instead of an ACK: ended, not confirmed, text handed back.
+        let mut s = mk();
+        let mut h = Harness::new(now);
+        reach_eot(&mut s, &mut h);
+        h.input(&mut s, b"\r\nuser@host:~$ ");
+        assert_eq!(s.phase(), Phase::Done);
+        assert!(matches!(
+            h.finals()[0],
+            TransferEvent::Finished {
+                files_ok: 1,
+                confirmed: false,
+                ..
+            }
+        ));
+        assert_eq!(s.take_rest(), b"\r\nuser@host:~$ ");
+        // Silence: the same.
+        let mut s = mk();
+        let mut h = Harness::new(now);
+        reach_eot(&mut s, &mut h);
+        h.now += Duration::from_secs(6);
+        h.tick(&mut s);
+        assert_eq!(s.phase(), Phase::Done);
+        assert!(matches!(
+            h.finals()[0],
+            TransferEvent::Finished {
+                confirmed: false,
+                ..
+            }
+        ));
+        // An ACK: confirmed.
+        let mut s = mk();
+        let mut h = Harness::new(now);
+        reach_eot(&mut s, &mut h);
+        h.input(&mut s, &[ACK]);
+        assert!(matches!(
+            h.finals()[0],
+            TransferEvent::Finished {
+                confirmed: true,
+                ..
+            }
         ));
     }
 

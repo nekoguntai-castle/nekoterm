@@ -39,11 +39,35 @@ impl std::fmt::Display for NameError {
 
 impl std::error::Error for NameError {}
 
-fn forbidden(c: char) -> bool {
+/// Control characters and the invisible or direction-changing format characters (bidi controls,
+/// zero-width characters, the byte order mark, tag characters, interlinear annotation marks).
+fn invisible(c: char) -> bool {
     let u = c as u32;
     c.is_control() // C0, DEL, C1
-        || matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*' | '\u{fffd}')
-        || matches!(u, 0x061C | 0x200B..=0x200F | 0x2028..=0x202E | 0x2060..=0x206F | 0xFEFF | 0xFFF9..=0xFFFB | 0xE0000..=0xE007F)
+        || matches!(u, 0x00AD | 0x061C | 0x180E | 0x200B..=0x200F | 0x2028..=0x202E | 0x2060..=0x206F | 0xFEFF | 0xFFF9..=0xFFFB | 0xE0000..=0xE007F)
+}
+
+fn forbidden(c: char) -> bool {
+    invisible(c) || matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*' | '\u{fffd}')
+}
+
+/// Most characters of remote text that reach an event.
+pub const MAX_TEXT_CHARS: usize = 200;
+
+/// Remote-supplied text for a message or an event: control and invisible format characters
+/// (including bidi overrides) removed, at most `max` characters (`MAX_TEXT_CHARS` is the usual
+/// cap), an ellipsis when it was cut. Everything that is not ours and reaches an event goes
+/// through here.
+pub(crate) fn display_text(s: &str, max: usize) -> String {
+    let mut out = String::new();
+    for (n, c) in s.chars().filter(|&c| !invisible(c)).enumerate() {
+        if n == max {
+            out.push('\u{2026}');
+            break;
+        }
+        out.push(c);
+    }
+    out
 }
 
 fn reserved_windows(stem: &str) -> bool {

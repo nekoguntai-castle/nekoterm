@@ -537,3 +537,67 @@ async fn a_failed_write_of_one_transfer_does_not_block_the_next() {
         );
     assert!(next.is_some());
 }
+
+// ----- item 5: a remote that floods and never reads -------------------------------------------------
+
+fn rss_bytes() -> u64 {
+    let s = std::fs::read_to_string("/proc/self/statm").unwrap_or_default();
+    s.split_whitespace()
+        .nth(1)
+        .and_then(|p| p.parse::<u64>().ok())
+        .unwrap_or(0)
+        * 4096
+}
+
+/// The remote sends valid ZRQINIT headers without end (each one draws a ZRINIT from us) and never
+/// reads what we write: the queue of replies must stay bounded (the transfer fails with `Stalled`)
+/// instead of growing with every header.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_remote_that_floods_and_never_reads_cannot_grow_the_write_queue() {
+    let (session, tx, rx, _wrx, _fail, stuck) = gated_session();
+    stuck.store(true, Ordering::SeqCst);
+    let mut ib = attach(session, rx, InbandOptions::default());
+    tx.send(SessionEvent::Data(Bytes::from_static(SIG)))
+        .await
+        .unwrap();
+    let s = collect(&mut ib, 5, |s| s.tx_events.iter().any(is_offer)).await;
+    ib.control
+        .accept(s.offer_id(), Role::Receive(Box::new(MemSink::new())));
+    let rss0 = rss_bytes();
+    // 96 MiB of headers: unbounded replies would be about 120 MiB of queued bytes.
+    let chunk: Vec<u8> = SIG[..SIG.len() - 1]
+        .iter()
+        .copied()
+        .chain(*b"\x8a\x11")
+        .cycle()
+        .take(4096)
+        .collect();
+    let chunk = Bytes::from(chunk);
+    let flood = tokio::spawn(async move {
+        for _ in 0..24_000 {
+            if tx.send(SessionEvent::Data(chunk.clone())).await.is_err() {
+                break;
+            }
+        }
+        tx
+    });
+    let s = collect(&mut ib, 60, |s| s.tx_events.iter().any(is_final)).await;
+    assert!(
+        s.tx_events
+            .iter()
+            .any(|e| matches!(e, TransferEvent::Failed(FailReason::Stalled))),
+        "{:?}",
+        s.tx_events
+            .iter()
+            .filter(|e| is_final(e))
+            .collect::<Vec<_>>()
+    );
+    let grown = rss_bytes().saturating_sub(rss0);
+    assert!(
+        grown < 48 << 20,
+        "memory grew by {} MiB while the remote did not read",
+        grown >> 20
+    );
+    drop(flood);
+}

@@ -600,7 +600,8 @@ fn parse_info(d: &[u8]) -> Option<Info> {
     let mtime = it
         .next()
         .and_then(|s| i64::from_str_radix(s, 8).ok())
-        .filter(|&t| t > 0);
+        .filter(|&t| t > 0)
+        .map(super::common::sane_mtime);
     let mode = it.next().and_then(|s| u32::from_str_radix(s, 8).ok());
     Some(Info {
         name,
@@ -666,6 +667,8 @@ pub struct Receiver {
     dog: Watchdog,
     retry_at: Option<Instant>,
     retries: u32,
+    /// Bad headers in a row (a good header ends the run).
+    bad_run: u32,
     cur: Option<Cur>,
     discard: bool,
     skip_next: bool,
@@ -695,6 +698,7 @@ impl Receiver {
             dog: Watchdog::new(start, stall),
             retry_at: None,
             retries: 0,
+            bad_run: 0,
             cur: None,
             discard: false,
             skip_next: false,
@@ -808,11 +812,7 @@ impl Receiver {
                 // Refuse this file, keep the batch going.
                 self.batch.start_file(
                     io,
-                    &String::from_utf8_lossy(&info.name)
-                        .chars()
-                        .take(40)
-                        .collect::<String>()
-                        .replace(|c: char| c.is_control(), "_"),
+                    &super::names::display_text(&String::from_utf8_lossy(&info.name), 40),
                     info.size,
                     0,
                 );
@@ -887,15 +887,24 @@ impl Receiver {
                 self.fail(io, FailReason::RemoteCancelled(String::new()), false);
             }
             Frame::BadHdr => {
-                self.dog.touch(io.now);
+                // Garbage is not progress: it does not refresh the stall timer, and a run of bad
+                // headers (any good one ends the run) spends a budget of `max_retries`.
+                if matches!(self.st, Rx::Oo { .. } | Rx::Over) {
+                    return;
+                }
+                self.bad_run += 1;
+                if self.bad_run > self.limits.max_retries {
+                    self.fail(io, FailReason::TooManyErrors, true);
+                    return;
+                }
                 match self.st {
                     Rx::File => self.want_pos(io),
-                    Rx::Oo { .. } | Rx::Over => {}
                     _ => self.hdr(io, ZNAK, 0),
                 }
             }
             Frame::Hdr(h) => {
                 self.dog.touch(io.now);
+                self.bad_run = 0;
                 self.on_header(io, h);
             }
             Frame::Sub { term, ok } => self.on_sub(io, term, ok),
@@ -1218,7 +1227,16 @@ struct Out {
     spare: Vec<u8>,
     ahead_valid: bool,
     eof: bool,
+    /// ZCRC requests answered for this file.
+    zcrc: u32,
 }
+
+/// A repeated ZRPOS for the position we restarted from within this long is ignored.
+const RESTART_GRACE: Duration = Duration::from_millis(400);
+
+/// Most ZCRC requests answered per file, and the most bytes one answer may read.
+const ZCRC_MAX_REQUESTS: u32 = 4;
+const ZCRC_MAX_BYTES: u64 = 16 << 20;
 
 /// Sends files to a remote `rz` (or any ZMODEM receiver).
 pub struct Sender {
@@ -1232,6 +1250,8 @@ pub struct Sender {
     dog: Watchdog,
     retry_at: Option<Instant>,
     retries: u32,
+    /// Bad headers in a row (a good header ends the run).
+    bad_run: u32,
     cur: Option<Out>,
     // negotiated
     got_rinit: bool,
@@ -1249,6 +1269,12 @@ pub struct Sender {
     phase: Phase,
     rest: Vec<u8>,
     last_rpos: Option<(u64, u32)>,
+    /// The position of the last restart and when it was sent: a ZRPOS for the same position
+    /// before the restart could have arrived is the receiver's reaction to the data that was in
+    /// flight, not a new error.
+    restart: Option<(u64, Instant)>,
+    /// Set by a restart: the driver drops what it still has queued to write (stale data).
+    purge: bool,
     /// Current subpacket size (smaller after errors) and the number of subpackets still to send stop-and-wait.
     sub: usize,
     careful: u32,
@@ -1282,6 +1308,7 @@ impl Sender {
             dog: Watchdog::new(start, stall),
             retry_at: None,
             retries: 0,
+            bad_run: 0,
             cur: None,
             got_rinit: false,
             crc32: false,
@@ -1297,6 +1324,8 @@ impl Sender {
             phase: Phase::Running,
             rest: Vec::new(),
             last_rpos: None,
+            restart: None,
+            purge: false,
             sub: SUBPACKET,
             careful: 0,
             remote_abort: false,
@@ -1392,6 +1421,7 @@ impl Sender {
             spare: Vec::new(),
             ahead_valid: false,
             eof: false,
+            zcrc: 0,
         });
         self.st = Tx::FileSent;
         self.need_zdata = true;
@@ -1469,11 +1499,16 @@ impl Sender {
         match f {
             Frame::Abort => self.fail(io, FailReason::RemoteCancelled(String::new()), false),
             Frame::BadHdr => {
-                self.dog.touch(io.now);
+                // Not progress: no stall refresh, and a run of them spends a budget.
+                self.bad_run += 1;
+                if self.bad_run > self.limits.max_retries {
+                    self.fail(io, FailReason::TooManyErrors, true);
+                }
             }
             Frame::Sub { .. } => {}
             Frame::Hdr(h) => {
                 self.dog.touch(io.now);
+                self.bad_run = 0;
                 self.on_header(io, h);
             }
         }
@@ -1505,6 +1540,13 @@ impl Sender {
                     return;
                 }
                 let want = u64::from(h.pos());
+                if let Some((p, t)) = self.restart
+                    && p == want
+                    && io.now.saturating_duration_since(t) < RESTART_GRACE
+                {
+                    // We already restarted from here and the data may still be on its way.
+                    return;
+                }
                 let size_known = c.file.meta.size;
                 // A position beyond the file (as far as it is known) is a protocol error.
                 if size_known.is_some_and(|s| want > s) {
@@ -1539,10 +1581,14 @@ impl Sender {
                 c.ahead.clear();
                 c.eof = false;
                 // An error: smaller subpackets, stop-and-wait for a few of them, then grow back.
+                // (A duplicate that was in flight when we restarted was ignored above and did not
+                // get here; one that comes after the restart had time to arrive is a new error.)
                 if self.st != Tx::FileSent {
                     self.sub = (self.sub / 2).max(128);
                     self.careful = 4;
                 }
+                self.restart = Some((want, io.now));
+                self.purge = true;
                 if self.st == Tx::FileSent && want > 0 {
                     // Resume: the receiver already has `want` bytes.
                     let name = c.file.meta.name.clone();
@@ -1592,6 +1638,24 @@ impl Sender {
                 // The receiver wants the CRC of the first n bytes (0 = whole file).
                 let n = u64::from(h.pos());
                 let Some(c) = self.cur.as_mut() else { return };
+                // Bounded: the read below runs on the caller's task, so a receiver cannot make us
+                // read a file over and over, or a huge one at all.
+                c.zcrc += 1;
+                let span = if n == 0 {
+                    c.file.meta.size.unwrap_or(u64::MAX)
+                } else {
+                    n
+                };
+                if c.zcrc > ZCRC_MAX_REQUESTS || span > ZCRC_MAX_BYTES {
+                    self.fail(
+                        io,
+                        FailReason::Protocol(
+                            "the receiver asked for too many or too large checksums".into(),
+                        ),
+                        true,
+                    );
+                    return;
+                }
                 let mut crc = 0xFFFF_FFFFu32;
                 let mut left = if n == 0 { u64::MAX } else { n };
                 let mut buf = [0u8; 8192];
@@ -1901,6 +1965,10 @@ impl Machine for Sender {
     fn wants_pump(&self) -> bool {
         self.phase == Phase::Running
             && (self.st == Tx::Data || (self.st == Tx::Init && !self.spoke))
+    }
+
+    fn take_purge(&mut self) -> bool {
+        std::mem::take(&mut self.purge)
     }
 }
 

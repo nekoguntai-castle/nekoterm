@@ -347,7 +347,7 @@ Layers, each usable alone:
 | `Detector` | in the output path; finds a ZMODEM or trzsz start across any chunk boundary; ordinary output is never copied |
 | `Machine` | one transfer as a sans-IO state machine: `input(bytes)`, `tick()`, `pump()`, `control()`, `deadline()`; `zmodem`, `xmodem` (also YMODEM) and `trzsz` each have a `Sender` and a `Receiver` |
 | `FileSink` / `FileSource` | where files go to and come from, a chunk at a time (`DirSink`/`DirSource` for the filesystem, `MemSink`/`MemSource` for tests) |
-| `attach` | the async driver between a session's `Receiver<SessionEvent>` and the GUI; events out are `InbandEvent::{Session, Transfer}` |
+| `attach` | the async driver between a session's `Receiver<SessionEvent>` and the GUI; events out are `InbandEvent::{Session, Transfer { id, event }, ControlIgnored}` |
 
 ### Wiring it between a `ByteSession` and files
 
@@ -364,26 +364,67 @@ while let Some(ev) = ib.events.recv().await {
     match ev {
         InbandEvent::Session(SessionEvent::Data(b)) => terminal.feed(&b),    // ordinary output, same Bytes as before
         InbandEvent::Session(other) => handle(other),
-        InbandEvent::Transfer(TransferEvent::Offered(o)) => match o.direction {
-            Direction::Download => ib.control.accept(Role::Receive(Box::new(DirSink::new(dir, Collision::Rename)))),
-            Direction::Upload => ib.control.accept(Role::Send(vec![DirSource::file(path)?])),
+        InbandEvent::Transfer { id, event: TransferEvent::Offered(o) } => match o.direction {
+            Direction::Download => ib.control.accept(id, Role::Receive(Box::new(
+                DirSink::new(dir, Collision::Rename)))),                       // no dotfiles, no directories unless asked (below)
+            Direction::Upload => ib.control.accept(id, Role::Send(vec![DirSource::file(path)?])),
         },
-        InbandEvent::Transfer(TransferEvent::Progress { index, bytes, total, rate_bps }) => ui.progress(index, bytes, total, rate_bps),
-        InbandEvent::Transfer(TransferEvent::Finished { .. } | TransferEvent::Cancelled { .. } | TransferEvent::Failed(_)) => ui.done(),
-        InbandEvent::Transfer(_) => {}
+        InbandEvent::Transfer { id, event: TransferEvent::Progress { index, bytes, total, rate_bps } } => ui.progress(id, index, bytes, total, rate_bps),
+        InbandEvent::Transfer { id, event: TransferEvent::CarriesDirectories } => ui.ask_stop_if_unwanted(id), // trzsz tells only after the accept
+        InbandEvent::Transfer { event: TransferEvent::Finished { .. } | TransferEvent::Cancelled { .. } | TransferEvent::Failed(_) | TransferEvent::OfferExpired, .. } => ui.done(),
+        InbandEvent::ControlIgnored(i) => log(i),                              // a control that did not apply: nothing changed
+        _ => {}
     };
 }
 // XMODEM and YMODEM have no signature: the user runs `rx`/`sb`/... and then asks for the transfer.
-ib.control.start(Protocol::Ymodem { g: false }, Role::Receive(sink));
-// ib.control.skip(), .cancel(), .decline(abort_remote)
+let id = ib.control.start(Protocol::Ymodem { g: false }, Role::Receive(sink)).expect("driver is running");
+// ib.control.skip(id), .cancel(id), .decline(id, abort_remote), .pause_detection(), .resume_detection()
 ```
+
+Every offer and transfer has an id (`TransferId`, a `u64`); every `InbandEvent::Transfer` carries it, and `accept`, `decline`,
+`skip` and `cancel` name the offer or transfer they answer (`start` returns the id its events will carry). A control that does
+not apply to the current state changes nothing and is answered with `InbandEvent::ControlIgnored { control, id, reason }`
+(`UnknownId`: not the current offer or transfer, for example a double click after it ended; `NotOffered`: `accept` or `decline`
+for a transfer that already runs; `NotRunning`: `skip` for an offer; `Busy`: `start` while an offer is pending, a transfer runs or
+the terminal is being restored). That event is never final and never disturbs the offer or transfer.
 
 Events (`TransferEvent`): `Offered(Offer { direction, protocol, files, source })` (nothing is sent or written until the
 caller answers; ZMODEM, XMODEM and trzsz announce names after the accept, so `files` is normally empty and each file
-shows up as `FileStarted { index, name, size, resumed_from }`), `Progress { index, bytes, total, rate_bps }` (at most about
-ten per second per file plus the last one), `FileDone { index, name, result: Done | Skipped | Failed(reason) }`, and exactly
-one of `Finished { files_ok, files_skipped, files_failed, bytes }`, `Cancelled { by_user }`, `Failed(FailReason)`.
-Controls: `accept(Role)`, `decline(abort_remote)`, `skip()`, `cancel()`, `start(protocol, role)`.
+shows up as `FileStarted { index, name, size, resumed_from }`; `resumed_from` is non-zero only when this side *sends* and the
+remote asked to continue a partial file), `Progress { index, bytes, total, rate_bps }` (at most about
+ten per second per file plus the last one), `FileDone { index, name, result: Done | Skipped | Failed(reason) }`,
+`CarriesDirectories` (not final, at most once: the batch turns out to carry directories), and exactly one of
+`Finished { files_ok, files_skipped, files_failed, bytes, confirmed }`, `Cancelled { by_user }`, `Failed(FailReason)`,
+`OfferExpired` (nobody answered the offer within `offer_timeout`; nothing was sent; the held output was shown).
+`Finished.confirmed` is false only for an XMODEM or YMODEM upload whose last EOT or closing header was never acknowledged
+(the receiver left or went silent): show "sent, not confirmed", not success. Text the receiver printed instead is handed back
+as ordinary output.
+Controls: `accept(id, Role)`, `decline(id, abort_remote)`, `skip(id)`, `cancel(id)`, `start(protocol, role) -> Option<id>`,
+`pause_detection()`, `resume_detection()`.
+
+#### What the UI must choose
+
+* **The destination** (`DirSink`): `Collision` has no default (`Skip`, `Rename`, `Overwrite`). `HiddenNames` defaults to
+  `Refuse`: a remote file whose name starts with a dot (`.bashrc`, `.ssh`) fails with a message; `HiddenNames::Prefix` stores
+  it as `_.bashrc`. Directories are refused unless `DirSink::allow_directories(true)`: with it a received tree is created
+  with a fresh top-level directory, never merged into an existing one (under `Rename` a colliding top-level directory becomes
+  `name (1)`; under `Skip` and `Overwrite` it is refused). A UI that offers "receive a folder" must pass `allow_directories(true)`
+  and say what will happen to an existing folder. trzsz announces that a batch carries directories only after the accept: watch
+  for `TransferEvent::CarriesDirectories` and call `cancel(id)` if the user did not ask for a folder (a default sink would fail
+  the entries anyway).
+* **Nothing is resumed on receive.** Every received file starts from zero in a temporary file only the sink creates
+  (`.nekoterm-recv-<random>.part`, exclusive open, never an existing file), is published by a no-replace link (`Overwrite`
+  excepted) and the temporary file is removed when a transfer is cut or fails. The receiver never reports an existing file's
+  length to the remote. (Sending still starts where the remote asks: that is the protocol.)
+* **Offer storms.** After an offer is declined (without aborting the remote) or expires, no new offer is made until
+  `InbandOptions::quiet_after_decline` (default 5 s) has passed without a chunk of output that contains a signature, and the
+  rest of the output that was held is shown without being scanned. At most one unanswered offer per
+  `min_offer_interval` (default 2 s); signatures in between are ordinary output. Held output is therefore never delayed by more
+  than one `offer_timeout` (30 s) for a burst. A UI should offer a "stop asking in this tab" switch (`pause_detection()`,
+  `resume_detection()`) and may show `OfferExpired` as "the offer timed out". Declining *with* abort and accepting do not start
+  a quiet period.
+* **Link loss.** A session `StateChanged` to `Connecting` or `LinkDown` while an offer or a transfer is in flight ends it at
+  once (`Failed(FailReason::LinkLost)`), before the state change is forwarded.
 
 ### Detection
 
@@ -393,9 +434,12 @@ two rare bytes `0x18` and `Z` (it vectorises) plus a look at the last 18 bytes. 
 still become a signature (`*`, `**`, `::TR`, ...) are those bytes (at most 18) withheld, for at most
 `DetectorConfig::hold_timeout` (30 ms): the next chunk completes or breaks the match, or the timer hands them back; a
 match that fails returns the bytes unchanged and in order. A signature in ordinary output (a `cat` of a captured session)
-only produces an *offer*: if the caller declines with `decline(false)` everything after the signature is shown as ordinary
-output (and scanned again); an offer nobody answers is declined that way after `offer_timeout` (30 s). While an offer
-waits the output after the signature is kept (at most 256 KiB, then the session is no longer read: backpressure).
+only produces an *offer*: if the caller declines with `decline(id, false)` everything after the signature is shown as
+ordinary output, in order and exactly once; an offer nobody answers ends with `OfferExpired` after `offer_timeout` (30 s) and
+the output is shown the same way. While an offer waits the output after the signature is kept (at most 256 KiB, then the
+session is no longer read: backpressure); echo, notices and state changes that arrive meanwhile wait behind it, in order.
+After a decline or an expiry the held rest is not scanned for further offers, and a quiet period follows (see "What the UI must
+choose").
 
 ### Pipes: PTY, SSH, telnet, serial
 
@@ -412,8 +456,10 @@ pipe slows the sender and a full write queue never stops the reading of the sess
 
 * **ZMODEM** both directions: ZHEX/ZBIN/ZBIN32 headers, CRC-16 and CRC-32, ZCRCG streaming with a windowed fallback (ZCRCW when
   the receiver cannot stream or announces a buffer size), subpackets shrink and go stop-and-wait after an error, ZRPOS recovery,
-  ZCRECOV resume (`FileMeta::resume` on the sender; the receiver resumes from what the sink already holds), ZSKIP, batches,
-  ZFIN/OO, ZSINIT (attention string ignored), ZCRC (answered), ZCHALLENGE, ZCOMMAND is never executed (answered with a failing
+  ZCRECOV when sending (`FileMeta::resume` asks the remote to continue a partial copy; the sender starts where the remote asks;
+  this side never resumes a received file), ZSKIP, batches,
+  ZFIN/OO, ZSINIT (attention string ignored), ZCRC (answered at most four times per file and only for the first 16 MiB; more
+  fails the transfer), ZCHALLENGE, ZCOMMAND is never executed (answered with a failing
   ZCOMPL). Files of 4 GiB or more are refused (ZMODEM positions are 32 bits). Not implemented: compression, encryption,
   ZMCRC/ZMDIFF/ZMNEW management options when sending.
 * **XMODEM, XMODEM-CRC, XMODEM-1K, YMODEM, YMODEM-G** both directions: see the header of `src/inband/xmodem.rs` for the edge cases
@@ -431,18 +477,29 @@ File names from the remote are hostile. `sanitize_name` keeps only the part afte
 characters, bidi controls, invisible format characters, `<>:"|?*` and invalid UTF-8 by `_`, strips trailing dots and spaces,
 prefixes reserved Windows device names with `_`, and refuses empty names, `.`, `..` and names over 200 bytes. trzsz directory paths go
 through `sanitize_rel_path`, which refuses (never repairs) absolute paths, empty components, `.`/`..` and more than 32
-components. `DirSink` writes only inside its directory: the file is created with an exclusive open as `<name>.part`, symlinks
-are never followed (`O_NOFOLLOW`, `symlink_metadata` on every directory component), the final name is taken without replacing
-anything unless the caller chose `Collision::Overwrite` (there is no default), the remote's permission bits are ignored, and a
-partial left by a cut transfer is kept for resume. Sizes the remote announces are hints; `Limits` caps per-file bytes,
+components. `DirSink` writes only inside its directory: a file is received into a temporary file only the sink creates
+(`.nekoterm-recv-<128 random bits>.part`, exclusive open, so an existing file of any name, `<name>.part` included, is never
+opened, truncated, appended to or removed), symlinks are never followed (`O_NOFOLLOW`, `symlink_metadata` on every directory
+component), the final name is taken by a no-replace link unless the caller chose `Collision::Overwrite` (there is no default),
+the temporary file is removed when a transfer is cut or fails, nothing is resumed, names with a leading dot are refused
+(`HiddenNames`), directories are refused unless enabled and are never merged into an existing directory, the remote's
+permission bits are ignored and its modification time is clamped to the past. Text the remote supplies that reaches an event
+(refused names, trzsz messages) is stripped of control, bidi and other invisible format characters and capped at 200
+characters. Sizes the remote announces are hints; `Limits` caps per-file bytes,
 per-batch bytes, the file count and the number of retries, and `stall_timeout` ends a transfer that makes no progress (a
 remote that sends garbage or nothing ends in bounded time with the abort sequence sent and the terminal handed back: ZMODEM
 CAN x8 + backspaces, XMODEM CAN CAN, trzsz `fail`; protocol leftovers are swallowed for at most 3 s or until text arrives).
-A remote that keeps sending valid data slowly is not stopped; the user's cancel is.
+A run of more than `max_retries` (10) garbage ZMODEM headers ends the transfer (`TooManyErrors`); garbage does not refresh the stall
+timer, so a remote that sends a bad header every 500 ms ends it in about 5.5 s, not after `stall_timeout`. The queue of replies
+the driver holds for the pipe is capped at 1 MiB: a remote that floods and never reads fails the transfer (`Stalled`) with
+memory flat. A remote that keeps sending valid data slowly is not stopped; the user's cancel is.
 
 ### Tests and numbers
 
-`tests/inband_driver.rs` (driver against a scripted remote), `tests/inband_random.rs` (randomised pipe faults, hash
+`tests/inband_driver.rs` and `tests/inband_regress.rs` (driver against a scripted remote: offers and their ids, ignored
+controls, storms, ordering, link loss, a remote that never reads), `tests/inband_sink.rs` (`DirSink`: no file that was already
+there is ever touched, hidden names, directories), `tests/inband_fuzz.rs` (mutated recordings and random bytes against every
+decoder with fixed seeds, garbage headers), `tests/inband_random.rs` (randomised pipe faults, hash
 checker, terminal-returns check; `INBAND_RANDOM_ITERS`, `INBAND_RANDOM_SEED`), `tests/inband_interop.rs` (lrzsz and the
 trzsz Python tools in `tests/fixture/inband-fixture.sh`'s container over a PTY and over SSH; `NEKOTERM_INBAND_TESTS=skip`
 skips before anything is started; CI runs it through `scripts/ci/inband-tests.sh`), unit tests in each module,
@@ -495,5 +552,6 @@ Measured (Linux x86_64, release build, loopback; limits stated):
   transfer as complete and goes to the terminal (it is the shell's prompt), and silence ends it after the retry timeout.
   On a pipe that can lose bytes the EOT is repeated, at most twice.
 * After an abort the driver shows what follows the last protocol-only byte; heuristics, not a parser.
-* A sender that is started with `start()` assumes the receiver's first prompt was already shown (it was, as output) and sends
-  at once; a receiver's later `C` is ignored while it is sending.
+* A sender that is started with `start()` waits for the receiver's first `C` or NAK before it sends anything, so file bytes
+  are never typed into a shell that is not running the receiving tool. The receiver's first prompt came before the call and
+  was shown as output; lrz's tools repeat it every few seconds, so the start can take a few seconds.

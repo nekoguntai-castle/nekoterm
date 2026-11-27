@@ -268,11 +268,18 @@ pub enum TransferEvent {
         result: FileResult,
     },
     /// The batch ended normally (individual files may have been skipped or failed).
+    ///
+    /// `confirmed` is false only for an XMODEM or YMODEM *upload* whose last EOT or closing header
+    /// was never acknowledged: every block was acknowledged, but the receiver left (or went silent)
+    /// without the final answer, so the file is probably complete and nobody said so. Show it as
+    /// "sent, not confirmed", not as success. Text the receiver printed instead of answering is
+    /// handed back as ordinary output. Every other protocol and direction always says `true`.
     Finished {
         files_ok: u32,
         files_skipped: u32,
         files_failed: u32,
         bytes: u64,
+        confirmed: bool,
     },
     /// The transfer ended because somebody cancelled; `by_user` is true when this side declined or
     /// cancelled.
@@ -384,6 +391,12 @@ pub trait Machine: Send {
     fn take_rest(&mut self) -> Vec<u8>;
     /// True while the machine can produce more output if the pipe has room (a sender with data to send).
     fn wants_pump(&self) -> bool;
+    /// True once after the machine restarted its output from an earlier position (ZMODEM ZRPOS):
+    /// what the driver still holds queued for the pipe is stale and is dropped; the output of
+    /// the call that reported this is kept.
+    fn take_purge(&mut self) -> bool {
+        false
+    }
 }
 
 /// Build the machine for a protocol and role. `start` is the first moment (for timers).
