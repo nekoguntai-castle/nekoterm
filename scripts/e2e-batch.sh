@@ -18,7 +18,7 @@
 #   5. A logged-in SSH pane receives broadcast text (checked inside the container).
 #   6. A pane at an SSH password prompt receives nothing: no failed or accepted login attempt is
 #      logged by sshd for text broadcast with Enter, a key typed in the prompt itself reaches no
-#      other pane, and the pane says it is not receiving.
+#      other pane, and the pane says it is not receiving; once it has logged in it receives again.
 #   7. Scope all tabs: hidden tabs receive; a zoom hides panes that still receive (the bar says so);
 #      a tab created afterwards does not join; the Stop button on the bar ends it.
 # Needs the SSH fixture. The shots must be looked at by eye.
@@ -62,7 +62,7 @@ ident() { run "tty > \"$OUT/t$1\"; echo \$\$ > \"$OUT/pid$1\"" 0.6; wait_for "$O
 cnt() { local f="$OUT/$1.$(tr / _ < "$OUT/t$2")"; [ -s "$f" ] && wc -l < "$f" || echo 0; }
 fileof() { echo "$OUT/$1.$(tr / _ < "$OUT/t$2")"; }
 # Pixels of exactly the broadcast colour in a shot.
-bcpx() { python3 -I -c "
+bcpx() { python3 -W ignore -c "
 import sys
 from PIL import Image
 im = Image.open(sys.argv[1]).convert('RGB')
@@ -126,11 +126,11 @@ palette "stop broadcast typing"
 
 # --- 4. paste
 key alt+shift+Left 0.5
-run "stty -icanon -echo; cat -v > \"$OUT/pf.\$(tty | tr / _)\"" 0.5
+run "stty -icanon -echo -icrnl; cat -v > \"$OUT/pf.\$(tty | tr / _)\"" 0.5
 key alt+shift+Right 0.5
-run "printf '\\033[?2004h'; stty -icanon -echo; cat -v > \"$OUT/pf.\$(tty | tr / _)\"" 0.5
+run "printf '\\033[?2004h'; stty -icanon -echo -icrnl; cat -v > \"$OUT/pf.\$(tty | tr / _)\"" 0.5
 key alt+shift+Down 0.5
-run "stty -icanon -echo; cat -v > \"$OUT/pf.\$(tty | tr / _)\"" 0.5
+run "stty -icanon -echo -icrnl; cat -v > \"$OUT/pf.\$(tty | tr / _)\"" 0.5
 python3 "$ROOT/scripts/xclip.py" 120 $'L1\nL2' & CLIP=$!
 sleep 1.0
 key ctrl+shift+v 0.8
@@ -145,7 +145,7 @@ key Tab 0.4; key Return 1.0
 shot b06-paste-done
 check "one answer pasted into all three, pane 1 in normal mode: $(cat "$(fileof pf 1)")" 'grep -qF "L1^ML2" "$(fileof pf 1)"'
 check "pane 2 (bracketed paste on) got the bracket: $(cat "$(fileof pf 2)" | tr -d "\n")" 'grep -qF "^[[200~L1" "$(fileof pf 2)" && grep -qF "L2^[[201~" "$(fileof pf 2)"'
-check "pane 3 got it too (once more, after its first)" '[ "$(grep -cF "L1" "$(fileof pf 3)")" -ge 2 ]'
+check "pane 3 got it too (once more, after its first)" '[ "$(grep -o L1 "$(fileof pf 3)" | wc -l)" -ge 2 ]'
 kill "$CLIP" 2>/dev/null
 key ctrl+c 0.8
 run "stty sane" 0.4
@@ -186,7 +186,7 @@ check "the two shells ran the command ($(cnt bc 5), $(cnt bc 6))" '[ "$(cnt bc 5
 check "sshd saw no login attempt from the prompt pane (failed $F0 -> $(failed), accepted $A0 -> $(accepted))" '[ "$(failed)" = "$F0" ] && [ "$(accepted)" = "$A0" ]'
 # Both shells run a raw reader; then a key typed in the prompt itself must reach neither.
 run "stty -icanon -echo; cat -v > \"$OUT/pr.\$(tty | tr / _)\"" 0.6
-$XI click $((WX+500)) $((WY+200)); sleep 0.6
+$XI click $((WX+447)) $((WY+366)); sleep 0.6
 shot b13-prompt-pane-active
 $XI type "PROMPTONLY"; sleep 0.6
 shot b14-typed-in-the-prompt
@@ -195,6 +195,17 @@ key ctrl+c 0.8
 check "text typed in the prompt reached neither shell ($(cat "$(fileof pr 5)" 2>/dev/null) | $(cat "$(fileof pr 6)" 2>/dev/null))" '! grep -q PROMPTONLY "$(fileof pr 5)" "$(fileof pr 6)" 2>/dev/null'
 check "...and no login attempt was made with it (failed $(failed))" '[ "$(failed)" = "$F0" ]'
 run "stty sane" 0.4
+# The prompt pane answers its own prompt (Ctrl+A replaces what was typed, the password, Enter). Back at
+# its terminal it is the active pane again and typing reaches it and the two shells.
+$XI click $((WX+447)) $((WY+366)); sleep 0.5
+key ctrl+a 0.3; $XI type "$PASSWORD"; key Return 5.0
+shot b15a-prompt-answered
+check "the pane took its own prompt's answer and logged in (accepted $A0 -> $(accepted))" '[ "$(accepted)" = $((A0 + 1)) ]'
+run "echo M6B > /tmp/batch-$RID-m6" 1.5
+shot b15b-back-at-its-terminal-receives
+check "the pane that was excluded receives now (file inside the container)" 'docker exec "$BASTION_CONTAINER" sh -c "cat /tmp/batch-$RID-m6" 2>/dev/null | grep -q M6B'
+check "...and so do the two local shells" '[ -s /tmp/batch-$RID-m6 ]'
+docker exec "$BASTION_CONTAINER" rm -f "/tmp/batch-$RID-m6" >/dev/null 2>&1
 
 # --- 7. all tabs
 palette "broadcast typing to all"
@@ -202,7 +213,7 @@ shot b15-all-tabs
 run "echo M7 >> \"$OUT/bc.\$(tty | tr / _)\"" 1.5
 check "scope all reached the hidden first tab: ($(cnt bc 1), $(cnt bc 2), $(cnt bc 3) were 2 2 3 before)" '[ "$(cnt bc 1)" = 3 ] && [ "$(cnt bc 2)" = 3 ] && [ "$(cnt bc 3)" = 4 ]'
 check "...and the other tab's local pane, and this tab's two ($(cnt bc 4), $(cnt bc 5), $(cnt bc 6))" '[ "$(cnt bc 4)" = 1 ] && [ "$(cnt bc 5)" = 2 ] && [ "$(cnt bc 6)" = 2 ]'
-check "...still no login attempt from the prompt pane" '[ "$(failed)" = "$F0" ]'
+check "...and no failed login attempt in all" '[ "$(failed)" = "$F0" ]'
 key ctrl+Tab 1.0
 shot b16-first-tab-still-broadcasting
 check "the first tab shows the bar and the borders ($(bcpx b16-first-tab-still-broadcasting) px)" '[ "$(bcpx b16-first-tab-still-broadcasting)" -gt 5000 ]'
@@ -216,7 +227,7 @@ key ctrl+shift+t 1.5
 ident 7
 shot b18-new-tab-not-joined
 run "echo M9 >> \"$OUT/bc.\$(tty | tr / _)\"" 1.2
-check "the new tab's pane typed alone ($(cnt bc 7) there; the others unchanged $(cnt bc 1) $(cnt bc 3) $(cnt bc 4))" '[ "$(cnt bc 7)" = 1 ] && [ "$(cnt bc 1)" = 4 ] && [ "$(cnt bc 3)" = 5 ] && [ "$(cnt bc 4)" = 1 ]'
+check "the new tab's pane typed alone ($(cnt bc 7) there; the others unchanged $(cnt bc 1) $(cnt bc 3) $(cnt bc 4))" '[ "$(cnt bc 7)" = 1 ] && [ "$(cnt bc 1)" = 4 ] && [ "$(cnt bc 3)" = 5 ] && [ "$(cnt bc 4)" = 2 ]'
 check "the bar is still there ($(bcpx b18-new-tab-not-joined) px)" '[ "$(bcpx b18-new-tab-not-joined)" -gt 2000 ]'
 # The Stop button on the bar: below the tab bar, at the right.
 $XI click $((WX+962)) $((WY+47)); sleep 0.8

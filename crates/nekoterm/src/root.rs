@@ -3297,7 +3297,7 @@ impl Root {
             message: broadcast::paste_question(broadcast::paste_lines(&text), targets.len()),
             confirm_label: "Paste".into(),
             danger: true,
-            unattended: true,
+            unattended: false,
             details: Vec::new(),
             then: std::rc::Rc::new(move |_window, cx| {
                 let (text, planned) = (text.clone(), targets.clone());
@@ -3356,18 +3356,13 @@ impl Root {
     ) {
         let (tab, shown) = self.shown_tab_panes();
         let all = self.all_panes();
-        match self.broadcast.toggle(scope, tab, &shown, &all) {
-            broadcast::Toggled::NeedsTwoPanes => self.toast(
-                ToastLevel::Info,
-                match scope {
-                    broadcast::Scope::Tab => "Broadcast needs a tab with at least two panes.",
-                    broadcast::Scope::All => "Broadcast needs at least two panes in the window.",
-                }
-                .into(),
-                cx,
-            ),
-            // The bar in the window says it; no toast to hide behind.
-            _ => {}
+        // Started and Stopped need no word here: the bar in the window says it.
+        if self.broadcast.toggle(scope, tab, &shown, &all) == broadcast::Toggled::NeedsTwoPanes {
+            let why = match scope {
+                broadcast::Scope::Tab => "Broadcast needs a tab with at least two panes.",
+                broadcast::Scope::All => "Broadcast needs at least two panes in the window.",
+            };
+            self.toast(ToastLevel::Info, why.into(), cx);
         }
         cx.notify();
     }
