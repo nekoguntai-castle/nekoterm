@@ -173,6 +173,16 @@ pub enum Action {
     },
     /// Stop broadcast typing.
     StopBroadcast,
+    /// Scroll the active pane to the previous prompt (shell integration: needs a shell that sends
+    /// OSC 133 marks).
+    PreviousPrompt,
+    /// Scroll the active pane to the next prompt, or to the bottom after the last one.
+    NextPrompt,
+    /// Copy the output of the last command that ended in the active pane (between its C and D
+    /// marks).
+    CopyLastOutput,
+    /// Show the lines to add to a shell's start-up file for shell integration, with a Copy button.
+    ShowShellIntegration,
     /// Send a saved quick command to the active pane (through the paste path; see `quick_run`).
     RunQuickCommand {
         id: String,
@@ -555,6 +565,31 @@ pub const KINDS: &[KindInfo] = &[
         ],
     },
     plain("stop_broadcast", "Stop broadcast typing", &[]),
+    // Alt+Shift+Page Up / Down: the page keys say "back / forward", and Alt+Shift is the family
+    // the pane commands use. Checked free: no other default uses them, `terminal_use` does not
+    // flag them (only Alt+letter and Ctrl+navigation are), desktop environments do not take them,
+    // and a shell receives them as an unbound CSI sequence. Ctrl+Shift+Up / Down, the usual
+    // choice elsewhere, would be flagged (Ctrl with arrows moves by words in shells).
+    plain(
+        "previous_prompt",
+        "Scroll to the previous prompt",
+        &["alt-shift-pageup"],
+    ),
+    plain(
+        "next_prompt",
+        "Scroll to the next prompt",
+        &["alt-shift-pagedown"],
+    ),
+    plain(
+        "copy_last_output",
+        "Copy the output of the last command",
+        &[],
+    ),
+    plain(
+        "show_shell_integration",
+        "Show shell integration setup",
+        &[],
+    ),
     // Sends text to a session, so it is `external`: a binding for it that did not come from the
     // Settings dialog asks before its first run, showing the whole text (`run_bound_external`).
     // The palette lists one entry per saved quick command (`palette_view`), not this kind.
@@ -621,20 +656,22 @@ pub type ModKeys = (bool, bool, bool);
 /// Finds the repeats of a held key. gpui reports `KeyDownEvent::is_held` only on Wayland: on X11 a
 /// held key arrives as a stream of ordinary presses (the releases the server generates between
 /// them are dropped), so the app tracks it itself. A press of the key that is already down
-/// (no release seen since, same modifiers) is a repeat. gpui's X11 backend can lose a key
-/// release that arrives in the same batch as the release of a modifier (a chord let go all at
-/// once by a script; a person's fingers rarely do), so a release that never comes must not
-/// lock the key out: a press that follows the last one by more than [`KeyRepeat::WINDOW`] counts
-/// as new. The window is longer than the initial repeat delay of the systems' own settings
-/// (500 to 660 ms by default, 1 s at most) so a real hold is always recognised; the price is that
-/// pressing the same shortcut again within that time after a lost release is taken for a repeat.
+/// (no release seen since, same modifiers) is a repeat.
+///
+/// gpui's X11 backend can lose a key release that arrives in the same batch as the release of a
+/// modifier (a chord let go all at once). Such a release must not lock the key out, so the held
+/// key is also forgotten when the modifiers change ([`KeyRepeat::modifiers_changed`]): letting go
+/// of a chord always changes them. As a last bound, a press that follows the previous one by more
+/// than [`KeyRepeat::WINDOW`] counts as new. That window is deliberately long: it is measured when
+/// the press is handled, so a short one would let a busy main thread split one hold into several
+/// presses (seen with a 1 s window under load: a 2 s hold ran a command three times).
 #[derive(Debug, Default)]
 pub struct KeyRepeat {
     down: Option<(String, ModKeys, std::time::Instant)>,
 }
 
 impl KeyRepeat {
-    pub const WINDOW: std::time::Duration = std::time::Duration::from_millis(1000);
+    pub const WINDOW: std::time::Duration = std::time::Duration::from_secs(10);
 
     /// A press of `key` with `mods` at `now`: is it a repeat of a press that is still held?
     pub fn press(&mut self, key: &str, mods: ModKeys, now: std::time::Instant) -> bool {
@@ -650,6 +687,12 @@ impl KeyRepeat {
         if self.down.as_ref().is_some_and(|(k, _, _)| k == key) {
             self.down = None;
         }
+    }
+
+    /// A modifier went down or up: whatever was held with the old modifiers is no longer the
+    /// same chord.
+    pub fn modifiers_changed(&mut self) {
+        self.down = None;
     }
 }
 
@@ -836,6 +879,10 @@ impl Action {
                 vec![("scope", word_of(BROADCAST_SCOPES, *scope))],
             ),
             Action::StopBroadcast => ("stop_broadcast", vec![]),
+            Action::PreviousPrompt => ("previous_prompt", vec![]),
+            Action::NextPrompt => ("next_prompt", vec![]),
+            Action::CopyLastOutput => ("copy_last_output", vec![]),
+            Action::ShowShellIntegration => ("show_shell_integration", vec![]),
             Action::RunQuickCommand { id } => ("run_quick_command", vec![("id", id.clone())]),
         }
     }
@@ -1149,6 +1196,10 @@ fn build(kind: &'static KindInfo, given: Vec<(String, String)>) -> Result<Action
             scope: value_of(BROADCAST_SCOPES, "scope", get("scope")?)?,
         },
         "stop_broadcast" => Action::StopBroadcast,
+        "previous_prompt" => Action::PreviousPrompt,
+        "next_prompt" => Action::NextPrompt,
+        "copy_last_output" => Action::CopyLastOutput,
+        "show_shell_integration" => Action::ShowShellIntegration,
         "run_quick_command" => Action::RunQuickCommand {
             id: get("id")?.to_string(),
         },
@@ -2786,10 +2837,14 @@ mod tests {
                 Action::ToggleZoom => 36,
                 Action::ToggleBroadcast { .. } => 37,
                 Action::StopBroadcast => 38,
-                Action::RunQuickCommand { .. } => 39,
+                Action::PreviousPrompt => 39,
+                Action::NextPrompt => 40,
+                Action::CopyLastOutput => 41,
+                Action::ShowShellIntegration => 42,
+                Action::RunQuickCommand { .. } => 43,
             }
         }
-        const VARIANTS: usize = 40;
+        const VARIANTS: usize = 44;
         assert_eq!(KINDS.len(), VARIANTS, "one KINDS row per Action variant");
         // Each row builds an action (so `build` has an arm), whose `parts` names the same row
         // and which is a different variant from every other row's.
@@ -3102,6 +3157,10 @@ mod tests {
                 | Action::ResizePane { .. }
                 | Action::ToggleZoom
                 | Action::StopBroadcast
+                | Action::PreviousPrompt
+                | Action::NextPrompt
+                | Action::CopyLastOutput
+                | Action::ShowShellIntegration
                 | Action::SwitchToTab { .. } => false,
                 Action::OpenBookmark { .. }
                 | Action::ToggleBroadcast { .. }
@@ -3362,12 +3421,21 @@ mod tests {
         assert!(!k.press("r", ca, ms(3733)));
         // The same key with other modifiers is another press.
         assert!(!k.press("r", (true, false, false), ms(3766)));
-        // A release that never arrives does not lock the key out: after the window it is new,
-        // and a stream of repeats keeps the window open (each repeat renews it).
+        // A release that never arrives does not lock the key out: letting go of the chord changes
+        // the modifiers, which forgets the key.
         let mut k = KeyRepeat::default();
         assert!(!k.press("r", ca, ms(0)));
-        assert!(!k.press("r", ca, ms(1000)));
-        assert!(!k.press("r", ca, ms(2500)));
+        k.modifiers_changed();
+        assert!(!k.press("r", ca, ms(200)));
+        // A busy main thread does not split a hold: repeats handled seconds late are still
+        // repeats.
+        let mut k = KeyRepeat::default();
+        assert!(!k.press("r", ca, ms(0)));
+        assert!(k.press("r", ca, ms(2500)));
+        assert!(k.press("r", ca, ms(7000)));
+        // The last bound: with neither a release nor a modifier change, the key is new again
+        // after the window.
+        assert!(!k.press("r", ca, ms(7000 + 10_000)));
         // Quick separate presses with their releases are never repeats.
         let mut k = KeyRepeat::default();
         for i in 0..5 {
