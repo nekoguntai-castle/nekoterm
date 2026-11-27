@@ -851,6 +851,8 @@ impl Chord {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BindError {
     Unparsable,
+    /// The key name is not one a key press produces.
+    UnknownKey,
     /// Needs Ctrl or Alt (a bare key would be typed into the terminal).
     NeedsModifier,
     /// Ctrl+letter without Shift/Alt belongs to the shell (Ctrl+C, Ctrl+D, ...).
@@ -862,7 +864,7 @@ pub enum BindError {
     /// This action must keep a shortcut: without it the settings or the command palette
     /// would be unreachable from the keyboard.
     Essential(Action),
-    /// An action that starts something may not take over copy and paste.
+    /// No action may take over copy and paste.
     ShadowsClipboard(&'static str),
 }
 
@@ -939,6 +941,7 @@ impl std::fmt::Display for BindError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             BindError::Unparsable => write!(f, "that is not a key combination"),
+            BindError::UnknownKey => write!(f, "that is not a key this keyboard can produce"),
             BindError::NeedsModifier => write!(
                 f,
                 "use Ctrl or Alt with the key; a bare key would be typed into the terminal"
@@ -952,7 +955,7 @@ impl std::fmt::Display for BindError {
             BindError::ShadowsClipboard(why) => write!(f, "{why}"),
             BindError::Essential(a) => write!(
                 f,
-                "\"{}\" must keep a shortcut: otherwise the settings or the command palette could not be reached from the keyboard",
+                "\"{}\" must keep a shortcut: otherwise the settings, the command palette, quit or the vault lock could not be reached from the keyboard",
                 a.title()
             ),
         }
@@ -974,6 +977,9 @@ pub struct KeyProblem {
 /// The rules every chord must pass, whether the recorder captured it or a settings file
 /// stores it: a modifier (or a function key), and Ctrl+letter is the shell's.
 pub fn chord_rules(c: &Chord) -> Result<(), BindError> {
+    if !is_known_key(&c.key) {
+        return Err(BindError::UnknownKey);
+    }
     if !c.ctrl && !c.alt && !is_function_key(&c.key) {
         return Err(BindError::NeedsModifier);
     }
@@ -988,14 +994,46 @@ pub fn chord_rules(c: &Chord) -> Result<(), BindError> {
     Ok(())
 }
 
-/// A stored chord text: `""` is "unbound"; anything else must parse and obey [`chord_rules`].
-fn stored_chord(v: &str, external: bool) -> Result<Vec<Chord>, String> {
+/// The key names a key press can produce (what gpui reports): letters, digits, the punctuation
+/// keys, the named keys and F1 to F24. The recorder and the stored chords both go through
+/// [`chord_rules`], so a stored chord nobody could press is refused the way the recorder refuses it.
+pub fn is_known_key(k: &str) -> bool {
+    const NAMED: &[&str] = &[
+        "enter",
+        "tab",
+        "escape",
+        "backspace",
+        "delete",
+        "space",
+        "up",
+        "down",
+        "left",
+        "right",
+        "home",
+        "end",
+        "pageup",
+        "pagedown",
+        "insert",
+    ];
+    let mut chars = k.chars();
+    if let (Some(c), None) = (chars.next(), chars.next()) {
+        return c.is_ascii_lowercase() || c.is_ascii_digit() || c.is_ascii_punctuation();
+    }
+    if NAMED.contains(&k) {
+        return true;
+    }
+    is_function_key(k) && k[1..].parse::<u32>().is_ok_and(|n| (1..=24).contains(&n))
+}
+
+/// A stored chord text: `""` is "unbound"; anything else must parse and obey [`chord_rules`]
+/// and may not take over copy and paste (whatever the action does).
+fn stored_chord(v: &str) -> Result<Vec<Chord>, String> {
     if v.is_empty() {
         return Ok(Vec::new());
     }
     let c = Chord::parse(v).ok_or("not a key combination")?;
     chord_rules(&c).map_err(|e| e.to_string())?;
-    if external && let Some(why) = shadows_clipboard(&c) {
+    if let Some(why) = shadows_clipboard(&c) {
         return Err(why.to_string());
     }
     Ok(vec![c])
@@ -1031,7 +1069,7 @@ pub fn describe_stored(key: &str, chord: &str) -> StoredLine {
         Err(e) => (key.to_string(), false, Some(e.to_string())),
     };
     let mut terminal = None;
-    let shown = match stored_chord(chord, external) {
+    let shown = match stored_chord(chord) {
         Ok(v) => {
             terminal = v.first().and_then(terminal_use);
             v.first().map_or("unbound".to_string(), Chord::pretty)
@@ -1041,6 +1079,17 @@ pub fn describe_stored(key: &str, chord: &str) -> StoredLine {
             chord.to_string()
         }
     };
+    if refused.is_none()
+        && chord.is_empty()
+        && let Ok(a) = parse(key)
+        && PROTECTED.contains(&a)
+        && !default_chords(&a).is_empty()
+    {
+        refused = Some(format!(
+            "\"{}\" must keep a working shortcut and cannot be unbound",
+            a.title()
+        ));
+    }
     StoredLine {
         title,
         chord: shown,
@@ -1128,7 +1177,7 @@ impl Keymap {
                 }
             }
             let (k, v) = entries[win];
-            match stored_chord(v, a.is_external()) {
+            match stored_chord(v) {
                 Ok(chords) => {
                     km.bound.insert(a, chords);
                 }
@@ -1136,10 +1185,23 @@ impl Keymap {
             }
         }
         // A hand-edited or damaged override must not leave the settings or the palette without a key.
-        for a in ESSENTIAL {
-            if km.chords(a).is_empty() {
-                km.bound.insert(a.clone(), default_chords(a));
+        for a in PROTECTED {
+            let def = default_chords(a);
+            if def.is_empty() || !km.chords(a).is_empty() {
+                continue;
             }
+            // Stored as "unbound": a protected action cannot be unbound by a file.
+            if let Some(v) = overrides.get(&a.text()) {
+                km.reject(
+                    &a.text(),
+                    v,
+                    format!(
+                        "not applied: \"{}\" must keep a working shortcut and cannot be unbound",
+                        a.title()
+                    ),
+                );
+            }
+            km.bound.insert(a.clone(), def);
         }
         km.protect(overrides);
         km.reindex();
@@ -1386,9 +1448,7 @@ impl Keymap {
     pub fn validate_confirmed(&self, action: &Action, chord: &str) -> Result<Chord, BindError> {
         let c = Chord::parse(chord).ok_or(BindError::Unparsable)?;
         chord_rules(&c)?;
-        if action.is_external()
-            && let Some(why) = shadows_clipboard(&c)
-        {
+        if let Some(why) = shadows_clipboard(&c) {
             return Err(BindError::ShadowsClipboard(why));
         }
         if let Some(other) = self
@@ -1423,7 +1483,9 @@ impl Keymap {
     /// Remove an action's shortcut. Refused for the settings and the command palette. A binding
     /// the user added (not a listed action) is removed altogether.
     pub fn unbind(&mut self, action: &Action) -> Result<(), BindError> {
-        if ESSENTIAL.contains(action) {
+        if ESSENTIAL.contains(action)
+            || (PROTECTED.contains(action) && !default_chords(action).is_empty())
+        {
             return Err(BindError::Essential(action.clone()));
         }
         if listed_ref().contains(action) {
@@ -1861,7 +1923,7 @@ mod tests {
             k.rebind(&new_tab, "ctrl-c"),
             Err(BindError::ReservedByTerminal)
         );
-        assert_eq!(k.rebind(&new_tab, "banana"), Err(BindError::NeedsModifier));
+        assert_eq!(k.rebind(&new_tab, "banana"), Err(BindError::UnknownKey));
         assert_eq!(k.rebind(&new_tab, "ctrl-"), Err(BindError::Unparsable));
         // Re-binding an action to its own chord is not a conflict.
         assert_eq!(
@@ -2364,8 +2426,11 @@ mod tests {
         for a in listed() {
             let id = a.text();
             for v in values {
-                if v.is_empty() && ESSENTIAL.contains(&a) {
-                    continue; // an unbound essential action falls back to its default
+                if v.is_empty()
+                    && (ESSENTIAL.contains(&a)
+                        || PROTECTED.contains(&a) && !a.defaults().is_empty())
+                {
+                    continue; // an unbound protected action falls back to its default (reported)
                 }
                 if PROTECTED.contains(&a) && v == "ctrl-shift-t" {
                     continue; // another action's default: the protected one keeps its own (reported)
@@ -2635,12 +2700,9 @@ mod tests {
                 Err(BindError::ShadowsClipboard(_))
             ));
         }
-        // An action that only changes the window may use them (the user's own choice).
+        // Nor may an action that only changes the window.
         let k = Keymap::from_overrides(&map(&[("toggle_sidebar", "ctrl-shift-c")]));
-        assert_eq!(
-            k.lookup(&chord("ctrl-shift-c")),
-            Some(Action::ToggleSidebar)
-        );
+        assert_eq!(k.lookup(&chord("ctrl-shift-c")), None);
     }
 
     #[test]
@@ -2663,5 +2725,80 @@ mod tests {
                 .is_some()
         );
         assert!(describe_stored("toggle_sidebar", "alt-n").refused.is_none());
+    }
+
+    #[test]
+    fn unknown_key_names_are_refused_and_essentials_stay_reachable() {
+        let mut o = BTreeMap::new();
+        o.insert("settings".to_string(), "ctrl-alt-nosuchkey".to_string());
+        o.insert("command_palette".to_string(), "f99".to_string());
+        o.insert("quit".to_string(), "".to_string());
+        let k = Keymap::from_overrides(&o);
+        for a in [Action::Settings, Action::CommandPalette, Action::Quit] {
+            assert!(!k.chords(&a).is_empty(), "{a:?} lost its chord");
+            assert_eq!(k.chords(&a), default_chords(&a).as_slice(), "{a:?}");
+        }
+        let keys: Vec<&str> = k.problems().iter().map(|p| p.key.as_str()).collect();
+        for want in ["settings", "command_palette", "quit"] {
+            assert!(keys.contains(&want), "{want} not reported: {keys:?}");
+        }
+        // Kept verbatim for the file.
+        assert_eq!(k.overrides().get("quit").map(String::as_str), Some(""));
+        assert!(
+            describe_stored("settings", "ctrl-alt-nosuchkey")
+                .refused
+                .is_some()
+        );
+        assert!(describe_stored("quit", "").refused.is_some());
+        assert!(describe_stored("toggle_sidebar", "").refused.is_none());
+    }
+
+    #[test]
+    fn protected_actions_cannot_be_unbound_but_can_be_rebound() {
+        let mut km = Keymap::from_overrides(&BTreeMap::new());
+        assert!(km.unbind(&Action::Quit).is_err());
+        assert!(km.unbind(&Action::Settings).is_err());
+        assert!(km.rebind(&Action::Settings, "ctrl-alt-j").is_ok());
+        assert_eq!(km.label(&Action::Settings).as_deref(), Some("Ctrl+Alt+J"));
+    }
+
+    #[test]
+    fn clipboard_chords_are_refused_for_every_action() {
+        let mut o = BTreeMap::new();
+        o.insert("close_tab".to_string(), "ctrl-shift-v".to_string());
+        o.insert("quit".to_string(), "shift-ctrl-C".to_string());
+        let k = Keymap::from_overrides(&o);
+        assert_eq!(k.lookup(&Chord::from_key("v", true, false, true)), None);
+        assert_eq!(k.lookup(&Chord::from_key("c", true, false, true)), None);
+        let keys: Vec<&str> = k.problems().iter().map(|p| p.key.as_str()).collect();
+        assert!(
+            keys.contains(&"close_tab") && keys.contains(&"quit"),
+            "{keys:?}"
+        );
+        assert!(!k.chords(&Action::Quit).is_empty());
+        assert!(
+            describe_stored("close_tab", "ctrl-shift-v")
+                .refused
+                .is_some()
+        );
+        let km = Keymap::from_overrides(&BTreeMap::new());
+        assert!(matches!(
+            km.validate_confirmed(&Action::CloseTab, "ctrl-shift-v"),
+            Err(BindError::ShadowsClipboard(_))
+        ));
+    }
+
+    #[test]
+    fn known_keys_cover_what_the_recorder_can_emit() {
+        for k in [
+            "a", "z", "0", "9", ",", ".", "/", "\\", "[", "-", "`", "enter", "pageup", "f1", "f24",
+        ] {
+            assert!(is_known_key(k), "{k}");
+        }
+        for k in ["f0", "f25", "f99", "nosuchkey", "ab", ""] {
+            assert!(!is_known_key(k), "{k}");
+        }
+        let km = Keymap::from_overrides(&BTreeMap::new());
+        assert!(km.validate(&Action::NewTab, "ctrl-alt-nosuchkey").is_err());
     }
 }
