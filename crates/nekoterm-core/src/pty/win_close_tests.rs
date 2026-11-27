@@ -95,6 +95,46 @@ pub(super) fn wait_for<T>(what: &str, within: Duration, mut f: impl FnMut() -> O
     }
 }
 
+/// How long ago the process was created, None when it cannot be opened (gone).
+fn age(pid: u32) -> Option<Duration> {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::SystemInformation::GetSystemTimeAsFileTime;
+    use windows_sys::Win32::System::Threading::{
+        GetProcessTimes, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    // SAFETY: the handle is closed before returning; the FILETIMEs are plain out structs.
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h.is_null() {
+            return None;
+        }
+        let mut t: [FILETIME; 4] = std::mem::zeroed();
+        let ok = GetProcessTimes(h, &mut t[0], &mut t[1], &mut t[2], &mut t[3]);
+        CloseHandle(h);
+        if ok == 0 {
+            return None;
+        }
+        let mut now = std::mem::zeroed::<FILETIME>();
+        GetSystemTimeAsFileTime(&mut now);
+        let f = |t: FILETIME| (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime);
+        Some(Duration::from_nanos(f(now).saturating_sub(f(t[0])) * 100))
+    }
+}
+
+/// Let a program that was just started finish attaching to the console before the tab closes.
+/// A program closed within a few ms of its creation can be created under the console but not yet
+/// registered with the console host, which then never ends it (measured: ping.exe 12 ms old at the
+/// close was still running 60 s later; docs/windows-arm64.md, "Closing a tab"). The process
+/// existing is not enough, so wait until it is `SETTLE` old.
+const SETTLE: Duration = Duration::from_secs(1);
+fn settle(pid: u32) {
+    while let Some(a) = age(pid) {
+        if a >= SETTLE {
+            return;
+        }
+        std::thread::sleep(SETTLE - a);
+    }
+}
 fn gone(pid: u32, within: Duration) -> bool {
     let end = Instant::now() + within;
     while alive(pid) {
@@ -278,6 +318,7 @@ fn console_job_dies(how: How) {
     let shell = s.pid();
     let _c = Cleanup(vec![shell]);
     let ping = start_and_find(&s, "start /b ping -t 127.0.0.1 >nul", "ping.exe");
+    settle(ping);
     let t0 = Instant::now();
     // `s` stays alive until the checks are done for the cases that end with an event, so that
     // nothing but the close itself (not a dropped job handle) can be what ended the job.
@@ -356,6 +397,8 @@ fn a_nested_console_tree_and_an_idle_shell_die_on_kill() {
     let ping = wait_for("nested ping", Duration::from_secs(15), || {
         child_named(sub, "ping.exe")
     });
+    settle(sub);
+    settle(ping);
     s.kill();
     let (st, _) = final_event(&mut rx, Instant::now());
     assert_eq!(st, State::Closed);
@@ -423,7 +466,7 @@ fn a_console_program_that_ignores_the_close_event_is_killed_too() {
         &this_exe_name(),
     );
     let _c = Cleanup(vec![stubborn]);
-    std::thread::sleep(Duration::from_millis(500)); // let it install its handler
+    settle(stubborn); // let it start, attach and install its handler
     assert!(alive(stubborn), "the helper program ended on its own");
     let t0 = Instant::now();
     s.kill();
@@ -449,6 +492,7 @@ fn a_console_program_that_ignores_the_close_event_is_killed_too() {
 fn helper_opens_a_session_and_aborts() {
     let (s, _rx) = spawn_cmd();
     let ping = start_and_find(&s, "start /b ping -t 127.0.0.1 >nul", "ping.exe");
+    settle(ping);
     println!("IDS {} {}", s.pid(), ping);
     use std::io::Write;
     let _ = std::io::stdout().flush();
