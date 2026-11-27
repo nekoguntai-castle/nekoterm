@@ -16,7 +16,7 @@
 #      question names the panes, Cancel pastes nothing, Paste goes to all, each by its own
 #      bracketed-paste mode.
 #   5. A logged-in SSH pane receives broadcast text (checked inside the container).
-#   6. A pane at an SSH password prompt receives nothing: no failed or accepted login attempt is
+#   6. A pane at an SSH password prompt (a reconnect that asks again) receives nothing: no failed or accepted login attempt is
 #      logged by sshd for text broadcast with Enter, a key typed in the prompt itself reaches no
 #      other pane, and the pane says it is not receiving; once it has logged in it receives again.
 #   7. Scope all tabs: hidden tabs receive; a zoom hides panes that still receive (the bar says so);
@@ -168,27 +168,33 @@ check "the SSH pane ran it too (file inside the container)" 'docker exec "$BASTI
 docker exec "$BASTION_CONTAINER" rm -f "/tmp/batch-$RID-m5" >/dev/null 2>&1
 palette "stop broadcast typing"
 
-# --- 6. a pane at an SSH password prompt: excluded
+# --- 6. a pane at an SSH password prompt: excluded. The prompt is made last (the server drops the
+# logged-in "Typed" pane's connection and Enter reconnects: it asks for the password again) and is
+# answered quickly: the server drops a login that waits 30 s.
 key ctrl+shift+f 0.4; $XI type "Typed"; sleep 0.6; key Down 0.4; key Return 3.5
+$XI type "$PASSWORD"; key Return 4.0
 key ctrl+shift+d 1.5
 ident 5
 key ctrl+shift+s 1.2
 ident 6
+key alt+shift+Left 0.6
+docker exec "$BASTION_CONTAINER" sh -c "pkill -9 -f 'sshd-session.*tester'" >/dev/null 2>&1
+sleep 3
+key Return 2.0                      # reconnect: the password prompt comes (nothing is saved for it)
+key alt+shift+Right 0.6
 F0=$(failed); A0=$(accepted)
-palette "broadcast typing to this"
+palette "broadcast typing to this" 0.5
+run "echo M6 >> \"$OUT/bc.\$(tty | tr / _)\"" 1.0
+run "stty -icanon -echo; cat -v > \"$OUT/pr.\$(tty | tr / _)\"" 0.5
 shot b11-prompt-pane-excluded
-check "the excluded pane is marked (broadcast colour on the shot: $(bcpx b11-prompt-pane-excluded) px)" '[ "$(bcpx b11-prompt-pane-excluded)" -gt 5000 ]'
-run "echo M6 >> \"$OUT/bc.\$(tty | tr / _)\"" 1.5
-shot b12-typed-with-enter
+check "the receiving panes and the bar are drawn ($(bcpx b11-prompt-pane-excluded) px)" '[ "$(bcpx b11-prompt-pane-excluded)" -gt 5000 ]'
 check "the two shells ran the command ($(cnt bc 5), $(cnt bc 6))" '[ "$(cnt bc 5)" = 1 ] && [ "$(cnt bc 6)" = 1 ]'
 check "sshd saw no login attempt from the prompt pane (failed $F0 -> $(failed), accepted $A0 -> $(accepted))" '[ "$(failed)" = "$F0" ] && [ "$(accepted)" = "$A0" ]'
-# Both shells run a raw reader; then a key typed in the prompt itself must reach neither.
-run "stty -icanon -echo; cat -v > \"$OUT/pr.\$(tty | tr / _)\"" 0.6
-$XI click $((WX+447)) $((WY+366)); sleep 0.6
-$XI type "PROMPTONLY"; sleep 0.6
+# A key typed in the prompt itself must reach neither shell; then it answers its own prompt at once
+# (Ctrl+A replaces what was typed, the password, Enter) and is back at its terminal.
+key alt+shift+Left 0.6
+$XI type "PROMPTONLY"; sleep 0.5
 shot b14-typed-in-the-prompt
-# The prompt pane answers its own prompt at once (the server drops a login that waits 30 s): Ctrl+A
-# replaces what was typed, then the password and Enter. Back at its terminal it is the active pane.
 key ctrl+a 0.3; $XI type "$PASSWORD"; key Return 4.0
 shot b15a-prompt-answered
 check "the pane took its own prompt's answer and logged in (accepted $A0 -> $(accepted))" '[ "$(accepted)" = $((A0 + 1)) ]'
