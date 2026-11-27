@@ -158,6 +158,10 @@ mod tests {
         let listed: Vec<(&str, &str)> = choices.iter().map(|c| (c.value, c.label)).collect();
         let ours: Vec<(&str, &str)> = OPTIONS.iter().map(|(b, l)| (serialize(*b), *l)).collect();
         assert_eq!(listed, ours);
+        assert_eq!(
+            find(KEY).unwrap().default.effective_json(),
+            serde_json::json!(serialize(Backdrop::None))
+        );
     }
 
     #[test]

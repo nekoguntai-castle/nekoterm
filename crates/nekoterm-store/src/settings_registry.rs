@@ -9,7 +9,7 @@
 
 use serde_json::{json, Value};
 
-use crate::settings::DEFAULT_AUTO_LOCK_MINUTES;
+use crate::settings::{AppSettings, DEFAULT_AUTO_LOCK_MINUTES};
 use crate::stream_model::DEFAULT_LOG_PATTERN;
 use crate::theme::DEFAULT_DARK_ID;
 
@@ -62,11 +62,14 @@ pub enum Kind {
     ChordMap,
 }
 
-/// The default, in a form a `static` can hold. `Null` means "unset" (an optional value) and also
-/// "absent" for settings that have no stored default.
+/// The default, in a form a `static` can hold.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum DefaultValue {
-    Null,
+    /// An optional value that is unset (stored as `null`).
+    Unset,
+    /// No row is stored by default (the generic `ui.*` keys); the code behaves as if the row held
+    /// the inner value.
+    Absent(&'static DefaultValue),
     Bool(bool),
     Int(i64),
     Float(f64),
@@ -76,9 +79,10 @@ pub enum DefaultValue {
 }
 
 impl DefaultValue {
+    /// What a default `AppSettings` serialises for this row: `null` when unset or absent.
     pub fn to_json(self) -> Value {
         match self {
-            DefaultValue::Null => Value::Null,
+            DefaultValue::Unset | DefaultValue::Absent(_) => Value::Null,
             DefaultValue::Bool(b) => json!(b),
             DefaultValue::Int(i) => json!(i),
             DefaultValue::Float(f) => json!(f),
@@ -87,12 +91,22 @@ impl DefaultValue {
             DefaultValue::EmptyMap => json!({}),
         }
     }
+
+    /// The value the app behaves with when nothing is stored: the inner value of `Absent`,
+    /// otherwise the same as [`DefaultValue::to_json`].
+    pub fn effective_json(self) -> Value {
+        match self {
+            DefaultValue::Absent(inner) => inner.effective_json(),
+            other => other.to_json(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SettingInfo {
     /// Stable id, also what the UI and a JSON view call the setting: the stored row key, or
-    /// `row.field` for one field of a grouped value (`session_log.mode`).
+    /// `row.field` for one field of a grouped value (`session_log.mode`). Keys contain dots
+    /// (`ui.window_backdrop`), so never split one: [`find`] is the only place a key is parsed.
     pub key: &'static str,
     /// The row in the `settings` table (the top-level key of the stored JSON).
     pub row: &'static str,
@@ -100,6 +114,9 @@ pub struct SettingInfo {
     pub field: Option<&'static str>,
     pub kind: Kind,
     pub default: DefaultValue,
+    /// Limits for hand-set values: the range the Settings window offers or the runtime clamps to.
+    /// Narrower than the storage limits in `kind`, which are what `AppSettings::validate` accepts.
+    pub ui_range: Option<(f64, f64)>,
     /// Scopes the value can be set at; always includes `Global`.
     pub scopes: &'static [Scope],
     /// Exported and imported with the rest of the portable settings (`PORTABLE_SETTINGS`).
@@ -115,12 +132,14 @@ pub struct SettingInfo {
 }
 
 impl SettingInfo {
-    /// Whether `value` has the right type and is inside the limits. `null` is accepted for a
-    /// setting whose default is `null` (unset). The limits are the ones `AppSettings::validate`
-    /// enforces.
+    /// Whether `value` has the right type and is inside the storage range in `kind`. Type and
+    /// range only, for this one setting; `null` is accepted for an unset or absent default.
+    /// The rules that look at several values or at text content (file name pattern, byte
+    /// lengths, "keep at least 1 while rotating") are in [`validate_map`], which calls
+    /// `AppSettings::validate` rather than repeating them.
     pub fn check_value(&self, value: &Value) -> bool {
         if value.is_null() {
-            return self.default == DefaultValue::Null;
+            return matches!(self.default, DefaultValue::Unset | DefaultValue::Absent(_));
         }
         match self.kind {
             Kind::Bool => value.is_boolean(),
@@ -138,6 +157,35 @@ impl SettingInfo {
                 .is_some_and(|o| o.values().all(Value::is_string)),
         }
     }
+}
+
+/// Settings the typed `AppSettings` has no field for live under keys with this prefix.
+pub const EXTRA_PREFIX: &str = "ui.";
+
+/// Whether `key` is a generic (`extra`) key rather than a typed `AppSettings` row.
+pub fn is_extra_key(key: &str) -> bool {
+    key.starts_with(EXTRA_PREFIX)
+}
+
+/// Validate a whole settings document (the map stored in the `settings` table, or a JSON view):
+/// every registered row present is checked with [`SettingInfo::check_value`], then the typed
+/// fields go through `AppSettings::validate`, so text limits and cross-field rules are the
+/// same code the import path uses. Unknown keys are ignored (they are kept verbatim elsewhere).
+pub fn validate_map(map: &serde_json::Map<String, Value>) -> Result<(), String> {
+    for s in REGISTRY {
+        let present = match s.field {
+            Some(f) => map.get(s.row).and_then(|v| v.get(f)),
+            None => map.get(s.row),
+        };
+        if let Some(v) = present {
+            if !s.check_value(v) {
+                return Err(format!("{} has a wrong type or is out of range", s.key));
+            }
+        }
+    }
+    let typed: AppSettings = serde_json::from_value(Value::Object(map.clone()))
+        .map_err(|_| "a setting has the wrong shape".to_string())?;
+    typed.validate()
 }
 
 /// Every setting, in the order the settings window shows them.
@@ -248,6 +296,7 @@ const fn row(
         field: None,
         kind,
         default,
+        ui_range: None,
         scopes: GLOBAL,
         portable: false,
         secret_adjacent: false,
@@ -273,6 +322,7 @@ const fn field(
         field: Some(field),
         kind,
         default,
+        ui_range: None,
         scopes: GLOBAL,
         portable: false,
         secret_adjacent: false,
@@ -289,6 +339,10 @@ impl SettingInfo {
     }
     const fn secret(mut self) -> Self {
         self.secret_adjacent = true;
+        self
+    }
+    const fn ui_range(mut self, min: f64, max: f64) -> Self {
+        self.ui_range = Some((min, max));
         self
     }
     const fn connection(mut self) -> Self {
@@ -363,6 +417,7 @@ static REGISTRY: &[SettingInfo] = &[
         "Font size",
         "",
     )
+    .ui_range(6.0, 72.0)
     .portable()
     .connection(),
     row(
@@ -378,7 +433,7 @@ static REGISTRY: &[SettingInfo] = &[
     row(
         "ui.window_backdrop",
         Kind::Choice(BACKDROPS),
-        DefaultValue::Null,
+        DefaultValue::Absent(&DefaultValue::Text("none")),
         Some(Page::Terminal),
         "Window backdrop",
         "a system material behind a slightly see-through terminal background; absent means None",
@@ -412,6 +467,7 @@ static REGISTRY: &[SettingInfo] = &[
         "Scrollback lines",
         "the window accepts 0 to 1,000,000",
     )
+    .ui_range(0.0, 1_000_000.0)
     .portable(),
     row(
         "copy_on_select",
@@ -425,7 +481,7 @@ static REGISTRY: &[SettingInfo] = &[
     row(
         "default_shell",
         Kind::Text,
-        DefaultValue::Null,
+        DefaultValue::Unset,
         Some(Page::Terminal),
         "Shell",
         "empty uses the system default; this machine only",
@@ -537,12 +593,13 @@ static REGISTRY: &[SettingInfo] = &[
         "Auto-lock the vault after",
         "minutes idle; 0 = never",
     )
+    .ui_range(0.0, 1440.0)
     .secret(),
     // No control: decisions and window state
     row(
         "secret_backend_resolved",
         Kind::Choice(RESOLVED_BACKENDS),
-        DefaultValue::Null,
+        DefaultValue::Unset,
         None,
         "Resolved secret storage",
         "the backend Automatic settled on, decided once per machine",
@@ -554,7 +611,7 @@ static REGISTRY: &[SettingInfo] = &[
             min: 0.0,
             max: 100_000.0,
         },
-        DefaultValue::Null,
+        DefaultValue::Absent(&DefaultValue::Float(260.0)),
         None,
         "Sidebar width",
         "window state; the view clamps it. Absent means 260",
@@ -562,7 +619,7 @@ static REGISTRY: &[SettingInfo] = &[
     row(
         "ui.sidebar_visible",
         Kind::Bool,
-        DefaultValue::Null,
+        DefaultValue::Absent(&DefaultValue::Bool(true)),
         None,
         "Sidebar visible",
         "window state. Absent means visible",
@@ -570,7 +627,7 @@ static REGISTRY: &[SettingInfo] = &[
     row(
         "ui.expanded_groups",
         Kind::TextList,
-        DefaultValue::Null,
+        DefaultValue::Absent(&DefaultValue::EmptyList),
         None,
         "Expanded sidebar groups",
         "window state: keys of the groups shown open",
@@ -578,7 +635,7 @@ static REGISTRY: &[SettingInfo] = &[
     row(
         "ui.confirmed_bindings",
         Kind::TextList,
-        DefaultValue::Null,
+        DefaultValue::Absent(&DefaultValue::EmptyList),
         None,
         "Confirmed keyboard shortcuts",
         "keyed records of imported shortcuts the user allowed to open a bookmark",
@@ -589,7 +646,8 @@ static REGISTRY: &[SettingInfo] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::settings::{AppSettings, CursorStyle, SecretBackendChoice, PORTABLE_SETTINGS};
+    use crate::secrets::BackendKind;
+    use crate::settings::{CursorStyle, SecretBackendChoice, PORTABLE_SETTINGS};
     use crate::stream_model::{LogKind, LogSettings};
     use std::collections::BTreeSet;
 
@@ -600,9 +658,27 @@ mod tests {
         }
     }
 
-    /// Rows `AppSettings` has a typed field for; the others live in `extra` (`ui.*`).
     fn is_typed_row(info: &SettingInfo) -> bool {
-        !info.row.starts_with("ui.")
+        !is_extra_key(info.row)
+    }
+
+    #[test]
+    fn extra_prefix_is_explicit() {
+        assert!(is_extra_key("ui.sidebar_width"));
+        assert!(!is_extra_key("font_size"));
+        assert!(!is_extra_key("session_log"));
+        // No typed AppSettings field may use the extra prefix (it would be treated as generic).
+        assert!(defaults_map().keys().all(|k| !is_extra_key(k)));
+        // Every entry that is not a typed field is generic, and the other way round.
+        let typed: BTreeSet<String> = defaults_map().keys().cloned().collect();
+        for s in all() {
+            assert_eq!(
+                typed.contains(s.row),
+                !is_extra_key(s.row),
+                "{} is neither a field nor a ui.* key",
+                s.key
+            );
+        }
     }
 
     #[test]
@@ -617,6 +693,7 @@ mod tests {
             assert_eq!(s.key, expect, "key must be row[.field]");
             assert!(s.scopes.contains(&Scope::Global), "{} has no Global", s.key);
             assert!(!s.title.is_empty(), "{} has no title", s.key);
+            assert!(find(s.key).is_some_and(|f| f == s));
         }
     }
 
@@ -671,15 +748,15 @@ mod tests {
                 None => &d[s.row],
             };
             assert_eq!(&s.default.to_json(), stored, "default of {} differs", s.key);
+            assert!(!matches!(s.default, DefaultValue::Absent(_)), "{}", s.key);
         }
         // Keys held in `extra` are absent from a default AppSettings, and must stay so:
         // otherwise they would need a typed field and a real default here.
         assert!(AppSettings::default().extra.is_empty());
         for s in all().iter().filter(|s| !is_typed_row(s)) {
-            assert_eq!(
-                s.default,
-                DefaultValue::Null,
-                "{} is absent by default",
+            assert!(
+                matches!(s.default, DefaultValue::Absent(_)),
+                "{} is absent by default and needs its effective value",
                 s.key
             );
             assert!(s.field.is_none());
@@ -687,13 +764,25 @@ mod tests {
     }
 
     #[test]
+    fn effective_defaults_of_extras() {
+        let eff = |k: &str| find(k).unwrap().default.effective_json();
+        assert_eq!(eff("ui.sidebar_width"), json!(260.0));
+        assert_eq!(eff("ui.sidebar_visible"), json!(true));
+        assert_eq!(eff("ui.window_backdrop"), json!("none"));
+        assert_eq!(eff("ui.expanded_groups"), json!([]));
+        assert_eq!(eff("ui.confirmed_bindings"), json!([]));
+        assert_eq!(eff("default_shell"), Value::Null);
+    }
+
+    #[test]
     fn defaults_pass_their_own_check() {
         for s in all() {
             assert!(
-                s.check_value(&s.default.to_json()),
+                s.check_value(&s.default.effective_json()),
                 "default of {} fails its own check",
                 s.key
             );
+            assert!(s.check_value(&s.default.to_json()), "{}", s.key);
         }
     }
 
@@ -704,54 +793,83 @@ mod tests {
         assert_eq!(flagged, listed);
     }
 
-    /// Each choice list names every variant of its enum, and only variants. The `match`es have
-    /// no wildcard, so adding a variant is a compile error here until the list is updated.
-    #[test]
-    fn choice_lists_cover_every_variant() {
-        fn values(key: &str) -> Vec<&'static str> {
-            match find(key).unwrap().kind {
-                Kind::Choice(c) => c.iter().map(|c| c.value).collect(),
-                _ => panic!("{key} is not a choice"),
-            }
+    /// `all` lists every variant in a fixed order and `index` is an exhaustive `match` (no
+    /// wildcard) giving each variant its position. A new variant breaks the `match` at compile
+    /// time; once it is numbered, the length check fails until `all` and the registry's choice
+    /// list include it too.
+    fn check_choices<T: serde::Serialize + serde::de::DeserializeOwned>(
+        key: &str,
+        all: &[T],
+        index: impl Fn(&T) -> usize,
+    ) {
+        let Kind::Choice(choices) = find(key).unwrap().kind else {
+            panic!("{key} is not a choice")
+        };
+        for (i, v) in all.iter().enumerate() {
+            assert_eq!(index(v), i, "{key}: `all` is out of order with `index`");
         }
-        fn check<T: serde::de::DeserializeOwned + serde::Serialize>(key: &str, variants: usize) {
-            let listed = values(key);
-            assert_eq!(listed.len(), variants, "{key}: wrong number of choices");
-            for v in listed {
-                let parsed: T = serde_json::from_value(json!(v))
-                    .unwrap_or_else(|_| panic!("{key}: {v} is not a variant"));
-                assert_eq!(serde_json::to_value(parsed).unwrap(), json!(v));
-            }
+        let top = all.iter().map(&index).max().unwrap();
+        assert_eq!(all.len(), top + 1, "{key}: `all` misses a numbered variant");
+        let from_enum: Vec<Value> = all
+            .iter()
+            .map(|v| serde_json::to_value(v).unwrap())
+            .collect();
+        let listed: Vec<Value> = choices.iter().map(|c| json!(c.value)).collect();
+        assert_eq!(listed, from_enum, "{key}: choice list and enum differ");
+        for c in choices {
+            serde_json::from_value::<T>(json!(c.value)).expect("choice parses");
         }
-        let count_cursor = |c: CursorStyle| match c {
-            CursorStyle::Block | CursorStyle::Beam | CursorStyle::Underline => 3,
-        };
-        let count_backend = |c: SecretBackendChoice| match c {
-            SecretBackendChoice::Auto
-            | SecretBackendChoice::Keychain
-            | SecretBackendChoice::Vault => 3,
-        };
-        let count_resolved = |c: crate::secrets::BackendKind| match c {
-            crate::secrets::BackendKind::Keychain | crate::secrets::BackendKind::Vault => 2,
-        };
-        let count_log = |c: LogKind| match c {
-            LogKind::Off | LogKind::Raw | LogKind::Text => 3,
-        };
-        check::<CursorStyle>("cursor_style", count_cursor(CursorStyle::default()));
-        check::<SecretBackendChoice>("secret_backend", count_backend(Default::default()));
-        check::<crate::secrets::BackendKind>(
-            "secret_backend_resolved",
-            count_resolved(crate::secrets::BackendKind::Vault),
-        );
-        check::<LogKind>("session_log.mode", count_log(LogKind::default()));
-        // `ui.window_backdrop` has no enum here; the app crate tests its list against `Backdrop`.
-        assert_eq!(
-            values("ui.window_backdrop"),
-            ["none", "mica", "mica_alt", "acrylic"]
-        );
     }
 
-    /// The registry's limits are the ones `AppSettings::validate` enforces.
+    #[test]
+    fn choice_lists_cover_every_variant() {
+        check_choices(
+            "cursor_style",
+            &[
+                CursorStyle::Block,
+                CursorStyle::Beam,
+                CursorStyle::Underline,
+            ],
+            |v| match v {
+                CursorStyle::Block => 0,
+                CursorStyle::Beam => 1,
+                CursorStyle::Underline => 2,
+            },
+        );
+        check_choices(
+            "secret_backend",
+            &[
+                SecretBackendChoice::Auto,
+                SecretBackendChoice::Keychain,
+                SecretBackendChoice::Vault,
+            ],
+            |v| match v {
+                SecretBackendChoice::Auto => 0,
+                SecretBackendChoice::Keychain => 1,
+                SecretBackendChoice::Vault => 2,
+            },
+        );
+        check_choices(
+            "secret_backend_resolved",
+            &[BackendKind::Keychain, BackendKind::Vault],
+            |v| match v {
+                BackendKind::Keychain => 0,
+                BackendKind::Vault => 1,
+            },
+        );
+        check_choices(
+            "session_log.mode",
+            &[LogKind::Off, LogKind::Text, LogKind::Raw],
+            |v| match v {
+                LogKind::Off => 0,
+                LogKind::Text => 1,
+                LogKind::Raw => 2,
+            },
+        );
+        // `ui.window_backdrop` is an enum in the app crate, which tests its own list.
+    }
+
+    /// The registry's storage limits are the ones `AppSettings::validate` enforces, at both ends.
     #[test]
     fn numeric_limits_match_validate() {
         type Set = fn(&mut AppSettings, u64);
@@ -767,7 +885,8 @@ mod tests {
             ("session_log.keep", |s, v| s.session_log.keep = v as u32),
         ];
         for (key, set) in cases {
-            let Kind::Int { max, .. } = find(key).unwrap().kind else {
+            let info = find(key).unwrap();
+            let Kind::Int { min, max } = info.kind else {
                 panic!("{key} is not an int")
             };
             let mut ok = AppSettings::default();
@@ -779,8 +898,13 @@ mod tests {
                 bad.validate().is_err(),
                 "{key} above its maximum is accepted"
             );
+            assert!(info.check_value(&json!(min)), "{key} minimum");
+            assert!(info.check_value(&json!(max)), "{key} maximum");
+            assert!(!info.check_value(&json!(min - 1)), "{key} below minimum");
+            assert!(!info.check_value(&json!(max + 1)), "{key} above maximum");
         }
-        let Kind::Float { min, max } = find("font_size").unwrap().kind else {
+        let info = find("font_size").unwrap();
+        let Kind::Float { min, max } = info.kind else {
             panic!("font_size is not a float")
         };
         for (v, ok) in [
@@ -794,7 +918,88 @@ mod tests {
                 ..Default::default()
             };
             assert_eq!(s.validate().is_ok(), ok, "font_size {v}");
+            assert_eq!(info.check_value(&json!(v)), ok, "font_size check {v}");
         }
+    }
+
+    #[test]
+    fn ui_ranges_sit_inside_the_storage_limits() {
+        let mut n = 0;
+        for s in all() {
+            let Some((lo, hi)) = s.ui_range else { continue };
+            n += 1;
+            assert!(lo <= hi, "{}", s.key);
+            let (min, max) = match s.kind {
+                Kind::Int { min, max } => (min as f64, max as f64),
+                Kind::Float { min, max } => (min, max),
+                _ => panic!("{} has a range but is not numeric", s.key),
+            };
+            assert!(min <= lo && hi <= max, "{} UI range outside storage", s.key);
+        }
+        assert_eq!(n, 3, "font_size, scrollback_lines, auto_lock_minutes");
+    }
+
+    /// Text and cross-field rules come from `AppSettings::validate`, not from this file.
+    #[test]
+    fn validate_map_shares_the_validate_rules() {
+        type Map = serde_json::Map<String, Value>;
+        let with = |f: &dyn Fn(&mut Map)| {
+            let mut m = defaults_map();
+            f(&mut m);
+            validate_map(&m)
+        };
+        fn set_log(m: &mut Map, k: &str, v: Value) {
+            m.get_mut("session_log")
+                .unwrap()
+                .as_object_mut()
+                .unwrap()
+                .insert(k.to_string(), v);
+        }
+        assert!(validate_map(&defaults_map()).is_ok());
+        assert!(with(&|m| {
+            m.insert("font_family".into(), json!("x".repeat(512)));
+        })
+        .is_ok());
+        assert!(with(&|m| {
+            m.insert("font_family".into(), json!("x".repeat(513)));
+        })
+        .is_err());
+        assert!(with(&|m| {
+            m.insert("theme_id".into(), json!("x".repeat(257)));
+        })
+        .is_err());
+        for bad in ["", "a/b", "a\\b", "..", "x..y"] {
+            assert!(
+                with(&|m| set_log(m, "pattern", json!(bad))).is_err(),
+                "{bad:?}"
+            );
+        }
+        assert!(with(&|m| set_log(m, "pattern", json!("{date}_{host}"))).is_ok());
+        assert!(with(&|m| set_log(m, "directory", json!("a\nb"))).is_err());
+        // keep = 0 is only wrong while rotation is on.
+        assert!(with(&|m| set_log(m, "keep", json!(0))).is_err());
+        assert!(with(&|m| {
+            set_log(m, "keep", json!(0));
+            set_log(m, "rotate_mib", json!(0));
+        })
+        .is_ok());
+        // Type and range, per setting.
+        assert!(with(&|m| {
+            m.insert("cursor_blink".into(), json!("yes"));
+        })
+        .is_err());
+        assert!(with(&|m| {
+            m.insert("scrollback_lines".into(), json!(-1));
+        })
+        .is_err());
+        assert!(with(&|m| {
+            m.insert("ui.sidebar_visible".into(), json!(1));
+        })
+        .is_err());
+        assert!(with(&|m| {
+            m.insert("ui.something_new".into(), json!(1));
+        })
+        .is_ok());
     }
 
     #[test]

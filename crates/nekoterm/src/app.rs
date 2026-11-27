@@ -440,8 +440,49 @@ mod tests {
         );
     }
 
+    /// Every `"ui.<name>"` string literal in this crate's sources must be a registry entry, and
+    /// every `ui.*` registry entry must still be used: a new generic key added anywhere fails
+    /// here until it is registered.
     #[test]
     fn every_generic_settings_key_in_use_is_in_the_registry() {
+        use nekoterm_store::settings_registry as reg;
+        fn walk(dir: &std::path::Path, found: &mut std::collections::BTreeSet<String>) {
+            let needle = ["\"", reg::EXTRA_PREFIX].concat();
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    walk(&path, found);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    let text = std::fs::read_to_string(&path).unwrap();
+                    let mut rest = text.as_str();
+                    while let Some(i) = rest.find(&needle) {
+                        rest = &rest[i + 1..];
+                        let lit: String = rest
+                            .chars()
+                            .take_while(|c| c.is_ascii_lowercase() || matches!(c, '_' | '.'))
+                            .collect();
+                        if rest[lit.len()..].starts_with('"') {
+                            found.insert(lit);
+                        }
+                    }
+                }
+            }
+        }
+        let mut found = std::collections::BTreeSet::new();
+        walk(
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+            &mut found,
+        );
+        for key in &found {
+            assert!(
+                reg::find(key).is_some(),
+                "{key} is used as a settings key but has no registry entry"
+            );
+        }
+        for s in reg::all().iter().filter(|s| reg::is_extra_key(s.row)) {
+            assert!(found.contains(s.key), "{} is registered but unused", s.key);
+        }
+        // The named constants are among them.
         for key in [
             ui_keys::SIDEBAR_WIDTH,
             ui_keys::SIDEBAR_VISIBLE,
@@ -449,11 +490,29 @@ mod tests {
             crate::backdrop_setting::KEY,
             crate::binding_trust::SETTING_KEY,
         ] {
-            assert!(
-                nekoterm_store::settings_registry::find(key).is_some(),
-                "{key} has no settings registry entry"
-            );
+            assert!(found.contains(key), "{key}");
         }
+    }
+
+    /// The registry's UI ranges are the limits the window and the runtime really use.
+    #[test]
+    fn registry_ui_ranges_match_the_code() {
+        use nekoterm_store::settings_registry::find;
+        let r = |k: &str| find(k).unwrap().ui_range.unwrap();
+        assert_eq!(
+            r("font_size"),
+            (
+                f64::from(crate::appearance::MIN_FONT_SIZE),
+                f64::from(crate::appearance::MAX_FONT_SIZE)
+            )
+        );
+        // These two limits are literals in the code (no constant to read), so pin the text.
+        assert_eq!(r("auto_lock_minutes"), (0.0, 1440.0));
+        assert!(include_str!("settings_ui.rs").contains("0.0, 1440.0, 1.0"));
+        assert!(include_str!("root.rs").contains("auto_lock_minutes.min(1440)"));
+        assert_eq!(r("scrollback_lines"), (0.0, 1_000_000.0));
+        assert!(include_str!("settings_ui.rs").contains("1_000_000.0,"));
+        assert!(include_str!("terminal.rs").contains("scrollback_lines.min(1_000_000)"));
     }
 
     #[test]
