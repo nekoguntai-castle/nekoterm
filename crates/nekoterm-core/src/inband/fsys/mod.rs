@@ -19,7 +19,7 @@ pub(super) use macos::rename_noreplace;
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
-pub(super) use windows::{file_id, rename_noreplace};
+pub(super) use windows::{id_of_file, id_of_path, rename_noreplace};
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 mod other;
@@ -29,9 +29,9 @@ pub(super) use other::rename_noreplace;
 #[cfg(unix)]
 mod unix;
 #[cfg(not(any(unix, windows)))]
-pub(super) use other::file_id;
+pub(super) use other::{id_of_file, id_of_path};
 #[cfg(unix)]
-pub(super) use unix::file_id;
+pub(super) use unix::{id_of_file, id_of_path};
 
 /// Identifies one file on one filesystem: what the open handle saw when the file was created.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
