@@ -96,6 +96,9 @@ pub enum X11Refusal {
         had_cookie: bool,
         reason: Untrusted,
     },
+    /// Restricted (untrusted) forwarding was asked for and the local X server cannot provide it;
+    /// the text says why and how to opt out. The session is not started.
+    RestrictedUnavailable(String),
     /// No display to forward: `$DISPLAY` is not set and none was configured.
     NoDisplay,
     /// The display name is not valid.
@@ -133,6 +136,7 @@ impl std::fmt::Display for X11Refusal {
                 },
                 reason.as_str()
             ),
+            X11Refusal::RestrictedUnavailable(m) => f.write_str(m),
             X11Refusal::NoDisplay => {
                 f.write_str("no local display to forward (DISPLAY is not set)")
             }
@@ -195,10 +199,19 @@ struct Inner {
     display: Mutex<Option<xauth::Display>>,
     ips: tokio::sync::OnceCell<Vec<IpAddr>>,
     /// The restricted cookie (untrusted mode), made once per connection.
-    restricted: tokio::sync::Mutex<Option<Zeroizing<Vec<u8>>>>,
+    restricted: tokio::sync::Mutex<Option<Restricted>>,
     events: broadcast::Sender<X11Event>,
     conns: Mutex<JoinSet<()>>,
     watcher: Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
+/// A restricted authorization. The X server revokes it when the connection that generated it
+/// closes (measured with Xvfb: a client that connects after that is told "Invalid
+/// MIT-MAGIC-COOKIE-1 key"), so that connection is held open for as long as forwarding lives,
+/// and closing it at the end is also what revokes the cookie.
+struct Restricted {
+    cookie: Zeroizing<Vec<u8>>,
+    _generator: Box<dyn LocalIo>,
 }
 
 /// X11 forwarding on one connection.
@@ -297,22 +310,24 @@ impl Inner {
             xauth::Where::Tcp(host) => {
                 let ips = self
                     .ips
-                    .get_or_init(|| async {
+                    .get_or_try_init(|| async {
                         if let Ok(ip) = host.parse::<IpAddr>() {
-                            return vec![ip];
+                            return Ok(vec![ip]);
                         }
+                        // A failed lookup is not remembered: the next channel tries again.
                         match tokio::time::timeout(
                             LOCAL_TIMEOUT,
                             tokio::net::lookup_host((host.as_str(), 0)),
                         )
                         .await
                         {
-                            Ok(Ok(it)) => it.map(|a| a.ip()).collect(),
-                            _ => Vec::new(),
+                            Ok(Ok(it)) => Ok(it.map(|a| a.ip()).collect()),
+                            _ => Err(()),
                         }
                     })
                     .await
-                    .clone();
+                    .cloned()
+                    .unwrap_or_default();
                 xauth::TargetKind::Tcp {
                     host: host.clone(),
                     ips,
@@ -418,7 +433,10 @@ impl Inner {
         .await
         .map_err(|_| fail("the X server did not answer".into()))?
         .map_err(|e| fail(e.to_string()))?;
-        *slot = Some(cookie);
+        *slot = Some(Restricted {
+            cookie,
+            _generator: s,
+        });
         Ok(())
     }
 
@@ -430,7 +448,13 @@ impl Inner {
         if self.trusted {
             return self.real_cookie(d).await;
         }
-        match self.restricted.lock().await.clone() {
+        match self
+            .restricted
+            .lock()
+            .await
+            .as_ref()
+            .map(|r| r.cookie.clone())
+        {
             Some(c) => Ok(Some(c)),
             // Cannot happen: a session only arms after the restricted cookie exists.
             None => Err(X11Refusal::AuthFile("no restricted authorization".into())),
@@ -547,47 +571,67 @@ impl X11Forwarder {
             }
         };
         if i.expired() {
-            i.refuse_channel(X11Refusal::Expired);
+            i.set_state(X11State::Unavailable);
+            lock(&i.state).1 = Some(X11Refusal::Expired);
+            let _ = i.events.send(X11Event::Unavailable(X11Refusal::Expired));
             return Ok(None);
         }
-        if !i.trusted {
-            if let Err(e) = i.ensure_restricted(&display).await {
-                i.set_state(X11State::Unavailable);
-                let r = X11Refusal::NoLocalServer(e.to_string());
-                let _ = i.events.send(X11Event::Unavailable(r.clone()));
-                lock(&i.state).1 = Some(r);
-                return Err(e);
-            }
+        if !i.trusted
+            && let Err(e) = i.ensure_restricted(&display).await
+        {
+            i.set_state(X11State::Unavailable);
+            let r = X11Refusal::RestrictedUnavailable(e.to_string());
+            lock(&i.state).1 = Some(r.clone());
+            let _ = i.events.send(X11Event::Unavailable(r));
+            return Err(e);
         }
         lock(&i.started).get_or_insert_with(Instant::now);
         // Armed before the request goes out: a server that opens a channel right after
-        // answering must find forwarding on.
-        i.armed.fetch_add(1, Ordering::SeqCst);
+        // answering must find forwarding on. The grant undoes it on every way out but success.
+        let before = lock(&i.state).0;
+        let others_active = i.armed.fetch_add(1, Ordering::SeqCst) > 0;
         let grant = X11Grant { inner: i.clone() };
-        i.set_state(X11State::Requested);
+        if !others_active {
+            i.set_state(X11State::Requested);
+        }
         let _ = i.events.send(X11Event::Requested);
-        channel
-            .request_x11(
-                true,
-                false,
-                "MIT-MAGIC-COOKIE-1",
-                i.fake_hex.as_str(),
-                display.screen,
-            )
-            .await
-            .map_err(SshError::from)?;
-        if request_reply(channel, "x11").await? {
-            i.set_state(X11State::Active);
-            let _ = i.events.send(X11Event::Active);
-            Ok(Some(grant))
-        } else {
-            drop(grant);
-            // Another session may have it on.
-            if i.armed.load(Ordering::SeqCst) == 0 {
-                i.set_state(X11State::RefusedByServer);
+        let sent = async {
+            channel
+                .request_x11(
+                    true,
+                    false,
+                    "MIT-MAGIC-COOKIE-1",
+                    i.fake_hex.as_str(),
+                    display.screen,
+                )
+                .await
+                .map_err(SshError::from)?;
+            request_reply(channel, "x11").await
+        }
+        .await;
+        match sent {
+            Ok(true) => {
+                i.set_state(X11State::Active);
+                let _ = i.events.send(X11Event::Active);
+                Ok(Some(grant))
             }
-            let _ = i.events.send(X11Event::RefusedByServer);
-            Ok(None)
+            Ok(false) => {
+                drop(grant);
+                // Another session may have it on; only when none does is it "refused".
+                if i.armed.load(Ordering::SeqCst) == 0 {
+                    i.set_state(X11State::RefusedByServer);
+                }
+                let _ = i.events.send(X11Event::RefusedByServer);
+                Ok(None)
+            }
+            Err(e) => {
+                drop(grant);
+                // The session fails as a whole; do not leave the state at "requested".
+                if i.armed.load(Ordering::SeqCst) == 0 {
+                    i.set_state(before);
+                }
+                Err(e)
+            }
         }
     }
 

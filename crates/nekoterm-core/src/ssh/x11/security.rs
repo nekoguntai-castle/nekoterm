@@ -10,7 +10,8 @@
 //! The exchange (all little endian): connection setup with the user's real cookie;
 //! `QueryExtension("SECURITY")`; `SecurityGenerateAuthorization` (minor opcode 1) with
 //! `MIT-MAGIC-COOKIE-1`, no data, value mask `Timeout | TrustLevel`; the reply carries the new
-//! cookie. The connection is then closed; the authorization lives on until its timeout.
+//! cookie. The server revokes the authorization when the connection that made it closes (the
+//! caller therefore keeps `s` open for as long as the cookie is to be used).
 
 use super::setup;
 use std::fmt;

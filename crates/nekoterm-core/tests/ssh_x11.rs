@@ -194,6 +194,8 @@ enum Mode {
     Sink,
     /// Do not read at all until `release` is notified, then act as a sink.
     Stall,
+    /// After the setup, write 64 KiB chunks for ever (counted in `written`) and ignore input.
+    Flood,
 }
 
 /// A fake X server on TCP `127.0.0.1:6000+n`. It never authenticates anything: it only records
@@ -203,6 +205,8 @@ struct FakeX {
     conns: Arc<AtomicUsize>,
     closed: Arc<AtomicUsize>,
     bytes: Arc<AtomicU64>,
+    /// Bytes the fake server managed to write to its clients (`Mode::Flood`).
+    written: Arc<AtomicU64>,
     setups: Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
     release: Arc<Notify>,
     task: tokio::task::JoinHandle<()>,
@@ -222,20 +226,28 @@ impl FakeX {
         let conns = Arc::new(AtomicUsize::new(0));
         let closed = Arc::new(AtomicUsize::new(0));
         let bytes = Arc::new(AtomicU64::new(0));
+        let written = Arc::new(AtomicU64::new(0));
         let setups = Arc::new(std::sync::Mutex::new(Vec::new()));
         let release = Arc::new(Notify::new());
-        let (c2, cl2, b2, s2, r2) = (
+        let (c2, cl2, b2, s2, r2, w2) = (
             conns.clone(),
             closed.clone(),
             bytes.clone(),
             setups.clone(),
             release.clone(),
+            written.clone(),
         );
         let task = tokio::spawn(async move {
             // Held so that a stalled connection stays open after its task would otherwise end.
             while let Ok((mut s, _)) = listener.accept().await {
-                let (c, cl, b, st, r) =
-                    (c2.clone(), cl2.clone(), b2.clone(), s2.clone(), r2.clone());
+                let (c, cl, b, st, r, w) = (
+                    c2.clone(),
+                    cl2.clone(),
+                    b2.clone(),
+                    s2.clone(),
+                    r2.clone(),
+                    w2.clone(),
+                );
                 tokio::spawn(async move {
                     let mut head = [0u8; 12];
                     if s.read_exact(&mut head).await.is_err() {
@@ -267,6 +279,14 @@ impl FakeX {
                     if let Mode::Stall = mode {
                         r.notified().await;
                     }
+                    if let Mode::Flood = mode {
+                        let chunk = vec![0xC3u8; 64 * 1024];
+                        while let Ok(n) = s.write(&chunk).await {
+                            w.fetch_add(n as u64, SeqCst);
+                        }
+                        cl.fetch_add(1, SeqCst);
+                        return;
+                    }
                     let mut buf = vec![0u8; 64 * 1024];
                     loop {
                         match s.read(&mut buf).await {
@@ -290,6 +310,7 @@ impl FakeX {
             conns,
             closed,
             bytes,
+            written,
             setups,
             release,
             task,
@@ -349,6 +370,14 @@ impl Events {
             }
         }
     }
+}
+
+/// The remote account has one `~/.Xauthority` that every session's sshd edits under a lock: tests
+/// that use the fixture's X11 take turns, so they do not fight over that file (which is a
+/// property of the shared fixture, not of what is tested).
+async fn remote_lock() -> tokio::sync::MutexGuard<'static, ()> {
+    static L: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    L.lock().await
 }
 
 async fn until(secs: u64, mut f: impl FnMut() -> bool) -> bool {
@@ -426,11 +455,12 @@ async fn fixture_conn(
 #[tokio::test(flavor = "multi_thread")]
 async fn xdpyinfo_works_over_the_forwarded_display() {
     let fx = fx!();
+    let _serial = remote_lock().await;
     let x = Xvfb::start(false, &[]);
     let (c, mut ev) = fixture_conn(fx, &x.display(), &x.auth.path, true).await;
     let out = run(
         &c,
-        "echo DISPLAY=$DISPLAY; xauth list \"$DISPLAY\"; xdpyinfo >/tmp/info.txt 2>&1; echo rc=$?; grep -m1 'vendor string' /tmp/info.txt",
+        "XLIST='for i in 1 2 3 4 5 6; do xauth list \"$DISPLAY\" 2>&1 | grep MIT && break; sleep 0.5; done'; echo DISPLAY=$DISPLAY; eval \"$XLIST\"; xdpyinfo >/tmp/info.$$.txt 2>&1; echo rc=$?; grep -m1 'vendor string' /tmp/info.$$.txt",
     )
     .await;
     assert_eq!(field(&out, "rc="), "0", "xdpyinfo failed: {out}");
@@ -458,19 +488,20 @@ async fn xdpyinfo_works_over_the_forwarded_display() {
 #[tokio::test(flavor = "multi_thread")]
 async fn xdpyinfo_works_over_a_tcp_display() {
     let fx = fx!();
+    let _serial = remote_lock().await;
     let x = Xvfb::start(true, &[]);
     let disp = format!("127.0.0.1:{}", x.number);
     let (c, _ev) = fixture_conn(fx, &disp, &x.auth.path, true).await;
-    let out = run(&c, "xdpyinfo >/tmp/info.txt 2>&1; echo rc=$?").await;
+    let out = run(&c, "xdpyinfo >/tmp/info.$$.txt 2>&1; echo rc=$?").await;
     assert_eq!(field(&out, "rc="), "0", "{out}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn restricted_forwarding_limits_what_remote_clients_see() {
     let fx = fx!();
+    let _serial = remote_lock().await;
     let x = Xvfb::start(false, &[]);
-    let list =
-        "xdpyinfo -queryExtensions >/tmp/info.txt 2>&1; echo rc=$?; grep -c XTEST /tmp/info.txt";
+    let list = "xdpyinfo -queryExtensions >/tmp/info.$$.txt 2>&1; echo rc=$?; grep -c XTEST /tmp/info.$$.txt";
     let (c, _) = fixture_conn(fx, &x.display(), &x.auth.path, true).await;
     let trusted = run(&c, list).await;
     assert_eq!(field(&trusted, "rc="), "0", "{trusted}");
@@ -493,6 +524,7 @@ async fn restricted_forwarding_limits_what_remote_clients_see() {
 #[tokio::test(flavor = "multi_thread")]
 async fn restricted_mode_refuses_when_the_server_cannot_do_it() {
     let fx = fx!();
+    let _serial = remote_lock().await;
     let x = Xvfb::start(false, &["-extension", "SECURITY"]);
     let o = with_x11(
         key_opts(fx, fx.modern(), "id_ed25519"),
@@ -520,6 +552,7 @@ async fn restricted_mode_refuses_when_the_server_cannot_do_it() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_wrong_cookie_injected_on_the_remote_side_never_reaches_the_x_server() {
     let fx = fx!();
+    let _serial = remote_lock().await;
     let x = FakeX::start(Mode::Sink).await;
     let real = random16();
     let auth = x.auth(&real);
@@ -544,7 +577,8 @@ async fn a_wrong_cookie_injected_on_the_remote_side_never_reaches_the_x_server()
     assert_eq!(st.last_refusal, Some(X11Refusal::WrongCookie));
     assert!(st.refused_channels >= 1);
     // The right cookie takes the same path and does reach it.
-    let out = run(&c, "xdpyinfo >/dev/null 2>&1; echo rc=$?").await;
+    // (The fake X server never answers, so the client is cut off by `timeout`.)
+    let out = run(&c, "timeout 3 xdpyinfo >/dev/null 2>&1; echo rc=$?").await;
     assert!(!out.is_empty());
     assert!(
         until(5, || x.conns.load(SeqCst) == 1).await,
@@ -558,6 +592,7 @@ async fn a_wrong_cookie_injected_on_the_remote_side_never_reaches_the_x_server()
 #[tokio::test(flavor = "multi_thread")]
 async fn a_missing_cookie_connects_without_authorization_and_the_denial_is_reported() {
     let fx = fx!();
+    let _serial = remote_lock().await;
     // A server that requires the cookie, and an authority file that has none for it.
     let x = Xvfb::start(false, &[]);
     let empty = auth_file(&[]);
@@ -583,6 +618,7 @@ async fn a_missing_cookie_connects_without_authorization_and_the_denial_is_repor
 #[tokio::test(flavor = "multi_thread")]
 async fn no_local_x_server_is_reported() {
     let fx = fx!();
+    let _serial = remote_lock().await;
     let auth = auth_file(&[]);
     // A display nobody serves.
     let (c, mut ev) = fixture_conn(fx, ":2999", &auth.path, true).await;
@@ -602,6 +638,7 @@ async fn no_local_x_server_is_reported() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_server_that_refuses_x11_is_reported_and_the_session_goes_on() {
     let fx = fx!();
+    let _serial = remote_lock().await;
     let mut o = base_opts(fx, fx.port("PORT_KBD"), &[AuthMethod::KeyboardInteractive]);
     o.opts.forward_x11 = true;
     o.opts.forward_x11_trusted = true;
@@ -623,6 +660,7 @@ async fn a_server_that_refuses_x11_is_reported_and_the_session_goes_on() {
 #[tokio::test(flavor = "multi_thread")]
 async fn many_concurrent_x_clients() {
     let fx = fx!();
+    let _serial = remote_lock().await;
     let x = Xvfb::start(false, &[]);
     let (c, _) = fixture_conn(fx, &x.display(), &x.auth.path, true).await;
     let out = run(
@@ -650,7 +688,10 @@ struct Remote {
 async fn remote_display(c: &SshConnection) -> Remote {
     let mut o = c.shell_defaults();
     o.pty = false;
-    o.command = Some("echo D=$DISPLAY; xauth list \"$DISPLAY\"; echo READY; sleep 600".into());
+    o.command = Some(
+        "echo D=$DISPLAY; for i in 1 2 3 4 5 6; do xauth list \"$DISPLAY\" 2>&1 | grep MIT && break; sleep 0.5; done; echo READY; sleep 600"
+            .into(),
+    );
     let (s, mut rx) = c.open_shell(&o).await.expect("shell");
     let mut out = String::new();
     while !out.contains("READY") {
@@ -694,6 +735,7 @@ async fn raw_client(c: &SshConnection, r: &Remote) -> ChannelIo {
 #[tokio::test(flavor = "multi_thread")]
 async fn cancel_and_close_in_the_middle_of_a_stream() {
     let fx = fx!();
+    let _serial = remote_lock().await;
     let x = FakeX::start(Mode::Sink).await;
     let real = random16();
     let auth = x.auth(&real);
@@ -744,6 +786,7 @@ async fn cancel_and_close_in_the_middle_of_a_stream() {
 #[tokio::test(flavor = "multi_thread")]
 async fn ending_the_session_ends_forwarding() {
     let fx = fx!();
+    let _serial = remote_lock().await;
     let x = FakeX::start(Mode::Sink).await;
     let auth = x.auth(&random16());
     let (c, mut ev) = fixture_conn(fx, &x.display(), &auth.path, true).await;
@@ -761,6 +804,7 @@ async fn ending_the_session_ends_forwarding() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_flood_toward_a_stalled_x_server_holds_memory_flat() {
     let fx = fx!();
+    let _serial = remote_lock().await;
     let x = FakeX::start(Mode::Stall).await;
     let auth = x.auth(&random16());
     let (c, _ev) = fixture_conn(fx, &x.display(), &auth.path, true).await;
@@ -808,16 +852,61 @@ async fn a_flood_toward_a_stalled_x_server_holds_memory_flat() {
         x.bytes.load(SeqCst)
     );
     tokio::time::sleep(Duration::from_millis(300)).await;
-    assert_eq!(
-        x.bytes.load(SeqCst),
-        sent,
-        "no byte may be invented or duplicated"
+    // The write that timed out may have delivered part of its chunk.
+    let got = x.bytes.load(SeqCst);
+    assert!(
+        got >= sent && got - sent < chunk.len() as u64,
+        "{got} bytes arrived for {sent} sent"
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_remote_client_that_reads_nothing_stalls_only_its_own_channel() {
+    let fx = fx!();
+    let _serial = remote_lock().await;
+    let x = FakeX::start(Mode::Flood).await;
+    let auth = x.auth(&random16());
+    let (c, _ev) = fixture_conn(fx, &x.display(), &auth.path, true).await;
+    let r = remote_display(&c).await;
+    // This client sends its setup and then never reads while the X server floods it.
+    let mut stalled = raw_client(&c, &r).await;
+    assert!(until(10, || x.conns.load(SeqCst) == 1).await);
+    let rss0 = rss_kb();
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let w1 = x.written.load(SeqCst);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let w2 = x.written.load(SeqCst);
+    eprintln!(
+        "x11 flood from a local server to a client that reads nothing: server wrote {} MiB then stopped (RSS {} -> {} KiB)",
+        w2 >> 20,
+        rss0,
+        rss_kb()
+    );
+    assert_eq!(w1, w2, "the server is still being read from");
+    assert!(
+        w2 < 96 * 1024 * 1024,
+        "{w2} bytes taken from a server nobody reads"
+    );
+    assert!(rss_kb() < rss0 + 48 * 1024);
+    // The connection is otherwise fine: shells and a second X client work.
+    let out = run(&c, "echo alive").await;
+    assert!(out.contains("alive"));
+    // Reading resumes the flow; what arrives is exactly what the server wrote.
+    let mut got = 0u64;
+    let mut buf = vec![0u8; 256 * 1024];
+    let t0 = Instant::now();
+    while got < w2 && t0.elapsed() < Duration::from_secs(30) {
+        let n = stalled.read(&mut buf).await.unwrap();
+        assert!(n > 0, "closed after {got} of {w2}");
+        got += n as u64;
+    }
+    assert!(got >= w2);
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn throughput_and_added_latency() {
     let fx = fx!();
+    let _serial = remote_lock().await;
     let x = FakeX::start(Mode::Echo).await;
     let auth = x.auth(&random16());
     let (c, _ev) = fixture_conn(fx, &x.display(), &auth.path, true).await;
@@ -1134,15 +1223,14 @@ async fn bad_setups_are_refused_before_the_x_server_is_contacted() {
             X11Refusal::MalformedSetup(String::new()),
         ),
     ];
-    let mut expected = 0u64;
-    for (name, bytes, want) in cases {
+    for (i, (name, bytes, want)) in cases.into_iter().enumerate() {
         let mut ch = s.h.open_x11_channel().await.expect("opened");
         ch.data(&bytes[..]).await.unwrap();
         assert!(
             closed_by_client(&mut ch, 10).await,
             "{name}: the channel must be closed"
         );
-        expected += 1;
+        let expected = i as u64 + 1;
         assert!(
             until(5, || s.c.x11_status().unwrap().refused_channels == expected).await,
             "{name}"
@@ -1298,4 +1386,56 @@ async fn a_hostile_server_flooding_a_stalled_x_server_cannot_grow_memory() {
     assert!(until(60, || s.x.bytes.load(SeqCst) >= sent).await);
     // The client stays healthy.
     assert!(s.c.ping().await.is_ok());
+}
+
+/// What the X server answers a client that connects through the forward: the first reply bytes.
+async fn x_reply(
+    ch: &mut russh::Channel<russh::server::Msg>,
+    fake: &[u8],
+    little: bool,
+) -> Vec<u8> {
+    ch.data(&setup_bytes(little, MIT, fake)[..]).await.unwrap();
+    let mut got = Vec::new();
+    let end = tokio::time::Instant::now() + Duration::from_secs(10);
+    while got.len() < 8 {
+        match tokio::time::timeout_at(end, ch.wait()).await {
+            Ok(Some(russh::ChannelMsg::Data { data })) => got.extend_from_slice(&data),
+            Ok(Some(russh::ChannelMsg::Close)) | Ok(None) | Err(_) => break,
+            Ok(Some(_)) => {}
+        }
+    }
+    got
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_real_x_server_accepts_both_kinds_of_cookie_through_the_forward() {
+    if skip_allowed() {
+        eprintln!("SKIPPED (NEKOTERM_SSH_TESTS=skip): needs Xvfb");
+        return;
+    }
+    let x = Xvfb::start(false, &[]);
+    for trusted in [true, false] {
+        let h = Hostile::start(Behavior::default()).await;
+        let mut o = hostile_opts(h.port, &x.display(), &x.auth.path);
+        o.forward_x11_trusted = trusted;
+        let c = connect(&o, &Arc::new(Script::new()))
+            .await
+            .expect("connect");
+        let mut so = c.shell_defaults();
+        so.pty = false;
+        let _session = c.open_shell(&so).await.expect("shell");
+        let fake = unhex(&h.x11_requests()[0].1);
+        for little in [true, false] {
+            let mut ch = h.open_x11_channel().await.expect("opened");
+            let reply = x_reply(&mut ch, &fake, little).await;
+            assert!(reply.len() >= 8, "trusted={trusted}: no reply");
+            assert_eq!(
+                reply[0],
+                1,
+                "trusted={trusted} little={little}: the X server said {:?}",
+                String::from_utf8_lossy(&reply)
+            );
+        }
+        assert_eq!(c.x11_status().unwrap().refused_channels, 0);
+    }
 }

@@ -249,8 +249,9 @@ impl ClientHandler {
     }
 
     /// Server-initiated channels are refused unless we asked for them: X11 channels are
-    /// accepted only for a session that requested forwarding, and we never request agent forwarding or reverse sessions, and a server that opens them anyway must not
-    /// get a channel (or a table entry) out of us.
+    /// accepted only for a session that requested forwarding (see `x11`); we never request agent
+    /// forwarding or reverse sessions, and a server that opens them anyway must not get a channel
+    /// (or a table entry) out of us.
     async fn deny(&self, reply: russh::client::ChannelOpenHandle) -> Result<(), HandlerError> {
         reply
             .reject(ChannelOpenFailure::AdministrativelyProhibited)
