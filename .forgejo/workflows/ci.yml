@@ -79,7 +79,7 @@ jobs:
             ${{ runner.os }}-release-
 
       - name: Install system packages
-        run: scripts/ci/apt-deps.sh build
+        run: scripts/ci/apt-deps.sh test
 
       - name: Install Rust toolchain
         run: scripts/ci/setup-rust.sh

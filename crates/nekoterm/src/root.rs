@@ -323,6 +323,9 @@ pub struct Root {
     /// The vault was locked for this idle period (so the timer does not repeat).
     idle_locked: bool,
     lock_task: Option<Task<()>>,
+    /// A keychain wait has lasted long enough to be shown (see `keychain::waiting_for`): the
+    /// service answers and is probably showing its own unlock dialog.
+    keychain_waiting: bool,
     _subs: Vec<Subscription>,
     _tasks: Vec<Task<()>>,
     _sidebar_sub: Option<Subscription>,
@@ -586,6 +589,7 @@ impl Root {
             last_activity: Instant::now(),
             idle_locked: false,
             lock_task: None,
+            keychain_waiting: false,
             _subs: Vec::new(),
             _tasks: Vec::new(),
             _sidebar_sub: None,
@@ -610,6 +614,7 @@ impl Root {
         // are built from the loaded settings (default shell, font, theme, ...). Until then the
         // window shows the tab bar and the sidebar over an empty pane.
         root.initial = Some(initial);
+        root.watch_keychain(cx);
         root.start_store_open(window, cx);
         root
     }
@@ -1611,6 +1616,74 @@ impl Root {
         }
     }
 
+    /// Follow the keychain: show "Waiting for the system keychain" (with Cancel) while a call has
+    /// waited for the service longer than a second, and tell the user about writes that landed
+    /// after they were told they had failed (and were taken back).
+    fn watch_keychain(&mut self, cx: &mut Context<Self>) {
+        self._tasks.push(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(250))
+                    .await;
+                let waiting = nekoterm_store::keychain::waiting_for().is_some();
+                let late = nekoterm_store::keychain::take_late_notices();
+                let alive = this.update(cx, |root, cx| {
+                    if root.keychain_waiting != waiting {
+                        root.keychain_waiting = waiting;
+                        cx.notify();
+                    }
+                    if !late.is_empty() {
+                        root.on_late_keychain(late, cx);
+                    }
+                });
+                if alive.is_err() {
+                    return;
+                }
+            }
+        }));
+    }
+
+    /// The waiting bar's Cancel, Esc and the palette action: every keychain wait that has started
+    /// stops waiting (nothing is marked broken; the abandoned call finishes on its own).
+    fn cancel_keychain_wait(&mut self, cx: &mut Context<Self>) {
+        nekoterm_store::keychain::cancel_waiting();
+        self.keychain_waiting = false;
+        cx.notify();
+    }
+
+    fn on_late_keychain(
+        &mut self,
+        late: Vec<nekoterm_store::keychain::LateNotice>,
+        cx: &mut Context<Self>,
+    ) {
+        let svc = app::services(cx);
+        app::bg(
+            cx,
+            move || {
+                late.into_iter()
+                    .map(|n| {
+                        let title = svc
+                            .as_ref()
+                            .and_then(|s| s.store().get_bookmark(&n.key.owner).ok())
+                            .map(|b| b.title)
+                            .unwrap_or_else(|| "a bookmark".into());
+                        let what = crate::secrets_ui::slot_kind(&n.key.slot);
+                        if n.unverified {
+                            format!("The system keychain answered late. The {what} for \"{title}\" could not be verified; enter it again.")
+                        } else {
+                            format!("The system keychain answered late, after the save was reported as failed. The {what} for \"{title}\" was not kept; enter it again.")
+                        }
+                    })
+                    .collect::<Vec<_>>()
+            },
+            |root: &mut Root, msgs, cx| {
+                for m in msgs {
+                    root.toast(ToastLevel::Warning, m, cx);
+                }
+            },
+        );
+    }
+
     /// A reconnect answer found no pane of the bookmark's kind to restart. When the pane is still
     /// there it is of another kind (the bookmark was changed while the request waited): say so.
     /// A pane that was closed meanwhile needs no message.
@@ -2563,6 +2636,7 @@ impl Root {
             Action::ImportExport => self.open_dialog(DialogKind::ImportExport, window, cx),
             Action::Secrets => self.open_dialog(DialogKind::SecretsManager, window, cx),
             Action::LockVault => self.lock_vault(false, cx),
+            Action::CancelKeychainWait => self.cancel_keychain_wait(cx),
             Action::ToggleLogging => self.toggle_logging(cx),
             Action::OpenLogFolder => self.open_log_folder(cx),
             Action::SerialToggleDtr => self.with_stream(cx, |v, cx| v.toggle_dtr(cx)),
@@ -3126,6 +3200,9 @@ impl Root {
             cx.stop_propagation();
             return;
         }
+        // Plain Esc is never taken here: with the terminal as the keyboard owner it belongs to
+        // the program in it (an editor, a pager). A keychain wait is ended by the bar's Cancel
+        // button or the "Cancel waiting for the system keychain" action.
         if state.blocks_content() || (!m.control && !m.alt) && !is_function_key(&ks.key) {
             return;
         }
@@ -3428,6 +3505,43 @@ impl Render for Root {
         for m in &self.modals {
             root = root.child(crate::ui::modal::backdrop(m.view.clone()));
         }
+        let wait_text = "Waiting for the system keychain. If it shows an unlock dialog, unlock it there. Press Cancel, or use the command palette (\"Cancel waiting for the system keychain\").";
+        if self.keychain_waiting {
+            root = root.child(
+                div()
+                    .id("keychain-wait")
+                    .absolute()
+                    .top(px(TAB_BAR_HEIGHT + 8.0))
+                    .left_0()
+                    .w_full()
+                    .flex()
+                    .justify_center()
+                    .child(
+                        div()
+                            .occlude()
+                            .flex()
+                            .items_center()
+                            .gap(px(12.0))
+                            .px(px(14.0))
+                            .py(px(8.0))
+                            .rounded(px(6.0))
+                            .bg(hsla(p.panel))
+                            .border_1()
+                            .border_color(hsla(p.accent))
+                            .text_size(px(13.0))
+                            .text_color(hsla(p.text))
+                            .child(wait_text)
+                            .child(crate::ui::widgets::button(
+                                "keychain-wait-cancel",
+                                "Cancel",
+                                crate::ui::widgets::ButtonKind::Secondary,
+                                true,
+                                &p,
+                                cx.listener(|this, _e, _w, cx| this.cancel_keychain_wait(cx)),
+                            )),
+                    ),
+            );
+        }
         if let Some((pv, _)) = &self.palette_view {
             root = root.child(
                 div()
@@ -3457,6 +3571,30 @@ fn preview_survives_close(closed_tab: usize, active_tab: usize) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn plain_esc_is_never_bound_so_it_reaches_the_terminal_while_the_keychain_bar_shows() {
+        // The key handler only consumes a key that the keymap binds (or a dialog/sidebar owner
+        // takes): with the terminal owning the keyboard and the bar showing, Esc is neither.
+        let k = crate::actions::Keymap::from_overrides(&Default::default());
+        assert_eq!(
+            k.lookup(&crate::actions::Chord::from_key(
+                "escape", false, false, false
+            )),
+            None
+        );
+        for a in crate::actions::listed() {
+            for d in a.defaults() {
+                assert_ne!(*d, "escape", "{a:?} must not take plain Esc");
+            }
+        }
+        assert!(
+            crate::actions::Action::CancelKeychainWait
+                .defaults()
+                .is_empty(),
+            "the cancel action has no default chord: the Cancel button and the palette are the way"
+        );
+    }
+
     use super::*;
     struct Flag(std::sync::Arc<std::sync::atomic::AtomicBool>);
     impl Drop for Flag {
