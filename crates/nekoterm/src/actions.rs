@@ -3059,6 +3059,7 @@ mod tests {
         let mut samples = listed();
         samples.push(tab(1));
         samples.push(bookmark("x"));
+        samples.push(Action::RunQuickCommand { id: "x".into() });
         for a in &samples {
             assert_eq!(
                 decided_external(a),
