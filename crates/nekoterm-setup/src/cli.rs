@@ -13,14 +13,26 @@ pub struct Options {
     pub purge: bool,
     pub desktop: bool,
     pub relocated: bool,
+    /// Internal: process id of the uninstaller that started this copy (the cleanup helper waits for it).
+    pub parent: Option<u32>,
     pub help: bool,
     pub dir: Option<String>,
     pub regkey: Option<String>,
     pub startmenu: Option<String>,
     pub desktopdir: Option<String>,
+    /// Test hook: replace every dialog by a pause of this many milliseconds (and a fixed answer).
+    pub uitest: Option<u64>,
 }
 
 pub const USAGE: &str = "NekoTerm Setup\n\n/S              silent (no windows; errors go to the log)\n/uninstall      remove NekoTerm\n/dir=<path>     install folder (default %LOCALAPPDATA%\\Programs\\NekoTerm)\n/desktop        also create a desktop shortcut\n/purge          with /uninstall: also delete the NekoTerm database and exports\n\nExit codes: 0 done, 1 failed, 2 bad command line, 3 NekoTerm is running.\nLog: %TEMP%\\NekoTerm-Setup.log";
+
+/// A registry key name: no separators, no `.` or `..`, nothing but letters, digits and . _ -.
+pub fn valid_regkey(v: &str) -> bool {
+    v.chars().next().is_some_and(|c| c.is_ascii_alphanumeric())
+        && v.len() <= 64
+        && v.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+}
 
 pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Options, String> {
     let mut o = Options::default();
@@ -43,17 +55,28 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Options, String>
             ("purge", false) => o.purge = true,
             ("desktop", false) => o.desktop = true,
             ("relocated", false) => o.relocated = true,
+            ("parent", _) => {
+                o.parent = Some(
+                    need(value)?
+                        .parse::<u32>()
+                        .map_err(|_| "/parent needs a process id".to_string())?,
+                )
+            }
             ("?" | "h" | "help", false) => o.help = true,
             ("dir", _) => o.dir = Some(need(value)?),
             ("startmenu", _) => o.startmenu = Some(need(value)?),
             ("desktopdir", _) => o.desktopdir = Some(need(value)?),
+            ("uitest", _) => {
+                o.uitest = Some(
+                    need(value)?
+                        .parse::<u64>()
+                        .map_err(|_| "/uitest needs milliseconds".to_string())?,
+                )
+            }
             ("regkey", _) => {
                 let v = need(value)?;
-                if !v
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
-                {
-                    return Err("/regkey allows letters, digits, . _ - only".into());
+                if !valid_regkey(&v) {
+                    return Err("/regkey must start with a letter or digit and use letters, digits, . _ - only".into());
                 }
                 o.regkey = Some(v);
             }
@@ -90,5 +113,10 @@ mod tests {
         assert!(p(&["/S=1"]).is_err());
         assert!(p(&["/purge"]).is_err());
         assert!(p(&[r"/regkey=a\b"]).is_err());
+        assert!(p(&["/regkey=.."]).is_err());
+        assert!(p(&["/regkey=."]).is_err());
+        assert!(p(&["/regkey=a/b"]).is_err());
+        assert!(p(&["/uitest=x"]).is_err());
+        assert_eq!(p(&["/uitest=50"]).unwrap().uitest, Some(50));
     }
 }

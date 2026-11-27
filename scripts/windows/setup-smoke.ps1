@@ -144,6 +144,8 @@ if ($useReal) {
     $regName = 'NekoTermSetupSmoke'; $smDir = Join-Path $work 'StartMenu'
     $hooks = @("/regkey=$regName", "/startmenu=$smDir")
 }
+$xKeyName = 'NekoTermSetupSmokeX'
+$xKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\$xKeyName"
 $regPath = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\$regName"
 $lnk = Join-Path $smDir 'NekoTerm.lnk'
 $deskLnk = Join-Path $deskDir 'NekoTerm.lnk'
@@ -310,14 +312,93 @@ try {
         if ($r.Code -eq 0 -and $r2.Code -eq 0 -and ($left -join ',') -eq 'other.txt') { 'left: other.txt' } else { throw "codes $($r.Code)/$($r2.Code), left: $left" }
     } | Out-Null
     Wait-Until { -not (Test-Path -LiteralPath $purgeInst) } 20 | Out-Null
-} catch {
+
+    # 7. more scenarios, always with a redirected registry key and Start menu
+    $x = Join-Path $work 'extra'
+    $xi = Join-Path $x 'inst'
+    $outside = Join-Path $x 'outside'
+    $hx = @("/regkey=$xKeyName", "/startmenu=$(Join-Path $x 'sm')")
+    New-Item -ItemType Directory -Force $outside | Out-Null
+    $xexe = Join-Path $xi 'nekoterm.exe'
+
+    # 7a. crash leftovers: the remains of an interrupted first install do not block the next install
+    New-Item -ItemType Directory -Force (Join-Path $xi 'licenses') | Out-Null
+    Set-Content -LiteralPath (Join-Path $xi 'conpty.dll.nt-new') -Value 'half written'
+    Set-Content -LiteralPath $xexe -Value 'partial'
+    $r = Invoke-Setup $Setup (@('/S', "/dir=$xi") + $hx)
+    Check 'install over the remains of an interrupted install: exit 0, leftovers gone, real exe in place' {
+        $left = @(Get-ChildItem -LiteralPath $xi -Recurse -Force | Where-Object { $_.Name -match '\.nt-(new|old|del)$' })
+        if ($r.Code -eq 0 -and $left.Count -eq 0 -and (Get-Item -LiteralPath $xexe).Length -gt 1MB) { 'ok' } else { throw "exit $($r.Code), leftovers $($left.Count): $($r.Log)" }
+    } | Out-Null
+
+    # 7b. a junction inside the install folder (mklink /J needs no admin): install and uninstall must not follow it
+    $sentinel = Join-Path $outside 'ConPTY-MIT-LICENSE.txt'
+    Set-Content -LiteralPath $sentinel -Value 'outside sentinel'
+    $sentinelHash = (Get-FileHash -LiteralPath $sentinel).Hash
+    Remove-Item -LiteralPath (Join-Path $xi 'licenses') -Recurse -Force
+    cmd /c mklink /J "$(Join-Path $xi 'licenses')" "$outside" | Out-Null
+    $r = Invoke-Setup $Setup (@('/S', "/dir=$xi") + $hx)
+    Check 'junction in the install folder: upgrade refused, nothing written through it' {
+        $outFiles = @(Get-ChildItem -LiteralPath $outside -Force | ForEach-Object Name)
+        if ($r.Code -eq 1 -and $r.Log -match 'junction or symbolic link' -and (Get-FileHash -LiteralPath $sentinel).Hash -eq $sentinelHash -and ($outFiles -join ',') -eq 'ConPTY-MIT-LICENSE.txt') { 'exit 1' } else { throw "exit $($r.Code), outside: $outFiles, log: $($r.Log)" }
+    } | Out-Null
+    $r = Invoke-Setup (Join-Path $xi 'uninstall.exe') @('/uninstall', '/S')
+    Check 'junction in the install folder: uninstall refused, outside file untouched, other files kept, registry kept' {
+        if ($r.Code -eq 1 -and (Get-FileHash -LiteralPath $sentinel).Hash -eq $sentinelHash -and (Test-Path -LiteralPath $xexe) -and (Test-Path -LiteralPath $xKey) -and -not (Get-ChildItem -LiteralPath $xi -Recurse -Force -Filter '*.nt-del')) { 'exit 1' } else { throw "exit $($r.Code): $($r.Log)" }
+    } | Out-Null
+    cmd /c rmdir "$(Join-Path $xi 'licenses')" | Out-Null
+    $r = Invoke-Setup (Join-Path $xi 'uninstall.exe') @('/uninstall', '/S')
+    Check 'after the junction is removed, the uninstall can simply be run again and completes' {
+        $gone = Wait-Until { -not (Test-Path -LiteralPath $xi) } 20
+        if ($r.Code -eq 0 -and $gone -and -not (Test-Path -LiteralPath $xKey)) { 'ok' } else { throw "exit $($r.Code), folder gone $gone" }
+    } | Out-Null
+    Remove-Item -LiteralPath $sentinel -Force
+
+    # 7c. a locked file: the uninstall stops before removing anything; closing the file and rerunning completes
+    $r = Invoke-Setup $Setup (@('/S', "/dir=$xi") + $hx)
+    $lockedTree = Get-TreeHashes $xi
+    $lock = [IO.File]::Open((Join-Path $xi 'conpty.dll'), 'Open', 'Read', 'None')
+    try { $r2 = Invoke-Setup (Join-Path $xi 'uninstall.exe') @('/uninstall', '/S') } finally { $lock.Dispose() }
+    Check 'locked file: uninstall fails (exit 1) naming the file, nothing removed, registry and manifest kept' {
+        if ($r.Code -eq 0 -and $r2.Code -eq 1 -and $r2.Log -match 'NOT uninstalled' -and $r2.Log -match 'conpty\.dll' -and (Get-TreeHashes $xi) -eq $lockedTree -and (Test-Path -LiteralPath $xKey)) { 'exit 1' } else { throw "install $($r.Code), uninstall $($r2.Code): $($r2.Log)" }
+    } | Out-Null
+    $r = Invoke-Setup (Join-Path $xi 'uninstall.exe') @('/uninstall', '/S')
+    Check 'locked file released: rerun completes (folder and registry entry gone)' {
+        $gone = Wait-Until { -not (Test-Path -LiteralPath $xi) } 20
+        if ($r.Code -eq 0 -and $gone -and -not (Test-Path -LiteralPath $xKey)) { 'ok' } else { throw "exit $($r.Code), folder gone $gone" }
+    } | Out-Null
+
+    # 7d. downgrade: allowed with /S, and logged
+    $r0 = Invoke-Setup $setupB (@('/S', "/dir=$xi") + $hx)
+    $r = Invoke-Setup $Setup (@('/S', "/dir=$xi") + $hx)
+    Check 'silent downgrade 0.1.1-smoke -> setup version: proceeds (exit 0) and is logged' {
+        $k = Get-ItemProperty -LiteralPath $xKey
+        if ($r0.Code -eq 0 -and $r.Code -eq 0 -and $r.Log -match 'downgrade' -and $k.DisplayVersion -eq $version) { "DisplayVersion $($k.DisplayVersion)" } else { throw "exit $($r0.Code)/$($r.Code), version $($k.DisplayVersion): $($r.Log)" }
+    } | Out-Null
+    $null = Invoke-Setup (Join-Path $xi 'uninstall.exe') @('/uninstall', '/S')
+    Wait-Until { -not (Test-Path -LiteralPath $xi) } 20 | Out-Null
+
+    # 7e. the interactive paths, with /uitest (dialogs replaced by pauses): install, then uninstall. The cleanup
+    #     helper must not run while the "uninstalled" dialog is still up.
+    $r = Invoke-Setup $Setup (@("/dir=$xi", '/uitest=100') + $hx)
+    Check 'interactive install (dialogs replaced by pauses): exit 0, question logged, installed, no app started' {
+        if ($r.Code -eq 0 -and $r.Log -match '\[ui\] Install NekoTerm' -and (Test-Path -LiteralPath $xKey) -and @(Get-Procs $xi).Count -eq 0) { 'ok' } else { throw "exit $($r.Code): $($r.Log)" }
+    } | Out-Null
+    $r = Invoke-Setup (Join-Path $xi 'uninstall.exe') @('/uninstall', '/uitest=3000')
+    Check 'interactive uninstall with a 3 s dialog: exit 0, whole folder (incl. uninstall.exe) gone, no temp copy left' {
+        $gone = Wait-Until { -not (Test-Path -LiteralPath $xi) } 25
+        $tmpLeft = @(Get-ChildItem ([IO.Path]::GetTempPath()) -Filter 'NekoTerm-Uninstall-*.exe' -ErrorAction SilentlyContinue)
+        if ($r.Code -eq 0 -and $r.Log -match '\[ui\] NekoTerm was uninstalled' -and $gone -and -not (Test-Path -LiteralPath $xKey) -and $tmpLeft.Count -eq 0) { 'ok' } else { throw "exit $($r.Code), gone $gone, temp left $($tmpLeft.Count): $($r.Log)" }
+    } | Out-Null} catch {
     $setupError = $_
     Write-Host "SETUP ERROR: $_" -ForegroundColor Red
 } finally {
     foreach ($p in $procs) { try { if (-not $p.HasExited) { $p.Kill($true) } } catch { } }
     foreach ($d in $inst, $purgeInst) { if ($d -and (Test-Path -LiteralPath $d)) { Stop-Procs $d } }
     # remove what this script created, even after a failure
-    $regCleanup = @($regPath)
+    $regCleanup = @($regPath, $xKey)
+    $xl = Join-Path $work 'extra\inst\licenses'
+    if (Test-Path -LiteralPath $xl) { cmd /c rmdir "$xl" 2>$null | Out-Null }
     foreach ($k in $regCleanup) { if (Test-Path -LiteralPath $k) { Remove-Item -LiteralPath $k -Recurse -Force -ErrorAction SilentlyContinue } }
     foreach ($l in $lnk, $deskLnk) { if ($l -and (Test-Path -LiteralPath $l)) { Remove-Item -LiteralPath $l -Force -ErrorAction SilentlyContinue } }
     if (-not $KeepWork) { Start-Sleep -Milliseconds 500; Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue }

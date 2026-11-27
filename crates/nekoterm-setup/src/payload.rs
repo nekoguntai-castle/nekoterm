@@ -128,7 +128,8 @@ pub fn safe_rel(rel: &str) -> bool {
         return false;
     }
     rel.split('/').all(|p| {
-        !p.is_empty()
+        !is_reserved_device(p)
+            && !p.is_empty()
             && p != "."
             && p != ".."
             && !p.ends_with('.')
@@ -137,6 +138,41 @@ pub fn safe_rel(rel: &str) -> bool {
                 c.is_control() || matches!(c, ':' | '\\' | '*' | '?' | '"' | '<' | '>' | '|')
             })
     })
+}
+
+/// CON, PRN, AUX, NUL, COM1-9, LPT1-9, with or without an extension (Windows treats them as devices).
+fn is_reserved_device(part: &str) -> bool {
+    let base = part
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .trim_end()
+        .to_ascii_uppercase();
+    matches!(
+        base.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) || ((base.starts_with("COM") || base.starts_with("LPT"))
+        && base.len() == 4
+        && base.as_bytes()[3].is_ascii_digit()
+        && base.as_bytes()[3] != b'0')
+}
+
+/// Numeric dotted prefix of a version ("0.1.1-smoke" is [0, 1, 1]).
+pub fn version_numbers(v: &str) -> Vec<u64> {
+    let head: String = v
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == '.')
+        .collect();
+    head.split('.').filter_map(|p| p.parse().ok()).collect()
+}
+
+/// True when `new` is strictly older than `old` by their numeric prefixes (missing parts count as 0).
+pub fn is_downgrade(new: &str, old: &str) -> bool {
+    let (mut a, mut b) = (version_numbers(new), version_numbers(old));
+    let n = a.len().max(b.len());
+    a.resize(n, 0);
+    b.resize(n, 0);
+    !b.is_empty() && a < b
 }
 
 /// Reads every file of the zip into memory, checking sizes and CRC-32, and strips the one top-level folder
@@ -230,6 +266,16 @@ pub fn read_zip(zip: &[u8]) -> Result<Vec<Entry>, String> {
     }
     if raw.is_empty() {
         return Err(bad("no files"));
+    }
+    {
+        let mut seen = std::collections::HashSet::new();
+        for (name, _) in &raw {
+            if !seen.insert(name.to_ascii_lowercase()) {
+                return Err(bad(&format!(
+                    "{name}: listed twice (names differ only by case)"
+                )));
+            }
+        }
     }
     let root = raw[0].0.split('/').next().unwrap_or("").to_string();
     let prefix = format!("{root}/");
@@ -346,6 +392,21 @@ mod tests {
         ] {
             assert!(!safe_rel(bad), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn versions_duplicates_devices() {
+        assert!(is_downgrade("0.1.0", "0.1.1-smoke"));
+        assert!(is_downgrade("0.9", "0.10.0"));
+        assert!(!is_downgrade("0.1.1", "0.1.1-smoke"));
+        assert!(!is_downgrade("1.0", "0.9.9"));
+        assert!(!is_downgrade("0.1.0", ""));
+        let z = stored_zip(&[("P/a.txt", b"1"), ("P/A.txt", b"2")]);
+        assert!(read_zip(&z).unwrap_err().contains("twice"));
+        for bad in ["nul", "licenses/Com1.txt", "AUX.x.y", "lpt9"] {
+            assert!(!safe_rel(bad), "{bad}");
+        }
+        assert!(safe_rel("licenses/COM0.txt") && safe_rel("console.txt"));
     }
 
     #[test]
