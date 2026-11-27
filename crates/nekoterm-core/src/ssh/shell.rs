@@ -12,6 +12,7 @@
 
 use super::error::SshError;
 use super::flow::{Item, Pipe};
+use super::x11::X11Forwarder;
 use bytes::Bytes;
 use russh::client::Msg;
 use russh::{Channel, ChannelMsg};
@@ -139,15 +140,13 @@ impl Drop for ShellSession {
     }
 }
 
-pub(crate) async fn expect_reply(ch: &mut Channel<Msg>, what: &str) -> Result<(), SshError> {
+/// Wait for the answer to a request: `Ok(true)` success, `Ok(false)` the server refused it, an
+/// error when the channel went away first.
+pub(crate) async fn request_reply(ch: &mut Channel<Msg>, what: &str) -> Result<bool, SshError> {
     loop {
         match ch.wait().await {
-            Some(ChannelMsg::Success) => return Ok(()),
-            Some(ChannelMsg::Failure) => {
-                return Err(SshError::Channel(format!(
-                    "server refused the {what} request"
-                )));
-            }
+            Some(ChannelMsg::Success) => return Ok(true),
+            Some(ChannelMsg::Failure) => return Ok(false),
             Some(ChannelMsg::Close) | None => {
                 return Err(SshError::Channel(format!(
                     "channel closed during {what} request"
@@ -158,10 +157,21 @@ pub(crate) async fn expect_reply(ch: &mut Channel<Msg>, what: &str) -> Result<()
     }
 }
 
+pub(crate) async fn expect_reply(ch: &mut Channel<Msg>, what: &str) -> Result<(), SshError> {
+    if request_reply(ch, what).await? {
+        Ok(())
+    } else {
+        Err(SshError::Channel(format!(
+            "server refused the {what} request"
+        )))
+    }
+}
+
 pub(crate) async fn start(
     mut channel: Channel<Msg>,
     opts: &ShellOptions,
     loss: watch::Receiver<Option<SshError>>,
+    x11: Option<&X11Forwarder>,
 ) -> Result<(ShellSession, mpsc::Receiver<ShellEvent>), SshError> {
     use russh::Pty;
     if opts.pty {
@@ -179,6 +189,12 @@ pub(crate) async fn start(
             .map_err(SshError::from)?;
         expect_reply(&mut channel, "pty").await?;
     }
+    // X11 forwarding is requested after the pty and before the shell or command, as OpenSSH does.
+    // A refusal by the server is a notice (events and status), not an error.
+    let x11_grant = match x11 {
+        Some(f) => f.begin_session(&mut channel).await?,
+        None => None,
+    };
     for (k, v) in &opts.env {
         // Servers reject most variables; that is not an error for the user.
         let _ = channel.set_env(false, k.clone(), v.clone()).await;
@@ -255,6 +271,8 @@ pub(crate) async fn start(
     });
 
     tokio::spawn(async move {
+        // Forwarding stays on for as long as this session does.
+        let _x11 = x11_grant;
         let mut code: Option<i32> = None;
         let mut signal: Option<String> = None;
         let mut consumer_gone = false;
