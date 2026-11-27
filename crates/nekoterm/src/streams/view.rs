@@ -28,7 +28,7 @@ use gpui::{
 use nekoterm_core::stream::ByteSession;
 use nekoterm_core::telnet::LoginState;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Height of the status bar.
 pub const BAR_HEIGHT: f32 = 26.0;
@@ -37,6 +37,15 @@ pub const BAR_HEIGHT: f32 = 26.0;
 pub const BAUDS: [u32; 12] = [
     300, 1200, 2400, 4800, 9600, 19_200, 38_400, 57_600, 115_200, 230_400, 460_800, 921_600,
 ];
+
+/// The rate `step` places away in the menu from `now` (1 = next faster, -1 = next slower); `None` at the end.
+pub fn next_baud(now: u32, step: i32) -> Option<u32> {
+    if step >= 0 {
+        BAUDS.iter().copied().find(|b| *b > now)
+    } else {
+        BAUDS.iter().rev().copied().find(|b| *b < now)
+    }
+}
 
 pub enum StreamEvent {
     TitleChanged,
@@ -56,7 +65,47 @@ pub enum StreamEvent {
 enum Popover {
     Baud,
     Details,
+    Notices,
 }
+
+/// The first Enter after an end counts only once the banner has been up this long (a key the user was
+/// still typing, or that auto-repeats, must not reconnect).
+pub const RETRY_MIN: Duration = Duration::from_millis(400);
+
+/// How long after an end Enter reconnects, given how many attempts in a row ended without ever
+/// connecting: 0.4 s the first time, then 1 s, 2 s, 5 s, 10 s.
+pub fn retry_delay(failures: u32) -> Duration {
+    match failures {
+        0 => RETRY_MIN,
+        1 => Duration::from_secs(1),
+        2 => Duration::from_secs(2),
+        3 => Duration::from_secs(5),
+        _ => Duration::from_secs(10),
+    }
+}
+
+/// `text` shortened to at most `max` characters with the middle replaced by an ellipsis (the end of a
+/// device path or a host name is the part that tells things apart).
+pub fn middle_ellipsis(text: &str, max: usize) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() <= max || max < 5 {
+        return text.to_string();
+    }
+    let keep = max - 1;
+    let head = keep.div_ceil(2);
+    let tail = keep - head;
+    let mut out: String = chars[..head].iter().collect();
+    out.push('\u{2026}');
+    out.extend(&chars[chars.len() - tail..]);
+    out
+}
+
+fn lock<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Notices kept per tab for the history list.
+const HISTORY_CAP: usize = 200;
 
 pub struct StreamView {
     plan: StreamPlan,
@@ -71,10 +120,19 @@ pub struct StreamView {
     established: bool,
     notices: Vec<String>,
     popover: Option<Popover>,
-    /// Serial lines as last set from here (the driver's own initial level is assumed high).
-    dtr: bool,
-    rts: bool,
-    baud: u32,
+    /// Every notice this tab has shown (oldest first, capped), reachable from the bar after the
+    /// visible ones were dismissed.
+    history: Vec<String>,
+    /// Enter reconnects from this moment on (set when the session ends).
+    retry_at: Option<Instant>,
+    /// Attempts in a row that ended without ever connecting.
+    failures: u32,
+    /// A reconnect would send the saved login password again.
+    resends_password: bool,
+    /// Counts connection attempts of this tab; a request to reconnect names the one it was made for.
+    attempt: u64,
+    /// The attempt a deliberate reconnect (the Reconnect action) was requested for.
+    reconnect_for: Option<u64>,
 }
 
 impl EventEmitter<StreamEvent> for StreamView {}
@@ -104,9 +162,12 @@ impl StreamView {
                 .iter()
                 .map(|n| crate::ui::display::message_text(n))
                 .collect(),
-            dtr: plan.serial.as_ref().and_then(|s| s.dtr).unwrap_or(true),
-            rts: plan.serial.as_ref().and_then(|s| s.rts).unwrap_or(true),
-            baud: plan.serial.as_ref().map_or(0, |s| s.baud),
+            history: Vec::new(),
+            retry_at: None,
+            failures: 0,
+            resends_password: false,
+            attempt: 0,
+            reconnect_for: None,
             plan,
             settings,
             theme,
@@ -119,6 +180,10 @@ impl StreamView {
             established: false,
             popover: None,
         };
+        let first = std::mem::take(&mut v.notices);
+        for n in first {
+            v.note(n, false, cx);
+        }
         v.start(window, cx);
         v
     }
@@ -194,21 +259,100 @@ impl StreamView {
     }
 
     /// Connect again with `plan` (re-prepared by the root: the saved password is loaded afresh).
+    ///
+    /// A live session is never restarted from here (a late answer to an old request, a second Enter):
+    /// the new plan is dropped, with its password.
     pub fn restart(&mut self, plan: StreamPlan, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.restart_allowed() {
+            plan.release_password();
+            return;
+        }
         self.plan.release_password();
         self.plan = plan;
-        self.notices = self
-            .plan
-            .notices
-            .iter()
-            .map(|n| crate::ui::display::message_text(n))
-            .collect();
+        let fresh: Vec<String> = self.plan.notices.clone();
+        for n in fresh {
+            self.note(n, false, cx);
+        }
         self.start(window, cx);
     }
 
-    /// Connect again with the same plan (a quick-connect tab has no saved password).
+    /// Connect again with the same plan (a quick-connect tab has no saved password). Ignored while
+    /// the session is live.
     pub fn restart_same(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.restart_allowed() {
+            return;
+        }
         self.start(window, cx);
+    }
+
+    /// The Reconnect action asked for a new session in place of this live one (the user confirmed).
+    /// Only that request, made against this very attempt, may restart a session that is still alive.
+    pub fn mark_reconnect(&mut self) {
+        self.reconnect_for = Some(self.attempt);
+    }
+
+    /// A tab that ended may be restarted; a live one only by a deliberate request made for it. A late
+    /// answer to an old request (an unlock that took a while) finds the tab live again and is dropped.
+    fn restart_allowed(&self) -> bool {
+        self.ended.is_some() || self.reconnect_for == Some(self.attempt)
+    }
+
+    /// Enter may reconnect now: the banner has been up long enough and any back-off has passed.
+    pub fn may_retry(&self) -> bool {
+        self.ended.is_some() && self.retry_at.is_none_or(|t| Instant::now() >= t)
+    }
+
+    /// Show a message from NekoTerm in the notice bar (and keep it in the history); `toast` also raises a toast.
+    fn note(&mut self, text: String, toast: bool, cx: &mut Context<Self>) {
+        let n = crate::ui::display::message_text(&text);
+        if n.is_empty() {
+            return;
+        }
+        // The same message again right away is one notice, not a stack of them.
+        if self.notices.last() != Some(&n) {
+            self.notices.push(n.clone());
+            if self.notices.len() > 20 {
+                self.notices.remove(0);
+            }
+        }
+        self.history.push(n.clone());
+        if self.history.len() > HISTORY_CAP {
+            self.history.remove(0);
+        }
+        if toast {
+            cx.emit(StreamEvent::Notice(n));
+        }
+    }
+
+    /// The visible notices were dismissed (they stay in the history).
+    pub fn dismiss_notices(&mut self, cx: &mut Context<Self>) {
+        self.notices.clear();
+        cx.notify();
+    }
+
+    pub fn toggle_details(&mut self, cx: &mut Context<Self>) {
+        if self.plan.kind == StreamKind::Telnet {
+            self.toggle_popover(Popover::Details, cx);
+        }
+    }
+
+    pub fn toggle_baud_menu(&mut self, cx: &mut Context<Self>) {
+        if self.plan.kind == StreamKind::Serial && self.ended.is_none() {
+            self.toggle_popover(Popover::Baud, cx);
+        }
+    }
+
+    pub fn toggle_notice_history(&mut self, cx: &mut Context<Self>) {
+        self.toggle_popover(Popover::Notices, cx);
+    }
+
+    fn toggle_popover(&mut self, p: Popover, cx: &mut Context<Self>) {
+        self.popover = if self.popover == Some(p) {
+            None
+        } else {
+            Some(p)
+        };
+        cx.notify();
     }
 
     fn start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -220,6 +364,11 @@ impl StreamView {
         self.status = StreamStatus::default();
         self.established = false;
         self.popover = None;
+        self.retry_at = None;
+        self.attempt += 1;
+        self.reconnect_for = None;
+        self.resends_password = self.plan.telnet.as_ref().is_some_and(|t| t.login.is_some())
+            && self.plan.password.is_some();
         let content = Self::content_size(window, cx);
         let (cols, rows) = estimate_grid_for(
             window,
@@ -282,9 +431,8 @@ impl StreamView {
         );
         self._obs = Some(cx.observe(&view, |this, term, cx| this.on_term_changed(&term, cx)));
         if let Some(e) = view.read(cx).log_error() {
-            let n = crate::ui::display::message_text(e);
-            self.notices.push(n.clone());
-            cx.emit(StreamEvent::Notice(n));
+            let e = e.to_string();
+            self.note(e, true, cx);
         }
         self.term = Some(view);
         cx.emit(StreamEvent::WantsFocus);
@@ -299,6 +447,11 @@ impl StreamView {
         use std::sync::atomic::Ordering::SeqCst;
         if !shared.stream_dirty.swap(false, SeqCst) {
             return;
+        }
+        // NekoTerm's own messages (link lost, input refused, ...) come as data, never as grid text.
+        let fresh: Vec<String> = std::mem::take(&mut *lock(&shared.notices));
+        for n in fresh {
+            self.note(n, false, cx);
         }
         let st = shared
             .stream
@@ -320,8 +473,7 @@ impl StreamView {
             ) = self.status.login
         {
             let n = format!("Automatic login: {}.", login_text(l));
-            self.notices.push(n.clone());
-            cx.emit(StreamEvent::Notice(n));
+            self.note(n, true, cx);
         }
         // The automation is over: the saved password is not needed any more.
         if self.status.login_finished() {
@@ -338,9 +490,31 @@ impl StreamView {
         if end.is_clean() {
             cx.emit(StreamEvent::Close);
         }
+        // Back-off: an attempt that never connected makes the next one wait longer.
+        if self.status.connected {
+            self.failures = 0;
+        } else {
+            self.failures = self.failures.saturating_add(1);
+        }
+        let wait = retry_delay(self.failures);
+        self.retry_at = Some(Instant::now() + wait);
         self.ended = Some(end);
         cx.emit(StreamEvent::WantsFocus);
         cx.notify();
+        // Repaint the banner as the wait runs down.
+        cx.spawn(async move |this, cx| {
+            let until = Instant::now() + wait;
+            loop {
+                let left = until.saturating_duration_since(Instant::now());
+                cx.background_executor()
+                    .timer(left.min(Duration::from_secs(1)) + Duration::from_millis(5))
+                    .await;
+                if this.update(cx, |_, cx| cx.notify()).is_err() || Instant::now() >= until {
+                    return;
+                }
+            }
+        })
+        .detach();
     }
 
     /// Enter on a dead tab reconnects. (Keys while connected belong to the terminal.)
@@ -355,7 +529,11 @@ impl StreamView {
             && crate::ui::focus::terminal_accepts_input(cx)
         {
             cx.stop_propagation();
-            cx.emit(StreamEvent::ReconnectRequested);
+            // A held key, a key the user was still typing when the session died, and a retry that
+            // is backing off are all ignored; the banner says when Enter works.
+            if !ev.is_held && self.may_retry() {
+                cx.emit(StreamEvent::ReconnectRequested);
+            }
         }
     }
 
@@ -371,9 +549,7 @@ impl StreamView {
     }
 
     fn say(&mut self, text: String, cx: &mut Context<Self>) {
-        let n = crate::ui::display::message_text(&text);
-        self.notices.push(n.clone());
-        cx.emit(StreamEvent::Notice(n));
+        self.note(text, true, cx);
         cx.notify();
     }
 
@@ -393,19 +569,34 @@ impl StreamView {
         }
     }
 
+    /// DTR, RTS and baud as the live session has them (one source of truth: a reconnect keeps what was
+    /// set, and the bar and the next click both read it from there). Before there is a session the plan's
+    /// values stand in; a level nobody set is shown as high, the usual level of a freshly opened port.
+    fn serial_lines(&self, cx: &App) -> (bool, bool, u32) {
+        let live = self.byte(cx).and_then(|b| {
+            b.downcast_ref::<nekoterm_core::serial::SerialSession>()
+                .map(|s| (s.dtr(), s.rts(), s.baud_rate()))
+        });
+        let plan = self.plan.serial.as_ref();
+        let (dtr, rts, baud) = live.unwrap_or_else(|| {
+            (
+                plan.and_then(|p| p.dtr),
+                plan.and_then(|p| p.rts),
+                plan.map_or(0, |p| p.baud),
+            )
+        });
+        (dtr.unwrap_or(true), rts.unwrap_or(true), baud)
+    }
+
     pub fn toggle_dtr(&mut self, cx: &mut Context<Self>) {
-        let level = !self.dtr;
-        if self.serial_op(cx, |s| s.set_dtr(level)).is_some() {
-            self.dtr = level;
-        }
+        let level = !self.serial_lines(cx).0;
+        self.serial_op(cx, |s| s.set_dtr(level));
         cx.notify();
     }
 
     pub fn toggle_rts(&mut self, cx: &mut Context<Self>) {
-        let level = !self.rts;
-        if self.serial_op(cx, |s| s.set_rts(level)).is_some() {
-            self.rts = level;
-        }
+        let level = !self.serial_lines(cx).1;
+        self.serial_op(cx, |s| s.set_rts(level));
         cx.notify();
     }
 
@@ -415,11 +606,20 @@ impl StreamView {
     }
 
     pub fn set_baud(&mut self, baud: u32, cx: &mut Context<Self>) {
-        if self.serial_op(cx, |s| s.set_baud_rate(baud)).is_some() {
-            self.baud = baud;
-        }
+        self.serial_op(cx, |s| s.set_baud_rate(baud));
         self.popover = None;
         cx.notify();
+    }
+
+    /// The next faster (`step` 1) or slower (-1) rate of the menu, from the rate in force.
+    pub fn step_baud(&mut self, step: i32, cx: &mut Context<Self>) {
+        if self.plan.kind != StreamKind::Serial || self.ended.is_some() {
+            return;
+        }
+        let now = self.serial_lines(cx).2;
+        if let Some(b) = next_baud(now, step) {
+            self.set_baud(b, cx);
+        }
     }
 
     // ------------------------------------------------------------ drawing
@@ -427,23 +627,34 @@ impl StreamView {
     fn banner(&self) -> Option<AnyElement> {
         let t = &self.theme;
         let end = self.ended.as_ref()?;
-        let (msg, color) = if self.status.connected {
+        let wait = self
+            .retry_at
+            .map(|r| r.saturating_duration_since(Instant::now()))
+            .filter(|d| !d.is_zero());
+        let action = |verb: &str| match wait {
+            Some(d) => format!(
+                "Enter will {verb} in {} s, Ctrl+Shift+W closes the tab.",
+                d.as_secs() + 1
+            ),
+            None => format!("Press Enter to {verb}, Ctrl+Shift+W to close the tab."),
+        };
+        let (mut msg, color) = if self.status.connected {
             (
-                format!(
-                    "Disconnected: {}. Press Enter to reconnect, Ctrl+Shift+W to close the tab.",
-                    end.reason()
-                ),
+                format!("Disconnected: {}. {}", end.reason(), action("reconnect")),
                 t.ansi[11],
             )
         } else {
             (
-                format!(
-                    "Connection failed: {}. Press Enter to retry, Ctrl+Shift+W to close the tab.",
-                    end.reason()
-                ),
+                format!("Connection failed: {}. {}", end.reason(), action("retry")),
                 t.ansi[9],
             )
         };
+        if self.failures >= 2 {
+            msg.push_str(&format!(" ({} attempts in a row failed.)", self.failures));
+        }
+        if self.resends_password {
+            msg.push_str(" Reconnecting sends the saved password again.");
+        }
         Some(crate::banner::end_banner_sized(
             t,
             self.settings.font.family.clone(),
@@ -488,6 +699,7 @@ impl StreamView {
     fn bar(&self, pal: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let serial = self.plan.kind == StreamKind::Serial;
         let live = self.ended.is_none();
+        let (dtr, rts, baud) = self.serial_lines(cx);
         let (dot, text) = match &self.ended {
             Some(_) if self.status.connected => (pal.warn, "Disconnected".to_string()),
             Some(_) => (pal.danger, "Not connected".to_string()),
@@ -505,13 +717,19 @@ impl StreamView {
         left = left
             .child(div().flex_none().text_color(hsla(dot)).child("\u{25cf}"))
             .child(div().flex_none().text_color(hsla(pal.text)).child(text))
-            .child(
+            .child(crate::ui::tooltip::with_tooltip(
                 div()
+                    .id("bar-target")
                     .min_w_0()
                     .truncate()
                     .text_color(hsla(pal.text_dim))
-                    .child(crate::ui::display::title_text(&self.plan.target(), "")),
-            );
+                    .child(middle_ellipsis(
+                        &crate::ui::display::title_text(&self.plan.target(), ""),
+                        48,
+                    )),
+                crate::ui::display::title_text(&self.plan.target(), ""),
+                *pal,
+            ));
         let mut right = div()
             .flex()
             .flex_row()
@@ -539,20 +757,30 @@ impl StreamView {
                     )),
             );
         }
+        if !self.history.is_empty() {
+            right = right.child(self.bar_button(
+                "bar-notices",
+                format!("Notices ({})", self.history.len()),
+                self.popover == Some(Popover::Notices),
+                pal,
+                cx,
+                |t, cx| t.toggle_notice_history(cx),
+            ));
+        }
         if serial && live {
             right = right
                 .child(self.bar_button(
                     "bar-dtr",
-                    format!("DTR {}", if self.dtr { "on" } else { "off" }),
-                    self.dtr,
+                    format!("DTR {}", if dtr { "on" } else { "off" }),
+                    dtr,
                     pal,
                     cx,
                     |t, cx| t.toggle_dtr(cx),
                 ))
                 .child(self.bar_button(
                     "bar-rts",
-                    format!("RTS {}", if self.rts { "on" } else { "off" }),
-                    self.rts,
+                    format!("RTS {}", if rts { "on" } else { "off" }),
+                    rts,
                     pal,
                     cx,
                     |t, cx| t.toggle_rts(cx),
@@ -564,18 +792,11 @@ impl StreamView {
                 )
                 .child(self.bar_button(
                     "bar-baud",
-                    format!("{} baud \u{25be}", self.baud),
+                    format!("{baud} baud \u{25be}"),
                     self.popover == Some(Popover::Baud),
                     pal,
                     cx,
-                    |t, cx| {
-                        t.popover = if t.popover == Some(Popover::Baud) {
-                            None
-                        } else {
-                            Some(Popover::Baud)
-                        };
-                        cx.notify();
-                    },
+                    |t, cx| t.toggle_baud_menu(cx),
                 ));
         } else if !serial {
             right = right.child(self.bar_button(
@@ -584,14 +805,7 @@ impl StreamView {
                 self.popover == Some(Popover::Details),
                 pal,
                 cx,
-                |t, cx| {
-                    t.popover = if t.popover == Some(Popover::Details) {
-                        None
-                    } else {
-                        Some(Popover::Details)
-                    };
-                    cx.notify();
-                },
+                |t, cx| t.toggle_details(cx),
             ));
         }
         div()
@@ -616,6 +830,7 @@ impl StreamView {
 
     fn popover(&self, pal: &Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
         let which = self.popover?;
+        let baud_now = self.serial_lines(cx).2;
         let mut col = div()
             .id("stream-popover")
             .absolute()
@@ -637,7 +852,7 @@ impl StreamView {
         match which {
             Popover::Baud => {
                 for b in BAUDS {
-                    let cur = b == self.baud;
+                    let cur = b == baud_now;
                     col = col.child(
                         div()
                             .id(("baud", b as usize))
@@ -656,6 +871,25 @@ impl StreamView {
                             .on_click(cx.listener(move |this, _e, _w, cx| this.set_baud(b, cx)))
                             .child(format!("{b}")),
                     );
+                }
+            }
+            Popover::Notices => {
+                col = col.child(
+                    div()
+                        .text_color(hsla(pal.accent))
+                        .child("Messages from NekoTerm in this tab"),
+                );
+                if self.history.is_empty() {
+                    col = col.child(div().text_color(hsla(pal.text_dim)).child("None."));
+                }
+                for n in self.history.iter().rev().take(20) {
+                    col = col.child(div().max_w(px(460.0)).child(n.clone()));
+                }
+                if self.history.len() > 20 {
+                    col = col.child(div().text_color(hsla(pal.text_dim)).child(format!(
+                        "{} older messages not shown.",
+                        self.history.len() - 20
+                    )));
                 }
             }
             Popover::Details => {
@@ -678,14 +912,20 @@ impl StreamView {
                                 if n.remote_echo {
                                     "by the server"
                                 } else {
-                                    "local (the server does not echo)"
+                                    "local: NekoTerm shows what you type"
                                 }
                                 .to_string(),
                             ))
                             .child(row("Binary, receiving", yes(n.binary_rx)))
                             .child(row("Binary, sending", yes(n.binary_tx)))
                             .child(row("Window size (NAWS)", yes(n.naws)))
-                            .child(row("Terminal type", yes(n.ttype)))
+                            .child(row(
+                                "Terminal type",
+                                match (&self.plan.telnet, n.ttype) {
+                                    (Some(t), true) => format!("asked for, sent: {}", t.term),
+                                    _ => "not asked for by the server".to_string(),
+                                },
+                            ))
                             .child(row("Suppress go-ahead", yes(n.sga)));
                         if n.negotiation_dropped > 0 || n.negotiation_timeouts > 0 {
                             col = col.child(row(
@@ -695,18 +935,17 @@ impl StreamView {
                         }
                     }
                     None => {
-                        col = col.child(
-                            div()
-                                .text_color(hsla(pal.text_dim))
-                                .child("Nothing negotiated yet."),
-                        )
+                        col = col
+                            .child(
+                                div()
+                                    .text_color(hsla(pal.text_dim))
+                                    .child("Nothing negotiated yet."),
+                            )
+                            .child(row("Echo", "local until the server takes over".to_string()))
                     }
                 }
                 if let Some(l) = self.status.login {
                     col = col.child(row("Automatic login", login_text(l).to_string()));
-                }
-                if let Some(t) = &self.plan.telnet {
-                    col = col.child(row("Terminal type sent", t.term.clone()));
                 }
             }
         }
@@ -804,5 +1043,61 @@ impl Render for StreamView {
 impl Drop for StreamView {
     fn drop(&mut self) {
         self.plan.release_password();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn enter_waits_longer_after_each_failed_attempt() {
+        let secs = |n| retry_delay(n).as_millis();
+        assert_eq!(secs(0), 400, "a session that ended after it connected");
+        assert_eq!(secs(1), 1000);
+        assert_eq!(secs(2), 2000);
+        assert_eq!(secs(3), 5000);
+        assert_eq!(secs(4), 10_000);
+        assert_eq!(secs(500), 10_000, "and stays there");
+        assert!(retry_delay(0) >= RETRY_MIN);
+    }
+
+    #[test]
+    fn a_long_name_keeps_both_ends() {
+        assert_eq!(middle_ellipsis("/dev/ttyUSB0", 48), "/dev/ttyUSB0");
+        let p = "/dev/serial/by-id/usb-FTDI_FT232R_USB_UART_A50285BI-if00-port0";
+        let m = middle_ellipsis(p, 30);
+        assert_eq!(m.chars().count(), 30, "{m}");
+        assert!(
+            m.starts_with("/dev/serial/b") && m.ends_with("-if00-port0"),
+            "{m}"
+        );
+        assert!(m.contains('\u{2026}'));
+        assert_eq!(middle_ellipsis("abcdef", 6), "abcdef");
+        assert_eq!(middle_ellipsis("abcdefg", 6), "abc\u{2026}fg");
+        // Wide text is counted in characters, not bytes, and never split inside one.
+        assert_eq!(
+            middle_ellipsis(
+                "\u{30c6}\u{30b9}\u{30c8}\u{30c6}\u{30b9}\u{30c8}\u{30c6}",
+                5
+            )
+            .chars()
+            .count(),
+            5
+        );
+    }
+
+    #[test]
+    fn the_baud_menu_steps_from_the_rate_in_force() {
+        assert_eq!(next_baud(115_200, 1), Some(230_400));
+        assert_eq!(next_baud(115_200, -1), Some(57_600));
+        assert_eq!(
+            next_baud(100_000, 1),
+            Some(115_200),
+            "a rate typed into the bookmark"
+        );
+        assert_eq!(next_baud(100_000, -1), Some(57_600));
+        assert_eq!(next_baud(921_600, 1), None);
+        assert_eq!(next_baud(300, -1), None);
     }
 }

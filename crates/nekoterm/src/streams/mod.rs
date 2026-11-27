@@ -10,6 +10,7 @@
 //! * `form`: the editor's model for these kinds (pure, tested).
 
 pub mod adapter;
+pub mod echo;
 pub mod form;
 pub mod logging;
 pub mod plan;

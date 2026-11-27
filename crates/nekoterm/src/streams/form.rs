@@ -252,10 +252,23 @@ pub fn telnet_problems(
                 "The value must be one line of plain text, at most 256 bytes.".into(),
             ));
         }
-        if k.trim().len() > 64 {
+        let name = k.trim();
+        let id = format!("env.{i}.k");
+        if name.is_empty() {
+            // The shared form already asks for a name.
+        } else if name.len() > 64 {
+            out.push((id, "The name is at most 64 characters.".into()));
+        } else if name.contains('=') {
             out.push((
-                format!("env.{i}.k"),
-                "The name is at most 64 characters.".into(),
+                id,
+                "A variable name cannot contain \"=\" (the value goes in the next field).".into(),
+            ));
+        } else if name.chars().any(char::is_whitespace) {
+            out.push((id, "A variable name cannot contain spaces.".into()));
+        } else if !name.bytes().all(|b| (0x21..0x7f).contains(&b)) {
+            out.push((
+                id,
+                "A variable name is printable ASCII characters only.".into(),
             ));
         }
     }

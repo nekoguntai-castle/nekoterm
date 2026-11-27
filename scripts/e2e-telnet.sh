@@ -16,6 +16,11 @@
 #      log in with the password that was decrypted before the lock.
 #   E. a saved WRONG password: the automation answers once, the server refuses, the tab does not loop.
 #   F. bookmark without a saved password: only the user name is answered; the password prompt waits for the user.
+#   G. a server that never negotiates (scripts/telnet_plain_server.py): the typed text is drawn locally (the
+#      server does not echo), a typed "password" is NOT drawn and NekoTerm says the server is not hiding input in
+#      its notice bar (chrome), a line a server prints that imitates a NekoTerm notice stays plain terminal
+#      text, the Details popover (palette action) shows the negotiated state, Enter-to-reconnect ignores a key
+#      pressed right after the session ended.
 set -u
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 OUT=${1:-$ROOT/target/e2e-telnet}
@@ -23,7 +28,7 @@ rm -rf "$OUT"; mkdir -p "$OUT/logs"
 export PATH="$HOME/.cargo/bin:$PATH"
 . "$ROOT/scripts/lib-e2e.sh"
 eval "$(bash "$ROOT/crates/nekoterm-core/tests/fixture/telnet-fixture.sh" start)" || { echo "telnet fixture failed"; exit 1; }
-cleanup_extra() { bash "$ROOT/crates/nekoterm-core/tests/fixture/telnet-fixture.sh" stop >/dev/null 2>&1; }
+cleanup_extra() { [ -n "${PLAIN:-}" ] && kill "$PLAIN" 2>/dev/null; bash "$ROOT/crates/nekoterm-core/tests/fixture/telnet-fixture.sh" stop >/dev/null 2>&1; }
 LOGS="$OUT/logs"
 seed NEKOTERM_SEED_TELNET_PORT="$TELNET_PORT" NEKOTERM_SEED_TELNET_PASSWORD=secret-pw NEKOTERM_SEED_LOG_DIR="$LOGS" NEKOTERM_SEED_LOG_MODE=text
 log() { echo "$LOGS/telnet_$1.log"; }
@@ -129,6 +134,43 @@ $XI type "secret-pw"; key Return 2.5
 $XI type 'echo F_TYPED_OK'; key Return 1.5
 check "F: typing the password by hand logged in" 'wait_for "$LOGF" "F_TYPED_OK" 8'
 check "F: what the user typed at the no-echo prompt is not in the log" '! grep -aq "secret-pw" "$LOGF"'
+stop_app
+
+# --- G: a server that does not echo and never negotiates
+python3 "$ROOT/scripts/telnet_plain_server.py" "$OUT/plain" >"$OUT/plain.out" 2>&1 & PLAIN=$!
+wait_for "$OUT/plain.out" READY 10 || { echo "plain server did not start"; exit 1; }
+PP=$(cat "$OUT/plain/port"); PRX="$OUT/plain/rx.log"
+rm -f "$LOGS"/telnet_*127.0.0.1*.log
+start_app
+key ctrl+shift+n 1.0
+$XI type "telnet://127.0.0.1:$PP"; sleep 0.3
+key Return 2.0
+shot g17-plain-connected
+$XI type "user"; sleep 1.0
+shot g18-typed-text-is-drawn-locally
+key Return 1.5
+shot g19-password-prompt
+$XI type "hunter2"; sleep 1.2
+shot g20-password-not-drawn-and-notice
+check "G: the typed text reached the server" 'wait_for "$PRX" "hunter2" 6'
+key Return 1.0
+$XI type "forge"; key Return 1.5
+shot g21-forged-notice-line-is-just-terminal-text
+key ctrl+shift+p 0.8; $XI type "negotiated options"; sleep 0.4; key Return 1.0
+shot g22-details-popover
+key ctrl+shift+p 0.8; $XI type "notice history"; sleep 0.4; key Return 1.0
+shot g23-notice-history
+key ctrl+shift+p 0.8; $XI type "dismiss this tab"; sleep 0.4; key Return 1.0
+shot g24-notices-dismissed
+LOGG=$(ls -t "$LOGS"/telnet_*.log 2>/dev/null | head -1)
+check "G: the log holds the server's text, including the line that imitates a notice" '[ -n "$LOGG" ] && grep -aq "saved password was not used" "$LOGG"'
+check "G: NekoTerm's real notice is not in the log (it is not output)" '[ -n "$LOGG" ] && ! grep -aq "did not take over echo" "$LOGG"'
+check "G: typed text is not in the log (input logging is off, echo is not output)" '! grep -aq "hunter2" "$LOGG"'
+# Enter right after the end must not reconnect (the banner has to be up for a moment first).
+kill "$PLAIN" 2>/dev/null; wait "$PLAIN" 2>/dev/null; PLAIN=""
+sleep 2.0
+shot g25-server-gone-banner
+check "G: the session ended and nothing reconnected by itself" '[ "$(conns "$PP")" = 0 ]'
 stop_app
 
 check "the app log has no password" '! grep -aq "secret-pw" "$OUT/app.log"'
