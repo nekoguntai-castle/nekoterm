@@ -784,6 +784,7 @@ impl SecretStore for Keychain {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicUsize;
 
     /// Runs the real keychain round trip only if a working keychain exists on
     /// this machine; otherwise it reports that it skipped.
@@ -979,6 +980,201 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(!g.is_tripped(), "the late success closed it");
+    }
+
+    fn wait_until(f: impl Fn() -> bool) {
+        let t = Instant::now();
+        while !f() && t.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn while_a_given_up_call_is_running_new_calls_are_refused_at_once_without_a_thread() {
+        let _l = WAIT_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let g = Guard::new();
+        let r: Result<()> = g.run_long(
+            Duration::from_millis(100),
+            || {
+                std::thread::sleep(Duration::from_millis(600));
+                Ok(())
+            },
+            None,
+        );
+        assert!(matches!(r, Err(Error::KeychainCancelled)), "{r:?}");
+        assert!(g.is_abandoned());
+        let ran = Arc::new(AtomicBool::new(false));
+        for _ in 0..3 {
+            let r2 = ran.clone();
+            let t = Instant::now();
+            let live: fn() -> Result<()> = || Ok(());
+            let r: Result<()> = g.run_op_with(
+                Some(live),
+                Duration::from_secs(1),
+                Duration::from_secs(60),
+                move || {
+                    r2.store(true, Ordering::SeqCst);
+                    Ok(())
+                },
+                None,
+            );
+            assert!(matches!(r, Err(Error::KeychainCancelled)), "{r:?}");
+            assert!(t.elapsed() < Duration::from_millis(80), "{:?}", t.elapsed());
+            assert!(waiting_for().is_none(), "no wait is shown");
+        }
+        assert!(!ran.load(Ordering::SeqCst), "no call was started");
+        assert!(
+            !g.is_tripped(),
+            "a user's unlock dialog is not a broken keychain"
+        );
+        // When the given-up call ends, calls work again.
+        wait_until(|| !g.is_abandoned());
+        assert!(!g.is_abandoned());
+        let r = g.run_long(Duration::from_secs(5), || Ok(4), None);
+        assert_eq!(r.unwrap(), 4);
+    }
+
+    #[test]
+    fn real_operations_run_one_at_a_time() {
+        let _l = WAIT_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let g = Arc::new(Guard::new());
+        let running = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let threads: Vec<_> = (0..4)
+            .map(|_| {
+                let (g, running, peak) = (g.clone(), running.clone(), peak.clone());
+                std::thread::spawn(move || {
+                    g.run_long(
+                        Duration::from_secs(20),
+                        move || {
+                            let now = running.fetch_add(1, Ordering::SeqCst) + 1;
+                            peak.fetch_max(now, Ordering::SeqCst);
+                            std::thread::sleep(Duration::from_millis(60));
+                            running.fetch_sub(1, Ordering::SeqCst);
+                            Ok(())
+                        },
+                        None,
+                    )
+                })
+            })
+            .collect();
+        for t in threads {
+            assert!(t.join().unwrap().is_ok());
+        }
+        assert_eq!(peak.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn one_cancel_ends_every_queued_call_with_one_given_up_call() {
+        let _l = WAIT_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let g = Arc::new(Guard::new());
+        let started = Arc::new(AtomicUsize::new(0));
+        let threads: Vec<_> = (0..3)
+            .map(|_| {
+                let (g, started) = (g.clone(), started.clone());
+                std::thread::spawn(move || {
+                    g.run_long(
+                        Duration::from_secs(30),
+                        move || {
+                            started.fetch_add(1, Ordering::SeqCst);
+                            std::thread::sleep(Duration::from_millis(800));
+                            Ok(())
+                        },
+                        None,
+                    )
+                })
+            })
+            .collect();
+        wait_until(|| started.load(Ordering::SeqCst) == 1);
+        std::thread::sleep(Duration::from_millis(100));
+        cancel_waiting();
+        for t in threads {
+            assert!(matches!(t.join().unwrap(), Err(Error::KeychainCancelled)));
+        }
+        assert_eq!(started.load(Ordering::SeqCst), 1, "only one call ever ran");
+        assert_eq!(g.stuck(), 1);
+        wait_until(|| g.stuck() == 0);
+        assert_eq!(g.stuck(), 0);
+    }
+
+    #[test]
+    fn the_breaker_closing_by_itself_changes_the_epoch() {
+        let g = Guard::new();
+        let e0 = g.epoch();
+        let _: Result<()> = g.run(Duration::from_millis(50), || {
+            std::thread::sleep(Duration::from_millis(300));
+            Ok(())
+        });
+        assert!(g.is_tripped());
+        wait_until(|| !g.is_tripped());
+        assert!(g.epoch() > e0, "a handle cached while it was open is stale");
+        let e1 = g.epoch();
+        g.trip();
+        g.reset();
+        assert!(g.epoch() > e1);
+    }
+
+    #[test]
+    fn a_late_call_that_is_not_the_latest_of_its_key_does_nothing() {
+        let key = SecretKey::new("seq-owner", "password");
+        let a = KeyOp::begin("seq-test", &key);
+        let b = KeyOp::begin("seq-test", &key);
+        assert!(
+            a.act_if_latest(|| ()).is_none(),
+            "an older call does nothing"
+        );
+        assert!(b.act_if_latest(|| ()).is_some());
+        // A call that never started gives its number back; a newer one is not disturbed.
+        let c = KeyOp::begin("seq-test", &key);
+        c.release();
+        assert!(b.act_if_latest(|| ()).is_some(), "b is the latest again");
+        let d = KeyOp::begin("seq-test", &key);
+        b.release();
+        assert!(
+            d.act_if_latest(|| ()).is_some(),
+            "a newer call is untouched"
+        );
+        // Check and act are one step: no newer call can begin and be undone in between.
+        let slot = d.slot.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let d2 = d.clone();
+        let t = std::thread::spawn(move || {
+            d2.act_if_latest(|| {
+                let _ = tx.send(());
+                std::thread::sleep(Duration::from_millis(150));
+                slot.latest.load(Ordering::SeqCst) == d2.n
+            })
+        });
+        rx.recv().unwrap();
+        let e = KeyOp::begin("seq-test", &key); // taking a number never waits
+        let t0 = Instant::now();
+        assert!(e.act_if_latest(|| ()).is_some());
+        assert!(
+            t0.elapsed() >= Duration::from_millis(80),
+            "the newer call's act waited for the older one's act to finish"
+        );
+        assert_eq!(t.join().unwrap(), Some(false));
+    }
+
+    #[test]
+    fn a_dismissed_unlock_dialog_is_not_an_unavailable_keychain_once_the_service_is_alive() {
+        let denied = Err::<(), _>(Error::KeychainUnavailable(format!(
+            "{NO_ACCESS}: prompt dismissed"
+        )));
+        assert!(matches!(
+            after_liveness(true, denied),
+            Err(Error::KeychainCancelled)
+        ));
+        let denied = Err::<(), _>(Error::KeychainUnavailable(format!("{NO_ACCESS}: x")));
+        assert!(matches!(
+            after_liveness(false, denied),
+            Err(Error::KeychainUnavailable(_))
+        ));
+        let other = Err::<(), _>(Error::KeychainUnavailable("no credential store".into()));
+        assert!(matches!(
+            after_liveness(true, other),
+            Err(Error::KeychainUnavailable(_))
+        ));
     }
 
     #[test]
