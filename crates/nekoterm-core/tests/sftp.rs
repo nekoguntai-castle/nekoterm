@@ -547,7 +547,10 @@ async fn cancel_mid_file_leaves_no_temp_file_either_side() {
     let task = tokio::spawn(async move { run_transfer(&a, &b, o, c2, |_| {}).await });
     for _ in 0..200 {
         if let Some(p) = rpartials(&s, &d).await.pop()
-            && s.stat(&p[..]).await.unwrap().size.unwrap_or(0) > 0
+            // (A listed name can be gone again at once: the case probe has the temporary-file form.)
+            && s.stat(&p[..])
+                .await
+                .is_ok_and(|a| a.size.unwrap_or(0) > 0)
         {
             break;
         }
