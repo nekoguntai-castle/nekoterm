@@ -30,6 +30,8 @@ pub struct Behavior {
     pub kbd: Option<KbdRound>,
     /// Answer an `x11-req` with failure instead of success.
     pub deny_x11: bool,
+    /// Wait this long (ms) before answering an `x11-req`.
+    pub x11_reply_delay_ms: u64,
 }
 
 /// What the server asks of the client after login.
@@ -148,6 +150,12 @@ impl server::Handler for Srv {
             x11_auth_cookie.to_string(),
             x11_screen_number,
         ));
+        if self.behavior.x11_reply_delay_ms > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(
+                self.behavior.x11_reply_delay_ms,
+            ))
+            .await;
+        }
         if self.behavior.deny_x11 {
             session.channel_failure(channel)?;
         } else {

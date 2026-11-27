@@ -87,6 +87,17 @@ pub(super) async fn connect_x11_socket(path: &Path) -> std::io::Result<Box<dyn s
     Ok(Box::new(tokio::net::UnixStream::connect(path).await?))
 }
 
+/// Open for reading without waiting: a FIFO (or a device) at the path must not block the caller
+/// in `open`.
+#[cfg(feature = "ssh")]
+pub(super) fn open_nonblocking(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+}
+
 #[cfg(feature = "ssh")]
 pub(super) fn hostname() -> Option<String> {
     let mut buf = [0u8; 256];

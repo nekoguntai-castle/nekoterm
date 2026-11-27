@@ -175,6 +175,40 @@ pub(crate) async fn connect_x11_socket(path: &Path) -> std::io::Result<Box<dyn L
     os::connect_x11_socket(path).await
 }
 
+/// Read a small regular file for the X authority machinery: opened without blocking, `fstat`ed
+/// (a FIFO, a device or a directory is an error, not a hang), larger than `max` bytes is an error,
+/// and read into a buffer allocated at its final size so that no unzeroed copy of the contents is
+/// left behind by a reallocation. `Ok(None)`: no such file.
+#[cfg(feature = "ssh")]
+pub(crate) fn read_small_file(
+    path: &Path,
+    max: u64,
+) -> std::io::Result<Option<zeroize::Zeroizing<Vec<u8>>>> {
+    use std::io::Read;
+    let f = match os::open_nonblocking(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let meta = f.metadata()?;
+    if !meta.is_file() {
+        return Err(std::io::Error::other("not a regular file"));
+    }
+    if meta.len() > max {
+        return Err(std::io::Error::other(format!(
+            "the file is larger than {max} bytes"
+        )));
+    }
+    // One byte more than the size seen: a file that grew meanwhile is noticed, not reallocated.
+    let cap = usize::try_from(meta.len()).unwrap_or(0) + 1;
+    let mut buf = zeroize::Zeroizing::new(Vec::with_capacity(cap));
+    f.take(cap as u64).read_to_end(&mut buf)?;
+    if buf.len() >= cap {
+        return Err(std::io::Error::other("the file changed while it was read"));
+    }
+    Ok(Some(buf))
+}
+
 /// The machine's host name, as X authority files name local servers (`family Local` entries).
 #[cfg(feature = "ssh")]
 pub(crate) fn hostname() -> Option<String> {

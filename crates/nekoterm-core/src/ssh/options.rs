@@ -211,6 +211,11 @@ pub struct ConnectOptions {
     /// The X authority file to take the real cookie from; `None` is `$XAUTHORITY`, else
     /// `~/.Xauthority`.
     pub x11_xauthority: Option<PathBuf>,
+    /// Allow a display that names a TCP host other than this machine (`remote:0`). Off by
+    /// default: the X setup carries the real (or restricted) cookie in plaintext, so across a
+    /// network anyone on the path could take it. Loopback hosts (`localhost`, `127.0.0.1`, `::1`)
+    /// and Unix-socket displays are always allowed.
+    pub allow_remote_display: bool,
     /// `XAuthLocation`, parsed for compatibility and otherwise unused: the authority file is read
     /// directly and no `xauth` program is ever started.
     pub xauth_location: Option<PathBuf>,
@@ -240,6 +245,7 @@ impl Default for ConnectOptions {
             forward_x11_timeout_secs: None,
             x11_display: None,
             x11_xauthority: None,
+            allow_remote_display: false,
             xauth_location: None,
         }
     }

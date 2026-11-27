@@ -177,31 +177,34 @@ impl SshConnection {
             prompter.progress(Progress::Handshake {
                 host: ep.host.clone(),
             });
-            let mut handle = deadline
+            let handshake = deadline
                 .run(
                     "SSH handshake",
                     client::connect_stream(client_config(opts, &known), transport, handler),
                 )
                 .await
-                .map_err(wrap)?
-                .map_err(|e: HandlerError| {
-                    let e: SshError = e.into();
-                    let tail = proxy_stderr
-                        .as_ref()
-                        .and_then(|t| {
-                            t.lock()
-                                .ok()
-                                .map(|g| Untrusted::line(g.trim(), 400).as_str().to_string())
-                        })
-                        .filter(|t| !t.is_empty());
-                    wrap(match (e, tail) {
+                .map_err(wrap)?;
+            let mut handle = match handshake {
+                Ok(h) => h,
+                Err(e) => {
+                    let e: SshError = HandlerError::into(e);
+                    // The stderr reader runs as its own task: let it finish (briefly) so the
+                    // tail holds what the command wrote before it died.
+                    let tail = match &proxy_stderr {
+                        Some(t) => Some(t.read(Duration::from_millis(250)).await),
+                        None => None,
+                    }
+                    .map(|g| Untrusted::line(g.trim(), 400).as_str().to_string())
+                    .filter(|t| !t.is_empty());
+                    return Err(wrap(match (e, tail) {
                         (
                             SshError::ConnectionLost(m) | SshError::Protocol(m) | SshError::Io(m),
                             Some(t),
                         ) => SshError::Proxy(format!("{m}; ProxyCommand said: {t}")),
                         (e, _) => e,
-                    })
-                })?;
+                    }));
+                }
+            };
             let ctx = AuthCtx {
                 ep,
                 prompter: prompter.as_ref(),
