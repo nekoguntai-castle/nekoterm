@@ -40,6 +40,26 @@ pub(super) fn restrict_dir(path: &Path) {
     let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700));
 }
 
+/// Can other accounts list or read this directory (group or world access bits set)?
+pub(super) fn dir_is_shared(path: &Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|m| m.mode() & 0o077 != 0)
+}
+
+/// Show a folder in the system file manager (`open` on macOS, `xdg-open` elsewhere).
+pub(super) fn open_in_file_manager(dir: &Path) -> std::io::Result<()> {
+    #[cfg(target_os = "macos")]
+    let prog = "open";
+    #[cfg(not(target_os = "macos"))]
+    let prog = "xdg-open";
+    std::process::Command::new(prog)
+        .arg(dir)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map(|_| ())
+}
+
 pub(super) fn copy_permissions(
     reference: &std::fs::Metadata,
     file: &std::fs::File,

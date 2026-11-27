@@ -58,13 +58,15 @@ pub enum NodeInfo {
 
 /// Kinds the app can open. Any other kind is an `Unknown` session: listed, read-only, never opened.
 pub fn kind_available(kind: &str) -> bool {
-    matches!(kind, "ssh" | "local")
+    matches!(kind, "ssh" | "local" | "telnet" | "serial")
 }
 
 pub fn kind_glyph(kind: &str) -> &'static str {
     match kind {
         "ssh" => "@",
         "local" => "$",
+        "telnet" => ">",
+        "serial" => "#",
         _ => "?",
     }
 }
@@ -2210,12 +2212,18 @@ mod tests {
 
     #[test]
     fn kinds_and_titles() {
-        assert!(kind_available("ssh") && kind_available("local"));
-        for k in ["telnet", "serial", "rdp", "vnc", "spice", "ftp", "weird"] {
+        assert!(
+            kind_available("ssh")
+                && kind_available("local")
+                && kind_available("telnet")
+                && kind_available("serial")
+        );
+        for k in ["rdp", "vnc", "spice", "ftp", "weird"] {
             assert!(!kind_available(k), "{k}");
             assert_eq!(kind_glyph(k), "?", "{k}");
         }
         assert_eq!(kind_glyph("ssh"), "@");
+        assert_eq!((kind_glyph("telnet"), kind_glyph("serial")), (">", "#"));
         assert_eq!(duplicate_title("web"), "web (copy)");
     }
 

@@ -67,6 +67,8 @@ pub struct CommandPalette {
     focus: FocusHandle,
     results: Vec<Action>,
     selected: usize,
+    /// The active tab's session has ended: "Start / stop logging" says it cannot run.
+    log_ended: bool,
     _sub: Subscription,
 }
 
@@ -79,7 +81,7 @@ impl Focusable for CommandPalette {
 }
 
 impl CommandPalette {
-    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> CommandPalette {
+    pub fn new(window: &mut Window, log_ended: bool, cx: &mut Context<Self>) -> CommandPalette {
         let field = cx.new(|cx| TextField::new("palette-field", cx).placeholder("Type a command"));
         let sub = cx.subscribe_in(
             &field,
@@ -101,6 +103,7 @@ impl CommandPalette {
             focus: cx.focus_handle(),
             results: filter_actions(""),
             selected: 0,
+            log_ended,
             _sub: sub,
         }
     }
@@ -169,7 +172,11 @@ impl Render for CommandPalette {
                         this.selected = this.results.iter().position(|x| *x == act).unwrap_or(0);
                         this.run_selected(cx);
                     }))
-                    .child(a.title())
+                    .child(if self.log_ended && *a == Action::ToggleLogging {
+                        format!("{} (session ended)", a.title())
+                    } else {
+                        a.title()
+                    })
                     .child(
                         div()
                             .text_color(hsla(p.text_dim))

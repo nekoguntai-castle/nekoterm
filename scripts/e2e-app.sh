@@ -85,7 +85,7 @@ $XI type "Fixture"; sleep 0.4
 shot 06-editor-title-only
 reds() { python3 -W ignore -c "from PIL import Image; im=Image.open('$1').convert('RGB').crop((165, 400, 835, 560)); print(sum(1 for p in im.getdata() if p[0]>190 and p[1]<120 and p[2]<120))"; }
 check "9: typing a title does not judge the untouched host and user fields (no red in the Host and User name rows)" '[ "$(reds "$OUT/06-editor-title-only.png")" -lt 50 ]'
-tab 18                                                                            # to Host (swatches are tab stops)
+tab 20                                                                            # to Host (the four type segments and the swatches are tab stops)
 $XI type "127.0.0.1"; sleep 0.2; key Tab 0.2; $XI key ctrl+a; $XI type "$PORT_MODERN"; sleep 0.2; key Tab 0.2
 $XI type "tester"; sleep 0.4
 shot 07-editor-filled

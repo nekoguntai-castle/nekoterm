@@ -16,10 +16,10 @@ fn user_version(path: &std::path::Path) -> u32 {
 
 #[test]
 fn migrations_are_numbered_without_gaps() {
-    assert_eq!(MIGRATIONS.len(), 4);
+    assert_eq!(MIGRATIONS.len(), 5);
     assert_eq!(MIGRATIONS[0].version, 1);
     assert_eq!(MIGRATIONS[1].version, 2);
-    assert_eq!(migrations::latest_version(), 4);
+    assert_eq!(migrations::latest_version(), 5);
     assert!(MIGRATIONS[0].apply.is_none());
 }
 
@@ -31,8 +31,8 @@ fn fresh_database_gets_the_whole_schema_and_works() {
     Connection::open(&path).unwrap();
     assert_eq!(user_version(&path), 0);
     let s = Store::open(&path).unwrap();
-    assert_eq!(s.schema_version().unwrap(), 4);
-    assert_eq!(user_version(&path), 4);
+    assert_eq!(s.schema_version().unwrap(), 5);
+    assert_eq!(user_version(&path), 5);
     // Every table works.
     let v = s
         .vault()
@@ -77,7 +77,7 @@ fn reopening_keeps_data_and_version() {
     };
     for _ in 0..3 {
         let s = Store::open(&path).unwrap();
-        assert_eq!(s.schema_version().unwrap(), 4);
+        assert_eq!(s.schema_version().unwrap(), 5);
         assert_eq!(s.get_bookmark(&id).unwrap().title, "keep");
         assert_eq!(s.settings().unwrap().font_size, 21.0);
     }
@@ -120,7 +120,7 @@ fn failed_migration_rolls_back_and_keeps_old_version() {
         .unwrap()
         .execute_batch("DROP TABLE vault_secrets;")
         .unwrap();
-    assert_eq!(Store::open(&path).unwrap().schema_version().unwrap(), 4);
+    assert_eq!(Store::open(&path).unwrap().schema_version().unwrap(), 5);
 }
 
 #[test]
@@ -138,7 +138,7 @@ fn a_database_from_a_newer_build_is_refused_untouched() {
             err,
             nekoterm_store::Error::SchemaTooNew {
                 found: 99,
-                supported: 4
+                supported: 5
             }
         ),
         "{err:?}"
@@ -189,4 +189,114 @@ fn schema_has_expected_tables_and_no_removed_ones() {
             .any(|c| c.contains("pass") || c.contains("secret")),
         "{cols:?}"
     );
+}
+
+#[test]
+fn migration_5_makes_old_telnet_and_serial_rows_first_class() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("v4.db");
+    {
+        let mut c = Connection::open(&path).unwrap();
+        migrations::migrate_to(&mut c, 4).unwrap();
+        let ins = "INSERT INTO bookmarks(id, kind, title, host, username, search_text, created_at, updated_at, data) VALUES (?1, ?2, ?3, '', '', 'x', 1, 1, ?4)";
+        let t = r#"{"id":"t","title":"router","session":{"type":"telnet","host":"R1.example","login":{"username":"admin"}}}"#;
+        let s = r#"{"id":"s","title":"console","session":{"type":"serial","port":"/dev/ttyUSB1"}}"#;
+        let odd = r#"{"id":"o","title":"odd","session":{"type":"telnet","host":"h","port":"x"}}"#;
+        c.execute(ins, rusqlite::params!["t", "telnet", "router", t])
+            .unwrap();
+        c.execute(ins, rusqlite::params!["s", "serial", "console", s])
+            .unwrap();
+        c.execute(ins, rusqlite::params!["o", "telnet", "odd", odd])
+            .unwrap();
+        assert_eq!(user_version(&path), 4);
+        // A telnet password the vault holds: the migration has neither its value nor the digest key.
+        c.execute("INSERT INTO vault_secrets(owner, slot, nonce, ct, updated_at) VALUES ('t', 'password', x'00', x'00', 1)", []).unwrap();
+    }
+    let s = Store::open(&path).unwrap();
+    assert_eq!(s.schema_version().unwrap(), 5);
+    let sums = s.list_summaries().unwrap();
+    let get = |id: &str| sums.iter().find(|b| b.id == id).unwrap().clone();
+    assert_eq!(
+        (get("t").host.as_str(), get("t").username.as_str()),
+        ("R1.example", "admin")
+    );
+    assert_eq!(get("s").host, "/dev/ttyUSB1");
+    assert_eq!(get("o").host, "", "a row that does not fit is left alone");
+    assert_eq!(s.search_bookmarks("ttyusb1", None).unwrap().len(), 1);
+    assert!(matches!(
+        s.get_bookmark("t").unwrap().session,
+        nekoterm_store::Session::Telnet(_)
+    ));
+    assert!(matches!(
+        s.get_bookmark("o").unwrap().session,
+        nekoterm_store::Session::Unknown(_)
+    ));
+    // Its binding row names the telnet destination and carries no digest, so it reads as
+    // "enter it once more", never as a value.
+    let c = Connection::open(&path).unwrap();
+    let (dest, mac): (String, Option<Vec<u8>>) = c
+        .query_row(
+            "SELECT dest, mac FROM secret_bindings WHERE owner = 't' AND slot = 'password'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert!(
+        dest.contains("telnet") && dest.contains("r1.example"),
+        "{dest}"
+    );
+    assert!(mac.is_none());
+    let m = Held(std::sync::Mutex::new(Some("pw".to_string())));
+    let key = nekoterm_store::secrets::SecretKey::password("t");
+    assert!(matches!(
+        s.read_secret(&m, &key, None).unwrap(),
+        nekoterm_store::SecretRead::Unrecorded
+    ));
+    // The other kinds of row get none.
+    let n: i64 = c
+        .query_row(
+            "SELECT COUNT(*) FROM secret_bindings WHERE owner != 't'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(n, 0);
+}
+
+/// A secret store holding one value whatever is asked.
+#[derive(Debug)]
+struct Held(std::sync::Mutex<Option<String>>);
+
+impl nekoterm_store::secrets::SecretStore for Held {
+    fn kind(&self) -> nekoterm_store::secrets::BackendKind {
+        nekoterm_store::secrets::BackendKind::Keychain
+    }
+    fn state(&self) -> nekoterm_store::Result<nekoterm_store::secrets::BackendState> {
+        Ok(nekoterm_store::secrets::BackendState::Ready)
+    }
+    fn set(
+        &self,
+        _: &nekoterm_store::secrets::SecretKey,
+        v: &nekoterm_store::SecretString,
+    ) -> nekoterm_store::Result<()> {
+        *self.0.lock().unwrap() = Some(v.expose().to_string());
+        Ok(())
+    }
+    fn get(
+        &self,
+        k: &nekoterm_store::secrets::SecretKey,
+    ) -> nekoterm_store::Result<Option<nekoterm_store::SecretString>> {
+        Ok(if k.slot == "password" {
+            self.0
+                .lock()
+                .unwrap()
+                .as_deref()
+                .map(nekoterm_store::SecretString::new)
+        } else {
+            None
+        })
+    }
+    fn delete(&self, _: &nekoterm_store::secrets::SecretKey) -> nekoterm_store::Result<bool> {
+        Ok(self.0.lock().unwrap().take().is_some())
+    }
 }

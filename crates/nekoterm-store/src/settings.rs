@@ -61,6 +61,9 @@ pub struct AppSettings {
     pub history_enabled: bool,
     pub history_max_connections: u32,
     pub history_max_quick_connect: u32,
+    /// Session logging defaults. Machine-local (a log directory and "log typed input" must not
+    /// come from an imported file): not in [`PORTABLE_SETTINGS`].
+    pub session_log: crate::stream_model::LogSettings,
     /// Settings written by newer versions (or plugins); preserved verbatim.
     #[serde(flatten)]
     pub extra: Map<String, Value>,
@@ -86,6 +89,7 @@ impl Default for AppSettings {
             history_enabled: true,
             history_max_connections: 100,
             history_max_quick_connect: 50,
+            session_log: Default::default(),
             extra: Map::new(),
         }
     }
@@ -130,6 +134,7 @@ impl AppSettings {
         if self.font_family.len() > 512 || self.theme_id.len() > 256 {
             return bad("text length");
         }
+        self.session_log.validate()?;
         Ok(())
     }
 

@@ -2,6 +2,8 @@
 //! Every change is written straight to the store (debounced for typed values); the root
 //! listens to the store's settings subscription and applies it live to all terminals.
 
+mod logging;
+
 use crate::actions::{Action, BindError, Chord, Keymap};
 use crate::app::{
     AppRequest, ConfirmSpec, DialogKind, KeymapGlobal, PromptSpec, SettingsSection, with_store,
@@ -35,6 +37,7 @@ use std::time::Duration;
 pub const SECTIONS: &[(SettingsSection, &str)] = &[
     (SettingsSection::General, "General"),
     (SettingsSection::Terminal, "Terminal"),
+    (SettingsSection::Logging, "Logging"),
     (SettingsSection::Themes, "Themes"),
     (SettingsSection::Keybindings, "Keybindings"),
     (SettingsSection::Secrets, "Secrets"),
@@ -339,6 +342,7 @@ pub struct SettingsDialog {
     export_path: Entity<TextField>,
     themes_msg: Option<(bool, String)>,
     selected_theme: String,
+    log_ui: logging::LogUi,
     // keybindings
     keymap: Keymap,
     capture: Option<Action>,
@@ -596,6 +600,7 @@ impl SettingsDialog {
             }),
         );
 
+        let log_ui = logging::LogUi::new(&s, cx);
         let keymap = cx
             .try_global::<KeymapGlobal>()
             .map(|k| k.0.clone())
@@ -628,6 +633,7 @@ impl SettingsDialog {
             export_path,
             themes_msg: None,
             selected_theme,
+            log_ui,
             keymap,
             capture: None,
             conflict: None,
@@ -1193,6 +1199,7 @@ impl SettingsDialog {
         ] {
             f.update(cx, |f, _| f.set_palette(p));
         }
+        self.log_ui.push_palette(p, cx);
         let opts = theme_options(cx);
         let cur = self.theme.read(cx).selected().map(str::to_string);
         self.theme.update(cx, |s, cx| {
@@ -2042,6 +2049,7 @@ impl Render for SettingsDialog {
         let pane = match self.section {
             SettingsSection::General => self.render_general(&p, cx),
             SettingsSection::Terminal => self.render_terminal(&p, cx),
+            SettingsSection::Logging => self.render_logging(&p, cx),
             SettingsSection::Themes => self.render_themes(&p, cx),
             SettingsSection::Keybindings => self.render_keys(&p, cx),
             SettingsSection::Secrets => self.render_secrets(&p, cx),

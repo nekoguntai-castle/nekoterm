@@ -705,6 +705,12 @@ impl Session {
         self.engine.try_write(data)
     }
 
+    /// Whether typed input is hidden by the terminal: ConPTY does not expose the console's echo
+    /// mode of the child, so this is always unknown.
+    pub fn input_hidden(&self) -> Option<bool> {
+        None
+    }
+
     /// Queue input, blocking the calling thread while the queue is full. Never call from an async executor thread.
     pub fn write_blocking(&self, data: Bytes) -> bool {
         self.engine.write_blocking(data)

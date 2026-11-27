@@ -118,6 +118,17 @@ pub enum Action {
     LockVault,
     Themes,
     Reconnect,
+    ToggleLogging,
+    OpenLogFolder,
+    /// Serial and telnet tabs: what the status bar offers with the mouse, for the keyboard.
+    SerialToggleDtr,
+    SerialToggleRts,
+    SerialSendBreak,
+    SerialBaudUp,
+    SerialBaudDown,
+    TelnetDetails,
+    DismissNotices,
+    NoticeHistory,
     /// Leave the application (asks first while sessions are running, like closing a tab does).
     Quit,
     /// Show the tab at this position (1 based, 1..=9). A position with no tab does nothing.
@@ -272,6 +283,16 @@ pub const KINDS: &[KindInfo] = &[
     plain("lock_vault", "Lock the password vault", &[]),
     plain("themes", "Themes", &[]),
     plain("reconnect", "Reconnect this tab", &[]),
+    plain("toggle_logging", "Start / stop logging this tab", &[]),
+    plain("open_log_folder", "Open the log folder", &[]),
+    plain("serial_toggle_dtr", "Serial: toggle DTR", &[]),
+    plain("serial_toggle_rts", "Serial: toggle RTS", &[]),
+    plain("serial_send_break", "Serial: send BREAK", &[]),
+    plain("serial_baud_up", "Serial: next faster baud rate", &[]),
+    plain("serial_baud_down", "Serial: next slower baud rate", &[]),
+    plain("telnet_details", "Telnet: show negotiated options", &[]),
+    plain("dismiss_notices", "Dismiss this tab's notices", &[]),
+    plain("notice_history", "Show this tab's notice history", &[]),
     plain("quit", "Quit NekoTerm", QUIT_DEFAULTS),
     KindInfo {
         id: "switch_to_tab",
@@ -458,6 +479,16 @@ impl Action {
             Action::LockVault => ("lock_vault", vec![]),
             Action::Themes => ("themes", vec![]),
             Action::Reconnect => ("reconnect", vec![]),
+            Action::ToggleLogging => ("toggle_logging", vec![]),
+            Action::OpenLogFolder => ("open_log_folder", vec![]),
+            Action::SerialToggleDtr => ("serial_toggle_dtr", vec![]),
+            Action::SerialToggleRts => ("serial_toggle_rts", vec![]),
+            Action::SerialSendBreak => ("serial_send_break", vec![]),
+            Action::SerialBaudUp => ("serial_baud_up", vec![]),
+            Action::SerialBaudDown => ("serial_baud_down", vec![]),
+            Action::TelnetDetails => ("telnet_details", vec![]),
+            Action::DismissNotices => ("dismiss_notices", vec![]),
+            Action::NoticeHistory => ("notice_history", vec![]),
             Action::Quit => ("quit", vec![]),
             Action::SwitchToTab { index } => ("switch_to_tab", vec![("index", index.to_string())]),
             Action::OpenBookmark { id } => ("open_bookmark", vec![("id", id.clone())]),
@@ -703,6 +734,16 @@ fn build(kind: &'static KindInfo, given: Vec<(String, String)>) -> Result<Action
         "lock_vault" => Action::LockVault,
         "themes" => Action::Themes,
         "reconnect" => Action::Reconnect,
+        "toggle_logging" => Action::ToggleLogging,
+        "open_log_folder" => Action::OpenLogFolder,
+        "serial_toggle_dtr" => Action::SerialToggleDtr,
+        "serial_toggle_rts" => Action::SerialToggleRts,
+        "serial_send_break" => Action::SerialSendBreak,
+        "serial_baud_up" => Action::SerialBaudUp,
+        "serial_baud_down" => Action::SerialBaudDown,
+        "telnet_details" => Action::TelnetDetails,
+        "dismiss_notices" => Action::DismissNotices,
+        "notice_history" => Action::NoticeHistory,
         "quit" => Action::Quit,
         "switch_to_tab" => Action::SwitchToTab {
             index: get("index")?.parse().map_err(|_| ParseError::BadValue {
@@ -2313,9 +2354,19 @@ mod tests {
                 Action::Quit => 17,
                 Action::SwitchToTab { .. } => 18,
                 Action::OpenBookmark { .. } => 19,
+                Action::ToggleLogging => 20,
+                Action::OpenLogFolder => 21,
+                Action::SerialToggleDtr => 22,
+                Action::SerialToggleRts => 23,
+                Action::SerialSendBreak => 24,
+                Action::SerialBaudUp => 25,
+                Action::SerialBaudDown => 26,
+                Action::TelnetDetails => 27,
+                Action::DismissNotices => 28,
+                Action::NoticeHistory => 29,
             }
         }
-        const VARIANTS: usize = 20;
+        const VARIANTS: usize = 30;
         assert_eq!(KINDS.len(), VARIANTS, "one KINDS row per Action variant");
         // Each row builds an action (so `build` has an arm), whose `parts` names the same row
         // and which is a different variant from every other row's.
@@ -2602,6 +2653,16 @@ mod tests {
                 | Action::LockVault
                 | Action::Themes
                 | Action::Reconnect
+                | Action::ToggleLogging
+                | Action::OpenLogFolder
+                | Action::SerialToggleDtr
+                | Action::SerialToggleRts
+                | Action::SerialSendBreak
+                | Action::SerialBaudUp
+                | Action::SerialBaudDown
+                | Action::TelnetDetails
+                | Action::DismissNotices
+                | Action::NoticeHistory
                 | Action::Quit
                 | Action::SwitchToTab { .. } => false,
                 Action::OpenBookmark { .. } => true,

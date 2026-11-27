@@ -19,7 +19,7 @@ All **[read]** in `crates/nekoterm`.
 | Area | Today |
 |---|---|
 | Windows | One OS window, opened in `main.rs` with default `WindowOptions` (opaque, system title bar, 1000×640). The window's `Root` view also owns the store lifecycle, services and globals. |
-| Tabs | `Root { tabs: Vec<Tab>, active }`. Each `Tab` holds exactly one `Pane` (`Local` or `Ssh`; `feat/telnet-serial-ui` adds `Stream` for telnet and serial). Tab strip in `ui/tabs.rs`. |
+| Tabs | `Root { ws: Workspace<PaneState> }` (`ui/panes.rs`): tabs with a layout tree, plus one map of pane id to session state. Each tab has exactly one pane for now (`Local`, `Ssh` or `Stream`). Tab strip in `ui/tabs.rs`. |
 | Splits | None for terminals. `ui/split.rs` is a single resizable splitter between sidebar and content. "Split panes" is in the tracker's build order, not started. |
 | Focus | One derived keyboard owner (`ui/focus.rs`). Places are sidebar, terminal, dialogs, not individual panes. |
 | Actions | `actions.rs`: a fieldless `enum Action` (20 entries) plus an `ACTIONS` table (id, title, default chords). Overrides live in `AppSettings.keybindings`. A command palette exists (`palette_view.rs`). Actions cannot carry arguments. |
@@ -76,7 +76,7 @@ App (one store, services, settings, themes)
 
 ### What has to change in `crates/nekoterm`
 
-1. `Tab { pane: Pane }` becomes `Tab { layout: Layout, panes: HashMap<PaneId, Pane>, focused: PaneId }`. Title, attention marker and "modified" come from the focused pane or an aggregate.
+1. `Tab { pane: Pane }` becomes a tab that owns a layout. **Implemented** (`crates/nekoterm/src/ui/panes.rs`, branch `feat/pane-ids`) as `Tab { id, title, layout: Layout, active: PaneId }` plus one map `PaneId -> PaneState` on the workspace (the root), not on each tab: an event carries only a pane id and finds its pane in one lookup, and a pane can later move to another tab without its state moving. `Layout` is `Leaf(PaneId) | Split { axis, children: Vec<(Layout, f32)> }` (n-ary, ratio per child; removing a leaf collapses a split with one child). The tab's title on the strip, and the attention marker (any pane with a prompt), come from the tab's active pane. There is always exactly one leaf today and rendering draws the active leaf only. Not built: the floating layer, zoom, `Place::Pane`.
 2. Events that views emit (`ViewEvent`, `SshEvent`, `StreamEvent::Close`, `WantsFocus`, `ReconnectRequested`) are routed by **pane id**, not tab id. `close_tab_by_id` becomes `close_pane`, which closes the tab when its last pane goes.
 3. `ui/focus.rs` gains `Place::Pane(PaneId)` so the one-owner rule covers panes.
 4. `ui/split.rs` becomes a general splitter used by both the sidebar and the layout renderer.
@@ -88,7 +88,7 @@ App (one store, services, settings, themes)
 - Where new code keys anything by tab id that is really per session (`LogMeta`, the overrides on `Tab`, `pane_wants_focus(id)`, `connect_tab_again(id)`), key it by a session/pane id instead, or leave a note that it becomes per pane.
 - Do not add new assumptions that one tab equals one session (for example a tab title computed from "the" session).
 
-**Agreed with the Linux session (2026-11-26, decision D8)**: pane ids are not a separate PR. That branch rewrites the same event routing in `root.rs`, so a PR against `main` now would be rewritten by both of its open branches. Instead, in its telnet/serial fix round (which starts once its follow-ups merge), session events (output, exit, resize, title, focus, reconnect, logging state) are keyed by a stable pane id, with one pane per tab for now and no one-session-per-tab assumption. Items 1–3 of the list above that concern event routing are therefore done there; the layout tree, `Place::Pane` and the general splitter remain for the split-panes work (section 7).
+**Agreed with the Linux session (2026-11-26, decision D8)**: pane ids are not a separate PR. That branch rewrites the same event routing in `root.rs`, so a PR against `main` now would be rewritten by both of its open branches. Instead, in its telnet/serial fix round (which starts once its follow-ups merge), session events (output, exit, resize, title, focus, reconnect, logging state) are keyed by a stable pane id, with one pane per tab for now and no one-session-per-tab assumption. **Done** on `feat/pane-ids`: every `ViewEvent`, `SshEvent` and `StreamEvent` subscription captures a `PaneId` and looks the pane up when the event arrives (a closed pane makes it a no-op), `close_pane` is the primitive (`close_tab` calls it for each leaf; the last pane closes the tab), reconnect, save-password and unlock waits are keyed by pane id, and per-session state (`LogMeta` and its stop flag, the source bookmark id, `TerminalOverrides`) is on the pane. The focus invariant now speaks of the active pane of the active tab. Items 1–3 of the list above that concern event routing are therefore done there; the layout tree, `Place::Pane` and the general splitter remain for the split-panes work (section 7).
 
 ## 3. Settings
 

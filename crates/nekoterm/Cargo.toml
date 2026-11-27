@@ -9,7 +9,7 @@ name = "nekoterm"
 path = "src/main.rs"
 
 [dependencies]
-nekoterm-core = { path = "../nekoterm-core", default-features = false, features = ["ssh"] }
+nekoterm-core = { path = "../nekoterm-core", default-features = false, features = ["ssh", "telnet", "serial"] }
 nekoterm-store = { path = "../nekoterm-store" }
 alacritty_terminal = "0.26.0"
 # gpui's default `windows-manifest` feature embeds its own RT_MANIFEST #1, which collides with ours
