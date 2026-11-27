@@ -19,6 +19,9 @@ telnet = ["dep:socket2", "dep:zeroize"]
 # Serial port sessions (src/serial/, `serialport` crate with its libudev feature off: no system packages needed).
 serial = ["dep:serialport"]
 
+# In-band file transfer over a terminal session (src/inband/): ZMODEM, XMODEM/YMODEM, trzsz. No extra crates.
+inband = ["tokio/time", "tokio/rt", "tokio/macros", "dep:base64"]
+
 [dependencies]
 socket2 = { version = "0.6", optional = true, features = ["all"] }
 serialport = { version = "4", optional = true, default-features = false }
