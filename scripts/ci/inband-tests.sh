@@ -2,7 +2,8 @@
 # Run the in-band transfer tests of nekoterm-core on a docker-socket runner:
 #   * the unit tests of src/inband (protocol machines, detector, names, CRCs) and the trzsz
 #     reference-tool checks that are `#[ignore]`d for plain `cargo test` because they need Docker;
-#   * tests/inband_driver.rs (the driver against a scripted remote, no Docker);
+#   * tests/inband_driver.rs and tests/inband_regress.rs (the driver against a scripted remote, no Docker),
+#     tests/inband_sink.rs (the filesystem sink) and tests/inband_fuzz.rs (every decoder against hostile input);
 #   * tests/inband_random.rs (randomised pipe faults with a hash checker, no Docker);
 #   * tests/inband_interop.rs against the real tools (lrzsz, trzsz) in a throwaway container
 #     started by crates/nekoterm-core/tests/fixture/inband-fixture.sh, over a PTY and over SSH.
@@ -57,7 +58,7 @@ set +e
 {
   cargo test --release -p nekoterm-core --features "$FEATURES" --lib inband --no-fail-fast -- --nocapture
   cargo test --release -p nekoterm-core --features "$FEATURES" --lib inband::trzsz --no-fail-fast -- --ignored --nocapture --test-threads 1
-  cargo test --release -p nekoterm-core --features "$FEATURES" --test inband_driver --test inband_random --no-fail-fast -- --nocapture
+  cargo test --release -p nekoterm-core --features "$FEATURES" --test inband_driver --test inband_regress --test inband_sink --test inband_fuzz --test inband_random --no-fail-fast -- --nocapture
   cargo test --release -p nekoterm-core --features "$FEATURES" --test inband_interop --no-fail-fast -- --nocapture --test-threads 1
 } 2>&1 | tee -a "$LOG"
 status=${PIPESTATUS[0]}
