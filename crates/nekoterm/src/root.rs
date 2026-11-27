@@ -346,6 +346,9 @@ fn open_temporary() -> Result<Opened, String> {
     load_opened(store, std::path::Path::new("(memory)")).map_err(|f| f.message)
 }
 
+/// The window title. (With shell integration it will gain the active tab's working directory.)
+const WINDOW_TITLE: &str = "NekoTerm";
+
 type StoreRx = futures::channel::oneshot::Receiver<Result<Opened, OpenFailure>>;
 
 fn spawn_store_open() -> std::io::Result<StoreRx> {
@@ -1331,11 +1334,11 @@ impl Root {
     fn refresh_titles(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         for t in &mut self.tabs {
             // A title can come from the server (OSC) or an imported file: sanitise at the boundary.
-            t.title = crate::ui::display::title_text(&t.pane.title(cx), "tab");
+            t.title = crate::ui::display::tab_title_text(&t.pane.title(cx), "tab");
         }
-        if let Some(t) = self.tabs.get(self.active) {
-            window.set_window_title(&format!("{} - NekoTerm", t.title));
-        }
+        // The window is named after the application. A title set by the shell or the server
+        // (OSC 0/2) labels its tab only: it is untrusted text and often noise.
+        window.set_window_title(WINDOW_TITLE);
         self.sync_focus(window, cx);
         cx.notify();
     }
