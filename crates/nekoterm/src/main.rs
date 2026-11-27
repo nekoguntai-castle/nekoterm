@@ -17,8 +17,10 @@ mod appearance;
 mod backdrop_setting;
 mod banner;
 mod binding_trust;
+mod cli;
 mod confirm;
 mod connect;
+mod deep_link;
 mod dialogs;
 mod editor;
 mod import_export;
@@ -51,12 +53,7 @@ use gpui::{AppContext, Application, Bounds, WindowBounds, WindowOptions, px, siz
 use std::path::PathBuf;
 
 fn usage() {
-    eprintln!("usage: nekoterm [--selftest <output-dir>]");
-    eprintln!(
-        "       nekoterm ssh [-p port] [-l user] [-i identity-file] <[user@]host[:port] | config-alias>"
-    );
-    eprintln!("       nekoterm telnet <host[:port]>");
-    eprintln!("       nekoterm serial <port> [baud]");
+    eprint!("{}", cli::HELP);
 }
 
 /// `nekoterm telnet host[:port]` and `nekoterm serial port [baud]`: one tab each. Returns the
@@ -105,7 +102,32 @@ fn main() -> std::process::ExitCode {
     let mut selftest_dir: Option<PathBuf> = None;
     let mut initial: Vec<root::Initial> = Vec::new();
     let mut stream_texts: Vec<String> = Vec::new();
-    let mut args = std::env::args().skip(1);
+    let mut opens: Vec<deep_link::Open> = Vec::new();
+    let argv: Vec<String> = std::env::args().skip(1).collect();
+    // The older forms (`ssh`, `telnet`, `serial`, `--selftest`) keep their own parsing; every
+    // other command line is the launcher form (`cli.rs`: a link, --bookmark, --connect, --help).
+    let older = matches!(
+        argv.first().map(String::as_str),
+        Some("ssh" | "telnet" | "serial" | "--selftest")
+    );
+    if !older {
+        match cli::parse(&argv) {
+            Ok(cli::Cli::Help) => {
+                print!("{}", cli::HELP);
+                return std::process::ExitCode::SUCCESS;
+            }
+            Ok(cli::Cli::Version) => {
+                println!("{}", cli::version_text());
+                return std::process::ExitCode::SUCCESS;
+            }
+            Ok(cli::Cli::Run(open)) => opens.extend(open),
+            Err(e) => {
+                eprintln!("nekoterm: {e}");
+                return std::process::ExitCode::from(2);
+            }
+        }
+    }
+    let mut args = argv.into_iter().filter(|_| older);
     while let Some(a) = args.next() {
         match a.as_str() {
             "ssh" => match parse_ssh(&mut args) {
@@ -134,10 +156,8 @@ fn main() -> std::process::ExitCode {
                     return std::process::ExitCode::from(2);
                 }
             },
-            "-h" | "--help" => {
-                usage();
-                return std::process::ExitCode::SUCCESS;
-            }
+            // Not reached for the launcher forms (they were parsed above); kept so the older
+            // loop is complete on its own.
             other => {
                 eprintln!("nekoterm: unknown argument {other}");
                 usage();
@@ -145,6 +165,7 @@ fn main() -> std::process::ExitCode {
             }
         }
     }
+    initial.extend(opens.iter().cloned().map(root::Initial::Open));
 
     // Saved secrets are bound to where a connection really goes, which ssh_config decides.
     nekoterm_store::secrets::set_destination_resolver(Some(std::sync::Arc::new(
@@ -171,10 +192,11 @@ fn main() -> std::process::ExitCode {
                             .collect();
                         Some(r)
                     }
-                    root::Initial::Stream(_) => None,
+                    root::Initial::Stream(_) | root::Initial::Open(_) => None,
                 })
                 .collect(),
             stream: stream_texts,
+            open: opens,
         };
         match dir.map(|d| single_instance::acquire(&d, &ask)) {
             Ok(single_instance::Outcome::Primary(mut g)) => {
