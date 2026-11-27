@@ -171,18 +171,20 @@ impl ClientProvider for Provider {
                 {
                     return Hook::Reply(vec![status(r.id, FX_PERMISSION_DENIED)]);
                 }
-                // Review 6: a pipelined write goes wrong while the ones behind it succeed. Every 37th write to a
+                // Review 6: a pipelined write goes wrong while the ones behind it succeed. Every third later write to a
                 // temporary file either is answered "failure" (that file fails and keeps its partial file, which has
                 // a hole above the contiguous end; the chain asks again), or is silently not executed and the
                 // connection dies a moment later (it was queued in a worker when the connection died). The next
                 // attempt must not resume past the hole (the partial file's size is the highest offset written).
+                // (Only writes that are not the first of their file: a hole needs a write before it.)
                 if write_faults
                     && r.ty == WRITE
+                    && r.offset > 0
                     && r.path.as_deref().is_some_and(|p| p.ends_with(".nekopart"))
                 {
                     let k = writes.fetch_add(1, Ordering::SeqCst);
-                    if k % 37 == 36 {
-                        if (k / 37) % 2 == 0 {
+                    if k % 3 == 2 {
+                        if (k / 3) % 2 == 0 {
                             return Hook::Reply(vec![status(r.id, FX_FAILURE)]);
                         }
                         lost.lock()

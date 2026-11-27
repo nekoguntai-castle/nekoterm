@@ -134,5 +134,34 @@ What the random test cannot see, and what guards it instead:
   while they are copied (every destination file is one complete version), and an "Overwrite all" excuses only what the user did before
   the answer and within the attempt it was given in.
 
+**Review 6.** Measured on the tree of the sixth-review fixes: 150 seeds from 1 with the lib unit tests and the regression tests
+(`UNIT=1`), except `r5` and `r7`, which were run on 400 seeds from 1 without the other tests after the random test's write faults
+were made denser (see below). The 150-seed runs of the other rows used the checker before its last relaxation, so a count of 1 in a
+row that none of the other tests caught (`t2`, `d2`, `q2` before the tests below were added) is that checker's noise on seeds with
+write faults, not a catch. `r2`, `r3`, `r6`, `e1`, `t2` and `t3` replace the older rows of the same names above (their text moved).
+
+| name | breaks | random test | unit + regression tests failed | named catchers |
+|---|---|---|---|---|
+| `r2_resume_without_identity` | a file at our temporary name is continued whatever its identity (both guards removed) | 1 of 150 (noise) | 0 + 2 | `a_replaced_temporary_file_with_the_right_tail_is_not_continued` |
+| `r3_resume_any_temp` | a temporary file is continued although the ledger has no entry for it | 0 of 150 | 2 + 4 | `a_file_at_our_temporary_name_that_the_ledger_does_not_record_is_never_removed`; `r6_a_new_ledger_does_not_continue_or_remove_a_leftover` |
+| `r5_resume_at_the_file_size` | a resume starts at the size of the temporary file, not at the acknowledged end (a hole is published) | **15 of 400** | 0 + 3 | `r6_resume_after_a_failed_write_publishes_a_hole`; `r6_resume_after_lost_connection_publishes_a_hole`; `a_resume_starts_at_the_acknowledged_end_not_at_the_size_of_the_file` |
+| `r6_unrecorded_file_removed` | a file at a temporary name that the ledger does not record is taken for ours and removed | 0 of 150 | 2 + 2 | `a_file_at_our_temporary_name_that_the_ledger_does_not_record_is_never_removed`; `r6_a_file_at_our_remote_temporary_name_is_not_removed` |
+| `r7_acked_not_recorded` | the acknowledged end is not recorded after a pump (a resume starts at the size) | **18 of 400** | 3 + 4 | `pause_keeps_partial_and_resume_finishes`; `r6_resume_after_a_failed_write_publishes_a_hole` |
+| `t2_foreign_name_reused` | a name marked as holding somebody else's file is used again | 1 of 150 (noise) | 0 + 0 | none: the ownership look (`r6`) keeps such a file from being removed or written through by itself, so the mark is a second guard, not a separate rule |
+| `t3_exchange_back_error_propagates` | a failed exchange-back is an error | 0 of 150 | 3 + 0 | `a_displaced_file_that_cannot_be_given_back_is_kept_under_a_name_that_says_so`; `a_failed_exchange_back_leaves_the_other_file_at_the_temporary_name_and_says_so` |
+| `d1_displaced_left_at_the_temporary_name` | a displaced file that cannot be given back stays at our temporary name | 1 of 150 (noise) | 2 + 0 | `a_displaced_file_that_cannot_be_given_back_is_kept_under_a_name_that_says_so`; `a_user_file_that_a_failed_give_back_displaced_is_kept_and_reported` |
+| `d2_displaced_not_reported` | the user is not told where the displaced file is | 1 of 150 (noise) | 1 (added after the run) | `a_user_file_that_a_failed_give_back_displaced_is_kept_and_reported` (seen failing with the mutation) |
+| `e1_link_at_partial_file_fails_the_resume` | a link at the partial file's name fails the file instead of starting it again under another name | 0 of 150 | 2 + 0 | `a_link_that_replaces_the_partial_file_before_the_resume_opens_it_is_left_alone` |
+| `q1_case_probe_old_name` | the case probe file has a name `find_orphans` does not list | 1 of 150 (noise) | 0 + 2 | `a_case_folding_remote_directory_makes_a_and_a_a_reported_collision` (it names the probe); `r6_case_probe_left_in_no_delete_dir_is_not_listed` fails on the old code |
+| `q2_case_probe_forgotten_on_any_error` | a case probe file whose removal was refused is forgotten | 0 of 150 | 1 (added after the run) | `r6_a_case_probe_whose_removal_was_refused_once_is_removed_later` (seen failing with the mutation) |
+| `w1_no_look_at_the_remote_temporary_name` | a remote temporary name is published without the look at it | 1 of 150 (noise) | 0 + 2 | `r6_a_link_swapped_in_at_the_remote_temporary_name_is_not_published` |
+| `w2_replace_goes_through_rename` | a replace makes the three extra requests of the general rename | 1 of 150 (noise) | 0 + 2 | `r6_a_replace_sends_posix_rename_without_further_lookups` |
+
+The random test's server now fails some pipelined writes (every third write after the first of a file, on the seeds that draw
+write faults: 35 % of the Upload seeds, from a generator of their own): half are answered with a failure (that file fails for good and
+keeps its partial file, with the writes behind it done), half are dropped silently and the connection is lost a moment later. Those
+seeds may end `Failed`, or keep a partial file, and need not copy every file; every published file is still checked against its source.
+The unmodified tree on 2,000 fresh seeds (50001, 50501, 51001, 51501, 500 each) fails one: seed 50374, a download with "keep both" where the user made `d1/f0 (1)` meanwhile; it fails the same way on the tree before the sixth-review fixes and is not explained.
+
 Add a mutation here whenever a rule gets a fix: write the test first, make it fail on the mutation,
 then fix.

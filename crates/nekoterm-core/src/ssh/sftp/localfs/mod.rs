@@ -57,6 +57,21 @@ impl Meta {
     }
 }
 
+/// Test only: arm, on the calling thread (the blocking-pool thread of a publish), a swap of the file at the final
+/// name between the publish's look and its exchange, and a give-back that fails.
+#[cfg(all(test, unix))]
+pub(crate) fn arm_failed_give_back(before_swap: Box<dyn Fn()>) {
+    unix::BEFORE_SWAP.with(|h| *h.borrow_mut() = Some(before_swap));
+    unix::GIVE_BACK_FAILS.with(|c| c.set(true));
+}
+
+/// Test only: undo [`arm_failed_give_back`] on the calling thread.
+#[cfg(all(test, unix))]
+pub(crate) fn disarm_failed_give_back() {
+    unix::BEFORE_SWAP.with(|h| *h.borrow_mut() = None);
+    unix::GIVE_BACK_FAILS.with(|c| c.set(false));
+}
+
 /// What publishing a finished temporary file under its final name did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Publish {
