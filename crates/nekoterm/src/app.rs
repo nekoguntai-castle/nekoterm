@@ -667,10 +667,11 @@ mod seed {
                 )
                 .expect("save password");
         }
-        // Optional (`scripts/e2e-x11.sh`): "Xrestricted" and "Xtrusted" forward X11 in that mode,
+        // Optional (`scripts/e2e-x11.sh`): "Xoff" (off), "Xrestricted" and "Xtrusted" forward X11 in that mode,
         // saved password like Alpha's.
         if std::env::var_os("NEKOTERM_SEED_X11").is_some() {
             for (title, mode) in [
+                ("Xoff", nekoterm_store::model::X11Mode::Off),
                 ("Xrestricted", nekoterm_store::model::X11Mode::Restricted),
                 ("Xtrusted", nekoterm_store::model::X11Mode::Trusted),
             ] {
