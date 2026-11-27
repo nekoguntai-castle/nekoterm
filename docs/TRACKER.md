@@ -74,6 +74,8 @@ Web and mobile are a separate future project.
 
 ## Follow-ups (small, unclaimed unless marked)
 
+- Files pane, left as they are after the review fixes: (1) the SFTP v3 race where a directory is swapped for a link between the `lstat` and the listing during a delete (the protocol has no open-without-following; documented in the README); (2) a conflict dialog that is open when another dialog is pushed in the same frame can stay open over it; (3) the detached clean-up after a cancel can keep the connection up for up to 10 s; (4) a local file name that is not UTF-8 is not uploaded correctly (the name goes through a lossy conversion); (5) the conflict dialog shows the engine's text of the file, which has invisible characters removed, next to the transfer's own drawn name (the engine does not give the raw bytes).
+- Files pane: the window close button is verified through `scripts/e2e-sftp-browser.sh` with an X11 client message (`scripts/xinput.py close`), which is what a window manager sends; a real title-bar click was not tried (no window manager under Xvfb), and Wayland was not tried.
 - Performance budget in CI: fail on a regression of first frame, flood throughput, keystroke-to-frame, idle frames, peak memory (`scripts/selftest.sh` already measures them).
 - Keystroke-to-frame is about 19 ms on Linux under software rendering and has not been explained (suspected frame pacing). Measure on real GPUs: Windows ARM64 first.
 - Cursor blink repaints the whole window (gpui 0.2.2 has no damage region); it stops after 10 s idle. Measure the cost on a real GPU.
