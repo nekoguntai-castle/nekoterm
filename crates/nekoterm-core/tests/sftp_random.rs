@@ -142,6 +142,12 @@ struct World {
     rename_replaces: bool,
     hardlink: bool,
     renames: Arc<AtomicUsize>,
+    /// The destinations of the publishes at which a connection was lost (the connection is lost with other
+    /// requests, a probe among them, in flight).
+    lost: Arc<Mutex<Vec<String>>>,
+    /// Some pipelined writes to temporary files go wrong (see the hook in `Provider`).
+    write_faults: bool,
+    writes: Arc<AtomicUsize>,
 }
 
 struct Provider(Arc<World>);
@@ -154,6 +160,8 @@ impl ClientProvider for Provider {
                 self.0.posix_rename,
                 self.0.renames.clone(),
             );
+            let lost = self.0.lost.clone();
+            let (write_faults, writes) = (self.0.write_faults, self.0.writes.clone());
             let cell: Arc<Mutex<Option<ServerHandle>>> = Arc::new(Mutex::new(None));
             let cell2 = cell.clone();
             let hook = move |r: &Req| {
@@ -162,6 +170,33 @@ impl ClientProvider for Provider {
                     && r.path.as_deref().is_some_and(|p| p.ends_with(".nekopart"))
                 {
                     return Hook::Reply(vec![status(r.id, FX_PERMISSION_DENIED)]);
+                }
+                // Review 6: a pipelined write goes wrong while the ones behind it succeed. Every 37th write to a
+                // temporary file either is answered "connection lost" (a transient error: the queue tries again,
+                // and the file has a hole above the contiguous end), or is silently not executed and the
+                // connection dies a moment later (it was queued in a worker when the connection died). The next
+                // attempt must not resume past the hole (the partial file's size is the highest offset written).
+                if write_faults
+                    && r.ty == WRITE
+                    && r.path.as_deref().is_some_and(|p| p.ends_with(".nekopart"))
+                {
+                    let k = writes.fetch_add(1, Ordering::SeqCst);
+                    if k % 37 == 36 {
+                        if (k / 37) % 2 == 0 {
+                            return Hook::Reply(vec![status(r.id, 7)]);
+                        }
+                        lost.lock()
+                            .unwrap()
+                            .push(r.path.clone().unwrap_or_default());
+                        let h = cell2.lock().unwrap().clone();
+                        if let Some(h) = h {
+                            tokio::spawn(async move {
+                                tokio::time::sleep(Duration::from_millis(3)).await;
+                                h.kill();
+                            });
+                        }
+                        return Hook::Silence;
+                    }
                 }
                 // The publishing rename (also the steps of a replace without posix-rename) is where the
                 // connection is lost, in both ways that matter: before the server did it (a replace is then
@@ -176,7 +211,13 @@ impl ClientProvider for Provider {
                         .as_deref()
                         .is_some_and(|p| !p.ends_with(".nekopart"));
                 if publishing {
-                    match n.fetch_add(1, Ordering::SeqCst) % 4 {
+                    let which = n.fetch_add(1, Ordering::SeqCst) % 4;
+                    if which < 2 {
+                        lost.lock()
+                            .unwrap()
+                            .push(r.path2.clone().unwrap_or_default());
+                    }
+                    match which {
                         0 => return Hook::Kill,
                         1 => {
                             let h = cell2.lock().unwrap().clone();
@@ -401,9 +442,22 @@ async fn run_seed(seed: u64) -> Result<(), String> {
     r.map_err(|e| format!("{e}\n--- events ---\n{}", log.lock().unwrap().join("\n")))
 }
 
-/// An empty file of a probe (the rename probe, the case probe) whose removal a lost connection cut short.
-fn probe_leftover(leaf: &str, content: &[u8]) -> bool {
-    content.is_empty() && (leaf.starts_with(".probe.") || leaf.starts_with(".nekocase-"))
+/// An empty file of a probe (the rename probe, the case probe) whose removal a lost connection cut short: only
+/// when a connection was lost at a publish of that chain (`lost`), never otherwise.
+fn probe_leftover(leaf: &str, content: &[u8], lost: bool) -> bool {
+    lost && content.is_empty() && leaf.starts_with(".probe.")
+}
+
+/// Was a connection lost at a publish under this chain's destination?
+fn lost_in(world: &World, st: &Static) -> bool {
+    let prefix = st.prefix();
+    !prefix.is_empty()
+        && world
+            .lost
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|p| p.starts_with(&prefix))
 }
 
 fn temp_like(rel: &str, n: u64) -> String {
@@ -486,6 +540,10 @@ async fn run_seed_inner(seed: u64, log_out: Arc<Mutex<Vec<String>>>) -> Result<(
         rename_replaces,
         hardlink,
         renames: Arc::new(AtomicUsize::new(0)),
+        lost: Arc::new(Mutex::new(Vec::new())),
+        // (From a generator of its own: the other choices of a seed stay what they were.)
+        write_faults: kind == Kind::Upload && Rng::new(seed ^ 0xFA17).chance(35),
+        writes: Arc::new(AtomicUsize::new(0)),
     });
     world.mem.dir("/up");
     let tmp = tempfile::tempdir().map_err(|e| e.to_string())?;
@@ -804,7 +862,7 @@ async fn run_seed_inner(seed: u64, log_out: Arc<Mutex<Vec<String>>>) -> Result<(
                             let leaf = rel.rsplit('/').next().unwrap_or(rel);
                             // (A probe whose removal a lost connection cut short is an empty hidden file, see `check_chain`.)
                             if is_partial_name(leaf.as_bytes())
-                                && !probe_leftover(leaf, &snap1[rel])
+                                && !probe_leftover(leaf, &snap1[rel], lost_in(&world, &statics[ci]))
                                 && statics[ci].want(rel).is_none()
                                 && !user_names.contains(rel)
                             {
@@ -1217,6 +1275,7 @@ async fn run_seed_inner(seed: u64, log_out: Arc<Mutex<Vec<String>>>) -> Result<(
             present: &present,
             user: &user_log,
             answers: &answers,
+            lost: lost_in(&world, &c.st),
         })
         .map_err(&ctx)?;
         // Every file reported completed is there, complete (unless the user touched that name since).
@@ -1495,6 +1554,8 @@ struct Check<'a> {
     present: &'a BTreeMap<String, Vec<u8>>,
     user: &'a [UserEv],
     answers: &'a [Ans],
+    /// A connection was lost at a publish of this chain.
+    lost: bool,
 }
 
 fn check_chain(k: &Check) -> Result<(), String> {
@@ -1617,7 +1678,7 @@ fn check_chain(k: &Check) -> Result<(), String> {
                     }
                     // (A probe that a lost connection interrupted leaves an empty hidden file until the next probe or clean-up of
                     // its ledger; `f5_a_probe_interrupted_by_a_lost_connection_is_cleaned_up_later` covers the removal.)
-                    _ if probe_leftover(leaf, v) => {}
+                    _ if probe_leftover(leaf, v, k.lost) => {}
                     _ if is_partial_name(leaf.as_bytes()) => {
                         return Err(format!(
                             "temporary files left: {name} ({} bytes, starts {:?})",
