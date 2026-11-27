@@ -183,6 +183,7 @@ impl Vault {
              ON CONFLICT(owner, slot) DO UPDATE SET nonce = excluded.nonce, ct = excluded.ct, updated_at = excluded.updated_at",
             params![key.owner, key.slot, nonce.as_slice(), ct, now_ms()],
         )?;
+        crate::secrets::pin_vault_if_unresolved(conn)?;
         Ok(())
     }
 
@@ -236,6 +237,7 @@ impl Vault {
                  VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7)",
                 params![self.params.m_kib, self.params.t, self.params.p, salt.as_slice(), nonce.as_slice(), ct, now_ms()],
             )?;
+            crate::secrets::pin_vault_if_unresolved(tx)?;
             Ok(())
         })?;
         self.set_cached(key, ident_of(&salt, &nonce));

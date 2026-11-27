@@ -328,7 +328,20 @@ impl fmt::Debug for Resolved {
 }
 
 impl Resolved {
+    /// `check` below takes the store's connection mutex, and a keychain call can wait for the
+    /// user for minutes: so no call through this handle may run while the thread holds the
+    /// connection (inside `with_conn` / `with_tx`). A violation would deadlock; it panics in a
+    /// debug build and fails with an error in a release build.
     fn check(&self) -> Result<()> {
+        if store_lock_held() {
+            debug_assert!(
+                false,
+                "a secret store call was made while the database connection is held"
+            );
+            return Err(Error::Invalid(
+                "a secret store call was made while the database connection is held".into(),
+            ));
+        }
         let (choice, resolved) = self.store.backend_pointers()?;
         let current = match choice {
             SecretBackendChoice::Vault => BackendKind::Vault,
@@ -368,6 +381,54 @@ impl SecretStore for Resolved {
     }
 }
 
+/// `Auto` with nothing resolved yet, and a vault is being created or written: the vault is where
+/// secrets now live, so fix the choice **in the same transaction** as that write. Without this a
+/// handle that fell back to the vault while the keychain was silent would leave the choice open
+/// until some handle resolved again (the application keeps its first handle for the whole
+/// process), and a keychain that answers at the next start would be chosen and the saved
+/// passwords left behind in the vault.
+pub(crate) fn pin_vault_if_unresolved(conn: &rusqlite::Connection) -> Result<()> {
+    let read = |key: &str| -> Result<Option<serde_json::Value>> {
+        let raw: Option<String> = crate::theme::optional(conn.query_row(
+            "SELECT value FROM settings WHERE key = ?1",
+            [key],
+            |r| r.get(0),
+        ))?;
+        Ok(raw.and_then(|r| serde_json::from_str(&r).ok()))
+    };
+    let choice: SecretBackendChoice = read("secret_backend")?
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default();
+    let resolved: Option<BackendKind> =
+        read("secret_backend_resolved")?.and_then(|v| serde_json::from_value(v).ok());
+    // Always: once the vault exists or is written to, it is where this profile's secrets live,
+    // whatever a probe says (a slow keyring that answers later must not take over and leave the
+    // saved passwords behind). `activation_pending` matters only while no vault exists.
+    if choice == SecretBackendChoice::Auto && resolved.is_none() {
+        conn.execute(
+            "INSERT INTO settings(key, value, updated_at) VALUES ('secret_backend_resolved', ?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+            rusqlite::params![
+                serde_json::to_string(&BackendKind::Vault)?,
+                crate::util::now_ms()
+            ],
+        )?;
+    }
+    Ok(())
+}
+
+/// Does this database already hold a vault: its metadata row, or any row in its secrets table?
+fn vault_exists_on(conn: &rusqlite::Connection) -> Result<bool> {
+    let meta: i64 = conn.query_row("SELECT COUNT(*) FROM vault_meta", [], |r| r.get(0))?;
+    if meta > 0 {
+        return Ok(true);
+    }
+    let any: i64 = conn.query_row("SELECT EXISTS(SELECT 1 FROM vault_secrets)", [], |r| {
+        r.get(0)
+    })?;
+    Ok(any > 0)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct MigrationReport {
     pub copied: usize,
@@ -393,9 +454,27 @@ impl Store {
     /// the lifetime of the process, so a keychain that failed to initialise
     /// stays failed until the application restarts.
     ///
-    /// The probe talks to the OS and may block or prompt: call from a background thread.
+    /// The probe talks to the OS and may prompt: call from a background thread. It is bounded
+    /// (`keychain::PROBE_TIMEOUT`); a keychain that does not answer yields
+    /// [`Error::KeychainNotAnswering`] (`Keychain` choice) or, in `Auto` mode, the vault, which is
+    /// persisted once the vault is created or first written to (`Vault::init`, `Vault::set_on`:
+    /// [`pin_vault_if_unresolved`], in the same transaction), whichever handle does it. A keychain
+    /// that is alive but locked and whose unlock was cancelled or timed out gives
+    /// [`Error::KeychainCancelled`] and decides nothing.
     pub fn secret_store(&self) -> Result<Arc<dyn SecretStore>> {
         self.secret_store_with_probe(&crate::keychain::Keychain::probe)
+    }
+
+    /// The handle the application gets from [`Store::secret_store`], around `inner` instead of
+    /// the real keychain (for tests that must drive the wrapped handle without reaching the OS).
+    /// The store's settings decide whether it is still current, as for the real one.
+    #[doc(hidden)]
+    pub fn wrap_secret_store_for_tests(&self, inner: Arc<dyn SecretStore>) -> Arc<dyn SecretStore> {
+        Arc::new(Resolved {
+            store: self.clone(),
+            own: inner.kind(),
+            inner,
+        })
     }
 
     /// As [`Store::secret_store`] with a custom keychain probe (for tests).
@@ -403,7 +482,23 @@ impl Store {
         &self,
         probe: &dyn Fn() -> Result<()>,
     ) -> Result<Arc<dyn SecretStore>> {
-        let s = self.settings()?;
+        let mut s = self.settings()?;
+        // `Auto`, nothing resolved, and a vault already exists: resolve to the vault and persist
+        // that BEFORE any probe, so a keyring that answers now (or later in this run) cannot
+        // take over from passwords already saved in the vault.
+        if s.secret_backend == SecretBackendChoice::Auto && s.secret_backend_resolved.is_none() {
+            let pinned = self.with_tx(|tx| {
+                if vault_exists_on(tx)? {
+                    pin_vault_if_unresolved(tx)?;
+                    return Ok(true);
+                }
+                Ok(false)
+            })?;
+            if pinned {
+                s = self.settings()?;
+            }
+        }
+        let mut transient_vault = false;
         let resolved = match s.secret_backend {
             SecretBackendChoice::Vault => BackendKind::Vault,
             SecretBackendChoice::Keychain => {
@@ -414,17 +509,63 @@ impl Store {
             }
             SecretBackendChoice::Auto => match s.secret_backend_resolved {
                 Some(k) => k,
-                None => {
-                    if probe().is_ok() {
-                        BackendKind::Keychain
-                    } else {
+                None => match probe() {
+                    Ok(()) => BackendKind::Keychain,
+                    // A keychain that hangs is not a reason to fix the choice for good: use the
+                    // vault for now, but persist that only once the vault exists (and so may hold
+                    // secrets), because a keychain that recovers later would otherwise take new
+                    // secrets while the old ones sit in the vault.
+                    // The same for a keychain that is not running (nothing owns its name on the
+                    // bus; the probe never starts one): it may be started later.
+                    // And for a keyring the bus can start on demand that did not start in time.
+                    Err(Error::KeychainNotAnswering | Error::KeychainNotRunning) => {
+                        transient_vault = crate::keychain::activation_pending()
+                            || matches!(self.vault().state(), Ok(BackendState::NotInitialised));
                         BackendKind::Vault
                     }
-                }
+                    // The service is alive but the user has not (or not yet) unlocked it: the
+                    // choice is not made while an unlock is pending, and a cancel or a timeout
+                    // fixes nothing for good (the question comes again next time) rather than
+                    // quietly moving the user to the vault.
+                    Err(e @ (Error::KeychainCancelled | Error::KeychainStillWaiting)) => {
+                        return Err(e)
+                    }
+                    Err(_) => BackendKind::Vault,
+                },
             },
         };
-        if s.secret_backend_resolved != Some(resolved) {
-            self.update_settings(|c| c.secret_backend_resolved = Some(resolved))?;
+        // The keychain stopped answering earlier in this process: do not hand out a handle whose
+        // every call would fail (or, for a persisted choice, was never probed).
+        if resolved == BackendKind::Keychain && crate::keychain::not_answering() {
+            return Err(Error::KeychainNotAnswering);
+        }
+        // The probe may have taken minutes (an unlock dialog): the user can have pinned the vault
+        // or switched the choice meanwhile. Write the resolution only if both the choice and the
+        // stored resolution are still what they were when the probe started, and decide that
+        // inside the writing transaction; otherwise the probe's result is dropped and what is
+        // stored wins.
+        let mut resolved = resolved;
+        if s.secret_backend_resolved != Some(resolved) && !transient_vault {
+            let (choice0, resolved0) = (s.secret_backend, s.secret_backend_resolved);
+            let mut stored = None;
+            self.update_settings(|c| {
+                stored = Some((c.secret_backend, c.secret_backend_resolved));
+                if c.secret_backend == choice0 && c.secret_backend_resolved == resolved0 {
+                    c.secret_backend_resolved = Some(resolved);
+                }
+            })?;
+            if let Some((choice, res)) = stored {
+                if (choice, res) != (choice0, resolved0) {
+                    resolved = match choice {
+                        SecretBackendChoice::Vault => BackendKind::Vault,
+                        SecretBackendChoice::Keychain => BackendKind::Keychain,
+                        SecretBackendChoice::Auto => res.unwrap_or(resolved),
+                    };
+                    if resolved == BackendKind::Keychain && crate::keychain::not_answering() {
+                        return Err(Error::KeychainNotAnswering);
+                    }
+                }
+            }
         }
         let inner: Arc<dyn SecretStore> = match resolved {
             BackendKind::Keychain => Arc::new(crate::keychain::Keychain::new()),
@@ -435,6 +576,25 @@ impl Store {
             own: resolved,
             inner,
         }))
+    }
+
+    /// May saved secrets already live in the system keychain? `true` also when that cannot be
+    /// told (a database error): advice to switch to the vault is only safe when this is `false`,
+    /// because switching splits the passwords between the two.
+    pub fn secrets_may_be_in_keychain(&self) -> bool {
+        match self.backend_pointers() {
+            Ok((_, resolved)) => resolved == Some(BackendKind::Keychain),
+            Err(_) => true,
+        }
+    }
+
+    /// Automatic choice, still open, and the keychain is not answering in this process: the
+    /// built-in vault is being used for now.
+    pub fn auto_choice_waiting_for_keychain(&self) -> bool {
+        matches!(
+            self.backend_pointers(),
+            Ok((SecretBackendChoice::Auto, None))
+        ) && crate::keychain::not_answering()
     }
 
     /// The configured choice and the persisted resolution, read cheaply.

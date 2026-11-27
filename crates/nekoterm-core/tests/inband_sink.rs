@@ -204,16 +204,27 @@ fn a_tree_into_a_fresh_name_and_nested_directories_work_when_enabled() {
 
 #[test]
 fn the_remote_modification_time_is_never_in_the_future() {
-    let d = tempfile::tempdir().unwrap();
-    let mut s = DirSink::new(d.path(), Collision::Rename);
-    let mut m = FileMeta::file("future", None);
-    m.mtime = Some(4_000_000_000_000); // far beyond any real clock
-    receive(&mut s, &m, b"x", true);
-    let got = fs::metadata(d.path().join("future"))
-        .unwrap()
-        .modified()
-        .unwrap();
-    assert!(got <= std::time::SystemTime::now());
+    // 4e12 s is far beyond any real clock; the huge values are past the range of `SystemTime`
+    // on Windows (about the year 30828) and must not panic there.
+    for claim in [4_000_000_000_000_i64, 1 << 40, i64::MAX, -5] {
+        let d = tempfile::tempdir().unwrap();
+        let mut s = DirSink::new(d.path(), Collision::Rename);
+        let mut m = FileMeta::file("future", None);
+        m.mtime = Some(claim);
+        receive(&mut s, &m, b"x", true);
+        let got = fs::metadata(d.path().join("future"))
+            .unwrap()
+            .modified()
+            .unwrap();
+        assert!(got <= std::time::SystemTime::now(), "{claim}");
+        // Clamped to the present, not dropped: the time was set, and it is recent.
+        let age = std::time::SystemTime::now()
+            .duration_since(got)
+            .unwrap_or_default();
+        if claim >= 0 {
+            assert!(age < std::time::Duration::from_secs(60), "{claim}: {age:?}");
+        }
+    }
 }
 
 // ----- second review: Overwrite never replaces what the remote could have chosen blindly -----------------

@@ -1079,3 +1079,279 @@ fn no_secret_in_files_after_password_change_delete_and_import_warnings() {
         );
     }
 }
+
+// ---- keychain not answering: backend choice, lost secrets, import undo --------------------
+
+fn not_answering() -> nekoterm_store::Result<()> {
+    Err(Error::KeychainNotAnswering)
+}
+fn answering() -> nekoterm_store::Result<()> {
+    Ok(())
+}
+fn unlock_cancelled() -> nekoterm_store::Result<()> {
+    Err(Error::KeychainCancelled)
+}
+
+#[test]
+fn k1_auto_with_a_silent_keychain_and_no_vault_uses_the_vault_for_now_and_decides_nothing() {
+    let s = Store::open_in_memory().unwrap();
+    let h = s.secret_store_with_probe(&not_answering).unwrap();
+    assert_eq!(h.kind(), BackendKind::Vault);
+    assert_eq!(h.state().unwrap(), BackendState::NotInitialised);
+    assert_eq!(s.settings().unwrap().secret_backend_resolved, None);
+    // No vault was made, so the next resolution is free to find the keychain back.
+    let again = s.secret_store_with_probe(&answering).unwrap();
+    assert_eq!(again.kind(), BackendKind::Keychain);
+    assert_eq!(
+        s.settings().unwrap().secret_backend_resolved,
+        Some(BackendKind::Keychain)
+    );
+}
+
+/// The reviewer's reproduction: the application keeps its first handle for the whole process, so
+/// nothing resolves again after the vault is made. The choice must be fixed by the vault itself.
+#[test]
+fn k2_a_vault_made_and_used_through_the_same_handle_stays_the_choice_at_the_next_start() {
+    let d = tempfile::tempdir().unwrap();
+    let key = SecretKey::password("b1");
+    {
+        let s = Store::open_in_dir(d.path()).unwrap();
+        let mut b = Bookmark::ssh("web", "h.example", "u");
+        b.id = "b1".into();
+        s.create_bookmark(b).unwrap();
+        let handle = s.secret_store_with_probe(&not_answering).unwrap();
+        assert_eq!(handle.kind(), BackendKind::Vault);
+        assert_eq!(s.settings().unwrap().secret_backend_resolved, None);
+        vault_of(&s); // the user creates the vault
+        assert_eq!(
+            s.settings().unwrap().secret_backend_resolved,
+            Some(BackendKind::Vault),
+            "creating the vault fixed the choice"
+        );
+        // ... and saves through the very same handle, which never resolves again.
+        s.save_secret(&*handle, &key, &"hunter2".into(), None)
+            .unwrap();
+    }
+    // Next start: the keychain answers now. The saved password must still be where it was put.
+    let s = Store::open_in_dir(d.path()).unwrap();
+    let handle = s.secret_store_with_probe(&answering).unwrap();
+    assert_eq!(handle.kind(), BackendKind::Vault);
+    s.vault().unlock("m").unwrap();
+    match s.read_secret(&*handle, &key, None).unwrap() {
+        nekoterm_store::SecretRead::Value(v) => assert_eq!(v.expose(), "hunter2"),
+        other => panic!("the saved password is not readable: {other:?}"),
+    }
+}
+
+#[test]
+fn k3_a_write_to_an_unresolved_auto_vault_fixes_the_choice_in_its_own_transaction() {
+    // A vault that already exists (made by an older version) while nothing was ever resolved.
+    let s = Store::open_in_memory().unwrap();
+    let v = vault_of(&s);
+    s.update_settings(|c| c.secret_backend_resolved = None)
+        .unwrap();
+    v.set(&SecretKey::password("x"), &"X".into()).unwrap();
+    assert_eq!(
+        s.settings().unwrap().secret_backend_resolved,
+        Some(BackendKind::Vault)
+    );
+    // An explicit choice is never overwritten.
+    let t = Store::open_in_memory().unwrap();
+    t.update_settings(|c| c.secret_backend = SecretBackendChoice::Keychain)
+        .unwrap();
+    vault_of(&t);
+    assert_eq!(t.settings().unwrap().secret_backend_resolved, None);
+}
+
+#[test]
+fn k4_a_keychain_that_is_alive_but_locked_decides_nothing_while_the_unlock_is_pending() {
+    let s = Store::open_in_memory().unwrap();
+    let calls = AtomicUsize::new(0);
+    let probe = || {
+        calls.fetch_add(1, Ordering::SeqCst);
+        unlock_cancelled()
+    };
+    for _ in 0..2 {
+        let r = s.secret_store_with_probe(&probe);
+        assert!(matches!(r, Err(Error::KeychainCancelled)), "{r:?}");
+        assert_eq!(s.settings().unwrap().secret_backend_resolved, None);
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 2, "asked again each time");
+    assert!(
+        !s.auto_choice_waiting_for_keychain(),
+        "a cancelled unlock is not a silent keychain"
+    );
+    // With a vault around (and nothing resolved) the vault is chosen and pinned before any
+    // probe, so a keychain question (or its cancel) cannot split the passwords.
+    let s3 = Store::open_in_memory().unwrap();
+    vault_of(&s3);
+    s3.update_settings(|c| c.secret_backend_resolved = None)
+        .unwrap();
+    let before = calls.load(Ordering::SeqCst);
+    let h = s3.secret_store_with_probe(&probe).unwrap();
+    assert_eq!(h.kind(), BackendKind::Vault);
+    assert_eq!(calls.load(Ordering::SeqCst), before, "no probe was made");
+    assert_eq!(
+        s3.settings().unwrap().secret_backend_resolved,
+        Some(BackendKind::Vault)
+    );
+    let s2 = Store::open_in_memory().unwrap();
+    s2.update_settings(|c| c.secret_backend = SecretBackendChoice::Keychain)
+        .unwrap();
+    assert!(matches!(
+        s2.secret_store_with_probe(&probe),
+        Err(Error::KeychainCancelled)
+    ));
+}
+
+#[test]
+fn k5_advice_to_switch_to_the_vault_is_only_safe_when_nothing_is_in_the_keychain() {
+    let s = Store::open_in_memory().unwrap();
+    assert!(!s.secrets_may_be_in_keychain(), "nothing resolved yet");
+    s.secret_store_with_probe(&answering).unwrap();
+    assert!(s.secrets_may_be_in_keychain());
+    let t = Store::open_in_memory().unwrap();
+    t.secret_store_with_probe(&|| Err(Error::KeychainUnavailable("x".into())))
+        .unwrap();
+    assert!(!t.secrets_may_be_in_keychain(), "resolved to the vault");
+}
+
+/// Keychain that stops answering after a number of writes (and then answers nothing, so the undo
+/// of the import cannot work either).
+#[derive(Debug)]
+struct Dying {
+    inner: Mock,
+    alive_sets: usize,
+    dead: std::sync::atomic::AtomicBool,
+}
+impl SecretStore for Dying {
+    fn kind(&self) -> BackendKind {
+        BackendKind::Keychain
+    }
+    fn state(&self) -> nekoterm_store::Result<BackendState> {
+        Ok(BackendState::Ready)
+    }
+    fn set(&self, k: &SecretKey, v: &SecretString) -> nekoterm_store::Result<()> {
+        if self.dead.load(Ordering::SeqCst) {
+            return Err(Error::KeychainNotAnswering);
+        }
+        if self.inner.sets.load(Ordering::SeqCst) >= self.alive_sets {
+            self.dead.store(true, Ordering::SeqCst);
+            return Err(Error::KeychainNotAnswering);
+        }
+        self.inner.set(k, v)
+    }
+    fn get(&self, k: &SecretKey) -> nekoterm_store::Result<Option<SecretString>> {
+        self.inner.get(k)
+    }
+    fn delete(&self, k: &SecretKey) -> nekoterm_store::Result<bool> {
+        if self.dead.load(Ordering::SeqCst) {
+            return Err(Error::KeychainNotAnswering);
+        }
+        self.inner.delete(k)
+    }
+}
+
+#[test]
+fn k6_an_import_whose_undo_fails_names_the_passwords_that_must_be_entered_again() {
+    let s = Store::open_in_memory().unwrap();
+    let m = Dying {
+        inner: Mock::default(),
+        alive_sets: 3, // the binding key, then two imported secrets; the third write hangs
+        dead: Default::default(),
+    };
+    m.inner
+        .data
+        .lock()
+        .unwrap()
+        .insert(SecretKey::password("e1"), "ORIGINAL".into());
+    let doc = two_bookmarks_doc();
+    let r = s.import(
+        &doc,
+        &ImportOptions {
+            secrets: Some(&m),
+            passphrase: Some("pp"),
+            strategy: MergeStrategy::Overwrite,
+            ..Default::default()
+        },
+    );
+    let Err(Error::ImportRestoreFailed {
+        keys, bookmarks, ..
+    }) = &r
+    else {
+        panic!("expected the restore failure to be reported: {r:?}");
+    };
+    assert!(keys.contains(&SecretKey::password("e1")), "{keys:?}");
+    assert!(
+        bookmarks.contains(&"t".to_string()),
+        "the title of the bookmark whose password was lost, not its id: {bookmarks:?}"
+    );
+    assert!(!bookmarks.iter().any(|b| b == "e1"), "{bookmarks:?}");
+    let text = r.as_ref().unwrap_err().to_string();
+    assert!(text.contains("entered again"), "{text}");
+    assert_eq!(s.count_bookmarks().unwrap(), 0, "the database rolled back");
+}
+
+#[test]
+fn k7_an_import_whose_undo_works_reports_the_original_error_only() {
+    let s = Store::open_in_memory().unwrap();
+    let m = Mock {
+        fail_on_set: Some(2),
+        ..Default::default()
+    };
+    let r = s.import(
+        &two_bookmarks_doc(),
+        &ImportOptions {
+            secrets: Some(&m),
+            passphrase: Some("pp"),
+            strategy: MergeStrategy::Overwrite,
+            ..Default::default()
+        },
+    );
+    assert!(matches!(r, Err(Error::Keychain(_))), "{r:?}");
+}
+
+#[test]
+fn k8_a_probe_that_waits_does_not_overwrite_a_choice_made_meanwhile() {
+    // The user switches to the built-in vault while the probe waits for an unlock dialog.
+    let s = Store::open_in_memory().unwrap();
+    let switch = || {
+        s.update_settings(|c| c.secret_backend = SecretBackendChoice::Vault)
+            .unwrap();
+        Ok(())
+    };
+    let h = s.secret_store_with_probe(&switch).unwrap();
+    assert_eq!(h.kind(), BackendKind::Vault, "what is stored wins");
+    assert_ne!(
+        s.settings().unwrap().secret_backend_resolved,
+        Some(BackendKind::Keychain),
+        "the probe's answer was not written over the switch"
+    );
+    assert_eq!(
+        s.settings().unwrap().secret_backend,
+        SecretBackendChoice::Vault
+    );
+}
+
+#[test]
+fn k9_a_probe_that_waits_does_not_overwrite_a_resolution_pinned_meanwhile() {
+    // A vault is created (and so pins the choice) while the probe waits.
+    let s = Store::open_in_memory().unwrap();
+    let pin = || {
+        vault_of(&s);
+        assert_eq!(
+            s.settings().unwrap().secret_backend_resolved,
+            Some(BackendKind::Vault)
+        );
+        Ok(())
+    };
+    let h = s.secret_store_with_probe(&pin).unwrap();
+    assert_eq!(h.kind(), BackendKind::Vault, "the pin is respected");
+    assert_eq!(
+        s.settings().unwrap().secret_backend_resolved,
+        Some(BackendKind::Vault),
+        "still pinned"
+    );
+    // The handle is the one the settings now say: it does not report BackendChanged.
+    assert_eq!(h.state().unwrap(), BackendState::Ready);
+}
