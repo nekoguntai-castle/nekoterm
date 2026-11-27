@@ -46,6 +46,8 @@ impl Drop for OwnedHandle {
 }
 
 /// A new anonymous job whose processes are all killed when its last handle closes.
+/// Only the ProxyCommand child uses it now, so it is unused in builds without `ssh`.
+#[cfg_attr(not(feature = "ssh"), allow(dead_code))]
 pub(crate) fn new_kill_on_close_job() -> Result<OwnedHandle, String> {
     new_job(0)
 }
