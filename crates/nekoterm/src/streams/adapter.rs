@@ -337,12 +337,15 @@ mod tests {
             map_end(Flavour::Local, stream::SessionEnd::Exited(127)),
             SessionEnd::Exited(127)
         );
+        // Signal numbers are named only on Unix; Windows has no signals (the core never reports a
+        // local signal death there), so `signal_name` keeps the number.
+        let term = if cfg!(unix) { "TERM" } else { "15" };
         assert_eq!(
             map_end(
                 Flavour::Local,
                 stream::SessionEnd::Signaled(Signal::Number(15))
             ),
-            SessionEnd::Signaled("TERM".into())
+            SessionEnd::Signaled(term.into())
         );
         assert_eq!(
             map_end(
