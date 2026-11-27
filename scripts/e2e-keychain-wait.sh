@@ -29,12 +29,20 @@ unset SSH_AUTH_SOCK
 export VK_ICD_FILENAMES=${VK_ICD_FILENAMES:-/usr/share/vulkan/icd.d/lvp_icd.json}
 PASSWORD="kc-wait-pw-1"
 
-# Private bus and the fake secret service on it.
-dbus-daemon --session --nofork --print-address=3 3>"$OUT/bus.addr" >/dev/null 2>&1 & BUS=$!
+# Private bus and the fake secret service on it. The bus has NO service directories at all
+# (tests/support/private-bus.conf), and the bus and the fake service get a private runtime
+# directory, home and data directory: if the fake service is missing, slow or dead, nothing can be
+# activated, so a real keyring daemon is never started against the developer's keyring files.
+PRIV="$OUT/private"; mkdir -p "$PRIV/run" "$PRIV/home" "$PRIV/data"; chmod 700 "$PRIV/run"
+PRIVENV=(XDG_RUNTIME_DIR="$PRIV/run" HOME="$PRIV/home" XDG_DATA_HOME="$PRIV/data")
+env -u DBUS_SESSION_BUS_ADDRESS "${PRIVENV[@]}" dbus-daemon --config-file="$ROOT/crates/nekoterm-store/tests/support/private-bus.conf" --nofork --print-address=3 3>"$OUT/bus.addr" >/dev/null 2>&1 & BUS=$!
 for _ in $(seq 50); do [ -s "$OUT/bus.addr" ] && break; sleep 0.1; done
 export DBUS_SESSION_BUS_ADDRESS=$(head -1 "$OUT/bus.addr")
 [ -n "$DBUS_SESSION_BUS_ADDRESS" ] || { echo "the private bus did not start"; kill $BUS; exit 1; }
-python3 "$ROOT/crates/nekoterm-store/tests/support/fake_secret_service.py" unlock-delay 8 >"$OUT/fake.log" 2>&1 & FAKE=$!
+if busctl --address="$DBUS_SESSION_BUS_ADDRESS" --activatable list 2>/dev/null | grep -q 'org.freedesktop.secrets'; then
+  echo "the private bus can activate a secret service; refusing to continue"; kill $BUS; exit 1
+fi
+env "${PRIVENV[@]}" python3 "$ROOT/crates/nekoterm-store/tests/support/fake_secret_service.py" unlock-delay 8 >"$OUT/fake.log" 2>&1 & FAKE=$!
 for _ in $(seq 50); do grep -q ready "$OUT/fake.log" && break; sleep 0.1; done
 grep -q ready "$OUT/fake.log" || { echo "the fake secret service did not start (python3-dbus, python3-gi?)"; kill $BUS $FAKE; exit 1; }
 
