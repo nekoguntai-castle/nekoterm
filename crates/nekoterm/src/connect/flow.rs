@@ -30,6 +30,8 @@ pub enum Prepared {
         bookmark: Box<Bookmark>,
         trust: Box<Trust>,
     },
+    /// A telnet or serial bookmark (`streams::plan`).
+    Stream(Box<crate::streams::StreamPlan>),
     /// The vault holds secrets for this bookmark but is locked.
     NeedsUnlock {
         bookmark_title: String,
@@ -42,6 +44,7 @@ impl Prepared {
     pub fn trust(&self) -> Option<&Trust> {
         match self {
             Prepared::Ssh { trust, .. } | Prepared::Local { trust, .. } => Some(trust),
+            Prepared::Stream(plan) => plan.trust.as_deref(),
             Prepared::NeedsUnlock { .. } | Prepared::Failed(_) => None,
         }
     }
@@ -133,6 +136,15 @@ pub fn prepare(
             };
         }
         Session::Ssh(_) => {}
+        Session::Telnet(_) | Session::Serial(_) => {
+            return match crate::streams::plan::prepare(services, bookmark, token) {
+                Prepared::Stream(mut plan) => {
+                    plan.trust = Some(trust);
+                    Prepared::Stream(plan)
+                }
+                other => other,
+            };
+        }
         other => {
             return Prepared::Failed(format!(
                 "{} sessions are not supported by this version; this bookmark is shown for reference only.",

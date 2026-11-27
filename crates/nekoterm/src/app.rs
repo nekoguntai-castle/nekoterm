@@ -195,6 +195,7 @@ pub enum EditTarget {
 pub enum SettingsSection {
     General,
     Terminal,
+    Logging,
     Themes,
     Keybindings,
     Secrets,

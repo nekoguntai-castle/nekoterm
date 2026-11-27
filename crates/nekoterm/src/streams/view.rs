@@ -1,0 +1,1086 @@
+//! A telnet or serial tab: the terminal, a thin status bar above it (connection state, serial
+//! lines and baud, telnet details, logging), notices, and "press Enter to reconnect" after the
+//! session ends.
+//!
+//! The terminal inside is the same `TerminalView` every tab kind uses; the session behind it is a
+//! unified `ByteSession` (see `adapter.rs`). Everything this tab draws itself is NekoTerm's own voice:
+//! the bar, the notices and the banner are chrome, never text from the remote side (the remote side's
+//! text only ever appears in the terminal grid).
+//!
+//! Keyboard: the bar and popovers are not focusable (a click on them never takes the keyboard from
+//! the terminal), and the tab asks for the keyboard by an event like an SSH tab does; the root grants
+//! it (`ui/focus.rs`). The login password lives in a lease (`plan.rs`): it is dropped when the
+//! automation finishes and when the tab goes away.
+
+use super::adapter::{self, Flavour};
+use super::plan::{self, StreamKind, StreamPlan};
+use super::status::{StreamStatus, login_text, status_text};
+use crate::session::SessionEnd;
+use crate::theme::Theme;
+use crate::ui::palette::{self, Palette, hsla};
+use crate::view::{TermSettings, TerminalView, ViewEvent, estimate_grid_for};
+use gpui::AppContext as _;
+use gpui::{
+    AnyElement, App, Context, Entity, EventEmitter, FocusHandle, Focusable, InteractiveElement,
+    IntoElement, KeyDownEvent, ParentElement, Render, StatefulInteractiveElement, Styled,
+    Subscription, Window, div, px,
+};
+use nekoterm_core::stream::ByteSession;
+use nekoterm_core::telnet::LoginState;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+/// Height of the status bar.
+pub const BAR_HEIGHT: f32 = 26.0;
+
+/// Baud rates offered in the bar's menu (any rate can be typed into the bookmark).
+pub const BAUDS: [u32; 12] = [
+    300, 1200, 2400, 4800, 9600, 19_200, 38_400, 57_600, 115_200, 230_400, 460_800, 921_600,
+];
+
+/// The rate `step` places away in the menu from `now` (1 = next faster, -1 = next slower); `None` at the end.
+pub fn next_baud(now: u32, step: i32) -> Option<u32> {
+    if step >= 0 {
+        BAUDS.iter().copied().find(|b| *b > now)
+    } else {
+        BAUDS.iter().rev().copied().find(|b| *b < now)
+    }
+}
+
+pub enum StreamEvent {
+    TitleChanged,
+    /// A clean end: close the tab.
+    Close,
+    /// The connection came up (last-used and history).
+    Established,
+    /// Something for a toast.
+    Notice(String),
+    /// The tab wants its keyboard handle focused; the root grants it only to the owner.
+    WantsFocus,
+    /// Enter on a dead tab: the root reloads the saved password and calls `restart`.
+    ReconnectRequested,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Popover {
+    Baud,
+    Details,
+    Notices,
+}
+
+/// The first Enter after an end counts only once the banner has been up this long (a key the user was
+/// still typing, or that auto-repeats, must not reconnect).
+pub const RETRY_MIN: Duration = Duration::from_millis(400);
+
+/// How long after an end Enter reconnects, given how many attempts in a row ended without ever
+/// connecting: 0.4 s the first time, then 1 s, 2 s, 5 s, 10 s.
+pub fn retry_delay(failures: u32) -> Duration {
+    match failures {
+        0 => RETRY_MIN,
+        1 => Duration::from_secs(1),
+        2 => Duration::from_secs(2),
+        3 => Duration::from_secs(5),
+        _ => Duration::from_secs(10),
+    }
+}
+
+/// `text` shortened to at most `max` characters with the middle replaced by an ellipsis (the end of a
+/// device path or a host name is the part that tells things apart).
+pub fn middle_ellipsis(text: &str, max: usize) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() <= max || max < 5 {
+        return text.to_string();
+    }
+    let keep = max - 1;
+    let head = keep.div_ceil(2);
+    let tail = keep - head;
+    let mut out: String = chars[..head].iter().collect();
+    out.push('\u{2026}');
+    out.extend(&chars[chars.len() - tail..]);
+    out
+}
+
+/// Notices kept per tab for the history list.
+const HISTORY_CAP: usize = 200;
+
+pub struct StreamView {
+    plan: StreamPlan,
+    settings: TermSettings,
+    theme: Arc<Theme>,
+    term: Option<Entity<TerminalView>>,
+    _sub: Option<Subscription>,
+    _obs: Option<Subscription>,
+    focus: FocusHandle,
+    ended: Option<SessionEnd>,
+    status: StreamStatus,
+    established: bool,
+    notices: Vec<String>,
+    popover: Option<Popover>,
+    /// Every notice this tab has shown (oldest first, capped), reachable from the bar after the
+    /// visible ones were dismissed.
+    history: Vec<String>,
+    /// Enter reconnects from this moment on (set when the session ends).
+    retry_at: Option<Instant>,
+    /// Attempts in a row that ended without ever connecting.
+    failures: u32,
+    /// A reconnect would send the saved login password again.
+    resends_password: bool,
+    /// Which requests may restart a live session (shared rule, see `streams::restart`).
+    restart_guard: super::restart::RestartGuard,
+}
+
+impl EventEmitter<StreamEvent> for StreamView {}
+
+impl Focusable for StreamView {
+    /// The terminal inside owns the keyboard once there is one (like an SSH tab); the tab's own handle
+    /// only before that, so a dead tab still has somewhere for Enter to land.
+    fn focus_handle(&self, cx: &App) -> FocusHandle {
+        match &self.term {
+            Some(t) => t.read(cx).focus_handle(cx),
+            None => self.focus.clone(),
+        }
+    }
+}
+
+impl StreamView {
+    pub fn new(
+        plan: StreamPlan,
+        settings: TermSettings,
+        theme: Arc<Theme>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> StreamView {
+        let mut v = StreamView {
+            notices: plan
+                .notices
+                .iter()
+                .map(|n| crate::ui::display::message_text(n))
+                .collect(),
+            history: Vec::new(),
+            retry_at: None,
+            failures: 0,
+            resends_password: false,
+            restart_guard: Default::default(),
+            plan,
+            settings,
+            theme,
+            term: None,
+            _sub: None,
+            _obs: None,
+            focus: cx.focus_handle(),
+            ended: None,
+            status: StreamStatus::default(),
+            established: false,
+            popover: None,
+        };
+        let first = std::mem::take(&mut v.notices);
+        for n in first {
+            v.note(n, false, cx);
+        }
+        v.start(window, cx);
+        v
+    }
+
+    pub fn bookmark_id(&self) -> Option<&str> {
+        self.plan.bookmark_id.as_deref()
+    }
+
+    pub fn is_ended(&self) -> bool {
+        self.ended.is_some()
+    }
+
+    pub fn terminal_view(&self) -> Option<Entity<TerminalView>> {
+        self.term.clone()
+    }
+
+    pub fn title(&self, cx: &App) -> String {
+        match &self.term {
+            Some(t) => t.read(cx).title.clone(),
+            None => crate::ui::display::title_text(&self.plan.label, self.plan.kind.label()),
+        }
+    }
+
+    pub fn handles(&self, cx: &App) -> Vec<FocusHandle> {
+        let mut v = vec![self.focus.clone()];
+        if let Some(t) = &self.term {
+            v.push(t.read(cx).focus_handle(cx));
+        }
+        v
+    }
+
+    pub fn apply(
+        &mut self,
+        settings: &TermSettings,
+        theme: Arc<Theme>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.settings = settings.clone();
+        self.theme = theme.clone();
+        if let Some(t) = &self.term {
+            let s = settings.clone();
+            t.update(cx, |t, cx| t.apply(&s, theme, window, cx));
+        }
+        cx.notify();
+    }
+
+    /// The logging settings for the next session of this tab (a reconnect). The running log stays.
+    pub fn set_log_spec(&mut self, spec: Option<super::logging::LogSpec>) {
+        self.settings.log = spec;
+    }
+
+    /// Resize to a content area of `size` (the window less the tab bar); the status bar takes its height.
+    pub fn set_viewport(
+        &mut self,
+        size: gpui::Size<gpui::Pixels>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(t) = &self.term {
+            let inner = gpui::size(size.width, (size.height - px(BAR_HEIGHT)).max(px(1.0)));
+            t.update(cx, |t, _| t.set_viewport(inner, window));
+        }
+    }
+
+    fn content_size(window: &Window, cx: &App) -> gpui::Size<gpui::Pixels> {
+        let full = cx
+            .try_global::<crate::app::ContentArea>()
+            .map(|c| c.0)
+            .unwrap_or_else(|| {
+                let vp = window.viewport_size();
+                gpui::size(
+                    vp.width,
+                    (vp.height - px(crate::ui::tabs::TAB_BAR_HEIGHT)).max(px(1.0)),
+                )
+            });
+        gpui::size(full.width, (full.height - px(BAR_HEIGHT)).max(px(1.0)))
+    }
+
+    /// Connect again with `plan` (re-prepared by the root: the saved password is loaded afresh).
+    ///
+    /// A live session is never restarted from here (a late answer to an old request, a second Enter):
+    /// the new plan is dropped, with its password.
+    pub fn restart(&mut self, plan: StreamPlan, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.restart_allowed() {
+            plan.release_password();
+            return;
+        }
+        self.plan.release_password();
+        self.plan = plan;
+        let fresh: Vec<String> = self.plan.notices.clone();
+        for n in fresh {
+            self.note(n, false, cx);
+        }
+        self.start(window, cx);
+    }
+
+    /// Connect again with the same plan (a quick-connect tab has no saved password). Ignored while
+    /// the session is live.
+    pub fn restart_same(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.restart_allowed() {
+            return;
+        }
+        self.start(window, cx);
+    }
+
+    /// The Reconnect action asked for a new session in place of this live one (the user confirmed).
+    /// Only that request, made against this very attempt, may restart a session that is still alive.
+    pub fn mark_reconnect(&mut self) {
+        self.restart_guard.request();
+    }
+
+    /// A tab that ended may be restarted; a live one only by a deliberate request made for it. A late
+    /// answer to an old request (an unlock that took a while) finds the tab live again and is dropped.
+    fn restart_allowed(&self) -> bool {
+        self.restart_guard.allows(self.ended.is_some())
+    }
+
+    /// Enter may reconnect now: the banner has been up long enough and any back-off has passed.
+    pub fn may_retry(&self) -> bool {
+        self.ended.is_some() && self.retry_at.is_none_or(|t| Instant::now() >= t)
+    }
+
+    /// Show a message from NekoTerm in the notice bar (and keep it in the history); `toast` also raises a toast.
+    fn note(&mut self, text: String, toast: bool, cx: &mut Context<Self>) {
+        let Some(n) = crate::ui::display::push_notice(&mut self.notices, &text) else {
+            return;
+        };
+        self.history.push(n.clone());
+        if self.history.len() > HISTORY_CAP {
+            self.history.remove(0);
+        }
+        if toast {
+            cx.emit(StreamEvent::Notice(n));
+        }
+    }
+
+    /// The visible notices were dismissed (they stay in the history).
+    pub fn dismiss_notices(&mut self, cx: &mut Context<Self>) {
+        self.notices.clear();
+        cx.notify();
+    }
+
+    pub fn toggle_details(&mut self, cx: &mut Context<Self>) {
+        if self.plan.kind == StreamKind::Telnet {
+            self.toggle_popover(Popover::Details, cx);
+        }
+    }
+
+    pub fn toggle_baud_menu(&mut self, cx: &mut Context<Self>) {
+        if self.plan.kind == StreamKind::Serial && self.ended.is_none() {
+            self.toggle_popover(Popover::Baud, cx);
+        }
+    }
+
+    pub fn toggle_notice_history(&mut self, cx: &mut Context<Self>) {
+        self.toggle_popover(Popover::Notices, cx);
+    }
+
+    fn toggle_popover(&mut self, p: Popover, cx: &mut Context<Self>) {
+        self.popover = if self.popover == Some(p) {
+            None
+        } else {
+            Some(p)
+        };
+        cx.notify();
+    }
+
+    fn start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Dropping the previous terminal closes its session and flushes its log.
+        self.term = None;
+        self._sub = None;
+        self._obs = None;
+        self.ended = None;
+        self.status = StreamStatus::default();
+        self.established = false;
+        self.popover = None;
+        self.retry_at = None;
+        self.restart_guard.new_attempt();
+        self.resends_password = self.plan.telnet.as_ref().is_some_and(|t| t.login.is_some())
+            && self.plan.password.is_some();
+        let content = Self::content_size(window, cx);
+        let (cols, rows) = estimate_grid_for(
+            window,
+            &self.settings.font,
+            self.settings.font_size,
+            content,
+        );
+        let (pair, flavour) = match self.plan.kind {
+            StreamKind::Telnet => match (
+                &self.plan.telnet,
+                plan::telnet_options(&self.plan, cols, rows),
+            ) {
+                (Some(t), Some(opts)) => (
+                    nekoterm_core::stream::connect_telnet(&t.host, t.port, opts),
+                    Flavour::Telnet,
+                ),
+                _ => (
+                    nekoterm_core::stream::failed(
+                        nekoterm_core::stream::SessionKind::Telnet,
+                        "this bookmark has no telnet settings",
+                    ),
+                    Flavour::Telnet,
+                ),
+            },
+            StreamKind::Serial => match &self.plan.serial {
+                Some(s) => (
+                    nekoterm_core::stream::open_serial(&s.port, plan::serial_options(s)),
+                    Flavour::Serial,
+                ),
+                None => (
+                    nekoterm_core::stream::failed(
+                        nekoterm_core::stream::SessionKind::Serial,
+                        "this bookmark has no serial settings",
+                    ),
+                    Flavour::Serial,
+                ),
+            },
+        };
+        let connected = match adapter::connected(pair.0, pair.1, flavour) {
+            Ok(c) => c,
+            Err(e) => {
+                self.ended = Some(SessionEnd::Failed(e));
+                cx.notify();
+                return;
+            }
+        };
+        let (settings, theme, title) = (
+            self.settings.clone(),
+            self.theme.clone(),
+            self.plan.label.clone(),
+        );
+        let view = cx.new(|cx| {
+            TerminalView::from_connected_with(settings, theme, title, connected, cols, rows, cx)
+        });
+        self._sub = Some(
+            cx.subscribe_in(&view, window, |this, _v, ev, _window, cx| match ev {
+                ViewEvent::TitleChanged => cx.emit(StreamEvent::TitleChanged),
+                ViewEvent::Notice(n) => this.note(n.clone(), false, cx),
+                ViewEvent::Ended(end) => this.on_end(end.clone(), cx),
+            }),
+        );
+        self._obs = Some(cx.observe(&view, |this, term, cx| this.on_term_changed(&term, cx)));
+        self.term = Some(view);
+        cx.emit(StreamEvent::WantsFocus);
+        cx.emit(StreamEvent::TitleChanged);
+        cx.notify();
+    }
+
+    fn on_term_changed(&mut self, term: &Entity<TerminalView>, cx: &mut Context<Self>) {
+        let Some(shared) = term.read(cx).terminal().map(|t| t.shared.clone()) else {
+            return;
+        };
+        use std::sync::atomic::Ordering::SeqCst;
+        if !shared.stream_dirty.swap(false, SeqCst) {
+            return;
+        }
+        let st = shared
+            .stream
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let was_login = self.status.login;
+        self.status = st;
+        if self.status.connected && !self.established {
+            self.established = true;
+            cx.emit(StreamEvent::Established);
+        }
+        if self.status.login != was_login
+            && let Some(
+                l @ (LoginState::Cancelled
+                | LoginState::TimedOut
+                | LoginState::GaveUp
+                | LoginState::Refused),
+            ) = self.status.login
+        {
+            let n = format!("Automatic login: {}.", login_text(l));
+            self.note(n, true, cx);
+        }
+        // The automation is over: the saved password is not needed any more.
+        if self.status.login_finished() {
+            self.plan.release_password();
+        }
+        cx.notify();
+    }
+
+    fn on_end(&mut self, end: SessionEnd, cx: &mut Context<Self>) {
+        if self.ended.is_some() {
+            return;
+        }
+        self.plan.release_password();
+        if end.is_clean() {
+            cx.emit(StreamEvent::Close);
+        }
+        // Back-off: an attempt that never connected makes the next one wait longer.
+        if self.status.connected {
+            self.failures = 0;
+        } else {
+            self.failures = self.failures.saturating_add(1);
+        }
+        let wait = retry_delay(self.failures);
+        self.retry_at = Some(Instant::now() + wait);
+        self.ended = Some(end);
+        cx.emit(StreamEvent::WantsFocus);
+        cx.notify();
+        // Repaint the banner as the wait runs down.
+        cx.spawn(async move |this, cx| {
+            let until = Instant::now() + wait;
+            loop {
+                let left = until.saturating_duration_since(Instant::now());
+                cx.background_executor()
+                    .timer(left.min(Duration::from_secs(1)) + Duration::from_millis(5))
+                    .await;
+                if this.update(cx, |_, cx| cx.notify()).is_err() || Instant::now() >= until {
+                    return;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Enter on a dead tab reconnects. (Keys while connected belong to the terminal.)
+    fn on_key(&mut self, ev: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        let ks = &ev.keystroke;
+        let m = ks.modifiers;
+        if self.ended.is_some()
+            && ks.key == "enter"
+            && !m.control
+            && !m.alt
+            && !m.shift
+            && crate::ui::focus::terminal_accepts_input(cx)
+        {
+            cx.stop_propagation();
+            // A held key, a key the user was still typing when the session died, and a retry that
+            // is backing off are all ignored; the banner says when Enter works.
+            if !ev.is_held && self.may_retry() {
+                cx.emit(StreamEvent::ReconnectRequested);
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ controls
+
+    fn byte(&self, cx: &App) -> Option<Arc<dyn ByteSession>> {
+        self.term
+            .as_ref()?
+            .read(cx)
+            .terminal()?
+            .session
+            .byte_session()
+    }
+
+    fn say(&mut self, text: String, cx: &mut Context<Self>) {
+        self.note(text, true, cx);
+        cx.notify();
+    }
+
+    fn serial_op<R>(
+        &mut self,
+        cx: &mut Context<Self>,
+        f: impl FnOnce(&nekoterm_core::serial::SerialSession) -> std::io::Result<R>,
+    ) -> Option<R> {
+        let b = self.byte(cx)?;
+        let s = b.downcast_ref::<nekoterm_core::serial::SerialSession>()?;
+        match f(s) {
+            Ok(r) => Some(r),
+            Err(e) => {
+                self.say(format!("The serial port refused the change: {e}"), cx);
+                None
+            }
+        }
+    }
+
+    /// DTR, RTS and baud as the live session has them (one source of truth: the bar and the next click
+    /// both read it from there). The engine's automatic replug keeps what was set; a reconnect the user
+    /// asks for builds a new session from the plan (the bookmark), so what was toggled meanwhile is not
+    /// carried over. Before there is a session the plan's values stand in; a level nobody set is shown
+    /// as high, the usual level of a freshly opened port.
+    fn serial_lines(&self, cx: &App) -> (bool, bool, u32) {
+        let live = self.byte(cx).and_then(|b| {
+            b.downcast_ref::<nekoterm_core::serial::SerialSession>()
+                .map(|s| (s.dtr(), s.rts(), s.baud_rate()))
+        });
+        let plan = self.plan.serial.as_ref();
+        let (dtr, rts, baud) = live.unwrap_or_else(|| {
+            (
+                plan.and_then(|p| p.dtr),
+                plan.and_then(|p| p.rts),
+                plan.map_or(0, |p| p.baud),
+            )
+        });
+        (dtr.unwrap_or(true), rts.unwrap_or(true), baud)
+    }
+
+    pub fn toggle_dtr(&mut self, cx: &mut Context<Self>) {
+        let level = !self.serial_lines(cx).0;
+        self.serial_op(cx, |s| s.set_dtr(level));
+        cx.notify();
+    }
+
+    pub fn toggle_rts(&mut self, cx: &mut Context<Self>) {
+        let level = !self.serial_lines(cx).1;
+        self.serial_op(cx, |s| s.set_rts(level));
+        cx.notify();
+    }
+
+    pub fn send_break(&mut self, cx: &mut Context<Self>) {
+        self.serial_op(cx, |s| s.send_break(Duration::from_millis(250)));
+        cx.notify();
+    }
+
+    pub fn set_baud(&mut self, baud: u32, cx: &mut Context<Self>) {
+        self.serial_op(cx, |s| s.set_baud_rate(baud));
+        self.popover = None;
+        cx.notify();
+    }
+
+    /// The next faster (`step` 1) or slower (-1) rate of the menu, from the rate in force.
+    pub fn step_baud(&mut self, step: i32, cx: &mut Context<Self>) {
+        if self.plan.kind != StreamKind::Serial || self.ended.is_some() {
+            return;
+        }
+        let now = self.serial_lines(cx).2;
+        if let Some(b) = next_baud(now, step) {
+            self.set_baud(b, cx);
+        }
+    }
+
+    // ------------------------------------------------------------ drawing
+
+    fn banner(&self) -> Option<AnyElement> {
+        let t = &self.theme;
+        let end = self.ended.as_ref()?;
+        let wait = self
+            .retry_at
+            .map(|r| r.saturating_duration_since(Instant::now()))
+            .filter(|d| !d.is_zero());
+        let action = |verb: &str| match wait {
+            Some(d) => format!(
+                "Enter will {verb} in {} s, Ctrl+Shift+W closes the tab.",
+                d.as_secs() + 1
+            ),
+            None => format!("Press Enter to {verb}, Ctrl+Shift+W to close the tab."),
+        };
+        let (mut msg, color) = if self.status.connected {
+            (
+                format!("Disconnected: {}. {}", end.reason(), action("reconnect")),
+                t.ansi[11],
+            )
+        } else {
+            (
+                format!("Connection failed: {}. {}", end.reason(), action("retry")),
+                t.ansi[9],
+            )
+        };
+        if self.failures >= 2 {
+            msg.push_str(&format!(" ({} attempts in a row failed.)", self.failures));
+        }
+        if self.resends_password {
+            msg.push_str(" Reconnecting sends the saved password again.");
+        }
+        Some(crate::banner::end_banner_sized(
+            t,
+            self.settings.font.family.clone(),
+            self.settings.font_size,
+            crate::ui::display::message_text(&msg),
+            color,
+        ))
+    }
+
+    fn bar_button(
+        &self,
+        id: &'static str,
+        label: String,
+        on: bool,
+        pal: &Palette,
+        cx: &mut Context<Self>,
+        f: impl Fn(&mut Self, &mut Context<Self>) + 'static,
+    ) -> AnyElement {
+        let p = *pal;
+        div()
+            .id(id)
+            .flex_none()
+            .px(px(7.0))
+            .h(px(BAR_HEIGHT - 6.0))
+            .flex()
+            .items_center()
+            .rounded(px(3.0))
+            .border_1()
+            .border_color(hsla(if on { p.accent } else { p.border }))
+            .bg(hsla(if on { p.accent } else { p.raised }))
+            .text_color(hsla(if on { p.accent_text } else { p.text }))
+            .text_size(px(12.0))
+            .cursor_pointer()
+            .hover(move |s| s.bg(hsla(if on { p.accent } else { p.hover })))
+            // A click on the bar must not take the keyboard from the terminal.
+            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(move |this, _e, _w, cx| f(this, cx)))
+            .child(label)
+            .into_any_element()
+    }
+
+    fn bar(&self, pal: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        let serial = self.plan.kind == StreamKind::Serial;
+        let live = self.ended.is_none();
+        let (dtr, rts, baud) = self.serial_lines(cx);
+        let (dot, text) = match &self.ended {
+            Some(_) if self.status.connected => (pal.warn, "Disconnected".to_string()),
+            Some(_) => (pal.danger, "Not connected".to_string()),
+            None if self.status.link_down => (pal.warn, status_text(&self.status, serial)),
+            None if self.status.connected => (pal.ok, status_text(&self.status, serial)),
+            None => (pal.text_dim, status_text(&self.status, serial)),
+        };
+        let mut left = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(8.0))
+            .min_w_0()
+            .overflow_hidden();
+        left = left
+            .child(div().flex_none().text_color(hsla(dot)).child("\u{25cf}"))
+            .child(div().flex_none().text_color(hsla(pal.text)).child(text))
+            .child(crate::ui::tooltip::with_tooltip(
+                div()
+                    .id("bar-target")
+                    .min_w_0()
+                    .truncate()
+                    .text_color(hsla(pal.text_dim))
+                    .child(middle_ellipsis(
+                        &crate::ui::display::title_text(&self.plan.target(), ""),
+                        28,
+                    )),
+                crate::ui::display::title_text(&self.plan.target(), ""),
+                *pal,
+            ));
+        let mut right = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(6.0))
+            .flex_none();
+        let logging = self
+            .term
+            .as_ref()
+            .map(|t| t.read(cx).log_status())
+            .filter(|_| live);
+        if let Some(st) = logging
+            && let Some(badge) = st.badge()
+        {
+            let name = st.file_name().unwrap_or_default();
+            right = right.child(
+                div()
+                    .flex_none()
+                    .text_size(px(12.0))
+                    .text_color(hsla(pal.danger))
+                    .child(format!(
+                        "{badge} {}",
+                        crate::ui::display::title_text(&name, "log")
+                    )),
+            );
+        }
+        if !self.history.is_empty() {
+            right = right.child(self.bar_button(
+                "bar-notices",
+                format!("Notices ({})", self.history.len()),
+                self.popover == Some(Popover::Notices),
+                pal,
+                cx,
+                |t, cx| t.toggle_notice_history(cx),
+            ));
+        }
+        if serial && live {
+            right = right
+                .child(self.bar_button(
+                    "bar-dtr",
+                    format!("DTR {}", if dtr { "on" } else { "off" }),
+                    dtr,
+                    pal,
+                    cx,
+                    |t, cx| t.toggle_dtr(cx),
+                ))
+                .child(self.bar_button(
+                    "bar-rts",
+                    format!("RTS {}", if rts { "on" } else { "off" }),
+                    rts,
+                    pal,
+                    cx,
+                    |t, cx| t.toggle_rts(cx),
+                ))
+                .child(
+                    self.bar_button("bar-break", "BREAK".into(), false, pal, cx, |t, cx| {
+                        t.send_break(cx)
+                    }),
+                )
+                .child(self.bar_button(
+                    "bar-baud",
+                    format!("{baud} baud \u{25be}"),
+                    self.popover == Some(Popover::Baud),
+                    pal,
+                    cx,
+                    |t, cx| t.toggle_baud_menu(cx),
+                ));
+        } else if !serial {
+            right = right.child(self.bar_button(
+                "bar-details",
+                "Details".into(),
+                self.popover == Some(Popover::Details),
+                pal,
+                cx,
+                |t, cx| t.toggle_details(cx),
+            ));
+        }
+        div()
+            .id("stream-bar")
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .flex_none()
+            .w_full()
+            .h(px(BAR_HEIGHT))
+            .px(px(8.0))
+            .bg(hsla(pal.panel))
+            .border_b_1()
+            .border_color(hsla(pal.border))
+            .text_size(px(12.0))
+            .child(left)
+            .child(right)
+            .into_any_element()
+    }
+
+    fn popover(&self, pal: &Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let which = self.popover?;
+        let baud_now = self.serial_lines(cx).2;
+        let mut col = div()
+            .id("stream-popover")
+            .absolute()
+            .top(px(BAR_HEIGHT + 2.0))
+            .right(px(8.0))
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .p(px(8.0))
+            .min_w(px(220.0))
+            .bg(hsla(pal.raised))
+            .border_1()
+            .border_color(hsla(pal.border))
+            .rounded(px(6.0))
+            .shadow_lg()
+            .text_size(px(12.0))
+            .text_color(hsla(pal.text))
+            .occlude();
+        match which {
+            Popover::Baud => {
+                for b in BAUDS {
+                    let cur = b == baud_now;
+                    col = col.child(
+                        div()
+                            .id(("baud", b as usize))
+                            .px(px(8.0))
+                            .py(px(3.0))
+                            .rounded(px(3.0))
+                            .cursor_pointer()
+                            .bg(hsla(if cur { pal.selected } else { pal.raised }))
+                            .hover({
+                                let h = pal.hover;
+                                move |s| s.bg(hsla(h))
+                            })
+                            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation()
+                            })
+                            .on_click(cx.listener(move |this, _e, _w, cx| this.set_baud(b, cx)))
+                            .child(format!("{b}")),
+                    );
+                }
+            }
+            Popover::Notices => {
+                col = col.child(
+                    div()
+                        .text_color(hsla(pal.accent))
+                        .child("Messages from NekoTerm in this tab"),
+                );
+                if self.history.is_empty() {
+                    col = col.child(div().text_color(hsla(pal.text_dim)).child("None."));
+                }
+                for n in self.history.iter().rev().take(20) {
+                    col = col.child(div().max_w(px(460.0)).child(n.clone()));
+                }
+                if self.history.len() > 20 {
+                    col = col.child(div().text_color(hsla(pal.text_dim)).child(format!(
+                        "{} older messages not shown.",
+                        self.history.len() - 20
+                    )));
+                }
+            }
+            Popover::Details => {
+                let row = |k: &str, v: String| {
+                    div()
+                        .flex()
+                        .flex_row()
+                        .gap(px(10.0))
+                        .justify_between()
+                        .child(div().text_color(hsla(pal.text_dim)).child(k.to_string()))
+                        .child(div().child(v))
+                };
+                let yes = |b: bool| if b { "yes" } else { "no" }.to_string();
+                col = col.child(div().text_color(hsla(pal.accent)).child("Telnet session"));
+                match &self.status.negotiated {
+                    Some(n) => {
+                        col = col
+                            .child(row(
+                                "Echo",
+                                if n.remote_echo {
+                                    "by the server"
+                                } else {
+                                    "local: NekoTerm shows what you type"
+                                }
+                                .to_string(),
+                            ))
+                            .child(row("Binary, receiving", yes(n.binary_rx)))
+                            .child(row("Binary, sending", yes(n.binary_tx)))
+                            .child(row("Window size (NAWS)", yes(n.naws)))
+                            .child(row(
+                                "Terminal type",
+                                match (&self.plan.telnet, n.ttype) {
+                                    (Some(t), true) => format!("asked for, sent: {}", t.term),
+                                    _ => "not asked for by the server".to_string(),
+                                },
+                            ))
+                            .child(row("Suppress go-ahead", yes(n.sga)));
+                        if n.negotiation_dropped > 0 || n.negotiation_timeouts > 0 {
+                            col = col.child(row(
+                                "Ignored / timed out",
+                                format!("{} / {}", n.negotiation_dropped, n.negotiation_timeouts),
+                            ));
+                        }
+                    }
+                    None => {
+                        col = col
+                            .child(
+                                div()
+                                    .text_color(hsla(pal.text_dim))
+                                    .child("Nothing negotiated yet."),
+                            )
+                            .child(row("Echo", "local until the server takes over".to_string()))
+                    }
+                }
+                if let Some(l) = self.status.login {
+                    col = col.child(row("Automatic login", login_text(l).to_string()));
+                }
+            }
+        }
+        Some(col.into_any_element())
+    }
+
+    fn notice_bar(&self, pal: &Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.notices.is_empty() {
+            return None;
+        }
+        let mut col = div()
+            .absolute()
+            .top(px(BAR_HEIGHT))
+            .left_0()
+            .max_w(px(520.0))
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .p_2();
+        for (i, n) in self.notices.iter().enumerate().rev().take(4) {
+            col = col.child(
+                div()
+                    .id(("notice", i))
+                    .flex()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .gap_2()
+                    .px_2()
+                    .py_1()
+                    .rounded(px(4.0))
+                    .bg(hsla(pal.raised))
+                    .border_1()
+                    .border_color(hsla(pal.warn))
+                    .text_color(hsla(pal.text))
+                    .text_size(px(12.0))
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_color(hsla(pal.accent))
+                            .child("NekoTerm"),
+                    )
+                    .child(div().flex_1().min_w_0().child(n.clone()))
+                    .child(
+                        div()
+                            .id(("notice-x", i))
+                            .cursor_pointer()
+                            .px_1()
+                            .text_color(hsla(pal.text_dim))
+                            .child("\u{00d7}")
+                            .on_click(cx.listener(move |this, _e, _w, cx| {
+                                if i < this.notices.len() {
+                                    this.notices.remove(i);
+                                }
+                                cx.notify();
+                            })),
+                    ),
+            );
+        }
+        Some(col.into_any_element())
+    }
+}
+
+impl Render for StreamView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let pal = palette::current(cx);
+        let t = self.theme.clone();
+        let bgc = nekoterm_store::Color::new(t.background.r, t.background.g, t.background.b);
+        let mut root = div()
+            .id("stream-view")
+            .relative()
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(hsla(bgc))
+            .track_focus(&self.focus)
+            .capture_key_down(cx.listener(Self::on_key));
+        root = root.child(self.bar(&pal, cx));
+        if let Some(term) = &self.term {
+            root = root.child(div().flex_1().min_h_0().w_full().child(term.clone()));
+        }
+        if let Some(b) = self.banner() {
+            root = root.child(b);
+        }
+        if let Some(n) = self.notice_bar(&pal, cx) {
+            root = root.child(n);
+        }
+        // Last, so a popover opened from the bar is never covered by a notice.
+        if let Some(p) = self.popover(&pal, cx) {
+            root = root.child(p);
+        }
+        root
+    }
+}
+
+impl Drop for StreamView {
+    fn drop(&mut self) {
+        self.plan.release_password();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn enter_waits_longer_after_each_failed_attempt() {
+        let secs = |n| retry_delay(n).as_millis();
+        assert_eq!(secs(0), 400, "a session that ended after it connected");
+        assert_eq!(secs(1), 1000);
+        assert_eq!(secs(2), 2000);
+        assert_eq!(secs(3), 5000);
+        assert_eq!(secs(4), 10_000);
+        assert_eq!(secs(500), 10_000, "and stays there");
+        assert!(retry_delay(0) >= RETRY_MIN);
+    }
+
+    #[test]
+    fn a_long_name_keeps_both_ends() {
+        assert_eq!(middle_ellipsis("/dev/ttyUSB0", 48), "/dev/ttyUSB0");
+        let p = "/dev/serial/by-id/usb-FTDI_FT232R_USB_UART_A50285BI-if00-port0";
+        let m = middle_ellipsis(p, 30);
+        assert_eq!(m.chars().count(), 30, "{m}");
+        assert!(
+            m.starts_with("/dev/serial/b") && m.ends_with("-if00-port0"),
+            "{m}"
+        );
+        assert!(m.contains('\u{2026}'));
+        assert_eq!(middle_ellipsis("abcdef", 6), "abcdef");
+        assert_eq!(middle_ellipsis("abcdefg", 6), "abc\u{2026}fg");
+        // Wide text is counted in characters, not bytes, and never split inside one.
+        assert_eq!(
+            middle_ellipsis(
+                "\u{30c6}\u{30b9}\u{30c8}\u{30c6}\u{30b9}\u{30c8}\u{30c6}",
+                5
+            )
+            .chars()
+            .count(),
+            5
+        );
+    }
+
+    #[test]
+    fn the_baud_menu_steps_from_the_rate_in_force() {
+        assert_eq!(next_baud(115_200, 1), Some(230_400));
+        assert_eq!(next_baud(115_200, -1), Some(57_600));
+        assert_eq!(
+            next_baud(100_000, 1),
+            Some(115_200),
+            "a rate typed into the bookmark"
+        );
+        assert_eq!(next_baud(100_000, -1), Some(57_600));
+        assert_eq!(next_baud(921_600, 1), None);
+        assert_eq!(next_baud(300, -1), None);
+    }
+}

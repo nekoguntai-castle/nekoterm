@@ -93,6 +93,7 @@ jobs:
         env:
           NEKOTERM_SSH_TESTS: skip
           NEKOTERM_TELNET_TESTS: skip
+          NEKOTERM_INBAND_TESTS: skip
         run: cargo test --release --workspace
 
   # Compile-checks and lints the whole workspace for Windows on ARM64 and x64
@@ -310,3 +311,9 @@ jobs:
       - name: Telnet integration tests
         if: hashFiles('crates/nekoterm-core/tests/fixture/telnet-fixture.sh') != ''
         run: scripts/ci/telnet-tests.sh
+
+      # The in-band transfer tests (ZMODEM, XMODEM, YMODEM, trzsz) against the real tools
+      # (lrzsz, the trzsz Python tools) over a PTY and over SSH; fails if any is skipped.
+      - name: In-band transfer tests
+        if: hashFiles('crates/nekoterm-core/tests/fixture/inband-fixture.sh') != ''
+        run: scripts/ci/inband-tests.sh

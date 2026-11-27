@@ -4,6 +4,7 @@
 #![allow(clippy::result_large_err)]
 
 pub mod form;
+mod stream_ui;
 
 use crate::app::{
     self, AppRequest, ConfirmSpec, DialogKind, EditTarget, bg, bg_in, describe_store_error,
@@ -285,6 +286,43 @@ fn keychain_wait_ended(e: &nekoterm_store::Error) -> bool {
     matches!(e, E::KeychainCancelled | E::KeychainStillWaiting)
 }
 
+/// Which typed secrets belong to a bookmark of this kind: SSH has all of them, a telnet bookmark
+/// has only its login password, and only while "automatic login" is ticked (the field is hidden
+/// otherwise, so a secret in it is never saved); nothing else has any.
+fn secrets_belong(kind: &Kind, telnet_login: bool) -> (bool, bool, bool, bool) {
+    match kind {
+        Kind::Ssh => (true, true, true, true),
+        Kind::Telnet => (telnet_login, false, false, false),
+        _ => (false, false, false, false),
+    }
+}
+
+/// SSH and telnet use the same password field, but a password typed for one kind is not the
+/// other's: switching between kinds clears it.
+fn password_survives_switch(from: &Kind, to: &Kind) -> bool {
+    from == to
+}
+
+impl TypedSecrets {
+    /// Drop what does not belong to a bookmark of `kind`: a secret typed for one kind is never saved
+    /// under another.
+    fn retain_for(&mut self, kind: &Kind, telnet_login: bool) {
+        let (pw, pp, proxy, hops) = secrets_belong(kind, telnet_login);
+        if !pw {
+            self.password = None;
+        }
+        if !pp {
+            self.passphrase = None;
+        }
+        if !proxy {
+            self.proxy_password = None;
+        }
+        if !hops {
+            self.hops.clear();
+        }
+    }
+}
+
 fn is_unlock_error(e: &nekoterm_store::Error) -> bool {
     use nekoterm_store::Error as E;
     matches!(e, E::VaultLocked | E::VaultNotInitialised | E::VaultChanged)
@@ -336,6 +374,8 @@ pub struct BookmarkEditor {
     test_ran_gen: u64,
     scroll: ScrollHandle,
     palette: Palette,
+    /// The serial port combo (telnet, serial and logging sections live in `stream_ui.rs`).
+    st_ui: stream_ui::StreamUi,
     _subs: Vec<Subscription>,
 }
 
@@ -412,7 +452,9 @@ impl BookmarkEditor {
                 this.on_changed(cx);
             }),
         );
+        let st_ui = stream_ui::StreamUi::new(p, cx);
         let mut ed = BookmarkEditor {
+            st_ui,
             focus: cx.focus_handle(),
             target,
             base,
@@ -603,6 +645,8 @@ impl BookmarkEditor {
             "keepalive_max" => "empty = default",
             "start_dir" => "empty = the login directory",
             "startup_input" => "one line, typed into the shell after login",
+            "s_port" => "/dev/ttyUSB0 or COM3",
+            "s_baud" => "115200",
             "shell" => "empty = the default shell",
             "args" => "e.g. -l",
             "font_family" => "empty = global setting",
@@ -622,7 +666,7 @@ impl BookmarkEditor {
     fn is_numeric_id(id: &str) -> bool {
         matches!(
             id,
-            "port" | "proxy_port" | "keepalive_interval" | "keepalive_max"
+            "port" | "proxy_port" | "keepalive_interval" | "keepalive_max" | "s_baud"
         ) || id.ends_with(".port")
             || id.ends_with("bind_port")
             || id.ends_with("dest_port")
@@ -828,7 +872,61 @@ impl BookmarkEditor {
                 t.hops.push((h.id.clone(), v));
             }
         }
+        t.retain_for(&self.m.kind, self.m.st.login);
         t
+    }
+
+    /// Choose another kind for a new bookmark. Typed secrets that do not belong to it (an SSH password
+    /// or passphrase, a proxy or jump host password) are cleared, with one line saying so.
+    fn switch_kind(&mut self, k: Kind, window: &mut Window, cx: &mut Context<Self>) {
+        self.sync(cx);
+        let (pw, pp, proxy, hops) = secrets_belong(&k, self.m.st.login);
+        // SSH and telnet share the password field, but a password typed for one is not the other's.
+        let pw = pw && password_survives_switch(&self.m.kind, &k);
+        let mut cleared = false;
+        for (keep, f) in [
+            (pw, &self.password),
+            (pp, &self.passphrase),
+            (proxy, &self.proxy_password),
+        ] {
+            if !keep && !f.read(cx).text().is_empty() {
+                f.update(cx, |f, cx| f.clear(cx));
+                cleared = true;
+            }
+        }
+        if !hops {
+            for f in self.hop_pw.values() {
+                if !f.read(cx).text().is_empty() {
+                    f.update(cx, |f, cx| f.clear(cx));
+                    cleared = true;
+                }
+            }
+        }
+        self.m.set_kind(k);
+        self.rebuild(window, cx);
+        if cleared {
+            cx.emit(AppRequest::Toast(
+                ToastLevel::Info,
+                "Typed passwords and passphrases were cleared: they belong to the other type of bookmark."
+                    .into(),
+            ));
+        }
+    }
+
+    /// "Automatic login" was unticked: its password field is hidden, so what is typed in it is
+    /// cleared (it would otherwise be saved without being shown), with one line saying so.
+    fn login_unticked(&mut self, cx: &mut Context<Self>) {
+        if self.m.kind != Kind::Telnet
+            || self.m.st.login
+            || self.password.read(cx).text().is_empty()
+        {
+            return;
+        }
+        self.password.update(cx, |f, cx| f.clear(cx));
+        cx.emit(AppRequest::Toast(
+            ToastLevel::Info,
+            "The typed password was cleared: it is only used with automatic login.".into(),
+        ));
     }
 
     fn secrets_dirty(&self, cx: &gpui::App) -> bool {
@@ -1445,9 +1543,8 @@ impl BookmarkEditor {
                                 "SSH",
                                 self.m.kind == Kind::Ssh,
                                 &p,
-                                cx.listener(|this, _e, _w, cx| {
-                                    this.m.kind = Kind::Ssh;
-                                    this.on_changed(cx);
+                                cx.listener(|this, _e, w, cx| {
+                                    this.switch_kind(Kind::Ssh, w, cx);
                                 }),
                             ),
                             segment(
@@ -1455,22 +1552,41 @@ impl BookmarkEditor {
                                 "Local shell",
                                 self.m.kind == Kind::Local,
                                 &p,
-                                cx.listener(|this, _e, _w, cx| {
-                                    this.m.kind = Kind::Local;
-                                    this.on_changed(cx);
+                                cx.listener(|this, _e, w, cx| {
+                                    this.switch_kind(Kind::Local, w, cx);
+                                }),
+                            ),
+                            segment(
+                                "kind-telnet",
+                                "Telnet",
+                                self.m.kind == Kind::Telnet,
+                                &p,
+                                cx.listener(|this, _e, w, cx| {
+                                    this.switch_kind(Kind::Telnet, w, cx);
+                                }),
+                            ),
+                            segment(
+                                "kind-serial",
+                                "Serial",
+                                self.m.kind == Kind::Serial,
+                                &p,
+                                cx.listener(|this, _e, w, cx| {
+                                    this.switch_kind(Kind::Serial, w, cx);
                                 }),
                             ),
                         ],
                     )
                     .into_any_element()
                 } else {
+                    let name = match self.m.kind {
+                        Kind::Ssh => "SSH",
+                        Kind::Telnet => "Telnet",
+                        Kind::Serial => "Serial",
+                        _ => "Local shell",
+                    };
                     div()
                         .text_color(hsla(p.text))
-                        .child(if self.m.kind == Kind::Ssh {
-                            "SSH"
-                        } else {
-                            "Local shell"
-                        })
+                        .child(name)
                         .into_any_element()
                 }
             },
@@ -2186,8 +2302,11 @@ impl Render for BookmarkEditor {
             content = content.child(self.general(cx));
             content = content.child(match self.m.kind {
                 Kind::Ssh => self.ssh_section(cx),
+                Kind::Telnet => self.telnet_section(cx),
+                Kind::Serial => self.serial_section(window, cx),
                 _ => self.local_section(cx),
             });
+            content = content.child(self.logging_section(cx));
             content = content.child(self.overrides());
         }
         let blocking = has_blocking(&self.errors);
@@ -2390,6 +2509,52 @@ mod tests {
             "The bookmark was saved. Its password was not saved, because the system keychain is still waiting for its unlock dialog."
         );
         assert!(e.saved.is_some());
+    }
+
+    #[test]
+    fn typed_secrets_that_do_not_belong_to_the_kind_are_not_kept() {
+        let mk = || TypedSecrets {
+            password: Some(Zeroizing::new("pw".into())),
+            passphrase: Some(Zeroizing::new("pp".into())),
+            proxy_password: Some(Zeroizing::new("px".into())),
+            hops: vec![("h".into(), Zeroizing::new("hp".into()))],
+        };
+        let mut t = mk();
+        t.retain_for(&Kind::Ssh, false);
+        assert!(
+            t.password.is_some()
+                && t.passphrase.is_some()
+                && t.proxy_password.is_some()
+                && t.hops.len() == 1
+        );
+        let mut t = mk();
+        t.retain_for(&Kind::Telnet, true);
+        assert!(t.password.is_some(), "a telnet login password is its own");
+        assert!(t.passphrase.is_none() && t.proxy_password.is_none() && t.hops.is_empty());
+        let mut t = mk();
+        t.retain_for(&Kind::Telnet, false);
+        assert!(
+            t.password.is_none(),
+            "no automatic login: the password field is hidden, nothing is saved"
+        );
+        for k in [Kind::Serial, Kind::Local] {
+            let mut t = mk();
+            t.retain_for(&k, true);
+            assert!(
+                t.password.is_none()
+                    && t.passphrase.is_none()
+                    && t.proxy_password.is_none()
+                    && t.hops.is_empty(),
+                "{k:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_typed_password_does_not_cross_from_ssh_to_telnet_or_back() {
+        assert!(!password_survives_switch(&Kind::Ssh, &Kind::Telnet));
+        assert!(!password_survives_switch(&Kind::Telnet, &Kind::Ssh));
+        assert!(password_survives_switch(&Kind::Ssh, &Kind::Ssh));
     }
 
     #[test]

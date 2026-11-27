@@ -58,6 +58,8 @@ use crate::theme::optional;
 /// Where a login happened: `(host, port, user)`, host compared case-insensitively.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Destination {
+    /// `ssh` or `telnet`: the same host, port and user under another protocol is another destination.
+    kind: &'static str,
     host: String,
     port: u16,
     user: String,
@@ -66,17 +68,32 @@ pub struct Destination {
 impl Destination {
     pub fn new(host: &str, port: u16, user: &str) -> Destination {
         let (host, port, user) = crate::secrets::destination(host, port, user);
-        Destination { host, port, user }
+        Destination {
+            kind: "ssh",
+            host,
+            port,
+            user,
+        }
     }
 
     pub fn of_session(s: &Session) -> Destination {
         let (host, port, user) = crate::secrets::session_destination(s);
-        Destination { host, port, user }
+        let kind = if matches!(s, Session::Telnet(_)) {
+            "telnet"
+        } else {
+            "ssh"
+        };
+        Destination {
+            kind,
+            host,
+            port,
+            user,
+        }
     }
 
     /// The canonical string recorded as a binding.
     fn binding(&self) -> String {
-        canonical(&["ssh", &self.host, &self.port.to_string(), &self.user])
+        canonical(&[self.kind, &self.host, &self.port.to_string(), &self.user])
     }
 
     /// `(host, port, user)`: the host in lower case.
@@ -115,6 +132,8 @@ pub fn binding_for_at(
                 Some(d) => d.binding(),
                 None => Destination::of_session(&b.session).binding(),
             },
+            // Telnet never goes through the ssh_config resolver: its destination is what it says.
+            Session::Telnet(_) => Destination::of_session(&b.session).binding(),
             other => {
                 let (h, _, u) = crate::secrets::session_destination(other);
                 canonical(&[&other.kind_str(), &h, "0", &u])
@@ -323,6 +342,20 @@ pub(crate) fn bind_on(
                 crate::crypto::binding_mac(mac_key, &key.owner, &key.slot, &dest, value.expose())?;
             write_row(conn, key, &dest, Some(&mac))
         }
+        None => forget_binding(conn, key),
+    }
+}
+
+/// Record only the destination of `key` for bookmark `b` (no digest): the secret reads as
+/// [`SecretRead::Unrecorded`] until it is entered again. For migrations, which have neither the
+/// value nor the digest key.
+pub(crate) fn bind_destination_only(
+    conn: &Connection,
+    b: &Bookmark,
+    key: &SecretKey,
+) -> Result<()> {
+    match binding_for(b, key) {
+        Some(dest) => write_row(conn, key, &dest, None),
         None => forget_binding(conn, key),
     }
 }

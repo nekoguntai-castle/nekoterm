@@ -930,6 +930,13 @@ fn scrub_bookmark(b: &mut Bookmark, warnings: &mut Vec<String>) {
             }
         }
         Session::Local(l) => scrub_map(&mut l.extra, &label, "session", warnings),
+        Session::Telnet(t) => {
+            scrub_map(&mut t.extra, &label, "session", warnings);
+            if let Some(l) = &mut t.login {
+                scrub_map(&mut l.extra, &label, "session.login", warnings);
+            }
+        }
+        Session::Serial(s) => scrub_map(&mut s.extra, &label, "session", warnings),
         Session::Unknown(v) => scrub(v, &label, "session", warnings),
     }
 }
@@ -1079,6 +1086,15 @@ fn apply(
         }
         let mut nb = b.clone();
         scrub_bookmark(&mut nb, &mut report.warnings);
+        // A document must not be able to start recording what the user types (passwords included):
+        // typed-input logging is switched on only by the user, on this machine.
+        if let Some(l) = nb.log.as_mut().filter(|l| l.log_input == Some(true)) {
+            l.log_input = None;
+            report.warnings.push(format!(
+                "bookmark {:?}: \"log what I type\" was not imported (switch it on in the bookmark if you want it)",
+                b.title
+            ));
+        }
         let now = now_ms();
         if nb.created_at == 0 {
             nb.created_at = now;
@@ -1327,11 +1343,18 @@ fn unbind_changed_destination(
     plan: &mut Plan,
     report: &mut ImportReport,
 ) -> Result<()> {
-    let (od, nd) = (
+    let (mut od, mut nd) = (
         describe_session_destination(&old.session),
         describe_session_destination(&new.session),
     );
     let moved = |a: &str, b: &str| a.to_lowercase() != b.to_lowercase();
+    // The same `user@host:port` over another protocol is another destination (the saved secrets are
+    // bound to the protocol too): say so, naming both.
+    let (ok, nk) = (old.session.kind_str(), new.session.kind_str());
+    if ok != nk {
+        od = format!("{ok} {od}");
+        nd = format!("{nk} {nd}");
+    }
     if moved(&od, &nd) {
         report.host_changes.push(HostChange {
             id: new.id.clone(),
