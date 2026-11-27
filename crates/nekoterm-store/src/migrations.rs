@@ -267,3 +267,25 @@ pub fn migrate_to(conn: &mut Connection, target: u32) -> Result<()> {
 pub fn migrate(conn: &mut Connection) -> Result<()> {
     migrate_to(conn, latest_version())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Two branches that both add "version 6" must not merge with one of them silently skipped:
+    /// the numbers are exactly 1, 2, 3, ... in order.
+    #[test]
+    fn migration_versions_are_consecutive_from_one() {
+        for (i, m) in MIGRATIONS.iter().enumerate() {
+            assert_eq!(
+                m.version as usize,
+                i + 1,
+                "migration {:?} is at position {} and must be version {}",
+                m.name,
+                i,
+                i + 1
+            );
+        }
+        assert_eq!(latest_version() as usize, MIGRATIONS.len());
+    }
+}

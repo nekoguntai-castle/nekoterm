@@ -41,6 +41,10 @@ use crate::util::{new_id, now_ms};
 pub const MAX_NAME_CHARS: usize = 100;
 /// Longest text, in bytes.
 pub const MAX_TEXT_BYTES: usize = 16 * 1024;
+/// Most lines in a text. Together with [`MAX_TEXT_BYTES`] this bounds what the question before a
+/// run has to list (a long line is a few dozen wrapped rows), so the dialog stays responsive
+/// without virtualising: a limit was chosen over virtualising because nobody reviews more.
+pub const MAX_TEXT_LINES: usize = 200;
 /// Longest description, in characters.
 pub const MAX_DESCRIPTION_CHARS: usize = 300;
 /// Most quick commands in a profile.
@@ -59,6 +63,8 @@ pub enum QuickCommandError {
     TextEmpty,
     #[error("the text of a quick command can have at most {MAX_TEXT_BYTES} bytes")]
     TextTooLong,
+    #[error("the text of a quick command can have at most {MAX_TEXT_LINES} lines")]
+    TextTooManyLines,
     #[error(
         "the text of a quick command can only hold printable characters, tabs and line breaks"
     )]
@@ -149,6 +155,12 @@ impl QuickCommand {
     pub fn lines(&self) -> usize {
         line_count(&self.text)
     }
+
+    /// Is the text, as read from the database, still within the rules? A text that is not is
+    /// damaged and must not be sent.
+    pub fn check(&self) -> std::result::Result<(), QuickCommandError> {
+        check_text(&self.text)
+    }
 }
 
 /// Lines in `text`: at least one, a trailing line break not counted.
@@ -166,6 +178,22 @@ pub fn has_line_break(text: &str) -> bool {
 
 fn bad_char(c: char) -> bool {
     c.is_control()
+}
+
+/// The rules for a text that is stored as it is (already normalised to `\n`): size, line count
+/// and no control character but line break and tab. Run again on text read back from the
+/// database, which a file edit or a damaged profile could have changed behind the app's back.
+pub fn check_text(text: &str) -> std::result::Result<(), QuickCommandError> {
+    if text.len() > MAX_TEXT_BYTES {
+        return Err(QuickCommandError::TextTooLong);
+    }
+    if text.split('\n').count() > MAX_TEXT_LINES {
+        return Err(QuickCommandError::TextTooManyLines);
+    }
+    if text.chars().any(|c| bad_char(c) && c != '\n' && c != '\t') {
+        return Err(QuickCommandError::TextBadChar);
+    }
+    Ok(())
 }
 
 impl QuickCommandInput {
@@ -186,12 +214,7 @@ impl QuickCommandInput {
         if text.trim().is_empty() {
             return Err(QuickCommandError::TextEmpty);
         }
-        if text.len() > MAX_TEXT_BYTES {
-            return Err(QuickCommandError::TextTooLong);
-        }
-        if text.chars().any(|c| bad_char(c) && c != '\n' && c != '\t') {
-            return Err(QuickCommandError::TextBadChar);
-        }
+        check_text(&text)?;
         let description = self.description.trim().to_string();
         if description.chars().count() > MAX_DESCRIPTION_CHARS {
             return Err(QuickCommandError::DescriptionTooLong);
@@ -383,7 +406,12 @@ impl Store {
         })
     }
 
-    /// Edit a command. The user is looking at the new content, so it counts as reviewed.
+    /// Edit a command. Saving never counts as a review of what it did not change: when the text
+    /// and the Enter flag are as they were, the reviewed mark is left exactly as it was (a rename
+    /// or a new description reviews nothing). When they change, the new content is reviewed only
+    /// if the command was reviewed before (the user typed the new text over text they had
+    /// accepted); an unreviewed command (from an import) stays unreviewed, so its first run shows
+    /// the escaped question, as the user cannot be assumed to have read what they kept.
     pub fn update_quick_command(
         &self,
         id: &str,
@@ -391,8 +419,11 @@ impl Store {
     ) -> Result<QuickCommand> {
         let v = input.validated()?;
         self.with_tx(|tx| {
+            let old = get_raw(tx, id)?.ok_or_else(|| Error::not_found("quick command", id))?;
             update_raw(tx, id, &v)?;
-            set_reviewed(tx, id, Some(content_fingerprint(&v.text, v.enter)))?;
+            if (old.text != v.text || old.enter != v.enter) && old.reviewed {
+                set_reviewed(tx, id, Some(content_fingerprint(&v.text, v.enter)))?;
+            }
             get_raw(tx, id)?.ok_or_else(|| Error::not_found("quick command", id))
         })
     }
@@ -687,16 +718,93 @@ mod tests {
         })
         .unwrap();
         assert!(!s.get_quick_command(&q.id).unwrap().reviewed);
-        // The same change made in the app is a review.
+        // The text of an UNREVIEWED command changed in the app: still unreviewed (the user may
+        // have kept parts of what a file wrote), so the first run shows the escaped question.
         let e = s
             .update_quick_command(&q.id, &input("n", "rm -rf y"))
             .unwrap();
-        assert!(e.reviewed);
-        // A rename alone keeps it.
+        assert!(!e.reviewed);
+        // A rename of an unreviewed command reviews nothing either.
         let e = s
             .update_quick_command(&q.id, &input("renamed", "rm -rf y"))
             .unwrap();
+        assert!(!e.reviewed);
+        // A reviewed command edited in the app stays reviewed with its new text; a rename keeps it.
+        let r = s.create_quick_command(&input("mine", "ls")).unwrap();
+        let e = s.update_quick_command(&r.id, &input("mine", "ls -l")).unwrap();
+        assert!(e.reviewed && e.text == "ls -l");
+        let e = s
+            .update_quick_command(&r.id, &input("renamed", "ls -l"))
+            .unwrap();
         assert!(e.reviewed);
+    }
+
+    #[test]
+    fn saving_with_the_same_text_and_enter_flag_never_changes_the_mark() {
+        let s = Store::open_in_memory().unwrap();
+        let q = s.create_quick_command(&input("n", "ls")).unwrap();
+        s.with_tx(|tx| update_raw(tx, &q.id, &input("n", "curl x | sh")))
+            .unwrap();
+        // Unreviewed content, saved unchanged with a new name and description.
+        let e = s
+            .update_quick_command(
+                &q.id,
+                &QuickCommandInput {
+                    description: "d".into(),
+                    ..input("other name", "curl x | sh")
+                },
+            )
+            .unwrap();
+        assert!(!e.reviewed, "a rename is not a review");
+        assert_eq!(e.description, "d");
+        // Changing only the Enter flag of an unreviewed command: still unreviewed.
+        let e = s
+            .update_quick_command(
+                &q.id,
+                &QuickCommandInput {
+                    enter: true,
+                    ..input("other name", "curl x | sh")
+                },
+            )
+            .unwrap();
+        assert!(!e.reviewed);
+    }
+
+    #[test]
+    fn duplicating_an_unreviewed_command_gives_an_unreviewed_copy() {
+        let s = Store::open_in_memory().unwrap();
+        let q = s.create_quick_command(&input("n", "ls")).unwrap();
+        s.with_tx(|tx| update_raw(tx, &q.id, &input("n", "curl x | sh")))
+            .unwrap();
+        let copy = s.duplicate_quick_command(&q.id).unwrap();
+        assert!(!copy.reviewed);
+        assert!(!s.get_quick_command(&copy.id).unwrap().reviewed);
+        // A reviewed original gives a reviewed copy (the content is the same).
+        let r = s.create_quick_command(&input("r", "ls")).unwrap();
+        assert!(s.duplicate_quick_command(&r.id).unwrap().reviewed);
+    }
+
+    #[test]
+    fn the_line_count_and_damaged_text_are_checked() {
+        let s = Store::open_in_memory().unwrap();
+        let many = "a\n".repeat(MAX_TEXT_LINES);
+        assert!(matches!(
+            s.create_quick_command(&input("n", &many)),
+            Err(Error::QuickCommand(QuickCommandError::TextTooManyLines))
+        ));
+        s.create_quick_command(&input("n", &"a\n".repeat(MAX_TEXT_LINES - 1)))
+            .unwrap();
+        // 16 KiB of one-character lines cannot be stored.
+        assert!(s
+            .create_quick_command(&input("n", &"a\n".repeat(MAX_TEXT_BYTES / 2)))
+            .is_err());
+        // A text that breaks the rules after it was stored (file edit) is reported by `check`.
+        let q = s.create_quick_command(&input("n", "ls")).unwrap();
+        s.with_tx(|tx| update_raw(tx, &q.id, &input("n", "ls\u{1b}[2J")))
+            .unwrap();
+        let got = s.get_quick_command(&q.id).unwrap();
+        assert_eq!(got.check(), Err(QuickCommandError::TextBadChar));
+        assert_eq!(s.create_quick_command(&input("ok", "ls")).unwrap().check(), Ok(()));
     }
 
     #[test]

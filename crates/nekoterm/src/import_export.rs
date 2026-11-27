@@ -181,7 +181,8 @@ pub fn confirmation_lines(r: &ImportReport) -> Vec<String> {
 
 /// One-line totals for the toast after a real import.
 pub fn toast_text(r: &ImportReport) -> String {
-    let quick = r.quick_commands.created + r.quick_commands.updated + r.quick_commands.duplicated;
+    // Only the ones that really ask before their first run.
+    let quick = r.quick_unreviewed;
     format!(
         "Imported {} bookmark(s), {} group(s), {} theme(s){}{}",
         r.bookmarks.created + r.bookmarks.updated + r.bookmarks.duplicated,
@@ -1827,6 +1828,7 @@ mod tests {
             created: 2,
             ..Counts::default()
         };
+        r.quick_unreviewed = 2;
         assert!(
             summarize(&r)
                 .contains(&"Quick commands: 2 new, 0 updated, 0 copied, 0 skipped".to_string())

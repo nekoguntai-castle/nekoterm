@@ -184,3 +184,68 @@ fn a_dry_run_changes_nothing_and_a_new_command_never_takes_a_deleted_id() {
     let n = s.create_quick_command(&input("n", "ls")).unwrap();
     assert_ne!(n.id, q.id);
 }
+
+#[test]
+fn imported_ids_follow_the_action_id_rules() {
+    let s = Store::open_in_memory().unwrap();
+    let long = "i".repeat(129);
+    let json = serde_json::json!({
+        "format": "nekoterm-export", "version": 2, "exported_at": 1, "app": "x",
+        "quick_commands": [
+            {"id": "fine-1", "name": "a", "text": "ls"},
+            {"id": "line\nbreak", "name": "b", "text": "ls"},
+            {"id": "bidi\u{202e}id", "name": "c", "text": "ls"},
+            {"id": "ctl\u{7}id", "name": "d", "text": "ls"},
+            {"id": "zw\u{200b}id", "name": "e", "text": "ls"},
+            {"id": "tag\u{e0041}id", "name": "f", "text": "ls"},
+            {"id": long, "name": "g", "text": "ls"},
+            {"id": "i".repeat(128), "name": "h", "text": "ls"},
+        ]
+    })
+    .to_string();
+    let r = import(&s, &json, MergeStrategy::Skip);
+    assert_eq!(r.quick_commands.created, 2);
+    assert_eq!(r.quick_commands.skipped, 6);
+}
+
+#[test]
+fn the_unreviewed_count_is_what_is_really_unreviewed() {
+    let s = Store::open_in_memory().unwrap();
+    let same = s.create_quick_command(&input("same", "ls")).unwrap();
+    let edit = s.create_quick_command(&input("edit", "pwd")).unwrap();
+    let mut doc = s.export(&ExportOptions::default()).unwrap();
+    for q in &mut doc.quick_commands {
+        if q.id == edit.id {
+            q.text = "rm x".into();
+        }
+    }
+    doc.quick_commands.push(nekoterm_store::QuickCommand {
+        id: "new1".into(),
+        name: "new".into(),
+        text: "id".into(),
+        enter: false,
+        description: String::new(),
+        sort_order: 0,
+        reviewed: false,
+    });
+    let json = serde_json::to_string(&doc).unwrap();
+    let r = import(&s, &json, MergeStrategy::Overwrite);
+    // Written: 3. Unreviewed afterwards: the edited one and the new one, not the unchanged one.
+    assert_eq!(
+        r.quick_commands.created + r.quick_commands.updated,
+        3,
+        "{r:?}"
+    );
+    assert_eq!(r.quick_unreviewed, 2);
+    assert!(r.warnings.iter().any(|w| w.starts_with("2 quick command")));
+    assert!(s.get_quick_command(&same.id).unwrap().reviewed);
+    // A file that only repeats a reviewed command asks for no review.
+    let only_same = serde_json::json!({
+        "format": "nekoterm-export", "version": 2, "exported_at": 1, "app": "x",
+        "quick_commands": [{"id": same.id, "name": "same", "text": "ls"}]
+    })
+    .to_string();
+    let r = import(&s, &only_same, MergeStrategy::Overwrite);
+    assert_eq!(r.quick_unreviewed, 0);
+    assert!(!r.warnings.iter().any(|w| w.contains("quick command(s)")));
+}

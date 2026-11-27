@@ -611,18 +611,7 @@ fn kind_by_id(id: &str) -> Option<&'static KindInfo> {
     KINDS.iter().find(|k| k.id == id)
 }
 
-/// Characters that must not be in a bookmark id: controls, and everything that hides itself or
-/// reorders text (bidi controls, zero-width characters, soft hyphen, the Arabic and other
-/// Unicode "format" characters, tag characters).
-fn is_unsafe_id_char(c: char) -> bool {
-    c.is_control()
-        || crate::ui::display::is_hidden_format_char(c)
-        || matches!(c,
-            '\u{0600}'..='\u{0605}' | '\u{06DD}' | '\u{070F}' | '\u{0890}'..='\u{0891}'
-            | '\u{08E2}' | '\u{180E}' | '\u{200B}'..='\u{200F}' | '\u{2028}'..='\u{202E}'
-            | '\u{2060}'..='\u{206F}' | '\u{110BD}' | '\u{110CD}' | '\u{1BCA0}'..='\u{1BCA3}'
-            | '\u{1D173}'..='\u{1D17A}' | '\u{E0000}'..='\u{E007F}')
-}
+use nekoterm_store::util::is_unsafe_id_char;
 
 fn check_value(spec: &ArgSpec, v: &str) -> Result<(), String> {
     match spec.ty {
