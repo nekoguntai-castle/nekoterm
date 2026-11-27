@@ -163,6 +163,10 @@ fn main() -> std::process::ExitCode {
 
     // Open the store while gpui starts and the window is created (see `root::prefetch_store`).
     root::prefetch_store();
+    // And the first local shell, unless a command-line request opens the first tab instead.
+    if initial.is_empty() {
+        root::prefetch_shell();
+    }
     let failed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let failed_in = failed.clone();
     Application::new().run(move |cx| {
@@ -211,6 +215,7 @@ fn main() -> std::process::ExitCode {
             }
         }
     });
+    root::discard_prefetched_shell();
     if failed.load(std::sync::atomic::Ordering::SeqCst) {
         std::process::ExitCode::FAILURE
     } else {
