@@ -557,7 +557,8 @@ struct LogTold {
 
 /// Decide which notices the log's current state calls for, and mark them told. A stop is always
 /// told once, even after a rotation failure. A rotation failure (logging goes on in the current
-/// file) is told once per episode; it ends when the error clears. Only a log that is still running
+/// file) is told once per episode; it ends when a poll sees the error cleared (a clear and a new
+/// failure between two polls read as one episode, which only saves a repeated notice). Only a log that is still running
 /// and lost output because the writer fell behind says "cannot keep up".
 fn log_notices(
     told: &mut LogTold,
