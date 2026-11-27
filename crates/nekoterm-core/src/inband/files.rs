@@ -227,7 +227,9 @@ pub struct DirSink {
 struct Cur {
     file: File,
     tmp: PathBuf,
-    id: FileId,
+    /// `None` when the filesystem gives no usable identity: the temporary file is then never
+    /// removed by name, because it is not provably still ours.
+    id: Option<FileId>,
     final_dir: PathBuf,
     /// The name the file was announced under (after the hidden-name rule).
     wanted: String,
@@ -457,8 +459,11 @@ pub fn list_leftover_temp_files(dir: impl AsRef<Path>) -> io::Result<Vec<PathBuf
 /// Remove `path` only if it is still the file with identity `id` (a temporary file we created):
 /// something else that took the name since is left alone. Best effort (there is a short window
 /// between the check and the removal; the name is random, so nothing else is likely to use it).
-fn remove_if_ours(path: &Path, id: FileId) {
-    if fsys::id_of_path(path).is_ok_and(|now| now == id) {
+/// With no known identity (`None`: the filesystem reports none) nothing is removed, since the
+/// file is not provably ours.
+fn remove_if_ours(path: &Path, id: Option<FileId>) {
+    let Some(id) = id else { return };
+    if fsys::id_of_path(path).is_ok_and(|now| now == Some(id)) {
         let _ = fs::remove_file(path);
     }
 }

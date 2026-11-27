@@ -11,15 +11,15 @@ pub(in crate::inband) fn rename_noreplace(_from: &Path, _to: &Path) -> io::Resul
 
 /// Not available: every file counts as ours.
 #[cfg(not(any(unix, windows)))]
-pub(in crate::inband) fn id_of_file(_f: &std::fs::File) -> io::Result<super::FileId> {
-    Ok(super::FileId(0, 0))
+pub(in crate::inband) fn id_of_file(_f: &std::fs::File) -> io::Result<Option<super::FileId>> {
+    Ok(Some(super::FileId(0, 0)))
 }
 
 /// Not available: every regular file counts as ours.
 #[cfg(not(any(unix, windows)))]
-pub(in crate::inband) fn id_of_path(path: &Path) -> io::Result<super::FileId> {
+pub(in crate::inband) fn id_of_path(path: &Path) -> io::Result<Option<super::FileId>> {
     if std::fs::symlink_metadata(path)?.file_type().is_file() {
-        Ok(super::FileId(0, 0))
+        Ok(Some(super::FileId(0, 0)))
     } else {
         Err(io::Error::other("not a regular file"))
     }
