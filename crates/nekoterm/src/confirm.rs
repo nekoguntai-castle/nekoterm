@@ -6,16 +6,32 @@
 use crate::app::{AppRequest, ConfirmSpec, PromptSpec};
 use crate::ui::modal::{ModalKey, dialog_key, modal_frame};
 use crate::ui::palette::{self, hsla};
+use crate::ui::scroll::scroll_container;
 use crate::ui::text_field::{FieldEvent, TextField};
 use crate::ui::widgets::{ButtonKind, button};
 use gpui::{
     AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable, InteractiveElement,
-    IntoElement, KeyDownEvent, ParentElement, Render, Styled, Subscription, Window, div, px,
+    IntoElement, KeyDownEvent, ParentElement, Render, ScrollHandle, Styled, Subscription, Window,
+    div, px,
 };
+
+/// Keys typed this soon after a dangerous dialog appeared are ignored: the dialog can open
+/// asynchronously after a key press while the user is still typing.
+pub const DANGER_GRACE: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// Does a dangerous dialog that appeared at `opened` still ignore keys at `now`?
+pub fn in_grace(opened: std::time::Instant, now: std::time::Instant) -> bool {
+    now.saturating_duration_since(opened) < DANGER_GRACE
+}
 
 pub struct ConfirmDialog {
     spec: ConfirmSpec,
     focus: FocusHandle,
+    /// The Cancel button: where a dangerous dialog starts.
+    cancel_focus: FocusHandle,
+    confirm_focus: FocusHandle,
+    scroll: ScrollHandle,
+    opened: std::time::Instant,
 }
 
 impl EventEmitter<AppRequest> for ConfirmDialog {}
@@ -27,13 +43,27 @@ impl Focusable for ConfirmDialog {
 }
 
 impl ConfirmDialog {
-    pub fn new(mut spec: ConfirmSpec, cx: &mut Context<Self>) -> ConfirmDialog {
+    pub fn new(
+        mut spec: ConfirmSpec,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> ConfirmDialog {
         // The texts embed bookmark titles, which can come from an imported file or a server.
         spec.title = crate::ui::display::display_text(&spec.title, 120);
         spec.message = crate::ui::display::display_text(&spec.message, 500);
+        let cancel_focus = cx.focus_handle().tab_stop(true);
+        let confirm_focus = cx.focus_handle().tab_stop(true);
+        if spec.danger {
+            // Default focus is Cancel: a stray Enter or Space cannot confirm.
+            window.focus(&cancel_focus);
+        }
         ConfirmDialog {
             spec,
             focus: cx.focus_handle(),
+            cancel_focus,
+            confirm_focus,
+            scroll: ScrollHandle::new(),
+            opened: std::time::Instant::now(),
         }
     }
 
@@ -49,11 +79,27 @@ impl ConfirmDialog {
                 cx.emit(AppRequest::CloseDialog);
                 cx.stop_propagation();
             }
-            _ if ev.keystroke.key == "enter" && self.focus.is_focused(window) => {
+            // A dangerous dialog is confirmed by its button (Tab to it, then Enter or Space), never
+            // by Enter alone.
+            _ if !self.spec.danger
+                && ev.keystroke.key == "enter"
+                && self.focus.is_focused(window) =>
+            {
                 self.confirm(window, cx);
                 cx.stop_propagation();
             }
             _ => {}
+        }
+    }
+
+    /// Runs before the buttons see a key (capture phase): a dangerous dialog ignores keys typed
+    /// right after it appeared. Esc still cancels.
+    fn on_key_capture(&mut self, ev: &KeyDownEvent, _w: &mut Window, cx: &mut Context<Self>) {
+        if self.spec.danger
+            && ev.keystroke.key != "escape"
+            && in_grace(self.opened, std::time::Instant::now())
+        {
+            cx.stop_propagation();
         }
     }
 }
@@ -61,43 +107,88 @@ impl ConfirmDialog {
 impl Render for ConfirmDialog {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette::current(cx);
-        let body = div()
+        let mut body = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .gap(px(8.0))
             .text_color(hsla(p.text))
-            .child(self.spec.message.clone())
-            .into_any_element();
+            .child(div().child(self.spec.message.clone()));
+        if !self.spec.details.is_empty() {
+            let mut list = scroll_container("confirm-details", &self.scroll, &p)
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .p(px(8.0))
+                .border_1()
+                .border_color(hsla(p.border))
+                .rounded(px(4.0))
+                .bg(hsla(p.input_bg));
+            for l in &self.spec.details {
+                let color = if l.danger { p.danger } else { p.text };
+                list = list.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(hsla(p.text_dim))
+                                .child(crate::ui::display::display_text(&l.label, 120)),
+                        )
+                        .child(div().text_color(hsla(color)).child(l.text.clone())),
+                );
+            }
+            body = body.child(list);
+        }
         let footer = div()
             .flex()
             .gap(px(8.0))
-            .child(button(
-                "cancel",
-                "Cancel",
-                ButtonKind::Secondary,
-                true,
-                &p,
-                cx.listener(|_t, _e, _w, cx| cx.emit(AppRequest::CloseDialog)),
-            ))
-            .child(button(
-                "confirm",
-                self.spec.confirm_label.clone(),
-                if self.spec.danger {
-                    ButtonKind::Danger
-                } else {
-                    ButtonKind::Primary
-                },
-                true,
-                &p,
-                cx.listener(|this, _e, window, cx| this.confirm(window, cx)),
-            ))
+            .child(
+                button(
+                    "cancel",
+                    "Cancel",
+                    ButtonKind::Secondary,
+                    true,
+                    &p,
+                    cx.listener(|_t, _e, _w, cx| cx.emit(AppRequest::CloseDialog)),
+                )
+                .track_focus(&self.cancel_focus),
+            )
+            .child(
+                button(
+                    "confirm",
+                    self.spec.confirm_label.clone(),
+                    if self.spec.danger {
+                        ButtonKind::Danger
+                    } else {
+                        ButtonKind::Primary
+                    },
+                    true,
+                    &p,
+                    cx.listener(|this, _e, window, cx| this.confirm(window, cx)),
+                )
+                .track_focus(&self.confirm_focus),
+            )
             .into_any_element();
+        let width = if self.spec.details.is_empty() {
+            420.0
+        } else {
+            640.0
+        };
         div()
             .id("confirm-dialog")
             .track_focus(&self.focus)
+            .capture_key_down(cx.listener(Self::on_key_capture))
             .on_key_down(cx.listener(Self::on_key))
             .child(modal_frame(
                 &p,
                 self.spec.title.clone(),
-                420.0,
-                body,
+                width,
+                body.into_any_element(),
                 Some(footer),
             ))
     }
@@ -215,5 +306,21 @@ impl Render for PromptDialog {
                 body.into_any_element(),
                 Some(footer),
             ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn keys_in_the_first_half_second_are_ignored() {
+        let t = Instant::now();
+        assert!(in_grace(t, t));
+        assert!(in_grace(t, t + Duration::from_millis(499)));
+        assert!(!in_grace(t, t + Duration::from_millis(500)));
+        // A clock that went backwards does not unlock the dialog early forever.
+        assert!(in_grace(t + Duration::from_secs(1), t));
     }
 }
