@@ -106,10 +106,10 @@ fn strip_msystem_prefix(s: &str) -> &str {
         "MSYS",
     ];
     for env in ENVS {
-        if let Some(rest) = s.strip_prefix(env).and_then(|r| r.strip_prefix(':')) {
-            if rest.starts_with('/') || rest.starts_with('~') {
-                return rest;
-            }
+        if let Some(rest) = s.strip_prefix(env).and_then(|r| r.strip_prefix(':'))
+            && (rest.starts_with('/') || rest.starts_with('~'))
+        {
+            return rest;
         }
     }
     s
