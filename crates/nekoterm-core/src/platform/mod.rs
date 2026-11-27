@@ -373,17 +373,34 @@ pub fn cmd_exe_raw_args(line: &str) -> Result<String, String> {
 #[cfg(feature = "ssh")]
 pub(crate) use os::{ChildGuard, ChildWaiter};
 
+/// The process of a ProxyCommand (a `std` child on Unix, a tokio child on Windows).
+#[cfg(feature = "ssh")]
+pub(crate) use os::ProxyChild;
+
+/// A spawned ProxyCommand: its process and its pipes, ready for tokio.
+#[cfg(feature = "ssh")]
+pub(crate) struct Proxy {
+    pub child: ProxyChild,
+    pub stdin: tokio::process::ChildStdin,
+    pub stdout: tokio::process::ChildStdout,
+    pub stderr: Option<tokio::process::ChildStderr>,
+}
+
+/// Start a ProxyCommand (`shell_command` with its stdio set to pipes).
+#[cfg(feature = "ssh")]
+pub(crate) fn spawn_proxy(command: tokio::process::Command) -> std::io::Result<Proxy> {
+    os::spawn_proxy(command)
+}
+
 /// Put a freshly spawned ProxyCommand child under the platform's tree-kill guard.
 #[cfg(feature = "ssh")]
-pub(crate) fn guard_child(
-    child: &tokio::process::Child,
-) -> Result<(ChildGuard, ChildWaiter), String> {
+pub(crate) fn guard_child(child: &ProxyChild) -> Result<(ChildGuard, ChildWaiter), String> {
     os::guard_child(child)
 }
 
-/// Done with the tokio `Child` after its exit was observed through the `ChildWaiter`.
+/// Done with the child after its exit was observed through the `ChildWaiter`.
 #[cfg(feature = "ssh")]
-pub(crate) fn release_child(child: tokio::process::Child) {
+pub(crate) fn release_child(child: ProxyChild) {
     os::release_child(child)
 }
 

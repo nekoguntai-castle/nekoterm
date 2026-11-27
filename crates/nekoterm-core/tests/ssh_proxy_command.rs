@@ -186,3 +186,46 @@ fn a_runtime_that_shuts_down_leaves_neither_the_proxy_nor_a_zombie() {
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
 }
+
+/// Open file descriptors of this process.
+fn open_fds() -> usize {
+    std::fs::read_dir("/proc/self/fd").map_or(0, |d| d.count())
+}
+
+/// Review 5: every proxied connection leaked one pidfd and one reactor registration (the tokio child was
+/// `mem::forget`-ed). 200 connections, counting descriptors before and after.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn proxied_connections_leak_no_descriptors() {
+    // (A first round makes the runtime's own descriptors exist.)
+    for _ in 0..5 {
+        let _ = connect(&opts("exit 7"), &Arc::new(Script::new())).await;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let before = open_fds();
+    // Half end at once; half are a proxy that waits and is ended when the connection attempt gives up
+    // (these run together, so the test takes a few seconds).
+    let mut waiting = tokio::task::JoinSet::new();
+    for i in 0..200 {
+        if i % 2 == 0 {
+            let _ = connect(&opts("exit 7"), &Arc::new(Script::new())).await;
+        } else {
+            let mut o = opts("exec sleep 30");
+            o.connect_timeout_secs = 1;
+            waiting.spawn(async move { connect(&o, &Arc::new(Script::new())).await.err() });
+        }
+    }
+    while waiting.join_next().await.is_some() {}
+    // The owner threads and the detached tasks finish a moment after the last connection ended.
+    let mut after = open_fds();
+    for _ in 0..50 {
+        if after <= before + 4 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        after = open_fds();
+    }
+    assert!(
+        after <= before + 4,
+        "descriptors: {before} before, {after} after 200 proxied connections"
+    );
+}

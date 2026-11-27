@@ -614,7 +614,10 @@ async fn item6_an_apply_to_all_answer_does_not_survive_a_pause() {
             _ => {}
         }
     }
-    assert_eq!(asked, 2, "a sticky answer must be asked again after a pause");
+    assert_eq!(
+        asked, 2,
+        "a sticky answer must be asked again after a pause"
+    );
     for i in 0..8 {
         assert_eq!(
             std::fs::read(dst.join(format!("f{i}"))).unwrap(),

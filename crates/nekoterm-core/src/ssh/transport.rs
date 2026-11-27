@@ -401,25 +401,21 @@ fn spawn_command(
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
-    let mut child = {
+    let crate::platform::Proxy {
+        mut child,
+        stdin,
+        stdout,
+        stderr,
+    } = {
         // One process creation at a time with the PTY's (see `platform::spawn_lock`).
         let _spawning = crate::platform::spawn_lock();
-        command
-            .spawn()
+        crate::platform::spawn_proxy(command)
             .map_err(|e| perr(format!("cannot start ProxyCommand: {e}")))?
     };
     // Windows: a job object so that `cmd /C proxy` takes the proxy down with it. If it cannot be
     // set up the child is dropped (killed) and the connection fails rather than leak a process.
     let (guard, mut waiter) = crate::platform::guard_child(&child)
         .map_err(|e| perr(format!("cannot contain ProxyCommand: {e}")))?;
-    let stdin = child
-        .stdin
-        .take()
-        .ok_or_else(|| perr("ProxyCommand has no stdin"))?;
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| perr("ProxyCommand has no stdout"))?;
     let (eof_tx, eof_rx) = watch::channel(false);
     let (exit_tx, exit_rx) = watch::channel(false);
     let diag = Arc::new(ProxyDiag {
@@ -428,7 +424,7 @@ fn spawn_command(
         stderr_eof: eof_rx,
         exited: exit_rx,
     });
-    match child.stderr.take() {
+    match stderr {
         Some(mut err) => {
             let d = diag.clone();
             tokio::spawn(async move {

@@ -791,7 +791,8 @@ impl TempFiles {
             return;
         }
         // (The requested name is not known here, only the key; keep the written name whenever there is one.)
-        g.done.insert(h, Done::pack(&ident, Some(&stamp), false, true));
+        g.done
+            .insert(h, Done::pack(&ident, Some(&stamp), false, true));
         g.done_names.insert(h, name.into_boxed_slice());
     }
 
@@ -1784,7 +1785,12 @@ mod tests {
         for i in 0..N {
             let n = format!("some-file-name-{i:07}.dat");
             let id = identity(n.as_bytes(), b"/src/dir/x", Some(i), Some(5), "h", b"");
-            led.finish(&dest(&dir, &n), &id, n.clone().into_bytes(), stamp(1000 + i, Some(5)));
+            led.finish(
+                &dest(&dir, &n),
+                &id,
+                n.clone().into_bytes(),
+                stamp(1000 + i, Some(5)),
+            );
         }
         let after = rss();
         let per = (after - before) / N;
@@ -1795,7 +1801,10 @@ mod tests {
         // Still answers.
         let n = "some-file-name-0000042.dat";
         let id = identity(n.as_bytes(), b"/src/dir/x", Some(42), Some(5), "h", b"");
-        assert!(matches!(led.recorded(&dest(&dir, n), &id), Recorded::Finished { .. }));
+        assert!(matches!(
+            led.recorded(&dest(&dir, n), &id),
+            Recorded::Finished { .. }
+        ));
         assert!(
             after - before < 150_000_000,
             "{} MB for {N} files",
