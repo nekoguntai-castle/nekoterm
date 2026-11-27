@@ -14,6 +14,7 @@ mod actions;
 mod alloc_tuning;
 mod app;
 mod appearance;
+mod backdrop_setting;
 mod banner;
 mod confirm;
 mod connect;
