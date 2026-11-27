@@ -2,6 +2,10 @@
 //! Settings dialog (`docs/ui-design.md`, section 3, principles 4 and 5). A child of the dialog
 //! so it shares its `queue`/write plumbing.
 //!
+//! The changed dot, "Reset to default" and revert compare against the dialog's own copy of the
+//! settings and the snapshot taken when it opened, so a change made elsewhere while Settings is
+//! open is not reflected. Keyboard shortcuts and the secrets storage choice are not reverted.
+//!
 //! Keyboard: the search field is focused when Settings opens. A printable key typed while the
 //! dialog has the keyboard but no text field does (a section button, a checkbox) goes to the
 //! search field. Up/Down move the selection in the results, Enter opens the selected one, Esc
@@ -12,11 +16,13 @@ use super::{SettingsDialog, Write};
 use crate::app::{AppRequest, SettingsSection};
 use crate::ui::palette::{Palette, hsla};
 use crate::ui::scroll::ensure_visible;
-use crate::ui::widgets::{ButtonKind, button, focus_ring, message, section_title};
+use crate::ui::toast::ToastLevel;
+use crate::ui::widgets::{ButtonKind, button, focus_ring, message};
 use gpui::{
     AnyElement, App, Context, Div, ElementId, Focusable, InteractiveElement, IntoElement,
     ParentElement, StatefulInteractiveElement, Styled, Window, canvas, div, px,
 };
+use nekoterm_store::settings::AppSettings;
 use nekoterm_store::settings_registry::{self as registry, Page, SettingInfo};
 use std::sync::Arc;
 use std::time::Duration;
@@ -33,6 +39,12 @@ pub fn section_of(p: Page) -> SettingsSection {
         Page::Keybindings => SettingsSection::Keybindings,
         Page::Secrets => SettingsSection::Secrets,
     }
+}
+
+/// The scroll area's child that holds result `sel`: its first child is the scrollbar overlay,
+/// the result rows follow with nothing between them.
+pub fn result_child_index(sel: usize) -> usize {
+    sel + 1
 }
 
 /// Move the selected result (clamped, no wrap).
@@ -114,7 +126,7 @@ impl SettingsDialog {
         let ks = &ev.keystroke;
         let m = ks.modifiers;
         if !self.text_input_focused(window, cx)
-            && let Some(t) = typed_char(
+            && typed_char(
                 &ks.key,
                 ks.key_char.as_deref(),
                 m.control,
@@ -122,10 +134,13 @@ impl SettingsDialog {
                 m.platform,
                 m.shift,
             )
+            .is_some()
         {
-            self.search.update(cx, |f, cx| f.insert_text(&t, cx));
+            // Only move the keyboard. The key is not consumed: the platform's text input (the
+            // character message that follows the key press, or IME commit text) delivers the
+            // text to the field. Needs checking on screen.
             self.search.read(cx).focus(window);
-            return true;
+            return false;
         }
         if !self.results.is_empty() && !m.control && !m.alt {
             let d = match ks.key.as_str() {
@@ -134,8 +149,7 @@ impl SettingsDialog {
                 _ => return false,
             };
             self.sel = step_selection(self.sel, self.results.len(), d);
-            // The scroll area's first child is its scrollbar overlay, the results follow.
-            self.scroll.scroll_to_item(self.sel + 1);
+            self.scroll.scroll_to_item(result_child_index(self.sel));
             cx.notify();
             return true;
         }
@@ -198,26 +212,48 @@ impl SettingsDialog {
 
     /// Apply `w` to the local copy and write it with everything still waiting in the debounce
     /// queue, `w` last, in one store call, so a value typed a moment ago cannot overwrite it.
-    fn apply_now(&mut self, w: Write, cx: &mut Context<Self>) {
+    ///
+    /// `check` is tried on a copy first: when it refuses (the result would not be valid
+    /// settings) nothing is changed and an error is shown, so the dialog and the store cannot
+    /// diverge.
+    fn apply_now(
+        &mut self,
+        w: Write,
+        check: impl Fn(&mut AppSettings) -> bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let mut probe = self.s.clone();
+        if !check(&mut probe) {
+            self.toast(
+                ToastLevel::Error,
+                "That setting could not be changed: the value is not valid.",
+                cx,
+            );
+            return false;
+        }
         w(&mut self.s);
         self.flush_task = None;
         let mut writes: Vec<Write> = self.pending.drain().map(|(_, w)| w).collect();
         writes.push(w);
         self.write_all(writes, cx);
         cx.notify();
+        true
     }
 
     pub(super) fn reset_setting(&mut self, key: &'static str, cx: &mut Context<Self>) {
         let Some(info) = registry::find(key).filter(|i| i.is_resettable()) else {
             return;
         };
-        self.apply_now(
+        let done = self.apply_now(
             Arc::new(move |s| {
                 info.reset(s);
             }),
+            move |s| info.reset(s),
             cx,
         );
-        self.sync_widgets(&[key], cx);
+        if done {
+            self.sync_widgets(&[key], cx);
+        }
     }
 
     /// Whether anything that can be reverted differs from what Settings opened with.
@@ -225,6 +261,10 @@ impl SettingsDialog {
         registry::changed_between(&self.snapshot, &self.s)
     }
 
+    /// Put back what Settings opened with. Not reverted: keyboard shortcuts (the list has its own
+    /// reset) and the secrets storage choice (changing it needs its own warning). The snapshot
+    /// is the dialog's own state: the changed dot and this button compare against it, so a change
+    /// made elsewhere while Settings is open (an import) is not reflected.
     pub(super) fn revert_since_opened(&mut self, cx: &mut Context<Self>) {
         let plan = self.changed_since_opened();
         if plan.is_empty() {
@@ -232,13 +272,17 @@ impl SettingsDialog {
         }
         let keys: Vec<&'static str> = plan.iter().map(|i| i.key).collect();
         let snap = self.snapshot.clone();
-        self.apply_now(
+        let (plan2, snap2) = (plan.clone(), snap.clone());
+        let done = self.apply_now(
             Arc::new(move |s| {
                 registry::restore(&plan, &snap, s);
             }),
+            move |s| registry::restore(&plan2, &snap2, s) == plan2.len(),
             cx,
         );
-        self.sync_widgets(&keys, cx);
+        if done {
+            self.sync_widgets(&keys, cx);
+        }
     }
 
     /// After a reset or revert: put the widgets that hold their own copy of a value back in step
@@ -349,7 +393,6 @@ impl SettingsDialog {
             return vec![message("No settings match.", p.text_dim).into_any_element()];
         }
         let mut out: Vec<AnyElement> = Vec::new();
-        out.push(section_title(format!("{} found", self.results.len()), p).into_any_element());
         for (n, info) in self.results.iter().copied().enumerate() {
             let on = n == self.sel;
             let changed = info.is_resettable() && info.is_changed(&self.s);
@@ -495,6 +538,12 @@ mod tests {
                 assert_eq!(name, Some(p.label()), "{}", i.key);
             }
         }
+    }
+
+    #[test]
+    fn results_start_after_the_scrollbar_overlay() {
+        assert_eq!(result_child_index(0), 1);
+        assert_eq!(result_child_index(4), 5);
     }
 
     #[test]
