@@ -1,0 +1,650 @@
+//! What the window does with requests that arrive from outside: a link (`ssh://`, `telnet://`),
+//! `--bookmark` and `--connect`, whether from this process's own command line or handed over by
+//! a later launch.
+//!
+//! * A **link never connects by itself.** It asks first, showing the exact destination in ASCII,
+//!   with Cancel as the default; yes goes through the ordinary quick-connect path (host-key
+//!   prompt, password prompt), and a saved bookmark that matches host, port and user exactly is
+//!   offered as a second choice that goes through the ordinary bookmark path (unlock, binding
+//!   checks).
+//! * `--bookmark` and `--connect` are the user's own act at a terminal: no extra question, but
+//!   every ordinary prompt still applies.
+//! * Requests wait in a bounded queue and are handled in order, one question at a time. They are
+//!   held until the store is open (start-up) and are never dropped without a toast.
+//!
+//! Every text is parsed here with the strict parsers of `deep_link`, whoever sent it.
+//!
+//! **What the question shows is the value that is dialled.** The checked, typed [`Target`]
+//! (scheme, host, the port only if the link gave one, user) goes from the parser to the connect
+//! call without ever being turned back into text and parsed again. It is resolved ONCE, with
+//! exactly the function the ordinary connect path uses (`SshStart::from_args_in`, which applies
+//! ssh_config), and the text of the question is built from that resolved value, which is also
+//! the value the Connect button hands to `open_ssh`. An SSH target only ever goes to SSH; only a
+//! telnet target goes to the stream path. No text is sniffed for what it "looks like".
+
+use super::*;
+use crate::binding_trust::DetailLine;
+use crate::deep_link::{self, NameLookup, Open, Scheme, Target};
+use crate::ssh_view::SshArgs;
+use std::collections::VecDeque;
+
+/// The longest destination (`user@host:port`) the question shows in full. A longer one (only
+/// possible through an ssh_config `HostName`) is refused instead of being cut: the destination
+/// the user must read is never abbreviated.
+pub const MAX_SHOWN: usize = 340;
+
+/// How many requests may wait behind the one being asked about.
+pub const MAX_WAITING: usize = 8;
+
+/// The waiting requests and whether a question about a link is on screen (or being prepared).
+#[derive(Default, Debug)]
+pub struct ExternalQueue {
+    waiting: VecDeque<Open>,
+    asking: bool,
+}
+
+impl ExternalQueue {
+    /// Add a request; false when the queue is full (the caller says so).
+    pub fn push(&mut self, o: Open) -> bool {
+        if self.waiting.len() >= MAX_WAITING {
+            return false;
+        }
+        self.waiting.push_back(o);
+        true
+    }
+
+    /// The next request to handle now, if any. Nothing while not `ready` (the store is not open
+    /// yet) or while a link is being asked about; taking a link starts that question.
+    pub fn next(&mut self, ready: bool) -> Option<Open> {
+        if !ready || self.asking {
+            return None;
+        }
+        let o = self.waiting.pop_front()?;
+        if matches!(o, Open::Url(_)) {
+            self.asking = true;
+        }
+        Some(o)
+    }
+
+    /// The question about a link is over (answered, dismissed, refused or failed to open).
+    pub fn finish(&mut self) {
+        self.asking = false;
+    }
+
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        self.waiting.len()
+    }
+}
+
+/// Where a request really connects: the resolved value, not what the link said.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Dialled {
+    /// SSH only: the user ssh_config and the link settle on.
+    pub user: Option<String>,
+    pub host: String,
+    pub port: u16,
+}
+
+impl Dialled {
+    /// `[user@]host:port`, an IPv6 host in brackets.
+    pub fn text(&self) -> String {
+        let user = self
+            .user
+            .as_ref()
+            .map(|u| format!("{u}@"))
+            .unwrap_or_default();
+        if self.host.contains(':') {
+            format!("{user}[{}]:{}", self.host, self.port)
+        } else {
+            format!("{user}{}:{}", self.host, self.port)
+        }
+    }
+}
+
+/// A checked target, resolved once. What is shown ([`Resolved::dialled`]) and what is connected
+/// (the contents) are the same value.
+#[derive(Clone)]
+pub enum Resolved {
+    Ssh(Box<crate::ssh_view::SshStart>),
+    Telnet { host: String, port: u16 },
+}
+
+impl Resolved {
+    pub fn dialled(&self) -> Dialled {
+        match self {
+            Resolved::Ssh(s) => Dialled {
+                user: Some(s.opts.target.user.clone()),
+                host: s.opts.target.host.clone(),
+                port: s.opts.target.port,
+            },
+            Resolved::Telnet { host, port } => Dialled {
+                user: None,
+                host: host.clone(),
+                port: *port,
+            },
+        }
+    }
+}
+
+/// The arguments the ordinary SSH connect path takes for a checked target. The port is passed
+/// only when the link gave one: an explicit port (even 22) overrides ssh_config's `Port`, an
+/// absent one does not, exactly as for a typed `ssh host` and `ssh host -p 22`.
+pub fn ssh_args(t: &Target) -> SshArgs {
+    SshArgs {
+        target: t.host_for_display(),
+        port: t.port,
+        user: t.user.clone(),
+        identity_files: Vec::new(),
+    }
+}
+
+/// Resolve a checked target once: SSH through ssh_config (`load` supplies it), telnet as it is.
+pub fn resolve_target(
+    t: &Target,
+    load: impl FnOnce() -> Result<std::sync::Arc<nekoterm_core::ssh::SshConfig>, String>,
+) -> Result<Resolved, String> {
+    let r = match t.scheme {
+        Scheme::Ssh => Resolved::Ssh(Box::new(crate::ssh_view::SshStart::from_args_in(
+            &ssh_args(t),
+            load,
+        )?)),
+        Scheme::Telnet => Resolved::Telnet {
+            host: t.host.clone(),
+            port: t.port_or_default(),
+        },
+    };
+    if r.dialled().text().len() > MAX_SHOWN {
+        return Err("the destination is too long to show in full".into());
+    }
+    Ok(r)
+}
+
+/// The question's text and its extra lines. The first sentence names what is dialled; when the
+/// name in the link is sent elsewhere by ssh_config, a line of its own says so (it is not part
+/// of the sentence, so the 500-character limit of the message cannot cut it).
+pub fn question(t: &Target, d: &Dialled) -> (String, Vec<DetailLine>) {
+    let mut m = format!(
+        "Open a connection to {}? This link came from outside NekoTerm.",
+        d.text()
+    );
+    if t.scheme == Scheme::Telnet {
+        m.push_str(" Telnet is not encrypted.");
+    }
+    let mut lines = Vec::new();
+    if d.host != t.host || d.port != t.port_or_default() {
+        lines.push(DetailLine {
+            label: "Your ssh_config sends the name in the link elsewhere".into(),
+            text: format!("{} is dialled as {}", t.display(), d.text()),
+            danger: false,
+        });
+    }
+    (m, lines)
+}
+
+impl Root {
+    /// A request from outside (the command line, or a hand-over): queue it and handle what can
+    /// be handled now.
+    pub(super) fn enqueue_open(&mut self, o: Open, window: &mut Window, cx: &mut Context<Self>) {
+        if !o.within_bounds() {
+            self.toast(
+                ToastLevel::Warning,
+                "A request to open a connection was too long and was dropped.".into(),
+                cx,
+            );
+            return;
+        }
+        if !self.external.push(o) {
+            self.toast(
+                ToastLevel::Warning,
+                format!(
+                    "Too many requests are waiting ({MAX_WAITING}); the newest one was dropped. Answer the question on screen and send it again."
+                ),
+                cx,
+            );
+            return;
+        }
+        if matches!(self.phase, Phase::Failed(_)) {
+            self.toast(
+                ToastLevel::Warning,
+                "This request waits for NekoTerm's data, which could not be opened; it is held until the store is open. See the message on screen.".into(),
+                cx,
+            );
+        }
+        self.pump_external(window, cx);
+    }
+
+    /// Handle waiting requests in order until one needs an answer from the user.
+    pub(super) fn pump_external(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        while let Some(o) = self.external.next(self.services_ready()) {
+            match o {
+                Open::Url(text) => self.start_link(text, window, cx),
+                Open::Connect(text) => self.open_connect(text, window, cx),
+                Open::Bookmark(name) => self.open_named_bookmark(name, window, cx),
+            }
+        }
+    }
+
+    /// A link: parse again (never trust that the sender did), find a matching bookmark, ask.
+    fn start_link(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
+        let target = match deep_link::parse_url(&text) {
+            Ok(t) => t,
+            Err(e) => {
+                self.toast(ToastLevel::Warning, format!("A link was refused: {e}."), cx);
+                self.external.finish();
+                return;
+            }
+        };
+        let Some(svc) = app::services(cx) else {
+            self.external.finish();
+            return;
+        };
+        let t = target.clone();
+        app::bg_in(
+            window,
+            cx,
+            move || {
+                let bookmarks = svc.store().list_bookmarks().unwrap_or_default();
+                let resolved = resolve_target(&t, || {
+                    nekoterm_core::ssh::SshConfig::load_default_cached().map_err(|e| e.to_string())
+                });
+                (deep_link::matching_bookmark(&bookmarks, &t), resolved)
+            },
+            move |root: &mut Root, (bookmark, resolved), window, cx| match resolved {
+                Ok(resolved) => root.ask_about_link(target, resolved, bookmark, window, cx),
+                Err(e) => {
+                    root.toast(ToastLevel::Warning, format!("A link was refused: {e}."), cx);
+                    root.external.finish();
+                }
+            },
+        );
+    }
+
+    fn ask_about_link(
+        &mut self,
+        target: Target,
+        resolved: Resolved,
+        bookmark: Option<(String, String)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let this = cx.entity();
+        let alt = bookmark.map(|(id, title)| {
+            let this = cx.entity();
+            app::ConfirmAlt {
+                label: format!(
+                    "Use bookmark \"{}\"",
+                    crate::ui::display::title_text(&title, "this bookmark")
+                ),
+                then: Rc::new(move |window, cx| {
+                    let id = id.clone();
+                    this.update(cx, |r, cx| r.connect_bookmark(id, Dest::NewTab, window, cx))
+                }),
+            }
+        });
+        let (message, details) = question(&target, &resolved.dialled());
+        let shown = target.clone();
+        let spec = app::ConfirmSpec {
+            title: "Open a link?".into(),
+            message,
+            confirm_label: "Connect".into(),
+            // Danger: focus starts on Cancel, Enter alone never confirms, and keys typed in the
+            // first moments are ignored (the window may have been busy with something else).
+            danger: true,
+            unattended: true,
+            // Raised by external input: Connect and the bookmark choice also wait for a quiet
+            // period without key presses, so typing under the dialog cannot reach them.
+            quiet_period: true,
+            alt,
+            details,
+            then: Rc::new(move |window, cx| {
+                let (t, r) = (shown.clone(), resolved.clone());
+                this.update(cx, |r_, cx| r_.open_resolved(&t, r, window, cx))
+            }),
+        };
+        self.link_modal = Some(self.next_modal);
+        self.open_dialog(DialogKind::Confirm(spec), window, cx);
+    }
+
+    /// The dialog about a link closed (any way): the next request may be handled.
+    pub(super) fn link_modal_closed(
+        &mut self,
+        id: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.link_modal != Some(id) {
+            return;
+        }
+        self.link_modal = None;
+        self.external.finish();
+        // After the answer's own action (deferred by the dialog) has run.
+        let this = cx.entity();
+        window.defer(cx, move |window, cx| {
+            this.update(cx, |r, cx| r.pump_external(window, cx))
+        });
+    }
+
+    /// `--connect user@host[:port]`: the user's own command; SSH only, through the ordinary
+    /// quick-connect path (ssh_config, host-key and password prompts). Re-checked with the strict
+    /// parser first; the checked target is resolved once and that value is dialled.
+    fn open_connect(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
+        let target = match deep_link::parse_connect(&text) {
+            Ok(t) => t,
+            Err(e) => {
+                self.toast(
+                    ToastLevel::Warning,
+                    format!("A connection request was refused: {e}."),
+                    cx,
+                );
+                return;
+            }
+        };
+        let resolved = resolve_target(&target, || {
+            nekoterm_core::ssh::SshConfig::load_default_cached().map_err(|e| e.to_string())
+        });
+        match resolved {
+            Ok(r) => self.open_resolved(&target, r, window, cx),
+            Err(e) => self.toast(ToastLevel::Warning, e, cx),
+        }
+    }
+
+    /// Connect to a target that was resolved once: SSH goes to SSH, telnet to the stream path.
+    fn open_resolved(
+        &mut self,
+        t: &Target,
+        r: Resolved,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let history = t.quick_text();
+        app::with_store(
+            cx,
+            move |s| {
+                let _ = s.store().record_quick_connect(&history);
+            },
+            |_, _, _| {},
+        );
+        match r {
+            Resolved::Ssh(start) => self.open_ssh(
+                *start,
+                SavedSecrets::default(),
+                TerminalOverrides::default(),
+                None,
+                window,
+                cx,
+            ),
+            Resolved::Telnet { host, port } => {
+                match crate::streams::quick::telnet_plan(host, port) {
+                    Ok(plan) => self.open_stream(plan, window, cx),
+                    Err(e) => self.toast(ToastLevel::Warning, e, cx),
+                }
+            }
+        }
+    }
+
+    /// `--bookmark <name-or-id>`: an exact id or a unique exact title; the ordinary bookmark path.
+    fn open_named_bookmark(&mut self, name: String, window: &mut Window, cx: &mut Context<Self>) {
+        if let Err(e) = deep_link::check_bookmark_name(&name) {
+            self.toast(ToastLevel::Warning, format!("Not opened: {e}."), cx);
+            return;
+        }
+        let Some(svc) = app::services(cx) else {
+            return;
+        };
+        let n = name.clone();
+        app::bg_in(
+            window,
+            cx,
+            move || {
+                svc.store()
+                    .list_bookmarks()
+                    .map(|b| deep_link::find_bookmark_by_name(&b, &n))
+            },
+            move |root: &mut Root, r, window, cx| {
+                let shown = crate::ui::display::title_text(&name, "that name");
+                match r {
+                    Ok(NameLookup::One(id, _)) => {
+                        root.connect_bookmark(id, Dest::NewTab, window, cx)
+                    }
+                    Ok(NameLookup::NotFound) => root.toast(
+                        ToastLevel::Warning,
+                        format!("No bookmark is named \"{shown}\"."),
+                        cx,
+                    ),
+                    Ok(NameLookup::Ambiguous) => root.toast(
+                        ToastLevel::Warning,
+                        format!(
+                            "More than one bookmark is named \"{shown}\"; open it from the sidebar or give its id."
+                        ),
+                        cx,
+                    ),
+                    Err(e) => root.toast(
+                        ToastLevel::Error,
+                        format!("Bookmarks could not be read: {e}"),
+                        cx,
+                    ),
+                }
+                root.sync_focus(window, cx);
+            },
+        );
+    }
+
+    /// Requests from a later launch (`single_instance`).
+    pub(super) fn queue_handoff_opens(
+        &mut self,
+        opens: Vec<Open>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        for o in opens {
+            self.enqueue_open(o, window, cx);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn url(s: &str) -> Open {
+        Open::Url(s.into())
+    }
+
+    #[test]
+    fn nothing_is_handled_before_the_store_is_open_and_nothing_is_lost() {
+        let mut q = ExternalQueue::default();
+        assert!(q.push(url("ssh://a")));
+        assert!(q.push(Open::Connect("b".into())));
+        assert_eq!(q.next(false), None);
+        assert_eq!(q.len(), 2);
+        assert_eq!(q.next(true), Some(url("ssh://a")));
+        // A question is on screen: the next one waits, even though it is not a link.
+        assert_eq!(q.next(true), None);
+        q.finish();
+        assert_eq!(q.next(true), Some(Open::Connect("b".into())));
+        assert_eq!(q.next(true), None);
+    }
+
+    #[test]
+    fn requests_that_need_no_question_do_not_block_each_other() {
+        let mut q = ExternalQueue::default();
+        for i in 0..3 {
+            assert!(q.push(Open::Bookmark(format!("b{i}"))));
+        }
+        for i in 0..3 {
+            assert_eq!(q.next(true), Some(Open::Bookmark(format!("b{i}"))));
+        }
+    }
+
+    #[test]
+    fn two_links_in_quick_succession_are_asked_one_after_the_other_in_order() {
+        let mut q = ExternalQueue::default();
+        q.push(url("ssh://one"));
+        q.push(url("ssh://two"));
+        assert_eq!(q.next(true), Some(url("ssh://one")));
+        assert_eq!(q.next(true), None);
+        q.finish();
+        assert_eq!(q.next(true), Some(url("ssh://two")));
+    }
+
+    #[test]
+    fn the_queue_is_bounded_and_says_so() {
+        let mut q = ExternalQueue::default();
+        for i in 0..MAX_WAITING {
+            assert!(q.push(url(&format!("ssh://h{i}"))));
+        }
+        assert!(
+            !q.push(url("ssh://over")),
+            "the caller shows a toast for this"
+        );
+        assert_eq!(q.len(), MAX_WAITING);
+    }
+
+    use nekoterm_core::ssh::SshConfig;
+    use std::sync::Arc;
+
+    fn config(text: &str) -> Arc<SshConfig> {
+        Arc::new(SshConfig::parse(
+            text,
+            std::path::Path::new("config"),
+            std::path::Path::new("."),
+        ))
+    }
+
+    const PROD: &str = "Host prod\n  HostName 10.0.0.5\n  Port 2200\n  User deploy\n";
+
+    fn resolved(link: &str, cfg: &str) -> (Target, Resolved) {
+        let t = deep_link::parse_url(link).expect("link");
+        let cfg = config(cfg);
+        let r = resolve_target(&t, || Ok(cfg)).expect("resolve");
+        (t, r)
+    }
+
+    #[test]
+    fn what_the_question_shows_is_what_is_dialled_with_an_ssh_config_redirect() {
+        // The link names no port: ssh_config's Port applies, and that is what is shown and dialled.
+        let (t, r) = resolved("ssh://prod", PROD);
+        let d = r.dialled();
+        assert_eq!(d.text(), "deploy@10.0.0.5:2200");
+        let Resolved::Ssh(start) = &r else {
+            panic!("ssh")
+        };
+        let o = &start.opts.target;
+        assert_eq!(
+            (o.host.as_str(), o.port, o.user.as_str()),
+            ("10.0.0.5", 2200, "deploy")
+        );
+        let (m, lines) = question(&t, &d);
+        assert!(m.contains("deploy@10.0.0.5:2200"), "{m}");
+        assert_eq!(lines.len(), 1, "the redirect is on a line of its own");
+        assert!(
+            lines[0]
+                .text
+                .contains("prod:22 is dialled as deploy@10.0.0.5:2200")
+        );
+
+        // An explicit :22 overrides the config's Port, and the question says 22.
+        let (t, r) = resolved("ssh://prod:22", PROD);
+        let d = r.dialled();
+        assert_eq!(d.text(), "deploy@10.0.0.5:22");
+        let Resolved::Ssh(start) = &r else {
+            panic!("ssh")
+        };
+        assert_eq!(start.opts.target.port, 22);
+        assert!(question(&t, &d).0.contains("deploy@10.0.0.5:22?"));
+
+        // An explicit user wins over the config's User.
+        let (_, r) = resolved("ssh://alice@prod", PROD);
+        assert_eq!(r.dialled().text(), "alice@10.0.0.5:2200");
+
+        // No redirect, no extra line.
+        let (t, r) = resolved("ssh://alice@other.example:2222", PROD);
+        let d = r.dialled();
+        assert_eq!(d.text(), "alice@other.example:2222");
+        assert!(question(&t, &d).1.is_empty());
+    }
+
+    #[test]
+    fn an_ssh_target_only_ever_goes_to_ssh() {
+        let cfg = || Ok(config(""));
+        for (link, host, port) in [
+            ("ssh://serial", "serial", 22),
+            ("ssh://SERIAL:9600", "serial", 9600),
+            ("ssh://telnet", "telnet", 22),
+            ("ssh://u@serial:22", "serial", 22),
+        ] {
+            let t = deep_link::parse_url(link).expect("link");
+            let r = resolve_target(&t, cfg).expect("resolve");
+            assert!(
+                matches!(r, Resolved::Ssh(_)),
+                "{link} must be an SSH target"
+            );
+            let d = r.dialled();
+            assert_eq!((d.host.as_str(), d.port), (host, port), "{link}");
+        }
+        // `--connect serial:9600` is host "serial", port 9600, over SSH.
+        let t = deep_link::parse_connect("serial:9600").expect("connect");
+        let r = resolve_target(&t, cfg).expect("resolve");
+        assert!(matches!(r, Resolved::Ssh(_)));
+        assert_eq!(
+            (r.dialled().host.as_str(), r.dialled().port),
+            ("serial", 9600)
+        );
+        // Only a telnet target is a telnet connection.
+        let t = deep_link::parse_url("telnet://router.lan:2323").expect("link");
+        let r = resolve_target(&t, cfg).expect("resolve");
+        assert!(
+            matches!(&r, Resolved::Telnet { host, port } if host == "router.lan" && *port == 2323)
+        );
+    }
+
+    #[test]
+    fn the_question_shows_the_exact_destination_and_where_it_came_from() {
+        let (t, r) = resolved("ssh://alice@Host.Example:2222", "");
+        let (m, lines) = question(&t, &r.dialled());
+        assert_eq!(
+            m,
+            "Open a connection to alice@host.example:2222? This link came from outside NekoTerm."
+        );
+        assert!(lines.is_empty());
+        let (t, r) = resolved("telnet://[::1]", "");
+        let (m, _) = question(&t, &r.dialled());
+        assert!(m.contains("[::1]:23? This link came from outside NekoTerm."));
+        assert!(m.contains("not encrypted"));
+    }
+
+    #[test]
+    fn the_longest_accepted_link_is_shown_in_full_and_a_longer_destination_is_refused() {
+        let host = format!("{0}.{0}.{0}.{1}", "a".repeat(63), "b".repeat(61));
+        assert_eq!(host.len(), 253);
+        let user = "u".repeat(64);
+        let t = deep_link::parse_url(&format!("ssh://{user}@{host}:65535")).expect("link");
+        let r = resolve_target(&t, || Ok(config(""))).expect("resolve");
+        let (m, _) = question(&t, &r.dialled());
+        assert!(m.len() < 500, "{} characters", m.len());
+        assert!(
+            m.contains(&format!("{user}@{host}:65535?")),
+            "shown in full"
+        );
+        // A HostName from ssh_config that would not fit is refused, not cut.
+        let t = deep_link::parse_url("ssh://prod").expect("link");
+        let cfg = config(&format!(
+            "Host prod\n  HostName {}\n",
+            "h".repeat(60) + &".example".repeat(40)
+        ));
+        assert!(resolve_target(&t, || Ok(cfg)).is_err());
+    }
+
+    #[test]
+    fn a_multi_argument_break_out_stays_an_error() {
+        for text in [
+            "ssh://x\" --bookmark \"prod",
+            "ssh://x --bookmark prod",
+            "ssh://x\"--bookmark\"prod",
+        ] {
+            assert!(deep_link::parse_url(text).is_err(), "{text}");
+            assert!(deep_link::parse_connect(text).is_err(), "{text}");
+        }
+    }
+}
