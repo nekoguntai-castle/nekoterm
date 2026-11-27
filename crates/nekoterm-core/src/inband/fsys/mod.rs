@@ -35,4 +35,4 @@ pub(super) use unix::{id_of_file, id_of_path};
 
 /// Identifies one file on one filesystem: what the open handle saw when the file was created.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct FileId(pub u64, pub u64);
+pub(super) struct FileId(pub u64, pub u128);

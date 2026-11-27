@@ -217,6 +217,13 @@ fn the_remote_modification_time_is_never_in_the_future() {
             .modified()
             .unwrap();
         assert!(got <= std::time::SystemTime::now(), "{claim}");
+        // Clamped to the present, not dropped: the time was set, and it is recent.
+        let age = std::time::SystemTime::now()
+            .duration_since(got)
+            .unwrap_or_default();
+        if claim >= 0 {
+            assert!(age < std::time::Duration::from_secs(60), "{claim}: {age:?}");
+        }
     }
 }
 
