@@ -269,6 +269,7 @@ pub fn describe_store_error(e: &nekoterm_store::Error) -> String {
         E::VaultNotInitialised => "No master password has been created yet. Create one first.".into(),
         E::VaultAlreadyInitialised => "A master password already exists. Unlock the vault instead.".into(),
         E::Tampered => "The saved data failed its integrity check; it was damaged or modified. Restore a backup or reset the vault (saved passwords are lost).".into(),
+        E::KeychainNotAnswering => "The system keychain did not answer, so saved passwords cannot be read or saved. Choose the built-in encrypted vault in Settings, Secrets, or fix the system keychain (for example restart the desktop secret service) and use Try again in Settings, Secrets, Manage. Passwords will be asked for until then.".into(),
         E::KeychainUnavailable(m) => format!("The system keychain is not available ({m}). Choose the encrypted vault in Settings, Secrets."),
         E::SchemaTooNew { found, supported } => format!("The data file is from a newer NekoTerm (format {found}, this version understands up to {supported}). Update NekoTerm; nothing was changed."),
         other => other.to_string(),
