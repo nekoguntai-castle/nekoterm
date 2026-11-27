@@ -63,6 +63,11 @@ The owner set this order on 2026-11-26. Take items top to bottom; items in one g
 2. **Around the app**
    - Sync (needs an owner decision: what it syncs to)
    - Deep links (`ssh://`, `telnet://`) and command-line launch: in flight on `feat/deep-links-cli` (see In flight). Remaining: `sftp://`, `rdp://`/`vnc://`, a local shell in a directory from the command line, running a command, Windows and macOS registration and the macOS open-URL event (`docs/deep-links.md`)
+     Remaining from the review of `feat/deep-links-cli`, left for after the merge (one line each; the review's numbering, the wording of each is in that review):
+     - Review finding 8: not fixed in this round.
+     - Review finding 11: not fixed in this round.
+     - Review finding 12: not fixed in this round.
+     - Review finding 13: not fixed in this round.
    - Translations
    - Auto-update (needs an owner decision: where releases are published)
 3. **X11 forwarding UI** (the engine is merged and off in the app): per-tab indicator with trusted/restricted, where the setting came from, a confirmation before the first trusted use per host, window count, rate-limited refusals; then stop forcing it off
