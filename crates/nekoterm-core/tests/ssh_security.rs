@@ -307,6 +307,34 @@ async fn channels_opened_by_the_server_are_capped() {
 
 // ---------------------------------------------------------------- forwards
 
+#[cfg(windows)]
+fn listening_on_all_interfaces(port: u16) -> bool {
+    // No /proc here: `netstat -an` lists a wildcard listener as `0.0.0.0:<port>` or `[::]:<port>`
+    // (IPv4 and IPv6, so no `-p`). The state column is translated on non-English Windows, so a
+    // TCP listener is recognised by its foreign address `0.0.0.0:0` / `[::]:0` instead.
+    let out = std::process::Command::new("netstat")
+        .arg("-an")
+        .output()
+        .expect("netstat must run for this check");
+    assert!(out.status.success(), "netstat failed: {:?}", out.status);
+    let out = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(
+        out.lines().any(|l| l.contains("0.0.0.0:0")),
+        "netstat listed no listeners; the check would be vacuous"
+    );
+    let (v4, v6) = (format!("0.0.0.0:{port}"), format!("[::]:{port}"));
+    out.lines().any(|l| {
+        let mut c = l.split_whitespace();
+        let proto = c.next().unwrap_or("");
+        let local = c.next().unwrap_or("");
+        let foreign = c.next().unwrap_or("");
+        proto.eq_ignore_ascii_case("TCP")
+            && (foreign == "0.0.0.0:0" || foreign == "[::]:0")
+            && (local == v4 || local == v6)
+    })
+}
+
+#[cfg(not(windows))]
 fn listening_on_all_interfaces(port: u16) -> bool {
     let want = format!(":{port:04X}");
     ["/proc/net/tcp", "/proc/net/tcp6"].iter().any(|f| {
