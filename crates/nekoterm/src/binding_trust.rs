@@ -540,6 +540,19 @@ fn entry_lines(
                 for f in &s.forwards {
                     out.push(DetailLine::new(l("Port forward"), forward_text(f), false));
                 }
+                match s.x11 {
+                    nekoterm_store::model::X11Mode::Off => {}
+                    nekoterm_store::model::X11Mode::Restricted => out.push(DetailLine::new(
+                        l("X11 forwarding"),
+                        "restricted: programs on the host can open windows on this computer",
+                        false,
+                    )),
+                    nekoterm_store::model::X11Mode::Trusted => out.push(DetailLine::new(
+                        l("X11 forwarding"),
+                        "trusted: programs on the host can read the screen and keystrokes of every X11 application here (asks before the first use for each host)",
+                        true,
+                    )),
+                }
             }
             for j in &s.jump_chain {
                 match j {
@@ -880,6 +893,32 @@ mod tests {
             .map(|l| format!("{} {}", l.label, l.text))
             .collect();
         assert!(text.iter().any(|l| l.contains("/dev/ttyUSB0")), "{text:?}");
+    }
+
+    /// The X11 setting is part of what is fingerprinted and shown, so changing it makes a
+    /// confirmed shortcut and a reconnect ask again.
+    #[test]
+    fn the_x11_setting_changes_the_fingerprint_and_is_shown() {
+        use nekoterm_store::model::X11Mode;
+        let key = TrustKey::ephemeral();
+        let base = Bookmark::ssh("web", "web.example", "me");
+        let fp = |m: X11Mode| {
+            let mut b = base.clone();
+            if let Session::Ssh(s) = &mut b.session {
+                s.x11 = m;
+            }
+            let r = resolve(&b, &|_| None);
+            (Trust::of_with(&key, &r, None).fingerprint, r.lines())
+        };
+        let (off, off_lines) = fp(X11Mode::Off);
+        let (restricted, r_lines) = fp(X11Mode::Restricted);
+        let (trusted, t_lines) = fp(X11Mode::Trusted);
+        assert_ne!(off, restricted);
+        assert_ne!(off, trusted);
+        assert_ne!(restricted, trusted);
+        assert!(off_lines.iter().all(|l| !l.label.contains("X11")));
+        assert!(r_lines.iter().any(|l| l.label.contains("X11") && !l.danger));
+        assert!(t_lines.iter().any(|l| l.label.contains("X11") && l.danger));
     }
 
     fn local(shell: &str) -> Bookmark {

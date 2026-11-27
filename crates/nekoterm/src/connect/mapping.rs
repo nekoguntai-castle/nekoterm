@@ -252,6 +252,10 @@ pub struct ConnectPlan {
     pub warnings: Vec<String>,
     pub title: String,
     pub hops: Vec<HopRef>,
+    /// X11 forwarding this connection asks for and where that came from. `options.forward_x11`
+    /// stays off in the plan: the tab switches it on at connect time, when it knows whether
+    /// there is a local display, and decides trusted or restricted once the host key is known.
+    pub x11: crate::x11::Plan,
 }
 
 impl ConnectPlan {
@@ -731,9 +735,12 @@ pub fn plan_from_bookmark(
         hash_known_hosts: d.hash_known_hosts,
         ..ConnectOptions::default()
     });
-    // X11 forwarding is off for now whatever ssh_config says (`Host * / ForwardX11 yes` is common):
-    // the app has no screen that shows it, which mode it is in, or asks before trusted access.
-    // See "X11 forwarding" in crates/nekoterm-core/README.md for what that screen must show.
+    // What ssh_config says about X11 for this host (`Host * / ForwardX11 yes` is common). It only
+    // fills in a bookmark whose own setting is off, and the pane shows that it came from there
+    // (`crate::x11::Plan`). Whatever it says, the options leave here with forwarding off: the tab
+    // switches it on when there is a local display and decides trusted or restricted afterwards.
+    let x11_plan =
+        crate::x11::Plan::for_bookmark(s.x11, Some((opts.forward_x11, opts.forward_x11_trusted)));
     force_x11_off(&mut opts);
     let config_jumps = std::mem::take(&mut opts.jumps);
     let config_proxy = opts.proxy.take();
@@ -886,6 +893,7 @@ pub fn plan_from_bookmark(
         warnings: Vec::new(),
         title: b.title.clone(),
         hops: hop_refs,
+        x11: x11_plan,
     })
 }
 
@@ -936,9 +944,8 @@ pub fn forward_failures(infos: &[ForwardInfo]) -> Vec<String> {
         .collect()
 }
 
-/// X11 forwarding is not offered by the app yet: whatever ssh_config (or anything else) set, the
-/// connection does not request it. Switch this off only together with the screen that shows it
-/// (see the README of `nekoterm-core`, "X11 forwarding").
+/// Plans and resolved options leave with X11 forwarding off whatever ssh_config says: whether it
+/// is requested is decided by the tab (`crate::x11`), which knows the display and the host key.
 pub fn force_x11_off(opts: &mut ConnectOptions) {
     opts.forward_x11 = false;
     opts.forward_x11_trusted = false;
@@ -1509,7 +1516,7 @@ mod tests {
     }
 
     #[test]
-    fn ssh_config_cannot_switch_x11_forwarding_on_for_a_bookmark() {
+    fn ssh_config_fills_in_an_off_bookmark_as_a_plan_and_never_switches_the_options_on() {
         let text = "Host *\n  ForwardX11 yes\n  ForwardX11Trusted yes\n";
         // The config says yes (the test would otherwise prove nothing).
         let c = cfg(text);
@@ -1524,7 +1531,30 @@ mod tests {
             let p = plan_from_bookmark(&ssh("t", host, "me"), &none, &d).expect("plan");
             assert!(!p.options.forward_x11, "{host}");
             assert!(!p.options.forward_x11_trusted, "{host}");
+            // The plan says what the config asked for, and where that came from.
+            assert_eq!(
+                p.x11,
+                crate::x11::Plan {
+                    mode: nekoterm_store::model::X11Mode::Trusted,
+                    source: crate::x11::Source::SshConfig
+                },
+                "{host}"
+            );
+            // The bookmark's own setting wins.
+            let mut own = ssh("t", host, "me");
+            s_mut(&mut own).x11 = nekoterm_store::model::X11Mode::Restricted;
+            let p = plan_from_bookmark(&own, &none, &d).expect("plan");
+            assert_eq!(p.x11.mode, nekoterm_store::model::X11Mode::Restricted);
+            assert_eq!(p.x11.source, crate::x11::Source::Bookmark);
         }
+        // No config: off.
+        let p = plan_from_bookmark(
+            &ssh("t", "web.example", "me"),
+            &none,
+            &PlanDefaults::default(),
+        )
+        .expect("plan");
+        assert_eq!(p.x11, crate::x11::Plan::OFF);
     }
 
     #[test]

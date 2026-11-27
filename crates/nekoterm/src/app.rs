@@ -218,6 +218,14 @@ pub struct ConfirmSpec {
     pub then: Rc<dyn Fn(&mut Window, &mut gpui::App)>,
 }
 
+/// The question before the first trusted X11 forward to a host (`x11_dialog`).
+#[derive(Clone)]
+pub struct X11TrustSpec {
+    pub ask: crate::x11::AskRequest,
+    /// Run when the user allows trusted forwarding for the host key (remembers it).
+    pub allow: Rc<dyn Fn(&mut Window, &mut gpui::App)>,
+}
+
 #[derive(Clone)]
 pub struct PromptSpec {
     pub title: String,
@@ -239,6 +247,8 @@ pub enum DialogKind {
         reason: String,
     },
     Confirm(ConfirmSpec),
+    /// Trusted X11 forwarding for a host key: cancel / restricted this time / allow.
+    X11Trust(X11TrustSpec),
     Prompt(PromptSpec),
     /// Any other dialog entity (it must emit `AppRequest` and provide its focus handle).
     Custom {
@@ -459,7 +469,11 @@ mod tests {
                         rest = &rest[i + 1..];
                         let lit: String = rest
                             .chars()
-                            .take_while(|c| c.is_ascii_lowercase() || matches!(c, '_' | '.'))
+                            .take_while(|c| {
+                                c.is_ascii_lowercase()
+                                    || c.is_ascii_digit()
+                                    || matches!(c, '_' | '.')
+                            })
                             .collect();
                         if rest[lit.len()..].starts_with('"') {
                             found.insert(lit);
@@ -489,6 +503,7 @@ mod tests {
             ui_keys::EXPANDED_GROUPS,
             crate::backdrop_setting::KEY,
             crate::binding_trust::SETTING_KEY,
+            crate::x11::SETTING_KEY,
         ] {
             assert!(found.contains(key), "{key}");
         }
