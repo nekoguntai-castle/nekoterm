@@ -100,6 +100,14 @@ impl StreamPlan {
             .is_some_and(|p| p.was_wiped_by_lock())
     }
 
+    /// The session starts with a login automation (a user name or a saved password to answer with).
+    pub fn has_login_automation(&self) -> bool {
+        self.telnet
+            .as_ref()
+            .and_then(|t| t.login.as_ref())
+            .is_some_and(|l| !l.username.is_empty() || self.password.is_some())
+    }
+
     /// Drop the saved password now (login finished, or the tab went away).
     pub fn release_password(&self) {
         if let Some(p) = &self.password {

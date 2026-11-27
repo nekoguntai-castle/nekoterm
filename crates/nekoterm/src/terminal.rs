@@ -164,10 +164,15 @@ impl Shared {
         session: &dyn Session,
         data: &[u8],
     ) -> Option<crate::streams::gate::Decision> {
-        use crate::streams::gate::Facts;
         if !lock(&self.log).as_ref().is_some_and(|l| l.logs_input()) {
             return None;
         }
+        Some(self.gate.decide(data, &self.facts(session)))
+    }
+
+    /// What is known about the session right now (the terminal settings and the telnet state).
+    fn facts(&self, session: &dyn Session) -> crate::streams::gate::Facts {
+        use crate::streams::gate::Facts;
         let kind = session.kind();
         let mut facts = Facts {
             kind,
@@ -186,7 +191,7 @@ impl Shared {
                 )
             );
         }
-        Some(self.gate.decide(data, &facts))
+        facts
     }
 
     /// Record the decision made for input that was accepted for sending.
@@ -400,6 +405,14 @@ impl Terminal {
             },
             wake_rx,
         ))
+    }
+
+    /// Is what is typed into this terminal right now hidden (a no-echo password, a password
+    /// prompt)? The same answer the session log's gate gives, asked whether or not a log runs.
+    pub fn input_hidden_now(&self) -> bool {
+        self.shared
+            .gate
+            .is_hidden(&self.shared.facts(&*self.session))
     }
 
     /// What the user typed (keys, committed text, paste): written to the session, and to the session
