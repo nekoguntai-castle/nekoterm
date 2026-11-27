@@ -1273,6 +1273,12 @@ impl SettingsDialog {
                 p.text_dim,
             ));
         }
+        if let Some(why) = cx
+            .try_global::<crate::backdrop_setting::Failure>()
+            .and_then(|f| f.0.clone())
+        {
+            bd_col = bd_col.child(message(format!("Could not apply: {why}"), p.warn));
+        }
         let mut shell_col = div()
             .flex()
             .flex_col()
