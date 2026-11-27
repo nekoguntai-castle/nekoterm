@@ -44,6 +44,12 @@ impl Session for Adapter {
     fn byte_session(&self) -> Option<Arc<dyn ByteSession>> {
         Some(self.byte.clone())
     }
+
+    fn input_hidden(&self) -> Option<bool> {
+        self.byte
+            .downcast_ref::<stream::PtySession>()
+            .and_then(|p| p.inner().input_hidden())
+    }
 }
 
 impl Drop for Adapter {

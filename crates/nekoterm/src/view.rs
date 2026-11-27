@@ -344,9 +344,6 @@ pub struct TerminalView {
     pub title: String,
     ended: Option<SessionEnd>,
     ended_sent: bool,
-    /// Where this tab's session log is written, and why it could not be (see `streams::logging`).
-    log_path: Option<std::path::PathBuf>,
-    log_error: Option<String>,
     /// A local shell that Enter can start again after it ended.
     restartable: bool,
     /// How to start the local shell (default shell when `None`); used again on restart.
@@ -397,8 +394,6 @@ impl TerminalView {
             title,
             ended: None,
             ended_sent: false,
-            log_path: None,
-            log_error: None,
             restartable,
             _wake_task: None,
             blink: BlinkPhase::default(),
@@ -440,36 +435,28 @@ impl TerminalView {
         theme: Arc<Theme>,
     ) -> Result<(Terminal, futures::channel::mpsc::UnboundedReceiver<()>), String> {
         let emu = self.settings.emu();
-        self.log_path = None;
-        self.log_error = None;
-        let log = match self.settings.log.as_ref().map(|s| s.open()) {
-            Some(Ok((l, path))) => {
-                self.log_path = Some(path);
-                Some(l)
-            }
-            Some(Err(e)) => {
-                self.log_error = Some(format!("Session logging could not start: {e}"));
-                None
-            }
-            None => None,
-        };
+        // The settings as they are when this session starts (`TermSettings::log`); opening the file
+        // happens on the log's writer thread, so nothing here can wait on a disk.
+        let log = self.settings.log.as_ref().map(|s| s.open());
         Terminal::start_logged(c, cols, rows, theme, emu, log)
     }
 
-    /// The file this tab logs to now, if it logs.
-    pub fn log_path(&self) -> Option<&std::path::Path> {
-        self.log_path.as_deref().filter(|_| {
-            self.terminal
-                .as_ref()
-                .is_some_and(|t| t.shared.logging.load(std::sync::atomic::Ordering::Relaxed))
-        })
+    /// What this tab's log is doing, from the live log handle. A tab whose session is over shows
+    /// nothing: there is nothing left to record.
+    pub fn log_status(&self) -> crate::streams::logging::LogStatus {
+        use crate::streams::logging::LogStatus;
+        match &self.terminal {
+            Some(t)
+                if self.ended.is_none()
+                    && !t.shared.exited.load(std::sync::atomic::Ordering::SeqCst) =>
+            {
+                LogStatus::of(&t.shared)
+            }
+            _ => LogStatus::Off,
+        }
     }
 
-    pub fn log_error(&self) -> Option<&str> {
-        self.log_error.as_deref()
-    }
-
-    /// Start logging a running tab to `path` (see `streams::logging`).
+    /// Start logging a running tab (see `streams::logging`). The file is opened in the background.
     pub fn start_logging(
         &mut self,
         spec: &crate::streams::logging::LogSpec,
@@ -479,10 +466,14 @@ impl TerminalView {
             .as_ref()
             .ok_or_else(|| "The tab has no running session.".to_string())?;
         let path = spec.path();
-        crate::streams::logging::start(&t.shared, &spec.eff, &path)
-            .map_err(|e| format!("Logging could not start: {e}"))?;
-        self.log_path = Some(path.clone());
+        crate::streams::logging::start(&t.shared, &spec.eff, &path);
         Ok(path)
+    }
+
+    /// The logging settings for the next session this view starts (a restarted shell). A running log
+    /// is not touched: settings apply to sessions that start after the change.
+    pub fn set_log_spec(&mut self, spec: Option<crate::streams::logging::LogSpec>) {
+        self.settings.log = spec;
     }
 
     /// Stop logging; the file is flushed in the background.
@@ -535,11 +526,9 @@ impl TerminalView {
         let emu_changed = settings.emu() != self.settings.emu();
         self.font = settings.font.clone();
         self.font_size = settings.font_size;
-        let log = self.settings.log.clone();
+        // The logging spec is replaced like the rest, whatever it is (also `None`): it only decides
+        // how the *next* session of this view starts; the log of the running one is left alone.
         self.settings = settings.clone();
-        if self.settings.log.is_none() {
-            self.settings.log = log;
-        }
         if theme_changed {
             self.theme = theme.clone();
             if let Some(t) = &self.terminal {

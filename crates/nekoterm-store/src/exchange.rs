@@ -901,6 +901,15 @@ fn apply(
         }
         let mut nb = b.clone();
         scrub_bookmark(&mut nb, &mut report.warnings);
+        // A document must not be able to start recording what the user types (passwords included):
+        // typed-input logging is switched on only by the user, on this machine.
+        if let Some(l) = nb.log.as_mut().filter(|l| l.log_input == Some(true)) {
+            l.log_input = None;
+            report.warnings.push(format!(
+                "bookmark {:?}: \"log what I type\" was not imported (switch it on in the bookmark if you want it)",
+                b.title
+            ));
+        }
         let now = now_ms();
         if nb.created_at == 0 {
             nb.created_at = now;
