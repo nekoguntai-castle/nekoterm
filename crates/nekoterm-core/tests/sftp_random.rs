@@ -797,7 +797,9 @@ async fn run_seed_inner(seed: u64, log_out: Arc<Mutex<Vec<String>>>) -> Result<(
                             .collect();
                         for rel in snap1.keys() {
                             let leaf = rel.rsplit('/').next().unwrap_or(rel);
+                            // (A probe whose removal a lost connection cut short is an empty hidden file, see `check_chain`.)
                             if is_partial_name(leaf.as_bytes())
+                                && !(leaf.starts_with(".probe.") && snap1[rel].is_empty())
                                 && statics[ci].want(rel).is_none()
                                 && !user_names.contains(rel)
                             {
@@ -1641,7 +1643,9 @@ fn check_chain(k: &Check) -> Result<(), String> {
     // A completed chain has every file (but skipped ones).
     if *k.final_state == TransferState::Completed {
         for (rel, _) in &c.files {
-            if k.c.skipped.contains(rel) {
+            // (A name the user touched while a pass ran may have been touched after the engine had looked at it: what
+            // the user left is what survives, which the check above has seen.)
+            if k.c.skipped.contains(rel) || last.get(rel.as_str()).is_some_and(|u| u.live) {
                 continue;
             }
             let has_copy = k.present.iter().any(|(n, v)| {
