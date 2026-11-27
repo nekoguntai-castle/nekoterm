@@ -97,6 +97,21 @@ pub fn user_name() -> String {
         .unwrap_or_else(|| "user".into())
 }
 
+/// This machine's host name (what a program's OSC 7 report carries as the host of a local path).
+/// Empty when it cannot be told.
+pub fn hostname() -> String {
+    os::hostname().unwrap_or_default()
+}
+
+/// The working directory of what runs in the foreground of the local shell `shell_pid`'s
+/// terminal: the foreground process group's leader, else the shell itself. Read from the OS, so
+/// it is only a guess for a program that does not say where it is (see `shell_integration`).
+/// Only Linux can tell for now: `None` elsewhere. The caller makes sure the process is still the
+/// one it started (a pid can be reused after it ends).
+pub fn foreground_cwd(shell_pid: u32) -> Option<PathBuf> {
+    os::foreground_cwd(shell_pid)
+}
+
 /// `$NEKOTERM_KNOWN_HOSTS`, else `~/.ssh/known_hosts` (a relative `known_hosts` when there is no home).
 pub fn default_known_hosts() -> PathBuf {
     if let Some(p) = std::env::var_os("NEKOTERM_KNOWN_HOSTS").filter(|p| !p.is_empty()) {

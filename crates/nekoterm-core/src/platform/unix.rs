@@ -27,6 +27,70 @@ pub(super) fn user_name() -> Option<String> {
     None
 }
 
+pub(super) fn hostname() -> Option<String> {
+    let mut buf = [0u8; 256];
+    // SAFETY: gethostname writes at most `buf.len()` bytes into our buffer.
+    let rc = unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) };
+    if rc != 0 {
+        return None;
+    }
+    let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    String::from_utf8(buf[..end].to_vec())
+        .ok()
+        .filter(|h| !h.is_empty())
+}
+
+/// Linux: `/proc/<pid>/stat` names the terminal's foreground process group (field 8, `tpgid`),
+/// and `/proc/<that>/cwd` is its directory. A group whose leader has gone is looked up as the
+/// shell. Other Unix systems have no `/proc` to ask.
+#[cfg(target_os = "linux")]
+pub(super) fn foreground_cwd(shell_pid: u32) -> Option<std::path::PathBuf> {
+    let stat = std::fs::read_to_string(format!("/proc/{shell_pid}/stat")).ok()?;
+    foreground_group(&stat)
+        .filter(|p| *p > 0 && *p != shell_pid)
+        .and_then(|p| std::fs::read_link(format!("/proc/{p}/cwd")).ok())
+        .or_else(|| std::fs::read_link(format!("/proc/{shell_pid}/cwd")).ok())
+        .filter(|p| p.is_absolute())
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(super) fn foreground_cwd(_shell_pid: u32) -> Option<std::path::PathBuf> {
+    None
+}
+
+/// `tpgid` out of the text of `/proc/<pid>/stat`: the fields after the command name (which is in
+/// parentheses and can hold spaces and parentheses itself, so the last `)` is the end of it) are
+/// state, ppid, pgrp, session, tty_nr, tpgid.
+#[cfg(target_os = "linux")]
+fn foreground_group(stat: &str) -> Option<u32> {
+    let after = stat.get(stat.rfind(')')? + 1..)?;
+    let tpgid: i64 = after.split_whitespace().nth(5)?.parse().ok()?;
+    u32::try_from(tpgid).ok()
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod proc_tests {
+    use super::*;
+
+    #[test]
+    fn the_foreground_group_is_read_past_a_command_name_with_spaces_and_parentheses() {
+        let stat = "123 (a) b (c) S 1 123 123 34816 4242 4194560 1 0";
+        assert_eq!(foreground_group(stat), Some(4242));
+        assert_eq!(foreground_group("123 (x) S 1 123 123 0 -1 0"), None);
+        assert_eq!(foreground_group("garbage"), None);
+    }
+
+    #[test]
+    fn a_process_without_a_terminal_answers_with_its_own_directory() {
+        assert!(foreground_cwd(std::process::id()).is_some());
+    }
+
+    #[test]
+    fn a_pid_that_does_not_exist_has_no_directory() {
+        assert_eq!(foreground_cwd(u32::MAX - 1), None);
+    }
+}
+
 /// Unix has no fallback: the environment decides (see `platform::home_dir`).
 pub(super) fn home_fallback() -> Option<std::path::PathBuf> {
     None

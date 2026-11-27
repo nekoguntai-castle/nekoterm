@@ -22,3 +22,8 @@ xattr = { path = "third_party/xattr" }
 # `client::Config::manual_window_adjust` and `ChannelWriteHalf::window_consumed`.
 # See third_party/russh/NEKOTERM.md and NEKOTERM.patch (diff against the 0.65.4 release).
 russh = { path = "third_party/russh" }
+# alacritty_terminal 0.26.0 cannot tell how far a screen's content has moved into history once the
+# history limit is reached. The patched copy counts the lines scrolled into history and the grid
+# resets (`Grid::scrolled_lines`, `Grid::epoch`); command marks (shell integration) need them.
+# See third_party/alacritty_terminal/NEKOTERM.md. Drop this once upstream has an equivalent.
+alacritty_terminal = { path = "third_party/alacritty_terminal" }
