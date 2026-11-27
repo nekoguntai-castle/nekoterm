@@ -220,7 +220,13 @@ serial) drive the terminal through one interface (`nekoterm_core::stream`: `Byte
   while the space allows it. When the active pane closes (or ends) the next pane in layout order takes the keyboard, else the
   previous one. Zoom shows the active pane at the tab's full size and ends when another pane becomes active, the zoomed pane
   closes, one pane is left, or a split, a resize or a focus move is asked for; a hidden pane ending leaves it alone. A press on a
-  pane makes it the active one. Sizes are computed once per layout change (`Root::apply_sizes`) and sent to a terminal only when
+  pane makes it the active one. A prompt (host key, password, login) never stays hidden: it ends a zoom that hides it (or
+  refuses to start one), and a waiting pane that is not the active one has its border in the attention colour and marks the tab.
+  A split whose connect finishes late adds its pane to its own tab and leaves the shown tab and the keyboard where they are; one
+  whose target pane closed meanwhile is dropped with a message before any unlock or confirmation is asked for. A divider is
+  identified by the two panes beside it, so a drag that outlives one of them moves nothing. Each pane's size is its own
+  (`Workspace::pane_rects`) and a session that (re)starts begins with it. Closing a tab removes all its panes as one batch.
+  The close-tab confirmation acts on the panes present when it is answered. Sizes are computed once per layout change (`Root::apply_sizes`) and sent to a terminal only when
   its grid changes. Closing a tab asks once and says how many sessions end. Not built yet: floating panes, drag to rearrange,
   arrange commands, snap, tear-off, broadcast input, saved layouts, dimming (`docs/TRACKER.md`).
 

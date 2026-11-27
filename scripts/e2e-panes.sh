@@ -20,6 +20,8 @@
 #   8. Close a tab that has three panes: one dialog, all three shells end, the other tab stays.
 #   9. Split with the same bookmark (SSH fixture): the new pane logs in again with the saved
 #      password through the ordinary bookmark flow; `exit` there ends only that pane.
+#  10. A prompt in a pane hidden by a zoom: the zoom ends (or is refused when the prompt is
+#      already there) and the prompt is on screen, answerable, with its pane marked.
 # Needs the SSH fixture (scenario 9). The shots must be looked at by eye.
 set -u
 # Never reach the developer's real keyring from a test (a locked one waits for an unlock dialog);
@@ -223,6 +225,28 @@ shot p23-remote-pane-ended
 check "exit in one SSH pane: the other connection stays ($(connections))" '[ "$(connections)" = "$C1" ] && alive'
 check "no password in the app log" '! grep -aq "$PASSWORD" "$OUT/app.log"'
 check "the app did not crash" '! grep -aiq "panicked" "$OUT/app.log"'
+
+# --- 10. a prompt that arrives in a pane hidden by a zoom: the zoom must not hide it
+key ctrl+shift+f 0.4; $XI type "Typed"; sleep 0.6; key Down 0.4; key Return 2.5   # a new tab: password prompt
+$XI type "$PASSWORD"; key Return 4.0
+run "echo TYPED-\$((6*7))" 1.0
+key ctrl+shift+s 1.5                       # a local shell below, active
+run "stty size > \"$OUT/h_before\"" 0.6
+key alt+shift+Up 0.6                       # back to the SSH pane
+docker exec "$BASTION_CONTAINER" sh -c "pkill -9 -f 'sshd-session.*tester'" >/dev/null 2>&1
+sleep 3
+shot p24-ssh-pane-dropped
+key Return 0.0                             # reconnect: the password prompt comes in a moment
+key alt+shift+Down 0.0                     # to the local shell...
+key ctrl+shift+z 0.0                       # ...and zoom it, racing the prompt
+sleep 4
+shot p25-prompt-not-hidden
+run "stty size > \"$OUT/h_after\"" 0.8
+check "the zoom ended or was refused: the local pane is not full height ($(rows "$OUT/h_before") -> $(rows "$OUT/h_after") rows)" '[ -n "$(rows "$OUT/h_after")" ] && [ "$(rows "$OUT/h_after")" = "$(rows "$OUT/h_before")" ]'
+$XI click $((WX+600)) $((WY+120)); sleep 0.6   # a click on the waiting pane makes it the active one
+$XI type "$PASSWORD"; key Return 4.0
+shot p26-prompt-answered
+check "the waiting pane's prompt could be answered: it logged in ($(connections) connection)" '[ "$(connections)" = 1 ]'
 
 kill "$APP" 2>/dev/null; wait "$APP" 2>/dev/null
 bash "$ROOT/crates/nekoterm-core/tests/fixture/fixture.sh" stop >/dev/null 2>&1

@@ -184,9 +184,14 @@ fn sizes(children: &[(Layout, f32)], extent: f32, axis: Axis) -> Vec<f32> {
     sz
 }
 
-/// A divider between child `index` and child `index + 1` of the split reached by `path`.
+/// A divider between child `index` and child `index + 1` of the split reached by `path`. Its
+/// identity is the pair of panes on its two sides (`before`: the last pane of the child before it,
+/// `after`: the first pane of the child after it): a path and an index name a place in the tree,
+/// which changes when a pane closes, while the pair names the divider (see `find_divider`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Divider {
+    pub before: PaneId,
+    pub after: PaneId,
     pub path: Vec<usize>,
     pub index: usize,
     pub axis: Axis,
@@ -246,6 +251,8 @@ impl Layout {
                 for (i, s) in sz.iter().enumerate().take(children.len() - 1) {
                     pos += s;
                     out.push(Divider {
+                        before: children[i].0.last_leaf(),
+                        after: children[i + 1].0.first_leaf(),
                         path: path.to_vec(),
                         index: i,
                         axis: *axis,
@@ -256,6 +263,14 @@ impl Layout {
             }
         });
         out
+    }
+
+    /// The divider between these two panes as the tree is now, or None when there is none (one of
+    /// them closed, or they are no longer neighbours across a divider).
+    pub fn find_divider(&self, area: Rect, before: PaneId, after: PaneId) -> Option<Divider> {
+        self.dividers(area)
+            .into_iter()
+            .find(|d| d.before == before && d.after == after)
     }
 
     fn node_rect(&self, area: Rect, path: &[usize]) -> Option<Rect> {
@@ -563,6 +578,33 @@ mod tests {
             }
         }
         l.check().expect("valid");
+    }
+
+    #[test]
+    fn a_divider_is_found_by_the_panes_beside_it_not_by_its_place_in_the_tree() {
+        let p = ids(3);
+        let mut l = Layout::Leaf(p[0]);
+        l.split_leaf(p[0], Axis::Horizontal, p[1]);
+        l.split_leaf(p[1], Axis::Horizontal, p[2]);
+        let a = area();
+        let d = l.find_divider(a, p[1], p[2]).expect("between b and c");
+        assert_eq!((d.path.clone(), d.index), (vec![], 1));
+        // The first pane closes: the same divider is now the first one of the split.
+        l.remove(p[0]);
+        let d2 = l.find_divider(a, p[1], p[2]).expect("still there");
+        assert_eq!((d2.path.clone(), d2.index), (vec![], 0));
+        // A stale identity finds nothing, so a drag that still carries it moves nothing.
+        assert!(l.find_divider(a, p[0], p[1]).is_none());
+        let before = l.clone();
+        if let Some(d) = l.find_divider(a, p[0], p[1]) {
+            l.drag_divider(a, &d.path, d.index, 300.0);
+        }
+        assert_eq!(l, before);
+        // Panes that are not directly across one divider are not a divider.
+        let mut three = Layout::Leaf(p[0]);
+        three.split_leaf(p[0], Axis::Horizontal, p[1]);
+        three.split_leaf(p[1], Axis::Horizontal, p[2]);
+        assert!(three.find_divider(a, p[0], p[2]).is_none());
     }
 
     #[test]
