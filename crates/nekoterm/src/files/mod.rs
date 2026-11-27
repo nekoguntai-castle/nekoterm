@@ -578,6 +578,7 @@ impl FilesView {
             }
             Msg::Cleaned(id) => {
                 if self.board.cleaned(id) {
+                    crate::stats::trace(&format!("files-row-cleaned id={}", id.0));
                     cx.notify();
                 }
             }
@@ -589,6 +590,11 @@ impl FilesView {
                     (None, None) => Some("It is not known where its partial files are.".into()),
                     (l, _) => l,
                 };
+                crate::stats::trace(&format!(
+                    "files-row-swept id={} left={}",
+                    id.0,
+                    left.is_some()
+                ));
                 if self.board.swept(id, left.clone()) {
                     self.queue.forget(id);
                     self.dests.remove(&id);
@@ -640,6 +646,14 @@ impl FilesView {
         }
         self.pending_cwd = None;
         self.sel.prune(&self.listing);
+        // For the end-to-end scripts: the text a name that is not plain is drawn as.
+        if crate::stats::enabled() {
+            for r in (0..self.listing.len()).take(2_000) {
+                if let Some(e) = self.listing.at(r).filter(|e| e.altered) {
+                    crate::stats::trace(&format!("files-name-drawn {}", e.shown));
+                }
+            }
+        }
         if let Some(n) = self.want_select.take()
             && let Some(row) = self.listing.row_of(&n)
         {
@@ -1717,6 +1731,7 @@ impl FilesView {
             self.queue.forget(id);
             self.batch_of.remove(&id);
             self.dests.remove(&id);
+            crate::stats::trace(&format!("files-row-cleared id={}", id.0));
         }
         cx.notify();
     }
@@ -1729,6 +1744,7 @@ impl FilesView {
             self.queue.forget(id);
             self.batch_of.remove(&id);
             self.dests.remove(&id);
+            crate::stats::trace(&format!("files-row-cleared id={}", id.0));
         }
         cx.notify();
     }
@@ -1875,6 +1891,9 @@ impl FilesView {
             ));
         }
         if applied.failed_now {
+            if let QueueEvent::State { id, .. } = &ev {
+                crate::stats::trace(&format!("files-transfer-failed id={}", id.0));
+            }
             self.attention = true;
             self.panel_open = true;
             cx.emit(FilesEvent::Attention);

@@ -18,15 +18,20 @@
 #   5. A 30 MB download, rate limited so it can be paused: paused (the partial file stops growing),
 #      resumed, completed with a matching SHA-256.
 #   6. Cancel in the middle of a 30 MB download and of a 30 MB upload: no temporary file is left on
-#      either side.
+#      either side; both rows reach plain "Cancelled" (not stuck on "removing partial files") and
+#      Clear finished takes them away.
 #   7. Delete a folder with files: the confirmation (Tab, Return), then the folder is gone.
 #   8. A file whose name holds an escape sequence and a right-to-left override is listed as harmless
-#      text (screenshot).
+#      text: the text the row is drawn with (a PERF trace line) is exactly the spelled-out form.
 #   9. A 5,000-entry folder lists and scrolls (screenshots, time from the PERF trace).
 #  10. The connection is killed in the middle of a 30 MB download: the partial file stays, Enter
-#      reconnects the pane (password prompt), the transfer finishes from the partial file.
+#      reconnects the pane (password prompt), the transfer finishes from the partial file by itself (the
+#      transfer waits for the connection; there is no click on Retry).
+#  10b. A download and an upload that FAIL (the destination folder turns read-only while data flows, so the
+#      publishing rename is refused) keep their partial file; Clear removes it, on both sides.
 #  12. Closing the pane with a transfer running asks first; yes cancels it and no temporary file is left.
 #  13. Quitting with a transfer running asks first, cancels, and the app exits after the clean-up.
+#  13b. The same through the window's close button (an X11 WM_DELETE_WINDOW message from scripts/xinput.py).
 #  11. A bookmark with a saved password (seeded vault): "Open files" in its sidebar menu opens a Files
 #      pane through the ordinary bookmark flow (unlock dialog), and an upload through it works.
 set -u
@@ -157,6 +162,15 @@ click "${BTN_CANCEL_X:-967}" "${BTN_CANCEL_Y:-485}" 1 3
 shot s17-upload-cancelled
 check "cancel (upload): no temporary file and no result file on the server" '[ -z "$(srv "ls -a /home/tester/e2e | grep -E \"big-up|nekopart\"")" ]'
 
+# Both cancelled rows reached plain "Cancelled": the queue was asked whether a clean-up runs (the runs had
+# removed their own partial files, so no CleanedUp event comes) and the rows are not stuck on "removing partial
+# files" with Clear disabled. Clear finished then takes them away.
+check "cancel: both cancelled rows left the clean-up state" '[ "$(grep -ac "PERF files-row-cleaned" "$OUT/app.log")" -ge 2 ]'
+CL0=$(grep -ac "PERF files-row-cleared" "$OUT/app.log")
+click "${BTN_CLEARALL_X:-947}" "${BTN_CLEARALL_Y:-457}" 1 1.5
+shot s17b-cleared
+check "cancel: Clear finished took the cancelled rows away" '[ "$(grep -ac "PERF files-row-cleared" "$OUT/app.log")" -gt "$CL0" ]'
+
 # ---- 7. delete a folder with files (the danger dialog: Tab, then Return)
 k ctrl+l 0.5
 $XI type '/home/tester/e2e'; $XI key Return; sleep 1.5
@@ -172,6 +186,11 @@ shot s19-after-delete
 k ctrl+l 0.5
 $XI type '/home/tester/e2e/evil'; $XI key Return; sleep 2
 shot s20-hostile-name
+# The text the row is drawn with is in the trace (NEKOTERM_PERF): neither the escape character nor the
+# override is in it, and both are spelled out. Without `safe_name` the raw characters would be there.
+DRAWN=$(grep -a "PERF files-name-drawn" "$OUT/app.log" | tail -1 | sed 's/^PERF files-name-drawn //; s/ [0-9.]*$//')
+echo "info: the hostile name is drawn as: $DRAWN"
+check "the hostile name is drawn as harmless text" '[ "$DRAWN" = "esc⟦ESC⟧[31mred⟦U+202E⟧gpj.exe" ]'
 check "the app is still running after listing the hostile name" 'alive'
 
 # ---- 9. 5,000 entries
@@ -203,17 +222,48 @@ k Return 3.0
 shot s25-reconnect-password-prompt
 $XI type "$PASSWORD"; $XI key Return; sleep 4
 shot s26-reconnected
-if ! until_ok '[ -e "$OUT/dl3/big30.bin" ]' 25; then
-  # The automatic retries ran out while the pane was offline: Retry continues from the partial file.
-  click "${BTN_RETRY_X:-918}" "${BTN_PAUSE_Y:-485}" 1 2
-  shot s27-after-retry-click
-fi
-until_ok '[ -e "$OUT/dl3/big30.bin" ]' 40
+# No click on Retry: while the pane waits for its connection the transfer waits too (it does not use up
+# its automatic retries), and it goes on from the partial file by itself once the pane is back.
+until_ok '[ -e "$OUT/dl3/big30.bin" ]' 60
 check "reconnect: the transfer finished with the same SHA-256" '[ "$(local_sha "$OUT/dl3/big30.bin")" = "$(srv_sha /home/tester/e2e/big30.bin)" ]'
 check "no temporary file is left after the retry" '[ -z "$(ls -a "$OUT/dl3" | grep nekopart)" ]'
 shot s28-after-reconnect-transfer
 RATE=$(grep "files-transfer-done" "$OUT/app.log" | tail -4)
 echo "info: transfers:"; echo "$RATE"
+
+# ---- 10b. a transfer that FAILED keeps its partial file for a retry; Clear removes it first, on both sides.
+#           The folder is made read-only while the data flows: the rename that publishes the file is refused.
+mkdir -p "$OUT/dl5"
+k ctrl+l 0.5
+$XI type '/home/tester/e2e'; $XI key Return; sleep 1.5
+$XI type 'big30'; sleep 0.5
+FA0=$(grep -ac "PERF files-transfer-failed" "$OUT/app.log")
+k ctrl+d 1.0
+$XI type "$OUT/dl5"; $XI key Return; sleep 3
+chmod 555 "$OUT/dl5"
+until_ok '[ "$(grep -ac "PERF files-transfer-failed" "$OUT/app.log")" -gt "$FA0" ]' 40
+chmod 755 "$OUT/dl5"
+shot s27-failed-download
+check "failed download: it failed and its partial file is still there" '[ "$(grep -ac "PERF files-transfer-failed" "$OUT/app.log")" -gt "$FA0" ] && [ -n "$(ls -a "$OUT/dl5" | grep nekopart)" ]'
+SW0=$(grep -ac "PERF files-row-swept" "$OUT/app.log")
+click "${BTN_CLEAR_X:-969}" "${BTN_PAUSE_Y:-485}" 1 3
+shot s27b-failed-download-cleared
+check "failed download: Clear removed the partial file and the row" '[ "$(grep -ac "PERF files-row-swept" "$OUT/app.log")" -gt "$SW0" ] && [ -z "$(ls -a "$OUT/dl5" | grep nekopart)" ]'
+srv 'mkdir -p ~/e2e/ro'
+k ctrl+l 0.5
+$XI type '/home/tester/e2e/ro'; $XI key Return; sleep 1.5
+FA1=$(grep -ac "PERF files-transfer-failed" "$OUT/app.log")
+k ctrl+u 1.0
+$XI type "$OUT/local/big-up.bin"; $XI key Return; sleep 3
+srv 'chmod 555 ~/e2e/ro'
+until_ok '[ "$(grep -ac "PERF files-transfer-failed" "$OUT/app.log")" -gt "$FA1" ]' 40
+srv 'chmod 755 ~/e2e/ro'
+shot s27c-failed-upload
+check "failed upload: it failed and its partial file is on the server" '[ "$(grep -ac "PERF files-transfer-failed" "$OUT/app.log")" -gt "$FA1" ] && [ -n "$(srv "ls -a /home/tester/e2e/ro | grep nekopart")" ]'
+SW1=$(grep -ac "PERF files-row-swept" "$OUT/app.log")
+click "${BTN_CLEAR_X:-969}" "${BTN_PAUSE_Y:-485}" 1 4
+shot s27d-failed-upload-cleared
+check "failed upload: Clear removed the partial file on the server" '[ "$(grep -ac "PERF files-row-swept" "$OUT/app.log")" -gt "$SW1" ] && [ -z "$(srv "ls -a /home/tester/e2e/ro | grep nekopart")" ]'
 
 # ---- 12. closing the pane with a transfer running asks first; yes cancels it and the engine removes the
 #          partial file (the app waits for that, at most 5 seconds)
@@ -241,6 +291,28 @@ k Return 0.5
 until_ok '! alive' 15
 check "quit with a running transfer: the app exited after the confirmation" '! alive'
 check "quit: no temporary file and no result file on the server" '[ -z "$(srv "ls -a /home/tester | grep -E \"big-up|nekopart\"")" ]'
+APP=""
+stop_app
+
+# ---- 13b. the window's close button is a quit request: it asks the same question and waits for the same
+#           clean-up (an X11 WM_DELETE_WINDOW client message, which is what a window manager sends)
+echo "=== phase 13b" >> "$OUT/app.log"
+start_app
+$XI type "$PASSWORD"; $XI key Return; sleep 3
+k ctrl+shift+p 0.6
+$XI type 'Open files for this host'; sleep 0.6
+$XI key Return; sleep 2.5
+$XI type "$PASSWORD"; $XI key Return; sleep 3.5
+k ctrl+u 1.0
+$XI type "$OUT/local/big-up.bin"; $XI key Return; sleep 3
+$XI close "$W"; sleep 1.5
+shot s29d-window-close-asks
+check "window close with a running transfer: the app is still there (the question is open)" 'alive'
+k Tab 0.4
+k Return 0.5
+until_ok '! alive' 15
+check "window close: the app exited after the confirmation" '! alive'
+check "window close: no temporary file and no result file on the server" '[ -z "$(srv "ls -a /home/tester | grep -E \"big-up|nekopart\"")" ]'
 APP=""
 stop_app
 
