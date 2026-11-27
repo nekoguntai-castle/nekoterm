@@ -63,7 +63,10 @@ impl LocalEcho {
             }
             StateChange::Login(l) => {
                 self.login_sending = *l == LoginState::Sending;
-                (self.login_sending && !self.remote).then(|| NOT_HIDING_LOGIN.to_string())
+                // Only the password step, and only when the answer really goes out while the server
+                // is not echoing (the engine withholds it otherwise): the user-name step is not a secret.
+                (self.login_sending && !self.remote && self.at_password)
+                    .then(|| NOT_HIDING_LOGIN.to_string())
             }
             _ => None,
         }
@@ -159,7 +162,18 @@ fn skip_escape(data: &[u8], i: usize) -> usize {
             }
             (j + 1).min(data.len())
         }
-        Some(_) => (i + 2).min(data.len()),
+        // SS3 (`ESC O x`: F1..F4, application-mode arrows): the O and one more byte.
+        Some(b'O') => (i + 2).min(data.len()),
+        // An Alt chord: ESC and one character (a multi-byte character counts as one).
+        Some(&b) => {
+            let width = match b {
+                0xc0..=0xdf => 2,
+                0xe0..=0xef => 3,
+                0xf0..=0xf7 => 4,
+                _ => 1,
+            };
+            (i + width).min(data.len())
+        }
         None => i,
     }
 }
@@ -246,8 +260,32 @@ mod tests {
     }
 
     #[test]
+    fn escape_prefixed_input_is_skipped_by_its_own_length() {
+        let mut e = LocalEcho::default();
+        // An Alt chord (ESC + one byte) followed by more keys: only the chord is skipped.
+        assert_eq!(e.typed(b"\x1bbxy").echo, b"xy");
+        assert_eq!(
+            e.typed("\x1b\u{e9}z".as_bytes()).echo,
+            b"z",
+            "Alt + a multi-byte character"
+        );
+        // SS3 and CSI sequences are skipped whole.
+        assert_eq!(e.typed(b"\x1bOPab").echo, b"ab");
+        assert_eq!(e.typed(b"\x1b[1;5Cab").echo, b"ab");
+        assert_eq!(e.typed(b"\x1b[Aa\x1b[Bb").echo, b"ab");
+        // A lone ESC at the end of the chunk, and ESC ESC.
+        assert_eq!(e.typed(b"a\x1b").echo, b"a");
+        assert_eq!(e.typed(b"\x1b\x1bq").echo, b"q");
+    }
+
+    #[test]
     fn the_login_answer_is_never_drawn_and_unhidden_sending_is_announced() {
         let mut e = LocalEcho::default();
+        // The user-name step: no warning.
+        e.on_output(b"login: ");
+        assert_eq!(e.on_state(&StateChange::Login(LoginState::Sending)), None);
+        e.on_state(&StateChange::Login(LoginState::Waiting));
+        e.on_output(b"\r\nPassword: ");
         let n = e.on_state(&StateChange::Login(LoginState::Sending));
         assert_eq!(n.as_deref(), Some(NOT_HIDING_LOGIN));
         assert!(!e.is_local());
@@ -257,6 +295,7 @@ mod tests {
         // With the server echoing there is nothing to warn about.
         let mut e = LocalEcho::default();
         e.on_state(&neg(true));
+        e.on_output(b"Password: ");
         assert_eq!(e.on_state(&StateChange::Login(LoginState::Sending)), None);
     }
 

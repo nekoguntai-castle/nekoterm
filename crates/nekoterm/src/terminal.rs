@@ -160,13 +160,17 @@ impl Shared {
         lock(&self.log).as_ref().map(|l| (l.path(), l.state()))
     }
 
-    /// Record what the user typed, unless the terminal hides it (`streams::gate`).
-    fn log_typed(&self, session: &dyn Session, data: &[u8]) {
-        use crate::streams::gate::{Decision, Facts, MARKER};
-        let guard = lock(&self.log);
-        let Some(l) = guard.as_ref().filter(|l| l.logs_input()) else {
-            return;
-        };
+    /// Decide, before the input is sent (the terminal settings and the prompt are read as they are
+    /// now), whether what the user typed may be recorded (`streams::gate`).
+    fn decide_typed(
+        &self,
+        session: &dyn Session,
+        data: &[u8],
+    ) -> Option<crate::streams::gate::Decision> {
+        use crate::streams::gate::Facts;
+        if !lock(&self.log).as_ref().is_some_and(|l| l.logs_input()) {
+            return None;
+        }
         let kind = session.kind();
         let mut facts = Facts {
             kind,
@@ -185,7 +189,17 @@ impl Shared {
                 )
             );
         }
-        match self.gate.decide(data, &facts) {
+        Some(self.gate.decide(data, &facts))
+    }
+
+    /// Record the decision made for input that was accepted for sending.
+    fn log_typed(&self, decision: crate::streams::gate::Decision, data: &[u8]) {
+        use crate::streams::gate::{Decision, MARKER};
+        let guard = lock(&self.log);
+        let Some(l) = guard.as_ref().filter(|l| l.logs_input()) else {
+            return;
+        };
+        match decision {
             Decision::Log => l.input(data),
             Decision::Hidden { first: true } => l.note(MARKER),
             Decision::Hidden { first: false } => {}
@@ -395,12 +409,17 @@ impl Terminal {
     /// log when it logs typed input (off unless the user asked, see `LogConfig::log_input`). Replies
     /// the emulator generates itself and mouse reports go through `session.write` and are not "typed".
     pub fn type_input(&self, data: &[u8]) {
-        if self.shared.logging.load(Ordering::Relaxed)
-            && self.shared.log_input.load(Ordering::Relaxed)
+        // Decided first (the terminal settings change once the program reads the input), written only
+        // when the session took the input: refused input (connecting, queue full) never reaches the log.
+        let decision = (self.shared.logging.load(Ordering::Relaxed)
+            && self.shared.log_input.load(Ordering::Relaxed))
+        .then(|| self.shared.decide_typed(&*self.session, data))
+        .flatten();
+        if self.session.typed(data)
+            && let Some(d) = decision
         {
-            self.shared.log_typed(&*self.session, data);
+            self.shared.log_typed(d, data);
         }
-        self.session.typed(data);
     }
 
     /// Swap the palette used for OSC colour queries.
@@ -839,10 +858,15 @@ mod tests {
     struct KindSession {
         kind: nekoterm_core::stream::SessionKind,
         hidden: Mutex<Option<bool>>,
+        /// The session takes typed input (false: refused, as while connecting).
+        accepts: AtomicBool,
     }
 
     impl Session for KindSession {
         fn write(&self, _data: &[u8]) {}
+        fn typed(&self, _data: &[u8]) -> bool {
+            self.accepts.load(Ordering::SeqCst)
+        }
         fn resize(&self, _cols: u16, _rows: u16) {}
         fn close(&self) {}
         fn kind(&self) -> Option<nekoterm_core::stream::SessionKind> {
@@ -860,6 +884,7 @@ mod tests {
         let session = Arc::new(KindSession {
             kind,
             hidden: Mutex::new(None),
+            accepts: AtomicBool::new(true),
         });
         let (out, rx) = channel();
         let connected = Connected {
@@ -941,10 +966,10 @@ mod tests {
             SessionKind::Pty,
             nekoterm_core::log::LogConfig::new(&path).text().log_input(),
         );
-        // The prompt text does not matter when the terminal settings are known.
-        out.send(SessionEvent::Output(Bytes::from_static(b"Password: ")))
+        // The terminal's word counts when the prompt text does not say.
+        out.send(SessionEvent::Output(Bytes::from_static(b"$ ")))
             .expect("parser alive");
-        wait_bytes(&term, 10);
+        wait_bytes(&term, 2);
         *lock(&s.hidden) = Some(false);
         term.type_input(b"visible1");
         *lock(&s.hidden) = Some(true);
@@ -960,6 +985,45 @@ mod tests {
         );
         assert!(!got.contains("secret"), "{got}");
         assert_eq!(got.matches(crate::streams::gate::MARKER).count(), 1);
+    }
+
+    #[test]
+    fn a_password_inside_a_raw_mode_program_is_not_logged() {
+        use nekoterm_core::stream::SessionKind;
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("raw.log");
+        let (term, s, out) = logged(
+            SessionKind::Pty,
+            nekoterm_core::log::LogConfig::new(&path).text().log_input(),
+        );
+        // `script` or tmux: the local pty says echo is on, the program inside asks for a password.
+        *lock(&s.hidden) = Some(false);
+        out.send(SessionEvent::Output(Bytes::from_static(b"Password: ")))
+            .expect("parser alive");
+        wait_bytes(&term, 10);
+        term.type_input(b"raw-mode-secret\r");
+        finish(term);
+        let got = std::fs::read_to_string(&path).unwrap();
+        assert!(!got.contains("raw-mode-secret"), "{got}");
+    }
+
+    #[test]
+    fn input_the_session_refused_is_not_logged() {
+        use nekoterm_core::stream::SessionKind;
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("refused.log");
+        let (term, s, _out) = logged(
+            SessionKind::Telnet,
+            nekoterm_core::log::LogConfig::new(&path).text().log_input(),
+        );
+        s.accepts.store(false, Ordering::SeqCst);
+        term.type_input(b"never-sent\r");
+        s.accepts.store(true, Ordering::SeqCst);
+        term.type_input(b"sent-line\r");
+        finish(term);
+        let got = std::fs::read_to_string(&path).unwrap();
+        assert!(!got.contains("never-sent"), "{got}");
+        assert!(got.contains("sent-line"), "{got}");
     }
 
     #[test]
@@ -1058,6 +1122,7 @@ mod tests {
             let session = Arc::new(KindSession {
                 kind: SessionKind::Pty,
                 hidden: Mutex::new(None),
+                accepts: AtomicBool::new(true),
             });
             let (out, rx) = channel();
             let connected = Connected {

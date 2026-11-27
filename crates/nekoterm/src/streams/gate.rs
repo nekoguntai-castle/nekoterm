@@ -6,8 +6,10 @@
 //! * Local shell (Unix): the terminal's own settings, read from the PTY master at the time of the
 //!   keystroke. Typed text is hidden when ECHO is off while the line is still read in canonical
 //!   mode (`sudo`, `read -s`, `ssh`, `passwd`). A line editor such as readline clears ECHO too but
-//!   leaves canonical mode, so ordinary typing at a shell prompt is still logged. Windows: ConPTY
-//!   does not expose this, so a local Windows shell relies on the prompt text (below) only.
+//!   leaves canonical mode, so ordinary typing at a shell prompt is still logged. The prompt text
+//!   rule (below) applies as well, because a program that takes over the terminal (ssh to another
+//!   host, tmux, screen, `script`) leaves the local pty in raw mode, and only the wording tells.
+//!   Windows: ConPTY does not expose this, so a local Windows shell relies on the prompt text only.
 //! * SSH: nothing about the remote terminal is visible. NekoTerm's own password and passphrase
 //!   prompts are dialogs and never reach the terminal, so what they take is never logged. A
 //!   password typed at a prompt the remote program draws (`sudo`) is recognised only by the prompt
@@ -97,7 +99,10 @@ impl InputGate {
         use nekoterm_core::stream::SessionKind as K;
         let prompt = self.awaiting_secret();
         let hidden = match f.kind {
-            Some(K::Pty) => f.pty_hidden.unwrap_or(prompt),
+            // The terminal's word that input is hidden counts, and so does the prompt text: a
+            // raw-mode program (tmux, `script`, ssh to another host) leaves the local pty "not
+            // hidden" while the program inside asks for a password.
+            Some(K::Pty) => f.pty_hidden.unwrap_or(false) || prompt,
             Some(K::Telnet) => prompt || (f.remote_echo && f.login_active),
             _ => prompt,
         };
@@ -137,11 +142,11 @@ mod tests {
     }
 
     #[test]
-    fn a_local_pty_follows_the_terminal_settings_not_the_prompt_text() {
+    fn a_local_pty_hides_when_the_terminal_says_so() {
         let g = InputGate::default();
         let mut f = facts(K::Pty);
         f.pty_hidden = Some(false);
-        g.output(b"Password for the printer: ");
+        g.output(b"$ ");
         assert_eq!(g.decide(b"x", &f), Decision::Log, "the terminal shows it");
         f.pty_hidden = Some(true);
         assert_eq!(g.decide(b"s", &f), Decision::Hidden { first: true });
@@ -155,6 +160,23 @@ mod tests {
             Decision::Hidden { first: true },
             "a new stretch gets its own marker"
         );
+    }
+
+    #[test]
+    fn a_raw_mode_pty_still_hides_after_a_password_prompt() {
+        // tmux, screen, `script`, ssh to another host: the local pty reports "not hidden".
+        let g = InputGate::default();
+        let mut f = facts(K::Pty);
+        f.pty_hidden = Some(false);
+        g.output(b"Password: ");
+        assert_eq!(g.decide(b"hunter2", &f), Decision::Hidden { first: true });
+        assert_eq!(g.decide(b"\r", &f), Decision::Hidden { first: false });
+        g.output(b"\r\n$ ");
+        assert_eq!(g.decide(b"ls\r", &f), Decision::Log);
+        g.output(b"\r\nEnter passphrase for key: ");
+        assert_eq!(g.decide(b"abc\r", &f), Decision::Hidden { first: true });
+        g.output(b"\r\n[sudo] password for me: ");
+        assert_eq!(g.decide(b"zzz", &f), Decision::Hidden { first: true });
     }
 
     #[test]

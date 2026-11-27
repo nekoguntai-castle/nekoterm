@@ -1103,6 +1103,15 @@ impl Root {
             );
             return;
         };
+        if !view.read(cx).session_live() {
+            // Nothing is left to record: starting would create an empty file for a dead session.
+            self.toast(
+                ToastLevel::Info,
+                "This session has ended, so there is nothing to log. Reconnect first.".into(),
+                cx,
+            );
+            return;
+        }
         let (meta, global) = (ps.log.clone(), self.settings.session_log.clone());
         // One answer to "is it logging?": the live log handle (`LogStatus`), failed or not.
         if view.read(cx).log_status() != crate::streams::logging::LogStatus::Off {
@@ -2264,7 +2273,12 @@ impl Root {
             return;
         }
         self.palette_prev = window.focused(cx);
-        let p = cx.new(|cx| CommandPalette::new(window, cx));
+        let log_ended = self
+            .ws
+            .active_pane()
+            .and_then(|(_, ps)| ps.view.terminal(cx))
+            .is_some_and(|v| !v.read(cx).session_live());
+        let p = cx.new(|cx| CommandPalette::new(window, log_ended, cx));
         let sub = cx.subscribe_in(&p, window, |this, _p, req: &AppRequest, window, cx| {
             if matches!(req, AppRequest::CloseDialog | AppRequest::Run(_)) {
                 this.close_palette(window, cx);

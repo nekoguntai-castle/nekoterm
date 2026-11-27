@@ -15,7 +15,8 @@
 #   H. the start-up tab logs (local, and `nekoterm telnet ...` / `nekoterm serial ...` tabs), global logging on.
 #   I. two tabs, one pattern: two files; one tab's rotation does not stop the other's log.
 #   J. input logging in a local shell: `read -s` and getpass secrets are not in the file, the marker is, a
-#      command typed before and after is; a paste follows the same rule.
+#      command typed before and after is; a paste follows the same rule. The same prompt inside `script` and
+#      inside tmux (raw-mode programs: the pty says echo on, the prompt wording decides) is not logged either.
 #   K. "Stop logging this tab" is remembered when the shell is restarted; a changed global setting applies to
 #      sessions that start after it (not to the running one).
 #   L. a log that cannot be opened: the tab says why, the indicator is not REC; the window stays responsive.
@@ -167,6 +168,23 @@ if sudo -n true 2>/dev/null; then echo "skip: passwordless sudo here, no sudo pr
   SUDO=1; $XI type 'sudo -k; sudo -p "[sudo] password: " true'; key Return 1.5
   $XI type 'sudo-typed-secret'; key Return 2.5; key ctrl+c 1.0; fi
 $XI type 'echo END_CMD_$((4*4))'; key Return 1.5
+# A raw-mode program between the shell and the prompt: the local pty reports "echo on", only the wording tells.
+$XI type 'script -q /dev/null'; key Return 1.5
+$XI type 'read -s -p "Password: " P; echo'; key Return 0.8
+$XI type 'script-typed-secret'; key Return 1.0
+$XI type 'echo SCRIPT_INNER_$((5+5))'; key Return 1.0
+$XI type 'exit'; key Return 1.0
+if command -v tmux >/dev/null 2>&1; then
+  TMUXSOCK="nkt$$"
+  $XI type "tmux -L $TMUXSOCK -f /dev/null new-session"; key Return 2.0
+  $XI type 'read -s -p "Password: " P; echo'; key Return 0.8
+  $XI type 'tmux-typed-secret'; key Return 1.0
+  $XI type 'echo TMUX_INNER_$((6+6))'; key Return 1.0
+  $XI type 'exit'; key Return 1.0
+  timeout 10 tmux -L "$TMUXSOCK" kill-server 2>/dev/null
+  TMUX_RAN=1
+else echo "skip: tmux is not installed, no tmux case"; TMUX_RAN=0; fi
+$XI type 'echo AFTER_RAW_$((7+7))'; key Return 1.5
 shot j01-input-logging-local
 LJ=$(ls "$LOGS"/*local*.log 2>/dev/null | head -1)
 check "J: a command typed before the prompt is in the log" 'wait_for "$LJ" "BEFORE_CMD_2" 6'
@@ -175,6 +193,9 @@ check "J: a command typed after the last prompt is in the log" 'wait_for "$LJ" "
 check "J: the read -s secret is not in the file" '! grep -aq "hunter2-typed-secret" "$LJ"'
 check "J: the getpass secret is not in the file" '! grep -aq "getpass-secret-xyz" "$LJ"'
 check "J: the sudo secret is not in the file" '[ "$SUDO" = 0 ] || ! grep -aq "sudo-typed-secret" "$LJ"'
+check "J: the secret typed at a prompt inside script is not in the file" '! grep -aq "script-typed-secret" "$LJ"'
+check "J: the secret typed at a prompt inside tmux is not in the file" '[ "$TMUX_RAN" = 0 ] || ! grep -aq "tmux-typed-secret" "$LJ"'
+check "J: typing after the raw-mode programs is logged again" 'wait_for "$LJ" "AFTER_RAW_14" 6'
 check "J: the marker line is in the file, once per hidden line" '[ "$(grep -acF "[input not logged: echo off]" "$LJ")" -ge 2 ]'
 stop_app
 

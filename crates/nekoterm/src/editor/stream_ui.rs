@@ -166,6 +166,7 @@ impl BookmarkEditor {
             cx.listener(move |this, _e: &ClickEvent, _w, cx| {
                 this.sync(cx);
                 set(&mut this.m.st, !checked);
+                this.login_unticked(cx);
                 this.on_changed(cx);
             }),
         )

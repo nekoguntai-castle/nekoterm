@@ -97,8 +97,11 @@ pub trait Session: Send + Sync {
     /// Queue bytes for the remote side.
     fn write(&self, data: &[u8]);
     /// What the user typed (keys, text, paste): like `write`, and the session may echo it locally.
-    fn typed(&self, data: &[u8]) {
+    /// Returns whether the input was accepted for sending (a session that is still connecting, or
+    /// whose queue is full, refuses it); only accepted input may be logged.
+    fn typed(&self, data: &[u8]) -> bool {
         self.write(data);
+        true
     }
     /// Tell the remote side the window size changed.
     fn resize(&self, cols: u16, rows: u16);

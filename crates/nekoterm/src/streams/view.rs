@@ -305,17 +305,9 @@ impl StreamView {
 
     /// Show a message from NekoTerm in the notice bar (and keep it in the history); `toast` also raises a toast.
     fn note(&mut self, text: String, toast: bool, cx: &mut Context<Self>) {
-        let n = crate::ui::display::message_text(&text);
-        if n.is_empty() {
+        let Some(n) = crate::ui::display::push_notice(&mut self.notices, &text) else {
             return;
-        }
-        // The same message again right away is one notice, not a stack of them.
-        if self.notices.last() != Some(&n) {
-            self.notices.push(n.clone());
-            if self.notices.len() > 20 {
-                self.notices.remove(0);
-            }
-        }
+        };
         self.history.push(n.clone());
         if self.history.len() > HISTORY_CAP {
             self.history.remove(0);

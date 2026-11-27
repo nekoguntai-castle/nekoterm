@@ -118,12 +118,13 @@ impl Session for Adapter {
         }
     }
 
-    fn typed(&self, data: &[u8]) {
+    fn typed(&self, data: &[u8]) -> bool {
         let Path::Direct(d) = &self.path else {
-            return self.write(data);
+            self.write(data);
+            return true;
         };
         if !d.deliver(&self.byte, data, true) {
-            return;
+            return false;
         }
         if let Some(echo) = &d.echo {
             let t = lock(echo).typed(data);
@@ -134,6 +135,7 @@ impl Session for Adapter {
                 let _ = d.local.send(SessionEvent::Notice(n));
             }
         }
+        true
     }
 
     fn resize(&self, cols: u16, rows: u16) {
@@ -606,6 +608,18 @@ mod input_path_tests {
     fn the_login_answer_is_never_echoed_and_unhidden_sending_is_announced() {
         use nekoterm_core::telnet::LoginState;
         let mut r = rig(SessionState::Running, Flavour::Telnet);
+        // The user-name step: nothing to warn about.
+        r.core(stream::SessionEvent::Data(Bytes::from_static(b"login: ")));
+        r.core(stream::SessionEvent::StateChanged(StateChange::Login(
+            LoginState::Sending,
+        )));
+        assert!(notices(&r.drain()).is_empty());
+        r.core(stream::SessionEvent::StateChanged(StateChange::Login(
+            LoginState::Waiting,
+        )));
+        r.core(stream::SessionEvent::Data(Bytes::from_static(
+            b"\r\nPassword: ",
+        )));
         r.core(stream::SessionEvent::StateChanged(StateChange::Login(
             LoginState::Sending,
         )));
