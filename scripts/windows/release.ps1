@@ -287,7 +287,7 @@ foreach ($a in $Arches) {
                 $isDir = Join-Path ([IO.Path]::GetTempPath()) ('nekoterm-install-smoke-' + [guid]::NewGuid().ToString('N'))
                 try {
                     $isScript = Join-Path $PSScriptRoot 'install-smoke.ps1'
-                    & $pwshExe -NoProfile -File $isScript -Zip $zip.FullName -ScratchDir (Join-Path $isDir 'ps51') -InstallerShell powershell
+                    & $pwshExe -NoProfile -File $isScript -Zip $zip.FullName -ScratchDir (Join-Path $isDir 'ps51') -InstallerShell powershell -Upgrade
                     $c1 = $LASTEXITCODE
                     & $pwshExe -NoProfile -File $isScript -Zip $zip.FullName -ScratchDir (Join-Path $isDir 'pwsh') -InstallerShell pwsh -SkipSmoke
                     $c2 = $LASTEXITCODE

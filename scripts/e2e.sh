@@ -80,7 +80,7 @@ shot 5d-less-mouse-scrolled
 $XI type q; sleep 0.5
 $XI key ctrl+shift+w; sleep 0.8
 # a running shell asks before its tab closes
-$XI key Return; sleep 0.8
+$XI key Tab; sleep 0.3; $XI key Return; sleep 0.8
 shot 6-one-tab-left
 $XI resize "$W" 700 420; sleep 1.5
 $XI type 'stty size'; $XI key Return; sleep 0.8

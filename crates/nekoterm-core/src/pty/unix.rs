@@ -355,6 +355,19 @@ impl Session {
         self.input_tx.try_send(data).is_ok()
     }
 
+    /// Is what the user types hidden by the terminal right now (a password prompt: echo off while
+    /// the line is still read in canonical mode)? Read from the PTY's terminal settings at the
+    /// time of the call. A line editor that draws its own echo (readline, zle) also clears ECHO
+    /// but leaves canonical mode, so it is not mistaken for a password prompt. `None`: unknown.
+    pub fn input_hidden(&self) -> Option<bool> {
+        // SAFETY: tcgetattr writes into a local termios for our open master descriptor.
+        let mut t: libc::termios = unsafe { std::mem::zeroed() };
+        if unsafe { libc::tcgetattr(self.master.as_raw_fd(), &mut t) } != 0 {
+            return None;
+        }
+        Some(t.c_lflag & libc::ECHO == 0 && t.c_lflag & libc::ICANON != 0)
+    }
+
     /// Queue input, blocking the calling thread while the queue is full.
     /// Never call from an async executor thread.
     pub fn write_blocking(&self, data: Bytes) -> bool {
@@ -856,5 +869,43 @@ mod tests {
         assert!(!h.is_finished());
         assert!(matches!(rx.blocking_recv(), Some(Event::Data(b)) if &b[..] == b"x"));
         assert!(within(h));
+    }
+
+    fn hidden_after(script: &str, want: bool) -> bool {
+        let spec = SpawnSpec {
+            exec: "/bin/sh".into(),
+            args: vec!["-c".into(), script.into()],
+            cwd: None,
+            env: vec![("PATH".into(), "/usr/bin:/bin".into())],
+            cols: 80,
+            rows: 24,
+        };
+        let (s, _rx) = Session::spawn("t", spec).expect("spawn");
+        let end = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < end {
+            if s.input_hidden() == Some(want) && script.contains("stty") == want {
+                s.kill();
+                return true;
+            }
+            if !want && s.input_hidden() == Some(false) {
+                std::thread::sleep(Duration::from_millis(300));
+                let still = s.input_hidden() == Some(false);
+                s.kill();
+                return still;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        s.kill();
+        false
+    }
+
+    #[test]
+    fn input_is_hidden_only_while_echo_is_off_in_line_mode() {
+        // A plain terminal echoes: not hidden.
+        assert!(hidden_after("sleep 4", false));
+        // `read -s` / sudo / ssh password prompts: echo off, line mode.
+        assert!(hidden_after("stty -echo; sleep 4", true));
+        // A line editor (readline, zle) or a full-screen program: echo off but raw mode, typing is shown.
+        assert!(hidden_after("stty -echo -icanon; sleep 4", false));
     }
 }

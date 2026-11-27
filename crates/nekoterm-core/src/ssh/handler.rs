@@ -8,6 +8,7 @@ use super::options::StrictHostKeyChecking;
 use super::prompter::{
     ChangedHostKey, Hop, MAX_INSTRUCTION_LINES, Progress, Prompter, UnknownHost, Untrusted,
 };
+use super::x11::X11Forwarder;
 use russh::client::{self, DisconnectReason, Msg, Session};
 use russh::keys::PublicKeyOrCertificate;
 use russh::keys::ssh_key::HashAlg;
@@ -126,6 +127,8 @@ pub(crate) struct ClientHandler {
     pub loss: Arc<LossSignal>,
     /// Only the final hop owns forwards.
     pub forwards: Option<Arc<ForwardRegistry>>,
+    /// Only the final hop owns X11 forwarding.
+    pub x11: Option<Arc<X11Forwarder>>,
     pub banner_bytes: usize,
     pub banners: usize,
     /// The fingerprint of the host key this hop's server presented (set before the key is
@@ -252,9 +255,10 @@ impl ClientHandler {
         }
     }
 
-    /// Server-initiated channels are refused unless we asked for them: we never request X11,
-    /// agent forwarding or reverse sessions, and a server that opens them anyway must not
-    /// get a channel (or a table entry) out of us.
+    /// Server-initiated channels are refused unless we asked for them: X11 channels are
+    /// accepted only for a session that requested forwarding (see `x11`); we never request agent
+    /// forwarding or reverse sessions, and a server that opens them anyway must not get a channel
+    /// (or a table entry) out of us.
     async fn deny(&self, reply: russh::client::ChannelOpenHandle) -> Result<(), HandlerError> {
         reply
             .reject(ChannelOpenFailure::AdministrativelyProhibited)
@@ -349,13 +353,21 @@ impl client::Handler for ClientHandler {
 
     async fn server_channel_open_x11(
         &mut self,
-        _c: Channel<Msg>,
-        _addr: &str,
-        _port: u32,
+        channel: Channel<Msg>,
+        _originator_address: &str,
+        _originator_port: u32,
         reply: russh::client::ChannelOpenHandle,
         _s: &mut Session,
     ) -> Result<(), Self::Error> {
-        self.deny(reply).await
+        // Accepted only when a session asked for X11 forwarding, within the channel limit; the
+        // first bytes are then checked for the fake cookie (see `x11`). The originator the
+        // server names is server-supplied text and is not used.
+        if self.x11.as_ref().is_some_and(|x| x.incoming(channel)) {
+            reply.accept().await;
+            Ok(())
+        } else {
+            self.deny(reply).await
+        }
     }
 
     async fn server_channel_open_agent_forward(

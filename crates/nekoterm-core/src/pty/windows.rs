@@ -705,6 +705,12 @@ impl Session {
         self.engine.try_write(data)
     }
 
+    /// Whether typed input is hidden by the terminal: ConPTY does not expose the console's echo
+    /// mode of the child, so this is always unknown.
+    pub fn input_hidden(&self) -> Option<bool> {
+        None
+    }
+
     /// Queue input, blocking the calling thread while the queue is full. Never call from an async executor thread.
     pub fn write_blocking(&self, data: Bytes) -> bool {
         self.engine.write_blocking(data)
@@ -873,6 +879,8 @@ mod tests {
             cols: 80,
             rows: 24,
         };
+        // Its console host must not disturb the leak checks of the stress tests.
+        let _serial = super::close_tests::lock();
         let err = Session::spawn("t-longcwd", spec).err();
         if long_paths_enabled() {
             println!("SKIPPED: LongPathsEnabled is on, the spawn may succeed");
@@ -892,3 +900,7 @@ mod tests {
 #[cfg(test)]
 #[path = "win_close_tests.rs"]
 mod close_tests;
+
+#[cfg(test)]
+#[path = "win_stress_tests.rs"]
+mod stress_tests;

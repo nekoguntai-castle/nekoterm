@@ -14,7 +14,7 @@ pub const TITLE_MAX: usize = 80;
 /// Cap for one toast message (toasts also wrap).
 pub const TOAST_MAX: usize = 400;
 
-fn is_hidden_format_char(c: char) -> bool {
+pub(crate) fn is_hidden_format_char(c: char) -> bool {
     matches!(
         c,
         '\u{00AD}' // soft hyphen
@@ -121,9 +121,47 @@ pub fn message_text(s: &str) -> String {
     display_text(s, TOAST_MAX)
 }
 
+/// How many NekoTerm notices a tab shows at once; older ones drop off the front.
+pub const NOTICES_SHOWN_MAX: usize = 20;
+
+/// A NekoTerm notice entering a tab's notice list (every tab kind comes through here): the text is
+/// sanitised like any message, a repeat of the last notice is not stacked, and the list is capped.
+/// Returns the clean text (for a history or a toast), or `None` when nothing is left to show.
+pub fn push_notice(list: &mut Vec<String>, text: &str) -> Option<String> {
+    let n = message_text(text);
+    if n.is_empty() {
+        return None;
+    }
+    if list.last() != Some(&n) {
+        list.push(n.clone());
+        if list.len() > NOTICES_SHOWN_MAX {
+            list.remove(0);
+        }
+    }
+    Some(n)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn notices_are_clean_capped_and_not_stacked() {
+        let mut l = Vec::new();
+        assert_eq!(push_notice(&mut l, "\x07\x00"), None);
+        assert!(l.is_empty());
+        push_notice(&mut l, "a\x07b");
+        push_notice(&mut l, "a\x07b");
+        assert_eq!(l, vec!["ab".to_string()], "a repeat is one notice");
+        let long = "x".repeat(10_000);
+        push_notice(&mut l, &long);
+        assert!(l[1].chars().count() < 1000, "a long text is capped");
+        for i in 0..100 {
+            push_notice(&mut l, &format!("n{i}"));
+        }
+        assert_eq!(l.len(), NOTICES_SHOWN_MAX);
+        assert_eq!(l.last().map(String::as_str), Some("n99"));
+    }
 
     #[test]
     fn control_characters_and_escape_sequences_are_dropped() {

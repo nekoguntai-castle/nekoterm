@@ -78,6 +78,25 @@ pub struct Shared {
     pub lock_wait_ns: AtomicU64,
     /// When the parser last finished a batch (`stats::now_ns` time).
     pub last_parse_ns: AtomicU64,
+    /// Connection state of a telnet / serial session (link, negotiated options, login progress).
+    pub stream: Mutex<crate::streams::status::StreamStatus>,
+    /// `stream` changed since the UI last looked.
+    pub stream_dirty: AtomicBool,
+    /// Messages from NekoTerm itself, waiting for the tab to show them in its notice bar (never in
+    /// the grid). Bounded; the oldest are dropped.
+    pub notices: Mutex<Vec<String>>,
+    /// The session log of this tab, when logging. Output is handed to it from the parser thread
+    /// (it never blocks: a full queue drops and counts).
+    pub log: Mutex<Option<nekoterm_core::log::SessionLog>>,
+    /// `log` holds a log (a cheap check for the parser thread, so a tab that does not log pays one atomic load).
+    pub logging: AtomicBool,
+    /// The log in `log` records typed input (the parser thread feeds the gate only then).
+    log_input: AtomicBool,
+    /// When typed input may be recorded (`streams::gate`).
+    gate: crate::streams::gate::InputGate,
+    /// This log's trouble was already shown in the tab (once each, reset when a log starts).
+    log_drop_told: AtomicBool,
+    log_fail_told: AtomicBool,
     cols: AtomicU16,
     rows: AtomicU16,
 }
@@ -98,13 +117,113 @@ impl Shared {
             parse_ns: AtomicU64::new(0),
             lock_wait_ns: AtomicU64::new(0),
             last_parse_ns: AtomicU64::new(0),
+            stream: Mutex::new(Default::default()),
+            stream_dirty: AtomicBool::new(false),
+            notices: Mutex::new(Vec::new()),
+            log: Mutex::new(None),
+            logging: AtomicBool::new(false),
+            log_input: AtomicBool::new(false),
+            gate: Default::default(),
+            log_drop_told: AtomicBool::new(false),
+            log_fail_told: AtomicBool::new(false),
             cols: AtomicU16::new(cols),
             rows: AtomicU16::new(rows),
         }
     }
 
+    /// Start recording to `log` (replacing none: the caller stops the previous one first). Whatever
+    /// the last log's notices and input state were, this one starts clean.
+    pub fn attach_log(self: &Arc<Self>, log: nekoterm_core::log::SessionLog) {
+        let weak = Arc::downgrade(self);
+        log.on_change(Arc::new(move || {
+            if let Some(s) = weak.upgrade() {
+                s.notify.mark();
+            }
+        }));
+        self.gate.reset();
+        self.log_drop_told.store(false, Ordering::SeqCst);
+        self.log_fail_told.store(false, Ordering::SeqCst);
+        self.log_input.store(log.logs_input(), Ordering::SeqCst);
+        *lock(&self.log) = Some(log);
+        self.logging.store(true, Ordering::SeqCst);
+    }
+
+    /// Stop recording; the finished log is handed back to be flushed off the UI thread.
+    pub fn detach_log(&self) -> Option<nekoterm_core::log::SessionLog> {
+        self.logging.store(false, Ordering::SeqCst);
+        self.log_input.store(false, Ordering::SeqCst);
+        lock(&self.log).take()
+    }
+
+    /// The live log handle's file and state (`None`: not logging).
+    pub fn log_snapshot(&self) -> Option<(std::path::PathBuf, nekoterm_core::log::LogState)> {
+        lock(&self.log).as_ref().map(|l| (l.path(), l.state()))
+    }
+
+    /// Decide, before the input is sent (the terminal settings and the prompt are read as they are
+    /// now), whether what the user typed may be recorded (`streams::gate`).
+    fn decide_typed(
+        &self,
+        session: &dyn Session,
+        data: &[u8],
+    ) -> Option<crate::streams::gate::Decision> {
+        use crate::streams::gate::Facts;
+        if !lock(&self.log).as_ref().is_some_and(|l| l.logs_input()) {
+            return None;
+        }
+        let kind = session.kind();
+        let mut facts = Facts {
+            kind,
+            pty_hidden: session.input_hidden(),
+            ..Default::default()
+        };
+        if kind == Some(nekoterm_core::stream::SessionKind::Telnet) {
+            let st = lock(&self.stream);
+            facts.remote_echo = st.negotiated.is_some_and(|n| n.remote_echo);
+            facts.login_active = matches!(
+                st.login,
+                Some(
+                    nekoterm_core::telnet::LoginState::Waiting
+                        | nekoterm_core::telnet::LoginState::WaitingForEcho
+                        | nekoterm_core::telnet::LoginState::Sending
+                )
+            );
+        }
+        Some(self.gate.decide(data, &facts))
+    }
+
+    /// Record the decision made for input that was accepted for sending.
+    fn log_typed(&self, decision: crate::streams::gate::Decision, data: &[u8]) {
+        use crate::streams::gate::{Decision, MARKER};
+        let guard = lock(&self.log);
+        let Some(l) = guard.as_ref().filter(|l| l.logs_input()) else {
+            return;
+        };
+        match decision {
+            Decision::Log => l.input(data),
+            Decision::Hidden { first: true } => l.note(MARKER),
+            Decision::Hidden { first: false } => {}
+        }
+    }
+
     pub fn title(&self) -> Option<String> {
         lock(&self.title).clone()
+    }
+
+    /// Queue a message from NekoTerm for the tab's notice bar and wake the UI.
+    pub fn push_notice(&self, text: String) {
+        if text.is_empty() {
+            return;
+        }
+        {
+            let mut n = lock(&self.notices);
+            if n.len() >= 50 {
+                n.remove(0);
+            }
+            n.push(text);
+        }
+        self.stream_dirty.store(true, Ordering::SeqCst);
+        self.notify.mark();
     }
 }
 
@@ -234,20 +353,26 @@ impl Terminal {
         rows: u16,
         theme: Arc<Theme>,
     ) -> Result<(Terminal, UnboundedReceiver<()>), String> {
-        Terminal::start_with(connected, cols, rows, theme, EmuOptions::default())
+        Terminal::start_logged(connected, cols, rows, theme, EmuOptions::default(), None)
     }
 
-    /// As [`Terminal::start`] with explicit scrollback and default cursor shape.
-    pub fn start_with(
+    /// Start the emulator on a connected session with scrollback and cursor shape from `opts`, and a
+    /// session log that is attached before the first byte is read (so the log holds everything the
+    /// tab shows).
+    pub fn start_logged(
         connected: Connected,
         cols: u16,
         rows: u16,
         theme: Arc<Theme>,
         opts: EmuOptions,
+        log: Option<nekoterm_core::log::SessionLog>,
     ) -> Result<(Terminal, UnboundedReceiver<()>), String> {
         let theme = Arc::new(Mutex::new(theme));
         let (wake, wake_rx) = unbounded();
         let shared = Arc::new(Shared::new(cols, rows, wake));
+        if let Some(l) = log {
+            shared.attach_log(l);
+        }
         let listener = Listener {
             session: connected.session.clone(),
             shared: shared.clone(),
@@ -278,6 +403,23 @@ impl Terminal {
             },
             wake_rx,
         ))
+    }
+
+    /// What the user typed (keys, committed text, paste): written to the session, and to the session
+    /// log when it logs typed input (off unless the user asked, see `LogConfig::log_input`). Replies
+    /// the emulator generates itself and mouse reports go through `session.write` and are not "typed".
+    pub fn type_input(&self, data: &[u8]) {
+        // Decided first (the terminal settings change once the program reads the input), written only
+        // when the session took the input: refused input (connecting, queue full) never reaches the log.
+        let decision = (self.shared.logging.load(Ordering::Relaxed)
+            && self.shared.log_input.load(Ordering::Relaxed))
+        .then(|| self.shared.decide_typed(&*self.session, data))
+        .flatten();
+        if self.session.typed(data)
+            && let Some(d) = decision
+        {
+            self.shared.log_typed(d, data);
+        }
     }
 
     /// Swap the palette used for OSC colour queries.
@@ -332,22 +474,25 @@ fn parse_loop(
     let mut batch: Vec<Bytes> = Vec::new();
     let mut end: Option<SessionEnd> = None;
     while end.is_none() {
-        match events.recv() {
-            Some(SessionEvent::Output(b)) => batch.push(b),
+        let first = events.recv();
+        match first {
             Some(SessionEvent::End(e)) => end = Some(e),
             None => break,
+            Some(ev) => {
+                take_event(ev, &mut batch, &shared);
+            }
         }
         // Whatever else is already waiting goes into the same lock acquisition.
         let mut total: usize = batch.iter().map(Bytes::len).sum();
         while end.is_none() && total < BATCH_BYTES {
             match events.try_recv() {
-                Some(SessionEvent::Output(b)) => {
-                    total += b.len();
-                    batch.push(b);
-                }
                 Some(SessionEvent::End(e)) => end = Some(e),
+                Some(ev) => total += take_event(ev, &mut batch, &shared),
                 None => break,
             }
+        }
+        if shared.logging.load(Ordering::Relaxed) {
+            tell_log_trouble(&shared);
         }
         if !batch.is_empty() {
             parse_batch(&mut processor, &term, &shared, &batch);
@@ -362,6 +507,71 @@ fn parse_loop(
     *lock(&shared.end) = Some(end.unwrap_or(SessionEnd::ClosedByRemote));
     shared.exited.store(true, Ordering::SeqCst);
     listener.mark_dirty();
+}
+
+/// One event off the session: output is logged (when this tab logs) and parsed; echo and NekoTerm's own
+/// notices are parsed but never logged as output; a state change updates the tab's status.
+fn take_event(ev: SessionEvent, batch: &mut Vec<Bytes>, shared: &Shared) -> usize {
+    match ev {
+        SessionEvent::Output(b) => {
+            if shared.logging.load(Ordering::Relaxed)
+                && let Some(l) = lock(&shared.log).as_ref()
+            {
+                l.output(&b);
+                if shared.log_input.load(Ordering::Relaxed) {
+                    shared.gate.output(&b);
+                }
+            }
+            let n = b.len();
+            batch.push(b);
+            n
+        }
+        SessionEvent::Echo(b) => {
+            let n = b.len();
+            batch.push(b);
+            n
+        }
+        // NekoTerm's own voice never enters the grid (remote bytes could draw the same thing there):
+        // it goes to the tab's notice bar, which only this program draws into.
+        SessionEvent::Notice(t) => {
+            shared.push_notice(t);
+            0
+        }
+        SessionEvent::State(sc) => {
+            lock(&shared.stream).apply(&sc);
+            shared.stream_dirty.store(true, Ordering::SeqCst);
+            shared.notify.mark();
+            0
+        }
+        SessionEvent::End(_) => 0,
+    }
+}
+
+/// The log has a problem: say so once, in the tab, as NekoTerm's own line. A log that stopped on an
+/// error says why (disk full, permission, rotation refused, could not open); only a log that is
+/// still running and lost output because the writer fell behind says "cannot keep up".
+fn tell_log_trouble(shared: &Shared) {
+    use std::sync::atomic::Ordering::SeqCst;
+    if shared.log_drop_told.load(SeqCst) && shared.log_fail_told.load(SeqCst) {
+        return;
+    }
+    let (error, dropped) = match lock(&shared.log).as_ref() {
+        Some(l) => {
+            let st = l.stats();
+            (st.error, st.dropped_bytes)
+        }
+        None => return,
+    };
+    if let Some(e) = error {
+        if !shared.log_fail_told.swap(true, SeqCst) {
+            shared.push_notice(format!("Session logging stopped: {e}"));
+        }
+    } else if dropped > 0 && !shared.log_drop_told.swap(true, SeqCst) {
+        shared.push_notice(
+            "The session log cannot keep up (slow disk?): some output was not written to it."
+                .into(),
+        );
+    }
 }
 
 /// Parse `batch` under the terminal lock, releasing it whenever it has been
@@ -506,6 +716,34 @@ mod tests {
     }
 
     #[test]
+    fn a_notice_goes_to_the_notice_queue_and_never_into_the_grid() {
+        let mut r = rig();
+        r.send("before ");
+        r.out
+            .send(SessionEvent::Notice(
+                "The saved password was not used: type it again below.".into(),
+            ))
+            .expect("parser alive");
+        r.send("after");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while r.term.shared.bytes.load(Ordering::Relaxed) < 12 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        r.next_wake();
+        let screen = crate::snapshot::screen_text(&r.term.term.lock());
+        assert!(screen.starts_with("before after"), "{screen:?}");
+        assert!(
+            !screen.contains("NekoTerm") && !screen.contains("saved password"),
+            "NekoTerm's voice must not be drawable by anything that writes into the grid: {screen:?}"
+        );
+        assert_eq!(
+            *lock(&r.term.shared.notices),
+            ["The saved password was not used: type it again below."]
+        );
+        assert!(r.term.shared.stream_dirty.load(Ordering::SeqCst));
+    }
+
+    #[test]
     fn titles_are_set_and_reset() {
         let mut r = rig();
         r.send("\x1b]2;my title\x07");
@@ -614,6 +852,313 @@ mod tests {
         let session = r.session.clone();
         drop(r.term);
         assert!(session.closed.load(Ordering::SeqCst));
+    }
+
+    /// A session of a given kind whose terminal settings the test controls.
+    struct KindSession {
+        kind: nekoterm_core::stream::SessionKind,
+        hidden: Mutex<Option<bool>>,
+        /// The session takes typed input (false: refused, as while connecting).
+        accepts: AtomicBool,
+    }
+
+    impl Session for KindSession {
+        fn write(&self, _data: &[u8]) {}
+        fn typed(&self, _data: &[u8]) -> bool {
+            self.accepts.load(Ordering::SeqCst)
+        }
+        fn resize(&self, _cols: u16, _rows: u16) {}
+        fn close(&self) {}
+        fn kind(&self) -> Option<nekoterm_core::stream::SessionKind> {
+            Some(self.kind)
+        }
+        fn input_hidden(&self) -> Option<bool> {
+            *lock(&self.hidden)
+        }
+    }
+
+    fn logged(
+        kind: nekoterm_core::stream::SessionKind,
+        cfg: nekoterm_core::log::LogConfig,
+    ) -> (Terminal, Arc<KindSession>, Sender<SessionEvent>) {
+        let session = Arc::new(KindSession {
+            kind,
+            hidden: Mutex::new(None),
+            accepts: AtomicBool::new(true),
+        });
+        let (out, rx) = channel();
+        let connected = Connected {
+            session: session.clone(),
+            events: Box::new(FakeEvents(rx)),
+        };
+        let log = nekoterm_core::log::SessionLog::open_background(cfg);
+        let (term, _wake) = Terminal::start_logged(
+            connected,
+            40,
+            10,
+            Arc::new(Theme::default()),
+            EmuOptions::default(),
+            Some(log),
+        )
+        .expect("start");
+        (term, session, out)
+    }
+
+    fn wait_bytes(term: &Terminal, n: u64) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while term.shared.bytes.load(Ordering::Relaxed) < n && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    fn finish(term: Terminal) {
+        let log = term.shared.detach_log().expect("a log");
+        let _ = log.finish_timeout(Duration::from_secs(5));
+    }
+
+    #[test]
+    fn a_password_typed_at_a_remote_prompt_is_not_logged_but_commands_are() {
+        use nekoterm_core::stream::SessionKind;
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("ssh.log");
+        let (term, _s, out) = logged(
+            SessionKind::Ssh,
+            nekoterm_core::log::LogConfig::new(&path).text().log_input(),
+        );
+        let send = |s: &str| {
+            out.send(SessionEvent::Output(Bytes::copy_from_slice(s.as_bytes())))
+                .expect("parser alive")
+        };
+        send("$ ");
+        wait_bytes(&term, 2);
+        term.type_input(b"sudo ls\r");
+        send("\r\n[sudo] password for me: ");
+        wait_bytes(&term, 27);
+        // Typed one key at a time, and a pasted second attempt.
+        for k in [&b"h"[..], b"u", b"n", b"t", b"e", b"r", b"2", b"\r"] {
+            term.type_input(k);
+        }
+        send("\r\nSorry, try again.\r\n[sudo] password for me: ");
+        wait_bytes(&term, 70);
+        term.type_input(b"pasted-secret\r");
+        send("\r\nfile\r\n$ ");
+        wait_bytes(&term, 80);
+        term.type_input(b"whoami\r");
+        finish(term);
+        let got = std::fs::read_to_string(&path).unwrap();
+        assert!(!got.contains("hunter2"), "{got}");
+        assert!(!got.contains("pasted-secret"), "{got}");
+        assert!(got.contains("sudo ls"), "{got}");
+        assert!(got.contains("whoami"), "{got}");
+        assert_eq!(
+            got.matches(crate::streams::gate::MARKER).count(),
+            2,
+            "one marker per stretch, not per key: {got}"
+        );
+    }
+
+    #[test]
+    fn a_local_shell_hiding_input_is_not_logged_and_the_marker_comes_once() {
+        use nekoterm_core::stream::SessionKind;
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("local.log");
+        let (term, s, out) = logged(
+            SessionKind::Pty,
+            nekoterm_core::log::LogConfig::new(&path).text().log_input(),
+        );
+        // The terminal's word counts when the prompt text does not say.
+        out.send(SessionEvent::Output(Bytes::from_static(b"$ ")))
+            .expect("parser alive");
+        wait_bytes(&term, 2);
+        *lock(&s.hidden) = Some(false);
+        term.type_input(b"visible1");
+        *lock(&s.hidden) = Some(true);
+        term.type_input(b"secret-a");
+        term.type_input(b"secret-b");
+        *lock(&s.hidden) = Some(false);
+        term.type_input(b"visible2");
+        finish(term);
+        let got = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            got.contains("visible1") && got.contains("visible2"),
+            "{got}"
+        );
+        assert!(!got.contains("secret"), "{got}");
+        assert_eq!(got.matches(crate::streams::gate::MARKER).count(), 1);
+    }
+
+    #[test]
+    fn a_password_inside_a_raw_mode_program_is_not_logged() {
+        use nekoterm_core::stream::SessionKind;
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("raw.log");
+        let (term, s, out) = logged(
+            SessionKind::Pty,
+            nekoterm_core::log::LogConfig::new(&path).text().log_input(),
+        );
+        // `script` or tmux: the local pty says echo is on, the program inside asks for a password.
+        *lock(&s.hidden) = Some(false);
+        out.send(SessionEvent::Output(Bytes::from_static(b"Password: ")))
+            .expect("parser alive");
+        wait_bytes(&term, 10);
+        term.type_input(b"raw-mode-secret\r");
+        finish(term);
+        let got = std::fs::read_to_string(&path).unwrap();
+        assert!(!got.contains("raw-mode-secret"), "{got}");
+    }
+
+    #[test]
+    fn input_the_session_refused_is_not_logged() {
+        use nekoterm_core::stream::SessionKind;
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("refused.log");
+        let (term, s, _out) = logged(
+            SessionKind::Telnet,
+            nekoterm_core::log::LogConfig::new(&path).text().log_input(),
+        );
+        s.accepts.store(false, Ordering::SeqCst);
+        term.type_input(b"never-sent\r");
+        s.accepts.store(true, Ordering::SeqCst);
+        term.type_input(b"sent-line\r");
+        finish(term);
+        let got = std::fs::read_to_string(&path).unwrap();
+        assert!(!got.contains("never-sent"), "{got}");
+        assert!(got.contains("sent-line"), "{got}");
+    }
+
+    #[test]
+    fn a_log_that_cannot_open_says_why_and_is_not_called_slow() {
+        use nekoterm_core::stream::SessionKind;
+        let d = tempfile::tempdir().unwrap();
+        // A parent that is a file: the folder cannot be made.
+        let blocker = d.path().join("blocker");
+        std::fs::write(&blocker, "x").unwrap();
+        let (term, _s, out) = logged(
+            SessionKind::Ssh,
+            nekoterm_core::log::LogConfig::new(blocker.join("sub/x.log"))
+                .unique()
+                .create_dir(),
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !matches!(
+            crate::streams::logging::LogStatus::of(&term.shared),
+            crate::streams::logging::LogStatus::Failed(..)
+        ) && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        out.send(SessionEvent::Output(Bytes::from_static(b"hello")))
+            .expect("parser alive");
+        wait_bytes(&term, 5);
+        // The parser thread queues the notice after it saw the failure; it is never grid text.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut told = Vec::new();
+        while Instant::now() < deadline {
+            told = lock(&term.shared.notices).clone();
+            if told.iter().any(|n| n.contains("Session logging stopped")) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            told.iter().any(|n| n.contains("Session logging stopped")),
+            "{told:?}"
+        );
+        assert!(
+            !told.iter().any(|n| n.contains("cannot keep up")),
+            "{told:?}"
+        );
+        let screen = crate::snapshot::screen_text(&term.term.lock());
+        assert!(!screen.contains("Session logging stopped"), "{screen}");
+        let crate::streams::logging::LogStatus::Failed(_, why) =
+            crate::streams::logging::LogStatus::of(&term.shared)
+        else {
+            panic!("the status must carry the engine's reason");
+        };
+        assert!(!why.is_empty());
+        // A new log starts clean: nothing told yet, no failure.
+        let d2 = tempfile::tempdir().unwrap();
+        term.shared.detach_log();
+        term.shared
+            .attach_log(nekoterm_core::log::SessionLog::open_background(
+                nekoterm_core::log::LogConfig::new(d2.path().join("ok.log")),
+            ));
+        assert!(!term.shared.log_fail_told.load(Ordering::SeqCst));
+        assert!(!term.shared.log_drop_told.load(Ordering::SeqCst));
+        finish(term);
+    }
+
+    /// Not a gate: `cargo test --release -p nekoterm log_cost -- --ignored --nocapture` prints the
+    /// parser throughput on a 64 MiB flood with logging off, raw and text.
+    #[test]
+    #[ignore]
+    fn log_cost() {
+        use nekoterm_core::stream::SessionKind;
+        let chunk: Vec<u8> = (0..65_536u32)
+            .map(|i| {
+                if i % 80 == 79 {
+                    b'\n'
+                } else {
+                    b'a' + (i % 26) as u8
+                }
+            })
+            .collect();
+        let d = tempfile::tempdir().unwrap();
+        for (name, cfg) in [
+            ("off", None),
+            (
+                "raw",
+                Some(nekoterm_core::log::LogConfig::new(d.path().join("r.log")).unique()),
+            ),
+            (
+                "text",
+                Some(
+                    nekoterm_core::log::LogConfig::new(d.path().join("t.log"))
+                        .text()
+                        .unique(),
+                ),
+            ),
+        ] {
+            let session = Arc::new(KindSession {
+                kind: SessionKind::Pty,
+                hidden: Mutex::new(None),
+                accepts: AtomicBool::new(true),
+            });
+            let (out, rx) = channel();
+            let connected = Connected {
+                session,
+                events: Box::new(FakeEvents(rx)),
+            };
+            let log = cfg.map(nekoterm_core::log::SessionLog::open_background);
+            let (term, _wake) = Terminal::start_logged(
+                connected,
+                120,
+                40,
+                Arc::new(Theme::default()),
+                EmuOptions::default(),
+                log,
+            )
+            .expect("start");
+            let total = 64 * 1024 * 1024u64;
+            let t = Instant::now();
+            for _ in 0..(total / chunk.len() as u64) {
+                out.send(SessionEvent::Output(Bytes::copy_from_slice(&chunk)))
+                    .expect("alive");
+            }
+            wait_bytes(&term, total);
+            let secs = t.elapsed().as_secs_f64();
+            let dropped = lock(&term.shared.log)
+                .as_ref()
+                .map(|l| l.stats().dropped_bytes)
+                .unwrap_or(0);
+            println!(
+                "log {name}: {:.1} MB/s through the parser, {dropped} bytes dropped by the log",
+                total as f64 / 1e6 / secs
+            );
+            if term.shared.logging.load(Ordering::SeqCst) {
+                finish(term);
+            }
+        }
     }
 
     #[test]

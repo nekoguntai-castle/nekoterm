@@ -131,7 +131,57 @@ CREATE TABLE secret_bindings (
         sql: "CREATE TABLE profile_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);",
         apply: Some(crate::binding::create_profile_id),
     },
+    Migration {
+        version: 5,
+        name: "telnet and serial sessions",
+        sql: "",
+        apply: Some(telnet_serial_rows),
+    },
 ];
+
+/// Migration 5: telnet and serial bookmarks are first-class now. Rows of those kinds written
+/// before (kept as opaque records) get the list columns (`host`, `username`, `search_text`) a
+/// first-class row has, and a saved password of a telnet bookmark gets a destination-only binding row (no digest: it
+/// reads as `Unrecorded`, "enter it once more").
+/// A row that does not fit the current shape stays as it is.
+fn telnet_serial_rows(conn: &Connection) -> Result<()> {
+    use crate::model::Session;
+    let mut st =
+        conn.prepare("SELECT id, data FROM bookmarks WHERE kind IN ('telnet', 'serial')")?;
+    let rows: Vec<(String, String)> = st
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<std::result::Result<_, _>>()?;
+    drop(st);
+    for (id, data) in rows {
+        let Ok(b) = serde_json::from_str::<crate::model::Bookmark>(&data) else {
+            continue;
+        };
+        if matches!(b.session, Session::Unknown(_)) {
+            continue;
+        }
+        let search = crate::util::fold(&format!(
+            "{}\n{}\n{}\n{}",
+            b.title,
+            b.session.host(),
+            b.session.username(),
+            b.tags.join("\n")
+        ));
+        conn.execute(
+            "UPDATE bookmarks SET host = ?2, username = ?3, search_text = ?4 WHERE id = ?1",
+            rusqlite::params![id, b.session.host(), b.session.username(), search],
+        )?;
+        let key = crate::secrets::SecretKey::password(&id);
+        let held: Option<i64> = crate::theme::optional(conn.query_row(
+            "SELECT 1 FROM vault_secrets WHERE owner = ?1 AND slot = ?2",
+            rusqlite::params![key.owner, key.slot],
+            |r| r.get(0),
+        ))?;
+        if held.is_some() && matches!(b.session, Session::Telnet(_)) {
+            crate::binding::bind_destination_only(conn, &b, &key)?;
+        }
+    }
+    Ok(())
+}
 
 /// The newest schema version this build knows.
 pub fn latest_version() -> u32 {

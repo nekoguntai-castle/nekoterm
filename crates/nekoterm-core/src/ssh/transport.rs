@@ -542,4 +542,24 @@ mod tests {
         );
         assert!(expand_proxy_command("echo %n", "real", 22, "u", Some("x;touch /tmp/p")).is_err());
     }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_stderr_tail_waits_for_the_reader_to_finish() {
+        // A command that says something and exits at once: the tail is asked for straight after
+        // the spawn, before the reader task has necessarily run. Without the wait it came back
+        // empty now and then.
+        for i in 0..40 {
+            let cs = spawn_command("echo proxy-said-this >&2; exit 3", "h", 22, "u", None)
+                .expect("spawn");
+            let tail = cs.stderr_tail.read(Duration::from_millis(250)).await;
+            assert_eq!(tail.trim(), "proxy-said-this", "run {i}");
+        }
+        // A command that keeps running and keeps stderr open: the wait is bounded.
+        let cs = spawn_command("echo early >&2; sleep 5", "h", 22, "u", None).expect("spawn");
+        let t0 = std::time::Instant::now();
+        let tail = cs.stderr_tail.read(Duration::from_millis(250)).await;
+        assert!(t0.elapsed() < Duration::from_secs(2));
+        assert!(tail.trim() == "early" || tail.is_empty(), "{tail:?}");
+    }
 }

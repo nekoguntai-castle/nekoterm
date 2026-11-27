@@ -541,3 +541,34 @@ fn an_unknown_identity_at_open_falls_back_to_the_name() {
             .any(|x| matches!(x, SessionEvent::StateChanged(StateChange::LinkUp)))
     });
 }
+
+#[test]
+fn the_line_state_the_session_reports_survives_a_reconnect() {
+    let dev = Device::new();
+    let world = World::new(Some(dev.clone()), None);
+    let mut o = reconnecting();
+    o.dtr = Some(true);
+    let (s, mut ev) = open(&world, o);
+    ev.wait("connected", |_| s.state() == SessionState::Running);
+    assert_eq!((s.dtr(), s.rts(), s.baud_rate()), (Some(true), None, 9600));
+    s.set_dtr(false).expect("dtr");
+    s.set_rts(true).expect("rts");
+    s.set_baud_rate(115_200).expect("baud");
+    unplug(&world, &dev);
+    ev.wait("link down", |_| s.link() == Link::Down);
+    // While the device is away the reported state is what the next connect will apply.
+    assert_eq!(
+        (s.dtr(), s.rts(), s.baud_rate()),
+        (Some(false), Some(true), 115_200)
+    );
+    let dev2 = Device::new();
+    *world.plugged.lock().unwrap() = Some(dev2.clone());
+    ev.wait("link up", |_| s.link() == Link::Up);
+    assert_eq!(
+        (s.dtr(), s.rts(), s.baud_rate()),
+        (Some(false), Some(true), 115_200)
+    );
+    let seen = dev2.events();
+    assert!(seen.contains(&"dtr:false".to_string()), "{seen:?}");
+    assert!(seen.contains(&"rts:true".to_string()), "{seen:?}");
+}

@@ -80,6 +80,16 @@ pub(crate) fn validate(b: &Bookmark) -> Result<()> {
             no_control("the startup input", &l.startup_input)?;
         }
         Session::Unknown(_) => {}
+        Session::Telnet(t) => {
+            if let Some(why) = t.problem() {
+                return Err(Error::Invalid(why));
+            }
+        }
+        Session::Serial(s) => {
+            if let Some(why) = s.problem() {
+                return Err(Error::Invalid(why));
+            }
+        }
         Session::Ssh(s) => {
             if s.host.trim().is_empty() {
                 return Err(Error::Invalid("ssh bookmark needs a host".into()));

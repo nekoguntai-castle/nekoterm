@@ -21,6 +21,7 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
+pub mod backdrop;
 #[cfg(unix)]
 mod unix;
 #[cfg(unix)]
@@ -147,6 +148,99 @@ pub fn expand_tilde_with(p: &str, home: Option<&Path>, windows: bool) -> PathBuf
         }
         _ => PathBuf::from(p),
     }
+}
+
+// ------------------------------------------------------------------ local X server (X11 forwarding)
+
+/// A byte stream to the local X server.
+#[cfg(feature = "ssh")]
+pub(crate) trait LocalIo:
+    tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send
+{
+}
+#[cfg(feature = "ssh")]
+impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send> LocalIo for T {}
+
+/// Connect to the X server of local display `number` that is not named by a host: on Unix the
+/// abstract socket (Linux) and `/tmp/.X11-unix/X<number>`; on Windows TCP to `localhost:6000+number`
+/// (an X server application such as VcXsrv or X410 listens there).
+#[cfg(feature = "ssh")]
+pub(crate) async fn connect_local_x11(number: u32) -> std::io::Result<Box<dyn LocalIo>> {
+    os::connect_local_x11(number).await
+}
+
+/// Connect to an X server through a Unix socket named by the display itself (macOS: the XQuartz
+/// launchd socket). Windows has no such sockets and returns `Unsupported`.
+#[cfg(feature = "ssh")]
+pub(crate) async fn connect_x11_socket(path: &Path) -> std::io::Result<Box<dyn LocalIo>> {
+    os::connect_x11_socket(path).await
+}
+
+/// Read a small regular file for the X authority machinery: opened without blocking, `fstat`ed
+/// (a FIFO, a device or a directory is an error, not a hang), larger than `max` bytes is an error,
+/// and read into a buffer allocated at its final size so that no unzeroed copy of the contents is
+/// left behind by a reallocation. `Ok(None)`: no such file.
+#[cfg(feature = "ssh")]
+pub(crate) fn read_small_file(
+    path: &Path,
+    max: u64,
+) -> std::io::Result<Option<zeroize::Zeroizing<Vec<u8>>>> {
+    use std::io::Read;
+    let f = match os::open_nonblocking(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let meta = f.metadata()?;
+    if !meta.is_file() {
+        return Err(std::io::Error::other("not a regular file"));
+    }
+    if meta.len() > max {
+        return Err(std::io::Error::other(format!(
+            "the file is larger than {max} bytes"
+        )));
+    }
+    // One byte more than the size seen: a file that grew meanwhile is noticed, not reallocated.
+    let cap = usize::try_from(meta.len()).unwrap_or(0) + 1;
+    let mut buf = zeroize::Zeroizing::new(Vec::with_capacity(cap));
+    f.take(cap as u64).read_to_end(&mut buf)?;
+    if buf.len() >= cap {
+        return Err(std::io::Error::other("the file changed while it was read"));
+    }
+    Ok(Some(buf))
+}
+
+/// The machine's host name, as X authority files name local servers (`family Local` entries).
+#[cfg(feature = "ssh")]
+pub(crate) fn hostname() -> Option<String> {
+    os::hostname().filter(|h| !h.is_empty())
+}
+
+/// The display to forward when the options name none: `$DISPLAY`; on Windows, where nothing sets
+/// it, `localhost:0` (the usual listening address of an X server application).
+#[cfg(feature = "ssh")]
+pub(crate) fn default_x11_display() -> Option<String> {
+    default_x11_display_from(&|n| std::env::var(n).ok(), cfg!(windows))
+}
+
+/// [`default_x11_display`] over an explicit environment and OS. Pure.
+#[cfg(feature = "ssh")]
+pub(crate) fn default_x11_display_from(
+    lookup: &dyn Fn(&str) -> Option<String>,
+    windows: bool,
+) -> Option<String> {
+    lookup("DISPLAY")
+        .filter(|d| !d.is_empty())
+        .or_else(|| windows.then(|| "localhost:0".to_string()))
+}
+
+/// The X authority file: `$XAUTHORITY`, else `~/.Xauthority`.
+#[cfg(feature = "ssh")]
+pub(crate) fn default_xauthority() -> Option<PathBuf> {
+    std::env::var_os("XAUTHORITY")
+        .filter(|p| !p.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| home_dir().map(|h| h.join(".Xauthority")))
 }
 
 // ------------------------------------------------------------------ ssh-agent
@@ -330,6 +424,17 @@ pub fn hidden_file(opts: &mut std::fs::OpenOptions) -> &mut std::fs::OpenOptions
 /// DACL on Windows, see the module docs). Errors are ignored.
 pub fn restrict_dir(path: &Path) {
     os::restrict_dir(path);
+}
+
+/// Can other accounts read this directory? Unix: any group or world permission bit is set. Windows:
+/// the ACL is not inspected, so this is always false (a limit, not a promise).
+pub fn dir_is_shared(path: &Path) -> bool {
+    os::dir_is_shared(path)
+}
+
+/// Show a folder in the system file manager. Returns once the helper program has been started.
+pub fn open_in_file_manager(dir: &Path) -> std::io::Result<()> {
+    os::open_in_file_manager(dir)
 }
 
 /// Give a file we just created owner-only protection (the protected DACL on Windows, see the

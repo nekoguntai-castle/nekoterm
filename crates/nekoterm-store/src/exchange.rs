@@ -223,6 +223,10 @@ pub struct ImportReport {
     pub changes: Vec<Change>,
     /// Anything skipped, dropped or approximated, in plain words.
     pub warnings: Vec<String>,
+    /// The stored `keybindings` after this import, when it writes that setting (the current
+    /// ones combined with the imported ones as the chosen strategy decides). The caller runs its
+    /// real loader on it to say what would happen.
+    pub keybindings_after: Option<std::collections::BTreeMap<String, String>>,
 }
 
 impl ImportReport {
@@ -242,6 +246,16 @@ impl ImportReport {
             Action::Skipped | Action::Invalid => c.skipped += 1,
             Action::Duplicated => c.duplicated += 1,
         }
+        self.changes.push(Change {
+            kind,
+            id: id.into(),
+            name: name.into(),
+            action,
+        });
+    }
+    /// A line of detail that does not count as an item of its own (a keybinding inside the
+    /// `keybindings` setting).
+    fn detail(&mut self, kind: &'static str, id: &str, name: &str, action: Action) {
         self.changes.push(Change {
             kind,
             id: id.into(),
@@ -751,6 +765,13 @@ fn scrub_bookmark(b: &mut Bookmark, warnings: &mut Vec<String>) {
             }
         }
         Session::Local(l) => scrub_map(&mut l.extra, &label, "session", warnings),
+        Session::Telnet(t) => {
+            scrub_map(&mut t.extra, &label, "session", warnings);
+            if let Some(l) = &mut t.login {
+                scrub_map(&mut l.extra, &label, "session.login", warnings);
+            }
+        }
+        Session::Serial(s) => scrub_map(&mut s.extra, &label, "session", warnings),
         Session::Unknown(v) => scrub(v, &label, "session", warnings),
     }
 }
@@ -894,6 +915,15 @@ fn apply(
         }
         let mut nb = b.clone();
         scrub_bookmark(&mut nb, &mut report.warnings);
+        // A document must not be able to start recording what the user types (passwords included):
+        // typed-input logging is switched on only by the user, on this machine.
+        if let Some(l) = nb.log.as_mut().filter(|l| l.log_input == Some(true)) {
+            l.log_input = None;
+            report.warnings.push(format!(
+                "bookmark {:?}: \"log what I type\" was not imported (switch it on in the bookmark if you want it)",
+                b.title
+            ));
+        }
         let now = now_ms();
         if nb.created_at == 0 {
             nb.created_at = now;
@@ -1058,6 +1088,9 @@ fn apply(
                     }
                 }
             };
+            if k == "keybindings" {
+                keybinding_details(existing, v, write.is_some(), report);
+            }
             if let Some(a) = write {
                 tx.execute(
                     "INSERT INTO settings(key, value, updated_at) VALUES (?1,?2,?3)
@@ -1072,6 +1105,64 @@ fn apply(
     Ok(())
 }
 
+/// The `name` of a `"keybinding"` change for a stored binding that an Overwrite drops.
+pub const KEYBINDING_REMOVED: &str = "(removed)";
+/// Keybinding lines shown individually in a report; the rest are counted in a warning.
+const MAX_KEYBINDING_DETAILS: usize = 1000;
+
+/// List the stored keybindings an import changes one by one (kind `"keybinding"`, `id` the action
+/// text as stored, `name` the chord as stored), next to the one line for the setting. The store
+/// does not know actions, so the caller turns `id` into a title; the lines do not enter the
+/// counts. `written`: whether the setting is actually written (not skipped).
+fn keybinding_details(
+    existing: Option<&Value>,
+    new: &Value,
+    written: bool,
+    report: &mut ImportReport,
+) {
+    let Some(new) = new.as_object() else { return };
+    if written {
+        report.keybindings_after = Some(
+            new.iter()
+                .map(|(k, v)| {
+                    (
+                        k.clone(),
+                        v.as_str().map_or_else(|| v.to_string(), str::to_string),
+                    )
+                })
+                .collect(),
+        );
+    }
+    let empty = Map::new();
+    let old = existing.and_then(Value::as_object).unwrap_or(&empty);
+    let mut lines: Vec<(&str, String, Action)> = Vec::new();
+    for (key, val) in new {
+        let chord = val.as_str().map_or_else(|| val.to_string(), str::to_string);
+        let action = match old.get(key) {
+            _ if !written => Action::Skipped,
+            None => Action::Created,
+            Some(o) if o == val => Action::Skipped,
+            Some(_) => Action::Updated,
+        };
+        lines.push((key, chord, action));
+    }
+    if written {
+        for key in old.keys().filter(|k| !new.contains_key(*k)) {
+            lines.push((key, KEYBINDING_REMOVED.to_string(), Action::Updated));
+        }
+    }
+    let total = lines.len();
+    for (key, chord, action) in lines.into_iter().take(MAX_KEYBINDING_DETAILS) {
+        report.detail("keybinding", key, &chord, action);
+    }
+    if total > MAX_KEYBINDING_DETAILS {
+        report.warnings.push(format!(
+            "{} more keybindings are not listed one by one",
+            total - MAX_KEYBINDING_DETAILS
+        ));
+    }
+}
+
 /// An Overwrite changed where a bookmark (or an inline hop) points: report it, and delete the
 /// saved secrets bound to the old destination so they cannot be sent to the new one.
 fn unbind_changed_destination(
@@ -1081,11 +1172,18 @@ fn unbind_changed_destination(
     plan: &mut Plan,
     report: &mut ImportReport,
 ) -> Result<()> {
-    let (od, nd) = (
+    let (mut od, mut nd) = (
         describe_session_destination(&old.session),
         describe_session_destination(&new.session),
     );
     let moved = |a: &str, b: &str| a.to_lowercase() != b.to_lowercase();
+    // The same `user@host:port` over another protocol is another destination (the saved secrets are
+    // bound to the protocol too): say so, naming both.
+    let (ok, nk) = (old.session.kind_str(), new.session.kind_str());
+    if ok != nk {
+        od = format!("{ok} {od}");
+        nd = format!("{nk} {nd}");
+    }
     if moved(&od, &nd) {
         report.host_changes.push(HostChange {
             id: new.id.clone(),
