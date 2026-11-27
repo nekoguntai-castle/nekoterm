@@ -211,10 +211,20 @@ pub struct ConfirmSpec {
     /// changed bookmark): Tab does not move focus for the first [`crate::confirm::UNATTENDED_TAB_GRACE`],
     /// so a command being typed underneath cannot walk to the button.
     pub unattended: bool,
+    /// A second choice besides Cancel and the confirm button (a link's "use bookmark ..."). It is
+    /// never the default: focus starts on Cancel on a dangerous dialog.
+    pub alt: Option<ConfirmAlt>,
     /// What will run, one item per line (already neutralised, see `binding_trust::quote`); the
     /// dialog scrolls when they do not fit, nothing is dropped. Empty for a plain question.
     pub details: Vec<crate::binding_trust::DetailLine>,
     /// Run when the user confirms.
+    pub then: Rc<dyn Fn(&mut Window, &mut gpui::App)>,
+}
+
+/// The second choice of a [`ConfirmSpec`].
+#[derive(Clone)]
+pub struct ConfirmAlt {
+    pub label: String,
     pub then: Rc<dyn Fn(&mut Window, &mut gpui::App)>,
 }
 

@@ -575,6 +575,7 @@ impl UnlockDialog {
             confirm_label: "Delete saved passwords".into(),
             danger: true,
             unattended: false,
+            alt: None,
             details: Vec::new(),
             then,
         })));
@@ -1252,6 +1253,7 @@ impl SecretsManagerDialog {
             confirm_label: "Delete".into(),
             danger: true,
             unattended: false,
+            alt: None,
             details: Vec::new(),
             then,
         })));

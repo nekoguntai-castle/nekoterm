@@ -63,6 +63,7 @@ pub struct ConfirmDialog {
     /// The Cancel button: where a dangerous dialog starts.
     cancel_focus: FocusHandle,
     confirm_focus: FocusHandle,
+    alt_focus: FocusHandle,
     scroll: ScrollHandle,
     opened: std::time::Instant,
 }
@@ -86,6 +87,7 @@ impl ConfirmDialog {
         spec.message = crate::ui::display::display_text(&spec.message, 500);
         let cancel_focus = cx.focus_handle().tab_stop(true);
         let confirm_focus = cx.focus_handle().tab_stop(true);
+        let alt_focus = cx.focus_handle().tab_stop(true);
         if spec.danger {
             // Default focus is Cancel: a stray Enter or Space cannot confirm.
             window.focus(&cancel_focus);
@@ -95,6 +97,7 @@ impl ConfirmDialog {
             focus: cx.focus_handle(),
             cancel_focus,
             confirm_focus,
+            alt_focus,
             scroll: ScrollHandle::new(),
             opened: std::time::Instant::now(),
         }
@@ -104,6 +107,14 @@ impl ConfirmDialog {
         let then = self.spec.then.clone();
         cx.emit(AppRequest::CloseDialog);
         window.defer(cx, move |window, cx| then(window, cx));
+    }
+
+    fn choose_alt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(alt) = self.spec.alt.clone() else {
+            return;
+        };
+        cx.emit(AppRequest::CloseDialog);
+        window.defer(cx, move |window, cx| (alt.then)(window, cx));
     }
 
     fn on_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -186,6 +197,25 @@ impl Render for ConfirmDialog {
             }
             body = body.child(list);
         }
+        let alt_button = self.spec.alt.as_ref().map(|alt| {
+            button(
+                "alt",
+                crate::ui::display::display_text(&alt.label, 80),
+                ButtonKind::Secondary,
+                true,
+                &p,
+                cx.listener(|this, _e: &gpui::ClickEvent, window, cx| {
+                    if !confirm_click_in_grace(
+                        this.spec.danger,
+                        this.opened,
+                        std::time::Instant::now(),
+                    ) {
+                        this.choose_alt(window, cx)
+                    }
+                }),
+            )
+            .track_focus(&self.alt_focus)
+        });
         let footer = div()
             .flex()
             .gap(px(8.0))
@@ -205,6 +235,7 @@ impl Render for ConfirmDialog {
                 )
                 .track_focus(&self.cancel_focus),
             )
+            .children(alt_button)
             .child(
                 button(
                     "confirm",

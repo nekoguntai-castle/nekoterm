@@ -962,6 +962,7 @@ impl BookmarkEditor {
             confirm_label: "Discard".into(),
             danger: true,
             unattended: false,
+            alt: None,
             details: Vec::new(),
             then: Rc::new(move |_w, cx| {
                 me.update(cx, |_, cx| cx.emit(AppRequest::CloseDialog));

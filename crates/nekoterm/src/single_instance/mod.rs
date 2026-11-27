@@ -53,6 +53,11 @@ pub struct Request {
     /// them itself. Absent in requests from an older launch.
     #[serde(default)]
     pub stream: Vec<String>,
+    /// Links, bookmarks and `--connect` targets (`deep_link::Open`), as text. External input: the
+    /// running instance parses each one again with the strict parsers and confirms URL forms.
+    /// Absent in requests from an older launch.
+    #[serde(default)]
+    pub open: Vec<crate::deep_link::Open>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -93,7 +98,11 @@ struct Wire {
     request: Request,
 }
 
-const WIRE_VERSION: u32 = 1;
+/// Version 2 added `Request::open`. A version 1 request (an older launch) is still read.
+const WIRE_VERSION: u32 = 2;
+const OLDEST_WIRE_VERSION: u32 = 1;
+/// At most this many links, bookmarks and `--connect` targets in one request; more is a dropped request.
+pub const MAX_OPEN_PER_REQUEST: usize = 4;
 const MAX_LINE: u64 = 64 * 1024;
 /// How long a later launch keeps trying to reach a first instance that holds the lock but is not
 /// listening yet (it is still starting).
@@ -284,18 +293,44 @@ fn answer(
         return;
     };
     let _ = backend::set_timeouts(&conn, IO_TIMEOUT);
-    let answer = match read_line(&mut conn)
-        .and_then(|l| serde_json::from_str::<Wire>(&l).map_err(|e| e.to_string()))
-    {
-        Ok(w) if w.v == WIRE_VERSION && token_ok(&w.token, token) => handle(w.request, tx),
-        Ok(_) => "not accepted".to_string(),
-        Err(e) => format!("bad request: {e}"),
+    let answer = match read_line(&mut conn) {
+        Ok(line) => match serde_json::from_str::<Wire>(&line) {
+            Ok(w)
+                if (OLDEST_WIRE_VERSION..=WIRE_VERSION).contains(&w.v)
+                    && token_ok(&w.token, token) =>
+            {
+                handle(w.request, tx)
+            }
+            Ok(_) => "not accepted".to_string(),
+            Err(_) => {
+                // One line, the size only: what arrived may be anything, and is not repeated.
+                eprintln!(
+                    "nekoterm: dropped a malformed hand-over request ({} bytes)",
+                    line.len()
+                );
+                "bad request".to_string()
+            }
+        },
+        Err(e) => {
+            eprintln!("nekoterm: dropped an unreadable hand-over request ({e})");
+            "bad request".to_string()
+        }
     };
     let _ = writeln!(conn, "{answer}");
 }
 /// Pass a request on, within the cap. The answer starts with `ok` when it was taken (with a note
 /// when part of it was refused).
 fn handle(mut request: Request, tx: &mpsc::UnboundedSender<Request>) -> String {
+    // Links and bookmarks are external input: a request with too many, or one over its length
+    // bound, is dropped whole (and said so), never trimmed into something the sender did not ask.
+    if request.open.len() > MAX_OPEN_PER_REQUEST || !request.open.iter().all(|o| o.within_bounds())
+    {
+        eprintln!(
+            "nekoterm: dropped a hand-over request that is over its limits ({} items)",
+            request.open.len()
+        );
+        return "not accepted: the request is over its limits".to_string();
+    }
     let asked = request.ssh.len() + request.stream.len();
     request.ssh.truncate(MAX_TARGETS_PER_REQUEST);
     request
@@ -413,6 +448,7 @@ mod tests {
                 "telnet://r1.example:2323".into(),
                 "serial:/dev/ttyUSB0?baud=9600".into(),
             ],
+            ..Default::default()
         };
         assert!(matches!(
             acquire(dir.path(), &ask),
@@ -545,6 +581,7 @@ mod tests {
                 })
                 .collect(),
             stream: (0..6).map(|i| format!("telnet://t{i}")).collect(),
+            ..Default::default()
         };
         let Outcome::HandedOver(note) = acquire(dir.path(), &many) else {
             panic!("handed over")
@@ -650,6 +687,139 @@ mod tests {
             ),
             ("h", Some(2), Some("u"), 1)
         );
+    }
+
+    /// What one raw line to a running instance is answered with.
+    fn raw_answer(dir: &Path, line: &[u8]) -> String {
+        let (mut conn, _token) = backend::connect(dir).expect("connect");
+        let _ = backend::set_timeouts(&conn, IO_TIMEOUT);
+        let _ = conn.write_all(line);
+        let _ = conn.write_all(b"\n");
+        read_line(&mut conn).unwrap_or_default().trim().to_string()
+    }
+
+    fn wire_json(v: u32, token: &str, open: &str) -> Vec<u8> {
+        format!(r#"{{"v":{v},"token":"{token}","request":{{"ssh":[],"stream":[],"open":{open}}}}}"#)
+            .into_bytes()
+    }
+
+    #[test]
+    fn an_open_request_round_trips_and_is_typed_and_versioned() {
+        use crate::deep_link::Open;
+        let dir = tempfile::tempdir().expect("dir");
+        let Outcome::Primary(mut first) = acquire(dir.path(), &Request::default()) else {
+            panic!("primary")
+        };
+        let ask = Request {
+            open: vec![
+                Open::Url("ssh://tester@127.0.0.1:2222".into()),
+                Open::Bookmark("My server".into()),
+                Open::Connect("u@h".into()),
+            ],
+            ..Default::default()
+        };
+        assert!(matches!(
+            acquire(dir.path(), &ask),
+            Outcome::HandedOver(None)
+        ));
+        let got = futures::executor::block_on(first.requests.as_mut().expect("listening").next())
+            .expect("a request");
+        assert_eq!(got, ask);
+        let json = serde_json::to_string(&Wire {
+            v: WIRE_VERSION,
+            token: "t".into(),
+            request: ask,
+        })
+        .expect("json");
+        assert!(
+            json.contains(r#""kind":"url""#) && json.contains(r#""v":2"#),
+            "{json}"
+        );
+    }
+
+    #[test]
+    fn a_version_1_request_without_open_still_reads() {
+        let w: Wire = serde_json::from_str(
+            r#"{"v":1,"token":"t","request":{"ssh":[],"stream":["telnet://h"]}}"#,
+        )
+        .expect("old wire");
+        assert_eq!(
+            (w.v, w.request.open.len(), w.request.stream.len()),
+            (1, 0, 1)
+        );
+    }
+
+    /// Hostile or broken hand-overs are answered with a fixed text, reach nobody, and leave the
+    /// instance serving.
+    #[test]
+    fn malformed_oversized_and_over_limit_hand_overs_are_dropped() {
+        let dir = tempfile::tempdir().expect("dir");
+        let Outcome::Primary(mut first) = acquire(dir.path(), &Request::default()) else {
+            panic!("primary")
+        };
+        let (_, real_token) = backend::connect(dir.path()).expect("connect");
+        let many: String = format!(
+            "[{}]",
+            (0..MAX_OPEN_PER_REQUEST + 1)
+                .map(|i| format!(r#"{{"kind":"url","text":"ssh://h{i}"}}"#))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        let long = format!(r#"[{{"kind":"url","text":"ssh://{}"}}]"#, "a".repeat(600));
+        let cases: Vec<(&str, Vec<u8>)> = vec![
+            ("not json", b"hello there".to_vec()),
+            ("empty object", b"{}".to_vec()),
+            (
+                "truncated",
+                br#"{"v":2,"token":"x","request":{"op"#.to_vec(),
+            ),
+            ("binary", vec![0xff, 0xfe, 0x00, 0x01, 0x80]),
+            (
+                "wrong type",
+                br#"{"v":"two","token":1,"request":[]}"#.to_vec(),
+            ),
+            ("future version", wire_json(99, &real_token, "[]")),
+            ("version zero", wire_json(0, &real_token, "[]")),
+            (
+                "wrong token",
+                wire_json(2, "not-the-token", r#"[{"kind":"url","text":"ssh://h"}]"#),
+            ),
+            (
+                "unknown kind",
+                wire_json(2, &real_token, r#"[{"kind":"run","text":"rm -rf /"}]"#),
+            ),
+            (
+                "kind without text",
+                wire_json(2, &real_token, r#"[{"kind":"url"}]"#),
+            ),
+            ("open not a list", wire_json(2, &real_token, r#""ssh://h""#)),
+            ("too many items", wire_json(2, &real_token, &many)),
+            ("over-long item", wire_json(2, &real_token, &long)),
+            ("oversized line", vec![b'a'; 200 * 1024]),
+            (
+                "deeply nested",
+                format!("{}{}", "[".repeat(5000), "]".repeat(5000)).into_bytes(),
+            ),
+        ];
+        for (name, line) in &cases {
+            let a = raw_answer(dir.path(), line);
+            assert!(
+                a != "ok" && !a.starts_with("ok:"),
+                "{name} must not be taken, answer {a:?}"
+            );
+            assert!(
+                !a.contains("rm -rf") && !a.contains("not-the-token"),
+                "{name}: {a}"
+            );
+        }
+        // Nothing reached the UI side, and a valid request still goes through afterwards.
+        assert!(matches!(
+            acquire(dir.path(), &Request::default()),
+            Outcome::HandedOver(None)
+        ));
+        let got = futures::executor::block_on(first.requests.as_mut().expect("listening").next())
+            .expect("the valid request");
+        assert_eq!(got, Request::default(), "only the valid request arrived");
     }
 
     #[test]
