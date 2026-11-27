@@ -27,6 +27,7 @@ mod mouse;
 mod pacer;
 mod palette_view;
 mod quick_connect;
+mod quick_run;
 mod root;
 mod runs;
 mod secrets_ui;

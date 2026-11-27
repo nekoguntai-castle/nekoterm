@@ -1,5 +1,12 @@
 //! Command palette (Ctrl+Shift+P): every action with its current shortcut, filtered as
-//! you type, Up/Down/Enter/Esc.
+//! you type, Up/Down/Enter/Esc. Saved quick commands are listed after the actions as
+//! "Run quick command: <name>", found by name and by description.
+//!
+//! The quick-command entries are a snapshot read when the palette opens (the root fills them in a
+//! moment later, off the UI thread). Settings is a modal dialog and closes the palette, so the list
+//! cannot be edited while the palette is open; and an entry only carries an id: running it reads
+//! the command from the store at that moment, so an entry that is out of date runs the current
+//! command, or says it no longer exists.
 
 use crate::actions::{Action, listed};
 use crate::app::{AppRequest, KeymapGlobal};
@@ -52,6 +59,7 @@ fn subsequence_score(q: &[char], title: &str) -> Option<usize> {
 
 /// Actions matching `query`, best first (stable for equal scores, so the list order is
 /// the registry order when the query is empty).
+#[cfg(test)]
 pub fn filter_actions(query: &str) -> Vec<Action> {
     let mut v: Vec<(usize, usize, Action)> = listed()
         .into_iter()
@@ -62,10 +70,86 @@ pub fn filter_actions(query: &str) -> Vec<Action> {
     v.into_iter().map(|(_, _, a)| a).collect()
 }
 
+/// A saved quick command as the palette lists it (the text is not here: it is read when run).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QuickEntry {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+}
+
+impl QuickEntry {
+    /// The title shown (the name is untrusted text: sanitised, one line).
+    pub fn title(&self) -> String {
+        format!(
+            "Run quick command: {}",
+            crate::ui::display::display_text(&self.name, 60)
+        )
+    }
+
+    pub fn action(&self) -> Action {
+        Action::RunQuickCommand {
+            id: self.id.clone(),
+        }
+    }
+}
+
+/// One row of the palette.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Entry {
+    Action(Action),
+    Quick(QuickEntry),
+}
+
+impl Entry {
+    pub fn title(&self) -> String {
+        match self {
+            Entry::Action(a) => a.title(),
+            Entry::Quick(q) => q.title(),
+        }
+    }
+
+    pub fn action(&self) -> Action {
+        match self {
+            Entry::Action(a) => a.clone(),
+            Entry::Quick(q) => q.action(),
+        }
+    }
+}
+
+/// Added to a description match so that a name match always ranks first.
+const DESCRIPTION_PENALTY: usize = 5000;
+
+/// Rows matching `query`: actions, then quick commands, each group in its own order when the
+/// scores tie. A quick command matches by its title ("Run quick command: name", so typing "run
+/// quick" lists them all) or by its description.
+pub fn filter_entries(query: &str, quick: &[QuickEntry]) -> Vec<Entry> {
+    let mut v: Vec<(usize, usize, Entry)> = listed()
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, a)| match_score(query, &a.title()).map(|s| (s, i, Entry::Action(a))))
+        .collect();
+    let base = v.len() + listed().len();
+    for (i, q) in quick.iter().enumerate() {
+        let by_name = match_score(query, &q.title());
+        let by_description = if q.description.trim().is_empty() {
+            None
+        } else {
+            match_score(query, &q.description).map(|s| s + DESCRIPTION_PENALTY)
+        };
+        if let Some(s) = by_name.into_iter().chain(by_description).min() {
+            v.push((s, base + i, Entry::Quick(q.clone())));
+        }
+    }
+    v.sort_by_key(|(s, i, _)| (*s, *i));
+    v.into_iter().map(|(_, _, e)| e).collect()
+}
+
 pub struct CommandPalette {
     field: Entity<TextField>,
     focus: FocusHandle,
-    results: Vec<Action>,
+    results: Vec<Entry>,
+    quick: Vec<QuickEntry>,
     selected: usize,
     /// The active tab's session has ended: "Start / stop logging" says it cannot run.
     log_ended: bool,
@@ -89,7 +173,7 @@ impl CommandPalette {
             |this, f, ev: &FieldEvent, _window, cx| match ev {
                 FieldEvent::Changed => {
                     let q = f.read(cx).text().to_string();
-                    this.results = filter_actions(&q);
+                    this.results = filter_entries(&q, &this.quick);
                     this.selected = 0;
                     cx.notify();
                 }
@@ -101,17 +185,32 @@ impl CommandPalette {
         CommandPalette {
             field,
             focus: cx.focus_handle(),
-            results: filter_actions(""),
+            results: filter_entries("", &[]),
+            quick: Vec::new(),
             selected: 0,
             log_ended,
             _sub: sub,
         }
     }
 
+    /// The quick commands read from the store: listed from now on. The query typed meanwhile
+    /// stays; the selection stays on the same row when that row is still there.
+    pub fn set_quick(&mut self, quick: Vec<QuickEntry>, cx: &mut Context<Self>) {
+        let keep = self.results.get(self.selected).cloned();
+        self.quick = quick;
+        let q = self.field.read(cx).text().to_string();
+        self.results = filter_entries(&q, &self.quick);
+        self.selected = keep
+            .and_then(|k| self.results.iter().position(|r| *r == k))
+            .unwrap_or(0);
+        cx.notify();
+    }
+
     fn run_selected(&mut self, cx: &mut Context<Self>) {
-        let Some(a) = self.results.get(self.selected).cloned() else {
+        let Some(e) = self.results.get(self.selected) else {
             return;
         };
+        let a = e.action();
         // The root closes the palette before it runs the action.
         cx.emit(AppRequest::Run(a));
     }
@@ -156,7 +255,18 @@ impl Render for CommandPalette {
         }
         for (i, a) in self.results.iter().take(14).enumerate() {
             let sel = i == self.selected;
-            let act = a.clone();
+            let right = match a {
+                Entry::Action(x) => keymap.label(x).unwrap_or_default(),
+                Entry::Quick(q) => keymap
+                    .label(&q.action())
+                    .unwrap_or_else(|| crate::ui::display::display_text(&q.description, 36)),
+            };
+            let title = match a {
+                Entry::Action(x) if self.log_ended && *x == Action::ToggleLogging => {
+                    format!("{} (session ended)", x.title())
+                }
+                other => other.title(),
+            };
             list = list.child(
                 div()
                     .id(("palette-row", i))
@@ -169,19 +279,11 @@ impl Render for CommandPalette {
                     .text_color(hsla(if sel { p.selected_text } else { p.text }))
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _e, _window, cx| {
-                        this.selected = this.results.iter().position(|x| *x == act).unwrap_or(0);
+                        this.selected = i;
                         this.run_selected(cx);
                     }))
-                    .child(if self.log_ended && *a == Action::ToggleLogging {
-                        format!("{} (session ended)", a.title())
-                    } else {
-                        a.title()
-                    })
-                    .child(
-                        div()
-                            .text_color(hsla(p.text_dim))
-                            .child(keymap.label(a).unwrap_or_default()),
-                    ),
+                    .child(title)
+                    .child(div().text_color(hsla(p.text_dim)).child(right)),
             );
         }
         div()
@@ -238,6 +340,70 @@ mod tests {
                 < match_score("new", "Open a new thing").unwrap()
         );
         assert_eq!(filter_actions("settings").first(), Some(&Action::Settings));
+    }
+
+    fn quick(id: &str, name: &str, description: &str) -> QuickEntry {
+        QuickEntry {
+            id: id.into(),
+            name: name.into(),
+            description: description.into(),
+        }
+    }
+
+    #[test]
+    fn quick_commands_are_listed_after_the_actions_and_found_by_name_and_description() {
+        let q = vec![
+            quick("1", "Restart nginx", ""),
+            quick("2", "disk", "show free space on every mount"),
+            quick("3", "Tail logs", "follow the journal"),
+        ];
+        let all = filter_entries("", &q);
+        assert_eq!(all.len(), listed().len() + 3);
+        assert!(matches!(all[0], Entry::Action(_)));
+        assert!(matches!(all.last(), Some(Entry::Quick(e)) if e.id == "3"));
+        // By name, with the "Run quick command" wording.
+        let hit = filter_entries("run quick restart", &q);
+        assert!(
+            matches!(hit.first(), Some(Entry::Quick(e)) if e.id == "1"),
+            "{hit:?}"
+        );
+        let title = hit.first().map(Entry::title).unwrap_or_default();
+        assert_eq!(title, "Run quick command: Restart nginx");
+        // By description only.
+        let hit = filter_entries("journal", &q);
+        assert!(
+            hit.iter()
+                .any(|e| matches!(e, Entry::Quick(x) if x.id == "3"))
+        );
+        assert!(
+            !hit.iter()
+                .any(|e| matches!(e, Entry::Quick(x) if x.id == "1"))
+        );
+        // Typing "run quick" lists every quick command first.
+        let hit = filter_entries("run quick", &q);
+        assert!(
+            hit.iter().take(3).all(|e| matches!(e, Entry::Quick(_))),
+            "{hit:?}"
+        );
+        // A name match outranks a description match of another command.
+        let q = vec![
+            quick("a", "x", "backup the database"),
+            quick("b", "backup", ""),
+        ];
+        let hit = filter_entries("backup", &q);
+        let pos = |id: &str| {
+            hit.iter()
+                .position(|e| matches!(e, Entry::Quick(x) if x.id == id))
+        };
+        assert!(pos("b") < pos("a"), "{hit:?}");
+    }
+
+    #[test]
+    fn a_quick_entry_runs_the_action_for_its_id_and_a_hostile_name_is_one_clean_line() {
+        let e = quick("id-1", "a\nb\u{202e}c", "");
+        assert_eq!(e.action(), Action::RunQuickCommand { id: "id-1".into() });
+        let t = e.title();
+        assert!(!t.contains('\n') && !t.contains('\u{202e}'), "{t:?}");
     }
 
     #[test]

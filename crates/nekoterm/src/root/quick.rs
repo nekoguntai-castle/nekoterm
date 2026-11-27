@@ -1,0 +1,437 @@
+//! Quick commands in the window: running one (palette, `run_quick_command` action, bound key).
+//! The decisions are pure functions in `quick_run`; this file gathers the facts and acts.
+//!
+//! The command is read from the store by id at the moment of the run, never from a list kept in
+//! memory, so a palette entry that is older than an edit runs the command as it is now, and one
+//! whose command was deleted says so. Nothing here puts the command's text in a toast, a log
+//! line or an error: it appears only in the confirmation dialog, whose job is to show it.
+
+use super::*;
+use crate::quick_run::{self, Answer, Decision, Facts, Gate};
+use nekoterm_store::quick_commands::has_line_break;
+use nekoterm_store::{Error as StoreError, QuickCommand};
+
+/// Why a command could not be read for a run.
+enum Lookup {
+    Gone,
+    Failed(String),
+}
+
+fn lookup(
+    svc: &Services,
+    id: &str,
+    approved: Option<&str>,
+) -> Result<(QuickCommand, String), Lookup> {
+    let store = svc.store();
+    match store.get_quick_command(id) {
+        Ok(mut q) => {
+            let fp = q.fingerprint();
+            // The user just looked at exactly this content and allowed it: that is the review.
+            // Compare-and-set on what was shown, so an edit since then marks nothing.
+            if approved == Some(fp.as_str()) && !q.reviewed {
+                if let Ok(true) = store.mark_quick_command_reviewed(id, &fp) {
+                    q.reviewed = true;
+                }
+            }
+            let bound = svc.trust_key().quick_command_fingerprint(id, &fp);
+            Ok((q, bound))
+        }
+        Err(StoreError::NotFound { .. }) => Err(Lookup::Gone),
+        Err(e) => Err(Lookup::Failed(app::describe_store_error(&e))),
+    }
+}
+
+impl Root {
+    /// What state the pane is in for receiving a quick command.
+    fn quick_gate(&self, id: PaneId, cx: &gpui::App) -> Gate {
+        let Some(p) = self.ws.pane(id) else {
+            return Gate::NotAtTerminal;
+        };
+        if p.view.has_prompt(cx) {
+            Gate::AppPrompt
+        } else if !p.view.at_terminal(cx) {
+            Gate::NotAtTerminal
+        } else if p
+            .view
+            .terminal(cx)
+            .is_some_and(|t| t.read(cx).input_hidden())
+        {
+            Gate::Hidden
+        } else {
+            Gate::Ready
+        }
+    }
+
+    /// The panes a run from `src` reaches: `src` alone, or, under broadcast, what a paste would
+    /// reach (the broadcast receivers) minus receivers whose program asked for a hidden answer.
+    /// Returns the panes (the source first) and how many receivers were left out for that.
+    fn quick_targets(&mut self, src: PaneId, cx: &mut Context<Self>) -> (Vec<PaneId>, usize) {
+        self.broadcast_reconcile(true, cx);
+        let targets = if self.ws.active_pane_id() == Some(src) {
+            self.broadcast_targets(cx)
+        } else {
+            Vec::new()
+        };
+        if targets.len() < 2 || !targets.contains(&src) {
+            return (vec![src], 0);
+        }
+        let mut go = vec![src];
+        let mut skipped = 0;
+        for id in self.broadcast_receivers(src, false, &targets, cx) {
+            if self.quick_gate(id, cx) == Gate::Ready {
+                go.push(id);
+            } else {
+                skipped += 1;
+            }
+        }
+        (go, skipped)
+    }
+
+    /// Run the quick command `id` in the active pane. `approved`: the fingerprint of content the
+    /// user was just shown in a dialog that asked to run it (a bound key's first-run dialog).
+    /// `unattended`: started by a key, so a question ignores Tab for a moment.
+    pub(super) fn run_quick_command(
+        &mut self,
+        id: String,
+        approved: Option<String>,
+        unattended: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(svc) = app::services(cx) else {
+            self.toast(
+                ToastLevel::Error,
+                "Storage is not available, so the quick command was not run.".into(),
+                cx,
+            );
+            return;
+        };
+        let Some(src) = self.ws.active_pane_id() else {
+            self.toast(
+                ToastLevel::Info,
+                "There is no pane to send the quick command to.".into(),
+                cx,
+            );
+            return;
+        };
+        let want = id.clone();
+        let approved_for_job = approved.clone();
+        app::bg_in(
+            window,
+            cx,
+            move || lookup(&svc, &want, approved_for_job.as_deref()),
+            move |root: &mut Root, r, window, cx| match r {
+                Ok((q, _)) => root.decide_quick(q, id, src, approved, unattended, window, cx),
+                Err(Lookup::Gone) => root.quick_command_gone(id, window, cx),
+                Err(Lookup::Failed(e)) => root.toast(
+                    ToastLevel::Error,
+                    format!("Could not read the quick command: {e}"),
+                    cx,
+                ),
+            },
+        );
+    }
+
+    fn decide_quick(
+        &mut self,
+        q: QuickCommand,
+        id: String,
+        src: PaneId,
+        approved: Option<String>,
+        unattended: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.ws.active_pane_id() != Some(src) {
+            if let Some(m) = quick_run::answer_message(&q.name, Answer::PaneChanged) {
+                self.toast(ToastLevel::Info, m, cx);
+            }
+            return;
+        }
+        let (go, skipped) = self.quick_targets(src, cx);
+        let fp = q.fingerprint();
+        let facts = Facts {
+            gate: self.quick_gate(src, cx),
+            others: go.len() - 1,
+            has_break: has_line_break(&q.text),
+            enter: q.enter,
+            lines: q.lines(),
+            reviewed: q.reviewed,
+            shown: approved.as_deref() == Some(fp.as_str()),
+        };
+        match quick_run::decide(&facts) {
+            Decision::Refuse(r) => {
+                self.toast(ToastLevel::Info, quick_run::refusal_message(&q.name, r), cx)
+            }
+            Decision::Send => self.deliver_quick(&q, &go, skipped, cx),
+            Decision::Ask(question) => {
+                let this = cx.entity();
+                let name = q.name.clone();
+                let spec = app::ConfirmSpec {
+                    title: quick_run::question_title(&q.name, &question),
+                    message: quick_run::question_message(&question),
+                    confirm_label: "Run".into(),
+                    danger: true,
+                    unattended,
+                    details: quick_run::detail_lines(&q.text, q.enter),
+                    then: std::rc::Rc::new(move |window, cx| {
+                        let (id, fp, name, go) = (id.clone(), fp.clone(), name.clone(), go.clone());
+                        this.update(cx, |r, cx| {
+                            r.finish_quick_command(id, fp, name, src, go, skipped, window, cx)
+                        })
+                    }),
+                };
+                self.open_dialog(DialogKind::Confirm(spec), window, cx);
+            }
+        }
+    }
+
+    /// The question was answered "Run". What was shown is sent only when it is still what the
+    /// command says (`quick_run::answer_check`), to the pane it was about, which must still be
+    /// ready, and under broadcast only to panes that were promised it and still receive. Answering
+    /// "Run" is the review of the shown content.
+    fn finish_quick_command(
+        &mut self,
+        id: String,
+        shown: String,
+        name: String,
+        src: PaneId,
+        planned: Vec<PaneId>,
+        skipped: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(svc) = app::services(cx) else {
+            return;
+        };
+        let want = id.clone();
+        let shown_for_job = shown.clone();
+        app::bg_in(
+            window,
+            cx,
+            move || lookup(&svc, &want, Some(&shown_for_job)),
+            move |root: &mut Root, r, _window, cx| {
+                let q = match r {
+                    Ok((q, _)) => Some(q),
+                    Err(Lookup::Gone) => None,
+                    Err(Lookup::Failed(e)) => {
+                        root.toast(
+                            ToastLevel::Error,
+                            format!("Could not read the quick command: {e}"),
+                            cx,
+                        );
+                        return;
+                    }
+                };
+                let now_fp = q.as_ref().map(QuickCommand::fingerprint);
+                let a = quick_run::answer_check(
+                    &shown,
+                    now_fp.as_deref(),
+                    root.ws.active_pane_id() == Some(src),
+                );
+                if let Some(m) = quick_run::answer_message(&name, a) {
+                    root.toast(ToastLevel::Info, m, cx);
+                    return;
+                }
+                let Some(q) = q else { return };
+                // The source pane must still be ready (a prompt may have appeared meanwhile).
+                if let Decision::Refuse(why) = quick_run::decide(&Facts {
+                    gate: root.quick_gate(src, cx),
+                    others: 0,
+                    has_break: false,
+                    enter: false,
+                    lines: 1,
+                    reviewed: true,
+                    shown: true,
+                }) {
+                    root.toast(
+                        ToastLevel::Info,
+                        quick_run::refusal_message(&q.name, why),
+                        cx,
+                    );
+                    return;
+                }
+                let mut go = vec![src];
+                let mut skipped = skipped;
+                if planned.len() > 1 {
+                    // Broadcast may have changed while the question was open.
+                    root.broadcast_reconcile(true, cx);
+                    let now = root.broadcast_targets(cx);
+                    for p in planned.iter().filter(|p| **p != src) {
+                        if now.contains(p) && root.quick_gate(*p, cx) == Gate::Ready {
+                            go.push(*p);
+                        } else {
+                            skipped += 1;
+                        }
+                    }
+                    if !now.contains(&src) {
+                        go = vec![src];
+                    }
+                }
+                root.deliver_quick(&q, &go, skipped, cx);
+            },
+        );
+    }
+
+    /// Send the command to each pane of `go` and say so when it was more than one.
+    fn deliver_quick(
+        &mut self,
+        q: &QuickCommand,
+        go: &[PaneId],
+        skipped: usize,
+        cx: &mut Context<Self>,
+    ) {
+        for id in go {
+            if let Some(t) = self.ws.pane(*id).and_then(|p| p.view.terminal(cx)) {
+                t.update(cx, |v, cx| v.run_text(&q.text, q.enter, cx));
+            }
+        }
+        let name = crate::ui::display::display_text(&q.name, 60);
+        if go.len() > 1 || skipped > 0 {
+            let mut m = format!("Quick command \"{name}\" sent to {} panes.", go.len());
+            if skipped > 0 {
+                m.push_str(&format!(
+                    " {skipped} other pane(s) were skipped: not ready for text."
+                ));
+            }
+            self.toast(ToastLevel::Info, m, cx);
+        }
+        cx.notify();
+    }
+
+    /// A shortcut or palette entry names a quick command that was deleted: say so and, when a key
+    /// is bound to it, offer to remove the binding.
+    pub(super) fn quick_command_gone(
+        &mut self,
+        id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.toast(ToastLevel::Info, quick_run::GONE_MESSAGE.into(), cx);
+        let action = Action::RunQuickCommand { id };
+        let chords: Vec<String> = self
+            .keymap
+            .chords(&action)
+            .iter()
+            .map(Chord::pretty)
+            .collect();
+        if chords.is_empty() {
+            return;
+        }
+        let this = cx.entity();
+        let spec = app::ConfirmSpec {
+            title: "Quick command not found".into(),
+            message: format!(
+                "That quick command no longer exists, so {} does nothing. Remove the shortcut?",
+                chords.join(", ")
+            ),
+            confirm_label: "Remove shortcut".into(),
+            danger: false,
+            unattended: false,
+            details: Vec::new(),
+            then: std::rc::Rc::new(move |_window, cx| {
+                let action = action.clone();
+                this.update(cx, |_r, cx| {
+                    app::with_store(
+                        cx,
+                        move |s| {
+                            s.store()
+                                .update_settings(|st| {
+                                    st.keybindings.retain(|k, _| {
+                                        crate::actions::parse(k).ok().as_ref() != Some(&action)
+                                    });
+                                    binding_trust::apply(st, &[]);
+                                })
+                                .ok()
+                        },
+                        |_, _, _| {},
+                    );
+                })
+            }),
+        };
+        self.open_dialog(DialogKind::Confirm(spec), window, cx);
+    }
+
+    /// A key bound to a quick command. A binding the user did not make in Settings (an imported
+    /// file) asks before its first run, showing the whole text; the confirmation is bound to the
+    /// command's id and content, so an edit asks again. Fails closed: with no storage nothing
+    /// runs, and a command that does not exist offers to remove the binding.
+    pub(super) fn run_bound_quick_command(
+        &mut self,
+        chord: Chord,
+        action: Action,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(id) = action.quick_command_id().map(str::to_string) else {
+            return;
+        };
+        let Some(svc) = app::services(cx) else {
+            self.toast(
+                ToastLevel::Error,
+                "Storage is not available, so this shortcut was not run.".into(),
+                cx,
+            );
+            return;
+        };
+        let pending_key = format!("{} {}", chord.to_string_canonical(), action.text());
+        if let Some((k, modal)) = &self.shortcut_pending
+            && *k == pending_key
+            && (modal.is_none() || self.modals.iter().any(|m| Some(m.id) == *modal))
+        {
+            return;
+        }
+        self.shortcut_pending = Some((pending_key.clone(), None));
+        let records = binding_trust::records(&self.settings);
+        let want = id.clone();
+        app::bg_in(
+            window,
+            cx,
+            move || lookup(&svc, &want, None),
+            move |root: &mut Root, r, window, cx| {
+                root.shortcut_pending = None;
+                let (q, bound) = match r {
+                    Ok(v) => v,
+                    Err(Lookup::Gone) => return root.quick_command_gone(id, window, cx),
+                    Err(Lookup::Failed(e)) => {
+                        return root.toast(
+                            ToastLevel::Error,
+                            format!("Could not read the quick command: {e}"),
+                            cx,
+                        );
+                    }
+                };
+                let rec = binding_trust::record(&chord, &action, &bound);
+                if records.contains(&rec) {
+                    return root.run_quick_command(id, None, true, window, cx);
+                }
+                let content = q.fingerprint();
+                let this = cx.entity();
+                let spec = app::ConfirmSpec {
+                    title: "Run this keyboard shortcut?".into(),
+                    message: format!(
+                        "{} is bound to run the quick command \"{}\". The binding came from imported or edited settings, not from the Settings dialog. It sends the text below{}. Run it now and allow this shortcut?",
+                        chord.pretty(),
+                        crate::ui::display::display_text(&q.name, 60),
+                        if q.enter { " and presses Enter" } else { "" },
+                    ),
+                    confirm_label: "Run and allow".into(),
+                    danger: true,
+                    unattended: true,
+                    details: quick_run::detail_lines(&q.text, q.enter),
+                    then: std::rc::Rc::new(move |window, cx| {
+                        let (rec, id, content) = (rec.clone(), id.clone(), content.clone());
+                        this.update(cx, |r, cx| {
+                            r.remember_binding(rec, cx);
+                            // The run marks the shown content reviewed (compare and set) and
+                            // does not ask a second time about the same text.
+                            r.run_quick_command(id, Some(content), true, window, cx);
+                        })
+                    }),
+                };
+                root.open_dialog(DialogKind::Confirm(spec), window, cx);
+                root.shortcut_pending = Some((pending_key, root.modals.last().map(|m| m.id)));
+            },
+        );
+    }
+}

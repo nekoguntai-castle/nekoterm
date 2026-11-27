@@ -199,6 +199,7 @@ pub enum SettingsSection {
     Themes,
     Keybindings,
     Secrets,
+    QuickCommands,
 }
 
 #[derive(Clone)]

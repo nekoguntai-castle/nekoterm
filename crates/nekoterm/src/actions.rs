@@ -173,6 +173,10 @@ pub enum Action {
     },
     /// Stop broadcast typing.
     StopBroadcast,
+    /// Send a saved quick command to the active pane (through the paste path; see `quick_run`).
+    RunQuickCommand {
+        id: String,
+    },
 }
 
 /// What an argument may hold. (Free text is not here: no action takes any yet.)
@@ -182,7 +186,7 @@ pub enum ArgType {
     Choice(&'static [&'static str]),
     /// A whole number in `min..=max`.
     Int { min: i64, max: i64 },
-    /// A bookmark id: 1..=128 characters, no control, format or bidi characters. Whether the
+    /// An id of a saved item (a bookmark or a quick command): 1..=128 characters, no control, format or bidi characters. Whether the
     /// bookmark exists is checked when the action runs.
     BookmarkId,
 }
@@ -551,6 +555,21 @@ pub const KINDS: &[KindInfo] = &[
         ],
     },
     plain("stop_broadcast", "Stop broadcast typing", &[]),
+    // Sends text to a session, so it is `external`: a binding for it that did not come from the
+    // Settings dialog asks before its first run, showing the whole text (`run_bound_external`).
+    // The palette lists one entry per saved quick command (`palette_view`), not this kind.
+    KindInfo {
+        id: "run_quick_command",
+        title: "Run quick command {id}",
+        args: &[ArgSpec {
+            name: "id",
+            ty: ArgType::BookmarkId,
+            default: None,
+        }],
+        defaults: &[],
+        presets: &[],
+        external: true,
+    },
 ];
 
 /// Why a stored or typed action text was not accepted.
@@ -773,6 +792,7 @@ impl Action {
                 vec![("scope", word_of(BROADCAST_SCOPES, *scope))],
             ),
             Action::StopBroadcast => ("stop_broadcast", vec![]),
+            Action::RunQuickCommand { id } => ("run_quick_command", vec![("id", id.clone())]),
         }
     }
 
@@ -800,6 +820,14 @@ impl Action {
     pub fn bookmark_id(&self) -> Option<&str> {
         match self {
             Action::OpenBookmark { id } => Some(id),
+            _ => None,
+        }
+    }
+
+    /// The quick command this action runs, for the kind that runs one.
+    pub fn quick_command_id(&self) -> Option<&str> {
+        match self {
+            Action::RunQuickCommand { id } => Some(id),
             _ => None,
         }
     }
@@ -1069,6 +1097,9 @@ fn build(kind: &'static KindInfo, given: Vec<(String, String)>) -> Result<Action
             scope: value_of(BROADCAST_SCOPES, "scope", get("scope")?)?,
         },
         "stop_broadcast" => Action::StopBroadcast,
+        "run_quick_command" => Action::RunQuickCommand {
+            id: get("id")?.to_string(),
+        },
         other => return Err(ParseError::UnknownAction(other.into())),
     };
     Ok(action)
@@ -2703,9 +2734,10 @@ mod tests {
                 Action::ToggleZoom => 36,
                 Action::ToggleBroadcast { .. } => 37,
                 Action::StopBroadcast => 38,
+                Action::RunQuickCommand { .. } => 39,
             }
         }
-        const VARIANTS: usize = 39;
+        const VARIANTS: usize = 40;
         assert_eq!(KINDS.len(), VARIANTS, "one KINDS row per Action variant");
         // Each row builds an action (so `build` has an arm), whose `parts` names the same row
         // and which is a different variant from every other row's.
@@ -3019,7 +3051,9 @@ mod tests {
                 | Action::ToggleZoom
                 | Action::StopBroadcast
                 | Action::SwitchToTab { .. } => false,
-                Action::OpenBookmark { .. } | Action::ToggleBroadcast { .. } => true,
+                Action::OpenBookmark { .. }
+                | Action::ToggleBroadcast { .. }
+                | Action::RunQuickCommand { .. } => true,
             }
         }
         let mut samples = listed();
@@ -3250,5 +3284,46 @@ mod tests {
         let d = describe_stored("toggle_broadcast_tab", "ctrl-alt-b");
         assert!(d.external, "{d:?}");
         assert!(!describe_stored("stop_broadcast", "ctrl-alt-b").external);
+    }
+
+    #[test]
+    fn running_a_quick_command_is_external_bindable_and_not_listed() {
+        let a = parse("run_quick_command:id=0b7f-c1").expect("parses");
+        assert_eq!(
+            a,
+            Action::RunQuickCommand {
+                id: "0b7f-c1".into()
+            }
+        );
+        assert_eq!(a.text(), "run_quick_command:id=0b7f-c1");
+        assert_eq!(a.quick_command_id(), Some("0b7f-c1"));
+        assert!(a.is_external(), "it sends text to a session");
+        assert!(kind_by_id("run_quick_command").is_some_and(|k| k.external));
+        // It has no fixed word: its confirmation is bound to the command's content instead.
+        assert!(a.fixed_fingerprint().is_none());
+        // One entry per saved command is made by the palette, not one generic row.
+        assert!(
+            !listed()
+                .iter()
+                .any(|x| matches!(x, Action::RunQuickCommand { .. }))
+        );
+        // The id is checked like any id (no control characters, bounded).
+        assert!(parse("run_quick_command:id=").is_err());
+        assert!(parse("run_quick_command:id=%0A").is_err());
+        assert!(parse(&format!("run_quick_command:id={}", "a".repeat(129))).is_err());
+        assert!(parse("run_quick_command").is_err(), "the id is required");
+        // A binding from a file applies, is flagged as asking first, and cannot take a
+        // clipboard chord.
+        let km = Keymap::from_overrides(&map(&[("run_quick_command:id=q1", "alt-9")]));
+        assert_eq!(km.label(&a), None);
+        let q1 = Action::RunQuickCommand { id: "q1".into() };
+        assert_eq!(km.label(&q1).as_deref(), Some("Alt+9"));
+        assert!(describe_stored("run_quick_command:id=q1", "alt-9").external);
+        assert!(matches!(
+            Keymap::from_overrides(&BTreeMap::new()).validate_confirmed(&q1, "ctrl-shift-v"),
+            Err(BindError::ShadowsClipboard(_))
+        ));
+        let shadow = Keymap::from_overrides(&map(&[("run_quick_command:id=q1", "ctrl-shift-v")]));
+        assert_eq!(shadow.label(&q1), None, "refused, not applied");
     }
 }
