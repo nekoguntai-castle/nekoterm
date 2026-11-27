@@ -5,3 +5,4 @@
 # Bootstrap / update: with the line below absent or stale, the cross-windows CI job fails right
 # after the download and prints the computed value. Review it, put it below as the only
 # non-comment line, commit. The CI cache is keyed on this file.
+b11febd3fa27b29ef3b163dc403ebc61c0a15a5927eefe60880ced2014c3c2f5
