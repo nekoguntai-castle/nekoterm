@@ -21,6 +21,8 @@ use std::sync::{Arc, Mutex};
 pub struct Services {
     store: Store,
     secret: Arc<Mutex<Option<Arc<dyn SecretStore>>>>,
+    /// Keys the fingerprints of confirmed keyboard shortcuts (`binding_trust`).
+    trust_key: Arc<crate::binding_trust::TrustKey>,
 }
 
 impl Global for Services {}
@@ -30,7 +32,19 @@ impl Services {
         Services {
             store,
             secret: Arc::new(Mutex::new(None)),
+            trust_key: Arc::new(crate::binding_trust::TrustKey::ephemeral()),
         }
+    }
+
+    /// Use `key` for the shortcut fingerprints (the machine-local key of the data directory).
+    pub fn with_trust_key(mut self, key: Arc<crate::binding_trust::TrustKey>) -> Services {
+        self.trust_key = key;
+        self
+    }
+
+    /// The key that fingerprints resolved connections for confirmed shortcuts.
+    pub fn trust_key(&self) -> &crate::binding_trust::TrustKey {
+        &self.trust_key
     }
 
     /// The store. Every call on it is blocking: use it inside [`bg`] only.
@@ -151,6 +165,9 @@ pub struct ConfirmSpec {
     pub message: String,
     pub confirm_label: String,
     pub danger: bool,
+    /// What will run, one item per line (already neutralised, see `binding_trust::quote`); the
+    /// dialog scrolls when they do not fit, nothing is dropped. Empty for a plain question.
+    pub details: Vec<crate::binding_trust::DetailLine>,
     /// Run when the user confirms.
     pub then: Rc<dyn Fn(&mut Window, &mut gpui::App)>,
 }
@@ -501,7 +518,7 @@ mod seed {
                 },
             )
             .expect("import");
-        assert_eq!(report.bookmarks.created, 1, "{report:?}");
+        assert!(report.bookmarks.created >= 1, "{report:?}");
     }
 
     /// `NEKOTERM_IMPORT_FILE=<file> NEKOTERM_DATA_DIR=<dir> NEKOTERM_SEED_PASSWORD=<pw> cargo test -p nekoterm

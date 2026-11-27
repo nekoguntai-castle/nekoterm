@@ -23,7 +23,7 @@ Last full update: 2026-11-26, by the Linux coordinating session.
 | App shell | sidebar, connection editor, quick connect, settings, themes with preview, key bindings, saved passwords (lock, auto-lock, reveal), import and export; `ssh_config` per-host blocks for bookmarks; Quit (Ctrl+Shift+Q); one instance per profile; each saved secret carries a keyed digest of its destination and value |
 | Telnet, serial, session logging | engines only (`nekoterm-core`: `telnet/`, `serial/`, `log/`), behind one session interface (`stream/`); no screens yet |
 | Windows groundwork | compiles for `aarch64-pc-windows-msvc` and `x86_64-pc-windows-msvc`; on-device verification in progress by the Windows session |
-| Actions with arguments | typed arguments with a stable text form for stored keybindings and the later toolbar; stored chords obey the recorder rules; a binding that opens a bookmark asks once on this machine before its first run; import preview lists keybinding changes; `scripts/e2e-bindings.sh` |
+| Actions with arguments | typed arguments with a stable text form for stored keybindings and the later toolbar; stored chords obey the recorder rules; a binding that opens a bookmark asks once on this machine before its first run, showing everything that will run (jump hosts included) and bound to a keyed fingerprint of the resolved connection; a changed bookmark asks again, also on reconnect; import preview lists keybinding changes; `scripts/e2e-bindings.sh` |
 | CI | format check (rustfmt defaults, a gate), lint, tests, selftest, container tests for SSH and telnet; `cross-windows` job is manual-only (it downloads a third-party repackaging of Microsoft's SDK, unpinned) |
 
 Rules the code enforces, each written at the top of the file named:

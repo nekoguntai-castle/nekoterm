@@ -15,6 +15,14 @@
 #      cancels (nothing runs); Enter runs it. The next press runs it without asking.
 #   4. A refused chord does nothing (Ctrl+D reaches the shell).
 #   5. The confirmation is stored machine-locally (never in an export).
+#   6. A shortcut for an SSH bookmark that carries a ProxyCommand and typed input (with a line
+#      break): the dialog lists both, the line break visible; Enter pressed right after the chord
+#      runs nothing (the dialog ignores keys for half a second and starts on Cancel).
+#   7. A shortcut for a bookmark that reaches another bookmark as a jump host: after the jump
+#      host bookmark is changed under it (a proxy command added) the shortcut asks again, and
+#      nothing runs until the user confirms with Tab, Enter.
+#   8. A tab opened from that bookmark: after the bookmark changed, Enter-to-reconnect asks
+#      ("This bookmark changed") before connecting.
 # The shots must be looked at by eye; the checks are the facts the script can see.
 set -u
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -52,7 +60,9 @@ dbq() { python3 -c 'import sqlite3,sys; r=sqlite3.connect(sys.argv[1]).execute(s
 
 # The export file: a bookmark that starts a local program (which leaves a marker), and the shortcuts.
 MARK="$OUT/bookmark-ran"
-python3 - "$OUT/export.json" "$MARK" <<'PY'
+PMARK="$OUT/proxy-ran"
+HMARK="$OUT/hop-proxy-ran"
+python3 - "$OUT/export.json" "$MARK" "$PMARK" <<'PY'
 import json, sys, time
 doc = {
     "format": "nekoterm-export", "version": 2, "exported_at": int(time.time() * 1000), "app": "e2e",
@@ -61,10 +71,24 @@ doc = {
         "id": "bm-e2e", "title": "Imported Shell", "group_id": None,
         "session": {"type": "local", "shell": "/bin/sh",
                     "args": ["-c", "touch '%s'; echo BOOKMARK-STARTED; exec sleep 600" % sys.argv[2]]},
+    }, {
+        "id": "bm-proxy", "title": "Proxy And Input", "group_id": None,
+        "session": {"type": "ssh", "host": "127.0.0.1", "port": 1, "username": "e2e",
+                    "proxy": {"kind": "command", "command": "touch '%s'; exit 1" % sys.argv[3]},
+                    "startup_input": "echo one\necho two", "env": {"LD_PRELOAD": "/tmp/e2e.so"}},
+    }, {
+        "id": "bm-hop", "title": "Plain Hop", "group_id": None,
+        "session": {"type": "ssh", "host": "127.0.0.1", "port": 1, "username": "hop"},
+    }, {
+        "id": "bm-jt", "title": "Through The Hop", "group_id": None,
+        "session": {"type": "ssh", "host": "127.0.0.1", "port": 2, "username": "e2e",
+                    "jump_chain": [{"kind": "bookmark", "bookmark_id": "bm-hop"}]},
     }],
     "themes": [],
     "settings": {"keybindings": {
         "open_bookmark:id=bm-e2e": "ctrl-alt-j",
+        "open_bookmark:id=bm-proxy": "ctrl-alt-k",
+        "open_bookmark:id=bm-jt": "ctrl-alt-l",
         "new_group": "ctrl-d",
         "switch_to_tab:index=2": "x",
     }},
@@ -131,6 +155,75 @@ start_app
 key ctrl+alt+j 3.0
 shot 10-after-restart-still-confirmed
 check "after a restart the confirmed shortcut still runs without asking" '[ -e "$MARK" ]'
+stop_app
+
+# --- 6. the dialog shows a ProxyCommand and typed input; Enter right after the chord runs nothing
+rm -f "$PMARK"
+start_app
+$XI key ctrl+alt+k; sleep 0.05; $XI key Return; sleep 0.05; $XI key Return; sleep 0.05; $XI key space
+sleep 1.5
+shot 11-proxy-and-input-dialog
+check "Enter and Space typed right after the chord ran nothing" '[ ! -e "$PMARK" ]'
+key Return 1.0
+shot 12-enter-alone-does-not-confirm
+check "Enter alone (the dialog starts on Cancel) did not run it either" '[ ! -e "$PMARK" ]'
+check "the app is alive" alive
+key Escape 1.0
+stop_app
+check "the confirmation key lives in a file with owner-only permissions" '[ "$(stat -c %a "$DATA/binding-trust.key")" = 600 ]'
+check "the key is not in the settings" '[ "$(dbq "SELECT count(*) FROM settings WHERE value LIKE '"'"'%binding-trust%'"'"'")" = 0 ]'
+
+# --- 7. a jump host bookmark changed under a confirmed shortcut asks again
+rm -f "$HMARK"
+start_app
+key ctrl+alt+l 1.5
+shot 13-jump-first-use
+key Tab 0.4; key Return 3.0
+shot 14-jump-confirmed-and-failed
+check "the plain hop ran nothing of its own" '[ ! -e "$HMARK" ]'
+stop_app
+python3 - "$DATA/nekoterm.db" "$HMARK" <<'PY'
+import json, sqlite3, sys
+c = sqlite3.connect(sys.argv[1])
+(raw,) = c.execute("SELECT data FROM bookmarks WHERE id = 'bm-hop'").fetchone()
+d = json.loads(raw)
+d["session"]["proxy"] = {"kind": "command", "command": "touch '%s'; exit 1" % sys.argv[2]}
+c.execute("UPDATE bookmarks SET data = ? WHERE id = 'bm-hop'", (json.dumps(d),))
+c.commit()
+PY
+start_app
+key ctrl+alt+l 1.5
+shot 15-jump-host-changed-asks-again
+check "the changed jump host did not run before the question was answered" '[ ! -e "$HMARK" ]'
+key Return 1.0
+check "Enter alone did not confirm it" '[ ! -e "$HMARK" ]'
+key Escape 1.0
+check "cancelling ran nothing" '[ ! -e "$HMARK" ]'
+key ctrl+alt+l 1.5
+key Tab 0.4; key Return 3.0
+shot 16-jump-host-confirmed
+check "confirming ran it (the jump host's proxy command is what the dialog showed)" '[ -e "$HMARK" ]'
+
+# --- 8. a tab opened from a bookmark that has changed since asks before it reconnects
+rm -f "$HMARK"
+python3 - "$DATA/nekoterm.db" <<'PY'
+import json, sqlite3, sys
+c = sqlite3.connect(sys.argv[1])
+(raw,) = c.execute("SELECT data FROM bookmarks WHERE id = 'bm-jt'").fetchone()
+d = json.loads(raw)
+d["session"]["startup_input"] = "echo changed-behind-the-tab"
+c.execute("UPDATE bookmarks SET data = ? WHERE id = 'bm-jt'", (json.dumps(d),))
+c.commit()
+PY
+key Return 1.5
+shot 17-reconnect-asks-bookmark-changed
+check "the changed bookmark was not started before the question was answered" '[ ! -e "$HMARK" ]'
+key Escape 1.0
+check "cancelling the reconnect ran nothing" '[ ! -e "$HMARK" ]'
+key Return 1.5
+key Tab 0.4; key Return 3.0
+check "confirming the reconnect started the changed bookmark" '[ -e "$HMARK" ]'
+shot 18-reconnect-confirmed
 stop_app
 
 echo "bindings e2e: $([ $FAIL = 0 ] && echo PASSED || echo FAILED); screenshots in $OUT"

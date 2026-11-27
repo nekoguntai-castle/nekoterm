@@ -24,6 +24,12 @@
 //! program or a remote host). A binding for it never runs from the keyboard before the user has
 //! confirmed that binding once; see `binding_trust`.
 //!
+//! **Any future action that sends text to a session, runs a snippet, opens a URL or starts
+//! anything must be marked `external`.** Every [`Action`] variant is classified in the exhaustive
+//! match of the test `every_action_kind_has_an_explicit_external_decision`: a new variant does not
+//! compile there until someone decides, and the test checks the decision against the
+//! [`KINDS`] flag.
+//!
 //! # Text form (stored keybindings, later the toolbar)
 //!
 //! * `id` for an action without arguments: `new_tab`, `quit`. These are exactly the ids stored
@@ -53,7 +59,16 @@
 //! spelling wins, any other entry for the same action is reported by name, and every reported
 //! entry is written back unchanged. A chord that two stored bindings share runs neither. At most
 //! [`MAX_BINDINGS`] entries are read; keys longer than [`MAX_KEY_LEN`] and values longer than
-//! [`MAX_VALUE_LEN`] are refused; the rest is kept verbatim and reported once.
+//! [`MAX_VALUE_LEN`] are refused; the rest is kept verbatim and reported once (one summary entry
+//! with its own identity, [`KeyProblem::over_limit`], which [`Keymap::remove_over_limit`] deletes
+//! from storage).
+//!
+//! A stored chord that terminal programs use ([`terminal_use`]) is not refused (the recorder only
+//! asks); it is flagged ([`Keymap::terminal_flag`]) in Settings and in the import preview. An
+//! `external` action may not take over copy and paste ([`shadows_clipboard`]): such an entry is
+//! refused and reported. The settings, the palette, quit and the vault lock ([`PROTECTED`]) keep
+//! their default chord when a stored binding would leave them without a working one; the other
+//! binding is the one reported.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::OnceLock;
@@ -847,10 +862,36 @@ pub enum BindError {
     /// This action must keep a shortcut: without it the settings or the command palette
     /// would be unreachable from the keyboard.
     Essential(Action),
+    /// An action that starts something may not take over copy and paste.
+    ShadowsClipboard(&'static str),
 }
 
 /// Actions that must always have a shortcut (the way back into every other setting).
 pub const ESSENTIAL: &[Action] = &[Action::Settings, Action::CommandPalette];
+
+/// Actions that keep their default chord when a stored binding would leave them without a
+/// working one (a conflict disables both bindings). Those without a default chord (the vault lock,
+/// quit on macOS) have nothing to keep.
+pub const PROTECTED: &[Action] = &[
+    Action::Settings,
+    Action::CommandPalette,
+    Action::Quit,
+    Action::LockVault,
+];
+
+/// Chords that copy and paste in the terminal. (The macOS Cmd+C / Cmd+V have no chord here: a
+/// chord carries no platform key, so they cannot be stored or shadowed.)
+pub fn shadows_clipboard(c: &Chord) -> Option<&'static str> {
+    match (c.ctrl, c.alt, c.shift, c.key.as_str()) {
+        (true, false, true, "c" | "v") => Some(
+            "it would take over Ctrl+Shift+C / Ctrl+Shift+V, which copy and paste in the terminal",
+        ),
+        (true, false, false, "insert") | (false, false, true, "insert") => Some(
+            "it would take over Ctrl+Insert / Shift+Insert, which copy and paste in the terminal",
+        ),
+        _ => None,
+    }
+}
 
 /// Why a chord that is allowed to be bound still collides with what terminal programs expect.
 pub fn terminal_use(c: &Chord) -> Option<&'static str> {
@@ -908,6 +949,7 @@ impl std::fmt::Display for BindError {
             ),
             BindError::Conflict(a) => write!(f, "already used by \"{}\"", a.title()),
             BindError::TerminalNeeds(why) => write!(f, "{why}"),
+            BindError::ShadowsClipboard(why) => write!(f, "{why}"),
             BindError::Essential(a) => write!(
                 f,
                 "\"{}\" must keep a shortcut: otherwise the settings or the command palette could not be reached from the keyboard",
@@ -924,6 +966,9 @@ pub struct KeyProblem {
     pub key: String,
     pub value: String,
     pub reason: String,
+    /// Not an entry but the summary of this many stored entries beyond [`MAX_BINDINGS`] (then
+    /// `key` and `value` are empty and mean nothing: a stored key may legitimately be empty).
+    pub over_limit: usize,
 }
 
 /// The rules every chord must pass, whether the recorder captured it or a settings file
@@ -944,12 +989,15 @@ pub fn chord_rules(c: &Chord) -> Result<(), BindError> {
 }
 
 /// A stored chord text: `""` is "unbound"; anything else must parse and obey [`chord_rules`].
-fn stored_chord(v: &str) -> Result<Vec<Chord>, String> {
+fn stored_chord(v: &str, external: bool) -> Result<Vec<Chord>, String> {
     if v.is_empty() {
         return Ok(Vec::new());
     }
     let c = Chord::parse(v).ok_or("not a key combination")?;
     chord_rules(&c).map_err(|e| e.to_string())?;
+    if external && let Some(why) = shadows_clipboard(&c) {
+        return Err(why.to_string());
+    }
     Ok(vec![c])
 }
 
@@ -971,6 +1019,8 @@ pub struct StoredLine {
     pub external: bool,
     /// Why it would not be applied, if it would not.
     pub refused: Option<String>,
+    /// The chord is one terminal programs use (applied all the same; the user is told).
+    pub terminal_use: Option<&'static str>,
 }
 
 /// Describe the stored binding `key` = `chord` the way [`Keymap::from_overrides`] will read it
@@ -980,8 +1030,12 @@ pub fn describe_stored(key: &str, chord: &str) -> StoredLine {
         Ok(a) => (a.title(), a.is_external(), None),
         Err(e) => (key.to_string(), false, Some(e.to_string())),
     };
-    let shown = match stored_chord(chord) {
-        Ok(v) => v.first().map_or("unbound".to_string(), Chord::pretty),
+    let mut terminal = None;
+    let shown = match stored_chord(chord, external) {
+        Ok(v) => {
+            terminal = v.first().and_then(terminal_use);
+            v.first().map_or("unbound".to_string(), Chord::pretty)
+        }
         Err(why) => {
             refused.get_or_insert(why);
             chord.to_string()
@@ -992,6 +1046,7 @@ pub fn describe_stored(key: &str, chord: &str) -> StoredLine {
         chord: shown,
         external,
         refused,
+        terminal_use: terminal,
     }
 }
 
@@ -1009,6 +1064,8 @@ pub struct Keymap {
     problems: Vec<KeyProblem>,
     /// Problems beyond [`MAX_PROBLEMS`]: counted, not listed.
     unlisted_problems: usize,
+    /// Stored keys beyond [`MAX_BINDINGS`]: kept as stored, deleted by [`Keymap::remove_over_limit`].
+    over_limit_keys: Vec<String>,
 }
 
 impl Keymap {
@@ -1029,6 +1086,7 @@ impl Keymap {
                 if extra_seen >= MAX_BINDINGS {
                     over_limit += 1;
                     km.unparsed.insert(k.clone(), v.clone());
+                    km.over_limit_keys.push(k.clone());
                     continue;
                 }
                 extra_seen += 1;
@@ -1049,6 +1107,7 @@ impl Keymap {
                 reason: format!(
                     "{over_limit} more stored keybindings were not read (at most {MAX_BINDINGS} are); they are kept as stored"
                 ),
+                over_limit,
             });
         }
 
@@ -1069,7 +1128,7 @@ impl Keymap {
                 }
             }
             let (k, v) = entries[win];
-            match stored_chord(v) {
+            match stored_chord(v, a.is_external()) {
                 Ok(chords) => {
                     km.bound.insert(a, chords);
                 }
@@ -1082,8 +1141,79 @@ impl Keymap {
                 km.bound.insert(a.clone(), default_chords(a));
             }
         }
+        km.protect(overrides);
         km.reindex();
         km
+    }
+
+    /// Keep the [`PROTECTED`] actions reachable. A protected action whose stored chord is shared
+    /// with another action goes back to its default (its stored entry is reported); any other
+    /// action that shares a protected action's chord loses it (that entry is reported, kept as
+    /// stored, and the action falls back to its own default).
+    fn protect(&mut self, overrides: &BTreeMap<String, String>) {
+        let shared = |km: &Keymap, c: &Chord, a: &Action| {
+            km.bound.iter().any(|(o, cs)| o != a && cs.contains(c))
+        };
+        for a in PROTECTED {
+            let def = default_chords(a);
+            if def.is_empty() {
+                continue;
+            }
+            let cur = self.chords(a).to_vec();
+            if cur != def && cur.iter().any(|c| shared(self, c, a)) {
+                if let Some(v) = overrides.get(&a.text()) {
+                    self.reject(
+                        &a.text(),
+                        v,
+                        format!(
+                            "not applied: that key is also used by another action, and \"{}\" must keep a working shortcut",
+                            a.title()
+                        ),
+                    );
+                }
+                self.bound.insert(a.clone(), def);
+            }
+        }
+        for a in PROTECTED {
+            for c in self.chords(a).to_vec() {
+                let others: Vec<Action> = self
+                    .bound
+                    .iter()
+                    .filter(|(o, cs)| *o != a && cs.contains(&c) && !PROTECTED.contains(o))
+                    .map(|(o, _)| o.clone())
+                    .collect();
+                for b in others {
+                    let key = b.text();
+                    let Some(v) = overrides.get(&key) else {
+                        continue;
+                    };
+                    self.reject(
+                        &key,
+                        v,
+                        format!(
+                            "not applied: {} stays with \"{}\", which must keep it",
+                            c.pretty(),
+                            a.title()
+                        ),
+                    );
+                    if listed_ref().contains(&b) {
+                        self.bound.insert(b.clone(), default_chords(&b));
+                    } else {
+                        self.bound.remove(&b);
+                    }
+                }
+            }
+        }
+    }
+
+    /// The reason the chord of `a` collides with what terminal programs expect, if it does
+    /// (the binding is applied; the user is told).
+    pub fn terminal_flag(&self, a: &Action) -> Option<&'static str> {
+        let c = self.chords(a).first()?;
+        if default_chords(a).contains(c) {
+            return None;
+        }
+        terminal_use(c)
     }
 
     fn reject(&mut self, key: &str, value: &str, reason: String) {
@@ -1093,6 +1223,7 @@ impl Keymap {
                 key: key.to_string(),
                 value: value.to_string(),
                 reason,
+                over_limit: 0,
             });
         } else {
             self.unlisted_problems += 1;
@@ -1118,12 +1249,12 @@ impl Keymap {
         let stale: Vec<String> = self
             .unparsed
             .keys()
-            .filter(|k| parse(k).as_ref() == Ok(a))
+            .filter(|k| !self.over_limit_keys.contains(k) && parse(k).as_ref() == Ok(a))
             .cloned()
             .collect();
         for k in stale {
             self.unparsed.remove(&k);
-            self.problems.retain(|p| p.key != k);
+            self.problems.retain(|p| p.over_limit > 0 || p.key != k);
         }
         self.reindex();
     }
@@ -1142,9 +1273,23 @@ impl Keymap {
     /// Drop a stored entry that was not accepted, for good (the user asked). Returns whether
     /// there was one.
     pub fn remove_problem(&mut self, key: &str) -> bool {
+        // Never an over-limit key (the summary row has its own action) and never the summary row.
+        if self.over_limit_keys.iter().any(|k| k == key) {
+            return false;
+        }
         let had = self.unparsed.remove(key).is_some();
-        self.problems.retain(|p| p.key != key);
+        self.problems.retain(|p| p.over_limit > 0 || p.key != key);
         had
+    }
+
+    /// Delete the stored entries beyond [`MAX_BINDINGS`] (the user asked). Returns how many.
+    pub fn remove_over_limit(&mut self) -> usize {
+        let keys = std::mem::take(&mut self.over_limit_keys);
+        for k in &keys {
+            self.unparsed.remove(k);
+        }
+        self.problems.retain(|p| p.over_limit == 0);
+        keys.len()
     }
 
     /// Everything that needs the user's attention: problems and shared chords. A banner shows
@@ -1153,7 +1298,13 @@ impl Keymap {
         let mut v: Vec<String> = self
             .problems
             .iter()
-            .map(|p| format!("{}={}", p.key, p.value))
+            .map(|p| {
+                if p.over_limit > 0 {
+                    format!("+over-limit {}", p.over_limit)
+                } else {
+                    format!("{}={}", p.key, p.value)
+                }
+            })
             .collect();
         if self.unlisted_problems > 0 {
             v.push(format!("+{}", self.unlisted_problems));
@@ -1235,6 +1386,11 @@ impl Keymap {
     pub fn validate_confirmed(&self, action: &Action, chord: &str) -> Result<Chord, BindError> {
         let c = Chord::parse(chord).ok_or(BindError::Unparsable)?;
         chord_rules(&c)?;
+        if action.is_external()
+            && let Some(why) = shadows_clipboard(&c)
+        {
+            return Err(BindError::ShadowsClipboard(why));
+        }
         if let Some(other) = self
             .index
             .get(&c)
@@ -2211,6 +2367,9 @@ mod tests {
                 if v.is_empty() && ESSENTIAL.contains(&a) {
                     continue; // an unbound essential action falls back to its default
                 }
+                if PROTECTED.contains(&a) && v == "ctrl-shift-t" {
+                    continue; // another action's default: the protected one keeps its own (reported)
+                }
                 let o = map(&[(id.as_str(), v)]);
                 let k = Keymap::from_overrides(&o);
                 assert!(k.problems().is_empty(), "{id}={v:?}: {:?}", k.problems());
@@ -2349,5 +2508,160 @@ mod tests {
             assert!(list < std::time::Duration::from_secs(2), "{list:?}");
             assert!(load < std::time::Duration::from_secs(5), "{load:?}");
         }
+    }
+
+    // ---- second review round
+
+    /// Every action kind needs an explicit decision about `external` (does it send text to a
+    /// session, run a snippet, open a URL or start anything?). The match has no wildcard: adding a
+    /// variant does not compile until it is classified here, and the decision must agree with the
+    /// `KINDS` flag.
+    #[test]
+    fn every_action_kind_has_an_explicit_external_decision() {
+        fn decided_external(a: &Action) -> bool {
+            match a {
+                Action::NewTab
+                | Action::CloseTab
+                | Action::CycleTab { .. }
+                | Action::QuickConnect
+                | Action::ToggleSidebar
+                | Action::FocusSidebar
+                | Action::FocusSearch
+                | Action::NewBookmark
+                | Action::NewGroup
+                | Action::Settings
+                | Action::CommandPalette
+                | Action::ChangeFontSize { .. }
+                | Action::ImportExport
+                | Action::Secrets
+                | Action::LockVault
+                | Action::Themes
+                | Action::Reconnect
+                | Action::Quit
+                | Action::SwitchToTab { .. } => false,
+                Action::OpenBookmark { .. } => true,
+            }
+        }
+        let mut samples = listed();
+        samples.push(tab(1));
+        samples.push(bookmark("x"));
+        for a in &samples {
+            assert_eq!(
+                decided_external(a),
+                a.is_external(),
+                "{}: the KINDS flag disagrees with the decision",
+                a.text()
+            );
+        }
+        // Every kind of the table is covered by a sample.
+        for k in KINDS {
+            assert!(
+                samples
+                    .iter()
+                    .any(|a| a.kind().is_some_and(|x| x.id == k.id)),
+                "no sample of kind {}",
+                k.id
+            );
+        }
+    }
+
+    #[test]
+    fn the_over_limit_summary_has_its_own_identity() {
+        let mut o = BTreeMap::new();
+        o.insert(String::new(), "alt-1".to_string()); // a stored key that is empty
+        for i in 0..(MAX_BINDINGS + 5) {
+            o.insert(
+                format!("open_bookmark:id=z{i:04}"),
+                "ctrl-alt-j".to_string(),
+            );
+        }
+        let mut k = Keymap::from_overrides(&o);
+        assert!(k.problems().iter().any(|p| p.over_limit > 0), "summary");
+        // Removing the problem of the stored key "" leaves the summary and the over-limit entries.
+        let before = k.overrides().len();
+        assert!(k.remove_problem(""));
+        assert!(k.problems().iter().any(|p| p.over_limit > 0));
+        assert_eq!(k.overrides().len(), before - 1);
+        // "Remove all" deletes the over-limit entries from what is stored.
+        let n = k.remove_over_limit();
+        assert!(n > 0);
+        assert!(k.problems().iter().all(|p| p.over_limit == 0));
+        assert_eq!(k.overrides().len(), before - 1 - n);
+    }
+
+    #[test]
+    fn essential_actions_keep_their_default_chord_when_a_stored_binding_collides() {
+        // Settings and the palette stored on one chord: neither would open by keyboard.
+        let k =
+            Keymap::from_overrides(&map(&[("settings", "alt-8"), ("command_palette", "alt-8")]));
+        assert!(k.conflicts().is_empty(), "{:?}", k.conflicts());
+        assert_eq!(k.lookup(&chord("ctrl-,")), Some(Action::Settings));
+        assert_eq!(k.lookup(&chord("alt-8")), Some(Action::CommandPalette));
+        assert!(
+            k.problems().iter().any(|p| p.key == "settings"),
+            "{:?}",
+            k.problems()
+        );
+        // Another action stored on an essential action's default chord loses it, and is reported.
+        let k = Keymap::from_overrides(&map(&[("new_tab", "ctrl-,"), ("quit", "ctrl-shift-w")]));
+        assert_eq!(k.lookup(&chord("ctrl-,")), Some(Action::Settings));
+        assert!(k.problems().iter().any(|p| p.key == "new_tab"));
+        assert!(
+            k.problems().iter().any(|p| p.key == "quit"),
+            "{:?}",
+            k.problems()
+        );
+        assert!(k.overrides().contains_key("new_tab"), "kept as stored");
+        assert!(k.conflicts().is_empty());
+    }
+
+    #[test]
+    fn an_action_that_starts_something_may_not_take_over_copy_and_paste() {
+        for c in ["ctrl-shift-c", "ctrl-shift-v", "ctrl-insert"] {
+            let k = Keymap::from_overrides(&map(&[("open_bookmark:id=a", c)]));
+            assert_eq!(k.lookup(&chord(c)), None, "{c}");
+            assert!(
+                k.problems()
+                    .iter()
+                    .any(|p| p.reason.contains("copy and paste")),
+                "{c}: {:?}",
+                k.problems()
+            );
+            assert!(describe_stored("open_bookmark:id=a", c).refused.is_some());
+            // The recorder refuses it too.
+            let km = Keymap::from_overrides(&BTreeMap::new());
+            assert!(matches!(
+                km.validate(&bookmark("a"), c),
+                Err(BindError::ShadowsClipboard(_))
+            ));
+        }
+        // An action that only changes the window may use them (the user's own choice).
+        let k = Keymap::from_overrides(&map(&[("toggle_sidebar", "ctrl-shift-c")]));
+        assert_eq!(
+            k.lookup(&chord("ctrl-shift-c")),
+            Some(Action::ToggleSidebar)
+        );
+    }
+
+    #[test]
+    fn a_stored_chord_terminal_programs_use_is_applied_and_flagged() {
+        let k = Keymap::from_overrides(&map(&[
+            ("toggle_sidebar", "alt-n"),
+            ("new_tab", "ctrl-shift-j"),
+        ]));
+        assert_eq!(
+            k.lookup(&chord("alt-n")),
+            Some(Action::ToggleSidebar),
+            "applied, not refused"
+        );
+        assert!(k.problems().is_empty());
+        assert!(k.terminal_flag(&Action::ToggleSidebar).is_some());
+        assert!(k.terminal_flag(&Action::NewTab).is_none());
+        assert!(
+            describe_stored("toggle_sidebar", "alt-n")
+                .terminal_use
+                .is_some()
+        );
+        assert!(describe_stored("toggle_sidebar", "alt-n").refused.is_none());
     }
 }

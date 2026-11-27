@@ -562,6 +562,8 @@ pub struct ImportExportDialog {
     error: Option<OpError>,
     changes_list: UniformListScrollHandle,
     warn_scroll: ScrollHandle,
+    /// What the real keybindings loader makes of the shortcuts this import leaves behind.
+    key_notes: Vec<String>,
     body_scroll: ScrollHandle,
     focus: FocusHandle,
     /// Bumped by every edit of the path; a pending look into the file that is not current is dropped.
@@ -591,17 +593,107 @@ fn keybinding_line(id: &str, chord: &str) -> String {
         return format!("{}: binding removed", l.title);
     }
     let l = crate::actions::describe_stored(id, chord);
-    let flag = match (&l.refused, l.external) {
+    let mut flag = match (&l.refused, l.external) {
         (Some(why), _) => format!("  [will not be applied: {why}]"),
         (None, true) => "  [opens a bookmark; asks before its first run]".to_string(),
         (None, false) => String::new(),
     };
+    if l.refused.is_none() && l.terminal_use.is_some() {
+        flag.push_str("  [a key terminal programs use]");
+    }
     format!("{}: {}{flag}", l.title, l.chord)
+}
+
+/// What the real loader ([`crate::actions::Keymap::from_overrides`]) makes of the stored
+/// keybindings `after` (the current ones combined with the imported ones, exactly as the import
+/// will leave them): entries it will not apply, duplicates, shared chords, the stored-entry limit,
+/// essential shortcuts it keeps, and keys terminal programs use. Untrusted text is sanitised.
+pub fn keybinding_notes(after: &std::collections::BTreeMap<String, String>) -> Vec<String> {
+    use crate::ui::display::display_text;
+    const MAX_NOTES: usize = 60;
+    let km = crate::actions::Keymap::from_overrides(after);
+    let mut out = Vec::new();
+    let mut listed: Vec<_> = km.problems().iter().collect();
+    listed.sort_by_key(|p| p.over_limit == 0); // the stored-entry limit first
+    let shown = listed.len().min(12);
+    for p in listed.into_iter().take(12) {
+        out.push(if p.over_limit > 0 {
+            display_text(&p.reason, 200)
+        } else {
+            format!(
+                "Not applied, kept as stored: \"{}\" = \"{}\" ({})",
+                display_text(&p.key, 70),
+                display_text(&p.value, 30),
+                display_text(&p.reason, 120)
+            )
+        });
+    }
+    let hidden = km.problem_count() - shown;
+    if hidden > 0 {
+        out.push(format!("{hidden} more stored keybindings were not applied"));
+    }
+    // Each kind of finding is capped on its own so a flood of one cannot hide the others.
+    let conflicts = km.conflicts();
+    for (a, b, c) in conflicts.iter().take(8) {
+        out.push(format!(
+            "Conflict: \"{}\" and \"{}\" both use {}; neither would run",
+            display_text(&a.title(), 60),
+            display_text(&b.title(), 60),
+            c.pretty()
+        ));
+    }
+    if conflicts.len() > 8 {
+        out.push(format!("... and {} more shared keys", conflicts.len() - 8));
+    }
+    let flagged: Vec<_> = km
+        .rows()
+        .into_iter()
+        .filter(|a| km.terminal_flag(a).is_some())
+        .collect();
+    for a in flagged.iter().take(8) {
+        out.push(format!(
+            "\"{}\" uses {}, a key terminal programs use",
+            display_text(&a.title(), 60),
+            km.label(a).unwrap_or_default()
+        ));
+    }
+    if flagged.len() > 8 {
+        out.push(format!(
+            "... and {} more keys terminal programs use",
+            flagged.len() - 8
+        ));
+    }
+    if out.len() > MAX_NOTES {
+        let more = out.len() - MAX_NOTES;
+        out.truncate(MAX_NOTES);
+        out.push(format!("... and {more} more"));
+    }
+    out
 }
 
 #[cfg(test)]
 mod keybinding_line_tests {
-    use super::keybinding_line;
+    use super::{keybinding_line, keybinding_notes};
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn the_preview_runs_the_real_loader_on_the_result() {
+        // A shared chord, a key terminal programs use, an entry the loader refuses, and more than
+        // the stored-entry limit: all of it comes from the loader, not from per-entry guesses.
+        let mut after: BTreeMap<String, String> = BTreeMap::new();
+        after.insert("new_tab".into(), "alt-9".into());
+        after.insert("close_tab".into(), "alt-9".into());
+        after.insert("open_bookmark:id=a".into(), "ctrl-shift-c".into());
+        after.insert("toggle_sidebar".into(), "alt-x".into());
+        for i in 0..520 {
+            after.insert(format!("open_bookmark:id=b{i:04}"), "ctrl-alt-j".into());
+        }
+        let t = keybinding_notes(&after).join("\n");
+        assert!(t.contains("Conflict"), "{t}");
+        assert!(t.contains("copy and paste"), "{t}");
+        assert!(t.contains("key terminal programs use"), "{t}");
+        assert!(t.contains("were not read"), "the limit: {t}");
+    }
 
     #[test]
     fn lines_name_the_action_the_chord_and_what_needs_attention() {
@@ -711,6 +803,7 @@ impl ImportExportDialog {
             error: None,
             changes_list: UniformListScrollHandle::new(),
             warn_scroll: ScrollHandle::new(),
+            key_notes: Vec::new(),
             body_scroll: ScrollHandle::new(),
             focus: cx.focus_handle(),
             inspect_gen: 0,
@@ -968,6 +1061,11 @@ impl ImportExportDialog {
                     Ok((input, report)) => {
                         this.detected = Some(input.detected.clone());
                         this.preview_input = Some(input);
+                        this.key_notes = report
+                            .keybindings_after
+                            .as_ref()
+                            .map(keybinding_notes)
+                            .unwrap_or_default();
                         this.send(ImportEvent::PreviewOk(Box::new(report)));
                         // Bring the heading of the result into view, no further: the box opens where it was.
                         this.scroll_to_heading.set(true);
@@ -999,7 +1097,14 @@ impl ImportExportDialog {
         crate::app::bg_in(
             window,
             cx,
-            move || run_import(&svc, &input, false, Some(&expected)),
+            move || {
+                let r = run_import(&svc, &input, false, Some(&expected))?;
+                // Shortcut confirmations whose binding the import removed or changed go now.
+                let _ = svc.store().update_settings(|st| {
+                    crate::binding_trust::apply(st, &[]);
+                });
+                Ok::<_, OpError>(r)
+            },
             |this, r, _w, cx| {
                 match r {
                     Ok(report) => {
@@ -1355,6 +1460,29 @@ impl ImportExportDialog {
                     }),
                 ));
                 col = col.child(w);
+            }
+            if !self.key_notes.is_empty() {
+                let mut lines = div().flex().flex_col().gap(px(3.0));
+                for t in &self.key_notes {
+                    lines = lines.child(div().text_size(px(12.0)).child(format!("\u{2022} {t}")));
+                }
+                col = col.child(
+                    div()
+                        .flex_shrink_0()
+                        .p(px(8.0))
+                        .border_1()
+                        .border_color(hsla(p.warn))
+                        .rounded(px(4.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(3.0))
+                        .child(
+                            div()
+                                .text_color(hsla(p.warn))
+                                .child("Keyboard shortcuts after this import"),
+                        )
+                        .child(lines),
+                );
             }
             if !report.warnings.is_empty() {
                 // The padding and the heading belong to the box; only the lines scroll. (Padding on the

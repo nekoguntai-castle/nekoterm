@@ -223,6 +223,10 @@ pub struct ImportReport {
     pub changes: Vec<Change>,
     /// Anything skipped, dropped or approximated, in plain words.
     pub warnings: Vec<String>,
+    /// The stored `keybindings` after this import, when it writes that setting (the current
+    /// ones combined with the imported ones as the chosen strategy decides). The caller runs its
+    /// real loader on it to say what would happen.
+    pub keybindings_after: Option<std::collections::BTreeMap<String, String>>,
 }
 
 impl ImportReport {
@@ -1101,6 +1105,18 @@ fn keybinding_details(
     report: &mut ImportReport,
 ) {
     let Some(new) = new.as_object() else { return };
+    if written {
+        report.keybindings_after = Some(
+            new.iter()
+                .map(|(k, v)| {
+                    (
+                        k.clone(),
+                        v.as_str().map_or_else(|| v.to_string(), str::to_string),
+                    )
+                })
+                .collect(),
+        );
+    }
     let empty = Map::new();
     let old = existing.and_then(Value::as_object).unwrap_or(&empty);
     let mut lines: Vec<(&str, String, Action)> = Vec::new();
