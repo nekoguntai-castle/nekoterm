@@ -26,7 +26,7 @@ use super::client::{SftpClient, SftpFile};
 use super::error::SftpError;
 use super::localfs;
 use super::partial::{
-    Decision, FileState, Recorded, Stamp, TempFiles, identity, is_ours, is_partial_name,
+    Decision, FileState, Recorded, Stamp, TempFiles, identity, is_partial_name, owned,
     stamp_matches, temp_name,
 };
 use super::path::{LocalNameRules, NameSet, RemotePath, with_suffix};
@@ -1449,7 +1449,12 @@ async fn transfer_pass(
         match cand.lstat().await? {
             None => break (cand, None, reused),
             Some(i) => match run.temps.owns_temp(&cand) {
-                Some(id) if is_ours(id, &i) => break (cand, Some((i, id)), reused),
+                // (A temporary file longer than the whole source was extended by somebody: not continued, not
+                // removed; the copy starts under the next name.)
+                Some(_) if matches!((i.size, size), (Some(have), Some(total)) if have > total) => {
+                    continue;
+                }
+                Some(id) if owned(&cand, id, &i) => break (cand, Some((i, id)), reused),
                 _ => continue,
             },
         }
@@ -1482,28 +1487,36 @@ async fn transfer_pass(
         decided.clone(),
     );
     run.temps.set_acked(dst, start);
-    let (writer, start, id) =
-        match open_writer(&temp, start, expect_id, owned, run.temps.remote_seen(dst)).await {
-            Ok(w) => w,
-            // Something is at our temporary name that we did not make, and appeared meanwhile: it is never
-            // touched, the name is not used again, and the file asks again (with the next name).
-            Err(SftpError::Conflict { .. }) => {
+    let (writer, start, id) = match open_writer(
+        &temp,
+        (&run.temps, dst),
+        start,
+        expect_id,
+        owned,
+        run.temps.remote_seen(dst),
+    )
+    .await
+    {
+        Ok(w) => w,
+        // Something is at our temporary name that we did not make, and appeared meanwhile: it is never
+        // touched, the name is not used again, and the file asks again (with the next name).
+        Err(SftpError::Conflict { .. }) => {
+            run.temps.discard(dst);
+            run.temps.mark_not_ours(&temp);
+            return Ok(Pass::Again);
+        }
+        // The directory or the server does not let us create the temporary name. The destination is
+        // not touched: there is no other way a file is written.
+        Err(SftpError::AtomicUnavailable { .. }) => {
+            if start == 0 {
                 run.temps.discard(dst);
-                run.temps.mark_not_ours(&temp);
-                return Ok(Pass::Again);
             }
-            // The directory or the server does not let us create the temporary name. The destination is
-            // not touched: there is no other way a file is written.
-            Err(SftpError::AtomicUnavailable { .. }) => {
-                if start == 0 {
-                    run.temps.discard(dst);
-                }
-                return Err(SftpError::AtomicUnavailable {
-                    path: final_dst.display(),
-                });
-            }
-            Err(e) => return Err(e),
-        };
+            return Err(SftpError::AtomicUnavailable {
+                path: final_dst.display(),
+            });
+        }
+        Err(e) => return Err(e),
+    };
     run.temps.set_id(dst, id);
     run.temps.set_acked(dst, start);
     // (What a remote temporary file looked like when a pause left it is a fact for the next open only.)
@@ -1630,6 +1643,20 @@ async fn transfer_pass(
     }
 }
 
+/// The bytes of a local name, as the file system has them (never a lossy copy: the user is told where their
+/// file is, and a name that is not valid text must still lead to it).
+fn os_name_bytes(n: &std::ffi::OsStr) -> Vec<u8> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        n.as_bytes().to_vec()
+    }
+    #[cfg(not(unix))]
+    {
+        n.to_string_lossy().into_owned().into_bytes()
+    }
+}
+
 fn precheck(run: &Run) -> Result<(), Signal> {
     match run.ctl.signal() {
         Signal::Run => Ok(()),
@@ -1699,6 +1726,7 @@ async fn open_reader(src: &Place, follow: bool) -> Result<Reader, SftpError> {
 /// [`SftpError::AtomicUnavailable`]: the file cannot be created (permission denied).
 async fn open_writer(
     target: &Dest,
+    record: (&TempFiles, &Dest),
     start: u64,
     expect_id: Option<(u64, u64)>,
     owned: Option<Option<(u64, u64)>>,
@@ -1708,6 +1736,7 @@ async fn open_writer(
         Dest::Local { dir, name } => {
             let shown = target.shown_path();
             let n = name.clone();
+            let (temps, key) = (record.0.clone(), record.1.clone());
             let (file, start, id) = localfs::on_dir(dir, move |d| {
                 let fresh = |d: &localfs::Dir| -> std::io::Result<(std::fs::File, u64)> {
                     // Only the file the ledger records as ours (same identity) is replaced, never written through;
@@ -1716,10 +1745,14 @@ async fn open_writer(
                         Some(m) if m.kind == localfs::Kind::Dir => {
                             return Err(std::io::Error::other("is a directory"));
                         }
+                        // (Only a file with the identity the ledger recorded: with none recorded, whatever is
+                        // there is not ours.)
                         Some(m)
                             if m.kind == localfs::Kind::File
-                                && owned.is_some_and(|id| {
-                                    id.is_none() || m.id.is_none() || id == m.id
+                                && owned.is_some_and(|id| match (id, m.id) {
+                                    (Some(a), Some(b)) => a == b,
+                                    (None, Some(_)) => false,
+                                    (_, None) => true,
                                 }) =>
                         {
                             d.remove_file(&n)?
@@ -1758,6 +1791,9 @@ async fn open_writer(
                     fresh(d)?
                 };
                 let id = localfs::file_id(&f);
+                // (Recorded here, by the work that made the file: a cancel that drops the caller must not leave a
+                // file the ledger cannot tell is its own.)
+                temps.set_id(&key, id);
                 Ok((f, s, id))
             })
             .await
@@ -2206,7 +2242,7 @@ async fn finish(
                 // would delete); the ledger keeps where, for the caller to tell the user. If even that failed it
                 // sits at our temporary name: never ours again, never deleted.
                 let at = match kept {
-                    Some(k) => final_dst.sibling(k.to_string_lossy().as_bytes()),
+                    Some(k) => final_dst.sibling(&os_name_bytes(k)),
                     None => {
                         run.temps.mark_not_ours(target);
                         target.clone()
@@ -2270,11 +2306,40 @@ async fn finish(
                 }
             };
             f.close().await?;
+            // The temporary file must be exactly as long as the source: more means somebody extended it (a resume
+            // refuses such a file, this catches it between our last write and now), less means it was cut.
+            let refuse = |why: &'static str| {
+                // Not ours any more: never published, never removed (by this or a later attempt), the copy goes on
+                // under another name.
+                let _ = why;
+                run.temps.set_publishing(p.dst, None);
+                run.temps.discard(p.dst);
+                run.temps.mark_not_ours(target);
+            };
+            if matches!((src.size, stamp.size), (Some(want), Some(have)) if want != have) {
+                refuse("size");
+                return Ok(Fin::Exists);
+            }
             if let (Dest::Remote(c, tp), Dest::Remote(_, fp)) = (target, final_dst) {
                 run.temps.set_publishing(p.dst, Some(stamp.clone()));
-                if !remote_publish(p, c, tp, fp, &stamp).await? {
-                    run.temps.set_publishing(p.dst, None);
-                    return Ok(Fin::Exists);
+                match remote_publish(p, c, tp, fp, &stamp).await {
+                    Ok(Pub::Done) => {}
+                    Ok(Pub::Exists) => {
+                        run.temps.set_publishing(p.dst, None);
+                        return Ok(Fin::Exists);
+                    }
+                    Ok(Pub::TempChanged) => {
+                        refuse("temporary name");
+                        return Ok(Fin::Exists);
+                    }
+                    Err(e) => {
+                        // A refusal that did not publish is not a publish in doubt; only a lost session leaves
+                        // the question open (the next attempt looks for our file at the final name).
+                        if !(e.lost_session() || e.is_transient()) {
+                            run.temps.set_publishing(p.dst, None);
+                        }
+                        return Err(e);
+                    }
                 }
             }
             Ok(Fin::Done(stamp))
@@ -2282,7 +2347,17 @@ async fn finish(
     }
 }
 
-/// Publish the remote temporary file `tp` as `fp`. `Ok(false)`: something is at `fp` that was not
+/// What a remote publish did.
+enum Pub {
+    Done,
+    /// Something is at the final name that was not decided about; nothing was changed.
+    Exists,
+    /// The temporary name is not the file we wrote any more (a link or another file swapped in); nothing was
+    /// published and the name is not ours.
+    TempChanged,
+}
+
+/// Publish the remote temporary file `tp` as `fp`. [`Pub::Exists`]: something is at `fp` that was not
 /// decided about (nothing was changed). Without `p.replace` nothing at `fp` is ever replaced (see
 /// [`publish_new`]); with it only the file it describes is, by `posix-rename`. A server without it
 /// cannot replace a file atomically (the only way left is to remove the file first, or move it aside
@@ -2294,21 +2369,24 @@ async fn remote_publish(
     tp: &RemotePath,
     fp: &RemotePath,
     written: &Stamp,
-) -> Result<bool, SftpError> {
+) -> Result<Pub, SftpError> {
     let Some(st) = p.replace else {
         return publish_new(&p.run.temps, c, tp, fp, written).await;
     };
+    // The look at the temporary name comes first: nothing sits between the look at the target and the rename.
+    if c.extensions().posix_rename && !temp_is_what_we_wrote(c, tp, written).await? {
+        return Ok(Pub::TempChanged);
+    }
     match c.try_lstat(fp).await?.map(|a| Info::from_attrs(&a)) {
         None => return publish_new(&p.run.temps, c, tp, fp, written).await,
-        Some(i) if !st.matches(&i) || i.kind != FileType::File => return Ok(false),
+        Some(i) if !st.matches(&i) || i.kind != FileType::File => return Ok(Pub::Exists),
         Some(_) => {}
     }
     if c.extensions().posix_rename {
-        temp_is_what_we_wrote(c, tp, written).await?;
         // (Straight to `posix-rename`: the look at the target above is the engine's own, and the source is
         // our temporary name, never the target.)
         c.posix_rename_direct(tp, fp).await?;
-        return Ok(true);
+        return Ok(Pub::Done);
     }
     Err(SftpError::ReplaceUnavailable {
         path: Dest::Remote(c.clone(), fp.clone()).display(),
@@ -2326,11 +2404,13 @@ async fn publish_new(
     tp: &RemotePath,
     fp: &RemotePath,
     written: &Stamp,
-) -> Result<bool, SftpError> {
+) -> Result<Pub, SftpError> {
     if let Some(dir) = fp.parent() {
         ensure_rename_probe(temps, c, &dir).await?;
     }
-    temp_is_what_we_wrote(c, tp, written).await?;
+    if !temp_is_what_we_wrote(c, tp, written).await? {
+        return Ok(Pub::TempChanged);
+    }
     if c.rename_replaces() == Some(true) {
         if !c.extensions().hardlink {
             return Err(SftpError::NoReplaceUnavailable {
@@ -2342,44 +2422,36 @@ async fn publish_new(
                 // Our file has two names until this works; if it does not, the next attempt recognises
                 // its own published copy and finishes by removing the temporary name.
                 c.remove_file(tp).await?;
-                Ok(true)
+                Ok(Pub::Done)
             }
-            Err(SftpError::Exists { .. }) => Ok(false),
+            Err(SftpError::Exists { .. }) => Ok(Pub::Exists),
             Err(e) => Err(e),
         };
     }
     match c.rename(tp.clone(), fp.clone(), false).await {
-        Ok(()) => Ok(true),
-        Err(SftpError::Exists { .. }) => Ok(false),
+        Ok(()) => Ok(Pub::Done),
+        Err(SftpError::Exists { .. }) => Ok(Pub::Exists),
         Err(e) => Err(e),
     }
 }
 
-/// Just before the remote publish (a rename or a hard link works on the *name*): the temporary name must
-/// still be a regular file of the size and modification time the open handle last reported. A link or
-/// another file swapped in since is never published; the file fails. (What is left is the time between
-/// this look and the rename, and a swap that keeps type, size and time: see the README.)
+/// Just before the remote publish (a rename or a hard link works on the *name*): is the temporary name still a
+/// regular file of the size the open handle last reported? `false`: a link or another file was swapped in, and
+/// nothing is published. (The modification time is not compared: a server may set it when the handle is
+/// closed. What is left is the time between this look and the rename, and a regular file of the same size
+/// swapped in: see the README.)
 async fn temp_is_what_we_wrote(
     c: &SftpClient,
     tp: &RemotePath,
     written: &Stamp,
-) -> Result<(), SftpError> {
-    let same = match c.try_lstat(tp).await? {
+) -> Result<bool, SftpError> {
+    Ok(match c.try_lstat(tp).await? {
         Some(a) => {
             let i = Info::from_attrs(&a);
-            i.kind == FileType::File
-                && !differs(i.size, written.size)
-                && !differs(i.mtime, written.mtime)
+            i.kind == FileType::File && !differs(i.size, written.size)
         }
         None => false,
-    };
-    if same {
-        Ok(())
-    } else {
-        Err(SftpError::Conflict {
-            path: Dest::Remote(c.clone(), tp.clone()).display(),
-        })
-    }
+    })
 }
 
 fn probe_name() -> Vec<u8> {
@@ -2818,6 +2890,60 @@ mod tests {
             .filter(|e| is_partial_name(e.file_name().to_string_lossy().as_bytes()))
             .count();
         assert_eq!(leftovers, 0);
+    }
+
+    /// Review 7: a local file without an identity recorded by the ledger is never taken for ours. The entry is made
+    /// before the file is opened (and again for every attempt); when the open fails, or has not happened yet, the
+    /// entry must not match whatever appears at the name. (It used to forget the identity at that point, and a
+    /// local file with no identity matched anything: the next start removed the file.)
+    #[tokio::test]
+    async fn a_local_file_with_no_recorded_identity_is_never_taken_for_ours() {
+        for earlier_attempt in [false, true] {
+            let d = tempfile::tempdir().unwrap();
+            let (run, place, dst, info, out, tname) = scene(d.path(), ConflictPolicy::Rename).await;
+            let tpath = d.path().join(&tname);
+            let ident = identity(
+                &dst.name_bytes(),
+                &place.key_bytes(),
+                info.size,
+                info.mtime,
+                &place.server(),
+                b"",
+            );
+            let temp = dst.sibling(tname.as_bytes());
+            if earlier_attempt {
+                // An attempt made the file and the ledger knows its identity ...
+                std::fs::write(&tpath, b"partial").unwrap();
+                run.temps
+                    .begin_temp(&dst, &ident, temp.clone(), dst.clone(), None);
+                run.temps.set_id(
+                    &dst,
+                    Info::from_meta(&std::fs::metadata(&tpath).unwrap()).id,
+                );
+                // ... the next attempt registers the file again and its open fails; meanwhile somebody
+                // else's file takes the name.
+                run.temps
+                    .begin_temp(&dst, &ident, temp.clone(), dst.clone(), None);
+                let other = d.path().join("somebody");
+                std::fs::write(&other, b"THE USER'S FILE").unwrap();
+                std::fs::rename(&other, &tpath).unwrap();
+            } else {
+                // Registered, never opened: a file is there that the ledger did not make.
+                run.temps
+                    .begin_temp(&dst, &ident, temp.clone(), dst.clone(), None);
+                std::fs::write(&tpath, b"THE USER'S FILE").unwrap();
+            }
+            let r = transfer_file(&run, &place, &dst, &info, None, false)
+                .await
+                .unwrap();
+            assert!(matches!(r, FileOutcome::Completed { .. }), "{r:?}");
+            assert_eq!(std::fs::read(&out).unwrap(), vec![7u8; 5000]);
+            assert_eq!(
+                std::fs::read(&tpath).unwrap(),
+                b"THE USER'S FILE",
+                "earlier_attempt={earlier_attempt}: the file was removed"
+            );
+        }
     }
 
     /// Review 5: after a failed exchange-back somebody else's file sits at our temporary name. The
