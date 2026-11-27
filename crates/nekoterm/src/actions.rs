@@ -2366,7 +2366,7 @@ mod tests {
                 Action::NoticeHistory => 29,
             }
         }
-        const VARIANTS: usize = 20;
+        const VARIANTS: usize = 30;
         assert_eq!(KINDS.len(), VARIANTS, "one KINDS row per Action variant");
         // Each row builds an action (so `build` has an arm), whose `parts` names the same row
         // and which is a different variant from every other row's.
