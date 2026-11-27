@@ -106,6 +106,11 @@ pub trait Session: Send + Sync {
     fn input_hidden(&self) -> Option<bool> {
         None
     }
+    /// A local PTY that is still running: the shell's process id. `None` for every other kind of
+    /// session, and for a local one that has ended (its id may be somebody else's by now).
+    fn local_pid(&self) -> Option<u32> {
+        None
+    }
 }
 
 /// The read side of a session. `recv` blocks until the next event and returns

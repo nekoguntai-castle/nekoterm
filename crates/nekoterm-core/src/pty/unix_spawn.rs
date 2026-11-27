@@ -30,7 +30,8 @@ struct Prepared {
     _envp: Vec<CString>,
     argv_ptrs: Vec<*const libc::c_char>,
     envp_ptrs: Vec<*const libc::c_char>,
-    cwd: Option<CString>,
+    /// Start directories to try, in order, in the child: the first that `chdir` accepts is used.
+    cwds: Vec<CString>,
     /// Open descriptors seen by the parent: the fallback when `close_range` is unavailable.
     open_fds: Vec<libc::c_int>,
 }
@@ -105,14 +106,12 @@ fn prepare(spec: &SpawnSpec) -> Result<Prepared, String> {
         envp.push(CString::new(kv).map_err(|_| "environment contains a NUL byte".to_string())?);
     }
     let home = crate::platform::home_from_pairs(&spec.env, false);
-    let cwd = spec
-        .cwd
-        .iter()
-        .cloned()
-        .chain(home)
-        .find(|d| d.is_dir())
-        .map(|d| cstr(d.as_os_str()))
-        .transpose()?;
+    let mut cwds = Vec::new();
+    for d in spec.cwd.iter().cloned().chain(home) {
+        if is_dir_bounded(&d, DIR_CHECK_WAIT) {
+            cwds.push(cstr(d.as_os_str())?);
+        }
+    }
     let ptrs = |v: &[CString]| -> Vec<*const libc::c_char> {
         v.iter()
             .map(|c| c.as_ptr())
@@ -125,9 +124,56 @@ fn prepare(spec: &SpawnSpec) -> Result<Prepared, String> {
         envp_ptrs: ptrs(&envp),
         _argv: argv,
         _envp: envp,
-        cwd,
+        cwds,
         open_fds: list_open_fds(),
     })
+}
+
+/// How long the start directory is given to answer `stat`.
+const DIR_CHECK_WAIT: std::time::Duration = std::time::Duration::from_millis(400);
+/// Checks abandoned on a hung mount that are still stuck: past this many, no more are started.
+const MAX_STUCK_CHECKS: usize = 4;
+static STUCK_CHECKS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Is `dir` a directory? This runs on the thread that opens the tab (the UI thread), and `stat`
+/// on a path under a dead network mount can wait for minutes, so it is asked on a helper thread
+/// and given up on after `wait`: "not a directory" then, and the next candidate (the home
+/// directory) is used. A few stuck helpers are tolerated, never a growing pile.
+fn is_dir_bounded(dir: &Path, wait: std::time::Duration) -> bool {
+    let path = dir.to_path_buf();
+    answer_within(wait, move || path.is_dir())
+}
+
+/// `probe`'s answer, or `false` when it has not come within `wait` (or no helper may be started).
+fn answer_within(wait: std::time::Duration, probe: impl FnOnce() -> bool + Send + 'static) -> bool {
+    use std::sync::atomic::Ordering::SeqCst;
+    if STUCK_CHECKS.load(SeqCst) >= MAX_STUCK_CHECKS {
+        return false;
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    let spawned = std::thread::Builder::new()
+        .name("dir-check".into())
+        .spawn(move || {
+            let _ = tx.send(probe());
+        });
+    if spawned.is_err() {
+        return false;
+    }
+    match rx.recv_timeout(wait) {
+        Ok(is_dir) => is_dir,
+        Err(_) => {
+            // Still stuck: count it until it ends (the sender drops with the thread).
+            STUCK_CHECKS.fetch_add(1, SeqCst);
+            let _ = std::thread::Builder::new()
+                .name("dir-check-wait".into())
+                .spawn(move || {
+                    // Disconnected = the helper finished (a value or not); nothing more to wait on.
+                    let _ = rx.recv();
+                    STUCK_CHECKS.fetch_sub(1, SeqCst);
+                });
+            false
+        }
+    }
 }
 
 fn set_cloexec(fd: RawFd) {
@@ -230,9 +276,9 @@ unsafe fn child(p: &Prepared, slave: RawFd, errw: RawFd) -> ! {
         if libc::ioctl(0, libc::TIOCSCTTY as _, 0) == -1 {
             fail();
         }
-        if let Some(c) = &p.cwd
-            && libc::chdir(c.as_ptr()) == -1
-        {
+        // The first start directory that works; none of them (or none given): stay where we are
+        // only when none was asked for.
+        if !p.cwds.is_empty() && !p.cwds.iter().any(|c| libc::chdir(c.as_ptr()) == 0) {
             fail();
         }
         libc::execve(p.path.as_ptr(), p.argv_ptrs.as_ptr(), p.envp_ptrs.as_ptr());
@@ -300,4 +346,96 @@ pub fn spawn(spec: &SpawnSpec) -> Result<Spawned, String> {
         return Err(format!("failed to execute {}: {e}", spec.exec));
     }
     Ok(Spawned { master, pid })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Read;
+    use std::time::{Duration, Instant};
+
+    /// Run `pwd` in a shell started with `cwd`, and `HOME` set as given; the directory it printed.
+    fn pwd_with(cwd: Option<&Path>, home: &Path) -> Result<String, String> {
+        let spec = SpawnSpec {
+            exec: "/bin/sh".into(),
+            args: vec!["-c".into(), "cd -P . && pwd".into()],
+            cwd: cwd.map(Path::to_path_buf),
+            env: vec![
+                ("PATH".into(), "/usr/bin:/bin".into()),
+                ("HOME".into(), home.as_os_str().to_owned()),
+            ],
+            cols: 80,
+            rows: 24,
+        };
+        let sp = spawn(&spec)?;
+        let mut f = std::fs::File::from(sp.master);
+        let mut out = Vec::new();
+        let mut buf = [0u8; 256];
+        let end = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < end {
+            match f.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => out.extend_from_slice(&buf[..n]),
+            }
+        }
+        // SAFETY: reaping the child we started.
+        unsafe { libc::waitpid(sp.pid, std::ptr::null_mut(), 0) };
+        Ok(String::from_utf8_lossy(&out).trim().to_string())
+    }
+
+    #[test]
+    fn a_start_directory_that_is_not_there_falls_back_to_home() {
+        let home = tempfile::tempdir().expect("tempdir");
+        let home_real = std::fs::canonicalize(home.path()).expect("canon");
+        let out = pwd_with(Some(Path::new("/nonexistent/for/sure")), home.path()).expect("spawn");
+        assert_eq!(out, home_real.to_string_lossy());
+    }
+
+    #[test]
+    fn a_start_directory_the_shell_cannot_enter_falls_back_to_home_instead_of_failing_the_tab() {
+        use std::os::unix::fs::PermissionsExt;
+        // A directory that exists (so the check before the fork passes) but that `chdir` refuses.
+        // Root can enter anything: nothing to see then.
+        // SAFETY: getuid never fails.
+        if unsafe { libc::getuid() } == 0 {
+            return;
+        }
+        let home = tempfile::tempdir().expect("tempdir");
+        let home_real = std::fs::canonicalize(home.path()).expect("canon");
+        let locked = tempfile::tempdir().expect("tempdir");
+        std::fs::set_permissions(locked.path(), std::fs::Permissions::from_mode(0o000))
+            .expect("chmod");
+        let out = pwd_with(Some(locked.path()), home.path());
+        std::fs::set_permissions(locked.path(), std::fs::Permissions::from_mode(0o700))
+            .expect("chmod back");
+        assert_eq!(
+            out.expect("the tab still starts"),
+            home_real.to_string_lossy()
+        );
+    }
+
+    #[test]
+    fn a_good_start_directory_is_used() {
+        let home = tempfile::tempdir().expect("tempdir");
+        let here = tempfile::tempdir().expect("tempdir");
+        let here_real = std::fs::canonicalize(here.path()).expect("canon");
+        let out = pwd_with(Some(here.path()), home.path()).expect("spawn");
+        assert_eq!(out, here_real.to_string_lossy());
+    }
+
+    #[test]
+    fn the_directory_check_gives_up_on_a_stat_that_hangs_and_does_not_pile_up_helpers() {
+        // A probe that stays asleep stands in for `stat` on a dead mount.
+        let t = Instant::now();
+        let hung = answer_within(Duration::from_millis(100), || {
+            std::thread::sleep(Duration::from_secs(2));
+            true
+        });
+        assert!(!hung, "no answer in time means not a directory");
+        assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
+        assert!(STUCK_CHECKS.load(std::sync::atomic::Ordering::SeqCst) >= 1);
+        // A plain path still answers at once.
+        assert!(is_dir_bounded(Path::new("/"), DIR_CHECK_WAIT));
+        assert!(!is_dir_bounded(Path::new("/nonexistent/x"), DIR_CHECK_WAIT));
+    }
 }
