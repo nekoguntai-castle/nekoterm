@@ -11,6 +11,7 @@
 
 pub mod adapter;
 pub mod form;
+pub mod gate;
 pub mod logging;
 pub mod plan;
 pub mod quick;

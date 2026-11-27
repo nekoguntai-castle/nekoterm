@@ -300,7 +300,7 @@ pub struct LogSettings {
     pub pattern: String,
     /// Rotate at this size in MiB; 0 = never.
     pub rotate_mib: u32,
-    /// Rotated files to keep.
+    /// Rotated files to keep (at least 1 while rotation is on; see [`LogSettings::validate`]).
     pub keep: u32,
     /// Also log what is typed. Captures passwords typed at prompts that do not echo.
     pub log_input: bool,
@@ -338,6 +338,14 @@ impl LogSettings {
         }
         if self.keep > 1000 || self.rotate_mib > 100_000 {
             return Err("log rotation settings are out of range".into());
+        }
+        // With rotation on, the full file becomes `name.1`; keeping none would delete the log at
+        // every rotation. "Rotate at 0" is the way to say "never rotate".
+        if self.rotate_mib > 0 && self.keep == 0 {
+            return Err(
+                "rotated files kept must be at least 1 (set \"Rotate at\" to 0 to never rotate)"
+                    .into(),
+            );
         }
         Ok(())
     }
@@ -499,5 +507,22 @@ mod tests {
         }
         .validate()
         .is_err());
+    }
+
+    #[test]
+    fn keeping_no_rotated_files_is_refused_while_rotation_is_on() {
+        let on = LogSettings {
+            rotate_mib: 10,
+            keep: 0,
+            ..Default::default()
+        };
+        assert!(on.validate().unwrap_err().contains("at least 1"));
+        let never = LogSettings {
+            rotate_mib: 0,
+            keep: 0,
+            ..Default::default()
+        };
+        assert!(never.validate().is_ok(), "no rotation: keep is not used");
+        assert!(LogSettings { keep: 1, ..on }.validate().is_ok());
     }
 }

@@ -332,6 +332,17 @@ pub fn restrict_dir(path: &Path) {
     os::restrict_dir(path);
 }
 
+/// Can other accounts read this directory? Unix: any group or world permission bit is set. Windows:
+/// the ACL is not inspected, so this is always false (a limit, not a promise).
+pub fn dir_is_shared(path: &Path) -> bool {
+    os::dir_is_shared(path)
+}
+
+/// Show a folder in the system file manager. Returns once the helper program has been started.
+pub fn open_in_file_manager(dir: &Path) -> std::io::Result<()> {
+    os::open_in_file_manager(dir)
+}
+
 /// Give a file we just created owner-only protection (the protected DACL on Windows, see the
 /// module docs). Unix already gets 0600 from [`private_file`] at create time, so this does nothing there.
 pub fn restrict_file(path: &Path) -> std::io::Result<()> {

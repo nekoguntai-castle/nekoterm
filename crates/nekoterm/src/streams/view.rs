@@ -166,6 +166,11 @@ impl StreamView {
         cx.notify();
     }
 
+    /// The logging settings for the next session of this tab (a reconnect). The running log stays.
+    pub fn set_log_spec(&mut self, spec: Option<super::logging::LogSpec>) {
+        self.settings.log = spec;
+    }
+
     /// Resize to a content area of `size` (the window less the tab bar); the status bar takes its height.
     pub fn set_viewport(
         &mut self,
@@ -281,11 +286,6 @@ impl StreamView {
             }),
         );
         self._obs = Some(cx.observe(&view, |this, term, cx| this.on_term_changed(&term, cx)));
-        if let Some(e) = view.read(cx).log_error() {
-            let n = crate::ui::display::message_text(e);
-            self.notices.push(n.clone());
-            cx.emit(StreamEvent::Notice(n));
-        }
         self.term = Some(view);
         cx.emit(StreamEvent::WantsFocus);
         cx.emit(StreamEvent::TitleChanged);
@@ -521,20 +521,19 @@ impl StreamView {
         let logging = self
             .term
             .as_ref()
-            .and_then(|t| t.read(cx).log_path().map(|p| p.to_path_buf()))
+            .map(|t| t.read(cx).log_status())
             .filter(|_| live);
-        if let Some(path) = logging {
-            let name = path
-                .file_name()
-                .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or_default();
+        if let Some(st) = logging
+            && let Some(badge) = st.badge()
+        {
+            let name = st.file_name().unwrap_or_default();
             right = right.child(
                 div()
                     .flex_none()
                     .text_size(px(12.0))
                     .text_color(hsla(pal.danger))
                     .child(format!(
-                        "\u{25cf} REC {}",
+                        "{badge} {}",
                         crate::ui::display::title_text(&name, "log")
                     )),
             );

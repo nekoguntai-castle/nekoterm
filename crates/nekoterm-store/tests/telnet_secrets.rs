@@ -137,11 +137,21 @@ fn importing_a_bookmark_that_logs_typed_input_is_flagged_and_log_settings_stay_o
     })
     .to_string();
     let r = s.import_json(&doc, &ImportOptions::default()).unwrap();
+    // The flag itself is dropped on import (a document cannot turn input logging on) and the preview says so.
     assert!(
-        r.risky.iter().any(|x| x.what == Risk::LogsInput),
+        !r.risky.iter().any(|x| x.what == Risk::LogsInput),
         "{:?}",
         r.risky
     );
+    assert!(
+        r.warnings.iter().any(|w| w.contains("log what I type")),
+        "{:?}",
+        r.warnings
+    );
+    let stored = s.list_bookmarks().unwrap();
+    let l = stored[0].log.as_ref().expect("the mode override is kept");
+    assert_eq!(l.log_input, None);
+    assert_eq!(l.mode, Some(nekoterm_store::model::LogKind::Text));
     assert!(
         !nekoterm_store::settings::PORTABLE_SETTINGS.contains(&"session_log"),
         "where logs go is never imported"

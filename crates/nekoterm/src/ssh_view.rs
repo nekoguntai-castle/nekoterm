@@ -658,6 +658,11 @@ impl SshView {
         cx.notify();
     }
 
+    /// The logging settings for the next session of this tab (a reconnect). The running log stays.
+    pub fn set_log_spec(&mut self, spec: Option<crate::streams::logging::LogSpec>) {
+        self.settings.log = spec;
+    }
+
     fn push_log(&mut self, l: LogLine) {
         if self.log.len() >= MAX_LOG_LINES {
             self.log.pop_front();

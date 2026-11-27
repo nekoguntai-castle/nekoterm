@@ -101,6 +101,14 @@ impl Pane {
                 .is_some_and(|t| t.read(cx).is_running()),
         }
     }
+    /// The logging settings the next session of this pane starts with (the running log is untouched).
+    fn set_log_spec(&self, spec: Option<crate::streams::logging::LogSpec>, cx: &mut gpui::App) {
+        match self {
+            Pane::Local(v) => v.update(cx, |v, _| v.set_log_spec(spec)),
+            Pane::Ssh(v) => v.update(cx, |v, _| v.set_log_spec(spec)),
+            Pane::Stream(v) => v.update(cx, |v, _| v.set_log_spec(spec)),
+        }
+    }
     /// The terminal inside, once there is one.
     fn terminal(&self, cx: &gpui::App) -> Option<Entity<TerminalView>> {
         match self {
@@ -847,6 +855,7 @@ impl Root {
             host: "local".into(),
             kind: "local",
             title: title.clone(),
+            stopped: false,
         };
         let mut settings = appearance::term_settings(&self.settings, &ov, &self.fonts);
         settings.log = meta.spec(&self.settings.session_log);
@@ -895,6 +904,7 @@ impl Root {
             host: start.opts.target.host.clone(),
             kind: "ssh",
             title: start.label.clone(),
+            stopped: false,
         };
         let mut settings = appearance::term_settings(&self.settings, &ov, &self.fonts);
         settings.log = meta.spec(&self.settings.session_log);
@@ -964,6 +974,7 @@ impl Root {
             host: plan.host(),
             kind: plan.kind.label(),
             title: plan.label.clone(),
+            stopped: false,
         };
         let mut settings = appearance::term_settings(&self.settings, &ov, &self.fonts);
         settings.log = meta.spec(&self.settings.session_log);
@@ -1017,11 +1028,17 @@ impl Root {
             return;
         };
         let (meta, global) = (t.log.clone(), self.settings.session_log.clone());
-        if view.read(cx).log_path().is_some() {
+        let active = self.active;
+        // One answer to "is it logging?": the live log handle (`LogStatus`), failed or not.
+        if view.read(cx).log_status() != crate::streams::logging::LogStatus::Off {
             view.update(cx, |v, cx| {
                 v.stop_logging();
                 cx.notify();
             });
+            // Remembered for the tab: a reconnect or a restarted shell does not start it again.
+            self.tabs[active].log.stopped = true;
+            let spec = self.tabs[active].log.spec(&global);
+            self.tabs[active].pane.set_log_spec(spec, cx);
             self.toast(ToastLevel::Info, "Stopped logging this tab.".into(), cx);
         } else {
             let spec = meta.spec_forced(&global);
@@ -1031,15 +1048,48 @@ impl Root {
                 r
             });
             match r {
-                Ok(p) => self.toast(
-                    ToastLevel::Success,
-                    format!("Logging this tab to {}", p.display()),
-                    cx,
-                ),
+                Ok(p) => {
+                    self.tabs[active].log.stopped = false;
+                    let next = self.tabs[active].log.spec(&global);
+                    self.tabs[active].pane.set_log_spec(next, cx);
+                    // The file name only; "Open the log folder" shows where it is.
+                    let name = p
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    self.toast(ToastLevel::Success, format!("Logging to {name}"), cx);
+                }
                 Err(e) => self.toast(ToastLevel::Error, e, cx),
             }
         }
         cx.notify();
+    }
+
+    /// A tab reconnects from its bookmark, which may have been edited since the tab opened: the
+    /// tab's logging origin (overrides, host, title) follows it, and the pane gets the spec the new
+    /// session will start with. `pane` is the pane view's entity, not a tab position. The "stopped"
+    /// choice of the tab stays.
+    fn refresh_log_meta(
+        &mut self,
+        pane: gpui::EntityId,
+        overrides: Option<nekoterm_store::model::LogOverrides>,
+        host: String,
+        title: String,
+        cx: &mut Context<Self>,
+    ) {
+        let global = self.settings.session_log.clone();
+        let Some(t) = self.tabs.iter_mut().find(|t| match &t.pane {
+            Pane::Local(v) => v.entity_id() == pane,
+            Pane::Ssh(v) => v.entity_id() == pane,
+            Pane::Stream(v) => v.entity_id() == pane,
+        }) else {
+            return;
+        };
+        t.log.overrides = overrides;
+        t.log.host = host;
+        t.log.title = title;
+        let spec = t.log.spec(&global);
+        t.pane.set_log_spec(spec, cx);
     }
 
     fn open_log_folder(&mut self, cx: &mut Context<Self>) {
@@ -1048,13 +1098,25 @@ impl Root {
             .get(self.active)
             .map(|t| t.log.directory(&self.settings.session_log))
             .unwrap_or_else(crate::streams::logging::default_directory);
-        if let Err(e) = crate::streams::logging::open_folder(&dir) {
-            self.toast(
-                ToastLevel::Error,
-                format!("Could not open {}: {e}", dir.display()),
-                cx,
-            );
-        }
+        // Off the UI thread: looking at a folder on a network share can hang.
+        let done = crate::streams::logging::open_folder(dir.clone());
+        cx.spawn(async move |this, cx| {
+            let r = done.await;
+            let _ = this.update(cx, |this, cx| match r {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => this.toast(
+                    ToastLevel::Error,
+                    format!("Could not open {}: {e}", dir.display()),
+                    cx,
+                ),
+                Err(_) => this.toast(
+                    ToastLevel::Error,
+                    format!("Could not open {}", dir.display()),
+                    cx,
+                ),
+            });
+        })
+        .detach();
     }
 
     /// The user pressed "Save password" in a tab's notice bar. The tab keeps the offer until this
@@ -2326,6 +2388,15 @@ impl Root {
                         if matches!(dest, Dest::ActiveIfDead) {
                             self.intent = Some(Intent::ActivePane);
                         }
+                        // The bookmark may have changed since the tab opened (its logging overrides,
+                        // its name): the new session logs by the bookmark as it is now.
+                        self.refresh_log_meta(
+                            v.entity_id(),
+                            bookmark.log.clone(),
+                            start.opts.target.host.clone(),
+                            start.label.clone(),
+                            cx,
+                        );
                         v.update(cx, |v, cx| v.restart(start, saved, window, cx))
                     }
                     // A reconnect whose tab was closed while waiting for the unlock goes nowhere.
@@ -2366,6 +2437,13 @@ impl Root {
                         if matches!(dest, Dest::ActiveIfDead) {
                             self.intent = Some(Intent::ActivePane);
                         }
+                        self.refresh_log_meta(
+                            v.entity_id(),
+                            plan.log.clone(),
+                            plan.host(),
+                            plan.label.clone(),
+                            cx,
+                        );
                         v.update(cx, |v, cx| v.restart(*plan, window, cx))
                     }
                     // A reconnect whose tab was closed while waiting for the unlock goes nowhere.
@@ -2559,7 +2637,7 @@ impl Render for Root {
                 kind_icon: t
                     .pane
                     .terminal(cx)
-                    .and_then(|v| v.read(cx).log_path().is_some().then_some("\u{25cf} REC")),
+                    .and_then(|v| v.read(cx).log_status().badge()),
                 attention: i != self.active && t.pane.has_prompt(cx),
             })
             .collect();

@@ -87,6 +87,13 @@ pub struct Shared {
     pub log: Mutex<Option<nekoterm_core::log::SessionLog>>,
     /// `log` holds a log (a cheap check for the parser thread, so a tab that does not log pays one atomic load).
     pub logging: AtomicBool,
+    /// The log in `log` records typed input (the parser thread feeds the gate only then).
+    log_input: AtomicBool,
+    /// When typed input may be recorded (`streams::gate`).
+    gate: crate::streams::gate::InputGate,
+    /// This log's trouble was already shown in the tab (once each, reset when a log starts).
+    log_drop_told: AtomicBool,
+    log_fail_told: AtomicBool,
     cols: AtomicU16,
     rows: AtomicU16,
 }
@@ -111,8 +118,73 @@ impl Shared {
             stream_dirty: AtomicBool::new(false),
             log: Mutex::new(None),
             logging: AtomicBool::new(false),
+            log_input: AtomicBool::new(false),
+            gate: Default::default(),
+            log_drop_told: AtomicBool::new(false),
+            log_fail_told: AtomicBool::new(false),
             cols: AtomicU16::new(cols),
             rows: AtomicU16::new(rows),
+        }
+    }
+
+    /// Start recording to `log` (replacing none: the caller stops the previous one first). Whatever
+    /// the last log's notices and input state were, this one starts clean.
+    pub fn attach_log(self: &Arc<Self>, log: nekoterm_core::log::SessionLog) {
+        let weak = Arc::downgrade(self);
+        log.on_change(Arc::new(move || {
+            if let Some(s) = weak.upgrade() {
+                s.notify.mark();
+            }
+        }));
+        self.gate.reset();
+        self.log_drop_told.store(false, Ordering::SeqCst);
+        self.log_fail_told.store(false, Ordering::SeqCst);
+        self.log_input.store(log.logs_input(), Ordering::SeqCst);
+        *lock(&self.log) = Some(log);
+        self.logging.store(true, Ordering::SeqCst);
+    }
+
+    /// Stop recording; the finished log is handed back to be flushed off the UI thread.
+    pub fn detach_log(&self) -> Option<nekoterm_core::log::SessionLog> {
+        self.logging.store(false, Ordering::SeqCst);
+        self.log_input.store(false, Ordering::SeqCst);
+        lock(&self.log).take()
+    }
+
+    /// The live log handle's file and state (`None`: not logging).
+    pub fn log_snapshot(&self) -> Option<(std::path::PathBuf, nekoterm_core::log::LogState)> {
+        lock(&self.log).as_ref().map(|l| (l.path(), l.state()))
+    }
+
+    /// Record what the user typed, unless the terminal hides it (`streams::gate`).
+    fn log_typed(&self, session: &dyn Session, data: &[u8]) {
+        use crate::streams::gate::{Decision, Facts, MARKER};
+        let guard = lock(&self.log);
+        let Some(l) = guard.as_ref().filter(|l| l.logs_input()) else {
+            return;
+        };
+        let kind = session.kind();
+        let mut facts = Facts {
+            kind,
+            pty_hidden: session.input_hidden(),
+            ..Default::default()
+        };
+        if kind == Some(nekoterm_core::stream::SessionKind::Telnet) {
+            let st = lock(&self.stream);
+            facts.remote_echo = st.negotiated.is_some_and(|n| n.remote_echo);
+            facts.login_active = matches!(
+                st.login,
+                Some(
+                    nekoterm_core::telnet::LoginState::Waiting
+                        | nekoterm_core::telnet::LoginState::WaitingForEcho
+                        | nekoterm_core::telnet::LoginState::Sending
+                )
+            );
+        }
+        match self.gate.decide(data, &facts) {
+            Decision::Log => l.input(data),
+            Decision::Hidden { first: true } => l.note(MARKER),
+            Decision::Hidden { first: false } => {}
         }
     }
 
@@ -265,8 +337,7 @@ impl Terminal {
         let (wake, wake_rx) = unbounded();
         let shared = Arc::new(Shared::new(cols, rows, wake));
         if let Some(l) = log {
-            *lock(&shared.log) = Some(l);
-            shared.logging.store(true, Ordering::SeqCst);
+            shared.attach_log(l);
         }
         let listener = Listener {
             session: connected.session.clone(),
@@ -305,9 +376,9 @@ impl Terminal {
     /// the emulator generates itself and mouse reports go through `session.write` and are not "typed".
     pub fn type_input(&self, data: &[u8]) {
         if self.shared.logging.load(Ordering::Relaxed)
-            && let Some(l) = lock(&self.shared.log).as_ref()
+            && self.shared.log_input.load(Ordering::Relaxed)
         {
-            l.input(data);
+            self.shared.log_typed(&*self.session, data);
         }
         self.session.write(data);
     }
@@ -363,7 +434,6 @@ fn parse_loop(
     let mut processor: Processor = Processor::new();
     let mut batch: Vec<Bytes> = Vec::new();
     let mut end: Option<SessionEnd> = None;
-    let mut dropped_told = false;
     while end.is_none() {
         let first = events.recv();
         match first {
@@ -382,8 +452,8 @@ fn parse_loop(
                 None => break,
             }
         }
-        if shared.logging.load(Ordering::Relaxed) && !dropped_told {
-            dropped_told = tell_dropped_log_data(&shared, &mut batch);
+        if shared.logging.load(Ordering::Relaxed) {
+            tell_log_trouble(&shared, &mut batch);
         }
         if !batch.is_empty() {
             parse_batch(&mut processor, &term, &shared, &batch);
@@ -409,6 +479,9 @@ fn take_event(ev: SessionEvent, batch: &mut Vec<Bytes>, shared: &Shared) -> usiz
                 && let Some(l) = lock(&shared.log).as_ref()
             {
                 l.output(&b);
+                if shared.log_input.load(Ordering::Relaxed) {
+                    shared.gate.output(&b);
+                }
             }
             let n = b.len();
             batch.push(b);
@@ -438,19 +511,32 @@ fn take_event(ev: SessionEvent, batch: &mut Vec<Bytes>, shared: &Shared) -> usiz
     }
 }
 
-/// The log writer fell behind and dropped output: say so once, in the tab, as NekoTerm's own line.
-fn tell_dropped_log_data(shared: &Shared, batch: &mut Vec<Bytes>) -> bool {
-    let dropped = lock(&shared.log)
-        .as_ref()
-        .map(|l| l.stats().dropped_bytes)
-        .unwrap_or(0);
-    if dropped == 0 {
-        return false;
+/// The log has a problem: say so once, in the tab, as NekoTerm's own line. A log that stopped on an
+/// error says why (disk full, permission, rotation refused, could not open); only a log that is
+/// still running and lost output because the writer fell behind says "cannot keep up".
+fn tell_log_trouble(shared: &Shared, batch: &mut Vec<Bytes>) {
+    use std::sync::atomic::Ordering::SeqCst;
+    if shared.log_drop_told.load(SeqCst) && shared.log_fail_told.load(SeqCst) {
+        return;
     }
-    batch.push(crate::streams::status::notice_bytes(
-        "The session log cannot keep up (slow disk?): some output was not written to it.",
-    ));
-    true
+    let (error, dropped) = match lock(&shared.log).as_ref() {
+        Some(l) => {
+            let st = l.stats();
+            (st.error, st.dropped_bytes)
+        }
+        None => return,
+    };
+    if let Some(e) = error {
+        if !shared.log_fail_told.swap(true, SeqCst) {
+            batch.push(crate::streams::status::notice_bytes(&format!(
+                "Session logging stopped: {e}"
+            )));
+        }
+    } else if dropped > 0 && !shared.log_drop_told.swap(true, SeqCst) {
+        batch.push(crate::streams::status::notice_bytes(
+            "The session log cannot keep up (slow disk?): some output was not written to it.",
+        ));
+    }
 }
 
 /// Parse `batch` under the terminal lock, releasing it whenever it has been

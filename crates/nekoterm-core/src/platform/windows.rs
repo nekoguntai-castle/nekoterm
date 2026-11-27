@@ -36,6 +36,22 @@ pub(super) fn restrict_dir(path: &Path) {
     let _ = acl::apply(path, true);
 }
 
+/// Windows access is by ACL, which is not inspected here: a folder is never reported as shared.
+pub(super) fn dir_is_shared(_path: &Path) -> bool {
+    false
+}
+
+/// Show a folder in Explorer.
+pub(super) fn open_in_file_manager(dir: &Path) -> std::io::Result<()> {
+    std::process::Command::new("explorer")
+        .arg(dir)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map(|_| ())
+}
+
 /// Give a file the protected DACL (current user, SYSTEM, Administrators; full control). A volume
 /// without ACL support (`ERROR_NOT_SUPPORTED` / `ERROR_INVALID_FUNCTION`, or any failure on a
 /// volume lacking `FILE_PERSISTENT_ACLS`) is accepted as is; any other failure is returned.

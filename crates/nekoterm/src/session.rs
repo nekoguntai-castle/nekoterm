@@ -104,6 +104,15 @@ pub trait Session: Send + Sync {
     fn byte_session(&self) -> Option<Arc<dyn ByteSession>> {
         None
     }
+    /// Which transport this is (`None` for a session without a unified one, e.g. in tests).
+    fn kind(&self) -> Option<nekoterm_core::stream::SessionKind> {
+        self.byte_session().map(|b| b.kind())
+    }
+    /// A local PTY: does the terminal hide what is typed right now (echo off in line mode)?
+    /// `None`: not a PTY, or not knowable on this platform. See `streams::gate`.
+    fn input_hidden(&self) -> Option<bool> {
+        None
+    }
 }
 
 /// The read side of a session. `recv` blocks until the next event and returns
