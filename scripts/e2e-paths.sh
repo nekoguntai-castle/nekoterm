@@ -19,6 +19,9 @@
 #      and exits; a profile held by an instance that cannot be reached is refused, not opened
 # Needs the SSH fixture. The shots must be looked at by eye; the checks are the facts the script can see.
 set -u
+# Never reach the developer's real keyring from a test (a locked one waits for an unlock dialog);
+# NEKOTERM_E2E_REAL_BUS=1 keeps the session bus.
+[ "${NEKOTERM_E2E_REAL_BUS:-0}" = 1 ] || export DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 OUT=${1:-$ROOT/target/e2e-paths}
 BIN=${NEKOTERM_BIN:-$ROOT/target/release/nekoterm}
