@@ -610,6 +610,32 @@ mod input_path_tests {
     }
 
     #[test]
+    fn a_blocked_reader_wakes_for_engine_events_and_for_local_ones() {
+        let mut r = rig(SessionState::Running, Flavour::Telnet);
+        let core = r.core.clone();
+        let t = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(60));
+            core.try_send(stream::SessionEvent::Data(Bytes::from_static(b"out")))
+                .expect("send");
+        });
+        assert_eq!(
+            r.c.events.recv(),
+            Some(SessionEvent::Output(Bytes::from_static(b"out")))
+        );
+        t.join().expect("thread");
+        let session = r.c.session.clone();
+        let t = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(60));
+            session.typed(b"k");
+        });
+        assert_eq!(
+            r.c.events.recv(),
+            Some(SessionEvent::Echo(Bytes::from_static(b"k")))
+        );
+        t.join().expect("thread");
+    }
+
+    #[test]
     fn emulator_replies_and_mouse_reports_are_never_echoed() {
         let mut r = rig(SessionState::Running, Flavour::Telnet);
         r.c.session.write(b"\x1b[1;1R");

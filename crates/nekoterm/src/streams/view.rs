@@ -725,7 +725,7 @@ impl StreamView {
                     .text_color(hsla(pal.text_dim))
                     .child(middle_ellipsis(
                         &crate::ui::display::title_text(&self.plan.target(), ""),
-                        48,
+                        28,
                     )),
                 crate::ui::display::title_text(&self.plan.target(), ""),
                 *pal,
@@ -1027,14 +1027,15 @@ impl Render for StreamView {
         if let Some(term) = &self.term {
             root = root.child(div().flex_1().min_h_0().w_full().child(term.clone()));
         }
-        if let Some(p) = self.popover(&pal, cx) {
-            root = root.child(p);
-        }
         if let Some(b) = self.banner() {
             root = root.child(b);
         }
         if let Some(n) = self.notice_bar(&pal, cx) {
             root = root.child(n);
+        }
+        // Last, so a popover opened from the bar is never covered by a notice.
+        if let Some(p) = self.popover(&pal, cx) {
+            root = root.child(p);
         }
         root
     }

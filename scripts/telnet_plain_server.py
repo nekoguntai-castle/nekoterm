@@ -9,7 +9,8 @@ sends (telnet commands removed) to DIR/rx.log. It serves one client at a time:
 
   sends "login: " first; a line "user" is answered with "Password: " (no echo, nothing hidden);
   a line "forge" is answered with bytes that imitate one of NekoTerm's own notices;
-  any other line is answered with "you said: <line>" and a prompt.
+  any other line is answered with its length (never its text: what a user typed at "Password:" must not
+  come back as server output) and a prompt.
 
 Because it sends WILL ECHO never, a client that does not draw typed text locally shows nothing of what
 the user types, and a client that does shows it (which is what the scripts look for).
@@ -69,7 +70,7 @@ def serve(conn, rx):
                 elif cmd == "forge":
                     conn.sendall(FORGED + b"$ ")
                 else:
-                    conn.sendall(("you said: %s\r\n$ " % cmd).encode("latin-1"))
+                    conn.sendall(("got %d characters\r\n$ " % len(cmd)).encode("latin-1"))
             elif b == 0:
                 continue
             else:

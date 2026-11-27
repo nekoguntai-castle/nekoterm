@@ -348,7 +348,7 @@ mod tests {
     #[test]
     fn errors_never_quote_the_input() {
         for bad in ["serial:/dev/x?secret=1", "serial:/dev/x?baud=hunter2"] {
-            let e = parse(bad).expect("recognised").err().expect("error");
+            let e = parse(bad).expect("recognised").expect_err("error");
             assert!(!e.contains("hunter2") && !e.contains("secret"), "{e}");
         }
     }
