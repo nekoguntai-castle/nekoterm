@@ -6,16 +6,24 @@
 #
 # The app's own display is a local Xvfb, which is also the display that gets forwarded.
 # Scenarios:
-#   1. A restricted bookmark connects without a question; `xdpyinfo` on the remote side works through the
-#      forward and does not list XTEST (the restricted authorization hides it); the chip shows and
-#      its popover is opened (read the shots).
-#   2. A trusted bookmark asks before its first use (a danger dialog, starts on Cancel; Tab, Return
-#      picks "Use restricted this time"): the forward is restricted (no XTEST) and a second connection asks again.
-#   3. "Allow trusted for this host" (Tab, Tab, Return): XTEST is listed (trusted), the chip is in
-#      the attention colour.
-#   4. Connecting again does not ask (remembered, bound to the host key).
+# The user's ssh_config has `ForwardX11 yes` and `ForwardX11Trusted yes` for every host: the bookmark's own
+# setting alone decides.
+# The consent logic is asserted with signals, not shots: the app logs "x11 trust question shown" each
+# time the dialog opens ("x11 trusted answered from the remembered list" when it was not needed), and the
+# number of remembered-host records is read from the throwaway database.
+#   1. A restricted bookmark connects without a question (no dialog, no record); `xdpyinfo` on the remote side
+#      works through the forward and does not list XTEST; the chip shows and its popover is opened.
+#   1b. An Off bookmark forwards nothing although ssh_config says yes: remote DISPLAY unset, no dialog.
+#   1c. A session that ends with status 1 while a remote X client holds a connection open: the client
+#      loses its connection (forwarding never outlives what the user can see and stop).
+#   2. A trusted bookmark asks before its first use (dialog shown, starts on Cancel; Tab, Return picks
+#      "Use restricted this time"): restricted (no XTEST), nothing remembered, and a second connection
+#      asks AGAIN.
+#   3. "Allow trusted for this host" (Tab, Tab, Return): XTEST is listed, the chip is in the attention colour,
+#      and the record count goes up by one.
+#   4. Connecting again does not ask (no dialog, count unchanged, answered from the remembered list).
 #   5. "Stop forwarding for this session" (chip, then its button): the next remote X client fails.
-#   6. A changed host key is asked about again (remembered decisions are bound to the key).
+#   6. A host key that does not match a record (here: a record edited by hand, so its tag is wrong) is asked again.
 #   7. With no local display (NEKOTERM_TEST_NO_X11_DISPLAY=1) nothing is forwarded, the session still connects,
 #      and the chip says why.
 # Needs the SSH fixture, Xvfb, xdpyinfo. The shots must be looked at by eye.
@@ -35,6 +43,8 @@ Host *
   PreferredAuthentications password
   IdentityAgent none
   IdentitiesOnly yes
+  ForwardX11 yes
+  ForwardX11Trusted yes
 CFG
 export NEKOTERM_SSH_CONFIG="$OUT/ssh_config" NEKOTERM_KNOWN_HOSTS="$OUT/known_hosts" NEKOTERM_DATA_DIR="$DATA" SHELL=/bin/bash
 unset SSH_AUTH_SOCK XAUTHORITY
@@ -63,6 +73,11 @@ c = sqlite3.connect("file:" + sys.argv[1] + "/nekoterm.db?mode=ro", uri=True)
 r = c.execute("select value from settings where key = ?", ("ui.trusted_x11_hosts",)).fetchone()
 print(r[0].count("SHA256:") if r else 0)' "$DATA" 2>/dev/null || echo 0
 }
+# How many times the trust dialog opened, and how many times a trusted question was answered from the list
+# (the app log is appended to by every start, so callers compare before and after).
+count_log() { local n; n=$(grep -c "$1" "$OUT/app.log" 2>/dev/null); echo "${n:-0}"; }
+shown() { count_log "x11 trust question shown"; }
+from_list() { count_log "x11 trusted answered from the remembered list"; }
 start_app() {
   "$BIN" >>"$OUT/app.log" 2>&1 & APP=$!
   W=""; for _ in $(seq 150); do W=$(xwininfo -root -tree | grep -E '1000x640' | grep -oE '0x[0-9a-f]+' | head -1); [ -n "$W" ] && break; sleep 0.1; done
@@ -81,7 +96,6 @@ facts() {
 }
 
 start_app
-rm -f "$OUT/app.log"
 
 # --- 1. restricted: no question, the forward works, restricted authorization hides XTEST
 pick Xrestricted 3.0
@@ -102,14 +116,48 @@ $XI click $((WX+940)) $((WY+620)); sleep 0.6
 shot x03-chip-popover-open-channels
 sleep 4
 shot x04-popover-after-refusals
-check "no dialog was shown for restricted (no 'Allow trusted' text is checkable; see shots)" 'alive'
+check "restricted: no trust dialog was opened (shown=$(shown))" '[ "$(shown)" = 0 ]'
+check "restricted: nothing was remembered (records=$(stored))" '[ "$(stored)" = 0 ]'
+
+# --- 1b. an Off bookmark forwards nothing although ssh_config says ForwardX11 yes for every host
+pick Xoff 4.0
+facts o1
+check "off bookmark: the shell works (disp=$(remote o1.disp))" '[ -n "$(remote o1.disp)" ]'
+check "off bookmark: nothing forwarded whatever ssh_config says (DISPLAY is $(remote o1.disp))" '[ "$(remote o1.disp)" = none ]'
+check "off bookmark: the remote X client fails (rc=$(remote o1.rc))" '[ "$(remote o1.rc)" != 0 ]'
+check "off bookmark: no trust dialog (shown=$(shown))" '[ "$(shown)" = 0 ]'
+shot x04b-off-bookmark
+
+# --- 1c. a session that ends with status 1 takes its X connections with it
+docker exec -i "$BASTION_CONTAINER" sh -c 'rm -f /tmp/hold.lost /tmp/hold.up; cat >/tmp/hold.sh; chmod 644 /tmp/hold.sh' <<'HOLD'
+# An authenticated X connection that stays open until the other end closes it.
+echo up >/tmp/hold.up
+c=$(xauth list "$DISPLAY" | awk '{print $3}' | head -1)
+e=$(echo "$c" | sed 's/../\\x&/g')
+d=${DISPLAY#*:}; d=${d%%.*}
+# (A process substitution, not a pipe: a pipe would wait for the sleep after socat has ended.)
+socat - TCP:127.0.0.1:$((6000+d)) < <(printf "l\0\x0b\0\0\0\x12\0\x10\0\0\0MIT-MAGIC-COOKIE-1\0\0$e"; sleep 120) >/dev/null 2>&1
+echo lost >/tmp/hold.lost
+HOLD
+pick Xrestricted 4.0
+run "setsid bash /tmp/hold.sh >/dev/null 2>&1 &" 1.5
+sleep 2.0
+check "the remote X client script started" '[ "$(remote hold.up)" = up ]'
+check "an X client holds its connection while the session runs (not lost yet)" '[ -z "$(remote hold.lost)" ]'
+run "exit 1" 1.0
+sleep 4.0
+shot x04c-session-ended-status-1
+check "session ended with status 1: the remote X client lost its connection (forwarding was halted)" '[ "$(remote hold.lost)" = lost ]'
 
 # --- 2. trusted, first use: the question; "restricted this time"
+S0=$(shown); R0=$(stored)
 pick Xtrusted 6.0
 shot x05-trusted-question
+check "trusted, first use: the dialog was shown (shown $S0 -> $(shown))" '[ "$(shown)" = $((S0 + 1)) ]'
 sleep 2.0
 key Tab 0.5; key Return 4.0
 shot x06-restricted-this-time
+check "'restricted this time' is not remembered (records $R0 -> $(stored))" '[ "$(stored)" = "$R0" ]'
 facts t1
 check "trusted bookmark, answered 'restricted this time': forward works (rc=$(remote t1.rc))" '[ "$(remote t1.rc)" = 0 ]'
 check "...and it is restricted: no XTEST (count=$(remote t1.xtest))" '[ "$(remote t1.xtest)" = 0 ]'
@@ -118,8 +166,11 @@ shot x07-popover-restricted-this-time
 $XI click $((WX+940)) $((WY+620)); sleep 0.3
 
 # --- 3. trusted again: asks again (the answer was for one connection); allow for the host
+S1=$(shown)
 pick Xtrusted 6.0
 shot x08-asked-again
+check "after 'restricted this time' the same host asks AGAIN (shown $S1 -> $(shown))" '[ "$(shown)" = $((S1 + 1)) ]'
+check "...and still nothing is remembered (records $(stored))" '[ "$(stored)" = "$R0" ]'
 sleep 2.0
 key Tab 0.4; key Tab 0.4
 shot x09-allow-focused
@@ -129,7 +180,7 @@ check "allowed: trusted forward works (rc=$(remote t2.rc))" '[ "$(remote t2.rc)"
 check "...and it is trusted: XTEST is listed (count=$(remote t2.xtest))" '[ "$(remote t2.xtest)" -ge 1 ]'
 $XI click $((WX+940)) $((WY+620)); sleep 0.6
 shot x10-trusted-chip-and-popover
-check "the decision was stored bound to a host key (a record in the settings)" '[ "$(stored)" -ge 1 ]'
+check "allow: exactly one record was added (records $R0 -> $(stored))" '[ "$(stored)" = $((R0 + 1)) ]'
 
 # --- 5. stop forwarding in this trusted pane: the next remote X client fails
 # (the popover is open: its button is above the chip)
@@ -141,8 +192,12 @@ check "after 'Stop forwarding' the next X client fails (rc=$(remote t3.rc))" '[ 
 check "the shell still works after the stop" '[ "$(remote t3.disp)" != "" ]'
 
 # --- 4. remembered: a new trusted connection does not ask
+S2=$(shown); L2=$(from_list); R2=$(stored)
 pick Xtrusted 7.0
 shot x13-no-question-second-time
+check "remembered: no dialog (shown $S2 -> $(shown))" '[ "$(shown)" = "$S2" ]'
+check "remembered: answered from the list (from_list $L2 -> $(from_list))" '[ "$(from_list)" = $((L2 + 1)) ]'
+check "remembered: the record count is unchanged ($R2 -> $(stored))" '[ "$(stored)" = "$R2" ]'
 facts t4
 check "remembered: connected without a question, trusted (XTEST count=$(remote t4.xtest))" '[ "$(remote t4.rc)" = 0 ] && [ "$(remote t4.xtest)" -ge 1 ]'
 
@@ -151,24 +206,29 @@ stop_app
 cp "$OUT/known_hosts" "$OUT/known_hosts.good"
 : > "$OUT/known_hosts"
 start_app
+S3=$(shown)
 pick Xtrusted 3.0
 $XI type "$MASTER"; key Return 3.0
 $XI type "yes"; sleep 0.3; key Return 4.0
 shot x14-new-known-hosts-still-same-key
 # Same host key (we only forgot the known_hosts line): the remembered answer applies.
+check "same host key after a restart: no dialog (shown $S3 -> $(shown))" '[ "$(shown)" = "$S3" ]'
 facts t5
 check "same host key: remembered decision still applies (trusted XTEST=$(remote t5.xtest))" '[ "$(remote t5.xtest)" -ge 1 ]'
 stop_app
-# Forget what was allowed by editing the stored record to another key: simulate a host whose key changed.
+# Edit the stored record's key text: it no longer matches this host's key, and its tag no longer matches
+# what this profile writes (also what a record added by hand looks like). It must not be honoured.
 python3 -I -c '
 import sqlite3, sys
 c = sqlite3.connect(sys.argv[1] + "/nekoterm.db")
 c.execute("update settings set value = replace(value, ?, ?) where key = ?", ("SHA256:", "SHA256:x", "ui.trusted_x11_hosts"))
 c.commit()' "$DATA"
 start_app
+S4=$(shown)
 pick Xtrusted 3.0
 $XI type "$MASTER"; key Return 4.0
 shot x15-different-key-asks-again
+check "a record that does not match is not honoured: the dialog was shown (shown $S4 -> $(shown))" '[ "$(shown)" = $((S4 + 1)) ]'
 sleep 2.0
 key Return 1.0   # starts on Cancel: Return cancels the connection
 shot x16-cancelled

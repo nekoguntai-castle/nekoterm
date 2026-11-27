@@ -276,7 +276,8 @@ conn.x11_status();                     // Option<X11Status>: poll instead of (or
   summed up here: how many, and the first and last reason), `Ended` (once each time the last session that had forwarding ends). `X11Status`
   carries the state, derived from the sessions that have forwarding and the windows that are open
   (`NotRequested | Requested | Active | RefusedByServer | Unavailable | Ended | EndedWindowsOpen | Stopped`; `EndedWindowsOpen` is "the session
-  ended, N windows are still open"), open and total windows (a connection the local X server refused is a refused channel, not a window),
+  ended, N windows are still open"; the engine does not close them by itself. The NekoTerm app does not use that state: it calls
+  `x11_halt()` when a session ends, whatever its status, so nothing outlives what the user can see and stop), open and total windows (a connection the local X server refused is a refused channel, not a window),
   the number of refused channels, the last refusal and bytes each way. `X11Refusal` implements `Display` for the text; `LocalServerDenied` carries the local
   server's own wording as `Untrusted`. The events channel is bounded (64): a subscriber that falls behind loses the oldest, `x11_status()` is the truth.
 * **Parsed from ssh_config:** `ForwardX11`, `ForwardX11Trusted`, `ForwardX11Timeout` (`90`, `20m`, `1h30m`; a value that does not parse is
@@ -285,7 +286,9 @@ conn.x11_status();                     // Option<X11Status>: poll instead of (or
 * **Local X server.** From the display name: `:N` / `unix:N` is the platform's local transport (Unix: the Linux abstract socket, then
   `/tmp/.X11-unix/XN`; Windows: TCP `127.0.0.1:6000+N`, the address and never the name `localhost`), `host:N` and `[v6]:N` is TCP to
   `host:6000+N`, `/path/name:N` (macOS launchd style) is that Unix socket. The platform choice lives in one seam,
-  `platform::connect_local_x11`. A TCP host is resolved once (`localhost` is `127.0.0.1` without asking the resolver); the same addresses
+  `platform::connect_local_x11`. `platform::x11_unavailable_reason()` is the seam the app asks before forwarding at all: `None` on
+  Unix, "X11 forwarding is not available on Windows yet" on Windows (no `DISPLAY` would otherwise mean TCP 127.0.0.1:6000, which
+  another local user could be listening on). A TCP host is resolved once (`localhost` is `127.0.0.1` without asking the resolver); the same addresses
   choose the cookie from the authority file and are connected to. **A display on another machine is refused** (`RemoteDisplay`) unless
   `allow_remote_display` is set: the X connection setup carries the cookie in plaintext, so across a network anyone on the path could
   take it (and with it the user's X session in trusted mode). Loopback addresses and Unix sockets are always allowed.
