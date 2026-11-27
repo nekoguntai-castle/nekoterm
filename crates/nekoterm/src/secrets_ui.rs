@@ -5,7 +5,8 @@
 #![allow(clippy::type_complexity)]
 
 use crate::app::{
-    AppRequest, ConfirmSpec, DialogKind, Services, bg, describe_store_error, services,
+    AppRequest, ConfirmSpec, DialogKind, Services, bg, describe_store_error,
+    describe_store_error_for, services,
 };
 use crate::ui::list::virtual_list;
 use crate::ui::modal::{ModalKey, dialog_key, modal_frame};
@@ -803,6 +804,9 @@ pub struct SecretsManagerDialog {
     busy: bool,
     /// The last scan failed because the system keychain did not answer: offer "Try again".
     keychain_silent: bool,
+    /// Automatic choice not made yet and the keychain is silent: the built-in vault is in use for
+    /// now. Shown as a notice with "Try again".
+    auto_silent: bool,
     revealed: Option<Revealed>,
     /// Keychain backend: the user has acknowledged that the OS session is the only protection.
     reveal_confirmed: bool,
@@ -844,6 +848,7 @@ impl SecretsManagerDialog {
             status: None,
             busy: false,
             keychain_silent: false,
+            auto_silent: false,
             revealed: None,
             reveal_confirmed: false,
             hide_task: None,
@@ -859,19 +864,43 @@ impl SecretsManagerDialog {
         d
     }
 
-    /// The explicit "try again" after the system keychain did not answer: close the circuit
-    /// breaker (a fresh probe decides whether it stays closed), forget the cached handle, rescan.
+    /// The explicit "try again" after the system keychain did not answer. It closes the circuit
+    /// breaker and asks the service whether it is alive with the non-prompting liveness call on a
+    /// fresh bus connection (there is no probe otherwise when the keychain is the persisted
+    /// choice); the cached handle is dropped and the list scanned again only if it answers. The
+    /// `keyring` crate serialises its calls behind one process-wide lock that a stuck call
+    /// keeps, which a new connection cannot free: while one is stuck the answer stays "not
+    /// answering" and the message says to restart NekoTerm if the keychain was restarted.
     fn retry_keychain(&mut self, cx: &mut Context<Self>) {
-        if let Ok(svc) = services_or_error(cx) {
-            svc.forget_secret_store();
-        }
-        nekoterm_store::keychain::Keychain::reset_breaker();
-        self.refresh(cx);
+        let Ok(svc) = services_or_error(cx) else {
+            return;
+        };
+        svc.forget_secret_store();
+        self.scan = Scan::Loading;
+        self.keychain_silent = false;
+        self.auto_silent = false;
+        bg(
+            cx,
+            move || {
+                nekoterm_store::keychain::Keychain::retry_probe()
+                    .map_err(|e| (describe_store_error_for(&svc, &e), e))
+            },
+            |this, r, cx| match r {
+                Ok(()) => this.refresh(cx),
+                Err((msg, e)) => {
+                    this.keychain_silent = matches!(e, StoreError::KeychainNotAnswering);
+                    this.scan = Scan::Failed(msg);
+                    cx.notify();
+                }
+            },
+        );
+        cx.notify();
     }
 
     /// Probe the backend and rescan the saved secrets, in the background.
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
         self.keychain_silent = false;
+        self.auto_silent = false;
         let svc = match services_or_error(cx) {
             Ok(s) => s,
             Err(_) => {
@@ -882,51 +911,59 @@ impl SecretsManagerDialog {
         self.scan = Scan::Loading;
         bg(
             cx,
-            move || -> Result<(VaultInfo, Option<Vec<SecretRow>>), StoreError> {
-                let info = probe_vault(&svc)?;
-                if !info.unlocked {
-                    return Ok((info, None));
-                }
-                let store = svc.store();
-                let titles: BTreeMap<String, String> = store
-                    .list_summaries()?
-                    .into_iter()
-                    .map(|s| (s.id, s.title))
-                    .collect();
-                let mut rows = match info.backend {
-                    BackendKind::Vault => rows_from_keys(store.vault().list_keys()?, &titles),
-                    BackendKind::Keychain => {
-                        // Keychains cannot be listed: ask for every key a bookmark can have.
-                        let secret = svc.secret_store()?;
-                        let mut keys = Vec::new();
-                        for b in store.list_bookmarks()? {
-                            for k in secret_keys_for_bookmark(&b) {
-                                if secret.get(&k)?.is_some() {
-                                    keys.push(k);
+            move || -> Result<(VaultInfo, Option<Vec<SecretRow>>, bool), (StoreError, String)> {
+                let scan = || -> Result<(VaultInfo, Option<Vec<SecretRow>>, bool), StoreError> {
+                    let info = probe_vault(&svc)?;
+                    let auto_silent = svc.store().auto_choice_waiting_for_keychain();
+                    if !info.unlocked {
+                        return Ok((info, None, auto_silent));
+                    }
+                    let store = svc.store();
+                    let titles: BTreeMap<String, String> = store
+                        .list_summaries()?
+                        .into_iter()
+                        .map(|s| (s.id, s.title))
+                        .collect();
+                    let mut rows = match info.backend {
+                        BackendKind::Vault => rows_from_keys(store.vault().list_keys()?, &titles),
+                        BackendKind::Keychain => {
+                            // Keychains cannot be listed: ask for every key a bookmark can have.
+                            let secret = svc.secret_store()?;
+                            let mut keys = Vec::new();
+                            for b in store.list_bookmarks()? {
+                                for k in secret_keys_for_bookmark(&b) {
+                                    if secret.get(&k)?.is_some() {
+                                        keys.push(k);
+                                    }
                                 }
                             }
+                            rows_from_keys(keys, &titles)
                         }
-                        rows_from_keys(keys, &titles)
+                    };
+                    // Which of them would a connection actually use? The same check it makes.
+                    let secret = svc.secret_store()?;
+                    for row in &mut rows {
+                        for k in &row.keys {
+                            if matches!(
+                                store.read_secret(&*secret, k, None)?,
+                                nekoterm_store::SecretRead::Unbound
+                                    | nekoterm_store::SecretRead::Unrecorded
+                            ) {
+                                row.unusable.push(k.clone());
+                            }
+                        }
                     }
+                    Ok((info, Some(rows), auto_silent))
                 };
-                // Which of them would a connection actually use? The same check it makes.
-                let secret = svc.secret_store()?;
-                for row in &mut rows {
-                    for k in &row.keys {
-                        if matches!(
-                            store.read_secret(&*secret, k, None)?,
-                            nekoterm_store::SecretRead::Unbound
-                                | nekoterm_store::SecretRead::Unrecorded
-                        ) {
-                            row.unusable.push(k.clone());
-                        }
-                    }
-                }
-                Ok((info, Some(rows)))
+                scan().map_err(|e| {
+                    let msg = describe_store_error_for(&svc, &e);
+                    (e, msg)
+                })
             },
             |this, r, cx| {
                 match r {
-                    Ok((info, rows)) => {
+                    Ok((info, rows, auto_silent)) => {
+                        this.auto_silent = auto_silent;
                         this.info = Some(info);
                         match rows {
                             Some(rows) => {
@@ -939,9 +976,9 @@ impl SecretsManagerDialog {
                             }
                         }
                     }
-                    Err(e) => {
+                    Err((e, msg)) => {
                         this.keychain_silent = matches!(e, StoreError::KeychainNotAnswering);
-                        this.scan = Scan::Failed(describe_store_error(&e));
+                        this.scan = Scan::Failed(msg);
                     }
                 }
                 cx.notify();
@@ -1600,7 +1637,11 @@ impl Render for SecretsManagerDialog {
             Scan::Loading => list_box
                 .p(px(8.0))
                 .text_color(hsla(p.text_dim))
-                .child("Looking for saved passwords...")
+                .child(if nekoterm_store::keychain::waiting_for().is_some() {
+                    "Waiting for the system keychain. If it shows an unlock dialog, unlock it there."
+                } else {
+                    "Looking for saved passwords..."
+                })
                 .into_any_element(),
             Scan::NeedUnlock => list_box
                 .p(px(8.0))
@@ -1657,6 +1698,27 @@ impl Render for SecretsManagerDialog {
                     .into_any_element()
             }
         };
+        if self.auto_silent {
+            body = body.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .py(px(6.0))
+                    .child(message(
+                        "The system keychain did not answer, so the built-in vault is used for now. Nothing is decided yet: when the keychain answers again NekoTerm uses it, unless you create the vault first.",
+                        p.warn,
+                    ))
+                    .child(button(
+                        "keychain-retry-auto",
+                        "Try again",
+                        ButtonKind::Secondary,
+                        true,
+                        &p,
+                        cx.listener(|this, _e, _w, cx| this.retry_keychain(cx)),
+                    )),
+            );
+        }
         body = body.child(list);
         // Below the list: whatever appears here (panels, messages) never moves the controls above it.
         body = body.child(slot);

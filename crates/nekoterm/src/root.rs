@@ -261,6 +261,9 @@ pub struct Root {
     /// The vault was locked for this idle period (so the timer does not repeat).
     idle_locked: bool,
     lock_task: Option<Task<()>>,
+    /// A keychain wait has lasted long enough to be shown (see `keychain::waiting_for`): the
+    /// service answers and is probably showing its own unlock dialog.
+    keychain_waiting: bool,
     _subs: Vec<Subscription>,
     _tasks: Vec<Task<()>>,
     _sidebar_sub: Option<Subscription>,
@@ -412,6 +415,7 @@ impl Root {
             last_activity: Instant::now(),
             idle_locked: false,
             lock_task: None,
+            keychain_waiting: false,
             _subs: Vec::new(),
             _tasks: Vec::new(),
             _sidebar_sub: None,
@@ -436,6 +440,7 @@ impl Root {
         // are built from the loaded settings (default shell, font, theme, ...). Until then the
         // window shows the tab bar and the sidebar over an empty pane.
         root.initial = Some(initial);
+        root.watch_keychain(cx);
         root.start_store_open(window, cx);
         root
     }
@@ -1064,6 +1069,66 @@ impl Root {
                 });
             }
         }
+    }
+
+    /// Follow the keychain: show "Waiting for the system keychain" (with Cancel) while a call has
+    /// waited for the service longer than a second, and tell the user about writes that landed
+    /// after they were told they had failed (and were taken back).
+    fn watch_keychain(&mut self, cx: &mut Context<Self>) {
+        self._tasks.push(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(250))
+                    .await;
+                let waiting = nekoterm_store::keychain::waiting_for().is_some();
+                let late = nekoterm_store::keychain::take_late_notices();
+                let alive = this.update(cx, |root, cx| {
+                    if root.keychain_waiting != waiting {
+                        root.keychain_waiting = waiting;
+                        cx.notify();
+                    }
+                    if !late.is_empty() {
+                        root.on_late_keychain(late, cx);
+                    }
+                });
+                if alive.is_err() {
+                    return;
+                }
+            }
+        }));
+    }
+
+    fn on_late_keychain(
+        &mut self,
+        late: Vec<nekoterm_store::keychain::LateNotice>,
+        cx: &mut Context<Self>,
+    ) {
+        let svc = app::services(cx);
+        app::bg(
+            cx,
+            move || {
+                late.into_iter()
+                    .map(|n| {
+                        let title = svc
+                            .as_ref()
+                            .and_then(|s| s.store().get_bookmark(&n.key.owner).ok())
+                            .map(|b| b.title)
+                            .unwrap_or_else(|| "a bookmark".into());
+                        let what = crate::secrets_ui::slot_kind(&n.key.slot);
+                        if n.unverified {
+                            format!("The system keychain answered late. The {what} for \"{title}\" could not be verified; enter it again.")
+                        } else {
+                            format!("The system keychain answered late, after the save was reported as failed. The {what} for \"{title}\" was not kept; enter it again.")
+                        }
+                    })
+                    .collect::<Vec<_>>()
+            },
+            |root: &mut Root, msgs, cx| {
+                for m in msgs {
+                    root.toast(ToastLevel::Warning, m, cx);
+                }
+            },
+        );
     }
 
     fn toast(&mut self, level: ToastLevel, text: String, cx: &mut Context<Self>) {
@@ -2482,6 +2547,46 @@ impl Render for Root {
         root = root.child(body);
         for m in &self.modals {
             root = root.child(crate::ui::modal::backdrop(m.view.clone()));
+        }
+        if self.keychain_waiting {
+            root = root.child(
+                div()
+                    .id("keychain-wait")
+                    .absolute()
+                    .top(px(TAB_BAR_HEIGHT + 8.0))
+                    .left_0()
+                    .w_full()
+                    .flex()
+                    .justify_center()
+                    .child(
+                        div()
+                            .occlude()
+                            .flex()
+                            .items_center()
+                            .gap(px(12.0))
+                            .px(px(14.0))
+                            .py(px(8.0))
+                            .rounded(px(6.0))
+                            .bg(hsla(p.panel))
+                            .border_1()
+                            .border_color(hsla(p.accent))
+                            .text_size(px(13.0))
+                            .text_color(hsla(p.text))
+                            .child("Waiting for the system keychain. If it shows an unlock dialog, unlock it there.")
+                            .child(crate::ui::widgets::button(
+                                "keychain-wait-cancel",
+                                "Cancel",
+                                crate::ui::widgets::ButtonKind::Secondary,
+                                true,
+                                &p,
+                                cx.listener(|this, _e, _w, cx| {
+                                    nekoterm_store::keychain::cancel_waiting();
+                                    this.keychain_waiting = false;
+                                    cx.notify();
+                                }),
+                            )),
+                    ),
+            );
         }
         if let Some((pv, _)) = &self.palette_view {
             root = root.child(

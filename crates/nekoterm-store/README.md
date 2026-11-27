@@ -200,17 +200,37 @@ returns the keys for a keychain). Vault row AAD is length-prefixed
 (`nekoterm-secret-v2`); this changed before any release, so there is no
 migration for the earlier NUL-joined format.
 
-**A keychain that does not answer.** The OS call underneath cannot be cancelled, and a desktop
-secret service that is running but wedged never replies. Every keychain operation (probe, get,
-set, delete) therefore runs on a helper thread and the caller stops waiting at a deadline
-(`keychain::PROBE_TIMEOUT` 3 s, `keychain::OP_TIMEOUT` 10 s), failing with
-`Error::KeychainNotAnswering` ("the system keychain did not answer"). After one timeout a
-circuit breaker (`keychain::Guard`) marks the keychain unavailable for the rest of the process:
-later calls fail at once and no further thread is spawned, and `secret_store()` refuses to hand
-out a keychain handle. The only way back is an explicit `Keychain::retry_probe()` (the app's "Try
-again" in the secrets manager). In `auto` mode with nothing resolved yet, a timeout uses the vault for now and persists that
-choice only once the vault has been created (so a keychain that recovers later cannot take new
-secrets while older ones sit in the vault); with the `keychain` choice it is an error.
+**A keychain that does not answer, and one that waits for the user.** The OS call underneath cannot
+be cancelled, and two different things make it take long: a desktop secret service that is wedged
+(never replies) and a locked keyring whose own unlock dialog is open (the call blocks until the
+user is done). A deadline on the real call cannot tell them apart, so liveness is decided by a call
+that never prompts (`keychain_live.rs`, the platform seam): on Linux `ReadAlias("default")` plus
+a read of the collection's `Locked` property on a **fresh** session bus connection, under
+`keychain::PROBE_TIMEOUT` (3 s). Only silence there is "not answering": the guard trips
+(`keychain::Guard`, a circuit breaker), later calls fail at once with
+`Error::KeychainNotAnswering`, and `secret_store()` refuses to hand out a keychain handle. (A bare
+`Peer.Ping` is not used: the bus library answers it even when the daemon's main loop is wedged.)
+When the service answers, the real operation runs on a helper thread under
+`keychain::UNLOCK_TIMEOUT` (120 s) and can be cancelled (`keychain::cancel_waiting`, the
+application's "Cancel"); while it waits longer than `WAIT_NOTICE_AFTER` (1 s) `keychain::waiting_for`
+reports it so the UI can say "Waiting for the system keychain". Cancel or expiry gives
+`Error::KeychainCancelled` and does **not** trip the breaker. A helper that returns after its
+caller gave up and succeeds closes the breaker itself. A `set` that lands after its caller was
+told it failed is taken back on the helper thread (unless a newer write of the key began) and
+reported through `keychain::take_late_notices`, so no value is left without its binding digest.
+`Keychain::retry_probe()` (the app's "Try again") closes the breaker and asks the liveness call
+again; it cannot free the `keyring` crate's process-wide lock that a still-stuck call holds, so
+while one is outstanding it stays "not answering" until that call returns (restart NekoTerm if the
+keychain was restarted). Windows and macOS have no non-prompting call in the crates in use: there
+the probe (write, read, delete) keeps its short deadline as before and operations get the long
+cancellable one. In `auto` mode with nothing resolved yet, a silent keychain uses the vault for
+now and the choice is persisted **by the vault itself** in the same transaction that creates it or
+first writes to it (`Vault::init`, `Vault::set_on`: `secrets::pin_vault_if_unresolved`), whatever
+handle does it (the application keeps its first handle for the whole process); a locked keyring
+whose unlock was cancelled or ran out decides nothing (`KeychainCancelled`, asked again next time);
+with the `keychain` choice both are errors. A failed import into an external store puts the previous
+values back from memory (zeroised on drop) and, when that fails too, returns
+`Error::ImportRestoreFailed` naming the bookmarks whose saved passwords must be entered again.
 Database locks: save, read and delete paths never hold the connection mutex or a lease while
 calling the keychain. The one exception is an import into an external store, which calls it
 inside its transaction (so it can roll back); with the breaker that costs at most one deadline,
@@ -219,7 +239,7 @@ after which the remaining calls fail at once and the import rolls back (tracked 
 
 Tests never use the real keychain unless `NEKOTERM_REAL_KEYCHAIN_TESTS=1`. `tests/keychain_hang.rs`
 reproduces a silent service on a private session bus (`dbus-daemon` plus
-`tests/support/silent_secret_service.py`; skipped where those are missing).
+`tests/support/fake_secret_service.py`), and `tests/keychain_unlock.rs` a locked keyring whose unlock takes seconds; both are skipped where the tools are missing, except when `CI` is set (then they fail; `scripts/ci/apt-deps.sh test` installs them).
 
 Caveats: the keychain probe talks to D-Bus/the OS and may show an unlock prompt,
 so call `secret_store()` from a background thread. The `String`s a

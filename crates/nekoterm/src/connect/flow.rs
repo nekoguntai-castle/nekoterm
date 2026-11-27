@@ -38,6 +38,26 @@ pub fn has_stored_secret(keys: &[nekoterm_store::SecretKey], owners: &[&str]) ->
     keys.iter().any(|k| owners.contains(&k.owner.as_str()))
 }
 
+/// Set once the session has been told that the keychain is not being used.
+static KEYCHAIN_NOTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The note for a connection whose saved passwords could not be used. A keychain that does not
+/// answer (or whose wait was cancelled) is the same story for every connection of the session, so
+/// it is told once; any other error is specific to this connection and always shown.
+fn keychain_note(what: &str, services: &Services, e: &StoreError) -> Option<String> {
+    if matches!(
+        e,
+        StoreError::KeychainNotAnswering | StoreError::KeychainCancelled
+    ) && KEYCHAIN_NOTED.swap(true, std::sync::atomic::Ordering::SeqCst)
+    {
+        return None;
+    }
+    Some(format!(
+        "{what}: {}",
+        crate::app::describe_store_error_for(services, e)
+    ))
+}
+
 /// `defaults` are read from ssh_config **once** by the caller (on this worker thread: see
 /// `PlanDefaults::from_ssh_config`). From the plan on, every destination is the one the plan
 /// resolved: saved secrets are checked against `HopRef::dest` (not a second lookup), and the
@@ -87,9 +107,10 @@ pub fn prepare(services: &Services, bookmark_id: &str, defaults: &PlanDefaults) 
     let secrets = match services.secret_store() {
         Ok(s) => s,
         Err(e) => {
-            notes.push(format!(
-                "Saved passwords are unavailable: {}",
-                crate::app::describe_store_error(&e)
+            notes.extend(keychain_note(
+                "Saved passwords are unavailable",
+                services,
+                &e,
             ));
             return Prepared::Ssh {
                 bookmark: Box::new(bookmark),
@@ -156,9 +177,10 @@ pub fn prepare(services: &Services, bookmark_id: &str, defaults: &PlanDefaults) 
             if matches!(e, StoreError::BackendChanged) {
                 services.forget_secret_store();
             }
-            notes.push(format!(
-                "Saved passwords could not be read: {}",
-                crate::app::describe_store_error(&e)
+            notes.extend(keychain_note(
+                "Saved passwords could not be read",
+                services,
+                &e,
             ));
             Prepared::Ssh {
                 bookmark: Box::new(bookmark),
@@ -238,6 +260,29 @@ mod tests {
             })
             .expect("settings");
         (Services::new(store.clone()), store)
+    }
+
+    #[test]
+    fn the_keychain_note_is_shown_once_per_session_but_other_errors_always() {
+        let (svc, _store) = services_with_vault();
+        KEYCHAIN_NOTED.store(false, std::sync::atomic::Ordering::SeqCst);
+        let first = keychain_note(
+            "Saved passwords are unavailable",
+            &svc,
+            &StoreError::KeychainNotAnswering,
+        );
+        assert!(first.is_some_and(|n| n.contains("did not answer")));
+        for _ in 0..3 {
+            assert!(
+                keychain_note("x", &svc, &StoreError::KeychainNotAnswering).is_none(),
+                "not again on every connection"
+            );
+            assert!(keychain_note("x", &svc, &StoreError::KeychainCancelled).is_none());
+        }
+        assert!(
+            keychain_note("x", &svc, &StoreError::Keychain("boom".into())).is_some(),
+            "an error specific to this connection is always shown"
+        );
     }
 
     fn weak_vault(store: &Store) -> nekoterm_store::Vault {
