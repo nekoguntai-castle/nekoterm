@@ -31,7 +31,7 @@ use std::fs::{File, TryLockError};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 #[cfg(unix)]
@@ -227,36 +227,72 @@ fn become_primary(data_dir: &Path, lock: File) -> Guard {
     }
 }
 
+/// How many connections are answered at once; more are dropped (the client retries).
+const MAX_IN_FLIGHT: usize = 8;
+
 fn serve(
     listener: backend::Listener,
     token: String,
     tx: mpsc::UnboundedSender<Request>,
     stop: Arc<AtomicBool>,
 ) {
+    let listener = Arc::new(listener);
+    let in_flight = Arc::new(AtomicUsize::new(0));
     loop {
         let accepted = listener.accept();
         if stop.load(Ordering::SeqCst) {
             return;
         }
-        let mut conn = match accepted {
+        let conn = match accepted {
             Ok(c) => c,
             Err(_) => {
                 std::thread::sleep(Duration::from_millis(100));
                 continue;
             }
         };
-        let _ = backend::set_timeouts(&conn, IO_TIMEOUT);
-        let answer = match read_line(&mut conn)
-            .and_then(|l| serde_json::from_str::<Wire>(&l).map_err(|e| e.to_string()))
-        {
-            Ok(w) if w.v == WIRE_VERSION && token_ok(&w.token, &token) => handle(w.request, &tx),
-            Ok(_) => "not accepted".to_string(),
-            Err(e) => format!("bad request: {e}"),
-        };
-        let _ = writeln!(conn, "{answer}");
+        // Each connection is answered on its own short-lived thread: a client that connects and
+        // says nothing holds only its own thread (until the timeouts), never the next launch.
+        if in_flight.fetch_add(1, Ordering::SeqCst) >= MAX_IN_FLIGHT {
+            in_flight.fetch_sub(1, Ordering::SeqCst);
+            continue;
+        }
+        let (listener, token, tx, in_flight_t) = (
+            listener.clone(),
+            token.clone(),
+            tx.clone(),
+            in_flight.clone(),
+        );
+        let spawned = std::thread::Builder::new()
+            .name("handover-conn".into())
+            .spawn(move || {
+                answer(&listener, conn, &token, &tx);
+                in_flight_t.fetch_sub(1, Ordering::SeqCst);
+            });
+        if spawned.is_err() {
+            in_flight.fetch_sub(1, Ordering::SeqCst);
+        }
     }
 }
 
+fn answer(
+    listener: &backend::Listener,
+    conn: backend::Conn,
+    token: &str,
+    tx: &mpsc::UnboundedSender<Request>,
+) {
+    let Ok(mut conn) = listener.greet(conn) else {
+        return;
+    };
+    let _ = backend::set_timeouts(&conn, IO_TIMEOUT);
+    let answer = match read_line(&mut conn)
+        .and_then(|l| serde_json::from_str::<Wire>(&l).map_err(|e| e.to_string()))
+    {
+        Ok(w) if w.v == WIRE_VERSION && token_ok(&w.token, token) => handle(w.request, tx),
+        Ok(_) => "not accepted".to_string(),
+        Err(e) => format!("bad request: {e}"),
+    };
+    let _ = writeln!(conn, "{answer}");
+}
 /// Pass a request on, within the cap. The answer starts with `ok` when it was taken (with a note
 /// when part of it was refused).
 fn handle(mut request: Request, tx: &mpsc::UnboundedSender<Request>) -> String {
@@ -393,6 +429,31 @@ mod tests {
         ));
     }
 
+    /// A client that connects and never speaks must not delay a real hand-over (the listener
+    /// answers each connection on its own thread).
+    #[test]
+    fn a_silent_connection_does_not_delay_a_real_hand_over() {
+        let dir = tempfile::tempdir().expect("dir");
+        let Outcome::Primary(mut first) = acquire(dir.path(), &Request::default()) else {
+            panic!("the first launch is the instance")
+        };
+        let silent: Vec<_> = (0..3)
+            .map(|_| backend::silent(dir.path()).expect("silent connection"))
+            .collect();
+        let started = Instant::now();
+        assert!(matches!(
+            acquire(dir.path(), &Request::default()),
+            Outcome::HandedOver(None)
+        ));
+        assert!(
+            started.elapsed() < Duration::from_millis(1500),
+            "took {:?}",
+            started.elapsed()
+        );
+        let got = futures::executor::block_on(first.requests.as_mut().expect("listening").next());
+        assert!(got.is_some());
+        drop(silent);
+    }
     /// Acquire as a launch would, retrying for up to 2 s while the lock is held. A forked child of a
     /// parallel test (a pty spawn) holds a duplicate of the flock descriptor from `fork` until it
     /// execs (close-on-exec only acts then), and the lock lives as long as any duplicate does.
