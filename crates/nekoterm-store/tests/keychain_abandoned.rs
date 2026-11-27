@@ -1,6 +1,6 @@
 //! After a Cancel the keyring's unlock dialog is still open and the abandoned call still holds the
 //! keyring crate's call lock. Nothing else may queue behind it: every new call returns
-//! `KeychainCancelled` at once (no thread, no wait shown), "Try again" says the keychain is still
+//! `KeychainStillWaiting` at once (no thread, no wait shown), "Try again" says the keychain is still
 //! waiting and trips nothing, and when the dialog finishes calls work again. Uses the fake
 //! service in `unlock-delay` mode on a private bus.
 
@@ -52,12 +52,12 @@ fn after_a_cancel_nothing_queues_behind_the_open_dialog_and_try_again_trips_noth
     // Every later call, whatever it is, returns at once with no thread and no bar.
     for _ in 0..3 {
         let t = Instant::now();
-        assert!(matches!(kc.get(&key), Err(Error::KeychainCancelled)));
+        assert!(matches!(kc.get(&key), Err(Error::KeychainStillWaiting)));
         assert!(matches!(
             kc.set(&key, &"x".into()),
-            Err(Error::KeychainCancelled)
+            Err(Error::KeychainStillWaiting)
         ));
-        assert!(matches!(kc.delete(&key), Err(Error::KeychainCancelled)));
+        assert!(matches!(kc.delete(&key), Err(Error::KeychainStillWaiting)));
         assert!(
             t.elapsed() < Duration::from_millis(500),
             "{:?}",

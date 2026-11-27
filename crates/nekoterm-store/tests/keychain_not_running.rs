@@ -63,4 +63,15 @@ fn no_owner_on_the_bus_is_an_instant_not_running_that_starts_nothing_and_decides
         "nothing installed to start: {r:?}"
     );
     assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
+
+    // Nothing was started by any of the above: no owner of the name, nothing activatable.
+    assert_eq!(
+        fake.name_has_owner("org.freedesktop.secrets"),
+        Some(false),
+        "no keyring was started"
+    );
+    assert!(fake
+        .activatable_names()
+        .iter()
+        .all(|n| !n.contains("secrets")));
 }

@@ -58,7 +58,7 @@ fn unavailable(why: &str) -> Option<Fake> {
             "{why}; this test must not be skipped in CI (install dbus, python3-dbus, python3-gi)"
         );
     }
-    eprintln!("SKIPPED: {why}");
+    eprintln!("SKIPPED: {why} (this test did not run; with CI set it would fail instead)");
     None
 }
 
@@ -262,6 +262,26 @@ impl Fake {
             .list_activatable_names()
             .map(|v| v.into_iter().map(|n| n.to_string()).collect())
             .unwrap_or_default()
+    }
+
+    /// Does anything own `name` on this bus right now? (`None` when the bus cannot be asked.)
+    pub fn name_has_owner(&self, name: &str) -> Option<bool> {
+        let addr = self.address.parse::<zbus::Address>().ok()?;
+        let conn = zbus::blocking::connection::Builder::address(addr)
+            .and_then(|b| b.build())
+            .ok()?;
+        let proxy = zbus::blocking::fdo::DBusProxy::new(&conn).ok()?;
+        let name = zbus::names::BusName::try_from(name).ok()?;
+        proxy.name_has_owner(name).ok()
+    }
+
+    /// Ask the fake service to unlock its collection without a prompt (SIGUSR2).
+    pub fn unlock_now(&self) {
+        if let Some(s) = &self.svc {
+            let _ = Command::new("kill")
+                .args(["-USR2", &s.id().to_string()])
+                .status();
+        }
     }
 
     /// Ask the fake service to lock its collection again (SIGUSR1).

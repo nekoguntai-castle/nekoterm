@@ -822,7 +822,12 @@ fn restore_external_secrets(
                 None => store.delete(&k).map(|_| ()),
             };
             if let Err(e) = r {
-                gave_up = matches!(e, Error::KeychainNotAnswering | Error::KeychainCancelled);
+                gave_up = matches!(
+                    e,
+                    Error::KeychainNotAnswering
+                        | Error::KeychainCancelled
+                        | Error::KeychainStillWaiting
+                );
                 again.push((k, prev));
             }
         }
