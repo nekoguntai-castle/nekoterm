@@ -20,6 +20,7 @@ use crate::connect::SavedSecrets;
 use crate::connect::flow::{self, Prepared};
 use crate::palette_view::CommandPalette;
 use crate::quick_connect::{QuickConnect, QuickEvent};
+use crate::session::Connected;
 use crate::sidebar::Sidebar;
 use crate::ssh_view::{OfferResult, SshArgs, SshEvent, SshStart, SshView};
 use crate::theme::Theme;
@@ -343,6 +344,61 @@ fn take_prefetched_store() -> Option<StoreRx> {
     PREFETCHED_STORE.lock().ok().and_then(|mut g| g.take())
 }
 
+/// Size the prefetched shell starts at; the tab resizes it once the real grid is known.
+const PREFETCH_GRID: (u16, u16) = (80, 24);
+
+type ShellRx = std::sync::mpsc::Receiver<Result<Connected, String>>;
+
+static PREFETCHED_SHELL: std::sync::Mutex<Option<ShellRx>> = std::sync::Mutex::new(None);
+
+/// Start the default shell now, on its own thread (shell discovery and the PTY spawn take about
+/// 80 ms on Windows), while gpui starts. The first tab takes it if the loaded settings still ask
+/// for the default shell (`prefetch_usable`); otherwise it is dropped, which kills it. Call once,
+/// early in `main`, and only when no command-line request opens the first tab.
+pub fn prefetch_shell() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let started = std::thread::Builder::new()
+        .name("shell-prefetch".into())
+        .spawn(move || {
+            let r = crate::session::LocalSession::spawn(PREFETCH_GRID.0, PREFETCH_GRID.1);
+            crate::stats::trace("shell-prefetched");
+            // If nobody wants the result any more the send fails and dropping it kills the shell.
+            let _ = tx.send(r);
+        });
+    if started.is_ok()
+        && let Ok(mut g) = PREFETCHED_SHELL.lock()
+    {
+        *g = Some(rx);
+    }
+}
+
+/// Take the prefetched shell, waiting for it if it is still starting (a fresh spawn would take
+/// as long). `None` when there is none or it failed: the caller then spawns normally.
+fn take_prefetched_shell() -> Option<Connected> {
+    let rx = PREFETCHED_SHELL.lock().ok().and_then(|mut g| g.take())?;
+    rx.recv_timeout(Duration::from_secs(2)).ok()?.ok()
+}
+
+/// Drop an unused prefetched shell (kills it); for the end of the app.
+pub fn discard_prefetched_shell() {
+    if let Some(rx) = PREFETCHED_SHELL.lock().ok().and_then(|mut g| g.take()) {
+        drop(rx.try_recv());
+    }
+}
+
+/// Can a shell started with the default profile serve a tab under these settings?
+fn prefetch_usable(s: &AppSettings) -> bool {
+    s.default_shell
+        .as_deref()
+        .is_none_or(|x| x.trim().is_empty())
+        && s.default_shell_args.is_empty()
+}
+
+/// The prefetched value if it is usable; otherwise it is dropped here and there is none.
+fn hand_over<T>(prefetched: Option<T>, usable: bool) -> Option<T> {
+    prefetched.filter(|_| usable)
+}
+
 fn load_opened(store: Store, path: &std::path::Path) -> Result<Opened, OpenFailure> {
     let fail = |e: nekoterm_store::Error| OpenFailure {
         path: path.to_path_buf(),
@@ -622,8 +678,18 @@ impl Root {
             return;
         };
         self.open_requests(initial, window, cx);
+        // Always taken, so a prefetched shell the settings do not allow is killed right away.
+        let prefetched = take_prefetched_shell();
         if self.tabs.is_empty() {
-            self.new_local_tab(window, cx);
+            let usable = prefetch_usable(&self.settings);
+            self.new_local_with(
+                None,
+                None,
+                TerminalOverrides::default(),
+                hand_over(prefetched, usable),
+                window,
+                cx,
+            );
         }
     }
 
@@ -781,7 +847,7 @@ impl Root {
     }
 
     fn new_local_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.new_local_with(None, None, TerminalOverrides::default(), window, cx);
+        self.new_local_with(None, None, TerminalOverrides::default(), None, window, cx);
     }
 
     fn new_local_with(
@@ -789,6 +855,7 @@ impl Root {
         local: Option<(nekoterm_store::model::LocalSession, String)>,
         bookmark_id: Option<String>,
         ov: TerminalOverrides,
+        prefetched: Option<Connected>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -816,8 +883,9 @@ impl Root {
             post_input: post,
         };
         let t = title.clone();
-        let view =
-            cx.new(|cx| TerminalView::new_launch(settings, theme, t, launch, cols, rows, cx));
+        let view = cx.new(|cx| {
+            TerminalView::new_launch(settings, theme, t, launch, prefetched, cols, rows, cx)
+        });
         let sub = cx.subscribe_in(&view, window, move |this, _v, ev, window, cx| match ev {
             ViewEvent::TitleChanged => this.refresh_titles(window, cx),
             // A clean exit (status 0) or a close we asked for closes the tab; anything else
@@ -2137,6 +2205,7 @@ impl Root {
                         Some((l.clone(), bookmark.title.clone())),
                         Some(bookmark.id.clone()),
                         bookmark.terminal.clone(),
+                        None,
                         window,
                         cx,
                     );
@@ -2507,6 +2576,44 @@ impl Render for Root {
 #[cfg(test)]
 mod tests {
     use super::*;
+    struct Flag(std::sync::Arc<std::sync::atomic::AtomicBool>);
+    impl Drop for Flag {
+        fn drop(&mut self) {
+            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn prefetched_shell_is_used_only_for_the_default_shell() {
+        let mut s = AppSettings::default();
+        assert!(prefetch_usable(&s));
+        s.default_shell = Some("  ".into());
+        assert!(prefetch_usable(&s), "a blank shell means the default");
+        s.default_shell = Some("cmd.exe".into());
+        assert!(!prefetch_usable(&s));
+        s.default_shell = None;
+        s.default_shell_args = vec!["-l".into()];
+        assert!(!prefetch_usable(&s));
+    }
+
+    #[test]
+    fn hand_over_keeps_a_match_and_drops_a_mismatch() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let dropped = std::sync::Arc::new(AtomicBool::new(false));
+        let kept = hand_over(Some(Flag(dropped.clone())), true);
+        assert!(kept.is_some());
+        assert!(!dropped.load(Ordering::SeqCst), "a match is not killed");
+        drop(kept);
+        assert!(dropped.load(Ordering::SeqCst));
+
+        let dropped = std::sync::Arc::new(AtomicBool::new(false));
+        assert!(hand_over(Some(Flag(dropped.clone())), false).is_none());
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "a mismatch is dropped at once"
+        );
+        assert!(hand_over::<Flag>(None, true).is_none());
+    }
 
     fn pend(b: &str, d: Dest) -> PendingConnect {
         PendingConnect {
