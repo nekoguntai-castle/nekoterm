@@ -1,0 +1,505 @@
+//! Win32 calls the installer needs: dialogs, registry, shortcuts (IShellLinkW by hand: windows-sys has no
+//! COM interfaces), known folders, process check, native CPU. Everything per user; nothing needs admin.
+
+use std::ffi::{c_void, OsString};
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::path::{Path, PathBuf};
+use std::ptr::{null, null_mut};
+
+use windows_sys::core::GUID;
+use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
+};
+use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+};
+use windows_sys::Win32::System::LibraryLoader::SetDefaultDllDirectories;
+use windows_sys::Win32::System::Registry::{
+    RegCloseKey, RegCreateKeyExW, RegDeleteKeyW, RegGetValueW, RegSetValueExW, HKEY,
+    HKEY_CURRENT_USER, KEY_WRITE, REG_DWORD, REG_OPTION_NON_VOLATILE, REG_SZ, RRF_RT_REG_SZ,
+};
+use windows_sys::Win32::System::Threading::{
+    GetCurrentProcess, GetExitCodeProcess, IsWow64Process2, OpenProcess,
+    QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
+};
+use windows_sys::Win32::UI::Shell::{FOLDERID_Desktop, FOLDERID_Programs, SHGetKnownFolderPath};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    MessageBoxW, IDYES, MB_DEFBUTTON2, MB_ICONERROR, MB_ICONINFORMATION, MB_ICONQUESTION, MB_OK,
+    MB_SETFOREGROUND, MB_YESNO,
+};
+
+pub fn wide(s: &std::ffi::OsStr) -> Vec<u16> {
+    s.encode_wide().chain(std::iter::once(0)).collect()
+}
+fn w(s: &str) -> Vec<u16> {
+    wide(std::ffi::OsStr::new(s))
+}
+
+const TITLE: &str = "NekoTerm Setup";
+
+/// Load DLLs only from System32 from now on, so a DLL planted next to this exe (Downloads, TEMP) is never loaded.
+pub fn harden_dll_search() {
+    // SAFETY: LOAD_LIBRARY_SEARCH_SYSTEM32 = 0x800; failure (very old Windows) is not fatal.
+    unsafe {
+        SetDefaultDllDirectories(0x0000_0800);
+    }
+}
+
+/// Test hook (`/uitest=<ms>`): dialogs are replaced by a pause and a fixed answer, so the interactive code
+/// paths can run unattended. 0 = off. Questions about installing or uninstalling are answered Yes, the rest No.
+static UI_TEST_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub fn set_ui_test(ms: Option<u64>) {
+    UI_TEST_MS.store(
+        ms.map(|m| m.max(1)).unwrap_or(0),
+        std::sync::atomic::Ordering::SeqCst,
+    );
+}
+fn ui_test(text: &str) -> Option<bool> {
+    let ms = UI_TEST_MS.load(std::sync::atomic::Ordering::SeqCst);
+    if ms == 0 {
+        return None;
+    }
+    let first = text.lines().next().unwrap_or("");
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(std::env::temp_dir().join("NekoTerm-Setup.log"))
+        .and_then(|mut f| {
+            use std::io::Write;
+            writeln!(f, "[ui] {first}")
+        })
+        .ok();
+    std::thread::sleep(std::time::Duration::from_millis(ms));
+    Some(
+        ["Install ", "Upgrade ", "Reinstall ", "Uninstall "]
+            .iter()
+            .any(|p| first.starts_with(p)),
+    )
+}
+
+#[derive(Clone, Copy)]
+pub enum Icon {
+    Info,
+    Error,
+    Question,
+}
+
+fn msgbox(text: &str, icon: Icon, buttons: u32) -> i32 {
+    let ic = match icon {
+        Icon::Info => MB_ICONINFORMATION,
+        Icon::Error => MB_ICONERROR,
+        Icon::Question => MB_ICONQUESTION,
+    };
+    // SAFETY: both strings are NUL-terminated and outlive the call.
+    unsafe {
+        MessageBoxW(
+            null_mut(),
+            w(text).as_ptr(),
+            w(TITLE).as_ptr(),
+            ic | buttons | MB_SETFOREGROUND,
+        )
+    }
+}
+pub fn message(text: &str, icon: Icon) {
+    if ui_test(text).is_some() {
+        return;
+    }
+    msgbox(text, icon, MB_OK);
+}
+/// Yes/No; `default_no` makes No the default button.
+pub fn ask(text: &str, default_no: bool) -> bool {
+    if let Some(a) = ui_test(text) {
+        return a;
+    }
+    msgbox(
+        text,
+        Icon::Question,
+        MB_YESNO | if default_no { MB_DEFBUTTON2 } else { 0 },
+    ) == IDYES
+}
+
+/// The machine's CPU, not this process's: "arm64" or "x64" (an x64 setup under emulation sees arm64).
+pub fn native_arch() -> &'static str {
+    let (mut proc_m, mut native_m) = (0u16, 0u16);
+    // SAFETY: both out pointers are valid.
+    let ok = unsafe { IsWow64Process2(GetCurrentProcess(), &mut proc_m, &mut native_m) };
+    if ok == 0 {
+        return if cfg!(target_arch = "aarch64") {
+            "arm64"
+        } else {
+            "x64"
+        };
+    }
+    match native_m {
+        0xAA64 => "arm64",
+        0x8664 => "x64",
+        0 => {
+            if cfg!(target_arch = "aarch64") {
+                "arm64"
+            } else {
+                "x64"
+            }
+        }
+        _ => "other",
+    }
+}
+
+fn known_folder(id: &GUID) -> Option<PathBuf> {
+    let mut p: *mut u16 = null_mut();
+    // SAFETY: on success `p` is a CoTaskMem string that is freed below.
+    unsafe {
+        if SHGetKnownFolderPath(id, 0, null_mut(), &mut p) < 0 || p.is_null() {
+            return None;
+        }
+        let mut n = 0;
+        while *p.add(n) != 0 {
+            n += 1;
+        }
+        let s = OsString::from_wide(std::slice::from_raw_parts(p, n));
+        CoTaskMemFree(p as *const c_void);
+        Some(PathBuf::from(s))
+    }
+}
+pub fn start_menu_programs() -> Option<PathBuf> {
+    known_folder(&FOLDERID_Programs)
+}
+pub fn desktop_dir() -> Option<PathBuf> {
+    known_folder(&FOLDERID_Desktop)
+}
+
+// ---- processes ----
+
+/// Lower-case, `\?\`-free, long-name form of a path (falls back to the text given when it cannot be resolved).
+pub fn canon(p: &Path) -> String {
+    let c = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let s = c.to_string_lossy().replace('/', "\\");
+    let s = s.strip_prefix("\\\\?\\").unwrap_or(&s);
+    s.trim_end_matches('\\').to_lowercase()
+}
+
+/// Processes named nekoterm.exe or OpenConsole.exe whose image lies inside `dir` (compared after resolving
+/// both paths to their long form). A nekoterm.exe whose path cannot be read (access denied, as for another
+/// user's process) counts as possibly running, like install.ps1 does; one that has already exited does not.
+pub fn processes_running_from(dir: &Path) -> Vec<u32> {
+    let prefix = format!("{}\\", canon(dir));
+    let mut hits = Vec::new();
+    // SAFETY: plain ToolHelp enumeration; every handle opened here is closed.
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snap == INVALID_HANDLE_VALUE {
+            return hits;
+        }
+        let mut e: PROCESSENTRY32W = std::mem::zeroed();
+        e.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        let mut more = Process32FirstW(snap, &mut e) != 0;
+        while more {
+            let n = e
+                .szExeFile
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(e.szExeFile.len());
+            let name = String::from_utf16_lossy(&e.szExeFile[..n]).to_lowercase();
+            let is_neko = name == "nekoterm.exe";
+            if is_neko || name == "openconsole.exe" {
+                let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, e.th32ProcessID);
+                if h.is_null() {
+                    // 5 = access denied: the process exists but is not ours to inspect.
+                    if is_neko && GetLastError() == 5 {
+                        hits.push(e.th32ProcessID);
+                    }
+                } else {
+                    let mut buf = [0u16; 1024];
+                    let mut len = buf.len() as u32;
+                    if QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut len) != 0 {
+                        let path = String::from_utf16_lossy(&buf[..len as usize]);
+                        if canon(Path::new(&path)).starts_with(&prefix) {
+                            hits.push(e.th32ProcessID);
+                        }
+                    } else if is_neko {
+                        let mut code = 0u32;
+                        if GetExitCodeProcess(h, &mut code) != 0 && code == 259 {
+                            hits.push(e.th32ProcessID);
+                        }
+                    }
+                    CloseHandle(h);
+                }
+            }
+            more = Process32NextW(snap, &mut e) != 0;
+        }
+        CloseHandle(snap);
+    }
+    hits
+}
+// ---- registry (HKCU only) ----
+
+fn uninstall_subkey(name: &str) -> Vec<u16> {
+    w(&format!(
+        "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{name}"
+    ))
+}
+
+pub fn write_uninstall_entry(
+    name: &str,
+    strings: &[(&str, String)],
+    dwords: &[(&str, u32)],
+) -> Result<(), String> {
+    let mut key: HKEY = null_mut();
+    // SAFETY: valid NUL-terminated names, out pointer, and sizes in bytes; the key is closed.
+    unsafe {
+        let r = RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            uninstall_subkey(name).as_ptr(),
+            0,
+            null(),
+            REG_OPTION_NON_VOLATILE,
+            KEY_WRITE,
+            null(),
+            &mut key,
+            null_mut(),
+        );
+        if r != 0 {
+            return Err(format!(
+                "cannot create the uninstall registry key (error {r})"
+            ));
+        }
+        let mut res = Ok(());
+        for (n, v) in strings {
+            let d = w(v);
+            let r = RegSetValueExW(
+                key,
+                w(n).as_ptr(),
+                0,
+                REG_SZ,
+                d.as_ptr() as *const u8,
+                (d.len() * 2) as u32,
+            );
+            if r != 0 {
+                res = Err(format!("cannot write registry value {n} (error {r})"));
+            }
+        }
+        for (n, v) in dwords {
+            let r = RegSetValueExW(
+                key,
+                w(n).as_ptr(),
+                0,
+                REG_DWORD,
+                v as *const u32 as *const u8,
+                4,
+            );
+            if r != 0 {
+                res = Err(format!("cannot write registry value {n} (error {r})"));
+            }
+        }
+        RegCloseKey(key);
+        res
+    }
+}
+
+pub fn read_uninstall_string(name: &str, value: &str) -> Option<String> {
+    let mut buf = [0u16; 1024];
+    let mut size = (buf.len() * 2) as u32;
+    // SAFETY: buffer and size agree.
+    let r = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            uninstall_subkey(name).as_ptr(),
+            w(value).as_ptr(),
+            RRF_RT_REG_SZ,
+            null_mut(),
+            buf.as_mut_ptr() as *mut c_void,
+            &mut size,
+        )
+    };
+    if r != 0 {
+        return None;
+    }
+    let n = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    Some(String::from_utf16_lossy(&buf[..n]))
+}
+
+pub fn delete_uninstall_entry(name: &str) -> bool {
+    // SAFETY: valid NUL-terminated name. 2 = not found, which counts as gone.
+    let r = unsafe { RegDeleteKeyW(HKEY_CURRENT_USER, uninstall_subkey(name).as_ptr()) };
+    r == 0 || r == 2
+}
+
+// ---- shortcuts ----
+
+type Hr = i32;
+type Fp = *const c_void;
+
+#[repr(C)]
+#[allow(dead_code)] // COM vtables list every slot so the offsets are right, used or not
+struct ShellLinkVtbl {
+    query_interface: unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> Hr,
+    add_ref: Fp,
+    release: unsafe extern "system" fn(*mut c_void) -> u32,
+    get_path: unsafe extern "system" fn(*mut c_void, *mut u16, i32, *mut c_void, u32) -> Hr,
+    get_id_list: Fp,
+    set_id_list: Fp,
+    get_description: Fp,
+    set_description: unsafe extern "system" fn(*mut c_void, *const u16) -> Hr,
+    get_working_directory: Fp,
+    set_working_directory: unsafe extern "system" fn(*mut c_void, *const u16) -> Hr,
+    get_arguments: Fp,
+    set_arguments: Fp,
+    get_hotkey: Fp,
+    set_hotkey: Fp,
+    get_show_cmd: Fp,
+    set_show_cmd: Fp,
+    get_icon_location: Fp,
+    set_icon_location: unsafe extern "system" fn(*mut c_void, *const u16, i32) -> Hr,
+    set_relative_path: Fp,
+    resolve: Fp,
+    set_path: unsafe extern "system" fn(*mut c_void, *const u16) -> Hr,
+}
+
+#[repr(C)]
+#[allow(dead_code)]
+struct PersistFileVtbl {
+    query_interface: Fp,
+    add_ref: Fp,
+    release: Fp,
+    get_class_id: Fp,
+    is_dirty: Fp,
+    load: unsafe extern "system" fn(*mut c_void, *const u16, u32) -> Hr,
+    save: unsafe extern "system" fn(*mut c_void, *const u16, i32) -> Hr,
+    save_completed: Fp,
+    get_cur_file: Fp,
+}
+
+#[repr(C)]
+struct Obj<T> {
+    vtbl: *const T,
+}
+
+const CLSID_SHELL_LINK: GUID = GUID::from_u128(0x00021401_0000_0000_c000_000000000046);
+const IID_ISHELL_LINK_W: GUID = GUID::from_u128(0x000214f9_0000_0000_c000_000000000046);
+const IID_IPERSIST_FILE: GUID = GUID::from_u128(0x0000010b_0000_0000_c000_000000000046);
+
+struct Link(*mut c_void);
+impl Link {
+    fn new() -> Result<Link, String> {
+        let mut p: *mut c_void = null_mut();
+        // COM is initialised once per process (this single thread); the process exit ends it.
+        static COM: std::sync::Once = std::sync::Once::new();
+        // SAFETY: plain initialisation of the calling thread.
+        COM.call_once(|| unsafe {
+            CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32);
+        });
+        // SAFETY: valid GUIDs and out pointer; the object is released in Drop.
+        unsafe {
+            let hr = CoCreateInstance(
+                &CLSID_SHELL_LINK,
+                null_mut(),
+                CLSCTX_INPROC_SERVER,
+                &IID_ISHELL_LINK_W,
+                &mut p,
+            );
+            if hr < 0 || p.is_null() {
+                return Err(format!(
+                    "cannot create a shell link object (HRESULT 0x{:08X})",
+                    hr as u32
+                ));
+            }
+        }
+        Ok(Link(p))
+    }
+    fn vt(&self) -> &ShellLinkVtbl {
+        // SAFETY: self.0 is a live IShellLinkW, whose first field is its vtable pointer.
+        unsafe { &*(*(self.0 as *const Obj<ShellLinkVtbl>)).vtbl }
+    }
+    /// Asks for IPersistFile and runs `f` on it.
+    fn persist<R>(&self, f: impl FnOnce(*mut c_void, &PersistFileVtbl) -> R) -> Result<R, String> {
+        let mut pf: *mut c_void = null_mut();
+        // SAFETY: standard QueryInterface; the interface is released after use.
+        unsafe {
+            let hr = (self.vt().query_interface)(self.0, &IID_IPERSIST_FILE, &mut pf);
+            if hr < 0 || pf.is_null() {
+                return Err("shell link has no IPersistFile".into());
+            }
+            let vt = &*(*(pf as *const Obj<PersistFileVtbl>)).vtbl;
+            let r = f(pf, vt);
+            let rel: unsafe extern "system" fn(*mut c_void) -> u32 =
+                std::mem::transmute(vt.release);
+            rel(pf);
+            Ok(r)
+        }
+    }
+}
+impl Drop for Link {
+    fn drop(&mut self) {
+        // SAFETY: releases the one reference taken in `new`.
+        unsafe {
+            (self.vt().release)(self.0);
+        }
+    }
+}
+
+pub fn create_shortcut(
+    lnk: &Path,
+    target: &Path,
+    workdir: &Path,
+    description: &str,
+) -> Result<(), String> {
+    let l = Link::new()?;
+    let (t, wd, d, ic) = (
+        wide(target.as_os_str()),
+        wide(workdir.as_os_str()),
+        w(description),
+        wide(target.as_os_str()),
+    );
+    let lnk_w = wide(lnk.as_os_str());
+    // SAFETY: valid NUL-terminated strings for each call.
+    unsafe {
+        let v = l.vt();
+        let mut hr = (v.set_path)(l.0, t.as_ptr());
+        if hr >= 0 {
+            hr = (v.set_working_directory)(l.0, wd.as_ptr());
+        }
+        if hr >= 0 {
+            hr = (v.set_description)(l.0, d.as_ptr());
+        }
+        if hr >= 0 {
+            hr = (v.set_icon_location)(l.0, ic.as_ptr(), 0);
+        }
+        if hr < 0 {
+            return Err(format!(
+                "cannot set up the shortcut (HRESULT 0x{:08X})",
+                hr as u32
+            ));
+        }
+    }
+    if let Some(p) = lnk.parent() {
+        std::fs::create_dir_all(p).map_err(|e| format!("cannot create {}: {e}", p.display()))?;
+    }
+    let hr = l.persist(|pf, vt| unsafe { (vt.save)(pf, lnk_w.as_ptr(), 1) })?;
+    if hr < 0 {
+        return Err(format!(
+            "cannot save {} (HRESULT 0x{:08X})",
+            lnk.display(),
+            hr as u32
+        ));
+    }
+    Ok(())
+}
+
+pub fn shortcut_target(lnk: &Path) -> Option<PathBuf> {
+    let l = Link::new().ok()?;
+    let lnk_w = wide(lnk.as_os_str());
+    let hr = l
+        .persist(|pf, vt| unsafe { (vt.load)(pf, lnk_w.as_ptr(), 0) })
+        .ok()?;
+    if hr < 0 {
+        return None;
+    }
+    let mut buf = [0u16; 1024];
+    // SAFETY: buffer length matches; no find-data requested.
+    let hr = unsafe { (l.vt().get_path)(l.0, buf.as_mut_ptr(), buf.len() as i32, null_mut(), 4) };
+    if hr < 0 {
+        return None;
+    }
+    let n = buf.iter().position(|&c| c == 0)?;
+    Some(PathBuf::from(OsString::from_wide(&buf[..n])))
+}

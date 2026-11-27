@@ -1,0 +1,18 @@
+# nekoterm-setup
+
+The per-user Windows installer and uninstaller, one small exe. Windows only: on other systems `main` prints
+"Windows only" and exits 1 (so the workspace still builds, lints and tests on Linux).
+
+The payload is not compiled in. `scripts/windows/build-setup.ps1` builds this crate (static CRT, so no VC
+redistributable is needed), then appends the package zip from `scripts/windows/package.ps1` and a 56-byte
+trailer (`payload.rs`) to a copy of the exe: `[stub][zip][magic 16][zip length u64 LE][SHA-256 of the zip 32]`.
+At run time the exe reads its own file, checks the SHA-256 and unzips from memory; nothing is written before
+that check passes. The installed `uninstall.exe` is the stub alone (no payload).
+
+- `payload.rs`: trailer, SHA-256, zip reader, safe names (portable; unit-tested on Linux).
+- `cli.rs`: command line (portable; unit-tested).
+- `install.rs`, `sys.rs`: install, upgrade, uninstall; registry, shortcuts, process check, dialogs (`cfg(windows)`).
+
+Flags: `/S` silent, `/uninstall`, `/dir=<path>`, `/desktop` (desktop shortcut, off by default), `/purge`
+(uninstall only: also delete the NekoTerm database and exports). Exit codes: 0 ok, 1 failed, 2 bad
+command line, 3 NekoTerm is running from the install folder. Errors go to `%TEMP%\NekoTerm-Setup.log`.
