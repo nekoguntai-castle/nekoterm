@@ -2042,6 +2042,14 @@ type StageHook = std::sync::Arc<dyn Fn(&std::ffi::OsStr, &str) + Send + Sync>;
 #[cfg(test)]
 static LOCAL_PUBLISH_STAGE: std::sync::Mutex<Option<StageHook>> = std::sync::Mutex::new(None);
 
+/// Test hook: for a final name, what a publish does just before its exchange (see
+/// `localfs::arm_failed_give_back`); one entry per test, keyed by name.
+#[cfg(test)]
+type SwapHook = std::sync::Arc<dyn Fn() + Send + Sync>;
+#[cfg(test)]
+static FAIL_GIVE_BACK_FOR: std::sync::Mutex<Vec<(String, SwapHook)>> =
+    std::sync::Mutex::new(Vec::new());
+
 /// Test hook: runs between the look at a new local temporary name and the exclusive create of it.
 #[cfg(test)]
 static OPEN_TEMP: std::sync::Mutex<Option<StageHook>> = std::sync::Mutex::new(None);
@@ -2144,7 +2152,21 @@ async fn finish(
                 }
                 #[cfg(test)]
                 stage_hook(&fname, "after_check");
+                #[cfg(test)]
+                {
+                    let armed = FAIL_GIVE_BACK_FOR
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .find(|(n, _)| fname == n.as_str())
+                        .map(|(_, h)| h.clone());
+                    if let Some(h) = armed {
+                        localfs::arm_failed_give_back(Box::new(move || h()));
+                    }
+                }
                 let published = d.publish(&tname, &fname, replace.as_ref())?;
+                #[cfg(test)]
+                localfs::disarm_failed_give_back();
                 // What is at the final name must be the file we wrote. A link swapped in at the temporary
                 // name after the look above was published by the rename; the link (never what it points
                 // at) is taken away again and the file is started again. (Only a link: anything else at the
@@ -2730,6 +2752,72 @@ mod tests {
         assert!(matches!(r, FileOutcome::Completed { .. }), "{r:?}");
         assert_eq!(std::fs::read(&out).unwrap(), vec![7u8; 5000]);
         assert_eq!(std::fs::read(&tpath).unwrap(), b"THE USER'S FILE");
+    }
+
+    /// Review 6: the exchange of a decided replace displaced a file of the user's that is not the one the answer was
+    /// about, and giving it back failed. It is kept under `<final>.displaced-<hex>` (a name no start of ours deletes
+    /// and `find_orphans` does not list), our file is at the final name, and the ledger says where the user's file is.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_user_file_that_a_failed_give_back_displaced_is_kept_and_reported() {
+        use super::super::engine::{TransferHooks, TransferResult, run_transfer_with};
+        let d = tempfile::tempdir().unwrap();
+        let name = "hookdisplaced".to_string();
+        let (src, dst) = (d.path().join("src"), d.path().join(&name));
+        std::fs::write(&src, vec![9u8; 20_000]).unwrap();
+        std::fs::write(&dst, b"THE USER'S FIRST FILE").unwrap();
+        let dst2 = dst.clone();
+        FAIL_GIVE_BACK_FOR.lock().unwrap().push((
+            name.clone(),
+            Arc::new(move || {
+                std::fs::remove_file(&dst2).unwrap();
+                std::fs::write(&dst2, b"THE USER'S NEWER FILE, LONGER").unwrap();
+            }),
+        ));
+        let temps = TempFiles::new();
+        let r = run_transfer_with(
+            &Place::Local(src),
+            &Place::Local(dst.clone()),
+            TransferOptions {
+                conflict: ConflictPolicy::Overwrite,
+                name_rules: LocalNameRules::UNIX,
+                ..TransferOptions::default()
+            },
+            ControlToken::new(),
+            TransferHooks {
+                temps: temps.clone(),
+                ..TransferHooks::default()
+            },
+        )
+        .await;
+        FAIL_GIVE_BACK_FOR
+            .lock()
+            .unwrap()
+            .retain(|(n, _)| *n != name);
+        assert!(
+            matches!(r, Ok(TransferResult::File(FileOutcome::Completed { .. }))),
+            "{r:?}"
+        );
+        assert_eq!(std::fs::read(&dst).unwrap(), vec![9u8; 20_000]);
+        let kept: Vec<String> = std::fs::read_dir(d.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with("hookdisplaced.displaced-"))
+            .collect();
+        assert_eq!(kept.len(), 1, "{kept:?}");
+        assert_eq!(
+            std::fs::read(d.path().join(&kept[0])).unwrap(),
+            b"THE USER'S NEWER FILE, LONGER"
+        );
+        assert!(!is_partial_name(kept[0].as_bytes()));
+        let shown = temps.displaced_files();
+        assert_eq!(shown.len(), 1, "the user was not told");
+        assert!(shown[0].1.as_str().ends_with(kept[0].as_str()), "{shown:?}");
+        let leftovers = std::fs::read_dir(d.path())
+            .unwrap()
+            .flatten()
+            .filter(|e| is_partial_name(e.file_name().to_string_lossy().as_bytes()))
+            .count();
+        assert_eq!(leftovers, 0);
     }
 
     /// Review 5: after a failed exchange-back somebody else's file sits at our temporary name. The
