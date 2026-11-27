@@ -552,14 +552,14 @@ mod tests {
         for i in 0..40 {
             let cs = spawn_command("echo proxy-said-this >&2; exit 3", "h", 22, "u", None)
                 .expect("spawn");
-            let tail = cs.stderr_tail.read(Duration::from_millis(250)).await;
-            assert_eq!(tail.trim(), "proxy-said-this", "run {i}");
+            let said = cs.diag.explain().await.unwrap_or_default();
+            assert_eq!(said, "ProxyCommand said: proxy-said-this", "run {i}");
         }
         // A command that keeps running and keeps stderr open: the wait is bounded.
         let cs = spawn_command("echo early >&2; sleep 5", "h", 22, "u", None).expect("spawn");
         let t0 = std::time::Instant::now();
-        let tail = cs.stderr_tail.read(Duration::from_millis(250)).await;
+        let said = cs.diag.explain().await.unwrap_or_default();
         assert!(t0.elapsed() < Duration::from_secs(2));
-        assert!(tail.trim() == "early" || tail.is_empty(), "{tail:?}");
+        assert!(said.is_empty() || said.contains("early"), "{said:?}");
     }
 }
