@@ -18,7 +18,10 @@ const FORWARD_BUDGET: Duration = Duration::from_millis(200);
 const UNDO_BUDGET: Duration = Duration::from_millis(100);
 
 /// Whether, and how often, a failed rename is worth trying again.
+/// Only the Windows classifier produces the retrying variants; elsewhere they exist for the
+/// shared shift logic and its tests.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(super) enum Retry {
     /// Not a sharing problem.
     No,
