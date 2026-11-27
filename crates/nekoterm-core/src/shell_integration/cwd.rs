@@ -2,17 +2,18 @@
 //! encoded) and OSC 9;9 (a plain path). Pure parsing, no I/O.
 //!
 //! The text comes from the terminal's program, which can be anything on the other end of an SSH
-//! session, so it is untrusted: it is bounded, must be valid UTF-8, loses control and
-//! direction-changing characters, and is never run, expanded or handed to a shell. A path that was
-//! changed by that clean-up is marked `altered` and is never used as a directory to start
-//! something in (only shown).
+//! session (or a file shown with `cat`), so it is untrusted and **display only**: see the rule
+//! at the top of [`super`]. [`WorkingDir`] therefore has no method that gives a filesystem path,
+//! and this file uses no path or file-system types at all (a test checks that).
 //!
-//! Whether a path is on this machine is decided by the host in the URL: an empty host, `localhost`
-//! or this machine's own name mean local; any other host means the path belongs to that machine
-//! and is kept together with its host, never turned into a local path. (The caller also treats
-//! every path of a session that is not a local shell as remote.)
-
-use std::path::PathBuf;
+//! The text is bounded, must be valid UTF-8, loses control and direction-changing characters, and
+//! is never run, expanded or handed to a shell. Network-style paths (`\\host\share`,
+//! `//host/share`, `\\?\`, `\\.\`) are refused: they are not a directory of this machine, and
+//! on Windows merely naming one to the OS opens a connection to that host.
+//!
+//! The host in the URL says only what the program claims: an empty host, `localhost` or this
+//! machine's own name mean "this machine"; any other host is kept with the path and shown as
+//! `host:path`. Even "this machine" is a claim.
 
 /// Longest path (decoded, in bytes) that is kept.
 pub const MAX_PATH_BYTES: usize = 4096;
@@ -25,10 +26,11 @@ pub struct WorkingDir {
     /// The machine the path is on: `None` for this machine (no host, `localhost`, or this
     /// machine's name).
     pub host: Option<String>,
-    /// The directory, cleaned of control characters. Absolute (starts with `/` or a drive letter).
+    /// The directory text, cleaned of control characters. Absolute (starts with `/` or a drive
+    /// letter), never a network path. Text to show, not a path to open.
     pub path: String,
-    /// The text had control or direction characters that were removed: the path may not be the
-    /// directory that was meant, so it is for display only.
+    /// The text had control or direction characters that were removed: what is shown may not be
+    /// what was sent.
     pub altered: bool,
 }
 
@@ -40,17 +42,6 @@ impl WorkingDir {
             path: path.into(),
             altered: false,
         }
-    }
-
-    /// The directory as a local path to start a shell in, when it can be trusted to be one:
-    /// reported by a local shell, for this machine, not altered, absolute. Whether it exists is
-    /// for the caller to check.
-    pub fn local_path(&self, local_session: bool) -> Option<PathBuf> {
-        if !local_session || self.host.is_some() || self.altered {
-            return None;
-        }
-        let p = PathBuf::from(&self.path);
-        p.is_absolute().then_some(p)
     }
 
     /// The text for a window or tab title. A local path under `home` starts with `~`; a path on
@@ -132,8 +123,8 @@ pub fn parse_osc7(payload: &[u8], local_host: &str) -> Option<WorkingDir> {
     })
 }
 
-/// OSC 9;9: the text after `9;9;`, a path (optionally in double quotes). It has no host, so it
-/// is taken to be on this machine; a remote program that sends it cannot be told apart.
+/// OSC 9;9: the text after `9;9;`, a path (optionally in double quotes). It has no host, so a
+/// remote program that sends it cannot be told apart from a local one.
 pub fn parse_osc9_9(payload: &[u8]) -> Option<WorkingDir> {
     let mut p = payload;
     if p.len() >= 2 && p[0] == b'"' && p[p.len() - 1] == b'"' {
@@ -150,11 +141,18 @@ pub fn parse_osc9_9(payload: &[u8]) -> Option<WorkingDir> {
     })
 }
 
+/// An absolute path that is not a network or device path: starts with one slash (not two of any
+/// kind: `//host/share`, `\\host\share`, `\\?\C:`, `\\.\pipe`, `/\host`), or with a drive
+/// letter and a colon.
 fn absolute(path: &str) -> bool {
     let b = path.as_bytes();
-    b.first() == Some(&b'/')
-        || (b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':')
-        || path.starts_with("\\\\")
+    let slash = |c: u8| c == b'/' || c == b'\\';
+    match b {
+        [a, c, ..] if slash(*a) && slash(*c) => false,
+        [a, ..] if *a == b'/' => true,
+        [d, b':', ..] => d.is_ascii_alphabetic(),
+        _ => false,
+    }
 }
 
 /// The host part of the URL: `Ok(None)` for this machine, `Some(Some(name))` for another one,
@@ -270,7 +268,6 @@ mod tests {
         let w = p7("file://evil.example/etc").expect("parsed");
         assert_eq!(w.host.as_deref(), Some("evil.example"));
         assert_eq!(w.path, "/etc");
-        assert_eq!(w.local_path(true), None, "a remote path is not a local one");
         assert_eq!(w.display(Some("/home/u"), true), "evil.example:/etc");
         // The same name as a prefix is not this machine.
         assert!(p7("file://box2/tmp").expect("other").host.is_some());
@@ -320,11 +317,6 @@ mod tests {
         let w = p7("file:///tmp/a%0Ab%1B%5Bc%00d%7F").expect("parsed");
         assert_eq!(w.path, "/tmp/ab[cd");
         assert!(w.altered);
-        assert_eq!(
-            w.local_path(true),
-            None,
-            "an altered path is never started in"
-        );
         // A raw escape byte and C1 controls too.
         let w = parse_osc7(b"file:///x\x1by\xC2\x9Bz", "box").expect("parsed");
         assert_eq!(w.path, "/xyz");
@@ -389,10 +381,58 @@ mod tests {
     }
 
     #[test]
-    fn local_path_needs_a_local_session() {
-        let w = WorkingDir::local("/tmp");
-        assert_eq!(w.local_path(true), Some(PathBuf::from("/tmp")));
-        assert_eq!(w.local_path(false), None);
+    fn network_and_device_paths_are_not_local_paths() {
+        // OSC 9;9 forms
+        for bad in [
+            r"\\attacker.example\share",
+            r"\\?\C:\x",
+            r"\\.\pipe\x",
+            "//attacker.example/share",
+            r"/\attacker.example\share",
+            r"\/attacker.example/share",
+            r#""\\attacker.example\share""#,
+        ] {
+            assert!(parse_osc9_9(bad.as_bytes()).is_none(), "{bad}");
+        }
+        // OSC 7 forms, with and without a host
+        for bad in [
+            "file:////attacker.example/share",
+            "file://box////x",
+            "file://evil//share/x",
+            "file:///%5C%5Cattacker.example%5Cshare",
+            "file:///%5Cattacker/x",
+            "file://box/%2F%2Fattacker/share",
+        ] {
+            assert!(p7(bad).is_none(), "{bad}");
+        }
+        // Single slashes, drive paths and spaces are still fine.
+        assert!(
+            p7("file:///tmp//x").is_some(),
+            "a double slash later on is only a path"
+        );
+        assert!(p7("file:///C:/Users").is_some());
+        assert!(parse_osc9_9(br"C:\Users").is_some());
+        assert!(parse_osc9_9(b"/tmp").is_some());
+    }
+
+    #[test]
+    fn a_reported_directory_has_no_way_to_become_a_filesystem_path() {
+        // Everything before the tests module: no `std::path`, `std::fs`, `PathBuf`, `OsStr`.
+        let src = include_str!("cwd.rs");
+        let production = src.split("#[cfg(test)]").next().expect("split");
+        for word in [
+            "PathBuf",
+            "std::path",
+            "std::fs",
+            "OsStr",
+            "Path::",
+            "AsRef<Path>",
+        ] {
+            assert!(
+                !production.contains(word),
+                "cwd.rs must stay free of `{word}`: a reported directory is display text only"
+            );
+        }
     }
 
     #[test]

@@ -79,7 +79,7 @@ impl Pane {
             return crate::shell_ui::tab_label(
                 &t,
                 v.title_is_default(),
-                v.reported_dir().as_ref(),
+                v.shown_dir().as_ref(),
                 crate::shell_ui::home_text().as_deref(),
             );
         }
@@ -1218,10 +1218,10 @@ impl Root {
         );
     }
 
-    /// Where a new local shell opened from the active pane starts: that pane's working directory,
-    /// when the setting is on, the pane is a local shell, the directory was reported by it as one
-    /// on this machine (never a remote host's path, never text that had to be cleaned) and it
-    /// exists as a directory. `None`: the default directory.
+    /// Where a new local shell opened from the active pane starts, when the setting is on: the
+    /// directory the operating system gives for what runs in that pane (`TerminalView::start_dir`).
+    /// Nothing a program printed is consulted, and nothing is looked up on disk here (the spawn
+    /// falls back to the default directory when it is not one). `None`: the default directory.
     fn start_dir_for_new_shell(&self, cx: &gpui::App) -> Option<std::path::PathBuf> {
         if !crate::shell_ui::new_in_cwd(&self.settings) {
             return None;
@@ -1230,11 +1230,7 @@ impl Root {
         let Pane::Local(v) = &ps.view else {
             return None;
         };
-        let (w, local) = v.read(cx).working_dir()?;
-        let path = w.local_path(local)?;
-        std::fs::metadata(&path)
-            .is_ok_and(|m| m.is_dir())
-            .then_some(path)
+        v.read(cx).start_dir().map(|d| d.into_path())
     }
 
     fn new_local_with(
@@ -2055,7 +2051,7 @@ impl Root {
             .ws
             .active_pane()
             .and_then(|(_, p)| p.view.terminal(cx))
-            .and_then(|t| t.read(cx).working_dir());
+            .and_then(|t| t.read(cx).shown_dir());
         window.set_window_title(&crate::shell_ui::window_title(
             dir.as_ref(),
             crate::shell_ui::home_text().as_deref(),

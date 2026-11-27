@@ -399,17 +399,23 @@ Containers remove themselves after an hour; `fixture.sh stop` removes them and t
 
 UI-free parsing for what a shell reports about itself; the app wires it to the terminal (README, "Shell integration").
 
+* The rule, at the top of `shell_integration/mod.rs`: terminal output never chooses a directory the app acts on. A reported
+  directory is display text; the only directory a new shell starts in is an `OsDir` from the OS (`platform::foreground`).
 * `cwd`: `parse_osc7` (`file://host/path`, percent-decoding, a host other than this machine's name, `localhost` or empty is kept as the
-  remote host and never becomes a local path) and `parse_osc9_9`. Bounded (4096 bytes of decoded path, 255 of host), valid UTF-8 only,
-  control and direction characters removed with `altered` set (an altered path is never used as a directory to start in).
-  `WorkingDir::{local_path, display, leaf}`.
+  remote host) and `parse_osc9_9`. Bounded (4096 bytes of decoded path, 255 of host), valid UTF-8 only, control and direction
+  characters removed with `altered` set, network-style paths (`\\host\share`, `//host/share`, `\\?\`, `\\.\`) refused.
+  `WorkingDir::{display, leaf}`: no method gives a filesystem path, and the source file uses no path type (tested).
 * `osc::OscScanner`: finds OSC 7, 9;9 and 133 in a byte stream without altering it, across reads. `scan` stops right after each
   sequence so the caller can feed the emulator exactly that far and then read its cursor. Other OSCs are skipped uncollected and
   one over 12,800 bytes is dropped; a stream with no ESC costs one `memchr`.
 * `marks::MarkTracker`: the OSC 133 state machine over `LineId`s (lines that keep their number while they scroll), bounded to 2,000
   records; ordering rules are in the module comment and tested (out of order, missing, repeated, overwritten, trimmed, remapped).
-* `platform::foreground_cwd(shell_pid)` (Linux: `/proc/<pid>/stat` field `tpgid`, then `/proc/<group>/cwd`; `None` elsewhere) and
-  `platform::local_hostname()`.
+* `platform::foreground(shell_pid)` -> `Foreground { group, shell_is_foreground, cwd: OsDir }` (Linux: `/proc/<pid>/stat` field
+  `tpgid`, then `/proc/<group>/cwd`; `None` on Windows and macOS, where new shells start in the default directory),
+  `platform::foreground_group` and `platform::local_hostname()`.
+* The spawn (`pty/unix_spawn.rs`) checks the start directory on a helper thread with a 400 ms limit (a dead network mount
+  must not freeze the interface) and tries start directory, then home, in the child: a directory that cannot be entered no
+  longer fails the tab.
 
 ## One session API for the GUI (`stream`), telnet, serial and session logging
 

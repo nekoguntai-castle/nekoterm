@@ -12,7 +12,11 @@ pub(super) fn user_name() -> Option<String> {
 }
 
 /// Not implemented on Windows: asking another process for its directory needs its PEB.
-pub(super) fn foreground_cwd(_shell_pid: u32) -> Option<std::path::PathBuf> {
+pub(super) fn foreground(_shell_pid: u32) -> Option<super::Foreground> {
+    None
+}
+
+pub(super) fn foreground_group(_shell_pid: u32) -> Option<u32> {
     None
 }
 
