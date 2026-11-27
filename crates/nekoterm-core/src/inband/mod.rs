@@ -20,6 +20,7 @@ mod crc;
 mod detect;
 mod driver;
 mod files;
+mod fsys;
 mod names;
 #[doc(hidden)]
 pub mod testkit;
@@ -37,8 +38,9 @@ pub use driver::{
     TransferId, attach, attach_on,
 };
 pub use files::{
-    Collision, DirSink, DirSource, FileMeta, FileSink, FileSource, HiddenNames, MemFile, MemSink,
-    MemSource, OutFile, SinkOpen, is_temp_name,
+    AskAnswer, AskRequest, Collision, DEFAULT_ASK_TIMEOUT, DirSink, DirSource, FileMeta, FileSink,
+    FileSource, HiddenNames, MAX_ASK_TIMEOUT, MemFile, MemSink, MemSource, OutFile, SinkOpen,
+    is_temp_name, list_leftover_temp_files,
 };
 pub use names::{NameError, sanitize_name, sanitize_rel_path};
 

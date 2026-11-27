@@ -924,3 +924,58 @@ async fn the_manual_sender_ignores_stray_request_bytes_and_starts_on_two_standal
     );
     drop(ib);
 }
+
+/// `Collision::Ask` inside a running ZMODEM download: the transfer waits for the answer before the
+/// first byte of the file, then carries on with it.
+#[tokio::test(flavor = "multi_thread")]
+async fn ask_inside_a_zmodem_download_waits_for_the_answer_and_follows_it() {
+    for (answer, existing_kept, stored) in [
+        (AskAnswer::Rename, true, Some("a (1).txt")),
+        (AskAnswer::Overwrite, false, Some("a.txt")),
+        (AskAnswer::Skip, true, None),
+    ] {
+        let dest = tempfile::tempdir().unwrap();
+        std::fs::write(dest.path().join("a.txt"), b"OLD").unwrap();
+        let files = [("a.txt", b"NEWDATA".to_vec())];
+        let (session, tx, rx, wrx) = fake_session();
+        let mut ib = attach(session, rx, InbandOptions::default());
+        let _remote = run_peer(
+            zsender(&files),
+            b"x\r\n".to_vec(),
+            b"$ ".to_vec(),
+            tx,
+            wrx,
+            1,
+            4000,
+        );
+        let s = collect(&mut ib, 10, |s| s.tx_events.iter().any(is_offer)).await;
+        let sink = DirSink::new(dest.path(), Collision::Ask).on_ask(
+            move |req| {
+                assert_eq!(req.name, "a.txt");
+                std::thread::sleep(Duration::from_millis(100));
+                req.answer(answer);
+            },
+            Duration::from_secs(5),
+        );
+        ib.control
+            .accept(s.offer_id(), Role::Receive(Box::new(sink)));
+        let s = collect(&mut ib, 10, |s| s.tx_events.iter().any(is_final)).await;
+        assert!(
+            s.tx_events
+                .iter()
+                .any(|e| matches!(e, TransferEvent::Finished { .. })),
+            "{answer:?}: {:?}",
+            s.tx_events
+        );
+        let old = std::fs::read(dest.path().join("a.txt")).unwrap();
+        assert_eq!(old == b"OLD", existing_kept, "{answer:?}");
+        match stored {
+            Some(n) => assert_eq!(
+                std::fs::read(dest.path().join(n)).unwrap(),
+                b"NEWDATA",
+                "{answer:?}"
+            ),
+            None => assert_eq!(std::fs::read_dir(dest.path()).unwrap().count(), 1),
+        }
+    }
+}

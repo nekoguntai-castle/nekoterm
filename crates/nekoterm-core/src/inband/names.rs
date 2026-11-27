@@ -70,15 +70,32 @@ pub(crate) fn display_text(s: &str, max: usize) -> String {
     out
 }
 
+/// Windows reserves these device names whatever follows them: an extension, and also spaces and
+/// dots before the extension (`NUL .txt`, `NUL..txt`). `COM1`..`COM9` and `LPT1`..`LPT9` come with
+/// the superscript digits `\u{b9}`, `\u{b2}` and `\u{b3}` as well (`COM\u{b9}`).
 fn reserved_windows(stem: &str) -> bool {
-    let up = stem.to_ascii_uppercase();
-    matches!(
+    let up = stem.trim_end_matches([' ', '.']).to_ascii_uppercase();
+    if matches!(
         up.as_str(),
         "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
-    ) || ((up.starts_with("COM") || up.starts_with("LPT"))
-        && up.len() == 4
-        && up.as_bytes()[3].is_ascii_digit()
-        && up.as_bytes()[3] != b'0')
+    ) {
+        return true;
+    }
+    match up.split_at_checked(3) {
+        Some(("COM" | "LPT", tail)) => {
+            let mut it = tail.chars();
+            matches!(
+                (it.next(), it.next()),
+                (Some('1'..='9' | '\u{b9}' | '\u{b2}' | '\u{b3}'), None)
+            )
+        }
+        _ => false,
+    }
+}
+
+/// True when sanitising changed the name the remote announced (`raw`, as sent) into `clean`.
+pub(crate) fn name_changed(raw: &[u8], clean: &str) -> bool {
+    raw != clean.as_bytes()
 }
 
 /// One component, already free of separators.
@@ -223,6 +240,18 @@ mod tests {
             assert_eq!(sanitize_name(i.as_bytes()).unwrap(), o, "{i}");
         }
         assert_eq!(sanitize_name(b"file.txt. . ").unwrap(), "file.txt");
+        for (i, o) in [
+            ("NUL .txt", "_NUL .txt"),
+            ("NUL . .txt", "_NUL . .txt"),
+            ("con  ", "_con"),
+            ("COM\u{b9}", "_COM\u{b9}"),
+            ("lpt\u{b2}.log", "_lpt\u{b2}.log"),
+            ("COM\u{b3} .x", "_COM\u{b3} .x"),
+            ("COM\u{b9}x", "COM\u{b9}x"),
+            ("COM10", "COM10"),
+        ] {
+            assert_eq!(sanitize_name(i.as_bytes()).unwrap(), o, "{i:?}");
+        }
     }
 
     #[test]

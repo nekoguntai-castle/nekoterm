@@ -215,3 +215,55 @@ fn the_remote_modification_time_is_never_in_the_future() {
         .unwrap();
     assert!(got <= std::time::SystemTime::now());
 }
+
+// ----- second review: Overwrite never replaces what the remote could have chosen blindly -----------------
+
+/// Two different remote names that sanitise to the same local name: under Overwrite the second
+/// used to replace the first of the same batch silently.
+#[test]
+fn overwrite_never_replaces_a_file_of_the_same_batch() {
+    let d = tempfile::tempdir().unwrap();
+    let a = sanitize_name(b"report:v1").unwrap();
+    let b = sanitize_name(b"report?v1").unwrap();
+    assert_eq!(a, b);
+    let mut s = DirSink::new(d.path(), Collision::Overwrite);
+    let first = receive(&mut s, &FileMeta::file(a.clone(), None), b"first", true);
+    let second = receive(&mut s, &FileMeta::file(b.clone(), None), b"second", true);
+    assert_eq!(first.as_deref(), Some(a.as_str()));
+    assert_ne!(
+        second.as_deref(),
+        Some(a.as_str()),
+        "the name used is reported"
+    );
+    assert_eq!(fs::read(d.path().join(&a)).unwrap(), b"first");
+    assert_eq!(fs::read(d.path().join(second.unwrap())).unwrap(), b"second");
+}
+
+/// Names that differ only in case are one name on a case-insensitive filesystem: the batch
+/// compares them case-folded, on every filesystem.
+#[test]
+fn the_batch_check_folds_case() {
+    let d = tempfile::tempdir().unwrap();
+    let mut s = DirSink::new(d.path(), Collision::Overwrite);
+    receive(&mut s, &FileMeta::file("Notes.TXT", None), b"one", true);
+    // Remove it: the name is free again, but it belongs to the batch.
+    fs::remove_file(d.path().join("Notes.TXT")).unwrap();
+    fs::write(d.path().join("notes.txt"), b"USER").unwrap();
+    let got = receive(&mut s, &FileMeta::file("notes.txt", None), b"two", true);
+    assert_eq!(got.as_deref(), Some("notes (1).txt"));
+    assert_eq!(fs::read(d.path().join("notes.txt")).unwrap(), b"USER");
+}
+
+/// Prefix maps `.x` onto `_x`, which is an ordinary name a user may already have: nothing the
+/// user saw is replaced under Overwrite.
+#[test]
+fn overwrite_never_replaces_a_file_through_the_hidden_name_prefix() {
+    let d = tempfile::tempdir().unwrap();
+    fs::write(d.path().join("_.profile"), b"USER").unwrap();
+    let mut s = DirSink::new(d.path(), Collision::Overwrite).hidden_names(HiddenNames::Prefix);
+    let got = receive(&mut s, &FileMeta::file(".profile", None), b"REMOTE", true);
+    assert_eq!(fs::read(d.path().join("_.profile")).unwrap(), b"USER");
+    let got = got.unwrap();
+    assert_ne!(got, "_.profile");
+    assert_eq!(fs::read(d.path().join(got)).unwrap(), b"REMOTE");
+}

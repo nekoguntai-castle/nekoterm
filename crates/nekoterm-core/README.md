@@ -530,17 +530,34 @@ Controls: `accept(id, Role)`, `decline(id, abort_remote)`, `skip(id)`, `cancel(i
 
 #### What the UI must choose
 
-* **The destination** (`DirSink`): `Collision` has no default (`Skip`, `Rename`, `Overwrite`). `HiddenNames` defaults to
+* **Who chooses the names.** For a download the *remote* picks every file name, and the user has not seen any of them when
+  the transfer starts. Under `Collision::Overwrite` the remote therefore decides which of the user's files are replaced:
+  say so in the UI, or use **`Collision::Ask` (recommended)**. `Ask` pauses before the first byte of a file whose final name
+  exists and asks per file (`AskRequest`: the sanitised name, capped and to be shown as untrusted plain text, and the claimed
+  size; answer `AskAnswer::{Overwrite, Rename, Skip}` from any thread; no answer within the timeout, or no handler: the file is
+  skipped). The sink waits inside `open`, so the transfer (and the driver task) is blocked until the answer or the timeout
+  (default 10 s, at most 20 s, below the 30 s stall timeout; use a multi-threaded runtime). Whether the remote tool waits that
+  long was **not measured**: the container tests do not cover `Ask`; a tool that gives up earlier ends the transfer through
+  its own timeout. Even `Overwrite` (and an "overwrite" answer) never replaces a file this same batch has written (two remote
+  names that map to one local name, also after sanitising; names are compared case-folded, so a case-insensitive file system
+  cannot be tricked either), and `Overwrite` never replaces a name that sanitising or `HiddenNames::Prefix` changed
+  (`FileMeta::name_changed`): those fall back to `Rename`, and `FileDone { stored_as }` says the name used.
+* **The destination** (`DirSink`): `Collision` has no default (`Skip`, `Rename`, `Overwrite`, `Ask`). `HiddenNames` defaults to
   `Refuse`: a remote file whose name starts with a dot (`.bashrc`, `.ssh`) fails with a message; `HiddenNames::Prefix` stores
   it as `_.bashrc`. Directories are refused unless `DirSink::allow_directories(true)`: with it a received tree is created
   with a fresh top-level directory, never merged into an existing one (under `Rename` a colliding top-level directory becomes
-  `name (1)`; under `Skip` and `Overwrite` it is refused). A UI that offers "receive a folder" must pass `allow_directories(true)`
+  `name (1)`; under `Skip`, `Overwrite` and `Ask` it is refused). A UI that offers "receive a folder" must pass `allow_directories(true)`
   and say what will happen to an existing folder. trzsz announces that a batch carries directories only after the accept: watch
   for `TransferEvent::CarriesDirectories` and call `cancel(id)` if the user did not ask for a folder (a default sink would fail
   the entries anyway).
 * **Nothing is resumed on receive.** Every received file starts from zero in a temporary file only the sink creates
   (`.nekoterm-recv-<random>.part`, exclusive open, never an existing file), is published by a no-replace link (`Overwrite`
-  excepted) and the temporary file is removed when a transfer is cut or fails. The receiver never reports an existing file's
+  excepted; where links fail, as on FAT or exFAT, by the platform's no-replace rename: Linux `renameat2(RENAME_NOREPLACE)`,
+  macOS `renamex_np(RENAME_EXCL)`, Windows `MoveFileExW` without `MOVEFILE_REPLACE_EXISTING`; where there is none the file
+  fails with a clear error, it never replaces), a name that appears in the gap moves to the next counter under `Rename`, and the
+  temporary file is removed when a transfer is cut or fails, but only while it is still the file the sink created (device and
+  inode; best effort on Windows). The directories a cut or failed tree transfer created are removed again if they are empty.
+  `list_leftover_temp_files(dir)` lists the temporary files a crash left behind (it only lists; deleting is the UI's choice). The receiver never reports an existing file's
   length to the remote. (Sending still starts where the remote asks: that is the protocol.)
 * **Offer storms.** After an offer is declined (without aborting the remote) or expires, no new offer is made until
   `InbandOptions::quiet_after_decline` (default 5 s) has passed without a chunk of output that contains a signature, and the
@@ -550,7 +567,10 @@ Controls: `accept(id, Role)`, `decline(id, abort_remote)`, `skip(id)`, `cancel(i
   `resume_detection()`) and may show `OfferExpired` as "the offer timed out". Declining *with* abort and accepting do not start
   a quiet period.
 * **Link loss.** A session `StateChanged` to `Connecting` or `LinkDown` while an offer or a transfer is in flight ends it at
-  once (`Failed(FailReason::LinkLost)`), before the state change is forwarded.
+  once with the final event `Failed(FailReason::LinkLost)` (an offer too: not `Cancelled`), before the state change is
+  forwarded. The output an offer was holding is then shown as it is, without looking for signatures, and the state change
+  follows it in its place; no offer starts while the link is down (until `Connected` or `LinkUp`). A session that ends during
+  an offer ends it with `Cancelled { by_user: false }` and shows the held output the same way.
 
 ### Detection
 
@@ -601,7 +621,7 @@ pipe slows the sender and a full write queue never stops the reading of the sess
 
 File names from the remote are hostile. `sanitize_name` keeps only the part after the last `/` or `\`, replaces control
 characters, bidi controls, invisible format characters, `<>:"|?*` and invalid UTF-8 by `_`, strips trailing dots and spaces,
-prefixes reserved Windows device names with `_`, and refuses empty names, `.`, `..` and names over 200 bytes. trzsz directory paths go
+prefixes reserved Windows device names with `_` (also `NUL .txt`, `NUL..txt` and `COM\u00b9`/`LPT\u00b9` with the superscript digits), and refuses empty names, `.`, `..` and names over 200 bytes. trzsz directory paths go
 through `sanitize_rel_path`, which refuses (never repairs) absolute paths, empty components, `.`/`..` and more than 32
 components. `DirSink` writes only inside its directory: a file is received into a temporary file only the sink creates
 (`.nekoterm-recv-<128 random bits>.part`, exclusive open, so an existing file of any name, `<name>.part` included, is never
@@ -623,7 +643,7 @@ memory flat. A remote that keeps sending valid data slowly is not stopped; the u
 ### Tests and numbers
 
 `tests/inband_driver.rs` and `tests/inband_regress.rs` (driver against a scripted remote: offers and their ids, ignored
-controls, storms, ordering, link loss, a remote that never reads), `tests/inband_sink.rs` (`DirSink`: no file that was already
+controls, storms, ordering, link loss, a remote that never reads), `tests/inband_sink.rs` and `tests/inband_sink2.rs` (`DirSink`: no file that was already
 there is ever touched, hidden names, directories), `tests/inband_fuzz.rs` (mutated recordings and random bytes against every
 decoder with fixed seeds, garbage headers), `tests/inband_random.rs` (randomised pipe faults, hash
 checker, terminal-returns check; `INBAND_RANDOM_ITERS`, `INBAND_RANDOM_SEED`), `tests/inband_interop.rs` (lrzsz and the
@@ -682,7 +702,15 @@ Measured (Linux x86_64, release build, loopback; limits stated):
   answering. So on a pipe that loses nothing the sender never repeats that EOT: text arriving where an answer was due ends the
   transfer as complete and goes to the terminal (it is the shell's prompt), and silence ends it after the retry timeout.
   On a pipe that can lose bytes the EOT is repeated, at most twice.
-* After an abort the driver shows what follows the last protocol-only byte; heuristics, not a parser.
-* A sender that is started with `start()` waits for the receiver's first `C` or NAK before it sends anything, so file bytes
-  are never typed into a shell that is not running the receiving tool. The receiver's first prompt came before the call and
-  was shown as output; lrz's tools repeat it every few seconds, so the start can take a few seconds.
+* After an abort the driver shows what follows the last protocol-only byte; heuristics, not a parser. Text is what decodes as
+  UTF-8 (a sequence split across chunks is joined), so localised messages, paths and prompt glyphs are shown; junk is a C0
+  control other than tab, CR, LF, BS, BEL and ESC (plus XON, XOFF and ZDLE), a byte that is not valid UTF-8, and a trzsz line
+  lead-in (`::TRZSZ:`, `#DATA:`, `#CFG:`, `#SUCC:`). Text is released only after 250 ms without junk, and other session events
+  that arrive meanwhile wait behind the text they came after (nothing overtakes it).
+* A sender that is started with `start()` waits for the receiver's request (`C`, NAK, `G`) before it sends anything, so file
+  bytes are never typed into a shell that is not running the receiving tool. A request counts only when it stands alone (not
+  glued to printable text: silence of 200 ms, or only line ends and other request bytes, before and after it: "Press Ctrl-C",
+  the echo of `rx Changes.txt` never start it) **and** when two consecutive ones of the same kind did (text in between starts
+  the count again). The start is therefore delayed by one repeat interval of the receiver (lrz's tools repeat every few
+  seconds; the first prompt came before the call and was shown as output) plus the 200 ms of silence after the second one:
+  expect the first block roughly 3 to 10 s after `start()` and a few hundred ms after the receiver's second request.

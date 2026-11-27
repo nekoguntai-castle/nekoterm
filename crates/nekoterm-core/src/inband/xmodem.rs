@@ -29,6 +29,11 @@
 //!   the sink's partial is closed with `finish(false)`); before a file starts it skips the next
 //!   file. XMODEM cannot skip, so `Skip` there cancels (as does a sink answering `SinkOpen::Skip`
 //!   for the one XMODEM file, with `Cancelled { by_user: false }`).
+//! * A sender begins only on a request that stands alone (not glued to printable text) and only
+//!   after two consecutive ones of the same kind, followed by 200 ms of silence: `C`, NAK and `G`
+//!   occur in shell output ("Ctrl-C", the echo of `rx Changes.txt`), and answering those would
+//!   type the file into the shell. Receivers repeat their request every few seconds, so the start
+//!   is delayed by one repeat interval.
 //! * Sender `Skip`: the current file ends early with `EOT` (the receiver keeps a truncated
 //!   file; this is all these protocols can do); before a YMODEM file starts, the next file is
 //!   not sent; for XMODEM before data starts it cancels.
@@ -217,6 +222,8 @@ impl Receiver {
         if can {
             io.out.extend_from_slice(&[CAN, CAN]);
         }
+        self.sink
+            .transfer_over(matches!(ev, TransferEvent::Finished { .. }));
         io.events.push(ev);
         self.phase = phase;
         self.buf.clear();
@@ -268,6 +275,7 @@ impl Receiver {
         name: String,
         size: Option<u64>,
         mtime: Option<i64>,
+        name_changed: bool,
     ) -> bool {
         if let Err(r) = self.batch.within_limits(&self.limits, size.unwrap_or(0)) {
             self.abort(io, r, true);
@@ -278,6 +286,7 @@ impl Receiver {
             name,
             size,
             mtime,
+            name_changed,
             ..FileMeta::default()
         };
         let outcome = if self.skip_next {
@@ -440,7 +449,7 @@ impl Receiver {
                     self.eot_seen = false;
                     if self.file.is_none()
                         && !self.ymodem
-                        && !self.open_file(io, XMODEM_NAME.to_string(), None, None)
+                        && !self.open_file(io, XMODEM_NAME.to_string(), None, None, false)
                     {
                         return;
                     }
@@ -510,7 +519,10 @@ impl Receiver {
             .filter(|&m| m > 0)
             .map(super::common::sane_mtime);
         let ok = match sanitize_name(name_raw) {
-            Ok(name) => self.open_file(io, name, size, mtime),
+            Ok(name) => {
+                let changed = super::names::name_changed(name_raw, &name);
+                self.open_file(io, name, size, mtime, changed)
+            }
             Err(e) => {
                 if let Err(r) = self.batch.within_limits(&self.limits, size.unwrap_or(0)) {
                     self.abort(io, r, true);
@@ -563,7 +575,7 @@ impl Receiver {
         // Second EOT: the file is complete.
         if self.file.is_none()
             && !self.ymodem
-            && !self.open_file(io, XMODEM_NAME.to_string(), None, None)
+            && !self.open_file(io, XMODEM_NAME.to_string(), None, None, false)
         {
             return;
         }
@@ -1403,11 +1415,11 @@ impl Machine for Sender {
             self.finish_unanswered(io);
             return;
         }
-        if self.state == SState::WaitStart {
-            if let Some(kind) = self.gate.timer(io.now) {
-                self.start_with(io, kind);
-                return;
-            }
+        if self.state == SState::WaitStart
+            && let Some(kind) = self.gate.timer(io.now)
+        {
+            self.start_with(io, kind);
+            return;
         }
         if self.wd.expired(io.now) {
             self.abort(io, FailReason::Stalled, true);
