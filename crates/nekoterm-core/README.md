@@ -395,6 +395,22 @@ throwaway keys under `target/ssh-fixture/` (never touching `~/.ssh`), and runs:
 
 Containers remove themselves after an hour; `fixture.sh stop` removes them and the generated files.
 
+## Shell integration (`shell_integration`)
+
+UI-free parsing for what a shell reports about itself; the app wires it to the terminal (README, "Shell integration").
+
+* `cwd`: `parse_osc7` (`file://host/path`, percent-decoding, a host other than this machine's name, `localhost` or empty is kept as the
+  remote host and never becomes a local path) and `parse_osc9_9`. Bounded (4096 bytes of decoded path, 255 of host), valid UTF-8 only,
+  control and direction characters removed with `altered` set (an altered path is never used as a directory to start in).
+  `WorkingDir::{local_path, display, leaf}`.
+* `osc::OscScanner`: finds OSC 7, 9;9 and 133 in a byte stream without altering it, across reads. `scan` stops right after each
+  sequence so the caller can feed the emulator exactly that far and then read its cursor. Other OSCs are skipped uncollected and
+  one over 12,800 bytes is dropped; a stream with no ESC costs one `memchr`.
+* `marks::MarkTracker`: the OSC 133 state machine over `LineId`s (lines that keep their number while they scroll), bounded to 2,000
+  records; ordering rules are in the module comment and tested (out of order, missing, repeated, overwritten, trimmed, remapped).
+* `platform::foreground_cwd(shell_pid)` (Linux: `/proc/<pid>/stat` field `tpgid`, then `/proc/<group>/cwd`; `None` elsewhere) and
+  `platform::local_hostname()`.
+
 ## One session API for the GUI (`stream`), telnet, serial and session logging
 
 `stream` is the one path a GUI drives every session kind through. A constructor per kind returns

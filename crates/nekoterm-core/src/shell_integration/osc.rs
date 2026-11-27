@@ -227,7 +227,8 @@ mod tests {
 
     #[test]
     fn the_four_marks() {
-        let ev = run(&[b"\x1b]133;A\x07$ \x1b]133;B\x07ls\r\n\x1b]133;C\x07out\r\n\x1b]133;D;3\x07"]);
+        let ev =
+            run(&[b"\x1b]133;A\x07$ \x1b]133;B\x07ls\r\n\x1b]133;C\x07out\r\n\x1b]133;D;3\x07"]);
         assert_eq!(
             ev,
             vec![
@@ -261,7 +262,11 @@ mod tests {
         let whole: &[u8] = b"xx\x1b]133;D;12\x07yy";
         for cut in 1..whole.len() {
             let ev = run(&[&whole[..cut], &whole[cut..]]);
-            assert_eq!(ev, vec![mark(MarkKind::CommandEnd, Some(12))], "cut at {cut}");
+            assert_eq!(
+                ev,
+                vec![mark(MarkKind::CommandEnd, Some(12))],
+                "cut at {cut}"
+            );
         }
         // Split between ESC and the backslash.
         let ev = run(&[b"\x1b]133;A\x1b", b"\\"]);
@@ -299,7 +304,10 @@ mod tests {
             run(&[b"\x1b]133;D;7;err=x\x07"]),
             vec![mark(MarkKind::CommandEnd, Some(7))]
         );
-        assert_eq!(run(&[b"\x1b]133;D\x07"]), vec![mark(MarkKind::CommandEnd, None)]);
+        assert_eq!(
+            run(&[b"\x1b]133;D\x07"]),
+            vec![mark(MarkKind::CommandEnd, None)]
+        );
         assert_eq!(
             run(&[b"\x1b]133;D;abc\x07"]),
             vec![mark(MarkKind::CommandEnd, None)],
@@ -314,9 +322,8 @@ mod tests {
 
     #[test]
     fn other_sequences_are_ignored_and_do_not_confuse_the_scanner() {
-        let ev = run(&[
-            b"\x1b[31mred\x1b[0m\x1b]0;title\x07\x1b]8;;http://x\x1b\\link\x1b]133;A\x07",
-        ]);
+        let ev =
+            run(&[b"\x1b[31mred\x1b[0m\x1b]0;title\x07\x1b]8;;http://x\x1b\\link\x1b]133;A\x07"]);
         assert_eq!(ev, vec![mark(MarkKind::PromptStart, None)]);
         // OSC 13 and OSC 1337 are not OSC 133.
         assert!(run(&[b"\x1b]13;A\x07\x1b]1337;A\x07\x1b]1330;A\x07"]).is_empty());
@@ -343,7 +350,10 @@ mod tests {
         // The oversized report gives no event; the mark after it is still found.
         assert_eq!(ev, Some(mark(MarkKind::PromptStart, None)));
         assert_eq!(n, big.len());
-        assert!(s.buf.capacity() <= 2 * MAX_OSC_BYTES + 64, "the buffer stays bounded");
+        assert!(
+            s.buf.capacity() <= 2 * MAX_OSC_BYTES + 64,
+            "the buffer stays bounded"
+        );
     }
 
     #[test]

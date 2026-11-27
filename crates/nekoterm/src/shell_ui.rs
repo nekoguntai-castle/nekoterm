@@ -331,7 +331,10 @@ mod tests {
     fn every_snippet_is_there_and_sends_the_marks() {
         for k in ShellKind::ALL {
             let s = k.snippet();
-            assert!(s.contains("133;A") && s.contains("133;C") && s.contains("133;D"), "{k:?}");
+            assert!(
+                s.contains("133;A") && s.contains("133;C") && s.contains("133;D"),
+                "{k:?}"
+            );
             assert!(s.contains("]7;file://"), "{k:?}");
         }
     }

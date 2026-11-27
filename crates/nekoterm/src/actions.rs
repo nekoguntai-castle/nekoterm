@@ -566,10 +566,26 @@ pub const KINDS: &[KindInfo] = &[
     // flag them (only Alt+letter and Ctrl+navigation are), desktop environments do not take them,
     // and a shell receives them as an unbound CSI sequence. Ctrl+Shift+Up / Down, the usual
     // choice elsewhere, would be flagged (Ctrl with arrows moves by words in shells).
-    plain("previous_prompt", "Scroll to the previous prompt", &["alt-shift-pageup"]),
-    plain("next_prompt", "Scroll to the next prompt", &["alt-shift-pagedown"]),
-    plain("copy_last_output", "Copy the output of the last command", &[]),
-    plain("show_shell_integration", "Show shell integration setup", &[]),
+    plain(
+        "previous_prompt",
+        "Scroll to the previous prompt",
+        &["alt-shift-pageup"],
+    ),
+    plain(
+        "next_prompt",
+        "Scroll to the next prompt",
+        &["alt-shift-pagedown"],
+    ),
+    plain(
+        "copy_last_output",
+        "Copy the output of the last command",
+        &[],
+    ),
+    plain(
+        "show_shell_integration",
+        "Show shell integration setup",
+        &[],
+    ),
 ];
 
 /// Why a stored or typed action text was not accepted.
