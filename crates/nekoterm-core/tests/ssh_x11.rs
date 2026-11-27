@@ -167,6 +167,36 @@ impl Xvfb {
     fn display(&self) -> String {
         format!(":{}", self.number)
     }
+    /// Stop the server (SIGTERM, so its socket and lock file go) and wait for it.
+    fn stop(&mut self) {
+        let _ = Command::new("kill")
+            .args(["-TERM", &self.child.id().to_string()])
+            .status();
+        let _ = self.child.wait();
+    }
+    /// Stop it and start another on the same display number with the same authority file: an X
+    /// server restart, as the user sees it.
+    fn restart(&mut self) {
+        self.stop();
+        self.child = Command::new("Xvfb")
+            .arg(format!(":{}", self.number))
+            .args(["-screen", "0", "640x480x24", "-auth"])
+            .arg(&self.auth.path)
+            .args(["-nolisten", "tcp"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("cannot start Xvfb");
+        let t0 = Instant::now();
+        while !Path::new(&format!("/tmp/.X11-unix/X{}", self.number)).exists() {
+            assert!(
+                t0.elapsed() < Duration::from_secs(10),
+                "Xvfb did not come back"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
 }
 
 impl Drop for Xvfb {
@@ -522,31 +552,39 @@ async fn restricted_forwarding_limits_what_remote_clients_see() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn restricted_mode_refuses_when_the_server_cannot_do_it() {
+async fn restricted_mode_that_the_x_server_cannot_do_opens_the_shell_without_x11() {
     let fx = fx!();
     let _serial = remote_lock().await;
     let x = Xvfb::start(false, &["-extension", "SECURITY"]);
-    let o = with_x11(
-        key_opts(fx, fx.modern(), "id_ed25519"),
-        &x.display(),
-        &x.auth.path,
-        false,
+    let (c, mut ev) = fixture_conn(fx, &x.display(), &x.auth.path, false).await;
+    // The shell opens and runs; it is only X11 that is off, and that is reported.
+    let out = run(&c, "echo still-running; echo DISPLAY=${DISPLAY:-none}").await;
+    assert!(out.contains("still-running"), "{out}");
+    assert_eq!(
+        field(&out, "DISPLAY="),
+        "none",
+        "no DISPLAY was set up: {out}"
     );
-    let p = Arc::new(Script::new().accepting());
-    let c = connect(&o.opts, &p).await.expect("connect");
-    let r = c.open_shell(&c.shell_defaults()).await;
-    let Err(e) = r else {
-        panic!("a restricted request without the SECURITY extension must not start a shell");
+    let st = c.x11_status().unwrap();
+    assert_eq!(st.state, X11State::Unavailable);
+    assert_eq!(st.total_windows, 0);
+    let Some(X11Refusal::RestrictedUnavailable(text)) = st.last_refusal else {
+        panic!("wrong refusal: {:?}", c.x11_status());
     };
-    let text = e.to_string();
     assert!(text.contains("SECURITY"), "{text}");
     assert!(
         text.contains("ForwardX11Trusted"),
         "says how to opt out: {text}"
     );
-    // No fall back to trusted: nothing was forwarded.
-    assert_eq!(c.x11_status().unwrap().state, X11State::Unavailable);
-    assert_eq!(c.x11_status().unwrap().total_windows, 0);
+    assert!(
+        ev.wait(5, |e| matches!(
+            e,
+            X11Event::Unavailable(X11Refusal::RestrictedUnavailable(_))
+        ))
+        .await,
+        "{:?}",
+        ev.seen
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -613,6 +651,10 @@ async fn a_missing_cookie_connects_without_authorization_and_the_denial_is_repor
     );
     let text = format!("{:?}", c.x11_status().unwrap().last_refusal);
     assert!(text.contains("LocalServerDenied"), "{text}");
+    // A denied connection is a refusal, not a window.
+    let st = c.x11_status().unwrap();
+    assert_eq!(st.total_windows, 0, "{st:?}");
+    assert!(until(5, || c.x11_status().unwrap().open_windows == 0).await);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1438,4 +1480,552 @@ async fn a_real_x_server_accepts_both_kinds_of_cookie_through_the_forward() {
         }
         assert_eq!(c.x11_status().unwrap().refused_channels, 0);
     }
+}
+
+// ------------------------------------------------------------------ review fixes (no docker)
+
+/// Open a shell (no pty) and return the session; panics if it does not open.
+async fn open_plain(c: &SshConnection) -> (ShellSession, tokio::sync::mpsc::Receiver<ShellEvent>) {
+    let mut so = c.shell_defaults();
+    so.pty = false;
+    tokio::time::timeout(Duration::from_secs(20), c.open_shell(&so))
+        .await
+        .expect("open_shell did not finish")
+        .expect("the shell must open")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn x11_setup_failures_never_stop_the_shell_from_opening() {
+    // Each case: a display, an authority file, which kind of forwarding, what must be reported.
+    let dir = tempfile::tempdir().unwrap();
+    let a_dir = dir.path().to_path_buf();
+    let x = FakeX::start(Mode::Sink).await;
+    let ok_auth = x.auth(&random16());
+    type Check = fn(&X11Refusal) -> bool;
+    let cases: Vec<(&str, String, PathBuf, bool, Check)> = vec![
+        (
+            "no X server",
+            "localhost:2999".into(),
+            PathBuf::from("/nonexistent"),
+            false,
+            |r| matches!(r, X11Refusal::NoLocalServer(_)),
+        ),
+        (
+            "bad display",
+            "not a display".into(),
+            PathBuf::from("/nonexistent"),
+            false,
+            |r| matches!(r, X11Refusal::BadDisplay(_)),
+        ),
+        (
+            "bad display, trusted",
+            "not a display".into(),
+            PathBuf::from("/nonexistent"),
+            true,
+            |r| matches!(r, X11Refusal::BadDisplay(_)),
+        ),
+        (
+            "authority file is a directory",
+            x.display(),
+            a_dir,
+            false,
+            |r| matches!(r, X11Refusal::AuthFile(_)),
+        ),
+        (
+            "display on another machine",
+            "192.0.2.1:0".into(),
+            ok_auth.path.clone(),
+            false,
+            |r| matches!(r, X11Refusal::RemoteDisplay(_)),
+        ),
+        (
+            "display on another machine, trusted",
+            "192.0.2.1:0".into(),
+            ok_auth.path.clone(),
+            true,
+            |r| matches!(r, X11Refusal::RemoteDisplay(_)),
+        ),
+    ];
+    for (label, display, auth, trusted, check) in cases {
+        let h = Hostile::start(Behavior::default()).await;
+        let mut o = hostile_opts(h.port, &display, &auth);
+        o.forward_x11_trusted = trusted;
+        let c = connect(&o, &Arc::new(Script::new()))
+            .await
+            .expect("connect");
+        let mut ev = Events::new(&c);
+        let _s = open_plain(&c).await;
+        assert!(
+            h.x11_requests().is_empty(),
+            "{label}: nothing was requested"
+        );
+        let st = c.x11_status().unwrap();
+        assert_eq!(st.state, X11State::Unavailable, "{label}: {st:?}");
+        let r = st.last_refusal.clone().expect("a reason");
+        assert!(check(&r), "{label}: wrong reason {r:?}");
+        assert!(
+            ev.wait(5, |e| matches!(e, X11Event::Unavailable(x) if check(x)))
+                .await,
+            "{label}: {:?}",
+            ev.seen
+        );
+        assert!(h.open_x11_channel().await.is_err(), "{label}");
+        assert_eq!(st.total_windows, 0, "{label}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_remote_display_is_refused_unless_allowed() {
+    let h = Hostile::start(Behavior::default()).await;
+    let mut o = hostile_opts(h.port, "192.0.2.1:0", Path::new("/nonexistent"));
+    o.allow_remote_display = true;
+    let c = connect(&o, &Arc::new(Script::new()))
+        .await
+        .expect("connect");
+    let _s = open_plain(&c).await;
+    // Allowed: the request goes out (the display is never reached in this test).
+    assert_eq!(h.x11_requests().len(), 1);
+    assert_eq!(c.x11_status().unwrap().state, X11State::Active);
+    // Loopback in every spelling is never "remote".
+    for d in ["127.0.0.1:0", "localhost:0", "[::1]:0"] {
+        let h = Hostile::start(Behavior::default()).await;
+        let c = connect(
+            &hostile_opts(h.port, d, Path::new("/nonexistent")),
+            &Arc::new(Script::new()),
+        )
+        .await
+        .expect("connect");
+        let _s = open_plain(&c).await;
+        assert_eq!(h.x11_requests().len(), 1, "{d}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_expiry_of_one_session_does_not_hide_the_other_and_ended_is_sent_once() {
+    let h = Hostile::start(Behavior::default()).await;
+    let x = FakeX::start(Mode::Sink).await;
+    let auth = x.auth(&random16());
+    let mut o = hostile_opts(h.port, &x.display(), &auth.path);
+    o.forward_x11_timeout_secs = Some(2);
+    let c = connect(&o, &Arc::new(Script::new()))
+        .await
+        .expect("connect");
+    let mut ev = Events::new(&c);
+    let a = open_plain(&c).await;
+    let fake = unhex(&h.x11_requests()[0].1);
+    let ch = h.open_x11_channel().await.expect("in time");
+    ch.data(&setup_bytes(true, MIT, &fake)[..]).await.unwrap();
+    assert!(until(10, || x.conns.load(SeqCst) == 1).await);
+    tokio::time::sleep(Duration::from_millis(2200)).await;
+    let b = open_plain(&c).await;
+    // The second session could not get forwarding (the time is up) and says so, but the first
+    // one still has it: the state is not overwritten.
+    let st = c.x11_status().unwrap();
+    assert_eq!(st.state, X11State::Active, "{st:?}");
+    assert_eq!(st.last_refusal, Some(X11Refusal::Expired));
+    drop(b);
+    assert_eq!(c.x11_status().unwrap().state, X11State::Active);
+    drop(a);
+    assert!(ev.wait(5, |e| *e == X11Event::Ended).await, "{:?}", ev.seen);
+    // The channel of the first session is still open: ended, but with a window.
+    let st = c.x11_status().unwrap();
+    assert_eq!(st.state, X11State::EndedWindowsOpen, "{st:?}");
+    assert_eq!(st.open_windows, 1);
+    let _ = ch.close().await;
+    assert!(until(5, || c.x11_status().unwrap().state == X11State::Ended).await);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    ev.pull();
+    assert_eq!(
+        ev.seen.iter().filter(|e| **e == X11Event::Ended).count(),
+        1,
+        "{:?}",
+        ev.seen
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn windows_events_never_go_backwards() {
+    let mut s = hostile_setup(Mode::Sink, Behavior::default(), true).await;
+    // Many channels opened and closed at once.
+    let mut chans = Vec::new();
+    for _ in 0..40 {
+        chans.push(s.h.open_x11_channel().await.expect("opened"));
+    }
+    assert!(until(10, || s.c.x11_status().unwrap().open_windows == 40).await);
+    for ch in &chans {
+        let _ = ch.close().await;
+    }
+    assert!(until(10, || s.c.x11_status().unwrap().open_windows == 0).await);
+    s.ev.pull();
+    let seen: Vec<usize> =
+        s.ev.seen
+            .iter()
+            .filter_map(|e| match e {
+                X11Event::Windows { open } => Some(*open),
+                _ => None,
+            })
+            .collect();
+    let mut prev = 0usize;
+    for (i, n) in seen.iter().enumerate() {
+        assert_eq!(
+            n.abs_diff(prev),
+            1,
+            "event {i}: {prev} -> {n}; all: {seen:?}"
+        );
+        prev = *n;
+    }
+    assert_eq!(prev, 0, "{seen:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_timeout_clock_starts_when_the_server_accepts() {
+    // The server takes 1.5 s to answer the request; the timeout is 2 s. A channel opened one
+    // second after the answer is in time.
+    let h = Hostile::start(Behavior {
+        x11_reply_delay_ms: 1500,
+        ..Behavior::default()
+    })
+    .await;
+    let x = FakeX::start(Mode::Sink).await;
+    let auth = x.auth(&random16());
+    let mut o = hostile_opts(h.port, &x.display(), &auth.path);
+    o.forward_x11_timeout_secs = Some(2);
+    let c = connect(&o, &Arc::new(Script::new()))
+        .await
+        .expect("connect");
+    let _s = open_plain(&c).await;
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    assert!(h.open_x11_channel().await.is_ok(), "{:?}", c.x11_status());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_burst_of_refusals_is_summed_up() {
+    let mut s = hostile_setup(Mode::Sink, Behavior::default(), true).await;
+    let mut wrong = s.fake.clone();
+    wrong[0] ^= 1;
+    let mut chans = Vec::new();
+    for _ in 0..30 {
+        let ch = s.h.open_x11_channel().await.expect("opened");
+        ch.data(&setup_bytes(true, MIT, &wrong)[..]).await.unwrap();
+        chans.push(ch);
+    }
+    assert!(until(10, || s.c.x11_status().unwrap().refused_channels == 30).await);
+    assert!(
+        s.ev.wait(5, |e| matches!(e, X11Event::ChannelsRefused { .. }))
+            .await,
+        "{:?}",
+        s.ev.seen
+    );
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    s.ev.pull();
+    let singles =
+        s.ev.seen
+            .iter()
+            .filter(|e| matches!(e, X11Event::ChannelRefused(_)))
+            .count();
+    let summed: u64 =
+        s.ev.seen
+            .iter()
+            .map(|e| match e {
+                X11Event::ChannelsRefused { count, first, last } => {
+                    assert_eq!(first, &X11Refusal::WrongCookie);
+                    assert_eq!(last, &X11Refusal::WrongCookie);
+                    *count
+                }
+                _ => 0,
+            })
+            .sum();
+    assert!(
+        singles <= 3,
+        "a flood is not reported one by one: {singles}"
+    );
+    assert_eq!(singles as u64 + summed, 30, "{:?}", s.ev.seen);
+    // The status is exact all the same.
+    assert_eq!(s.c.x11_status().unwrap().refused_channels, 30);
+}
+
+#[test]
+fn a_channel_that_has_not_authenticated_is_dropped_quickly() {
+    // It holds one of the 64 slots until then; a real client's setup arrives in milliseconds
+    // (measured: at most 0.8 ms from the channel being served to the setup being complete,
+    // through the docker fixture).
+    assert!(X11_SETUP_TIMEOUT <= Duration::from_secs(5));
+    assert!(X11_SETUP_TIMEOUT >= Duration::from_secs(1));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_authority_file_that_is_not_a_small_regular_file_is_refused_quickly() {
+    let dir = tempfile::tempdir().unwrap();
+    let fifo = dir.path().join("fifo");
+    assert!(
+        Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let big = dir.path().join("big");
+    std::fs::write(&big, vec![0u8; 2 * 1024 * 1024]).unwrap();
+    let x = FakeX::start(Mode::Sink).await;
+    for (label, path) in [("fifo", &fifo), ("2 MiB file", &big)] {
+        // Trusted: the channel is refused, promptly, and nothing is held.
+        let h = Hostile::start(Behavior::default()).await;
+        let o = hostile_opts(h.port, &x.display(), path);
+        let c = connect(&o, &Arc::new(Script::new()))
+            .await
+            .expect("connect");
+        let mut ev = Events::new(&c);
+        let _sess = open_plain(&c).await;
+        let fake = unhex(&h.x11_requests()[0].1);
+        let mut ch = h.open_x11_channel().await.expect("opened");
+        ch.data(&setup_bytes(true, MIT, &fake)[..]).await.unwrap();
+        let t0 = Instant::now();
+        assert!(closed_by_client(&mut ch, 8).await, "{label}: trusted hangs");
+        assert!(t0.elapsed() < Duration::from_secs(7), "{label}");
+        assert!(
+            ev.wait(2, |e| matches!(
+                e,
+                X11Event::ChannelRefused(X11Refusal::AuthFile(_))
+            ))
+            .await,
+            "{label}: {:?}",
+            ev.seen
+        );
+        assert_eq!(x.conns.load(SeqCst), 0);
+        // Restricted: the shell opens without forwarding, promptly, and a second one too (the
+        // restricted lock is not left held).
+        let h = Hostile::start(Behavior::default()).await;
+        let mut o = hostile_opts(h.port, &x.display(), path);
+        o.forward_x11_trusted = false;
+        let c = connect(&o, &Arc::new(Script::new()))
+            .await
+            .expect("connect");
+        let t0 = Instant::now();
+        let _a = open_plain(&c).await;
+        let _b = open_plain(&c).await;
+        assert!(t0.elapsed() < Duration::from_secs(7), "{label}: restricted");
+        let st = c.x11_status().unwrap();
+        assert_eq!(st.state, X11State::Unavailable, "{label}");
+        assert!(
+            matches!(st.last_refusal, Some(X11Refusal::AuthFile(_))),
+            "{label}: {st:?}"
+        );
+    }
+}
+
+// ------------------------------------------------------------------ a real X server (Xvfb, no docker)
+
+/// Minimal X11 client over a forwarded channel, enough to ask a few questions.
+struct RawX {
+    ch: russh::Channel<russh::server::Msg>,
+    buf: Vec<u8>,
+    root: u32,
+    seq: u16,
+}
+
+enum Answer {
+    Reply(Vec<u8>),
+    Error(u8),
+}
+
+impl RawX {
+    async fn fill(&mut self, n: usize) {
+        let end = tokio::time::Instant::now() + Duration::from_secs(10);
+        while self.buf.len() < n {
+            match tokio::time::timeout_at(end, self.ch.wait()).await {
+                Ok(Some(russh::ChannelMsg::Data { data })) => self.buf.extend_from_slice(&data),
+                Ok(Some(russh::ChannelMsg::Close)) | Ok(None) | Err(_) => {
+                    panic!("the X connection ended")
+                }
+                Ok(Some(_)) => {}
+            }
+        }
+    }
+    async fn take(&mut self, n: usize) -> Vec<u8> {
+        self.fill(n).await;
+        self.buf.drain(..n).collect()
+    }
+    async fn connect(h: &Hostile, fake: &[u8]) -> RawX {
+        let ch = h.open_x11_channel().await.expect("opened");
+        ch.data(&setup_bytes(true, MIT, fake)[..]).await.unwrap();
+        let mut x = RawX {
+            ch,
+            buf: Vec::new(),
+            root: 0,
+            seq: 0,
+        };
+        let head = x.take(8).await;
+        assert_eq!(head[0], 1, "the X server refused the connection");
+        let extra = x
+            .take(usize::from(u16::from_le_bytes([head[6], head[7]])) * 4)
+            .await;
+        let pad = |n: usize| (n + 3) & !3;
+        let vlen = usize::from(u16::from_le_bytes([extra[16], extra[17]]));
+        let off = 32 + pad(vlen) + 8 * usize::from(extra[21]);
+        x.root = u32::from_le_bytes([extra[off], extra[off + 1], extra[off + 2], extra[off + 3]]);
+        x
+    }
+    async fn request(&mut self, data: &[u8]) -> Answer {
+        self.seq = self.seq.wrapping_add(1);
+        self.ch.data(data).await.unwrap();
+        loop {
+            let h = self.take(32).await;
+            let seq = u16::from_le_bytes([h[2], h[3]]);
+            match h[0] {
+                0 if seq == self.seq => return Answer::Error(h[1]),
+                1 => {
+                    let words = u32::from_le_bytes([h[4], h[5], h[6], h[7]]) as usize;
+                    let extra = self.take(words * 4).await;
+                    if seq == self.seq {
+                        let mut all = h;
+                        all.extend_from_slice(&extra);
+                        return Answer::Reply(all);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    async fn extension_present(&mut self, name: &[u8]) -> bool {
+        let pad = (name.len() + 3) & !3;
+        let mut d = vec![98, 0];
+        d.extend_from_slice(&((2 + pad / 4) as u16).to_le_bytes());
+        d.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        d.extend_from_slice(&[0, 0]);
+        d.extend_from_slice(name);
+        d.resize(8 + pad, 0);
+        match self.request(&d).await {
+            Answer::Reply(r) => r[8] != 0,
+            Answer::Error(e) => panic!("QueryExtension failed with error {e}"),
+        }
+    }
+    async fn get_image_root(&mut self) -> Answer {
+        let mut d = vec![73, 2];
+        d.extend_from_slice(&5u16.to_le_bytes());
+        d.extend_from_slice(&self.root.to_le_bytes());
+        d.extend_from_slice(&[0, 0, 0, 0, 10, 0, 10, 0]);
+        d.extend_from_slice(&0xffff_ffffu32.to_le_bytes());
+        self.request(&d).await
+    }
+    async fn grab_keyboard_root(&mut self) -> Answer {
+        let mut d = vec![31, 0];
+        d.extend_from_slice(&4u16.to_le_bytes());
+        d.extend_from_slice(&self.root.to_le_bytes());
+        d.extend_from_slice(&[0, 0, 0, 0, 1, 1, 0, 0]);
+        self.request(&d).await
+    }
+    async fn query_tree_root(&mut self) -> Answer {
+        let mut d = vec![15, 0];
+        d.extend_from_slice(&2u16.to_le_bytes());
+        d.extend_from_slice(&self.root.to_le_bytes());
+        self.request(&d).await
+    }
+}
+
+const BAD_ACCESS: u8 = 10;
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_a_restricted_client_is_denied_is_pinned() {
+    if skip_allowed() {
+        eprintln!("SKIPPED (NEKOTERM_SSH_TESTS=skip): needs Xvfb");
+        return;
+    }
+    let x = Xvfb::start(false, &[]);
+    for trusted in [true, false] {
+        let h = Hostile::start(Behavior::default()).await;
+        let mut o = hostile_opts(h.port, &x.display(), &x.auth.path);
+        o.forward_x11_trusted = trusted;
+        let c = connect(&o, &Arc::new(Script::new()))
+            .await
+            .expect("connect");
+        let _s = open_plain(&c).await;
+        let fake = unhex(&h.x11_requests()[0].1);
+        let mut cl = RawX::connect(&h, &fake).await;
+        let xtest = cl.extension_present(b"XTEST").await;
+        let record = cl.extension_present(b"RECORD").await;
+        let xinput = cl.extension_present(b"XInputExtension").await;
+        let image = cl.get_image_root().await;
+        let grab = cl.grab_keyboard_root().await;
+        let tree = cl.query_tree_root().await;
+        if trusted {
+            // The control: the same questions with the user's own cookie.
+            assert!(xtest, "a trusted client sees XTEST");
+            assert!(
+                matches!(image, Answer::Reply(_)),
+                "a trusted client can read the screen"
+            );
+            assert!(matches!(grab, Answer::Reply(_)));
+        } else {
+            // Denied to a restricted client.
+            assert!(!xtest, "XTEST must be hidden");
+            assert!(!record, "RECORD must be hidden");
+            assert!(!xinput, "XInput must be hidden");
+            assert!(
+                matches!(image, Answer::Error(BAD_ACCESS)),
+                "GetImage on the root must be denied"
+            );
+            assert!(
+                matches!(grab, Answer::Error(BAD_ACCESS)),
+                "GrabKeyboard must be denied"
+            );
+            // Allowed (and documented as such in the README): listing the windows.
+            assert!(matches!(tree, Answer::Reply(_)));
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restarted_x_server_is_noticed_and_never_replaced_by_trusted_access() {
+    if skip_allowed() {
+        eprintln!("SKIPPED (NEKOTERM_SSH_TESTS=skip): needs Xvfb");
+        return;
+    }
+    let mut x = Xvfb::start(false, &[]);
+    let h = Hostile::start(Behavior::default()).await;
+    let mut o = hostile_opts(h.port, &x.display(), &x.auth.path);
+    o.forward_x11_trusted = false;
+    let c = connect(&o, &Arc::new(Script::new()))
+        .await
+        .expect("connect");
+    let mut ev = Events::new(&c);
+    let _first = open_plain(&c).await;
+    let fake = unhex(&h.x11_requests()[0].1);
+    let mut cl = RawX::connect(&h, &fake).await;
+    assert!(!cl.extension_present(b"XTEST").await);
+    drop(cl);
+    x.restart();
+    assert!(
+        ev.wait(10, |e| matches!(
+            e,
+            X11Event::Unavailable(X11Refusal::RestrictedLost(_))
+        ))
+        .await,
+        "{:?}",
+        ev.seen
+    );
+    let st = c.x11_status().unwrap();
+    assert_eq!(st.state, X11State::Unavailable, "{st:?}");
+    // The server is back, with the user's cookie, but the restricted one is gone. A client on
+    // the remote side must be refused, not served with the user's own cookie.
+    let mut ch = h.open_x11_channel().await.expect("armed, so accepted");
+    ch.data(&setup_bytes(true, MIT, &fake)[..]).await.unwrap();
+    assert!(closed_by_client(&mut ch, 10).await);
+    assert!(
+        ev.wait(5, |e| matches!(
+            e,
+            X11Event::ChannelRefused(X11Refusal::RestrictedLost(_))
+        ))
+        .await,
+        "{:?}",
+        ev.seen
+    );
+    // The next shell makes a new restricted authorization and forwarding works again.
+    let _second = open_plain(&c).await;
+    assert_eq!(h.x11_requests().len(), 2);
+    assert_eq!(c.x11_status().unwrap().state, X11State::Active);
+    let mut cl = RawX::connect(&h, &fake).await;
+    assert!(
+        !cl.extension_present(b"XTEST").await,
+        "the new authorization is restricted too"
+    );
 }

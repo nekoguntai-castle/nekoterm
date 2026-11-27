@@ -249,7 +249,7 @@ superset"). Anything russh 0.65.4 does not implement (blowfish, arcfour, `sntrup
 
 ### X11 forwarding
 
-Engine only (`src/ssh/x11/`); there is no screen for it yet. Set `ConnectOptions::forward_x11` (ssh_config `ForwardX11`) and every
+Engine only (`src/ssh/x11/`); there is no screen for it yet, so the app forces `forward_x11 = false` whatever ssh_config says (see "Before the app switches it on" below). Set `ConnectOptions::forward_x11` (ssh_config `ForwardX11`) and every
 shell or command session of the connection sends `x11-req` before its shell, as `ssh -X` does.
 
 ```rust
@@ -258,6 +258,7 @@ o.forward_x11 = true;                  // ForwardX11 yes
 o.forward_x11_trusted = false;         // ForwardX11Trusted: false is `ssh -X` (restricted), true is `ssh -Y`
 o.forward_x11_timeout_secs = None;     // ForwardX11Timeout: None = OpenSSH default, Some(0) = never
 o.x11_display = None;                  // None = $DISPLAY (Windows: localhost:0 when unset)
+o.allow_remote_display = false;        // a display on another machine is refused (the cookie would cross the network in plaintext)
 o.x11_xauthority = None;               // None = $XAUTHORITY, else ~/.Xauthority
 let conn = SshConnection::connect(&o, prompter).await?;
 let mut events = conn.x11_events().unwrap();   // tokio broadcast::Receiver<X11Event>, subscribe before the first shell
@@ -266,21 +267,31 @@ conn.x11_status();                     // Option<X11Status>: poll instead of (or
 ```
 
 * **What a UI can show.** `X11Event`: `Requested`, `Active`, `RefusedByServer` (the session goes on without forwarding),
-  `Unavailable(why)` (no display, bad display name), `Windows { open }` ("N windows open": X connections, about one per application),
-  `ChannelRefused(X11Refusal)` (`NotRequested`, `TooManyChannels`, `Expired`, `WrongCookie`, `WrongProtocol`, `MalformedSetup`,
-  `SetupTimeout`, `NoLocalServer` ("refused: no local X server"), `AuthFile`, `LocalServerDenied`), `Ended`. `X11Status` carries the state
-  (`NotRequested | Requested | Active | RefusedByServer | Unavailable | Ended | Stopped`), open and total windows, the number of refused
-  channels, the last refusal and bytes each way. `X11Refusal` implements `Display` for the text; `LocalServerDenied` carries the local
+  `Unavailable(why)` (forwarding could not be set up for this session, which then goes on without it: no display, bad display name,
+  display on another machine, no local X server, unusable authority file, restricted mode not available, or the restricted authorization
+  was lost because the X server restarted), `Windows { open }` ("N windows open": X connections, about one per application; sent in the order
+  the count changed, so it never goes backwards), `ChannelRefused(X11Refusal)` (`NotRequested`, `TooManyChannels`, `Expired`, `WrongCookie`,
+  `WrongProtocol`, `MalformedSetup`, `SetupTimeout`, `NoLocalServer` ("refused: no local X server"), `AuthFile`, `LocalServerDenied`,
+  `RestrictedLost`), `ChannelsRefused { count, first, last }` (refusals are reported one by one at most once a second; the rest of a burst is
+  summed up here: how many, and the first and last reason), `Ended` (once each time the last session that had forwarding ends). `X11Status`
+  carries the state, derived from the sessions that have forwarding and the windows that are open
+  (`NotRequested | Requested | Active | RefusedByServer | Unavailable | Ended | EndedWindowsOpen | Stopped`; `EndedWindowsOpen` is "the session
+  ended, N windows are still open"), open and total windows (a connection the local X server refused is a refused channel, not a window),
+  the number of refused channels, the last refusal and bytes each way. `X11Refusal` implements `Display` for the text; `LocalServerDenied` carries the local
   server's own wording as `Untrusted`. The events channel is bounded (64): a subscriber that falls behind loses the oldest, `x11_status()` is the truth.
 * **Parsed from ssh_config:** `ForwardX11`, `ForwardX11Trusted`, `ForwardX11Timeout` (`90`, `20m`, `1h30m`; a value that does not parse is
   a warning), `XAuthLocation` (recorded and unused: no `xauth` program is ever started). CLI meaning to document in a UI: `-X` is
   `ForwardX11 yes` with `ForwardX11Trusted no`, `-Y` is both `yes`. `ForwardX11Trusted` defaults to `no` here as in OpenSSH.
 * **Local X server.** From the display name: `:N` / `unix:N` is the platform's local transport (Unix: the Linux abstract socket, then
-  `/tmp/.X11-unix/XN`; Windows: TCP `localhost:6000+N`), `host:N` and `[v6]:N` is TCP to `host:6000+N`, `/path/name:N` (macOS launchd
-  style) is that Unix socket. The platform choice lives in one seam, `platform::connect_local_x11`.
+  `/tmp/.X11-unix/XN`; Windows: TCP `127.0.0.1:6000+N`, the address and never the name `localhost`), `host:N` and `[v6]:N` is TCP to
+  `host:6000+N`, `/path/name:N` (macOS launchd style) is that Unix socket. The platform choice lives in one seam,
+  `platform::connect_local_x11`. A TCP host is resolved once (`localhost` is `127.0.0.1` without asking the resolver); the same addresses
+  choose the cookie from the authority file and are connected to. **A display on another machine is refused** (`RemoteDisplay`) unless
+  `allow_remote_display` is set: the X connection setup carries the cookie in plaintext, so across a network anyone on the path could
+  take it (and with it the user's X session in trusted mode). Loopback addresses and Unix sockets are always allowed.
 * **Authentication spoofing.** The server is given only a random 128-bit *fake* cookie (`MIT-MAGIC-COOKIE-1`). On every X11 channel the
   first bytes must be an X connection setup that parses (either byte order, padding, name and data at most 256 bytes each, finished
-  within 10 s) and carries exactly the fake cookie (constant-time comparison). Only then is the local X server contacted, with the real
+  within 3 s) and carries exactly the fake cookie (constant-time comparison). Only then is the local X server contacted, with the real
   cookie put in the setup's place; bytes the client pipelined behind its setup follow unchanged. Anything else closes the channel and is
   reported; the X server never sees it. The real cookie comes from the Xauthority file read at that moment (format parsed in
   `x11/xauth.rs`: `Local`, `LocalHost`, `Wild`, `Internet`, `Internet6` families, display number, first match wins as in libXau),
@@ -289,12 +300,19 @@ conn.x11_status();                     // Option<X11Status>: poll instead of (or
   A damaged or unreadable authority file is `AuthFile` and the channel is refused.
 * **Restricted mode (`-X`, `ForwardX11Trusted no`, the default) is implemented**, without `xauth` or an X library: at the first session
   the engine speaks the X SECURITY extension itself (`QueryExtension`, then `SecurityGenerateAuthorization`, untrusted, with the timeout)
-  and uses the cookie it gets. If the local server has no SECURITY extension, or refuses, `open_shell` fails with an error that says
-  so and names `ForwardX11Trusted yes`; it never falls back to trusted behaviour. The server revokes a generated cookie when the
-  connection that made it closes (measured), so that one connection is held open until the SSH connection ends.
+  and uses the cookie it gets. If that cannot be had (no local X server, no SECURITY extension, it refuses, the authority file is
+  unusable), the shell **opens without X11**: no `x11-req` is sent, the state is `Unavailable` and `last_refusal` is
+  `RestrictedUnavailable` (the text says why and names `ForwardX11Trusted yes`) or `NoLocalServer` / `AuthFile`, and an `Unavailable` event is sent.
+  It never falls back to trusted behaviour. The generating connection to the X server is held open for as long as forwarding lives and
+  watched: if it ends (the X server was restarted), the cookie is marked invalid, the state becomes `Unavailable` with
+  `RestrictedLost`, channels from the remote side are refused (never served with the user's own cookie), and the next shell or command
+  session makes a new restricted cookie. Measured on Xvfb: a generated cookie stops working when its timeout passes *idle* (unused and
+  no client holding it), or when the generating connection and every client that connected with it are gone; while a client that
+  connected with it is still connected it stays valid even if the generating connection closes, and a cookie that is in use does
+  not expire at the timeout.
 * **Limits.** 64 X11 channels open at once (`MAX_X11_CHANNELS`; the 65th is refused), each bounded by the 4 MiB channel window, setup within
-  10 s (`X11_SETUP_TIMEOUT`), `ForwardX11Timeout` (untrusted default 20 minutes, trusted default none): later channels are refused
-  with `Expired` and the generated cookie expires with it. A channel arriving when no live session requested forwarding is rejected (`NotRequested`).
+  3 s (`X11_SETUP_TIMEOUT`; a channel that has not authenticated holds one of the 64 slots, a real client's setup arrives within milliseconds: measured at most 0.8 ms on loopback), `ForwardX11Timeout` (untrusted default 20 minutes, trusted default none): later channels are refused
+  with `Expired` and the generated cookie expires with it. The clock starts when the server accepts the first request. The authority file is opened without blocking, must be a regular file of at most 1 MiB, and is read with a time limit; a FIFO or an oversized file is `AuthFile`, never a hang. A channel arriving when no live session requested forwarding is rejected (`NotRequested`).
 * **Flow control** is the other forwards' discipline: window goes back to the server only after the bytes were written to the local X
   server, and the local server is read only while the server's window has room. A remote client that never reads, or a local server that
   never reads, stalls only that channel.
@@ -302,19 +320,41 @@ conn.x11_status();                     // Option<X11Status>: poll instead of (or
 **Security model.** With `-Y` (trusted) a program on the remote host that can read the user's `~/.Xauthority` entry (or the fake cookie in
 the remote session) has the full power of the local user's X session: it can read the screen and every window, log keystrokes (including
 passwords typed into other windows), inject keystrokes and mouse input (so run commands in a local terminal), and set the clipboard. Use it
-only for hosts as trusted as the local machine. With `-X` (restricted) the X server enforces, per the SECURITY extension, that these
-clients cannot do the dangerous part of that: they cannot read or change other clients' windows or properties, capture the keyboard or
-screen, or use XTEST/RECORD (tested: `XTEST` is hidden from them). They can still draw windows (a fake password prompt is possible),
-exhaust server resources and see their own windows. SECURITY is old and OpenSSH's own manual says `-X` is not a guarantee. What the remote
-host can *never* do in either mode: obtain the real cookie (it is never sent), keep access after the SSH session ends (the fake cookie
-is useless without the SSH channel, and a restricted cookie dies with the connection), or open channels without having been asked
-(rejected before they exist) or without the fake cookie (closed before the X server is touched). Text from the server (the originator
-address of an X11 channel) is not used or shown.
+only for hosts as trusted as the local machine.
+
+With `-X` (restricted) the X server enforces the SECURITY extension for the connection. Measured on Xvfb with a client that holds a
+generated untrusted cookie (a trusted client owning windows and the clipboard was the other party):
+
+* *Allowed* (restricted clients can still do these): list all windows (`QueryTree` on the root), read other clients' window titles
+  (`GetProperty WM_NAME`), `GetSelectionOwner`, take clipboard ownership (`SetSelectionOwner CLIPBOARD`: the user's next paste can be the
+  remote program's text), `QueryPointer`, and `ConvertSelection` on a selection another client owns: the owner receives the
+  `SelectionRequest` and, as every ordinary clipboard owner does, answers it, so **the clipboard contents reach a restricted client**
+  (checked: the answer was written into the restricted client's window and it read it back). They can also draw windows (a fake password
+  prompt is possible) and exhaust server resources.
+* *Denied*: `GetImage` on the root or on other clients' windows (BadAccess), `GrabKeyboard`, the XTEST, RECORD and XInput extensions
+  (hidden: `QueryExtension` says they are absent), `QueryKeymap` (answered with zeroes), `SendEvent` to other clients' windows,
+  `ReparentWindow` and `KillClient` on other clients' windows. A test pins the denied set (`GetImage`, `GrabKeyboard`, XTEST, RECORD,
+  XInput) so a change that weakens it fails.
+
+SECURITY is old and OpenSSH's own manual says `-X` is not a guarantee. What the remote host can *never* do in either mode: obtain the
+real cookie (it is never sent), keep access after the SSH session ends (the fake cookie is useless without the SSH channel; a restricted
+cookie stays valid while an X client that uses it is connected, and stops working when it is idle for the timeout or after the
+connection that made it and every user of it are gone), or open channels without having been asked (rejected before they exist) or
+without the fake cookie (closed before the X server is touched). Text from the server (the originator address of an X11 channel) is not
+used or shown. Windows that were open when the session ended keep working until their programs close them (`EndedWindowsOpen`).
+
+**Before the app switches it on.** The app forces `forward_x11 = false` for every bookmark and quick connect (`force_x11_off` in
+`crates/nekoterm/src/connect/mapping.rs`, also applied in `ssh_view::resolve`), because ssh_config's `Host * / ForwardX11 yes` is common and
+nothing in the app shows it. Remove that call only together with a screen that shows: a per-tab indicator that says whether forwarding is
+trusted or restricted (and `Unavailable` / refused-by-server with the reason); where the setting came from (this bookmark, ssh_config
+file and line, command line); a first-use confirmation for **trusted** mode, per host, before the first trusted request to it; the number
+of windows open (and "ended, N windows open"); and refusals, rate limited (`ChannelRefused` then the summed `ChannelsRefused`), not one
+line per attempt.
 
 **Per OS.** Linux: Xorg, or Xwayland on a Wayland desktop (Xwayland may not provide the SECURITY extension; where it does not, `-X` is refused with the error above and
 `-Y` must be chosen on purpose; `$DISPLAY` is set by the session). macOS: needs XQuartz (`$DISPLAY` is a launchd socket path, handled as
 a Unix socket). Windows: needs an X server application (VcXsrv, X410, ...) that listens on TCP
-`localhost:6000+N` with access allowed for the local user; `$DISPLAY` is normally unset, so `localhost:0` is assumed; these servers use no
+`127.0.0.1:6000+N` with access allowed for the local user; `$DISPLAY` is normally unset, so `localhost:0` is assumed (connected to as `127.0.0.1`, never by name). Two limits: when no X server is running, another local user can listen on that port and would receive the connection and the cookie in it (a TCP loopback display has no owner check); and the authority file's `Local` entries are matched against `%COMPUTERNAME%`, which can differ in case or spelling from the name an X server writes there, in which case the entry is not found; these servers use no
 Xauthority file by default (the setup is then sent without authorization), and it is not known which implement SECURITY, so `-X` may need `-Y` there.
 The remote host needs `X11Forwarding yes` in `sshd_config` and `xauth` installed.
 
