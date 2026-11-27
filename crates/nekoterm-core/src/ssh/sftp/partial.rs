@@ -697,18 +697,6 @@ impl TempFiles {
         self.lock().files.get(&key_of(dst)).cloned()
     }
 
-    /// Is the destination recorded as finished or kept (any source)?
-    #[cfg(all(test, unix))]
-    pub(crate) fn is_done(&self, dst: &Dest) -> bool {
-        self.lock().done.contains_key(&hk(dst))
-    }
-
-    /// Number of finished and kept entries.
-    #[cfg(all(test, unix))]
-    pub(crate) fn done_count(&self) -> usize {
-        self.lock().done.len()
-    }
-
     /// Absent / anything -> Temp. Call *before* the temporary file is created. An entry of
     /// another file of ours that this replaces is kept as superseded (invariant 7).
     pub(crate) fn begin_temp(
