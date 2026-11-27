@@ -212,7 +212,11 @@ fn a_dead_path_stops_logging_and_reports_it_without_panicking() {
     log.output(b"abcdefghij");
     log.output(b"klmnopqrst");
     std::thread::sleep(Duration::from_millis(200));
+    // The logger has stopped: later output is dropped and counted.
+    std::thread::sleep(Duration::from_millis(300));
+    log.output(b"after the stop");
     let st = log.finish();
+    assert!(st.dropped_chunks >= 1, "{st:?}");
     assert!(st.error.is_some(), "{st:?}");
 }
 

@@ -190,7 +190,11 @@ fn rotation_never_deletes_or_replaces_files_it_did_not_create() {
     for _ in 0..5 {
         log.output(&[b'z'; 60]);
     }
+    // The logger has stopped: later output is dropped and counted.
+    std::thread::sleep(Duration::from_millis(300));
+    log.output(b"after the stop");
     let st = log.finish();
+    assert!(st.dropped_chunks >= 1, "{st:?}");
     assert!(
         st.error
             .as_deref()
@@ -210,7 +214,11 @@ fn rotation_never_deletes_or_replaces_files_it_did_not_create() {
     for _ in 0..5 {
         log.output(&[b'z'; 60]);
     }
+    // The logger has stopped: later output is dropped and counted.
+    std::thread::sleep(Duration::from_millis(300));
+    log.output(b"after the stop");
     let st = log.finish();
+    assert!(st.dropped_chunks >= 1, "{st:?}");
     assert!(st.error.is_some(), "{st:?}");
     assert_eq!(read(&target), b"target data");
     assert!(
