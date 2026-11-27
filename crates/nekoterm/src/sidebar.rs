@@ -1031,6 +1031,7 @@ impl Sidebar {
                     confirm_label: "Delete".into(),
                     danger: true,
                     unattended: false,
+                    quiet_period: false,
                     alt: None,
                     details: Vec::new(),
                     then: Rc::new(move |_w, cx| {

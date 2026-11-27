@@ -105,7 +105,7 @@ impl Target {
         self.port.unwrap_or(self.scheme.default_port())
     }
 
-    fn host_for_display(&self) -> String {
+    pub fn host_for_display(&self) -> String {
         if self.host.contains(':') {
             format!("[{}]", self.host)
         } else {
@@ -127,8 +127,9 @@ impl Target {
         )
     }
 
-    /// The text handed to the ordinary quick-connect path (`[user@]host[:port]` for SSH,
-    /// `telnet://host:port` for telnet). Built from the checked parts, never from the input.
+    /// The text kept in the quick-connect history (`[user@]host[:port]` for SSH, the port only
+    /// when the link gave one; `telnet://host:port` for telnet). Built from the checked parts.
+    /// It is never parsed again to connect: the connect path takes the [`Target`] itself.
     pub fn quick_text(&self) -> String {
         match self.scheme {
             Scheme::Ssh => {
@@ -137,11 +138,10 @@ impl Target {
                     .as_ref()
                     .map(|u| format!("{u}@"))
                     .unwrap_or_default();
-                format!(
-                    "{user}{}:{}",
-                    self.host_for_display(),
-                    self.port_or_default()
-                )
+                match self.port {
+                    Some(p) => format!("{user}{}:{p}", self.host_for_display()),
+                    None => format!("{user}{}", self.host_for_display()),
+                }
             }
             Scheme::Telnet => format!(
                 "telnet://{}:{}",
@@ -220,7 +220,22 @@ fn check_host(h: &str) -> Result<String, LinkError> {
             return Err(LinkError::BadHost);
         }
     }
+    // A name whose labels are all numbers (`127.1`, `2130706433`, `0x7f.1`, `010.0.0.1`) is read
+    // as an address by the system resolver in ways that differ from the dotted form a person
+    // reads (short forms, hex, octal). Only a strict dotted quad is accepted, shown as the
+    // canonical address it is.
+    if h.split('.').all(numeric_label) {
+        let addr: std::net::Ipv4Addr = h.parse().map_err(|_| LinkError::BadHost)?;
+        return Ok(addr.to_string());
+    }
     Ok(h.to_ascii_lowercase())
+}
+
+/// A label made only of digits, or of the `0x` prefix and hex digits.
+fn numeric_label(l: &str) -> bool {
+    l.bytes().all(|b| b.is_ascii_digit())
+        || l.get(..2).is_some_and(|p| p.eq_ignore_ascii_case("0x"))
+            && l[2..].bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 fn parse_port(p: &str) -> Result<u16, LinkError> {
@@ -466,6 +481,37 @@ mod tests {
             ok("ssh://xn--bcher-kva.example").host,
             "xn--bcher-kva.example"
         );
+    }
+
+    #[test]
+    fn numeric_host_forms_are_refused_not_reinterpreted() {
+        for h in [
+            "010.0.0.1",
+            "0x7f.1",
+            "2130706433",
+            "0177.0.0.1",
+            "127.1",
+            "0",
+            "0x7f000001",
+            "1.2.3",
+            "1.2.3.4.5",
+            "256.1.1.1",
+        ] {
+            assert!(parse_url(&format!("ssh://{h}")).is_err(), "{h} on ssh");
+            assert!(
+                parse_url(&format!("telnet://{h}")).is_err(),
+                "{h} on telnet"
+            );
+            assert!(
+                parse_connect(&format!("u@{h}:22")).is_err(),
+                "{h} on --connect"
+            );
+        }
+        assert_eq!(ok("ssh://127.0.0.1").host, "127.0.0.1");
+        assert_eq!(ok("ssh://10.0.0.1:22").host, "10.0.0.1");
+        // Names that merely contain digits are names.
+        assert_eq!(ok("ssh://1host").host, "1host");
+        assert_eq!(ok("ssh://10.example").host, "10.example");
     }
 
     #[test]

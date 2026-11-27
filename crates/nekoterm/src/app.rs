@@ -211,6 +211,10 @@ pub struct ConfirmSpec {
     /// changed bookmark): Tab does not move focus for the first [`crate::confirm::UNATTENDED_TAB_GRACE`],
     /// so a command being typed underneath cannot walk to the button.
     pub unattended: bool,
+    /// The dialog was raised by external input (a link): its Connect and alt buttons answer only
+    /// after [`crate::confirm::QUIET_PERIOD`] with no key press (every key restarts it), by key
+    /// or by mouse; Cancel and Escape work at once. See [`crate::confirm::QuietGate`].
+    pub quiet_period: bool,
     /// A second choice besides Cancel and the confirm button (a link's "use bookmark ..."). It is
     /// never the default: focus starts on Cancel on a dangerous dialog.
     pub alt: Option<ConfirmAlt>,

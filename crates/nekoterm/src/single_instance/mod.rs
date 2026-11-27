@@ -56,7 +56,7 @@ pub struct Request {
     /// Links, bookmarks and `--connect` targets (`deep_link::Open`), as text. External input: the
     /// running instance parses each one again with the strict parsers and confirms URL forms.
     /// Absent in requests from an older launch.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub open: Vec<crate::deep_link::Open>,
 }
 
@@ -101,6 +101,27 @@ struct Wire {
 /// Version 2 added `Request::open`. A version 1 request (an older launch) is still read.
 const WIRE_VERSION: u32 = 2;
 const OLDEST_WIRE_VERSION: u32 = 1;
+
+/// The version a launch sends: 1 (byte for byte what an older NekoTerm sent, `open` left out)
+/// when it has nothing to open, so a plain start still reaches an older running instance after
+/// an upgrade; 2 when it carries links, `--bookmark` or `--connect`.
+fn wire_version_for(request: &Request) -> u32 {
+    if request.open.is_empty() {
+        OLDEST_WIRE_VERSION
+    } else {
+        WIRE_VERSION
+    }
+}
+
+/// What a launch tells its user when the running instance refuses a request with something to
+/// open: only an older version answers a plain "not accepted" to a well-formed version 2 request.
+const OLDER_INSTANCE: &str = "The NekoTerm that is already running for this profile is an older version and cannot take links or --bookmark / --connect requests. Close it and start NekoTerm again. Nothing was opened.";
+
+/// The answer to a request, as far as retrying is concerned: `Some(message)` when it will never
+/// be accepted (so waiting longer is pointless).
+fn final_refusal(answer: &str, request: &Request) -> Option<&'static str> {
+    (answer.trim() == "not accepted" && !request.open.is_empty()).then_some(OLDER_INSTANCE)
+}
 /// At most this many links, bookmarks and `--connect` targets in one request; more is a dropped request.
 pub const MAX_OPEN_PER_REQUEST: usize = 4;
 const MAX_LINE: u64 = 64 * 1024;
@@ -394,7 +415,7 @@ fn hand_over(data_dir: &Path, request: &Request, file: File) -> Outcome {
             Ok((mut conn, token)) => {
                 let _ = backend::set_timeouts(&conn, IO_TIMEOUT);
                 let wire = Wire {
-                    v: WIRE_VERSION,
+                    v: wire_version_for(request),
                     token,
                     request: request.clone(),
                 };
@@ -408,7 +429,12 @@ fn hand_over(data_dir: &Path, request: &Request, file: File) -> Outcome {
                             a.trim().strip_prefix("ok:").map(|n| n.trim().to_string()),
                         );
                     }
-                    Ok(a) => last = a.trim().to_string(),
+                    Ok(a) => {
+                        if let Some(why) = final_refusal(&a, request) {
+                            return Outcome::Refused(why.to_string());
+                        }
+                        last = a.trim().to_string()
+                    }
                     Err(e) => last = e,
                 }
             }
@@ -735,6 +761,53 @@ mod tests {
             json.contains(r#""kind":"url""#) && json.contains(r#""v":2"#),
             "{json}"
         );
+    }
+
+    fn encoded(request: Request) -> String {
+        serde_json::to_string(&Wire {
+            v: wire_version_for(&request),
+            token: "t".into(),
+            request,
+        })
+        .expect("json")
+    }
+
+    #[test]
+    fn a_request_with_nothing_to_open_is_encoded_exactly_as_the_older_version_did() {
+        // The bytes an older NekoTerm sent, fixed: an older running instance accepts only v:1.
+        assert_eq!(
+            encoded(Request::default()),
+            r#"{"v":1,"token":"t","request":{"ssh":[],"stream":[]}}"#
+        );
+        assert_eq!(
+            encoded(Request {
+                stream: vec!["telnet://h".into()],
+                ..Default::default()
+            }),
+            r#"{"v":1,"token":"t","request":{"ssh":[],"stream":["telnet://h"]}}"#
+        );
+        // Something to open needs version 2.
+        let with_open = encoded(Request {
+            open: vec![crate::deep_link::Open::Bookmark("b".into())],
+            ..Default::default()
+        });
+        assert!(with_open.starts_with(r#"{"v":2,"#) && with_open.contains(r#""open":["#));
+    }
+
+    #[test]
+    fn an_older_instance_that_refuses_something_to_open_is_not_waited_for() {
+        let plain = Request::default();
+        let open = Request {
+            open: vec![crate::deep_link::Open::Url("ssh://h".into())],
+            ..Default::default()
+        };
+        assert!(final_refusal("not accepted\n", &open).is_some());
+        assert!(final_refusal("not accepted", &plain).is_none());
+        // Other refusals keep their own text and the ordinary retry.
+        assert!(final_refusal("not accepted: the request is over its limits", &open).is_none());
+        assert!(final_refusal("bad request", &open).is_none());
+        let why = final_refusal("not accepted", &open).expect("refused");
+        assert!(why.contains("older version") && why.contains("Close it and start"));
     }
 
     #[test]
