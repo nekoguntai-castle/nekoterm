@@ -43,5 +43,30 @@ run 0 "both architectures cached: the default pair passes" --
 rm -f "$TMP/windows-msvc-sysroot/windows-msvc-sysroot/lib/x86_64-unknown-windows-msvc/kernel32.lib"
 run 2 "a partial x86_64 cache refuses" -- x86_64-pc-windows-msvc
 
+
+# Sysroot checksum (verify-xwin-sysroot.sh): matches, mismatches, bootstrap with no value.
+VERIFY="$ROOT/scripts/ci/verify-xwin-sysroot.sh"
+S="$TMP/sys"; mkdir -p "$S/include" "$S/lib"
+echo a >"$S/include/windows.h"; echo b >"$S/lib/kernel32.lib"
+vcheck() { # vcheck <expected exit> <label> <checksum file>
+  bash "$VERIFY" "$S" "$3" >"$TMP/out" 2>&1; local got=$?
+  if [ "$got" -ne "$1" ]; then echo "FAIL: $2 (exit $got, wanted $1)"; sed 's/^/    /' "$TMP/out"; fail=1; else echo "ok:   $2"; fi
+}
+printf '# comment only\n' >"$TMP/none.sha256"
+vcheck 1 "no recorded checksum fails" "$TMP/none.sha256"
+grep -Eq '^ +[0-9a-f]{64}$' "$TMP/out" || { echo "FAIL: bootstrap run did not print the value"; fail=1; }
+{ echo '# c'; grep -E '^ +[0-9a-f]{64}$' "$TMP/out" | tr -d ' '; } >"$TMP/good.sha256"
+vcheck 0 "recorded checksum matches" "$TMP/good.sha256"
+ln -s windows.h "$S/include/link.h"
+vcheck 0 "a symlink (the Windows.h fix) does not change the hash" "$TMP/good.sha256"
+echo c >"$S/lib/extra.lib"
+vcheck 1 "an added file is a mismatch" "$TMP/good.sha256"
+# An empty or missing sysroot is a setup error, never a value to record.
+E="$TMP/empty"; mkdir -p "$E"
+bash "$VERIFY" "$E" "$TMP/none.sha256" >"$TMP/out" 2>&1; got=$?
+if [ "$got" -ne 2 ]; then echo "FAIL: an empty sysroot is refused (exit $got, wanted 2)"; fail=1; else echo "ok:   an empty sysroot is refused"; fi
+bash "$VERIFY" "$TMP/does-not-exist" "$TMP/none.sha256" >"$TMP/out" 2>&1; got=$?
+if [ "$got" -ne 2 ]; then echo "FAIL: a missing sysroot is refused (exit $got, wanted 2)"; fail=1; else echo "ok:   a missing sysroot is refused"; fi
+
 [ "$fail" -eq 0 ] && echo "test-cross-gate: OK"
 exit "$fail"
