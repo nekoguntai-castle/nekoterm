@@ -148,6 +148,42 @@ pub struct ResolvedHost {
     pub warnings: Vec<String>,
 }
 
+/// OpenSSH time format (`sshd_config` TIME FORMATS): seconds, or a sum of `<n>[smhdw]` parts
+/// (`90`, `20m`, `1h30m`). `None` for anything else, including overflow.
+fn parse_time_secs(s: &str) -> Option<u64> {
+    let s = s.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let mut total: u64 = 0;
+    let mut num = String::new();
+    let mut seen = false;
+    for c in s.chars() {
+        if c.is_ascii_digit() {
+            num.push(c);
+            continue;
+        }
+        let mult: u64 = match c.to_ascii_lowercase() {
+            's' => 1,
+            'm' => 60,
+            'h' => 3600,
+            'd' => 86_400,
+            'w' => 604_800,
+            _ => return None,
+        };
+        let n: u64 = num.parse().ok()?;
+        total = total.checked_add(n.checked_mul(mult)?)?;
+        num.clear();
+        seen = true;
+    }
+    if !num.is_empty() {
+        // Trailing bare digits are seconds.
+        total = total.checked_add(num.parse::<u64>().ok()?)?;
+        seen = true;
+    }
+    seen.then_some(total)
+}
+
 fn tokenize(s: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
@@ -737,6 +773,17 @@ impl SshConfig {
             opts.known_hosts = Some(expand_tilde(&expand(&v)));
         }
         opts.hash_known_hosts = first("hashknownhosts").is_some_and(|v| yes(&v));
+        opts.forward_x11 = first("forwardx11").is_some_and(|v| yes(&v));
+        opts.forward_x11_trusted = first("forwardx11trusted").is_some_and(|v| yes(&v));
+        if let Some(v) = first("forwardx11timeout") {
+            match parse_time_secs(&v) {
+                Some(t) => opts.forward_x11_timeout_secs = Some(t),
+                None => warnings.push(format!("ForwardX11Timeout: cannot read the time {v:?}")),
+            }
+        }
+        if let Some(v) = first("xauthlocation") {
+            opts.xauth_location = Some(expand_tilde(&expand(&v)));
+        }
         opts.target.host_key_alias = first("hostkeyalias").filter(|a| names::valid_host(a));
         if let Some(c) = first_joined(&dirs, "remotecommand") {
             // Runs in the remote user's shell: every substituted value must be shell-safe.
@@ -1214,6 +1261,38 @@ mod tests {
                 .as_deref(),
             Some("echo fine")
         );
+    }
+
+    #[test]
+    fn time_formats() {
+        assert_eq!(parse_time_secs("90"), Some(90));
+        assert_eq!(parse_time_secs("20m"), Some(1200));
+        assert_eq!(parse_time_secs("1h30m"), Some(5400));
+        assert_eq!(parse_time_secs("1w"), Some(604_800));
+        assert_eq!(parse_time_secs("2m10"), Some(130));
+        assert_eq!(parse_time_secs("0"), Some(0));
+        for bad in ["", "m", "1x", "-5", "1.5h", "99999999999999999999w"] {
+            assert_eq!(parse_time_secs(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn x11_options_are_read() {
+        let c = cfg(
+            "Host x\n  ForwardX11 yes\n  ForwardX11Trusted yes\n  ForwardX11Timeout 5m\n  XAuthLocation ~/bin/xauth\nHost y\n  ForwardX11 yes\n  ForwardX11Timeout soon\nHost z\n  ForwardX11 no\n",
+        );
+        let x = c.resolve("x", None, None).expect("ok");
+        assert!(x.options.forward_x11);
+        assert!(x.options.forward_x11_trusted);
+        assert_eq!(x.options.forward_x11_timeout_secs, Some(300));
+        assert!(x.options.xauth_location.is_some());
+        let y = c.resolve("y", None, None).expect("ok");
+        assert!(y.options.forward_x11);
+        // ssh's default: untrusted.
+        assert!(!y.options.forward_x11_trusted);
+        assert_eq!(y.options.forward_x11_timeout_secs, None);
+        assert!(y.warnings.iter().any(|w| w.contains("ForwardX11Timeout")));
+        assert!(!c.resolve("z", None, None).expect("ok").options.forward_x11);
     }
 
     #[test]
