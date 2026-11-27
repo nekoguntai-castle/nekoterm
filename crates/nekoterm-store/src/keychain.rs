@@ -83,6 +83,15 @@ impl Guard {
     }
 }
 
+/// Tests that talk to the real OS keychain (which can prompt, unlock or write to a developer's
+/// keyring) run only when this environment variable is set to `1`. Every other test uses the
+/// vault or an in-memory external store.
+pub const REAL_KEYCHAIN_TESTS_ENV: &str = "NEKOTERM_REAL_KEYCHAIN_TESTS";
+
+pub fn real_keychain_tests_enabled() -> bool {
+    std::env::var(REAL_KEYCHAIN_TESTS_ENV).is_ok_and(|v| v == "1")
+}
+
 /// The process-wide breaker for the real OS keychain.
 static BREAKER: Guard = Guard::new();
 
@@ -233,6 +242,10 @@ mod tests {
     /// this machine; otherwise it reports that it skipped.
     #[test]
     fn real_keychain_round_trip_if_available() {
+        if !real_keychain_tests_enabled() {
+            eprintln!("SKIPPED real keychain test: set {REAL_KEYCHAIN_TESTS_ENV}=1 to run it");
+            return;
+        }
         if let Err(e) = Keychain::probe() {
             eprintln!("SKIPPED keychain test: not available here ({e})");
             return;
