@@ -85,6 +85,15 @@ fn seed_stream_bookmarks() {
             store.create_bookmark(b).expect("serial bookmark");
         }
     }
+    // `NEKOTERM_SEED_SSH_PORT`: an SSH bookmark "SshFixture" to 127.0.0.1 as `tester`, no saved password
+    // (`scripts/e2e-deep-links.sh`: the link that matches it, and `--bookmark`).
+    if let Some(p) = env("NEKOTERM_SEED_SSH_PORT") {
+        let mut b = Bookmark::ssh("SshFixture", "127.0.0.1", "tester");
+        if let Session::Ssh(s) = &mut b.session {
+            s.port = p.parse().expect("ssh port");
+        }
+        store.create_bookmark(b).expect("ssh bookmark");
+    }
     let mode = match env("NEKOTERM_SEED_LOG_MODE").as_deref() {
         Some("text") => LogKind::Text,
         Some("raw") => LogKind::Raw,

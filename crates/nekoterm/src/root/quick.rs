@@ -186,6 +186,8 @@ impl Root {
                     confirm_label: "Run".into(),
                     danger: true,
                     unattended,
+                    quiet_period: false,
+                    alt: None,
                     details: quick_run::detail_lines(&q.text, q.enter),
                     then: std::rc::Rc::new(move |window, cx| {
                         let (id, fp, name, go) = (id.clone(), fp.clone(), name.clone(), go.clone());
@@ -352,6 +354,8 @@ impl Root {
             danger: false,
             // Started by a key: Tab does not move focus for a moment.
             unattended: true,
+            quiet_period: false,
+            alt: None,
             details: Vec::new(),
             then: std::rc::Rc::new(move |_window, cx| {
                 let action = action.clone();
@@ -443,6 +447,8 @@ impl Root {
                     confirm_label: "Run and allow".into(),
                     danger: true,
                     unattended: true,
+                    quiet_period: false,
+                    alt: None,
                     details: quick_run::detail_lines(&q.text, q.enter),
                     then: std::rc::Rc::new(move |window, cx| {
                         let (rec, id, content) = (rec.clone(), id.clone(), content.clone());

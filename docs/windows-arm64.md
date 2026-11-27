@@ -119,6 +119,12 @@ Each item is also listed as a `// UNTESTED on Windows:` note at the top of the f
     administrator, and NekoTerm should run without one, so the useful result is the behaviour with it **off**:
     see "Long paths with `LongPathsEnabled` off" below. With it on: not tested.
 15. **Secrets and permissions** (see next section).
+16. **SFTP local publish** (`ssh/sftp/localfs/windows.rs`, never run): a new name is published with `MoveFileExW(from, to, 0)`,
+    which must fail with `ERROR_ALREADY_EXISTS` / `ERROR_FILE_EXISTS` when the target exists (check: a file nobody decided about is
+    never replaced); a decided replace is a look at the target and then `ReplaceFileW` with no backup file (check: the target is
+    replaced by the finished copy, attributes the user set on the old file may or may not survive). The gap that remains: between the
+    look and `ReplaceFileW` another process can change the target. The `ProxyCommand` child on Windows is still a tokio child
+    (the descriptor leak that was fixed on Unix was the pidfd, which does not exist here).
 
 ### Single instance
 
@@ -274,6 +280,20 @@ running a script that sleeps): a GUI program survives `kill()` and `Drop`; a bac
 console tree and a console program that ignores the close event die on both; no new `conhost.exe` /
 `OpenConsole.exe` is left; an aborted application leaves no shell and no console job; ProxyCommand's tree
 dies with its guard. `kill()` to `Closed` takes 5 to 11 ms, the same as before.
+
+Measured leak window (the `close_tests` flake): the tests used to close the tab as soon as the process existed. With a
+second `cargo build` running (and Bitdefender active) 2 of 15 runs failed, and none of 15 without load: `ping.exe`
+from `start /b` outlived the close. In the captured failure it was 12 ms old at the close, its parent (a console `cmd`)
+was gone, and it was still running 60 s later, so it is a leak and not a slow teardown. Ages at the close in 25 runs
+were 4 to 48 ms. The console host only ends clients that have registered with it; a program that is created under the
+console but registers after `ClosePseudoConsole` is never ended, and its parent being gone means no job or tree walk
+of ours can find it. This is the window described above, not a second bug: a user who closes a tab within about 50 ms
+of starting a program can leave that program running. It was not closed in the product: the only catch-all is a job
+holding every descendant, which kills the GUI programs that must survive. The tests now wait until the program is 1 s
+old (`settle` in `win_close_tests.rs`) instead of until it exists. After that: 0 failures in 60 runs of the close
+tests and 0 in 80 runs of the nested test under the same load, but 1 failure in an earlier series of 30 (the same
+test, programs older than 1 s, no diagnostics were on). That one is unexplained; if it is a second race it is about
+1 run in 170 under load.
 
 ## File permissions on Windows
 
