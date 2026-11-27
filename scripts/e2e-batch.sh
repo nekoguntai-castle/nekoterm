@@ -170,12 +170,10 @@ palette "stop broadcast typing"
 
 # --- 6. a pane at an SSH password prompt: excluded
 key ctrl+shift+f 0.4; $XI type "Typed"; sleep 0.6; key Down 0.4; key Return 3.5
-shot b09-password-prompt
 key ctrl+shift+d 1.5
 ident 5
 key ctrl+shift+s 1.2
 ident 6
-shot b10-prompt-and-two-locals
 F0=$(failed); A0=$(accepted)
 palette "broadcast typing to this"
 shot b11-prompt-pane-excluded
@@ -187,21 +185,18 @@ check "sshd saw no login attempt from the prompt pane (failed $F0 -> $(failed), 
 # Both shells run a raw reader; then a key typed in the prompt itself must reach neither.
 run "stty -icanon -echo; cat -v > \"$OUT/pr.\$(tty | tr / _)\"" 0.6
 $XI click $((WX+447)) $((WY+366)); sleep 0.6
-shot b13-prompt-pane-active
 $XI type "PROMPTONLY"; sleep 0.6
 shot b14-typed-in-the-prompt
-$XI click $((WX+780)) $((WY+560)); sleep 0.5
-key ctrl+c 0.8
-check "text typed in the prompt reached neither shell ($(cat "$(fileof pr 5)" 2>/dev/null) | $(cat "$(fileof pr 6)" 2>/dev/null))" '! grep -q PROMPTONLY "$(fileof pr 5)" "$(fileof pr 6)" 2>/dev/null'
-check "...and no login attempt was made with it (failed $(failed))" '[ "$(failed)" = "$F0" ]'
-run "stty sane" 0.4
-# The prompt pane answers its own prompt (Ctrl+A replaces what was typed, the password, Enter). Back at
-# its terminal it is the active pane again and typing reaches it and the two shells.
-$XI click $((WX+447)) $((WY+366)); sleep 0.5
-key ctrl+a 0.3; $XI type "$PASSWORD"; key Return 5.0
+# The prompt pane answers its own prompt at once (the server drops a login that waits 30 s): Ctrl+A
+# replaces what was typed, then the password and Enter. Back at its terminal it is the active pane.
+key ctrl+a 0.3; $XI type "$PASSWORD"; key Return 4.0
 shot b15a-prompt-answered
 check "the pane took its own prompt's answer and logged in (accepted $A0 -> $(accepted))" '[ "$(accepted)" = $((A0 + 1)) ]'
-run "echo M6B > /tmp/batch-$RID-m6" 1.5
+# Ctrl+C now goes to all three (the pane receives again) and ends the two raw readers.
+key ctrl+c 0.8
+check "text typed in the prompt reached neither shell ($(cat "$(fileof pr 5)" 2>/dev/null) | $(cat "$(fileof pr 6)" 2>/dev/null))" '! grep -q PROMPTONLY "$(fileof pr 5)" "$(fileof pr 6)" 2>/dev/null'
+check "...and no failed login attempt was made with it (failed $(failed))" '[ "$(failed)" = "$F0" ]'
+run "stty sane; echo M6B > /tmp/batch-$RID-m6" 1.5
 shot b15b-back-at-its-terminal-receives
 check "the pane that was excluded receives now (file inside the container)" 'docker exec "$BASTION_CONTAINER" sh -c "cat /tmp/batch-$RID-m6" 2>/dev/null | grep -q M6B'
 check "...and so do the two local shells" '[ -s /tmp/batch-$RID-m6 ]'
