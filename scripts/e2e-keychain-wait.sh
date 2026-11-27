@@ -75,7 +75,7 @@ $XI move $((WX+600)) $((WY+300))
 new_bookmark() {
   key ctrl+shift+o 1.2
   $XI type "$1"; sleep 0.4
-  tab 18
+  tab 20   # to Host (the kind selector has telnet and serial too)
   $XI type "127.0.0.1"; sleep 0.2; key Tab 0.2; $XI key ctrl+a; $XI type "22"; sleep 0.2; key Tab 0.2
   $XI type "tester"; sleep 0.4
   $XI move $((WX+500)) $((WY+300)); $XI wheel down 7; sleep 0.6
