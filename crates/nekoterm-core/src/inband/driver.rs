@@ -253,9 +253,27 @@ enum St {
     Draining {
         since: Instant,
         last: Instant,
-        pending: Vec<u8>,
+        /// What is held, in arrival order: text-looking output and the other events that arrived
+        /// behind it (they keep their place; nothing overtakes held text).
+        held: Vec<Held>,
+        scan: DrainScan,
     },
     Closed,
+}
+
+/// One thing the drain holds back.
+enum Held {
+    Text(Vec<u8>),
+    Event(SessionEvent),
+}
+
+fn draining(now: Instant) -> St {
+    St::Draining {
+        since: now,
+        last: now,
+        held: Vec::new(),
+        scan: DrainScan::default(),
+    }
 }
 
 /// How an offer ends without being accepted.
@@ -281,6 +299,8 @@ struct Task {
     cur_id: Option<TransferId>,
     ids: Arc<AtomicU64>,
     detect_on: bool,
+    /// The link is down or starting over: no offer may start until it is up again.
+    link_down: bool,
     /// No offers until this moment (extended by every chunk with a signature in it).
     suppress_until: Option<Instant>,
     /// When the last unanswered offer was made.
@@ -304,14 +324,89 @@ fn to_tokio(i: Instant) -> TInstant {
     TInstant::from_std(i)
 }
 
-/// True for a byte that only a protocol produces (control characters other than the usual text
-/// ones, the high half, `ZDLE`).
-fn junk_byte(b: u8) -> bool {
-    b >= 0x80
-        || b == 0x18
+/// True for a C0 control (or DEL-free ASCII byte) that only a protocol produces: everything below
+/// 0x20 except the usual text controls, plus XON, XOFF and `ZDLE`.
+fn junk_ctrl(b: u8) -> bool {
+    b == 0x18
         || b == 0x11
         || b == 0x13
         || (b < 0x20 && !matches!(b, b'\r' | b'\n' | b'\t' | 0x08 | 0x07 | 0x1b))
+}
+
+/// Starts of protocol lines that are printable ASCII (trzsz): a run that contains one is protocol
+/// data, not text.
+const LEAD_INS: [&[u8]; 4] = [b"::TRZSZ:", b"#DATA:", b"#CFG:", b"#SUCC:"];
+
+/// Classifies the output after an abort, a chunk at a time. Text is what decodes as UTF-8
+/// (a sequence may be split across chunks); junk is a C0 control other than the usual text ones,
+/// a byte that is not valid UTF-8, and a known protocol lead-in.
+#[derive(Default)]
+struct DrainScan {
+    /// An unfinished UTF-8 sequence at the end of the previous chunk (at most 3 bytes).
+    partial: Vec<u8>,
+    /// The last bytes of the previous chunk, for lead-ins split across chunks.
+    tail: Vec<u8>,
+}
+
+impl DrainScan {
+    /// The index in `chunk` just after its last junk byte (0 when the junk was in the previous
+    /// chunk's unfinished sequence), or `None` when the chunk is all text.
+    fn scan(&mut self, chunk: &[u8]) -> Option<usize> {
+        let plen = self.partial.len();
+        let mut buf = std::mem::take(&mut self.partial);
+        buf.extend_from_slice(chunk);
+        let mut junk_end: Option<usize> = None;
+        let mut i = 0;
+        while i < buf.len() {
+            let b = buf[i];
+            if b < 0x80 {
+                if junk_ctrl(b) {
+                    junk_end = Some(i + 1);
+                }
+                i += 1;
+                continue;
+            }
+            let len = match b {
+                0xC2..=0xDF => 2,
+                0xE0..=0xEF => 3,
+                0xF0..=0xF4 => 4,
+                _ => 0,
+            };
+            if len == 0 {
+                junk_end = Some(i + 1);
+                i += 1;
+            } else if i + len > buf.len() {
+                match std::str::from_utf8(&buf[i..]) {
+                    Err(e) if e.error_len().is_none() => {
+                        self.partial = buf[i..].to_vec();
+                        break;
+                    }
+                    _ => {
+                        junk_end = Some(i + 1);
+                        i += 1;
+                    }
+                }
+            } else if std::str::from_utf8(&buf[i..i + len]).is_ok() {
+                i += len;
+            } else {
+                junk_end = Some(i + 1);
+                i += 1;
+            }
+        }
+        let mut junk_end = junk_end.map(|e| e.saturating_sub(plen));
+        let mut comb = std::mem::take(&mut self.tail);
+        let tlen = comb.len();
+        comb.extend_from_slice(chunk);
+        for lead in LEAD_INS {
+            if let Some(p) = comb.windows(lead.len()).rposition(|w| w == lead) {
+                let end = (p + lead.len()).saturating_sub(tlen);
+                junk_end = Some(junk_end.map_or(end, |j| j.max(end)));
+            }
+        }
+        let keep = comb.len().saturating_sub(8);
+        self.tail = comb[keep..].to_vec();
+        junk_end
+    }
 }
 
 impl Task {
@@ -356,6 +451,7 @@ impl Task {
             cur_id: None,
             ids,
             detect_on: true,
+            link_down: false,
             suppress_until: None,
             last_offer: None,
             wtx,
@@ -535,12 +631,7 @@ impl Task {
                 }
             }
             Phase::Aborted => {
-                let now = tnow();
-                self.st = St::Draining {
-                    since: now,
-                    last: now,
-                    pending: Vec::new(),
-                };
+                self.st = draining(tnow());
                 // What came after the abort in the same chunk is judged like later chunks (the
                 // remote's message and prompt are shown).
                 let rest = m.take_rest();
@@ -582,12 +673,7 @@ impl Task {
         self.emit_tx(events).await;
         self.cur_id = None;
         if drain {
-            let now = tnow();
-            self.st = St::Draining {
-                since: now,
-                last: now,
-                pending: Vec::new(),
-            };
+            self.st = draining(tnow());
         } else {
             self.reset_detector();
         }
@@ -611,31 +697,41 @@ impl Task {
                 St::Draining {
                     since,
                     last,
-                    pending,
+                    held,
+                    scan,
                 } => {
                     let now = tnow();
-                    if now.duration_since(*since) >= DRAIN_MAX || pending.len() > DRAIN_PENDING_MAX
-                    {
+                    let held_len: usize = held
+                        .iter()
+                        .map(|h| if let Held::Text(t) = h { t.len() } else { 0 })
+                        .sum();
+                    if now.duration_since(*since) >= DRAIN_MAX || held_len > DRAIN_PENDING_MAX {
                         // The fallback: whatever the remote still sends is shown from here on.
-                        let mut all = std::mem::take(pending);
-                        all.extend_from_slice(&b);
+                        let all = std::mem::take(held);
                         self.st = St::Idle;
                         self.reset_detector();
-                        self.on_idle_data(Bytes::from(all)).await;
+                        self.release_held(all).await;
+                        self.on_idle_data(b).await;
                         return;
                     }
                     // Protocol leftovers are dropped up to the last byte only a protocol writes.
                     // What follows it (the remote's own message, the shell prompt) is held until
                     // the line has been quiet: if more protocol bytes come, it was binary data
-                    // that looked like text, and it is dropped with the rest.
-                    match b.iter().rposition(|&c| junk_byte(c)) {
+                    // that looked like text, and it is dropped with the rest. Events stay.
+                    match scan.scan(&b) {
                         Some(i) => {
-                            pending.clear();
-                            pending.extend_from_slice(&b[i + 1..]);
+                            held.retain(|h| matches!(h, Held::Event(_)));
+                            if i < b.len() {
+                                held.push(Held::Text(b[i..].to_vec()));
+                            }
                         }
-                        None => pending.extend_from_slice(&b),
+                        None => match held.last_mut() {
+                            Some(Held::Text(t)) => t.extend_from_slice(&b),
+                            _ => held.push(Held::Text(b.to_vec())),
+                        },
                     }
                     *last = now;
+                    self.release_leading_events().await;
                 }
                 St::Closed => {}
             },
@@ -645,16 +741,21 @@ impl Task {
                 self.st = St::Closed;
             }
             other => {
-                // The link going down or starting over ends what is in flight, first.
-                if matches!(
-                    &other,
-                    SessionEvent::StateChanged(StateChange::Connecting | StateChange::LinkDown)
-                ) {
-                    match &self.st {
-                        St::Running(_) => self.fail_running(FailReason::LinkLost, false).await,
-                        St::Offered { .. } => self.end_offer(OfferEnd::LinkLost).await,
-                        _ => {}
+                // The link going down or starting over ends what is in flight, first. From then
+                // until it is up again nothing starts an offer.
+                match &other {
+                    SessionEvent::StateChanged(StateChange::Connecting | StateChange::LinkDown) => {
+                        self.link_down = true;
+                        match &self.st {
+                            St::Running(_) => self.fail_running(FailReason::LinkLost, false).await,
+                            St::Offered { .. } => self.end_offer(OfferEnd::LinkLost).await,
+                            _ => {}
+                        }
                     }
+                    SessionEvent::StateChanged(StateChange::Connected | StateChange::LinkUp) => {
+                        self.link_down = false;
+                    }
+                    _ => {}
                 }
                 match &mut self.st {
                     // Behind the output that is being held, where it belongs.
@@ -664,7 +765,42 @@ impl Task {
                         self.emit_data(Bytes::from(held)).await;
                         self.emit(InbandEvent::Session(other)).await;
                     }
+                    // Behind the text the drain holds (it is not shown yet); at once otherwise.
+                    St::Draining { held, .. } => {
+                        held.push(Held::Event(other));
+                        self.release_leading_events().await;
+                    }
                     _ => self.emit(InbandEvent::Session(other)).await,
+                }
+            }
+        }
+    }
+
+    /// In the drain: events at the front of the held list have no text before them: show them.
+    async fn release_leading_events(&mut self) {
+        loop {
+            let St::Draining { held, .. } = &mut self.st else {
+                return;
+            };
+            if !matches!(held.first(), Some(Held::Event(_))) {
+                return;
+            }
+            let Held::Event(e) = held.remove(0) else {
+                return;
+            };
+            self.emit(InbandEvent::Session(e)).await;
+        }
+    }
+
+    /// Show what the drain held, in order; text may start an offer (unless the link is down).
+    async fn release_held(&mut self, held: Vec<Held>) {
+        for h in held {
+            match h {
+                Held::Text(t) => self.on_idle_data(Bytes::from(t)).await,
+                Held::Event(e) => {
+                    let held = self.det.flush();
+                    self.emit_data(Bytes::from(held)).await;
+                    self.emit(InbandEvent::Session(e)).await;
                 }
             }
         }
@@ -678,13 +814,7 @@ impl Task {
                 self.emit_data(Bytes::from(held)).await;
             }
             St::Offered { held, buffered, .. } => {
-                self.emit_data(Bytes::from(held)).await;
-                for ev in buffered {
-                    match ev {
-                        SessionEvent::Data(b) => self.emit_data(b).await,
-                        other => self.emit(InbandEvent::Session(other)).await,
-                    }
-                }
+                self.release_raw(held, buffered).await;
                 if let Some(id) = self.cur_id.take() {
                     self.emit_tev(id, TransferEvent::Cancelled { by_user: false })
                         .await;
@@ -695,15 +825,20 @@ impl Task {
                 self.st = running;
                 self.fail_running(FailReason::SessionEnded, false).await;
             }
-            St::Draining { pending, .. } => {
-                self.emit_data(Bytes::from(pending)).await;
+            St::Draining { held, .. } => {
+                for h in held {
+                    match h {
+                        Held::Text(t) => self.emit_data(Bytes::from(t)).await,
+                        Held::Event(e) => self.emit(InbandEvent::Session(e)).await,
+                    }
+                }
             }
             St::Closed => {}
         }
     }
 
     async fn on_idle_data(&mut self, b: Bytes) {
-        if !self.detect_on {
+        if !self.detect_on || self.link_down {
             let held = self.det.flush();
             self.emit_data(Bytes::from(held)).await;
             self.emit_data(b).await;
@@ -770,13 +905,11 @@ impl Task {
             St::Running(_) => self.call(|m, io| m.tick(io)).await,
             St::Draining { .. } => {
                 // Quiet (or out of time): the remote tool is done. Show what it said last.
-                let St::Draining { pending, .. } = std::mem::replace(&mut self.st, St::Idle) else {
+                let St::Draining { held, .. } = std::mem::replace(&mut self.st, St::Idle) else {
                     return;
                 };
                 self.reset_detector();
-                if !pending.is_empty() {
-                    self.on_idle_data(Bytes::from(pending)).await;
-                }
+                self.release_held(held).await;
             }
             St::Closed => {}
         }
@@ -831,17 +964,20 @@ impl Task {
                 self.emit_tev(id, TransferEvent::Cancelled { by_user: true })
                     .await;
             }
-            self.st = St::Draining {
-                since: now,
-                last: now,
-                pending: Vec::new(),
-            };
+            self.st = draining(now);
+            return;
+        }
+        if how == OfferEnd::LinkLost {
+            // The link is gone: the final event, then what was held, released as it is (no
+            // detection: a signature in it must not start an offer on a dead link), in order.
+            self.emit_tev(id, TransferEvent::Failed(FailReason::LinkLost))
+                .await;
+            self.release_raw(held, buffered).await;
             return;
         }
         let ev = match how {
             OfferEnd::Decline => TransferEvent::Cancelled { by_user: true },
-            OfferEnd::Expire => TransferEvent::OfferExpired,
-            _ => TransferEvent::Cancelled { by_user: false },
+            _ => TransferEvent::OfferExpired,
         };
         self.emit_tev(id, ev).await;
         if matches!(how, OfferEnd::Decline | OfferEnd::Expire) {
@@ -853,6 +989,17 @@ impl Task {
             6
         };
         self.replay(held, buffered, sig_len).await;
+    }
+
+    /// Show what an offer held, in order, without looking for signatures.
+    async fn release_raw(&mut self, held: Vec<u8>, buffered: Vec<SessionEvent>) {
+        self.emit_data(Bytes::from(held)).await;
+        for ev in buffered {
+            match ev {
+                SessionEvent::Data(b) => self.emit_data(b).await,
+                other => self.emit(InbandEvent::Session(other)).await,
+            }
+        }
     }
 
     /// Ordinary output again. The signature that was declined is shown as it is; what follows
@@ -893,6 +1040,9 @@ impl Task {
                 // remote tool asked for it (the receiver repeats its request, so one that was
                 // shown as output before this call is simply asked for again).
                 self.wfail.store(false, Ordering::Release);
+                // Bytes the detector still withholds are the terminal's: show them first.
+                let held = self.det.flush();
+                self.emit_data(Bytes::from(held)).await;
                 self.cur_id = Some(id);
                 let m = build_machine(
                     protocol,

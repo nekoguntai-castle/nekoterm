@@ -795,6 +795,125 @@ enum SState {
     FinalHeaderSent,
 }
 
+/// How long a request byte must stand alone: silence before and after it (or only line ends or
+/// other request bytes next to it).
+const REQUEST_QUIET: Duration = Duration::from_millis(200);
+/// Requests of the same kind, standing alone, before a manual sender writes anything.
+const REQUESTS_NEEDED: u32 = 2;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Prev {
+    /// Nothing received yet.
+    Start,
+    LineEnd,
+    /// A request byte (`C`, NAK, `G`).
+    Request,
+    /// Anything else: text or noise.
+    Other,
+}
+
+/// Decides when the receiver's `C`, NAK or `G` is a real request. The bytes also occur in shell
+/// output (`Ctrl-C`, the echo of `rx Changes.txt`), and answering one of those would type the
+/// file into the shell. A request counts when it stands alone (not glued to other characters:
+/// silence of [`REQUEST_QUIET`] or only line ends and other request bytes on each side) and when
+/// [`REQUESTS_NEEDED`] consecutive ones of the same kind did (receivers repeat theirs every few
+/// seconds); text in between starts the count again.
+#[derive(Debug)]
+struct StartGate {
+    last_at: Option<Instant>,
+    prev: Prev,
+    /// Whether the latest request byte had a clean beginning.
+    lead_ok: bool,
+    /// The latest request byte, when its end is not decided yet: kind and time.
+    cand: Option<(u8, Instant)>,
+    kind: u8,
+    count: u32,
+}
+
+impl StartGate {
+    fn new() -> StartGate {
+        StartGate {
+            last_at: None,
+            prev: Prev::Start,
+            lead_ok: false,
+            cand: None,
+            kind: 0,
+            count: 0,
+        }
+    }
+
+    /// The candidate's end was clean: it counts.
+    fn confirm(&mut self) {
+        let Some((kind, _)) = self.cand.take() else {
+            return;
+        };
+        if !self.lead_ok {
+            self.count = 0;
+            return;
+        }
+        if kind == self.kind {
+            self.count += 1;
+        } else {
+            self.kind = kind;
+            self.count = 1;
+        }
+    }
+
+    /// One received byte.
+    fn byte(&mut self, b: u8, is_request: bool, now: Instant) {
+        let quiet = self
+            .last_at
+            .is_none_or(|t| now.saturating_duration_since(t) >= REQUEST_QUIET);
+        let line_end = matches!(b, 0x0d | 0x0a);
+        if self.cand.is_some() {
+            if is_request || line_end || quiet {
+                self.confirm();
+            } else {
+                // Glued to text: not a request.
+                self.cand = None;
+                self.count = 0;
+            }
+        }
+        if is_request {
+            let lead = quiet
+                || matches!(self.prev, Prev::Start | Prev::LineEnd)
+                || (self.prev == Prev::Request && self.lead_ok);
+            self.lead_ok = lead;
+            self.cand = Some((b, now));
+            self.prev = Prev::Request;
+        } else if line_end {
+            self.prev = Prev::LineEnd;
+        } else {
+            self.count = 0;
+            self.prev = Prev::Other;
+        }
+        self.last_at = Some(now);
+    }
+
+    /// Silence after the last byte: the last request (if any) counts, and when enough of them did
+    /// the request is certain (`Some(kind)`). Starting only in silence also means the receiver's
+    /// next repeat is a full interval away, not a stale one that could be taken for an answer.
+    fn timer(&mut self, now: Instant) -> Option<u8> {
+        let last = self.last_at?;
+        if now.saturating_duration_since(last) < REQUEST_QUIET {
+            return None;
+        }
+        self.confirm();
+        if self.count >= REQUESTS_NEEDED {
+            return Some(self.kind);
+        }
+        None
+    }
+
+    fn deadline(&self) -> Option<Instant> {
+        if self.cand.is_some() || self.count >= REQUESTS_NEEDED {
+            self.last_at.map(|t| t + REQUEST_QUIET)
+        } else {
+            None
+        }
+    }
+}
+
 struct SFile {
     source: Box<dyn FileSource>,
     ahead: Vec<u8>,
@@ -832,6 +951,7 @@ pub struct Sender {
     queue: VecDeque<OutFile>,
     cur: Option<SFile>,
     state: SState,
+    gate: StartGate,
     begun: bool,
     blk: u8,
     last: Vec<u8>,
@@ -871,6 +991,7 @@ impl Sender {
             queue: files.into(),
             cur: None,
             state: SState::WaitStart,
+            gate: StartGate::new(),
             begun: false,
             blk: 0,
             last: Vec::with_capacity(1100),
@@ -1124,6 +1245,21 @@ impl Sender {
         self.arm(io);
     }
 
+    /// The receiver's request is certain: begin.
+    fn start_with(&mut self, io: &mut Io, kind: u8) {
+        match kind {
+            CRC_CHAR => self.crc = true,
+            NAK => self.crc = false,
+            _ => {
+                self.crc = true;
+                self.g = true;
+            }
+        }
+        self.wd.touch(io.now);
+        self.retries = 0;
+        self.begin_file(io);
+    }
+
     fn on_byte(&mut self, io: &mut Io, b: u8) {
         if b == CAN {
             self.cans += 1;
@@ -1134,19 +1270,9 @@ impl Sender {
         }
         self.cans = 0;
         match (self.state, b) {
-            (SState::WaitStart, CRC_CHAR | NAK | G_CHAR) => {
-                match b {
-                    CRC_CHAR => self.crc = true,
-                    NAK => self.crc = false,
-                    _ if self.ymodem => {
-                        self.crc = true;
-                        self.g = true;
-                    }
-                    _ => return,
-                }
-                self.wd.touch(io.now);
-                self.retries = 0;
-                self.begin_file(io);
+            (SState::WaitStart, _) => {
+                let is_request = matches!(b, CRC_CHAR | NAK) || (b == G_CHAR && self.ymodem);
+                self.gate.byte(b, is_request, io.now);
             }
             (SState::HeaderSent, ACK) => {
                 self.wd.touch(io.now);
@@ -1277,6 +1403,12 @@ impl Machine for Sender {
             self.finish_unanswered(io);
             return;
         }
+        if self.state == SState::WaitStart {
+            if let Some(kind) = self.gate.timer(io.now) {
+                self.start_with(io, kind);
+                return;
+            }
+        }
         if self.wd.expired(io.now) {
             self.abort(io, FailReason::Stalled, true);
             return;
@@ -1346,7 +1478,12 @@ impl Machine for Sender {
         } else {
             None
         };
-        earliest(Some(self.wd.deadline()), r)
+        let g = if self.state == SState::WaitStart {
+            self.gate.deadline()
+        } else {
+            None
+        };
+        earliest(earliest(Some(self.wd.deadline()), r), g)
     }
 
     fn phase(&self) -> Phase {
@@ -1629,13 +1766,20 @@ mod tests {
             now,
         );
         let (mut out, mut ev) = (Vec::new(), Vec::new());
+        // The receiver's NAK, repeated after a pause, as a real one does.
+        let now = now + Duration::from_secs(1);
         let mut io = Io {
             out: &mut out,
             events: &mut ev,
             now,
         };
         s.input(&mut io, &[NAK]);
+        io.now = now + Duration::from_secs(3);
+        s.input(&mut io, &[NAK]);
+        io.now = now + Duration::from_secs(4);
+        s.tick(&mut io);
         s.pump(&mut io);
+        let now = io.now;
         let mut want = vec![SOH, 0x01, 0xFE, b'A'];
         want.extend(std::iter::repeat_n(SUB, 127));
         want.push(0x27);
@@ -1691,7 +1835,7 @@ mod tests {
             now,
         );
         let mut h = Harness::new(now);
-        h.input(&mut s, b"C");
+        h.start(&mut s, b'C');
         h.pump(&mut s);
         let out = h.take_out();
         assert_eq!(&out[..3], [SOH, 1, 0xFE]);
@@ -1725,6 +1869,14 @@ mod tests {
         fn input(&mut self, m: &mut dyn Machine, d: &[u8]) {
             let mut io = self.io();
             m.input(&mut io, d);
+        }
+        /// The receiver's request, twice and standing alone, as a real one repeats it.
+        fn start(&mut self, m: &mut dyn Machine, b: u8) {
+            for _ in 0..2 {
+                self.input(m, &[b]);
+                self.now += Duration::from_millis(300);
+                self.tick(m);
+            }
         }
         fn pump(&mut self, m: &mut dyn Machine) {
             let mut io = self.io();
@@ -2238,7 +2390,7 @@ mod tests {
             now,
         );
         let mut h = Harness::new(now);
-        h.input(&mut s, b"C");
+        h.start(&mut s, b'C');
         h.pump(&mut s);
         h.take_out();
         h.control(&mut s, Control::Cancel);
@@ -2449,7 +2601,7 @@ mod tests {
             now,
         );
         let mut h = Harness::new(now);
-        h.input(&mut s, b"C");
+        h.start(&mut s, b'C');
         assert!(matches!(
             h.finals()[0],
             TransferEvent::Failed(FailReason::Mismatch(_))
@@ -2506,7 +2658,7 @@ mod tests {
             )
         };
         let reach_eot = |s: &mut Sender, h: &mut Harness| {
-            h.input(s, b"C");
+            h.start(s, b'C');
             h.pump(s); // block 1
             h.input(s, &[ACK]);
             h.take_out();
@@ -2571,7 +2723,7 @@ mod tests {
         };
         let mut s = mk();
         let mut h = Harness::new(now);
-        h.input(&mut s, b"C");
+        h.start(&mut s, b'C');
         h.take_out();
         h.input(&mut s, &[CAN, CAN]);
         assert!(matches!(
@@ -2582,7 +2734,7 @@ mod tests {
         // A receiver that said C and then went silent: resends, then fails, in bounded time.
         let mut s = mk();
         let mut h = Harness::new(now);
-        h.input(&mut s, b"C");
+        h.start(&mut s, b'C');
         let first = h.take_out();
         let mut resent = 0;
         let mut n = 0;
@@ -2630,7 +2782,7 @@ mod tests {
             now,
         );
         let mut h = Harness::new(now);
-        h.input(&mut s, b"C");
+        h.start(&mut s, b'C');
         h.input(&mut s, &[ACK]);
         h.input(&mut s, b"C");
         h.pump(&mut s);
@@ -2662,7 +2814,7 @@ mod tests {
             now,
         );
         let mut h = Harness::new(now);
-        h.input(&mut s, b"G");
+        h.start(&mut s, b'G');
         h.input(&mut s, &[ACK]);
         h.input(&mut s, b"G");
         h.take_out();
@@ -2690,7 +2842,7 @@ mod tests {
             now,
         );
         let mut h = Harness::new(now);
-        h.input(&mut s, b"C");
+        h.start(&mut s, b'C');
         h.pump(&mut s);
         assert_eq!(h.take_out(), [EOT]);
         h.input(&mut s, &[NAK]);
@@ -2714,7 +2866,7 @@ mod tests {
         };
         let mut s = mk(Protocol::Xmodem(XmodemKind::Crc), PipeProps::CLEAN);
         let mut h = Harness::new(now);
-        h.input(&mut s, b"C");
+        h.start(&mut s, b'C');
         h.pump(&mut s);
         assert_eq!(h.take_out(), [EOT]);
         h.input(&mut s, b"\r\n$ ");
@@ -2728,7 +2880,7 @@ mod tests {
         // A pipe that may lose bytes: text is noise there; the EOT is repeated instead.
         let mut s = mk(Protocol::Xmodem(XmodemKind::Crc), PipeProps::CAUTIOUS);
         let mut h = Harness::new(now);
-        h.input(&mut s, b"C");
+        h.start(&mut s, b'C');
         h.pump(&mut s);
         h.take_out();
         h.input(&mut s, b"$");
