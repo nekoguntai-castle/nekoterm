@@ -215,22 +215,47 @@ fn save_blocking(
     if ops.is_empty() && keys.is_empty() {
         return Ok((saved, 0, false));
     }
+    let typed_count = ops.iter().filter(|(_, v)| v.is_some()).count();
+    let only_password = typed_count == 1
+        && ops
+            .iter()
+            .any(|(k, v)| v.is_some() && *k == SecretKey::password(&saved.id));
     let fail = |e: nekoterm_store::Error, saved: &Bookmark| SaveErr {
         saved: Some(saved.clone()),
-        message: format!(
-            "The bookmark was saved, but its saved passwords were not updated. {}",
-            describe_store_error(&e)
-        ),
+        message: if keychain_wait_ended(&e) {
+            // One coherent message for a cancelled wait (the describe text for it says "nothing
+            // was changed", which is not true of a save that wrote the bookmark).
+            if typed_count == 0 {
+                "The bookmark was saved. Its old saved passwords could not be cleaned up, because waiting for the system keychain was cancelled; they will not be used.".to_string()
+            } else {
+                format!(
+                    "The bookmark was saved. Its {} not saved, because waiting for the system keychain was cancelled.",
+                    if only_password {
+                        "password was"
+                    } else {
+                        "passwords were"
+                    }
+                )
+            }
+        } else {
+            format!(
+                "The bookmark was saved, but its saved passwords were not updated. {}",
+                describe_store_error(&e)
+            )
+        },
         unlock: is_unlock_error(&e),
     };
     let ss = secret(&svc).map_err(|e| fail(e, &saved))?;
     // Housekeeping only: a secret that stays behind (a keychain that refuses the delete)
     // is already unusable because its recorded destination no longer matches
-    // (nekoterm_store::binding), so this never blocks the new values below.
+    // (nekoterm_store::binding), so this never blocks the new values below. A cancelled wait
+    // ends the whole save at once, with one message: every later call would only be refused.
     let mut left_behind = false;
     for k in &keys {
-        if st.delete_secret(&*ss, k).is_err() {
-            left_behind = true;
+        match st.delete_secret(&*ss, k) {
+            Ok(_) => {}
+            Err(e) if keychain_wait_ended(&e) => return Err(fail(e, &saved)),
+            Err(_) => left_behind = true,
         }
     }
     for (k, v) in ops {
@@ -244,6 +269,13 @@ fn save_blocking(
         }
     }
     Ok((saved, lost, left_behind))
+}
+
+/// The user cancelled the wait for the keychain (or it ran out, or its dialog was closed, or an
+/// earlier dialog is still open): nothing more is asked of it.
+fn keychain_wait_ended(e: &nekoterm_store::Error) -> bool {
+    use nekoterm_store::Error as E;
+    matches!(e, E::KeychainCancelled | E::KeychainStillWaiting)
 }
 
 fn is_unlock_error(e: &nekoterm_store::Error) -> bool {
@@ -2294,6 +2326,37 @@ mod tests {
         assert!(!e.unlock);
         let saved = e.saved.expect("the bookmark itself was saved");
         assert!(svc.store().get_bookmark(&saved.id).is_ok());
+    }
+
+    #[test]
+    fn a_cancelled_keychain_wait_ends_the_whole_save_with_one_coherent_message() {
+        let svc = crate::app::Services::new(nekoterm_store::Store::open_in_memory().unwrap());
+        let b = nekoterm_store::Bookmark::ssh("web", "web.example.com", "deploy");
+        let typed = TypedSecrets {
+            password: Some(Zeroizing::new("hunter2".to_string())),
+            ..Default::default()
+        };
+        let r = save_blocking(
+            Some(svc.clone()),
+            b,
+            false,
+            typed,
+            (false, false, false),
+            &|_| Err(nekoterm_store::Error::KeychainCancelled),
+        );
+        let Err(e) = r else {
+            panic!("the save must report the cancelled wait");
+        };
+        assert_eq!(
+            e.message,
+            "The bookmark was saved. Its password was not saved, because waiting for the system keychain was cancelled."
+        );
+        assert!(
+            !e.message.contains("Nothing was changed"),
+            "no clash: {}",
+            e.message
+        );
+        assert!(e.saved.is_some());
     }
 
     #[test]

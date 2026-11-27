@@ -888,7 +888,11 @@ impl SecretsManagerDialog {
                     .map_err(|e| (describe_store_error_for(&svc, &e), e))
             },
             |this, r, cx| match r {
-                Ok(()) => this.refresh(cx),
+                Ok(()) => {
+                    // It answers again: the next failure is worth telling the user about again.
+                    crate::connect::flow::reset_keychain_note();
+                    this.refresh(cx)
+                }
                 Err((msg, e)) => {
                     this.keychain_silent = matches!(e, StoreError::KeychainNotAnswering);
                     this.scan = Scan::Failed(msg);

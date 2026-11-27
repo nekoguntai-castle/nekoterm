@@ -1280,6 +1280,14 @@ impl Root {
         }));
     }
 
+    /// The waiting bar's Cancel, Esc and the palette action: every keychain wait that has started
+    /// stops waiting (nothing is marked broken; the abandoned call finishes on its own).
+    fn cancel_keychain_wait(&mut self, cx: &mut Context<Self>) {
+        nekoterm_store::keychain::cancel_waiting();
+        self.keychain_waiting = false;
+        cx.notify();
+    }
+
     fn on_late_keychain(
         &mut self,
         late: Vec<nekoterm_store::keychain::LateNotice>,
@@ -2208,6 +2216,7 @@ impl Root {
             Action::ImportExport => self.open_dialog(DialogKind::ImportExport, window, cx),
             Action::Secrets => self.open_dialog(DialogKind::SecretsManager, window, cx),
             Action::LockVault => self.lock_vault(false, cx),
+            Action::CancelKeychainWait => self.cancel_keychain_wait(cx),
             Action::Quit => self.request_quit(window, cx),
             Action::Reconnect => {
                 if let Some(t) = self
@@ -2671,6 +2680,19 @@ impl Root {
             cx.stop_propagation();
             return;
         }
+        // Esc ends a keychain wait that is showing, unless something else owns Esc (a menu, the
+        // palette, a dialog, the quick-connect bar, the sidebar, a prompt in the tab). The
+        // terminal keeps the keyboard: this does not move focus.
+        if esc_cancels_keychain_wait(
+            self.keychain_waiting,
+            owner,
+            &ks.key,
+            m.control || m.alt || m.shift,
+        ) {
+            self.cancel_keychain_wait(cx);
+            cx.stop_propagation();
+            return;
+        }
         if state.blocks_content() || (!m.control && !m.alt) && !is_function_key(&ks.key) {
             return;
         }
@@ -2739,6 +2761,14 @@ impl Root {
             )
             .into_any_element()
     }
+}
+
+/// Does this key press end the keychain wait? Only a plain Esc while the waiting bar is showing,
+/// and only when the terminal is the layer that owns the keyboard: a menu, the palette, a dialog,
+/// the quick-connect bar, the sidebar and a prompt in the tab each use Esc for themselves
+/// (`ui/focus.rs`), and the bar must not take it from them.
+fn esc_cancels_keychain_wait(waiting: bool, owner: Layer, key: &str, modified: bool) -> bool {
+    waiting && key == "escape" && !modified && owner == Layer::Terminal
 }
 
 fn is_function_key(k: &str) -> bool {
@@ -2985,18 +3015,14 @@ impl Render for Root {
                             .border_color(hsla(p.accent))
                             .text_size(px(13.0))
                             .text_color(hsla(p.text))
-                            .child("Waiting for the system keychain. If it shows an unlock dialog, unlock it there.")
+                            .child("Waiting for the system keychain. If it shows an unlock dialog, unlock it there. Esc to cancel.")
                             .child(crate::ui::widgets::button(
                                 "keychain-wait-cancel",
                                 "Cancel",
                                 crate::ui::widgets::ButtonKind::Secondary,
                                 true,
                                 &p,
-                                cx.listener(|this, _e, _w, cx| {
-                                    nekoterm_store::keychain::cancel_waiting();
-                                    this.keychain_waiting = false;
-                                    cx.notify();
-                                }),
+                                cx.listener(|this, _e, _w, cx| this.cancel_keychain_wait(cx)),
                             )),
                     ),
             );
@@ -3024,6 +3050,31 @@ impl Render for Root {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn esc_cancels_the_keychain_wait_only_where_nothing_else_owns_esc() {
+        use super::{Layer, esc_cancels_keychain_wait as f};
+        assert!(f(true, Layer::Terminal, "escape", false));
+        assert!(
+            !f(false, Layer::Terminal, "escape", false),
+            "no bar, no cancel"
+        );
+        assert!(
+            !f(true, Layer::Terminal, "escape", true),
+            "Ctrl/Alt/Shift+Esc is not Esc"
+        );
+        assert!(!f(true, Layer::Terminal, "a", false));
+        for owner in [
+            Layer::Menu,
+            Layer::Palette,
+            Layer::Modal(1),
+            Layer::QuickConnect,
+            Layer::Sidebar,
+            Layer::SshPrompt,
+        ] {
+            assert!(!f(true, owner, "escape", false), "{owner:?} owns Esc");
+        }
+    }
+
     use super::*;
     struct Flag(std::sync::Arc<std::sync::atomic::AtomicBool>);
     impl Drop for Flag {
