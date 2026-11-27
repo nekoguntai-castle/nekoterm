@@ -663,6 +663,14 @@ static REGISTRY: &[SettingInfo] = &[
         "opacity",
     ]),
     row(
+        "ui.shell_new_in_cwd",
+        Kind::Bool,
+        DefaultValue::Absent(&DefaultValue::Bool(true)),
+        Some(Page::Terminal),
+        "New tab and split open in the working directory",
+        "a new local tab or split starts in the directory the active local pane is in, as the operating system reports it (Linux today; elsewhere the default directory). Absent means on",
+    ),
+    row(
         "cursor_style",
         Kind::Choice(CURSOR_STYLES),
         DefaultValue::Text("block"),

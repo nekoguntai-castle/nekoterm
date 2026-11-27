@@ -24,6 +24,7 @@ use gpui::{
     Size, StrikethroughStyle, Styled, TextRun, UTF16Selection, UnderlineStyle, Window, canvas, div,
     fill, outline, point, px, size,
 };
+use nekoterm_core::shell_integration::WorkingDir;
 use std::ops::Range;
 use std::sync::Arc;
 use std::time::Instant;
@@ -369,6 +370,10 @@ pub struct LocalLaunch {
     pub post_input: Option<String>,
 }
 
+/// The least time between two changes of the reported working directory reaching the host (the
+/// window title is rebuilt each time).
+pub const SHELL_EMIT_GAP: std::time::Duration = std::time::Duration::from_millis(250);
+
 pub struct TerminalView {
     terminal: Option<Terminal>,
     error: Option<String>,
@@ -398,6 +403,12 @@ pub struct TerminalView {
     /// How to start the local shell (default shell when `None`); used again on restart.
     local_launch: Option<LocalLaunch>,
     _wake_task: Option<gpui::Task<()>>,
+    /// When a change of the reported working directory last reached the host (see `SHELL_EMIT_GAP`).
+    shell_emitted: Option<Instant>,
+    /// The timer that delivers a change that arrived too soon after the last one.
+    shell_flush: Option<gpui::Task<()>>,
+    /// The directory last shown for this pane (what `shown_dir` said when the host last heard).
+    shell_shown: Option<(WorkingDir, bool)>,
     blink: BlinkPhase,
     blink_task: Option<gpui::Task<()>>,
     /// Output or typing happened: restart the blink timer at the next sync so the cursor stays solid.
@@ -445,6 +456,9 @@ impl TerminalView {
             ended_sent: false,
             restartable,
             _wake_task: None,
+            shell_emitted: None,
+            shell_flush: None,
+            shell_shown: None,
             blink: BlinkPhase::default(),
             blink_task: None,
             blink_restart: false,
@@ -515,6 +529,73 @@ impl TerminalView {
             .as_ref()
             .is_some_and(|t| !t.shared.exited.load(std::sync::atomic::Ordering::SeqCst))
             && self.ended.is_none()
+    }
+
+    /// The directory to show for this terminal (window title, tab label), and whether it is a
+    /// path of this machine. For a local shell the OS has a say, and a report cannot outlive the
+    /// program that printed it (`shell_state::shown_dir`). Text for display, never a path to
+    /// act on.
+    pub fn shown_dir(&self) -> Option<(WorkingDir, bool)> {
+        let t = self.terminal.as_ref()?;
+        let pid = t.session.local_pid();
+        let os = pid.and_then(nekoterm_core::platform::foreground);
+        let reported = t
+            .shared
+            .shell
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .cwd
+            .clone();
+        crate::shell_state::shown_dir(pid.is_some(), os.as_ref(), reported.as_ref())
+    }
+
+    /// Where a new local shell opened from this pane starts: the OS's word for the directory of
+    /// what runs in the foreground here, and nothing a program printed. `None` for a pane that
+    /// is not a local shell, and where the OS cannot say (the default directory is used).
+    pub fn start_dir(&self) -> Option<nekoterm_core::shell_integration::OsDir> {
+        let pid = self.terminal.as_ref()?.session.local_pid()?;
+        nekoterm_core::platform::foreground(pid).map(|f| f.cwd)
+    }
+
+    /// No program has set a title: the tab still has the one it was opened with.
+    pub fn title_is_default(&self) -> bool {
+        self.title == self.default_title
+    }
+
+    /// Scroll to the previous or next prompt. `false`: nowhere to go.
+    pub fn jump_prompt(&mut self, back: bool, cx: &mut Context<Self>) -> bool {
+        let Some(t) = &self.terminal else {
+            return false;
+        };
+        let mut term = t.term.lock();
+        let moved = t
+            .shared
+            .shell
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .jump(&mut term, back);
+        drop(term);
+        if moved {
+            cx.notify();
+        }
+        moved
+    }
+
+    /// The output of the last command that ended, to the clipboard. `Some(truncated)` when
+    /// something was copied; `None` when there is no such output.
+    pub fn copy_last_output(&mut self, cx: &mut Context<Self>) -> Option<bool> {
+        let t = self.terminal.as_ref()?;
+        let term = t.term.lock();
+        let found = t
+            .shared
+            .shell
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .last_output(&term);
+        drop(term);
+        let (text, cut) = found.filter(|(s, _)| !s.is_empty())?;
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        Some(cut)
     }
 
     /// Start logging a running tab (see `streams::logging`). The file is opened in the background.
@@ -772,6 +853,39 @@ impl TerminalView {
         if t.shared.title_dirty.swap(false, SeqCst) {
             self.title = resolve_title(t.shared.title(), &self.default_title);
             cx.emit(ViewEvent::TitleChanged);
+        }
+        // A report arrived, or this is a local shell whose directory the OS answers for: `cd` in a
+        // shell without the snippet sends nothing, but it prints a prompt, which wakes us here.
+        if t.shared.shell_dirty.load(SeqCst) || t.session.local_pid().is_some() {
+            // A program can send its directory as often as it likes (every prompt, or in a loop):
+            // the host hears of it at most once per `SHELL_EMIT_GAP`, and always of the last one.
+            let now = Instant::now();
+            let wait = self
+                .shell_emitted
+                .map(|at| SHELL_EMIT_GAP.saturating_sub(now.saturating_duration_since(at)))
+                .filter(|w| !w.is_zero());
+            match wait {
+                None => {
+                    let reported = t.shared.shell_dirty.swap(false, SeqCst);
+                    self.shell_emitted = Some(now);
+                    self.shell_flush = None;
+                    let shown = self.shown_dir();
+                    if reported || shown != self.shell_shown {
+                        self.shell_shown = shown;
+                        cx.emit(ViewEvent::TitleChanged);
+                    }
+                }
+                Some(w) if self.shell_flush.is_none() => {
+                    self.shell_flush = Some(cx.spawn(async move |this, cx| {
+                        cx.background_executor().timer(w).await;
+                        let _ = this.update(cx, |v, cx| {
+                            v.shell_flush = None;
+                            v.on_wake(cx);
+                        });
+                    }));
+                }
+                Some(_) => {}
+            }
         }
         // One place drains the queue, for every kind of tab; the host decides where it shows.
         let fresh = std::mem::take(
@@ -1458,23 +1572,35 @@ fn paint_grid(
 ) {
     stats::note_paint();
     let bg_alpha = view.read(cx).settings.bg_alpha;
-    let (font, font_size, theme, focus, term, layout, marked, mut frame, blinking, blink_on) = view
-        .update(cx, |v, _| {
-            (
-                v.font.clone(),
-                v.font_size,
-                v.theme.clone(),
-                v.focus.clone(),
-                v.terminal.as_ref().map(|t| t.term.clone()),
-                v.layout(),
-                v.marked.clone(),
-                std::mem::take(&mut v.frame),
-                v.blink_task.is_some(),
-                v.blink.visible(true),
-            )
-        });
+    let (
+        font,
+        font_size,
+        theme,
+        focus,
+        term,
+        shared,
+        layout,
+        marked,
+        mut frame,
+        blinking,
+        blink_on,
+    ) = view.update(cx, |v, _| {
+        (
+            v.font.clone(),
+            v.font_size,
+            v.theme.clone(),
+            v.focus.clone(),
+            v.terminal.as_ref().map(|t| t.term.clone()),
+            v.terminal.as_ref().map(|t| t.shared.clone()),
+            v.layout(),
+            v.marked.clone(),
+            std::mem::take(&mut v.frame),
+            v.blink_task.is_some(),
+            v.blink.visible(true),
+        )
+    });
     window.paint_quad(fill(bounds, with_alpha(hsla(theme.background), bg_alpha)));
-    let (Some(term), Some(layout)) = (term, layout) else {
+    let (Some(term), Some(shared), Some(layout)) = (term, shared, layout) else {
         view.update(cx, |v, _| v.frame = frame);
         return;
     };
@@ -1484,6 +1610,7 @@ fn paint_grid(
     }
 
     // Copy what changed out of the emulator, then draw without the lock.
+    let gutter: Vec<(usize, bool)>;
     {
         let mut t = term.lock();
         let (cols, rows) = {
@@ -1491,6 +1618,11 @@ fn paint_grid(
             (t.columns(), t.screen_lines())
         };
         frame.snap.update(&mut t, &theme, cols, rows);
+        gutter = shared
+            .shell
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .gutter(&t);
     }
     let ts = window.text_system().clone();
     let (cw, lh, origin) = (layout.cw, layout.lh, layout.origin);
@@ -1524,6 +1656,21 @@ fn paint_grid(
         for (col, line) in &shape.segs {
             let _ = line.paint(point(origin.x + cw * *col as f32, y), lh, window, cx);
         }
+    }
+
+    // A thin mark in the left margin at each prompt line; red when the command failed.
+    for (row, failed) in gutter {
+        let color = if failed {
+            theme.indexed(9)
+        } else {
+            theme.foreground
+        };
+        let alpha = if failed { 0.95 } else { 0.4 };
+        let b = Bounds::new(
+            point(bounds.origin.x, origin.y + lh * row as f32 + px(1.0)),
+            size(px(2.0), (lh - px(2.0)).max(px(1.0))),
+        );
+        window.paint_quad(fill(b, with_alpha(hsla(color), alpha)));
     }
 
     let cursor_shown = !blinking || blink_on;

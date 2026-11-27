@@ -12,7 +12,7 @@ Repository: the owner's private Forgejo; main and tags are mirrored to https://g
 - `crates/nekoterm-core`: UI-agnostic library. Local PTY sessions (`src/pty/`: shared `mod.rs` + `coalesce.rs`, one backend per OS `unix.rs` / `windows.rs`; `spec.rs`), per-OS paths and agent endpoint (`src/platform/`), shell discovery (`src/shell/`) and SSH (`src/ssh/`, feature `ssh`, on russh).
 - `crates/nekoterm`: the app. gpui 0.2.2 UI, alacritty_terminal emulation.
 - `crates/nekoterm-store`: SQLite persistence: bookmarks, settings, secrets vault, themes, import/export.
-- `third_party/`: patched crates wired through `[patch.crates-io]` (`xattr`, `russh`). Each has a note explaining the patch.
+- `third_party/`: patched crates wired through `[patch.crates-io]` (`xattr`, `russh`, `alacritty_terminal`). Each has a note explaining the patch.
 - `scripts/`: headless self-test and end-to-end scripts (Linux: Xvfb + software Vulkan).
 
 Read `README.md` and each crate's `README.md` before changing that crate.
@@ -48,6 +48,7 @@ scripts/e2e-focus.sh                       # keyboard ownership (dialogs over a 
 scripts/e2e-secrets.sh                     # secrets lifecycle (lock, unlock queue, save offer, quick-connect password); needs the SSH fixture
 scripts/e2e-panes.sh                       # split panes (split, focus, divider drag, keyboard resize, zoom, close, exit, close tab, split with the same bookmark); needs the SSH fixture; not in CI
 scripts/e2e-batch.sh                       # broadcast typing (bar, borders, per-pane key encoding, paste question, prompt panes excluded, scope all tabs); needs the SSH fixture; not in CI
+scripts/e2e-shell-integration.sh           # working directory title, new tab / split in it, prompt marks and jumps, copy last output, hostile OSC 7; no fixture needed
 scripts/e2e-x11.sh                         # X11 forwarding (restricted, the trusted question, remembered hosts, stop, no display); needs the SSH fixture and xdpyinfo; not in CI
 scripts/e2e-bindings.sh                    # imported keyboard shortcuts that open a bookmark ask before their first run; no SSH fixture needed
 scripts/e2e-paths.sh                       # settings, keybindings, manager, auto-lock, temporary profile (about 6 minutes); needs the SSH fixture
