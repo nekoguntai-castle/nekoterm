@@ -10,6 +10,7 @@ pub mod menu;
 pub mod modal;
 pub mod number;
 pub mod palette;
+pub mod panes;
 pub mod scroll;
 pub mod select;
 pub mod split;
