@@ -274,8 +274,12 @@ async fn run(s: Scenario) -> Result<String, String> {
                 .collect(),
         ),
     };
+    let mut tid: TransferId = 0;
     if manual {
-        ib.control.start(s.protocol, role(&files));
+        tid = ib
+            .control
+            .start(s.protocol, role(&files))
+            .expect("driver gone");
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     let started = Instant::now();
@@ -308,12 +312,13 @@ async fn run(s: Scenario) -> Result<String, String> {
                 text.len()
             ));
         }
-        ib.control.accept(role(&files));
+        tid = seen.offer_id();
+        ib.control.accept(tid, role(&files));
     }
     let mut seen = collect(&mut ib, 12, |x| x.tx_events.iter().any(is_final)).await;
     if !seen.tx_events.iter().any(is_final) && !all.iter().any(is_final) {
         // Still progressing, just slowly (a pipe this damaged): the user would stop it.
-        ib.control.cancel();
+        ib.control.cancel(tid);
         let more = collect(&mut ib, 8, |x| x.tx_events.iter().any(is_final)).await;
         seen.tx_events.extend(more.tx_events);
         seen.text.extend(more.text);

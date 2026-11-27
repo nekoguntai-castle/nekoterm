@@ -2,33 +2,46 @@
 //!
 //! [`attach`] takes the `Receiver<SessionEvent>` a session constructor returned (and the session
 //! for writing) and returns [`Inband`]: a new event receiver ([`InbandEvent`], the original
-//! events plus [`TransferEvent`]s) and an [`InbandControl`] for accept, decline, skip, cancel and
-//! manual starts (XMODEM and YMODEM have no signature).
+//! events plus [`TransferEvent`]s) and an [`InbandControl`] for accept, decline, skip, cancel,
+//! manual starts (XMODEM and YMODEM have no signature) and pausing detection.
 //!
 //! Behaviour that matters for correctness:
 //!
 //! * Ordinary output is forwarded as the same `Bytes` (no copy), in order. The only exception is
 //!   the few bytes the detector withholds because they might begin a signature (at most
-//!   [`DetectorConfig::hold_timeout`], then they are forwarded).
-//! * A recognised start is an *offer*: nothing is sent and nothing is written until
+//!   [`DetectorConfig::hold_timeout`], then they are forwarded). The other session events (echo,
+//!   notices, state changes) keep their place relative to the output.
+//! * A recognised start is an *offer* with an id. Nothing is sent and nothing is written until
 //!   [`InbandControl::accept`]. While an offer waits, the output after the signature is kept (up
 //!   to 256 KiB, then the session is not read any more: backpressure) and, if the offer is
-//!   declined without aborting the remote, all of it is shown as ordinary output. An unanswered
-//!   offer is declined that way after `offer_timeout`, so output never stays hidden.
+//!   declined without aborting the remote, all of it is shown as ordinary output, in order and
+//!   exactly once. An unanswered offer ends after `offer_timeout` with
+//!   [`TransferEvent::OfferExpired`] and the output is shown the same way.
+//! * Offer storms are bounded. After an offer was declined (without aborting the remote) or
+//!   expired, no new offer is made until `quiet_after_decline` has passed without a chunk that
+//!   contains a signature, and the rest of the held output is shown without being scanned for
+//!   offers. At most one unanswered offer per `min_offer_interval`; signatures in between are
+//!   ordinary output. Detection can also be paused for the session. A burst of output is
+//!   therefore never held for longer than one offer timeout in total.
+//! * Controls name the offer or transfer they answer (the id in the events). A control that does
+//!   not apply to the current state (stale id, already running, nothing offered) changes nothing
+//!   and is answered with [`InbandEvent::ControlIgnored`], never with a final event.
 //! * A transfer reads the session through the same bounded channel as before (backpressure to the
 //!   session's reader) and writes through a separate task, so a full write queue never stops
 //!   reading (no deadlock between two sides that both write). Senders are asked for more data only
-//!   when fewer than 64 KiB wait to be written: a slow pipe slows the sender.
+//!   when fewer than 64 KiB wait to be written: a slow pipe slows the sender. The queue of replies
+//!   is bounded: a remote that floods and never reads fails the transfer (`Stalled`) instead of
+//!   growing memory.
 //! * When a transfer ends, `Done` hands back the bytes that followed it; `Aborted` (cancel,
 //!   failure) swallows protocol leftovers for a short while (until the line is quiet for 250 ms,
 //!   at most 3 s, or until text arrives) so the terminal is not filled with binary junk, then
 //!   normal output resumes.
-//! * A session that ends during a transfer ends the transfer (`Failed(SessionEnded)`) before the
-//!   `End` event is forwarded.
+//! * A session that ends, goes down or starts reconnecting during a transfer fails the transfer
+//!   at once, before the corresponding session event is forwarded.
 
 use super::detect::{Detector, DetectorConfig, Trigger};
 use super::*;
-use crate::stream::{ByteSession, SessionEvent};
+use crate::stream::{ByteSession, SessionEvent, StateChange};
 use bytes::Bytes;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -36,12 +49,53 @@ use tokio::sync::{Notify, mpsc};
 use tokio::task::JoinHandle;
 use tokio::time::Instant as TInstant;
 
+/// Identifies one offer, and the transfer it becomes; every [`TransferEvent`] carries it.
+pub type TransferId = u64;
+
 /// What the GUI receives: the session's own events and the transfer's.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub enum InbandEvent {
     Session(SessionEvent),
-    Transfer(TransferEvent),
+    /// An event of the offer or transfer `id`.
+    Transfer {
+        id: TransferId,
+        event: TransferEvent,
+    },
+    /// A control did not apply to the current state and was ignored. Not final: the offer or
+    /// transfer it was aimed at, if any, is unchanged.
+    ControlIgnored(ControlIgnored),
+}
+
+/// Which control was ignored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ControlKind {
+    Accept,
+    Decline,
+    Skip,
+    Cancel,
+    Start,
+}
+
+/// Why a control was ignored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IgnoreReason {
+    /// The id is not the current offer or transfer (it ended, or never existed).
+    UnknownId,
+    /// `accept` or `decline` for a transfer that is not waiting for an answer (already running).
+    NotOffered,
+    /// `skip` for something that is not a running transfer.
+    NotRunning,
+    /// `start` while an offer is pending, a transfer runs or the terminal is being restored.
+    Busy,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ControlIgnored {
+    pub control: ControlKind,
+    /// The id the control named (for `start`: the id it was given).
+    pub id: Option<TransferId>,
+    pub reason: IgnoreReason,
 }
 
 pub struct InbandOptions {
@@ -49,8 +103,14 @@ pub struct InbandOptions {
     /// What the pipe carries; `None` asks the session at the time of the accept.
     pub props: Option<PipeProps>,
     pub limits: Limits,
-    /// An offer nobody answers is declined (output shown, nothing sent) after this long.
+    /// An offer nobody answers expires (output shown, nothing sent) after this long.
     pub offer_timeout: Duration,
+    /// After an offer was declined (without aborting the remote) or expired, no new offer is made
+    /// until this long has passed without a chunk of output that contains a signature.
+    pub quiet_after_decline: Duration,
+    /// At most one offer per this long unless the previous one was accepted; signatures that
+    /// arrive sooner are shown as ordinary output.
+    pub min_offer_interval: Duration,
 }
 
 impl Default for InbandOptions {
@@ -60,44 +120,69 @@ impl Default for InbandOptions {
             props: None,
             limits: Limits::default(),
             offer_timeout: Duration::from_secs(30),
+            quiet_after_decline: Duration::from_secs(5),
+            min_offer_interval: Duration::from_secs(2),
         }
     }
 }
 
 enum Cmd {
-    Control(Control),
-    Start { protocol: Protocol, role: Role },
+    Accept(TransferId, Role),
+    Decline(TransferId, bool),
+    Skip(TransferId),
+    Cancel(TransferId),
+    Start {
+        id: TransferId,
+        protocol: Protocol,
+        role: Role,
+    },
+    Detect(bool),
 }
 
 /// Controls for the driver; cheap to clone, usable from any thread.
 #[derive(Clone)]
 pub struct InbandControl {
     tx: mpsc::UnboundedSender<Cmd>,
+    ids: Arc<AtomicU64>,
 }
 
 impl InbandControl {
-    /// Take part in the offered transfer. False when the driver is gone.
-    pub fn accept(&self, role: Role) -> bool {
-        self.tx.send(Cmd::Control(Control::Accept(role))).is_ok()
+    /// Take part in the offer `id` (from the `Offered` event). False when the driver is gone.
+    pub fn accept(&self, id: TransferId, role: Role) -> bool {
+        self.tx.send(Cmd::Accept(id, role)).is_ok()
     }
-    /// Refuse the offer; `abort_remote` also sends the protocol's abort (see [`Control::Decline`]).
-    pub fn decline(&self, abort_remote: bool) -> bool {
-        self.tx
-            .send(Cmd::Control(Control::Decline { abort_remote }))
-            .is_ok()
+    /// Refuse the offer `id`; `abort_remote` also sends the protocol's abort (see [`Control::Decline`]).
+    pub fn decline(&self, id: TransferId, abort_remote: bool) -> bool {
+        self.tx.send(Cmd::Decline(id, abort_remote)).is_ok()
     }
-    /// Skip the current file.
-    pub fn skip(&self) -> bool {
-        self.tx.send(Cmd::Control(Control::Skip)).is_ok()
+    /// Skip the current file of the running transfer `id`.
+    pub fn skip(&self, id: TransferId) -> bool {
+        self.tx.send(Cmd::Skip(id)).is_ok()
     }
-    /// Abort the transfer (or decline the offer, aborting the remote).
-    pub fn cancel(&self) -> bool {
-        self.tx.send(Cmd::Control(Control::Cancel)).is_ok()
+    /// Abort the running transfer `id` (or decline the offer `id`, aborting the remote).
+    pub fn cancel(&self, id: TransferId) -> bool {
+        self.tx.send(Cmd::Cancel(id)).is_ok()
     }
     /// Start a transfer the remote side is waiting for without a signature (XMODEM, YMODEM: the
-    /// user ran `rx`/`sx`/`rb`/`sb` there). The role says which side we are.
-    pub fn start(&self, protocol: Protocol, role: Role) -> bool {
-        self.tx.send(Cmd::Start { protocol, role }).is_ok()
+    /// user ran `rx`/`sx`/`rb`/`sb` there). The role says which side we are. Returns the id the
+    /// transfer's events will carry (`None` when the driver is gone). Refused with
+    /// [`IgnoreReason::Busy`] while an offer is pending or a transfer runs; the offer is not
+    /// disturbed. A sender waits for the receiver's first `C`/NAK before it sends anything.
+    pub fn start(&self, protocol: Protocol, role: Role) -> Option<TransferId> {
+        let id = self.ids.fetch_add(1, Ordering::Relaxed);
+        self.tx
+            .send(Cmd::Start { id, protocol, role })
+            .ok()
+            .map(|()| id)
+    }
+    /// Stop making offers for this session (output is passed through untouched). A pending offer
+    /// is not affected. Detection is on at the start.
+    pub fn pause_detection(&self) -> bool {
+        self.tx.send(Cmd::Detect(false)).is_ok()
+    }
+    /// Make offers again (and forget a quiet period after a declined offer).
+    pub fn resume_detection(&self) -> bool {
+        self.tx.send(Cmd::Detect(true)).is_ok()
     }
 }
 
@@ -125,17 +210,24 @@ pub fn attach_on(
 ) -> Inband {
     let (ev_tx, events) = mpsc::channel(64);
     let (ctl_tx, ctl_rx) = mpsc::unbounded_channel();
+    let ids = Arc::new(AtomicU64::new(1));
+    let task_ids = ids.clone();
     let task = rt.spawn(async move {
-        Task::new(session, ev_tx, opts).run(rx, ctl_rx).await;
+        Task::new(session, ev_tx, opts, task_ids)
+            .run(rx, ctl_rx)
+            .await;
     });
     Inband {
-        control: InbandControl { tx: ctl_tx },
+        control: InbandControl { tx: ctl_tx, ids },
         events,
         task,
     }
 }
 
 const HIGH_WATER: usize = 64 * 1024;
+/// Most bytes waiting to be written: a pump burst stays under [`HIGH_WATER`] + one burst; replies
+/// to a remote that floods and never reads are cut off here (the transfer fails).
+const WRITE_CAP: usize = 1 << 20;
 const OFFER_BUFFER_CAP: usize = 256 * 1024;
 const DRAIN_QUIET: Duration = Duration::from_millis(250);
 const DRAIN_MAX: Duration = Duration::from_secs(3);
@@ -145,7 +237,8 @@ enum St {
     Offered {
         trig: Trigger,
         held: Vec<u8>,
-        buffered: Vec<Bytes>,
+        /// Everything that arrived after the signature, in order (output and other events).
+        buffered: Vec<SessionEvent>,
         buffered_len: usize,
         since: Instant,
     },
@@ -157,18 +250,41 @@ enum St {
     Closed,
 }
 
+/// How an offer ends without being accepted.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OfferEnd {
+    /// The caller declined, the remote is left alone: output shown.
+    Decline,
+    /// Nobody answered in time: output shown.
+    Expire,
+    /// The link went away: output shown.
+    LinkLost,
+    /// Tell the remote to stop (`announce`: emit the final event).
+    Abort { announce: bool },
+}
+
 struct Task {
     session: Arc<dyn ByteSession>,
     ev_tx: mpsc::Sender<InbandEvent>,
     opts: InbandOptions,
     det: Detector,
     st: St,
+    /// The offer or running transfer the events belong to.
+    cur_id: Option<TransferId>,
+    ids: Arc<AtomicU64>,
+    detect_on: bool,
+    /// No offers until this moment (extended by every chunk with a signature in it).
+    suppress_until: Option<Instant>,
+    /// When the last unanswered offer was made.
+    last_offer: Option<Instant>,
     wtx: mpsc::UnboundedSender<(u64, Bytes)>,
     /// Output queued before the epoch changed is dropped by the writer (a transfer ended).
     epoch: Arc<AtomicU64>,
     queued: Arc<AtomicUsize>,
     wfail: Arc<AtomicBool>,
     wnote: Arc<Notify>,
+    /// Replies were cut off because the queue was full.
+    overflow: bool,
     gone: bool,
 }
 
@@ -195,6 +311,7 @@ impl Task {
         session: Arc<dyn ByteSession>,
         ev_tx: mpsc::Sender<InbandEvent>,
         opts: InbandOptions,
+        ids: Arc<AtomicU64>,
     ) -> Task {
         let (wtx, mut wrx) = mpsc::unbounded_channel::<(u64, Bytes)>();
         let epoch = Arc::new(AtomicU64::new(0));
@@ -228,11 +345,17 @@ impl Task {
             ev_tx,
             opts,
             st: St::Idle,
+            cur_id: None,
+            ids,
+            detect_on: true,
+            suppress_until: None,
+            last_offer: None,
             wtx,
             epoch,
             queued,
             wfail,
             wnote,
+            overflow: false,
             gone: false,
         }
     }
@@ -249,14 +372,33 @@ impl Task {
         }
     }
 
+    async fn emit_tev(&mut self, id: TransferId, event: TransferEvent) {
+        self.emit(InbandEvent::Transfer { id, event }).await;
+    }
+
     async fn emit_tx(&mut self, evs: Vec<TransferEvent>) {
+        let id = self.cur_id.unwrap_or(0);
         for e in evs {
-            self.emit(InbandEvent::Transfer(e)).await;
+            self.emit_tev(id, e).await;
         }
+    }
+
+    async fn ignore(&mut self, control: ControlKind, id: Option<TransferId>, reason: IgnoreReason) {
+        self.emit(InbandEvent::ControlIgnored(ControlIgnored {
+            control,
+            id,
+            reason,
+        }))
+        .await;
     }
 
     fn queue(&mut self, out: Vec<u8>) {
         if out.is_empty() {
+            return;
+        }
+        if self.queued.load(Ordering::Acquire) + out.len() > WRITE_CAP {
+            // Nobody reads what we write: do not keep it (memory stays flat); the transfer fails.
+            self.overflow = true;
             return;
         }
         self.queued.fetch_add(out.len(), Ordering::AcqRel);
@@ -269,6 +411,10 @@ impl Task {
         self.opts
             .props
             .unwrap_or_else(|| PipeProps::of_session(self.session.as_ref()))
+    }
+
+    fn reset_detector(&mut self) {
+        self.det = Detector::new(self.opts.detector.clone());
     }
 
     fn deadline(&self) -> Option<Instant> {
@@ -290,6 +436,10 @@ impl Task {
         loop {
             if self.gone || matches!(self.st, St::Closed) {
                 break;
+            }
+            if self.overflow {
+                self.overflow = false;
+                self.fail_running(FailReason::Stalled, true).await;
             }
             // Ask a running machine for more output while the pipe has room.
             self.pump().await;
@@ -331,6 +481,7 @@ impl Task {
             if !want
                 || self.queued.load(Ordering::Acquire) >= HIGH_WATER
                 || self.wfail.load(Ordering::Acquire)
+                || self.overflow
             {
                 break;
             }
@@ -360,12 +511,15 @@ impl Task {
         }
         self.queue(out);
         self.emit_tx(events).await;
+        if phase != Phase::Running {
+            self.cur_id = None;
+        }
         match phase {
             Phase::Running => self.st = St::Running(m),
             Phase::Done => {
                 let rest = m.take_rest();
                 self.st = St::Idle;
-                self.det = Detector::new(self.opts.detector.clone());
+                self.reset_detector();
                 if !rest.is_empty() {
                     self.on_idle_data(Bytes::from(rest)).await;
                 }
@@ -386,6 +540,47 @@ impl Task {
         }
     }
 
+    /// End a running transfer from our side with `reason` as its final event, without sending
+    /// the protocol's abort (the pipe is gone or does not read). `drain`: the pipe is alive, so
+    /// protocol leftovers are swallowed for a while.
+    async fn fail_running(&mut self, reason: FailReason, drain: bool) {
+        let St::Running(mut m) = std::mem::replace(&mut self.st, St::Idle) else {
+            return;
+        };
+        let mut out = Vec::new();
+        let mut events = Vec::new();
+        {
+            let mut io = Io {
+                out: &mut out,
+                events: &mut events,
+                now: tnow(),
+            };
+            m.control(&mut io, Control::Cancel);
+        }
+        let events: Vec<_> = events
+            .into_iter()
+            .map(|e| {
+                if matches!(e, TransferEvent::Cancelled { .. }) {
+                    TransferEvent::Failed(reason.clone())
+                } else {
+                    e
+                }
+            })
+            .collect();
+        self.epoch.fetch_add(1, Ordering::AcqRel);
+        self.emit_tx(events).await;
+        self.cur_id = None;
+        if drain {
+            let now = tnow();
+            self.st = St::Draining {
+                since: now,
+                last: now,
+            };
+        } else {
+            self.reset_detector();
+        }
+    }
+
     async fn on_session(&mut self, ev: SessionEvent) {
         match ev {
             SessionEvent::Data(b) => match &mut self.st {
@@ -396,7 +591,7 @@ impl Task {
                     ..
                 } => {
                     *buffered_len += b.len();
-                    buffered.push(b);
+                    buffered.push(SessionEvent::Data(b));
                 }
                 St::Running(_) => {
                     self.call(move |m, io| m.input(io, &b)).await;
@@ -410,12 +605,12 @@ impl Task {
                         Some(i) if i + 1 == b.len() => *last = now,
                         Some(i) => {
                             self.st = St::Idle;
-                            self.det = Detector::new(self.opts.detector.clone());
+                            self.reset_detector();
                             self.on_idle_data(b.slice(i + 1..)).await;
                         }
                         None => {
                             self.st = St::Idle;
-                            self.det = Detector::new(self.opts.detector.clone());
+                            self.reset_detector();
                             self.on_idle_data(b).await;
                         }
                     }
@@ -427,7 +622,29 @@ impl Task {
                 self.emit(InbandEvent::Session(SessionEvent::End(e))).await;
                 self.st = St::Closed;
             }
-            other => self.emit(InbandEvent::Session(other)).await,
+            other => {
+                // The link going down or starting over ends what is in flight, first.
+                if matches!(
+                    &other,
+                    SessionEvent::StateChanged(StateChange::Connecting | StateChange::LinkDown)
+                ) {
+                    match &self.st {
+                        St::Running(_) => self.fail_running(FailReason::LinkLost, false).await,
+                        St::Offered { .. } => self.end_offer(OfferEnd::LinkLost).await,
+                        _ => {}
+                    }
+                }
+                match &mut self.st {
+                    // Behind the output that is being held, where it belongs.
+                    St::Offered { buffered, .. } => buffered.push(other),
+                    St::Idle => {
+                        let held = self.det.flush();
+                        self.emit_data(Bytes::from(held)).await;
+                        self.emit(InbandEvent::Session(other)).await;
+                    }
+                    _ => self.emit(InbandEvent::Session(other)).await,
+                }
+            }
         }
     }
 
@@ -438,52 +655,37 @@ impl Task {
                 let held = self.det.flush();
                 self.emit_data(Bytes::from(held)).await;
             }
-            St::Offered {
-                trig,
-                held,
-                buffered,
-                ..
-            } => {
-                let _ = trig;
+            St::Offered { held, buffered, .. } => {
                 self.emit_data(Bytes::from(held)).await;
-                for b in buffered {
-                    self.emit_data(b).await;
+                for ev in buffered {
+                    match ev {
+                        SessionEvent::Data(b) => self.emit_data(b).await,
+                        other => self.emit(InbandEvent::Session(other)).await,
+                    }
                 }
-                self.emit(InbandEvent::Transfer(TransferEvent::Cancelled {
-                    by_user: false,
-                }))
-                .await;
+                if let Some(id) = self.cur_id.take() {
+                    self.emit_tev(id, TransferEvent::Cancelled { by_user: false })
+                        .await;
+                }
             }
-            St::Running(mut m) => {
-                let mut out = Vec::new();
-                let mut events = Vec::new();
-                {
-                    let mut io = Io {
-                        out: &mut out,
-                        events: &mut events,
-                        now: tnow(),
-                    };
-                    m.control(&mut io, Control::Cancel);
-                }
+            running @ St::Running(_) => {
                 // The pipe is gone: the abort bytes are not sent; the result is a failure.
-                let events: Vec<_> = events
-                    .into_iter()
-                    .map(|e| {
-                        if matches!(e, TransferEvent::Cancelled { .. }) {
-                            TransferEvent::Failed(FailReason::SessionEnded)
-                        } else {
-                            e
-                        }
-                    })
-                    .collect();
-                self.emit_tx(events).await;
+                self.st = running;
+                self.fail_running(FailReason::SessionEnded, false).await;
             }
             St::Draining { .. } | St::Closed => {}
         }
     }
 
     async fn on_idle_data(&mut self, b: Bytes) {
-        let scan = self.det.feed(&b, tnow());
+        if !self.detect_on {
+            let held = self.det.flush();
+            self.emit_data(Bytes::from(held)).await;
+            self.emit_data(b).await;
+            return;
+        }
+        let now = tnow();
+        let scan = self.det.feed(&b, now);
         if !scan.head.is_empty() {
             self.emit_data(Bytes::from(scan.head)).await;
         }
@@ -501,21 +703,36 @@ impl Task {
         let Some(trig) = scan.trigger else { return };
         let mut held = trig.pending.clone();
         held.extend_from_slice(&b[trig.offset..]);
+        let suppressed = self.suppress_until.is_some_and(|u| now < u);
+        let limited = self
+            .last_offer
+            .is_some_and(|t| now < t + self.opts.min_offer_interval);
+        if suppressed || limited {
+            // A storm, or a repeat so soon that nobody could have answered: ordinary output.
+            if suppressed {
+                self.suppress_until = Some(now + self.opts.quiet_after_decline);
+            }
+            self.reset_detector();
+            self.emit_data(Bytes::from(held)).await;
+            return;
+        }
         let offer = Offer {
             direction: trig.direction,
             protocol: trig.protocol,
             files: Vec::new(),
             source: OfferSource::Detected,
         };
+        let id = self.ids.fetch_add(1, Ordering::Relaxed);
+        self.cur_id = Some(id);
+        self.last_offer = Some(now);
         self.st = St::Offered {
             trig,
             held,
             buffered: Vec::new(),
             buffered_len: 0,
-            since: tnow(),
+            since: now,
         };
-        self.emit(InbandEvent::Transfer(TransferEvent::Offered(offer)))
-            .await;
+        self.emit_tev(id, TransferEvent::Offered(offer)).await;
     }
 
     async fn on_timer(&mut self) {
@@ -524,22 +741,19 @@ impl Task {
                 let held = self.det.flush();
                 self.emit_data(Bytes::from(held)).await;
             }
-            St::Offered { .. } => self.decline(false).await,
+            St::Offered { .. } => self.end_offer(OfferEnd::Expire).await,
             St::Running(_) => self.call(|m, io| m.tick(io)).await,
             St::Draining { .. } => {
                 self.st = St::Idle;
-                self.det = Detector::new(self.opts.detector.clone());
+                self.reset_detector();
             }
             St::Closed => {}
         }
     }
 
-    /// Leave the offer: optionally tell the remote to stop; show what was kept unless we aborted.
-    async fn decline(&mut self, abort_remote: bool) {
-        self.decline_with(abort_remote, true).await
-    }
-
-    async fn decline_with(&mut self, abort_remote: bool, announce: bool) {
+    /// Leave the offer. Unless the remote is aborted, everything that was kept is shown, in order
+    /// and exactly once, and offers are suppressed for the rest of it and for a quiet period.
+    async fn end_offer(&mut self, how: OfferEnd) {
         let St::Offered {
             trig,
             held,
@@ -549,125 +763,105 @@ impl Task {
         else {
             return;
         };
-        self.det = Detector::new(self.opts.detector.clone());
-        if abort_remote && trig.protocol == Protocol::Trzsz {
-            self.queue(trzsz::decline_bytes());
-            let now = tnow();
-            if announce {
-                self.emit(InbandEvent::Transfer(TransferEvent::Cancelled {
-                    by_user: true,
-                }))
-                .await;
-            }
-            self.st = St::Draining {
-                since: now,
-                last: now,
-            };
-        } else if abort_remote {
-            // Let the protocol say what its own abort looks like: a machine that never started.
-            let role = match trig.direction {
-                Direction::Download => Role::Receive(Box::new(MemSink::new())),
-                Direction::Upload => Role::Send(Vec::new()),
-            };
-            let mut m = build_machine(
-                trig.protocol,
-                role,
-                self.props(),
-                self.opts.limits.clone(),
-                tnow(),
-            );
-            let mut out = Vec::new();
-            let mut events = Vec::new();
-            {
-                let mut io = Io {
-                    out: &mut out,
-                    events: &mut events,
-                    now: tnow(),
-                };
-                m.input(&mut io, &held);
-                io.out.clear();
-                m.control(&mut io, Control::Cancel);
-            }
-            self.queue(out);
-            let now = tnow();
-            if announce {
-                self.emit(InbandEvent::Transfer(TransferEvent::Cancelled {
-                    by_user: true,
-                }))
-                .await;
-            }
-            self.st = St::Draining {
-                since: now,
-                last: now,
-            };
-        } else {
-            self.emit(InbandEvent::Transfer(TransferEvent::Cancelled {
-                by_user: true,
-            }))
-            .await;
-            let sig_len = if trig.protocol == Protocol::Trzsz {
-                19
+        let id = self.cur_id.take().unwrap_or(0);
+        self.reset_detector();
+        if let OfferEnd::Abort { announce } = how {
+            if trig.protocol == Protocol::Trzsz {
+                self.queue(trzsz::decline_bytes());
             } else {
-                6
-            };
-            self.on_idle_data_all(held, buffered, sig_len).await;
-        }
-    }
-
-    /// Ordinary output again: these bytes go through the detector like anything else (so a second
-    /// signature among them is offered, not lost).
-    async fn on_idle_data_all(&mut self, held: Vec<u8>, buffered: Vec<Bytes>, sig_len: usize) {
-        // The first bytes are the signature that was declined: show them as they are; what
-        // follows is scanned again like any output.
-        let split = sig_len.min(held.len());
-        self.emit_data(Bytes::copy_from_slice(&held[..split])).await;
-        if split < held.len() {
-            self.on_idle_data(Bytes::copy_from_slice(&held[split..]))
-                .await;
-        }
-        if !matches!(self.st, St::Idle) {
-            // A second signature among them: the rest waits behind that offer.
-            if let St::Offered {
-                buffered: b,
-                buffered_len,
-                ..
-            } = &mut self.st
-            {
-                for x in buffered {
-                    *buffered_len += x.len();
-                    b.push(x);
+                // Let the protocol say what its own abort looks like: a machine that never started.
+                let role = match trig.direction {
+                    Direction::Download => Role::Receive(Box::new(MemSink::new())),
+                    Direction::Upload => Role::Send(Vec::new()),
+                };
+                let mut m = build_machine(
+                    trig.protocol,
+                    role,
+                    self.props(),
+                    self.opts.limits.clone(),
+                    tnow(),
+                );
+                let mut out = Vec::new();
+                let mut events = Vec::new();
+                {
+                    let mut io = Io {
+                        out: &mut out,
+                        events: &mut events,
+                        now: tnow(),
+                    };
+                    m.input(&mut io, &held);
+                    io.out.clear();
+                    m.control(&mut io, Control::Cancel);
                 }
+                self.queue(out);
             }
+            let now = tnow();
+            if announce {
+                self.emit_tev(id, TransferEvent::Cancelled { by_user: true })
+                    .await;
+            }
+            self.st = St::Draining {
+                since: now,
+                last: now,
+            };
             return;
         }
-        for b in buffered {
-            self.on_idle_data(b).await;
-            if !matches!(self.st, St::Idle) {
-                break;
-            }
+        let ev = match how {
+            OfferEnd::Decline => TransferEvent::Cancelled { by_user: true },
+            OfferEnd::Expire => TransferEvent::OfferExpired,
+            _ => TransferEvent::Cancelled { by_user: false },
+        };
+        self.emit_tev(id, ev).await;
+        if matches!(how, OfferEnd::Decline | OfferEnd::Expire) {
+            self.suppress_until = Some(tnow() + self.opts.quiet_after_decline);
+        }
+        let sig_len = if trig.protocol == Protocol::Trzsz {
+            19
+        } else {
+            6
+        };
+        self.replay(held, buffered, sig_len).await;
+    }
+
+    /// Ordinary output again. The signature that was declined is shown as it is; what follows
+    /// goes through the normal path, in order (a new offer, if one is allowed, keeps the rest
+    /// behind it: `on_session` queues events while an offer is pending).
+    async fn replay(&mut self, held: Vec<u8>, buffered: Vec<SessionEvent>, sig_len: usize) {
+        let split = sig_len.min(held.len());
+        self.emit_data(Bytes::copy_from_slice(&held[..split])).await;
+        let mut queue = Vec::with_capacity(buffered.len() + 1);
+        if split < held.len() {
+            queue.push(SessionEvent::Data(Bytes::copy_from_slice(&held[split..])));
+        }
+        queue.extend(buffered);
+        for ev in queue {
+            Box::pin(self.on_session(ev)).await;
         }
     }
 
     async fn on_cmd(&mut self, cmd: Cmd) {
         match cmd {
-            Cmd::Start { protocol, role } => {
+            Cmd::Detect(on) => {
+                self.detect_on = on;
+                if on {
+                    self.suppress_until = None;
+                    self.last_offer = None;
+                } else {
+                    let held = self.det.flush();
+                    self.emit_data(Bytes::from(held)).await;
+                }
+            }
+            Cmd::Start { id, protocol, role } => {
                 if !matches!(self.st, St::Idle) {
-                    self.emit(InbandEvent::Transfer(TransferEvent::Failed(
-                        FailReason::Mismatch("a transfer is already in progress".into()),
-                    )))
-                    .await;
+                    self.ignore(ControlKind::Start, Some(id), IgnoreReason::Busy)
+                        .await;
                     return;
                 }
-                // A receiver has been prompting since the user started it, so its first `C`/NAK
-                // came before this call and was shown as output; a sender is therefore started as
-                // if that prompt had just arrived (the receiver's later retries are ignored by a
-                // sender that is already sending).
-                let kick = match (&role, protocol) {
-                    (Role::Send(_), Protocol::Xmodem(XmodemKind::Checksum)) => Some(0x15u8),
-                    (Role::Send(_), Protocol::Ymodem { g: true }) => Some(b'G'),
-                    (Role::Send(_), Protocol::Xmodem(_) | Protocol::Ymodem { .. }) => Some(b'C'),
-                    _ => None,
-                };
+                // A sender waits for the receiver's first `C`/NAK: nothing is typed before the
+                // remote tool asked for it (the receiver repeats its request, so one that was
+                // shown as output before this call is simply asked for again).
+                self.wfail.store(false, Ordering::Release);
+                self.cur_id = Some(id);
                 let m = build_machine(
                     protocol,
                     role,
@@ -676,73 +870,104 @@ impl Task {
                     tnow(),
                 );
                 self.st = St::Running(m);
-                if let Some(b) = kick {
-                    self.call(move |m, io| m.input(io, &[b])).await;
-                }
             }
-            Cmd::Control(c) => match c {
-                Control::Accept(role) => {
-                    let St::Offered {
+            Cmd::Accept(id, role) => {
+                if self.cur_id != Some(id) {
+                    self.ignore(ControlKind::Accept, Some(id), IgnoreReason::UnknownId)
+                        .await;
+                    return;
+                }
+                if !matches!(self.st, St::Offered { .. }) {
+                    self.ignore(ControlKind::Accept, Some(id), IgnoreReason::NotOffered)
+                        .await;
+                    return;
+                }
+                let St::Offered {
+                    trig,
+                    held,
+                    buffered,
+                    since,
+                    ..
+                } = std::mem::replace(&mut self.st, St::Idle)
+                else {
+                    return;
+                };
+                if role.direction() != trig.direction {
+                    self.emit_tev(
+                        id,
+                        TransferEvent::Failed(FailReason::Mismatch(
+                            "the accepted role does not match the offered direction".into(),
+                        )),
+                    )
+                    .await;
+                    // The remote is told to stop: the offer ends here, with this one final event.
+                    self.st = St::Offered {
                         trig,
                         held,
+                        buffered_len: 0,
                         buffered,
-                        ..
-                    } = std::mem::replace(&mut self.st, St::Idle)
-                    else {
-                        self.emit(InbandEvent::Transfer(TransferEvent::Failed(
-                            FailReason::Mismatch("no transfer is offered".into()),
-                        )))
-                        .await;
-                        return;
+                        since,
                     };
-                    if role.direction() != trig.direction {
-                        self.emit(InbandEvent::Transfer(TransferEvent::Failed(
-                            FailReason::Mismatch(
-                                "the accepted role does not match the offered direction".into(),
-                            ),
-                        )))
+                    self.end_offer(OfferEnd::Abort { announce: false }).await;
+                    return;
+                }
+                // An accepted offer was a real one: it does not count against the rate limit.
+                self.last_offer = None;
+                self.wfail.store(false, Ordering::Release);
+                let m = build_machine(
+                    trig.protocol,
+                    role,
+                    self.props(),
+                    self.opts.limits.clone(),
+                    tnow(),
+                );
+                self.st = St::Running(m);
+                self.call(move |m, io| m.input(io, &held)).await;
+                for ev in buffered {
+                    // Input while the transfer runs; if it ended on the first bytes, the rest is
+                    // judged like any later output.
+                    Box::pin(self.on_session(ev)).await;
+                }
+            }
+            Cmd::Decline(id, abort_remote) => {
+                if self.cur_id != Some(id) {
+                    self.ignore(ControlKind::Decline, Some(id), IgnoreReason::UnknownId)
                         .await;
-                        // The remote is told to stop: the offer ends here, with this one final event.
-                        self.st = St::Offered {
-                            trig,
-                            held,
-                            buffered_len: buffered.iter().map(Bytes::len).sum(),
-                            buffered,
-                            since: tnow(),
-                        };
-                        self.decline_with(true, false).await;
-                        return;
-                    }
-                    let m = build_machine(
-                        trig.protocol,
-                        role,
-                        self.props(),
-                        self.opts.limits.clone(),
-                        tnow(),
-                    );
-                    self.st = St::Running(m);
-                    self.call(move |m, io| m.input(io, &held)).await;
-                    for b in buffered {
-                        if !matches!(self.st, St::Running(_)) {
-                            // The transfer ended on the first bytes: the rest is ordinary output.
-                            self.on_session(SessionEvent::Data(b)).await;
-                        } else {
-                            self.call(move |m, io| m.input(io, &b)).await;
-                        }
-                    }
+                } else if !matches!(self.st, St::Offered { .. }) {
+                    self.ignore(ControlKind::Decline, Some(id), IgnoreReason::NotOffered)
+                        .await;
+                } else if abort_remote {
+                    self.end_offer(OfferEnd::Abort { announce: true }).await;
+                } else {
+                    self.end_offer(OfferEnd::Decline).await;
                 }
-                Control::Decline { abort_remote } => self.decline(abort_remote).await,
-                Control::Cancel => match &self.st {
-                    St::Offered { .. } => self.decline(true).await,
+            }
+            Cmd::Cancel(id) => {
+                if self.cur_id != Some(id) {
+                    self.ignore(ControlKind::Cancel, Some(id), IgnoreReason::UnknownId)
+                        .await;
+                    return;
+                }
+                match &self.st {
+                    St::Offered { .. } => self.end_offer(OfferEnd::Abort { announce: true }).await,
                     St::Running(_) => self.call(|m, io| m.control(io, Control::Cancel)).await,
-                    _ => {}
-                },
-                Control::Skip => {
-                    if matches!(self.st, St::Running(_)) {
-                        self.call(|m, io| m.control(io, Control::Skip)).await;
+                    _ => {
+                        self.ignore(ControlKind::Cancel, Some(id), IgnoreReason::UnknownId)
+                            .await
                     }
                 }
-            },
+            }
+            Cmd::Skip(id) => {
+                if self.cur_id != Some(id) {
+                    self.ignore(ControlKind::Skip, Some(id), IgnoreReason::UnknownId)
+                        .await;
+                } else if matches!(self.st, St::Running(_)) {
+                    self.call(|m, io| m.control(io, Control::Skip)).await;
+                } else {
+                    self.ignore(ControlKind::Skip, Some(id), IgnoreReason::NotRunning)
+                        .await;
+                }
+            }
         }
     }
 }

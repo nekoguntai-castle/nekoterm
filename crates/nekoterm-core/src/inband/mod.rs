@@ -32,7 +32,10 @@ pub use crc::{crc16_xmodem, crc32_zmodem};
 #[cfg(test)]
 mod props_tests;
 pub use detect::{Detector, DetectorConfig, Scan, Trigger, TriggerKind};
-pub use driver::{Inband, InbandControl, InbandEvent, InbandOptions, attach, attach_on};
+pub use driver::{
+    ControlIgnored, ControlKind, IgnoreReason, Inband, InbandControl, InbandEvent, InbandOptions,
+    TransferId, attach, attach_on,
+};
 pub use files::{
     Collision, DirSink, DirSource, FileMeta, FileSink, FileSource, HiddenNames, MemFile, MemSink,
     MemSource, OutFile, SinkOpen, is_temp_name,
@@ -193,6 +196,8 @@ pub enum FailReason {
     BadName(String),
     /// The session ended under the transfer.
     SessionEnded,
+    /// The connection went down or started over (reconnecting) under the transfer.
+    LinkLost,
     /// The caller's accept did not fit the offer.
     Mismatch(String),
     /// Cancelled on this side.
@@ -213,6 +218,7 @@ impl std::fmt::Display for FailReason {
             FailReason::Io(m) => write!(f, "file error: {m}"),
             FailReason::BadName(m) => write!(f, "unsafe file name refused: {m}"),
             FailReason::SessionEnded => f.write_str("the session ended during the transfer"),
+            FailReason::LinkLost => f.write_str("the connection was lost during the transfer"),
             FailReason::Mismatch(m) => write!(f, "{m}"),
             FailReason::Cancelled => f.write_str("cancelled"),
         }
@@ -268,11 +274,19 @@ pub enum TransferEvent {
         files_failed: u32,
         bytes: u64,
     },
-    /// The transfer ended because somebody cancelled; `by_user` is true for [`Control::Cancel`].
+    /// The transfer ended because somebody cancelled; `by_user` is true when this side declined or
+    /// cancelled.
     Cancelled {
         by_user: bool,
     },
     Failed(FailReason),
+    /// Final: an offer nobody answered within `offer_timeout`. Nothing was sent; the output that
+    /// was held is shown as ordinary output.
+    OfferExpired,
+    /// Not final, at most once per transfer: the remote's batch carries directories (trzsz says so
+    /// only after the accept). A sink that does not accept directories (the default of
+    /// `DirSink`) will fail those entries; a UI that does not want a tree can cancel now.
+    CarriesDirectories,
 }
 
 /// A recognised transfer, waiting for the caller.

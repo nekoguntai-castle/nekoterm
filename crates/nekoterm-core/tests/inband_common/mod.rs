@@ -53,6 +53,66 @@ impl ByteSession for Fake {
     }
 }
 
+/// A fake session whose writes can be made to fail or to never complete (a remote that does not read).
+pub struct Gated {
+    pub w: mpsc::UnboundedSender<Bytes>,
+    pub fail: Arc<std::sync::atomic::AtomicBool>,
+    pub stuck: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl ByteSession for Gated {
+    fn kind(&self) -> SessionKind {
+        SessionKind::Pty
+    }
+    fn state(&self) -> SessionState {
+        SessionState::Running
+    }
+    fn try_write(&self, data: Bytes) -> bool {
+        !self.fail.load(std::sync::atomic::Ordering::SeqCst) && self.w.send(data).is_ok()
+    }
+    fn write<'a>(&'a self, data: Bytes) -> BoxFuture<'a, bool> {
+        Box::pin(async move {
+            if self.stuck.load(std::sync::atomic::Ordering::SeqCst) {
+                std::future::pending::<()>().await;
+            }
+            !self.fail.load(std::sync::atomic::Ordering::SeqCst) && self.w.send(data).is_ok()
+        })
+    }
+    fn write_blocking(&self, data: Bytes) -> bool {
+        self.try_write(data)
+    }
+    fn resize(&self, _: u16, _: u16) -> io::Result<()> {
+        Ok(())
+    }
+    fn close(&self) {}
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+pub type GatedParts = (
+    Arc<dyn ByteSession>,
+    mpsc::Sender<SessionEvent>,
+    mpsc::Receiver<SessionEvent>,
+    mpsc::UnboundedReceiver<Bytes>,
+    Arc<std::sync::atomic::AtomicBool>,
+    Arc<std::sync::atomic::AtomicBool>,
+);
+
+/// Like [`fake_session`], plus the `fail` and `stuck` switches of the writes.
+pub fn gated_session() -> GatedParts {
+    let (w, wrx) = mpsc::unbounded_channel();
+    let (tx, rx) = mpsc::channel(8);
+    let fail = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stuck = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let s = Gated {
+        w,
+        fail: fail.clone(),
+        stuck: stuck.clone(),
+    };
+    (Arc::new(s), tx, rx, wrx, fail, stuck)
+}
+
 pub type FakeParts = (
     Arc<dyn ByteSession>,
     mpsc::Sender<SessionEvent>,
@@ -257,9 +317,24 @@ pub fn run_peer(
 pub struct Seen {
     pub text: Vec<u8>,
     pub tx_events: Vec<TransferEvent>,
+    /// The id of each entry of `tx_events`.
+    pub ids: Vec<TransferId>,
+    pub ignored: Vec<ControlIgnored>,
     pub end: Option<SessionEnd>,
     /// "transfer" / "end" in arrival order.
     pub order: Vec<&'static str>,
+}
+
+impl Seen {
+    /// The id of the last offer seen (the one to answer).
+    pub fn offer_id(&self) -> TransferId {
+        let i = self
+            .tx_events
+            .iter()
+            .rposition(is_offer)
+            .expect("no offer was seen");
+        self.ids[i]
+    }
 }
 
 /// Collect events until `stop` holds (checked after each event) or the timeout passes.
@@ -273,10 +348,12 @@ pub async fn collect(ib: &mut Inband, secs: u64, mut stop: impl FnMut(&Seen) -> 
                 s.order.push("end");
                 s.end = Some(e);
             }
-            Ok(Some(InbandEvent::Transfer(t))) => {
+            Ok(Some(InbandEvent::Transfer { id, event })) => {
                 s.order.push("transfer");
-                s.tx_events.push(t);
+                s.ids.push(id);
+                s.tx_events.push(event);
             }
+            Ok(Some(InbandEvent::ControlIgnored(i))) => s.ignored.push(i),
             Ok(Some(_)) => {}
             _ => break,
         }
@@ -287,7 +364,10 @@ pub async fn collect(ib: &mut Inband, secs: u64, mut stop: impl FnMut(&Seen) -> 
 pub fn is_final(e: &TransferEvent) -> bool {
     matches!(
         e,
-        TransferEvent::Finished { .. } | TransferEvent::Cancelled { .. } | TransferEvent::Failed(_)
+        TransferEvent::Finished { .. }
+            | TransferEvent::Cancelled { .. }
+            | TransferEvent::Failed(_)
+            | TransferEvent::OfferExpired
     )
 }
 

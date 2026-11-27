@@ -72,7 +72,10 @@ async fn download_is_offered_accepted_and_the_prompt_comes_back() {
         assert!(shown.contains("banner line"), "{shown:?}");
         assert!(!shown.contains('\u{18}'), "{shown:?}");
         let sink = MemSink::new();
-        assert!(ib.control.accept(Role::Receive(Box::new(sink.clone()))));
+        assert!(
+            ib.control
+                .accept(s.offer_id(), Role::Receive(Box::new(sink.clone())))
+        );
         let s2 = collect(&mut ib, 30, |s| {
             s.tx_events.iter().any(is_final) && s.text.ends_with(b"user@host:~$ ")
         })
@@ -135,7 +138,7 @@ async fn upload_to_a_remote_receiver() {
         .iter()
         .map(|(n, d)| MemSource::file(n, d.clone()))
         .collect();
-    assert!(ib.control.accept(Role::Send(outs)));
+    assert!(ib.control.accept(s.offer_id(), Role::Send(outs)));
     let s2 = collect(&mut ib, 30, |s| {
         s.tx_events.iter().any(is_final) && s.text.ends_with(b"$ ")
     })
@@ -206,7 +209,7 @@ async fn a_signature_in_ordinary_output_is_not_swallowed_when_declined() {
                 break;
             }
             // (If the session's end already arrived, the offer was released by itself.)
-            let _ = ib.control.decline(false);
+            let _ = ib.control.decline(s.offer_id(), false);
         }
         assert!(offers >= 1, "seed {seed}");
         assert_eq!(shown, stream, "seed {seed} cut {cut}: output changed");
@@ -237,8 +240,14 @@ async fn an_unanswered_offer_releases_the_output() {
             .iter()
             .any(|e| matches!(e, TransferEvent::Offered(_)))
     );
+    // A timeout is its own final event, not a cancel by the user.
     assert!(
         s.tx_events
+            .iter()
+            .any(|e| matches!(e, TransferEvent::OfferExpired))
+    );
+    assert!(
+        !s.tx_events
             .iter()
             .any(|e| matches!(e, TransferEvent::Cancelled { .. }))
     );
@@ -275,13 +284,14 @@ async fn decline_with_abort_sends_the_abort_and_hides_the_junk_then_text_returns
         1,
         4000,
     );
-    let _ = collect(&mut ib, 20, |s| {
+    let offer_id = collect(&mut ib, 20, |s| {
         s.tx_events
             .iter()
             .any(|e| matches!(e, TransferEvent::Offered(_)))
     })
-    .await;
-    assert!(ib.control.cancel());
+    .await
+    .offer_id();
+    assert!(ib.control.cancel(offer_id));
     let s = collect(&mut ib, 20, |s| s.tx_events.iter().any(is_final)).await;
     assert!(matches!(
         s.tx_events.last(),
@@ -309,21 +319,25 @@ async fn cancel_during_transfer_sends_the_abort_and_ends_once() {
         1,
         1500,
     );
-    let _ = collect(&mut ib, 20, |s| {
+    let offer_id = collect(&mut ib, 20, |s| {
         s.tx_events
             .iter()
             .any(|e| matches!(e, TransferEvent::Offered(_)))
     })
-    .await;
+    .await
+    .offer_id();
     let sink = MemSink::new();
-    assert!(ib.control.accept(Role::Receive(Box::new(sink.clone()))));
+    assert!(
+        ib.control
+            .accept(offer_id, Role::Receive(Box::new(sink.clone())))
+    );
     let _ = collect(&mut ib, 20, |s| {
         s.tx_events
             .iter()
             .any(|e| matches!(e, TransferEvent::Progress { bytes, .. } if *bytes > 10_000))
     })
     .await;
-    assert!(ib.control.cancel());
+    assert!(ib.control.cancel(offer_id));
     let s = collect(&mut ib, 20, |s| s.tx_events.iter().any(is_final)).await;
     assert_eq!(s.tx_events.iter().filter(|e| is_final(e)).count(), 1);
     assert!(matches!(
@@ -350,13 +364,17 @@ async fn session_end_during_a_transfer_fails_it_before_the_end_event() {
     let mut ib = attach(session, rx, InbandOptions::default());
     let tx2 = tx.clone();
     let _remote = run_peer(zsender(&files), Vec::new(), Vec::new(), tx, wrx, 1, 1500);
-    let _ = collect(&mut ib, 20, |s| {
+    let offer_id = collect(&mut ib, 20, |s| {
         s.tx_events
             .iter()
             .any(|e| matches!(e, TransferEvent::Offered(_)))
     })
-    .await;
-    assert!(ib.control.accept(Role::Receive(Box::new(MemSink::new()))));
+    .await
+    .offer_id();
+    assert!(
+        ib.control
+            .accept(offer_id, Role::Receive(Box::new(MemSink::new())))
+    );
     let _ = collect(&mut ib, 20, |s| {
         s.tx_events
             .iter()
@@ -404,13 +422,15 @@ async fn a_hostile_remote_that_floods_garbage_ends_in_bounded_time() {
     )))
     .await
     .unwrap();
-    let _ = collect(&mut ib, 10, |s| {
+    let offer_id = collect(&mut ib, 10, |s| {
         s.tx_events
             .iter()
             .any(|e| matches!(e, TransferEvent::Offered(_)))
     })
-    .await;
-    ib.control.accept(Role::Receive(Box::new(MemSink::new())));
+    .await
+    .offer_id();
+    ib.control
+        .accept(offer_id, Role::Receive(Box::new(MemSink::new())));
     let flood = tokio::spawn(async move {
         let mut rng = Rng::new(1);
         for _ in 0..100_000 {
@@ -447,14 +467,15 @@ async fn mismatched_accept_fails_once_and_tells_the_remote_to_stop() {
         1,
         50,
     );
-    let _ = collect(&mut ib, 10, |s| {
+    let offer_id = collect(&mut ib, 10, |s| {
         s.tx_events
             .iter()
             .any(|e| matches!(e, TransferEvent::Offered(_)))
     })
-    .await;
+    .await
+    .offer_id();
     ib.control
-        .accept(Role::Send(vec![MemSource::file("x", vec![1])]));
+        .accept(offer_id, Role::Send(vec![MemSource::file("x", vec![1])]));
     let s = collect(&mut ib, 10, |s| s.tx_events.iter().any(is_final)).await;
     assert!(
         matches!(
