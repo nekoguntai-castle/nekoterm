@@ -30,9 +30,10 @@ use crate::ui::focus::{
     ActiveContainer, FocusState, Intent, KeyboardGate, Layer, Place, needs_move,
 };
 use crate::ui::palette::{Palette, hsla};
-use crate::ui::panes::{PaneEntry, PaneId, TabFate, Workspace};
+use crate::ui::panes::{self, Axis, PaneEntry, PaneId, TabFate, Workspace};
 use crate::ui::split::{clamp_sidebar, splitter_handle};
 use crate::ui::tabs::{TAB_BAR_HEIGHT, TabSpec, after_close, next_tab, tab_strip};
+use crate::ui::tiles::{self, Rect, SplitDirection};
 use crate::ui::toast::{ToastHost, ToastLevel};
 use crate::view::{LocalLaunch, TermSettings, TerminalView, ViewEvent, estimate_grid_for};
 use futures::StreamExt;
@@ -44,7 +45,9 @@ use gpui::{
 use nekoterm_store::model::TerminalOverrides;
 use nekoterm_store::settings::AppSettings;
 use nekoterm_store::{Store, Theme as StoreTheme};
+use std::cell::Cell;
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -202,6 +205,31 @@ enum Dest {
     /// Not a connection: the "Save password" offer of this pane waits for the unlock (its own purpose
     /// in the same queue; the bookmark id is the offer's bookmark).
     SaveOffer(PaneId),
+    /// A new pane next to `target` (a split). The target may be closed while the connect waits
+    /// (a trust prompt, an unlock): the connect then goes nowhere and says so.
+    Split {
+        target: PaneId,
+        axis: Axis,
+    },
+}
+
+/// Where a new pane goes in the workspace.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Placement {
+    NewTab,
+    Split { target: PaneId, axis: Axis },
+}
+
+impl Dest {
+    fn placement(&self) -> Placement {
+        match self {
+            Dest::Split { target, axis } => Placement::Split {
+                target: *target,
+                axis: *axis,
+            },
+            _ => Placement::NewTab,
+        }
+    }
 }
 
 /// A connect that is waiting for the vault to be unlocked. Several can wait at once (one per
@@ -243,8 +271,11 @@ impl PendingQueue {
         self.items.clear();
     }
     fn drop_pane(&mut self, id: PaneId) {
-        self.items
-            .retain(|q| q.dest != Dest::Pane(id) && q.dest != Dest::SaveOffer(id));
+        self.items.retain(|q| {
+            q.dest != Dest::Pane(id)
+                && q.dest != Dest::SaveOffer(id)
+                && !matches!(q.dest, Dest::Split { target, .. } if target == id)
+        });
     }
     /// The pane's save offer is gone: its wait has no purpose any more.
     fn drop_offer(&mut self, id: PaneId) {
@@ -297,6 +328,11 @@ pub struct Root {
     sidebar_visible: bool,
     sidebar_width: f32,
     split_focus: FocusHandle,
+    /// Where the tiled area (the space right of the sidebar and below the tab bar) was last
+    /// painted, in window coordinates. None until the first paint and after the window or the
+    /// sidebar changed size (the estimate from `content_size` stands in then). Written by the
+    /// area's own prepaint, which also asks for the panes to be resized when it changed.
+    measured: Rc<Cell<Option<Rect>>>,
     modals: Vec<ModalEntry>,
     next_modal: u64,
     /// What had focus when the next dialog was opened (taken by `push_modal`).
@@ -572,6 +608,7 @@ impl Root {
             sidebar_visible: true,
             sidebar_width: DEFAULT_SIDEBAR_WIDTH,
             split_focus: cx.focus_handle(),
+            measured: Rc::new(Cell::new(None)),
             modals: Vec::new(),
             next_modal: 1,
             prev_for_next_modal: None,
@@ -926,10 +963,10 @@ impl Root {
         s
     }
 
-    /// Record what the pane just opened (the active one: a new tab is selected) was connected
-    /// with, so a reconnect can tell when its bookmark has changed since.
-    fn note_opened_fingerprint(&mut self, fingerprint: Option<String>) {
-        if let Some((_, p)) = self.ws.active_pane_mut() {
+    /// Record what the pane just opened was connected with, so a reconnect can tell when its
+    /// bookmark has changed since. By pane id: the active pane is not necessarily the new one.
+    fn note_opened_fingerprint(&mut self, id: PaneId, fingerprint: Option<String>) {
+        if let Some(p) = self.ws.pane_mut(id) {
             p.fingerprint = fingerprint;
         }
     }
@@ -1015,8 +1052,72 @@ impl Root {
         )
     }
 
-    /// A new tab holding one pane (`id`, allocated before the view so its subscription could
-    /// capture it).
+    /// The tiled area in window coordinates: as last painted, else estimated from the window.
+    fn tile_area(&self, window: &Window) -> Rect {
+        if let Some(r) = self.measured.get() {
+            return r;
+        }
+        let c = self.content_size(window);
+        let x = if self.sidebar_visible {
+            self.sidebar_width + tiles::DIVIDER
+        } else {
+            0.0
+        };
+        Rect::new(x, TAB_BAR_HEIGHT, f32::from(c.width), f32::from(c.height))
+    }
+
+    /// The same area with its own corner as the origin (what the panes are laid out in).
+    fn tile_box(&self, window: &Window) -> Rect {
+        let a = self.tile_area(window);
+        Rect::new(0.0, 0.0, a.w, a.h)
+    }
+
+    /// Where a new pane would sit, as the size it would have; None (with a message) when it
+    /// cannot be placed: the pane to split is gone, or there is no room for two minimum panes.
+    fn plan_placement(
+        &mut self,
+        id: PaneId,
+        at: Placement,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::Size<gpui::Pixels>> {
+        let Placement::Split { target, axis } = at else {
+            return Some(self.content_size(window));
+        };
+        let area = self.tile_box(window);
+        let Some(layout) = self
+            .ws
+            .tab_index_of(target)
+            .and_then(|i| self.ws.tabs.get(i))
+            .map(|t| t.layout.clone())
+        else {
+            self.toast(
+                ToastLevel::Info,
+                "The pane was closed, so the split was not opened.".into(),
+                cx,
+            );
+            return None;
+        };
+        let fits = layout
+            .rect_of(area, target)
+            .is_some_and(|r| tiles::can_split(r, axis));
+        let mut after = layout;
+        if !fits || !after.split_leaf(target, axis, id) {
+            self.toast(
+                ToastLevel::Info,
+                "There is not enough room to split this pane.".into(),
+                cx,
+            );
+            return None;
+        }
+        let r = after.rect_of(area, id)?;
+        Some(gpui::size(px(r.w), px(r.h)))
+    }
+
+    /// Add a pane at `at` and make it the active one of its tab, with that tab shown. A new tab is
+    /// selected; a split ends the tab's zoom. `id` was allocated before the view so its
+    /// subscription could capture it. False when the pane could not be placed (its state, and with
+    /// it the view, is dropped).
     fn push_tab(
         &mut self,
         id: PaneId,
@@ -1026,11 +1127,10 @@ impl Root {
         overrides: TerminalOverrides,
         log: LogMeta,
         sub: Subscription,
+        at: Placement,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
-        let tab_id = self.next_id;
-        self.next_id += 1;
+    ) -> bool {
         let state = PaneState {
             view,
             title: title.clone(),
@@ -1040,8 +1140,34 @@ impl Root {
             log,
             _sub: sub,
         };
-        let idx = self.ws.push_tab(tab_id, title, id, state);
-        self.select(idx, window, cx);
+        let idx = match at {
+            Placement::NewTab => {
+                let tab_id = self.next_id;
+                self.next_id += 1;
+                self.ws.push_tab(tab_id, title, id, state)
+            }
+            Placement::Split { target, axis } => {
+                match self.ws.split_pane(target, axis, id, state) {
+                    Some(i) => i,
+                    None => return false,
+                }
+            }
+        };
+        match at {
+            Placement::NewTab => self.select(idx, window, cx),
+            Placement::Split { .. } => {
+                if panes::split_shows_tab(self.ws.active, idx) {
+                    self.select(idx, window, cx);
+                } else {
+                    // The user is on another tab by now: the pane joined its own tab (and is that
+                    // tab's active pane); nothing here takes the shown tab or the keyboard.
+                    self.refresh_titles(window, cx);
+                }
+                // The layout changed: every pane of the tab gets its new size once.
+                self.apply_sizes(window, cx);
+            }
+        }
+        true
     }
 
     fn new_local_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1066,6 +1192,30 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.new_local_at(
+            local,
+            bookmark_id,
+            ov,
+            log_overrides,
+            prefetched,
+            Placement::NewTab,
+            window,
+            cx,
+        );
+    }
+
+    /// A local shell pane at `at`. The new pane's id, or None when it could not be placed.
+    fn new_local_at(
+        &mut self,
+        local: Option<(nekoterm_store::model::LocalSession, String)>,
+        bookmark_id: Option<String>,
+        ov: TerminalOverrides,
+        log_overrides: Option<nekoterm_store::model::LogOverrides>,
+        prefetched: Option<Connected>,
+        at: Placement,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<PaneId> {
         // A prefetched shell is the plain default shell: no bookmark, no per-tab overrides.
         debug_assert!(
             prefetched.is_none()
@@ -1073,6 +1223,7 @@ impl Root {
             "a prefetched shell can only serve a plain default local tab"
         );
         let id = PaneId::alloc();
+        let size = self.plan_placement(id, at, window, cx)?;
         let title = local
             .as_ref()
             .map(|(_, t)| t.clone())
@@ -1090,12 +1241,7 @@ impl Root {
             appearance::theme_id_for(&self.settings.theme_id, ov.theme_id.as_deref(), None, true)
                 .to_string();
         let theme = self.renderer_theme(&tid);
-        let (cols, rows) = estimate_grid_for(
-            window,
-            &settings.font,
-            settings.font_size,
-            self.content_size(window),
-        );
+        let (cols, rows) = estimate_grid_for(window, &settings.font, settings.font_size, size);
         let app_settings = self.settings.clone();
         let ls = local.as_ref().map(|(l, _)| l.clone());
         let post = ls.as_ref().and_then(flow::local_post_input);
@@ -1125,9 +1271,11 @@ impl Root {
             ov,
             meta,
             sub,
+            at,
             window,
             cx,
-        );
+        )
+        .then_some(id)
     }
 
     fn open_ssh(
@@ -1139,7 +1287,32 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.open_ssh_at(
+            start,
+            saved,
+            ov,
+            log_overrides,
+            Placement::NewTab,
+            window,
+            cx,
+        );
+    }
+
+    /// An SSH pane at `at`. The new pane's id, or None when it could not be placed.
+    fn open_ssh_at(
+        &mut self,
+        start: SshStart,
+        saved: SavedSecrets,
+        ov: TerminalOverrides,
+        log_overrides: Option<nekoterm_store::model::LogOverrides>,
+        at: Placement,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<PaneId> {
         let id = PaneId::alloc();
+        let size = self.plan_placement(id, at, window, cx)?;
+        // The size the view starts its terminal with (it is corrected once at its first paint).
+        cx.set_global(ContentArea(size));
         let meta = LogMeta {
             overrides: log_overrides,
             host: start.opts.target.host.clone(),
@@ -1160,7 +1333,7 @@ impl Root {
             start.opts.target.user, start.opts.target.host, start.opts.target.port
         );
         let title_for_history = label.clone();
-        let view = cx.new(|cx| SshView::new(start, saved, settings, theme, window, cx));
+        let view = cx.new(|cx| SshView::new(start, saved, settings, theme, Some(size), window, cx));
         let sub = cx.subscribe_in(&view, window, move |this, v, ev, window, cx| match ev {
             SshEvent::TitleChanged => this.pane_title_changed(id, window, cx),
             SshEvent::Close => this.close_pane(id, window, cx),
@@ -1210,14 +1383,33 @@ impl Root {
             ov,
             meta,
             sub,
+            at,
             window,
             cx,
-        );
+        )
+        .then_some(id)
     }
 
     /// A telnet or serial tab for `plan` (a bookmark, or quick-connect text).
     fn open_stream(&mut self, plan: StreamPlan, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_stream_at(plan, Placement::NewTab, window, cx);
+    }
+
+    /// A telnet or serial pane at `at`. The new pane's id, or None when it could not be placed
+    /// (the plan's password is released then).
+    fn open_stream_at(
+        &mut self,
+        plan: StreamPlan,
+        at: Placement,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<PaneId> {
         let id = PaneId::alloc();
+        let Some(size) = self.plan_placement(id, at, window, cx) else {
+            plan.release_password();
+            return None;
+        };
+        cx.set_global(ContentArea(size));
         let ov = plan.terminal.clone();
         let meta = LogMeta {
             overrides: plan.log.clone(),
@@ -1238,7 +1430,7 @@ impl Root {
             plan.target(),
             plan.kind.label(),
         );
-        let view = cx.new(|cx| StreamView::new(plan, settings, theme, window, cx));
+        let view = cx.new(|cx| StreamView::new(plan, settings, theme, Some(size), window, cx));
         let sub = cx.subscribe_in(&view, window, move |this, v, ev, window, cx| match ev {
             StreamEvent::TitleChanged => this.pane_title_changed(id, window, cx),
             StreamEvent::Close => this.close_pane(id, window, cx),
@@ -1268,9 +1460,11 @@ impl Root {
             ov,
             meta,
             sub,
+            at,
             window,
             cx,
-        );
+        )
+        .then_some(id)
     }
 
     /// Run `f` on the active pane when it is a telnet or serial session (the palette's bar actions).
@@ -1708,16 +1902,46 @@ impl Root {
         });
     }
 
+    /// The window or the sidebar changed size: forget the painted area (the estimate stands in
+    /// until the next paint measures it again) and size every pane.
     fn resize_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let content = self.content_size(window);
-        cx.set_global(ContentArea(content));
-        for (_, p) in self.ws.panes() {
-            if let Pane::Stream(v) = &p.view {
-                v.update(cx, |v, cx| v.set_viewport(content, window, cx));
-                continue;
-            }
-            if let Some(v) = p.view.terminal(cx) {
-                v.update(cx, |v, _| v.set_viewport(content, window));
+        self.measured.set(None);
+        self.apply_sizes(window, cx);
+    }
+
+    /// Give every pane of every tab the size its place in the layout has. A zoomed pane has the
+    /// whole area; the panes it hides keep their tiled size, so ending the zoom resizes only the
+    /// one that was zoomed. A terminal ignores a size it already has, so this costs one resize
+    /// per real change however often it runs.
+    fn apply_sizes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let area = self.tile_box(window);
+        // Each pane's size is its own (`Workspace::pane_rects`), whichever pane is active.
+        let jobs: Vec<(PaneId, gpui::Size<gpui::Pixels>)> = self
+            .ws
+            .pane_rects(area)
+            .into_iter()
+            .map(|(id, r)| (id, gpui::size(px(r.w.max(1.0)), px(r.h.max(1.0)))))
+            .collect();
+        // The global is only the fallback for a view that has no rectangle yet.
+        let active = self.ws.active_pane_id();
+        if let Some((_, sz)) = jobs.iter().find(|(id, _)| Some(*id) == active) {
+            cx.set_global(ContentArea(*sz));
+        }
+        for (id, sz) in jobs {
+            let Some(ps) = self.ws.pane(id) else { continue };
+            match &ps.view {
+                // A session that (re)starts later begins with this pane's size.
+                Pane::Stream(v) => v.update(cx, |v, cx| {
+                    v.set_pane_size(sz);
+                    v.set_viewport(sz, window, cx)
+                }),
+                Pane::Ssh(v) => {
+                    v.update(cx, |v, _| v.set_pane_size(sz));
+                    if let Some(t) = ps.view.terminal(cx) {
+                        t.update(cx, |t, _| t.set_viewport(sz, window));
+                    }
+                }
+                Pane::Local(v) => v.update(cx, |v, _| v.set_viewport(sz, window)),
             }
         }
     }
@@ -1763,29 +1987,61 @@ impl Root {
         let Some(t) = self.ws.tabs.get(idx) else {
             return;
         };
-        let (title, panes) = (t.title.clone(), t.layout.leaves());
-        let live = self
+        let (title, panes, tab_id) = (t.title.clone(), t.layout.leaves(), t.id);
+        // Titles of the panes whose session is still running (already sanitised at the boundary).
+        let live: Vec<String> = self
             .ws
             .panes_of(idx)
             .iter()
-            .any(|(_, p)| p.view.is_live(cx));
-        if self.settings.confirm_on_close && live {
+            .filter(|(_, p)| p.view.is_live(cx))
+            .map(|(_, p)| p.title.clone())
+            .collect();
+        if self.settings.confirm_on_close && !live.is_empty() {
             let this = cx.entity();
+            let n = panes.len();
+            let (message, details) = if n == 1 {
+                (
+                    format!("\"{title}\" still has a running session. Closing the tab ends it."),
+                    Vec::new(),
+                )
+            } else if live.len() == 1 {
+                (
+                    format!(
+                        "\"{title}\" has {n} panes; 1 session is still running. Closing the tab ends it."
+                    ),
+                    live.clone(),
+                )
+            } else {
+                (
+                    format!(
+                        "\"{title}\" has {n} panes; {} sessions are still running. Closing the tab ends them.",
+                        live.len()
+                    ),
+                    live.clone(),
+                )
+            };
             let spec = app::ConfirmSpec {
                 title: "Close this tab?".into(),
-                message: format!(
-                    "\"{title}\" still has a running session. Closing the tab ends it."
-                ),
+                message,
                 confirm_label: "Close tab".into(),
                 danger: true,
-                // The dialog remembers the panes, not the tab's position: a pane closed
-                // meanwhile is skipped.
+                // The dialog remembers the tab's identity, not its position: it closes every pane
+                // the tab has when the answer comes (one that was split off meanwhile included,
+                // one that closed meanwhile is simply gone). One dialog covers every pane.
                 unattended: false,
-                details: Vec::new(),
+                details: details
+                    .into_iter()
+                    .take(8)
+                    .map(|t| crate::binding_trust::DetailLine {
+                        label: "Running".into(),
+                        text: t,
+                        danger: false,
+                    })
+                    .collect(),
                 then: std::rc::Rc::new(move |window, cx| {
                     this.update(cx, |r, cx| {
-                        for id in &panes {
-                            r.close_pane(*id, window, cx);
+                        if let Some(i) = r.ws.tab_index_by_id(tab_id) {
+                            r.close_tab(i, window, cx);
                         }
                     })
                 }),
@@ -1793,6 +2049,39 @@ impl Root {
             self.open_dialog(DialogKind::Confirm(spec), window, cx);
         } else {
             self.close_tab(idx, window, cx);
+        }
+    }
+
+    /// Close one pane, asking first when its session is running (with "confirm on close" on).
+    /// The last pane of a tab is the tab: that goes through the tab's own question.
+    fn request_close_pane(&mut self, id: PaneId, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.ws.tab_index_of(id) else {
+            return;
+        };
+        if self.ws.tabs[tab].layout.leaves().len() < 2 {
+            self.request_close_tab(tab, window, cx);
+            return;
+        }
+        let Some(ps) = self.ws.pane(id) else { return };
+        let (title, live) = (ps.title.clone(), ps.view.is_live(cx));
+        if self.settings.confirm_on_close && live {
+            let this = cx.entity();
+            let spec = app::ConfirmSpec {
+                title: "Close this pane?".into(),
+                message: format!(
+                    "\"{title}\" still has a running session. Closing the pane ends it."
+                ),
+                confirm_label: "Close pane".into(),
+                danger: true,
+                unattended: false,
+                details: Vec::new(),
+                then: std::rc::Rc::new(move |window, cx| {
+                    this.update(cx, |r, cx| r.close_pane(id, window, cx))
+                }),
+            };
+            self.open_dialog(DialogKind::Confirm(spec), window, cx);
+        } else {
+            self.close_pane(id, window, cx);
         }
     }
 
@@ -1804,9 +2093,9 @@ impl Root {
             let spec = app::ConfirmSpec {
                 title: "Quit NekoTerm?".into(),
                 message: if live == 1 {
-                    "One tab still has a running session. Quitting ends it.".into()
+                    "One session is still running. Quitting ends it.".into()
                 } else {
-                    format!("{live} tabs still have running sessions. Quitting ends them.")
+                    format!("{live} sessions are still running. Quitting ends them.")
                 },
                 confirm_label: "Quit".into(),
                 danger: true,
@@ -1822,43 +2111,62 @@ impl Root {
 
     /// Close a tab: each of its panes closes, and the last one takes the tab with it.
     fn close_tab(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(t) = self.ws.tabs.get(idx) else {
+        // One batch: the tab and all its panes leave the workspace together (nothing is re-laid-out
+        // or resized on the way out), their sessions end when the states drop, and sizes, titles
+        // and focus are settled once, for what is left.
+        let removed = self.ws.close_tab(idx);
+        if removed.is_empty() {
             return;
-        };
-        for id in t.layout.leaves() {
-            self.close_pane(id, window, cx);
         }
+        let ids: Vec<PaneId> = removed.iter().map(|(id, _)| *id).collect();
+        drop(removed);
+        for id in ids {
+            self.pending.drop_pane(id);
+        }
+        self.sync_unlock_dialog(window, cx);
+        self.after_tab_removed(idx, window, cx);
+    }
+
+    /// The tab at `tab` is gone (its last pane closed, or it was closed as a batch): quit when it was
+    /// the last tab, else pick the tab that is shown now.
+    fn after_tab_removed(&mut self, tab: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.ws.is_empty() {
+            cx.quit();
+            return;
+        }
+        // A theme preview belongs to the tab it was shown on: when that tab is the one that
+        // closed, another tab moving into its index must not inherit it (`select` compares
+        // indexes, and they are equal here).
+        if !preview_survives_close(tab, self.ws.active) && self.preview.take().is_some() {
+            self.refresh_palette(cx);
+        }
+        self.ws.active = after_close(self.ws.active, tab, self.ws.tabs.len());
+        self.select(self.ws.active, window, cx);
     }
 
     /// The primitive for closing a session. Dropping the pane's state drops its view and
     /// terminal, which ends the session. A pane that is already gone is a no-op, so a late
     /// callback cannot close anything else. Closing a tab's last pane closes the tab.
     fn close_pane(&mut self, id: PaneId, window: &mut Window, cx: &mut Context<Self>) {
+        let was_active = self.ws.is_active(id);
         let Some((state, fate)) = self.ws.close_pane(id) else {
             return;
         };
+        // The tree, the map, the active pane and the zoom were updated together by the
+        // workspace; dropping the state ends the session and releases the view.
         drop(state);
         self.pending.drop_pane(id);
         self.sync_unlock_dialog(window, cx);
         match fate {
-            TabFate::Removed { tab, .. } => {
-                if self.ws.is_empty() {
-                    cx.quit();
-                    return;
-                }
-                // A theme preview belongs to the tab it was shown on: when that tab is the one that
-                // closed, another tab moving into its index must not inherit it (`select` compares
-                // indexes, and they are equal here).
-                if !preview_survives_close(tab, self.ws.active) && self.preview.take().is_some() {
-                    self.refresh_palette(cx);
-                }
-                self.ws.active = after_close(self.ws.active, tab, self.ws.tabs.len());
-                self.select(self.ws.active, window, cx);
-            }
+            TabFate::Removed { tab, .. } => self.after_tab_removed(tab, window, cx),
             TabFate::Kept { tab, .. } => {
-                if tab == self.ws.active {
+                // Only the pane that held the keyboard hands it on (to the neighbour the
+                // workspace chose); a pane that was not active closing takes nothing from the user.
+                if tab == self.ws.active && was_active {
                     self.intent = Some(Intent::ActivePane);
                 }
+                // The survivors take the freed space.
+                self.apply_sizes(window, cx);
                 self.refresh_titles(window, cx);
             }
         }
@@ -1928,6 +2236,12 @@ impl Root {
             .map(|(_, p)| p.view.handles(cx))
             .unwrap_or_default();
         let sidebar_has = self.sidebar.read(cx).has_focus(window, cx);
+        // The pane that holds gpui's focus, when it is one (any of its handles).
+        let holder = self
+            .ws
+            .panes()
+            .find(|(_, p)| p.view.handles(cx).contains(&cur))
+            .map(|(id, _)| id);
         let quick_inside = self
             .quick
             .as_ref()
@@ -1952,16 +2266,20 @@ impl Root {
         if owner_has {
             return Place::Owner;
         }
-        // Any pane that is not the active pane of the active tab (another tab's, or a sibling).
+        // A pane that is not the active pane of the active tab: a sibling in the shown tab is its
+        // own place (a click moves the keyboard to it through `pane_clicked`, anything else
+        // is stray); a pane of another tab is simply "other".
         let active_id = self.ws.active_pane_id();
-        let in_background_tab = self
-            .ws
-            .panes()
-            .any(|(id, p)| Some(id) != active_id && p.view.handles(cx).contains(&cur));
+        if let Some(h) = holder.filter(|h| Some(*h) != active_id) {
+            return if self.ws.tab_index_of(h) == Some(self.ws.active) {
+                Place::Pane(h)
+            } else {
+                Place::Other
+            };
+        }
         let active_pane_not_owner =
             !matches!(owner, Layer::Terminal | Layer::SshPrompt) && active_handles.contains(&cur);
-        let other = in_background_tab
-            || active_pane_not_owner
+        let other = active_pane_not_owner
             || (owner != Layer::Sidebar && sidebar_has)
             || (owner != Layer::QuickConnect && quick_inside)
             || (owner != Layer::Palette && palette_inside)
@@ -1982,6 +2300,9 @@ impl Root {
     /// `settled`: a frame has been drawn since the last state change, so a focused handle that
     /// is still outside the owner really is stray (see [`needs_move`]).
     fn sync_focus_with(&mut self, settled: bool, window: &mut Window, cx: &mut Context<Self>) {
+        // A zoom never hides a prompt (host key, password, login): it ends here, whichever path
+        // brought the prompt or the tab.
+        self.end_zoom_over_prompt(self.ws.active, window, cx);
         let owner = self.focus_state(window, cx).owner();
         KeyboardGate::set(cx, owner);
         let container = match owner {
@@ -2599,6 +2920,20 @@ impl Root {
             Action::OpenBookmark { id } => {
                 self.connect_bookmark(id, Dest::ActiveIfDead, window, cx)
             }
+            Action::SplitPane { direction } => self.split_active(direction, false, window, cx),
+            Action::SplitPaneSameBookmark { direction } => {
+                self.split_active(direction, true, window, cx)
+            }
+            Action::ClosePane => {
+                if let Some(id) = self.ws.active_pane_id() {
+                    self.request_close_pane(id, window, cx);
+                }
+            }
+            Action::FocusPane { target } => self.focus_pane_move(target, window, cx),
+            Action::ResizePane { direction, step } => {
+                self.resize_active(direction, step, window, cx)
+            }
+            Action::ToggleZoom => self.toggle_zoom(window, cx),
             Action::QuickConnect => self.open_quick_connect(None, window, cx),
             Action::ToggleSidebar => self.set_sidebar_visible(!self.sidebar_visible, window, cx),
             Action::FocusSidebar => {
@@ -2677,6 +3012,230 @@ impl Root {
                     }
                 }
             }
+        }
+    }
+
+    // ------------------------------------------------------------ panes
+    //
+    // The tree, the pane map, the tab's active pane and its zoom change together, inside
+    // `Workspace` (ui/panes.rs); these functions only decide what to ask of it, then size the
+    // panes once (`apply_sizes`) and let `sync_focus` hand the keyboard on.
+
+    /// Split the active pane. A plain split opens a local shell with the default profile; with
+    /// `same_bookmark` the pane's bookmark opens again in the new pane through the ordinary
+    /// bookmark flow (trust prompts, secrets, unlock), asking first when the bookmark changed
+    /// since this pane opened. Ends the tab's zoom.
+    fn split_active(
+        &mut self,
+        direction: SplitDirection,
+        same_bookmark: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((target, ps)) = self.ws.active_pane() else {
+            return;
+        };
+        let bookmark = ps.bookmark_id.clone();
+        if same_bookmark && bookmark.is_none() {
+            self.toast(
+                ToastLevel::Info,
+                "This pane was not opened from a bookmark. Use a plain split instead.".into(),
+                cx,
+            );
+            return;
+        }
+        let Some(tab) = self.ws.tab_index_of(target) else {
+            return;
+        };
+        // A split is of the tiled layout: zoom ends first.
+        if self.ws.end_zoom(tab) {
+            self.apply_sizes(window, cx);
+            cx.notify();
+        }
+        let area = self.tile_box(window);
+        let Some(rect) = self.ws.tabs[tab].layout.rect_of(area, target) else {
+            return;
+        };
+        let axis = direction.axis(rect);
+        if !tiles::can_split(rect, axis) {
+            self.toast(
+                ToastLevel::Info,
+                "There is not enough room to split this pane.".into(),
+                cx,
+            );
+            return;
+        }
+        match bookmark.filter(|_| same_bookmark) {
+            Some(b) => self.connect_bookmark(b, Dest::Split { target, axis }, window, cx),
+            None => {
+                self.new_local_at(
+                    None,
+                    None,
+                    TerminalOverrides::default(),
+                    None,
+                    None,
+                    Placement::Split { target, axis },
+                    window,
+                    cx,
+                );
+            }
+        }
+    }
+
+    /// Move the keyboard to another pane of the active tab (ends the zoom first, so the move is
+    /// made in the tiled layout). At the edge nothing moves.
+    fn focus_pane_move(
+        &mut self,
+        to: tiles::FocusTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(from) = self.ws.active_pane_id() else {
+            return;
+        };
+        let Some(tab) = self.ws.tab_index_of(from) else {
+            return;
+        };
+        if self.ws.end_zoom(tab) {
+            self.apply_sizes(window, cx);
+            cx.notify();
+        }
+        let area = self.tile_box(window);
+        if let Some(target) = self.ws.tabs[tab].layout.pick_focus(area, from, to)
+            && self.ws.activate_pane(target).is_some()
+        {
+            self.intent = Some(Intent::ActivePane);
+            self.refresh_titles(window, cx);
+        }
+    }
+
+    /// Move the active pane's edge (ends the zoom first).
+    fn resize_active(
+        &mut self,
+        dir: tiles::Dir,
+        step: u8,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(id) = self.ws.active_pane_id() else {
+            return;
+        };
+        let Some(tab) = self.ws.tab_index_of(id) else {
+            return;
+        };
+        self.ws.end_zoom(tab);
+        let area = self.tile_box(window);
+        self.ws.tabs[tab]
+            .layout
+            .resize(area, id, dir, f32::from(step));
+        self.apply_sizes(window, cx);
+        cx.notify();
+    }
+
+    /// The panes of tab `tab` that are showing a prompt.
+    fn prompt_panes(&self, tab: usize, cx: &gpui::App) -> Vec<PaneId> {
+        self.ws
+            .panes_of(tab)
+            .into_iter()
+            .filter(|(_, p)| p.view.has_prompt(cx))
+            .map(|(id, _)| id)
+            .collect()
+    }
+
+    /// End the zoom of `tab` when it hides a prompt. True when it ended.
+    fn end_zoom_over_prompt(
+        &mut self,
+        tab: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(zoomed) = self.ws.tabs.get(tab).and_then(|t| t.zoomed) else {
+            return false;
+        };
+        let prompts = self.prompt_panes(tab, cx);
+        if panes::zoom_hides_prompt(Some(zoomed), &prompts) && self.ws.end_zoom(tab) {
+            self.apply_sizes(window, cx);
+            cx.notify();
+            return true;
+        }
+        false
+    }
+
+    fn toggle_zoom(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Zooming would hide a pane that is waiting for an answer: refuse, and say why.
+        if let Some(active) = self.ws.active_pane_id()
+            && self
+                .ws
+                .tabs
+                .get(self.ws.active)
+                .is_some_and(|t| t.zoomed.is_none())
+            && panes::zooming_would_hide_prompt(active, &self.prompt_panes(self.ws.active, cx))
+        {
+            self.toast(
+                ToastLevel::Info,
+                "Another pane is waiting for an answer. Answer it first, then zoom.".into(),
+                cx,
+            );
+            return;
+        }
+        match self.ws.toggle_zoom(self.ws.active) {
+            Some(_) => {
+                self.apply_sizes(window, cx);
+                cx.notify();
+            }
+            None => self.toast(
+                ToastLevel::Info,
+                "This tab has one pane: there is nothing to zoom out of.".into(),
+                cx,
+            ),
+        }
+    }
+
+    /// The pointer moved the divider between panes `before` and `after` of tab `tab_id`. A divider
+    /// that no longer exists (the tree changed during the drag), a tab that is not shown and a
+    /// zoomed tab ignore it.
+    fn drag_divider(
+        &mut self,
+        tab_id: u64,
+        before: PaneId,
+        after: PaneId,
+        pos: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let area = self.tile_area(window);
+        let Some(ti) = self.ws.tab_index_by_id(tab_id) else {
+            return;
+        };
+        if ti != self.ws.active || self.ws.tabs[ti].zoomed.is_some() {
+            return;
+        }
+        // The divider between these two panes as the tree is now; none: they are gone or apart.
+        let Some(d) = self.ws.tabs[ti].layout.find_divider(area, before, after) else {
+            return;
+        };
+        if self.ws.tabs[ti]
+            .layout
+            .drag_divider(area, &d.path, d.index, pos)
+        {
+            self.apply_sizes(window, cx);
+            cx.notify();
+        }
+    }
+
+    /// A press on a pane of the shown tab: it becomes the tab's active pane and takes the
+    /// keyboard (the terminal's own handler focuses its handle too). Refused under a dialog, the
+    /// palette or a menu, like a click on a terminal.
+    fn pane_clicked(&mut self, id: PaneId, window: &mut Window, cx: &mut Context<Self>) {
+        if self.focus_state(window, cx).blocks_content()
+            || self.ws.tab_index_of(id) != Some(self.ws.active)
+        {
+            return;
+        }
+        let changed = self.ws.active_pane_id() != Some(id);
+        if self.ws.activate_pane(id).is_some() && changed {
+            self.intent = Some(Intent::ActivePane);
+            self.refresh_titles(window, cx);
         }
     }
 
@@ -2948,6 +3507,21 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // A split whose target pane closed while this waited (a slow prepare, a dialog) goes nowhere:
+        // say so now, before an unlock dialog or a "bookmark changed" question is put up for it.
+        if let Dest::Split { target, .. } = &dest
+            && self.ws.pane(*target).is_none()
+        {
+            if let Prepared::Stream(plan) = r {
+                plan.release_password();
+            }
+            self.toast(
+                ToastLevel::Info,
+                "The pane was closed, so the split was not opened.".into(),
+                cx,
+            );
+            return;
+        }
         // Invariant 1: a result that was decrypted before the vault locked arrives wiped. It is
         // discarded and the connect waits behind an unlock instead of starting without its secrets.
         let r = match r {
@@ -2963,27 +3537,40 @@ impl Root {
         };
         // A reconnect of a tab whose bookmark (or one of its jump hosts) is not what the tab was
         // opened with asks first, with the same content as the first-use dialog.
-        if let (Dest::Pane(tab_id), None, Some(trust)) = (&dest, &expect, r.trust()) {
-            let opened = self.ws.pane(*tab_id).map(|p| p.fingerprint.clone());
+        // (A split of a pane opens that pane's bookmark again: the same question.)
+        let reference = match &dest {
+            Dest::Pane(id) => Some(*id),
+            Dest::Split { target, .. } => Some(*target),
+            _ => None,
+        };
+        if let (Some(tab_id), None, Some(trust)) = (reference, &expect, r.trust()) {
+            let opened = self.ws.pane(tab_id).map(|p| p.fingerprint.clone());
             if let Some(opened) = opened
                 && opened.as_deref() != Some(trust.fingerprint.as_str())
             {
-                let (tab_id, fp, id) = (*tab_id, trust.fingerprint.clone(), bookmark_id.clone());
+                let (fp, id, again) =
+                    (trust.fingerprint.clone(), bookmark_id.clone(), dest.clone());
+                let splitting = matches!(dest, Dest::Split { .. });
                 let this = cx.entity();
                 let spec = app::ConfirmSpec {
                     title: "This bookmark changed".into(),
                     message: format!(
-                        "\"{}\" has changed since this tab was opened. Reconnecting would run the changed version, which does the following. Reconnect only if you expect this.",
-                        crate::ui::display::title_text(&trust.title, "this bookmark")
+                        "\"{}\" has changed since this pane was opened. {} would run the changed version, which does the following. Continue only if you expect this.",
+                        crate::ui::display::title_text(&trust.title, "this bookmark"),
+                        if splitting {
+                            "Splitting"
+                        } else {
+                            "Reconnecting"
+                        }
                     ),
-                    confirm_label: "Reconnect".into(),
+                    confirm_label: if splitting { "Split" } else { "Reconnect" }.into(),
                     danger: true,
                     unattended: true,
                     details: trust.lines.clone(),
                     then: std::rc::Rc::new(move |window, cx| {
-                        let (id, fp) = (id.clone(), fp.clone());
+                        let (id, fp, again) = (id.clone(), fp.clone(), again.clone());
                         this.update(cx, |r, cx| {
-                            r.connect_bookmark_expect(id, Dest::Pane(tab_id), Some(fp), window, cx)
+                            r.connect_bookmark_expect(id, again, Some(fp), window, cx)
                         })
                     }),
                 };
@@ -3035,7 +3622,7 @@ impl Root {
                         }
                         _ => None,
                     },
-                    Dest::NewTab | Dest::SaveOffer(_) => None,
+                    Dest::NewTab | Dest::SaveOffer(_) | Dest::Split { .. } => None,
                 };
                 match existing {
                     Some((pane, v)) => {
@@ -3061,15 +3648,17 @@ impl Root {
                     // A reconnect whose pane was closed while waiting for the unlock goes nowhere.
                     None if matches!(dest, Dest::Pane(_)) => self.reconnect_dropped(&dest, cx),
                     None => {
-                        self.open_ssh(
+                        if let Some(id) = self.open_ssh_at(
                             start,
                             saved,
                             bookmark.terminal.clone(),
                             bookmark.log.clone(),
+                            dest.placement(),
                             window,
                             cx,
-                        );
-                        self.note_opened_fingerprint(fingerprint);
+                        ) {
+                            self.note_opened_fingerprint(id, fingerprint);
+                        }
                     }
                 }
             }
@@ -3094,7 +3683,7 @@ impl Root {
                         }
                         _ => None,
                     },
-                    Dest::NewTab | Dest::SaveOffer(_) => None,
+                    Dest::NewTab | Dest::SaveOffer(_) | Dest::Split { .. } => None,
                 };
                 match existing {
                     Some((pane, v)) => {
@@ -3119,23 +3708,28 @@ impl Root {
                         self.reconnect_dropped(&dest, cx);
                     }
                     None => {
-                        self.open_stream(*plan, window, cx);
-                        self.note_opened_fingerprint(fingerprint);
+                        if let Some(id) = self.open_stream_at(*plan, dest.placement(), window, cx) {
+                            self.note_opened_fingerprint(id, fingerprint);
+                        }
                     }
                 }
             }
             Prepared::Local { bookmark, .. } => {
-                if let nekoterm_store::Session::Local(l) = &bookmark.session {
-                    self.new_local_with(
+                if let nekoterm_store::Session::Local(l) = &bookmark.session
+                    && let Some(pane) = self.new_local_at(
                         Some((l.clone(), bookmark.title.clone())),
                         Some(bookmark.id.clone()),
                         bookmark.terminal.clone(),
                         bookmark.log.clone(),
                         None,
+                        dest.placement(),
                         window,
                         cx,
-                    );
-                    self.note_opened_fingerprint(fingerprint);
+                    )
+                {
+                    self.note_opened_fingerprint(pane, fingerprint);
+                    // Used, and so recorded, only when the pane really opened (a split that
+                    // had no room or no target opened nothing).
                     let id = bookmark.id.clone();
                     let title = bookmark.title.clone();
                     app::with_store(
@@ -3188,7 +3782,10 @@ impl Root {
         // The keyboard is on a view that is not the owner (a terminal or the sidebar under a
         // dialog, a tab that is not shown): never let the key reach it. Fix the focus now and
         // drop this key. (Replaying it from here would re-enter the root and panic.)
-        if self.focus_place(owner, window, cx) == Place::Other {
+        if matches!(
+            self.focus_place(owner, window, cx),
+            Place::Other | Place::Pane(_)
+        ) {
             self.sync_focus_with(true, window, cx);
             cx.stop_propagation();
             return;
@@ -3286,6 +3883,127 @@ impl Focusable for Root {
     }
 }
 
+impl Root {
+    /// The active tab's panes with their dividers: each pane at the rectangle `tiles` gives it
+    /// (the zoomed pane at the whole area, nothing else), the active pane marked with an accent
+    /// border when the tab has several. The area measures itself while it paints, so sizes follow
+    /// the real window; see `Root::measured`.
+    fn layout_view(&mut self, window: &Window, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let p = self.palette;
+        let this = cx.entity();
+        let (measured, measure_this) = (self.measured.clone(), this.clone());
+        let measure = gpui::canvas(
+            move |bounds, window, cx| {
+                let b = Rect::new(
+                    f32::from(bounds.origin.x),
+                    f32::from(bounds.origin.y),
+                    f32::from(bounds.size.width),
+                    f32::from(bounds.size.height),
+                );
+                if measured.get() != Some(b) {
+                    measured.set(Some(b));
+                    // The area is not what the panes were sized for: size them again, once.
+                    window.defer(cx, move |window, cx| {
+                        measure_this.update(cx, |r, cx| {
+                            r.apply_sizes(window, cx);
+                            cx.notify();
+                        })
+                    });
+                }
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .size_full();
+        let mut area = div().relative().flex_1().min_w_0().min_h_0().child(measure);
+        let boxed = self.tile_box(window);
+        let Some(tab) = self.ws.tabs.get(self.ws.active) else {
+            return area.into_any_element();
+        };
+        let tab_id = tab.id;
+        let (panes, dividers, several) = match tab.zoomed {
+            Some(z) => (vec![(z, boxed)], Vec::new(), false),
+            None => (
+                tab.layout.rects(boxed),
+                tab.layout.dividers(boxed),
+                tab.layout.leaves().len() > 1,
+            ),
+        };
+        let active = tab.active;
+        let active_tab = self.ws.active;
+        let waiting = self.prompt_panes(active_tab, cx);
+        for (id, r) in panes {
+            let Some(ps) = self.ws.pane(id) else { continue };
+            // A press anywhere on the pane (capture phase: a pane's own prompt may swallow it)
+            // makes it the active one.
+            let mut cell = div()
+                .id(("pane", id.raw()))
+                .absolute()
+                .left(px(r.x))
+                .top(px(r.y))
+                .w(px(r.w))
+                .h(px(r.h))
+                .capture_any_mouse_down(
+                    cx.listener(move |this, _e, window, cx| this.pane_clicked(id, window, cx)),
+                )
+                .child(ps.view.element());
+            // The active pane has the accent border; a pane that is waiting for an answer and is
+            // not the active one has it in the attention colour.
+            let mark = if several && id == active {
+                Some(p.accent)
+            } else if several && waiting.contains(&id) {
+                Some(p.warn)
+            } else {
+                None
+            };
+            if let Some(color) = mark {
+                cell = cell.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .size_full()
+                        .border_2()
+                        .border_color(hsla(color)),
+                );
+            }
+            area = area.child(cell);
+        }
+        for d in dividers {
+            // A divider is the pair of panes beside it: a drag that outlives one of them is ignored.
+            let drag_id = (tab_id << 40)
+                ^ d.before.raw().wrapping_mul(1_000_003)
+                ^ d.after.raw().wrapping_mul(7_919).rotate_left(20);
+            let (before, after, axis) = (d.before, d.after, d.axis);
+            let (t1, t2) = (this.clone(), this.clone());
+            let origin = (d.rect.x, d.rect.y);
+            let mut h = splitter_handle(
+                ("divider", drag_id),
+                axis,
+                drag_id,
+                &p,
+                None,
+                move |pos, window, cx| {
+                    t1.update(cx, |r, cx| {
+                        r.drag_divider(tab_id, before, after, pos, window, cx)
+                    })
+                },
+                move |_, cx| t2.update(cx, |_, _| {}),
+                |_, _, _| {},
+            )
+            .absolute()
+            .left(px(origin.0))
+            .top(px(origin.1));
+            h = match axis {
+                Axis::Horizontal => h.h(px(d.rect.h)),
+                Axis::Vertical => h.w(px(d.rect.w)),
+            };
+            area = area.child(h);
+        }
+        area.into_any_element()
+    }
+}
+
 impl Render for Root {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.palette;
@@ -3317,17 +4035,17 @@ impl Render for Root {
                 id: t.id,
                 title: t.title.clone(),
                 modified: false,
-                kind_icon: self
-                    .ws
-                    .pane(t.active)
-                    .and_then(|p| p.view.terminal(cx))
-                    .and_then(|v| v.read(cx).log_status().badge()),
-                attention: i != self.ws.active
-                    && self
-                        .ws
-                        .panes_of(i)
-                        .iter()
-                        .any(|(_, p)| p.view.has_prompt(cx)),
+                // The active pane's badge, else any pane's: a tab with a pane being logged shows it.
+                kind_icon: std::iter::once(t.active)
+                    .chain(t.layout.leaves())
+                    .filter_map(|id| self.ws.pane(id))
+                    .filter_map(|p| p.view.terminal(cx))
+                    .find_map(|v| v.read(cx).log_status().badge()),
+                attention: panes::tab_attention(
+                    i == self.ws.active,
+                    t.active,
+                    &self.prompt_panes(i, cx),
+                ),
             })
             .collect();
         let this = cx.entity();
@@ -3404,12 +4122,7 @@ impl Render for Root {
         let body = match &self.phase {
             Phase::Failed(f) => self.error_screen(&f.clone(), cx),
             _ => {
-                // A tab with several panes would lay them out here; there is no split UI yet, so
-                // the tab's active pane is the only one drawn.
-                let content = match self.ws.active_pane() {
-                    Some((_, p)) => div().flex_1().min_w_0().min_h_0().child(p.view.element()),
-                    None => div().flex_1(),
-                };
+                let content = self.layout_view(window, cx);
                 let mut row = div().flex().flex_row().flex_1().min_h_0().w_full();
                 if self.sidebar_visible {
                     let (d1, d2, d3) = (this.clone(), this.clone(), this.clone());
@@ -3425,8 +4138,10 @@ impl Render for Root {
                         )
                         .child(splitter_handle(
                             "sidebar-split",
+                            Axis::Horizontal,
+                            0,
                             &p,
-                            &self.split_focus,
+                            Some(&self.split_focus),
                             move |x, window, cx| {
                                 d1.update(cx, |r, cx| r.set_sidebar_width(x, window, cx))
                             },
@@ -3687,6 +4402,41 @@ mod tests {
             "an identical request is not queued twice"
         );
         assert_eq!(q.len(), 2);
+    }
+
+    #[test]
+    fn a_split_waiting_for_an_unlock_goes_with_its_target_pane() {
+        let split = |t: usize, axis| Dest::Split {
+            target: pid(t),
+            axis,
+        };
+        let mut q = PendingQueue::default();
+        assert!(q.push(pend("a", split(1, Axis::Horizontal))));
+        assert!(q.push(pend("b", split(2, Axis::Vertical))));
+        assert!(q.push(pend("c", Dest::Pane(pid(1)))));
+        // The target closes while the unlock dialog is up: its split and its reconnect are
+        // dropped, the other pane's split stays.
+        q.drop_pane(pid(1));
+        assert_eq!(q.take_all(), vec![pend("b", split(2, Axis::Vertical))]);
+    }
+
+    #[test]
+    fn a_destination_names_where_the_new_pane_goes() {
+        let t = pid(3);
+        assert_eq!(Dest::NewTab.placement(), Placement::NewTab);
+        assert_eq!(Dest::ActiveIfDead.placement(), Placement::NewTab);
+        assert_eq!(Dest::Pane(t).placement(), Placement::NewTab);
+        assert_eq!(
+            Dest::Split {
+                target: t,
+                axis: Axis::Vertical
+            }
+            .placement(),
+            Placement::Split {
+                target: t,
+                axis: Axis::Vertical
+            }
+        );
     }
 
     #[test]
