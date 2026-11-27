@@ -109,6 +109,19 @@ the tab with its output and a line such as `[process exited with status 127]` or
 shell again in that tab, Ctrl+Shift+W closes it. The font is the first installed of JetBrains Mono, DejaVu Sans Mono, Menlo,
 Consolas, Liberation Mono, Noto Sans Mono, Cascadia Mono, Courier New; CJK glyphs fall back to whatever CJK font is installed. Colours live in `crates/nekoterm/src/theme.rs`.
 
+### X11 forwarding
+
+A bookmark's SSH section has "X11 forwarding": Off (default), Restricted (`ssh -X`) or Trusted (`ssh -Y`), each with a sentence on what it
+lets the host do. An off bookmark takes `ForwardX11` from the user's ssh_config for its host; quick connect never forwards. While a
+session forwards, its pane shows a chip ("X11 restricted", "X11 trusted" in the attention colour, "X11 off: no display", "X11 stopped"); click it
+for where the setting came from, the local display, the open and total channels, one line for refused channels (a count and the last
+reason; updates reach the pane at most four times a second) and "Stop forwarding for this session". Without a local display (`DISPLAY` unset)
+nothing is forwarded, the session connects and the chip says why. **Trusted** asks before its first use for each host key (a danger dialog that starts on
+Cancel: cancel the connection / use restricted this time / allow trusted for this host); an allowed host key is remembered on this machine
+and listed in Settings, Secrets ("Trusted X11 hosts"), where it can be revoked; another host key asks again. Order when several things wait: unlock,
+then the "bookmark changed" question (both before any connection exists), then the connection's own host key question, then the trusted question
+(oldest first, one dialog at a time, never over another open dialog). `scripts/e2e-x11.sh` drives all of it.
+
 ### Telnet, serial and session logging
 
 ```
@@ -394,9 +407,9 @@ Partial / missing:
 - the native file picker behind the "Browse..." buttons (theme import, bookmark editor key file) was not opened headlessly and is unverified; typing the path is the tested route
 - the OS keychain backend (secret storage, "Reveal" confirmation) was only unit tested: the sandbox has no keychain, so every end-to-end script runs with the encrypted vault
 - only English is available as a language; only SSH and local sessions open (other bookmark types are listed read-only)
-- the SSH agent forwarding, X11, compression and explicit cipher lists of a bookmark are stored but not applied by the SSH core yet (the tab says so)
+- the SSH agent forwarding, compression and explicit cipher lists of a bookmark are stored but not applied by the SSH core yet (the tab says so)
 - double, dotted and dashed underlines are drawn as a single underline
 - no font size change, no preferences, no theme file loading yet (the `Theme` struct is the single place to add it)
-- SSH: no SFTP, X11 or agent forwarding, zmodem, bookmarks or saved passwords yet; no GUI for port forwards (the core API has them)
+- SSH: no SFTP or agent forwarding, zmodem, bookmarks or saved passwords yet; no GUI for port forwards (the core API has them)
 - telnet and serial: no connect-timeout or keepalive setting in the editor (the engine has them), no zmodem; serial never ran on real hardware
 - macOS and Windows are untested; Windows has a ConPTY backend, shell discovery, an embedded manifest and Windows paths that compile but never ran (`docs/windows-arm64.md`)

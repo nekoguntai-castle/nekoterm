@@ -664,6 +664,30 @@ mod seed {
                 )
                 .expect("save password");
         }
+        // Optional (`scripts/e2e-x11.sh`): "Xrestricted" and "Xtrusted" forward X11 in that mode,
+        // saved password like Alpha's.
+        if std::env::var_os("NEKOTERM_SEED_X11").is_some() {
+            for (title, mode) in [
+                ("Xrestricted", nekoterm_store::model::X11Mode::Restricted),
+                ("Xtrusted", nekoterm_store::model::X11Mode::Trusted),
+            ] {
+                let mut b = Bookmark::ssh(title, "127.0.0.1", "tester");
+                if let nekoterm_store::Session::Ssh(s) = &mut b.session {
+                    s.port = port;
+                    s.auth_order = vec![nekoterm_store::model::AuthMethod::Password];
+                    s.x11 = mode;
+                }
+                let b = store.create_bookmark(b).expect("x11 bookmark");
+                store
+                    .save_secret(
+                        &store.vault(),
+                        &nekoterm_store::SecretKey::password(&b.id),
+                        &nekoterm_store::SecretString::new(password.clone()),
+                        None,
+                    )
+                    .expect("save password");
+            }
+        }
         // Optional: "Legacy" has a password that was saved before bindings carried a digest (written
         // straight into the vault, no binding row at all): it must not be used until entered again.
         if std::env::var_os("NEKOTERM_SEED_LEGACY").is_some() {
