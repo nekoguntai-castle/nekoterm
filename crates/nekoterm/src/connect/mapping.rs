@@ -731,6 +731,10 @@ pub fn plan_from_bookmark(
         hash_known_hosts: d.hash_known_hosts,
         ..ConnectOptions::default()
     });
+    // X11 forwarding is off for now whatever ssh_config says (`Host * / ForwardX11 yes` is common):
+    // the app has no screen that shows it, which mode it is in, or asks before trusted access.
+    // See "X11 forwarding" in crates/nekoterm-core/README.md for what that screen must show.
+    force_x11_off(&mut opts);
     let config_jumps = std::mem::take(&mut opts.jumps);
     let config_proxy = opts.proxy.take();
     opts.target = Endpoint::default();
@@ -930,6 +934,14 @@ pub fn forward_failures(infos: &[ForwardInfo]) -> Vec<String> {
             }
         })
         .collect()
+}
+
+/// X11 forwarding is not offered by the app yet: whatever ssh_config (or anything else) set, the
+/// connection does not request it. Switch this off only together with the screen that shows it
+/// (see the README of `nekoterm-core`, "X11 forwarding").
+pub fn force_x11_off(opts: &mut ConnectOptions) {
+    opts.forward_x11 = false;
+    opts.forward_x11_trusted = false;
 }
 
 #[cfg(test)]
@@ -1494,6 +1506,25 @@ mod tests {
         assert_eq!(q.target.host, o.target.host);
         assert_eq!(q.target.identity_files, o.target.identity_files);
         assert_eq!(q.jumps.len(), o.jumps.len());
+    }
+
+    #[test]
+    fn ssh_config_cannot_switch_x11_forwarding_on_for_a_bookmark() {
+        let text = "Host *\n  ForwardX11 yes\n  ForwardX11Trusted yes\n";
+        // The config says yes (the test would otherwise prove nothing).
+        let c = cfg(text);
+        let r = c
+            .resolve("web.example", None, None)
+            .expect("resolve")
+            .options;
+        assert!(r.forward_x11 && r.forward_x11_trusted);
+        let d = PlanDefaults::from_config(&c);
+        // A bookmark whose host is an ordinary name, and one that is an alias.
+        for host in ["web.example", "prod"] {
+            let p = plan_from_bookmark(&ssh("t", host, "me"), &none, &d).expect("plan");
+            assert!(!p.options.forward_x11, "{host}");
+            assert!(!p.options.forward_x11_trusted, "{host}");
+        }
     }
 
     #[test]
