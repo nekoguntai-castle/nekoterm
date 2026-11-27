@@ -30,8 +30,6 @@ pub struct SshConnection {
     loss: watch::Receiver<Option<SshError>>,
     forwards: Arc<ForwardRegistry>,
     x11: Option<Arc<X11Forwarder>>,
-    /// The SHA-256 fingerprint of the host key the final hop was verified with.
-    host_key: Arc<std::sync::Mutex<Option<String>>>,
     defaults: ShellOptions,
     /// `host:port` of the server (the host key was verified under this name).
     peer: String,
@@ -98,7 +96,6 @@ impl SshConnection {
         let (loss_sig, loss_rx) = LossSignal::new();
         let forwards = ForwardRegistry::new();
         let x11 = X11Forwarder::from_options(opts)?;
-        let host_key: Arc<std::sync::Mutex<Option<String>>> = Arc::default();
 
         let hops: Vec<&Endpoint> = opts
             .jumps
@@ -179,7 +176,6 @@ impl SshConnection {
                 loss: loss_sig.clone(),
                 forwards: is_last.then(|| forwards.clone()),
                 x11: if is_last { x11.clone() } else { None },
-                host_key_out: is_last.then(|| host_key.clone()),
                 banner_bytes: 0,
                 banners: 0,
                 seen_key: seen_key.clone(),
@@ -237,7 +233,6 @@ impl SshConnection {
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .clone(),
                     x11,
-                    host_key,
                     defaults: ShellOptions {
                         pty: true,
                         term: opts.term.clone(),
@@ -285,6 +280,8 @@ impl SshConnection {
     /// The fingerprint (`SHA256:...`) of the host key the server presented, which was accepted
     /// (known, or confirmed by the user). Part of the identity of an SFTP session, so a
     /// partial file is only continued against the same server key.
+    /// It is the final hop's key, never a jump host's; a remembered "trusted X11" answer is bound
+    /// to it.
     pub fn host_key_fingerprint(&self) -> Option<&str> {
         self.host_key.as_deref()
     }
@@ -372,15 +369,6 @@ impl SshConnection {
     /// see the request itself.
     pub fn x11_events(&self) -> Option<tokio::sync::broadcast::Receiver<X11Event>> {
         self.x11.as_ref().map(|x| x.subscribe())
-    }
-
-    /// The fingerprint (`SHA256:...`) of the host key the target host was verified with (not a
-    /// jump host's). `None` only if the key was not recorded, which a connected session never is.
-    pub fn host_key_fingerprint(&self) -> Option<String> {
-        self.host_key
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
     }
 
     /// Choose trusted (`true`) or restricted forwarding for this connection. Possible only before

@@ -1003,7 +1003,7 @@ impl SshView {
                             Some(key) => {
                                 let (reply, answer) = oneshot::channel();
                                 let ask = crate::x11::AskRequest {
-                                    key,
+                                    key: key.to_string(),
                                     title,
                                     label: host_label,
                                     reply: crate::x11::AskReply::new(reply),
