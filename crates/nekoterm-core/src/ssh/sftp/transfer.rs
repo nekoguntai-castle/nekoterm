@@ -2486,6 +2486,13 @@ mod tests {
     ) -> (Run, Place, Dest, Info, PathBuf, String) {
         let src = d.join("src");
         std::fs::write(&src, vec![7u8; 5000]).unwrap();
+        // (The time the handle will say, or the copy is planned again with another identity and another temporary name.)
+        std::fs::File::options()
+            .write(true)
+            .open(&src)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1_000_000))
+            .unwrap();
         let info = Info {
             kind: FileType::File,
             size: Some(5000),

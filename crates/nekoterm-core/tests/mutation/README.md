@@ -24,57 +24,105 @@ What is in the set (the engine writes every file to a temporary name and publish
 there is no in-place mode, no `Resume` policy and no backup-aside replace, so the mutations of those
 are gone). The rules the reduced engine relies on, and the mutation of each:
 
-* publishing never replaces a file nobody decided about: `x2` (local), `x7` (remote), and
-  `x8`/`x9` for replacing only the file the answer was about;
+* publishing never replaces a file nobody decided about: `x2` (local), `x7` (remote), `p1` (the look of the
+  no-replace rename), and `x8`/`x9` for replacing only the file the answer was about;
 * a server without `posix-rename` refuses to replace an existing file, leaves the original, and
   removes the temporary file it would never publish: `x1`, `x6`;
 * `Finished` is honoured only by the name that was written and the stamp the file had: `m2`, `f2`, `f4`;
-* a remembered conflict answer is not reused when what it was about changed: `f3`;
+* a remembered conflict answer is not reused when what it was about changed: `f3`; an "apply to all" answer
+  lasts one attempt: `s1`;
 * a clean-up waits for in-flight local work: `x3`; a superseded temporary file is swept: `x4`;
-  a publish whose answer was lost is recognised: `x5`, `n1`, `n4`;
+  a publish whose answer was lost is recognised: `x5`, `n1`, `n4`, and our file with two names after a failed
+  unlink is too: `t1`;
 * the user's file under Skip is never replaced: `m6`; `CleanedUp` is announced after the clean-up: `m3`;
-* only our own temporary file is continued, or removed: `r1` to `r4`, `n5`.
+* only our own temporary file is continued, or removed: `r1` to `r4`, `n5`, `t2` (a name that holds somebody else's
+  file after a failed exchange-back is never reused), `t3` (that failure is reported, not an error);
+* review 5: the remote temporary file is created exclusively (`f1_excl_removed`) and a resumed one is a regular file
+  that the open handle confirms (`f1_resume_handle_unchecked`, `f1_resume_follows_links`); a link never replaces
+  anything (`p3`); a rename never removes the target first or onto itself (`f3_rename_onto_itself_allowed`); the
+  session probe finds out that a server's rename replaces (`f5_probe_result_ignored`, `c2` for what an interrupted
+  probe leaves); the source is looked at again at the open and after the read (`f6_open_check_removed`,
+  `f6_end_check_removed`, `p2` for the local reader's own short-source check); a local publish checks that the
+  temporary name is still our file and takes a published link away (`t4`, `t5`); a remote directory that folds case
+  is found out (`c1`).
 
-| name | breaks | randomised test, 150 seeds from 1 (seeds that failed) | also caught by (`UNIT=1`: the lib unit tests and the regression tests; at most four are listed per run) |
-|---|---|---|---|
-| `m2_no_revalidate` | Finished is honoured with no look at the destination | 28 | `finding10_a_partial_of_a_different_source_is_not_continued`; `item4_a_resumed_tree_notices_a_finished_file_that_was_deleted` |
-| `m3_early_cleanedup` | CleanedUp is announced before the clean-up is done | 85 | `item3_a_new_run_after_a_cancel_is_ordered_after_the_cleanup` |
-| `m6_skip_overwrites` | the Skip policy overwrites the user's file | 16 | `a_server_without_posix_rename_refuses_to_replace_and_touches_nothing` |
-| `f2_finished_by_requested_name` | F2: Finished records the requested name, not the one that was written | 56 | `f2_rename_tree_resume_does_not_copy_finished_files_again` |
-| `f3_decision_not_revalidated` | F3: a remembered conflict answer is reused whatever is at the destination now | 4 | `f3_a_remembered_keep_both_name_is_free_or_another_is_chosen`; `f3_an_overwrite_answer_is_not_reused_for_another_file`; `a_remote_file_that_changed_since_the_answer_is_not_replaced` |
-| `f4_finished_by_size_only` | F4: Finished is checked by size only (no modification time, no identity) | 13 | `f4_a_different_remote_file_of_the_same_size_is_not_finished` |
-| `r1_resume_without_tail_check` | our temporary file is continued without comparing its tail with the source | 0 | `a_temporary_file_with_a_changed_tail_is_started_again` |
-| `r2_resume_without_identity` | a file at our temporary name is continued whatever its identity (a replaced file with the right tail); both the look before and the check on the open handle are removed, either one alone is covered by the other | 0 | `a_replaced_temporary_file_with_the_right_tail_is_not_continued` |
-| `r3_resume_any_temp` | a remote temporary file is continued even when the ledger has no entry for it (left by an earlier run, or another ledger) | 0 | `a_temporary_file_of_another_ledger_is_not_continued` |
-| `r4_cleanup_ignores_identity` | the clean-up removes whatever regular file is at our temporary name, not only the file it made | 0 | `partial::tests::a_file_that_is_not_the_one_we_made_is_not_removed` |
-| `x4_superseded_forgotten` | an entry replaced by the entry of another file leaks its temporary file | 38 | `partial::tests::a_replaced_entry_leaves_its_partial_file_to_the_cleanup`; `a_temp_file_of_an_earlier_source_version_is_not_leaked`; `f3_a_remembered_keep_both_name_is_free_or_another_is_chosen` |
-| `x1_replace_by_removing_first` | a server without posix-rename replaces by removing the original first (a lost connection between the steps loses it) | 11 | `a_server_without_posix_rename_refuses_to_replace_and_touches_nothing` |
-| `x6_refused_replace_keeps_temp` | a refused replace leaves the finished temporary file it will never publish | 5 |  |
-| `x7_remote_publish_replaces` | the remote publishing rename replaces whatever is at the final name (a file nobody decided about) | 0 | `a_cleanup_after_a_lost_publish_answer_keeps_the_file_as_finished` |
-| `x8_remote_replace_ignores_decision` | the remote replace does not check that the file at the name is the one the answer was about | 0 | `a_remote_file_that_changed_since_the_answer_is_not_replaced` |
-| `x9_local_replace_takes_any_displaced` | the local exchange keeps whatever it displaced (it does not put somebody else's file back; narrow race) | 0 | `localfs::tests::a_file_swapped_in_between_the_look_and_the_swap_is_put_back` |
-| `x2_publish_replaces` | publishing a local file replaces whatever is at the final name (the narrow race; the unit tests see it) | 1 | `localfs::tests::publishing_without_a_decision_never_replaces` |
-| `x3_no_drain` | the clean-up does not wait for the transfer's in-flight local work (the unit test sees it) | 0 | `partial::tests::cleanup_waits_for_inflight_local_work_and_reports_when_it_could_not` |
-| `x5_lost_publish_forgotten` | a publishing rename whose answer was lost is not recognised on the next attempt | 14 |  |
-| `n1_cleanup_drops_published` | a clean-up forgets a file that was published (answer lost, then cancelled): the next attempt finds its own copy as a conflict | 0 | `transfer::tests::a_cancel_after_the_local_publish_does_not_lead_to_a_second_copy`; `a_cleanup_after_a_lost_publish_answer_keeps_the_file_as_finished` |
-| `n4_local_publish_unrecorded` | a local publish is not recorded before it runs (a cancel that lands during it makes the copy a conflict later; the window is a few microseconds) | 0 | `transfer::tests::a_cancel_after_the_local_publish_does_not_lead_to_a_second_copy` |
-| `n5_refusal_keeps_entry` | a refused temporary name leaves an entry for a file that was never created | 0 | `f1_a_new_name_fails_too_and_nothing_is_created`; `f1_fallback_over_an_existing_file_fails_instead_of_truncating_it` |
+`UNIT=1` runs the lib unit tests and the regression tests (`sftp_simple`, `sftp_review`, `sftp_review2`,
+`sftp_review3`, `sftp_hostile`, `sftp_review5`, `sftp_review5_fixes`). The table is from one run of the whole set at 150 seeds
+(from 1), three runs in parallel on copies of the tree. "Unit + regression tests failed" counts failing tests plus the summary
+line of each failing test binary, so a single catcher shows as 2 (or 1 when the unit run printed no summary of its own); the named
+catchers are the test names (at most four are listed).
+
+| name | breaks | random test, 150 seeds from 1 (failed) | unit + regression tests failed | named catchers (at most four) |
+|---|---|---|---|---|
+| `m2_no_revalidate` | Finished is honoured with no look at the destination | 21 | 0 + 8 | `finding10_a_partial_of_a_different_source_is_not_continued`; `item4_a_resumed_tree_notices_a_finished_file_that_was_deleted` |
+| `m3_early_cleanedup` | CleanedUp is announced before the clean-up is done | 78 | 0 + 2 | `item3_a_new_run_after_a_cancel_is_ordered_after_the_cleanup` |
+| `m6_skip_overwrites` | the Skip policy overwrites the user's file | 16 | 0 + 4 | `a_server_without_posix_rename_refuses_to_replace_and_touches_nothing`; `f5_a_server_whose_rename_replaces_never_replaces_a_file_nobody_decided_about` |
+| `f2_finished_by_requested_name` | F2: Finished records the requested name, not the one that was written | 45 | 0 + 2 | `f2_rename_tree_resume_does_not_copy_finished_files_again` |
+| `f3_decision_not_revalidated` | F3: a remembered conflict answer is reused whatever is at the destination now | 4 | 0 + 5 | `f3_a_remembered_keep_both_name_is_free_or_another_is_chosen`; `f3_an_overwrite_answer_is_not_reused_for_another_file`; `a_remote_file_that_changed_since_the_answer_is_not_replaced` |
+| `f4_finished_by_size_only` | F4: Finished is checked by size only (no modification time, no identity) | 9 | 0 + 2 | `f4_a_different_remote_file_of_the_same_size_is_not_finished` |
+| `r1_resume_without_tail_check` | our temporary file is continued without comparing its tail with the source | 0 | 0 + 2 | `a_temporary_file_with_a_changed_tail_is_started_again` |
+| `r2_resume_without_identity` | a file at our temporary name is continued whatever its identity (a replaced file with the right tail); both the look before and the check on the open handle are removed, either one alone is covered by the other | 0 | 0 + 2 | `a_replaced_temporary_file_with_the_right_tail_is_not_continued` |
+| `r3_resume_any_temp` | a remote temporary file is continued even when the ledger has no entry for it (left by an earlier run, or another ledger) | 0 | 0 + 2 | `a_temporary_file_of_another_ledger_is_not_continued` |
+| `r4_cleanup_ignores_identity` | the clean-up removes whatever regular file is at our temporary name, not only the file it made | 0 | 2 + 0 | `ssh::sftp::partial::tests::a_file_that_is_not_the_one_we_made_is_not_removed` |
+| `x4_superseded_forgotten` | an entry replaced by the entry of another file leaks its temporary file | 46 | 2 + 3 | `ssh::sftp::partial::tests::a_replaced_entry_leaves_its_partial_file_to_the_cleanup`; `a_temp_file_of_an_earlier_source_version_is_not_leaked`; `f3_a_remembered_keep_both_name_is_free_or_another_is_chosen` |
+| `x1_replace_by_removing_first` | a server without posix-rename replaces by removing the original first (a lost connection between the steps loses it) | 12 | 0 + 2 | `a_server_without_posix_rename_refuses_to_replace_and_touches_nothing` |
+| `x6_refused_replace_keeps_temp` | a refused replace leaves the finished temporary file it will never publish | 5 | 0 + 0 |  |
+| `x7_remote_publish_replaces` | the remote publishing rename replaces whatever is at the final name (a file nobody decided about) | 14 | 0 + 10 | `finding11d_names_from_one_server_are_made_safe_for_another`; `finding14_a_failed_fsync_or_setstat_fails_the_transfer`; `finding5_applied_modes_follow_the_umask_and_drop_special_bits` |
+| `x8_remote_replace_ignores_decision` | the remote replace does not check that the file at the name is the one the answer was about | 0 | 0 + 2 | `a_remote_file_that_changed_since_the_answer_is_not_replaced` |
+| `x9_local_replace_takes_any_displaced` | the local exchange keeps whatever it displaced (it does not put somebody else's file back; narrow race) | 0 | 3 + 0 | `ssh::sftp::localfs::tests::a_file_swapped_in_between_the_look_and_the_swap_is_put_back`; `ssh::sftp::localfs::tests::a_failed_exchange_back_leaves_the_other_file_at_the_temporary_name_and_says_so` |
+| `x2_publish_replaces` | publishing a local file replaces whatever is at the final name (the narrow race; the unit tests see it) | 14 | 2 + 0 | `ssh::sftp::localfs::tests::publishing_without_a_decision_never_replaces` |
+| `x3_no_drain` | the clean-up does not wait for the transfer's in-flight local work (the unit test sees it) | 0 | 2 + 0 | `ssh::sftp::partial::tests::cleanup_waits_for_inflight_local_work_and_reports_when_it_could_not` |
+| `x5_lost_publish_forgotten` | a publishing rename whose answer was lost is not recognised on the next attempt | 12 | 2 + 0 | `ssh::sftp::transfer::tests::a_file_with_two_names_after_a_failed_unlink_is_finished_not_a_conflict` |
+| `n1_cleanup_drops_published` | a clean-up forgets a file that was published (answer lost, then cancelled): the next attempt finds its own copy as a conflict | 0 | 2 + 2 | `ssh::sftp::transfer::tests::a_cancel_after_the_local_publish_does_not_lead_to_a_second_copy`; `a_cleanup_after_a_lost_publish_answer_keeps_the_file_as_finished` |
+| `n4_local_publish_unrecorded` | a local publish is not recorded before it runs (a cancel that lands during it makes the copy a conflict later; the window is a few microseconds) | 1 | 2 + 0 | `ssh::sftp::transfer::tests::a_cancel_after_the_local_publish_does_not_lead_to_a_second_copy` |
+| `n5_refusal_keeps_entry` | a refused temporary name leaves an entry for a file that was never created | 0 | 0 + 3 | `f1_a_new_name_fails_too_and_nothing_is_created`; `f1_fallback_over_an_existing_file_fails_instead_of_truncating_it` |
+| `p1_noreplace_rename_no_lstat_guard` | the no-replace rename does not look at the target first (a server whose rename replaces then replaces) | 0 | 0 + 4 | `rename_without_the_posix_extension_says_exists_clearly`; `a_rename_without_overwrite_never_replaces_even_on_a_server_that_would` |
+| `p2_local_reader_no_short_check` | the local reader does not notice a source shorter than announced | 0 | 2 + 0 | `ssh::sftp::transfer::tests::the_local_reader_notices_a_source_shorter_than_announced` |
+| `p3_copy_link_removes_existing` | a link replaces what is at its name (the old Overwrite behaviour of copy_link) | 0 | 0 + 4 | `r5_2_copy_link_removes_the_users_file_before_the_link_exists`; `f2_a_link_never_replaces_whatever_the_policy` |
+| `f1_excl_removed` | F1: the remote temporary file is created without EXCL (a link planted at the name is followed and truncated) | 19 | 0 + 5 | `r5_1_symlink_at_remote_temp_name_is_written_through`; `f1_a_link_swapped_in_between_the_look_and_the_open_is_not_written_through`; `f1_a_link_planted_at_the_partial_file_is_not_continued` |
+| `f1_resume_follows_links` | F1: a remote partial file is continued whatever lstat shows and whatever the open handle is (both guards removed; either alone is covered by the other for a link, the open guard alone for a swap between the two) | 1 | 0 + 2 | `f1_a_link_swapped_in_between_the_look_and_the_open_is_not_written_through` |
+| `f1_resume_handle_unchecked` | the open handle of a resumed remote partial file is not compared with what lstat saw (a link swapped in between) | 0 | 0 + 1 | `f1_a_link_swapped_in_between_the_look_and_the_open_is_not_written_through` (see the note below) |
+| `f3_rename_onto_itself_allowed` | F3: rename with overwrite does not notice that the target is the source | 0 | 0 + 2 | `f3_rename_overwrite_never_removes_first_and_never_onto_itself` |
+| `f5_probe_result_ignored` | F5: the probe never concludes that the server's rename replaces | 0 | 0 + 3 | `f5_the_probe_finds_out_what_rename_does_and_cleans_up`; `f5_a_server_whose_rename_replaces_never_replaces_a_file_nobody_decided_about` |
+| `f6_end_check_removed` | F6: the source is not looked at again after it was read | 0 | 0 + 4 | `r5_3_a_source_changed_during_the_read_is_published_as_completed`; `f6_a_source_that_changes_during_the_read_is_never_published_mixed` |
+| `f6_open_check_removed` | F6: the handle's size and time are not compared with the listing's at the open | 4 | 0 + 2 | `f6_a_source_changed_between_the_listing_and_the_open_is_planned_again` |
+| `s1_sticky_kept_across_attempts` | an "apply to all" answer survives pause, requeue and retry | 9 | 0 + 4 | `item6_an_apply_to_all_answer_does_not_survive_a_pause`; `a_sticky_answer_does_not_cover_files_changed_after_it_was_given` |
+| `t1_two_names_unrecognised` | our file with two names (a failed unlink after a link) is not recognised as our own published copy | 4 | 2 + 0 | `ssh::sftp::transfer::tests::a_file_with_two_names_after_a_failed_unlink_is_finished_not_a_conflict` |
+| `t2_foreign_name_reused` | a temporary name that holds somebody else's file after a failed exchange-back is used (and deleted) again | 0 | 1 + 0 | `ssh::sftp::transfer::tests::a_name_that_holds_somebody_elses_file_is_never_reused_or_removed` (see the note below) |
+| `t3_exchange_back_error_propagates` | a failed exchange-back is an error (nobody is told the other file is at the temporary name) | 0 | 2 + 0 | `ssh::sftp::localfs::tests::a_failed_exchange_back_leaves_the_other_file_at_the_temporary_name_and_says_so` |
+| `t4_local_publish_no_identity_check` | a local temporary name is published without looking whether it is still our file (and a published link is kept) | 12 | 2 + 0 | `ssh::sftp::transfer::tests::a_link_swapped_in_at_the_temporary_name_is_never_published` |
+| `t5_published_link_kept` | a link swapped in between the look and the rename is published and stays | 0 | 2 + 0 | `ssh::sftp::transfer::tests::a_link_swapped_in_at_the_temporary_name_is_never_published` |
+| `c1_case_probe_ignored` | a remote directory that folds case is treated as case-sensitive (A and a collide silently) | 0 | 0 + 2 | `a_case_folding_remote_directory_makes_a_and_a_a_reported_collision` |
+| `c2_probe_leftovers_never_swept` | probe files left by a lost connection are never removed by a later probe or the end of the transfer | 16 | 0 + 2 | `f5_a_probe_interrupted_by_a_lost_connection_is_cleaned_up_later` |
 
 Numbers are from one run each on the final code (the counts move by a few between runs: the
 interleaving with the engine is the scheduler's). A blank last column means the randomised test is
-the only catcher. Nothing survives: every mutation is caught by the randomised test or by a named
-test.
+the only catcher (`x6`: 5 seeds). **Nothing survives**: every mutation is caught by the randomised test or by a
+named test. Two rows were first seen *surviving* in this run and the test was fixed, then the mutation applied by
+hand and seen to fail: `f1_resume_handle_unchecked` (the test's hook swapped the link at the tail check's read, so the
+`lstat` guard caught it first; it now swaps at the open that continues the file and the user's file is longer than ours,
+which is what the size comparison of the handle sees) and `t2_foreign_name_reused` (the test described a source whose
+time was not the file's, so the copy was planned again under another temporary name and never touched the foreign name).
 
 What the random test cannot see, and what guards it instead:
 
 * `x2`, `x9` (local replace in the window between the look at the target and the swap), `n4` (a
   cancel after the local rename, before the ledger heard of it), `x3` (clean-up that does not wait),
-  `x7`, `x8`: windows of microseconds under random scheduling. Each has a unit or regression test that
+  `x7`, `x8`, `t4`, `t5`: windows of microseconds under random scheduling. Each has a unit or regression test that
   makes the window deterministic (a test-only hook in `localfs/unix.rs` and `transfer.rs`, a scripted
   server that changes a file at a chosen request).
 * `r1` to `r4`: also guarded by a second, independent check, so the random test cannot tell them apart
   from the correct engine; `r2` removes both of its checks (either one alone is not a bug: the look
-  before opening and the identity check on the open handle say the same thing).
+  before opening and the identity check on the open handle say the same thing); `f1_resume_follows_links` and `t4` likewise
+  remove both of two guards (a link at the temporary name is refused by the look and by the handle comparison;
+  a swapped temporary name by the look before the rename and the removal of the link after it).
+* `p2` (the local reader's short-source check): after the source handle check at the open and the one after the read, the
+  public paths never reach it; only a direct call of the pump does (`the_local_reader_notices_a_source_shorter_than_announced`).
+* what the random test now does that it did not: the user acts *while a pass runs* (creates the name being copied, plants a link at a
+  visible temporary name that points at a sentinel file outside the destination, which must stay as it was; the destination must hold
+  no link the test did not plant), a server whose plain rename replaces (with and without `hardlink@openssh.com`), sources rewritten
+  while they are copied (every destination file is one complete version), and an "Overwrite all" excuses only what the user did before
+  the answer and within the attempt it was given in.
 
 Add a mutation here whenever a rule gets a fix: write the test first, make it fail on the mutation,
 then fix.

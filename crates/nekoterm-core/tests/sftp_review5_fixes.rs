@@ -757,13 +757,16 @@ async fn f1_a_link_swapped_in_between_the_look_and_the_open_is_not_written_throu
     let tmp = format!("/up/{}", names[0]);
     let have = mem.read(&tmp).map_or(0, |v| v.len());
     assert!(have > 0 && have < n);
-    mem.file("/home/u/precious", data[..have].to_vec(), 0o600, 7);
+    // (The user's file is longer than our partial file: a server compares size and time of the handle with what lstat saw.)
+    let mut precious = data[..have].to_vec();
+    precious.extend_from_slice(b" ... and the rest of the user's file");
+    mem.file("/home/u/precious", precious.clone(), 0o600, 7);
     let (m2, t2, swapped) = (mem.clone(), tmp.clone(), Arc::new(AtomicBool::new(false)));
     let (c2, _h2) = serve(&mem, posix(), move |r: &Req| {
-        // The open that continues the partial file (no CREATE flag) finds a link where the file was.
+        // The open that continues the partial file (WRITE only: not the read of the tail check) finds a link where the file was.
         if r.ty == OPEN
             && r.path.as_deref() == Some(t2.as_str())
-            && r.flags & 0x08 == 0
+            && r.flags == 0x02
             && !swapped.swap(true, Ordering::SeqCst)
         {
             m2.remove(&t2);
@@ -783,7 +786,7 @@ async fn f1_a_link_swapped_in_between_the_look_and_the_open_is_not_written_throu
     assert!(r2.is_ok(), "{r2:?}");
     assert_eq!(
         mem.read("/home/u/precious").as_deref(),
-        Some(&data[..have]),
+        Some(&precious[..]),
         "the user's file was written through the link"
     );
     assert_eq!(mem.read("/up/x").as_deref(), Some(&data[..]));
