@@ -25,7 +25,8 @@
 # architectures, several GB) into a cache (XWIN_CACHE_DIR, default
 # ~/.cache/cargo-xwin) and accepts the licences on your behalf. The sysroot is
 # a repackaging of Microsoft's CRT and SDK published on GitHub by the
-# trcrsired/windows-msvc-sysroot project (cargo-xwin takes its latest release),
+# trcrsired/windows-msvc-sysroot project (cargo-xwin takes its latest release;
+# scripts/ci/xwin-sysroot.sha256 records the checksum a run is verified against),
 # and Microsoft's terms apply to it:
 #   https://go.microsoft.com/fwlink/?LinkId=2086102  (Visual Studio / MSVC)
 #   https://go.microsoft.com/fwlink/?LinkId=2086103  (Windows SDK)
@@ -39,6 +40,7 @@
 #   XWIN_CACHE_DIR                      cache location (cargo-xwin's own variable)
 #   NEKOTERM_ACCEPT_MS_SDK_LICENSE=1    allow the first download, see above
 #   CROSS_SKIP_CLIPPY=1                 only `check`, no clippy
+#   CROSS_VERIFY_SYSROOT=0              skip the sysroot checksum (local runs only; CI always checks)
 #   CROSS_BUILD=1                       also `cargo xwin build -p nekoterm` (debug) per target
 #   CARGO_TARGET_DIR                    use a RAM disk or a scratch directory for the (large) output
 #
@@ -87,6 +89,7 @@ export AR_x86_64_pc_windows_msvc=${AR_x86_64_pc_windows_msvc:-llvm-lib}
 LOG=$(mktemp)
 trap 'rm -f "$LOG"' EXIT
 FAILED=0
+VERIFIED=
 
 run() {
   echo "+ $*"
@@ -102,6 +105,11 @@ for target in "${TARGETS[@]}"; do
   # sysroot. Then the case-sensitivity quirk is fixed before any crate with C code (bundled
   # SQLite) is compiled.
   run cargo xwin check --cross-compiler clang --target "$target" -p nekoterm-core || FAILED=1
+  # The sysroot exists now: stop unless it is the recorded one (once per run is enough).
+  if [ "${CROSS_VERIFY_SYSROOT:-1}" = "1" ] && [ -z "$VERIFIED" ]; then
+    scripts/ci/verify-xwin-sysroot.sh "$SYSROOT/windows-msvc-sysroot" || die "Windows sysroot checksum check failed"
+    VERIFIED=1
+  fi
   INC="$SYSROOT/windows-msvc-sysroot/include"
   if [ -f "$INC/windows.h" ] && [ ! -e "$INC/Windows.h" ]; then ln -s windows.h "$INC/Windows.h" 2>/dev/null || true; fi
   run cargo xwin check --cross-compiler clang --target "$target" --workspace --all-targets || FAILED=1
