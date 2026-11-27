@@ -3,7 +3,7 @@
 //! bounded event sink and the close sequence. It is compiled on every OS and talks
 //! to the console and the child process only through the small [`Os`] trait, so
 //! the unit tests below run it on Linux against a fake console and a fake process.
-//! `windows.rs` implements [`Os`] with ConPTY, a process handle and a job object.
+//! `windows.rs` implements [`Os`] with ConPTY, a process handle and a job object (holding the shell only).
 //!
 //! # Lifecycle (what the tests pin down)
 //!
@@ -21,7 +21,7 @@
 //!   final event. This is the order Windows Terminal and WezTerm use.
 //! * Close request (kill, drop, receiver gone, reader/waiter failure): `Running` becomes
 //!   `Closing` (discard on), the console is closed on a helper thread, the pump waits for the
-//!   process, terminates the job after [`Timing::close_grace`], and always delivers one
+//!   process, terminates the job (the shell) after [`Timing::close_grace`], and always delivers one
 //!   final event, even when `ClosePseudoConsole` never returns.
 //! * The reader keeps reading (and discarding) until EOF after an error, so a blocked
 //!   `ClosePseudoConsole` is released; a zero-byte read is not EOF.
@@ -54,7 +54,8 @@ pub(crate) trait Os: Send + Sync + 'static {
     /// An open pseudoconsole. **Dropping it closes it** (`ClosePseudoConsole`), which may block.
     type Pcon: Send + 'static;
     fn resize(&self, pcon: &Self::Pcon, cols: u16, rows: u16) -> Result<(), String>;
-    /// Kill the child and everything it started (the job object).
+    /// Kill the child at once (the job object that holds it). What the child started is not part of this:
+    /// programs still attached to the console end when it closes, the others keep running.
     fn terminate_job(&self);
     /// Block until the child exits: its exit code.
     fn wait_exit(&self) -> Result<u32, String>;

@@ -1,5 +1,5 @@
 //! Windows only: an owned kernel handle and a `KILL_ON_JOB_CLOSE` job object, shared by
-//! the ConPTY backend (`pty/windows.rs`, tree kill of a shell) and the ProxyCommand child
+//! the ConPTY backend (`pty/windows.rs`, a job holding the shell only) and the ProxyCommand child
 //! (`platform/windows.rs`, so that `cmd /C proxy` does not leave `proxy` running when the
 //! connection is dropped).
 //!
@@ -47,6 +47,12 @@ impl Drop for OwnedHandle {
 
 /// A new anonymous job whose processes are all killed when its last handle closes.
 pub(crate) fn new_kill_on_close_job() -> Result<OwnedHandle, String> {
+    new_job(0)
+}
+
+/// Like [`new_kill_on_close_job`] with extra limit flags (`JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK`: what a
+/// member starts is not put in the job, the terminal tab uses it so that detached programs outlive the tab).
+pub(crate) fn new_job(extra_flags: u32) -> Result<OwnedHandle, String> {
     // SAFETY: null attributes and name create an anonymous job.
     let job = OwnedHandle::new(unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) });
     if !job.is_valid() {
@@ -54,7 +60,7 @@ pub(crate) fn new_kill_on_close_job() -> Result<OwnedHandle, String> {
     }
     // SAFETY: a zeroed JOBOBJECT_EXTENDED_LIMIT_INFORMATION is valid (all fields plain integers).
     let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
-    info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | extra_flags;
     // SAFETY: valid job handle, a correctly sized struct for the information class.
     let ok = unsafe {
         SetInformationJobObject(
