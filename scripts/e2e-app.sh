@@ -93,7 +93,8 @@ $XI move $((WX+500)) $((WY+300)); $XI wheel down 7; sleep 0.6
 shot 08-editor-scrolled-password
 $XI click $((WX+595)) $((WY+427)); sleep 0.3; $XI type "$PASSWORD"; sleep 0.3
 shot 09-editor-password-typed-masked
-key ctrl+Return 2.0
+# The first save resolves the secret backend; with a keychain that does not answer the probe takes its 3 s deadline.
+key ctrl+Return 5.0
 shot 10-saved-but-vault-not-created
 # First run with the vault backend: the password needs a master password. The editor says so and offers Unlock.
 $XI click $((WX+903)) $((WY+551)); sleep 1.2

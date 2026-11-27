@@ -208,8 +208,9 @@ set, delete) therefore runs on a helper thread and the caller stops waiting at a
 circuit breaker (`keychain::Guard`) marks the keychain unavailable for the rest of the process:
 later calls fail at once and no further thread is spawned, and `secret_store()` refuses to hand
 out a keychain handle. The only way back is an explicit `Keychain::retry_probe()` (the app's "Try
-again" in the secrets manager). In `auto` mode with nothing resolved yet, a timeout is an error,
-not a fallback to the vault, so nothing is persisted and secrets cannot split between backends.
+again" in the secrets manager). In `auto` mode with nothing resolved yet, a timeout uses the vault for now and persists that
+choice only once the vault has been created (so a keychain that recovers later cannot take new
+secrets while older ones sit in the vault); with the `keychain` choice it is an error.
 Database locks: save, read and delete paths never hold the connection mutex or a lease while
 calling the keychain. The one exception is an import into an external store, which calls it
 inside its transaction (so it can roll back); with the breaker that costs at most one deadline,

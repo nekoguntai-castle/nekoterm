@@ -392,7 +392,8 @@ impl Store {
     ///
     /// The probe talks to the OS and may prompt: call from a background thread. It is bounded
     /// (`keychain::PROBE_TIMEOUT`); a keychain that does not answer yields
-    /// [`Error::KeychainNotAnswering`] and, in `Auto` mode, nothing is persisted.
+    /// [`Error::KeychainNotAnswering`] (`Keychain` choice) or, in `Auto` mode, the vault, which is
+    /// persisted only once the vault has been created.
     pub fn secret_store(&self) -> Result<Arc<dyn SecretStore>> {
         self.secret_store_with_probe(&crate::keychain::Keychain::probe)
     }
@@ -403,6 +404,7 @@ impl Store {
         probe: &dyn Fn() -> Result<()>,
     ) -> Result<Arc<dyn SecretStore>> {
         let s = self.settings()?;
+        let mut transient_vault = false;
         let resolved = match s.secret_backend {
             SecretBackendChoice::Vault => BackendKind::Vault,
             SecretBackendChoice::Keychain => {
@@ -415,10 +417,15 @@ impl Store {
                 Some(k) => k,
                 None => match probe() {
                     Ok(()) => BackendKind::Keychain,
-                    // A keychain that hangs is not "unavailable": choosing the vault now would
-                    // persist that choice and split the secrets if it recovers later. Fail
-                    // loudly and let the user pick a backend (or try again).
-                    Err(Error::KeychainNotAnswering) => return Err(Error::KeychainNotAnswering),
+                    // A keychain that hangs is not a reason to fix the choice for good: use the
+                    // vault for now, but persist that only once the vault exists (and so may hold
+                    // secrets), because a keychain that recovers later would otherwise take new
+                    // secrets while the old ones sit in the vault.
+                    Err(Error::KeychainNotAnswering) => {
+                        transient_vault =
+                            matches!(self.vault().state(), Ok(BackendState::NotInitialised));
+                        BackendKind::Vault
+                    }
                     Err(_) => BackendKind::Vault,
                 },
             },
@@ -428,7 +435,7 @@ impl Store {
         if resolved == BackendKind::Keychain && crate::keychain::not_answering() {
             return Err(Error::KeychainNotAnswering);
         }
-        if s.secret_backend_resolved != Some(resolved) {
+        if s.secret_backend_resolved != Some(resolved) && !transient_vault {
             self.update_settings(|c| c.secret_backend_resolved = Some(resolved))?;
         }
         let inner: Arc<dyn SecretStore> = match resolved {

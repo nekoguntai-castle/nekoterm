@@ -11,7 +11,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use nekoterm_store::keychain::{self, Keychain, PROBE_TIMEOUT};
-use nekoterm_store::secrets::{SecretKey, SecretStore};
+use nekoterm_store::secrets::{BackendKind, SecretKey, SecretStore};
 use nekoterm_store::settings::SecretBackendChoice;
 use nekoterm_store::{Error, Store};
 
@@ -103,15 +103,18 @@ fn a_silent_secret_service_ends_within_the_timeout_with_a_distinct_error() {
         store.secret_store(),
         Err(Error::KeychainNotAnswering)
     ));
-    // Automatic does not quietly fall back to the vault and persist that.
+    // Automatic uses the vault meanwhile, but persists that only once a vault exists.
     store
         .update_settings(|s| s.secret_backend = SecretBackendChoice::Auto)
         .unwrap();
-    assert!(matches!(
-        store.secret_store(),
-        Err(Error::KeychainNotAnswering)
-    ));
+    assert_eq!(store.secret_store().unwrap().kind(), BackendKind::Vault);
     assert_eq!(store.settings().unwrap().secret_backend_resolved, None);
+    store.vault().init("master").unwrap();
+    assert_eq!(store.secret_store().unwrap().kind(), BackendKind::Vault);
+    assert_eq!(
+        store.settings().unwrap().secret_backend_resolved,
+        Some(BackendKind::Vault)
+    );
     // The vault is not affected.
     store
         .update_settings(|s| s.secret_backend = SecretBackendChoice::Vault)
