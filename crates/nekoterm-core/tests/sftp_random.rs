@@ -1563,8 +1563,9 @@ struct Check<'a> {
     answers: &'a [Ans],
     /// A connection was lost at a publish of this chain.
     lost: bool,
-    /// The server fails some writes for good (a file keeps its partial file; the chain went on with a new
-    /// ledger, which never removes the old ledger's file: see `Chain::fresh`).
+    /// The server fails some writes for good: that file fails and keeps its partial file (the chain may end
+    /// `Failed`, or go on with a new ledger, which never removes what the old one left), and the files after it
+    /// need not all have been copied.
     write_faults: bool,
 }
 
@@ -1689,7 +1690,7 @@ fn check_chain(k: &Check) -> Result<(), String> {
                     // (A probe that a lost connection interrupted leaves an empty hidden file until the next probe or clean-up of
                     // its ledger; `f5_a_probe_interrupted_by_a_lost_connection_is_cleaned_up_later` covers the removal.)
                     _ if probe_leftover(leaf, v, k.lost) => {}
-                    _ if is_partial_name(leaf.as_bytes()) && k.write_faults && k.c.fresh > 0 => {}
+                    _ if is_partial_name(leaf.as_bytes()) && k.write_faults => {}
                     _ if is_partial_name(leaf.as_bytes()) => {
                         return Err(format!(
                             "temporary files left: {name} ({} bytes, starts {:?})",
@@ -1782,6 +1783,7 @@ fn check_chain(k: &Check) -> Result<(), String> {
     // all the same ("the other files of a tree go on"), unless the user skipped it.
     if matches!(k.final_state, TransferState::Failed { .. })
         && !k.deny_hidden
+        && !k.write_faults
         && !k.posix_rename
         && !k.lenient
     {
