@@ -579,7 +579,7 @@ async fn a_case_folding_remote_directory_makes_a_and_a_a_reported_collision() {
                 && r.path
                     .as_deref()
                     .and_then(|p| p.rsplit('/').next())
-                    .is_some_and(|n| n.starts_with(".NEKOCASE-"))
+                    .is_some_and(|n| n.starts_with(".PROBE."))
             {
                 return Hook::Reply(vec![attrs(r.id, 0o100_600, Some(0))]);
             }

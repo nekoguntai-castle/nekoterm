@@ -71,7 +71,7 @@ M = {
     "r2_resume_without_identity": (
         "transfer.rs",
         [
-            ("        && let Some(p) = temp.lstat().await?.filter(|p| p.kind == FileType::File && is_ours(*rid, p))", "        && let Some(p) = temp.lstat().await?.filter(|p| p.kind == FileType::File)"),
+            ("                Some(id) if is_ours(id, &i) => break (cand, Some((i, id)), reused),", "                Some(id) => break (cand, Some((i, id)), reused),"),
             ("                        Ok(f)\n                            if expect_id\n                                .is_some_and(|e| localfs::file_id(&f).is_some_and(|i| i != e))\n                                || !localfs::is_plain_own_file(&f) =>\n", "                        Ok(f) if false =>\n"),
         ],
         None,
@@ -79,9 +79,30 @@ M = {
     ),
     "r3_resume_any_temp": (
         "transfer.rs",
-        "    if let (Some((_, rid)), Some(total)) = (&reuse, size)",
-        "    if let (Some((_, rid)), Some(total)) = (&reuse.clone().or(Some((Vec::<u8>::new(), None::<(u64, u64)>))), size)",
-        "a remote temporary file is continued even when the ledger has no entry for it (left by an earlier run, or another ledger)",
+        [
+            ("        _ => None,\n    };\n    // The name of the temporary file.", "        _ => Some((temp_name(&final_dst.name_bytes(), &ident, 0), None, u64::MAX)),\n    };\n    // The name of the temporary file."),
+            ("            Some(i) => match run.temps.owns_temp(&cand) {", "            Some(i) => match run.temps.owns_temp(&cand).or(Some(None)) {"),
+        ],
+        None,
+        "a temporary file is continued even when the ledger has no entry for it (left by an earlier run, or another ledger)",
+    ),
+    "r5_resume_at_the_file_size": (
+        "transfer.rs",
+        "        && let Some(have) = p.size.map(|h| h.min(*acked)).filter(|h| *h > 0 && *h <= total)",
+        "        && let Some(have) = p.size.map(|h| h.max(*acked * 0)).filter(|h| *h > 0 && *h <= total)",
+        "review 6: a resume starts at the size of the temporary file, not at the end of what was acknowledged (pipelined writes leave holes above it)",
+    ),
+    "r6_unrecorded_file_removed": (
+        "transfer.rs",
+        "            Some(i) => match run.temps.owns_temp(&cand) {",
+        "            Some(i) => match run.temps.owns_temp(&cand).or(Some(None)) {",
+        "review 6: a file at a temporary name that the ledger does not record is taken for ours and removed",
+    ),
+    "r7_acked_not_recorded": (
+        "transfer.rs",
+        "    run.temps.set_acked(dst, bytes_written);",
+        "    let _ = bytes_written;",
+        "review 6: the contiguous acknowledged end is not recorded after a pump (a resume then starts at the size of the file)",
     ),
     "r4_cleanup_ignores_identity": (
         "partial.rs",
@@ -244,15 +265,27 @@ M = {
     ),
     "t2_foreign_name_reused": (
         "transfer.rs",
-        "                    _ if run.temps.is_not_ours(&cand) => bump += 1,",
-        "                    _ if false && run.temps.is_not_ours(&cand) => bump += 1,",
-        "a temporary name that holds somebody else's file after a failed exchange-back is used (and deleted) again",
+        "        if run.temps.is_not_ours(&cand) {",
+        "        if false && run.temps.is_not_ours(&cand) {",
+        "a temporary name that holds somebody else's file after a failed exchange-back is used again (the ledger's ownership look alone may still keep it from being removed: see the table)",
     ),
     "t3_exchange_back_error_propagates": (
         "localfs/unix.rs",
-        "                    Err(_) => Publish::NotRestored,",
-        "                    Err(e) => return Err(e),",
+        "                    Err(_) => {\n                        // Not left at a name that looks like ours",
+        "                    Err(e) => return Err(e),\n                    #[allow(unreachable_patterns)]\n                    Err(_) => {\n                        // Not left at a name that looks like ours",
         "a failed exchange-back is an error (nobody is told the other file is at the temporary name)",
+    ),
+    "d1_displaced_left_at_the_temporary_name": (
+        "localfs/unix.rs",
+        "                        Publish::NotRestored(moved.then_some(kept))",
+        "                        let _ = (moved, kept);\n                        Publish::NotRestored(None)",
+        "review 6: a displaced file that cannot be given back stays at our temporary name (a later start deletes it, find_orphans offers it)",
+    ),
+    "d2_displaced_not_reported": (
+        "transfer.rs",
+        "                run.temps.note_displaced(final_dst.display(), at.display());",
+        "                let _ = at;",
+        "review 6: the user is not told where the displaced file is",
     ),
     "t4_local_publish_no_identity_check": (
         "transfer.rs",
@@ -277,9 +310,37 @@ M = {
     ),
     "e1_link_at_partial_file_fails_the_resume": (
         "transfer.rs",
-        "                        Err(e) if localfs::refused_a_link(&e) => fresh(d)?,\n",
+        "                        Err(e) if localfs::refused_a_link(&e) => {\n                            return Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists));\n                        }\n",
         "",
-        "a link that replaces our local partial file between the look and the open that continues it fails the file (ELOOP) instead of starting it again",
+        "a link that replaces our local partial file between the look and the open that continues it fails the file (ELOOP) instead of starting it again under another name",
+    ),
+    # ---- review 6 --------------------------------------------------------------------------------------
+    "q1_case_probe_old_name": (
+        "transfer.rs",
+        "    let name = String::from_utf8(probe_name()).ok()?;",
+        "    let name = String::from_utf8(probe_name())\n        .ok()?\n        .replace(\".probe.\", \".nekocase-\");",
+        "review 6: the case probe file has a name that find_orphans does not list",
+    ),
+    "q2_case_probe_forgotten_on_any_error": (
+        "transfer.rs",
+        "    if match c.remove_file(&lower).await {\n        Ok(()) => true,\n        Err(e) => e.is_no_such_file(),\n    } {",
+        "    if matches!(\n        c.remove_file(&lower).await,\n        Ok(()) | Err(SftpError::Status { .. })\n    ) {",
+        "review 6: a case probe file whose removal was refused is forgotten (nothing removes it later, nothing says it is there)",
+    ),
+    "w1_no_look_at_the_remote_temporary_name": (
+        "transfer.rs",
+        [
+            ("        temp_is_what_we_wrote(c, tp, written).await?;\n        // (Straight", "        // (Straight"),
+            ("    temp_is_what_we_wrote(c, tp, written).await?;\n    if c.rename_replaces()", "    if c.rename_replaces()"),
+        ],
+        None,
+        "review 6: the remote temporary name is published without looking whether it is still what the handle said (a link swapped in)",
+    ),
+    "w2_replace_goes_through_rename": (
+        "transfer.rs",
+        "        c.posix_rename_direct(tp, fp).await?;",
+        "        c.rename(tp.clone(), fp.clone(), true).await?;",
+        "review 6: a replace makes the three extra requests of the general rename (lstat of the target, realpath twice)",
     ),
     "c2_probe_leftovers_never_swept": (
         "transfer.rs",
