@@ -565,7 +565,7 @@ impl Store {
         let mut checked: HashMap<SecretKey, Checked> = HashMap::new();
         let mut planned: Option<(Vec<SecretKey>, Vec<SecretKey>)> = None;
         if let Some(store) = ext_store {
-            let (unbound, accepted) = self.with_tx_rollback(|tx| {
+            let (unbound, accepted, phase0_ids) = self.with_tx_rollback(|tx| {
                 let mut r = ImportReport {
                     dry_run: true,
                     ..Default::default()
@@ -573,7 +573,7 @@ impl Store {
                 let mut p = Plan::default();
                 apply(tx, doc, opts, &mut r, &mut p)?;
                 let acc = accept_secrets(tx, &secrets, &p, true)?;
-                Ok((p.unbound, acc))
+                Ok((p.unbound, acc, p.bookmark_ids))
             })?;
             for k in &unbound {
                 if secrets.iter().any(|(sk, _, _)| sk == k) {
@@ -602,6 +602,7 @@ impl Store {
                     }
                 }
             }
+            plan.chosen_copy_ids = phase0_ids;
             planned = Some((unbound, accepted_keys));
         }
         let result = {
@@ -837,6 +838,9 @@ fn restore_external_secrets(
 struct Plan {
     /// document bookmark id -> id it has in the database (only written ones).
     bookmark_ids: HashMap<String, String>,
+    /// Ids that phase 0 chose for the bookmarks `Duplicate` copies (document id -> new id): phase 2
+    /// uses the same ones, so both phases plan the same keys for the secrets.
+    chosen_copy_ids: HashMap<String, String>,
     settings_changed: Vec<String>,
     /// Keys whose destination changed (the vault rows are already deleted).
     unbound: Vec<SecretKey>,
@@ -1050,7 +1054,13 @@ fn apply(
             (false, _) => (b.id.clone(), Action::Created),
             (true, MergeStrategy::Skip) => (b.id.clone(), Action::Skipped),
             (true, MergeStrategy::Overwrite) => (b.id.clone(), Action::Updated),
-            (true, MergeStrategy::Duplicate) => (new_id(), Action::Duplicated),
+            (true, MergeStrategy::Duplicate) => (
+                plan.chosen_copy_ids
+                    .get(&b.id)
+                    .cloned()
+                    .unwrap_or_else(new_id),
+                Action::Duplicated,
+            ),
         };
         final_id.insert(b.id.clone(), id);
         action.insert(i, a);

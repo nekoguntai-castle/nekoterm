@@ -293,3 +293,68 @@ fn a_secret_store_call_made_while_the_connection_is_held_is_refused_not_deadlock
         assert_eq!(*outcome.lock().unwrap(), Some(true), "an error, not a hang");
     }
 }
+
+/// Import the document once with Overwrite (so every bookmark exists), then again with
+/// Duplicate. Duplicate gives each colliding bookmark a fresh random id, which the two phases
+/// around the keychain calls must agree on: it used to fail with `ImportChanged` every time.
+fn duplicate_import_into_a_keychain_profile(dry: bool) {
+    let (s, raw, handle) = keychain_profile();
+    let d = doc("h.example");
+    let (s, raw, handle) = within(move || {
+        s.import(
+            &d,
+            &ImportOptions {
+                secrets: Some(&*handle),
+                passphrase: Some("pp"),
+                strategy: MergeStrategy::Overwrite,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        (s, raw, handle)
+    });
+    let d2 = doc("h.example");
+    let (r, s, raw) = within(move || {
+        let r = s.import(
+            &d2,
+            &ImportOptions {
+                secrets: Some(&*handle),
+                passphrase: Some("pp"),
+                strategy: MergeStrategy::Duplicate,
+                dry_run: dry,
+                ..Default::default()
+            },
+        );
+        (r, s, raw)
+    });
+    let r = r.expect("a Duplicate import into a keychain profile must succeed");
+    assert_eq!(r.secrets_imported, 2);
+    let slot = SecretKey::password("x").slot;
+    let bookmarks = s.count_bookmarks().unwrap();
+    let keys = raw
+        .data
+        .lock()
+        .unwrap()
+        .keys()
+        .filter(|k| k.slot == slot)
+        .count();
+    if dry {
+        assert_eq!((bookmarks, keys), (2, 2), "a dry run changes nothing");
+    } else {
+        assert_eq!(
+            (bookmarks, keys),
+            (4, 4),
+            "the copies have their own passwords"
+        );
+    }
+}
+
+#[test]
+fn a_duplicate_import_into_a_keychain_profile_previews() {
+    duplicate_import_into_a_keychain_profile(true);
+}
+
+#[test]
+fn a_duplicate_import_into_a_keychain_profile_applies() {
+    duplicate_import_into_a_keychain_profile(false);
+}
