@@ -496,6 +496,47 @@ mod tests {
         assert_eq!(std::fs::read(t.path().join("tmp")).unwrap(), b"NEW");
     }
 
+    /// Review 5: the exchange that displaced somebody else's file cannot be undone (here: the directory
+    /// became read-only in between). Our file is at the final name, the other file is at the temporary
+    /// name, untouched, and the caller is told so (`NotRestored`): that name is not ours any more.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn a_failed_exchange_back_leaves_the_other_file_at_the_temporary_name_and_says_so() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = tempfile::tempdir().unwrap();
+        let dir = Dir::open_root(t.path()).unwrap();
+        put(t.path(), "final", b"ABC");
+        let about = dir.lstat(OsStr::new("final")).unwrap().unwrap();
+        put(t.path(), "tmp", b"NEW");
+        let root = t.path().to_path_buf();
+        unix::BEFORE_SWAP.with(|h| {
+            *h.borrow_mut() = Some(Box::new({
+                let root = root.clone();
+                move || {
+                    std::fs::remove_file(root.join("final")).unwrap();
+                    std::fs::write(root.join("final"), b"THE USER'S NEWER FILE").unwrap();
+                }
+            }));
+        });
+        unix::AFTER_EXCHANGE.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move || {
+                // Nothing can be renamed in a directory that is not writable.
+                std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o500)).unwrap();
+            }));
+        });
+        let r = dir.publish(OsStr::new("tmp"), OsStr::new("final"), Some(&about));
+        unix::BEFORE_SWAP.with(|h| *h.borrow_mut() = None);
+        unix::AFTER_EXCHANGE.with(|h| *h.borrow_mut() = None);
+        std::fs::set_permissions(t.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(matches!(r.unwrap(), Publish::NotRestored));
+        assert_eq!(std::fs::read(t.path().join("final")).unwrap(), b"NEW");
+        assert_eq!(
+            std::fs::read(t.path().join("tmp")).unwrap(),
+            b"THE USER'S NEWER FILE",
+            "the other file must be where the failed exchange left it, untouched"
+        );
+    }
+
     /// Replacing is allowed only for the file the answer was about (invariants 4 and 5).
     #[test]
     fn publishing_replaces_only_the_file_that_was_decided_about() {

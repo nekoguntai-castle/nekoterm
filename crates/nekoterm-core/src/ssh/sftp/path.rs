@@ -302,25 +302,42 @@ pub struct NameSet {
     /// from the listing that turns up later takes it over, and the copy is published elsewhere
     /// (publishing never replaces, so the one that comes second picks another name).
     generated: HashSet<String>,
+    /// The directory was found to treat names that differ only in case as one file (a probe, see
+    /// `transfer::remote_folds_case`): every call folds case whatever rules it is given.
+    folds_case: bool,
 }
 
 impl NameSet {
     pub fn new() -> NameSet {
         NameSet::default()
     }
+    /// Fold case from now on (the directory's own rule, found by asking it).
+    pub fn fold_case(&mut self) {
+        self.folds_case = true;
+    }
+    fn eff(&self, rules: LocalNameRules) -> LocalNameRules {
+        if self.folds_case {
+            LocalNameRules {
+                case_insensitive: true,
+                ..rules
+            }
+        } else {
+            rules
+        }
+    }
     /// Is this name (folded) already taken?
     pub fn contains(&self, name: &str, rules: LocalNameRules) -> bool {
-        self.used.contains(&fold_key(name, rules))
+        self.used.contains(&fold_key(name, self.eff(rules)))
     }
     /// Take `name` exactly; false when it was taken already.
     pub fn reserve(&mut self, name: &str, rules: LocalNameRules) -> bool {
-        let key = fold_key(name, rules);
+        let key = fold_key(name, self.eff(rules));
         self.used.insert(key.clone()) || self.generated.remove(&key)
     }
     /// Reserve a name that was made up (not listed): false when it is taken. A real name that
     /// comes later may still take it over ([`reserve`](NameSet::reserve), [`claim`](NameSet::claim)).
     pub fn reserve_generated(&mut self, name: &str, rules: LocalNameRules) -> bool {
-        let key = fold_key(name, rules);
+        let key = fold_key(name, self.eff(rules));
         if self.used.insert(key.clone()) {
             self.generated.insert(key);
             true
@@ -331,6 +348,7 @@ impl NameSet {
     /// Reserve `name` (or `name (2)`, `name (3)`, ...) and return what to use. The bool says
     /// whether the name had to change because of a collision.
     pub fn claim(&mut self, name: &str, rules: LocalNameRules) -> (String, bool) {
+        let rules = self.eff(rules);
         let key = fold_key(name, rules);
         if self.used.insert(key.clone()) || self.generated.remove(&key) {
             return (name.to_string(), false);
