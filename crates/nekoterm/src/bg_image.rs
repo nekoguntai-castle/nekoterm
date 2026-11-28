@@ -924,15 +924,15 @@ mod tests {
         c.finish(&p, stamp(&p, 1), Err("bad".into()));
         assert!(matches!(c.lookup(&p), Lookup::Failed(e) if e == "bad"));
         // The same stamp again: nothing to do.
-        assert_eq!(c.note_stamp(&p, stamp(&p, 1)).0, false);
+        assert!(!c.note_stamp(&p, stamp(&p, 1)).0);
         assert!(matches!(c.lookup(&p), Lookup::Failed(_)));
         // The file changed: the next lookup starts a load, once.
-        assert_eq!(c.note_stamp(&p, stamp(&p, 2)).0, true);
+        assert!(c.note_stamp(&p, stamp(&p, 2)).0);
         assert!(matches!(c.lookup(&p), Lookup::Start));
         assert!(matches!(c.lookup(&p), Lookup::Loading));
         assert_eq!(c.len(), 1);
         // While loading a stamp is not looked at.
-        assert_eq!(c.note_stamp(&p, stamp(&p, 3)).0, false);
+        assert!(!c.note_stamp(&p, stamp(&p, 3)).0);
     }
 
     #[test]
