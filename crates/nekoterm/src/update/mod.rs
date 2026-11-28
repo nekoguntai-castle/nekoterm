@@ -33,7 +33,7 @@ use nekoterm_core::update::{
     self, Config, Offer, Progress, Target, UpdateError, VerifiedFile, Version,
 };
 use nekoterm_store::settings::{AppSettings, UpdateChannel};
-use state::{DownloadEnd, InstallStep, Level, Machine, Phase, Report, Start};
+use state::{ChannelSwitch, DownloadEnd, InstallStep, Level, Machine, Phase, Report, Start};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -199,12 +199,22 @@ impl UpdateController {
             UpdateChannel::Stable => Some(update::Channel::Stable),
             UpdateChannel::Rc => Some(update::Channel::ReleaseCandidates),
         };
-        if self.m.set_channel(choice) && was_started {
-            // What was found on the other channel is gone; look again on this one.
+        if let ChannelSwitch::Changed { manual } = self.m.set_channel(choice)
+            && was_started
+        {
+            // Nothing found on the other channel may survive: the offer and the notice are
+            // gone (a download under way is cancelled, and its file dropped when it ends),
+            // and the check is made again on this channel. A manual check stays manual, so
+            // the person still gets an answer.
             self.strip = false;
             self.problem = None;
             eprintln!("nekoterm: update: channel is now {:?}", self.m.channel());
-            if self.m.auto() && self.env_eligible {
+            if self.m.phase() == Phase::Downloading {
+                self.cancel_download(cx);
+            }
+            if manual {
+                self.start_check(true, cx);
+            } else if self.auto_eligible(cx) {
                 self.start_check(false, cx);
             }
         }
@@ -276,12 +286,27 @@ impl UpdateController {
         }));
     }
 
+    /// May an automatic check run now? One rule for the schedule and for the re-check after a
+    /// channel switch: updating is on for this build, the setting is on, this is not a test
+    /// profile run, and not the temporary profile.
+    fn auto_eligible(&self, cx: &gpui::App) -> bool {
+        self.m.enabled() && self.m.auto() && self.env_eligible && !app::is_temporary(cx)
+    }
+
+    /// A channel switch that happened while a download or an install was under way left a check
+    /// owed: make it now, if an automatic check may run.
+    fn recheck_if_owed(&mut self, cx: &mut Context<Self>) {
+        if self.m.take_recheck() && self.auto_eligible(cx) {
+            self.start_check(false, cx);
+        }
+    }
+
     /// The schedule looks at the clock.
     fn tick(&mut self, cx: &mut Context<Self>) {
-        let eligible = self.env_eligible && !app::is_temporary(cx);
+        self.recheck_if_owed(cx);
         if state::auto_check_now(
-            self.m.enabled() && self.m.auto(),
-            eligible,
+            self.auto_eligible(cx),
+            true,
             self.m.phase(),
             now_secs(),
             self.m.record().last_check(),
@@ -327,13 +352,20 @@ impl UpdateController {
                     if manual { "manual" } else { "automatic" }
                 );
                 let (cfg, target, channel) = (self.cfg.clone(), self.target, self.m.channel());
+                // An automatic check passes over the version the person skipped (so it cannot hide
+                // a newer one); a manual check shows everything.
+                let skipped = if manual {
+                    None
+                } else {
+                    self.m.record().skipped()
+                };
                 let Some(running) = self.m.running() else {
                     return;
                 };
                 cx.spawn(async move |this, cx| {
                     let r = cx
                         .background_spawn(async move {
-                            update::check_on(&cfg, &running, target, channel)
+                            update::check_on(&cfg, &running, target, channel, skipped)
                         })
                         .await;
                     let _ = this.update(cx, |c, cx| c.finish_check(id, r, cx));
@@ -573,9 +605,15 @@ impl UpdateController {
                 eprintln!("nekoterm: update download failed: {why}");
                 self.problem = Some(why);
             }
+            DownloadEnd::ChannelChanged => {
+                eprintln!("nekoterm: update: download dropped (the update channel changed)");
+                self.problem = None;
+                self.strip = false;
+            }
             DownloadEnd::Stale => {}
         }
         cx.notify();
+        self.recheck_if_owed(cx);
     }
 
     /// Cancel the running download (the partial file is deleted by the download itself). Once it
@@ -635,6 +673,7 @@ impl UpdateController {
                 }
                 eprintln!("nekoterm: update: the installer could not be started: {e}");
                 self.m.installer_failed();
+                self.recheck_if_owed(cx);
                 self.strip = false;
                 cx.notify();
                 Err(format!(
