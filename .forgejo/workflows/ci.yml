@@ -109,13 +109,28 @@ jobs:
           NEKOTERM_INBAND_TESTS: skip
         run: cargo test --release --workspace
 
-      # Share the Debian 13 GUI binary with `selftest` (and future e2e jobs) so the
-      # workspace is compiled once instead of rebuilding `nekoterm` per GUI job.
+      # Share the Debian 13 GUI binary and seed test binary with `selftest` and `e2e` so the
+      # workspace is compiled once instead of rebuilding `nekoterm` in every GUI job.
+      - name: Stage seed test binary
+        shell: bash
+        run: |
+          seed_bin=$(cargo test --release -p nekoterm --bin nekoterm --no-run --message-format=json \
+            | python3 -c 'import json,sys
+for line in sys.stdin:
+    try: d=json.loads(line)
+    except Exception: continue
+    if d.get("reason")=="compiler-artifact" and d.get("profile",{}).get("test") and d.get("executable"):
+        print(d["executable"])' | tail -n 1)
+          [ -n "$seed_bin" ] && [ -x "$seed_bin" ] || { echo "could not locate nekoterm test binary" >&2; exit 1; }
+          cp "$seed_bin" target/release/nekoterm-seed-tests
+
       - name: Upload GUI binary
         uses: https://data.forgejo.org/actions/upload-artifact@c6a3b2bd78b3985e4b2f15397fec357f0fd808de # v3.2.2-node20
         with:
           name: nekoterm-linux-bin
-          path: target/release/nekoterm
+          path: |
+            target/release/nekoterm
+            target/release/nekoterm-seed-tests
           retention-days: 1
 
   # Compile-checks and lints the whole workspace for Windows on ARM64 and x64
@@ -378,18 +393,16 @@ jobs:
   # job fails if a script is listed nowhere). scripts/ci/e2e-run.sh fails a script that exits
   # non-zero, prints a FAIL or skip line, or reports no checks at all.
   #
-  # Debian 13 container (see the selftest job: Ubuntu 22.04's Mesa gives black screenshots). The
-  # fixture groups need a container runtime as well, so they run in that container on the
-  # docker-socket runner and talk to the host's rootless podman through its socket, the same way the
-  # `docker` job does (published ports bind the host; scripts/ci/docker-publish-all.sh and
-  # forward-ports.sh bring them to the job's 127.0.0.1). The `gui` group needs no container runtime.
-  # Each group builds the app once. On failure the screenshots and logs are uploaded.
+  # Uses the pre-baked Debian 13 image (nekoterm-ci-linux) and downloads the GUI + seed test
+  # binaries built once by `test` — no apt-get, no target cache restore, and no duplicate builds.
+  # On failure the screenshots and logs are uploaded.
   e2e:
     name: e2e (${{ matrix.group }})
+    needs: test
     runs-on: ${{ matrix.runner }}
     container:
-      image: docker.io/library/debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
-    timeout-minutes: 45
+      image: ${{ vars.CI_REGISTRY }}/nekoguntai-castle/nekoterm-ci-linux@sha256:4a08a55df87c1d627642c46606da188a4e16c39ff4ee789fbf5ac93ae01c42a2
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
@@ -402,11 +415,6 @@ jobs:
       E2E_FIXTURES: ${{ matrix.fixtures }}
       NEKOTERM_CI_MATRIX: ${{ matrix.group }}
     steps:
-      - name: Bootstrap container
-        run: |
-          apt-get update -qq
-          apt-get install -y -qq --no-install-recommends nodejs git ca-certificates curl
-
       - name: Checkout
         uses: https://data.forgejo.org/actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
 
@@ -418,40 +426,25 @@ jobs:
       - name: Check the script list
         run: scripts/ci/e2e-run.sh check
 
-      - name: Restore cargo and target cache
-        uses: https://data.forgejo.org/actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+      - name: Download GUI and seed binaries
+        uses: https://data.forgejo.org/actions/download-artifact@ad191675b41f6a5b46da9a048cb6893812da158b # v3.1.0-node20
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            ~/.rustup
-            target
-          key: ${{ runner.os }}-trixie-e2e-${{ matrix.group }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
-          restore-keys: |
-            ${{ runner.os }}-trixie-e2e-${{ matrix.group }}-
-            ${{ runner.os }}-trixie-release-v2-
+          name: nekoterm-linux-bin
+          path: target/release
 
-      - name: Install system packages
-        run: scripts/ci/apt-deps.sh e2e
+      - name: Mark binaries executable
+        run: chmod +x target/release/nekoterm target/release/nekoterm-seed-tests
 
-      - name: Install Rust toolchain
-        run: scripts/ci/setup-rust.sh
-
-      - name: Build the app and its seed tests
-        run: |
-          cargo build --release -p nekoterm
-          cargo test --release -p nekoterm --no-run
+      - name: Run the end-to-end scripts
+        run: scripts/ci/e2e-run.sh ${{ matrix.group }}
 
       - name: Container runtime check
-        if: matrix.fixtures == '1'
+        if: failure() && matrix.fixtures == '1'
         run: |
           env | grep -iE '^(docker|container|podman)' | sed 's/=.*@/=***@/' || true
           ls -l /var/run/docker.sock /run/podman 2>&1 || true
           getent hosts host.containers.internal || true
           scripts/ci/docker-check.sh
-
-      - name: Run the end-to-end scripts
-        run: scripts/ci/e2e-run.sh ${{ matrix.group }}
 
       - name: Remove this run's fixtures
         if: always() && matrix.fixtures == '1'

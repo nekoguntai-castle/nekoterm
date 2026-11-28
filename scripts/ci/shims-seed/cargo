@@ -1,0 +1,47 @@
+#!/usr/bin/env bash
+# Lightweight cargo shim used by scripts/ci/e2e-run.sh when NEKOTERM_SEED_BIN points to the
+# pre-built `nekoterm` test binary downloaded from the `test` job. Intercepts calls of the form
+#   cargo test [-q] [--release] -p nekoterm <seed_name> -- --ignored
+# and runs the compiled test binary directly so e2e jobs need no Rust build or target cache.
+# Any other cargo invocation is forwarded to the real cargo binary.
+set -euo pipefail
+
+if [ -n "${NEKOTERM_SEED_BIN:-}" ] && [ -x "$NEKOTERM_SEED_BIN" ] && [ "${1:-}" = test ]; then
+  pkg=""
+  filter=""
+  has_ignored=0
+  after_dd=0
+  ok=1
+  shift
+  while [ "$#" -gt 0 ]; do
+    a=$1; shift
+    if [ "$after_dd" -eq 1 ]; then
+      case "$a" in
+        --ignored) has_ignored=1 ;;
+        --nocapture | --exact) ;;
+        *) ok=0; break ;;
+      esac
+    else
+      case "$a" in
+        --) after_dd=1 ;;
+        -q | --quiet | --release) ;;
+        -p | --package)
+          pkg=${1:-}; shift || { ok=0; break; }
+          ;;
+        -*) ok=0; break ;;
+        *)
+          if [ -z "$filter" ]; then filter=$a; else ok=0; break; fi
+          ;;
+      esac
+    fi
+  done
+  if [ "$ok" -eq 1 ] && [ "$pkg" = nekoterm ] && [ -n "$filter" ] && [ "$has_ignored" -eq 1 ]; then
+    exec "$NEKOTERM_SEED_BIN" "$filter" --ignored
+  fi
+fi
+
+# Fallback: find the real cargo binary outside this shim directory.
+SELF_DIR=$(cd "$(dirname "$0")" && pwd)
+NEW_PATH=$(printf '%s' "$PATH" | tr ':' '\n' | grep -vxF "$SELF_DIR" | paste -sd: -)
+export PATH="$NEW_PATH"
+exec cargo "$@"
