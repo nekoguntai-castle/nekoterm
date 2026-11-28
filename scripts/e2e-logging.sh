@@ -146,8 +146,13 @@ shot i01-two-tabs
 check "I: two tabs wrote two different files" '[ "$(ls "$LOGS"/*.log 2>/dev/null | wc -l)" = 2 ]'
 check "I: tab one text is in one file only" '[ "$(grep -al TAB_ONE_2 "$LOGS"/*.log | wc -l)" = 1 ]'
 check "I: tab two text is in the other file only" '[ "$(grep -al TAB_TWO_4 "$LOGS"/*.log | wc -l)" = 1 ]'
-$XI type 'head -c 1500000 /dev/zero | tr "\0" "x" | fold -w 100; echo FLOOD_$((40+2))'; key Return 7.0
-$XI click $((WX+120)) $((WY+14)); sleep 1.0
+$XI type 'head -c 1500000 /dev/zero | tr "\0" "x" | fold -w 100; echo FLOOD_$((40+2))'; key Return 1.0
+# Wait until the flood has been written (on a slow, software-rendered machine it takes far longer than a
+# desktop's 7 s) instead of sleeping a fixed time; the next click must not land in the middle of it.
+for _ in $(seq 240); do grep -alq FLOOD_42 "$LOGS"/*.log 2>/dev/null && break; sleep 0.5; done
+sleep 1.0
+# Switch back to tab 1 via keyboard (font-independent, unlike a fixed tab-bar coordinate).
+key ctrl+shift+Tab 1.0
 $XI type 'echo TAB_ONE_AFTER_$((3+3))'; key Return 1.5
 shot i02-after-rotation
 check "I: tab two rotated its own file" 'ls "$LOGS"/*.log.1 >/dev/null 2>&1'
