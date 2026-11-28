@@ -47,6 +47,9 @@ pub struct AppSettings {
     pub cursor_blink: bool,
     pub copy_on_select: bool,
     pub confirm_on_close: bool,
+    /// Look for a newer release at start and once a day (the app only tells; nothing is downloaded
+    /// until the user clicks). Machine-local, not portable.
+    pub check_updates: bool,
     pub default_shell: Option<String>,
     pub default_shell_args: Vec<String>,
     /// action name -> key chord (e.g. `"new_tab": "ctrl-shift-t"`).
@@ -80,6 +83,7 @@ impl Default for AppSettings {
             cursor_blink: false,
             copy_on_select: false,
             confirm_on_close: true,
+            check_updates: true,
             default_shell: None,
             default_shell_args: Vec::new(),
             keybindings: BTreeMap::new(),

@@ -1275,6 +1275,7 @@ impl SettingsDialog {
     fn render_general(&mut self, p: &Palette, cx: &mut Context<Self>) -> Div {
         let s = &self.s;
         let confirm = s.confirm_on_close;
+        let check_updates = s.check_updates;
         let hist = s.history_enabled;
         div()
             .flex()
@@ -1292,6 +1293,26 @@ impl SettingsDialog {
                         this.queue(
                             "confirm_on_close",
                             move |s| s.confirm_on_close = !confirm,
+                            cx,
+                        )
+                    }),
+                ),
+                p,
+                cx,
+            ))
+            .child(section_title("Updates", p))
+            .child(self.setting_row(
+                "check_updates",
+                checkbox(
+                    "check-updates",
+                    "Check for updates automatically",
+                    check_updates,
+                    true,
+                    p,
+                    cx.listener(move |this, _e, _w, cx| {
+                        this.queue(
+                            "check_updates",
+                            move |s| s.check_updates = !check_updates,
                             cx,
                         )
                     }),
