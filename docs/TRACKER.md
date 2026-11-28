@@ -62,6 +62,14 @@ Rules the code enforces, each written at the top of the file named:
 
 Files the Linux session's in-flight work is editing (avoid, or keep changes to a single small call site): `crates/nekoterm-core/src/ssh/transport.rs`, `connection.rs`, `handler.rs`, `ssh/sftp/`, `platform/unix.rs`; most of `crates/nekoterm/src/` and `crates/nekoterm-store/src/`.
 
+## rc.1 testing
+
+Findings from the owner's first use of 0.1.0-rc.1, taken one at a time.
+
+| Item | Session | Branch | State | Notes |
+|---|---|---|---|---|
+| rc.1 #2: quick connect for every protocol, Private, Recent | Windows | `feat/quick-connect-dialog` | in progress | Quick-connect bar extended (protocol SSH / Telnet / Serial, host, port, user, baud, Private box); `>_` button in the sidebar header, in the empty state, palette entry; Private = no history, no bookmark, no password offer, no auto session log, host keys trusted for the tab only (`ConnectOptions::session_trust`, never written to `known_hosts`), "Private" tab marker; "Recent connections" sidebar section (Connect, Save as bookmark, Remove, Clear). Pure parts in `quick_form.rs`. Not seen on screen yet; end-to-end checks (CI only): `scripts/e2e-paths.sh` section 3 (Private writes nothing, the same address without Private is recorded) |
+
 ## Build order (not started)
 
 The owner set this order on 2026-11-26. Take items top to bottom; items in one group can run in parallel where they do not touch the same files.

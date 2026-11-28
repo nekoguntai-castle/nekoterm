@@ -39,6 +39,8 @@ const ROW_HEIGHT: f32 = 26.0;
 pub const RECENT_KEY: &str = "__recent__";
 const RECENT_PREFIX: &str = "recent:";
 const RECENT_LIMIT: usize = 5;
+/// Recent connections listed in the sidebar section.
+const RECENT_CONN_LIMIT: usize = 8;
 /// Search result cap (the store caps by `limit`).
 const SEARCH_LIMIT: usize = 500;
 const EXPANDED_SAVE_DELAY: Duration = Duration::from_millis(400);
@@ -135,6 +137,38 @@ pub fn recent_node(recent: &[BookmarkSummary]) -> Option<TreeNode> {
 /// The recent section shows only without a search query.
 pub fn show_recent(recent: &Option<TreeNode>, has_query: bool) -> bool {
     recent.is_some() && !has_query
+}
+
+/// One line of the Recent connections section.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecentRow {
+    /// The quick-connect text: what Connect and "Save as bookmark" act on and Remove deletes.
+    pub text: String,
+    pub protocol: &'static str,
+    pub target: String,
+    pub when: String,
+}
+
+/// The rows for `entries` (already newest first): at most `limit`, each with its protocol, target
+/// and age.
+pub fn recent_rows(
+    entries: &[nekoterm_store::history::QuickConnectEntry],
+    now_ms: i64,
+    limit: usize,
+) -> Vec<RecentRow> {
+    entries
+        .iter()
+        .take(limit)
+        .map(|e| {
+            let (p, target) = crate::quick_form::describe(&e.text);
+            RecentRow {
+                text: e.text.clone(),
+                protocol: p.label(),
+                target,
+                when: crate::quick_form::ago(now_ms, e.used_at),
+            }
+        })
+        .collect()
 }
 
 pub fn filter_set(ids: &[String]) -> HashSet<String> {
@@ -355,6 +389,10 @@ struct Loaded {
     nodes: Arc<Vec<TreeNode>>,
     index: Arc<HashMap<String, NodeInfo>>,
     recent: Option<TreeNode>,
+    /// Recent quick connects (newest first, at most what the section shows) and whether history
+    /// is on; a switched-off history shows no section.
+    recents: Vec<nekoterm_store::history::QuickConnectEntry>,
+    history_on: bool,
 }
 
 #[derive(Clone)]
@@ -412,6 +450,8 @@ pub struct Sidebar {
     list_bounds: Rc<Cell<Bounds<Pixels>>>,
     menu: Option<(Entity<ContextMenu>, MenuTarget, Subscription)>,
     hint: Option<DropHint>,
+    /// The Recent connections section is expanded.
+    recent_open: bool,
 }
 
 impl EventEmitter<AppRequest> for Sidebar {}
@@ -457,6 +497,7 @@ impl Sidebar {
             list_bounds: Rc::new(Cell::new(Bounds::default())),
             menu: None,
             hint: None,
+            recent_open: true,
         };
         if services(cx).is_some() {
             s.reload(cx);
@@ -506,14 +547,28 @@ impl Sidebar {
                 let tree = svc.store().tree()?;
                 let recent = svc.store().recent_bookmarks(RECENT_LIMIT)?;
                 let (nodes, index) = build_nodes(&tree);
-                Ok((tree, nodes, index, recent_node(&recent)))
+                let st = svc.store().settings()?;
+                let shown = RECENT_CONN_LIMIT.min(st.history_max_quick_connect as usize);
+                let recents = if st.history_enabled {
+                    svc.store().recent_quick_connects(shown)?
+                } else {
+                    Vec::new()
+                };
+                Ok((
+                    tree,
+                    nodes,
+                    index,
+                    recent_node(&recent),
+                    recents,
+                    st.history_enabled,
+                ))
             },
             move |this, r, cx| {
                 if g != this.load_gen {
                     return;
                 }
                 match r {
-                    Some(Ok((tree, nodes, index, recent))) => {
+                    Some(Ok((tree, nodes, index, recent, recents, history_on))) => {
                         if !this.expanded_initialised {
                             this.expanded_initialised = true;
                             let s = settings(cx);
@@ -530,6 +585,8 @@ impl Sidebar {
                             nodes: Arc::new(nodes),
                             index: Arc::new(index),
                             recent,
+                            recents,
+                            history_on,
                         });
                         this.rebuild(cx);
                         if !this.query.is_empty() {
@@ -1535,6 +1592,179 @@ impl Sidebar {
         el
     }
 
+    /// Delete one Recent connection (its history entry; nothing else).
+    fn remove_recent(&mut self, text: String, cx: &mut Context<Self>) {
+        with_store(
+            cx,
+            move |svc| svc.store().remove_quick_connect(&text),
+            |this, r, cx| {
+                if let Some(Err(e)) = r {
+                    cx.emit(AppRequest::Toast(
+                        ToastLevel::Error,
+                        describe_store_error(&e),
+                    ));
+                }
+                this.reload(cx);
+            },
+        );
+    }
+
+    /// "Clear" in the section header: forget every Recent connection.
+    fn clear_recents(&mut self, cx: &mut Context<Self>) {
+        with_store(
+            cx,
+            |svc| svc.store().clear_quick_connect_history(),
+            |this, r, cx| {
+                if let Some(Err(e)) = r {
+                    cx.emit(AppRequest::Toast(
+                        ToastLevel::Error,
+                        describe_store_error(&e),
+                    ));
+                }
+                this.reload(cx);
+            },
+        );
+    }
+
+    /// The Recent connections section under the bookmarks: protocol, target and age of what was
+    /// connected through quick connect without "Private", each with Connect (the row), Save as
+    /// bookmark and Remove. Nothing becomes a bookmark by itself. Not shown while history is off.
+    fn render_recents(&self, p: Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let l = self.loaded.as_ref()?;
+        if !l.history_on {
+            return None;
+        }
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as i64);
+        let rows = recent_rows(&l.recents, now, RECENT_CONN_LIMIT);
+        let open = self.recent_open;
+        let mut header = div()
+            .id("sb-recent-header")
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(6.0))
+            .px(px(8.0))
+            .py(px(4.0))
+            .cursor_pointer()
+            .text_size(px(12.0))
+            .text_color(hsla(p.text_dim))
+            .on_click(cx.listener(|s, _e, _w, cx| {
+                s.recent_open = !s.recent_open;
+                cx.notify();
+            }))
+            .child(if open { "\u{25be}" } else { "\u{25b8}" })
+            .child(div().flex_1().child("Recent connections"));
+        if !rows.is_empty() {
+            header = header.child(
+                div()
+                    .id("sb-recent-clear")
+                    .px(px(4.0))
+                    .rounded(px(3.0))
+                    .hover(move |s| s.bg(hsla(p.hover)).text_color(hsla(p.text)))
+                    .child("Clear")
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(|s, _e, _w, cx| {
+                        cx.stop_propagation();
+                        s.clear_recents(cx);
+                    })),
+            );
+        }
+        let mut col = div()
+            .id("sb-recent")
+            .flex()
+            .flex_col()
+            .flex_none()
+            .max_h(px(260.0))
+            .border_t_1()
+            .border_color(hsla(p.border))
+            .child(header);
+        if open {
+            let mut list = div()
+                .id("sb-recent-list")
+                .flex()
+                .flex_col()
+                .overflow_y_scroll();
+            if rows.is_empty() {
+                list = list.child(
+                    div()
+                        .px(px(10.0))
+                        .py(px(6.0))
+                        .text_size(px(12.0))
+                        .text_color(hsla(p.text_dim))
+                        .child("Nothing yet. Connections made with Quick connect (Ctrl+Shift+N) appear here unless you tick Private."),
+                );
+            }
+            for (i, r) in rows.into_iter().enumerate() {
+                let (connect, save, remove) = (r.text.clone(), r.text.clone(), r.text.clone());
+                let small = move |id: (&'static str, usize), label: &'static str| {
+                    div()
+                        .id(id)
+                        .flex_none()
+                        .px(px(5.0))
+                        .rounded(px(3.0))
+                        .text_size(px(12.0))
+                        .text_color(hsla(p.text_dim))
+                        .hover(move |s| s.bg(hsla(p.hover)).text_color(hsla(p.text)))
+                        .child(label)
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                };
+                list = list.child(
+                    div()
+                        .id(("sb-recent-row", i))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(4.0))
+                        .px(px(10.0))
+                        .py(px(3.0))
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(hsla(p.hover)))
+                        .on_click(cx.listener(move |_s, _e, _w, cx| {
+                            cx.emit(AppRequest::ConnectQuick(connect.clone()))
+                        }))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .flex()
+                                .flex_col()
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_size(px(13.0))
+                                        .child(crate::ui::display::title_text(&r.target, "")),
+                                )
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_size(px(11.0))
+                                        .text_color(hsla(p.text_dim))
+                                        .child(format!("{} \u{b7} {}", r.protocol, r.when)),
+                                ),
+                        )
+                        .child(small(("sb-recent-save", i), "Save").on_click(cx.listener(
+                            move |_s, _e, _w, cx| {
+                                cx.stop_propagation();
+                                cx.emit(AppRequest::SaveQuickAsBookmark(save.clone()))
+                            },
+                        )))
+                        .child(
+                            small(("sb-recent-remove", i), "\u{d7}").on_click(cx.listener(
+                                move |s, _e, _w, cx| {
+                                    cx.stop_propagation();
+                                    s.remove_recent(remove.clone(), cx)
+                                },
+                            )),
+                        ),
+                );
+            }
+            col = col.child(list);
+        }
+        Some(col.into_any_element())
+    }
+
     fn render_empty(&self, p: Palette, cx: &mut Context<Self>) -> AnyElement {
         div()
             .flex()
@@ -1558,6 +1788,16 @@ impl Sidebar {
                 cx.listener(|s, _e, _w, cx| s.new_bookmark_in_selection(cx)),
             ))
             .child(button(
+                "sb-empty-quick",
+                "Quick connect",
+                ButtonKind::Secondary,
+                true,
+                &p,
+                cx.listener(|_s, _e, _w, cx| {
+                    cx.emit(AppRequest::Run(crate::actions::Action::QuickConnect))
+                }),
+            ))
+            .child(button(
                 "sb-empty-import",
                 "Import...",
                 ButtonKind::Secondary,
@@ -1569,7 +1809,7 @@ impl Sidebar {
                 div()
                     .text_size(px(12.0))
                     .text_color(hsla(p.text_dim))
-                    .child("Tip: Ctrl+Shift+N connects to any host without saving it."),
+                    .child("Tip: Quick connect (Ctrl+Shift+N) reaches any SSH, telnet or serial host without saving it; tick Private to leave no trace."),
             )
             .into_any_element()
     }
@@ -1590,6 +1830,20 @@ impl Render for Sidebar {
             .gap(px(4.0))
             .p(px(6.0))
             .child(div().flex_1().min_w(px(0.0)).child(self.search.clone()))
+            .child(with_tooltip(
+                button(
+                    "sb-quick-connect",
+                    ">_",
+                    ButtonKind::Secondary,
+                    true,
+                    &p,
+                    cx.listener(|_s, _e, _w, cx| {
+                        cx.emit(AppRequest::Run(crate::actions::Action::QuickConnect))
+                    }),
+                ),
+                "Quick connect (Ctrl+Shift+N)",
+                p,
+            ))
             .child(with_tooltip(
                 button(
                     "sb-new-bookmark",
@@ -1735,6 +1989,9 @@ impl Render for Sidebar {
                 b = b.child(body);
                 b
             });
+        if let Some(r) = self.render_recents(p, cx) {
+            root = root.child(r);
+        }
         if let Some((m, _, _)) = &self.menu {
             m.update(cx, |m, _| m.set_palette(p));
             root = root.child(m.clone());
@@ -2004,6 +2261,39 @@ mod tests {
         );
         let none = rebuild_rows(&nodes, None, &HashSet::new(), Some(&filter_set(&[])));
         assert!(none.is_empty());
+    }
+
+    #[test]
+    fn recent_connection_rows_keep_order_and_limit() {
+        use nekoterm_store::history::QuickConnectEntry as E;
+        let e = |t: &str, at: i64| E {
+            text: t.into(),
+            used_at: at,
+            use_count: 1,
+        };
+        let now = 100_000_000;
+        let entries = vec![
+            e("telnet://router:2323", now - 30_000),
+            e("alice:2222", now - 10 * 60_000),
+            e("serial:COM3?baud=9600", now - 2 * 3_600_000),
+        ];
+        let rows = recent_rows(&entries, now, 8);
+        assert_eq!(
+            rows.iter()
+                .map(|r| (r.protocol, r.target.as_str(), r.when.as_str()))
+                .collect::<Vec<_>>(),
+            vec![
+                ("Telnet", "router:2323", "just now"),
+                ("SSH", "alice:2222", "10 min ago"),
+                ("Serial", "COM3 @ 9600", "2 h ago"),
+            ]
+        );
+        assert_eq!(
+            rows[1].text, "alice:2222",
+            "Connect and Save act on the stored text"
+        );
+        assert_eq!(recent_rows(&entries, now, 2).len(), 2, "capped");
+        assert!(recent_rows(&[], now, 8).is_empty());
     }
 
     #[test]
