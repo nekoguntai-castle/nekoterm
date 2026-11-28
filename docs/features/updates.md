@@ -6,7 +6,7 @@ into the app. The full rules (what is checked, the accepted hosts, the exact sig
 "Updates" section of [`crates/nekoterm-core/README.md`](../../crates/nekoterm-core/README.md); the short version:
 
 - **Nothing is installed or run that the built-in key did not sign for exactly this file name and exactly this version.** The signature
-  must carry the trusted comment `file:<asset name> version:<X.Y.Z>`; an old genuine installer served as a new version, or another
+  must carry the trusted comment `file:<asset name> version:<version>` (`X.Y.Z`, or `X.Y.Z-rc.N` for a release candidate, which the client never installs); an old genuine installer served as a new version, or another
   architecture's file, is refused.
 - **Nothing is downloaded until you click Install**, and the check sends only `User-Agent: NekoTerm/<version>`: no id, no data
   directory, no host name.
@@ -16,7 +16,7 @@ into the app. The full rules (what is checked, the accepted hosts, the exact sig
 - **Settings, General, "Check for updates automatically"** (on by default) turns the automatic check off completely: no request is
   made, and the result of an automatic check that was already running is dropped. The palette action **Check for updates** always works
   and always says what it found (up to date, "no release published yet", a new version, or why the check failed). A build whose own
-  version is not `X.Y.Z` has updating switched off (no check, no offer, one log line).
+  version is neither `X.Y.Z` nor `X.Y.Z-rc.N` has updating switched off (no check, no offer, one log line). A release-candidate build (`0.1.0-rc.1`) keeps updating on.
 - A thin notice under the tab bar says "NekoTerm X.Y.Z is available" with **Details**; its close button means Later. Details opens a
   dialog with the version, the release notes as plain text (control, bidi and invisible characters are written out, never markup, never
   a link) and the buttons Install (only where this build can install), **Later** (the default) and **Skip this version**. A skipped
@@ -69,3 +69,12 @@ Still not covered: **the Windows install path has never run** (the registry read
 compiled only); **proxies** are not supported or tested; the TLS handshake against the real release server and a download from the real
 CDN have not been exercised; a **same-user local attacker** (who owns the app, its key and the update folder) is out of scope; the
 app never sees the installer's exit code (only the next start's version tells); Linux, macOS and the portable exe get a notice only.
+
+## Release candidates
+
+A release candidate has the version `X.Y.Z-rc.N` (`N` a positive integer; no other pre-release form is accepted anywhere) and the tag `vX.Y.Z-rc.N`. How they are cut: `docs/windows-arm64.md`, "Release candidates".
+
+- **Ordering**: `0.1.0-rc.1 < 0.1.0-rc.2 < 0.1.0 < 0.1.1`. Every candidate is older than its own final release, and a candidate of the next version (`0.1.1-rc.1`) is newer than `0.1.0`.
+- **A candidate is never offered**, not to a stable install and not to a candidate install. The client asks GitHub for `releases/latest`, which never returns a pre-release (the workflow publishes candidates as pre-releases and not "latest"), so it never even sees one; if a document ever did carry a `-rc.N` tag, or `"prerelease": true`, the client treats it as "no update" (second line of defence, tested).
+- **A candidate install is offered the next final release** (`0.1.0-rc.2` sees `0.1.0`), through the same endpoint, and installs it the usual way (signature, trusted comment `file:<name> version:0.1.0`). It is **not** offered later candidates: candidate installs update to the next final release, and testers of a newer candidate download it from the releases page by hand.
+- A candidate build's own version parses, so its updating stays on (it used to be switched off for any version that was not `X.Y.Z`). The setup exe accepts a candidate payload (`DisplayVersion` in the uninstall entry is the full `0.1.0-rc.1`), and warns before replacing a newer version with an older one by the same ordering (final over candidate is an upgrade, candidate over final a downgrade).
