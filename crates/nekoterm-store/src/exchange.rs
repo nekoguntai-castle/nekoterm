@@ -1473,6 +1473,14 @@ fn apply_profiles(
                 continue;
             };
             ids.insert(p.id.clone(), target.clone());
+            // The picture path is machine-local and never in a file: keep this machine's.
+            for (k, v) in &cur.values {
+                if crate::settings_registry::find(k).is_some_and(|i| i.local_path)
+                    && !values.contains_key(k)
+                {
+                    values.insert(k.clone(), v.clone());
+                }
+            }
             if cur.name == name && cur.values == values {
                 // Nothing would change: not an update, no event.
                 report.record("profile", &target, &name, Action::Skipped);
