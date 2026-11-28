@@ -57,17 +57,59 @@ fi
 # Without NEKOTERM_INBAND_TESTS=skip a missing fixture makes the tests fail instead of skip.
 unset NEKOTERM_INBAND_TESTS
 
-FEATURES="inband ssh"
+# Use --all-features so cargo reuses the single nekoterm-core build shared with ssh-tests.sh
+# and telnet-tests.sh. Compile all targets up front (no-op when already pre-built by the job),
+# then run four disjoint groups concurrently:
+#   1. unit tests + trzsz reference tests (serialized on /tmp/* inside the container) + driver/sink/fuzz/random
+#   2. inband_interop::xmodem_variants_download_and_upload (sx/rx only, ~3 min)
+#   3. inband_interop::ymodem_batch_download_and_upload (sb/rb only, ~50 s)
+#   4. remaining inband_interop tests serialized (keeps zmodem pkill cancel tests isolated)
+cargo test --release -p nekoterm-core --all-features \
+  --lib \
+  --test inband_suite --test inband_regress --test inband_interop \
+  --no-run
+
+WORK=$(mktemp -d)
+cleanup_work() { rm -rf "$WORK"; stop; }
+trap cleanup_work EXIT
+
 : >"$LOG"
 set +e
-{
-  cargo test --release -p nekoterm-core --features "$FEATURES" --lib inband --no-fail-fast -- --nocapture
-  cargo test --release -p nekoterm-core --features "$FEATURES" --lib inband::trzsz --no-fail-fast -- --ignored --nocapture --test-threads 1
-  cargo test --release -p nekoterm-core --features "$FEATURES" --test inband_driver --test inband_regress --test inband_sink --test inband_sink2 --test inband_fuzz --test inband_random --no-fail-fast -- --nocapture
-  cargo test --release -p nekoterm-core --features "$FEATURES" --test inband_interop --no-fail-fast -- --nocapture --test-threads 1
-} 2>&1 | tee -a "$LOG"
-status=${PIPESTATUS[0]}
+(
+  cargo test --release -p nekoterm-core --all-features --lib inband --no-fail-fast -- --nocapture
+  s1=$?
+  cargo test --release -p nekoterm-core --all-features --lib inband::trzsz --no-fail-fast -- --ignored --nocapture --test-threads 1
+  s2=$?
+  cargo test --release -p nekoterm-core --all-features \
+    --test inband_suite --test inband_regress --no-fail-fast -- --nocapture
+  s3=$?
+  [ "$s1" -eq 0 ] && [ "$s2" -eq 0 ] && [ "$s3" -eq 0 ]
+) >"$WORK/1-core.log" 2>&1 &
+pid1=$!
+
+cargo test --release -p nekoterm-core --all-features --test inband_interop \
+  --no-fail-fast -- xmodem_variants_download_and_upload --exact --nocapture >"$WORK/2-xmodem.log" 2>&1 &
+pid2=$!
+
+cargo test --release -p nekoterm-core --all-features --test inband_interop \
+  --no-fail-fast -- ymodem_batch_download_and_upload --exact --nocapture >"$WORK/3-ymodem.log" 2>&1 &
+pid3=$!
+
+cargo test --release -p nekoterm-core --all-features --test inband_interop \
+  --no-fail-fast -- --skip xmodem_variants_download_and_upload --skip ymodem_batch_download_and_upload --nocapture --test-threads 1 >"$WORK/4-interop.log" 2>&1 &
+pid4=$!
+
+wait "$pid1"; st1=$?
+wait "$pid2"; st2=$?
+wait "$pid3"; st3=$?
+wait "$pid4"; st4=$?
 set -e
+
+cat "$WORK/1-core.log" "$WORK/2-xmodem.log" "$WORK/3-ymodem.log" "$WORK/4-interop.log" | tee "$LOG"
+status=0
+for st in "$st1" "$st2" "$st3" "$st4"; do
+  [ "$st" -eq 0 ] || status="$st"
+done
 [ "$status" -eq 0 ] || exit "$status"
 if grep -E 'test result: FAILED' "$LOG"; then
   echo "inband-tests: failures" >&2
@@ -89,7 +131,7 @@ fi
 repeat=${INBAND_TEST_REPEAT:-0}
 failed=0
 for i in $(seq 1 "$repeat"); do
-  if ! cargo test --release -p nekoterm-core --features "$FEATURES" --test inband_interop --test inband_random -- --test-threads 1 >"$ROOT/target/inband-repeat.log" 2>&1; then
+  if ! cargo test --release -p nekoterm-core --all-features --test inband_interop --test inband_suite -- --test-threads 1 >"$ROOT/target/inband-repeat.log" 2>&1; then
     failed=$((failed + 1))
     echo "inband-tests: repeat $i failed" >&2
     grep -E '^test .*FAILED|panicked' "$ROOT/target/inband-repeat.log" | head -n 20 >&2
