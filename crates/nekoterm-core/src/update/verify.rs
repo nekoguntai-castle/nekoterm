@@ -112,11 +112,7 @@ mod tests {
     use minisign::KeyPair;
 
     fn v(a: u32, b: u32, c: u32) -> Version {
-        Version {
-            major: a,
-            minor: b,
-            patch: c,
-        }
+        Version::new(a, b, c)
     }
 
     fn sign(kp: &KeyPair, data: &[u8], comment: &str) -> String {

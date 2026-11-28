@@ -101,8 +101,10 @@ pub enum NoUpdate {
     /// The newest release is older than the running version (never a downgrade).
     Older,
     Draft,
+    /// Marked a prerelease, or a release candidate by its tag (`vX.Y.Z-rc.N`): never offered, to a final
+    /// install or to an rc install.
     Prerelease,
-    /// The tag is not `vX.Y.Z`.
+    /// The tag is not `vX.Y.Z` or `vX.Y.Z-rc.N`.
     UnrecognisedTag,
     /// The lookup answered `404`: the repository has no published release (GitHub says the same when
     /// only prereleases or drafts exist).
@@ -153,6 +155,11 @@ pub(crate) fn parse_release(
     let Some(version) = Version::parse_tag(&raw.tag_name) else {
         return Ok(CheckOutcome::NoUpdate(NoUpdate::UnrecognisedTag));
     };
+    // A release candidate is never offered, whatever the document says about "prerelease": the
+    // lookup is "the latest release", which GitHub keeps to final releases, and this is the second line.
+    if version.is_rc() {
+        return Ok(CheckOutcome::NoUpdate(NoUpdate::Prerelease));
+    }
     if version == *current {
         return Ok(CheckOutcome::NoUpdate(NoUpdate::Same));
     }
@@ -225,11 +232,7 @@ mod tests {
     }
 
     fn v(a: u32, b: u32, c: u32) -> Version {
-        Version {
-            major: a,
-            minor: b,
-            patch: c,
-        }
+        Version::new(a, b, c)
     }
 
     fn release(tag: &str, draft: bool, pre: bool, assets: &str) -> String {
@@ -314,6 +317,8 @@ mod tests {
             "0.2.0",
             "v0.2",
             "v0.2.0-rc1",
+            "v0.2.0-rc.0",
+            "v0.2.0-beta.1",
             "V0.2.0",
             "latest",
             "v1.2.3.4",
@@ -326,6 +331,65 @@ mod tests {
                 "{tag}"
             );
         }
+    }
+
+    fn rc(a: u32, b: u32, c: u32, n: u32) -> Version {
+        Version {
+            rc: Some(n),
+            ..Version::new(a, b, c)
+        }
+    }
+
+    #[test]
+    fn a_release_candidate_is_never_offered() {
+        let t = win(Arch::Arm64);
+        let tag = "v0.2.0-rc.1";
+        let a = both(tag, "arm64");
+        // Even when the document does not say prerelease, and whatever is running.
+        for pre in [false, true] {
+            for cur in [
+                v(0, 1, 0),
+                v(0, 1, 99),
+                rc(0, 1, 0, 3),
+                rc(0, 2, 0, 1),
+                v(0, 2, 0),
+            ] {
+                let j = release(tag, false, pre, &a);
+                assert_eq!(
+                    parse(&j, cur, t).unwrap(),
+                    CheckOutcome::NoUpdate(NoUpdate::Prerelease),
+                    "pre={pre} running {cur}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn an_rc_install_is_offered_the_final_release() {
+        let t = win(Arch::Arm64);
+        let j = release("v0.2.0", false, false, &both("v0.2.0", "arm64"));
+        for cur in [rc(0, 2, 0, 1), rc(0, 2, 0, 7), rc(0, 1, 5, 2)] {
+            let CheckOutcome::Available(o) = parse(&j, cur, t).unwrap() else {
+                panic!("not offered to {cur}");
+            };
+            assert_eq!(o.version, v(0, 2, 0));
+            assert_eq!(o.installer.unwrap().name, "NekoTerm-Setup-0.2.0-arm64.exe");
+        }
+        // An rc of the next version is newer than the latest final release: no downgrade.
+        assert_eq!(
+            parse(&j, rc(0, 3, 0, 1), t).unwrap(),
+            CheckOutcome::NoUpdate(NoUpdate::Older)
+        );
+    }
+
+    #[test]
+    fn installer_and_tag_names_carry_the_full_version() {
+        let x = rc(1, 2, 3, 4);
+        assert_eq!(
+            win(Arch::Arm64).installer_name(&x).as_deref(),
+            Some("NekoTerm-Setup-1.2.3-rc.4-arm64.exe")
+        );
+        assert_eq!(x.tag(), "v1.2.3-rc.4");
     }
 
     #[test]
