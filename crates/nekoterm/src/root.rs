@@ -792,6 +792,7 @@ impl Root {
         // window shows the tab bar and the sidebar over an empty pane.
         root.initial = Some(initial);
         root.watch_keychain(cx);
+        root.watch_images(window, cx);
         root.start_store_open(window, cx);
         root
     }
@@ -1072,6 +1073,45 @@ impl Root {
         self.reload_all(false, ids, reads, window, cx);
     }
 
+    /// A bookmark was edited or imported: open tabs opened from bookmarks take the colour the
+    /// bookmark has now (a tab keeps only the layers it opened with, and the colour was one).
+    fn refresh_tints(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let reads: Vec<(PaneId, String)> = self
+            .ws
+            .panes()
+            .filter_map(|(id, ps)| ps.bookmark_id.clone().map(|b| (id, b)))
+            .collect();
+        if reads.is_empty() {
+            return;
+        }
+        let svc = app::services(cx);
+        app::bg_in(
+            window,
+            cx,
+            move || {
+                let st = svc.as_ref()?.store().clone();
+                Some(
+                    reads
+                        .into_iter()
+                        .filter_map(|(id, b)| st.get_bookmark(&b).ok().map(|bm| (id, bm.color)))
+                        .collect::<Vec<_>>(),
+                )
+            },
+            move |root: &mut Root, r, window, cx| {
+                let mut changed = false;
+                for (id, colour) in r.unwrap_or_default() {
+                    if let Some(ps) = root.ws.pane_mut(id) {
+                        changed |= ps.layers.set_tint(colour);
+                    }
+                }
+                if changed {
+                    root.apply_to_panes(window, cx);
+                    cx.notify();
+                }
+            },
+        );
+    }
+
     fn reload_settings(&mut self, _keys: Vec<String>, window: &mut Window, cx: &mut Context<Self>) {
         self.reload_all(true, Vec::new(), Vec::new(), window, cx);
     }
@@ -1111,13 +1151,15 @@ impl Root {
                         None
                     }
                 };
-                let rebound: Vec<(PaneId, Option<String>)> = reads
+                // The bookmark as it is now: its profile (after a delete) and its colour, which a
+                // tab opened earlier may not have seen change (None: not readable, keep what the
+                // tab has).
+                let rebound: Vec<(PaneId, Option<String>, Option<Option<String>>)> = reads
                     .into_iter()
                     .map(|(pane, b)| {
-                        let now = b
-                            .and_then(|b| st.get_bookmark(&b).ok())
-                            .and_then(|bm| bm.profile_id);
-                        (pane, now)
+                        let bm = b.and_then(|b| st.get_bookmark(&b).ok());
+                        let tint = bm.as_ref().map(|bm| bm.color.clone());
+                        (pane, bm.and_then(|bm| bm.profile_id), tint)
                     })
                     .collect();
                 Some((settings, themes, profiles, rebound))
@@ -1126,9 +1168,12 @@ impl Root {
                 let Some((settings, themes, profiles, rebound)) = r else {
                     return;
                 };
-                for (pane, now) in rebound {
+                for (pane, now, tint) in rebound {
                     if let Some(ps) = root.ws.pane_mut(pane) {
                         ps.layers.profile_id = now;
+                        if let Some(tint) = tint {
+                            ps.layers.set_tint(tint);
+                        }
                     }
                 }
                 if !crate::profile_events::accept_read(&mut root.applied_gen, generation) {
@@ -1194,6 +1239,7 @@ impl Root {
         self.theme_cache.clear();
         cx.set_global(SettingsGlobal(settings.clone()));
         cx.set_global(ThemesGlobal(themes));
+        self.recheck_images(window, cx);
         if let Some(w) = app::extra_f64(&settings, app::ui_keys::SIDEBAR_WIDTH) {
             self.sidebar_width = w as f32;
         }
@@ -3108,6 +3154,7 @@ impl Root {
             AppRequest::BookmarksChanged => {
                 self.sidebar.update(cx, |s, cx| s.reload(cx));
                 self.revalidate_offers(cx);
+                self.refresh_tints(window, cx);
             }
             AppRequest::ThemesChanged => self.reload_settings(Vec::new(), window, cx),
             AppRequest::ThemePreview(id) => self.set_preview(id, window, cx),
@@ -3999,6 +4046,9 @@ impl Root {
         {
             self.intent = Some(Intent::ActivePane);
             self.refresh_titles(window, cx);
+            if self.sync_window_effect(window, cx) {
+                self.apply_to_panes(window, cx);
+            }
         }
     }
 
@@ -4389,6 +4439,9 @@ impl Root {
         if self.ws.activate_pane(id).is_some() && changed {
             self.intent = Some(Intent::ActivePane);
             self.refresh_titles(window, cx);
+            if self.sync_window_effect(window, cx) {
+                self.apply_to_panes(window, cx);
+            }
         }
     }
 
