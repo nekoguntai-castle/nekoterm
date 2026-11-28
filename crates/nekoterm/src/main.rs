@@ -9,6 +9,9 @@
 #[cfg(test)]
 #[path = "../windows/manifest_res.rs"]
 mod manifest_res;
+#[cfg(test)]
+#[path = "../windows/version_res.rs"]
+mod version_res;
 
 mod actions;
 mod alloc_tuning;
@@ -121,6 +124,10 @@ fn main() -> std::process::ExitCode {
             }
             Ok(cli::Cli::Version) => {
                 println!("{}", cli::version_text());
+                return std::process::ExitCode::SUCCESS;
+            }
+            Ok(cli::Cli::License) => {
+                print!("{}", cli::LICENSE_TEXT);
                 return std::process::ExitCode::SUCCESS;
             }
             Ok(cli::Cli::Run(open)) => opens.extend(open),
