@@ -5,8 +5,7 @@
 use crate::ui::palette::{Palette, hsla};
 use gpui::{
     App, Bounds, ElementId, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
-    MouseDownEvent, MouseMoveEvent, ParentElement, Pixels, Styled,
-    Window, canvas, div, px,
+    MouseDownEvent, MouseMoveEvent, ParentElement, Pixels, Styled, Window, canvas, div, px,
 };
 use std::cell::Cell;
 use std::rc::Rc;
@@ -18,7 +17,7 @@ const THUMB: f32 = 14.0;
 /// The value for a pointer at `x` on a track that starts at `left` and is `width` wide: snapped to
 /// `step`, kept between `min` and `max`.
 pub fn value_at(x: f32, left: f32, width: f32, min: f32, max: f32, step: f32) -> f32 {
-    if !(width > 0.0) || !(max > min) {
+    if width.is_nan() || width <= 0.0 || max.is_nan() || max <= min {
         return min;
     }
     let ratio = ((x - left) / width).clamp(0.0, 1.0);
@@ -200,9 +199,15 @@ mod tests {
     #[test]
     fn keys_step_and_jump() {
         assert_eq!(after_key("left", false, 80.0, 30.0, 100.0, 1.0), Some(79.0));
-        assert_eq!(after_key("right", false, 80.0, 30.0, 100.0, 1.0), Some(81.0));
+        assert_eq!(
+            after_key("right", false, 80.0, 30.0, 100.0, 1.0),
+            Some(81.0)
+        );
         assert_eq!(after_key("right", true, 80.0, 30.0, 100.0, 1.0), Some(90.0));
-        assert_eq!(after_key("right", true, 95.0, 30.0, 100.0, 1.0), Some(100.0));
+        assert_eq!(
+            after_key("right", true, 95.0, 30.0, 100.0, 1.0),
+            Some(100.0)
+        );
         assert_eq!(after_key("home", false, 80.0, 30.0, 100.0, 1.0), Some(30.0));
         assert_eq!(after_key("end", false, 80.0, 30.0, 100.0, 1.0), Some(100.0));
         assert_eq!(after_key("left", false, 30.0, 30.0, 100.0, 1.0), Some(30.0));

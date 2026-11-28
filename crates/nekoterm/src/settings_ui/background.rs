@@ -15,7 +15,9 @@ use crate::ui::palette::{Palette, hsla};
 use crate::ui::slider::slider;
 use crate::ui::text_field::{FieldEvent, TextField};
 use crate::ui::tooltip::with_tooltip;
-use crate::ui::widgets::{ButtonKind, button, focus_ring, form_row, message, section_title, segmented};
+use crate::ui::widgets::{
+    ButtonKind, button, focus_ring, form_row, message, section_title, segmented,
+};
 use gpui::{
     AnyElement, App, AppContext, ClickEvent, Context, Div, ElementId, Entity, InteractiveElement,
     IntoElement, ParentElement, PathPromptOptions, SharedString, StatefulInteractiveElement,
@@ -42,7 +44,8 @@ pub const ONLY_BELOW_100: &str = "Only visible below 100%";
 
 impl BgUi {
     pub fn new(s: &AppSettings, cx: &mut Context<SettingsDialog>) -> BgUi {
-        let current = bg_image::spec_of(s).map_or(String::new(), |sp| sp.path.display().to_string());
+        let current =
+            bg_image::spec_of(s).map_or(String::new(), |sp| sp.path.display().to_string());
         let path = cx.new(|cx| {
             TextField::new("settings-bg-image", cx)
                 .placeholder("or type the path of a picture")
@@ -341,7 +344,9 @@ impl SettingsDialog {
         for preset in Preset::PICKABLE {
             let on = preset == current;
             let tile = div()
-                .id(ElementId::Name(format!("bg-preset-{}", preset.label()).into()))
+                .id(ElementId::Name(
+                    format!("bg-preset-{}", preset.label()).into(),
+                ))
                 .flex()
                 .flex_col()
                 .items_center()
@@ -459,10 +464,7 @@ impl SettingsDialog {
             .gap(px(2.0))
             .child(segmented("bg-effect", p, segs));
         if solid {
-            col = col.child(message(
-                "Used when the opacity is below 100%.",
-                p.text_dim,
-            ));
+            col = col.child(message("Used when the opacity is below 100%.", p.text_dim));
         }
         if !unavailable.is_empty() && !solid {
             col = col.child(message(
@@ -572,40 +574,13 @@ impl SettingsDialog {
     fn bg_position_row(&mut self, p: &Palette, cx: &mut Context<Self>) -> Div {
         let spec = bg_image::spec_of(&self.s);
         let cur = spec.as_ref().map_or(Position::Center, |s| s.position);
-        let enabled = spec.is_some();
-        let mut grid = div().flex().flex_col().gap(px(3.0));
-        for r in 0..3 {
-            let mut line = div().flex().flex_row().gap(px(3.0));
-            for c in 0..3 {
-                let pos = Position::ALL[r * 3 + c];
-                let on = pos == cur;
-                let mut cell = div()
-                    .id(ElementId::Name(format!("bg-pos-{}", pos.stored()).into()))
-                    .size(px(20.0))
-                    .rounded(px(3.0))
-                    .border_1()
-                    .border_color(hsla(if on { p.accent } else { p.border }))
-                    .bg(hsla(if on { p.accent } else { p.input_bg }));
-                if enabled {
-                    cell = cell
-                        .tab_index(0)
-                        .cursor_pointer()
-                        .on_click(cx.listener(move |this, _e, _w, cx| {
-                            this.bg_set(
-                                bg_image::POSITION_KEY,
-                                Some(json!(pos.stored())),
-                                cx,
-                            );
-                            this.flush(cx);
-                        }));
-                } else {
-                    cell = cell.opacity(0.5);
-                }
-                line = line.child(focus_ring(cell, p));
-            }
-            grid = grid.child(line);
-        }
-        grid
+        let me = cx.entity();
+        position_grid("bg-pos", cur, spec.is_some(), p, move |pos, _w, app| {
+            me.update(app, |d, cx| {
+                d.bg_set(bg_image::POSITION_KEY, Some(json!(pos.stored())), cx);
+                d.flush(cx);
+            });
+        })
     }
 
     fn bg_dim_row(&mut self, p: &Palette, cx: &mut Context<Self>) -> Div {
@@ -770,5 +745,303 @@ impl SettingsDialog {
                 p,
                 cx,
             ))
+    }
+}
+
+/// The nine positions as a small grid of squares (the chosen one filled).
+pub fn position_grid(
+    id: &'static str,
+    cur: Position,
+    enabled: bool,
+    p: &Palette,
+    on_pick: impl Fn(Position, &mut Window, &mut App) + Clone + 'static,
+) -> Div {
+    let mut grid = div().flex().flex_col().gap(px(3.0));
+    for r in 0..3 {
+        let mut line = div().flex().flex_row().gap(px(3.0));
+        for c in 0..3 {
+            let pos = Position::ALL[r * 3 + c];
+            let on = pos == cur;
+            let mut cell = div()
+                .id(ElementId::Name(format!("{id}-{}", pos.stored()).into()))
+                .size(px(20.0))
+                .rounded(px(3.0))
+                .border_1()
+                .border_color(hsla(if on { p.accent } else { p.border }))
+                .bg(hsla(if on { p.accent } else { p.input_bg }));
+            if enabled {
+                let pick = on_pick.clone();
+                cell = cell
+                    .tab_index(0)
+                    .cursor_pointer()
+                    .on_click(move |_e, w, app| pick(pos, w, app));
+            } else {
+                cell = cell.opacity(0.5);
+            }
+            line = line.child(focus_ring(cell, p));
+        }
+        grid = grid.child(line);
+    }
+    grid
+}
+
+// ---------------------------------------------------------------------------
+// The same settings in a profile (Settings > Profiles)
+// ---------------------------------------------------------------------------
+
+/// The colours offered for a tab (a profile's; a bookmark uses its own colour field).
+pub const TINTS: [(&str, &str); 8] = [
+    ("Red", "#dc2626"),
+    ("Orange", "#ea580c"),
+    ("Amber", "#ca8a04"),
+    ("Green", "#16a34a"),
+    ("Teal", "#0d9488"),
+    ("Blue", "#2563eb"),
+    ("Purple", "#9333ea"),
+    ("Pink", "#db2777"),
+];
+
+/// Whether a profile-page row for this key is drawn by `pf_bg_control`.
+pub fn is_profile_bg_key(key: &str) -> bool {
+    matches!(
+        key,
+        bg_effect::OPACITY_KEY
+            | bg_effect::EFFECT_KEY
+            | bg_image::KEY
+            | bg_image::POSITION_KEY
+            | bg_image::DIM_KEY
+            | crate::tab_tint::KEY
+    )
+}
+
+/// A number slider with its value beside it, for the profile page.
+fn pf_percent_slider(
+    id: &'static str,
+    n: f32,
+    min: f32,
+    max: f32,
+    p: &Palette,
+    on_change: impl Fn(f32, &mut Window, &mut App) + Clone + 'static,
+) -> AnyElement {
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(10.0))
+        .child(slider(id, n, min, max, 1.0, true, p, on_change))
+        .child(
+            div()
+                .text_size(px(13.0))
+                .text_color(hsla(p.text))
+                .child(format!("{}%", n as i64)),
+        )
+        .into_any_element()
+}
+
+impl SettingsDialog {
+    /// A profile's picture: check it off the UI thread, then store its path in the profile.
+    pub(super) fn pf_pick_image(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Choose a background picture".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = rx.await else {
+                return;
+            };
+            let Some(path) = paths.into_iter().next() else {
+                return;
+            };
+            let _ = this.update(cx, |_d, cx| {
+                crate::app::bg(
+                    cx,
+                    move || bg_image::check_file(&path).map(|_| path),
+                    |this: &mut SettingsDialog, r, cx| match r {
+                        Ok(p) => this.pf_set_value(
+                            bg_image::KEY,
+                            Some(json!(p.display().to_string())),
+                            cx,
+                        ),
+                        Err(e) => this.pf_show_error(e, cx),
+                    },
+                );
+            });
+        })
+        .detach();
+    }
+
+    /// The control for a background-related row of the Profiles page; `None` for other keys.
+    pub(super) fn pf_bg_control(
+        &self,
+        info: &'static nekoterm_store::settings_registry::SettingInfo,
+        state: &super::profiles::RowState,
+        p: &Palette,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let key = info.key;
+        let v = state.effective().clone();
+        let me = cx.entity();
+        let number = v.as_f64().unwrap_or(0.0) as f32;
+        let el: AnyElement = match key {
+            bg_effect::OPACITY_KEY => pf_percent_slider(
+                "pf-bg-opacity",
+                number,
+                f32::from(bg_effect::MIN_OPACITY),
+                f32::from(bg_effect::SOLID),
+                p,
+                move |x, _w, app| {
+                    me.update(app, |d, cx| {
+                        d.pf_set_value(bg_effect::OPACITY_KEY, Some(json!(x.round() as i64)), cx)
+                    });
+                },
+            ),
+            bg_image::DIM_KEY => pf_percent_slider(
+                "pf-bg-dim",
+                number,
+                0.0,
+                f32::from(bg_image::MAX_DIM),
+                p,
+                move |x, _w, app| {
+                    me.update(app, |d, cx| {
+                        d.pf_set_value(bg_image::DIM_KEY, Some(json!(x.round() as i64)), cx)
+                    });
+                },
+            ),
+            bg_effect::EFFECT_KEY => {
+                let cur = bg_effect::parse_effect(v.as_str().unwrap_or_default());
+                let segs: Vec<AnyElement> = Effect::ALL
+                    .iter()
+                    .map(|e| {
+                        let e = *e;
+                        let me = me.clone();
+                        Self::bg_pill(
+                            ElementId::Name(format!("pf-bg-effect-{}", e.label()).into()),
+                            e.label(),
+                            cur == e,
+                            e.tip().to_string(),
+                            None,
+                            p,
+                            move |_e, _w, app| {
+                                me.update(app, |d, cx| {
+                                    d.pf_set_value(
+                                        bg_effect::EFFECT_KEY,
+                                        Some(json!(e.stored())),
+                                        cx,
+                                    )
+                                });
+                            },
+                        )
+                    })
+                    .collect();
+                segmented("pf-bg-effect", p, segs).into_any_element()
+            }
+            bg_image::POSITION_KEY => {
+                let cur = Position::parse(v.as_str().unwrap_or_default());
+                position_grid("pf-bg-pos", cur, true, p, move |pos, _w, app| {
+                    me.update(app, |d, cx| {
+                        d.pf_set_value(bg_image::POSITION_KEY, Some(json!(pos.stored())), cx)
+                    });
+                })
+                .into_any_element()
+            }
+            bg_image::KEY => {
+                let path = v.as_str().unwrap_or_default().trim().to_string();
+                let shown = if path.is_empty() {
+                    "No picture".to_string()
+                } else {
+                    std::path::Path::new(&path)
+                        .file_name()
+                        .map_or(path.clone(), |n| n.to_string_lossy().to_string())
+                };
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(button(
+                        "pf-bg-image-choose",
+                        "Choose...",
+                        ButtonKind::Secondary,
+                        true,
+                        p,
+                        cx.listener(|this, _e, _w, cx| this.pf_pick_image(cx)),
+                    ))
+                    .child(button(
+                        "pf-bg-image-none",
+                        "No picture",
+                        ButtonKind::Secondary,
+                        true,
+                        p,
+                        cx.listener(|this, _e, _w, cx| {
+                            this.pf_set_value(bg_image::KEY, Some(json!("")), cx)
+                        }),
+                    ))
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(hsla(p.text_dim))
+                            .child(crate::ui::display::display_text(&shown, 40)),
+                    )
+                    .into_any_element()
+            }
+            crate::tab_tint::KEY => {
+                let cur = crate::tab_tint::parse(v.as_str().unwrap_or_default());
+                let mut row = div().flex().flex_row().items_center().gap(px(6.0));
+                row = row.child(focus_ring(
+                    with_tooltip(
+                        div()
+                            .id("pf-tint-none")
+                            .px(px(8.0))
+                            .py(px(3.0))
+                            .rounded(px(3.0))
+                            .border_1()
+                            .border_color(hsla(if cur.is_none() { p.accent } else { p.border }))
+                            .text_size(px(12.0))
+                            .text_color(hsla(p.text))
+                            .tab_index(0)
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _e, _w, cx| {
+                                this.pf_set_value(crate::tab_tint::KEY, Some(json!("")), cx)
+                            }))
+                            .child("None"),
+                        "No colour on the tab",
+                        *p,
+                    ),
+                    p,
+                ));
+                for (name, hex) in TINTS {
+                    let c = crate::tab_tint::parse(hex).unwrap_or_default();
+                    let on = cur == Some(c);
+                    row = row.child(focus_ring(
+                        with_tooltip(
+                            div()
+                                .id(ElementId::Name(format!("pf-tint-{name}").into()))
+                                .size(px(22.0))
+                                .rounded(px(3.0))
+                                .border_2()
+                                .border_color(hsla(if on { p.text } else { p.border }))
+                                .bg(hsla(c))
+                                .tab_index(0)
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _e, _w, cx| {
+                                    this.pf_set_value(
+                                        crate::tab_tint::KEY,
+                                        Some(json!(c.to_hex())),
+                                        cx,
+                                    )
+                                })),
+                            name,
+                            *p,
+                        ),
+                        p,
+                    ));
+                }
+                row.into_any_element()
+            }
+            _ => return None,
+        };
+        Some(el)
     }
 }

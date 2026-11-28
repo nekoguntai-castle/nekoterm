@@ -9,6 +9,7 @@ mod logging;
 mod profiles;
 mod quick_commands;
 mod search;
+mod theme_editor;
 
 use crate::actions::{Action, BindError, Chord, Keymap};
 use crate::app::{
@@ -358,6 +359,7 @@ pub struct SettingsDialog {
     quick: quick_commands::QuickUi,
     pf: profiles::ProfilesUi,
     bg: background::BgUi,
+    te: theme_editor::ThemeEditUi,
     // keybindings
     keymap: Keymap,
     capture: Option<Action>,
@@ -678,6 +680,7 @@ impl SettingsDialog {
             quick,
             pf,
             bg,
+            te: Default::default(),
             keymap,
             capture: None,
             conflict: None,
@@ -1277,6 +1280,7 @@ impl SettingsDialog {
         self.log_ui.push_palette(p, cx);
         self.quick.push_palette(p, cx);
         self.pf.push_palette(p, cx);
+        self.te.push_palette(p, cx);
         let opts = theme_options(cx);
         let cur = self.theme.read(cx).selected().map(str::to_string);
         self.theme.update(cx, |s, cx| {
@@ -1471,20 +1475,35 @@ impl SettingsDialog {
             .flex()
             .flex_col()
             .child(section_title("Font", p))
-            .child(self.setting_row("font_family", form_row(
-                "Font family",
-                Some("installed fonts; monospace-looking names first".into()),
-                font_col,
+            .child(self.setting_row(
+                "font_family",
+                form_row(
+                    "Font family",
+                    Some("installed fonts; monospace-looking names first".into()),
+                    font_col,
+                    p,
+                ),
                 p,
-            ), p, cx))
-            .child(self.setting_row("font_size", form_row("Font size", None, self.size.clone(), p), p, cx))
+                cx,
+            ))
+            .child(self.setting_row(
+                "font_size",
+                form_row("Font size", None, self.size.clone(), p),
+                p,
+                cx,
+            ))
             .child(section_title("Appearance", p))
-            .child(self.setting_row("theme_id", form_row(
-                "Theme",
-                Some("previewed on the active terminal until you press Apply".into()),
-                self.theme.clone(),
+            .child(self.setting_row(
+                "theme_id",
+                form_row(
+                    "Theme",
+                    Some("previewed on the active terminal until you press Apply".into()),
+                    self.theme.clone(),
+                    p,
+                ),
                 p,
-            ), p, cx))
+                cx,
+            ))
             .child(div().flex().justify_end().child(button(
                 "theme-apply-general",
                 "Apply theme",
@@ -1497,67 +1516,89 @@ impl SettingsDialog {
                 }),
             )))
             .child(self.render_background(p, cx))
-            .child(self.setting_row("cursor_style", form_row(
-                "Cursor",
-                None,
-                segmented("cursor-style", p, segs),
+            .child(self.setting_row(
+                "cursor_style",
+                form_row("Cursor", None, segmented("cursor-style", p, segs), p),
                 p,
-            ), p, cx))
-            .child(self.setting_row("cursor_blink", checkbox(
-                "cursor-blink",
-                "Blinking cursor",
-                blink,
-                true,
+                cx,
+            ))
+            .child(self.setting_row(
+                "cursor_blink",
+                checkbox(
+                    "cursor-blink",
+                    "Blinking cursor",
+                    blink,
+                    true,
+                    p,
+                    cx.listener(move |this, _e, _w, cx| {
+                        this.queue("cursor_blink", move |s| s.cursor_blink = !blink, cx)
+                    }),
+                ),
                 p,
-                cx.listener(move |this, _e, _w, cx| {
-                    this.queue("cursor_blink", move |s| s.cursor_blink = !blink, cx)
-                }),
-            ), p, cx))
+                cx,
+            ))
             .child(section_title("Behaviour", p))
-            .child(self.setting_row("scrollback_lines", form_row(
-                "Scrollback lines",
-                Some("0 to 1,000,000".into()),
-                self.scrollback.clone(),
+            .child(self.setting_row(
+                "scrollback_lines",
+                form_row(
+                    "Scrollback lines",
+                    Some("0 to 1,000,000".into()),
+                    self.scrollback.clone(),
+                    p,
+                ),
                 p,
-            ), p, cx))
-            .child(self.setting_row("copy_on_select", checkbox(
-                "copy-on-select",
-                "Copy selection to the clipboard automatically",
-                cos,
-                true,
+                cx,
+            ))
+            .child(self.setting_row(
+                "copy_on_select",
+                checkbox(
+                    "copy-on-select",
+                    "Copy selection to the clipboard automatically",
+                    cos,
+                    true,
+                    p,
+                    cx.listener(move |this, _e, _w, cx| {
+                        this.queue("copy_on_select", move |s| s.copy_on_select = !cos, cx)
+                    }),
+                ),
                 p,
-                cx.listener(move |this, _e, _w, cx| {
-                    this.queue("copy_on_select", move |s| s.copy_on_select = !cos, cx)
-                }),
-            ), p, cx))
+                cx,
+            ))
             .child(section_title("Shell integration", p))
-            .child(self.setting_row("ui.shell_new_in_cwd", checkbox(
-                "shell-new-in-cwd",
-                "New tab and split open in the pane's working directory",
-                crate::shell_ui::new_in_cwd(&self.s),
-                true,
+            .child(self.setting_row(
+                "ui.shell_new_in_cwd",
+                checkbox(
+                    "shell-new-in-cwd",
+                    "New tab and split open in the pane's working directory",
+                    crate::shell_ui::new_in_cwd(&self.s),
+                    true,
+                    p,
+                    cx.listener(move |this, _e, _w, cx| {
+                        let on = !crate::shell_ui::new_in_cwd(&this.s);
+                        this.queue(
+                            crate::shell_ui::NEW_IN_CWD_KEY,
+                            move |s| {
+                                if on {
+                                    s.extra.remove(crate::shell_ui::NEW_IN_CWD_KEY);
+                                } else {
+                                    s.extra.insert(
+                                        crate::shell_ui::NEW_IN_CWD_KEY.to_string(),
+                                        false.into(),
+                                    );
+                                }
+                            },
+                            cx,
+                        )
+                    }),
+                ),
                 p,
-                cx.listener(move |this, _e, _w, cx| {
-                    let on = !crate::shell_ui::new_in_cwd(&this.s);
-                    this.queue(
-                        crate::shell_ui::NEW_IN_CWD_KEY,
-                        move |s| {
-                            if on {
-                                s.extra.remove(crate::shell_ui::NEW_IN_CWD_KEY);
-                            } else {
-                                s.extra.insert(
-                                    crate::shell_ui::NEW_IN_CWD_KEY.to_string(),
-                                    false.into(),
-                                );
-                            }
-                        },
-                        cx,
-                    )
-                }),
-            ), p, cx))
+                cx,
+            ))
             .child(form_row(
                 "Directory and prompt marks",
-                Some("off until you add a few lines to your shell; NekoTerm never changes it".into()),
+                Some(
+                    "off until you add a few lines to your shell; NekoTerm never changes it".into(),
+                ),
                 button(
                     "shell-setup-open",
                     "Show shell integration setup",
@@ -1571,13 +1612,23 @@ impl SettingsDialog {
                 p,
             ))
             .child(section_title("Local shell (this machine only)", p))
-            .child(self.setting_row("default_shell", form_row(
-                "Shell",
-                Some("empty uses the system default".into()),
-                shell_col,
+            .child(self.setting_row(
+                "default_shell",
+                form_row(
+                    "Shell",
+                    Some("empty uses the system default".into()),
+                    shell_col,
+                    p,
+                ),
                 p,
-            ), p, cx))
-            .child(self.setting_row("default_shell_args", form_row("Shell arguments", None, args_col, p), p, cx))
+                cx,
+            ))
+            .child(self.setting_row(
+                "default_shell_args",
+                form_row("Shell arguments", None, args_col, p),
+                p,
+                cx,
+            ))
     }
 
     fn render_themes(&mut self, p: &Palette, cx: &mut Context<Self>) -> Div {
@@ -1611,7 +1662,9 @@ impl SettingsDialog {
                 .child(label);
             list = list.child(crate::ui::widgets::focus_ring(row, p));
         }
-        let cur = themes.iter().find(|t| t.id == self.selected_theme).cloned();
+        let shown = themes.iter().find(|t| t.id == self.selected_theme).cloned();
+        self.te_sync(shown.as_ref(), cx);
+        let cur = shown.map(|t| self.te_shown(t));
         let mut right = div().flex().flex_col().flex_1().min_w(px(0.0)).gap(px(8.0));
         if let Some(t) = cur {
             let m = theme_preview_model(&t);
@@ -1723,8 +1776,11 @@ impl SettingsDialog {
                     div()
                         .text_size(px(12.0))
                         .text_color(hsla(p.text_dim))
-                        .child("Built-in themes are read-only; duplicate one to edit its name."),
+                        .child("Built-in themes are read-only. Duplicate one to edit its colours and name."),
                 );
+            }
+            if let Some(editor) = self.render_theme_editor(p, cx) {
+                right = right.child(editor);
             }
             right = right
                 .child(section_title("Import", p))

@@ -139,8 +139,8 @@ impl Draft {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nekoterm_store::theme::builtin_themes;
     use nekoterm_store::Store;
+    use nekoterm_store::theme::builtin_themes;
 
     fn custom() -> Theme {
         let mut t = builtin_themes()[0].clone();
@@ -205,8 +205,14 @@ mod tests {
         assert!(d.set_hex(Slot::Cursor, "").is_err());
         assert_eq!(d.color(Slot::Cursor), before);
         assert!(!d.is_dirty());
-        assert_eq!(d.set_hex(Slot::Cursor, "ABCDEF"), Ok(Color::new(0xab, 0xcd, 0xef)));
-        assert_eq!(d.set_hex(Slot::Cursor, "#fff"), Ok(Color::new(255, 255, 255)));
+        assert_eq!(
+            d.set_hex(Slot::Cursor, "ABCDEF"),
+            Ok(Color::new(0xab, 0xcd, 0xef))
+        );
+        assert_eq!(
+            d.set_hex(Slot::Cursor, "#fff"),
+            Ok(Color::new(255, 255, 255))
+        );
     }
 
     #[test]

@@ -1563,7 +1563,8 @@ mod search_reset_tests {
         let mut e = AppSettings::default();
         let b = info("ui.window_backdrop");
         assert!(!b.is_changed(&e));
-        e.extra.insert("ui.window_backdrop".into(), json!("acrylic"));
+        e.extra
+            .insert("ui.window_backdrop".into(), json!("acrylic"));
         assert!(!b.is_changed(&e));
         e.extra.insert("ui.window_backdrop".into(), json!("mica"));
         assert!(b.is_changed(&e));
