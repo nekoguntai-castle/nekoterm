@@ -14,6 +14,16 @@ env:
   CARGO_TERM_COLOR: never
   CARGO_INCREMENTAL: "0"
   CARGO_NET_RETRY: "5"
+  # Cargo.toml sets fat LTO + codegen-units=1 for shipped release binaries; override in CI so
+  # test/selftest builds stay optimized (-O2, debug_assertions=false) without spending minutes
+  # per binary in LTO. Real releases (.github/workflows/release.yml) still use Cargo.toml as-is.
+  CARGO_PROFILE_RELEASE_LTO: "off"
+  CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+  CARGO_PROFILE_RELEASE_OPT_LEVEL: "2"
+  CARGO_PROFILE_RELEASE_STRIP: "false"
+  CARGO_PROFILE_BENCH_LTO: "off"
+  CARGO_PROFILE_BENCH_CODEGEN_UNITS: "16"
+  CARGO_PROFILE_BENCH_OPT_LEVEL: "2"
 
 jobs:
   lint:
@@ -33,13 +43,14 @@ jobs:
         uses: https://data.forgejo.org/actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: |
-            ~/.cargo/registry
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
             ~/.cargo/git
             ~/.rustup
             target
-          key: ${{ runner.os }}-lint-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          key: ${{ runner.os }}-lint-v2-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
           restore-keys: |
-            ${{ runner.os }}-lint-
+            ${{ runner.os }}-lint-v2-
 
       - name: Install system packages
         run: scripts/ci/apt-deps.sh build
@@ -51,12 +62,14 @@ jobs:
         run: cargo fmt --all --check
 
       - name: Clippy
-        run: cargo clippy --release --workspace --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets -- -D warnings
 
   test:
     name: test
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    env:
+      RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
     steps:
       - name: Checkout
         uses: https://data.forgejo.org/actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
@@ -70,13 +83,14 @@ jobs:
         uses: https://data.forgejo.org/actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: |
-            ~/.cargo/registry
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
             ~/.cargo/git
             ~/.rustup
             target
-          key: ${{ runner.os }}-release-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          key: ${{ runner.os }}-release-v2-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
           restore-keys: |
-            ${{ runner.os }}-release-
+            ${{ runner.os }}-release-v2-
 
       - name: Install system packages
         run: scripts/ci/apt-deps.sh test
@@ -165,9 +179,9 @@ jobs:
         uses: https://data.forgejo.org/actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: target
-          key: ${{ runner.os }}-cross-target-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          key: ${{ runner.os }}-cross-target-v2-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
           restore-keys: |
-            ${{ runner.os }}-cross-target-
+            ${{ runner.os }}-cross-target-v2-
 
       - name: Install system packages
         run: scripts/ci/apt-deps.sh cross
@@ -196,6 +210,8 @@ jobs:
     container:
       image: docker.io/library/debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
     timeout-minutes: 45
+    env:
+      RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
     steps:
       # Node is needed by the checkout/cache/upload actions; git for checkout.
       - name: Bootstrap container
@@ -215,13 +231,14 @@ jobs:
         uses: https://data.forgejo.org/actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: |
-            ~/.cargo/registry
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
             ~/.cargo/git
             ~/.rustup
             target
-          key: ${{ runner.os }}-trixie-release-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          key: ${{ runner.os }}-trixie-release-v2-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
           restore-keys: |
-            ${{ runner.os }}-trixie-release-
+            ${{ runner.os }}-trixie-release-v2-
 
       - name: Install system packages
         run: scripts/ci/apt-deps.sh selftest
@@ -269,6 +286,8 @@ jobs:
     name: docker
     runs-on: docker-socket
     timeout-minutes: 45
+    env:
+      RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
     steps:
       - name: Checkout
         uses: https://data.forgejo.org/actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
@@ -281,42 +300,104 @@ jobs:
       - name: Install system packages
         run: scripts/ci/apt-deps.sh docker
 
-      - name: Container runtime check
-        run: scripts/ci/docker-check.sh
-
       # On branches that have crates/nekoterm-core/tests/fixture/fixture.sh this
-      # runs the SSH integration tests for real and fails if any prints SKIPPED.
-      # Elsewhere the steps below are skipped.
+      # runs the SSH, telnet and in-band integration tests for real and fails if any
+      # prints SKIPPED. Elsewhere the steps below are skipped.
       - name: Restore cargo and target cache
         if: hashFiles('crates/nekoterm-core/tests/fixture/fixture.sh') != ''
         uses: https://data.forgejo.org/actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: |
-            ~/.cargo/registry
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
             ~/.cargo/git
             ~/.rustup
             target
-          key: ${{ runner.os }}-ssh-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          key: ${{ runner.os }}-ssh-v2-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
           restore-keys: |
-            ${{ runner.os }}-ssh-
+            ${{ runner.os }}-ssh-v2-
 
       - name: Install Rust toolchain
         if: hashFiles('crates/nekoterm-core/tests/fixture/fixture.sh') != ''
         run: scripts/ci/setup-rust.sh
 
-      - name: SSH integration tests
+      # Build nekoterm-core once with --all-features for every Docker test target so
+      # ssh-tests.sh, telnet-tests.sh and inband-tests.sh never recompile or contend on
+      # cargo's target lock when running concurrently.
+      - name: Build container test binaries
         if: hashFiles('crates/nekoterm-core/tests/fixture/fixture.sh') != ''
-        run: scripts/ci/ssh-tests.sh
+        shell: bash
+        run: |
+          test_args=(--lib)
+          while IFS= read -r f; do
+            name=$(basename "$f" .rs)
+            case "$name" in
+              inband_* | *_bench | *_bench_*) continue ;;
+            esac
+            test_args+=(--test "$name")
+          done < <(grep -l 'fx!(' crates/nekoterm-core/tests/*.rs | LC_ALL=C sort)
+          [ -f crates/nekoterm-core/tests/fixture/telnet-fixture.sh ] && test_args+=(--test telnet_docker)
+          if [ -f crates/nekoterm-core/tests/fixture/inband-fixture.sh ]; then
+            test_args+=(--test inband_driver --test inband_regress --test inband_sink --test inband_sink2 --test inband_fuzz --test inband_random --test inband_interop)
+          fi
+          cargo test --release -p nekoterm-core --all-features "${test_args[@]}" --no-run
 
-      - name: Telnet integration tests
-        if: hashFiles('crates/nekoterm-core/tests/fixture/telnet-fixture.sh') != ''
-        run: scripts/ci/telnet-tests.sh
+      # Run the three disjoint fixture suites concurrently (each gets its own fixture id via
+      # NEKOTERM_CI_MATRIX so container and volume cleanup cannot collide).
+      - name: Container integration tests (SSH, telnet, in-band)
+        if: hashFiles('crates/nekoterm-core/tests/fixture/fixture.sh') != ''
+        shell: bash
+        run: |
+          set +e
+          WORK=$(mktemp -d)
+          trap 'rm -rf "$WORK"' EXIT
 
-      # The in-band transfer tests (ZMODEM, XMODEM, YMODEM, trzsz) against the real tools
-      # (lrzsz, the trzsz Python tools) over a PTY and over SSH; fails if any is skipped.
-      - name: In-band transfer tests
-        if: hashFiles('crates/nekoterm-core/tests/fixture/inband-fixture.sh') != ''
-        run: scripts/ci/inband-tests.sh
+          NEKOTERM_CI_MATRIX=ssh NEKOTERM_FIXTURE_DIR="$WORK/ssh-fixture" SSH_TEST_LOG="$WORK/ssh.log" \
+            scripts/ci/ssh-tests.sh >"$WORK/ssh.out" 2>&1 &
+          pid_ssh=$!
+
+          pid_telnet=""
+          if [ -f crates/nekoterm-core/tests/fixture/telnet-fixture.sh ]; then
+            NEKOTERM_CI_MATRIX=telnet TELNET_TEST_LOG="$WORK/telnet.log" \
+              scripts/ci/telnet-tests.sh >"$WORK/telnet.out" 2>&1 &
+            pid_telnet=$!
+          fi
+
+          pid_inband=""
+          if [ -f crates/nekoterm-core/tests/fixture/inband-fixture.sh ]; then
+            NEKOTERM_CI_MATRIX=inband INBAND_TEST_LOG="$WORK/inband.log" \
+              scripts/ci/inband-tests.sh >"$WORK/inband.out" 2>&1 &
+            pid_inband=$!
+          fi
+
+          wait "$pid_ssh"; st_ssh=$?
+          st_telnet=0
+          [ -n "$pid_telnet" ] && { wait "$pid_telnet"; st_telnet=$?; }
+          st_inband=0
+          [ -n "$pid_inband" ] && { wait "$pid_inband"; st_inband=$?; }
+
+          echo "::group::SSH integration tests (exit $st_ssh)"
+          cat "$WORK/ssh.out"
+          echo "::endgroup::"
+          if [ -n "$pid_telnet" ]; then
+            echo "::group::Telnet integration tests (exit $st_telnet)"
+            cat "$WORK/telnet.out"
+            echo "::endgroup::"
+          fi
+          if [ -n "$pid_inband" ]; then
+            echo "::group::In-band transfer tests (exit $st_inband)"
+            cat "$WORK/inband.out"
+            echo "::endgroup::"
+          fi
+
+          echo "summary: ssh=$st_ssh telnet=$st_telnet inband=$st_inband"
+          [ "$st_ssh" -eq 0 ] && [ "$st_telnet" -eq 0 ] && [ "$st_inband" -eq 0 ]
+
+      # Diagnostic check on failure or manual dispatch (the fixture tests already fail fast if
+      # the socket or port forwarding is broken).
+      - name: Container runtime check
+        if: failure() || github.event_name == 'workflow_dispatch'
+        run: scripts/ci/docker-check.sh
 
   # Every scripts/e2e*.sh: the real app under Xvfb + software Vulkan, driven by synthetic input.
   # Which script runs in which group: scripts/ci/e2e-groups.txt (a new script is one line there; the
@@ -374,7 +455,7 @@ jobs:
           key: ${{ runner.os }}-trixie-e2e-${{ matrix.group }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
           restore-keys: |
             ${{ runner.os }}-trixie-e2e-${{ matrix.group }}-
-            ${{ runner.os }}-trixie-release-
+            ${{ runner.os }}-trixie-release-v2-
 
       - name: Install system packages
         run: scripts/ci/apt-deps.sh e2e

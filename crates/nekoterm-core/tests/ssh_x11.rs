@@ -962,17 +962,33 @@ async fn a_remote_client_that_reads_nothing_stalls_only_its_own_channel() {
     let mut stalled = raw_client(&c, &r).await;
     assert!(until(10, || x.conns.load(SeqCst) == 1).await);
     let rss0 = rss_kb();
-    tokio::time::sleep(Duration::from_secs(3)).await;
-    let w1 = x.written.load(SeqCst);
-    tokio::time::sleep(Duration::from_secs(1)).await;
-    let w2 = x.written.load(SeqCst);
+    // Wait until the TCP + SSH windows fill and backpressure stops reading from the X server
+    // (a 1 s quiet period with no further writes). Under heavy load filling ~11 MiB can take
+    // slightly over 3 s; if backpressure were broken, writes would continue past the 15 s
+    // deadline or exceed the 96 MiB bound below.
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut w1 = x.written.load(SeqCst);
+    let mut w2 = w1;
+    let mut settled = false;
+    while Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        w2 = x.written.load(SeqCst);
+        if w2 > 0 && w1 == w2 {
+            settled = true;
+            break;
+        }
+        w1 = w2;
+    }
     eprintln!(
         "x11 flood from a local server to a client that reads nothing: server wrote {} MiB then stopped (RSS {} -> {} KiB)",
         w2 >> 20,
         rss0,
         rss_kb()
     );
-    assert_eq!(w1, w2, "the server is still being read from");
+    assert!(
+        settled,
+        "the server is still being read from (w1={w1}, w2={w2})"
+    );
     assert!(
         w2 < 96 * 1024 * 1024,
         "{w2} bytes taken from a server nobody reads"

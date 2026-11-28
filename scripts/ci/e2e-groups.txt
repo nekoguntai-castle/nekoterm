@@ -24,6 +24,7 @@ ssh-1     e2e-app.sh
 ssh-1     e2e-focus.sh
 ssh-1     e2e-secrets.sh
 ssh-1     e2e-x11.sh
+ssh-1     e2e-quick-commands.sh
 ssh-2     e2e-paths.sh
 ssh-2     e2e-panes.sh
 ssh-2     e2e-batch.sh
