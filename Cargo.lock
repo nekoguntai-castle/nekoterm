@@ -4044,6 +4044,7 @@ dependencies = [
  "tokio",
  "unicode-segmentation",
  "unicode-width",
+ "url",
  "windows-sys 0.61.2",
  "zeroize",
 ]

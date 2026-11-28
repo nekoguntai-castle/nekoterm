@@ -51,6 +51,7 @@ mod ssh_session;
 mod ssh_view;
 mod stats;
 mod streams;
+mod term_menu;
 mod terminal;
 mod theme;
 mod ui;
