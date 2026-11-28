@@ -751,14 +751,8 @@ mod tests {
             platform_reason(),
             nekoterm_core::platform::x11_unavailable_reason()
         );
-        // Linux and macOS offer it; the Windows backend says why not.
-        #[cfg(unix)]
+        // Every platform offers it (Windows: TCP loopback with an owner check).
         assert_eq!(platform_reason(), None);
-        #[cfg(windows)]
-        assert_eq!(
-            platform_reason(),
-            Some("X11 forwarding is not available on Windows yet")
-        );
     }
 
     #[test]
@@ -1129,11 +1123,11 @@ mod tests {
         assert_eq!(p.chip().0, "X11 off: no display");
         let l = p.popover_lines();
         assert!(l.iter().any(|l| l.contains("no local display")), "{l:?}");
-        p.outcome = Outcome::Unsupported("X11 forwarding is not available on Windows yet");
+        p.outcome = Outcome::Unsupported("X11 forwarding is not available here");
         assert_eq!(p.chip().0, "X11 off: not available here");
         assert!(!p.can_stop());
         let l = p.popover_lines();
-        assert!(l.iter().any(|l| l.contains("not available on Windows yet")));
+        assert!(l.iter().any(|l| l.contains("not available here")));
         // Off, nothing asked: no chip.
         assert!(!PaneX11::new(Plan::for_bookmark(X11Mode::Off)).shows_chip());
     }

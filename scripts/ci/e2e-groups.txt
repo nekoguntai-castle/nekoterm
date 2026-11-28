@@ -27,6 +27,7 @@ ssh-1     e2e-x11.sh
 ssh-2     e2e-paths.sh
 ssh-2     e2e-panes.sh
 ssh-2     e2e-sftp-browser.sh
+ssh-2     e2e-quick-commands.sh
 mixed     e2e-telnet.sh
 mixed     e2e-logging.sh
 mixed     e2e-deep-links.sh

@@ -44,12 +44,26 @@ echo "$env_out" | grep -E '^(PORT_|FIXTURE_RUNTIME)'
 ports=$(echo "$env_out" | sed -n 's/^PORT_[A-Z_0-9]*=//p')
 "$ROOT/scripts/ci/forward-ports.sh" $ports
 
-# `--tests` also builds the telnet Docker tests (default features); they run for real in
-# scripts/ci/telnet-tests.sh, which has the port forwarding they need.
-export NEKOTERM_TELNET_TESTS=skip
+# Run every nekoterm-core integration test binary that uses the SSH Docker fixture (`fx!(`),
+# excluding benchmarks and in-band tests (handled by inband-tests.sh). Non-fixture unit and
+# integration tests already run in the `test` job. Using --all-features keeps one unified
+# nekoterm-core build across ssh-tests.sh, telnet-tests.sh and inband-tests.sh.
+test_args=()
+while IFS= read -r f; do
+  name=$(basename "$f" .rs)
+  case "$name" in
+    inband_* | *_bench | *_bench_*) continue ;;
+  esac
+  test_args+=(--test "$name")
+done < <(grep -l 'fx!(' "$ROOT"/crates/nekoterm-core/tests/*.rs | LC_ALL=C sort)
+
+if [ "${#test_args[@]}" -eq 0 ]; then
+  echo "ssh-tests: found no SSH fixture test targets" >&2
+  exit 1
+fi
 
 set +e
-cargo test --release -p nekoterm-core --features ssh --tests --no-fail-fast -- --nocapture 2>&1 | tee "$LOG"
+cargo test --release -p nekoterm-core --all-features "${test_args[@]}" --no-fail-fast -- --nocapture 2>&1 | tee "$LOG"
 status=${PIPESTATUS[0]}
 set -e
 [ "$status" -eq 0 ] || exit "$status"
