@@ -560,7 +560,10 @@ async fn session_trusted_host_keys_are_never_written_to_known_hosts() {
     let script = Arc::new(Script::new().accepting());
     let _ = connect(&o, &script).await.map(drop);
     assert_eq!(script.unknown_asked.load(Ordering::SeqCst), 1);
-    assert!(!known.exists(), "a session-trusted key never reaches known_hosts");
+    assert!(
+        !known.exists(),
+        "a session-trusted key never reaches known_hosts"
+    );
     let _ = connect(&o, &script).await.map(drop);
     assert_eq!(
         script.unknown_asked.load(Ordering::SeqCst),

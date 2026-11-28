@@ -7,7 +7,7 @@
 #   1. every Settings section (General, Terminal, Themes, Keybindings, Secrets)
 #   2. keybinding capture: a free chord, a conflict (Replace / Keep old), a chord terminal programs
 #      use (warning, Bind anyway), refusal to unbind Settings or the command palette
-#   3. quick connect: history suggestions, "Save as bookmark" prefilled editor
+#   3. quick connect: history suggestions, "Save as bookmark" prefilled editor, Private (nothing in the history, no bookmark)
 #   4. saved passwords: unlock, reveal (master password re-entered), change master password,
 #      delete a saved password
 #   5. a failed startup port forward is reported inside the tab
@@ -112,6 +112,28 @@ key Escape 1.0
 shot 20-editor-closed
 key Escape 0.8
 shot 21-editor-esc
+
+# Private quick connect: the tab says so and nothing is written to the history. The checkbox is reached by
+# keyboard (tab stops in order: Save as bookmark, SSH, Telnet, Serial, User, Port, the Private box, Connect).
+dbq() { python3 -I -c "import sqlite3,sys; c=sqlite3.connect('file:'+sys.argv[1]+'?mode=ro',uri=True); print(c.execute(sys.argv[2]).fetchone()[0])" "$DATA/nekoterm.db" "$1" 2>/dev/null || echo -1; }
+PRIV_TEXT="privuser@127.0.0.1:$PORT_MODERN"
+key ctrl+shift+n 1.0
+$XI type "$PRIV_TEXT"; sleep 0.3
+for _ in 1 2 3 4 5 6 7; do key Tab 0.15; done
+key space 0.4
+shot 21b-private-ticked
+key Tab 0.3; key Return 2.0
+shot 21c-private-tab-marker
+check "3: a private quick connect left no quick-connect history row" '[ "$(dbq "SELECT count(*) FROM history_quick_connect WHERE text='"'"'$PRIV_TEXT'"'"'")" = 0 ]'
+check "3: and no connection history row" '[ "$(dbq "SELECT count(*) FROM history_connections WHERE target LIKE '"'"'%privuser%'"'"'")" = 0 ]'
+check "3: and no bookmark for it" '[ "$(dbq "SELECT count(*) FROM bookmarks WHERE username='"'"'privuser'"'"'")" = 0 ]'
+key ctrl+shift+w 1.0
+# The same address without Private is recorded (and so listed under Recent connections in the sidebar).
+key ctrl+shift+n 1.0
+$XI type "$PRIV_TEXT"; key Return 2.0
+shot 21d-recent-connections-listed
+check "3: the same address, not private, is in the quick-connect history" '[ "$(dbq "SELECT count(*) FROM history_quick_connect WHERE text='"'"'$PRIV_TEXT'"'"'")" = 1 ]'
+key ctrl+shift+w 1.0
 
 # --- 4. saved passwords: unlock, reveal, change master password, delete
 key ctrl+shift+p 0.8; $XI type "saved pass"; sleep 0.4; key Return 1.5

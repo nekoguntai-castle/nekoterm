@@ -320,6 +320,8 @@ pub enum AppRequest {
     VaultLocked,
     /// Save the quick-connect text as a bookmark.
     SaveQuickAsBookmark(String),
+    /// Connect to quick-connect text now (a Recent entry): not private, recorded as usual.
+    ConnectQuick(String),
 }
 
 // -------------------------------------------------------------- background

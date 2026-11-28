@@ -128,6 +128,10 @@ pub struct SshStart {
     /// Open the file browser (SFTP) on this connection instead of a shell. Only read when the
     /// view is made: a view keeps its kind through reconnects.
     pub files: bool,
+    /// A private quick connect: nothing about it is saved (no history, no bookmark, no saved
+    /// password, host keys trusted for this session only) and its tab says so. Kept through
+    /// reconnects and the Files pane of the tab.
+    pub private: bool,
 }
 
 impl SshStart {
@@ -153,6 +157,7 @@ impl SshStart {
             notices: Vec::new(),
             x11: crate::x11::Plan::QUICK,
             files: false,
+            private: false,
         })
     }
 }

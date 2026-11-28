@@ -18,6 +18,8 @@ pub struct TabSpec {
     pub attention: bool,
     /// The tab shows one pane of several (`Tab::zoom_indicator`): a short marker by the title.
     pub zoomed: bool,
+    /// The active pane is a private quick connect (`SshStart::private`): a small "Private" marker.
+    pub private: bool,
 }
 
 /// Index after moving `delta` tabs from `active` (wrapping). `active` stays when there is nothing to cycle.
@@ -103,6 +105,20 @@ pub fn tab_strip(
             tab = tab.child(div().flex_none().text_color(hsla(p.text_dim)).child(icon));
         }
         tab = tab.child(div().flex_1().min_w_0().truncate().child(title));
+        if t.private {
+            tab = tab.child(
+                div()
+                    .id(("tab-private", tid))
+                    .flex_none()
+                    .px(px(4.0))
+                    .rounded(px(3.0))
+                    .border_1()
+                    .border_color(hsla(p.text_dim))
+                    .text_size(px(10.0))
+                    .text_color(hsla(p.text_dim))
+                    .child("Private"),
+            );
+        }
         if t.zoomed {
             tab = tab.child(
                 div()

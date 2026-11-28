@@ -63,8 +63,14 @@ mod tests {
         assert!(s.is_empty());
         s.trust("Example.COM", 22, "SHA256:aaa");
         assert!(s.is_trusted("example.com", 22, "SHA256:aaa"));
-        assert!(!s.is_trusted("example.com", 22, "SHA256:bbb"), "another key");
-        assert!(!s.is_trusted("example.com", 2222, "SHA256:aaa"), "another port");
+        assert!(
+            !s.is_trusted("example.com", 22, "SHA256:bbb"),
+            "another key"
+        );
+        assert!(
+            !s.is_trusted("example.com", 2222, "SHA256:aaa"),
+            "another port"
+        );
         assert!(!s.is_trusted("other.com", 22, "SHA256:aaa"), "another host");
         assert_eq!(s.len(), 1);
     }

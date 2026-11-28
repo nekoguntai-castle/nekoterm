@@ -290,7 +290,11 @@ pub const KINDS: &[KindInfo] = &[
             },
         ],
     },
-    plain("quick_connect", "SSH quick connect", &["ctrl-shift-n"]),
+    plain(
+        "quick_connect",
+        "Quick connect (SSH, telnet, serial)",
+        &["ctrl-shift-n"],
+    ),
     plain("toggle_sidebar", "Toggle sidebar", &["ctrl-shift-b"]),
     plain(
         "focus_sidebar",
