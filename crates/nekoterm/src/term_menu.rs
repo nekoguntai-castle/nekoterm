@@ -1,0 +1,647 @@
+//! The terminal's right-click menu: what it holds for a given state, the words that turn text
+//! into a link or a web search, and the "Right-click with a selection" setting.
+//!
+//! Everything here is a pure function of plain data (no window, no clipboard), so each rule is
+//! unit tested. The view decides *whether* a right click opens the menu ([`decide`], following
+//! the mouse-reporting rules of `mouse.rs`) and what the text under it is; the root builds the
+//! menu from [`items`] and runs the answer.
+
+use crate::ui::menu::MenuItem;
+use gpui::{Pixels, Point};
+use nekoterm_store::settings::AppSettings;
+
+/// The stored choice, under the generic `ui.*` settings keys (absent means the menu).
+pub const KEY: &str = "ui.right_click";
+
+/// What a right click does when no full-screen program wants it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum RightClick {
+    /// Open the menu (the default).
+    #[default]
+    Menu,
+    /// PuTTY style: copy the selection and clear it; with no selection, paste.
+    Copy,
+}
+
+pub fn serialize(m: RightClick) -> &'static str {
+    match m {
+        RightClick::Menu => "menu",
+        RightClick::Copy => "copy",
+    }
+}
+
+/// Unknown or missing text means the menu: a value from a newer build never breaks right click.
+pub fn parse(s: &str) -> RightClick {
+    match s {
+        "copy" => RightClick::Copy,
+        _ => RightClick::Menu,
+    }
+}
+
+pub fn chosen(s: &AppSettings) -> RightClick {
+    s.extra
+        .get(KEY)
+        .and_then(|v| v.as_str())
+        .map_or(RightClick::Menu, parse)
+}
+
+/// What the view does with a right-button press on the grid.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Decision {
+    /// The program in the terminal asked for mouse events: the press goes to it.
+    Report,
+    OpenMenu,
+    /// Copy the selection, then clear it.
+    CopyAndClear,
+    Paste,
+}
+
+/// `reporting` is `mouse::reporting(mode, shift)`: a mouse mode is on and Shift is not held.
+/// Shift therefore opens the menu (or copies) even in a full-screen program, as it starts a local
+/// selection there.
+pub fn decide(mode: RightClick, has_selection: bool, reporting: bool) -> Decision {
+    if reporting {
+        return Decision::Report;
+    }
+    match (mode, has_selection) {
+        (RightClick::Menu, _) => Decision::OpenMenu,
+        (RightClick::Copy, true) => Decision::CopyAndClear,
+        (RightClick::Copy, false) => Decision::Paste,
+    }
+}
+
+/// A request from a terminal view to open its menu at a window position.
+#[derive(Clone, Debug)]
+pub struct MenuRequest {
+    pub at: Point<Pixels>,
+    /// The selected text (never empty), when there is a selection.
+    pub selection: Option<String>,
+    /// A web link: the selection when it is one, else the one under the cursor.
+    pub url: Option<String>,
+}
+
+/// What the menu is built from.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MenuState {
+    pub selection: Option<String>,
+    pub url: Option<String>,
+    /// The pane is an SSH shell (so "Open files" has a host to open).
+    pub ssh: bool,
+}
+
+/// What a menu entry does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cmd {
+    Copy,
+    Paste,
+    SelectAll,
+    CopyOneLine,
+    OpenLink,
+    SearchWeb,
+    SplitRight,
+    SplitDown,
+    OpenFiles,
+}
+
+const IDS: &[(&str, Cmd)] = &[
+    ("copy", Cmd::Copy),
+    ("paste", Cmd::Paste),
+    ("select_all", Cmd::SelectAll),
+    ("copy_one_line", Cmd::CopyOneLine),
+    ("open_link", Cmd::OpenLink),
+    ("search_web", Cmd::SearchWeb),
+    ("split_right", Cmd::SplitRight),
+    ("split_down", Cmd::SplitDown),
+    ("open_files", Cmd::OpenFiles),
+];
+
+pub fn cmd_of(id: &str) -> Option<Cmd> {
+    IDS.iter().find(|(i, _)| *i == id).map(|(_, c)| *c)
+}
+
+/// The longest selection quoted in the "Search the web" entry.
+const LABEL_CHARS: usize = 24;
+
+/// The entries for `state`, top to bottom.
+///
+/// With a selection: Copy, Paste, Select all, Copy as one line, Open link (only for a link) and
+/// Search the web. Without: Paste, Select all, Split right, Split down and, on an SSH pane, Open
+/// files. (A link under the cursor with no selection also gets Open link, on top.)
+pub fn items(st: &MenuState) -> Vec<MenuItem> {
+    let mut v = Vec::new();
+    let has_sel = st.selection.is_some();
+    if has_sel {
+        v.push(MenuItem::new("copy", "Copy").shortcut("Ctrl+Shift+C"));
+    } else if st.url.is_some() {
+        v.push(MenuItem::new("open_link", "Open link"));
+    }
+    v.push(MenuItem::new("paste", "Paste").shortcut("Ctrl+Shift+V"));
+    v.push(MenuItem::new("select_all", "Select all"));
+    if let Some(sel) = &st.selection {
+        v.push(MenuItem::new("copy_one_line", "Copy as one line"));
+        if st.url.is_some() {
+            v.push(MenuItem::new("open_link", "Open link").separator());
+        }
+        let mut item = MenuItem::new(
+            "search_web",
+            format!("Search the web for {}", short_label(sel)),
+        );
+        item.separator_before = st.url.is_none();
+        v.push(item);
+    } else {
+        v.push(MenuItem::new("split_right", "Split right").separator());
+        v.push(MenuItem::new("split_down", "Split down"));
+        if st.ssh {
+            v.push(MenuItem::new("open_files", "Open files for this host"));
+        }
+    }
+    v
+}
+
+/// The selection as it reads in a menu label: one line, short, quoted.
+fn short_label(sel: &str) -> String {
+    let one: String = one_line(sel)
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let mut shown: String = one.chars().take(LABEL_CHARS).collect();
+    if one.chars().count() > LABEL_CHARS {
+        shown.push('\u{2026}');
+    }
+    format!("\"{shown}\"")
+}
+
+/// The text with every line break (and the spaces around it) replaced by one space: a command
+/// that wrapped over several lines, or a list, pasted into one line.
+pub fn one_line(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(line);
+    }
+    out
+}
+
+// ---------------------------------------------------------------- links and web search
+
+/// Longest link that is recognised or opened.
+const URL_MAX: usize = 2048;
+
+/// Longest text sent to a search engine; more is cut (the confirmation shows what is sent).
+pub const SEARCH_MAX_CHARS: usize = 200;
+
+/// The search engine's address, up to the encoded query.
+pub const SEARCH_BASE: &str = "https://duckduckgo.com/?q=";
+
+/// `s` as a web link (`http` or `https`, a host, no spaces or control characters), or None.
+pub fn as_http_url(s: &str) -> Option<String> {
+    let s = s.trim();
+    if s.is_empty() || s.chars().count() > URL_MAX {
+        return None;
+    }
+    if s.chars().any(|c| {
+        c.is_whitespace() || c.is_control() || crate::ui::display::is_hidden_format_char(c)
+    }) {
+        return None;
+    }
+    let lower = s.to_ascii_lowercase();
+    let rest = lower
+        .strip_prefix("https://")
+        .or_else(|| lower.strip_prefix("http://"))?;
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+    // A host part: something before an optional port, with no `@` tricks left unexplained (the
+    // confirmation shows the whole address, userinfo included).
+    let host_name = host.rsplit('@').next().unwrap_or("");
+    let host_name = host_name.split(':').next().unwrap_or("");
+    (!host_name.is_empty()).then(|| s.to_string())
+}
+
+/// The link under column `col` of a row of text (one char per cell), if the word there is one.
+/// A word is what lies between white space and the quote and bracket characters that never end
+/// up inside a link; sentence punctuation and a closing bracket at the end are not part of it.
+pub fn url_in_row(row: &[char], col: usize) -> Option<String> {
+    if col >= row.len() {
+        return None;
+    }
+    let stop = |c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | '`' | '\0');
+    // A cell that holds the second half of a wide character is `\0` in the caller's row; it is
+    // part of the word, never its edge.
+    let edge = |c: char| c != '\0' && stop(c);
+    if edge(row[col]) {
+        return None;
+    }
+    let mut a = col;
+    while a > 0 && !edge(row[a - 1]) {
+        a -= 1;
+    }
+    let mut b = col;
+    while b + 1 < row.len() && !edge(row[b + 1]) {
+        b += 1;
+    }
+    let word: String = row[a..=b].iter().filter(|c| **c != '\0').collect();
+    as_http_url(trim_link(&word))
+}
+
+/// A link as it is usually written inside a sentence: no opening bracket in front, no sentence
+/// punctuation or unbalanced closing bracket behind.
+fn trim_link(w: &str) -> &str {
+    let mut w = w.trim_start_matches(['(', '[', '{']);
+    while let Some(last) = w.chars().last() {
+        let strip = match last {
+            '.' | ',' | ';' | ':' | '!' | '?' => true,
+            ')' => w.matches(')').count() > w.matches('(').count(),
+            ']' => w.matches(']').count() > w.matches('[').count(),
+            '}' => w.matches('}').count() > w.matches('{').count(),
+            _ => false,
+        };
+        if !strip {
+            break;
+        }
+        w = &w[..w.len() - last.len_utf8()];
+    }
+    w
+}
+
+/// The address a web search for `text` opens, or None when there is nothing to search for.
+/// White space collapses to one space, the text is cut at [`SEARCH_MAX_CHARS`] characters, control
+/// and invisible characters are dropped, and everything but letters, digits and `-_.~` is
+/// percent-encoded (a space as `%20`), so the text cannot add a parameter or change the address.
+pub fn search_url(text: &str) -> Option<String> {
+    let cleaned: String = text
+        .chars()
+        .filter(|c| !crate::ui::display::is_hidden_format_char(*c))
+        .map(|c| {
+            if c.is_whitespace() || c.is_control() {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect();
+    let cleaned = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    let cleaned: String = cleaned.chars().take(SEARCH_MAX_CHARS).collect();
+    let cleaned = cleaned.trim();
+    if cleaned.is_empty() {
+        return None;
+    }
+    let mut url = String::from(SEARCH_BASE);
+    for b in cleaned.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                url.push(b as char)
+            }
+            _ => url.push_str(&format!("%{b:02X}")),
+        }
+    }
+    Some(url)
+}
+
+/// The text a search for `text` really sends (what the confirmation shows next to the address).
+pub fn search_text(text: &str) -> String {
+    let url = search_url(text).unwrap_or_default();
+    let q = url.strip_prefix(SEARCH_BASE).unwrap_or("");
+    let mut bytes = Vec::new();
+    let mut it = q.bytes();
+    while let Some(b) = it.next() {
+        if b == b'%' {
+            let h: Vec<u8> = it.by_ref().take(2).collect();
+            if let Some(v) = std::str::from_utf8(&h)
+                .ok()
+                .and_then(|h| u8::from_str_radix(h, 16).ok())
+            {
+                bytes.push(v);
+            }
+        } else {
+            bytes.push(b);
+        }
+    }
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn st(selection: Option<&str>, url: Option<&str>, ssh: bool) -> MenuState {
+        MenuState {
+            selection: selection.map(str::to_string),
+            url: url.map(str::to_string),
+            ssh,
+        }
+    }
+
+    fn ids(st: &MenuState) -> Vec<String> {
+        items(st).into_iter().map(|i| i.id).collect()
+    }
+
+    #[test]
+    fn with_a_selection_the_menu_has_copy_paste_select_all_one_line_and_search() {
+        assert_eq!(
+            ids(&st(Some("ls -l"), None, false)),
+            ["copy", "paste", "select_all", "copy_one_line", "search_web"]
+        );
+        // The pane actions are for the menu with no selection only.
+        assert_eq!(
+            ids(&st(Some("ls -l"), None, true)),
+            ["copy", "paste", "select_all", "copy_one_line", "search_web"]
+        );
+    }
+
+    #[test]
+    fn open_link_shows_only_for_a_link() {
+        let sel = st(
+            Some("https://example.com/a"),
+            Some("https://example.com/a"),
+            false,
+        );
+        assert!(ids(&sel).contains(&"open_link".to_string()));
+        assert!(!ids(&st(Some("plain words"), None, false)).contains(&"open_link".to_string()));
+        // Under the cursor with nothing selected: first in the menu.
+        let under = st(None, Some("https://example.com"), false);
+        assert_eq!(ids(&under)[0], "open_link");
+        assert!(!ids(&st(None, None, false)).contains(&"open_link".to_string()));
+    }
+
+    #[test]
+    fn without_a_selection_it_has_paste_select_all_and_the_pane_actions() {
+        assert_eq!(
+            ids(&st(None, None, false)),
+            ["paste", "select_all", "split_right", "split_down"]
+        );
+        assert_eq!(
+            ids(&st(None, None, true)),
+            [
+                "paste",
+                "select_all",
+                "split_right",
+                "split_down",
+                "open_files"
+            ]
+        );
+    }
+
+    #[test]
+    fn nothing_without_a_selection_copies_or_searches() {
+        let v = ids(&st(None, None, true));
+        for gone in ["copy", "copy_one_line", "search_web"] {
+            assert!(!v.contains(&gone.to_string()), "{gone}");
+        }
+    }
+
+    #[test]
+    fn every_entry_has_a_command_and_ids_are_unique() {
+        let all = [
+            st(Some("x"), Some("https://a.b"), true),
+            st(None, Some("https://a.b"), true),
+            st(None, None, false),
+        ];
+        let mut seen = std::collections::BTreeSet::new();
+        for s in &all {
+            let v = items(s);
+            let mut local = std::collections::BTreeSet::new();
+            for i in &v {
+                assert!(cmd_of(&i.id).is_some(), "{}", i.id);
+                assert!(local.insert(i.id.clone()), "{} twice", i.id);
+                seen.insert(i.id.clone());
+            }
+        }
+        for (id, _) in IDS {
+            assert!(seen.contains(*id), "{id} is never offered");
+        }
+        assert_eq!(cmd_of("nonsense"), None);
+    }
+
+    #[test]
+    fn the_search_entry_names_a_short_one_line_version_of_the_selection() {
+        let s = st(
+            Some("first\nsecond line that is long enough to be cut"),
+            None,
+            false,
+        );
+        let label = items(&s).pop().expect("items").label;
+        assert_eq!(
+            label,
+            "Search the web for \"first second line that i\u{2026}\""
+        );
+        let s = st(Some("a\u{1b}[31mb"), None, false);
+        let label = items(&s).pop().expect("items").label;
+        assert!(!label.chars().any(|c| c.is_control()), "{label:?}");
+    }
+
+    #[test]
+    fn right_click_goes_to_a_program_that_uses_the_mouse_unless_shift_is_held() {
+        // `reporting` is `mouse::reporting(mode, shift)`.
+        use crate::mouse::reporting;
+        use alacritty_terminal::term::TermMode;
+        let mouse = TermMode::MOUSE_REPORT_CLICK;
+        for m in [RightClick::Menu, RightClick::Copy] {
+            for sel in [false, true] {
+                assert_eq!(decide(m, sel, reporting(mouse, false)), Decision::Report);
+            }
+        }
+        assert_eq!(
+            decide(RightClick::Menu, true, reporting(mouse, true)),
+            Decision::OpenMenu
+        );
+        assert_eq!(
+            decide(RightClick::Copy, true, reporting(mouse, true)),
+            Decision::CopyAndClear
+        );
+        // No mouse mode: Shift changes nothing.
+        assert_eq!(
+            decide(RightClick::Menu, false, reporting(TermMode::empty(), false)),
+            Decision::OpenMenu
+        );
+    }
+
+    #[test]
+    fn copy_mode_copies_a_selection_and_pastes_without_one() {
+        assert_eq!(
+            decide(RightClick::Copy, true, false),
+            Decision::CopyAndClear
+        );
+        assert_eq!(decide(RightClick::Copy, false, false), Decision::Paste);
+        assert_eq!(decide(RightClick::Menu, true, false), Decision::OpenMenu);
+        assert_eq!(decide(RightClick::Menu, false, false), Decision::OpenMenu);
+    }
+
+    #[test]
+    fn the_setting_defaults_to_the_menu_and_ignores_unknown_values() {
+        let mut s = AppSettings::default();
+        assert_eq!(chosen(&s), RightClick::Menu);
+        s.extra.insert(KEY.into(), "copy".into());
+        assert_eq!(chosen(&s), RightClick::Copy);
+        s.extra.insert(KEY.into(), "something-newer".into());
+        assert_eq!(chosen(&s), RightClick::Menu);
+        s.extra.insert(KEY.into(), 5.into());
+        assert_eq!(chosen(&s), RightClick::Menu);
+        for m in [RightClick::Menu, RightClick::Copy] {
+            assert_eq!(parse(serialize(m)), m);
+        }
+    }
+
+    #[test]
+    fn the_setting_choices_match_the_registry() {
+        use nekoterm_store::settings_registry::{Kind, find};
+        let info = find(KEY).expect("registered");
+        let Kind::Choice(choices) = &info.kind else {
+            panic!("a choice")
+        };
+        let words: Vec<&str> = choices.iter().map(|c| c.value).collect();
+        assert_eq!(words, ["menu", "copy"]);
+        for w in words {
+            assert_eq!(serialize(parse(w)), w);
+        }
+    }
+
+    #[test]
+    fn lines_join_into_one() {
+        assert_eq!(one_line("a\nb\nc"), "a b c");
+        assert_eq!(
+            one_line("  git commit \\\n    -m msg  \r\n"),
+            "git commit \\ -m msg"
+        );
+        assert_eq!(one_line("a\n\n\nb\n"), "a b");
+        assert_eq!(one_line("single"), "single");
+        assert_eq!(one_line(""), "");
+        assert_eq!(one_line("\n\n"), "");
+    }
+
+    #[test]
+    fn the_search_address_is_encoded_and_cannot_add_a_parameter() {
+        assert_eq!(
+            search_url("rust borrow checker").as_deref(),
+            Some("https://duckduckgo.com/?q=rust%20borrow%20checker")
+        );
+        let u = search_url("a&b=c#d?e/f").expect("url");
+        assert_eq!(u, "https://duckduckgo.com/?q=a%26b%3Dc%23d%3Fe%2Ff");
+        assert_eq!(u.matches('?').count(), 1);
+        assert_eq!(u.matches('&').count(), 0);
+        assert_eq!(u.matches('#').count(), 0);
+        // Non-ASCII goes out as UTF-8 bytes.
+        assert_eq!(
+            search_url("caf\u{e9}").as_deref(),
+            Some("https://duckduckgo.com/?q=caf%C3%A9")
+        );
+    }
+
+    #[test]
+    fn the_search_collapses_white_space_drops_control_text_and_is_bounded() {
+        assert_eq!(
+            search_url("  a \n\t b\r\nc ").as_deref(),
+            Some("https://duckduckgo.com/?q=a%20b%20c")
+        );
+        assert_eq!(
+            search_url("a\u{1b}[31mb\u{202e}c").as_deref(),
+            Some("https://duckduckgo.com/?q=a%20%5B31mbc")
+        );
+        assert_eq!(search_url(""), None);
+        assert_eq!(search_url(" \n\t "), None);
+        assert_eq!(search_url("\u{200b}\u{202e}"), None);
+        let long = "x".repeat(5000);
+        let u = search_url(&long).expect("url");
+        assert_eq!(u.len(), SEARCH_BASE.len() + SEARCH_MAX_CHARS);
+    }
+
+    #[test]
+    fn the_search_text_is_what_the_address_carries() {
+        assert_eq!(search_text("a &  b\nc"), "a & b c");
+        assert_eq!(search_text("caf\u{e9}"), "caf\u{e9}");
+        assert_eq!(search_text("   "), "");
+    }
+
+    fn row(s: &str) -> Vec<char> {
+        s.chars().collect()
+    }
+
+    #[test]
+    fn a_link_is_found_under_any_cell_of_it() {
+        let r = row("see https://example.com/path?q=1 now");
+        for col in 4..=31 {
+            assert_eq!(
+                url_in_row(&r, col).as_deref(),
+                Some("https://example.com/path?q=1"),
+                "col {col}"
+            );
+        }
+        assert_eq!(url_in_row(&r, 0), None);
+        assert_eq!(url_in_row(&r, 3), None, "the space before it");
+        assert_eq!(url_in_row(&r, 32), None, "the space after it");
+        assert_eq!(url_in_row(&r, 99), None, "past the row");
+    }
+
+    #[test]
+    fn sentence_punctuation_and_brackets_are_not_part_of_the_link() {
+        let at = |s: &str| url_in_row(&row(s), 8);
+        assert_eq!(
+            at("go to: https://a.example/x."),
+            Some("https://a.example/x".into())
+        );
+        assert_eq!(
+            at("(see https://a.example/x)"),
+            Some("https://a.example/x".into())
+        );
+        assert_eq!(
+            at("<https://a.example/x>"),
+            Some("https://a.example/x".into())
+        );
+        assert_eq!(
+            at("\"https://a.example/x\","),
+            Some("https://a.example/x".into())
+        );
+        assert_eq!(
+            at("  https://en.example/wiki/Rust_(language)"),
+            Some("https://en.example/wiki/Rust_(language)".into())
+        );
+    }
+
+    #[test]
+    fn only_http_and_https_with_a_host_are_links() {
+        for s in [
+            "ftp://example.com",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "ssh://host",
+            "http://",
+            "https:///path",
+            "example.com",
+            "https://exa mple.com",
+            "https://a.example/\u{1b}[31m",
+            "https://a.example/\u{202e}x",
+            "",
+        ] {
+            assert_eq!(as_http_url(s), None, "{s:?}");
+        }
+        assert_eq!(
+            as_http_url(" HTTP://Example.com "),
+            Some("HTTP://Example.com".into())
+        );
+        assert_eq!(
+            as_http_url("https://user@example.com:8080/x"),
+            Some("https://user@example.com:8080/x".into())
+        );
+        let long = format!("https://a.example/{}", "x".repeat(URL_MAX));
+        assert_eq!(as_http_url(&long), None);
+        assert_eq!(url_in_row(&row("ftp://example.com"), 3), None);
+    }
+
+    #[test]
+    fn the_second_half_of_a_wide_character_is_inside_a_word() {
+        // `\0` marks that cell; it is skipped in the link and never ends the word.
+        let r = row("https://a.example/\u{3042}\0b end");
+        assert_eq!(
+            url_in_row(&r, 2).as_deref(),
+            Some("https://a.example/\u{3042}b")
+        );
+        assert_eq!(
+            url_in_row(&r, 19),
+            Some("https://a.example/\u{3042}b".into())
+        );
+    }
+}

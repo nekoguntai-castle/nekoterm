@@ -11,6 +11,7 @@ Working (verified by running it under Xvfb/lavapipe):
 - block cursor with focus state (hollow when unfocused), selection with mouse
 - keyboard input incl. arrows, Home/End, PageUp/Down, F-keys, Ctrl/Alt combos, application cursor mode, keypad operators in application keypad mode, IME / dead-key composition (preedit drawn at the cursor; only unit-tested, not tried with a real IME)
 - mouse reporting for full-screen programs (modes 1000, 1002, 1003 with default, UTF-8 and SGR encodings), Shift bypasses it for local selection; the wheel sends arrow keys only on the alternate screen without a mouse mode
+- right click in the terminal opens a menu (copy, paste, select all, copy as one line, open link, search the web, pane actions); with mouse reporting on, a plain right click goes to the program and Shift+right-click opens the menu; setting `ui.right_click` (menu or copy / paste)
 - combining marks, variation selectors and ZWJ sequences are drawn
 - clipboard copy and bracketed paste
 - scrollback with wheel and Shift+PageUp/PageDown, resize recomputes cols/rows for Term and PTY

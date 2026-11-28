@@ -48,6 +48,8 @@ pub fn next_baud(now: u32, step: i32) -> Option<u32> {
 }
 
 pub enum StreamEvent {
+    /// A right click in the terminal opened its menu (the root draws and runs it).
+    ContextMenu(crate::term_menu::MenuRequest),
     TitleChanged,
     /// The terminal inside sent what the user typed (broadcast typing may pass it on).
     Typed(Typed),
@@ -456,6 +458,7 @@ impl StreamView {
             cx.subscribe_in(&view, window, |this, _v, ev, _window, cx| match ev {
                 ViewEvent::TitleChanged => cx.emit(StreamEvent::TitleChanged),
                 ViewEvent::Typed(t) => cx.emit(StreamEvent::Typed(t.clone())),
+                ViewEvent::ContextMenu(r) => cx.emit(StreamEvent::ContextMenu(r.clone())),
                 ViewEvent::PasteRequested { text, hidden } => {
                     cx.emit(StreamEvent::PasteRequested {
                         text: text.clone(),

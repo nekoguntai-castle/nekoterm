@@ -482,6 +482,17 @@ const BACKDROPS: &[Choice] = &[
     },
 ];
 
+const RIGHT_CLICK: &[Choice] = &[
+    Choice {
+        value: "menu",
+        label: "Show the menu",
+    },
+    Choice {
+        value: "copy",
+        label: "Copy, or paste with no selection",
+    },
+];
+
 /// A top-level setting.
 const fn row(
     key: &'static str,
@@ -675,6 +686,25 @@ static REGISTRY: &[SettingInfo] = &[
         "see-through",
         "translucent",
         "opacity",
+    ]),
+    row(
+        "ui.right_click",
+        Kind::Choice(RIGHT_CLICK),
+        DefaultValue::Absent(&DefaultValue::Text("menu")),
+        Some(Page::Terminal),
+        // Implementation note: absent means the menu; the app crate parses the same words.
+        "Right-click with a selection",
+        "Show a menu with Copy, Paste and more (hold Shift to get it while a full-screen program uses the mouse); or copy the selection and clear it, and paste when nothing is selected",
+    )
+    .keywords(&[
+        "context",
+        "menu",
+        "right click",
+        "copy",
+        "paste",
+        "clipboard",
+        "putty",
+        "mouse",
     ]),
     row(
         "ui.shell_new_in_cwd",

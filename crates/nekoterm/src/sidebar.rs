@@ -1571,6 +1571,12 @@ impl Sidebar {
                     .text_color(hsla(p.text_dim))
                     .child("Tip: Ctrl+Shift+N connects to any host without saving it."),
             )
+            .child(
+                div()
+                    .text_size(px(12.0))
+                    .text_color(hsla(p.text_dim))
+                    .child("Tip: on an SSH tab, the Files button (Ctrl+Shift+Y) opens the file browser."),
+            )
             .into_any_element()
     }
 }

@@ -342,6 +342,10 @@ pub enum State {
 }
 
 pub enum SshEvent {
+    /// A right click in the terminal opened its menu (the root draws and runs it).
+    ContextMenu(crate::term_menu::MenuRequest),
+    /// The Files button was pressed: open the file browser for this pane's host.
+    OpenFiles,
     TitleChanged,
     /// The terminal inside sent what the user typed (broadcast typing may pass it on).
     Typed(Typed),
@@ -1334,6 +1338,7 @@ impl SshView {
                         cx.subscribe_in(&view, window, |this, _v, ev, _window, cx| match ev {
                             ViewEvent::TitleChanged => cx.emit(SshEvent::TitleChanged),
                             ViewEvent::Typed(t) => cx.emit(SshEvent::Typed(t.clone())),
+                            ViewEvent::ContextMenu(r) => cx.emit(SshEvent::ContextMenu(r.clone())),
                             ViewEvent::PasteRequested { text, hidden } => {
                                 cx.emit(SshEvent::PasteRequested {
                                     text: text.clone(),
@@ -1870,6 +1875,46 @@ impl SshView {
         Some(bar.into_any_element())
     }
 
+    /// The Files button is on a running shell pane (not on a Files pane, not while connecting).
+    fn files_button_shown(&self) -> bool {
+        self.term.is_some() && !self.files_mode && matches!(self.state, State::Running)
+    }
+
+    /// A small "Files" button at the top right of an SSH shell pane: the same action as "Open
+    /// files for this host" in the palette. It stays out of the terminal's way (small, and the
+    /// notices sit below it); a press on it is not a click in the terminal.
+    fn files_button(&self, pal: &Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.files_button_shown() {
+            return None;
+        }
+        Some(
+            div()
+                .absolute()
+                .top_0()
+                .right_0()
+                .p_1()
+                .child(
+                    div()
+                        .id("files-button")
+                        .cursor_pointer()
+                        .occlude()
+                        .px_2()
+                        .py(px(1.0))
+                        .rounded(px(4.0))
+                        .bg(hsla(pal.raised))
+                        .border_1()
+                        .border_color(hsla(pal.border))
+                        .text_color(hsla(pal.text_dim))
+                        .text_size(px(11.0))
+                        .hover(|s| s.text_color(hsla(pal.text)).border_color(hsla(pal.accent)))
+                        .child("Files")
+                        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(|_this, _e, _w, cx| cx.emit(SshEvent::OpenFiles))),
+                )
+                .into_any_element(),
+        )
+    }
+
     /// Notices (failed forwards, refused saved password) drawn over the top of the tab.
     fn notice_bar(&self, pal: &Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
         if self.notices.is_empty() {
@@ -1877,7 +1922,7 @@ impl SshView {
         }
         let mut col = div()
             .absolute()
-            .top_0()
+            .top(px(if self.files_button_shown() { 26.0 } else { 0.0 }))
             .right_0()
             .max_w(px(520.0))
             .min_w_0()
@@ -2018,6 +2063,9 @@ impl Render for SshView {
         }
         if let Some(o) = self.offer_bar(&pal, cx) {
             root = root.child(o);
+        }
+        if let Some(b) = self.files_button(&pal, cx) {
+            root = root.child(b);
         }
         if let Some(c) = self.x11_chip(&pal, cx) {
             root = root.child(c);
