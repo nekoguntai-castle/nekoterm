@@ -347,7 +347,7 @@ foreach ($a in $Arches) {
                 try {
                     & $pwshExe -NoProfile -File (Join-Path $PSScriptRoot 'setup-smoke.ps1') -Setup $r.Setup -ScratchDir $ssDir
                     if ($LASTEXITCODE -ne 0) { $r.SetupSmoke = "FAILED (exit $LASTEXITCODE)"; $setupSmokeErr = "setup-smoke.ps1 exited $LASTEXITCODE" }
-                    else { $r.SetupSmoke = 'passed (install, registry, start, upgrade, refusal while running, uninstall, purge)' }
+                    else { $r.SetupSmoke = 'passed (install, registry, start, upgrade, refusal while running, in-app update with /waitpid and /relaunch, uninstall, purge)' }
                 } finally { Remove-Item -LiteralPath $ssDir -Recurse -Force -ErrorAction SilentlyContinue }
             }
         }
