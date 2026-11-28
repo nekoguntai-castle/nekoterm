@@ -4791,6 +4791,8 @@ impl Root {
                 tab.layout.leaves().len() > 1,
             ),
         };
+        // Computed from the model at every draw: nothing to keep in step.
+        let zoom = tab.zoom_indicator();
         let active = tab.active;
         let active_tab = self.ws.active;
         let waiting = self.prompt_panes(active_tab, cx);
@@ -4870,6 +4872,29 @@ impl Root {
                         .text_size(px(11.0))
                         .text_color(hsla(p.text))
                         .child("Left the broadcast"),
+                );
+            }
+            // The zoomed pane says so; a click on the chip ends the zoom (the zoom action's path).
+            if let Some(z) = zoom {
+                cell = cell.child(
+                    div()
+                        .id(("zoom-chip", z.index as u64))
+                        .absolute()
+                        .bottom(px(4.0))
+                        .right(px(4.0))
+                        .px(px(6.0))
+                        .py(px(1.0))
+                        .rounded(px(3.0))
+                        .bg(hsla(p.panel))
+                        .border_1()
+                        .border_color(hsla(p.accent))
+                        .text_size(px(11.0))
+                        .text_color(hsla(p.text))
+                        .cursor_pointer()
+                        .child(z.chip_text())
+                        .on_click(cx.listener(|this, _e, window, cx| {
+                            this.toggle_zoom(window, cx);
+                        })),
                 );
             }
             area = area.child(cell);
@@ -4996,6 +5021,7 @@ impl Render for Root {
                     .filter_map(|id| self.ws.pane(id))
                     .filter_map(|p| p.view.terminal(cx))
                     .find_map(|v| v.read(cx).log_status().badge()),
+                zoomed: t.zoom_indicator().is_some(),
                 attention: panes::tab_attention(
                     i == self.ws.active,
                     t.active,
