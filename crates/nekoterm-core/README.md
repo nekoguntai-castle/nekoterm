@@ -1226,7 +1226,10 @@ redirect from probing the user's network.
 
 HTTP client: `ureq` 3 with rustls on the **`ring`** provider (aws-lc does not build for Windows ARM64) and the **operating system's
 certificate store** through `rustls-platform-verifier` (Windows: the system store and its chain building; Linux: the system roots;
-macOS: the Security framework). The bundled web PKI roots (`webpki-roots`) are compiled in by ureq's `rustls` feature but not used.
+macOS: the Security framework). No bundled web PKI roots are compiled in (ureq's `rustls-no-provider` feature plus a direct `rustls`
+dependency with only the `ring` provider, which the code hands to ureq), so a machine whose store has no roots cannot update.
+**The TLS handshake against the real release server was not exercised** (the tests never contact it, and a manual probe was refused by
+the permission system), so the OS-store path is compiled but has not been run against a real server.
 Proxies: `ureq` reads the usual `HTTPS_PROXY` / `ALL_PROXY` variables; the Windows system proxy setting is not read; none of it is
 tested, so treat proxy support as absent in this version.
 

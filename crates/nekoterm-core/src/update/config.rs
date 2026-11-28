@@ -135,8 +135,8 @@ impl Config {
             Hop::Api => &self.api,
             Hop::Asset => &self.assets,
         };
-        let on_list = auth == start.authority
-            || (hop == Hop::Asset && self.redirect_hosts.iter().any(|h| *h == auth));
+        let on_list =
+            auth == start.authority || (hop == Hop::Asset && self.redirect_hosts.contains(&auth));
         if !on_list {
             return Err(format!(
                 "{} is not a host NekoTerm downloads from",
