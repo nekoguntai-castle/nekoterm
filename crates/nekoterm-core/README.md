@@ -291,9 +291,11 @@ conn.x11_status();                     // Option<X11Status>: poll instead of (or
 * **Local X server.** From the display name: `:N` / `unix:N` is the platform's local transport (Unix: the Linux abstract socket, then
   `/tmp/.X11-unix/XN`; Windows: TCP `127.0.0.1:6000+N`, the address and never the name `localhost`), `host:N` and `[v6]:N` is TCP to
   `host:6000+N`, `/path/name:N` (macOS launchd style) is that Unix socket. The platform choice lives in one seam,
-  `platform::connect_local_x11`. `platform::x11_unavailable_reason()` is the seam the app asks before forwarding at all: `None` on
-  Unix, "X11 forwarding is not available on Windows yet" on Windows (no `DISPLAY` would otherwise mean TCP 127.0.0.1:6000, which
-  another local user could be listening on). A TCP host is resolved once (`localhost` is `127.0.0.1` without asking the resolver); the same addresses
+  `platform::connect_local_x11`. `platform::x11_unavailable_reason()` is the seam the app asks before forwarding at all; it returns `None` on
+  every platform now and is kept for a future platform that cannot forward. Every TCP connection to an X server goes through
+  `platform::connect_x11_tcp`; on Windows (no `DISPLAY` means TCP 127.0.0.1:6000) a loopback server is owner-checked there: the process
+  holding the server end of that very connection (found in the TCP table) must run as the current user, else the connection is
+  refused; on Unix it is a plain connect. A TCP host is resolved once (`localhost` is `127.0.0.1` without asking the resolver); the same addresses
   choose the cookie from the authority file and are connected to. **A display on another machine is refused** (`RemoteDisplay`) unless
   `allow_remote_display` is set: the X connection setup carries the cookie in plaintext, so across a network anyone on the path could
   take it (and with it the user's X session in trusted mode). Loopback addresses and Unix sockets are always allowed.
@@ -1135,3 +1137,173 @@ Measured (Linux x86_64, release build, loopback; limits stated):
   the count again). The start is therefore delayed by one repeat interval of the receiver (lrz's tools repeat every few
   seconds; the first prompt came before the call and was shown as output) plus the 200 ms of silence after the second one:
   expect the first block roughly 3 to 10 s after `start()` and a few hundred ms after the receiver's second request.
+
+## Updates (`update` feature, `src/update/`)
+
+UI-free: release lookup, version comparison, asset choice, bounded download and the signature check. The app part (schedule, notice,
+dialog, setting) is in `crates/nekoterm/src/update/`. Owner decisions (2026-11-27): releases are on GitHub
+(`https://github.com/nekoguntai-castle/nekoterm`); every release file is signed with the project's minisign (Ed25519) key, whose public
+half is built into the app (`update::PUBLIC_KEY`, `RWSZqzyOPqWL6jIWkeehARYgs9tILzDRBo41KKANQ7gKVuxwb78s3LxY`, key id `EA8BA53E8E3CAB99`).
+
+### The two rules
+
+1. **Nothing is installed or run that the built-in key did not sign for exactly this file name and exactly this version.** HTTPS, a
+   checksum, or anything the server says never takes the place of the signature (`verify.rs`).
+2. **Nothing is downloaded until the user clicks**, and the check sends nothing about the user: one `GET` with the header
+   `User-Agent: NekoTerm/<version>` (plus the `Host` and `Accept` headers every client sends). No id, data directory, host name, cookie
+   or credential. A test (`the_check_sends_only_a_user_agent_and_the_standard_request_headers`) fails when another header appears.
+
+### Lookup (`check.rs`, `release.rs`)
+
+`GET https://api.github.com/repos/nekoguntai-castle/nekoterm/releases/latest`. https only; 15 s to connect (each hop), **30 s for the
+whole lookup**: one deadline is fixed when the lookup starts and every redirect hop gets what is left of it, so a chain of slow hops
+cannot take longer than 30 s altogether (test `one_deadline_covers_every_redirect_hop_of_the_lookup`);
+the body is read to at most 1 MB (a declared or actual excess is `TooLarge`); the JSON is parsed by `serde_json` into the few fields used
+(`tag_name`, `draft`, `prerelease` are required and typed; `name`, `body` and `assets[].name/size/browser_download_url` are the rest;
+other fields are ignored). Drafts and prereleases are "no update". **A `404` on the lookup is "no update" (`NoUpdate::NoRelease`)**:
+GitHub answers `releases/latest` with 404 when the repository has no published release (also when it has only prereleases), and a manual
+check then says NekoTerm is up to date and that no release has been published. Every other status (403, 429, 5xx) stays an error. A 404
+on the signature or the installer is an error of the download, not "no update".
+
+* **Version**: the tag must be exactly `vX.Y.Z` (three parts of one to five digits, no leading zeros, no sign, no suffix); anything else
+  is "no update". Only a version strictly greater than the running one is offered: never the same, never a downgrade.
+* **Text from the server** (release name, notes) is untrusted: cut to 80 characters (name) and 8,000 characters / 200 lines (notes; only
+  the first 24,000 characters of the input are looked at), with control, bidi and invisible characters *written out* (`\u{202e}`), shown
+  as plain text only, never as markup, never as a link (`text.rs`).
+* **Asset**: chosen by exact name for this OS and architecture, never by position or by anything in the notes. Windows:
+  `NekoTerm-Setup-<version>-<arch>.exe` with `<arch>` `arm64` or `x64` (the names `scripts/windows/release.ps1` writes) and its signature
+  `<that name>.minisig`. Exactly one asset of each name must exist, its `browser_download_url` must be exactly
+  `https://github.com/nekoguntai-castle/nekoterm/releases/download/v<version>/<name>` (no query, no other path), its declared size
+  `1..=400 MB` (signature `1..=4 KB`). Otherwise the release is still announced but has no installer (the notice only says where to
+  get it). Linux and macOS have no installer yet, so nothing is chosen there.
+
+### Signature and the trusted comment (`verify.rs`)
+
+minisign signs the BLAKE2b-512 hash of the file ("pre-hashed", the default of current minisign; the legacy mode is refused because the
+streaming verifier, which never reads 400 MB into memory, does not accept it), then signs that signature together with the **trusted
+comment**, so the comment cannot be changed without the key. NekoTerm requires the trusted comment to be exactly
+
+```
+file:<asset name> version:<X.Y.Z>
+```
+
+for example `file:NekoTerm-Setup-1.2.3-arm64.exe version:1.2.3`: one space between the two fields, nothing before or after, the version
+without a `v`. Both are compared to what the app expected for the release it is installing. Without this, a genuinely signed old
+installer could be served as the new version, or one architecture's file as another's. **The release workflow must write exactly this
+comment**, for example `minisign -S -s <key> -m <file> -t "file:<name> version:<X.Y.Z>"` (the signature file is `<file>.minisig`,
+uploaded next to it). The comment is checked twice: on the signature file *before* the installer is downloaded (a refusal costs 4 KB),
+and again inside the final check of the file on disk. A signature by another key, with another comment, over other bytes (one byte
+changed, shorter, longer) or one that does not parse is refused and the file deleted.
+
+### Download (`download.rs`)
+
+Only after the click, `download_and_verify` fetches the signature (and refuses it, before one installer byte is requested, when it does
+not decode, does not carry exactly `file:<name> version:<X.Y.Z>` or was made by a key that is not trusted), then the installer into a
+**new** file (`create_new`, never an existing one) named `<name>.<pid>-<n>.part` in the `updates` directory under the app's data directory
+(`<data dir>/updates`, created owner-only: 0700 on Unix, the protected access list on Windows; the file 0600 / the same list).
+
+* **The `updates` directory is only ever a real directory the app made.** It is looked at with `symlink_metadata`; if the name is a
+  symbolic link (or a Windows junction), or a plain file, that entry itself is removed (never followed, never listed) and a new
+  directory is made. Start-up cleaning and every download do this; links inside the directory are removed, not followed. A link to a
+  directory holding a file and a sub-folder loses nothing (tests `a_symlinked_updates_directory_is_removed_itself_and_its_target_survives`,
+  `a_symlinked_updates_directory_is_replaced_and_the_download_never_goes_through_it`).
+* Size is bounded twice: the declared size (at most 400 MB; a `Content-Length` that differs is refused **before the body is read**) and the
+  actual bytes (one more than declared, or fewer when the stream ends, is refused; never more than the declared size is written). The
+  signature file is bounded to 4 KB (declared or actual).
+* Progress is a shared counter; cancel is a flag read between 64 KiB reads.
+* The part file is renamed to the **final name first**; then the final file is opened again (Windows: read sharing only, so nobody can write,
+  rename or delete it while it is held) and the signature is verified **through that handle**, which is kept in `VerifiedFile` until the
+  installer has been started. What was verified is what is held, and anything swapped in before the handle was opened fails the
+  verification. A file at the final name that does not verify is deleted (on Windows the handle is closed first).
+* **Cancel wins until the download commits**: the flag is checked after the verification and before `download_and_verify` returns `Ok`;
+  a cancelled download leaves nothing. (The app treats a finished download whose cancel flag was set as cancelled too, and does not offer
+  Cancel once it can no longer be honoured.)
+* `VerifiedFile::revalidate` re-opens the path and checks it is the verified regular file (not a link; the same size; on Unix the very
+  inode held), and `discard` closes and deletes it. The app calls `revalidate` before anything is shut down for an install.
+* Timeouts of a download: 15 s to connect, 30 s without a byte during a read, 60 minutes in all (one deadline over the signature, every
+  redirect hop and the body). **Cancel latency**: the flag is read between reads, so a cancel takes effect within one read: at most the
+  30 s read timeout when the connection stalls, otherwise the time one 64 KiB read takes.
+* On any failure or cancel everything the call created is deleted (a drop guard); at app start the whole `updates` directory is emptied
+  (`clean_updates_dir`).
+
+**What this does and does not protect against.** Protected: a network attacker or a compromised server or CDN (everything arrives
+through the signature check), a replayed old installer, another architecture's file, a truncated or padded file, a redirect off GitHub.
+Not protected, and out of scope: a local attacker running with the user's own rights, who can replace the verified file between the
+check and the start of the installer (the user's own account owns the file and the directory; other accounts cannot write them), or who
+can replace the app or its key. The window is as small as the design allows (verify through the open handle, rename, start from that
+path), not closed. On Unix the file is closed for writing (mode 0400) before it gets its name; on Windows the handle opened on the final
+file denies other writers, renames and deletes until the installer is started. What the Windows part gives: nothing can change the file
+after the handle was opened; a swap in the instant between closing the write handle and opening the verified one is caught because the
+verification reads the file through the new handle. Proxies are not supported (see below).
+
+### Hosts, redirects, TLS (`config.rs`, `http.rs`)
+
+Redirects are followed by the code itself, one at a time, at most 5, and **every hop is checked before it is requested**: https only, no
+user name in the address, and the host must be on the list. The lookup may only talk to `api.github.com`. A download starts at
+`github.com` (the `browser_download_url`) and may be redirected to exactly these hosts, no suffix matching:
+
+| host | why |
+| --- | --- |
+| `github.com` | the release asset URL itself |
+| `release-assets.githubusercontent.com` | where GitHub currently serves release assets after the redirect |
+| `objects.githubusercontent.com` | where it served them before |
+| `github-releases.githubusercontent.com` | and before that |
+
+The signature, not these hosts, is what makes a download trustworthy; the list limits where the app talks to and keeps a hostile
+redirect from probing the user's network.
+
+HTTP client: `ureq` 3 with rustls on the **`ring`** provider (aws-lc does not build for Windows ARM64) and the **operating system's
+certificate store** through `rustls-platform-verifier` (Windows: the system store and its chain building; Linux: the system roots;
+macOS: the Security framework). No bundled web PKI roots are compiled in (ureq's `rustls-no-provider` feature plus a direct `rustls`
+dependency with only the `ring` provider, which the code hands to ureq), so a machine whose store has no roots cannot update.
+**The TLS handshake against the real release server was not exercised** (the tests never contact it, and a manual probe was refused by
+the permission system), so the OS-store path is compiled but has not been run against a real server.
+Proxies: `ureq` reads the usual `HTTPS_PROXY` / `ALL_PROXY` variables; the Windows system proxy setting is not read; none of it is
+tested, so treat proxy support as absent in this version.
+
+### Where the OS matters (`update/platform/`)
+
+One backend per OS (`unix.rs`, `windows.rs`): how the download file is opened (Windows: others may read and rename the part file but
+not write it while it is written; the verified handle allows read only), whether this build can run an installer at all, and how it is
+started. Linux and macOS: no installer; the notice
+says a new version exists and shows the fixed address `https://github.com/nekoguntai-castle/nekoterm/releases` (built into the app,
+never a URL from the server). Windows: `installer_supported()` is true for an *installed* build only: the per-user registry key
+`HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\NekoTerm` exists, its `InstallLocation` equals the folder of the running
+`nekoterm.exe` (canonical paths, compared case-insensitively) and `install-manifest.txt` is in that folder; anything else is portable
+(notice only, like Linux). `start_installer` runs `NekoTerm-Setup-<v>-<arch>.exe /S /dir=<InstallLocation> /waitpid=<this app's pid>
+/relaunch` as an argument list (`/dir=<path>` is one argument, no quotes added by hand, and must be absolute). The pure parts (the
+path comparison and the argument list) are unit-tested on every OS (`platform/mod.rs`); the registry read is Windows-only code, **compiled
+for both Windows targets and never run**. The setup waits up to 60 s for the pid to exit, upgrades in place
+without admin and relaunches the app (the old version if the update failed). So the app asks every quit question first (running
+sessions, unfinished transfers) and starts the setup only at the last moment, when it is certain to exit; if the user cancels the
+quit, nothing changes: the verified file stays ("ready to install"), automatic checks go on (a newer release replaces the held file),
+and the next Install click re-opens the file and goes straight to the quit question. The next start deletes any file left. Setup exit
+codes, which the app cannot read because it has quit: 0 done, 1 update failed, 2 bad command line, 3 NekoTerm still running,
+4 timed out waiting for the pid. The release also carries a zip and the portable exe; the app never downloads those in this version. **Compiled for both Windows targets, not run on Windows.**
+
+### Test hooks (`update-test-hooks`)
+
+The built-in key and the fixed URLs cannot be replaced in a normal build: `Config::for_test` (base URL, an extra public key) exists only
+with the cargo feature `update-test-hooks` (and in this crate's own unit tests), which release builds never enable, and it accepts
+**loopback addresses only** (`127.0.0.1`, `[::1]`, `localhost`): no other host, GitHub included, whatever the scheme. **Nothing in the
+workspace turns the feature on**: there is no dev-dependency on the crate itself (it once existed, and `cargo build --workspace
+--all-targets` then produced a `nekoterm` with the hooks on); the tests that need it declare `required-features` and are run with
+`scripts/test-update-hooks.sh` in their own target directory (`target/update-hooks`). `scripts/ci/check-no-test-hooks.sh` builds
+`--workspace --all-targets` and fails if `nekoterm --version` contains "test hooks" (and proves it could fail by building the feature
+build once); CI runs both. A release script should refuse an exe whose `--version` contains "test hooks". The app prints
+`update test hooks ON (this is not a release build)` in `--version` and once in its log when it is on, and reads
+`NEKOTERM_UPDATE_TEST_BASE` and `NEKOTERM_UPDATE_TEST_KEY` only in such a build.
+
+### Tests
+
+`tests/update_flow.rs` (needs the feature, `scripts/test-update-hooks.sh`) runs the whole flow
+against a local server (`tests/update_support/`, plain std sockets) with a throwaway key made in the test (`minisign` crate): a
+correctly signed newer release is offered and verifies; refused, with the `updates` directory left empty: no signature, another key,
+another file name, an older or different version in the trusted comment, one byte changed, truncated, larger than declared, declared
+over the cap, redirects to http / another host / another port / with a user name / too many, oversized or malformed JSON, a tag that
+is not `vX.Y.Z`, the same and a lower version, a prerelease, a draft, an asset for another architecture only; cancel during the
+download; hostile notes; and the rules that were once only claimed: an endless body is cut at the declared size and never written beyond it, a
+wrong `Content-Length` is refused before one body byte is written, an oversized JSON by its declared length alone, a signature file
+over 4 KB, the redirect cap being exactly 5 (5 pass, 6 refused), a wrong trusted comment refused before the installer is requested, a
+404 on the lookup, one deadline over redirect hops, cancel after the verification, a symlinked `updates` directory. Unit tests next to the code cover version parsing, the host list (including look-alike hosts), text bounding
+and the signature check.
