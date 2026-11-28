@@ -78,7 +78,7 @@ every pull request and on manual dispatch: `lint` (clippy, plus a report-only
 Windows targets from Linux, see [windows-arm64.md](windows-arm64.md)), `selftest`
 (headless GUI under Xvfb + lavapipe, uploads `result.json` and the screenshot) and
 `docker` (container runtime check; runs the SSH integration tests once the
-fixture exists). The toolchain is pinned in `rust-toolchain.toml`; helper scripts
+fixture exists) and `e2e` (every `scripts/e2e*.sh` in four groups; see "End-to-end scripts in CI" below). The toolchain is pinned in `rust-toolchain.toml`; helper scripts
 live in `scripts/ci/`.
 
 ### End-to-end scripts in CI
@@ -86,7 +86,7 @@ live in `scripts/ci/`.
 The `e2e` job runs every `scripts/e2e*.sh` in four groups (`gui`, `ssh-1`, `ssh-2`, `telnet`) listed in
 `scripts/ci/e2e-groups.txt`; `scripts/ci/e2e-run.sh` fails a script that exits non-zero, prints a `FAIL` or
 `skip` line, or reports no checks. It runs in the pre-baked CI image (`scripts/ci/images/nekoterm-ci-linux.Dockerfile`)
-plus, installed by the job, `sudo`, `libicu76` and PowerShell. On failure the screenshots and logs of the group are uploaded.
+plus, installed by the job, `sudo`, `libicu76` and PowerShell. On failure only the screenshots (`*.png`) and logs (`*.log`) of the group are uploaded; data directories, databases, vault files and keys are deleted first. Like the other code jobs, `e2e` is skipped on doc-only pull requests. `e2e-run.sh` refuses a binary that says "test hooks", clears `target/e2e-out` first, stops starting scripts after 27 minutes (`E2E_GROUP_BUDGET`; the rest are listed as "NOT RUN" and fail the group), and each group builds its fixture images under a tag of its own so groups on one container host do not race. `target/e2e-out` and `target/update-hooks` are deleted before the cache is saved.
 
 - PowerShell: `scripts/ci/install-pwsh.sh` installs the official `pwsh` tarball, pinned by version and by the
   sha256 GitHub publishes for the release asset, so `scripts/test-shell-snippets.sh` runs its pwsh part in CI.

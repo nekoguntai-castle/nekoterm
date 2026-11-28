@@ -65,8 +65,6 @@ cleanup_extra() { bash "$ROOT/crates/nekoterm-core/tests/fixture/fixture.sh" sto
 srv() { docker exec -i -u tester "$BASTION_CONTAINER" sh -c "$1"; }
 srv_sha() { srv "sha256sum '$1' 2>/dev/null" | cut -d' ' -f1; }
 local_sha() { sha256sum "$1" 2>/dev/null | cut -d' ' -f1; }
-# Wait until a command succeeds, up to N seconds.
-until_ok() { for _ in $(seq $(( ${2:-20} * 5 ))); do eval "$1" >/dev/null 2>&1 && return 0; sleep 0.2; done; return 1; }
 size_of() { stat -c %s "$1" 2>/dev/null || echo 0; }
 # Press a key and give the app time.
 k() { key "$1" "${2:-0.5}"; }

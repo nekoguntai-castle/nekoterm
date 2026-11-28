@@ -17,7 +17,8 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$HERE/../../../.." && pwd)
 DIR=${NEKOTERM_FIXTURE_DIR:-$ROOT/target/ssh-fixture}
 RT=${NEKOTERM_FIXTURE_RUNTIME:-docker}
-IMG=nekoterm-sshd-fixture:1
+# CI groups that run at the same time on one container host set a tag of their own (scripts/ci/e2e-run.sh).
+IMG=${NEKOTERM_FIXTURE_IMAGE:-nekoterm-sshd-fixture:1}
 # One fixture per checkout: names carry an id derived from the fixture
 # directory, so parallel checkouts (worktrees, CI jobs) never share or stop
 # each other's containers. Override with NEKOTERM_FIXTURE_ID.
