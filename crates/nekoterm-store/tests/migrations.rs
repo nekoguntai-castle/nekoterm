@@ -16,11 +16,11 @@ fn user_version(path: &std::path::Path) -> u32 {
 
 #[test]
 fn migrations_are_numbered_without_gaps() {
-    assert_eq!(MIGRATIONS.len(), 6);
+    assert_eq!(MIGRATIONS.len(), 7);
     for (i, m) in MIGRATIONS.iter().enumerate() {
         assert_eq!(m.version, i as u32 + 1, "migration at index {i}");
     }
-    assert_eq!(migrations::latest_version(), 6);
+    assert_eq!(migrations::latest_version(), 7);
     assert!(MIGRATIONS[0].apply.is_none());
 }
 
@@ -32,8 +32,8 @@ fn fresh_database_gets_the_whole_schema_and_works() {
     Connection::open(&path).unwrap();
     assert_eq!(user_version(&path), 0);
     let s = Store::open(&path).unwrap();
-    assert_eq!(s.schema_version().unwrap(), 6);
-    assert_eq!(user_version(&path), 6);
+    assert_eq!(s.schema_version().unwrap(), 7);
+    assert_eq!(user_version(&path), 7);
     // Every table works.
     let v = s
         .vault()
@@ -78,7 +78,7 @@ fn reopening_keeps_data_and_version() {
     };
     for _ in 0..3 {
         let s = Store::open(&path).unwrap();
-        assert_eq!(s.schema_version().unwrap(), 6);
+        assert_eq!(s.schema_version().unwrap(), 7);
         assert_eq!(s.get_bookmark(&id).unwrap().title, "keep");
         assert_eq!(s.settings().unwrap().font_size, 21.0);
     }
@@ -121,7 +121,7 @@ fn failed_migration_rolls_back_and_keeps_old_version() {
         .unwrap()
         .execute_batch("DROP TABLE vault_secrets;")
         .unwrap();
-    assert_eq!(Store::open(&path).unwrap().schema_version().unwrap(), 6);
+    assert_eq!(Store::open(&path).unwrap().schema_version().unwrap(), 7);
 }
 
 #[test]
@@ -139,7 +139,7 @@ fn a_database_from_a_newer_build_is_refused_untouched() {
             err,
             nekoterm_store::Error::SchemaTooNew {
                 found: 99,
-                supported: 6
+                supported: 7
             }
         ),
         "{err:?}"
@@ -169,6 +169,7 @@ fn schema_has_expected_tables_and_no_removed_ones() {
             "history_connections",
             "history_quick_connect",
             "profile_meta",
+            "profiles",
             "quick_commands",
             "secret_bindings",
             "settings",
@@ -215,7 +216,7 @@ fn migration_5_makes_old_telnet_and_serial_rows_first_class() {
         c.execute("INSERT INTO vault_secrets(owner, slot, nonce, ct, updated_at) VALUES ('t', 'password', x'00', x'00', 1)", []).unwrap();
     }
     let s = Store::open(&path).unwrap();
-    assert_eq!(s.schema_version().unwrap(), 6);
+    assert_eq!(s.schema_version().unwrap(), 7);
     let sums = s.list_summaries().unwrap();
     let get = |id: &str| sums.iter().find(|b| b.id == id).unwrap().clone();
     assert_eq!(
@@ -328,7 +329,7 @@ fn migration_6_adds_quick_commands_to_a_version_5_database() {
         .unwrap();
     }
     let s = Store::open(&path).unwrap();
-    assert_eq!(s.schema_version().unwrap(), 6);
+    assert_eq!(s.schema_version().unwrap(), 7);
     assert_eq!(s.settings().unwrap().font_size, 19.0, "old data kept");
     assert!(s.list_quick_commands().unwrap().is_empty());
     let q = s

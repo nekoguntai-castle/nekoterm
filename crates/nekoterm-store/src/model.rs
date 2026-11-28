@@ -78,19 +78,6 @@ impl SessionKind {
     }
 }
 
-/// Per-bookmark terminal overrides; `None` = use the global setting.
-#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
-pub struct TerminalOverrides {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub theme_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub font_family: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub font_size: Option<f32>,
-    #[serde(flatten)]
-    pub extra: Extra,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AuthMethod {
@@ -537,6 +524,7 @@ impl Risk {
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "BookmarkWire")]
 pub struct Bookmark {
     pub id: String,
     pub title: String,
@@ -560,8 +548,15 @@ pub struct Bookmark {
     pub last_used_at: Option<i64>,
     #[serde(default)]
     pub use_count: u64,
-    #[serde(default)]
-    pub terminal: TerminalOverrides,
+    /// The named profile this bookmark uses (`None` = the default profile). An id that names no
+    /// profile (a sync or an import brought it) resolves as no profile at all.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_id: Option<String>,
+    /// Sparse connection layer of the settings (see [`crate::profiles`]): registry key to value,
+    /// only the keys this bookmark sets. Builds before profiles stored three of them as a
+    /// `terminal` object; that object is still accepted when reading and folded in here.
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    pub overrides: Map<String, Value>,
     /// Session logging for this bookmark (`None` = the global settings).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub log: Option<LogOverrides>,
@@ -570,7 +565,97 @@ pub struct Bookmark {
     pub extra: Extra,
 }
 
+/// A bookmark as it is on disk or in an export: the current shape plus the `terminal` object of
+/// builds before profiles, which is folded into `overrides` when reading.
+#[derive(Deserialize)]
+struct BookmarkWire {
+    id: String,
+    title: String,
+    #[serde(default)]
+    group_id: Option<String>,
+    #[serde(default)]
+    color: Option<String>,
+    #[serde(default)]
+    tags: Vec<String>,
+    #[serde(default)]
+    sort_order: i64,
+    #[serde(default)]
+    description: String,
+    #[serde(default)]
+    created_at: i64,
+    #[serde(default)]
+    updated_at: i64,
+    #[serde(default)]
+    last_used_at: Option<i64>,
+    #[serde(default)]
+    use_count: u64,
+    #[serde(default)]
+    profile_id: Option<String>,
+    #[serde(default)]
+    overrides: Map<String, Value>,
+    /// The old per-bookmark object: `theme_id`, `font_family`, `font_size` and unknown keys.
+    #[serde(default)]
+    terminal: Option<Map<String, Value>>,
+    #[serde(default)]
+    log: Option<LogOverrides>,
+    session: Session,
+    #[serde(flatten)]
+    extra: Extra,
+}
+
+impl TryFrom<BookmarkWire> for Bookmark {
+    type Error = String;
+
+    fn try_from(w: BookmarkWire) -> std::result::Result<Bookmark, String> {
+        let mut overrides = w.overrides;
+        if let Some(old) = w.terminal {
+            crate::profiles::fold_legacy_terminal(&mut overrides, old);
+        }
+        Ok(Bookmark {
+            id: w.id,
+            title: w.title,
+            group_id: w.group_id,
+            color: w.color,
+            tags: w.tags,
+            sort_order: w.sort_order,
+            description: w.description,
+            created_at: w.created_at,
+            updated_at: w.updated_at,
+            last_used_at: w.last_used_at,
+            use_count: w.use_count,
+            profile_id: w.profile_id,
+            overrides,
+            log: w.log,
+            session: w.session,
+            extra: w.extra,
+        })
+    }
+}
+
 impl Bookmark {
+    /// The text override `key`, when set and a string.
+    pub fn override_str(&self, key: &str) -> Option<&str> {
+        self.overrides.get(key).and_then(Value::as_str)
+    }
+
+    /// The number override `key`, when set and a number.
+    pub fn override_f64(&self, key: &str) -> Option<f64> {
+        self.overrides.get(key).and_then(Value::as_f64)
+    }
+
+    /// Set (`Some`) or remove (`None`, or `null`) one override. Other keys, including ones this
+    /// build does not know, are left alone.
+    pub fn set_override(&mut self, key: &str, value: Option<Value>) {
+        match value {
+            Some(v) if !v.is_null() => {
+                self.overrides.insert(key.to_string(), v);
+            }
+            _ => {
+                self.overrides.remove(key);
+            }
+        }
+    }
+
     pub fn new(title: impl Into<String>, session: Session) -> Bookmark {
         let now = now_ms();
         Bookmark {
@@ -585,7 +670,8 @@ impl Bookmark {
             updated_at: now,
             last_used_at: None,
             use_count: 0,
-            terminal: TerminalOverrides::default(),
+            profile_id: None,
+            overrides: Map::new(),
             log: None,
             session,
             extra: Extra::new(),
@@ -816,7 +902,7 @@ mod tests {
         let b: Bookmark = serde_json::from_value(src).unwrap();
         let out = serde_json::to_value(&b).unwrap();
         assert_eq!(out["future_top"], json!([1, 2]));
-        assert_eq!(out["terminal"]["future_term"], json!("t"));
+        assert_eq!(out["overrides"]["future_term"], json!("t"));
         assert_eq!(out["session"]["future_ssh"], json!({"a": 1}));
         assert_eq!(out["session"]["jump_chain"][0]["future_hop"], json!(1));
         let b2: Bookmark = serde_json::from_value(out).unwrap();

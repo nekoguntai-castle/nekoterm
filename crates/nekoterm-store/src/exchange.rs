@@ -35,8 +35,10 @@ use crate::util::{new_id, now_ms};
 pub const FORMAT: &str = "nekoterm-export";
 /// Version 2 records, with every exported secret, the destination it is bound to (the entry's
 /// `dest`, authenticated with the entry). Version 1 files are still read, but their secrets carry
-/// no destination and are therefore not imported.
-pub const FORMAT_VERSION: u32 = 2;
+/// no destination and are therefore not imported. Version 3 adds `profiles` and gives a bookmark
+/// `overrides` and `profile_id` in place of the `terminal` object (which is still read), so a build
+/// that does not know profiles refuses the file instead of silently dropping them.
+pub const FORMAT_VERSION: u32 = 3;
 
 const EXPORT_VERIFIER: &[u8] = b"nekoterm-export-verifier-v1";
 const EXPORT_VERIFIER_AAD: &[u8] = b"nekoterm-export-verifier";
@@ -94,6 +96,9 @@ pub struct ExportDoc {
     /// Saved snippets of text. The "reviewed" mark is not part of a file (see `quick_commands`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub quick_commands: Vec<QuickCommand>,
+    /// Named profiles (sparse setting layers). Machine-local `default_profile_id` is never exported.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub profiles: Vec<crate::profiles::Profile>,
     #[serde(default)]
     pub settings: Map<String, Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -113,6 +118,7 @@ impl ExportDoc {
             bookmarks: vec![],
             themes: vec![],
             quick_commands: vec![],
+            profiles: vec![],
             settings: Map::new(),
             secrets: None,
             extra: Extra::new(),
@@ -137,6 +143,18 @@ pub enum MergeStrategy {
     Duplicate,
 }
 
+/// An imported profile has the name of a different local profile (another id).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ProfileNameClash {
+    /// Keep both: the new profile gets `name (copy)`, `name (copy 2)`, ...
+    #[default]
+    KeepBoth,
+    /// Replace the local profile of that name with the imported content. The local profile keeps
+    /// its id and position, so the bookmarks that name it keep working, and imported bookmarks
+    /// that name the file's id are pointed at it.
+    Replace,
+}
+
 pub struct ImportOptions<'a> {
     pub strategy: MergeStrategy,
     /// Compute the report but change nothing.
@@ -150,6 +168,8 @@ pub struct ImportOptions<'a> {
     /// [`ImportReport::same_effect`]) rolls back with [`Error::ImportChanged`] instead of applying
     /// something that was not shown.
     pub expect: Option<&'a ImportReport>,
+    /// What to do with an imported profile whose name a different local profile already has.
+    pub profile_name_clash: ProfileNameClash,
 }
 
 impl Default for ImportOptions<'_> {
@@ -161,6 +181,7 @@ impl Default for ImportOptions<'_> {
             secrets: None,
             include_settings: true,
             expect: None,
+            profile_name_clash: ProfileNameClash::KeepBoth,
         }
     }
 }
@@ -215,6 +236,7 @@ pub struct ImportReport {
     pub bookmarks: Counts,
     pub themes: Counts,
     pub quick_commands: Counts,
+    pub profiles: Counts,
     /// Of the quick commands this import wrote, how many are unreviewed afterwards (a created
     /// one, or one whose text or Enter flag the file changed). An overwrite that changed nothing
     /// sent leaves a reviewed command reviewed and is not counted.
@@ -246,6 +268,7 @@ impl ImportReport {
             "bookmark" => &mut self.bookmarks,
             "theme" => &mut self.themes,
             "quick command" => &mut self.quick_commands,
+            "profile" => &mut self.profiles,
             _ => &mut self.settings,
         }
     }
@@ -319,6 +342,7 @@ impl ImportReport {
             self.bookmarks,
             self.themes,
             self.quick_commands,
+            self.profiles,
             self.settings,
         ]
         .iter()
@@ -454,6 +478,7 @@ impl Store {
         doc.bookmarks = self.list_bookmarks()?;
         doc.themes = self.list_user_themes()?;
         doc.quick_commands = self.list_quick_commands()?;
+        doc.profiles = self.list_profiles()?;
         doc.settings = self.settings_map()?;
         // Only the allow-list leaves the machine.
         doc.settings
@@ -720,6 +745,14 @@ impl Store {
                 }
             }
         }
+        if !opts.dry_run && !plan.profiles_changed.is_empty() {
+            self.notify_profiles(&crate::profiles::ProfileChange {
+                kind: crate::profiles::ProfileChangeKind::Imported,
+                ids: plan.profiles_changed.clone(),
+                default_cleared: false,
+                bookmarks_cleared: 0,
+            });
+        }
         if !opts.dry_run && !plan.settings_changed.is_empty() {
             self.notify(&crate::settings::SettingsChange {
                 keys: plan.settings_changed.clone(),
@@ -865,6 +898,8 @@ struct Plan {
     /// uses the same ones, so both phases plan the same keys for the secrets.
     chosen_copy_ids: HashMap<String, String>,
     settings_changed: Vec<String>,
+    /// Ids of the profiles an import wrote (one change event after the commit).
+    profiles_changed: Vec<String>,
     /// Keys whose destination changed (the vault rows are already deleted).
     unbound: Vec<SecretKey>,
 }
@@ -937,7 +972,7 @@ pub fn scrub_map(m: &mut Map<String, Value>, label: &str, path: &str, warnings: 
 fn scrub_bookmark(b: &mut Bookmark, warnings: &mut Vec<String>) {
     let label = format!("bookmark {:?}", b.title);
     scrub_map(&mut b.extra, &label, "", warnings);
-    scrub_map(&mut b.terminal.extra, &label, "terminal", warnings);
+    scrub_map(&mut b.overrides, &label, "overrides", warnings);
     match &mut b.session {
         Session::Ssh(s) => {
             scrub_map(&mut s.extra, &label, "session", warnings);
@@ -1074,6 +1109,9 @@ fn apply(
         }
     }
 
+    // ---- profiles (before bookmarks: they are renamed or replaced, and bookmarks follow) ----
+    let profile_ids = apply_profiles(tx, doc, opts, report, plan)?;
+
     // ---- bookmarks ----------------------------------------------------------
     // Pass 1: decide final ids so references between bookmarks can be remapped.
     let mut final_id: HashMap<String, String> = HashMap::new();
@@ -1104,6 +1142,25 @@ fn apply(
         }
         let mut nb = b.clone();
         scrub_bookmark(&mut nb, &mut report.warnings);
+        // The connection layer: known keys are checked one by one, unknown ones are bounded.
+        crate::profiles::sanitize_layer(
+            crate::settings_registry::Scope::Connection,
+            &mut nb.overrides,
+            &format!("bookmark {:?}", b.title),
+            &mut report.warnings,
+        );
+        nb.profile_id = match nb.profile_id.take() {
+            Some(p) if !crate::util::valid_id(&p) => {
+                report.warnings.push(format!(
+                    "bookmark {:?}: its profile id is not acceptable; the profile was not kept",
+                    b.title
+                ));
+                None
+            }
+            // A profile that was renamed, replaced or copied on the way in: follow it.
+            Some(p) => Some(profile_ids.get(&p).cloned().unwrap_or(p)),
+            None => None,
+        };
         // A document must not be able to start recording what the user types (passwords included):
         // typed-input logging is switched on only by the user, on this machine.
         if let Some(l) = nb.log.as_mut().filter(|l| l.log_input == Some(true)) {
@@ -1295,6 +1352,123 @@ fn apply(
         }
     }
     Ok(())
+}
+
+/// `name (copy)`, `name (copy 2)`, ...: the first one no profile has (names compare without
+/// regard to case), cut to fit the name limit.
+fn copy_profile_name(tx: &Connection, name: &str) -> Result<String> {
+    for n in 1..10_000 {
+        let suffix = if n == 1 {
+            " (copy)".to_string()
+        } else {
+            format!(" (copy {n})")
+        };
+        let room = crate::profiles::MAX_NAME_CHARS.saturating_sub(suffix.chars().count());
+        let base: String = name.chars().take(room).collect();
+        let cand = format!("{base}{suffix}");
+        if crate::profiles::id_by_name(tx, &cand, None)?.is_none() {
+            return Ok(cand);
+        }
+    }
+    Ok(format!("profile {}", new_id()))
+}
+
+/// Merge the document's profiles. Returns, for each profile in the file, the id it has here
+/// (the same id, a fresh one for Duplicate, or the local profile it replaced), so bookmarks can
+/// follow. Values are checked key by key (`sanitize_layer`): a bad value, a key that cannot be
+/// set in a profile (`default_shell`) or surplus unknown keys are dropped with a warning that
+/// never shows the value. A profile that breaks the name rules, or would be the 201st, is skipped.
+fn apply_profiles(
+    tx: &Connection,
+    doc: &ExportDoc,
+    opts: &ImportOptions<'_>,
+    report: &mut ImportReport,
+    plan: &mut Plan,
+) -> Result<HashMap<String, String>> {
+    use crate::profiles as pr;
+    let mut ids: HashMap<String, String> = HashMap::new();
+    for p in &doc.profiles {
+        let shown = crate::util::shown_name(&p.id);
+        let label = format!("profile {:?}", crate::util::shown_name(&p.name));
+        if !crate::util::valid_id(&p.id) {
+            report
+                .warnings
+                .push(format!("{label} skipped: its id is not acceptable"));
+            report.record("profile", &shown, &p.name, Action::Invalid);
+            continue;
+        }
+        let mut name = match pr::clean_name(&p.name) {
+            Ok(n) => n,
+            Err(e) => {
+                report.warnings.push(format!("{label} skipped: {e}"));
+                report.record("profile", &shown, &p.name, Action::Invalid);
+                continue;
+            }
+        };
+        let existing = pr::get_raw(tx, &p.id)?;
+        if existing.is_some() && opts.strategy == MergeStrategy::Skip {
+            ids.insert(p.id.clone(), p.id.clone());
+            report.record("profile", &p.id, &name, Action::Skipped);
+            continue;
+        }
+        let mut values = p.values.clone();
+        scrub_map(&mut values, &label, "", &mut report.warnings);
+        pr::sanitize_layer(
+            crate::settings_registry::Scope::Profile,
+            &mut values,
+            &label,
+            &mut report.warnings,
+        );
+        let (mut target, mut action) = match (&existing, opts.strategy) {
+            (None, _) => (p.id.clone(), Action::Created),
+            (Some(_), MergeStrategy::Duplicate) => (new_id(), Action::Duplicated),
+            (Some(_), _) => (p.id.clone(), Action::Updated),
+        };
+        let except = (action != Action::Duplicated).then_some(target.as_str());
+        if let Some(other) = pr::id_by_name(tx, &name, except)? {
+            match opts.profile_name_clash {
+                ProfileNameClash::KeepBoth => name = copy_profile_name(tx, &name)?,
+                ProfileNameClash::Replace => {
+                    target = other;
+                    action = Action::Updated;
+                }
+            }
+        }
+        let now = now_ms();
+        if action == Action::Updated {
+            let Some(mut cur) = pr::get_raw(tx, &target)? else {
+                continue;
+            };
+            cur.name = name.clone();
+            cur.values = values;
+            cur.updated_at = now;
+            pr::update_content_raw(tx, &cur)?;
+        } else {
+            if pr::count(tx)? >= pr::MAX_PROFILES {
+                report.warnings.push(format!(
+                    "{label} skipped: there can be at most {} profiles",
+                    pr::MAX_PROFILES
+                ));
+                report.record("profile", &shown, &name, Action::Invalid);
+                continue;
+            }
+            pr::insert_raw(
+                tx,
+                &pr::Profile {
+                    id: target.clone(),
+                    name: name.clone(),
+                    sort_order: pr::next_order_raw(tx)?,
+                    values,
+                    created_at: if p.created_at > 0 { p.created_at } else { now },
+                    updated_at: now,
+                },
+            )?;
+        }
+        ids.insert(p.id.clone(), target.clone());
+        plan.profiles_changed.push(target.clone());
+        report.record("profile", &target, &name, action);
+    }
+    Ok(ids)
 }
 
 /// Merge the document's quick commands by id. Imported text is never trusted: a created command

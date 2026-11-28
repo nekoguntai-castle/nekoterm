@@ -24,8 +24,8 @@ pub enum Page {
     Secrets,
 }
 
-/// Where a value can be set. Only `Global` has a UI today; `Connection` marks the settings that a
-/// bookmark's `TerminalOverrides` can already override. `Profile` arrives with named profiles.
+/// Where a value can be set. Only `Global` has a UI today; `Profile` marks the settings a named profile can
+/// set and `Connection` the ones a bookmark's `overrides` can set (see `profiles.rs`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Scope {
     Global,
@@ -404,7 +404,8 @@ pub fn search(query: &str) -> Vec<&'static SettingInfo> {
 }
 
 const GLOBAL: &[Scope] = &[Scope::Global];
-const GLOBAL_CONNECTION: &[Scope] = &[Scope::Global, Scope::Connection];
+const GLOBAL_PROFILE: &[Scope] = &[Scope::Global, Scope::Profile];
+const GLOBAL_PROFILE_CONNECTION: &[Scope] = &[Scope::Global, Scope::Profile, Scope::Connection];
 
 const CURSOR_STYLES: &[Choice] = &[
     Choice {
@@ -551,8 +552,12 @@ impl SettingInfo {
         self.keywords = k;
         self
     }
+    const fn profile(mut self) -> Self {
+        self.scopes = GLOBAL_PROFILE;
+        self
+    }
     const fn connection(mut self) -> Self {
-        self.scopes = GLOBAL_CONNECTION;
+        self.scopes = GLOBAL_PROFILE_CONNECTION;
         self
     }
 }
@@ -679,6 +684,7 @@ static REGISTRY: &[SettingInfo] = &[
         "",
     )
     .portable()
+    .profile()
     .keywords(&["block", "beam", "underline", "caret"]),
     row(
         "cursor_blink",
@@ -689,6 +695,7 @@ static REGISTRY: &[SettingInfo] = &[
         "",
     )
     .portable()
+    .profile()
     .keywords(&["blink", "flash", "caret"]),
     row(
         "scrollback_lines",
@@ -703,6 +710,7 @@ static REGISTRY: &[SettingInfo] = &[
     )
     .ui_range(0.0, 1_000_000.0)
     .portable()
+    .profile()
     .keywords(&["history", "buffer", "scroll"]),
     row(
         "copy_on_select",
@@ -713,6 +721,7 @@ static REGISTRY: &[SettingInfo] = &[
         "",
     )
     .portable()
+    .profile()
     .keywords(&["clipboard", "copy", "selection", "paste"]),
     row(
         "default_shell",
@@ -905,6 +914,14 @@ static REGISTRY: &[SettingInfo] = &[
         "records of host keys the user allowed to get trusted X11 forwarding (full access to the local X session)",
     )
     .secret(),
+    row(
+        "default_profile_id",
+        Kind::Text,
+        DefaultValue::Unset,
+        None,
+        "Default profile",
+        "The profile local tabs and bookmarks that name none use; this computer only",
+    ),
 ];
 
 #[cfg(test)]
