@@ -36,41 +36,51 @@ pub(super) fn home_fallback() -> Option<std::path::PathBuf> {
 /// Local X server by display number: TCP to `127.0.0.1:6000+number` (the address, never the name
 /// `localhost`, which a hosts file or resolver could point elsewhere). A TCP loopback port has no
 /// owner of its own, so the connection is checked afterwards: the process listening there must run
-/// as the same user ([`check_local_x11_peer`]); another user's listener is refused.
+/// as the same user ([`connect_x11_tcp`]); another user's listener is refused.
 #[cfg(feature = "ssh")]
 pub(super) async fn connect_local_x11(number: u32) -> std::io::Result<Box<dyn super::LocalIo>> {
     let port = 6000u32
         .checked_add(number)
         .and_then(|p| u16::try_from(p).ok())
         .ok_or_else(|| std::io::Error::other("display number out of range"))?;
-    let s = tokio::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port)).await?;
-    check_local_x11_peer(&s)?;
-    let _ = s.set_nodelay(true);
-    Ok(Box::new(s))
+    Ok(Box::new(
+        connect_x11_tcp(std::net::Ipv4Addr::LOCALHOST.into(), port).await?,
+    ))
 }
 
-/// Owner check for a loopback TCP connection to the X server: the listener's process must belong
-/// to the current user. A connection to another machine is the user's own choice and passes.
-/// IPv6 loopback is refused (the table lookup is IPv4 only).
+/// TCP to an X server (`TCP_NODELAY` set). When the server is on loopback, the process holding its
+/// end of this very connection must run as the current user, else the stream is dropped and
+/// an error returned. A server on another machine is the user's explicit choice and is not
+/// checked. IPv6 loopback is refused (the table lookup is IPv4 only). The table lookup runs on a
+/// blocking thread; the caller bounds the whole call with its own timeout.
 #[cfg(feature = "ssh")]
-pub(super) fn check_local_x11_peer(s: &tokio::net::TcpStream) -> std::io::Result<()> {
-    use std::net::SocketAddr;
-    let peer = s.peer_addr()?;
-    if !peer.ip().is_loopback() {
-        return Ok(());
-    }
-    match (peer, s.local_addr()?) {
-        (SocketAddr::V4(server), SocketAddr::V4(client)) => {
-            win_x11peer::check_owner(server, client)
+pub(super) async fn connect_x11_tcp(
+    ip: std::net::IpAddr,
+    port: u16,
+) -> std::io::Result<tokio::net::TcpStream> {
+    // An IPv4-mapped address is connected to as the IPv4 address it carries.
+    let s = tokio::net::TcpStream::connect((ip.to_canonical(), port)).await?;
+    let _ = s.set_nodelay(true);
+    match super::x11_peer::plan(s.peer_addr()?, s.local_addr()?) {
+        super::x11_peer::Plan::NotChecked => {}
+        super::x11_peer::Plan::Check(server, client) => {
+            tokio::task::spawn_blocking(move || win_x11peer::check_owner(server, client))
+                .await
+                .map_err(|e| {
+                    std::io::Error::other(format!("the owner check did not finish: {e}"))
+                })??;
         }
-        _ => Err(std::io::Error::new(
-            std::io::ErrorKind::PermissionDenied,
-            format!(
-                "the X server on port {} belongs to another user or could not be checked (IPv6 loopback)",
-                peer.port()
-            ),
-        )),
+        super::x11_peer::Plan::UnsupportedV6(port) => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!(
+                    "the X server on port {port} could not be checked over IPv6 loopback; \
+                     use 127.0.0.1 (for example DISPLAY=localhost:N) instead"
+                ),
+            ));
+        }
     }
+    Ok(s)
 }
 
 #[cfg(feature = "ssh")]

@@ -220,7 +220,7 @@ pub fn expand_tilde_with(p: &str, home: Option<&Path>, windows: bool) -> PathBuf
 
 /// Why the app does not offer X11 forwarding on this platform (`None`: it does; every platform
 /// does now). On Windows the local display is a TCP loopback port (`localhost:0` when `DISPLAY` is
-/// unset), which has no owner of its own: [`check_local_x11_peer`] refuses a listener that belongs
+/// unset), which has no owner of its own: [`connect_x11_tcp`] refuses a listener that belongs
 /// to another user.
 pub fn x11_unavailable_reason() -> Option<&'static str> {
     os::x11_unavailable_reason()
@@ -243,14 +243,18 @@ pub(crate) async fn connect_local_x11(number: u32) -> std::io::Result<Box<dyn Lo
     os::connect_local_x11(number).await
 }
 
-/// Owner check for a TCP connection just made to the local X server. On Windows, when the server
-/// end is on loopback, the listening process must run as the current user, else a permission
-/// denied error (also when the owner cannot be found out). A non-loopback server is the user's
-/// explicit choice and passes. Unix: a no-op (Unix-socket displays have their own checks; TCP
-/// displays keep their behaviour).
+/// TCP to an X server at `ip:port` with `TCP_NODELAY` set: the one way the engine connects to a
+/// TCP display, so no call site can skip the owner check. On Windows, when the server end is on
+/// loopback, the process holding it must run as the current user, else a permission denied error
+/// (also when the owner cannot be found out). A non-loopback server is the user's explicit choice
+/// and is not checked. Unix: plain connect (Unix-socket displays have their own checks; TCP
+/// displays keep their behaviour). The caller bounds the call with its own timeout.
 #[cfg(feature = "ssh")]
-pub(crate) fn check_local_x11_peer(s: &tokio::net::TcpStream) -> std::io::Result<()> {
-    os::check_local_x11_peer(s)
+pub(crate) async fn connect_x11_tcp(
+    ip: std::net::IpAddr,
+    port: u16,
+) -> std::io::Result<tokio::net::TcpStream> {
+    os::connect_x11_tcp(ip, port).await
 }
 
 /// Connect to an X server through a Unix socket named by the display itself (macOS: the XQuartz
