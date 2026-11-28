@@ -1424,13 +1424,43 @@ fn apply_profiles(
             (Some(_), MergeStrategy::Duplicate) => (new_id(), Action::Duplicated),
             (Some(_), _) => (p.id.clone(), Action::Updated),
         };
-        let except = (action != Action::Duplicated).then_some(target.as_str());
-        if let Some(other) = pr::id_by_name(tx, &name, except)? {
-            match opts.profile_name_clash {
-                ProfileNameClash::KeepBoth => name = copy_profile_name(tx, &name)?,
-                ProfileNameClash::Replace => {
-                    target = other;
-                    action = Action::Updated;
+        // The name rules, by what is being done with the profile:
+        // * update by id: it never takes a name another profile has, and it is never renamed to
+        //   "(copy)": under KeepBoth it keeps its current name (and says so), under Replace the
+        //   profile that has the name is the one replaced;
+        // * duplicate: always a new profile; the original (same name) is not a clash to resolve,
+        //   the copy just gets a free name;
+        // * new profile: a name another profile has is KeepBoth (renamed copy) or Replace.
+        match action {
+            Action::Updated => {
+                if let Some(other) = pr::id_by_name(tx, &name, Some(&target))? {
+                    match opts.profile_name_clash {
+                        ProfileNameClash::KeepBoth => {
+                            if let Some(cur) = &existing {
+                                report.warnings.push(format!(
+                                    "{label}: another profile already has that name; the name was not changed"
+                                ));
+                                name = cur.name.clone();
+                            }
+                        }
+                        ProfileNameClash::Replace => target = other,
+                    }
+                }
+            }
+            Action::Duplicated => {
+                if pr::id_by_name(tx, &name, None)?.is_some() {
+                    name = copy_profile_name(tx, &name)?;
+                }
+            }
+            _ => {
+                if let Some(other) = pr::id_by_name(tx, &name, None)? {
+                    match opts.profile_name_clash {
+                        ProfileNameClash::KeepBoth => name = copy_profile_name(tx, &name)?,
+                        ProfileNameClash::Replace => {
+                            target = other;
+                            action = Action::Updated;
+                        }
+                    }
                 }
             }
         }
@@ -1439,6 +1469,12 @@ fn apply_profiles(
             let Some(mut cur) = pr::get_raw(tx, &target)? else {
                 continue;
             };
+            ids.insert(p.id.clone(), target.clone());
+            if cur.name == name && cur.values == values {
+                // Nothing would change: not an update, no event.
+                report.record("profile", &target, &name, Action::Skipped);
+                continue;
+            }
             cur.name = name.clone();
             cur.values = values;
             cur.updated_at = now;

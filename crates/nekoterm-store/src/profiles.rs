@@ -116,14 +116,37 @@ fn key_ok(k: &str) -> bool {
     !k.is_empty() && k.chars().count() <= MAX_KEY_CHARS && !k.chars().any(|c| c.is_control())
 }
 
-/// Strict check for a write through the store API: every known key must belong at `scope` and
-/// pass the registry; unknown keys must fit the bounds. The error names a key, never a value.
+/// Strict check for a write through the store API when nothing is stored yet; see
+/// [`validate_layer_against`].
 pub fn validate_layer(scope: Scope, map: &Values) -> std::result::Result<(), String> {
-    if map.len() > MAX_KEYS {
+    validate_layer_against(scope, map, None)
+}
+
+/// Check a layer about to be written. The rule: **only what is new or changed is checked.** A
+/// key whose value equals the stored one is kept verbatim, whatever it is: a newer build may have
+/// written a key that has no scope here or a value outside this build's range, and that must not
+/// make the row unwritable (the resolver skips such a value anyway). A new or changed key must
+/// belong at `scope` and pass the registry; unknown keys must fit the bounds. The size limits
+/// (key count, total bytes) apply unless the object is no larger than the stored one. The error
+/// names a key, never a value.
+pub fn validate_layer_against(
+    scope: Scope,
+    map: &Values,
+    stored: Option<&Values>,
+) -> std::result::Result<(), String> {
+    let total = |m: &Values| {
+        m.iter().fold(0usize, |t, (k, v)| {
+            t.saturating_add(value_bytes(v) + k.len())
+        })
+    };
+    let growing = stored.is_none_or(|s| map.len() > s.len());
+    if map.len() > MAX_KEYS && growing {
         return Err(format!("at most {MAX_KEYS} settings can be set here"));
     }
-    let mut total = 0usize;
     for (k, v) in map {
+        if stored.is_some_and(|s| s.get(k) == Some(v)) {
+            continue;
+        }
         if !key_ok(k) {
             return Err("a setting name is empty, too long or has control characters".into());
         }
@@ -138,16 +161,15 @@ pub fn validate_layer(scope: Scope, map: &Values) -> std::result::Result<(), Str
             }
             KeyClass::Unknown => {}
         }
-        let n = value_bytes(v);
-        if n > MAX_VALUE_BYTES {
+        if value_bytes(v) > MAX_VALUE_BYTES {
             return Err(format!(
                 "the value of {} is larger than {MAX_VALUE_BYTES} bytes",
                 shown_name(k)
             ));
         }
-        total = total.saturating_add(n + k.len());
     }
-    if total > MAX_OBJECT_BYTES {
+    let size = total(map);
+    if size > MAX_OBJECT_BYTES && stored.is_none_or(|s| size > total(s)) {
         return Err(format!(
             "the settings are larger than {MAX_OBJECT_BYTES} bytes"
         ));
@@ -243,6 +265,8 @@ pub(crate) fn migrate_terminal_rows(conn: &Connection) -> Result<()> {
                 _ => Map::new(),
             };
             fold_legacy_terminal(&mut ov, old);
+            // The result must pass what every later write checks; old builds stored anything.
+            sanitize_layer(Scope::Connection, &mut ov, "", &mut Vec::new());
             if !ov.is_empty() {
                 obj.insert("overrides".into(), Value::Object(ov));
             }
@@ -317,8 +341,23 @@ fn accept(info: &SettingInfo, v: &Value) -> Accept {
 }
 
 /// Layer `profile` and `overrides` over `global`. Never fails: a value that is not valid at its
-/// layer, or a key that has no scope there, is skipped and the layer below decides.
+/// layer, or a key that has no scope there, is skipped and the layer below decides. Skipped values
+/// are reported once to the log (see [`log_skipped`]).
 pub fn resolve(global: &AppSettings, profile: Option<&Profile>, overrides: &Values) -> Resolved {
+    let r = resolve_quiet(global, profile, overrides);
+    log_all(&r, profile.map(|p| p.id.as_str()));
+    r
+}
+
+fn log_all(r: &Resolved, profile_id: Option<&str>) {
+    for s in &r.skipped {
+        log_skipped(s.layer, profile_id, s.key);
+    }
+}
+
+/// [`resolve`] without the log line, for a caller that holds a lock (no output under the
+/// database connection).
+fn resolve_quiet(global: &AppSettings, profile: Option<&Profile>, overrides: &Values) -> Resolved {
     let mut map = global.to_map().unwrap_or_default();
     let mut source = BTreeMap::new();
     let mut skipped = Vec::new();
@@ -355,7 +394,6 @@ pub fn resolve(global: &AppSettings, profile: Option<&Profile>, overrides: &Valu
                         layer,
                         key: info.key,
                     });
-                    log_skipped(layer, profile.map(|p| p.id.as_str()), info.key);
                 }
             }
         }
@@ -423,9 +461,19 @@ pub struct ProfileChange {
 }
 
 impl ProfileChange {
-    /// Must a tab re-resolve its settings? `tab_profile_id` is the profile id the tab's bookmark
-    /// had when it opened (`None`: it used the default), `default_profile_id` the default now.
-    /// A rename or a reorder changes no value.
+    /// Must a tab re-resolve its settings? `tab_profile_id` is the profile id the tab recorded
+    /// when it opened (`None`: its bookmark named none), `default_profile_id` the default now.
+    /// The rule is conservative on purpose: a tab is told when its recorded profile is named, when
+    /// the default is named or was cleared. A tab that recorded an id which no longer names a
+    /// profile uses the default, so it follows the default too; only the tab can know whether its
+    /// id still exists, the store does not guess. A rename or a reorder changes no value.
+    ///
+    /// What a tab does on each event kind: `Created`, `ValuesChanged`, `Imported`: when `affects`,
+    /// resolve again (`Store::resolve_for` with the bookmark read afresh). `Deleted`: when
+    /// `affects`, read the bookmark again (its `profile_id` was cleared in the same transaction),
+    /// record that id, and resolve again; never keep the deleted id. `Renamed`, `Reordered`:
+    /// nothing. When `default_cleared`, the settings subscribers have been told as well
+    /// (`default_profile_id`), after the commit.
     pub fn affects(&self, tab_profile_id: Option<&str>, default_profile_id: Option<&str>) -> bool {
         if matches!(
             self.kind,
@@ -434,10 +482,9 @@ impl ProfileChange {
             return false;
         }
         let named = |id: &str| self.ids.iter().any(|i| i == id);
-        match tab_profile_id {
-            Some(id) => named(id),
-            None => self.default_cleared || default_profile_id.is_some_and(named),
-        }
+        tab_profile_id.is_some_and(named)
+            || self.default_cleared
+            || default_profile_id.is_some_and(named)
     }
 }
 
@@ -523,9 +570,10 @@ pub fn clean_name(name: &str) -> Result<String> {
             "the name of a profile can have at most {MAX_NAME_CHARS} characters"
         )));
     }
-    if n.chars().any(|c| c.is_control()) {
+    if n.chars().any(crate::util::is_unsafe_id_char) {
         return Err(Error::Invalid(
-            "the name of a profile cannot contain control characters".into(),
+            "the name of a profile cannot contain control, invisible or text-reordering characters"
+                .into(),
         ));
     }
     Ok(n.to_string())
@@ -750,7 +798,8 @@ impl Store {
             let mut p = get_raw(tx, id)?.ok_or_else(|| Error::not_found("profile", id))?;
             let before = p.values.clone();
             f(&mut p.values);
-            validate_layer(Scope::Profile, &p.values).map_err(Error::Invalid)?;
+            validate_layer_against(Scope::Profile, &p.values, Some(&before))
+                .map_err(Error::Invalid)?;
             if p.values == before {
                 return Ok((p, false));
             }
@@ -827,6 +876,13 @@ impl Store {
                 default_cleared: was_default,
             })
         })?;
+        if report.default_cleared {
+            // The settings cache and anything that holds `default_profile_id` must not keep the
+            // deleted id; told after the commit, before the profile event.
+            self.notify(&crate::settings::SettingsChange {
+                keys: vec!["default_profile_id".into()],
+            });
+        }
         self.notify_profiles(&ProfileChange {
             kind: ProfileChangeKind::Deleted,
             ids: vec![id.to_string()],
@@ -836,37 +892,74 @@ impl Store {
         Ok(report)
     }
 
-    /// Choose the profile local tabs and unnamed bookmarks use (`None`: no profile layer). A
-    /// settings write (`default_profile_id`), so settings subscribers hear it.
+    /// Choose the profile local tabs and unnamed bookmarks use (`None`: no profile layer). The
+    /// check that the profile exists and the write are one transaction. It is a settings write
+    /// (`default_profile_id`), so settings subscribers hear it after the commit.
     pub fn set_default_profile(&self, id: Option<&str>) -> Result<()> {
-        if let Some(id) = id {
-            self.get_profile(id)?;
+        let changed = self.with_tx(|tx| {
+            if let Some(id) = id {
+                if get_raw(tx, id)?.is_none() {
+                    return Err(Error::not_found("profile", id));
+                }
+            }
+            let stored: Option<String> = optional(tx.query_row(
+                "SELECT value FROM settings WHERE key = 'default_profile_id'",
+                [],
+                |r| r.get(0),
+            ))?;
+            let current = stored
+                .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+                .and_then(|v| v.as_str().map(str::to_string));
+            if current.as_deref() == id {
+                return Ok(false);
+            }
+            match id {
+                Some(id) => tx.execute(
+                    "INSERT INTO settings(key, value, updated_at) VALUES ('default_profile_id', ?1, ?2)
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                    params![serde_json::to_string(id)?, now_ms()],
+                )?,
+                None => tx.execute("DELETE FROM settings WHERE key = 'default_profile_id'", [])?,
+            };
+            Ok(true)
+        })?;
+        if changed {
+            self.notify(&crate::settings::SettingsChange {
+                keys: vec!["default_profile_id".into()],
+            });
         }
-        self.update_settings(|s| s.default_profile_id = id.map(str::to_string))?;
         Ok(())
     }
 
     /// The effective settings for a tab. `bookmark: None` is a local tab. A bookmark that names a
-    /// profile uses it (a dangling id means no profile at all); one that names none uses the
-    /// default profile; the bookmark's `overrides` go on top.
+    /// profile that exists uses it; one that names none, or names one that does not exist (a sync
+    /// or an import brought the id), uses the default profile; the bookmark's `overrides` go on
+    /// top. Settings and profiles are read in one transaction.
     pub fn resolve_for(&self, bookmark: Option<&Bookmark>) -> Result<Resolved> {
-        self.with_conn(|c| {
+        let (resolved, profile_id) = self.with_read_tx(|c| {
             let global = AppSettings::from_map(crate::settings::settings_map_on(c)?);
-            let wanted = match bookmark.and_then(|b| b.profile_id.as_deref()) {
-                Some(id) => Some(id.to_string()),
-                None => global.default_profile_id.clone(),
-            };
-            let profile = match wanted {
-                Some(id) => get_raw(c, &id)?,
+            let named = match bookmark.and_then(|b| b.profile_id.as_deref()) {
+                Some(id) => get_raw(c, id)?,
                 None => None,
             };
+            let profile = match named {
+                Some(p) => Some(p),
+                None => match &global.default_profile_id {
+                    Some(id) => get_raw(c, id)?,
+                    None => None,
+                },
+            };
             let none = Map::new();
-            Ok(resolve(
+            let r = resolve_quiet(
                 &global,
                 profile.as_ref(),
                 bookmark.map(|b| &b.overrides).unwrap_or(&none),
-            ))
-        })
+            );
+            Ok((r, profile.map(|p| p.id)))
+        })?;
+        // Reported after the connection is released: no output while the database is held.
+        log_all(&resolved, profile_id.as_deref());
+        Ok(resolved)
     }
 }
 
@@ -1083,6 +1176,43 @@ mod tests {
     }
 
     #[test]
+    fn names_with_invisible_or_reordering_characters_are_refused() {
+        let s = Store::open_in_memory().unwrap();
+        for bad in [
+            "a\u{202e}b",
+            "a\u{200b}b",
+            "a\u{feff}b",
+            "a\u{2066}b",
+            "a\u{00ad}b",
+        ] {
+            assert!(
+                matches!(s.create_profile(bad, Map::new()), Err(Error::Invalid(_))),
+                "{bad:?}"
+            );
+        }
+        assert!(s.create_profile("Büro 日本語", Map::new()).is_ok());
+    }
+
+    #[test]
+    fn a_stored_layer_is_only_checked_where_it_changes() {
+        let stored = vals(json!({"cursor_style": "beam", "font_size": 9999, "future": 1}));
+        // Written by a newer build (a key with no scope here, a value out of this build's range):
+        // unchanged keys are kept verbatim and never block a write.
+        assert!(validate_layer_against(Scope::Connection, &stored, Some(&stored)).is_ok());
+        let mut edited = stored.clone();
+        edited.insert("theme_id".into(), json!("t"));
+        assert!(validate_layer_against(Scope::Connection, &edited, Some(&stored)).is_ok());
+        // A new or changed key is checked as always.
+        edited.insert("font_size".into(), json!(9998));
+        assert!(validate_layer_against(Scope::Connection, &edited, Some(&stored)).is_err());
+        let mut fresh = stored.clone();
+        fresh.insert("default_shell".into(), json!("x"));
+        assert!(validate_layer_against(Scope::Connection, &fresh, Some(&stored)).is_err());
+        // Nothing stored: the strict check.
+        assert!(validate_layer_against(Scope::Connection, &stored, None).is_err());
+    }
+
+    #[test]
     fn names_are_unique_case_insensitively_and_not_empty() {
         let s = Store::open_in_memory().unwrap();
         let a = s.create_profile("  Work ", Map::new()).unwrap();
@@ -1177,7 +1307,7 @@ mod tests {
     }
 
     #[test]
-    fn delete_clears_bookmarks_and_default_in_one_step_and_sends_one_event() {
+    fn delete_clears_bookmarks_and_default_in_one_step_and_sends_one_profile_event() {
         let s = Store::open_in_memory().unwrap();
         let p = s.create_profile("a", Map::new()).unwrap();
         let q = s.create_profile("b", Map::new()).unwrap();
@@ -1191,10 +1321,10 @@ mod tests {
         let events = Arc::new(Mutex::new(Vec::<ProfileChange>::new()));
         let e2 = events.clone();
         s.subscribe_profiles(move |c| e2.lock().unwrap().push(c.clone()));
-        let settings_events = Arc::new(AtomicUsize::new(0));
+        let settings_events = Arc::new(Mutex::new(Vec::<Vec<String>>::new()));
         let se = settings_events.clone();
-        s.subscribe_settings(move |_| {
-            se.fetch_add(1, Ordering::SeqCst);
+        s.subscribe_settings(move |c| {
+            se.lock().unwrap().push(c.keys.clone());
         });
         let rep = s.delete_profile(&p.id).unwrap();
         assert_eq!(
@@ -1217,13 +1347,19 @@ mod tests {
         assert_eq!(ev[0].kind, ProfileChangeKind::Deleted);
         assert!(ev[0].default_cleared);
         assert_eq!(ev[0].bookmarks_cleared, 1);
-        // Tabs that used the default, or this profile, re-resolve; tabs of another profile do not.
+        // Tabs that used the default, or this profile, re-resolve.
         assert!(ev[0].affects(None, None));
         assert!(ev[0].affects(Some(&p.id), None));
-        assert!(!ev[0].affects(Some(&q.id), None));
-        assert_eq!(settings_events.load(Ordering::SeqCst), 0, "no second event");
+        // A tab whose own profile id may have been dangling falls back to the default, so it
+        // re-reads too when the default is cleared.
+        assert!(ev[0].affects(Some(&q.id), None));
+        // The settings cache hears that the default is gone, once (after the commit).
+        assert_eq!(
+            *settings_events.lock().unwrap(),
+            vec![vec!["default_profile_id".to_string()]]
+        );
         drop(ev);
-        // Deleting a non-default profile leaves the default alone.
+        // The profile that is the default now: deleting it clears the default again.
         s.set_default_profile(Some(&q.id)).unwrap();
         let rep = s.delete_profile(&q.id).unwrap();
         assert!(rep.default_cleared);
@@ -1276,13 +1412,12 @@ mod tests {
         };
         assert!(ch.affects(Some("p"), None));
         assert!(
-            !ch.affects(Some("q"), Some("p")),
-            "a tab with its own profile ignores the default"
-        );
-        assert!(
             ch.affects(None, Some("p")),
             "a local tab follows the default"
         );
+        // A tab whose profile id names nothing (dangling) uses the default, so it follows it too.
+        assert!(ch.affects(Some("q"), Some("p")));
+        assert!(!ch.affects(Some("q"), Some("other")));
         assert!(!ch.affects(None, Some("q")));
         assert!(!ch.affects(None, None));
         let rename = ProfileChange {
@@ -1292,8 +1427,34 @@ mod tests {
         assert!(!rename.affects(Some("p"), Some("p")));
     }
 
+    /// A tab recorded `Some(P)` when it opened. P is deleted (the bookmark now has no profile, so
+    /// it uses the default), and later the default is edited: the tab must still be told. It was
+    /// not when `affects` compared the recorded id only.
     #[test]
-    fn resolve_for_uses_profile_default_and_ignores_dangling_ids() {
+    fn a_tab_that_recorded_a_deleted_profile_still_follows_later_edits_of_the_default() {
+        let s = Store::open_in_memory().unwrap();
+        let p = s.create_profile("p", Map::new()).unwrap();
+        let d = s.create_profile("d", Map::new()).unwrap();
+        s.set_default_profile(Some(&d.id)).unwrap();
+        let events = Arc::new(Mutex::new(Vec::<ProfileChange>::new()));
+        let e2 = events.clone();
+        s.subscribe_profiles(move |c| e2.lock().unwrap().push(c.clone()));
+        let tab_profile = Some(p.id.clone());
+        s.delete_profile(&p.id).unwrap();
+        s.set_profile_value(&d.id, "font_size", Some(json!(19)))
+            .unwrap();
+        let ev = events.lock().unwrap();
+        assert_eq!(ev.len(), 2);
+        let default = s.settings().unwrap().default_profile_id;
+        assert!(ev[0].affects(tab_profile.as_deref(), default.as_deref()));
+        assert!(
+            ev[1].affects(tab_profile.as_deref(), default.as_deref()),
+            "the edit of the default reaches a tab that still records the deleted id"
+        );
+    }
+
+    #[test]
+    fn resolve_for_uses_the_profile_and_falls_back_to_the_default() {
         let s = Store::open_in_memory().unwrap();
         let p = s
             .create_profile("a", vals(json!({"font_size": 21, "cursor_blink": true})))
@@ -1313,10 +1474,10 @@ mod tests {
         assert_eq!(r.values.font_size, 21.0);
         assert!(r.values.cursor_blink);
         assert_eq!(r.values.theme_id, "builtin:nord");
-        // A dangling id is no profile at all, not the default.
+        // A dangling id resolves as no profile named, which is the default profile.
         b.profile_id = Some("gone".into());
         let r = s.resolve_for(Some(&b)).unwrap();
-        assert_eq!(r.values.font_size, AppSettings::default().font_size);
+        assert_eq!(r.values.font_size, 9.0);
         // A dangling default is no profile.
         s.with_tx(|tx| {
             tx.execute("DELETE FROM profiles WHERE id = ?1", [&d.id])?;

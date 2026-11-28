@@ -366,28 +366,47 @@ bookmark's profile (or the default profile), the bookmark's own `overrides`. A p
   `AppSettings.default_profile_id` (machine-local) is the profile for local tabs and for bookmarks that name none.
 * **Store API.** `create_profile`, `rename_profile`, `reorder_profiles`, `update_profile_values` (a closure over the stored
   values, so keys this build does not know survive), `set_profile_value`, `delete_profile`, `list_profiles`, `get_profile`,
-  `find_profile`, `set_default_profile`, `resolve_for(Option<&Bookmark>)`. Names are trimmed, 1 to 100 characters, no control
-  characters, unique without regard to case; at most 200 profiles. Deleting a profile clears `profile_id` on every bookmark
-  that names it (their `updated_at` moves) and `default_profile_id` if it was the default, in one transaction.
+  `find_profile`, `set_default_profile`, `resolve_for(Option<&Bookmark>)`. Names are trimmed, 1 to 100 characters, no control,
+  invisible or text-reordering characters (the rule for ids: `util::is_unsafe_id_char`); unique after Unicode lower-casing
+  (`str::to_lowercase`; this is not full case folding, so "ß" and "SS" are different names); at most 200 profiles. Deleting a
+  profile clears `profile_id` on every bookmark that names it (their `updated_at` moves) and `default_profile_id` if it was
+  the default, in one transaction.
 * **Resolver.** `profiles::resolve(global, profile, overrides) -> Resolved { values, source, skipped }` never fails: a value
   that is invalid at its layer, or a key without that layer's scope, is skipped and the layer below decides. A blank font
   family or theme means "not set here". `source` names the layer (`Default`, `Global`, `Profile`, `Connection`) of each
-  profile-capable key. A skipped value is written once per profile and key to stderr (`nekoterm: the value of font_size set
-  by profile <id> is not valid and was skipped`, never the value; at most 256 lines per process). A `profile_id` that names
-  no profile resolves as no profile at all.
+  profile-capable key. A skipped value is written once to stderr per profile and key (once per key for a bookmark's own
+  overrides): `nekoterm: the value of font_size set by profile <id> is not valid and was skipped`, never the value, at most
+  256 lines per process, and never while the database connection is held. A bookmark whose `profile_id` names no profile
+  (an import or a sync brought the id) uses the default profile, exactly as one that names none.
 * **Events.** `subscribe_profiles(cb)`: one `ProfileChange` per profile write (an import is one write), after the commit and
-  outside the database lock; none when nothing changed or for a dry run. `ProfileChange::affects(tab_profile_id,
-  default_profile_id)` tells a tab whether to re-resolve. Settings subscribers hear `default_profile_id` changes as usual.
-* **Validation.** A write through the API checks every key (known keys against the registry and the layer's scope; unknown
-  keys are kept verbatim, never shown or resolved, and bounded: 64 keys, 128 characters per key, 4 KiB per value, 64 KiB per
-  object, as compact JSON). An import drops offending keys one at a time with a warning that names the key and never the
-  value (known keys are counted first). The checks live in `validate_layer` and `sanitize_layer`.
+  outside the database lock; none when nothing changed or for a dry run. Deleting the default profile also sends the normal
+  settings change for `default_profile_id` (before the profile event), so a cached `AppSettings` never keeps the deleted id;
+  `set_default_profile` sends it too. `ProfileChange::affects(tab_profile_id, default_profile_id)` tells a tab whether to
+  re-resolve; it is deliberately generous (a tab that recorded an id that no longer names a profile follows the default).
+  What a tab does: `Created`, `ValuesChanged`, `Imported`: when `affects`, resolve again. `Deleted`: when `affects`, read its
+  bookmark again (the delete cleared `profile_id` in the same transaction), record that id, resolve again; never keep the
+  deleted id. `Renamed`, `Reordered`: nothing. The settings window's revert never writes `default_profile_id` (it has no
+  control, so it is not resettable).
+* **Validation.** Only what is new or changed is checked on a write: a known key must belong at the layer and pass the
+  registry; unknown keys are kept verbatim, never shown or resolved, and bounded (64 keys, 128 characters per key, 4 KiB per
+  value, 64 KiB per object, as compact JSON; the two object limits only when the object is not smaller than the stored
+  one). A key whose value equals the stored one is kept as it is, whatever it is, so a key or value written by a newer build
+  never makes a bookmark or profile unwritable (the resolver skips it). An import drops offending keys one at a time with a
+  warning that names the key and never the value (known keys are counted first). The checks live in `validate_layer_against`
+  and `sanitize_layer`.
 * **Old shape.** Bookmarks written before schema 7 have a `terminal` object (`theme_id`, `font_family`, `font_size`, unknown
-  keys). Migration 7 moves its keys into `overrides` under the same names; reading still accepts it (export files, sync data).
-  The bookmark fingerprint of the app's confirmed shortcuts covers only the id and the session, so it does not change.
-* **Export and import.** Export version 3: `profiles` and, in each bookmark, `overrides` and `profile_id`; the default profile
-  is never exported. `ImportOptions::profile_name_clash`: `KeepBoth` (the new one becomes `name (copy)`) or `Replace` (the
-  local profile keeps its id and place, bookmarks that name the file's id follow it). Ids merge by the usual strategy.
+  keys). Migration 7 moves its keys into `overrides` under the same names and runs the result through the same checks a write
+  applies (`sanitize_layer`): an old unchecked `font_size` of 0 or 300, an extra over 4 KiB or beyond 64 keys is dropped, so
+  every later write of the bookmark succeeds. Reading still accepts the old object (export files, sync data). The bookmark
+  fingerprint of the app's confirmed shortcuts covers only the id and the session, so it does not change.
+* **Export and import.** **Exports are version 3 now; builds that know only version 2 or older refuse such a file** (rather
+  than dropping the profiles and per-bookmark settings silently); version 1 and 2 files still import. Version 3 has
+  `profiles` and, in each bookmark, `overrides` and `profile_id`; the default profile is never exported.
+  `ImportOptions::profile_name_clash`: `KeepBoth` (a new profile whose name is taken becomes `name (copy)`) or `Replace` (the
+  local profile keeps its id and place, bookmarks that name the file's id follow it). By id: `Skip` keeps, `Overwrite`
+  updates (never renames to "(copy)": a name another profile has is not taken, with a warning; an update that changes nothing
+  is counted as skipped and sends no event), `Duplicate` always makes a new profile (whatever the name-clash choice) with a
+  free name.
 
 ## Themes
 
@@ -487,7 +506,7 @@ One JSON document (`Store::export_json`, `Store::import_json`):
   "bookmarks":      [ { "id": "..", "title": "..", "group_id": "..", "session": { "type": "ssh", ... }, ... } ],
   "themes":         [ { "id": "..", "name": "..", "ansi": ["#rrggbb", ...16], ... } ],
   "quick_commands": [ { "id": "..", "name": "..", "text": "..", "enter": false, "description": "", "sort_order": 0 } ],
-  "profiles":       [ { "id": "..", "name": "..", "sort_order": 0, "values": { "font_size": 14.0 } } ],
+  "profiles":       [ { "id": "..", "name": "..", "sort_order": 0, "values": { "font_size": 14.0 }, "created_at": 1764000000000, "updated_at": 1764000000000 } ],
   "settings":       { "font_size": 14.0, ... },   // portable settings only
   "secrets": {
     "cipher": "xchacha20poly1305",
