@@ -8,6 +8,7 @@
 #   4. PROMPT_COMMAND as an array (bash 5.1+).
 #   5. A child bash that inherits an exported PROMPT_COMMAND without the functions: no errors.
 #   6. No PROMPT_COMMAND at all.
+#   0. The PowerShell snippet under pwsh, when installed (PWSH_ONLY=1 runs only this part; no pty needed).
 # zsh and fish are not installed on the machines this runs on: those snippets are not exercised here.
 #
 #   scripts/test-shell-snippets.sh [snippet]      (default: assets/shell-integration/nekoterm.bash)
@@ -37,6 +38,22 @@ run() {
     } | timeout 30 script -qefc "env HOME=$TMP TERM=xterm bash --noprofile --rcfile $TMP/$name.rc -i" /dev/null > "$TMP/$name.out" 2>&1
 }
 
+
+# 0. The PowerShell snippet under pwsh (skipped when pwsh is not installed; the Windows PowerShell
+#    5.1 and pwsh runs are in crates/nekoterm-core/tests/pwsh_snippet.rs). No pty needed.
+PS1SNIP=$ROOT/assets/shell-integration/nekoterm.ps1; PS1DIR="$TMP/p w"
+if command -v cygpath >/dev/null 2>&1; then PS1SNIP=$(cygpath -w "$PS1SNIP"); PS1DIR="$(cygpath -w "$TMP")\p w"; fi
+if command -v pwsh >/dev/null 2>&1; then
+    mkdir -p "$TMP/p w"
+    TERM_PROGRAM=NekoTerm pwsh -NoProfile -NonInteractive -Command ". '$PS1SNIP'; Set-Location -LiteralPath '$PS1DIR'; [Console]::Out.Write((prompt)); \$null = Get-Item nope -ErrorAction Ignore; [Console]::Out.Write((prompt))" > "$TMP/pwsh.out" 2>&1 < /dev/null
+    f=$TMP/pwsh.out
+    has "$f" "p%20w${BEL}" && ok "pwsh: OSC 7 with the encoded directory" || bad "pwsh: OSC 7"
+    [ "$(count "$f" "$A")" -ge 2 ] && [ "$(count "$f" "$B")" -ge 2 ] && ok "pwsh: A and B marks" || bad "pwsh: marks"
+    has "$f" "${ESC}]133;D;1${BEL}" && ok "pwsh: D carries the status of a failed command" || bad "pwsh: D;1"
+else
+    echo "skip: pwsh not installed (PowerShell snippet not run)"
+fi
+[ -n "${PWSH_ONLY:-}" ] && { [ "$FAIL" = 0 ] && echo "test-shell-snippets: all passed" || echo "test-shell-snippets: FAILED"; exit "$FAIL"; }
 # 1. a prompt tool that builds PS1 from scratch before every prompt
 run rewrite 'PROMPT_COMMAND='"'"'echo "PC=$?"; PS1="\$ "'"'"'
 SOURCE' 'true' 'false' 'true' 'exit'

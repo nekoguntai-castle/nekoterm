@@ -186,6 +186,10 @@ pub enum Action {
     CopyLastOutput,
     /// Show the lines to add to a shell's start-up file for shell integration, with a Copy button.
     ShowShellIntegration,
+    /// Send a saved quick command to the active pane (through the paste path; see `quick_run`).
+    RunQuickCommand {
+        id: String,
+    },
     /// Look for a newer release now and say what was found (the automatic check stays quiet).
     CheckForUpdates,
 }
@@ -197,7 +201,7 @@ pub enum ArgType {
     Choice(&'static [&'static str]),
     /// A whole number in `min..=max`.
     Int { min: i64, max: i64 },
-    /// A bookmark id: 1..=128 characters, no control, format or bidi characters. Whether the
+    /// An id of a saved item (a bookmark or a quick command): 1..=128 characters, no control, format or bidi characters. Whether the
     /// bookmark exists is checked when the action runs.
     BookmarkId,
 }
@@ -593,6 +597,21 @@ pub const KINDS: &[KindInfo] = &[
         "Show shell integration setup",
         &[],
     ),
+    // Sends text to a session, so it is `external`: a binding for it that did not come from the
+    // Settings dialog asks before its first run, showing the whole text (`run_bound_external`).
+    // The palette lists one entry per saved quick command (`palette_view`), not this kind.
+    KindInfo {
+        id: "run_quick_command",
+        title: "Run quick command {id}",
+        args: &[ArgSpec {
+            name: "id",
+            ty: ArgType::BookmarkId,
+            default: None,
+        }],
+        defaults: &[],
+        presets: &[],
+        external: true,
+    },
     plain("check_for_updates", "Check for updates", &[]),
 ];
 
@@ -631,22 +650,93 @@ impl std::fmt::Display for ParseError {
     }
 }
 
+/// What a matched shortcut does with this press.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyPress {
+    Run,
+    /// A repeat of a held key for an action that does something beyond the window: swallowed.
+    IgnoreRepeat,
+}
+
+/// The modifiers of a press, as (control, alt, shift).
+pub type ModKeys = (bool, bool, bool);
+
+/// Finds the repeats of a held key. gpui reports `KeyDownEvent::is_held` only on Wayland: on X11 a
+/// held key arrives as a stream of ordinary presses (the releases the server generates between
+/// them are dropped), so the app tracks it itself. A press of the key that is already down
+/// (no release seen since, same modifiers) is a repeat.
+///
+/// Two things in gpui's X11 backend make this harder than it sounds. A repeat is a release and a
+/// press together, and the release is dropped only when both arrive in one batch of events, so
+/// some releases of a held key do get through ([`KeyRepeat::BOUNCE`] deals with those). And a real
+/// release can be lost when the release of a modifier follows it in the same batch (a chord let
+/// go all at once); the modifier-change event did not reach a listener here (under Xvfb none
+/// arrived). A lost release must not lock the key out, so two more things end a hold: the press
+/// of any other key ([`KeyRepeat::other_key`]; the system stops repeating a key when another goes
+/// down), and a gap of more than [`KeyRepeat::WINDOW`] since the previous press. What is left:
+/// after a lost release, the same shortcut pressed again within the window with no other key in
+/// between is taken for a repeat (the action does not run; press it again).
+#[derive(Debug, Default)]
+pub struct KeyRepeat {
+    down: Option<(String, ModKeys, std::time::Instant)>,
+    /// When the held key was last reported released. A release is only believed once no press
+    /// of the same key follows it at once: see [`KeyRepeat::BOUNCE`].
+    released: Option<std::time::Instant>,
+}
+
+impl KeyRepeat {
+    pub const WINDOW: std::time::Duration = std::time::Duration::from_secs(2);
+    /// X11 key repeat is a release and a press with the same time stamp. gpui drops that release
+    /// only when both arrive in one batch of events; split across two batches (seen under load:
+    /// a 2 s hold ran a command twice) the release is delivered. So a press that follows the
+    /// release of the same key by less than this is a repeat, not a new press. Nobody lets go of
+    /// a key and presses it again this fast; the two events of a repeat are handled one after the
+    /// other, with at most a frame drawn between them.
+    pub const BOUNCE: std::time::Duration = std::time::Duration::from_millis(100);
+
+    /// A press of `key` with `mods` at `now`: is it a repeat of a press that is still held?
+    pub fn press(&mut self, key: &str, mods: ModKeys, now: std::time::Instant) -> bool {
+        let released = self.released.take();
+        let repeat = self.down.as_ref().is_some_and(|(k, m, at)| {
+            k == key
+                && *m == mods
+                && now.saturating_duration_since(*at) < Self::WINDOW
+                && released.is_none_or(|r| now.saturating_duration_since(r) < Self::BOUNCE)
+        });
+        self.down = Some((key.to_string(), mods, now));
+        repeat
+    }
+
+    /// `key` was reported released at `now`.
+    pub fn release(&mut self, key: &str, now: std::time::Instant) {
+        if self.down.as_ref().is_some_and(|(k, _, _)| k == key) {
+            self.released = Some(now);
+        }
+    }
+
+    /// Some key went down. If it is not the held one, the hold is over.
+    pub fn other_key(&mut self, key: &str) {
+        if self.down.as_ref().is_some_and(|(k, _, _)| k != key) {
+            self.down = None;
+            self.released = None;
+        }
+    }
+}
+
+/// The one decision about key repeat: pure so a test can prove it for every action.
+pub fn key_press(held: bool, external: bool) -> KeyPress {
+    if held && external {
+        KeyPress::IgnoreRepeat
+    } else {
+        KeyPress::Run
+    }
+}
+
 fn kind_by_id(id: &str) -> Option<&'static KindInfo> {
     KINDS.iter().find(|k| k.id == id)
 }
 
-/// Characters that must not be in a bookmark id: controls, and everything that hides itself or
-/// reorders text (bidi controls, zero-width characters, soft hyphen, the Arabic and other
-/// Unicode "format" characters, tag characters).
-fn is_unsafe_id_char(c: char) -> bool {
-    c.is_control()
-        || crate::ui::display::is_hidden_format_char(c)
-        || matches!(c,
-            '\u{0600}'..='\u{0605}' | '\u{06DD}' | '\u{070F}' | '\u{0890}'..='\u{0891}'
-            | '\u{08E2}' | '\u{180E}' | '\u{200B}'..='\u{200F}' | '\u{2028}'..='\u{202E}'
-            | '\u{2060}'..='\u{206F}' | '\u{110BD}' | '\u{110CD}' | '\u{1BCA0}'..='\u{1BCA3}'
-            | '\u{1D173}'..='\u{1D17A}' | '\u{E0000}'..='\u{E007F}')
-}
+use nekoterm_store::util::is_unsafe_id_char;
 
 fn check_value(spec: &ArgSpec, v: &str) -> Result<(), String> {
     match spec.ty {
@@ -821,6 +911,7 @@ impl Action {
             Action::NextPrompt => ("next_prompt", vec![]),
             Action::CopyLastOutput => ("copy_last_output", vec![]),
             Action::ShowShellIntegration => ("show_shell_integration", vec![]),
+            Action::RunQuickCommand { id } => ("run_quick_command", vec![("id", id.clone())]),
             Action::CheckForUpdates => ("check_for_updates", vec![]),
         }
     }
@@ -832,6 +923,14 @@ impl Action {
     /// Does this action do something beyond the window (see [`KindInfo::external`])?
     pub fn is_external(&self) -> bool {
         self.kind().is_some_and(|k| k.external)
+    }
+
+    /// What a key press that matched this action leads to. Key repeat (`held`: the key is being
+    /// held down and the system repeats it) never runs an `external` action: one press is one
+    /// run, whatever the repeat rate. The repeat is still taken (it does not reach the terminal as
+    /// a typed character).
+    pub fn on_key_press(&self, held: bool) -> KeyPress {
+        key_press(held, self.is_external())
     }
 
     /// For an `external` action that does not open a bookmark: the fixed word that stands for what
@@ -849,6 +948,14 @@ impl Action {
     pub fn bookmark_id(&self) -> Option<&str> {
         match self {
             Action::OpenBookmark { id } => Some(id),
+            _ => None,
+        }
+    }
+
+    /// The quick command this action runs, for the kind that runs one.
+    pub fn quick_command_id(&self) -> Option<&str> {
+        match self {
+            Action::RunQuickCommand { id } => Some(id),
             _ => None,
         }
     }
@@ -1123,6 +1230,9 @@ fn build(kind: &'static KindInfo, given: Vec<(String, String)>) -> Result<Action
         "next_prompt" => Action::NextPrompt,
         "copy_last_output" => Action::CopyLastOutput,
         "show_shell_integration" => Action::ShowShellIntegration,
+        "run_quick_command" => Action::RunQuickCommand {
+            id: get("id")?.to_string(),
+        },
         "check_for_updates" => Action::CheckForUpdates,
         other => return Err(ParseError::UnknownAction(other.into())),
     };
@@ -2763,10 +2873,11 @@ mod tests {
                 Action::CopyLastOutput => 41,
                 Action::ShowShellIntegration => 42,
                 Action::OpenFiles => 43,
-                Action::CheckForUpdates => 44,
+                Action::RunQuickCommand { .. } => 44,
+                Action::CheckForUpdates => 45,
             }
         }
-        const VARIANTS: usize = 45;
+        const VARIANTS: usize = 46;
         assert_eq!(KINDS.len(), VARIANTS, "one KINDS row per Action variant");
         // Each row builds an action (so `build` has an arm), whose `parts` names the same row
         // and which is a different variant from every other row's.
@@ -3086,12 +3197,15 @@ mod tests {
                 | Action::ShowShellIntegration
                 | Action::CheckForUpdates
                 | Action::SwitchToTab { .. } => false,
-                Action::OpenBookmark { .. } | Action::ToggleBroadcast { .. } => true,
+                Action::OpenBookmark { .. }
+                | Action::ToggleBroadcast { .. }
+                | Action::RunQuickCommand { .. } => true,
             }
         }
         let mut samples = listed();
         samples.push(tab(1));
         samples.push(bookmark("x"));
+        samples.push(Action::RunQuickCommand { id: "x".into() });
         for a in &samples {
             assert_eq!(
                 decided_external(a),
@@ -3317,5 +3431,131 @@ mod tests {
         let d = describe_stored("toggle_broadcast_tab", "ctrl-alt-b");
         assert!(d.external, "{d:?}");
         assert!(!describe_stored("stop_broadcast", "ctrl-alt-b").external);
+    }
+
+    #[test]
+    fn a_key_that_stays_down_is_a_repeat_until_it_is_released() {
+        use std::time::{Duration, Instant};
+        let t = Instant::now();
+        let ms = |n| t + Duration::from_millis(n);
+        let ca = (true, true, false);
+        let mut k = KeyRepeat::default();
+        // The press, then the stream of repeats after the initial delay.
+        assert!(!k.press("r", ca, ms(0)));
+        for i in 1..60 {
+            assert!(k.press("r", ca, ms(600 + i * 33)), "repeat {i}");
+        }
+        // Released: the next press is a new one, and a second hold again repeats.
+        k.release("r", ms(2600));
+        assert!(!k.press("r", ca, ms(3000)));
+        assert!(k.press("r", ca, ms(3600)));
+        // Another key's release does not end it; another key's press replaces it.
+        k.release("x", ms(3610));
+        assert!(k.press("r", ca, ms(3633)));
+        assert!(!k.press("x", ca, ms(3700)));
+        assert!(!k.press("r", ca, ms(3733)));
+        // The same key with other modifiers is another press.
+        assert!(!k.press("r", (true, false, false), ms(3766)));
+        // A release that never arrives does not lock the key out: any other key ends the hold
+        // (the held key itself does not).
+        let mut k = KeyRepeat::default();
+        assert!(!k.press("r", ca, ms(0)));
+        k.other_key("r");
+        assert!(k.press("r", ca, ms(100)));
+        k.other_key("escape");
+        assert!(!k.press("r", ca, ms(200)));
+        // A busy main thread does not split a hold: a repeat handled late is still a repeat.
+        let mut k = KeyRepeat::default();
+        assert!(!k.press("r", ca, ms(0)));
+        assert!(k.press("r", ca, ms(1500)));
+        // The last bound: with no release and no other key, the key is new after the window.
+        assert!(!k.press("r", ca, ms(1500 + 2000)));
+        // Quick separate presses with their releases are never repeats.
+        let mut k = KeyRepeat::default();
+        for i in 0..5 {
+            assert!(!k.press("r", ca, ms(i * 300)));
+            k.release("r", ms(i * 300 + 60));
+        }
+        // A repeat whose release got through (X11 sends release and press together; the toolkit
+        // drops the release only when both are in one batch): still a repeat.
+        let mut k = KeyRepeat::default();
+        assert!(!k.press("r", ca, ms(0)));
+        for i in 1..40u64 {
+            k.release("r", ms(600 + i * 33));
+            assert!(k.press("r", ca, ms(600 + i * 33 + 20)), "repeat {i}");
+        }
+        // The real release at the end of that hold, then a press: new.
+        k.release("r", ms(2000));
+        assert!(!k.press("r", ca, ms(2000 + 100)));
+    }
+
+    #[test]
+    fn a_held_key_never_repeats_an_external_action() {
+        assert_eq!(key_press(false, true), KeyPress::Run);
+        assert_eq!(key_press(true, true), KeyPress::IgnoreRepeat);
+        // Ordinary actions keep their repeat (font size, tab cycling).
+        assert_eq!(key_press(true, false), KeyPress::Run);
+        assert_eq!(key_press(false, false), KeyPress::Run);
+        // Every kind, through the real classification: external kinds ignore a repeat.
+        for k in KINDS {
+            let want = if k.external {
+                KeyPress::IgnoreRepeat
+            } else {
+                KeyPress::Run
+            };
+            assert_eq!(key_press(true, k.external), want, "{}", k.id);
+        }
+        let q = Action::RunQuickCommand { id: "x".into() };
+        assert_eq!(q.on_key_press(true), KeyPress::IgnoreRepeat);
+        assert_eq!(q.on_key_press(false), KeyPress::Run);
+        assert_eq!(Action::NewTab.on_key_press(true), KeyPress::Run);
+        assert_eq!(
+            Action::ToggleBroadcast {
+                scope: BroadcastScope::All
+            }
+            .on_key_press(true),
+            KeyPress::IgnoreRepeat
+        );
+    }
+
+    #[test]
+    fn running_a_quick_command_is_external_bindable_and_not_listed() {
+        let a = parse("run_quick_command:id=0b7f-c1").expect("parses");
+        assert_eq!(
+            a,
+            Action::RunQuickCommand {
+                id: "0b7f-c1".into()
+            }
+        );
+        assert_eq!(a.text(), "run_quick_command:id=0b7f-c1");
+        assert_eq!(a.quick_command_id(), Some("0b7f-c1"));
+        assert!(a.is_external(), "it sends text to a session");
+        assert!(kind_by_id("run_quick_command").is_some_and(|k| k.external));
+        // It has no fixed word: its confirmation is bound to the command's content instead.
+        assert!(a.fixed_fingerprint().is_none());
+        // One entry per saved command is made by the palette, not one generic row.
+        assert!(
+            !listed()
+                .iter()
+                .any(|x| matches!(x, Action::RunQuickCommand { .. }))
+        );
+        // The id is checked like any id (no control characters, bounded).
+        assert!(parse("run_quick_command:id=").is_err());
+        assert!(parse("run_quick_command:id=%0A").is_err());
+        assert!(parse(&format!("run_quick_command:id={}", "a".repeat(129))).is_err());
+        assert!(parse("run_quick_command").is_err(), "the id is required");
+        // A binding from a file applies, is flagged as asking first, and cannot take a
+        // clipboard chord.
+        let km = Keymap::from_overrides(&map(&[("run_quick_command:id=q1", "alt-9")]));
+        assert_eq!(km.label(&a), None);
+        let q1 = Action::RunQuickCommand { id: "q1".into() };
+        assert_eq!(km.label(&q1).as_deref(), Some("Alt+9"));
+        assert!(describe_stored("run_quick_command:id=q1", "alt-9").external);
+        assert!(matches!(
+            Keymap::from_overrides(&BTreeMap::new()).validate_confirmed(&q1, "ctrl-shift-v"),
+            Err(BindError::ShadowsClipboard(_))
+        ));
+        let shadow = Keymap::from_overrides(&map(&[("run_quick_command:id=q1", "ctrl-shift-v")]));
+        assert_eq!(shadow.label(&q1), None, "refused, not applied");
     }
 }
