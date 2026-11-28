@@ -1,0 +1,173 @@
+# Windows release: build on GitHub-hosted runners when a v<X.Y.Z> tag is pushed, sign every asset with
+# minisign, verify the signatures, publish a GitHub release. Details: docs/windows-arm64.md,
+# "Release workflow (GitHub)".
+#
+# Forgejo ignores this directory: its runner reads the first of .forgejo/workflows, .gitea/workflows,
+# .github/workflows that exists, and .forgejo/workflows exists. Every job is also guarded with
+# github.server_url, so even a runner that did pick this file up would skip it.
+#
+# Third-party actions are pinned to a commit (the tag is in the comment). The build jobs never see the
+# signing key; only the "publish" job does, in one step.
+name: release
+
+on:
+  push:
+    tags: ['v*']
+  # Manual run: build, sign and verify, no release is created (a dry run). It uses the real signing key
+  # secret, so it also proves the secret and packaging/minisign.pub belong together.
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: pwsh
+
+jobs:
+  build:
+    name: build ${{ matrix.arch }}
+    if: github.server_url == 'https://github.com'
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          # Native arm64 on GitHub's hosted Windows 11 ARM64 runner.
+          - arch: arm64
+            runner: windows-11-arm
+          # x64 natively on the x64 runner, not cross-built on the ARM64 one: release.ps1 -Arch all
+          # (arm64 host cross-building x64) has not been run, and a native build is the configuration
+          # that was tested.
+          - arch: x64
+            runner: windows-latest
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Version (tag must match Cargo.toml)
+        id: version
+        env:
+          REF_NAME: ${{ github.ref_name }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: ./scripts/ci/release-version.ps1 -RefName $env:REF_NAME -EventName $env:EVENT_NAME
+
+      - name: Check Visual Studio, clang-cl, fxc
+        run: |
+          ./scripts/ci/check-windows-build-tools.ps1 -Arch ${{ matrix.arch }}
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Rust toolchain from rust-toolchain.toml
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $m = Select-String -LiteralPath rust-toolchain.toml -Pattern '^\s*channel\s*=\s*"([^"]+)"'
+          if (-not $m) { throw 'no channel in rust-toolchain.toml' }
+          $channel = $m.Matches[0].Groups[1].Value
+          rustup --version
+          rustup toolchain install $channel --profile minimal --no-self-update
+          rustup target add --toolchain $channel aarch64-pc-windows-msvc x86_64-pc-windows-msvc
+          $v = (& rustc "+$channel" --version)
+          Write-Host $v
+          if ($v -notmatch [regex]::Escape($channel)) { throw "rustc reports '$v', rust-toolchain.toml pins $channel" }
+
+      - name: ConPTY package (pinned by SHA-256)
+        env:
+          CONPTY_DIR: ${{ runner.temp }}\conpty
+        run: ./scripts/ci/fetch-conpty.ps1 -OutDir $env:CONPTY_DIR
+
+      - name: Build and package (release.ps1)
+        env:
+          CONPTY_DIR: ${{ runner.temp }}\conpty
+        # No -Smoke / -SetupSmoke / -PortableSmoke / -InstallSmoke: they open windows and install into the
+        # user profile; a hosted runner has no checked, interactive desktop for them.
+        run: |
+          ./scripts/windows/release.ps1 -Arch ${{ matrix.arch }} -ConptyDir $env:CONPTY_DIR -OutDir dist
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-ChildItem dist | Format-Table Name, Length
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist-${{ matrix.arch }}
+          # The .sha256 files release.ps1 also writes are not published: the minisign signatures cover the files.
+          path: |
+            dist/*.zip
+            dist/*.exe
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: sign and publish
+    needs: build
+    if: github.server_url == 'https://github.com'
+    runs-on: windows-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Version (tag must match Cargo.toml)
+        id: version
+        env:
+          REF_NAME: ${{ github.ref_name }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: ./scripts/ci/release-version.ps1 -RefName $env:REF_NAME -EventName $env:EVENT_NAME
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: dist-*
+          merge-multiple: true
+          path: dist
+
+      - name: minisign (pinned by SHA-256)
+        env:
+          MINISIGN_DIR: ${{ runner.temp }}\minisign
+        run: ./scripts/ci/fetch-minisign.ps1 -OutDir $env:MINISIGN_DIR
+
+      - name: Sign every asset
+        env:
+          NEKOTERM_RELEASE_SIGNING_KEY: ${{ secrets.NEKOTERM_RELEASE_SIGNING_KEY }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: ./scripts/ci/sign-release-assets.ps1 -Dir dist -Version $env:VERSION -Minisign $env:MINISIGN
+
+      - name: Remove the signing key file
+        if: always()
+        run: Remove-Item -LiteralPath (Join-Path $env:RUNNER_TEMP 'release-signing.key') -Force -ErrorAction SilentlyContinue
+
+      - name: Verify signatures with packaging/minisign.pub
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: ./scripts/ci/verify-release-assets.ps1 -Dir dist -Version $env:VERSION -Minisign $env:MINISIGN
+
+      - name: Keep the signed files of a dry run
+        if: github.event_name != 'push'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: signed-dry-run
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 3
+
+      - name: Create the GitHub release
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $files = @(Get-ChildItem -LiteralPath dist -File | Sort-Object Name | ForEach-Object FullName)
+          if ($files.Count -ne 12) { throw "expected 12 files (6 assets and 6 signatures), found $($files.Count)" }
+          $notes = "NekoTerm $env:VERSION for Windows, ARM64 and x64: installer (Setup), portable exe and zip package. Every file has a .minisig signature made with the NekoTerm release key (key id EA8BA53E8E3CAB99); the signed comment is 'file:<name> version:$env:VERSION'."
+          gh release create $env:TAG --verify-tag --title "NekoTerm $env:VERSION" --notes $notes $files
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

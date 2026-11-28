@@ -1,0 +1,15 @@
+# Pin for the minisign binary the Windows release workflow (.github/workflows/release.yml) signs and verifies with.
+# Read by scripts/ci/fetch-minisign.ps1, which downloads the exact URL below, checks the SHA-256 of the zip
+# against the last line, and only then extracts it.
+#
+# minisign 0.12 (jedisct1/minisign, ISC licence). The win64 zip holds native binaries for both
+# architectures: minisign-win64\aarch64\minisign.exe (used on the Windows ARM64 runner) and
+# minisign-win64\x86_64\minisign.exe. The zip's own detached signature (minisign-0.12-win64.zip.minisig)
+# was checked against the upstream key RWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3 when the pin was made.
+#
+# Update: change "version" and "url", delete the hash line, run scripts/ci/fetch-minisign.ps1 -OutDir <empty dir>
+# (it prints the computed value and fails), verify the release's .minisig with the upstream key, put the hash
+# back as the last line, and commit.
+version 0.12
+url https://github.com/jedisct1/minisign/releases/download/0.12/minisign-0.12-win64.zip
+37b600344e20c19314b2e82813db2bfdcc408b77b876f7727889dbd46d539479
