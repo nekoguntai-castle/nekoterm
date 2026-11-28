@@ -105,12 +105,17 @@ impl SettingsDialog {
         if !d.is_dirty() {
             return;
         }
-        let t = d.theme().clone();
+        let draft = d.clone();
         with_store(
             cx,
             move |svc| {
-                svc.store()
-                    .update_theme(&t)
+                // Only the colours this editor changed go onto what the store holds now.
+                let store = svc.store();
+                let fresh = store
+                    .get_theme(draft.id())
+                    .map_err(|e| crate::app::describe_store_error(&e))?;
+                store
+                    .update_theme(&draft.merged_onto(&fresh))
                     .map_err(|e| crate::app::describe_store_error(&e))
             },
             |this, r, cx| match r {

@@ -22,6 +22,8 @@ pub const PRESET_OPACITY: u8 = 80;
 /// What a material setting without an opacity (stored by an earlier build) meant: the terminal
 /// fill was drawn at 85%.
 pub const LEGACY_OPACITY: u8 = 85;
+/// Set once the start-up migration has looked at the global settings.
+pub const MIGRATED_KEY: &str = "appearance.migrated";
 
 /// What shows below 100% opacity.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -100,19 +102,41 @@ pub fn chosen_effect(s: &AppSettings) -> Effect {
         .map_or(Effect::Frosted, parse_effect)
 }
 
-/// The window opacity in percent, 30 to 100. Without a stored value it is 100, except that a
-/// material stored by an earlier build (when "Window backdrop" alone made the window see-through)
-/// keeps the 85% it was drawn with, so nobody's window turns solid after an update.
+/// The window opacity in percent, 30 to 100: the stored value, else 100 (solid). This is read
+/// from the resolved settings of a tab, so a profile that only picks an effect stays solid.
 pub fn opacity(s: &AppSettings) -> u8 {
-    if let Some(v) = s.extra.get(OPACITY_KEY).and_then(|v| v.as_i64()) {
-        return v.clamp(i64::from(MIN_OPACITY), i64::from(SOLID)) as u8;
-    }
-    match s.extra.get(EFFECT_KEY).and_then(|v| v.as_str()) {
-        Some("mica" | "mica_alt" | "acrylic") => LEGACY_OPACITY,
-        _ => SOLID,
-    }
+    s.extra
+        .get(OPACITY_KEY)
+        .and_then(|v| v.as_i64())
+        .map_or(SOLID, |v| {
+            v.clamp(i64::from(MIN_OPACITY), i64::from(SOLID)) as u8
+        })
 }
 
+/// One-time start-up migration, on the GLOBAL settings only. An earlier build made the window
+/// see-through at 85% whenever a material was stored without an opacity. So that nobody's window
+/// turns solid (or their text colours change) after an update, such a setup gets that 85%
+/// written down, and the minimum contrast it never had is kept off. Returns true when it changed
+/// something (the caller writes the settings back). Runs once: the marker stays, so resetting the
+/// opacity later means solid, as it does for everyone else.
+pub fn migrate_legacy(s: &mut AppSettings) -> bool {
+    if s.extra.contains_key(MIGRATED_KEY) {
+        return false;
+    }
+    let had_material = matches!(
+        s.extra.get(EFFECT_KEY).and_then(|v| v.as_str()),
+        Some("mica" | "mica_alt" | "acrylic")
+    );
+    if had_material && !s.extra.contains_key(OPACITY_KEY) {
+        s.extra
+            .insert(OPACITY_KEY.into(), serde_json::json!(LEGACY_OPACITY));
+        s.extra
+            .entry(crate::readable::KEY.to_string())
+            .or_insert_with(|| serde_json::json!("off"));
+    }
+    s.extra.insert(MIGRATED_KEY.into(), serde_json::json!(true));
+    true
+}
 /// How the window looks to the system.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
@@ -412,21 +436,70 @@ mod tests {
         assert_eq!(plan(5, Effect::Clear, &all_ok).opacity, 30);
     }
 
+    fn profile_with(v: serde_json::Value) -> nekoterm_store::profiles::Profile {
+        nekoterm_store::profiles::Profile {
+            id: "p".into(),
+            name: "p".into(),
+            sort_order: 0,
+            values: v.as_object().cloned().unwrap_or_default(),
+            created_at: 0,
+            updated_at: 0,
+        }
+    }
+
+    fn resolved(g: &AppSettings, p: Option<&nekoterm_store::profiles::Profile>) -> AppSettings {
+        nekoterm_store::profiles::resolve(g, p, &Default::default()).values
+    }
+
     #[test]
-    fn an_older_material_setting_keeps_its_see_through_look() {
-        assert_eq!(opacity(&with(EFFECT_KEY, json!("mica"))), LEGACY_OPACITY);
-        assert_eq!(opacity(&with(EFFECT_KEY, json!("acrylic"))), LEGACY_OPACITY);
-        assert_eq!(
-            opacity(&with(EFFECT_KEY, json!("mica_alt"))),
-            LEGACY_OPACITY
-        );
-        // Not set, or "none" (the old "opaque"): unchanged.
-        assert_eq!(opacity(&AppSettings::default()), 100);
-        assert_eq!(opacity(&with(EFFECT_KEY, json!("none"))), 100);
-        // Once an opacity is stored it decides.
-        let mut s = with(EFFECT_KEY, json!("mica"));
-        s.extra.insert(OPACITY_KEY.into(), json!(100));
-        assert_eq!(opacity(&s), 100);
+    fn a_profile_that_only_picks_an_effect_stays_solid() {
+        let p = profile_with(json!({ "ui.window_backdrop": "acrylic" }));
+        assert_eq!(opacity(&resolved(&AppSettings::default(), Some(&p))), 100);
+        let p = profile_with(json!({ "ui.window_backdrop": "mica" }));
+        assert_eq!(opacity(&resolved(&AppSettings::default(), Some(&p))), 100);
+    }
+
+    #[test]
+    fn an_older_material_setting_keeps_its_see_through_look_after_the_migration() {
+        for old in ["mica", "mica_alt", "acrylic"] {
+            let mut g = with(EFFECT_KEY, json!(old));
+            assert!(migrate_legacy(&mut g), "{old}");
+            assert_eq!(opacity(&g), LEGACY_OPACITY, "{old}");
+            // Text colours were never adjusted before: they stay that way.
+            assert_eq!(g.extra.get("ui.min_contrast"), Some(&json!("off")), "{old}");
+            // Through a profile that only changes the effect, the 85% is still the global one.
+            let p = profile_with(json!({ "ui.window_backdrop": "clear" }));
+            let r = resolved(&g, Some(&p));
+            assert_eq!(opacity(&r), 85, "{old}");
+            assert_eq!(chosen_effect(&r), Effect::Clear);
+        }
+    }
+
+    #[test]
+    fn the_migration_leaves_everything_else_alone_and_runs_once() {
+        // No material: only the marker.
+        let mut g = AppSettings::default();
+        assert!(migrate_legacy(&mut g));
+        assert_eq!(opacity(&g), 100);
+        assert!(!g.extra.contains_key("ui.min_contrast"));
+        assert!(!migrate_legacy(&mut g), "second run changes nothing");
+        // "none" (the old opaque) stays solid.
+        let mut g = with(EFFECT_KEY, json!("none"));
+        migrate_legacy(&mut g);
+        assert_eq!(opacity(&g), 100);
+        // Values the person already set are kept.
+        let mut g = with(EFFECT_KEY, json!("mica"));
+        g.extra.insert(OPACITY_KEY.into(), json!(60));
+        g.extra.insert("ui.min_contrast".into(), json!("7"));
+        migrate_legacy(&mut g);
+        assert_eq!(opacity(&g), 60);
+        assert_eq!(g.extra.get("ui.min_contrast"), Some(&json!("7")));
+        // Resetting the opacity afterwards means solid, and the next start does not undo it.
+        let mut g = with(EFFECT_KEY, json!("acrylic"));
+        migrate_legacy(&mut g);
+        g.extra.remove(OPACITY_KEY);
+        assert!(!migrate_legacy(&mut g));
+        assert_eq!(opacity(&g), 100);
     }
 
     #[test]
