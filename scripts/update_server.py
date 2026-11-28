@@ -7,8 +7,8 @@ Serves the files made by `cargo test -p nekoterm-core --test update_fixture -- -
   /repos/nekoguntai-castle/nekoterm/releases/latest        -> DIR/api.json
   /repos/nekoguntai-castle/nekoterm/releases?per_page=30   -> [DIR/api.json]  (the release-candidate channel)
   /nekoguntai-castle/nekoterm/releases/download/v0.2.0/F   -> DIR/<scenario>/F
-where <scenario> is the text in DIR/scenario ("good" or "bad"), read on every request; "norelease" makes the
-release lookup answer 404 (no published release).
+where <scenario> is the text in DIR/scenario ("good" or "bad"), read on every request; "norelease" makes
+releases/latest answer 404 and the release list answer [] (as GitHub does with no published release).
 Every request is appended to DIR/requests.log as "<path> UA=<user-agent> HEADERS=<names>".
 """
 import http.server
@@ -56,7 +56,10 @@ class H(http.server.BaseHTTPRequestHandler):
             path = None
         if path and os.path.isfile(path):
             body = open(path, "rb").read()
-        if self.path == LIST and scenario_now != "norelease":
+        if self.path == LIST and scenario_now == "norelease":
+            # The release list of a repository with no published release is empty, not a 404.
+            body = b"[]"
+        elif self.path == LIST:
             try:
                 body = b"[" + open(os.path.join(ROOT, "api.json"), "rb").read() + b"]"
             except OSError:
