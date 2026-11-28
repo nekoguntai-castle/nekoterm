@@ -88,6 +88,19 @@ new_command() { # new_command NAME DESC ENTER LINES TEXT...
   if [ -n "$desc" ]; then click 668 "$dy" 0.3; $XI type "$desc"; sleep 0.3; fi
   [ "$enter" = 1 ] && click 484 "$ey" 0.4
   local n0; n0=$(dbq "SELECT count(*) FROM quick_commands")
+  # Where Save is depends on how the help texts wrap (fonts): look for the blue button in a shot, in
+  # the strip left of the form, and fall back to the fixed row if none is found.
+  shot save-probe
+  local found; found=$(python3 -W ignore -c '
+import sys
+from PIL import Image
+im = Image.open(sys.argv[1]).convert("RGB")
+rows = []
+for y in range(350, 560):
+    n = sum(1 for x in range(265, 335) if (lambda p: p[2] > 150 and p[2] - p[0] > 100 and p[2] - p[1] > 40)(im.getpixel((x, y))))
+    if n >= 30: rows.append(y)
+print((rows[0] + rows[-1]) // 2 if rows else "")' "$OUT/save-probe.png" 2>/dev/null)
+  [ -n "$found" ] && sy=$found
   click 297 "$sy" 0.9
   # The store writes after the click: wait (bounded) for the row instead of reading it at once.
   until_ok '[ "$(dbq "SELECT count(*) FROM quick_commands")" -gt "$n0" ]' 15
