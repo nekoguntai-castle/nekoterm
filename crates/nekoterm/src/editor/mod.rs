@@ -160,18 +160,34 @@ type SecretFor<'a> = &'a dyn Fn(
     nekoterm_store::Error,
 >;
 
-/// The profile a saved bookmark names. The editor has no profile control yet, so the id it was
-/// opened with is not its own decision: it comes from the stored bookmark as it is now (a profile
-/// deleted while the editor was open has been cleared there), and an id that names no profile any
-/// more is dropped. A read that fails keeps what the editor holds rather than losing the choice.
+/// Shown when a bookmark names a profile that does not exist (an import or a sync brought the
+/// id, or it was deleted); such a bookmark uses the default profile.
+pub const PROFILE_NOT_FOUND: &str = "Profile not found (uses the default)";
+
+/// Does the bookmark name a profile that is not in the list?
+fn profile_missing(id: Option<&str>, profiles: &[nekoterm_store::profiles::Profile]) -> bool {
+    id.is_some_and(|id| !profiles.iter().any(|p| p.id == id))
+}
+
+/// The profile a saved bookmark names. `edited` is what the editor's Profile choice holds and
+/// `opened` what it held when the editor opened. A choice the user changed is theirs: it is kept
+/// when that profile exists and dropped when it does not. A choice left as it was is not the
+/// editor's decision: the id comes from the stored bookmark as it is now (a profile deleted while
+/// the editor was open has been cleared there), and an id that names no profile any more is
+/// dropped. A read that fails keeps what the editor holds rather than losing the choice.
 fn profile_id_on_save(
     st: &nekoterm_store::Store,
     id: &str,
     edited: Option<String>,
+    opened: Option<&str>,
 ) -> Option<String> {
+    let exists = |p: &str| matches!(st.find_profile(p), Ok(Some(_)) | Err(_));
+    if edited.as_deref() != opened {
+        return edited.filter(|p| exists(p));
+    }
     let current = match st.get_bookmark(id) {
         Ok(b) => b.profile_id,
-        Err(_) => return edited,
+        Err(_) => return edited.filter(|p| exists(p)),
     }?;
     match st.find_profile(&current) {
         Ok(None) => None,
@@ -186,6 +202,7 @@ fn save_blocking(
     svc: Option<crate::app::Services>,
     mut bookmark: Bookmark,
     existing: bool,
+    opened_profile: Option<String>,
     typed: TypedSecrets,
     (rm_pw, rm_pp, rm_proxy): (bool, bool, bool),
     secret: SecretFor<'_>,
@@ -201,9 +218,12 @@ fn save_blocking(
         message: describe_store_error(&e),
         unlock: false,
     };
-    if existing {
-        bookmark.profile_id = profile_id_on_save(st, &bookmark.id, bookmark.profile_id.take());
-    }
+    bookmark.profile_id = profile_id_on_save(
+        st,
+        &bookmark.id,
+        bookmark.profile_id.take(),
+        opened_profile.as_deref(),
+    );
     let (saved, keys) = if existing {
         st.update_bookmark_with_report(&bookmark).map_err(plain)?
     } else {
@@ -365,6 +385,7 @@ pub struct BookmarkEditor {
     reveal: bool,
     group_select: Entity<Select>,
     theme_select: Entity<Select>,
+    profile_select: Entity<Select>,
     hop_selects: Vec<Option<Entity<Select>>>,
     select_subs: Vec<Subscription>,
     ssh_choices: Vec<(String, String)>,
@@ -448,6 +469,14 @@ impl BookmarkEditor {
                 cx,
             )
         });
+        let profile_select = cx.new(|cx| {
+            Select::new(
+                vec![SelectOption::new("", "Default profile")],
+                Some(String::new()),
+                p,
+                cx,
+            )
+        });
         let mut subs = Vec::new();
         for f in [&password, &passphrase, &proxy_password] {
             subs.push(cx.subscribe_in(
@@ -474,6 +503,18 @@ impl BookmarkEditor {
                 this.on_changed(cx);
             }),
         );
+        subs.push(
+            cx.subscribe(&profile_select, |this, _s, ev: &SelectEvent, cx| {
+                let SelectEvent::Changed(v) = ev;
+                this.m.profile_id = (!v.is_empty()).then(|| v.clone());
+                this.on_changed(cx);
+            }),
+        );
+        subs.push(cx.observe_global::<app::ProfilesGlobal>(|this, cx| {
+            let profiles = app::profiles(cx);
+            this.fill_profile_select(&profiles, cx);
+            cx.notify();
+        }));
         let st_ui = stream_ui::StreamUi::new(p, cx);
         let mut ed = BookmarkEditor {
             st_ui,
@@ -491,6 +532,7 @@ impl BookmarkEditor {
             reveal: false,
             group_select,
             theme_select,
+            profile_select,
             hop_selects: Vec::new(),
             select_subs: Vec::new(),
             ssh_choices: Vec::new(),
@@ -639,6 +681,8 @@ impl BookmarkEditor {
                             s.set_options(topts, cx);
                             s.set_selected(Some(&tid), cx);
                         });
+                        let profiles = app::profiles(cx);
+                        this.fill_profile_select(&profiles, cx);
                         this.rebuild(window, cx);
                         // rebuild() recreates the fields: keep the keyboard on the first one.
                         if let Some(t) = this.fields.get("title") {
@@ -649,6 +693,32 @@ impl BookmarkEditor {
                 cx.notify();
             },
         );
+    }
+
+    /// Fill the Profile choice from the app's profile list. An id that names no profile shows
+    /// the "not found" text instead of a name (and is dropped when the editor saves unchanged).
+    fn fill_profile_select(
+        &mut self,
+        profiles: &[nekoterm_store::profiles::Profile],
+        cx: &mut Context<Self>,
+    ) {
+        let mut opts = vec![SelectOption::new("", "Default profile")];
+        opts.extend(
+            profiles
+                .iter()
+                .map(|p| SelectOption::new(p.id.clone(), p.name.clone())),
+        );
+        let missing = profile_missing(self.m.profile_id.as_deref(), profiles);
+        let sel = if missing {
+            None
+        } else {
+            Some(self.m.profile_id.clone().unwrap_or_default())
+        };
+        self.profile_select.update(cx, |s, cx| {
+            s.set_placeholder(PROFILE_NOT_FOUND);
+            s.set_options(opts, cx);
+            s.set_selected(sel.as_deref(), cx);
+        });
     }
 
     // --------------------------------------------------------- field plumbing
@@ -1039,7 +1109,9 @@ impl BookmarkEditor {
 
     fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let bookmark = self.build_bookmark();
+        let chosen_profile = bookmark.profile_id.clone();
         let existing = self.base.is_some();
+        let opened_profile = self.initial.profile_id.clone();
         let typed = self.typed_secrets(cx);
         let (rm_pw, rm_pp, rm_proxy) = (
             self.remove_password,
@@ -1059,6 +1131,7 @@ impl BookmarkEditor {
                     svc,
                     bookmark,
                     existing,
+                    opened_profile,
                     typed,
                     (rm_pw, rm_pp, rm_proxy),
                     &|svc| svc.secret_store(),
@@ -1069,6 +1142,12 @@ impl BookmarkEditor {
                 match r {
                     Ok((saved, lost, left_behind)) => {
                         let title = saved.title.clone();
+                        if chosen_profile.is_some() && saved.profile_id != chosen_profile {
+                            cx.emit(AppRequest::Toast(
+                                ToastLevel::Warning,
+                                format!("Saved \"{title}\". The profile it named no longer exists, so it uses the default profile."),
+                            ));
+                        }
                         for f in [&this.password, &this.passphrase, &this.proxy_password] {
                             f.update(cx, |f, cx| f.clear(cx));
                         }
@@ -1294,7 +1373,7 @@ impl BookmarkEditor {
         {
             f.update(cx, |f, _| f.set_palette(p));
         }
-        for s in [&self.group_select, &self.theme_select]
+        for s in [&self.group_select, &self.theme_select, &self.profile_select]
             .into_iter()
             .chain(self.hop_selects.iter().flatten())
         {
@@ -1617,6 +1696,23 @@ impl BookmarkEditor {
             &p,
         ));
         c = c.child(form_row("Group", None, self.group_select.clone(), &p));
+        let mut profile_col = div()
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .child(self.profile_select.clone());
+        if profile_missing(self.m.profile_id.as_deref(), &app::profiles(cx)) {
+            profile_col = profile_col.child(message(PROFILE_NOT_FOUND, p.warn));
+        }
+        c = c.child(form_row(
+            "Profile",
+            Some(
+                "Theme, font, cursor and scrollback; this bookmark's own appearance below wins"
+                    .into(),
+            ),
+            profile_col,
+            &p,
+        ));
         let colour = div()
             .flex()
             .flex_col()
@@ -2517,16 +2613,78 @@ mod tests {
         assert_eq!(opened_with, Some(p.id.clone()));
         // Still named by the stored bookmark: kept.
         assert_eq!(
-            profile_id_on_save(&st, &b.id, opened_with.clone()),
+            profile_id_on_save(&st, &b.id, opened_with.clone(), opened_with.as_deref()),
             Some(p.id.clone())
         );
         st.delete_profile(&p.id).unwrap();
-        assert_eq!(profile_id_on_save(&st, &b.id, opened_with.clone()), None);
+        assert_eq!(
+            profile_id_on_save(&st, &b.id, opened_with.clone(), opened_with.as_deref()),
+            None
+        );
         // A stored id that names nothing (an import) is dropped too.
         let mut stale = st.get_bookmark(&b.id).unwrap();
         stale.profile_id = Some("gone".into());
         st.update_bookmark(&stale).unwrap();
-        assert_eq!(profile_id_on_save(&st, &b.id, opened_with), None);
+        assert_eq!(
+            profile_id_on_save(&st, &b.id, opened_with.clone(), opened_with.as_deref()),
+            None
+        );
+    }
+
+    /// The Profile choice in the editor: a choice the user changed is kept when the profile
+    /// exists; one left as it was follows the stored bookmark.
+    #[test]
+    fn a_changed_profile_choice_is_kept_if_the_profile_exists() {
+        let st = nekoterm_store::Store::open_in_memory().unwrap();
+        let a = st.create_profile("a", Default::default()).unwrap();
+        let b2 = st.create_profile("b", Default::default()).unwrap();
+        let bm = st.create_bookmark(Bookmark::ssh("x", "h", "u")).unwrap();
+        // None -> a: the user's choice.
+        assert_eq!(
+            profile_id_on_save(&st, &bm.id, Some(a.id.clone()), None),
+            Some(a.id.clone())
+        );
+        // a -> b, and back to "Default profile".
+        assert_eq!(
+            profile_id_on_save(&st, &bm.id, Some(b2.id.clone()), Some(a.id.as_str())),
+            Some(b2.id.clone())
+        );
+        assert_eq!(
+            profile_id_on_save(&st, &bm.id, None, Some(a.id.as_str())),
+            None
+        );
+        // A choice that names nothing (the profile was deleted meanwhile) is dropped.
+        assert_eq!(
+            profile_id_on_save(&st, &bm.id, Some("gone".into()), None),
+            None
+        );
+        // A new bookmark, choice left as it opened (a copy of a bookmark that named a profile
+        // that is gone): dropped too.
+        assert_eq!(
+            profile_id_on_save(&st, "new-id", Some("gone".into()), Some("gone")),
+            None
+        );
+        // A new bookmark has no stored row: the choice stands.
+        assert_eq!(
+            profile_id_on_save(&st, "new-id", Some(a.id.clone()), None),
+            Some(a.id)
+        );
+    }
+
+    #[test]
+    fn a_profile_id_that_names_nothing_is_reported() {
+        let p = |id: &str| nekoterm_store::profiles::Profile {
+            id: id.into(),
+            name: id.into(),
+            sort_order: 0,
+            values: Default::default(),
+            created_at: 0,
+            updated_at: 0,
+        };
+        assert!(!profile_missing(None, &[]));
+        assert!(!profile_missing(Some("a"), &[p("a")]));
+        assert!(profile_missing(Some("gone"), &[p("a")]));
+        assert_eq!(PROFILE_NOT_FOUND, "Profile not found (uses the default)");
     }
 
     fn g(id: &str, name: &str, parent: Option<&str>, order: i64) -> Group {
@@ -2555,6 +2713,7 @@ mod tests {
             Some(svc.clone()),
             b,
             false,
+            None,
             typed,
             (false, false, false),
             &|_| Err(nekoterm_store::Error::KeychainNotAnswering),
@@ -2582,6 +2741,7 @@ mod tests {
             Some(svc.clone()),
             b,
             false,
+            None,
             typed,
             (false, false, false),
             &|_| Err(nekoterm_store::Error::KeychainCancelled),
@@ -2613,6 +2773,7 @@ mod tests {
             Some(svc.clone()),
             b,
             false,
+            None,
             typed,
             (false, false, false),
             &|_| Err(nekoterm_store::Error::KeychainStillWaiting),
