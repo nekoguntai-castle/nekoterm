@@ -552,10 +552,15 @@ pub(super) async fn connect_local_x11(number: u32) -> std::io::Result<Box<dyn su
     connect_x11_socket(Path::new(&path)).await
 }
 
-/// No owner check on Unix (see `platform::check_local_x11_peer`).
+/// TCP to an X server; no owner check on Unix (see `platform::connect_x11_tcp`).
 #[cfg(feature = "ssh")]
-pub(super) fn check_local_x11_peer(_s: &tokio::net::TcpStream) -> std::io::Result<()> {
-    Ok(())
+pub(super) async fn connect_x11_tcp(
+    ip: std::net::IpAddr,
+    port: u16,
+) -> std::io::Result<tokio::net::TcpStream> {
+    let s = tokio::net::TcpStream::connect((ip, port)).await?;
+    let _ = s.set_nodelay(true);
+    Ok(s)
 }
 
 #[cfg(feature = "ssh")]

@@ -10,7 +10,7 @@
 use std::io;
 use std::net::SocketAddrV4;
 
-use windows_sys::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, NO_ERROR};
+use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_INSUFFICIENT_BUFFER, NO_ERROR};
 use windows_sys::Win32::NetworkManagement::IpHelper::{
     GetExtendedTcpTable, MIB_TCPROW_OWNER_PID, TCP_TABLE_OWNER_PID_CONNECTIONS,
 };
@@ -21,7 +21,7 @@ use windows_sys::Win32::System::Threading::{
 };
 
 use super::acl;
-use crate::platform::x11_peer::{TcpRow, server_pid};
+use crate::platform::x11_peer::{Owner, TcpRow, server_owner};
 use crate::winjob::OwnedHandle;
 
 /// Reads of the table that may find it too small (it can grow between the size query and the read).
@@ -42,9 +42,17 @@ pub(super) fn check_owner(server: SocketAddrV4, client: SocketAddrV4) -> io::Res
         )
     };
     let rows = tcp_rows().map_err(|e| refuse(&format!("reading the TCP table: {e}")))?;
-    let pid = server_pid(&rows, server, client)
-        .ok_or_else(|| refuse("this connection is not in the TCP table"))?;
-    let theirs = process_user(pid).map_err(|e| refuse(&format!("the owning process: {e}")))?;
+    let pid = match server_owner(&rows, server, client) {
+        Owner::Pid(p) => p,
+        Owner::Gone => {
+            return Err(io::Error::new(
+                io::ErrorKind::ConnectionAborted,
+                "the X server closed the connection before it could be checked",
+            ));
+        }
+        Owner::Ambiguous => return Err(refuse("several processes claim this connection")),
+    };
+    let theirs = process_user(pid).map_err(|e| refuse(&e.to_string()))?;
     let mine = acl::current_user().map_err(|e| refuse(&format!("our own user: {e}")))?;
     if theirs.equals(&mine) {
         Ok(())
@@ -54,18 +62,32 @@ pub(super) fn check_owner(server: SocketAddrV4, client: SocketAddrV4) -> io::Res
 }
 
 /// The user SID of process `pid`; fails when the process or its token cannot be opened (another
-/// user's process usually gives access denied).
+/// user's process usually gives access denied; so does an elevated process, for a normal one).
 fn process_user(pid: u32) -> io::Result<acl::Sid> {
     // SAFETY: plain call; the returned handle (or null) is owned by the guard.
     let process =
         OwnedHandle::new(unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) });
     if !process.is_valid() {
-        return Err(io::Error::last_os_error());
+        let e = io::Error::last_os_error();
+        return Err(io::Error::new(
+            e.kind(),
+            format!("opening process {pid}: {e}"),
+        ));
     }
     let mut token = std::ptr::null_mut();
     // SAFETY: `process` is a valid process handle; `token` receives a handle we own.
     if unsafe { OpenProcessToken(process.raw(), TOKEN_QUERY, &mut token) } == 0 {
-        return Err(io::Error::last_os_error());
+        let e = io::Error::last_os_error();
+        let msg = if e.raw_os_error() == i32::try_from(ERROR_ACCESS_DENIED).ok() {
+            format!(
+                "reading the token of process {pid}: access denied; an X server running as \
+                 administrator cannot be checked from a normal process: start it without \
+                 \"Run as administrator\""
+            )
+        } else {
+            format!("reading the token of process {pid}: {e}")
+        };
+        return Err(io::Error::new(e.kind(), msg));
     }
     let token = OwnedHandle::new(token);
     acl::token_user(&token)
@@ -138,6 +160,7 @@ fn parse(buf: &[u64], used: u32) -> io::Result<Vec<TcpRow>> {
             local_port: r.dwLocalPort,
             remote_addr: r.dwRemoteAddr,
             remote_port: r.dwRemotePort,
+            state: r.dwState,
             pid: r.dwOwningPid,
         });
     }
@@ -169,10 +192,44 @@ mod tests {
     #[tokio::test]
     async fn the_seam_function_passes_for_our_own_listener() {
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let c = tokio::net::TcpStream::connect(l.local_addr().unwrap())
+        let port = l.local_addr().unwrap().port();
+        // Also through the IPv4-mapped spelling.
+        let ip = std::net::Ipv4Addr::LOCALHOST;
+        let s = crate::platform::connect_x11_tcp(ip.into(), port)
             .await
-            .unwrap();
-        crate::platform::check_local_x11_peer(&c).expect("own listener");
+            .expect("own listener");
+        assert!(s.nodelay().unwrap());
+        crate::platform::connect_x11_tcp(ip.to_ipv6_mapped().into(), port)
+            .await
+            .expect("own listener, mapped");
+    }
+
+    #[tokio::test]
+    async fn an_ipv6_loopback_server_is_refused_with_a_hint() {
+        // Skipped where the machine has no IPv6 loopback.
+        let Ok(l) = tokio::net::TcpListener::bind("[::1]:0").await else {
+            return;
+        };
+        let port = l.local_addr().unwrap().port();
+        let e = crate::platform::connect_x11_tcp(std::net::Ipv6Addr::LOCALHOST.into(), port)
+            .await
+            .expect_err("IPv6 loopback");
+        assert_eq!(e.kind(), io::ErrorKind::PermissionDenied);
+        assert!(e.to_string().contains("127.0.0.1"), "{e}");
+    }
+
+    #[tokio::test]
+    async fn a_remote_address_is_not_looked_up() {
+        // A documentation address (TEST-NET-1) never answers, so the connect itself fails or
+        // times out: it must not be turned into an owner-check error.
+        let r = tokio::time::timeout(
+            std::time::Duration::from_millis(300),
+            crate::platform::connect_x11_tcp(std::net::Ipv4Addr::new(192, 0, 2, 1).into(), 6000),
+        )
+        .await;
+        if let Ok(Err(e)) = r {
+            assert!(!e.to_string().contains("another user"), "{e}");
+        }
     }
 
     #[tokio::test]
@@ -186,16 +243,28 @@ mod tests {
         let mut client = v4(c.local_addr().unwrap());
         client.set_port(if client.port() == 1 { 2 } else { 1 });
         let e = check_owner(server, client).expect_err("no row");
-        assert_eq!(e.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(e.kind(), io::ErrorKind::ConnectionAborted);
         assert!(
             e.to_string()
-                .contains("another user or could not be checked")
+                .contains("closed the connection before it could be checked"),
+            "{e}"
         );
     }
 
     #[test]
-    fn a_pid_that_cannot_be_opened_is_refused() {
+    fn a_pid_that_cannot_be_opened_is_refused_and_named() {
         // Process id 0 is the idle process: OpenProcess refuses it.
-        assert!(process_user(0).is_err());
+        let e = process_user(0).err().expect("pid 0 cannot be opened");
+        assert!(e.to_string().contains("opening process 0"), "{e}");
+    }
+
+    #[test]
+    fn the_system_process_is_not_us() {
+        // Process id 4 is System: it cannot be read from a normal process, or it is another user.
+        let mine = acl::current_user().expect("own user");
+        match process_user(4) {
+            Err(_) => {}
+            Ok(sid) => assert!(!sid.equals(&mine)),
+        }
     }
 }
