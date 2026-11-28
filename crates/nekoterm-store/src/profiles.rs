@@ -177,6 +177,12 @@ pub fn validate_layer_against(
     Ok(())
 }
 
+/// Remove the values that name a file on this machine (`SettingInfo::local_path`) from a
+/// profile's values: they are not exported.
+pub fn strip_local_paths(values: &mut Values) {
+    values.retain(|k, _| !registry::find(k).is_some_and(|i| i.local_path));
+}
+
 /// Lenient check for an import: drop, one key at a time, a known key with a bad value, a known
 /// key that does not belong at `scope`, and unknown keys beyond the bounds, each with a warning
 /// that names `label` and the key. Known keys are counted first, so a flood of unknown keys never
@@ -190,6 +196,9 @@ pub fn sanitize_layer(scope: Scope, map: &mut Values, label: &str, warnings: &mu
             continue;
         }
         match classify(scope, k) {
+            KeyClass::Known(i) if i.local_path && scope == Scope::Profile => {
+                drop_known.push((k.clone(), "it names a file on another computer"))
+            }
             KeyClass::Known(i) => {
                 if !check_known(i, v) {
                     drop_known.push((k.clone(), "its value is invalid"));
@@ -1003,6 +1012,14 @@ mod tests {
             "cursor_blink",
             "scrollback_lines",
             "copy_on_select",
+            "ui.window_opacity",
+            "ui.window_backdrop",
+            "ui.bg_image",
+            "ui.bg_image_fit",
+            "ui.bg_image_position",
+            "ui.bg_image_dim",
+            "ui.min_contrast",
+            "ui.tab_tint",
         ];
         want.sort_unstable();
         assert_eq!(prof, want);
@@ -1018,7 +1035,11 @@ mod tests {
             .iter()
             .filter(|s| s.scopes.contains(&Scope::Profile))
         {
-            assert!(s.portable, "{} is in a profile but not portable", s.key);
+            assert!(
+                s.portable || s.key.starts_with("ui."),
+                "{} is in a profile but not portable",
+                s.key
+            );
             assert!(!s.secret_adjacent, "{}", s.key);
             assert!(
                 !matches!(s.kind, Kind::ChordMap | Kind::TextList),
@@ -1513,5 +1534,49 @@ mod tests {
             Value::Object(o),
             json!({"font_size": 20, "theme_id": "t", "future": 1})
         );
+    }
+
+    #[test]
+    fn appearance_keys_resolve_through_profiles_and_are_checked() {
+        let g = AppSettings::default();
+        let p = Profile {
+            id: "p".into(),
+            name: "p".into(),
+            sort_order: 0,
+            values: vals(json!({
+                "ui.window_opacity": 70,
+                "ui.window_backdrop": "clear",
+                "ui.bg_image_dim": 95
+            })),
+            created_at: 0,
+            updated_at: 0,
+        };
+        let r = resolve_quiet(&g, Some(&p), &Values::default());
+        assert_eq!(r.values.extra.get("ui.window_opacity"), Some(&json!(70)));
+        assert_eq!(
+            r.values.extra.get("ui.window_backdrop"),
+            Some(&json!("clear"))
+        );
+        // 95 is outside 0..=90: skipped, the global (absent) value applies.
+        assert_eq!(r.values.extra.get("ui.bg_image_dim"), None);
+        assert_eq!(r.source.get("ui.window_opacity"), Some(&Layer::Profile));
+        assert_eq!(r.skipped.len(), 1);
+    }
+
+    #[test]
+    fn an_image_path_is_not_exported_and_not_imported_in_a_profile() {
+        let mut v = vals(json!({"ui.bg_image": "/pics/a.png", "ui.bg_image_dim": 40}));
+        strip_local_paths(&mut v);
+        assert_eq!(Value::Object(v), json!({"ui.bg_image_dim": 40}));
+        let mut w = Vec::new();
+        let mut v = vals(json!({"ui.bg_image": "/pics/a.png", "ui.bg_image_dim": 40}));
+        sanitize_layer(Scope::Profile, &mut v, "profile", &mut w);
+        assert!(!v.contains_key("ui.bg_image"));
+        assert!(v.contains_key("ui.bg_image_dim"));
+        assert_eq!(w.len(), 1);
+        // The write path (a person choosing the picture on this machine) still takes it.
+        assert!(validate_layer(Scope::Profile, &vals(json!({"ui.bg_image": "/pics/a.png"}))).is_ok());
+        // A bookmark cannot set any of these.
+        assert!(validate_layer(Scope::Connection, &vals(json!({"ui.window_opacity": 80}))).is_err());
     }
 }
