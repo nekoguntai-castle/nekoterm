@@ -20,9 +20,9 @@ use crate::ui::widgets::{
     ButtonKind, button, checkbox, focus_ring, form_row, message, section_title, segment, segmented,
 };
 use gpui::{
-    AnyElement, AppContext, Context, Div, ElementId, Entity, InteractiveElement, IntoElement,
-    KeyDownEvent, ParentElement, StatefulInteractiveElement, Styled, Subscription, Task, Window,
-    canvas, div, px,
+    AnyElement, AppContext, Context, Div, ElementId, Entity, Focusable, InteractiveElement,
+    IntoElement, KeyDownEvent, ParentElement, StatefulInteractiveElement, Styled, Subscription,
+    Task, Window, canvas, div, px,
 };
 use nekoterm_store::Error as StoreError;
 use nekoterm_store::profiles::{MAX_NAME_CHARS, MAX_PROFILES, Profile, Values};
@@ -102,7 +102,7 @@ fn number_text(f: f64) -> String {
 pub fn describe_value(
     info: &SettingInfo,
     v: &Value,
-    theme_name: &dyn Fn(&str) -> Option<String>,
+    theme_name: &dyn Fn(&str) -> Result<String, String>,
 ) -> String {
     let text = match (info.kind, v) {
         (Kind::Bool, Value::Bool(b)) => (if *b { "On" } else { "Off" }).to_string(),
@@ -119,7 +119,10 @@ pub fn describe_value(
             }
         }
         (_, Value::String(s)) => match info.key {
-            "theme_id" => theme_name(s).unwrap_or_else(|| s.clone()),
+            "theme_id" => match theme_name(s) {
+                Ok(n) => n,
+                Err(fallback) => format!("Theme not found (uses {fallback})"),
+            },
             "font_family" if s.trim().is_empty() || s == "monospace" => {
                 "automatic (best installed monospace)".to_string()
             }
@@ -134,11 +137,19 @@ pub fn describe_value(
 pub fn status_text(
     info: &SettingInfo,
     state: &RowState,
-    theme_name: &dyn Fn(&str) -> Option<String>,
+    theme_name: &dyn Fn(&str) -> Result<String, String>,
 ) -> String {
     let shown = describe_value(info, state.effective(), theme_name);
     match state {
-        RowState::Set(_) => "Set by this profile".to_string(),
+        RowState::Set(v) => {
+            let missing =
+                info.key == "theme_id" && v.as_str().is_some_and(|id| theme_name(id).is_err());
+            if missing {
+                format!("Set by this profile. {shown}")
+            } else {
+                "Set by this profile".to_string()
+            }
+        }
         RowState::Inherited(_) => format!("Inherited from Settings: {shown}"),
         RowState::Ignored(_) => {
             format!("The stored value is not valid here and is ignored. Uses Settings: {shown}")
@@ -213,6 +224,21 @@ pub fn copy_name(name: &str, taken: &[&str]) -> String {
     first
 }
 
+/// The values a copy of a profile starts with: the same layer checks a write applies, so a
+/// value the original keeps but that is not valid here (written by another build) is left out
+/// and cannot make the copy fail.
+pub fn copy_values(src: &Values) -> Values {
+    let mut v = src.clone();
+    let mut warnings = Vec::new();
+    nekoterm_store::profiles::sanitize_layer(
+        nekoterm_store::settings_registry::Scope::Profile,
+        &mut v,
+        "profile",
+        &mut warnings,
+    );
+    v
+}
+
 /// Text for a store error on a profile action: names the limit or the clash.
 pub fn error_text(e: &StoreError) -> String {
     match e {
@@ -255,6 +281,61 @@ pub fn profile_infos() -> Vec<&'static SettingInfo> {
 }
 
 // ======================================================================== state
+/// Typed values not written yet, for one profile. A batch belongs to the profile it was typed
+/// for: a value for another profile starts a new batch and hands back the old one.
+#[derive(Default, Debug)]
+pub struct Pending {
+    for_id: Option<String>,
+    writes: Vec<(&'static str, Option<Value>)>,
+}
+
+pub type Batch = (String, Vec<(&'static str, Option<Value>)>);
+
+impl Pending {
+    pub fn has(&self, key: &str) -> bool {
+        self.writes.iter().any(|(k, _)| *k == key)
+    }
+
+    /// Add a write (`None` removes the key). Returns the batch that was waiting for another
+    /// profile, which the caller must write first.
+    pub fn add(&mut self, id: &str, key: &'static str, value: Option<Value>) -> Option<Batch> {
+        let old = if self.for_id.as_deref() != Some(id) {
+            self.take()
+        } else {
+            None
+        };
+        self.for_id = Some(id.to_string());
+        self.writes.retain(|(k, _)| *k != key);
+        self.writes.push((key, value));
+        old
+    }
+
+    /// Everything waiting, leaving nothing behind (`None` when nothing waits).
+    pub fn take(&mut self) -> Option<Batch> {
+        let id = self.for_id.take();
+        let writes = std::mem::take(&mut self.writes);
+        match id {
+            Some(id) if !writes.is_empty() => Some((id, writes)),
+            _ => None,
+        }
+    }
+
+    /// Forget what waits for this profile (it was deleted: writing would only fail).
+    pub fn discard_for(&mut self, id: &str) {
+        if self.for_id.as_deref() == Some(id) {
+            self.for_id = None;
+            self.writes.clear();
+        }
+    }
+}
+
+/// May a widget be refilled from the stored value? Always when forced (the selection changed,
+/// or the store refused a write); otherwise never while it has the keyboard or holds text that
+/// does not parse yet (the user is on the way to a valid number), and never while a typed value
+/// for it waits to be written.
+pub fn may_refill(force: bool, focused: bool, parses: bool, waiting: bool) -> bool {
+    force || (!focused && parses && !waiting)
+}
 
 pub struct ProfilesUi {
     pub selected: Option<String>,
@@ -271,9 +352,9 @@ pub struct ProfilesUi {
     synced_for: Option<String>,
     /// The (id, name) pairs the default selector was built from.
     default_opts: Vec<(String, String)>,
-    /// Typed values not written yet: key to value (`None` removes the key), for `pending_for`.
-    pending: Vec<(&'static str, Option<Value>)>,
-    pending_for: Option<String>,
+    pending: Pending,
+    /// The (id, name) pairs the theme choice was built from.
+    theme_opts: Vec<(String, String)>,
     flush_task: Option<Task<()>>,
     pub _subs: Vec<Subscription>,
 }
@@ -282,11 +363,31 @@ fn select_opts(items: impl Iterator<Item = (String, String)>) -> Vec<SelectOptio
     items.map(|(v, l)| SelectOption::new(v, l)).collect()
 }
 
+/// The value the Settings page stores for "choose the best installed monospace font".
+const AUTO_FONT: &str = "monospace";
+
+/// The installed families, after an "Automatic" entry for the default value, so a row that
+/// inherits it shows a choice and not an empty box.
+pub fn font_options(fonts: &[String]) -> Vec<SelectOption> {
+    std::iter::once(SelectOption::new(
+        AUTO_FONT,
+        "Automatic (best installed monospace)",
+    ))
+    .chain(
+        fonts
+            .iter()
+            .filter(|f| f.as_str() != AUTO_FONT)
+            .map(|f| SelectOption::new(f.clone(), f.clone())),
+    )
+    .collect()
+}
+
 impl ProfilesUi {
     pub fn new(
         s: &AppSettings,
         fonts: &[String],
         p: Palette,
+        window: &Window,
         cx: &mut Context<SettingsDialog>,
     ) -> ProfilesUi {
         let name = cx.new(|cx| {
@@ -306,17 +407,8 @@ impl ProfilesUi {
             sel.set_width(px(260.0));
             sel
         });
-        let font = cx.new(|cx| {
-            Select::new(
-                fonts
-                    .iter()
-                    .map(|f| SelectOption::new(f.clone(), f.clone()))
-                    .collect(),
-                Some(s.font_family.clone()),
-                p,
-                cx,
-            )
-        });
+        let font =
+            cx.new(|cx| Select::new(font_options(fonts), Some(s.font_family.clone()), p, cx));
         let theme = cx.new(|cx| {
             Select::new(
                 select_opts(
@@ -408,11 +500,10 @@ impl ProfilesUi {
             ));
         }
         // The list is the app's snapshot: when it is replaced, the page follows.
-        subs.push(
-            cx.observe_global::<ProfilesGlobal>(|this: &mut SettingsDialog, cx| {
-                this.pf_list_changed(cx)
-            }),
-        );
+        subs.push(cx.observe_global_in::<ProfilesGlobal>(
+            window,
+            |this: &mut SettingsDialog, window, cx| this.pf_list_changed(window, cx),
+        ));
 
         ProfilesUi {
             selected: None,
@@ -427,8 +518,8 @@ impl ProfilesUi {
             scrollback,
             synced_for: None,
             default_opts: Vec::new(),
-            pending: Vec::new(),
-            pending_for: None,
+            pending: Pending::default(),
+            theme_opts: Vec::new(),
             flush_task: None,
             _subs: subs,
         }
@@ -457,23 +548,27 @@ impl SettingsDialog {
         self.pf_list(cx).iter().find(|p| p.id == id).cloned()
     }
 
-    fn pf_theme_name(cx: &gpui::App) -> impl Fn(&str) -> Option<String> {
+    fn pf_theme_name(cx: &gpui::App) -> impl Fn(&str) -> Result<String, String> {
         let themes = crate::app::themes(cx);
-        move |id: &str| themes.iter().find(|t| t.id == id).map(|t| t.name.clone())
+        move |id: &str| match themes.iter().find(|t| t.id == id) {
+            Some(t) => Ok(t.name.clone()),
+            None => Err(crate::appearance::find_theme(&themes, id).name.clone()),
+        }
     }
 
     /// Keep the selection valid and the value widgets in step with the list.
-    pub(super) fn pf_list_changed(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn pf_list_changed(&mut self, window: &Window, cx: &mut Context<Self>) {
         let list = self.pf_list(cx);
         self.pf.selected = selection_after_reload(self.pf.selected.as_deref(), &list);
-        self.pf_sync_widgets(false, cx);
+        self.pf_sync_widgets(false, Some(window), cx);
         cx.notify();
     }
 
     /// Fill the value widgets from the selected profile (the Settings value where it sets none).
-    /// With `force` all of them; otherwise only those whose shown value differs and that have no
-    /// typed value waiting to be written (so a key typed a moment ago is never overwritten).
-    fn pf_sync_widgets(&mut self, force: bool, cx: &mut Context<Self>) {
+    /// With `force` all of them. Otherwise a widget is refilled only when it may be
+    /// ([`may_refill`]): not while it has the keyboard, holds text that does not parse yet, or has
+    /// a typed value waiting to be written.
+    fn pf_sync_widgets(&mut self, force: bool, window: Option<&Window>, cx: &mut Context<Self>) {
         let Some(profile) = self.pf_selected_profile(cx) else {
             self.pf.synced_for = None;
             return;
@@ -481,25 +576,22 @@ impl SettingsDialog {
         let force = force || self.pf.synced_for.as_deref() != Some(profile.id.as_str());
         self.pf.synced_for = Some(profile.id.clone());
         let global = crate::app::settings(cx);
-        let waiting = |this: &Self, k: &str| this.pf.pending.iter().any(|(pk, _)| *pk == k);
         for info in profile_infos() {
-            if !force && waiting(self, info.key) {
-                continue;
-            }
+            let waiting = self.pf.pending.has(info.key);
             let state = row_state(info, &profile, &global);
             let v = state.effective().clone();
             match info.key {
-                "font_family" => {
+                "font_family" | "theme_id" => {
                     let t = v.as_str().unwrap_or_default().to_string();
-                    self.pf.font.update(cx, |s, cx| {
-                        if s.selected() != Some(t.as_str()) {
-                            s.set_selected(Some(&t), cx)
-                        }
-                    });
-                }
-                "theme_id" => {
-                    let t = v.as_str().unwrap_or_default().to_string();
-                    self.pf.theme.update(cx, |s, cx| {
+                    let sel = if info.key == "font_family" {
+                        &self.pf.font
+                    } else {
+                        &self.pf.theme
+                    };
+                    if !may_refill(force, false, true, waiting) {
+                        continue;
+                    }
+                    sel.update(cx, |s, cx| {
                         if s.selected() != Some(t.as_str()) {
                             s.set_selected(Some(&t), cx)
                         }
@@ -508,10 +600,16 @@ impl SettingsDialog {
                 "font_size" | "scrollback_lines" => {
                     let Some(f) = v.as_f64() else { continue };
                     let field = if info.key == "font_size" {
-                        &self.pf.size
+                        self.pf.size.clone()
                     } else {
-                        &self.pf.scrollback
+                        self.pf.scrollback.clone()
                     };
+                    let focused = window
+                        .is_some_and(|w| field.read(cx).focus_handle(cx).contains_focused(w, &*cx));
+                    let parses = field.read(cx).value(cx).is_some();
+                    if !may_refill(force, focused, parses, waiting) {
+                        continue;
+                    }
                     field.update(cx, |n, cx| {
                         if n.value(cx) != Some(f) {
                             n.set_value(f, cx)
@@ -530,12 +628,15 @@ impl SettingsDialog {
 
     // ---------------------------------------------------------------- selection
 
+    /// Select a profile. A name edit in progress is for the profile that was selected, so it ends.
     fn pf_select(&mut self, id: Option<String>, cx: &mut Context<Self>) {
         self.pf_flush(cx);
         self.pf.selected = id;
+        self.pf.editing = None;
+        self.pf.edit_err = None;
         self.pf.msg = None;
         self.pf.synced_for = None;
-        self.pf_sync_widgets(true, cx);
+        self.pf_sync_widgets(true, None, cx);
         cx.notify();
     }
 
@@ -552,12 +653,9 @@ impl SettingsDialog {
         let Some(id) = self.pf.selected.clone() else {
             return;
         };
-        if self.pf.pending_for.as_deref() != Some(id.as_str()) {
-            self.pf_flush(cx);
-            self.pf.pending_for = Some(id);
+        if let Some(old) = self.pf.pending.add(&id, key, value) {
+            self.pf_write(old, cx);
         }
-        self.pf.pending.retain(|(k, _)| *k != key);
-        self.pf.pending.push((key, value));
         self.pf.msg = None;
         if immediate {
             self.pf_flush(cx);
@@ -572,17 +670,16 @@ impl SettingsDialog {
         cx.notify();
     }
 
-    /// Write what is waiting, as one store call (one change event).
+    /// Write what is waiting, as one store call (one change event). Called when the dialog
+    /// closes, so a value typed a moment before is not lost.
     pub(super) fn pf_flush(&mut self, cx: &mut Context<Self>) {
         self.pf.flush_task = None;
-        let Some(id) = self.pf.pending_for.take() else {
-            self.pf.pending.clear();
-            return;
-        };
-        let writes = std::mem::take(&mut self.pf.pending);
-        if writes.is_empty() {
-            return;
+        if let Some(batch) = self.pf.pending.take() {
+            self.pf_write(batch, cx);
         }
+    }
+
+    fn pf_write(&mut self, (id, writes): Batch, cx: &mut Context<Self>) {
         with_store(
             cx,
             move |svc| {
@@ -607,7 +704,7 @@ impl SettingsDialog {
                     // The store refused (a limit, a value out of range): show why and put the
                     // widgets back to what is stored.
                     this.pf_error(e, cx);
-                    this.pf_sync_widgets(true, cx);
+                    this.pf_sync_widgets(true, None, cx);
                 }
             },
         );
@@ -726,7 +823,10 @@ impl SettingsDialog {
         let name = self.pf.name.read(cx).text().to_string();
         let list = self.pf_list(cx);
         let source_values = match &what {
-            NameEdit::Duplicate(id) => list.iter().find(|p| p.id == *id).map(|p| p.values.clone()),
+            NameEdit::Duplicate(id) => list
+                .iter()
+                .find(|p| p.id == *id)
+                .map(|p| copy_values(&p.values)),
             _ => None,
         };
         with_store(
@@ -832,9 +932,9 @@ impl SettingsDialog {
             move |svc| svc.store().delete_profile(&id2).map_err(|e| error_text(&e)),
             move |this, r, cx| match r {
                 Some(Ok(rep)) => {
+                    // Whatever was typed for it can only fail now, selected or not.
+                    this.pf.pending.discard_for(&id);
                     if this.pf.selected.as_deref() == Some(id.as_str()) {
-                        this.pf.pending.clear();
-                        this.pf.pending_for = None;
                         this.pf_select(next, cx);
                     }
                     this.pf.msg = Some((
@@ -939,9 +1039,10 @@ impl SettingsDialog {
             self.pf.synced_for = None;
         }
         if self.pf.synced_for.is_none() && self.pf.selected.is_some() {
-            self.pf_sync_widgets(true, cx);
+            self.pf_sync_widgets(true, None, cx);
         }
         self.pf_refresh_default_select(&list, cx);
+        self.pf_refresh_theme_select(cx);
 
         let global = crate::app::settings(cx);
         let default_id = global.default_profile_id.clone();
@@ -1127,6 +1228,23 @@ impl SettingsDialog {
         c.child(self.pf_hl_row("profiles.values", values, p))
     }
 
+    /// Keep the theme choice's options in step with the installed themes (a theme added,
+    /// renamed or deleted in the Themes page), as the General page does.
+    fn pf_refresh_theme_select(&mut self, cx: &mut Context<Self>) {
+        let opts: Vec<(String, String)> = crate::app::themes(cx)
+            .iter()
+            .map(|t| (t.id.clone(), t.name.clone()))
+            .collect();
+        if opts == self.pf.theme_opts {
+            return;
+        }
+        let o = select_opts(opts.iter().cloned());
+        self.pf.theme.update(cx, |s, cx| s.set_options(o, cx));
+        self.pf.theme_opts = opts;
+        // The kept choice may have just become valid (or invalid): show what the profile holds.
+        self.pf.synced_for = None;
+        self.pf_sync_widgets(true, None, cx);
+    }
     /// Keep the default selector's options and choice in step with the list and the settings.
     fn pf_refresh_default_select(&mut self, list: &[Profile], cx: &mut Context<Self>) {
         let opts: Vec<(String, String)> = list
@@ -1300,8 +1418,8 @@ mod tests {
         registry::find(k).expect("registry key")
     }
 
-    fn no_themes(_: &str) -> Option<String> {
-        None
+    fn no_themes(_: &str) -> Result<String, String> {
+        Err("NekoTerm Dark".to_string())
     }
 
     fn ids(v: &[&str]) -> Vec<String> {
@@ -1406,27 +1524,130 @@ mod tests {
             "automatic (best installed monospace)"
         );
         assert_eq!(d("font_family", json!("Fira Code")), "Fira Code");
-        let names = |id: &str| (id == "t1").then(|| "Nord".to_string());
+        let names = |id: &str| {
+            if id == "t1" {
+                Ok("Nord".to_string())
+            } else {
+                Err("Dark".to_string())
+            }
+        };
         assert_eq!(
             describe_value(info("theme_id"), &json!("t1"), &names),
             "Nord"
         );
         assert_eq!(
             describe_value(info("theme_id"), &json!("gone"), &names),
-            "gone",
-            "an unknown theme shows its id"
+            "Theme not found (uses Dark)",
+            "an unknown theme says so and names the fallback"
         );
     }
 
     #[test]
     fn number_fields_take_the_registry_limits() {
-        let (lo, hi) = number_bounds(info("font_size"));
-        assert!(lo >= 1.0 && hi <= 200.0 && lo < hi);
-        let (lo, hi) = number_bounds(info("scrollback_lines"));
-        assert_eq!(lo, 0.0);
-        assert!(hi >= 1000.0);
+        // Whatever the registry says (not a copy of its numbers): the window's range when it
+        // has one, else the storage range.
+        for k in ["font_size", "scrollback_lines"] {
+            let i = info(k);
+            let (lo, hi) = number_bounds(i);
+            match (i.ui_range, i.kind) {
+                (Some(r), _) => assert_eq!((lo, hi), r, "{k}"),
+                (None, Kind::Int { min, max }) => assert_eq!((lo, hi), (min as f64, max as f64)),
+                (None, Kind::Float { min, max }) => assert_eq!((lo, hi), (min, max)),
+                _ => panic!("{k} is not a number"),
+            }
+            assert!(lo < hi, "{k}");
+        }
     }
 
+    #[test]
+    fn typed_values_wait_per_profile_and_are_drained_by_the_flush() {
+        let mut p = Pending::default();
+        assert!(p.take().is_none(), "nothing waits");
+        assert!(p.add("a", "font_size", Some(json!(18.0))).is_none());
+        assert!(p.has("font_size") && !p.has("theme_id"));
+        // A newer value for the same key replaces the older one.
+        assert!(p.add("a", "font_size", Some(json!(19.0))).is_none());
+        // A value for another profile hands back what waited for the first.
+        let old = p.add("b", "theme_id", Some(json!("t")));
+        assert_eq!(
+            old,
+            Some(("a".to_string(), vec![("font_size", Some(json!(19.0)))]))
+        );
+        // This is what closing the dialog writes: everything, once.
+        let all = p.take();
+        assert_eq!(
+            all,
+            Some(("b".to_string(), vec![("theme_id", Some(json!("t")))]))
+        );
+        assert!(p.take().is_none());
+    }
+
+    #[test]
+    fn a_deleted_profile_loses_its_waiting_values_whatever_is_selected() {
+        let mut p = Pending::default();
+        p.add("a", "font_size", Some(json!(18.0)));
+        p.discard_for("other");
+        assert!(
+            p.has("font_size"),
+            "another profile's delete changes nothing"
+        );
+        p.discard_for("a");
+        assert!(!p.has("font_size"));
+        assert!(p.take().is_none());
+    }
+
+    #[test]
+    fn a_widget_is_never_refilled_under_the_user() {
+        // force, focused, parses, waiting
+        assert!(
+            may_refill(true, true, false, true),
+            "a forced refill always happens"
+        );
+        assert!(may_refill(false, false, true, false));
+        assert!(!may_refill(false, true, true, false), "it has the keyboard");
+        assert!(
+            !may_refill(false, false, false, false),
+            "\"1\" on the way to \"18\""
+        );
+        assert!(!may_refill(false, false, true, true), "a typed value waits");
+    }
+
+    #[test]
+    fn a_copy_leaves_out_values_that_are_not_valid_here() {
+        let src =
+            profile(json!({"font_size": 99999.0, "cursor_style": "beam", "theme_id": "x"})).values;
+        let c = copy_values(&src);
+        assert!(!c.contains_key("font_size"));
+        assert_eq!(c.get("cursor_style"), Some(&json!("beam")));
+        assert_eq!(c.get("theme_id"), Some(&json!("x")));
+    }
+
+    #[test]
+    fn the_font_choice_starts_with_automatic_and_lists_each_family_once() {
+        let o = font_options(&ids(&["Fira Code", "monospace"]));
+        let values: Vec<&str> = o.iter().map(|x| x.value.as_str()).collect();
+        assert_eq!(values, ["monospace", "Fira Code"]);
+        assert!(o[0].label.starts_with("Automatic"));
+    }
+
+    #[test]
+    fn a_theme_that_is_gone_says_so() {
+        let i = info("theme_id");
+        let g = AppSettings::default();
+        let set = row_state(i, &profile(json!({"theme_id": "gone"})), &g);
+        let s = status_text(i, &set, &no_themes);
+        assert!(s.starts_with("Set by this profile."), "{s}");
+        assert!(s.contains("Theme not found (uses NekoTerm Dark)"), "{s}");
+        let inh = row_state(
+            i,
+            &profile(json!({})),
+            &AppSettings {
+                theme_id: "gone".into(),
+                ..AppSettings::default()
+            },
+        );
+        assert!(status_text(i, &inh, &no_themes).contains("Theme not found"));
+    }
     #[test]
     fn moving_a_profile_swaps_it_with_its_neighbour() {
         let l = ids(&["a", "b", "c"]);

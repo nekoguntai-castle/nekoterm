@@ -149,6 +149,14 @@ pub fn search_hits(query: &str) -> Vec<Hit> {
         .collect()
 }
 
+/// The name the nav shows for a section.
+pub fn section_label(s: SettingsSection) -> &'static str {
+    super::SECTIONS
+        .iter()
+        .find(|(sec, _)| *sec == s)
+        .map_or("", |(_, n)| *n)
+}
+
 pub fn section_of(p: Page) -> SettingsSection {
     match p {
         Page::General => SettingsSection::General,
@@ -516,7 +524,7 @@ impl SettingsDialog {
                     info.description,
                     info.is_resettable() && info.is_changed(&self.s),
                 ),
-                Hit::Page(h) => (h.title, "Profiles", h.description, false),
+                Hit::Page(h) => (h.title, section_label(h.section), h.description, false),
             };
             let (fg, dim) = if on {
                 (p.selected_text, p.selected_text)
@@ -684,6 +692,7 @@ mod tests {
         let mut seen = std::collections::HashSet::new();
         for h in PAGE_HITS {
             assert_eq!(h.section, SettingsSection::Profiles);
+            assert_eq!(section_label(h.section), "Profiles");
             assert!(seen.insert(h.key), "{}", h.key);
             assert!(
                 registry::find(h.key).is_none(),
