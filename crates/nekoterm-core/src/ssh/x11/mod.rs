@@ -645,11 +645,9 @@ impl Inner {
                         .map_err(|e| std::io::Error::other(e.to_string()))?;
                     let mut last = std::io::Error::other("no address");
                     for ip in ips {
-                        match tokio::net::TcpStream::connect((ip, port)).await {
-                            Ok(s) => {
-                                let _ = s.set_nodelay(true);
-                                return Ok(Box::new(s) as Box<dyn LocalIo>);
-                            }
+                        // Windows: a loopback X server must belong to this user.
+                        match platform::connect_x11_tcp(ip, port).await {
+                            Ok(s) => return Ok(Box::new(s) as Box<dyn LocalIo>),
                             Err(e) => last = e,
                         }
                     }

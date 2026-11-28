@@ -325,6 +325,36 @@ pub struct Tab {
     pub zoomed: Option<PaneId>,
 }
 
+/// What the screen says about a zoomed tab, computed from the tab's own zoom state and layout at
+/// draw time (nothing is stored).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ZoomIndicator {
+    /// 1-based place of the zoomed pane in the layout order.
+    pub index: usize,
+    /// Panes in the tab, the hidden ones included.
+    pub count: usize,
+}
+
+impl ZoomIndicator {
+    /// The chip's text. The app's own words; nothing from a terminal or a server.
+    pub fn chip_text(&self) -> String {
+        format!("Zoomed, 1 of {}", self.count)
+    }
+}
+
+impl Tab {
+    /// None unless the tab is zoomed on a pane that is in its layout among two or more panes.
+    pub fn zoom_indicator(&self) -> Option<ZoomIndicator> {
+        let z = self.zoomed?;
+        let leaves = self.layout.leaves();
+        let pos = leaves.iter().position(|l| *l == z)?;
+        (leaves.len() >= 2).then_some(ZoomIndicator {
+            index: pos + 1,
+            count: leaves.len(),
+        })
+    }
+}
+
 /// What a pane's state must offer the workspace.
 pub trait PaneEntry {
     /// The pane's own (already sanitised) title.
@@ -1127,6 +1157,67 @@ mod tests {
         );
         assert_eq!(ws.tabs[0].zoomed, None);
         ws.check().expect("consistent");
+    }
+
+    #[test]
+    fn the_zoom_indicator_follows_the_model() {
+        let ind = |ws: &Workspace<Fake>, t: usize| ws.tabs[t].zoom_indicator();
+        let (mut ws, p) = three_panes();
+        assert_eq!(ind(&ws, 0), None, "not zoomed");
+        ws.activate_pane(p[1]);
+        ws.toggle_zoom(0);
+        assert_eq!(ind(&ws, 0), Some(ZoomIndicator { index: 2, count: 3 }));
+        assert_eq!(
+            ind(&ws, 0).map(|i| i.chip_text()).as_deref(),
+            Some("Zoomed, 1 of 3")
+        );
+        // Another pane closed: the count follows, the zoom stays.
+        ws.close_pane(p[2]);
+        assert_eq!(ind(&ws, 0), Some(ZoomIndicator { index: 2, count: 2 }));
+        // A pane added while zoomed (a split) ends the zoom.
+        let q = PaneId::alloc();
+        assert!(add(&mut ws, 0, Axis::Vertical, q, fake("d")));
+        assert_eq!(ind(&ws, 0), None, "a split ends the zoom");
+        // The zoomed pane closed: gone.
+        ws.activate_pane(p[0]);
+        ws.toggle_zoom(0);
+        assert!(ind(&ws, 0).is_some());
+        ws.close_pane(p[0]);
+        assert_eq!(ind(&ws, 0), None, "the zoomed pane closed");
+        // Down to one pane: never marked.
+        ws.toggle_zoom(0);
+        assert!(ind(&ws, 0).is_some());
+        ws.close_pane(q);
+        assert_eq!(ws.tabs[0].layout.leaves().len(), 1);
+        assert_eq!(ind(&ws, 0), None, "one pane left");
+        ws.check().expect("consistent");
+    }
+
+    #[test]
+    fn the_zoom_indicator_needs_a_zoomed_pane_that_is_in_the_layout() {
+        let (mut ws, p) = three_panes();
+        ws.tabs[0].zoomed = Some(PaneId(u64::MAX));
+        assert_eq!(ws.tabs[0].zoom_indicator(), None);
+        ws.tabs[0].zoomed = Some(p[0]);
+        assert!(ws.tabs[0].zoom_indicator().is_some());
+    }
+
+    #[test]
+    fn a_second_tab_is_unaffected_by_the_zoom() {
+        let (mut ws, _p) = three_panes();
+        let (a, b) = (PaneId::alloc(), PaneId::alloc());
+        ws.push_tab(2, "u".into(), a, fake("x"));
+        assert!(add(&mut ws, 1, Axis::Horizontal, b, fake("y")));
+        ws.toggle_zoom(0);
+        assert!(ws.tabs[0].zoom_indicator().is_some());
+        assert_eq!(ws.tabs[1].zoom_indicator(), None);
+        ws.toggle_zoom(1);
+        ws.end_zoom(0);
+        assert_eq!(ws.tabs[0].zoom_indicator(), None);
+        assert_eq!(
+            ws.tabs[1].zoom_indicator(),
+            Some(ZoomIndicator { index: 1, count: 2 })
+        );
     }
 
     #[test]
