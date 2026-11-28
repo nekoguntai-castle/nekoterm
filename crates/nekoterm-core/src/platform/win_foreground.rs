@@ -208,8 +208,10 @@ pub(super) fn current_directory(peb: Peb, read: Reader<'_>) -> Option<PathBuf> {
         return None;
     }
     let units: Vec<u16> = bytes
-        .chunks_exact(2)
-        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|c| u16::from_le_bytes(*c))
         .collect();
     dos_path(&units)
 }
@@ -289,7 +291,7 @@ fn peb_of(h: &OwnedHandle) -> Option<Peb> {
             &mut ret,
         )
     };
-    (st >= 0 && info.peb_base_address != 0).then(|| Peb::Native(info.peb_base_address as u64))
+    (st >= 0 && info.peb_base_address != 0).then_some(Peb::Native(info.peb_base_address as u64))
 }
 
 /// The current directory of the process `pid`: `None` for any reason it cannot be read. The
