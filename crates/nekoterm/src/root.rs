@@ -4262,6 +4262,8 @@ impl Root {
         self.touch(cx);
         let ks = &ev.keystroke;
         let m = ks.modifiers;
+        // Every key press passes here: another key ends the hold of the one before it.
+        self.key_repeat.other_key(&ks.key);
         if m.platform {
             // Cmd+Q on macOS (not run or seen on a Mac here); other Cmd chords are the system's.
             #[cfg(target_os = "macos")]
@@ -4811,11 +4813,6 @@ impl Render for Root {
             .capture_key_up(cx.listener(|this, ev: &gpui::KeyUpEvent, _w, _cx| {
                 this.key_repeat.release(&ev.keystroke.key);
             }))
-            .on_modifiers_changed(cx.listener(
-                |this, _ev: &gpui::ModifiersChangedEvent, _w, _cx| {
-                    this.key_repeat.modifiers_changed();
-                },
-            ))
             .child(tab_bar);
         if let Some(b) = temp_banner {
             root = root.child(b);
