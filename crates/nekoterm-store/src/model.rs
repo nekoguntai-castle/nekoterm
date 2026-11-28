@@ -265,6 +265,29 @@ pub enum JumpHost {
 // Session types
 // ---------------------------------------------------------------------------
 
+/// X11 forwarding for an SSH bookmark. Stored only when on (an old database, or a bookmark that
+/// never set it, reads as `Off`), so it is part of the session JSON that the bookmark's
+/// fingerprint covers: changing it makes a changed bookmark ask again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum X11Mode {
+    /// Programs on the remote host cannot open windows here.
+    #[default]
+    Off,
+    /// `ssh -X`: windows can open here, with the X server's security extension limiting what
+    /// the remote program may do to the other windows. The default when forwarding is switched on.
+    Restricted,
+    /// `ssh -Y`: the remote host gets the full power of the local X session. Asks before its
+    /// first use for each host.
+    Trusted,
+}
+
+impl X11Mode {
+    pub fn is_off(&self) -> bool {
+        *self == X11Mode::Off
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SshSession {
     pub host: String,
@@ -310,6 +333,9 @@ pub struct SshSession {
     /// Started when the connection comes up.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub forwards: Vec<PortForward>,
+    /// X11 forwarding (`Off` when absent).
+    #[serde(default, skip_serializing_if = "X11Mode::is_off")]
+    pub x11: X11Mode,
     #[serde(flatten)]
     pub extra: Extra,
 }
@@ -335,6 +361,7 @@ impl Default for SshSession {
             env: BTreeMap::new(),
             term: default_term(),
             forwards: Vec::new(),
+            x11: X11Mode::Off,
             extra: Extra::new(),
         }
     }
@@ -755,6 +782,23 @@ mod tests {
         assert_eq!(inline.auth_order, default_auth_order());
         assert!(inline.use_agent);
         assert_eq!(SshSession::default().auth_order, default_auth_order());
+    }
+
+    #[test]
+    fn x11_is_off_when_absent_is_stored_only_when_on_and_is_never_confused_with_extra() {
+        let old: SshSession = serde_json::from_value(json!({"host": "h"})).unwrap();
+        assert_eq!(old.x11, X11Mode::Off);
+        assert!(old.extra.is_empty());
+        assert!(serde_json::to_value(&old).unwrap().get("x11").is_none());
+        for (text, mode) in [
+            ("restricted", X11Mode::Restricted),
+            ("trusted", X11Mode::Trusted),
+        ] {
+            let s: SshSession = serde_json::from_value(json!({"host": "h", "x11": text})).unwrap();
+            assert_eq!(s.x11, mode);
+            assert!(s.extra.is_empty(), "known field, not extra");
+            assert_eq!(serde_json::to_value(&s).unwrap()["x11"], json!(text));
+        }
     }
 
     #[test]

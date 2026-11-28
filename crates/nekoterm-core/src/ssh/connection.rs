@@ -280,6 +280,8 @@ impl SshConnection {
     /// The fingerprint (`SHA256:...`) of the host key the server presented, which was accepted
     /// (known, or confirmed by the user). Part of the identity of an SFTP session, so a
     /// partial file is only continued against the same server key.
+    /// It is the final hop's key, never a jump host's; a remembered "trusted X11" answer is bound
+    /// to it.
     pub fn host_key_fingerprint(&self) -> Option<&str> {
         self.host_key.as_deref()
     }
@@ -367,6 +369,23 @@ impl SshConnection {
     /// see the request itself.
     pub fn x11_events(&self) -> Option<tokio::sync::broadcast::Receiver<X11Event>> {
         self.x11.as_ref().map(|x| x.subscribe())
+    }
+
+    /// Choose trusted (`true`) or restricted forwarding for this connection. Possible only before
+    /// the first shell or command session has asked for forwarding (the app decides after the host
+    /// key is known and before it opens the shell). `false`: too late, or forwarding is off.
+    pub fn x11_set_trusted(&self, trusted: bool) -> bool {
+        self.x11.as_ref().is_some_and(|x| x.set_trusted(trusted))
+    }
+
+    /// Stop X11 forwarding on this connection: the open X connections are closed, new ones are
+    /// refused (`X11Refusal::Halted`) and later sessions do not request it. Shells keep running.
+    /// Cannot be undone for this connection. A channel the server opens at the same moment is
+    /// either refused or closed, never left open.
+    pub fn x11_halt(&self) {
+        if let Some(x) = &self.x11 {
+            x.halt();
+        }
     }
 
     /// True once the transport is gone.
