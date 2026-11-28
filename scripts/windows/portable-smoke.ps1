@@ -9,7 +9,9 @@
   2. Launches it, waits for the window, records time to window and memory, and checks the ConPTY
      fallback: no conpty.dll loaded, and the console host child is the built-in conhost.exe, not
      OpenConsole.exe.
-  3. Closes it with WM_CLOSE (killed after a timeout).
+  3. Closes it with WM_CLOSE (killed after a timeout). The throwaway profile has confirm_on_close off,
+     because with it on (the default) a live shell makes the close ask "Quit NekoTerm?" and the process
+     stays; a separate run with the setting on checks that WM_CLOSE leaves the process running for 2 s.
   4. Checks that the throwaway data folder was written (nekoterm.db), that nothing appeared next to
      the exe, and that nothing was added, changed or removed under %LOCALAPPDATA%\NekoTerm and
      %APPDATA%\NekoTerm (listing compared before and after; nothing that existed is touched).
@@ -67,6 +69,22 @@ public static class PsWin {
         return found;
     }
     public static string Title(IntPtr h) { var sb = new StringBuilder(256); GetWindowTextW(h, sb, 256); return sb.ToString(); }
+}
+'@
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class PsSql {
+    [DllImport("winsqlite3.dll", CallingConvention = CallingConvention.Cdecl)] static extern int sqlite3_open(byte[] f, out IntPtr db);
+    [DllImport("winsqlite3.dll", CallingConvention = CallingConvention.Cdecl)] static extern int sqlite3_busy_timeout(IntPtr db, int ms);
+    [DllImport("winsqlite3.dll", CallingConvention = CallingConvention.Cdecl)] static extern int sqlite3_exec(IntPtr db, byte[] sql, IntPtr cb, IntPtr a, out IntPtr err);
+    [DllImport("winsqlite3.dll", CallingConvention = CallingConvention.Cdecl)] static extern int sqlite3_close(IntPtr db);
+    static byte[] Z(string s) { var b = System.Text.Encoding.UTF8.GetBytes(s); var r = new byte[b.Length + 1]; Array.Copy(b, r, b.Length); return r; }
+    // Returns the sqlite result code (0 = ok).
+    public static int Exec(string file, string sql) {
+        IntPtr db; int rc = sqlite3_open(Z(file), out db); if (rc != 0) return rc;
+        sqlite3_busy_timeout(db, 5000); IntPtr e; rc = sqlite3_exec(db, Z(sql), IntPtr.Zero, IntPtr.Zero, out e); sqlite3_close(db); return rc;
+    }
 }
 '@
 
@@ -128,6 +146,22 @@ function Stop-Portable($run, $hwnd, [int]$GraceMs = 6000) {
 function Get-Children([int]$ProcId) {
     @(Get-CimInstance Win32_Process -Filter "ParentProcessId=$ProcId" | ForEach-Object { [pscustomobject]@{ Name = $_.Name; Id = $_.ProcessId } })
 }
+# Closing the window asks "Quit NekoTerm?" while a session is live and confirm_on_close is on (the default), and
+# the process stays until someone answers. Most runs here test the close itself, so their throwaway profile gets
+# confirm_on_close=false (as smoke.ps1 does): start once so the app creates the schema, stop it, write the setting.
+function Initialize-Profile([string]$Path, [string]$DataDir) {
+    $r = Start-Portable $Path $DataDir
+    $w = Wait-Window $r
+    if (-not $w) { throw 'profile setup: the window did not appear' }
+    Start-Sleep -Milliseconds 1500
+    try { $r.Proc.Kill($true) } catch {}
+    $r.Proc.WaitForExit(3000) | Out-Null
+    $db = Join-Path $DataDir 'nekoterm.db'
+    $sql = "INSERT OR REPLACE INTO settings(key,value,updated_at) VALUES('confirm_on_close','false',0);"
+    $sw = [Diagnostics.Stopwatch]::StartNew(); $rc = 1
+    while ($rc -ne 0 -and $sw.ElapsedMilliseconds -lt 10000) { $rc = [PsSql]::Exec($db, $sql); if ($rc -ne 0) { Start-Sleep -Milliseconds 100 } }
+    if ($rc -ne 0) { throw "profile setup: could not write confirm_on_close (sqlite rc $rc)" }
+}
 function Remove-Tree([string]$Path) {
     for ($i = 0; $i -lt 10 -and (Test-Path -LiteralPath $Path); $i++) {
         try { Remove-Item -LiteralPath $Path -Recurse -Force -ErrorAction Stop } catch { Start-Sleep -Milliseconds 300 }
@@ -150,6 +184,7 @@ try {
     Check 'no conpty.dll / OpenConsole.exe beside it' (-not (Test-Path (Join-Path $dir1 'conpty.dll')) -and -not (Test-Path (Join-Path $dir1 'OpenConsole.exe')))
 
     $data1 = Join-Path $ScratchDir 'data1'
+    Initialize-Profile $exe1 $data1
     $run = Start-Portable $exe1 $data1
     $hwnd = $null
     try {
@@ -204,6 +239,25 @@ try {
     Check 'deleting the exe and the data folder leaves nothing' ($left.Count -eq 0) "($($left.Count) left)"
     Remove-Tree $dir1
 
+    # ---------------------------------------------------------------- 1b. confirm_on_close left on
+    Write-Host "`n== Close with the quit question on (default profile) =="
+    $dir3 = Join-Path $ScratchDir 'confirm'
+    New-Item -ItemType Directory -Force $dir3 | Out-Null
+    $exe3 = Join-Path $dir3 'NekoTerm-portable.exe'
+    Copy-Item -LiteralPath $Exe -Destination $exe3
+    $run = Start-Portable $exe3 (Join-Path $ScratchDir 'data3')
+    try {
+        $w = Wait-Window $run
+        Check 'window appeared (confirm_on_close on)' ($null -ne $w)
+        if ($w) {
+            Start-Sleep -Milliseconds 1500
+            [void][PsWin]::PostMessage($w.Hwnd, $WM_CLOSE, [IntPtr]::Zero, [IntPtr]::Zero)
+            $exited = $run.Proc.WaitForExit(2000)
+            Check 'WM_CLOSE with a live session and confirm_on_close on asks first (the process stays)' (-not $exited) "(exited=$exited)"
+        }
+    } finally { try { $run.Proc.Kill($true) } catch {}; $run.Proc.WaitForExit(3000) | Out-Null }
+    Remove-Tree $dir3
+
     # ---------------------------------------------------------------- 2. read-only location
     Write-Host "`n== Read-only location (deny-write entry set by this script) =="
     $dir2 = Join-Path $ScratchDir 'readonly'
@@ -222,7 +276,13 @@ try {
         $blocked = $false
         try { [IO.File]::WriteAllText($probe, 'x') } catch { $blocked = $true }
         Check 'the folder really refuses new files for this user' $blocked
-        $run = Start-Portable $exe2 (Join-Path $ScratchDir 'data2')
+        $data2 = Join-Path $ScratchDir 'data2'
+        # The folder refuses new files, so the profile is made with the exe from a writable copy.
+        $setup2 = Join-Path $ScratchDir 'setup2.exe'
+        Copy-Item -LiteralPath $Exe -Destination $setup2
+        Initialize-Profile $setup2 $data2
+        Remove-Tree $setup2
+        $run = Start-Portable $exe2 $data2
         $hwnd = $null
         try {
             $w = Wait-Window $run
