@@ -415,26 +415,45 @@ pub fn write_uninstall_entry(
     }
 }
 
+/// A string value of the uninstall entry `name` (HKCU). Any length: the size is asked first, and a
+/// value that grows between the size and the read is read again (three reads at most).
 pub fn read_uninstall_string(name: &str, value: &str) -> Option<String> {
-    let mut buf = [0u16; 1024];
-    let mut size = (buf.len() * 2) as u32;
-    // SAFETY: buffer and size agree.
-    let r = unsafe {
-        RegGetValueW(
-            HKEY_CURRENT_USER,
-            uninstall_subkey(name).as_ptr(),
-            w(value).as_ptr(),
-            RRF_RT_REG_SZ,
-            null_mut(),
-            buf.as_mut_ptr() as *mut c_void,
-            &mut size,
-        )
+    const ERROR_MORE_DATA: u32 = 234;
+    let (key, value) = (uninstall_subkey(name), w(value));
+    let get = |buf: *mut u16, size: &mut u32| -> u32 {
+        // SAFETY: both names are NUL-terminated, and the buffer (or null with size 0) agrees with `size`.
+        unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                key.as_ptr(),
+                value.as_ptr(),
+                RRF_RT_REG_SZ,
+                null_mut(),
+                buf as *mut c_void,
+                size,
+            )
+        }
     };
-    if r != 0 {
+    let mut size = 0u32;
+    if get(null_mut(), &mut size) != 0 {
         return None;
     }
-    let n = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-    Some(String::from_utf16_lossy(&buf[..n]))
+    for _ in 0..3 {
+        if size == 0 || size > 64 * 1024 {
+            return None;
+        }
+        let mut buf = vec![0u16; (size as usize).div_ceil(2)];
+        let mut got = (buf.len() * 2) as u32;
+        match get(buf.as_mut_ptr(), &mut got) {
+            0 => {
+                let n = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+                return Some(String::from_utf16_lossy(&buf[..n]));
+            }
+            ERROR_MORE_DATA => size = got,
+            _ => return None,
+        }
+    }
+    None
 }
 
 pub fn delete_uninstall_entry(name: &str) -> bool {
@@ -621,4 +640,53 @@ pub fn shortcut_target(lnk: &Path) -> Option<PathBuf> {
     }
     let n = buf.iter().position(|&c| c == 0)?;
     Some(PathBuf::from(OsString::from_wide(&buf[..n])))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    /// A throwaway uninstall entry (never `NekoTerm`), deleted when dropped.
+    struct TempEntry(String);
+
+    impl TempEntry {
+        fn new(strings: &[(&str, String)], dwords: &[(&str, u32)]) -> TempEntry {
+            static COUNTER: AtomicU32 = AtomicU32::new(0);
+            let name = format!(
+                "NekoTermTest-setup-{}-{}",
+                std::process::id(),
+                COUNTER.fetch_add(1, Ordering::Relaxed)
+            );
+            let guard = TempEntry(name.clone());
+            write_uninstall_entry(&name, strings, dwords).expect("could not write the test entry");
+            guard
+        }
+    }
+
+    impl Drop for TempEntry {
+        fn drop(&mut self) {
+            delete_uninstall_entry(&self.0);
+        }
+    }
+
+    #[test]
+    fn an_uninstall_string_is_read_whole_whatever_its_length() {
+        assert_eq!(read_uninstall_string("NekoTermTest-setup-none", "x"), None);
+        let long = format!(r"C:\{}", "y".repeat(3000)); // more than the 1024 characters once read
+        let short = r"C:\Users\a b\NekoTerm".to_string();
+        let e = TempEntry::new(
+            &[
+                ("Long", long.clone()),
+                ("Short", short.clone()),
+                ("Empty", String::new()),
+            ],
+            &[("Number", 7)],
+        );
+        assert_eq!(read_uninstall_string(&e.0, "Long"), Some(long));
+        assert_eq!(read_uninstall_string(&e.0, "Short"), Some(short));
+        assert_eq!(read_uninstall_string(&e.0, "Empty"), Some(String::new()));
+        assert_eq!(read_uninstall_string(&e.0, "Number"), None);
+        assert_eq!(read_uninstall_string(&e.0, "Missing"), None);
+    }
 }
