@@ -1,10 +1,11 @@
-//! The Settings dialog (Ctrl+,): General, Terminal, Logging, Themes, Keybindings, Secrets,
+//! The Settings dialog (Ctrl+,): General, Terminal, Logging, Themes, Keybindings, Secrets, Profiles,
 //! Quick commands.
 //! Every change is written straight to the store (debounced for typed values); the root
 //! listens to the store's settings subscription and applies it live to all terminals.
 
 mod json_view;
 mod logging;
+mod profiles;
 mod quick_commands;
 mod search;
 
@@ -49,6 +50,7 @@ pub const SECTIONS: &[(SettingsSection, &str)] = &[
     (SettingsSection::Secrets, "Secrets"),
     // Last, so the rows above keep their places (scripts click the categories by position).
     (SettingsSection::QuickCommands, "Quick commands"),
+    (SettingsSection::Profiles, "Profiles"),
 ];
 
 /// Move the section selection (clamped, no wrap).
@@ -353,6 +355,7 @@ pub struct SettingsDialog {
     log_ui: logging::LogUi,
     json: json_view::JsonView,
     quick: quick_commands::QuickUi,
+    pf: profiles::ProfilesUi,
     // keybindings
     keymap: Keymap,
     capture: Option<Action>,
@@ -369,7 +372,7 @@ pub struct SettingsDialog {
     kb_base: BTreeMap<String, String>,
     // search, changed markers, revert (settings_ui/search.rs)
     search: Entity<TextField>,
-    results: Vec<&'static nekoterm_store::settings_registry::SettingInfo>,
+    results: Vec<search::Hit>,
     sel: usize,
     /// The settings as they were when the dialog opened, for "Revert changes made since Settings
     /// opened".
@@ -634,6 +637,7 @@ impl SettingsDialog {
         let snapshot = s.clone();
         let log_ui = logging::LogUi::new(&s, cx);
         let quick = quick_commands::QuickUi::new(cx);
+        let pf = profiles::ProfilesUi::new(&s, &fonts, p, window, cx);
         let keymap = cx
             .try_global::<KeymapGlobal>()
             .map(|k| k.0.clone())
@@ -669,6 +673,7 @@ impl SettingsDialog {
             selected_theme,
             log_ui,
             quick,
+            pf,
             keymap,
             capture: None,
             conflict: None,
@@ -838,6 +843,7 @@ impl SettingsDialog {
     }
 
     fn close(&mut self, cx: &mut Context<Self>) {
+        self.pf_flush(cx);
         self.flush(cx);
         // A theme that was only previewed goes back to the saved one (the root also clears it
         // when the last dialog goes, for every other way of closing).
@@ -1265,6 +1271,7 @@ impl SettingsDialog {
         }
         self.log_ui.push_palette(p, cx);
         self.quick.push_palette(p, cx);
+        self.pf.push_palette(p, cx);
         let opts = theme_options(cx);
         let cur = self.theme.read(cx).selected().map(str::to_string);
         self.theme.update(cx, |s, cx| {
@@ -2181,6 +2188,13 @@ impl SettingsDialog {
                 cx.stop_propagation();
                 return;
             }
+            if self.section == SettingsSection::Profiles
+                && self.search.read(cx).text().is_empty()
+                && self.pf_escape(cx)
+            {
+                cx.stop_propagation();
+                return;
+            }
             self.escape(cx);
             cx.stop_propagation();
         }
@@ -2270,6 +2284,7 @@ impl Render for SettingsDialog {
                 SettingsSection::Keybindings => self.render_keys(&p, cx),
                 SettingsSection::Secrets => self.render_secrets(&p, cx),
                 SettingsSection::QuickCommands => self.render_quick_commands(&p, cx),
+                SettingsSection::Profiles => self.render_profiles(&p, cx),
             };
             right.child(pane)
         };
@@ -2518,7 +2533,11 @@ mod tests {
         );
         assert_eq!(
             step_section(SettingsSection::QuickCommands, 1),
-            SettingsSection::QuickCommands
+            SettingsSection::Profiles
+        );
+        assert_eq!(
+            step_section(SettingsSection::Profiles, 1),
+            SettingsSection::Profiles
         );
     }
 
@@ -2539,6 +2558,7 @@ mod tests {
             ]
         );
         assert_eq!(names.get(6), Some(&"Quick commands"));
+        assert_eq!(names.get(7), Some(&"Profiles"));
     }
 }
 

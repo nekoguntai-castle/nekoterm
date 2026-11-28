@@ -32,6 +32,7 @@ mod keys;
 mod mouse;
 mod pacer;
 mod palette_view;
+mod profile_events;
 mod quick_connect;
 mod quick_review;
 mod quick_run;

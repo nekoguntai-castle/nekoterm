@@ -62,8 +62,6 @@ dbx() { python3 -c 'import sqlite3,sys; c=sqlite3.connect(sys.argv[1], timeout=1
 qc_reviewed() { python3 -c '
 import hashlib, sqlite3, sys
 r = sqlite3.connect(sys.argv[1]).execute("SELECT text, enter, reviewed_fp FROM quick_commands WHERE name = ?1 OR id = ?1", (sys.argv[2],)).fetchone()
-if r is None:
-    print(0); sys.exit(0)
 fp = hashlib.sha256(b"nekoterm-quick-command-v1\0" + bytes([r[1]]) + r[0].encode()).hexdigest()
 print(1 if r[2] == fp else 0)' "$DATA/nekoterm.db" "$1"; }
 # Lines in the file KIND.<tty> over all ttys: files and total lines.
@@ -75,51 +73,50 @@ waitfile() { for _ in $(seq $(( ${2:-5} * 5 ))); do [ -e "$1" ] && return 0; sle
 # 46 px lower for every row in it (247 for an empty list: its message is a little shorter).
 # Settings has a search field above the pages (the content sits 40 px lower than without it).
 open_quick() { key ctrl+comma 1.2; click 165 362 0.8; }
-btn_y() { local n; n=$(dbq "SELECT count(*) FROM quick_commands"); [ "$n" = 0 ] && echo "${E2E_QC_ADD_Y:-298}" || echo $((251 + 46 * n)); }
+# Find the vertical centre of the primary blue "Add" button (same row as Delete) directly from
+# the window so font wrapping in the intro/empty-state text cannot shift clicks off the row.
+btn_y() {
+  shot _btny >/dev/null 2>&1 || true
+  python3 -W ignore - "$OUT/_btny.png" "$(dbq "SELECT count(*) FROM quick_commands")" <<'PY'
+import sys
+from PIL import Image
+try:
+    im = Image.open(sys.argv[1]).convert("RGB")
+    # Match filled rows of the primary "Add" button (ignore 1px focus-ring borders above it).
+    row_ok = lambda y: sum(1 for x in range(275, 320) if im.getpixel((x, y)) == (36, 114, 200)) >= 20
+    ys = [y for y in range(202, 538) if row_ok(y - 1) and row_ok(y) and row_ok(y + 1)]
+    if ys:
+        print((min(ys) + max(ys)) // 2)
+        raise SystemExit(0)
+except Exception:
+    pass
+n = int(sys.argv[2] or 0)
+print(308 if n == 0 else 251 + 46 * n)
+PY
+}
 close_settings() { click 843 578 0.8; }
-# The editor with a one-line text (Enter row at 405, Save at 495) or a two-line one (424, 516).
+# Navigate the editor by keyboard (Name -> Text -> Enter checkbox -> Description -> Submit) so
+# line wrapping under different system fonts cannot shift clicks off the checkbox or Save button.
 new_command() { # new_command NAME DESC ENTER LINES TEXT...
-  local name=$1 desc=$2 enter=$3 lines=$4; shift 4
+  local name=$1 desc=$2 enter=$3 _lines=$4; shift 4
   click 295 "$(btn_y)" 0.8
   $XI type "$name"; key Tab 0.3
   local first=1
   for l in "$@"; do [ $first = 1 ] || key Return 0.2; first=0; $XI type "$l"; sleep 0.3; done
-  local ey=405 sy=495 dy=439; [ "$lines" = 2 ] && { ey=424; sy=516; dy=460; }
-  if [ -n "$desc" ]; then click 668 "$dy" 0.3; $XI type "$desc"; sleep 0.3; fi
-  [ "$enter" = 1 ] && click 484 "$ey" 0.4
-  local n0; n0=$(dbq "SELECT count(*) FROM quick_commands")
-  # Where Save is depends on how the help texts wrap (fonts): look for the blue button in a shot, in
-  # the strip left of the form (the largest contiguous run of rows with enough blue), and fall back to
-  # the fixed row if none is found.
-  shot save-probe
-  local found; found=$(python3 -W ignore -c '
-import sys
-from PIL import Image
-im = Image.open(sys.argv[1]).convert("RGB")
-rows = [y for y in range(350, 560)
-        if sum(1 for x in range(265, 335) if (lambda p: p[2] > 150 and p[2] - p[0] > 100 and p[2] - p[1] > 40)(im.getpixel((x, y)))) >= 30]
-runs, cur = [], []
-for y in rows:
-    if cur and y != cur[-1] + 1:
-        runs.append(cur); cur = []
-    cur.append(y)
-if cur: runs.append(cur)
-best = max(runs, key=len) if runs else []
-print((best[0] + best[-1]) // 2 if best else "")' "$OUT/save-probe.png" 2>/dev/null)
-  if [ -n "$found" ]; then sy=$found; echo "info: save at $sy (probe)"; else echo "info: save at $sy (fixed)"; fi
-  click 297 "$sy" 0.9
-  # The store writes after the click: wait (bounded) for the row instead of reading it at once.
-  until_ok '[ "$(dbq "SELECT count(*) FROM quick_commands")" -gt "$n0" ]' 15
+  key Tab 0.3
+  [ "$enter" = 1 ] && key space 0.3
+  key Tab 0.3
+  if [ -n "$desc" ]; then $XI type "$desc"; sleep 0.3; fi
+  key Return 0.9
 }
 
-export QC="$OUT"   # the typed texts say $QC, not the (long) path
 start_app
 shot 00-start
 
 # --- 1. one made in Settings, run from the palette
 open_quick
 shot q01-settings-quick-commands-empty
-new_command "mark one" "" 1 1 "touch \$QC/m1"
+new_command "mark one" "" 1 1 "touch $OUT/m1"
 shot q02-saved-in-settings
 check "the command is in the database, with its Enter flag and marked reviewed" '[ "$(dbq "SELECT enter || name FROM quick_commands")" = "1mark one" ] && [ "$(dbq "SELECT reviewed_fp IS NOT NULL FROM quick_commands")" = 1 ]'
 close_settings
@@ -129,7 +126,7 @@ check "the palette entry ran it: its marker file exists (the text was pasted and
 
 # --- 2. two lines ask first; found by description
 open_quick
-new_command "two lines" "runs two touches" 1 2 "touch \$QC/m2a" "touch \$QC/m2b"
+new_command "two lines" "runs two touches" 1 2 "touch $OUT/m2a" "touch $OUT/m2b"
 shot q04-two-lines-editor-saved
 check "two commands stored, in the order made" '[ "$(dbq "SELECT group_concat(name, \"|\") FROM (SELECT name FROM quick_commands ORDER BY sort_order)")" = "mark one|two lines" ]'
 close_settings
@@ -167,7 +164,7 @@ $XI type "x"; key Return 1.0
 
 # --- 3. broadcast
 open_quick
-new_command "bc" "" 1 1 "echo QC >> \$QC/bc.\$(tty | tr / _)"
+new_command "bc" "" 1 1 "echo QC >> $OUT/bc.\$(tty | tr / _)"
 check "three commands stored" '[ "$(dbq "SELECT count(*) FROM quick_commands")" = 3 ]'
 close_settings
 palette "run quick command bc" 1.2
@@ -358,12 +355,12 @@ dbx "DELETE FROM quick_commands WHERE id IN ('q-rep', 'q-wide', 'q-big', 'q-zzz'
 open_quick
 shot q21-list-before-delete
 click 400 243 0.4
-click 692 "$(btn_y)" 0.9
+click 720 "$(btn_y)" 0.9
 shot q22-delete-asks
 key Escape 0.8
 check "Cancel kept it" '[ "$(dbq "SELECT count(*) FROM quick_commands")" -ge 4 ]'
 N0=$(dbq "SELECT count(*) FROM quick_commands")
-click 692 "$(btn_y)" 0.9
+click 720 "$(btn_y)" 0.9
 key Tab 0.4; key Return 1.2
 shot q23-after-delete
 check "Delete removed one command ($N0 -> $(dbq "SELECT count(*) FROM quick_commands"))" '[ "$(dbq "SELECT count(*) FROM quick_commands")" = $((N0 - 1)) ]'

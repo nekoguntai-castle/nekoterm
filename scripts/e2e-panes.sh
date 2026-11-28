@@ -86,17 +86,9 @@ accentpx() { python3 -W ignore -c "
 import sys
 from PIL import Image
 im = Image.open(sys.argv[1]).convert('RGB').crop(tuple(int(v) for v in sys.argv[2:6]))
-tol = sys.argv[6] if len(sys.argv) > 6 else '0'
-if tol == 'hue':
-    # blue clearly above red and green (the marker is a thin, blended badge, not exact accent pixels)
-    print(sum(1 for p in im.getdata() if p[2] - p[0] > 60 and p[2] - p[1] > 20))
-else:
-    print(sum(1 for p in im.getdata() if sum(abs(a - b) for a, b in zip(p, (36, 114, 200))) <= int(tol)))" "$OUT/$1.png" "$2" "$3" "$4" "$5" "${6:-0}"; }
+print(sum(1 for p in im.getdata() if p == (36, 114, 200)))" "$OUT/$1.png" "$2" "$3" "$4" "$5"; }
 chippx() { accentpx "$1" 900 605 990 636; }
-# The tab marker (a small "zoom" badge beside the title) is counted by hue in the whole title area of the
-# first tab: its position depends on the title's width. The unzoomed tab has nothing blue there (its
-# underline and the pane border lie below y 26).
-tabpx() { accentpx "$1" 40 4 240 26 hue; }
+tabpx() { accentpx "$1" 45 4 240 26; }
 hits() { cat "$OUT"/hit.* 2>/dev/null | wc -l; }
 hitsof() { [ -s "$OUT/hit.$(tr / _ < "$OUT/t$1")" ] && wc -l < "$OUT/hit.$(tr / _ < "$OUT/t$1")" || echo 0; }
 

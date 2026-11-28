@@ -4,6 +4,9 @@ on:
   push:
     branches: [main]
   pull_request:
+  schedule:
+    # Nightly full run on main (including all e2e groups) at 00:00 HST / 10:00 UTC.
+    - cron: '0 10 * * *'
   workflow_dispatch:
 
 concurrency:
@@ -163,15 +166,6 @@ jobs:
           NEKOTERM_INBAND_TESTS: skip
         run: cargo test --release --workspace
 
-      # Share the Debian 13 GUI binary with `selftest` (and future e2e jobs) so the
-      # workspace is compiled once instead of rebuilding `nekoterm` per GUI job.
-      - name: Upload GUI binary
-        uses: https://data.forgejo.org/actions/upload-artifact@c6a3b2bd78b3985e4b2f15397fec357f0fd808de # v3.2.2-node20
-        with:
-          name: nekoterm-linux-bin
-          path: target/release/nekoterm
-          retention-days: 1
-
       # The update tests that need the test hooks run with the cargo feature, in their own target
       # directory (target/update-hooks): nothing in the workspace turns the feature on by itself.
       - name: Update tests with their hooks
@@ -181,6 +175,39 @@ jobs:
       # --version` says "test hooks". It also builds the hook binary once to prove it could fail.
       - name: A normal build has no test hooks
         run: scripts/ci/check-no-test-hooks.sh
+
+      # Share the Debian 13 GUI binary and seed test binary with `selftest` and `e2e` so the
+      # workspace is compiled once instead of rebuilding `nekoterm` in every GUI job.
+      - name: Stage test helper binaries
+        shell: bash
+        run: |
+          seed_bin=$(cargo test --release -p nekoterm --bin nekoterm --no-run --message-format=json \
+            | python3 -c 'import json,sys; bins=[d["executable"] for l in sys.stdin if l.startswith("{") for d in [json.loads(l)] if d.get("reason")=="compiler-artifact" and d.get("profile",{}).get("test") and d.get("executable")]; print(bins[-1] if bins else "")')
+          [ -n "$seed_bin" ] && [ -x "$seed_bin" ] || { echo "could not locate nekoterm test binary" >&2; exit 1; }
+          cp "$seed_bin" target/release/nekoterm-seed-tests
+          fix_bin=$(CARGO_TARGET_DIR="$PWD/target/update-hooks" cargo test --release -p nekoterm-core --features update-test-hooks --test update_fixture --no-run --message-format=json \
+            | python3 -c 'import json,sys; bins=[d["executable"] for l in sys.stdin if l.startswith("{") for d in [json.loads(l)] if d.get("reason")=="compiler-artifact" and d.get("profile",{}).get("test") and d.get("executable")]; print(bins[-1] if bins else "")')
+          [ -n "$fix_bin" ] && [ -x "$fix_bin" ] || { echo "could not locate update_fixture test binary" >&2; exit 1; }
+          cp "$fix_bin" target/update-hooks/release/nekoterm-update-fixture
+
+      - name: Upload GUI binary
+        uses: https://data.forgejo.org/actions/upload-artifact@c6a3b2bd78b3985e4b2f15397fec357f0fd808de # v3.2.2-node20
+        with:
+          name: nekoterm-linux-bin
+          path: |
+            target/release/nekoterm
+            target/release/nekoterm-seed-tests
+          retention-days: 1
+
+      - name: Upload update-hooks binaries for e2e
+        if: github.event_name != 'push'
+        uses: https://data.forgejo.org/actions/upload-artifact@c6a3b2bd78b3985e4b2f15397fec357f0fd808de # v3.2.2-node20
+        with:
+          name: nekoterm-update-hooks-bin
+          path: |
+            target/update-hooks/release/nekoterm
+            target/update-hooks/release/nekoterm-update-fixture
+          retention-days: 1
 
   # Compile-checks and lints the whole workspace for Windows on ARM64 and x64
   # from Linux (scripts/ci/cross-windows.sh: cargo-xwin, clang, lld-link).
@@ -447,20 +474,19 @@ jobs:
   # job fails if a script is listed nowhere). scripts/ci/e2e-run.sh fails a script that exits
   # non-zero, prints a FAIL or skip line, or reports no checks at all.
   #
-  # Debian 13 container (see the selftest job: Ubuntu 22.04's Mesa gives black screenshots). The
-  # fixture groups need a container runtime as well, so they run in that container on the
-  # docker-socket runner and talk to the host's rootless podman through its socket, the same way the
-  # `docker` job does (published ports bind the host; scripts/ci/docker-publish-all.sh and
-  # forward-ports.sh bring them to the job's 127.0.0.1). The `gui` group needs no container runtime.
-  # Each group builds the app once. On failure only the screenshots (*.png) and logs (*.log) are uploaded: data directories, databases, vault files and keys are deleted first.
+  # Runs on pull requests (when code changes), manual dispatches, and the nightly main schedule
+  # (not duplicated on every push to main, where the fast core suite still verifies merges and warms
+  # caches). Uses the pre-baked Debian 13 image (nekoterm-ci-linux) and downloads the binaries built
+  # once by `test` — no apt-get, no target cache restore, and no duplicate builds.
+  # On failure the screenshots and logs are uploaded.
   e2e:
     name: e2e (${{ matrix.group }})
-    needs: changes
-    if: needs.changes.outputs.code == 'true'
+    needs: [changes, test]
+    if: needs.changes.outputs.code == 'true' && github.event_name != 'push'
     runs-on: ${{ matrix.runner }}
     container:
       image: ${{ vars.CI_REGISTRY }}/nekoguntai-castle/nekoterm-ci-linux@sha256:4a08a55df87c1d627642c46606da188a4e16c39ff4ee789fbf5ac93ae01c42a2
-    timeout-minutes: 45
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
@@ -468,13 +494,10 @@ jobs:
           - {group: gui, runner: ubuntu-latest, fixtures: "0"}
           - {group: ssh-1, runner: docker-socket, fixtures: "1"}
           - {group: ssh-2, runner: docker-socket, fixtures: "1"}
-          - {group: telnet, runner: docker-socket, fixtures: "1"}
+          - {group: mixed, runner: docker-socket, fixtures: "1"}
     env:
       E2E_FIXTURES: ${{ matrix.fixtures }}
       NEKOTERM_CI_MATRIX: ${{ matrix.group }}
-      RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
-      # The sudo case of e2e-logging.sh runs as this throwaway user (created below).
-      NEKOTERM_E2E_SUDO_USER: nktest
     steps:
       - name: Checkout
         uses: https://data.forgejo.org/actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
@@ -487,67 +510,53 @@ jobs:
       - name: Check the script list
         run: scripts/ci/e2e-run.sh check
 
-      - name: Restore cargo and target cache
-        uses: https://data.forgejo.org/actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+      - name: Download GUI and seed binaries
+        uses: https://data.forgejo.org/actions/download-artifact@ad191675b41f6a5b46da9a048cb6893812da158b # v3.1.0-node20
         with:
-          path: |
-            /usr/local/cargo/registry/index
-            /usr/local/cargo/registry/cache
-            /usr/local/cargo/git
-            target
-          key: ${{ runner.os }}-trixie-e2e-v3-${{ matrix.group }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
-          restore-keys: |
-            ${{ runner.os }}-trixie-e2e-v3-${{ matrix.group }}-
-            ${{ runner.os }}-trixie-release-v3-
+          name: nekoterm-linux-bin
+          path: target/release
 
-      - name: Check Rust toolchain
-        run: scripts/ci/setup-rust.sh
+      - name: Download update-hooks binaries
+        if: matrix.group == 'gui'
+        uses: https://data.forgejo.org/actions/download-artifact@ad191675b41f6a5b46da9a048cb6893812da158b # v3.1.0-node20
+        with:
+          name: nekoterm-update-hooks-bin
+          path: target/update-hooks/release
 
-      # The pre-baked image has everything the scripts call except sudo (a sudo prompt to test) and
-      # pwsh (the PowerShell snippet of test-shell-snippets.sh); libicu is pwsh's only runtime need.
-      - name: Install sudo, libicu and PowerShell
+      - name: Mark binaries executable
+        run: |
+          chmod +x target/release/nekoterm target/release/nekoterm-seed-tests
+          [ -f target/update-hooks/release/nekoterm ] && chmod +x target/update-hooks/release/nekoterm target/update-hooks/release/nekoterm-update-fixture || true
+
+      # Only the gui group runs test-shell-snippets.sh (through e2e-shell-integration.sh). pwsh is not in the
+      # image: the pinned official tarball (version and sha256 in the script) needs libicu.
+      - name: Install PowerShell
+        if: matrix.group == 'gui'
         run: |
           apt-get update -qq
-          apt-get install -y -qq --no-install-recommends sudo libicu76 util-linux
+          apt-get install -y -qq --no-install-recommends libicu76
           bash scripts/ci/install-pwsh.sh
 
-      # CI runs as root, which never gets a sudo prompt: this user may use sudo but needs a password.
-      - name: Create the sudo test user
-        run: |
-          useradd --create-home --shell /bin/bash "$NEKOTERM_E2E_SUDO_USER"
-          echo "$NEKOTERM_E2E_SUDO_USER:not-a-secret-ci-only" | chpasswd
-          echo "$NEKOTERM_E2E_SUDO_USER ALL=(ALL) ALL" > "/etc/sudoers.d/$NEKOTERM_E2E_SUDO_USER"
-          chmod 440 "/etc/sudoers.d/$NEKOTERM_E2E_SUDO_USER"
-          if runuser -u "$NEKOTERM_E2E_SUDO_USER" -- sudo -n true; then echo "sudo does not ask for a password" >&2; exit 1; fi
-
-      - name: Build the app and its seed tests
-        run: |
-          cargo build --release -p nekoterm
-          cargo test --release -p nekoterm --no-run
+      - name: Run the end-to-end scripts
+        run: scripts/ci/e2e-run.sh ${{ matrix.group }}
 
       - name: Container runtime check
-        if: matrix.fixtures == '1'
+        if: failure() && matrix.fixtures == '1'
         run: |
           env | grep -iE '^(docker|container|podman)' | sed 's/=.*@/=***@/' || true
           ls -l /var/run/docker.sock /run/podman 2>&1 || true
           getent hosts host.containers.internal || true
-          # docker-check.sh uses fixed container and network names: groups running at the same time on one
-          # podman (and the docker job) would collide, so only look at the runtime here.
-          docker version --format "{{.Client.Version}} / {{.Server.Version}}"
-
-      - name: Run the end-to-end scripts
-        run: scripts/ci/e2e-run.sh ${{ matrix.group }}
+          scripts/ci/docker-check.sh
 
       - name: Remove this run's fixtures
         if: always() && matrix.fixtures == '1'
         run: scripts/ci/e2e-run.sh cleanup
 
       # Only screenshots and logs are uploaded: the scripts leave databases, vault files, keys and sockets
-      # (which also break the upload) in their output directories.
+      # in their output directories.
       - name: Keep only screenshots and logs in the output
         if: failure()
         run: |
-          find target/e2e-out \( -type s -o -type p \) -delete
           find target/e2e-out -type f ! -name '*.png' ! -name '*.log' -delete
           find target/e2e-out -mindepth 1 -type d -empty -delete
 
@@ -558,8 +567,3 @@ jobs:
           name: e2e-${{ matrix.group }}
           path: target/e2e-out
           if-no-files-found: warn
-
-      # Per-run output must not go into the cache (the cache is saved after the last step).
-      - name: Drop per-run output before the cache is saved
-        if: always()
-        run: rm -rf target/e2e-out target/update-hooks

@@ -51,5 +51,3 @@ pick() {
 conns() { ss -Htnp state established "( dport = :$1 )" 2>/dev/null | grep -c "pid=$APP,"; }
 # Wait until a file contains a string (fixed), up to N seconds.
 wait_for() { for _ in $(seq $(( ${3:-20} * 5 ))); do grep -aqF -- "$2" "$1" 2>/dev/null && return 0; sleep 0.2; done; return 1; }
-# Wait until a command succeeds (run with eval), up to N seconds (default 20). Output is discarded.
-until_ok() { for _ in $(seq $(( ${2:-20} * 5 ))); do eval "$1" >/dev/null 2>&1 && return 0; sleep 0.2; done; return 1; }

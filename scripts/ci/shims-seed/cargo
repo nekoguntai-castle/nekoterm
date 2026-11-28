@@ -1,0 +1,69 @@
+#!/usr/bin/env bash
+# Lightweight cargo shim used by scripts/ci/e2e-run.sh when pre-built test binaries downloaded
+# from the `test` job are present. Intercepts:
+#   cargo test [-q] [--release] -p nekoterm <seed_name> -- --ignored
+#   cargo test [-q] [--release] -p nekoterm-core --features update-test-hooks --test update_fixture -- --ignored
+# and runs the compiled test binary directly so e2e jobs need no Rust build or target cache.
+# Any other cargo invocation is forwarded to the real cargo binary.
+set -euo pipefail
+
+if [ "${1:-}" = test ]; then
+  pkg=""
+  features=""
+  test_target=""
+  filter=""
+  has_ignored=0
+  after_dd=0
+  ok=1
+  args=("$@")
+  shift
+  while [ "$#" -gt 0 ]; do
+    a=$1; shift
+    if [ "$after_dd" -eq 1 ]; then
+      case "$a" in
+        --ignored) has_ignored=1 ;;
+        --nocapture | --exact) ;;
+        *) ok=0; break ;;
+      esac
+    else
+      case "$a" in
+        --) after_dd=1 ;;
+        -q | --quiet | --release) ;;
+        -p | --package)
+          pkg=${1:-}; shift || { ok=0; break; }
+          ;;
+        --features)
+          features=${1:-}; shift || { ok=0; break; }
+          ;;
+        --test)
+          test_target=${1:-}; shift || { ok=0; break; }
+          ;;
+        -*) ok=0; break ;;
+        *)
+          if [ -z "$filter" ]; then filter=$a; else ok=0; break; fi
+          ;;
+      esac
+    fi
+  done
+  if [ "$ok" -eq 1 ] && [ "$has_ignored" -eq 1 ]; then
+    if [ "$pkg" = nekoterm ] && [ -z "$features" ] && [ -z "$test_target" ] && [ -n "$filter" ] \
+       && [ -n "${NEKOTERM_SEED_BIN:-}" ] && [ -x "$NEKOTERM_SEED_BIN" ]; then
+      exec "$NEKOTERM_SEED_BIN" "$filter" --ignored
+    fi
+    if [ "$pkg" = nekoterm-core ] && [ "$features" = update-test-hooks ] && [ "$test_target" = update_fixture ] \
+       && [ -n "${NEKOTERM_UPDATE_FIXTURE_BIN:-}" ] && [ -x "$NEKOTERM_UPDATE_FIXTURE_BIN" ]; then
+      if [ -n "$filter" ]; then
+        exec "$NEKOTERM_UPDATE_FIXTURE_BIN" "$filter" --ignored
+      else
+        exec "$NEKOTERM_UPDATE_FIXTURE_BIN" --ignored
+      fi
+    fi
+  fi
+  set -- "${args[@]}"
+fi
+
+# Fallback: find the real cargo binary outside this shim directory.
+SELF_DIR=$(cd "$(dirname "$0")" && pwd)
+NEW_PATH=$(printf '%s' "$PATH" | tr ':' '\n' | grep -vxF "$SELF_DIR" | paste -sd: -)
+export PATH="$NEW_PATH"
+exec cargo "$@"

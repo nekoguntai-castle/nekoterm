@@ -24,7 +24,7 @@ All **[read]** in `crates/nekoterm`.
 | Focus | One derived keyboard owner (`ui/focus.rs`). Places are sidebar, terminal, dialogs, not individual panes. |
 | Actions | `actions.rs`: a fieldless `enum Action` (20 entries) plus an `ACTIONS` table (id, title, default chords). Overrides live in `AppSettings.keybindings`. A command palette exists (`palette_view.rs`). Actions cannot carry arguments. |
 | Settings | Modal dialog (`settings_ui.rs`, 1,291 lines), five sections: General, Terminal, Themes, Keybindings, Secrets. Built from hand-written `form_row` calls. Changes are written straight to the store and applied live. Shell arguments are a typed field. No search. |
-| Per-connection overrides | `TerminalOverrides { theme_id, font_family, font_size }` per bookmark. No profiles. |
+| Per-connection overrides | A bookmark's sparse `overrides` (theme, font family, font size) and the profile it names (`profile_id`); named profiles with Settings, Profiles (`docs/profiles-proposal.md`). |
 | Terminal background | `TerminalView` fills its area with the opaque theme background (`view.rs` `.bg(bg)`). |
 
 ## 2. Layout model

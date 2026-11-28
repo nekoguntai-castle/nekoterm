@@ -49,11 +49,11 @@ scripts/e2e-ssh.sh
 scripts/e2e-app.sh                         # application shell; needs the SSH fixture, uses a throwaway NEKOTERM_DATA_DIR
 scripts/e2e-focus.sh                       # keyboard ownership (dialogs over a live shell, background prompts); needs the SSH fixture
 scripts/e2e-secrets.sh                     # secrets lifecycle (lock, unlock queue, save offer, quick-connect password); needs the SSH fixture
-scripts/e2e-panes.sh                       # split panes (split, focus, divider drag, keyboard resize, zoom, close, exit, close tab, split with the same bookmark); needs the SSH fixture; runs in CI (docs/testing.md, "End-to-end scripts in CI")
-scripts/e2e-batch.sh                       # broadcast typing (bar, borders, per-pane key encoding, paste question, prompt panes excluded, scope all tabs); needs the SSH fixture; runs in CI (docs/testing.md, "End-to-end scripts in CI")
+scripts/e2e-panes.sh                       # split panes (split, focus, divider drag, keyboard resize, zoom, close, exit, close tab, split with the same bookmark); needs the SSH fixture
+scripts/e2e-batch.sh                       # broadcast typing (bar, borders, per-pane key encoding, paste question, prompt panes excluded, scope all tabs); needs the SSH fixture
 scripts/e2e-shell-integration.sh           # working directory title, new tab / split in it, prompt marks and jumps, copy last output, hostile OSC 7; no fixture needed
-scripts/e2e-x11.sh                         # X11 forwarding (restricted, the trusted question, remembered hosts, stop, no display); needs the SSH fixture and xdpyinfo; runs in CI (docs/testing.md, "End-to-end scripts in CI")
-scripts/e2e-quick-commands.sh              # quick commands (made in Settings, run from the palette, multi-line and broadcast questions, refused at a password prompt, stale entries, imported ones ask first); needs the SSH fixture; runs in CI (docs/testing.md, "End-to-end scripts in CI")
+scripts/e2e-x11.sh                         # X11 forwarding (restricted, the trusted question, remembered hosts, stop, no display); needs the SSH fixture and xdpyinfo
+scripts/e2e-quick-commands.sh              # quick commands (made in Settings, run from the palette, multi-line and broadcast questions, refused at a password prompt, stale entries, imported ones ask first); needs the SSH fixture
 scripts/e2e-bindings.sh                    # imported keyboard shortcuts that open a bookmark ask before their first run; no SSH fixture needed
 scripts/e2e-sftp-browser.sh                 # Files pane (SFTP): transfers, conflicts, resume, cancel, reconnect; needs the SSH fixture
 scripts/e2e-update.sh                      # update check, notice, details, skip, bad signature refused, installer start after the quit question, setting off; builds its own binary with update-test-hooks (target/update-hooks); no fixture needed
@@ -61,9 +61,13 @@ scripts/e2e-paths.sh                       # settings, keybindings, manager, aut
 scripts/e2e-telnet.sh                      # telnet tabs: quick connect, saved-password login automation, lock/unlock variants, resize, remote close, reconnect; needs the telnet fixture
 scripts/e2e-serial.sh                      # serial tabs on a pty pair: open, type, echo, unplug/replug notices, bar controls, close
 scripts/e2e-logging.sh                     # session logs: text/raw, no escapes in text, typed secrets absent (telnet and a local shell), start-up tabs log, one file per tab, rotation, folder modes, stop/start; needs the telnet fixture
+scripts/e2e-deep-links.sh                  # ssh:// and telnet:// links, command line; needs both fixtures
+scripts/e2e-keychain-wait.sh               # "Waiting for the system keychain" against a fake secret service; no fixture
 crates/nekoterm-core/tests/fixture/fixture.sh stop
 crates/nekoterm-core/tests/fixture/telnet-fixture.sh stop
 ```
+
+CI runs every `scripts/e2e*.sh` (the `e2e` job; which script is in which group: `scripts/ci/e2e-groups.txt`). A new script needs one line there, or the job fails; see "End-to-end scripts in CI" in `docs/testing.md`. A script must print `ok:`/`PASS` lines, and no `FAIL` or `skip` line, to pass.
 
 Tests never touch a developer's real OS keychain: `cargo test --workspace` must not prompt, unlock or write to it. App unit tests build `Services::new`, which forces the vault backend under `cfg(test)`; store tests use the vault or an in-memory external store. The few tests that exercise the real keychain run only with `NEKOTERM_REAL_KEYCHAIN_TESTS=1`. `nekoterm-store/tests/keychain_hang.rs` and `keychain_unlock.rs` start their own private D-Bus bus with a fake secret service (silent, or locked with a slow unlock; needs `dbus-daemon`, python3-dbus, python3-gi, openssl; skipped otherwise, but failing when `CI` is set). `scripts/e2e-keychain-wait.sh` shows the "Waiting for the system keychain" state against the same fake.
 
