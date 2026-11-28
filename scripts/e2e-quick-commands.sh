@@ -82,7 +82,9 @@ import sys
 from PIL import Image
 try:
     im = Image.open(sys.argv[1]).convert("RGB")
-    ys = [y for y in range(200, 540) for x in range(270, 325) if im.getpixel((x, y)) == (36, 114, 200)]
+    # Match filled rows of the primary "Add" button (ignore 1px focus-ring borders above it).
+    row_ok = lambda y: sum(1 for x in range(275, 320) if im.getpixel((x, y)) == (36, 114, 200)) >= 20
+    ys = [y for y in range(202, 538) if row_ok(y - 1) and row_ok(y) and row_ok(y + 1)]
     if ys:
         print((min(ys) + max(ys)) // 2)
         raise SystemExit(0)
@@ -353,12 +355,12 @@ dbx "DELETE FROM quick_commands WHERE id IN ('q-rep', 'q-wide', 'q-big', 'q-zzz'
 open_quick
 shot q21-list-before-delete
 click 400 243 0.4
-click 692 "$(btn_y)" 0.9
+click 720 "$(btn_y)" 0.9
 shot q22-delete-asks
 key Escape 0.8
 check "Cancel kept it" '[ "$(dbq "SELECT count(*) FROM quick_commands")" -ge 4 ]'
 N0=$(dbq "SELECT count(*) FROM quick_commands")
-click 692 "$(btn_y)" 0.9
+click 720 "$(btn_y)" 0.9
 key Tab 0.4; key Return 1.2
 shot q23-after-delete
 check "Delete removed one command ($N0 -> $(dbq "SELECT count(*) FROM quick_commands"))" '[ "$(dbq "SELECT count(*) FROM quick_commands")" = $((N0 - 1)) ]'
