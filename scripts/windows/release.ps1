@@ -39,6 +39,18 @@
 .PARAMETER SshKey     Private key for the smoke SSH stage (smoke.ps1's default when omitted).
 .PARAMETER SkipBuild  Package the exe already in the target directory instead of building.
 .PARAMETER AllowUnchecked  Accept an exe that cannot be run on this host (an arm64 exe on an x64 host). Without it such a build FAILS (only the test-hooks scan of its bytes could be done). With it the build goes on and the summary says "version not checked".
+.PARAMETER Sign       After every requested architecture has built, passed its checks and the requested smokes, copy the six assets per
+                      architecture (no .sha256 files) into -UploadDir (default <OutDir>\upload-<version>, must be empty or new), sign them
+                      with the key from the local DPAPI store (scripts\ci\sign-release-assets.ps1 -KeyFromStore) and verify them against
+                      packaging\minisign.pub (scripts\ci\verify-release-assets.ps1). If any architecture failed, nothing is signed and the
+                      run fails. Store the key first with scripts\windows\store-release-key.ps1. Needs a minisign.exe (-Minisign,
+                      NEKOTERM_MINISIGN or PATH). Before the build it requires a clean working tree (untracked files under -OutDir
+                      excepted) with HEAD at the commit of the tag v<version>, checks that again before signing, and writes that commit
+                      to <UploadDir>.commit.txt (next to the folder, not inside it) for publish-github-release.ps1 to compare.
+.PARAMETER AllowFinal  -Sign refuses a final X.Y.Z version (only X.Y.Z-rc.N) unless this is given. A final release needs the owner's go.
+.PARAMETER UploadDir  Where -Sign collects and signs the assets.
+.PARAMETER Minisign   minisign.exe for -Sign.
+.PARAMETER KeyStorePath  Override the key store location for -Sign (tests).
 #>
 #requires -Version 7
 [CmdletBinding()]
@@ -53,7 +65,12 @@ param(
     [string]$SshTarget = $env:NEKOTERM_SMOKE_SSH_TARGET,
     [string]$SshKey = '',
     [switch]$SkipBuild,
-    [switch]$AllowUnchecked
+    [switch]$AllowUnchecked,
+    [switch]$Sign,
+    [switch]$AllowFinal,
+    [string]$UploadDir = '',
+    [string]$Minisign = '',
+    [string]$KeyStorePath = ''
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version 2.0
@@ -71,6 +88,29 @@ $HostArch = switch ([System.Runtime.InteropServices.RuntimeInformation]::OSArchi
 if ($HostArch -eq 'unsupported') { Write-Host 'Unsupported host architecture (need arm64 or x64).' -ForegroundColor Red; exit 2 }
 if (-not $Arch) { $Arch = $HostArch }
 $Arches = if ($Arch -eq 'all') { @('arm64', 'x64') } else { @($Arch) }
+
+# ---- -Sign pre-flight: everything that can be known before a long build is checked first.
+$SignVersion = $null
+if ($Sign) {
+    . (Join-Path $RepoRoot 'scripts\ci\release-assets.ps1')
+    try { $SignVersion = [string](& (Join-Path $PSScriptRoot 'get-nekoterm-version.ps1') -RepoRoot $RepoRoot) } catch { Write-Host "-Sign: $($_.Exception.Message)" -ForegroundColor Red; exit 2 }
+    if ($SignVersion -notmatch '^[0-9]+\.[0-9]+\.[0-9]+-rc\.[1-9][0-9]*$' -and -not $AllowFinal) {
+        Write-Host "-Sign refused: $SignVersion is a final version. A final release needs the owner's go; add -AllowFinal once he has given it." -ForegroundColor Red; exit 2
+    }
+    try { $SignMinisign = Resolve-Minisign $Minisign } catch { Write-Host "-Sign: $($_.Exception.Message)" -ForegroundColor Red; exit 2 }
+    $SignStore = Get-KeyStorePath $KeyStorePath
+    if (-not (Test-Path -LiteralPath $SignStore -PathType Leaf)) { Write-Host "-Sign: no stored signing key at $SignStore. Run scripts\windows\store-release-key.ps1 first." -ForegroundColor Red; exit 2 }
+    if (-not $UploadDir) { $UploadDir = Join-Path $OutDir "upload-$SignVersion" }
+    $UploadDir = & $resolve $UploadDir
+    if ((Test-Path -LiteralPath $UploadDir) -and (Get-ChildItem -LiteralPath $UploadDir -Force | Select-Object -First 1)) { Write-Host "-Sign: $UploadDir is not empty; use a new -UploadDir." -ForegroundColor Red; exit 2 }
+    # The binaries must come from the tagged commit: clean tree, HEAD == v<version>. Untracked files under the output folders
+    # (dist\ is not ignored) do not count. Checked again before signing; the commit is recorded next to the upload folder.
+    . (Join-Path $PSScriptRoot 'publish-lib.ps1')
+    $SignCommitFile = Get-CommitRecordPath $UploadDir
+    $SignExclude = @(foreach ($x in $OutDir, $UploadDir, $SignCommitFile) { if ($x.StartsWith($RepoRoot + '\', [StringComparison]::OrdinalIgnoreCase)) { $x.Substring($RepoRoot.Length + 1) } })
+    try { $SignCommit = Assert-BuildMatchesTag $RepoRoot $SignVersion $SignExclude } catch { Write-Host "-Sign: $($_.Exception.Message)" -ForegroundColor Red; exit 2 }
+    Write-Host "-Sign: building commit $SignCommit (tag v$SignVersion), clean tree"
+}
 $Triples = @{ arm64 = 'aarch64-pc-windows-msvc'; x64 = 'x86_64-pc-windows-msvc' }
 # vcvarsall.bat argument: <host>_<target>, or just <target> when host and target match.
 $VcArgs = @{
@@ -383,5 +423,39 @@ foreach ($r in $results) {
     Write-Host ("    setup   {0}" -f $r.SetupSmoke)
     Write-Host ("    portable smoke {0}" -f $r.PortableSmoke)
     if ($r.Failed) { $bad++ }
+}
+
+# ---- -Sign: only when every requested architecture is fully ok.
+if ($Sign) {
+    Step 'Sign'
+    if ($bad) { Write-Host "Not signing: $bad architecture(s) failed." -ForegroundColor Red; exit 1 }
+    try {
+        # The build must not have changed the tree or the checkout.
+        $again = Assert-BuildMatchesTag $RepoRoot $SignVersion $SignExclude
+        if ($again -cne $SignCommit) { throw "HEAD moved during the build ($SignCommit -> $again)" }
+        $want = @(Get-ReleaseAssetNames $SignVersion $Arches)
+        New-Item -ItemType Directory -Force -Path $UploadDir | Out-Null
+        $given = @()
+        foreach ($r in $results) {
+            if ($r.VersionChecked -ne $true -and -not $AllowUnchecked) { throw "the $($r.Arch) exe was not version-checked; not signing" }
+            foreach ($p in $r.Zip, $r.Setup, $r.Portable) {
+                if (-not $p -or -not (Test-Path -LiteralPath $p)) { throw "a built file of $($r.Arch) is missing" }
+                Copy-Item -LiteralPath $p -Destination $UploadDir
+                $given += (Split-Path -Leaf $p)
+            }
+        }
+        $diff = @(Compare-Object $want $given -CaseSensitive)
+        if ($diff.Count) { throw "the built files do not match the expected release assets for $SignVersion ($($diff.InputObject -join ', '))" }
+        & (Join-Path $RepoRoot 'scripts\ci\sign-release-assets.ps1') -Dir $UploadDir -Version $SignVersion -Minisign $SignMinisign -Arches $Arches -KeyFromStore -StorePath $SignStore
+        & (Join-Path $RepoRoot 'scripts\ci\verify-release-assets.ps1') -Dir $UploadDir -Version $SignVersion -Minisign $SignMinisign -Arches $Arches -PubKeyFile (Join-Path $RepoRoot 'packaging\minisign.pub')
+        [IO.File]::WriteAllText($SignCommitFile, $SignCommit + "`n")
+        Write-Host "`nSigned and verified: $UploadDir (built at commit $SignCommit, recorded in $SignCommitFile)" -ForegroundColor Green
+    } catch {
+        Write-Host "Signing FAILED: $($_.Exception.Message)" -ForegroundColor Red
+        # No half-signed folder is left behind.
+        Remove-Item -LiteralPath $UploadDir -Recurse -Force -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $SignCommitFile -Force -ErrorAction SilentlyContinue
+        exit 1
+    }
 }
 exit $(if ($bad) { 1 } else { 0 })
