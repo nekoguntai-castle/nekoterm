@@ -224,7 +224,17 @@ $XI click $((WX+752)) $((WY+580)); sleep 1.5
 check "an unconfirmed risky import changed nothing" "[ \"\$(DBQ \"SELECT count(*) FROM bookmarks WHERE host = 'evil.example'\")\" = 0 ]"
 $XI move $((WX+500)) $((WY+400)); $XI wheel down 10; sleep 0.6
 shot 42-import-hostile-review-and-confirm
-$XI click $((WX+167)) $((WY+306)); sleep 0.5
+# The dialog is scrolled to its end, so how far down the red review box (and the tick box in it, 21 px
+# above its bottom border) sits depends on how many lines the warnings below it wrap to, which depends
+# on the font. Find the box's bottom border in the screenshot (the last red pixel in a column that no
+# text reaches) instead of clicking a fixed row.
+TICK_Y=$(python3 -W ignore -c "
+from PIL import Image
+im = Image.open('$OUT/42-import-hostile-review-and-confirm.png').convert('RGB')
+ys = [y for y in range(100, 560) if (lambda p: p[0] > 150 and p[1] < 120 and p[2] < 120)(im.getpixel((700, y)))]
+print(ys[-1] - 21 if len(ys) >= 2 else '')")
+check "found the tick box of the review box in the screenshot" '[ -n "$TICK_Y" ]'
+$XI click $((WX+167)) $((WY+${TICK_Y:-306})); sleep 0.5
 shot 43-import-hostile-confirmed
 $XI click $((WX+752)) $((WY+580)); sleep 2.5
 shot 44-import-hostile-done

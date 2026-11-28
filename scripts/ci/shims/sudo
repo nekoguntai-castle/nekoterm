@@ -1,0 +1,27 @@
+#!/bin/bash
+# Stand-in for sudo in CI jobs that run as root (scripts/ci/e2e-run.sh puts this directory first on
+# PATH only then). Real sudo never asks root for a password, so scripts/e2e-logging.sh would skip its
+# "a sudo password prompt is not logged" case. This prompts like sudo does: the prompt text on the
+# terminal, the typed answer not echoed, three tries, then the same failure message. It runs nothing.
+#   -n          exit 1 at once (a password would be needed)
+#   -k          exit 0 (forget cached authentication)
+#   -p PROMPT   the prompt text
+prompt="[sudo] password for ${USER:-root}: "
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -n) exit 1 ;;
+    -k) exit 0 ;;
+    -p) prompt=$2; shift ;;
+    --) shift; break ;;
+    -*) ;;
+    *) break ;;
+  esac
+  shift
+done
+for try in 1 2 3; do
+  IFS= read -r -s -p "$prompt" _answer </dev/tty || exit 1
+  echo >/dev/tty
+  [ "$try" = 3 ] || echo "Sorry, try again." >/dev/tty
+done
+echo "sudo: 3 incorrect password attempts" >&2
+exit 1

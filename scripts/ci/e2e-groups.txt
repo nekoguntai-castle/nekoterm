@@ -1,0 +1,44 @@
+# Which CI job runs which end-to-end script. Read by scripts/ci/e2e-run.sh.
+#
+# To add a script: create scripts/e2e-<name>.sh and add ONE line below, "<group> e2e-<name>.sh".
+# The wrapper refuses to run (so the job fails) if a scripts/e2e*.sh is listed nowhere, is listed
+# twice, or if a line names a file that does not exist, or a group the workflow's e2e matrix lacks.
+# A script that cannot run in CI goes on an "excluded" line with the reason as the rest of the
+# line; docs/testing.md repeats it.
+#
+# Groups (the matrix of the `e2e` job in .forgejo/workflows/ci.yml):
+#   gui      no container needed (own fake devices and servers); ubuntu-latest runner
+#   ssh-1    SSH fixture; docker-socket runner
+#   ssh-2    SSH fixture; docker-socket runner
+#   mixed    telnet fixture (e2e-telnet, e2e-logging), both (e2e-deep-links) or SSH (e2e-batch); docker-socket runner
+# Balance: keep every group under about 25 minutes (the job timeout is 40).
+#
+# group   script
+gui       e2e.sh
+gui       e2e-shell-integration.sh
+gui       e2e-bindings.sh
+gui       e2e-serial.sh
+gui       e2e-keychain-wait.sh
+gui       e2e-update.sh
+ssh-1     e2e-ssh.sh
+ssh-1     e2e-app.sh
+ssh-1     e2e-focus.sh
+ssh-1     e2e-secrets.sh
+ssh-1     e2e-x11.sh
+ssh-2     e2e-paths.sh
+ssh-2     e2e-panes.sh
+ssh-2     e2e-sftp-browser.sh
+ssh-2     e2e-quick-commands.sh
+mixed     e2e-telnet.sh
+mixed     e2e-logging.sh
+mixed     e2e-deep-links.sh
+mixed     e2e-batch.sh
+
+# Skips that are expected in CI (the script prints "skip: ..." when a tool is missing). Anything else
+# starting with "skip" fails the script.
+#   PowerShell is not packaged for Debian; the snippet is run by crates/nekoterm-core/tests/pwsh_snippet.rs on Windows.
+allow-skip e2e-shell-integration.sh pwsh not installed
+
+# Scripts that run without CAP_DAC_OVERRIDE when the job is root (see e2e-run.sh): they make a folder
+# read-only and expect a write into it to be refused.
+drop-dac e2e-sftp-browser.sh

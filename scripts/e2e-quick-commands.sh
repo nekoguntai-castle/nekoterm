@@ -73,19 +73,41 @@ waitfile() { for _ in $(seq $(( ${2:-5} * 5 ))); do [ -e "$1" ] && return 0; sle
 # 46 px lower for every row in it (247 for an empty list: its message is a little shorter).
 # Settings has a search field above the pages (the content sits 40 px lower than without it).
 open_quick() { key ctrl+comma 1.2; click 165 362 0.8; }
-btn_y() { local n; n=$(dbq "SELECT count(*) FROM quick_commands"); [ "$n" = 0 ] && echo 287 || echo $((251 + 46 * n)); }
+# Find the vertical centre of the primary blue "Add" button (same row as Delete) directly from
+# the window so font wrapping in the intro/empty-state text cannot shift clicks off the row.
+btn_y() {
+  shot _btny >/dev/null 2>&1 || true
+  python3 -W ignore - "$OUT/_btny.png" "$(dbq "SELECT count(*) FROM quick_commands")" <<'PY'
+import sys
+from PIL import Image
+try:
+    im = Image.open(sys.argv[1]).convert("RGB")
+    # Match filled rows of the primary "Add" button (ignore 1px focus-ring borders above it).
+    row_ok = lambda y: sum(1 for x in range(275, 320) if im.getpixel((x, y)) == (36, 114, 200)) >= 20
+    ys = [y for y in range(202, 538) if row_ok(y - 1) and row_ok(y) and row_ok(y + 1)]
+    if ys:
+        print((min(ys) + max(ys)) // 2)
+        raise SystemExit(0)
+except Exception:
+    pass
+n = int(sys.argv[2] or 0)
+print(308 if n == 0 else 251 + 46 * n)
+PY
+}
 close_settings() { click 843 578 0.8; }
-# The editor with a one-line text (Enter row at 405, Save at 495) or a two-line one (424, 516).
+# Navigate the editor by keyboard (Name -> Text -> Enter checkbox -> Description -> Submit) so
+# line wrapping under different system fonts cannot shift clicks off the checkbox or Save button.
 new_command() { # new_command NAME DESC ENTER LINES TEXT...
-  local name=$1 desc=$2 enter=$3 lines=$4; shift 4
+  local name=$1 desc=$2 enter=$3 _lines=$4; shift 4
   click 295 "$(btn_y)" 0.8
   $XI type "$name"; key Tab 0.3
   local first=1
   for l in "$@"; do [ $first = 1 ] || key Return 0.2; first=0; $XI type "$l"; sleep 0.3; done
-  local ey=405 sy=495 dy=439; [ "$lines" = 2 ] && { ey=424; sy=516; dy=460; }
-  if [ -n "$desc" ]; then click 668 "$dy" 0.3; $XI type "$desc"; sleep 0.3; fi
-  [ "$enter" = 1 ] && click 484 "$ey" 0.4
-  click 297 "$sy" 0.9
+  key Tab 0.3
+  [ "$enter" = 1 ] && key space 0.3
+  key Tab 0.3
+  if [ -n "$desc" ]; then $XI type "$desc"; sleep 0.3; fi
+  key Return 0.9
 }
 
 start_app
@@ -333,12 +355,12 @@ dbx "DELETE FROM quick_commands WHERE id IN ('q-rep', 'q-wide', 'q-big', 'q-zzz'
 open_quick
 shot q21-list-before-delete
 click 400 243 0.4
-click 692 "$(btn_y)" 0.9
+click 720 "$(btn_y)" 0.9
 shot q22-delete-asks
 key Escape 0.8
 check "Cancel kept it" '[ "$(dbq "SELECT count(*) FROM quick_commands")" -ge 4 ]'
 N0=$(dbq "SELECT count(*) FROM quick_commands")
-click 692 "$(btn_y)" 0.9
+click 720 "$(btn_y)" 0.9
 key Tab 0.4; key Return 1.2
 shot q23-after-delete
 check "Delete removed one command ($N0 -> $(dbq "SELECT count(*) FROM quick_commands"))" '[ "$(dbq "SELECT count(*) FROM quick_commands")" = $((N0 - 1)) ]'
