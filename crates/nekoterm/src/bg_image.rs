@@ -365,6 +365,14 @@ pub struct Cache {
     stat: StatFn,
 }
 
+impl Entry {
+    /// A load is running. An entry waiting for a restart is `Loading` too but nothing runs for
+    /// it until a pane asks again, so it can be forgotten.
+    fn loading(&self) -> bool {
+        matches!(self.state, State::Loading) && !self.restart
+    }
+}
+
 impl Default for Cache {
     fn default() -> Self {
         Cache::with_stat(Arc::new(stamp_of))
@@ -487,14 +495,14 @@ impl Cache {
     }
 
     /// Forget the least recently used entries beyond `KEEP` that no pane uses and that are not
-    /// loading. Returns the pictures to drop from the window.
+    /// loading (one waiting for a restart is not). Returns the pictures to drop from the window.
     pub fn evict(&mut self, in_use: &[PathBuf]) -> Vec<Arc<RenderImage>> {
         let mut dropped = Vec::new();
         while self.map.len() > KEEP {
             let victim = self
                 .map
                 .iter()
-                .filter(|(p, e)| !matches!(e.state, State::Loading) && !in_use.contains(p))
+                .filter(|(p, e)| !e.loading() && !in_use.contains(p))
                 .min_by_key(|(_, e)| e.used)
                 .map(|(p, _)| p.clone());
             let Some(p) = victim else { break };
@@ -985,6 +993,21 @@ mod tests {
         // Using a picture again makes it newer than the rest.
         assert!(matches!(c.lookup(&all[5]), Lookup::Ready));
         assert!(c.evict(&all[1..2]).is_empty(), "six is within the limit");
+    }
+
+    #[test]
+    fn an_unused_entry_waiting_for_a_restart_is_evicted() {
+        let all = pics(KEEP + 1);
+        let mut c = Cache::default();
+        for p in &all {
+            load_into(&mut c, p, Some(img()));
+        }
+        // The first file changed (it now waits for a restart) and no pane asks for it again.
+        let (changed, _) = c.note_stamp(&all[0], stamp(&all[0], 99));
+        assert!(changed);
+        // Every other entry is in use, so only the waiting one can go.
+        c.evict(&all[1..]);
+        assert_eq!(c.len(), KEEP, "the cache is back within the limit");
     }
 
     #[test]

@@ -54,6 +54,36 @@ pub(super) fn pane_alpha(pane: &Plan, window: &WindowLook) -> f32 {
     }
 }
 
+/// Which panes a look is pushed to: the ones asked for, or every pane of the tab when the
+/// window's own look changed (each pane's fill depends on it).
+pub(super) fn panes_to_refresh(
+    window_changed: bool,
+    wanted: &[PaneId],
+    all: &[PaneId],
+) -> Vec<PaneId> {
+    if window_changed {
+        all.to_vec()
+    } else {
+        wanted.to_vec()
+    }
+}
+
+/// What follows a change of the panes' layout (a pane closed): the panes are refilled when the
+/// window's look changed, otherwise the pictures are looked after.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Follow {
+    AllPanes,
+    ImagesOnly,
+}
+
+pub(super) fn follow(window_changed: bool) -> Follow {
+    if window_changed {
+        Follow::AllPanes
+    } else {
+        Follow::ImagesOnly
+    }
+}
+
 /// What to do with the window frame after the window takes mode.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct FrameStep {
@@ -336,6 +366,23 @@ mod tests {
             alpha: p.alpha(),
             frame_extended: false,
         }
+    }
+
+    #[test]
+    fn a_changed_window_look_reaches_every_pane_of_the_tab() {
+        let all = [PaneId::alloc(), PaneId::alloc(), PaneId::alloc()];
+        assert_eq!(
+            panes_to_refresh(true, &[all[1]], &all),
+            all.to_vec(),
+            "the fill of each pane depends on the window"
+        );
+        assert_eq!(panes_to_refresh(false, &[all[1]], &all), vec![all[1]]);
+    }
+
+    #[test]
+    fn closing_a_pane_refills_the_panes_when_the_window_look_changed() {
+        assert_eq!(follow(true), Follow::AllPanes);
+        assert_eq!(follow(false), Follow::ImagesOnly);
     }
 
     #[test]
