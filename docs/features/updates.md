@@ -24,6 +24,11 @@ into the app. The full rules (what is checked, the accepted hosts, the exact sig
   and NekoTerm will close; NekoTerm quits through its normal quit path (so the questions about running sessions and unfinished
   transfers are asked first, and Cancel there starts nothing). The installer is started at the last moment. This part is compiled for
   Windows ARM64 and x64 but **has not been run on Windows**.
+  The installer is started as `/S /waitpid=<pid> /relaunch` after the quit questions (it waits 60 s for the app to exit, upgrades in
+  place and relaunches). The app never sees its exit code (0 installed, 1 failed and rolled back, 2 bad command line, 3 NekoTerm still
+  running, 4 timed out waiting; log `%TEMP%\NekoTerm-Setup.log`), so the version is stored first (`update.pending_version`); if the next
+  start runs a lower version, one notice says the update was not installed and where the log is. A second Install within 70 s does
+  not start a second installer.
 - **Linux, macOS and the portable Windows exe** have no package to install: the notice says a new version exists and gives the fixed
   releases page address (built into the app, never taken from the server), with a Copy address button. The portable exe is told from an
   installed build by the setup's `uninstall.exe` and `install-manifest.txt` next to `nekoterm.exe`; the app has no other way to know.

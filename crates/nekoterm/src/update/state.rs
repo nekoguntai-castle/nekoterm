@@ -159,6 +159,38 @@ fn up_to_date_text(running: &Version, why: NoUpdate) -> String {
     }
 }
 
+/// The setup waits this long for the app to exit; a second installer is not started inside it.
+pub const INSTALLER_WAIT_SECS: u64 = 70;
+
+/// May an installer be started now, `since` seconds after the last one was started (None: never)?
+/// One apply at a time: while an earlier one may still be waiting for this process, no second one.
+pub fn may_start_installer(since: Option<u64>) -> bool {
+    since.is_none_or(|s| s >= INSTALLER_WAIT_SECS)
+}
+
+/// What the stored `update.pending_version` means at start-up.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Pending {
+    /// Nothing stored.
+    Nothing,
+    /// Clear the row, say nothing (the update happened, or the value is not a version).
+    ClearSilently,
+    /// The update to this version was started but the running version is lower: say so, clear the row.
+    NotInstalled(Version),
+}
+
+/// The row holds a version only, parsed strictly; anything else is cleared without a notice.
+pub fn pending_outcome(stored: Option<&str>, running: &Version) -> Pending {
+    let Some(text) = stored else {
+        return Pending::Nothing;
+    };
+    match Version::parse(text) {
+        None => Pending::ClearSilently,
+        Some(v) if *running < v => Pending::NotInstalled(v),
+        Some(_) => Pending::ClearSilently,
+    }
+}
+
 /// Should the schedule start an automatic check now?
 pub fn auto_check_now(
     enabled: bool,
@@ -307,6 +339,41 @@ mod tests {
             .finish_check(&v(0, 1, 0), Ok(CheckOutcome::Available(offer(v(0, 3, 0)))))
             .expect("report");
         assert!(r.announce);
+    }
+
+    #[test]
+    fn the_pending_update_row_at_start_up() {
+        let run = v(0, 1, 0);
+        assert_eq!(pending_outcome(None, &run), Pending::Nothing);
+        assert_eq!(
+            pending_outcome(Some("0.2.0"), &run),
+            Pending::NotInstalled(v(0, 2, 0))
+        );
+        assert_eq!(pending_outcome(Some("0.1.0"), &run), Pending::ClearSilently);
+        assert_eq!(pending_outcome(Some("0.0.9"), &run), Pending::ClearSilently);
+        for bad in [
+            "",
+            "x",
+            "0.2",
+            "0.2.0-rc1",
+            " 0.2.0",
+            "0.2.0\n",
+            "9999999.0.0",
+        ] {
+            assert_eq!(
+                pending_outcome(Some(bad), &run),
+                Pending::ClearSilently,
+                "{bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn one_installer_at_a_time() {
+        assert!(may_start_installer(None));
+        assert!(!may_start_installer(Some(0)));
+        assert!(!may_start_installer(Some(INSTALLER_WAIT_SECS - 1)));
+        assert!(may_start_installer(Some(INSTALLER_WAIT_SECS)));
     }
 
     #[test]

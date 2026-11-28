@@ -43,6 +43,9 @@ pub fn hooks_banner() -> Option<&'static str> {
 pub const KEY_LAST_CHECK: &str = "update.last_check";
 /// Settings row with the version the user chose to skip (`X.Y.Z`).
 pub const KEY_SKIPPED: &str = "update.skipped_version";
+/// Settings row with the version an installer was started for. At the next start, a running version
+/// lower than it means the update did not happen (the app never sees the installer's exit code).
+pub const KEY_PENDING: &str = "update.pending_version";
 
 /// What the controller asks of the root.
 pub enum UpdateEvent {
@@ -73,6 +76,8 @@ pub struct UpdateController {
     /// Why the last install attempt failed, in plain words (shown in the dialog).
     problem: Option<String>,
     started: bool,
+    /// When the installer was last started in this run.
+    installer_started: Option<std::time::Instant>,
     _schedule: Option<Task<()>>,
     _ticker: Option<Task<()>>,
 }
@@ -116,6 +121,7 @@ impl UpdateController {
             verified: None,
             problem: None,
             started: false,
+            installer_started: None,
             _schedule: None,
             _ticker: None,
         }
@@ -162,6 +168,7 @@ impl UpdateController {
             .and_then(Version::parse);
         if !self.started {
             self.started = true;
+            self.check_pending(s, cx);
             if let Some(dir) = updates_dir() {
                 // Old and partial downloads from earlier runs (off the UI thread).
                 cx.background_spawn(async move { update::clean_updates_dir(&dir) })
@@ -170,6 +177,31 @@ impl UpdateController {
             self.start_schedule(cx);
         }
         cx.notify();
+    }
+
+    /// Was an update started last time and not installed? Say so once, and clear the row.
+    fn check_pending(&mut self, s: &AppSettings, cx: &mut Context<Self>) {
+        let stored = s.extra.get(KEY_PENDING).map(|v| v.as_str().unwrap_or(""));
+        match state::pending_outcome(stored, &self.running) {
+            state::Pending::Nothing => return,
+            state::Pending::ClearSilently => {}
+            state::Pending::NotInstalled(v) => {
+                let mut text = format!(
+                    "The update to {v} was not installed; NekoTerm {} is still running.",
+                    self.running
+                );
+                if let Some(log) = update::platform::installer_log_hint() {
+                    text.push_str(&format!(" The installer's log is {log}."));
+                }
+                cx.emit(UpdateEvent::Toast(ToastLevel::Warning, text));
+            }
+        }
+        self.store_write(
+            |s| {
+                s.extra.remove(KEY_PENDING);
+            },
+            cx,
+        );
     }
 
     fn start_schedule(&mut self, cx: &mut Context<Self>) {
@@ -442,11 +474,28 @@ impl UpdateController {
 
     /// Start the verified installer. Called by the root at the last moment of quitting, after the
     /// unfinished-work questions. Not run on Windows (see the README).
-    pub fn start_installer(&mut self) -> Result<(), String> {
+    pub fn start_installer(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
+        let since = self.installer_started.map(|t| t.elapsed().as_secs());
+        if !state::may_start_installer(since) {
+            return Err(
+                "The installer was already started and may still be waiting for NekoTerm to close."
+                    .into(),
+            );
+        }
         let file = self
             .verified
             .as_ref()
             .ok_or("no verified installer is ready")?;
+        // Written before the installer starts, on this thread: the app quits right after.
+        let pending = file.version().to_string();
+        if let Some(svc) = app::services(cx)
+            && let Err(e) = svc.store().update_settings(|s| {
+                s.extra.insert(KEY_PENDING.into(), pending.into());
+            })
+        {
+            eprintln!("nekoterm: could not store the pending update: {e}");
+        }
+        self.installer_started = Some(std::time::Instant::now());
         update::platform::start_installer(file.path())
             .map(|()| eprintln!("nekoterm: update: installer started"))
             .map_err(|e| format!("The installer could not be started ({e})."))

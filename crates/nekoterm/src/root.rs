@@ -2430,7 +2430,7 @@ impl Root {
     /// The last step of quitting: start the installer when one was asked for, then exit.
     fn finish_quit(&mut self, install: bool, cx: &mut Context<Self>) {
         if install {
-            let started = self.update.update(cx, |u, _| u.start_installer());
+            let started = self.update.update(cx, |u, cx| u.start_installer(cx));
             if let Err(why) = started {
                 self.toast(ToastLevel::Error, why, cx);
                 return;

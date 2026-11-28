@@ -35,7 +35,39 @@ pub(super) fn installer_supported() -> bool {
     dir.join("uninstall.exe").is_file() && dir.join("install-manifest.txt").is_file()
 }
 
-/// Start the setup exe with no arguments (its normal, visible wizard) and let go of it.
+pub(super) fn installer_log_hint() -> Option<&'static str> {
+    Some(r"%TEMP%\NekoTerm-Setup.log")
+}
+
+/// Start the setup exe silently, waiting for this process to exit and relaunching the app afterwards:
+/// `/S /waitpid=<this pid> /relaunch`. The pid and the path are the only things the app puts on the
+/// command line, passed as an argument list (never one string). The setup gives up after 60 s of
+/// waiting, so the caller starts it only once the app is certain to quit (after every question).
+/// Setup exit codes (the app has quit by then and cannot read them): 0 done, 1 update failed (the old
+/// version is relaunched), 2 bad command line, 3 NekoTerm still running, 4 timed out waiting for the pid.
 pub(super) fn start_installer(path: &Path) -> io::Result<()> {
-    std::process::Command::new(path).spawn().map(|_child| ())
+    installer_command(path, std::process::id())
+        .spawn()
+        .map(|_child| ())
+}
+
+fn installer_command(path: &Path, pid: u32) -> std::process::Command {
+    let mut c = std::process::Command::new(path);
+    c.arg("/S").arg(format!("/waitpid={pid}")).arg("/relaunch");
+    c
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_command_line_is_an_argument_list_with_the_pid() {
+        let c = installer_command(Path::new("setup.exe"), 4242);
+        let args: Vec<String> = c
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(args, ["/S", "/waitpid=4242", "/relaunch"]);
+    }
 }
