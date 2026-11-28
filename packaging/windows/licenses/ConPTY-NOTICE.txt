@@ -1,0 +1,35 @@
+NekoTerm: Microsoft ConPTY components (conpty.dll, OpenConsole.exe)
+===================================================================
+
+The installer package ships two Microsoft binaries beside nekoterm.exe:
+
+  conpty.dll
+  OpenConsole.exe
+
+They come, unmodified and with Microsoft's signature, from the NuGet package:
+
+  Package id:       Microsoft.Windows.Console.ConPTY
+  Version:          1.25.261109001
+  Authors:          Microsoft
+  Copyright:        (c) Microsoft Corporation
+  Licence (nuspec): MIT (licence expression), https://licenses.nuget.org/MIT
+  Project URL:      https://github.com/microsoft/terminal
+
+The package contains no NOTICE file. Its MIT licence is reproduced in
+ConPTY-MIT-LICENSE.txt in this folder.
+
+OpenConsole is built from the microsoft/terminal repository, which lists the
+licences of the third-party code it contains in its NOTICE.md file, published at
+
+  https://github.com/microsoft/terminal/blob/main/NOTICE.md
+
+(the Windows Terminal project, https://github.com/microsoft/terminal; the notices
+apply to the OpenConsole.exe and conpty.dll built from it.)
+
+The single-file portable NekoTerm does not contain or ship these two files: it
+uses the console (ConPTY) built into Windows, so this notice does not apply to it.
+
+TODO (before release): the coordinator must paste the text of the upstream
+NOTICE.md of microsoft/terminal, for the revision that matches the OpenConsole
+build in the package, below this line. This file does not yet carry it.
+-------------------------------------------------------------------------------

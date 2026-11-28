@@ -18,6 +18,7 @@ pub enum Cli {
     Help,
     Version,
     License,
+    ThirdParty,
     /// Start (or hand over to the running instance) with at most one thing to open.
     Run(Option<Open>),
 }
@@ -65,6 +66,7 @@ usage: nekoterm [URL]
   -h, --help           show this help and exit
   -V, --version        show the version and exit
   --license            show the licence text and its required notice, and exit
+  --third-party        show the licences of the third-party code in this program, and exit
 
 Passwords, key passphrases, commands to run and proxy commands cannot be given on the command
 line or in a link; NekoTerm asks for them itself. If NekoTerm is already running for this
@@ -81,6 +83,31 @@ pub fn version_text() -> String {
 
 /// The repo's `LICENSE` file itself (terms, URL and the `Required Notice:` line), no second copy.
 pub const LICENSE_TEXT: &str = include_str!("../../../LICENSE");
+
+/// Printed after the licence text, so a user of the single-file portable exe finds the rest.
+pub const LICENSE_POINTER: &str =
+    "\nThe licences of the third-party code in NekoTerm: run `nekoterm --third-party`.\n";
+
+/// The notices of every Rust crate in the Windows builds, written by
+/// `scripts/windows/gen-third-party.ps1` (about 1 MB; embedded in Windows builds only).
+#[cfg(windows)]
+const THIRD_PARTY_RUST: &str =
+    include_str!("../../../packaging/windows/licenses/THIRD-PARTY-RUST.txt");
+
+/// What `--third-party` prints. The portable exe uses the console built into Windows, so it has no
+/// ConPTY components to give notices for; those are in the installer package (`licenses\`).
+pub fn third_party_text() -> String {
+    #[cfg(windows)]
+    {
+        format!(
+            "{THIRD_PARTY_RUST}\n\nThe installer package also holds ConPTY-NOTICE.txt and ConPTY-MIT-LICENSE.txt\n(Microsoft conpty.dll and OpenConsole.exe, which this program does not contain).\n"
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        "The list of third-party Rust crates is built into the Windows programs.\nFor this platform see docs/licences.md in the NekoTerm source.\n".to_string()
+    }
+}
 
 fn plain_option_name(a: &str) -> Option<String> {
     let ok = a.len() <= 24
@@ -126,6 +153,7 @@ where
             "-h" | "--help" if inline.is_none() => return Ok(Cli::Help),
             "-V" | "--version" if inline.is_none() => return Ok(Cli::Version),
             "--license" if inline.is_none() => return Ok(Cli::License),
+            "--third-party" if inline.is_none() => return Ok(Cli::ThirdParty),
             "--bookmark" => {
                 let v = match inline {
                     Some(v) => v,
@@ -185,6 +213,7 @@ mod tests {
         assert_eq!(p(&["--version"]), Ok(Cli::Version));
         assert_eq!(p(&["-V"]), Ok(Cli::Version));
         assert_eq!(p(&["--license"]), Ok(Cli::License));
+        assert_eq!(p(&["--third-party"]), Ok(Cli::ThirdParty));
         assert_eq!(
             p(&["ssh://u@h:22"]),
             Ok(Cli::Run(Some(Open::Url("ssh://u@h:22".into()))))
@@ -315,5 +344,20 @@ mod tests {
             LICENSE_TEXT.contains("PolyForm Noncommercial")
                 && LICENSE_TEXT.contains("\nRequired Notice: Copyright ")
         );
+        assert!(HELP.contains("--third-party") && LICENSE_POINTER.contains("--third-party"));
+    }
+
+    #[test]
+    fn third_party_text_lists_crates_and_licences() {
+        let t = third_party_text().replace("\r\n", "\n");
+        #[cfg(windows)]
+        {
+            assert!(t.contains("PART 1: CRATES") && t.contains("PART 2: LICENCE TEXTS"));
+            // A crate nekoterm.exe really links, and the Apache-2.0 text.
+            assert!(t.contains("\ngpui 0.2.2\n") && t.contains("Apache License"));
+            assert!(t.contains("ConPTY-NOTICE.txt"));
+        }
+        #[cfg(not(windows))]
+        assert!(t.contains("docs/licences.md"));
     }
 }
