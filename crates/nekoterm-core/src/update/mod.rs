@@ -24,9 +24,15 @@ pub mod text;
 mod verify;
 mod version;
 
+#[cfg(feature = "update-test-hooks")]
+pub use check::check_with_timeout;
 pub use check::{CheckOutcome, NoUpdate, check};
 pub use config::Config;
-pub use download::{Progress, VerifiedFile, clean_updates_dir, download_and_verify};
+#[cfg(feature = "update-test-hooks")]
+pub use download::download_and_verify_hooked;
+pub use download::{
+    Progress, VerifiedFile, clean_updates_dir, download_and_verify, prepare_updates_dir,
+};
 pub use error::UpdateError;
 pub use release::{Arch, Installer, Offer, Os, Target};
 pub use verify::{expected_trusted_comment, verify_reader};
@@ -50,9 +56,11 @@ pub const MAX_SIGNATURE_BYTES: u64 = 4 * 1024;
 pub const MAX_REDIRECTS: u32 = 5;
 /// Longest the lookup takes, connect included.
 pub const CHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
-/// Longest wait for a connection.
+/// Longest wait for a connection (every hop).
 pub const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
-/// Longest a download takes in all (cancel works at any time before that).
+/// Longest a download takes in all, the signature and every redirect hop included. Cancel is looked
+/// at between reads, so it takes effect within one read: at most [`READ_TIMEOUT`] on a stalled
+/// connection.
 pub const DOWNLOAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60 * 60);
 /// Longest a read waits for the next bytes during a download.
 pub const READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);

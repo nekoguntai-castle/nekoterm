@@ -4061,7 +4061,6 @@ dependencies = [
  "memchr",
  "minisign",
  "minisign-verify",
- "nekoterm-core",
  "russh",
  "rustls",
  "serde",

@@ -1,28 +1,40 @@
 //! The download, started only after the user's click: the signature first (a refusal there costs
 //! no installer download), then the installer into a new owner-only file in the `updates`
-//! directory, then the signature check on that same file, and only then its final name.
+//! directory, then the file gets its final name, and the signature check runs on that final file
+//! through a handle that stays open.
 //!
+//! * The `updates` directory is only ever a real directory this app made ([`prepare_updates_dir`],
+//!   [`clean_updates_dir`]): a link or a plain file under that name is removed itself, never
+//!   listed, written through or followed.
 //! * The file is created new (never an existing file), under a name that is not the final one.
 //! * Its size is bounded twice: the release's declared size (at most 400 MB, and the response's
-//!   `Content-Length` must agree) and the bytes that actually arrive (one byte more than declared,
-//!   or fewer when the stream ends, is a refusal).
-//! * It is verified through a handle that stays open, closed to other writers where the OS can do
-//!   that (Windows), and the same handle is kept in [`VerifiedFile`] until the installer has been
-//!   started: the bytes that were verified are the bytes that run. A local attacker with the
-//!   user's own rights is out of scope (see the crate README).
+//!   `Content-Length` must agree before one body byte is read) and the bytes that actually arrive
+//!   (one byte more than declared, or fewer when the stream ends, is a refusal; no more than the
+//!   declared size is ever written).
+//! * The part file is renamed to the final name first and *then* opened again (Windows: read
+//!   sharing only, so nobody can write, rename or delete it while it is held) and verified through
+//!   that handle, which is kept in [`VerifiedFile`] until the installer has been started. What was
+//!   verified is what is held; anything swapped in before the handle was opened fails the
+//!   verification. A file at the final name that is not verified is deleted. A local attacker with
+//!   the user's own rights is out of scope (see the crate README).
+//! * Cancel wins until the very end: the flag is checked after the verification and before the
+//!   call returns `Ok`, and a cancelled download leaves nothing.
 //! * Any failure or cancel deletes everything this call created. At start the whole `updates`
 //!   directory is emptied ([`clean_updates_dir`]).
+//! * Timeouts: 15 s to connect, 30 s without a byte during a read, 60 minutes for the whole
+//!   download ([`super::DOWNLOAD_TIMEOUT`]). Cancel is looked at between reads: a stalled server
+//!   delays it by up to the 30 s read timeout, a slow one by the time one 64 KiB read takes.
 
 use super::config::{Config, Hop};
 use super::error::UpdateError;
 use super::http::Client;
 use super::platform;
 use super::release::{Installer, Offer};
-use super::verify::{decode_expected, verify_reader};
+use super::verify::{precheck, verify_reader};
 use super::version::Version;
 use super::{DOWNLOAD_TIMEOUT, MAX_DOWNLOAD_BYTES, MAX_SIGNATURE_BYTES};
 use std::fs::{File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -53,7 +65,8 @@ impl Progress {
 pub struct VerifiedFile {
     path: PathBuf,
     version: Version,
-    _hold: File,
+    size: u64,
+    hold: File,
 }
 
 impl VerifiedFile {
@@ -63,11 +76,73 @@ impl VerifiedFile {
     pub fn version(&self) -> Version {
         self.version
     }
+
+    /// Is the verified file still there, the one that was verified? The path is opened again and
+    /// must be a regular file (not a link) of the verified size, and on Unix the very file this
+    /// handle holds. Called right before anything is shut down for an install.
+    pub fn revalidate(&self) -> Result<(), String> {
+        let gone = || "the downloaded installer is no longer there".to_string();
+        let by_path = std::fs::symlink_metadata(&self.path).map_err(|_| gone())?;
+        if !by_path.file_type().is_file() {
+            return Err(gone());
+        }
+        let reopened = File::open(&self.path).map_err(|_| gone())?;
+        let meta = reopened.metadata().map_err(|_| gone())?;
+        if !meta.is_file() || meta.len() != self.size {
+            return Err("the downloaded installer was changed".into());
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let held = self.hold.metadata().map_err(|_| gone())?;
+            if (held.dev(), held.ino()) != (meta.dev(), meta.ino()) {
+                return Err("the downloaded installer was replaced".into());
+            }
+        }
+        Ok(())
+    }
+
+    /// Give the file up: close the handle and delete the file.
+    pub fn discard(self) {
+        let VerifiedFile { path, hold, .. } = self;
+        drop(hold);
+        let _ = std::fs::remove_file(&path);
+    }
+}
+
+/// The `updates` directory as a real directory this app made. If something else is under that
+/// name (a symbolic link, a Windows junction, a plain file) that entry itself is removed, without
+/// being followed, and a new owner-only directory is created.
+pub fn prepare_updates_dir(dir: &Path) -> std::io::Result<()> {
+    match std::fs::symlink_metadata(dir) {
+        Ok(m) if m.file_type().is_dir() => return Ok(()),
+        Ok(_) => remove_entry_itself(dir)?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    std::fs::create_dir_all(dir)?;
+    crate::platform::restrict_dir(dir);
+    Ok(())
+}
+
+/// Remove a file or a link (to a file or to a directory) without following it.
+fn remove_entry_itself(p: &Path) -> std::io::Result<()> {
+    std::fs::remove_file(p).or_else(|_| std::fs::remove_dir(p))
 }
 
 /// Remove everything in the `updates` directory (start-up clean-up: partial and old downloads).
-/// Best effort; links are removed, never followed.
+/// Best effort. Only a real directory is ever listed: if `dir` is a link or a plain file, that
+/// entry itself is removed and nothing it points to is touched. Links inside are removed, never
+/// followed.
 pub fn clean_updates_dir(dir: &Path) {
+    match std::fs::symlink_metadata(dir) {
+        Ok(m) if m.file_type().is_dir() => {}
+        Ok(_) => {
+            let _ = remove_entry_itself(dir);
+            return;
+        }
+        Err(_) => return,
+    }
     let Ok(rd) = std::fs::read_dir(dir) else {
         return;
     };
@@ -77,7 +152,7 @@ pub fn clean_updates_dir(dir: &Path) {
         if is_real_dir {
             let _ = std::fs::remove_dir_all(&p);
         } else {
-            let _ = std::fs::remove_file(&p);
+            let _ = remove_entry_itself(&p);
         }
     }
 }
@@ -125,9 +200,36 @@ pub fn download_and_verify(
         dir,
         progress,
         cancel,
+        &|| {},
     )
 }
 
+/// [`download_and_verify`] that calls `after_verify` once the file is verified and before the
+/// download is committed (the test hook for "cancel wins until the end").
+#[cfg(feature = "update-test-hooks")]
+pub fn download_and_verify_hooked(
+    cfg: &Config,
+    app_version: &str,
+    offer: &Offer,
+    dir: &Path,
+    progress: &Progress,
+    cancel: &AtomicBool,
+    after_verify: &dyn Fn(),
+) -> Result<VerifiedFile, UpdateError> {
+    let installer = offer.installer.as_ref().ok_or(UpdateError::NoInstaller)?;
+    run(
+        cfg,
+        app_version,
+        &offer.version,
+        installer,
+        dir,
+        progress,
+        cancel,
+        after_verify,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 fn run(
     cfg: &Config,
     app_version: &str,
@@ -136,6 +238,7 @@ fn run(
     dir: &Path,
     progress: &Progress,
     cancel: &AtomicBool,
+    after_verify: &dyn Fn(),
 ) -> Result<VerifiedFile, UpdateError> {
     if installer.size == 0 || installer.size > MAX_DOWNLOAD_BYTES {
         return Err(UpdateError::SizeMismatch(
@@ -167,13 +270,10 @@ fn run(
     let sig_bytes = super::http::read_bounded(sig_resp, MAX_SIGNATURE_BYTES)?;
     let sig_text = String::from_utf8(sig_bytes)
         .map_err(|_| UpdateError::Refused("the signature file is not text".into()))?;
-    decode_expected(&sig_text, &installer.name, version)?;
+    precheck(cfg, &sig_text, &installer.name, version)?;
 
     // 2. The installer into a new file.
-    if !dir.exists() {
-        std::fs::create_dir_all(dir)?;
-        crate::platform::restrict_dir(dir);
-    }
+    prepare_updates_dir(dir)?;
     let n = COUNTER.fetch_add(1, Ordering::Relaxed);
     let part = dir.join(format!(
         "{}.{}-{n}.part",
@@ -193,29 +293,34 @@ fn run(
     file.sync_all()?;
     drop(file);
 
-    // 3. Verify the file as it is on disk, through a handle that stays open.
-    let mut sopts = OpenOptions::new();
-    platform::configure_sealed(&mut sopts);
-    let mut held = sopts.open(&part)?;
-    held.seek(SeekFrom::Start(0))?;
-    verify_reader(cfg, &mut held, &sig_text, &installer.name, version)?;
-
-    // 4. Its final name, only now.
+    // 3. The final name, then the verification through a handle that stays open.
     platform::seal_file(&part)?;
     cleanup.paths.push(final_path.clone());
-    if final_path.exists() {
+    if std::fs::symlink_metadata(&final_path).is_ok() {
         // Cannot happen in a clean `updates` directory; never replace anything.
         cleanup.paths.retain(|p| *p != final_path);
         return Err(UpdateError::Io("the file name is already taken".into()));
     }
     std::fs::rename(&part, &final_path)?;
     cleanup.paths.retain(|p| *p != part);
-    // Everything held in `cleanup` is now the final file only: it stays.
+    // Declared after `cleanup`, so it is closed first when an error drops both: the failed file
+    // can then be deleted (Windows refuses to delete a file that is open without delete sharing).
+    let mut sopts = OpenOptions::new();
+    platform::configure_sealed(&mut sopts);
+    let mut held = sopts.open(&final_path)?;
+    verify_reader(cfg, &mut held, &sig_text, &installer.name, version)?;
+
+    // 4. Commit. Until here cancel wins; after this the file is the user's verified installer.
+    after_verify();
+    if cancel.load(Ordering::Relaxed) {
+        return Err(UpdateError::Cancelled);
+    }
     cleanup.disarm();
     Ok(VerifiedFile {
         path: final_path,
         version: *version,
-        _hold: held,
+        size: installer.size,
+        hold: held,
     })
 }
 
@@ -272,20 +377,82 @@ fn fetch(
 mod tests {
     use super::*;
 
+    /// A folder with a file and a sub-folder holding a file: what a link must never lead a clean-up into.
+    fn precious(root: &Path) -> PathBuf {
+        let d = root.join("precious");
+        std::fs::create_dir_all(d.join("sub")).unwrap();
+        std::fs::write(d.join("keep.txt"), b"x").unwrap();
+        std::fs::write(d.join("sub").join("deep.txt"), b"y").unwrap();
+        d
+    }
+
+    fn untouched(d: &Path) {
+        assert!(
+            d.join("keep.txt").is_file(),
+            "file in the link target was deleted"
+        );
+        assert!(
+            d.join("sub").join("deep.txt").is_file(),
+            "sub-folder content was deleted"
+        );
+    }
+
     #[test]
     fn clean_removes_files_and_folders_but_not_what_links_point_to() {
         let t = tempfile::tempdir().unwrap();
-        let keep = t.path().join("keep.txt");
-        std::fs::write(&keep, b"x").unwrap();
+        let keep = precious(t.path());
         let d = t.path().join("updates");
         std::fs::create_dir_all(d.join("sub")).unwrap();
         std::fs::write(d.join("a.part"), b"x").unwrap();
         std::fs::write(d.join("sub").join("b"), b"x").unwrap();
         #[cfg(unix)]
-        std::os::unix::fs::symlink(t.path(), d.join("link")).unwrap();
+        std::os::unix::fs::symlink(&keep, d.join("link")).unwrap();
         clean_updates_dir(&d);
         assert_eq!(std::fs::read_dir(&d).unwrap().count(), 0);
-        assert!(keep.exists());
+        untouched(&keep);
         clean_updates_dir(&t.path().join("missing"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_updates_directory_is_removed_itself_and_its_target_survives() {
+        let t = tempfile::tempdir().unwrap();
+        let target = precious(t.path());
+        let d = t.path().join("updates");
+        std::os::unix::fs::symlink(&target, &d).unwrap();
+        clean_updates_dir(&d);
+        assert!(
+            std::fs::symlink_metadata(&d).is_err(),
+            "the link is still there"
+        );
+        untouched(&target);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn preparing_replaces_a_link_or_a_file_by_a_real_directory_and_never_writes_through() {
+        let t = tempfile::tempdir().unwrap();
+        let target = precious(t.path());
+        let d = t.path().join("updates");
+        std::os::unix::fs::symlink(&target, &d).unwrap();
+        prepare_updates_dir(&d).unwrap();
+        let m = std::fs::symlink_metadata(&d).unwrap();
+        assert!(m.file_type().is_dir() && !m.file_type().is_symlink());
+        assert_eq!(std::fs::read_dir(&d).unwrap().count(), 0);
+        untouched(&target);
+        assert_eq!(
+            std::fs::read_dir(&target).unwrap().count(),
+            2,
+            "nothing was added to the target"
+        );
+        // A plain file under that name.
+        std::fs::remove_dir(&d).unwrap();
+        std::fs::write(&d, b"not a directory").unwrap();
+        prepare_updates_dir(&d).unwrap();
+        assert!(std::fs::symlink_metadata(&d).unwrap().file_type().is_dir());
+        // A real directory is left alone, with what is in it.
+        std::fs::write(d.join("x"), b"1").unwrap();
+        prepare_updates_dir(&d).unwrap();
+        assert!(d.join("x").is_file());
     }
 }

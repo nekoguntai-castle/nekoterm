@@ -1,7 +1,8 @@
 //! The update module against a local server and a throwaway key. The point is what it refuses:
 //! each test is named for the rule it proves. After every refusal the `updates` directory holds no
-//! file. Needs the cargo feature `update-test-hooks` (the dev-dependency in `Cargo.toml` turns it
-//! on for `cargo test`).
+//! file. Needs the cargo feature `update-test-hooks` (`required-features` in `Cargo.toml`; run with
+//! `scripts/test-update-hooks.sh`, in its own target directory: nothing turns the feature on for a
+//! normal build).
 #![cfg(feature = "update-test-hooks")]
 
 mod update_support;
@@ -9,7 +10,7 @@ mod update_support;
 use minisign::KeyPair;
 use nekoterm_core::update::{
     CheckOutcome, NoUpdate, Offer, Progress, UpdateError, VerifiedFile, Version, check,
-    download_and_verify,
+    check_with_timeout, download_and_verify, download_and_verify_hooked,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
 use update_support::{API_PATH, Fixture, Resp, TARGET, count, payload};
@@ -50,6 +51,19 @@ fn refused(fx: &Fixture) -> UpdateError {
     };
     assert_eq!(count(&fx.updates_dir()), 0, "files left after {err:?}");
     err
+}
+
+/// The signature file was looked at and the installer itself was never asked for.
+fn installer_never_requested(fx: &Fixture) {
+    let paths = fx.server.paths();
+    assert!(
+        paths.iter().any(|p| p.ends_with(".minisig")),
+        "the signature was not even requested: {paths:?}"
+    );
+    assert!(
+        !paths.iter().any(|p| p.ends_with(".exe")),
+        "the installer was requested although the signature was wrong: {paths:?}"
+    );
 }
 
 fn no_update(fx: &Fixture) -> NoUpdate {
@@ -162,6 +176,7 @@ fn refused_when_the_signature_is_by_another_key() {
         Resp::ok(sig),
     );
     assert!(matches!(refused(&fx), UpdateError::Refused(_)));
+    installer_never_requested(&fx);
 }
 
 #[test]
@@ -176,6 +191,8 @@ fn refused_when_the_trusted_comment_names_another_file() {
         Resp::ok(sig),
     );
     assert!(matches!(refused(&fx), UpdateError::Refused(_)));
+    // Decided on the signature alone: the installer was never asked for.
+    installer_never_requested(&fx);
 }
 
 #[test]
@@ -191,6 +208,7 @@ fn refused_when_the_trusted_comment_carries_an_older_or_different_version() {
             Resp::ok(sig),
         );
         assert!(matches!(refused(&fx), UpdateError::Refused(_)), "{version}");
+        installer_never_requested(&fx);
     }
     // The old installer's own, correct signature (file name and version of the old release).
     let old_name = "NekoTerm-Setup-0.1.9-x64.exe";
@@ -224,12 +242,19 @@ fn refused_when_the_file_is_truncated() {
     let mut short = Resp::ok(data[..99_000].to_vec());
     short.declare_len = None;
     fx.server.route(&route, short);
-    assert!(matches!(refused(&fx), UpdateError::SizeMismatch(_)));
-    // The same, announcing the full length and then stopping.
+    assert_eq!(
+        refused(&fx),
+        UpdateError::SizeMismatch("fewer bytes than declared".into())
+    );
+    // The same, announcing the full length and then stopping: the stream breaks, which is a
+    // network error or a size error (never an accepted file, never a refusal of another kind).
     let mut lie = Resp::ok(data[..99_000].to_vec());
     lie.declare_len = Some(100_000);
     fx.server.route(&route, lie);
-    assert!(refused(&fx) != UpdateError::Cancelled);
+    match refused(&fx) {
+        UpdateError::SizeMismatch(_) | UpdateError::Network(_) => {}
+        other => panic!("a truncated body gave {other:?}"),
+    }
 }
 
 #[test]
@@ -244,10 +269,100 @@ fn refused_when_the_file_is_larger_than_declared() {
     let mut r = Resp::ok(long.clone());
     r.declare_len = None;
     fx.server.route(&route, r);
-    assert!(matches!(refused(&fx), UpdateError::SizeMismatch(_)));
-    // A length that differs from the declared size is refused before the body is read.
-    fx.server.route(&route, Resp::ok(long));
-    assert!(matches!(refused(&fx), UpdateError::SizeMismatch(_)));
+    assert_eq!(
+        refused(&fx),
+        UpdateError::SizeMismatch("more bytes than declared".into())
+    );
+}
+
+#[test]
+fn an_endless_body_is_cut_at_the_declared_size_and_never_written_beyond_it() {
+    let fx = Fixture::new();
+    let data = payload(100_000);
+    let name = fx.publish_good("0.2.0", &data);
+    fx.server
+        .route(&fx.asset_route("0.2.0", &name), Resp::endless());
+    let o = offer(&fx);
+    let progress = std::sync::Arc::new(Progress::new());
+    let (cfg, dir, p2) = (fx.cfg.clone(), fx.updates_dir(), progress.clone());
+    let t = std::thread::spawn(move || {
+        download_and_verify(&cfg, "0.1.0", &o, &dir, &p2, &AtomicBool::new(false)).map(|_| ())
+    });
+    // A refusal that waited for the end of an endless body would never come.
+    let start = std::time::Instant::now();
+    while !t.is_finished() && start.elapsed().as_secs() < 30 {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(
+        t.is_finished(),
+        "the download of an endless body never ended"
+    );
+    assert_eq!(
+        t.join().expect("thread"),
+        Err(UpdateError::SizeMismatch("more bytes than declared".into()))
+    );
+    // The counter of bytes written never passed the declared size, and nothing is left on disk.
+    assert!(
+        progress.done() <= 100_000,
+        "wrote {} bytes",
+        progress.done()
+    );
+    assert_eq!(count(&fx.updates_dir()), 0);
+}
+
+#[test]
+fn a_content_length_that_differs_from_the_declared_size_is_refused_before_the_body() {
+    let fx = Fixture::new();
+    let data = payload(100_000);
+    let name = fx.publish_good("0.2.0", &data);
+    let route = fx.asset_route("0.2.0", &name);
+    // The right bytes under a wrong announcement, in both directions.
+    for announced in [100_001usize, 99_999] {
+        let mut r = Resp::ok(data.clone());
+        r.declare_len = Some(announced);
+        fx.server.route(&route, r);
+        let o = offer(&fx);
+        let progress = Progress::new();
+        let r = download_and_verify(
+            &fx.cfg,
+            "0.1.0",
+            &o,
+            &fx.updates_dir(),
+            &progress,
+            &AtomicBool::new(false),
+        );
+        assert_eq!(
+            r.map(|_| ()),
+            Err(UpdateError::SizeMismatch(
+                "the server announced another size".into()
+            )),
+            "{announced}"
+        );
+        // Not one body byte was written: the decision came from the header.
+        assert_eq!(progress.done(), 0, "{announced}");
+        assert_eq!(count(&fx.updates_dir()), 0);
+    }
+}
+
+#[test]
+fn a_signature_file_over_the_bound_is_refused_and_the_installer_not_requested() {
+    let fx = Fixture::new();
+    let data = payload(5000);
+    let name = fx.publish_good("0.2.0", &data);
+    let sig_route = fx.asset_route("0.2.0", &format!("{name}.minisig"));
+    // Declared too long (the body is short: only the declared length can refuse it).
+    let mut lie = Resp::ok(b"x".to_vec());
+    lie.declare_len = Some(5000);
+    fx.server.route(&sig_route, lie);
+    assert_eq!(refused(&fx), UpdateError::TooLarge);
+    installer_never_requested(&fx);
+    // Not declared, and endless: the read stops at the bound.
+    fx.server.route(&sig_route, Resp::endless());
+    assert_eq!(refused(&fx), UpdateError::TooLarge);
+    assert!(
+        fx.server.bytes_sent() < 5 * 1024 * 1024,
+        "the signature read went on and on"
+    );
 }
 
 #[test]
@@ -314,25 +429,40 @@ fn refused_when_a_redirect_leaves_https_or_the_accepted_hosts() {
     );
 }
 
+/// A chain of `hops` redirects that ends at the real asset.
+fn redirect_chain(fx: &Fixture, route: &str, hops: usize) {
+    for i in 0..hops {
+        let from = if i == 0 {
+            route.to_string()
+        } else {
+            format!("/hop{i}")
+        };
+        let to = if i == hops - 1 {
+            "/cdn/final".to_string()
+        } else {
+            format!("/hop{}", i + 1)
+        };
+        fx.server.route(&from, Resp::redirect(&to));
+    }
+}
+
 #[test]
-fn refused_when_there_are_too_many_redirects() {
+fn the_redirect_cap_is_exactly_max_redirects() {
     let fx = Fixture::new();
     let data = payload(2000);
     let name = fx.publish_good("0.2.0", &data);
     let route = fx.asset_route("0.2.0", &name);
-    for i in 0..12 {
-        let next = if i == 11 {
-            route.clone()
-        } else {
-            format!("/hop{}", i + 1)
-        };
-        let from = if i == 0 {
-            route.clone()
-        } else {
-            format!("/hop{i}")
-        };
-        fx.server.route(&from, Resp::redirect(&next));
-    }
+    fx.server.route("/cdn/final", Resp::ok(data.clone()));
+    let max = nekoterm_core::update::MAX_REDIRECTS as usize;
+    // MAX_REDIRECTS hops are followed...
+    redirect_chain(&fx, &route, max);
+    let o = offer(&fx);
+    let f = download(&fx, &o).expect("the last allowed hop");
+    assert_eq!(std::fs::read(f.path()).expect("read"), data);
+    drop(f);
+    std::fs::remove_dir_all(fx.updates_dir()).expect("clean");
+    // ...one more is refused.
+    redirect_chain(&fx, &route, max + 1);
     assert_eq!(refused(&fx), UpdateError::TooManyRedirects);
 }
 
@@ -352,9 +482,15 @@ fn a_redirect_on_the_accepted_host_is_followed() {
 #[test]
 fn oversized_or_malformed_release_documents_are_refused() {
     let fx = Fixture::new();
-    // Over 1 MB, declared.
+    // Over 1 MB, declared and sent.
     fx.server
         .route(API_PATH, Resp::ok(vec![b' '; 1024 * 1024 + 10]));
+    assert_eq!(refused(&fx), UpdateError::TooLarge);
+    // Over 1 MB by the declared length alone (the body that follows is tiny): the length is
+    // enough to refuse, no body is waited for.
+    let mut lie = Resp::ok(b"{}".to_vec());
+    lie.declare_len = Some(5 * 1024 * 1024);
+    fx.server.route(API_PATH, lie);
     assert_eq!(refused(&fx), UpdateError::TooLarge);
     // Over 1 MB, not declared (the connection just keeps sending).
     let mut r = Resp::ok(vec![b'['; 3 * 1024 * 1024]);
@@ -508,4 +644,147 @@ fn a_refused_download_leaves_the_directory_empty_and_a_later_good_one_works() {
     let o = offer(&fx);
     let f = download(&fx, &o).expect("verified");
     assert_eq!(std::fs::read(f.path()).expect("read"), data);
+}
+
+#[test]
+fn no_published_release_is_no_update_not_an_error() {
+    // GitHub answers 404 to `releases/latest` when the repository has no (non-prerelease) release.
+    let fx = Fixture::new();
+    fx.server.route(API_PATH, Resp::status(404));
+    assert_eq!(no_update(&fx), NoUpdate::NoRelease);
+    // Other statuses stay errors.
+    for code in [403u16, 429, 500, 503] {
+        fx.server.route(API_PATH, Resp::status(code));
+        assert_eq!(refused(&fx), UpdateError::Status(code));
+    }
+    // A 404 on the signature or the installer is an error of the download, not "no update".
+    let name = fx.publish_good("0.2.0", &payload(1000));
+    fx.server
+        .route(&fx.asset_route("0.2.0", &name), Resp::status(404));
+    assert_eq!(refused(&fx), UpdateError::Status(404));
+}
+
+#[test]
+fn one_deadline_covers_every_redirect_hop_of_the_lookup() {
+    let fx = Fixture::new();
+    fx.publish_good("0.2.0", &payload(100));
+    // API -> /h1 -> /h2 -> /h3 -> /final, 600 ms per hop: each hop is quick enough alone.
+    let delay = std::time::Duration::from_millis(600);
+    for (from, to) in [
+        (API_PATH, "/h1"),
+        ("/h1", "/h2"),
+        ("/h2", "/h3"),
+        ("/h3", "/final"),
+    ] {
+        let mut r = Resp::redirect(to);
+        r.delay = Some(delay);
+        fx.server.route(from, r);
+    }
+    let json = fx.release_json("v0.2.0", false, false, "x", "", &[]);
+    fx.server.route("/final", Resp::ok(json));
+    let total = std::time::Duration::from_millis(1500);
+    let started = std::time::Instant::now();
+    let r = check_with_timeout(&fx.cfg, &CURRENT, TARGET, total);
+    assert!(
+        matches!(r, Err(UpdateError::Network(ref w)) if w.contains("timed out")),
+        "{r:?}"
+    );
+    assert!(
+        started.elapsed() < std::time::Duration::from_millis(2500),
+        "took {:?}",
+        started.elapsed()
+    );
+    // With time enough the same chain works (it is the deadline that stopped it).
+    let r = check_with_timeout(
+        &fx.cfg,
+        &CURRENT,
+        TARGET,
+        std::time::Duration::from_secs(20),
+    );
+    assert!(matches!(r, Ok(CheckOutcome::Available(_))), "{r:?}");
+}
+
+#[test]
+fn cancel_wins_until_the_download_commits() {
+    let fx = Fixture::new();
+    let data = payload(50_000);
+    fx.publish_good("0.2.0", &data);
+    let o = offer(&fx);
+    let cancel = AtomicBool::new(false);
+    // The cancel arrives after the signature was checked and before the call returns.
+    let r = download_and_verify_hooked(
+        &fx.cfg,
+        "0.1.0",
+        &o,
+        &fx.updates_dir(),
+        &Progress::new(),
+        &cancel,
+        &|| cancel.store(true, Ordering::Relaxed),
+    );
+    assert_eq!(r.map(|_| ()), Err(UpdateError::Cancelled));
+    assert_eq!(
+        count(&fx.updates_dir()),
+        0,
+        "a cancelled download left a file"
+    );
+    // Without a cancel the same download is accepted.
+    let ok = download_and_verify_hooked(
+        &fx.cfg,
+        "0.1.0",
+        &o,
+        &fx.updates_dir(),
+        &Progress::new(),
+        &AtomicBool::new(false),
+        &|| {},
+    );
+    assert!(ok.is_ok());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_symlinked_updates_directory_is_replaced_and_the_download_never_goes_through_it() {
+    let fx = Fixture::new();
+    let data = payload(20_000);
+    fx.publish_good("0.2.0", &data);
+    let target = fx.tmp.path().join("elsewhere");
+    std::fs::create_dir_all(target.join("sub")).expect("dir");
+    std::fs::write(target.join("keep.txt"), b"k").expect("file");
+    std::fs::write(target.join("sub").join("deep.txt"), b"d").expect("file");
+    std::os::unix::fs::symlink(&target, fx.updates_dir()).expect("link");
+    let o = offer(&fx);
+    let f = download(&fx, &o).expect("verified");
+    assert!(
+        !std::fs::symlink_metadata(fx.updates_dir())
+            .expect("meta")
+            .file_type()
+            .is_symlink()
+    );
+    assert!(f.path().starts_with(fx.updates_dir()));
+    assert_eq!(count(&target), 2, "something was written through the link");
+    assert!(target.join("keep.txt").is_file() && target.join("sub").join("deep.txt").is_file());
+}
+
+#[test]
+fn a_verified_file_is_revalidated_and_can_be_discarded() {
+    let fx = Fixture::new();
+    let data = payload(20_000);
+    fx.publish_good("0.2.0", &data);
+    let o = offer(&fx);
+    let f = download(&fx, &o).expect("verified");
+    assert_eq!(f.revalidate(), Ok(()));
+    let path = f.path().to_path_buf();
+    #[cfg(unix)]
+    {
+        // Deleted behind the app's back (Windows would refuse: the file is held open).
+        std::fs::remove_file(&path).expect("remove");
+        assert!(f.revalidate().is_err(), "a deleted file is not ready");
+        // Replaced by another file of the same size.
+        std::fs::write(&path, vec![0u8; 20_000]).expect("write");
+        assert!(
+            f.revalidate().is_err(),
+            "another file is not the verified one"
+        );
+    }
+    f.discard();
+    assert!(!path.exists());
 }

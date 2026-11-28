@@ -2,12 +2,14 @@
 //! system's certificate store). It follows redirects itself, one at a time, so every hop is checked
 //! against the host list before a request is made: https only, only the hosts GitHub serves
 //! releases from, at most [`MAX_REDIRECTS`] hops. Timeouts on connect, on each read and on the
-//! whole request. The only header the app adds is `User-Agent: NekoTerm/<version>`.
+//! whole request: one deadline is fixed when the client is made and every hop gets what is left of
+//! it, so a chain of redirects cannot take longer than `total` altogether (the body is read inside
+//! the last hop's remaining time). The only header the app adds is `User-Agent: NekoTerm/<version>`.
 
 use super::config::{Config, Hop};
 use super::error::{UpdateError, short};
 use super::{CONNECT_TIMEOUT, MAX_REDIRECTS, READ_TIMEOUT};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use ureq::Agent;
 use ureq::Body;
 use ureq::http::{Response, Uri};
@@ -16,6 +18,8 @@ use ureq::tls::{RootCerts, TlsConfig};
 pub(crate) struct Client {
     agent: Agent,
     cfg: Config,
+    /// When the whole exchange (all hops and the body) must be over.
+    deadline: Instant,
 }
 
 fn map_err(e: ureq::Error) -> UpdateError {
@@ -53,6 +57,7 @@ impl Client {
         Client {
             agent: b.build().new_agent(),
             cfg: cfg.clone(),
+            deadline: Instant::now() + total,
         }
     }
 
@@ -70,9 +75,16 @@ impl Client {
             .map_err(UpdateError::BadRedirect)?;
         let mut redirects = 0u32;
         loop {
+            let left = self.deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(UpdateError::Network("timed out".into()));
+            }
             let resp = self
                 .agent
                 .get(current.to_string())
+                .config()
+                .timeout_global(Some(left))
+                .build()
                 .header("Accept", accept)
                 .call()
                 .map_err(map_err)?;

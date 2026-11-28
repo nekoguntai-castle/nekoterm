@@ -51,6 +51,35 @@ pub(crate) fn decode_expected(
     Ok(sig)
 }
 
+/// The start of a verification by the first trusted key that matches the signature's key id.
+fn trusted_stream<'a>(
+    cfg: &'a Config,
+    sig: &'a Signature,
+) -> Result<minisign_verify::StreamVerifier<'a>, UpdateError> {
+    for key in cfg.keys() {
+        match key.verify_stream(sig) {
+            Ok(s) => return Ok(s),
+            Err(MsError::UnexpectedKeyId) => continue,
+            Err(_) => return Err(refused("the signature is not of a kind NekoTerm accepts")),
+        }
+    }
+    Err(refused(
+        "the file is signed by a key NekoTerm does not trust",
+    ))
+}
+
+/// Everything that can be decided from the signature file alone, before one installer byte is
+/// fetched: it decodes, it names exactly this file and version, and a trusted key made it.
+pub(crate) fn precheck(
+    cfg: &Config,
+    signature_text: &str,
+    name: &str,
+    version: &Version,
+) -> Result<(), UpdateError> {
+    let sig = decode_expected(signature_text, name, version)?;
+    trusted_stream(cfg, &sig).map(|_| ())
+}
+
 /// Verify that everything `reader` yields is signed by one of the trusted keys, for exactly
 /// `name` and `version`. Nothing is trusted until this returns `Ok`.
 pub fn verify_reader(
@@ -61,19 +90,7 @@ pub fn verify_reader(
     version: &Version,
 ) -> Result<(), UpdateError> {
     let sig = decode_expected(signature_text, name, version)?;
-    let mut stream = None;
-    for key in cfg.keys() {
-        match key.verify_stream(&sig) {
-            Ok(s) => {
-                stream = Some(s);
-                break;
-            }
-            Err(MsError::UnexpectedKeyId) => continue,
-            Err(_) => return Err(refused("the signature is not of a kind NekoTerm accepts")),
-        }
-    }
-    let mut stream =
-        stream.ok_or_else(|| refused("the file is signed by a key NekoTerm does not trust"))?;
+    let mut stream = trusted_stream(cfg, &sig)?;
     let mut buf = vec![0u8; 64 * 1024];
     loop {
         let n = reader

@@ -79,8 +79,6 @@ windows-sys = { version = "0.61", features = [
 ] }
 
 [dev-dependencies]
-# Turns the test hooks on for this package own tests (tests/update_*.rs); a normal build never sees it.
-nekoterm-core = { path = ".", features = ["update-test-hooks"] }
 # Signs the throwaway releases of the update tests.
 minisign = "0.9"
 sha2 = "0.11.2"
@@ -88,3 +86,15 @@ base64 = "0.22.1"
 futures-util = "0.3.34"
 tempfile = "3.27.0"
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "time", "net", "io-util", "process", "sync"] }
+
+# The tests that need the update test hooks run only with the feature (`scripts/test-update-hooks.sh`, in
+# their own target directory). There is no dev-dependency that turns the feature on: a plain
+# `cargo build --workspace --all-targets` must never produce a binary with the hooks (checked by
+# `scripts/ci/check-no-test-hooks.sh`).
+[[test]]
+name = "update_flow"
+required-features = ["update-test-hooks"]
+
+[[test]]
+name = "update_fixture"
+required-features = ["update-test-hooks"]

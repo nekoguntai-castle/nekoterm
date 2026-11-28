@@ -21,7 +21,7 @@ struct Origin {
 }
 
 impl Origin {
-    #[cfg(feature = "update-test-hooks")]
+    #[cfg(any(test, feature = "update-test-hooks"))]
     fn of(url: &str) -> Option<Origin> {
         let uri: Uri = url.parse().ok()?;
         Some(Origin {
@@ -74,13 +74,19 @@ impl Config {
         }
     }
 
-    /// Test builds only: every request goes to `base` (`http://127.0.0.1:<port>`, loopback only),
-    /// and `extra_key` (a minisign public key, base64) is trusted besides the built-in one.
-    #[cfg(feature = "update-test-hooks")]
+    /// Test builds only (the unit tests of this crate and the cargo feature `update-test-hooks`):
+    /// every request goes to `base`, and `extra_key` (a minisign public key, base64) is trusted
+    /// besides the built-in one. The base must be a loopback address (`127.0.0.1`, `[::1]`,
+    /// `localhost`, any port, http or https): a test configuration can never point the app at a
+    /// host on the network, GitHub included.
+    #[cfg(any(test, feature = "update-test-hooks"))]
     pub fn for_test(base: &str, extra_key: Option<&str>) -> Result<Config, String> {
         let origin = Origin::of(base).ok_or("the test base URL does not parse")?;
-        if origin.scheme == "http" && !is_loopback(&origin.authority) {
-            return Err("plain http is only for loopback".into());
+        if !matches!(origin.scheme.as_str(), "http" | "https") {
+            return Err("the test base URL is not http or https".into());
+        }
+        if !is_loopback(&origin.authority) {
+            return Err("the test base must be a loopback address".into());
         }
         let mut c = Config::production();
         if let Some(k) = extra_key {
@@ -168,6 +174,32 @@ fn shown(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_test_configuration_accepts_loopback_only() {
+        for ok in [
+            "http://127.0.0.1:8080",
+            "http://[::1]:9",
+            "http://localhost:1",
+            "https://127.0.0.1:443",
+        ] {
+            assert!(Config::for_test(ok, None).is_ok(), "{ok}");
+        }
+        for bad in [
+            "https://api.github.com",
+            "https://github.com",
+            "http://api.github.com",
+            "http://example.com:80",
+            "http://127.0.0.1.evil.test:80",
+            "http://127.0.0.1@evil.test:80",
+            "http://evil.test",
+            "ftp://127.0.0.1",
+            "127.0.0.1:80",
+            "",
+        ] {
+            assert!(Config::for_test(bad, None).is_err(), "{bad}");
+        }
+    }
 
     #[test]
     fn built_in_key_decodes_and_has_the_announced_id() {
