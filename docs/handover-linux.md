@@ -8,12 +8,11 @@ The state of each when this page was written. Check the branch and its pull requ
 
 | Branch | State | To finish |
 |---|---|---|
-| `feat/quick-commands` (PR 56) | Built, reviewed once, fixed, verified. CI failed once on an unrelated telnet test (fixed in the branch); waiting on the new run | Merge when CI is green |
 | `feat/auto-update` | Built and pushed. Reviewed once. The fix round was in progress | See "Auto-update: the fix round" below, then verify, open the PR, merge |
-| `feat/zoom-indicator` | Being built (a marker on the tab and a "Zoomed, 1 of N" chip in the pane). May have no commits | Finish or rebuild from the brief below, verify, PR |
+| `feat/zoom-indicator` | Built and pushed (a marker on the tab and a "Zoomed, 1 of N" chip in the pane). The coordinating session's own verification was running | Verify (see the steps below), open the PR, merge. Small change: no separate review was planned |
 | `ci/e2e-in-ci` | Being built: every `scripts/e2e*.sh` in CI | See "End-to-end scripts in CI" below |
 
-Nothing else of the Linux session is unmerged. Its scratch files and helper scripts were temporary and are not needed.
+Quick commands (PR 56) merged after this page was first written. Nothing else of the Linux session is unmerged. Its scratch files and helper scripts were temporary and are not needed.
 
 ## How a feature was taken to merge
 

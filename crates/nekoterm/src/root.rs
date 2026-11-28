@@ -55,6 +55,8 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+mod quick;
+
 const DEFAULT_SIDEBAR_WIDTH: f32 = 260.0;
 const MIN_SIDEBAR_WIDTH: f32 = 180.0;
 
@@ -413,6 +415,8 @@ pub struct Root {
     /// is open (see `pump_x11_asks`).
     x11_asks: std::collections::VecDeque<(crate::x11::AskRequest, gpui::WeakEntity<SshView>)>,
     x11_modal: Option<u64>,
+    /// The shortcut key that is held down, to tell a repeat from a new press (`actions::KeyRepeat`).
+    key_repeat: crate::actions::KeyRepeat,
     /// A one-shot focus request, consumed by `sync_focus` (the only mover of focus).
     intent: Option<Intent>,
     /// A post-frame focus check is scheduled.
@@ -698,6 +702,7 @@ impl Root {
             shortcut_pending: None,
             x11_asks: std::collections::VecDeque::new(),
             x11_modal: None,
+            key_repeat: crate::actions::KeyRepeat::default(),
             intent: None,
             focus_check_pending: false,
             palette_prev: None,
@@ -3211,6 +3216,9 @@ impl Root {
             );
             return;
         }
+        if action.quick_command_id().is_some() {
+            return self.run_bound_quick_command(chord, action, window, cx);
+        }
         // An action that opens nothing (starting broadcast typing): the record carries a fixed word
         // for what it does; without the record it asks, saying what it does.
         if let Some(word) = action.fixed_fingerprint() {
@@ -3402,6 +3410,9 @@ impl Root {
             Action::NextPrompt => self.jump_prompt(false, cx),
             Action::CopyLastOutput => self.copy_last_output(cx),
             Action::ShowShellIntegration => self.open_dialog(DialogKind::ShellSetup, window, cx),
+            // Run from the palette or Settings: the user's own request. A bound key goes through
+            // `run_bound_quick_command` instead (`run_bound_external`).
+            Action::RunQuickCommand { id } => self.run_quick_command(id, None, false, window, cx),
             Action::QuickConnect => self.open_quick_connect(None, window, cx),
             Action::ToggleSidebar => self.set_sidebar_visible(!self.sidebar_visible, window, cx),
             Action::FocusSidebar => {
@@ -4152,6 +4163,26 @@ impl Root {
             }
         });
         self.palette_view = Some((p, sub));
+        // The quick commands are read off the UI thread and added to the open palette when they
+        // arrive; the palette is usable meanwhile.
+        app::with_store(
+            cx,
+            |svc| svc.store().list_quick_commands().ok(),
+            |root: &mut Root, list, cx| {
+                let Some(Some(list)) = list else { return };
+                let entries = list
+                    .into_iter()
+                    .map(|q| crate::palette_view::QuickEntry {
+                        id: q.id,
+                        name: q.name,
+                        description: q.description,
+                    })
+                    .collect();
+                if let Some((p, _)) = &root.palette_view {
+                    p.update(cx, |p, cx| p.set_quick(entries, cx));
+                }
+            },
+        );
         self.sync_focus(window, cx);
         cx.notify();
     }
@@ -4623,6 +4654,8 @@ impl Root {
         self.touch(cx);
         let ks = &ev.keystroke;
         let m = ks.modifiers;
+        // Every key press passes here: another key ends the hold of the one before it.
+        self.key_repeat.other_key(&ks.key);
         if m.platform {
             // Cmd+Q on macOS (not run or seen on a Mac here); other Cmd chords are the system's.
             #[cfg(target_os = "macos")]
@@ -4670,6 +4703,12 @@ impl Root {
             return;
         };
         cx.stop_propagation();
+        // A held key repeats: an action that reaches beyond the window runs once per press.
+        let mods = (m.control, m.alt, m.shift);
+        let held = self.key_repeat.press(&ks.key, mods, Instant::now()) || ev.is_held;
+        if action.on_key_press(held) == crate::actions::KeyPress::IgnoreRepeat {
+            return;
+        }
         if action.is_external() {
             self.run_bound_external(chord, action, window, cx);
         } else {
@@ -5164,6 +5203,9 @@ impl Render for Root {
             .on_mouse_move(cx.listener(|this, _e, _w, cx| this.touch(cx)))
             .on_scroll_wheel(cx.listener(|this, _e, _w, cx| this.touch(cx)))
             .capture_key_down(cx.listener(Self::on_key))
+            .capture_key_up(cx.listener(|this, ev: &gpui::KeyUpEvent, _w, _cx| {
+                this.key_repeat.release(&ev.keystroke.key, Instant::now());
+            }))
             .child(tab_bar);
         if let Some(b) = temp_banner {
             root = root.child(b);
