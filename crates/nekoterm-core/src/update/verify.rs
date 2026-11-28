@@ -7,7 +7,7 @@
 //! the key. NekoTerm requires the trusted comment to be exactly
 //!
 //! ```text
-//! file:<asset name> version:<X.Y.Z>
+//! file:<asset name> version:<version>      (<version> is X.Y.Z or X.Y.Z-rc.N)
 //! ```
 //!
 //! (one space between the two fields, nothing before or after; for example
