@@ -632,3 +632,70 @@ Sharing the data folder with an installed copy: the two copies are one profile. 
 * **Measured (Windows 11 ARM64, ConPTY from kernel32).** `cd` in cmd moves the reported directory; `ping -t` becomes the foreground with the shell's directory, and the shell is the foreground again after it is ended; Windows PowerShell started from cmd is the foreground and `[Environment]::CurrentDirectory` is read; a GUI program started by the shell (`wscript.exe`) is not the foreground; Git Bash (`bash.exe -c "cd ... && exec sleep"`) is an ordinary process with a Windows directory, so its `cd` is seen (MSYS calls `SetCurrentDirectory`).
 * **PowerShell (measured).** In Windows PowerShell, `Set-Location` changes PowerShell's own location, not the process directory, so the directory read from the process stays where PowerShell started. To keep titles right, `foreground` returns `None` while the foreground program is `powershell.exe` or `pwsh.exe` (by image file name; `Foreground` cannot hold a pid without a directory, so the whole value is left out, while `foreground_group` still gives the pid). The app then does what it did before this feature: it shows the directory the shell reported (OSC 7) and new tabs start in the default directory. cmd and Git Bash change the process directory and are followed. Programs started from PowerShell inherit its process directory, which is also its start directory unless it was changed.
 * **Not covered.** An elevated target while NekoTerm is not elevated, another user's process, and a protected process: `OpenProcess` is refused, the answer is `None` for that program and the shell's directory is used (or the default directory when the shell cannot be read either). WSL: the foreground is `wsl.exe` (or `bash.exe`) and its directory is the Windows-side one, not the Linux path (use OSC 7 from the shell for that). A program that changes its directory without `SetCurrentDirectory` (PowerShell above) is not seen. A short-lived helper started by a prompt can be the foreground for a moment.
+
+## Release workflow (GitHub)
+
+`.github/workflows/release.yml` builds, signs and publishes the Windows release on GitHub's hosted runners. It has not been run yet (it cannot be started from the development machines); the helper scripts it calls (`scripts/ci/*.ps1`) were run on the ARM64 device: version check, both pinned downloads, the manifest write and check, a sign and verify round trip with a throwaway key (the dry-run path), and the tamper, placeholder, wrong-key and wrong-version failures.
+
+**Where it runs.** Forgejo's runner reads workflows from the first of `.forgejo/workflows`, `.gitea/workflows` and `.github/workflows` that exists (`ListWorkflows` in the Forgejo source, `modules/actions/workflows.go`), so `.forgejo/workflows` makes it ignore `.github/workflows`. Each job also has `if: github.server_url == 'https://github.com'`. On GitHub the trigger is a pushed tag `v*` (the mirror pushes main and tags) or a manual run. One run per tag at a time (`concurrency` group `release-<ref>`, no cancelling).
+
+**Jobs.**
+
+1. `guard`: the tag and `Cargo.toml` agree (`scripts/ci/release-version.ps1`: `vX.Y.Z`, digits only, must equal the nekoterm crate's `[package]` version and `[workspace.package]` version when there is one); on a tag push, the tagged commit is reachable from `origin/main` (`git merge-base --is-ancestor`, `scripts/ci/check-release-ref.ps1`) and the tag still points at that commit.
+2. `build` (matrix): `arm64` on `windows-11-arm` (GitHub's hosted Windows 11 ARM64 runner) and `x64` on `windows-latest`. x64 is built natively on its own runner and not cross-built on the ARM64 one with `release.ps1 -Arch all`, because that path has not been run. Steps: Visual Studio MSVC tools, clang-cl and `fxc.exe` are present (`scripts/ci/check-windows-build-tools.ps1`, which lists everything missing and fails; nothing is installed); the Rust toolchain of `rust-toolchain.toml` plus both Windows targets through rustup, and `rustc --version` must match; the ConPTY package; `scripts/windows/release.ps1 -Arch <arch> -ConptyDir <dir> -OutDir dist`; a SHA-256 manifest of the built files (`SHA256SUMS-<arch>.txt`, uploaded next to them). The smoke scripts are not run: they open windows, the setup and install smokes write to the user profile, and a hosted runner's desktop session has not been checked. The build jobs never see the signing key.
+3. `publish` (tag pushes only, needs `build`, `windows-latest`, `environment: release`, `contents: write`): checks the commit and tag again, downloads both builds and checks every file against the manifests (nothing that changed after the build is signed), signs, verifies, then creates the release as a draft (or resumes an existing draft), uploads the 12 files with `gh release upload --clobber`, checks that exactly those 12 are attached, and only then makes the release public. The release targets the built commit (`--target <sha>`). A release that is already published makes the job fail.
+4. `dry-run` (manual runs only): the same download and manifest check, then signs with a throwaway key generated in the run (`minisign -G -W`; deleted afterwards) and verifies with that key's public half. It has no environment, cannot read the secret, never uses the release key, and uploads nothing signed. The unsigned build artifacts of a manual run are kept for 1 day (7 days for a tag run). It does not test the real secret or `packaging/minisign.pub`; the first real tag does.
+
+**Pins.**
+
+| What | Version | Pin file | Checked by |
+| --- | --- | --- | --- |
+| ConPTY (`Microsoft.Windows.Console.ConPTY`) | 1.25.261109001, from nuget.org | `scripts/ci/conpty-nupkg.sha256` (SHA-256 `3d77f535...496f09`, the same value as in "conpty.dll and OpenConsole.exe") | `scripts/ci/fetch-conpty.ps1`, before it extracts |
+| minisign | 0.12, `minisign-0.12-win64.zip` from `jedisct1/minisign` (SHA-256 `37b60034...39479`) | `scripts/ci/minisign.sha256` | `scripts/ci/fetch-minisign.ps1`, before it extracts |
+| Rust | `rust-toolchain.toml` | the file | `rustc --version` compared in the job |
+| GitHub actions | `checkout` v7.0.1, `upload-artifact` v7.0.2, `download-artifact` v8.0.2 | by commit, in `release.yml` (each commit was checked to be the commit its tag points at) | GitHub |
+
+The Visual Studio, Windows SDK and clang-cl versions are those of the runner image and are only logged. The minisign zip holds a native ARM64 binary (`aarch64\minisign.exe`) and an x64 one; the script picks the one for the machine, so no emulation is needed. To change a pin see the header of its file.
+
+**Runner availability and cost.** GitHub's runner documentation lists `windows-11-arm` among the standard hosted runners for public and for private repositories (2 CPUs, 8 GB RAM, 14 GB storage in the private table; source: docs.github.com, "GitHub-hosted runners reference"). Standard hosted runners are free and unlimited on public repositories; on private repositories they draw from the account's included minutes and are then billed per minute. The mirror is public, so this costs nothing.
+
+**Signing.** `scripts/ci/sign-release-assets.ps1` takes the key from the secret `NEKOTERM_RELEASE_SIGNING_KEY` through an environment variable of that one step, writes it to `$RUNNER_TEMP\release-signing.key` (a new file, access limited to the current user with `icacls` before the content is written), checks its shape without printing it (a secret key file, not password-protected, key id `EA8BA53E8E3CAB99`), signs, and deletes the file in a `finally` block. A later step with `if: always()` deletes it again. minisign cannot take a password without a terminal prompt (`-W` only creates and uses a key without one), so the key must have been created without a password. The script refuses a password-protected key with a message instead of hanging.
+
+Each asset gets `<asset>.minisig`, made with `minisign -S -s <key> -m <asset> -t "file:<asset name> version:<X.Y.Z>"`. minisign signs the BLAKE2b-512 hash of the file (algorithm `ED`, its default); a verifier must support that, as the `minisign-verify` crate does. `.sha256` files are not published: the signatures cover the files, and an unsigned hash next to a download adds nothing a client should trust.
+
+**Verification.** `scripts/ci/verify-release-assets.ps1` fails unless `packaging/minisign.pub` holds a public key line with key id `EA8BA53E8E3CAB99`, the folder holds exactly the 12 expected files, every `.minisig` carries that key id and the exact trusted comment, and `minisign -V` accepts it.
+
+**Asset names** (the same names `release.ps1` writes; `<ver>` is `X.Y.Z`; release tag `v<ver>`, title `NekoTerm <ver>`):
+
+| File | Trusted comment of its `.minisig` |
+| --- | --- |
+| `NekoTerm-<ver>-windows-arm64.zip` | `file:NekoTerm-<ver>-windows-arm64.zip version:<ver>` |
+| `NekoTerm-Setup-<ver>-arm64.exe` | `file:NekoTerm-Setup-<ver>-arm64.exe version:<ver>` |
+| `NekoTerm-portable-<ver>-arm64.exe` | `file:NekoTerm-portable-<ver>-arm64.exe version:<ver>` |
+| `NekoTerm-<ver>-windows-x64.zip` | `file:NekoTerm-<ver>-windows-x64.zip version:<ver>` |
+| `NekoTerm-Setup-<ver>-x64.exe` | `file:NekoTerm-Setup-<ver>-x64.exe version:<ver>` |
+| `NekoTerm-portable-<ver>-x64.exe` | `file:NekoTerm-portable-<ver>-x64.exe version:<ver>` |
+
+Each of the six has a sibling `<name>.minisig`, so a release has 12 files. The update client should match the asset by its exact name and check that the trusted comment equals `file:<name> version:<version>` as well as the signature.
+
+**What protects the key.** The mirror is public, so anyone can read the workflow. The workflow file that runs for a tag is the one in the tagged commit, which means the in-workflow checks (commit on main, tag unmoved) catch mistakes but cannot stop someone who is able to push a tag with an edited workflow. What does: the secret is available only to jobs that use the `release` environment, the environment accepts only tags `v*`, and only the owner can create tags `v*`. Without the ruleset in step 4 below, anyone with write access could push such a tag, so set it up before adding the secret.
+
+**What only the owner can do.**
+
+1. Create the key without a password: `minisign -G -W -p minisign.pub -s minisign.key`; its key id must be `EA8BA53E8E3CAB99`. If the existing key has a password, make a new key and change the key id in the scripts and docs.
+2. Create the environment `release` (Settings, Environments). Under "Deployment branches and tags" choose selected branches and tags and add the tag rule `v*` only (no branch rule: the dry run does not use the environment). Optionally add yourself as a required reviewer.
+3. Store the contents of the secret key file as the secret `NEKOTERM_RELEASE_SIGNING_KEY` **in that environment** (not as a repository secret; delete any repository-level secret of that name).
+4. Add a tag ruleset (Settings, Rules, Rulesets, target: tags, pattern `v*`, enforcement active) that restricts creation, update and deletion, and put only the owner in the bypass list.
+5. Put the public key file's contents (the comment line and the key line) into `packaging/minisign.pub`, which is a placeholder; the workflow fails until then.
+6. Enable GitHub Actions on `nekoguntai-castle/nekoterm`; no setting is needed for `windows-11-arm` on a public repository.
+7. Make sure tags reach GitHub through the main-and-tags mirror, and that the tagged commit is on main.
+8. Run the dry run (Actions, release, Run workflow), then push a tag `vX.Y.Z` that equals the crate version.
+
+**If a release goes wrong.**
+
+* The run fails or is cancelled after the draft was created: nothing is public. Fix the cause and re-run the workflow (Actions, the failed run, Re-run all jobs): an existing draft for the tag is reused and its files are replaced. Or delete the draft (Releases, or `gh release delete vX.Y.Z`) and re-run. The tag stays.
+* The tag points at the wrong commit and nothing was published: delete the draft and the tag (`gh release delete vX.Y.Z --cleanup-tag`, or delete the tag by hand, which the ruleset allows only the owner), fix, and tag again.
+* A release was published with a bad file: do not replace files in place, because clients may already have them. Delete the release and the tag, bump the version in `Cargo.toml`, and release the next version. If the signing key itself is compromised: delete the secret, create a new key, change the key id (scripts, docs, the update client's embedded public key) and ship a release signed by the old key that carries the new one.
+* A second push of the same tag while a run is active waits (the concurrency group is per tag).
+
+**Not covered.** The workflow has not run on GitHub. Whether the runner images carry the ARM64 and x64 MSVC components and clang-cl is only known from the image documentation for the tool versions; the check step will tell. There is no cargo cache, so a release build is slow. The smoke scripts are not run in CI. The binaries are not Authenticode-signed, so SmartScreen still warns; the minisign signatures are for the update client.
