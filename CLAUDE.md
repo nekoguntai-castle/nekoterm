@@ -15,7 +15,7 @@ Repository: the owner's private Forgejo; main and tags are mirrored to https://g
 - `third_party/`: patched crates wired through `[patch.crates-io]` (`xattr`, `russh`, `alacritty_terminal`). Each has a note explaining the patch.
 - `scripts/`: headless self-test and end-to-end scripts (Linux: Xvfb + software Vulkan).
 
-Read `README.md` and each crate's `README.md` before changing that crate.
+Read `README.md` and each crate's `README.md` before changing that crate. The detail that used to live in the README is under `docs/`: `docs/building.md`, `docs/usage.md`, `docs/testing.md`, `docs/status.md` and one page per feature in `docs/features/` (SSH and links, X11, telnet/serial/logging, Files pane, application shell, shell integration).
 
 ## Scope and priorities
 

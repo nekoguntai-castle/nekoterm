@@ -1,6 +1,6 @@
 # Deep links: registering NekoTerm as the `ssh://` and `telnet://` handler
 
-What the application does with a link is described in the README ("Links and the command line"). Registering the
+What the application does with a link is described in [features/links-and-command-line.md](features/links-and-command-line.md). Registering the
 application with the operating system is packaging work and is not done in code. This page records what is needed.
 
 ## Linux
