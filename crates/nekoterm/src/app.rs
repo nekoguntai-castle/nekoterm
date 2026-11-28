@@ -287,6 +287,10 @@ pub enum AppRequest {
         bookmark_id: String,
         new_tab: bool,
     },
+    /// Open the file browser (SFTP) for an SSH bookmark.
+    OpenFiles {
+        bookmark_id: String,
+    },
     Toast(ToastLevel, String),
     /// Settings: forget a host that was allowed trusted X11 forwarding (by host key fingerprint).
     /// The root applies it to its own copy of the list at once and writes the store.

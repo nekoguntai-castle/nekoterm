@@ -1,0 +1,2994 @@
+//! The Files pane: one remote folder listing, the operations on it and the transfer strip.
+//!
+//! The pane lives inside an [`SshView`](crate::ssh_view::SshView) in "files" mode: that view makes
+//! the connection (trust, unlock and password prompts, reconnect) and hands this view each SFTP
+//! session it gets. This view keeps what must outlive a reconnect: the listing, the selection and
+//! the transfer queue with the ledgers of its partial files, so a transfer that was running when
+//! the connection dropped can be retried and resumes where it was.
+//!
+//! Everything a server says (names, paths, error text) is untrusted and is drawn through
+//! [`model::safe_name`]; operations use the real bytes.
+
+pub mod board;
+pub mod dest;
+pub mod dialogs;
+pub mod model;
+pub mod ops;
+
+use crate::app::{AppRequest, ConfirmSpec, DialogKind, PromptSpec};
+use crate::ui::list::{scroll_to, virtual_list};
+use crate::ui::palette::{self, Palette, hsla};
+use crate::ui::scroll::scroll_container;
+use crate::ui::text_field::{FieldEvent, TextField};
+use crate::ui::toast::ToastLevel;
+use board::{
+    BatchAnswers, Board, CloseDecision, ConflictQueue, Direction, Pending, Row, RowState,
+    close_decision, plain_error,
+};
+use dialogs::{ConflictChoice, ConflictDialog};
+use futures::StreamExt;
+use futures::channel::{mpsc, oneshot};
+use futures::future::BoxFuture;
+use gpui::{
+    AnyElement, App, AppContext as _, ClickEvent, ClipboardItem, Context, Entity, EventEmitter,
+    ExternalPaths, FocusHandle, Focusable, InteractiveElement, IntoElement, KeyDownEvent,
+    ParentElement, PathPromptOptions, Render, ScrollHandle, StatefulInteractiveElement, Styled,
+    Subscription, Task, UniformListScrollHandle, Window, div, px,
+};
+use model::{
+    FileEntry, Layout, Listing, LoadState, Mods, OpFolder, Selection, SortKey, TypeFind,
+    breadcrumbs, check_new_name, copyable_path, format_eta, format_rate, format_size, kind_label,
+    path_text, safe_text,
+};
+use nekoterm_core::ssh::runtime;
+use nekoterm_core::ssh::sftp::{
+    ClientProvider, ConflictDecision, ConflictPolicy, ConflictRequest, EndpointId, FileType,
+    LocalNameRules, Location, QueueEvent, RemotePath, SftpClient, SftpError, TransferId,
+    TransferOptions, TransferQueue, TransferSpec, TransferState, sanitize_component,
+};
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+const ROW_H: f32 = 24.0;
+/// The UI repaints for progress at most this often (the engine reports about as often per transfer).
+const REPAINT_EVERY: Duration = Duration::from_millis(100);
+/// How long clearing a failed row waits for its partial files to be removed.
+const SWEEP_BOUND: Duration = Duration::from_secs(12);
+/// How long closing the app waits for the clean-up of partial files after cancelling transfers.
+pub const SHUTDOWN_BOUND: Duration = Duration::from_secs(5);
+
+/// A global the root keeps up to date: some dialog is open. A conflict question waits for it.
+pub struct ModalsOpen(pub bool);
+impl gpui::Global for ModalsOpen {}
+
+fn modals_open(cx: &App) -> bool {
+    cx.try_global::<ModalsOpen>().is_some_and(|m| m.0)
+}
+
+pub enum FilesEvent {
+    /// A request for the root (a dialog, a toast).
+    App(AppRequest),
+    /// The folder (and so the pane's title) changed.
+    TitleChanged,
+    /// A transfer failed: a pane nobody is looking at asks for attention.
+    Attention,
+}
+
+/// The state of the connection under the pane, as the SSH view reports it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Link {
+    Connecting,
+    Up,
+    Down(String),
+}
+
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// The session the queue hands to a (re)starting transfer: the current one. While the pane has
+/// none (the connection is down and a reconnect may wait for a password) a transfer that asks
+/// *waits* here instead of failing: a failure would use up one of its automatic retries every few
+/// seconds and the transfer would be failed for good before the user could type the password. A
+/// pane that is closing does not wait (its clean-up must not hang on a connection that is not coming).
+struct Slot {
+    cur: Mutex<Option<SftpClient>>,
+    version: tokio::sync::watch::Sender<u64>,
+    closing: AtomicBool,
+}
+
+impl Slot {
+    fn new() -> Slot {
+        Slot {
+            cur: Mutex::new(None),
+            version: tokio::sync::watch::channel(0).0,
+            closing: AtomicBool::new(false),
+        }
+    }
+    fn get(&self) -> Option<SftpClient> {
+        let g = self
+            .cur
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        g.clone().filter(|c| !c.is_closed())
+    }
+    fn set(&self, c: Option<SftpClient>) {
+        *self
+            .cur
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = c;
+        self.version.send_modify(|v| *v += 1);
+    }
+    fn close(&self) {
+        self.closing.store(true, Ordering::SeqCst);
+        self.version.send_modify(|v| *v += 1);
+    }
+}
+
+struct SlotProvider(Arc<Slot>);
+
+impl ClientProvider for SlotProvider {
+    fn client(&self) -> BoxFuture<'_, Result<SftpClient, SftpError>> {
+        Box::pin(async move {
+            loop {
+                // Look at the version first: a session set after this line wakes the wait.
+                let mut seen = self.0.version.subscribe();
+                if let Some(c) = self.0.get() {
+                    return Ok(c);
+                }
+                if self.0.closing.load(Ordering::SeqCst) || seen.changed().await.is_err() {
+                    return Err(SftpError::ConnectionLost(
+                        "the pane is not connected".into(),
+                    ));
+                }
+            }
+        })
+    }
+}
+
+enum Msg {
+    /// The listing of generation `gn` resolved its path (`..` and links followed).
+    Resolved(u64, RemotePath),
+    Batch(u64, Vec<FileEntry>),
+    Done(u64, usize),
+    /// The bound of [`model::MAX_LISTED`] was reached.
+    Cut(u64),
+    ListFailed(u64, SftpError),
+    Home(Result<RemotePath, SftpError>),
+    OpDone {
+        folder: OpFolder,
+        what: &'static str,
+        result: Result<(), SftpError>,
+        select: Option<Vec<u8>>,
+    },
+    DeleteDone {
+        id: u64,
+        result: Result<(), SftpError>,
+    },
+    /// The queue was asked whether a cancelled transfer still has partial files being removed;
+    /// it answers at once when no clean-up was started.
+    Cleaned(TransferId),
+    /// A failed row's partial files were removed (or could not be): what is left, if anything.
+    Swept {
+        id: TransferId,
+        helper: Option<TransferId>,
+        result: Result<Vec<String>, String>,
+    },
+    LinkTarget {
+        folder: OpFolder,
+        name: Vec<u8>,
+        path: RemotePath,
+        result: Result<bool, SftpError>,
+    },
+}
+
+struct DeleteRun {
+    id: u64,
+    folder: OpFolder,
+    counts: Arc<ops::DeleteCounts>,
+    label: String,
+    _task: AbortOnDrop,
+}
+
+type FolderCb = Box<dyn FnOnce(&mut FilesView, Vec<PathBuf>, &mut Context<FilesView>)>;
+
+pub struct FilesView {
+    host: String,
+    link: Link,
+    slot: Arc<Slot>,
+    queue: TransferQueue,
+    ep: EndpointId,
+    cwd: RemotePath,
+    /// Where the running listing is going (None: none running). Equal to `cwd` for a refresh.
+    pending_cwd: Option<RemotePath>,
+    home: Option<RemotePath>,
+    listing: Listing,
+    sel: Selection,
+    find: TypeFind,
+    list_task: Option<AbortOnDrop>,
+    tx: mpsc::UnboundedSender<Msg>,
+    _pump: Task<()>,
+    _events: Task<()>,
+    path_field: Entity<TextField>,
+    _path_sub: Subscription,
+    focus: FocusHandle,
+    scroll: UniformListScrollHandle,
+    panel_scroll: ScrollHandle,
+    board: Board,
+    panel_open: bool,
+    batch_seq: u64,
+    batch_of: HashMap<TransferId, u64>,
+    answers: BatchAnswers,
+    /// Where each transfer puts its item (to find its partial files when a failed row is cleared).
+    dests: HashMap<TransferId, ops::DestInfo>,
+    /// How many times a folder was entered: with the path it says which visit an operation was for.
+    nav_epoch: u64,
+    conflicts: ConflictQueue<ConflictRequest>,
+    conflict_dialog: Option<(Entity<ConflictDialog>, Subscription)>,
+    conflict_retry: bool,
+    delete: Option<DeleteRun>,
+    delete_seq: u64,
+    attention: bool,
+    repaint_pending: bool,
+    last_dir: Option<PathBuf>,
+    resume_key: Vec<u8>,
+    /// A line under the list: the result of the last operation or the reason a listing failed.
+    status: Option<(String, bool)>,
+    /// Give the keyboard back to the list at the next draw (after the path bar was used).
+    refocus: bool,
+    /// A name to select once the listing that follows an operation is complete.
+    want_select: Option<Vec<u8>>,
+    /// Every transfer was told to stop and the engine is removing the partial files.
+    shutting_down: bool,
+    /// The pane's width as last painted (decides how many columns a row has).
+    width: Rc<std::cell::Cell<f32>>,
+}
+
+impl EventEmitter<FilesEvent> for FilesView {}
+
+impl Focusable for FilesView {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+fn random_key() -> Vec<u8> {
+    let mut b = vec![0u8; 16];
+    if getrandom::fill(&mut b).is_err() {
+        // No random source: a key from the clock still keeps names apart between runs.
+        let t = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        b = t.to_le_bytes().to_vec();
+    }
+    b
+}
+
+impl FilesView {
+    pub fn new(host: String, queue: TransferQueue, cx: &mut Context<Self>) -> FilesView {
+        let slot = Arc::new(Slot::new());
+        let ep = queue.add_endpoint(Arc::new(SlotProvider(slot.clone())), 2);
+        let (tx, mut rx) = mpsc::unbounded::<Msg>();
+        let pump = cx.spawn(async move |this, cx| {
+            while let Some(m) = rx.next().await {
+                if this.update(cx, |v, cx| v.on_msg(m, cx)).is_err() {
+                    break;
+                }
+            }
+        });
+        let events = queue.events();
+        let events_task = cx.spawn(async move |this, cx| {
+            loop {
+                let ev = events.recv().await;
+                if this.update(cx, |v, cx| v.on_queue_event(ev, cx)).is_err() {
+                    break;
+                }
+            }
+        });
+        let path_field = cx.new(|cx| TextField::new("files-path", cx));
+        let sub = cx.subscribe(&path_field, |this, _f, ev: &FieldEvent, cx| match ev {
+            FieldEvent::Submit => this.path_submitted(cx),
+            FieldEvent::Cancel => {
+                this.reset_path_text(cx);
+                this.focus_list_soon(cx);
+            }
+            FieldEvent::Changed => {}
+        });
+        FilesView {
+            host,
+            link: Link::Connecting,
+            slot,
+            queue,
+            ep,
+            cwd: RemotePath::default(),
+            pending_cwd: None,
+            home: None,
+            listing: Listing::default(),
+            sel: Selection::default(),
+            find: TypeFind::default(),
+            list_task: None,
+            tx,
+            _pump: pump,
+            _events: events_task,
+            path_field,
+            _path_sub: sub,
+            focus: cx.focus_handle(),
+            scroll: UniformListScrollHandle::new(),
+            panel_scroll: ScrollHandle::new(),
+            board: Board::default(),
+            panel_open: false,
+            batch_seq: 0,
+            batch_of: HashMap::new(),
+            answers: BatchAnswers::default(),
+            dests: HashMap::new(),
+            nav_epoch: 0,
+            conflicts: ConflictQueue::default(),
+            conflict_dialog: None,
+            conflict_retry: false,
+            delete: None,
+            delete_seq: 0,
+            attention: false,
+            repaint_pending: false,
+            last_dir: None,
+            resume_key: random_key(),
+            status: None,
+            refocus: false,
+            want_select: None,
+            shutting_down: false,
+            width: Rc::new(std::cell::Cell::new(0.0)),
+        }
+    }
+
+    // ------------------------------------------------------------ connection
+
+    /// A new SFTP session (the first, or after a reconnect). The listing is read again.
+    pub fn attach(&mut self, client: SftpClient, cx: &mut Context<Self>) {
+        self.slot.set(Some(client.clone()));
+        self.link = Link::Up;
+        self.status = None;
+        if self.cwd.is_empty() {
+            let tx = self.tx.clone();
+            let _ = runtime::spawn(async move {
+                let r = client.home().await;
+                let _ = tx.unbounded_send(Msg::Home(r));
+            });
+        } else {
+            let p = self.cwd.clone();
+            self.start_list(p, true, cx);
+        }
+        cx.notify();
+    }
+
+    pub fn set_link(&mut self, link: Link, cx: &mut Context<Self>) {
+        if link != Link::Up {
+            self.slot.set(None);
+            // A listing running on the dead session ends with what it has.
+            if self.listing.state == LoadState::Loading {
+                self.list_task = None;
+                self.listing.abandon();
+                self.pending_cwd = None;
+            }
+        }
+        self.link = link;
+        cx.notify();
+    }
+
+    pub fn has_attention(&self) -> bool {
+        self.attention
+    }
+
+    pub fn title(&self) -> String {
+        format!(
+            "Files \u{2014} {}:{}",
+            self.host,
+            path_text(self.cwd.as_bytes())
+        )
+    }
+
+    pub fn handles(&self, cx: &App) -> Vec<FocusHandle> {
+        vec![
+            self.focus.clone(),
+            self.path_field.read(cx).focus_handle(cx),
+        ]
+    }
+
+    /// The conflict dialog that is open for this pane, if any (the root closes it with the pane).
+    pub fn open_dialog_entity(&self) -> Option<gpui::EntityId> {
+        self.conflict_dialog.as_ref().map(|(d, _)| d.entity_id())
+    }
+
+    pub fn close_decision(&self) -> CloseDecision {
+        close_decision(&self.board.rows)
+    }
+
+    /// Cancel every transfer and wait (at most `bound`) for the engine to remove the partial
+    /// files, those of failed transfers too (they are kept for a retry; closing is the end of
+    /// that). The answer says whether everything was cleaned up in time.
+    pub fn shutdown(&mut self, bound: Duration) -> oneshot::Receiver<bool> {
+        self.shutting_down = true;
+        self.slot.close();
+        // A failed transfer's partial files belong to its ledger: continuing it and cancelling
+        // that (as the shutdown does with everything unfinished) is how the engine removes them.
+        for id in self.board.to_sweep() {
+            let _ = self.queue.requeue(id);
+        }
+        let (tx, rx) = oneshot::channel();
+        let q = self.queue.clone();
+        let spawned = runtime::spawn(async move {
+            let ok = q.shutdown(bound).await;
+            let _ = tx.send(ok);
+        });
+        if spawned.is_err() {
+            // No runtime: nothing is running either.
+            let (tx2, rx2) = oneshot::channel();
+            let _ = tx2.send(true);
+            return rx2;
+        }
+        rx
+    }
+
+    /// Folders where a partial file may stay if the clean-up of this pane does not finish.
+    pub fn leftover_places(&self) -> Vec<String> {
+        match self.close_decision() {
+            CloseDecision::Ask { places, .. } => places,
+            CloseDecision::Close => Vec::new(),
+        }
+    }
+
+    /// The folder shown now, as what an operation started here is for.
+    fn here(&self) -> OpFolder {
+        OpFolder {
+            dir: self.cwd.clone(),
+            epoch: self.nav_epoch,
+        }
+    }
+
+    // ------------------------------------------------------------ messages
+
+    fn on_msg(&mut self, m: Msg, cx: &mut Context<Self>) {
+        match m {
+            Msg::Home(Ok(h)) => {
+                self.home = Some(h.clone());
+                if self.cwd.is_empty() && self.pending_cwd.is_none() {
+                    self.start_list(h, false, cx);
+                }
+            }
+            Msg::Home(Err(e)) => {
+                self.say(
+                    format!("Could not find the home folder: {}", plain_error(&e)),
+                    true,
+                );
+                if self.cwd.is_empty() {
+                    self.start_list(RemotePath::from("/"), false, cx);
+                }
+            }
+            Msg::Resolved(gn, p) => {
+                if gn == self.listing.generation() && self.pending_cwd.is_some() {
+                    self.pending_cwd = Some(p);
+                }
+            }
+            Msg::Batch(gn, entries) => {
+                if !self.listing.batch(gn, entries) {
+                    return;
+                }
+                // The first rows of a navigation replace the old folder's rows; from here the
+                // listing streams into the view.
+                if self.pending_cwd.as_ref().is_some_and(|p| *p != self.cwd)
+                    && self.listing.promote(gn)
+                {
+                    self.enter_pending(cx);
+                }
+                cx.notify();
+            }
+            Msg::Done(gn, rejected) => {
+                if !self.listing.finish(gn, rejected) {
+                    return;
+                }
+                crate::stats::trace(&format!(
+                    "files-list-done entries={}",
+                    self.listing.received
+                ));
+                self.list_finished(cx);
+            }
+            Msg::Cut(gn) => {
+                if self.listing.cut_off(gn) {
+                    self.list_finished(cx);
+                }
+            }
+            Msg::ListFailed(gn, e) => {
+                let target = self.pending_cwd.clone();
+                if !self.listing.fail(gn, plain_error(&e)) {
+                    return;
+                }
+                self.pending_cwd = None;
+                self.list_task = None;
+                let shown = target.map(|t| path_text(t.as_bytes())).unwrap_or_default();
+                self.say(format!("Could not open {shown}: {}", plain_error(&e)), true);
+                self.reset_path_text(cx);
+                cx.notify();
+            }
+            Msg::OpDone {
+                folder,
+                what,
+                result,
+                select,
+            } => {
+                // The result may come after the user went to another folder: it then says so and
+                // leaves the folder shown, its selection and its listing alone.
+                let here = folder.is_shown(&self.cwd, self.nav_epoch);
+                let place = path_text(folder.dir.as_bytes());
+                match result {
+                    Ok(()) if here => {
+                        self.say(format!("{what}: done."), false);
+                        self.want_select = select;
+                        let p = self.cwd.clone();
+                        self.start_list(p, true, cx);
+                    }
+                    Ok(()) => self.toast(ToastLevel::Info, format!("{what}: done in {place}."), cx),
+                    Err(e) if here => self.say(format!("{what} failed: {}", plain_error(&e)), true),
+                    Err(e) => self.toast(
+                        ToastLevel::Warning,
+                        format!("{what} in {place} failed: {}", plain_error(&e)),
+                        cx,
+                    ),
+                }
+                cx.notify();
+            }
+            Msg::DeleteDone { id, result } => {
+                if self.delete.as_ref().map(|d| d.id) != Some(id) {
+                    return;
+                }
+                let Some(run) = self.delete.take() else {
+                    return;
+                };
+                let text = ops::delete_summary(
+                    run.counts.removed(),
+                    run.counts.failed(),
+                    run.counts.first_problem().as_deref(),
+                    result.as_ref().err(),
+                );
+                let bad = run.counts.failed() > 0 || result.is_err();
+                if run.folder.is_shown(&self.cwd, self.nav_epoch) {
+                    self.say(text, bad);
+                    self.sel.clear();
+                    let p = self.cwd.clone();
+                    self.start_list(p, true, cx);
+                } else {
+                    let place = path_text(run.folder.dir.as_bytes());
+                    self.toast(
+                        if bad {
+                            ToastLevel::Warning
+                        } else {
+                            ToastLevel::Info
+                        },
+                        format!("In {place}: {text}"),
+                        cx,
+                    );
+                }
+                cx.notify();
+            }
+            Msg::Cleaned(id) => {
+                if self.board.cleaned(id) {
+                    crate::stats::trace(&format!("files-row-cleaned id={}", id.0));
+                    cx.notify();
+                }
+            }
+            Msg::Swept { id, helper, result } => {
+                let info = self.dests.get(&id).cloned();
+                let left = info.as_ref().and_then(|i| ops::leftover_text(i, &result));
+                // Unknown destination: nothing can be said about it, so nothing is claimed.
+                let left = match (left, &info) {
+                    (None, None) => Some("It is not known where its partial files are.".into()),
+                    (l, _) => l,
+                };
+                crate::stats::trace(&format!(
+                    "files-row-swept id={} left={}",
+                    id.0,
+                    left.is_some()
+                ));
+                if self.board.swept(id, left.clone()) {
+                    self.queue.forget(id);
+                    self.dests.remove(&id);
+                    self.batch_of.remove(&id);
+                } else if let Some(t) = left {
+                    self.toast(ToastLevel::Warning, t, cx);
+                }
+                if let Some(h) = helper {
+                    self.queue.forget(h);
+                }
+                cx.notify();
+            }
+            Msg::LinkTarget {
+                folder,
+                name,
+                path,
+                result,
+            } => {
+                // A click in a folder the user has left must not take them somewhere now.
+                if !folder.is_shown(&self.cwd, self.nav_epoch) {
+                    return;
+                }
+                match result {
+                    Ok(true) => self.go(path, cx),
+                    Ok(false) => self.say(
+                        format!(
+                            "\"{}\" is a link to a file. Select it and use Download.",
+                            safe_text(&name)
+                        ),
+                        false,
+                    ),
+                    Err(e) => self.say(
+                        format!(
+                            "\"{}\" could not be followed: {}",
+                            safe_text(&name),
+                            plain_error(&e)
+                        ),
+                        true,
+                    ),
+                }
+            }
+        }
+    }
+
+    fn list_finished(&mut self, cx: &mut Context<Self>) {
+        self.list_task = None;
+        if self.pending_cwd.as_ref().is_some_and(|p| *p != self.cwd) {
+            self.enter_pending(cx);
+        }
+        self.pending_cwd = None;
+        self.sel.prune(&self.listing);
+        // For the end-to-end scripts: the text a name that is not plain is drawn as.
+        if crate::stats::enabled() {
+            for r in (0..self.listing.len()).take(2_000) {
+                if let Some(e) = self.listing.at(r).filter(|e| e.altered) {
+                    crate::stats::trace(&format!("files-name-drawn {}", e.shown));
+                }
+            }
+        }
+        if let Some(n) = self.want_select.take()
+            && let Some(row) = self.listing.row_of(&n)
+        {
+            self.sel.click(row, Mods::None, &self.listing);
+            scroll_to(&self.scroll, row);
+        }
+        if self.listing.capped {
+            self.say(
+                format!(
+                    "Only the first {} entries are shown. This folder has more; they are not listed.",
+                    model::MAX_LISTED
+                ),
+                true,
+            );
+        } else if self.listing.stopped {
+            self.say(
+                format!(
+                    "Listing stopped: {} entries were read.",
+                    self.listing.received
+                ),
+                false,
+            );
+        } else if self.listing.rejected > 0 {
+            self.say(
+                format!(
+                    "{} name{} from the server could not be used and {} left out.",
+                    self.listing.rejected,
+                    plural(self.listing.rejected as u64),
+                    if self.listing.rejected == 1 {
+                        "was"
+                    } else {
+                        "were"
+                    }
+                ),
+                true,
+            );
+        }
+        cx.notify();
+    }
+
+    /// The pending folder became the current one.
+    fn enter_pending(&mut self, cx: &mut Context<Self>) {
+        if let Some(p) = self.pending_cwd.clone() {
+            self.cwd = p;
+        }
+        self.nav_epoch += 1;
+        self.sel.clear();
+        self.find.reset();
+        self.status = None;
+        self.reset_path_text(cx);
+        cx.emit(FilesEvent::TitleChanged);
+    }
+
+    fn say(&mut self, text: String, error: bool) {
+        self.status = Some((text, error));
+    }
+
+    // ------------------------------------------------------------ navigation
+
+    /// Show the folder `path` (it is made canonical by the server first).
+    pub fn go(&mut self, path: RemotePath, cx: &mut Context<Self>) {
+        self.start_list(path, true, cx);
+    }
+
+    fn start_list(&mut self, path: RemotePath, keep: bool, cx: &mut Context<Self>) {
+        let Some(client) = self.slot.get() else {
+            self.say("Not connected.".into(), true);
+            cx.notify();
+            return;
+        };
+        let gn = self.listing.begin(keep);
+        crate::stats::trace("files-list-start");
+        self.pending_cwd = Some(path.clone());
+        self.find.reset();
+        let tx = self.tx.clone();
+        self.list_task = runtime::spawn(list_task(client, path, gn, tx))
+            .ok()
+            .map(AbortOnDrop);
+        cx.notify();
+    }
+
+    pub fn refresh(&mut self, cx: &mut Context<Self>) {
+        if self.cwd.is_empty() {
+            return;
+        }
+        let p = self.cwd.clone();
+        self.start_list(p, true, cx);
+    }
+
+    fn go_up(&mut self, cx: &mut Context<Self>) {
+        if let Some(p) = self.cwd.parent() {
+            self.go(p, cx);
+        }
+    }
+
+    fn go_home(&mut self, cx: &mut Context<Self>) {
+        match self.home.clone() {
+            Some(h) => self.go(h, cx),
+            None => self.say("The home folder is not known yet.".into(), true),
+        }
+    }
+
+    fn stop_listing(&mut self, cx: &mut Context<Self>) {
+        if self.listing.state != LoadState::Loading {
+            return;
+        }
+        let gn = self.listing.generation();
+        self.list_task = None;
+        // A navigation that has shown nothing yet is simply given up; a live one keeps its rows.
+        if self.pending_cwd.as_ref().is_some_and(|p| *p != self.cwd) && !self.listing.promote(gn) {
+            self.listing.abandon();
+            self.pending_cwd = None;
+            self.say("Listing cancelled.".into(), false);
+            self.reset_path_text(cx);
+        } else if self.listing.stop(gn) {
+            self.list_finished(cx);
+        }
+        cx.notify();
+    }
+
+    fn path_submitted(&mut self, cx: &mut Context<Self>) {
+        let text = self.path_field.read(cx).text().trim().to_string();
+        self.focus_list_soon(cx);
+        if text.is_empty() || text == path_text(self.cwd.as_bytes()) {
+            self.refresh(cx);
+            return;
+        }
+        let target = if let Some(rest) = text.strip_prefix("~/") {
+            self.home.as_ref().map(|h| h.join(rest.as_bytes()))
+        } else if text == "~" {
+            self.home.clone()
+        } else if text.starts_with('/') {
+            Some(RemotePath::from(text))
+        } else {
+            Some(self.cwd.join(text.as_bytes()))
+        };
+        match target {
+            Some(t) => self.go(t, cx),
+            None => self.say("The home folder is not known yet.".into(), true),
+        }
+    }
+
+    fn reset_path_text(&mut self, cx: &mut Context<Self>) {
+        let t = path_text(self.cwd.as_bytes());
+        self.path_field.update(cx, |f, cx| f.set_text(&t, cx));
+    }
+
+    fn focus_list_soon(&mut self, cx: &mut Context<Self>) {
+        self.refocus = true;
+        cx.notify();
+    }
+
+    // ------------------------------------------------------------ selection and keys
+
+    /// A click on the entry named `name`, the one that was drawn where the user clicked: the row
+    /// number may have changed since (a re-sort, a refresh), the entry is what was meant.
+    fn row_clicked(&mut self, name: &[u8], mods: Mods, count: usize, cx: &mut Context<Self>) {
+        let Some(row) = self.listing.row_of(name) else {
+            return;
+        };
+        self.sel.click(row, mods, &self.listing);
+        self.find.reset();
+        if count >= 2 && mods == Mods::None {
+            self.open_row(row, cx);
+        }
+        cx.notify();
+    }
+
+    fn open_row(&mut self, row: usize, cx: &mut Context<Self>) {
+        let Some(e) = self.listing.at(row).cloned() else {
+            return;
+        };
+        let path = self.cwd.join(&e.raw);
+        match e.kind {
+            FileType::Dir => self.go(path, cx),
+            FileType::Symlink => {
+                let Some(c) = self.slot.get() else { return };
+                let tx = self.tx.clone();
+                let name = e.raw.clone();
+                let folder = self.here();
+                let _ = runtime::spawn(async move {
+                    let result = c.stat(&path).await.map(|a| a.is_dir());
+                    let _ = tx.unbounded_send(Msg::LinkTarget {
+                        folder,
+                        name,
+                        path,
+                        result,
+                    });
+                });
+            }
+            _ => self.say(
+                "Files are not opened here. Select the file and use Download.".into(),
+                false,
+            ),
+        }
+    }
+
+    fn move_cursor(&mut self, to: usize, extend: bool, cx: &mut Context<Self>) {
+        self.sel.move_to(to, extend, &self.listing);
+        scroll_to(&self.scroll, to);
+        cx.notify();
+    }
+
+    fn on_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        // Keys typed in the path bar bubble up to here: they are the bar's, not the list's (and
+        // stopping them would keep the typed text from reaching the bar).
+        if !self.focus.is_focused(window) {
+            return;
+        }
+        let ks = &ev.keystroke;
+        let m = ks.modifiers;
+        if m.platform {
+            return;
+        }
+        let key = ks.key.as_str();
+        let len = self.listing.len();
+        let cur = self.sel.cursor_row(&self.listing);
+        let page = 10usize;
+        let handled = match key {
+            "down" | "up" | "home" | "end" | "pagedown" | "pageup" if !m.control && !m.alt => {
+                if len > 0 {
+                    let to = match key {
+                        "down" => cur.map_or(0, |i| (i + 1).min(len - 1)),
+                        "up" => cur.map_or(len - 1, |i| i.saturating_sub(1)),
+                        "home" => 0,
+                        "end" => len - 1,
+                        "pagedown" => cur.map_or(0, |i| (i + page).min(len - 1)),
+                        _ => cur.map_or(0, |i| i.saturating_sub(page)),
+                    };
+                    self.find.reset();
+                    self.move_cursor(to, m.shift, cx);
+                }
+                true
+            }
+            "enter" if !m.control && !m.alt => {
+                if let Some(c) = cur {
+                    self.open_row(c, cx);
+                }
+                true
+            }
+            "backspace" if !m.control && !m.alt => {
+                self.go_up(cx);
+                true
+            }
+            "f5" => {
+                self.refresh(cx);
+                true
+            }
+            "f2" => {
+                self.rename_prompt(cx);
+                true
+            }
+            "f7" => {
+                self.new_folder_prompt(cx);
+                true
+            }
+            "d" if m.control && !m.alt && !m.shift => {
+                self.download_selected(cx);
+                true
+            }
+            "u" if m.control && !m.alt && !m.shift => {
+                self.upload_files_picker(cx);
+                true
+            }
+            "delete" => {
+                self.delete_prompt(cx);
+                true
+            }
+            "a" if m.control && !m.alt && !m.shift => {
+                self.sel.select_all(&self.listing);
+                cx.notify();
+                true
+            }
+            "l" if m.control && !m.alt && !m.shift => {
+                let f = self.path_field.clone();
+                f.update(cx, |f, cx| {
+                    f.select_all(cx);
+                    f.focus(window);
+                });
+                true
+            }
+            "escape" => {
+                if self.listing.state == LoadState::Loading {
+                    self.stop_listing(cx);
+                } else if self.delete.is_some() {
+                    self.cancel_delete(cx);
+                } else {
+                    self.sel.clear();
+                    self.find.reset();
+                    cx.notify();
+                }
+                true
+            }
+            _ => {
+                // Type to find: a printable character with no chord modifier.
+                let ch = ks
+                    .key_char
+                    .as_deref()
+                    .and_then(|s| s.chars().next())
+                    .filter(|c| !c.is_control() && !m.control && !m.alt);
+                match ch {
+                    Some(c) => {
+                        self.find.push(c, Instant::now());
+                        let from = cur;
+                        let l = &self.listing;
+                        let hit = self
+                            .find
+                            .find(from, len, |r| l.at(r).map(|e| e.fold.as_str()));
+                        if let Some(r) = hit {
+                            self.move_cursor(r, false, cx);
+                        }
+                        true
+                    }
+                    None => false,
+                }
+            }
+        };
+        if handled {
+            cx.stop_propagation();
+        }
+    }
+
+    // ------------------------------------------------------------ operations
+
+    fn toast(&mut self, level: ToastLevel, text: String, cx: &mut Context<Self>) {
+        cx.emit(FilesEvent::App(AppRequest::Toast(level, text)));
+    }
+
+    fn prompt(&mut self, spec: PromptSpec, cx: &mut Context<Self>) {
+        cx.emit(FilesEvent::App(AppRequest::Open(DialogKind::Prompt(spec))));
+    }
+
+    fn selected(&self) -> Vec<Vec<u8>> {
+        self.sel.names_in_order(&self.listing)
+    }
+
+    fn new_folder_prompt(&mut self, cx: &mut Context<Self>) {
+        let this = cx.weak_entity();
+        let folder = self.here();
+        self.prompt(
+            PromptSpec {
+                title: "New folder".into(),
+                label: "Name of the new folder:".into(),
+                initial: String::new(),
+                confirm_label: "Create".into(),
+                then: Rc::new(move |name, _w, cx| {
+                    let folder = folder.clone();
+                    let _ = this.update(cx, |v, cx| v.make_folder(folder, name, cx));
+                }),
+            },
+            cx,
+        );
+    }
+
+    /// `folder` is where the question was asked: the answer may come after the user went somewhere
+    /// else, and must not act on a same-named item there.
+    fn make_folder(&mut self, folder: OpFolder, name: String, cx: &mut Context<Self>) {
+        let name = name.trim().to_string();
+        if let Err(why) = check_new_name(&name) {
+            self.toast(ToastLevel::Warning, why.into(), cx);
+            return;
+        }
+        let path = folder.dir.join(name.as_bytes());
+        self.run_op(
+            folder,
+            "Create folder",
+            Some(name.into_bytes()),
+            cx,
+            move |c| async move { c.mkdir(path, None).await },
+        );
+    }
+
+    fn rename_prompt(&mut self, cx: &mut Context<Self>) {
+        let names = self.selected();
+        let [raw] = names.as_slice() else {
+            self.toast(ToastLevel::Info, "Select one item to rename.".into(), cx);
+            return;
+        };
+        let Some(e) = self.listing.find(raw).cloned() else {
+            return;
+        };
+        // A name that is not drawn as it is cannot be edited as text without changing it.
+        let (initial, label) = if e.altered {
+            (
+                String::new(),
+                format!(
+                    "\"{}\" has unusual characters, so it cannot be edited. New name:",
+                    e.shown
+                ),
+            )
+        } else {
+            (e.shown.clone(), "New name:".to_string())
+        };
+        let this = cx.weak_entity();
+        let from = e.raw.clone();
+        let folder = self.here();
+        self.prompt(
+            PromptSpec {
+                title: "Rename".into(),
+                label,
+                initial,
+                confirm_label: "Rename".into(),
+                then: Rc::new(move |name, _w, cx| {
+                    let (from, folder) = (from.clone(), folder.clone());
+                    let _ = this.update(cx, |v, cx| v.rename_to(folder, from, name, cx));
+                }),
+            },
+            cx,
+        );
+    }
+
+    fn rename_to(&mut self, folder: OpFolder, from: Vec<u8>, to: String, cx: &mut Context<Self>) {
+        let to = to.trim().to_string();
+        if let Err(why) = check_new_name(&to) {
+            self.toast(ToastLevel::Warning, why.into(), cx);
+            return;
+        }
+        // The item may have vanished since the dialog opened: the server says so.
+        let (a, b) = (folder.dir.join(&from), folder.dir.join(to.as_bytes()));
+        self.run_op(
+            folder,
+            "Rename",
+            Some(to.into_bytes()),
+            cx,
+            move |c| async move { c.rename(a, b, false).await },
+        );
+    }
+
+    fn run_op<Fut>(
+        &mut self,
+        folder: OpFolder,
+        what: &'static str,
+        select: Option<Vec<u8>>,
+        cx: &mut Context<Self>,
+        f: impl FnOnce(SftpClient) -> Fut + Send + 'static,
+    ) where
+        Fut: std::future::Future<Output = Result<(), SftpError>> + Send + 'static,
+    {
+        let Some(c) = self.slot.get() else {
+            self.toast(ToastLevel::Warning, "Not connected.".into(), cx);
+            return;
+        };
+        let tx = self.tx.clone();
+        let _ = runtime::spawn(async move {
+            let result = f(c).await;
+            let _ = tx.unbounded_send(Msg::OpDone {
+                folder,
+                what,
+                result,
+                select,
+            });
+        });
+    }
+
+    fn delete_prompt(&mut self, cx: &mut Context<Self>) {
+        // What the user is shown is what is deleted: the names with the kind they have now.
+        let items: Vec<(Vec<u8>, FileType)> = self
+            .selected()
+            .into_iter()
+            .map(|raw| {
+                let kind = self
+                    .listing
+                    .find(&raw)
+                    .map_or(FileType::Unknown, |e| e.kind);
+                (raw, kind)
+            })
+            .collect();
+        if items.is_empty() {
+            self.toast(ToastLevel::Info, "Select what to delete first.".into(), cx);
+            return;
+        }
+        if self.delete.is_some() {
+            self.toast(ToastLevel::Info, "A delete is already running.".into(), cx);
+            return;
+        }
+        let n = items.len();
+        let mut details: Vec<crate::binding_trust::DetailLine> = items
+            .iter()
+            .take(8)
+            .map(|(raw, kind)| crate::binding_trust::DetailLine {
+                label: kind_label(*kind).into(),
+                text: safe_text(raw),
+                danger: *kind == FileType::Dir,
+            })
+            .collect();
+        if n > 8 {
+            details.push(crate::binding_trust::DetailLine {
+                label: String::new(),
+                text: format!("and {} more", n - 8),
+                danger: false,
+            });
+        }
+        let this = cx.weak_entity();
+        let folder = self.here();
+        let spec = ConfirmSpec {
+            title: format!("Delete {n} item{}?", plural(n as u64)),
+            message: format!(
+                "Delete {n} item{} from {} on {}? This cannot be undone. Folders are deleted with everything inside them.",
+                plural(n as u64),
+                path_text(folder.dir.as_bytes()),
+                crate::ui::display::display_text(&self.host, 80)
+            ),
+            confirm_label: format!("Delete {n}"),
+            danger: true,
+            unattended: false,
+            quiet_period: false,
+            alt: None,
+            details,
+            then: Rc::new(move |_w, cx| {
+                let (items, folder) = (items.clone(), folder.clone());
+                let _ = this.update(cx, |v, cx| v.start_delete(folder, items, cx));
+            }),
+        };
+        cx.emit(FilesEvent::App(AppRequest::Open(DialogKind::Confirm(spec))));
+    }
+
+    /// Delete what was confirmed: each item is removed only if it still is the kind that was shown.
+    fn start_delete(
+        &mut self,
+        folder: OpFolder,
+        items: Vec<(Vec<u8>, FileType)>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(client) = self.slot.get() else {
+            self.toast(ToastLevel::Warning, "Not connected.".into(), cx);
+            return;
+        };
+        self.delete_seq += 1;
+        let id = self.delete_seq;
+        let counts = Arc::new(ops::DeleteCounts::default());
+        let n = items.len();
+        let paths: Vec<(RemotePath, FileType)> = items
+            .iter()
+            .map(|(name, kind)| (folder.dir.join(name), *kind))
+            .collect();
+        let (c2, tx) = (counts.clone(), self.tx.clone());
+        let task = runtime::spawn(async move {
+            let mut result = Ok(());
+            for (p, kind) in paths {
+                // A failure of one item is counted and the next goes on; only a lost connection or
+                // a bound ends the run.
+                if let Err(e) = ops::delete_tree(&client, p, kind, c2.clone()).await {
+                    result = Err(e);
+                    break;
+                }
+            }
+            let _ = tx.unbounded_send(Msg::DeleteDone { id, result });
+        });
+        match task {
+            Ok(h) => {
+                self.delete = Some(DeleteRun {
+                    id,
+                    folder,
+                    counts,
+                    label: format!("{n} item{}", plural(n as u64)),
+                    _task: AbortOnDrop(h),
+                });
+                self.tick_while_deleting(cx);
+            }
+            Err(_) => self.toast(ToastLevel::Error, "Could not start the delete.".into(), cx),
+        }
+        cx.notify();
+    }
+
+    /// While a delete runs the count on screen is read from its counters a few times a second.
+    fn tick_while_deleting(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(200))
+                    .await;
+                let alive = this.update(cx, |v, cx| {
+                    cx.notify();
+                    v.delete.is_some()
+                });
+                if !alive.unwrap_or(false) {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn cancel_delete(&mut self, cx: &mut Context<Self>) {
+        if let Some(run) = self.delete.take() {
+            let (removed, failed) = (run.counts.removed(), run.counts.failed());
+            self.say(
+                format!(
+                    "Delete cancelled after {removed} item{} were removed{}.",
+                    plural(removed),
+                    if failed > 0 {
+                        format!(" ({failed} could not be)")
+                    } else {
+                        String::new()
+                    }
+                ),
+                false,
+            );
+            // Dropping the run aborts its task: no further request is sent.
+            let here = run.folder.is_shown(&self.cwd, self.nav_epoch);
+            drop(run);
+            if here {
+                self.sel.clear();
+                let p = self.cwd.clone();
+                self.start_list(p, true, cx);
+            }
+        }
+    }
+
+    fn copy_path(&mut self, cx: &mut Context<Self>) {
+        let names = self.selected();
+        let text: Vec<(String, bool)> = if names.is_empty() {
+            vec![copyable_path(self.cwd.as_bytes())]
+        } else {
+            names
+                .iter()
+                .map(|n| copyable_path(self.cwd.join(n).as_bytes()))
+                .collect()
+        };
+        let exact = text.iter().all(|(_, e)| *e);
+        let joined = text
+            .into_iter()
+            .map(|(t, _)| t)
+            .collect::<Vec<_>>()
+            .join("\n");
+        cx.write_to_clipboard(ClipboardItem::new_string(joined));
+        self.toast(
+            if exact { ToastLevel::Info } else { ToastLevel::Warning },
+            if exact {
+                "Path copied.".into()
+            } else {
+                "Copied, but a name has unusual characters: they are copied as visible marks, not as the real bytes.".into()
+            },
+            cx,
+        );
+    }
+
+    // ------------------------------------------------------------ transfers
+
+    fn new_batch(&mut self) -> u64 {
+        self.batch_seq += 1;
+        self.batch_seq
+    }
+
+    fn options(&self) -> TransferOptions {
+        TransferOptions {
+            // Safe by default: an existing file is asked about, never replaced unasked.
+            conflict: ConflictPolicy::Ask,
+            resume_key: self.resume_key.clone(),
+            // For the end-to-end scripts: a transfer slow enough to be paused and cancelled.
+            rate_limit: std::env::var("NEKOTERM_FILES_RATE_LIMIT")
+                .ok()
+                .and_then(|v| v.parse().ok()),
+            ..TransferOptions::default()
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn enqueue(
+        &mut self,
+        batch: u64,
+        direction: Direction,
+        label: String,
+        source: Location,
+        destination: Location,
+        dest: ops::DestInfo,
+        cx: &mut Context<Self>,
+    ) {
+        let spec = TransferSpec {
+            source,
+            destination,
+            options: self.options(),
+            priority: 0,
+        };
+        match self.queue.enqueue(spec) {
+            Ok(id) => {
+                self.board.add(
+                    Row::new(id, batch, label, direction)
+                        .with_dest(dest.folder_text(), dest.name()),
+                );
+                self.batch_of.insert(id, batch);
+                self.dests.insert(id, dest);
+                self.panel_open = true;
+            }
+            Err(e) => self.toast(
+                ToastLevel::Warning,
+                format!("\"{label}\" was not queued: {}", plain_error(&e)),
+                cx,
+            ),
+        }
+    }
+
+    fn download_selected(&mut self, cx: &mut Context<Self>) {
+        let items: Vec<(Vec<u8>, FileType)> = self
+            .selected()
+            .into_iter()
+            .map(|raw| {
+                let kind = self
+                    .listing
+                    .find(&raw)
+                    .map_or(FileType::Unknown, |e| e.kind);
+                (raw, kind)
+            })
+            .collect();
+        if items.is_empty() {
+            self.toast(
+                ToastLevel::Info,
+                "Select what to download first.".into(),
+                cx,
+            );
+            return;
+        }
+        let from = self.cwd.clone();
+        self.pick_folder(
+            "Download here",
+            "Folder on this computer to save into:",
+            Box::new(move |v, mut dirs, cx| {
+                if let Some(dir) = dirs.pop() {
+                    v.download_to(from, items, dir, cx)
+                }
+            }),
+            cx,
+        );
+    }
+
+    /// Queue the downloads of one action. What is at each local name is looked at first (the link
+    /// itself, never where it points): a link is refused, a folder that would be merged into is
+    /// asked about once, anything else goes on to the engine (which asks about an existing file).
+    fn download_to(
+        &mut self,
+        from: RemotePath,
+        items: Vec<(Vec<u8>, FileType)>,
+        dir: PathBuf,
+        cx: &mut Context<Self>,
+    ) {
+        if !dir.is_dir() {
+            self.toast(
+                ToastLevel::Warning,
+                format!("\"{}\" is not a folder.", dir.display()),
+                cx,
+            );
+            return;
+        }
+        self.last_dir = Some(dir.clone());
+        let batch = self.new_batch();
+        let mut merge: Vec<(Vec<u8>, FileType, PathBuf)> = Vec::new();
+        for (raw, kind) in items {
+            let label = safe_text(&raw);
+            let local = match sanitize_component(&raw, LocalNameRules::native()) {
+                Ok(n) => dir.join(n.name),
+                Err(_) => {
+                    self.toast(
+                        ToastLevel::Warning,
+                        format!("\"{label}\" has a name that cannot be used on this computer, so it was not downloaded."),
+                        cx,
+                    );
+                    continue;
+                }
+            };
+            match dest::plan_download(kind, &dest::inspect(&local), &label) {
+                dest::Plan::Proceed => {
+                    self.enqueue_download(batch, &from, raw, kind, local, label, cx)
+                }
+                dest::Plan::AskMerge => merge.push((raw, kind, local)),
+                dest::Plan::Refuse(why) => self.toast(ToastLevel::Warning, why, cx),
+            }
+        }
+        if !merge.is_empty() {
+            let names: Vec<String> = merge.iter().map(|(r, _, _)| safe_text(r)).collect();
+            let (title, message) = dest::merge_question(&names);
+            let this = cx.weak_entity();
+            let spec = ConfirmSpec {
+                title,
+                message,
+                confirm_label: "Put the files into it".into(),
+                danger: false,
+                unattended: false,
+                quiet_period: false,
+                alt: None,
+                details: Vec::new(),
+                then: Rc::new(move |_w, cx| {
+                    let (from, merge) = (from.clone(), merge.clone());
+                    let _ = this.update(cx, |v, cx| v.download_merge(batch, from, merge, cx));
+                }),
+            };
+            cx.emit(FilesEvent::App(AppRequest::Open(DialogKind::Confirm(spec))));
+        }
+        cx.notify();
+    }
+
+    /// The answer to the merge question was yes. The names are looked at again: a link may have
+    /// replaced the folder while the question was open.
+    fn download_merge(
+        &mut self,
+        batch: u64,
+        from: RemotePath,
+        items: Vec<(Vec<u8>, FileType, PathBuf)>,
+        cx: &mut Context<Self>,
+    ) {
+        for (raw, kind, local) in items {
+            let label = safe_text(&raw);
+            match dest::plan_download(kind, &dest::inspect(&local), &label) {
+                dest::Plan::Proceed | dest::Plan::AskMerge => {
+                    self.enqueue_download(batch, &from, raw, kind, local, label, cx)
+                }
+                dest::Plan::Refuse(why) => self.toast(ToastLevel::Warning, why, cx),
+            }
+        }
+        cx.notify();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn enqueue_download(
+        &mut self,
+        batch: u64,
+        from: &RemotePath,
+        raw: Vec<u8>,
+        kind: FileType,
+        local: PathBuf,
+        label: String,
+        cx: &mut Context<Self>,
+    ) {
+        let info = ops::DestInfo {
+            at: ops::Where::Local(local.clone()),
+            is_dir: kind == FileType::Dir,
+        };
+        self.enqueue(
+            batch,
+            Direction::Download,
+            label,
+            Location::Remote(self.ep, from.join(&raw)),
+            Location::Local(local),
+            info,
+            cx,
+        );
+    }
+
+    fn upload_paths(&mut self, into: RemotePath, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        if paths.is_empty() {
+            return;
+        }
+        // Dropped on a pane that is offline, or has not listed a folder yet: say why nothing happened.
+        if self.link != Link::Up {
+            self.toast(
+                ToastLevel::Warning,
+                "The connection is down, so nothing was uploaded.".into(),
+                cx,
+            );
+            return;
+        }
+        if into.is_empty() {
+            self.toast(
+                ToastLevel::Warning,
+                "No folder is shown yet, so nothing was uploaded. Wait for the listing.".into(),
+                cx,
+            );
+            return;
+        }
+        let batch = self.new_batch();
+        for p in paths {
+            let Some(name) = p.file_name().map(|n| n.to_string_lossy().into_owned()) else {
+                self.toast(
+                    ToastLevel::Warning,
+                    format!("\"{}\" has no name, so it was not uploaded.", p.display()),
+                    cx,
+                );
+                continue;
+            };
+            if check_new_name(&name).is_err() {
+                self.toast(
+                    ToastLevel::Warning,
+                    format!(
+                        "\"{}\" has a name the server cannot take.",
+                        safe_text(name.as_bytes())
+                    ),
+                    cx,
+                );
+                continue;
+            }
+            let remote = into.join(name.as_bytes());
+            let info = ops::DestInfo {
+                at: ops::Where::Remote(remote.clone()),
+                is_dir: p.is_dir(),
+            };
+            self.enqueue(
+                batch,
+                Direction::Upload,
+                safe_text(name.as_bytes()),
+                Location::Local(p),
+                Location::Remote(self.ep, remote),
+                info,
+                cx,
+            );
+        }
+        cx.notify();
+    }
+
+    /// The platform's picker; where there is none (no portal, a headless session) a typed path.
+    fn pick_folder(
+        &mut self,
+        prompt: &'static str,
+        label: &'static str,
+        then: FolderCb,
+        cx: &mut Context<Self>,
+    ) {
+        self.pick(true, false, prompt, label, then, cx);
+    }
+
+    fn pick(
+        &mut self,
+        directories: bool,
+        multiple: bool,
+        prompt: &'static str,
+        label: &'static str,
+        then: FolderCb,
+        cx: &mut Context<Self>,
+    ) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: !directories,
+            directories,
+            multiple,
+            prompt: Some(prompt.into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let answer = rx.await;
+            let _ = this.update(cx, |v, cx| match answer {
+                Ok(Ok(Some(paths))) if !paths.is_empty() => then(v, paths, cx),
+                // Cancelled in the picker: nothing to do.
+                Ok(Ok(_)) => {}
+                // No picker here: ask for the path in the app's own dialog.
+                _ => v.typed_path(label, then, cx),
+            });
+        })
+        .detach();
+    }
+
+    fn typed_path(&mut self, label: &'static str, then: FolderCb, cx: &mut Context<Self>) {
+        let this = cx.weak_entity();
+        let cell: Rc<RefCell<Option<FolderCb>>> = Rc::new(RefCell::new(Some(then)));
+        let initial = self
+            .last_dir
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .or_else(|| nekoterm_core::platform::home_dir().map(|h| h.display().to_string()))
+            .unwrap_or_default();
+        self.prompt(
+            PromptSpec {
+                title: "Choose a path".into(),
+                label: label.into(),
+                initial,
+                confirm_label: "OK".into(),
+                then: Rc::new(move |text, _w, cx| {
+                    let path = expand_home(text.trim());
+                    let cb = cell.borrow_mut().take();
+                    if let Some(cb) = cb {
+                        let _ = this.update(cx, |v, cx| cb(v, vec![path], cx));
+                    }
+                }),
+            },
+            cx,
+        );
+    }
+
+    fn upload_files_picker(&mut self, cx: &mut Context<Self>) {
+        let into = self.cwd.clone();
+        self.pick(
+            false,
+            true,
+            "Upload",
+            "Path of a file on this computer to upload:",
+            Box::new(move |v, ps, cx| v.upload_checked(into, ps, cx)),
+            cx,
+        );
+    }
+
+    fn upload_folder_picker(&mut self, cx: &mut Context<Self>) {
+        let into = self.cwd.clone();
+        self.pick(
+            true,
+            false,
+            "Upload",
+            "Path of a folder on this computer to upload:",
+            Box::new(move |v, ps, cx| v.upload_checked(into, ps, cx)),
+            cx,
+        );
+    }
+
+    fn upload_checked(&mut self, into: RemotePath, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        let mut ok = Vec::new();
+        for p in paths {
+            if p.exists() {
+                ok.push(p);
+            } else {
+                self.toast(
+                    ToastLevel::Warning,
+                    format!("\"{}\" does not exist.", p.display()),
+                    cx,
+                );
+            }
+        }
+        if let Some(d) = ok.first().and_then(|p| p.parent()) {
+            self.last_dir = Some(d.to_path_buf());
+        }
+        self.upload_paths(into, ok, cx);
+    }
+
+    /// What the user did to a transfer ends the attempt a "do the same for this batch" answer was
+    /// given in: the next question is asked again.
+    fn forget_answers_of(&mut self, id: TransferId) {
+        if let Some(b) = self.batch_of.get(&id).copied() {
+            self.answers.end_batch(b);
+        }
+    }
+
+    fn pause(&mut self, id: TransferId, cx: &mut Context<Self>) {
+        self.forget_answers_of(id);
+        self.queue.pause(id);
+        cx.notify();
+    }
+
+    fn resume(&mut self, id: TransferId, cx: &mut Context<Self>) {
+        self.forget_answers_of(id);
+        self.queue.resume(id);
+        cx.notify();
+    }
+
+    fn cancel(&mut self, id: TransferId, cx: &mut Context<Self>) {
+        self.forget_answers_of(id);
+        self.queue.cancel(id);
+        cx.notify();
+    }
+
+    fn cancel_all(&mut self, cx: &mut Context<Self>) {
+        self.answers = BatchAnswers::default();
+        self.queue.cancel_all();
+        cx.notify();
+    }
+
+    fn retry(&mut self, id: TransferId, cx: &mut Context<Self>) {
+        let Some(old) = self.board.row(id).cloned() else {
+            return;
+        };
+        match self.queue.requeue(id) {
+            Ok(new) => {
+                // A retry is a new run with its own questions: its own batch, so an answer given
+                // for the first run does not decide for it.
+                self.answers.end_batch(old.batch);
+                let batch = self.new_batch();
+                let row = Row::new(new, batch, old.name.clone(), old.direction)
+                    .with_dest(old.dest_dir.clone(), old.dest_name.clone());
+                self.board.replace(id, row);
+                self.batch_of.remove(&id);
+                self.batch_of.insert(new, batch);
+                if let Some(d) = self.dests.remove(&id) {
+                    self.dests.insert(new, d);
+                }
+                self.queue.forget(id);
+            }
+            Err(e) => self.toast(
+                ToastLevel::Warning,
+                format!("\"{}\" could not be retried: {}", old.name, plain_error(&e)),
+                cx,
+            ),
+        }
+        cx.notify();
+    }
+
+    /// Clear one finished row. A failed transfer keeps its partial files for a retry, so they are
+    /// removed first (bounded; the row says so, and says what is left if it cannot).
+    fn dismiss(&mut self, id: TransferId, cx: &mut Context<Self>) {
+        let Some(r) = self.board.row(id) else { return };
+        if !r.state.is_finished() || r.cleaning {
+            return;
+        }
+        if r.has_partial_files() {
+            self.start_sweep(id, cx);
+        } else {
+            self.board.rows.retain(|r| r.id != id);
+            self.queue.forget(id);
+            self.batch_of.remove(&id);
+            self.dests.remove(&id);
+            crate::stats::trace(&format!("files-row-cleared id={}", id.0));
+        }
+        cx.notify();
+    }
+
+    fn clear_finished(&mut self, cx: &mut Context<Self>) {
+        for id in self.board.to_sweep() {
+            self.start_sweep(id, cx);
+        }
+        for id in self.board.clear_finished() {
+            self.queue.forget(id);
+            self.batch_of.remove(&id);
+            self.dests.remove(&id);
+            crate::stats::trace(&format!("files-row-cleared id={}", id.0));
+        }
+        cx.notify();
+    }
+
+    /// Remove the partial files of a failed transfer: the engine removes what a ledger owns when a
+    /// transfer that continues it is cancelled, so the failed one is continued and cancelled at
+    /// once; then the destination is looked at for what is still there.
+    fn start_sweep(&mut self, id: TransferId, cx: &mut Context<Self>) {
+        self.board.sweeping(id);
+        let (q, tx) = (self.queue.clone(), self.tx.clone());
+        let info = self.dests.get(&id).cloned();
+        let client = self.slot.get();
+        let spawned = runtime::spawn(async move {
+            let helper = match q.requeue(id) {
+                Ok(h) => {
+                    q.cancel(h);
+                    let _ = tokio::time::timeout(SWEEP_BOUND, async {
+                        q.wait(h).await;
+                        q.wait_cleaned(h).await;
+                    })
+                    .await;
+                    Some(h)
+                }
+                Err(_) => None,
+            };
+            let result = match &info {
+                Some(i) => ops::find_leftovers(i, client).await,
+                None => Ok(Vec::new()),
+            };
+            let _ = tx.unbounded_send(Msg::Swept { id, helper, result });
+        });
+        if spawned.is_err() {
+            self.board.swept(
+                id,
+                Some(
+                    "Partly copied files may still be left (the clean-up could not start).".into(),
+                ),
+            );
+        }
+        cx.notify();
+    }
+
+    /// Ask the queue whether the clean-up of a cancelled transfer is running: it answers at once
+    /// when none was started (the run had already removed its own partial file).
+    fn ask_cleaned(&self, id: TransferId) {
+        let (q, tx) = (self.queue.clone(), self.tx.clone());
+        let _ = runtime::spawn(async move {
+            q.wait_cleaned(id).await;
+            let _ = tx.unbounded_send(Msg::Cleaned(id));
+        });
+    }
+
+    // ------------------------------------------------------------ queue events
+
+    fn on_queue_event(&mut self, ev: QueueEvent, cx: &mut Context<Self>) {
+        match &ev {
+            QueueEvent::Conflict {
+                id,
+                attempt,
+                request,
+            } => {
+                let batch = self.batch_of.get(id).copied();
+                if let Some(d) = batch.and_then(|b| self.answers.get(b, *attempt)) {
+                    request.answer(d);
+                } else {
+                    self.conflicts.push(Pending {
+                        transfer: *id,
+                        attempt: *attempt,
+                        request_id: request.request_id,
+                        request: request.clone(),
+                    });
+                    self.show_next_conflict(cx);
+                }
+                return;
+            }
+            QueueEvent::ConflictClosed { request_id, .. } => {
+                if self.conflicts.closed(*request_id) {
+                    self.close_conflict_dialog(cx);
+                }
+                self.show_next_conflict(cx);
+                return;
+            }
+            _ => {}
+        }
+        let applied = self.board.apply(&ev);
+        // An attempt that ended takes the answers given in it along; a batch with nothing left
+        // running takes all of them.
+        let ended = match &ev {
+            QueueEvent::State { id, state, attempt }
+                if !matches!(state, TransferState::Queued | TransferState::Running) =>
+            {
+                Some((*id, *attempt))
+            }
+            QueueEvent::Retrying { id, attempt, .. } => Some((*id, *attempt)),
+            _ => None,
+        };
+        if let Some((id, attempt)) = ended
+            && let Some(b) = self.batch_of.get(&id).copied()
+        {
+            self.answers.end_attempt(b, attempt);
+            if !self.board.batch_live(b) {
+                self.answers.end_batch(b);
+            }
+        }
+        if let QueueEvent::State {
+            id,
+            state: TransferState::Cancelled,
+            ..
+        } = &ev
+        {
+            self.ask_cleaned(*id);
+        }
+        // A finished transfer's report (failed files, links skipped, names changed).
+        if let QueueEvent::State { id, state, .. } = &ev
+            && state.is_terminal()
+            && let Some(r) = self.queue.result(*id)
+        {
+            self.board.add_report(*id, &r);
+        }
+        if let QueueEvent::State {
+            id,
+            state: TransferState::Completed,
+            ..
+        } = &ev
+            && self
+                .board
+                .row(*id)
+                .is_some_and(|r| r.direction == Direction::Upload)
+            && self.listing.state != LoadState::Loading
+        {
+            self.refresh(cx);
+        }
+        if let QueueEvent::State {
+            id,
+            state: TransferState::Completed,
+            ..
+        } = &ev
+            && let Some(r) = self.board.row(*id)
+        {
+            crate::stats::trace(&format!(
+                "files-transfer-done bytes={} elapsed_ms={}",
+                r.bytes_done,
+                r.elapsed.as_millis()
+            ));
+        }
+        if applied.failed_now {
+            if let QueueEvent::State { id, .. } = &ev {
+                crate::stats::trace(&format!("files-transfer-failed id={}", id.0));
+            }
+            self.attention = true;
+            self.panel_open = true;
+            cx.emit(FilesEvent::Attention);
+        }
+        if applied.changed {
+            self.schedule_repaint(cx);
+        }
+    }
+
+    /// Progress arrives as often as the engine sends it; the screen is redrawn at most ten times
+    /// a second for it. Other changes (a state, a failure) are drawn within the same window.
+    fn schedule_repaint(&mut self, cx: &mut Context<Self>) {
+        if self.repaint_pending {
+            return;
+        }
+        self.repaint_pending = true;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(REPAINT_EVERY).await;
+            let _ = this.update(cx, |v, cx| {
+                v.repaint_pending = false;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn show_next_conflict(&mut self, cx: &mut Context<Self>) {
+        if self.conflict_dialog.is_some() {
+            return;
+        }
+        // One dialog at a time over the whole window: an unlock or confirmation that is open
+        // goes first; the question waits (the engine holds the transfer, and gives up on the
+        // question only after minutes).
+        if modals_open(cx) {
+            self.retry_conflict_later(cx);
+            return;
+        }
+        let Some(p) = self.conflicts.next_to_show() else {
+            return;
+        };
+        let more = self.conflicts.len().saturating_sub(1);
+        let conflict = p.request.conflict.clone();
+        let of = self
+            .board
+            .row(p.transfer)
+            .map(|r| format!("{} {}", r.direction.arrow(), r.name))
+            .unwrap_or_default();
+        let dialog = cx.new(|cx| ConflictDialog::new(conflict, of, more, cx));
+        let sub = cx.subscribe(&dialog, |this, _d, choice: &ConflictChoice, cx| {
+            this.conflict_chosen(*choice, cx)
+        });
+        let focus = dialog.read(cx).focus_handle(cx);
+        cx.emit(FilesEvent::App(AppRequest::Open(DialogKind::Custom {
+            view: dialog.clone().into(),
+            focus,
+        })));
+        self.conflict_dialog = Some((dialog, sub));
+    }
+
+    fn retry_conflict_later(&mut self, cx: &mut Context<Self>) {
+        if self.conflict_retry {
+            return;
+        }
+        self.conflict_retry = true;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(400))
+                .await;
+            let _ = this.update(cx, |v, cx| {
+                v.conflict_retry = false;
+                v.show_next_conflict(cx);
+            });
+        })
+        .detach();
+    }
+
+    fn close_conflict_dialog(&mut self, cx: &mut Context<Self>) {
+        if let Some((d, _)) = self.conflict_dialog.take() {
+            cx.emit(FilesEvent::App(AppRequest::CloseDialogOf(d.entity_id())));
+        }
+    }
+
+    fn conflict_chosen(&mut self, choice: ConflictChoice, cx: &mut Context<Self>) {
+        let Some(request_id) = self.conflicts.shown() else {
+            return;
+        };
+        let decision = ConflictDecision {
+            action: choice.action,
+            apply_to_all: choice.for_batch,
+        };
+        if let Some(p) = self
+            .conflicts
+            .clone_shown()
+            .filter(|p| p.request_id == request_id)
+        {
+            p.request.answer(decision);
+            if choice.for_batch
+                && choice.action != nekoterm_core::ssh::sftp::ConflictAction::Cancel
+                && let Some(b) = self.batch_of.get(&p.transfer).copied()
+            {
+                // Kept for this attempt only: see `BatchAnswers`.
+                let attempt = p.attempt;
+                self.answers.remember(b, attempt, decision);
+                // Questions of the same batch and attempt already waiting get the same answer.
+                let batch_of = &self.batch_of;
+                let same = self.conflicts.take_matching(|q| {
+                    q.attempt == attempt && batch_of.get(&q.transfer).copied() == Some(b)
+                });
+                for q in same {
+                    q.request.answer(decision);
+                }
+            }
+        }
+        self.conflicts.closed(request_id);
+        self.close_conflict_dialog(cx);
+        self.show_next_conflict(cx);
+    }
+
+    // ------------------------------------------------------------ drawing
+
+    fn small_button(
+        &self,
+        id: impl Into<gpui::ElementId>,
+        label: impl Into<gpui::SharedString>,
+        enabled: bool,
+        p: &Palette,
+        on: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> gpui::Stateful<gpui::Div> {
+        let mut b = div()
+            .id(id)
+            .px(px(7.0))
+            .h(px(22.0))
+            .flex()
+            .items_center()
+            .rounded(px(3.0))
+            .border_1()
+            .border_color(hsla(p.border))
+            .bg(hsla(p.raised))
+            .text_size(px(12.0))
+            .text_color(hsla(if enabled { p.text } else { p.text_dim }))
+            .child(label.into());
+        if enabled {
+            let hover = p.hover;
+            b = b
+                .cursor_pointer()
+                .hover(move |s| s.bg(hsla(hover)))
+                .on_click(on);
+        } else {
+            b = b.opacity(0.55);
+        }
+        b
+    }
+
+    fn kind_glyph(kind: FileType) -> &'static str {
+        match kind {
+            FileType::Dir => "\u{25B8}",
+            FileType::Symlink => "\u{21AA}",
+            FileType::File => "\u{00B7}",
+            FileType::Other => "\u{25C7}",
+            FileType::Unknown => "?",
+        }
+    }
+
+    fn row_elements(
+        &self,
+        range: std::ops::Range<usize>,
+        me: &Entity<FilesView>,
+        focused: bool,
+        p: Palette,
+    ) -> Vec<AnyElement> {
+        let cursor = self.sel.cursor_name().map(<[u8]>::to_vec);
+        let layout = Layout::for_width(self.width.get());
+        range
+            .filter_map(|ix| {
+                let e = self.listing.at(ix)?;
+                let selected = self.sel.is_selected(&e.raw);
+                let is_cursor = cursor.as_deref() == Some(e.raw.as_slice());
+                let bg = if selected {
+                    if focused {
+                        hsla(p.selected)
+                    } else {
+                        hsla(p.hover)
+                    }
+                } else {
+                    gpui::transparent_black()
+                };
+                let fg = if selected && focused {
+                    p.selected_text
+                } else {
+                    p.text
+                };
+                let dim = if selected && focused {
+                    p.selected_text
+                } else {
+                    p.text_dim
+                };
+                let me = me.clone();
+                let mut name = div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .truncate()
+                    .child(e.shown.clone());
+                if e.is_dir() {
+                    name = name.font_weight(gpui::FontWeight::SEMIBOLD);
+                }
+                let mut row = div()
+                    .id(("frow", ix))
+                    .h(px(ROW_H))
+                    .w_full()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .px(px(6.0))
+                    .bg(bg)
+                    .text_size(px(13.0))
+                    .text_color(hsla(fg))
+                    .cursor_pointer()
+                    .child(
+                        div()
+                            .w(px(12.0))
+                            .flex_none()
+                            .text_color(hsla(if e.is_dir() { p.accent } else { dim }))
+                            .child(Self::kind_glyph(e.kind)),
+                    )
+                    .child(name);
+                if e.altered {
+                    // The drawn text is not the name: say so (the marks in it are the evidence).
+                    row = row.child(
+                        div()
+                            .flex_none()
+                            .text_size(px(12.0))
+                            .text_color(hsla(p.warn))
+                            .child("\u{26A0}"),
+                    );
+                }
+                row = row
+                    .child(
+                        div()
+                            .w(px(layout.size_w()))
+                            .flex_none()
+                            .text_size(px(12.0))
+                            .text_color(hsla(dim))
+                            .flex()
+                            .justify_end()
+                            .child(if e.is_dir() {
+                                String::new()
+                            } else {
+                                e.size.map_or("-".into(), format_size)
+                            }),
+                    )
+                    .child(
+                        div()
+                            .w(px(layout.time_w()))
+                            .flex_none()
+                            .text_size(px(12.0))
+                            .text_color(hsla(dim))
+                            .child(layout.time_text(e.mtime)),
+                    )
+                    .child(
+                        div()
+                            .w(px(layout.mode_w()))
+                            .flex_none()
+                            .text_size(px(11.0))
+                            .text_color(hsla(dim))
+                            .child(layout.mode_text(e.kind, e.mode)),
+                    );
+                if is_cursor && focused {
+                    row = row.border_1().border_color(hsla(p.focus_ring));
+                }
+                let focus = self.focus.clone();
+                // The entry that is drawn here, not its place in the list: a re-sort between the
+                // draw and the click must not turn the click into another entry's.
+                let entry = e.raw.clone();
+                Some(
+                    row.on_click(move |ev: &ClickEvent, window, cx| {
+                        window.focus(&focus);
+                        let m = ev.modifiers();
+                        let mods = if m.shift {
+                            Mods::Shift
+                        } else if m.control || m.platform {
+                            Mods::Ctrl
+                        } else {
+                            Mods::None
+                        };
+                        let count = ev.click_count();
+                        me.update(cx, |v, cx| v.row_clicked(&entry, mods, count, cx));
+                    })
+                    .into_any_element(),
+                )
+            })
+            .collect()
+    }
+
+    fn header_cell(
+        &self,
+        id: &'static str,
+        label: &str,
+        key: SortKey,
+        width: Option<f32>,
+        p: &Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let s = self.listing.sort();
+        let arrow = if s.key == key {
+            if s.descending {
+                " \u{25BE}"
+            } else {
+                " \u{25B4}"
+            }
+        } else {
+            ""
+        };
+        let mut c = div()
+            .id(id)
+            .flex_none()
+            .cursor_pointer()
+            .text_size(px(11.0))
+            .text_color(hsla(p.text_dim))
+            .child(format!("{label}{arrow}"))
+            .on_click(cx.listener(move |this, _e: &ClickEvent, _w, cx| {
+                let next = this.listing.sort().toggled(key);
+                this.listing.set_sort(next);
+                cx.notify();
+            }));
+        c = match width {
+            Some(w) => c.w(px(w)),
+            None => c.flex_1().min_w(px(0.0)),
+        };
+        // Sizes line up on their right edge.
+        if key == SortKey::Size {
+            c = c.flex().justify_end();
+        }
+        c.into_any_element()
+    }
+
+    fn status_line(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        let mut line = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(8.0))
+            .px(px(8.0))
+            .h(px(22.0))
+            .flex_none()
+            .text_size(px(12.0))
+            .text_color(hsla(p.text_dim));
+        let l = &self.listing;
+        let base = match &l.state {
+            LoadState::Loading => format!("Reading the folder... {} entries so far", l.received),
+            _ => {
+                let mut s = format!("{} item{}", l.len(), plural(l.len() as u64));
+                if l.hidden_count() > 0 {
+                    s.push_str(&format!(" ({} hidden)", l.hidden_count()));
+                }
+                let picked = self.sel.visible_count(l);
+                if picked > 0 {
+                    s.push_str(&format!(", {picked} selected"));
+                }
+                s
+            }
+        };
+        line = line.child(base);
+        if l.state == LoadState::Loading {
+            line = line.child(self.small_button(
+                "files-stop-listing",
+                "Cancel",
+                true,
+                p,
+                cx.listener(|this, _e: &ClickEvent, _w, cx| this.stop_listing(cx)),
+            ));
+        }
+        if let Some(d) = &self.delete {
+            let n = d.counts.removed();
+            line = line
+                .child(
+                    div()
+                        .text_color(hsla(p.warn))
+                        .child(format!("Deleting {}: {n} removed so far", d.label)),
+                )
+                .child(self.small_button(
+                    "files-stop-delete",
+                    "Cancel delete",
+                    true,
+                    p,
+                    cx.listener(|this, _e: &ClickEvent, _w, cx| this.cancel_delete(cx)),
+                ));
+        }
+        if let Some((t, err)) = &self.status {
+            line = line.child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .truncate()
+                    .text_color(hsla(if *err { p.danger } else { p.text_dim }))
+                    .child(t.clone()),
+            );
+        }
+        match &self.link {
+            Link::Up => {}
+            Link::Connecting => {
+                line = line.child(div().text_color(hsla(p.warn)).child("Connecting..."))
+            }
+            Link::Down(why) => {
+                line = line.child(div().text_color(hsla(p.danger)).child(format!(
+                    "Offline: {}",
+                    crate::ui::display::display_text(why, 80)
+                )))
+            }
+        }
+        line.into_any_element()
+    }
+
+    fn transfers_panel(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        let rows = &self.board.rows;
+        let running = rows.iter().filter(|r| r.state == RowState::Running).count();
+        let waiting = rows
+            .iter()
+            .filter(|r| matches!(r.state, RowState::Queued | RowState::Retrying))
+            .count();
+        let failed = self.board.failed();
+        let mut summary = format!("Transfers: {} total", rows.len());
+        if running > 0 {
+            summary.push_str(&format!(", {running} running"));
+        }
+        if waiting > 0 {
+            summary.push_str(&format!(", {waiting} waiting"));
+        }
+        if failed > 0 {
+            summary.push_str(&format!(", {failed} failed"));
+        }
+        let open = self.panel_open;
+        let any_unfinished = self.board.unfinished() > 0;
+        let any_finished = rows.iter().any(|r| r.state.is_finished());
+        let header = div()
+            .id("files-transfers-head")
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(8.0))
+            .px(px(8.0))
+            .h(px(26.0))
+            .flex_none()
+            .bg(hsla(p.panel))
+            .border_t_1()
+            .border_color(hsla(p.border))
+            .text_size(px(12.0))
+            .text_color(hsla(if failed > 0 { p.danger } else { p.text }))
+            .child(
+                div()
+                    .id("files-transfers-toggle")
+                    .flex_1()
+                    .cursor_pointer()
+                    .child(format!(
+                        "{} {summary}",
+                        if open { "\u{25BE}" } else { "\u{25B8}" }
+                    ))
+                    .on_click(cx.listener(|this, _e: &ClickEvent, _w, cx| {
+                        this.panel_open = !this.panel_open;
+                        if this.panel_open {
+                            this.attention = false;
+                        }
+                        cx.notify();
+                    })),
+            )
+            .child(self.small_button(
+                "files-cancel-all",
+                "Cancel all",
+                any_unfinished,
+                p,
+                cx.listener(|this, _e: &ClickEvent, _w, cx| this.cancel_all(cx)),
+            ))
+            .child(self.small_button(
+                "files-clear-finished",
+                "Clear finished",
+                any_finished,
+                p,
+                cx.listener(|this, _e: &ClickEvent, _w, cx| this.clear_finished(cx)),
+            ));
+        let mut panel = div().flex().flex_col().flex_none().child(header);
+        if !open || rows.is_empty() {
+            if open && rows.is_empty() {
+                panel = panel.child(
+                    div()
+                        .px(px(8.0))
+                        .py(px(6.0))
+                        .text_size(px(12.0))
+                        .text_color(hsla(p.text_dim))
+                        .child("No transfers yet. Download or upload to start one, or drop files here."),
+                );
+            }
+            return panel.into_any_element();
+        }
+        let mut list = scroll_container("files-transfers-list", &self.panel_scroll, p)
+            .max_h(px(170.0))
+            .flex()
+            .flex_col();
+        for r in rows.iter().rev().take(200) {
+            list = list.child(self.transfer_row(r, p, cx));
+        }
+        if rows.len() > 200 {
+            list = list.child(
+                div()
+                    .px(px(8.0))
+                    .text_size(px(11.0))
+                    .text_color(hsla(p.text_dim))
+                    .child(format!(
+                        "{} older transfers are not shown.",
+                        rows.len() - 200
+                    )),
+            );
+        }
+        panel.child(list).into_any_element()
+    }
+
+    fn transfer_row(&self, r: &Row, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        let id = r.id;
+        let color = match r.state {
+            RowState::Failed => p.danger,
+            RowState::Completed => p.ok,
+            RowState::Cancelled | RowState::Paused => p.text_dim,
+            RowState::Retrying => p.warn,
+            _ => p.text,
+        };
+        let mut buttons = div().flex().flex_row().gap(px(4.0)).flex_none();
+        if r.state.can_pause() {
+            buttons = buttons.child(self.small_button(
+                ("files-pause", id.0 as usize),
+                "Pause",
+                true,
+                p,
+                cx.listener(move |this, _e: &ClickEvent, _w, cx| this.pause(id, cx)),
+            ));
+        }
+        if r.state.can_resume() {
+            buttons = buttons.child(self.small_button(
+                ("files-resume", id.0 as usize),
+                "Resume",
+                true,
+                p,
+                cx.listener(move |this, _e: &ClickEvent, _w, cx| this.resume(id, cx)),
+            ));
+        }
+        if r.state.can_cancel() {
+            buttons = buttons.child(self.small_button(
+                ("files-cancel", id.0 as usize),
+                "Cancel",
+                true,
+                p,
+                cx.listener(move |this, _e: &ClickEvent, _w, cx| this.cancel(id, cx)),
+            ));
+        }
+        if r.state.can_retry() {
+            buttons = buttons.child(self.small_button(
+                ("files-retry", id.0 as usize),
+                "Retry",
+                !r.cleaning,
+                p,
+                cx.listener(move |this, _e: &ClickEvent, _w, cx| this.retry(id, cx)),
+            ));
+        }
+        if r.state.is_finished() {
+            buttons = buttons.child(self.small_button(
+                ("files-dismiss", id.0 as usize),
+                "Clear",
+                !r.cleaning,
+                p,
+                cx.listener(move |this, _e: &ClickEvent, _w, cx| this.dismiss(id, cx)),
+            ));
+        }
+        let state = r.state_text(self.link == Link::Up);
+        let top = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(6.0))
+            .child(div().flex_none().child(r.direction.arrow()))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .truncate()
+                    .child(r.name.clone()),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .text_size(px(11.0))
+                    .text_color(hsla(color))
+                    .child(state),
+            )
+            .child(buttons);
+        let mut col = div()
+            .id(("files-trow", id.0 as usize))
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .px(px(8.0))
+            .py(px(3.0))
+            .border_t_1()
+            .border_color(hsla(p.border))
+            .text_size(px(12.0))
+            .text_color(hsla(p.text))
+            .child(top);
+        if !r.state.is_finished() || r.state == RowState::Completed || r.bytes_done > 0 {
+            let frac = r.fraction();
+            let bar = div()
+                .h(px(4.0))
+                .w_full()
+                .rounded(px(2.0))
+                .bg(hsla(p.input_bg))
+                .child(
+                    div()
+                        .h(px(4.0))
+                        .rounded(px(2.0))
+                        .bg(hsla(if r.state == RowState::Failed {
+                            p.danger
+                        } else {
+                            p.accent
+                        }))
+                        .w(gpui::relative(frac.unwrap_or(0.0) as f32)),
+                );
+            col = col.child(bar);
+            let mut detail = match r.bytes_total {
+                Some(t) => format!("{} of {}", format_size(r.bytes_done), format_size(t)),
+                None => format_size(r.bytes_done),
+            };
+            if r.state == RowState::Running {
+                detail.push_str(&format!(
+                    " \u{b7} {} \u{b7} {} left",
+                    format_rate(r.rate),
+                    format_eta(r.eta)
+                ));
+            }
+            if let Some(t) = r.files_total.filter(|t| *t > 1) {
+                detail.push_str(&format!(" \u{b7} {} of {t} files", r.files_done));
+            }
+            if let Some(c) = &r.current
+                && r.state == RowState::Running
+                && r.files_total.is_some_and(|t| t > 1)
+            {
+                detail.push_str(&format!(
+                    " \u{b7} {}",
+                    crate::ui::display::display_text(c, 60)
+                ));
+            }
+            col = col.child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(hsla(p.text_dim))
+                    .truncate()
+                    .child(detail),
+            );
+        }
+        if let Some(l) = &r.leftover {
+            col = col.child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(hsla(p.warn))
+                    .child(l.clone()),
+            );
+        }
+        if let Some(e) = &r.error {
+            col = col.child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(hsla(color))
+                    .child(e.clone()),
+            );
+        }
+        for n in r.notes.iter().take(3) {
+            col = col.child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(hsla(p.text_dim))
+                    .truncate()
+                    .child(n.clone()),
+            );
+        }
+        if r.notes.len() > 3 {
+            col = col.child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(hsla(p.text_dim))
+                    .child(format!("and {} more notes", r.notes.len() - 3)),
+            );
+        }
+        col.into_any_element()
+    }
+}
+
+fn plural(n: u64) -> &'static str {
+    if n == 1 { "" } else { "s" }
+}
+
+fn expand_home(t: &str) -> PathBuf {
+    if (t == "~" || t.starts_with("~/"))
+        && let Some(h) = nekoterm_core::platform::home_dir()
+    {
+        return h.join(t.trim_start_matches('~').trim_start_matches('/'));
+    }
+    PathBuf::from(t)
+}
+
+/// The listing task: resolve the path, read the folder in batches and send them on, a few times
+/// a second at most, so a big folder does not make the UI thread build millions of rows.
+async fn list_task(client: SftpClient, path: RemotePath, gn: u64, tx: mpsc::UnboundedSender<Msg>) {
+    let send = |m: Msg| {
+        let _ = tx.unbounded_send(m);
+    };
+    let real = match client.realpath(&path).await {
+        Ok(r) => r,
+        Err(e) => return send(Msg::ListFailed(gn, e)),
+    };
+    send(Msg::Resolved(gn, real.clone()));
+    let mut rd = match client.read_dir(&real).await {
+        Ok(r) => r,
+        Err(e) => return send(Msg::ListFailed(gn, e)),
+    };
+    let mut buf: Vec<FileEntry> = Vec::new();
+    let mut total = 0usize;
+    let mut last = Instant::now();
+    loop {
+        match rd.next_batch().await {
+            Ok(Some(batch)) => {
+                total += batch.len();
+                buf.extend(batch.iter().map(FileEntry::from_dir_entry));
+                if total >= model::MAX_LISTED {
+                    send(Msg::Batch(gn, std::mem::take(&mut buf)));
+                    rd.close().await;
+                    return send(Msg::Cut(gn));
+                }
+                if last.elapsed() >= Duration::from_millis(150) || buf.len() >= 5_000 {
+                    send(Msg::Batch(gn, std::mem::take(&mut buf)));
+                    last = Instant::now();
+                }
+            }
+            Ok(None) => break,
+            Err(e) => {
+                if !buf.is_empty() {
+                    send(Msg::Batch(gn, std::mem::take(&mut buf)));
+                }
+                return send(Msg::ListFailed(gn, e));
+            }
+        }
+    }
+    if !buf.is_empty() {
+        send(Msg::Batch(gn, buf));
+    }
+    let rejected = rd.rejected().0;
+    rd.close().await;
+    send(Msg::Done(gn, rejected));
+}
+
+impl Render for FilesView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = palette::current(cx);
+        let me = cx.entity();
+        crate::stats::trace("files-render");
+        // Typing in the path bar is over once Enter or Esc was pressed there.
+        if self.refocus {
+            self.refocus = false;
+            window.focus(&self.focus);
+        }
+        // Whoever looks at the pane has seen what it wanted to say.
+        if self.attention && self.focus.contains_focused(window, cx) {
+            self.attention = false;
+        }
+        self.path_field.update(cx, |f, _| f.set_palette(p));
+        let focused = self.focus.is_focused(window);
+        let picked = self.sel.visible_count(&self.listing);
+        let has_sel = picked > 0;
+        let one_sel = picked == 1;
+        let connected = self.link == Link::Up;
+        let rows = self.listing.len();
+        let layout = Layout::for_width(self.width.get());
+
+        let nav = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(4.0))
+            .px(px(6.0))
+            .py(px(4.0))
+            .flex_none()
+            .child(self.small_button(
+                "files-up",
+                "Up",
+                self.cwd.parent().is_some(),
+                &p,
+                cx.listener(|this, _e: &ClickEvent, _w, cx| this.go_up(cx)),
+            ))
+            .child(self.small_button(
+                "files-refresh",
+                "Refresh",
+                connected,
+                &p,
+                cx.listener(|this, _e: &ClickEvent, _w, cx| this.refresh(cx)),
+            ))
+            .child(self.small_button(
+                "files-home",
+                "Home",
+                connected && self.home.is_some(),
+                &p,
+                cx.listener(|this, _e: &ClickEvent, _w, cx| this.go_home(cx)),
+            ))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(80.0))
+                    .child(self.path_field.clone()),
+            )
+            .child(self.small_button(
+                "files-hidden",
+                if self.listing.show_hidden() {
+                    "Hidden: shown"
+                } else {
+                    "Hidden: off"
+                },
+                true,
+                &p,
+                cx.listener(|this, _e: &ClickEvent, _w, cx| {
+                    let s = !this.listing.show_hidden();
+                    this.listing.set_show_hidden(s);
+                    cx.notify();
+                }),
+            ));
+
+        let actions = div()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap(px(4.0))
+            .px(px(6.0))
+            .pb(px(4.0))
+            .flex_none()
+            .child(self.small_button(
+                "files-download",
+                "Download",
+                connected && has_sel,
+                &p,
+                cx.listener(|this, _e: &ClickEvent, _w, cx| this.download_selected(cx)),
+            ))
+            .child(self.small_button(
+                "files-upload",
+                "Upload files",
+                connected,
+                &p,
+                cx.listener(|this, _e: &ClickEvent, _w, cx| this.upload_files_picker(cx)),
+            ))
+            .child(self.small_button(
+                "files-upload-folder",
+                "Upload folder",
+                connected,
+                &p,
+                cx.listener(|this, _e: &ClickEvent, _w, cx| this.upload_folder_picker(cx)),
+            ))
+            .child(self.small_button(
+                "files-mkdir",
+                "New folder",
+                connected,
+                &p,
+                cx.listener(|this, _e: &ClickEvent, _w, cx| this.new_folder_prompt(cx)),
+            ))
+            .child(self.small_button(
+                "files-rename",
+                "Rename",
+                connected && one_sel,
+                &p,
+                cx.listener(|this, _e: &ClickEvent, _w, cx| this.rename_prompt(cx)),
+            ))
+            .child(self.small_button(
+                "files-delete",
+                "Delete",
+                connected && has_sel,
+                &p,
+                cx.listener(|this, _e: &ClickEvent, _w, cx| this.delete_prompt(cx)),
+            ))
+            .child(self.small_button(
+                "files-copy-path",
+                "Copy path",
+                true,
+                &p,
+                cx.listener(|this, _e: &ClickEvent, _w, cx| this.copy_path(cx)),
+            ));
+
+        // Breadcrumbs: each part goes to its folder (the real bytes, not the drawn text).
+        let mut crumbs = div()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .px(px(8.0))
+            .pb(px(2.0))
+            .flex_none()
+            .text_size(px(12.0));
+        for (i, (text, raw)) in breadcrumbs(self.cwd.as_bytes()).into_iter().enumerate() {
+            if !self.cwd.is_empty() {
+                let target = RemotePath::new(raw);
+                crumbs = crumbs.child(
+                    div()
+                        .id(("files-crumb", i))
+                        .cursor_pointer()
+                        .px(px(2.0))
+                        .text_color(hsla(p.accent))
+                        .child(if i == 0 {
+                            "/".to_string()
+                        } else {
+                            format!("{text}/")
+                        })
+                        .on_click(cx.listener(move |this, _e: &ClickEvent, _w, cx| {
+                            this.go(target.clone(), cx)
+                        })),
+                );
+            }
+        }
+
+        let header = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(6.0))
+            .px(px(6.0))
+            .h(px(20.0))
+            .flex_none()
+            .border_b_1()
+            .border_color(hsla(p.border))
+            .child(div().w(px(12.0)).flex_none())
+            .child(self.header_cell("files-h-name", "Name", SortKey::Name, None, &p, cx))
+            .child(self.header_cell(
+                "files-h-size",
+                "Size",
+                SortKey::Size,
+                Some(layout.size_w()),
+                &p,
+                cx,
+            ))
+            .child(self.header_cell(
+                "files-h-time",
+                if layout == Layout::Narrow {
+                    "Date (UTC)"
+                } else {
+                    "Modified (UTC)"
+                },
+                SortKey::Time,
+                Some(layout.time_w()),
+                &p,
+                cx,
+            ))
+            .child(
+                div()
+                    .w(px(layout.mode_w()))
+                    .flex_none()
+                    .text_size(px(11.0))
+                    .text_color(hsla(p.text_dim))
+                    .child("Mode"),
+            );
+
+        let body: AnyElement = if rows == 0 {
+            let msg = match &self.listing.state {
+                LoadState::Loading => "Reading the folder...".to_string(),
+                LoadState::Failed(why) => format!("The folder could not be read: {why}"),
+                LoadState::Idle if self.link != Link::Up => "Waiting for the connection...".into(),
+                _ => {
+                    if self.listing.hidden_count() > 0 {
+                        format!(
+                            "Nothing to show: {} hidden item{} (use Hidden to show them).",
+                            self.listing.hidden_count(),
+                            plural(self.listing.hidden_count() as u64)
+                        )
+                    } else {
+                        "This folder is empty.".to_string()
+                    }
+                }
+            };
+            div()
+                .flex_1()
+                .p(px(12.0))
+                .text_size(px(13.0))
+                .text_color(hsla(p.text_dim))
+                .child(msg)
+                .into_any_element()
+        } else {
+            let me2 = me.clone();
+            div()
+                .flex_1()
+                .min_h(px(40.0))
+                .child(virtual_list(
+                    "files-list",
+                    rows,
+                    &self.scroll,
+                    &p,
+                    move |range, _w, cx| me2.read(cx).row_elements(range, &me2, focused, p),
+                ))
+                .into_any_element()
+        };
+
+        // The pane's own width, measured when painted; a change draws the rows again.
+        let (cell, me_w) = (self.width.clone(), me.clone());
+        let measure = gpui::canvas(
+            move |b, window, cx| {
+                let w = f32::from(b.size.width);
+                if (cell.get() - w).abs() > 1.0 {
+                    cell.set(w);
+                    let me = me_w.clone();
+                    window.defer(cx, move |_w, cx| me.update(cx, |_, cx| cx.notify()));
+                }
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .size_full();
+        div()
+            .id("files-view")
+            .relative()
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(hsla(p.bg))
+            .text_color(hsla(p.text))
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(Self::on_key))
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, _w, cx| {
+                let into = this.cwd.clone();
+                this.upload_paths(into, paths.paths().to_vec(), cx)
+            }))
+            .child(measure)
+            .child(nav)
+            .child(actions)
+            .child(crumbs)
+            .child(header)
+            .child(body)
+            .child(self.status_line(&p, cx))
+            .child(self.transfers_panel(&p, cx))
+    }
+}
+
+impl Drop for FilesView {
+    fn drop(&mut self) {
+        // The pane is gone. Transfers that are still running are cancelled and the engine removes
+        // their partial files on its own, with a bound; nothing waits here.
+        self.slot.close();
+        let failed = self.board.to_sweep();
+        if !self.shutting_down
+            && (self.board.unfinished() > 0
+                || !failed.is_empty()
+                || self.board.rows.iter().any(|r| r.cleaning))
+        {
+            for id in failed {
+                let _ = self.queue.requeue(id);
+            }
+            let q = self.queue.clone();
+            let _ = runtime::spawn(async move {
+                let _ = q.shutdown(Duration::from_secs(10)).await;
+            });
+        } else {
+            self.queue.cancel_all();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn typed_paths_expand_the_home_folder() {
+        if let Some(home) = nekoterm_core::platform::home_dir() {
+            assert_eq!(expand_home("~/x"), home.join("x"));
+            assert_eq!(expand_home("~"), home);
+        }
+        assert_eq!(expand_home("/tmp/a"), PathBuf::from("/tmp/a"));
+        assert_eq!(expand_home("rel/a"), PathBuf::from("rel/a"));
+    }
+
+    #[test]
+    fn the_slot_hands_out_nothing_without_a_session() {
+        let s = Slot::new();
+        assert!(s.get().is_none());
+    }
+
+    /// While the pane has no session a transfer that asks for one waits: failing would use up one
+    /// automatic retry every few seconds. A closing pane does not wait.
+    #[tokio::test]
+    async fn the_provider_waits_for_a_session_and_gives_up_only_when_the_pane_closes() {
+        use futures::FutureExt;
+        let slot = Arc::new(Slot::new());
+        let p = SlotProvider(slot.clone());
+        assert!(p.client().now_or_never().is_none(), "pending, not an error");
+        slot.close();
+        assert!(p.client().await.is_err());
+    }
+}

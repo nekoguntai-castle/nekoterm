@@ -38,7 +38,7 @@ App (one store, services, settings, themes)
         ├── Tiled tree: Split { axis, children[], ratios[] } | Leaf(PaneId)
         ├── Floating layer: [(PaneId, rect relative to tab area, z)]
         └── Zoomed: Option<PaneId>
-            └── Pane (one session view: Local / Ssh / Stream / later SFTP, RDP)
+            └── Pane (one session view: Local / Ssh / Stream / Files (SFTP, built as an `SshView` in files mode), later RDP)
 ```
 
 - **Pane** stays what `enum Pane` is today: one session and its view. It becomes the leaf of a layout instead of the whole tab.
@@ -183,7 +183,7 @@ Anything in the action registry, with arguments:
 - App: new tab (profile), quick connect, open bookmark (id), open layout (id), settings page (id), command palette.
 - Layout: split (direction, what to open), zoom, arrange (mode), toggle broadcast, close pane.
 - Terminal: send text (text, press Enter or not), run snippet (id), clear, find, copy, paste, start/stop logging, font size.
-- Session: reconnect, disconnect, open SFTP for this host, port forwards.
+- Session: reconnect, disconnect, open SFTP for this host (`open_files`: built, palette and the bookmark menu; no default chord), port forwards.
 - Appearance: toggle opacity/backdrop, cycle theme.
 
 Marking actions `external`: any action that sends text to a session, runs a snippet, opens a URL or starts anything (a program, a connection) must be marked `external` in the `KINDS` table of `actions.rs`. A binding for an external action asks once on this machine before its first run, showing everything that will run (proxy command, typed input, environment, program and arguments, jump hosts with their proxies, forwards); the confirmation is bound to an HMAC-SHA-256 fingerprint of the resolved connection, including jump-host bookmarks, keyed by a machine-local key file (`binding-trust.key` in the data directory, owner-only, never exported). The test `every_action_kind_has_an_explicit_external_decision` fails until a new action kind is classified. Dangerous confirmation dialogs start on Cancel, ignore keys for 500 ms after they appear, and are confirmed only by Tab to the button then Enter or Space.

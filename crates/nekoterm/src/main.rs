@@ -23,6 +23,7 @@ mod connect;
 mod deep_link;
 mod dialogs;
 mod editor;
+mod files;
 mod import_export;
 mod keys;
 mod mouse;
@@ -251,6 +252,8 @@ fn main() -> std::process::ExitCode {
                 return;
             }
         };
+        // The window's close button goes through `Root::request_quit` (the quit question and the
+        // bounded clean-up of partial files); this only ends the process once the window is gone.
         cx.on_window_closed(|cx| {
             if cx.windows().is_empty() {
                 cx.quit();
