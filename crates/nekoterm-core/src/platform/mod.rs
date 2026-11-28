@@ -215,6 +215,14 @@ pub fn expand_tilde_with(p: &str, home: Option<&Path>, windows: bool) -> PathBuf
 
 // ------------------------------------------------------------------ local X server (X11 forwarding)
 
+/// Why the app does not offer X11 forwarding on this platform (`None`: it does). On Windows the
+/// engine would assume `localhost:0` (TCP 127.0.0.1:6000, which another local user could be
+/// listening on) when `DISPLAY` is unset, and nothing there has been run yet, so forwarding stays
+/// off until the Windows session has checked for an X server and run it.
+pub fn x11_unavailable_reason() -> Option<&'static str> {
+    os::x11_unavailable_reason()
+}
+
 /// A byte stream to the local X server.
 #[cfg(feature = "ssh")]
 pub(crate) trait LocalIo:

@@ -668,3 +668,8 @@ mod tests {
         }
     }
 }
+
+/// Not offered until the Windows session has checked for an X server and run forwarding there.
+pub(super) fn x11_unavailable_reason() -> Option<&'static str> {
+    Some("X11 forwarding is not available on Windows yet")
+}
