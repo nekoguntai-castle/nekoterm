@@ -1,0 +1,165 @@
+# Application shell
+
+Back to the [README](../../README.md). Split panes, broadcast typing, keyboard ownership, secret handling and other
+behaviour of the window itself.
+
+* **One instance per profile.** A profile is the data folder. The first NekoTerm takes an exclusive lock on `nekoterm.lock` in it
+  (released by the operating system when the process ends, so a crash leaves nothing stale) and listens for later launches; a later
+  launch for the same profile does not open the database: it hands over its request (raise the window; open the `ssh` tab named on
+  its command line) and exits with status 0, or, when the first instance cannot be reached for a few seconds, refuses with a message and
+  exits with status 1. The channel is a Unix domain socket (mode 0600, in the data folder or, for a long path, in
+  `$XDG_RUNTIME_DIR`) on Linux and macOS and a loopback TCP port with a token file on Windows (`single_instance/`; the Windows half
+  compiles but has not run). Two processes on one vault would break the lock and binding rules below, hence this. Different
+  `NEKOTERM_DATA_DIR`s are different profiles and run side by side.
+* **Data**: bookmarks, groups, settings, themes, history and saved passwords live in one SQLite file in the platform data
+  directory (`NEKOTERM_DATA_DIR` overrides it; the e2e scripts use a throwaway one). It is opened on a background thread; an
+  unopenable or newer database gives an error screen with the path (retry, quit, or a temporary in-memory profile) and is never
+  modified. Nothing blocks the UI thread on SQLite, Argon2 or the keychain.
+* **Sidebar**: groups (expand state remembered), a Recent section, search as you type, colour tags, context menu (connect, edit,
+  duplicate, move to group, move up/down, delete with confirmation, group delete-or-keep-contents), drag and drop (see [status.md](../status.md)),
+  keyboard navigation, first-run empty state.
+* **Bookmark editor**: SSH and local bookmarks with every field the store has (auth order, key, agent, jump chain, proxy,
+  one proxy (SOCKS5, HTTP or a command), keepalive, forwards, start directory, startup input, env, per-bookmark theme/font),
+  inline validation, a "test connection" button that connects without opening a tab (it uses no saved password when the form
+  points somewhere other than the stored bookmark), and unsaved-changes confirmation. Bookmarks of a type this version does not
+  know (for example RDP ones from another build) are kept untouched and listed read-only as "not supported by this
+  version".
+* **ssh_config for bookmarks.** A bookmark's host is looked up in `~/.ssh/config` (`NEKOTERM_SSH_CONFIG`) the way quick connect looks
+  up a typed host, by the same function (`SshConfig::resolve`, through `connect::mapping::resolve_alias`): a bookmark whose host is
+  an alias gets its `HostName`, `User`, `Port`, `IdentityFile`, `IdentityAgent`, `PreferredAuthentications`, `ProxyJump` /
+  `ProxyCommand`, `ServerAlive*`, host key settings (per host, not only `Host *`), `SetEnv`, forwards, `RemoteCommand` and legacy
+  algorithms. **What the bookmark sets itself wins**: a non-empty user, a port other than 22 (22 is the default and cannot be told
+  from "not set"), a key file, certificate or agent socket, non-default authentication settings, a keepalive, its forwards (added to
+  the config's) and its env (overriding the same names). The connection path is one unit: jump hosts and proxy are the bookmark's
+  own when it sets any, otherwise ssh_config's (`ProxyJump` hosts come without saved passwords: nothing of the target's is ever
+  offered to them). Inline jump hosts are used as written. The editor shows what the config contributes ("from ssh_config:
+  HostName ..., User ..., Port ...") under the host, uses it as the placeholder of the user and key fields, and accepts an empty
+  user name when ssh_config has an entry for the host. Saved passwords are bound to the **resolved** destination (see below), so a
+  changed `HostName` in ssh_config makes a saved password unusable instead of sending it to the new host.
+* **Connecting from a bookmark** builds the SSH options in `connect/mapping.rs` (a jump bookmark's own proxy
+  or legacy-algorithm setting is honoured where the engine can and refused otherwise, never dropped), fills in saved passwords and passphrases through
+  the prompter (you are only asked for what is missing), offers "save password?" after a login with a typed password, updates
+  last-used and history, reports failed startup forwards in the tab, and resolves jump-host references at connect time.
+* **Secrets**: the store resolves the backend once (OS keychain when it works, else the encrypted vault). With the vault, the
+  master password is created on first need, asked once per run when a connection has a saved password, lockable, changeable, and
+  locked automatically after the idle time set in Settings. Secrets are never shown unless revealed after re-entering the master
+  password.
+* **Themes**: built-in and user themes drive both the terminal and the window chrome (contrast-checked so light themes are
+  readable); `.itermcolors` import, live preview, per-bookmark override.
+* **Import / export**: JSON export (passwords only when encrypted with a passphrase; it proposes a file in your Documents folder
+  (`NEKOTERM_EXPORT_DIR` overrides), asks before replacing a file and never writes over the live database), import of NekoTerm
+  exports only, with Skip / Overwrite / Duplicate (copies are titled "name (copy)", "name (copy 2)", ...) and a dry-run preview;
+  the passphrase field appears as soon as the chosen file is found to hold saved passwords. The
+  preview's exact bytes and options are what gets applied, and a file that adds commands, startup input or moved hosts needs an
+  extra confirmation.
+
+* **Split panes, tiled** (`ui/panes.rs` the tree and the workspace, `ui/tiles.rs` geometry, `Root::layout_view` the renderer): a
+  tab owns a tree of splits (n-ary, a ratio per child, no split with fewer than two children, no split directly inside a
+  split of its own axis, every pane once) and names its active pane; every pane's session state is in one map keyed by pane id,
+  and the tree, the map, the active pane and the zoom are only changed together by `Workspace`
+  (`Workspace::check` states the rules; a debug build asserts them after every change). Actions: split right / down / along the
+  longer edge (a local shell with the default profile), the same three with the pane's bookmark (through the ordinary bookmark
+  flow; a bookmark that changed since the pane opened asks first, as a reconnect does), close pane, focus pane (left, right, up,
+  down, next, previous), resize pane (a percentage of the split) and zoom. Default chords (none taken by the terminal-use rules in
+  `actions.rs`): Ctrl+Shift+D split right, Ctrl+Shift+S split down, Ctrl+Shift+X close pane, Ctrl+Shift+Z zoom, Alt+Shift+arrows
+  focus, Ctrl+Alt+Shift+arrows resize; the others are in the palette. A pane is never smaller than 200 x 100 px: a split that
+  would make one is refused with a message, and a resize, a divider drag or a shrinking window keeps every pane at that minimum
+  while the space allows it. When the active pane closes (or ends) the next pane in layout order takes the keyboard, else the
+  previous one. Zoom shows the active pane at the tab's full size and ends when another pane becomes active, the zoomed pane
+  closes, one pane is left, or a split, a resize or a focus move is asked for; a hidden pane ending leaves it alone. A press on a
+  pane makes it the active one. A prompt (host key, password, login) never stays hidden: it ends a zoom that hides it (or
+  refuses to start one), and a waiting pane that is not the active one has its border in the attention colour and marks the tab.
+  A split whose connect finishes late adds its pane to its own tab and leaves the shown tab and the keyboard where they are; one
+  whose target pane closed meanwhile is dropped with a message before any unlock or confirmation is asked for. A divider is
+  identified by the two panes beside it, so a drag that outlives one of them moves nothing. Each pane's size is its own
+  (`Workspace::pane_rects`) and a session that (re)starts begins with it. Closing a tab removes all its panes as one batch.
+  The close-tab confirmation acts on the panes present when it is answered. Sizes are computed once per layout change (`Root::apply_sizes`) and sent to a terminal only when
+  its grid changes. Closing a tab asks once and says how many sessions end. Not built yet: floating panes, drag to rearrange,
+  arrange commands, snap, tear-off, saved layouts, dimming ([TRACKER.md](../TRACKER.md)).
+
+* **Broadcast typing** (`ui/broadcast.rs` the state and the pure functions, `Root::typed_in` / `paste_in` the delivery,
+  `Root::broadcast_bar`): what you type in the active pane also goes to other panes, from the command palette ("Broadcast
+  typing to this tab's panes", "Broadcast typing to all tabs", "Stop broadcast typing"). There is no default chord, so it is
+  never turned on by a slip; a chord bound to a start action in an imported file asks before its first run, like a binding
+  that opens a bookmark, and none of these actions can take the copy and paste chords. Scope "tab" takes the eligible panes of the
+  tab it was started in and **belongs to that tab: showing another tab ends it** (with a toast). Scope "all tabs" takes
+  every eligible pane of the window, hidden tabs included. The set is taken **once**, when broadcast starts, and never
+  again: a pane or tab created later does not join (typing in it goes to it alone, and the bar says "Typing goes to this
+  pane only"); start again to include it. Closing panes shrinks the set. Broadcast ends by itself, with a toast saying why,
+  when fewer than two panes are left, when the pane being typed in closes, or (scope tab) when another tab is shown.
+  Broadcast: typed text, keys (Enter, Ctrl+C, arrows, ...), committed text and paste. Not broadcast: mouse, wheel and
+  scrollback keys, selection, copy, resizing, app actions. Each receiving pane encodes a key with its own terminal modes
+  (application cursor keys, bracketed paste), and its session log records input exactly as it does for typing in that
+  pane (off unless the log was asked to keep input; hidden at password prompts). A pane receives only while it is at its
+  terminal: not while it shows a prompt of the app (password, passphrase, host key, keyboard-interactive, telnet login
+  automation, including a telnet login that has not reported yet), is connecting or reconnecting, has lost its link or has
+  ended. A member that stops being eligible **leaves the broadcast for good**: it does not rejoin when it comes back (a
+  half-typed command plus Enter must never land in a pane that returned), it shows "Left the broadcast" until broadcast
+  ends, and starting broadcast again includes it. A key typed while the active pane shows such a prompt goes to that
+  prompt only. **A secret is never broadcast to a pane that would show it**: when the typing pane's input is hidden (a
+  no-echo `read -s`, `sudo`, a telnet login with the server echoing), it goes only to receivers whose own input is hidden
+  at that moment; every other receiver gets nothing of it and leaves. The same holds for paste. While on, a bar under the
+  tab strip says "Typing goes to N panes" (with how many are in other tabs, hidden by a zoom, or left) and has a Stop
+  button; every receiving pane has a border in a magenta that is neither the active pane's accent nor the attention colour
+  (the active pane keeps its accent border with the broadcast ring inside it). A paste with any line break to several panes
+  asks once ("Paste N lines into M panes?"); when the set changes while the question is open the paste goes only to panes
+  that were promised it and still receive, and nothing when broadcast ended. Not built: a picked subset of panes, per-pane
+  opt-out toggles, broadcast across windows, sending a saved command ([TRACKER.md](../TRACKER.md)).
+
+* **Keyboard ownership** (`ui/focus.rs`): exactly one layer owns the keyboard (menu, palette, topmost dialog, quick connect,
+  the sidebar when the user put the keyboard there, a prompt in the active tab, terminal) and it is derived from state. True
+  modals (menu, palette, dialogs) are modal; an in-tab prompt is not: a click on the sidebar or its search box gives that layer
+  the keyboard and nothing is redirected into the prompt, which gets it back by a click on it, Esc in the sidebar or selecting the tab. One function (`Root::sync_focus`) moves focus between
+  layers and tabs, after every state change and again one frame after any frame in which focus is somewhere the owner does not
+  accept; views only ask (an SSH tab emits "wants focus") and are granted it only when they are the owner. No key reaches a terminal
+  unless the terminal is the owner (checked in the terminal itself, so it holds even before focus has been moved; a mouse press on a
+  terminal is the user's own move to it and is honoured except under a menu, palette or dialog), and a key that
+  arrives while focus is on a view that is not the owner is dropped, never replayed. A prompt in a tab that is not shown shows a dot
+  on the tab instead of taking the keyboard. `scripts/e2e-focus.sh` drives these cases (Settings open over a live shell, a tab that
+  ends under a dialog, a prompt arriving in a background tab).
+* **Secret lifetime and binding** (two invariants, written where they are enforced): (1) nothing decrypted outlives the lock
+  it was decrypted under (`nekoterm-store/src/lease.rs`: one lock generation, taken before decrypting and checked at the moment of
+  use by every holder: a connection attempt's saved secrets, a `flow::prepare` result, the connection test, the "save password"
+  offer; locking wipes them at once, a result that arrives after a lock is discarded and the connect waits behind an unlock, the
+  connection test is cancelled by the lock and by closing the editor); (2) a saved secret is only used for the destination it was
+  saved for (`nekoterm-store/src/binding.rs`: each password, proxy password and jump-host password is saved with its destination and
+  a keyed digest of its value in the table `secret_bindings`, whichever backend holds it; `flow::prepare`, the connection test,
+  export and the saved-passwords manager read it only through `read_secret`, which refuses a secret whose recorded destination
+  differs from the bookmark's current one, whose digest does not match the value just read (a half-finished save, a keychain
+  entry changed elsewhere), or that has no digest (saved before this version: enter it once more); saving refuses a bookmark that has
+  moved; an export carries only secrets that pass, each with its destination, and an import accepts a secret only for that destination).
+  Retargeting still deletes the old secrets, but that is housekeeping: a keychain that refuses the delete leaves a secret that is never
+  used. The proxy password is not copied into the connection options: the engine asks for it (`Prompter::proxy_password`) when it
+  dials the proxy, from the same lease).
+* **Secrets in memory**: an SSH tab keeps no decrypted secret. Saved passwords are loaded for one connection attempt (also for every
+  reconnect, which asks for the unlock again when the vault is locked) and dropped when it ends; locking the vault also drops the
+  "save this password?" offer and anything revealed in the saved-passwords manager. Connects that wait for an unlock are queued per
+  tab behind one Unlock dialog, which says what waits for it ("... and 2 more things are waiting"); cancelling it drops them, and
+  unlocking for another purpose starts nothing. An offer that goes away (dismissed, expired, withdrawn, its tab closed, the vault
+  locked) takes its wait with it, and an Unlock dialog opened for the queue closes when nothing waits any more. The save offer is a bar
+  inside the tab (never focused, Enter does nothing to it, gone after two minutes). It stays until the password is saved: Save
+  with a locked or missing vault goes through the Unlock dialog and completes afterwards (the two minutes do not run while that dialog
+  is open); it is withdrawn when the bookmark is retargeted, when the vault locks or when the tab closes. The vault locks itself after 15 idle
+  minutes unless Settings says otherwise. Masked fields hold at most 512 characters in storage
+  reserved up front (typing never leaves a freed copy), show no word boundaries, do not take part in IME composition and never give their text to the
+  platform. Limit: while a revealed secret is shown, gpui keeps its text in the shaped-line caches for a few frames, and the text
+  was a `String` copy made for drawing; reveal lasts ten seconds. With the OS keychain backend there is no password to re-enter,
+  so "Reveal" asks for a second explicit confirmation and says that the protection is the operating system login (not exercised
+  here: the sandbox has no keychain). The temporary profile after a failed store open always uses an in-memory vault, never the
+  keychain, and shows a banner.
+* **Text from outside** (server titles, imported titles and group names, error text): `ui/display.rs` strips control and bidi
+  characters, turns line breaks into spaces and caps the length at every place such text enters the chrome (tab strip, window
+  title, dialogs, toasts, sidebar rows).
+* **Cursor blink** stops after 10 s without typing or output (the cursor stays solid; typing starts it again). gpui 0.2.2 repaints
+  the whole window for every frame and has no damage region, so a blink frame cannot be limited to the cursor cell; with software
+  rendering each frame costs about 50 ms of CPU (`scripts/perf-blink.sh`), almost all of it in the software rasteriser.
+* **Allocator**: glibc is limited to one malloc arena (`alloc_tuning.rs`). Typing a search with 5,000 bookmarks used to grow the
+  resident set by about 20 MB that never came back (not a leak: the row list is built on a worker thread and freed on the UI thread,
+  and each worker thread kept its own arena); it is now about 3 MB.
+
+## Widget kit
+
+The widget kit (`crates/nekoterm/src/ui/`) is in-house because gpui 0.2.2 ships few widgets: text input (selection, clipboard, IME,
+masked), multi-line text area, buttons, checkbox, radio, segmented control, select, number field, virtual list and tree, scroll
+container, modal, context menu, tooltip, toast, tab strip and the splitter (sidebar and panes). One focus model (`ui/focus.rs`) derives the
+single keyboard owner from state.
