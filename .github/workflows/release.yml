@@ -6,20 +6,22 @@
 # .github/workflows that exists, and .forgejo/workflows exists. Every job is also guarded with
 # github.server_url, so even a runner that did pick this file up would skip it.
 #
-# Third-party actions are pinned to a commit (the tag is in the comment). The build jobs never see the
-# signing key; only the "publish" job does, in one step.
+# Where the signing key can be reached: only the "publish" job, which runs for tag pushes under the
+# "release" environment (the secret lives in that environment, whose deployment tags are limited to v*).
+# The manual run ("dry-run" job) has no environment and no secret: it signs with a throwaway key.
+# Third-party actions are pinned to a commit (the tag is in the comment).
 name: release
 
 on:
   push:
     tags: ['v*']
-  # Manual run: build, sign and verify, no release is created (a dry run). It uses the real signing key
-  # secret, so it also proves the secret and packaging/minisign.pub belong together.
+  # Manual run: build, then sign with a throwaway key and verify. No release, no signed upload.
   workflow_dispatch:
 
 permissions:
   contents: read
 
+# One run per tag; a second run for the same tag waits instead of racing the first.
 concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: false
@@ -29,8 +31,35 @@ defaults:
     shell: pwsh
 
 jobs:
+  guard:
+    name: check tag and version
+    if: github.server_url == 'https://github.com'
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # full history and origin/main, for the ancestry check
+          persist-credentials: false
+
+      - name: Version (tag must match Cargo.toml)
+        env:
+          REF_NAME: ${{ github.ref_name }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: ./scripts/ci/release-version.ps1 -RefName $env:REF_NAME -EventName $env:EVENT_NAME
+
+      - name: Tagged commit is on main and the tag has not moved
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ github.sha }}
+          TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: ./scripts/ci/check-release-ref.ps1 -Sha $env:SHA -Tag $env:TAG -Repo $env:REPO
+
   build:
     name: build ${{ matrix.arch }}
+    needs: guard
     if: github.server_url == 'https://github.com'
     strategy:
       fail-fast: true
@@ -50,13 +79,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-
-      - name: Version (tag must match Cargo.toml)
-        id: version
-        env:
-          REF_NAME: ${{ github.ref_name }}
-          EVENT_NAME: ${{ github.event_name }}
-        run: ./scripts/ci/release-version.ps1 -RefName $env:REF_NAME -EventName $env:EVENT_NAME
 
       - name: Check Visual Studio, clang-cl, fxc
         run: |
@@ -92,6 +114,9 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Get-ChildItem dist | Format-Table Name, Length
 
+      - name: SHA-256 manifest of what was built
+        run: ./scripts/ci/hash-manifest.ps1 -Dir dist -Manifest manifest/SHA256SUMS-${{ matrix.arch }}.txt
+
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: dist-${{ matrix.arch }}
@@ -100,19 +125,89 @@ jobs:
             dist/*.zip
             dist/*.exe
           if-no-files-found: error
-          retention-days: 7
+          retention-days: ${{ github.event_name == 'push' && 7 || 1 }}
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: manifest-${{ matrix.arch }}
+          path: manifest/SHA256SUMS-${{ matrix.arch }}.txt
+          if-no-files-found: error
+          retention-days: ${{ github.event_name == 'push' && 7 || 1 }}
+
+  # Manual run only. No environment, no secret, nothing signed with the release key, nothing uploaded.
+  dry-run:
+    name: dry run (throwaway key)
+    needs: build
+    if: github.server_url == 'https://github.com' && github.event_name != 'push'
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Version
+        id: version
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        run: ./scripts/ci/release-version.ps1 -EventName $env:EVENT_NAME
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: dist-*
+          merge-multiple: true
+          path: dist
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: manifest-*
+          merge-multiple: true
+          path: manifest
+
+      - name: Check the files against the build jobs' manifests
+        run: ./scripts/ci/hash-manifest.ps1 -Dir dist -ManifestDir manifest -Check
+
+      - name: minisign (pinned by SHA-256)
+        env:
+          MINISIGN_DIR: ${{ runner.temp }}\minisign
+        run: ./scripts/ci/fetch-minisign.ps1 -OutDir $env:MINISIGN_DIR
+
+      - name: Sign with a throwaway key
+        id: sign
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          PUB: ${{ runner.temp }}\dry-run.pub
+        run: ./scripts/ci/sign-release-assets.ps1 -Dir dist -Version $env:VERSION -Minisign $env:MINISIGN -Throwaway -PubOut $env:PUB
+
+      - name: Remove the throwaway key file
+        if: always()
+        run: Remove-Item -LiteralPath (Join-Path $env:RUNNER_TEMP 'release-signing.key') -Force -ErrorAction SilentlyContinue
+
+      - name: Verify with the throwaway public key
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          KEY_ID: ${{ steps.sign.outputs.key_id }}
+          PUB: ${{ runner.temp }}\dry-run.pub
+        run: ./scripts/ci/verify-release-assets.ps1 -Dir dist -Version $env:VERSION -Minisign $env:MINISIGN -KeyId $env:KEY_ID -PubKeyFile $env:PUB
+
+      - name: Done
+        run: Write-Host 'Dry run finished with a throwaway key. Nothing was published or uploaded. packaging/minisign.pub is only checked by a real release.'
 
   publish:
     name: sign and publish
     needs: build
-    if: github.server_url == 'https://github.com'
+    if: github.server_url == 'https://github.com' && github.event_name == 'push'
     runs-on: windows-latest
+    # The signing key is an environment secret: this job is the only one that can read it, and only
+    # for a ref the environment allows (tags v*).
+    environment: release
     timeout-minutes: 30
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 0
           persist-credentials: false
 
       - name: Version (tag must match Cargo.toml)
@@ -122,11 +217,28 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
         run: ./scripts/ci/release-version.ps1 -RefName $env:REF_NAME -EventName $env:EVENT_NAME
 
+      - name: Tagged commit is on main and the tag has not moved
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ github.sha }}
+          TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: ./scripts/ci/check-release-ref.ps1 -Sha $env:SHA -Tag $env:TAG -Repo $env:REPO
+
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: dist-*
           merge-multiple: true
           path: dist
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: manifest-*
+          merge-multiple: true
+          path: manifest
+
+      - name: Check the files against the build jobs' manifests
+        run: ./scripts/ci/hash-manifest.ps1 -Dir dist -ManifestDir manifest -Check
 
       - name: minisign (pinned by SHA-256)
         env:
@@ -148,26 +260,38 @@ jobs:
           VERSION: ${{ steps.version.outputs.version }}
         run: ./scripts/ci/verify-release-assets.ps1 -Dir dist -Version $env:VERSION -Minisign $env:MINISIGN
 
-      - name: Keep the signed files of a dry run
-        if: github.event_name != 'push'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: signed-dry-run
-          path: dist/*
-          if-no-files-found: error
-          retention-days: 3
-
-      - name: Create the GitHub release
-        if: github.event_name == 'push'
+      - name: Create or resume the draft release, upload, publish
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           TAG: ${{ github.ref_name }}
+          SHA: ${{ github.sha }}
           VERSION: ${{ steps.version.outputs.version }}
         run: |
           $ErrorActionPreference = 'Stop'
-          $files = @(Get-ChildItem -LiteralPath dist -File | Sort-Object Name | ForEach-Object FullName)
+          $files = @(Get-ChildItem -LiteralPath dist -File | Sort-Object Name)
           if ($files.Count -ne 12) { throw "expected 12 files (6 assets and 6 signatures), found $($files.Count)" }
-          $notes = "NekoTerm $env:VERSION for Windows, ARM64 and x64: installer (Setup), portable exe and zip package. Every file has a .minisig signature made with the NekoTerm release key (key id EA8BA53E8E3CAB99); the signed comment is 'file:<name> version:$env:VERSION'."
-          gh release create $env:TAG --verify-tag --title "NekoTerm $env:VERSION" --notes $notes $files
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          # An existing release for this tag: a draft is resumed, a published one is final.
+          $json = gh release view $env:TAG --json isDraft,tagName 2>&1
+          if ($LASTEXITCODE -eq 0) {
+            $rel = $json | ConvertFrom-Json
+            if (-not $rel.isDraft) { throw "release $env:TAG is already published. Never replace published files: delete the release and the tag by hand and release a new version (docs/windows-arm64.md, 'If a release goes wrong')." }
+            Write-Host "resuming the existing draft release $env:TAG"
+          } elseif (("$json") -match 'release not found') {
+            $notes = "NekoTerm $env:VERSION for Windows, ARM64 and x64: installer (Setup), portable exe and zip package. Every file has a .minisig signature made with the NekoTerm release key (key id EA8BA53E8E3CAB99); the signed comment is 'file:<name> version:$env:VERSION'."
+            gh release create $env:TAG --draft --verify-tag --target $env:SHA --title "NekoTerm $env:VERSION" --notes $notes
+            if ($LASTEXITCODE -ne 0) { throw 'gh release create failed' }
+          } else { throw "gh release view failed: $json" }
+
+          gh release upload $env:TAG ($files | ForEach-Object FullName) --clobber
+          if ($LASTEXITCODE -ne 0) { throw 'gh release upload failed' }
+
+          # Exactly the 12 files must be attached before the draft goes public.
+          $have = @((gh release view $env:TAG --json assets | ConvertFrom-Json).assets | ForEach-Object name | Sort-Object)
+          $want = @($files | ForEach-Object Name)
+          if (($have -join '|') -cne ($want -join '|')) { throw "draft has [$($have -join ', ')], expected [$($want -join ', ')]" }
+
+          gh release edit $env:TAG --draft=false
+          if ($LASTEXITCODE -ne 0) { throw 'gh release edit failed' }
+          Write-Host "published $env:TAG"

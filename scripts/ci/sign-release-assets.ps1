@@ -9,6 +9,7 @@
   finally block. A later always-run workflow step removes the file again in case this process was killed.
   The key must have been created without a password (minisign -G -W): minisign has no non-interactive way to
   pass a password, so an encrypted key is refused here instead of hanging at a prompt.
+.PARAMETER Throwaway  Dry run: ignore the secret, generate a one-time key (never the release key) and sign with it.
 .PARAMETER Minisign  Path of minisign.exe.
 #>
 #requires -Version 7
@@ -19,16 +20,20 @@ param(
     [Parameter(Mandatory)][string]$Minisign,
     [string[]]$Arches = @('arm64', 'x64'),
     [string]$KeyId = 'EA8BA53E8E3CAB99',
-    [string]$KeyFile = ''
+    [string]$KeyFile = '',
+    # Dry run: sign with a throwaway key made here (minisign -G -W), never the secret. The public half is written to
+    # -PubOut and the key id goes to the step output key_id, for verify-release-assets.ps1.
+    [switch]$Throwaway,
+    [string]$PubOut = ''
 )
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
 Set-StrictMode -Version 2.0
 . (Join-Path $PSScriptRoot 'release-assets.ps1')
 
-if ($Version -notmatch '^\d+\.\d+\.\d+$') { throw "version '$Version' is not X.Y.Z" }
-$secret = $env:NEKOTERM_RELEASE_SIGNING_KEY
-if (-not $secret -or -not $secret.Trim()) { throw 'NEKOTERM_RELEASE_SIGNING_KEY is empty or not set: add the release signing key as a repository secret of that name.' }
+if ($Version -notmatch '^[0-9]+\.[0-9]+\.[0-9]+$') { throw "version '$Version' is not X.Y.Z" }
+$secret = if ($Throwaway) { $null } else { $env:NEKOTERM_RELEASE_SIGNING_KEY }
+if (-not $Throwaway -and (-not $secret -or -not $secret.Trim())) { throw 'NEKOTERM_RELEASE_SIGNING_KEY is empty or not set: add the release signing key as a repository secret of that name.' }
 if (-not $KeyFile) {
     if (-not $env:RUNNER_TEMP) { throw 'RUNNER_TEMP is not set; pass -KeyFile' }
     $KeyFile = Join-Path $env:RUNNER_TEMP 'release-signing.key'
@@ -38,12 +43,21 @@ $names = @(Get-ReleaseAssetNames $Version $Arches)
 foreach ($n in $names) { if (-not (Test-Path -LiteralPath (Join-Path $Dir $n))) { throw "missing release asset $n in $Dir" } }
 
 try {
-    # Owner-only file first, content second.
-    New-Item -ItemType File -Path $KeyFile -Force | Out-Null
-    $me = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
-    & icacls.exe $KeyFile /inheritance:r /grant:r "${me}:(R,W,D)" | Out-Null
-    [IO.File]::WriteAllText($KeyFile, $secret.Trim() + "`n", [Text.UTF8Encoding]::new($false))
-    $secret = $null
+    if ($Throwaway) {
+        if (-not $PubOut) { throw '-Throwaway needs -PubOut' }
+        & $Minisign -G -W -f -p $PubOut -s $KeyFile | Out-Null
+        $pubLine = Get-Content -LiteralPath $PubOut | Where-Object { $_ -match '^RW[A-Za-z0-9+/]{54}$' } | Select-Object -First 1
+        $KeyId = Get-KeyId (ConvertFrom-B64Line $pubLine) 2
+        if ($env:GITHUB_OUTPUT) { Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "key_id=$KeyId" -Encoding utf8 }
+        Write-Host "DRY RUN: signing with a throwaway key $KeyId, not the release key"
+    } else {
+        # Owner-only file first, content second.
+        New-Item -ItemType File -Path $KeyFile -Force | Out-Null
+        $me = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
+        & icacls.exe $KeyFile /inheritance:r /grant:r "${me}:(R,W,D)" | Out-Null
+        [IO.File]::WriteAllText($KeyFile, $secret.Trim() + "`n", [Text.UTF8Encoding]::new($false))
+        $secret = $null
+    }
 
     # Shape check (no key material is printed): two lines, not password-protected, right key id.
     $lines = @(Get-Content -LiteralPath $KeyFile)

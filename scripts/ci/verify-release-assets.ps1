@@ -51,4 +51,4 @@ foreach ($n in $assets) {
     if (($out | Select-Object -First 1) -cne $expect) { throw "minisign printed '$out' for $n, expected '$expect'" }
     Write-Host "verified $n  [$expect]"
 }
-Write-Host "All $($assets.Count) signatures verify with packaging/minisign.pub (key id $KeyId)."
+Write-Host "All $($assets.Count) signatures verify with $(Split-Path -Leaf $PubKeyFile) (key id $KeyId)."
