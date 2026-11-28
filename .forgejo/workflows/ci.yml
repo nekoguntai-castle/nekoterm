@@ -317,3 +317,95 @@ jobs:
       - name: In-band transfer tests
         if: hashFiles('crates/nekoterm-core/tests/fixture/inband-fixture.sh') != ''
         run: scripts/ci/inband-tests.sh
+
+  # Every scripts/e2e*.sh: the real app under Xvfb + software Vulkan, driven by synthetic input.
+  # Which script runs in which group: scripts/ci/e2e-groups.txt (a new script is one line there; the
+  # job fails if a script is listed nowhere). scripts/ci/e2e-run.sh fails a script that exits
+  # non-zero, prints a FAIL or skip line, or reports no checks at all.
+  #
+  # Debian 13 container (see the selftest job: Ubuntu 22.04's Mesa gives black screenshots). The
+  # fixture groups need a container runtime as well, so they run in that container on the
+  # docker-socket runner and talk to the host's rootless podman through its socket, the same way the
+  # `docker` job does (published ports bind the host; scripts/ci/docker-publish-all.sh and
+  # forward-ports.sh bring them to the job's 127.0.0.1). The `gui` group needs no container runtime.
+  # Each group builds the app once. On failure the screenshots and logs are uploaded.
+  e2e:
+    name: e2e (${{ matrix.group }})
+    runs-on: ${{ matrix.runner }}
+    container:
+      image: docker.io/library/debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {group: gui, runner: ubuntu-latest, fixtures: "0"}
+          - {group: ssh-1, runner: docker-socket, fixtures: "1"}
+          - {group: ssh-2, runner: docker-socket, fixtures: "1"}
+          - {group: telnet, runner: docker-socket, fixtures: "1"}
+    env:
+      E2E_FIXTURES: ${{ matrix.fixtures }}
+      NEKOTERM_CI_MATRIX: ${{ matrix.group }}
+    steps:
+      - name: Bootstrap container
+        run: |
+          apt-get update -qq
+          apt-get install -y -qq --no-install-recommends nodejs git ca-certificates curl
+
+      - name: Checkout
+        uses: https://data.forgejo.org/actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+
+      - name: Trust checkout directory
+        run: |
+          mkdir -p "$HOME"
+          printf '[safe]\n\tdirectory = %s\n' "$PWD" >> "$HOME/.gitconfig"
+
+      - name: Check the script list
+        run: scripts/ci/e2e-run.sh check
+
+      - name: Restore cargo and target cache
+        uses: https://data.forgejo.org/actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            ~/.rustup
+            target
+          key: ${{ runner.os }}-trixie-e2e-${{ matrix.group }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-trixie-e2e-${{ matrix.group }}-
+            ${{ runner.os }}-trixie-release-
+
+      - name: Install system packages
+        run: scripts/ci/apt-deps.sh e2e
+
+      - name: Install Rust toolchain
+        run: scripts/ci/setup-rust.sh
+
+      - name: Build the app and its seed tests
+        run: |
+          cargo build --release -p nekoterm
+          cargo test --release -p nekoterm --no-run
+
+      - name: Container runtime check
+        if: matrix.fixtures == '1'
+        run: |
+          env | grep -iE '^(docker|container|podman)' | sed 's/=.*@/=***@/' || true
+          ls -l /var/run/docker.sock /run/podman 2>&1 || true
+          getent hosts host.containers.internal || true
+          scripts/ci/docker-check.sh
+
+      - name: Run the end-to-end scripts
+        run: scripts/ci/e2e-run.sh ${{ matrix.group }}
+
+      - name: Remove this run's fixtures
+        if: always() && matrix.fixtures == '1'
+        run: scripts/ci/e2e-run.sh cleanup
+
+      - name: Upload screenshots and logs
+        if: failure()
+        uses: https://data.forgejo.org/actions/upload-artifact@c6a3b2bd78b3985e4b2f15397fec357f0fd808de # v3.2.2-node20
+        with:
+          name: e2e-${{ matrix.group }}
+          path: target/e2e-out
+          if-no-files-found: warn
