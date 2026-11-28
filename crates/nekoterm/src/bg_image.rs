@@ -1,0 +1,777 @@
+//! The terminal's background image: the setting, safe bounded decoding, where the picture goes
+//! (fill, fit, center, tile, nine positions) and painting it.
+//!
+//! The picture is user-chosen but still untrusted data, so it is read with limits before it is
+//! decoded: a file size cap, a format allow-list, a pixel cap checked from the header, a memory
+//! cap for the decoder, and a downscale to a texture size that bounds what stays in memory.
+//! Every failure is a short sentence for the settings page; nothing panics on a bad file.
+
+use gpui::{
+    Bounds, ContentMask, Corners, Hsla, Pixels, RenderImage, Window, fill, point, px, size,
+};
+use nekoterm_store::settings::AppSettings;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::SystemTime;
+
+pub const KEY: &str = "ui.bg_image";
+pub const FIT_KEY: &str = "ui.bg_image_fit";
+pub const POSITION_KEY: &str = "ui.bg_image_position";
+pub const DIM_KEY: &str = "ui.bg_image_dim";
+
+pub const MAX_FILE_BYTES: u64 = 20 * 1024 * 1024;
+/// Longest side of a source picture.
+pub const MAX_SIDE: u32 = 16_384;
+/// Most pixels in a source picture (a 36 MP picture decodes to about 144 MB before it is scaled).
+pub const MAX_PIXELS: u64 = 36_000_000;
+/// The decoder may not allocate more than this.
+pub const MAX_DECODE_BYTES: u64 = 400 * 1024 * 1024;
+/// The picture kept in memory is scaled down to fit this many pixels on its longest side.
+pub const TEXTURE_SIDE: u32 = 3840;
+pub const MAX_PATH_CHARS: usize = 1024;
+pub const DEFAULT_DIM: u8 = 60;
+pub const MAX_DIM: u8 = 90;
+/// Most tiles drawn for "Tile"; a very small picture is enlarged to stay under it.
+pub const MAX_TILES: u32 = 400;
+
+const EXTENSIONS: [&str; 7] = ["png", "jpg", "jpeg", "webp", "gif", "bmp", "jfif"];
+
+// ---------------------------------------------------------------------------
+// Settings
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Fit {
+    /// Cover the whole area (crops what does not fit).
+    #[default]
+    Fill,
+    /// Show all of the picture inside the area.
+    Fit,
+    /// Natural size, not scaled.
+    Center,
+    Tile,
+}
+
+impl Fit {
+    pub const ALL: [Fit; 4] = [Fit::Fill, Fit::Fit, Fit::Center, Fit::Tile];
+    pub fn stored(self) -> &'static str {
+        match self {
+            Fit::Fill => "fill",
+            Fit::Fit => "fit",
+            Fit::Center => "center",
+            Fit::Tile => "tile",
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            Fit::Fill => "Fill",
+            Fit::Fit => "Fit",
+            Fit::Center => "Center",
+            Fit::Tile => "Tile",
+        }
+    }
+    pub fn parse(s: &str) -> Fit {
+        Fit::ALL
+            .into_iter()
+            .find(|f| f.stored() == s)
+            .unwrap_or_default()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Position {
+    #[default]
+    Center,
+    Top,
+    Bottom,
+    Left,
+    Right,
+    TopLeft,
+    TopRight,
+    BottomLeft,
+    BottomRight,
+}
+
+impl Position {
+    pub const ALL: [Position; 9] = [
+        Position::TopLeft,
+        Position::Top,
+        Position::TopRight,
+        Position::Left,
+        Position::Center,
+        Position::Right,
+        Position::BottomLeft,
+        Position::Bottom,
+        Position::BottomRight,
+    ];
+    pub fn stored(self) -> &'static str {
+        match self {
+            Position::Center => "center",
+            Position::Top => "top",
+            Position::Bottom => "bottom",
+            Position::Left => "left",
+            Position::Right => "right",
+            Position::TopLeft => "top_left",
+            Position::TopRight => "top_right",
+            Position::BottomLeft => "bottom_left",
+            Position::BottomRight => "bottom_right",
+        }
+    }
+    pub fn parse(s: &str) -> Position {
+        Position::ALL
+            .into_iter()
+            .find(|p| p.stored() == s)
+            .unwrap_or_default()
+    }
+    /// Where the picture's anchor sits: (0,0) top left, (1,1) bottom right.
+    pub fn anchor(self) -> (f32, f32) {
+        match self {
+            Position::Center => (0.5, 0.5),
+            Position::Top => (0.5, 0.0),
+            Position::Bottom => (0.5, 1.0),
+            Position::Left => (0.0, 0.5),
+            Position::Right => (1.0, 0.5),
+            Position::TopLeft => (0.0, 0.0),
+            Position::TopRight => (1.0, 0.0),
+            Position::BottomLeft => (0.0, 1.0),
+            Position::BottomRight => (1.0, 1.0),
+        }
+    }
+}
+
+/// What the settings ask for.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Spec {
+    pub path: PathBuf,
+    pub fit: Fit,
+    pub position: Position,
+    /// 0 to 90, percent of the terminal background colour laid over the picture.
+    pub dim: u8,
+}
+
+/// The picture asked for by (resolved) settings: `None` when no path is set.
+pub fn spec_of(s: &AppSettings) -> Option<Spec> {
+    let path = s.extra.get(KEY).and_then(|v| v.as_str())?.trim();
+    if path.is_empty() {
+        return None;
+    }
+    let text = |k: &str| s.extra.get(k).and_then(|v| v.as_str()).unwrap_or_default();
+    let dim = s
+        .extra
+        .get(DIM_KEY)
+        .and_then(|v| v.as_i64())
+        .map_or(DEFAULT_DIM, |d| d.clamp(0, i64::from(MAX_DIM)) as u8);
+    Some(Spec {
+        path: PathBuf::from(path),
+        fit: Fit::parse(text(FIT_KEY)),
+        position: Position::parse(text(POSITION_KEY)),
+        dim,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Checking a path and a file
+// ---------------------------------------------------------------------------
+
+/// The typed path, before touching the disk: a short single line with a picture extension.
+pub fn check_path_text(text: &str) -> Result<(), String> {
+    let t = text.trim();
+    if t.is_empty() {
+        return Err("Enter the path of a picture.".into());
+    }
+    if t.chars().count() > MAX_PATH_CHARS {
+        return Err("The path is too long.".into());
+    }
+    if t.chars().any(char::is_control) {
+        return Err("The path has a character that is not allowed.".into());
+    }
+    let ext = Path::new(t)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase);
+    match ext {
+        Some(e) if EXTENSIONS.contains(&e.as_str()) => Ok(()),
+        _ => Err("Use a PNG, JPEG, WebP, GIF or BMP picture.".into()),
+    }
+}
+
+/// A source picture of these dimensions is acceptable.
+pub fn check_dimensions(w: u32, h: u32) -> Result<(), String> {
+    if w == 0 || h == 0 {
+        return Err("The picture is empty.".into());
+    }
+    if w > MAX_SIDE || h > MAX_SIDE {
+        return Err(format!(
+            "The picture is too large ({w} x {h}; most is {MAX_SIDE} on a side)."
+        ));
+    }
+    if u64::from(w) * u64::from(h) > MAX_PIXELS {
+        return Err(format!(
+            "The picture has too many pixels ({w} x {h}; most is {} million).",
+            MAX_PIXELS / 1_000_000
+        ));
+    }
+    Ok(())
+}
+
+/// Size the picture is kept at: scaled down so the longest side is at most [`TEXTURE_SIDE`].
+pub fn texture_size(w: u32, h: u32) -> (u32, u32) {
+    let longest = w.max(h);
+    if longest <= TEXTURE_SIDE {
+        return (w, h);
+    }
+    let s = f64::from(TEXTURE_SIDE) / f64::from(longest);
+    (
+        ((f64::from(w) * s).round() as u32).max(1),
+        ((f64::from(h) * s).round() as u32).max(1),
+    )
+}
+
+fn format_ok(f: image::ImageFormat) -> bool {
+    use image::ImageFormat as F;
+    matches!(f, F::Png | F::Jpeg | F::WebP | F::Gif | F::Bmp)
+}
+
+/// Look at the file without decoding it: size, format from its first bytes (not from its name)
+/// and the dimensions from its header. Returns the dimensions.
+pub fn check_file(path: &Path) -> Result<(u32, u32), String> {
+    let meta = std::fs::metadata(path).map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => "That file does not exist.".to_string(),
+        std::io::ErrorKind::PermissionDenied => "That file cannot be read.".to_string(),
+        _ => "That file cannot be opened.".to_string(),
+    })?;
+    if !meta.is_file() {
+        return Err("That is not a file.".into());
+    }
+    if meta.len() > MAX_FILE_BYTES {
+        return Err(format!(
+            "The file is too large ({} MB; most is {} MB).",
+            meta.len() / (1024 * 1024),
+            MAX_FILE_BYTES / (1024 * 1024)
+        ));
+    }
+    let reader = image::ImageReader::open(path)
+        .and_then(|r| r.with_guessed_format())
+        .map_err(|_| "That file cannot be read.".to_string())?;
+    match reader.format() {
+        Some(f) if format_ok(f) => {}
+        _ => return Err("That is not a PNG, JPEG, WebP, GIF or BMP picture.".into()),
+    }
+    let (w, h) = reader
+        .into_dimensions()
+        .map_err(|_| "The picture is damaged or not supported.".to_string())?;
+    check_dimensions(w, h)?;
+    Ok((w, h))
+}
+
+// ---------------------------------------------------------------------------
+// Decoding
+// ---------------------------------------------------------------------------
+
+pub struct Loaded {
+    pub image: Arc<RenderImage>,
+    /// The size kept in memory (after scaling down).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub size: (u32, u32),
+}
+
+/// Check, decode within the limits, scale down and convert to what the renderer takes (BGRA).
+/// Runs off the main thread; a GIF shows its first frame.
+pub fn load(path: &Path) -> Result<Loaded, String> {
+    check_file(path)?;
+    let mut reader = image::ImageReader::open(path)
+        .and_then(|r| r.with_guessed_format())
+        .map_err(|_| "That file cannot be read.".to_string())?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_SIDE);
+    limits.max_image_height = Some(MAX_SIDE);
+    limits.max_alloc = Some(MAX_DECODE_BYTES);
+    reader.limits(limits);
+    let img = reader
+        .decode()
+        .map_err(|_| "The picture is damaged, too large or not supported.".to_string())?;
+    let mut rgba = img.into_rgba8();
+    let (tw, th) = texture_size(rgba.width(), rgba.height());
+    if (tw, th) != (rgba.width(), rgba.height()) {
+        rgba = image::imageops::resize(&rgba, tw, th, image::imageops::FilterType::Triangle);
+    }
+    for px in rgba.chunks_exact_mut(4) {
+        px.swap(0, 2);
+    }
+    let frame = image::Frame::new(rgba);
+    Ok(Loaded {
+        image: Arc::new(RenderImage::new(vec![frame])),
+        size: (tw, th),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Loading on demand
+// ---------------------------------------------------------------------------
+
+/// A file as it was when read: a changed file is read again.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Stamp {
+    pub path: PathBuf,
+    pub len: u64,
+    pub modified: Option<SystemTime>,
+}
+
+pub fn stamp_of(path: &Path) -> Stamp {
+    let m = std::fs::metadata(path).ok();
+    Stamp {
+        path: path.to_path_buf(),
+        len: m.as_ref().map_or(0, |m| m.len()),
+        modified: m.and_then(|m| m.modified().ok()),
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum State {
+    Loading,
+    Ready(Arc<RenderImage>),
+    Failed(String),
+}
+
+/// What the root keeps: one decoded picture per file as it was (at most a few at a time).
+#[derive(Default)]
+pub struct Cache {
+    map: HashMap<Stamp, State>,
+}
+
+/// What a lookup found; `Start` means the caller must begin the load (the entry is `Loading`).
+pub enum Lookup {
+    Start(Stamp),
+    Loading,
+    Ready,
+    Failed(String),
+}
+
+/// Most pictures kept at once (one per profile at most in practice).
+const KEEP: usize = 6;
+
+impl Cache {
+    pub fn lookup(&mut self, path: &Path) -> Lookup {
+        let stamp = stamp_of(path);
+        match self.map.get(&stamp) {
+            Some(State::Ready(_)) => Lookup::Ready,
+            Some(State::Failed(e)) => Lookup::Failed(e.clone()),
+            Some(State::Loading) => Lookup::Loading,
+            None => {
+                // The file changed or is new: forget older entries for the same path, then
+                // the oldest ones beyond the limit.
+                self.map.retain(|k, _| k.path != stamp.path);
+                if self.map.len() >= KEEP {
+                    self.map.clear();
+                }
+                self.map.insert(stamp.clone(), State::Loading);
+                Lookup::Start(stamp)
+            }
+        }
+    }
+
+    pub fn finish(&mut self, stamp: Stamp, result: Result<Arc<RenderImage>, String>) {
+        let state = match result {
+            Ok(i) => State::Ready(i),
+            Err(e) => State::Failed(e),
+        };
+        // An entry that was dropped meanwhile (the file changed again) is not brought back.
+        if let Some(slot) = self.map.get_mut(&stamp) {
+            *slot = state;
+        }
+    }
+
+    /// The decoded picture for this file, if it is loaded (no side effects).
+    pub fn ready(&self, path: &Path) -> Option<Arc<RenderImage>> {
+        match self.map.get(&stamp_of(path)) {
+            Some(State::Ready(i)) => Some(i.clone()),
+            _ => None,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        self.map.len()
+    }
+}
+
+/// Why the picture is not shown, set by the root for the settings page.
+pub struct Failure(pub Option<String>);
+impl gpui::Global for Failure {}
+
+// ---------------------------------------------------------------------------
+// Where the picture goes
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Rect {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+/// The rectangles to draw, relative to the top left of an `area` (width, height), for a picture
+/// of `img` (width, height) in the same units. The caller clips to the area.
+pub fn placements(fit: Fit, pos: Position, img: (f32, f32), area: (f32, f32)) -> Vec<Rect> {
+    let (iw, ih) = img;
+    let (aw, ah) = area;
+    if !(iw > 0.0 && ih > 0.0 && aw > 0.0 && ah > 0.0) {
+        return Vec::new();
+    }
+    let (ax, ay) = pos.anchor();
+    let one = |scale: f32| {
+        let (w, h) = (iw * scale, ih * scale);
+        vec![Rect {
+            x: (aw - w) * ax,
+            y: (ah - h) * ay,
+            w,
+            h,
+        }]
+    };
+    match fit {
+        Fit::Fill => one((aw / iw).max(ah / ih)),
+        Fit::Fit => one((aw / iw).min(ah / ih)),
+        Fit::Center => one(1.0),
+        Fit::Tile => {
+            let mut scale = 1.0f32;
+            let count = |s: f32| ((aw / (iw * s)).ceil() + 1.0) * ((ah / (ih * s)).ceil() + 1.0);
+            while count(scale) > MAX_TILES as f32 {
+                scale *= 1.5;
+            }
+            let (tw, th) = (iw * scale, ih * scale);
+            // The tile grid is anchored like a single picture would be, then extended to cover.
+            let mut x0 = (aw - tw) * ax;
+            let mut y0 = (ah - th) * ay;
+            x0 -= (x0 / tw).ceil() * tw;
+            y0 -= (y0 / th).ceil() * th;
+            let mut out = Vec::new();
+            let mut y = y0;
+            while y < ah {
+                let mut x = x0;
+                while x < aw {
+                    out.push(Rect {
+                        x,
+                        y,
+                        w: tw,
+                        h: th,
+                    });
+                    x += tw;
+                }
+                y += th;
+            }
+            out
+        }
+    }
+}
+
+/// What a terminal view paints: the decoded picture and how.
+#[derive(Clone, Debug)]
+pub struct Paint {
+    pub image: Arc<RenderImage>,
+    pub fit: Fit,
+    pub position: Position,
+    /// 0.0 to 0.9.
+    pub dim: f32,
+}
+
+impl PartialEq for Paint {
+    fn eq(&self, o: &Self) -> bool {
+        self.image == o.image && self.fit == o.fit && self.position == o.position && self.dim == o.dim
+    }
+}
+
+/// Paint the picture over `bounds`, then the dimming layer in `background`.
+pub fn paint(window: &mut Window, bounds: Bounds<Pixels>, p: &Paint, background: Hsla) {
+    let sf = window.scale_factor().max(0.1);
+    let dev = p.image.size(0);
+    let img = (dev.width.0 as f32 / sf, dev.height.0 as f32 / sf);
+    let area = (f32::from(bounds.size.width), f32::from(bounds.size.height));
+    let rects = placements(p.fit, p.position, img, area);
+    window.with_content_mask(Some(ContentMask { bounds }), |window| {
+        for r in rects {
+            let b = Bounds::new(
+                point(bounds.origin.x + px(r.x), bounds.origin.y + px(r.y)),
+                size(px(r.w), px(r.h)),
+            );
+            let _ = window.paint_image(b, Corners::default(), p.image.clone(), 0, false);
+        }
+    });
+    if p.dim > 0.0 {
+        let mut c = background;
+        c.a = p.dim;
+        window.paint_quad(fill(bounds, c));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn with(pairs: &[(&str, serde_json::Value)]) -> AppSettings {
+        let mut s = AppSettings::default();
+        for (k, v) in pairs {
+            s.extra.insert((*k).into(), v.clone());
+        }
+        s
+    }
+
+    #[test]
+    fn no_path_means_no_image() {
+        assert_eq!(spec_of(&AppSettings::default()), None);
+        assert_eq!(spec_of(&with(&[(KEY, json!(""))])), None);
+        assert_eq!(spec_of(&with(&[(KEY, json!("   "))])), None);
+        assert_eq!(spec_of(&with(&[(KEY, json!(5))])), None);
+    }
+
+    #[test]
+    fn the_spec_reads_fit_position_and_dim_with_defaults() {
+        let s = spec_of(&with(&[(KEY, json!("/p/a.png"))])).unwrap();
+        assert_eq!(
+            (s.fit, s.position, s.dim),
+            (Fit::Fill, Position::Center, DEFAULT_DIM)
+        );
+        let s = spec_of(&with(&[
+            (KEY, json!(" /p/a.png ")),
+            (FIT_KEY, json!("tile")),
+            (POSITION_KEY, json!("bottom_right")),
+            (DIM_KEY, json!(30)),
+        ]))
+        .unwrap();
+        assert_eq!(s.path, PathBuf::from("/p/a.png"));
+        assert_eq!(
+            (s.fit, s.position, s.dim),
+            (Fit::Tile, Position::BottomRight, 30)
+        );
+        // Out of range or unknown values fall back / clamp.
+        let s = spec_of(&with(&[
+            (KEY, json!("/p/a.png")),
+            (FIT_KEY, json!("zoom")),
+            (DIM_KEY, json!(500)),
+        ]))
+        .unwrap();
+        assert_eq!((s.fit, s.dim), (Fit::Fill, MAX_DIM));
+    }
+
+    #[test]
+    fn stored_names_round_trip_and_match_the_registry() {
+        use nekoterm_store::settings_registry::{Kind, find};
+        for f in Fit::ALL {
+            assert_eq!(Fit::parse(f.stored()), f);
+        }
+        for p in Position::ALL {
+            assert_eq!(Position::parse(p.stored()), p);
+        }
+        let Kind::Choice(c) = find(FIT_KEY).unwrap().kind else {
+            panic!()
+        };
+        assert_eq!(
+            c.iter().map(|c| c.value).collect::<Vec<_>>(),
+            Fit::ALL.map(Fit::stored)
+        );
+        let Kind::Choice(c) = find(POSITION_KEY).unwrap().kind else {
+            panic!()
+        };
+        let mut have: Vec<_> = c.iter().map(|c| c.value).collect();
+        let mut want: Vec<_> = Position::ALL.map(Position::stored).to_vec();
+        have.sort_unstable();
+        want.sort_unstable();
+        assert_eq!(have, want);
+        let Kind::Int { min, max } = find(DIM_KEY).unwrap().kind else {
+            panic!()
+        };
+        assert_eq!((min, max), (0, i64::from(MAX_DIM)));
+        assert_eq!(
+            find(DIM_KEY).unwrap().default.effective_json(),
+            json!(DEFAULT_DIM)
+        );
+        assert!(find(KEY).unwrap().local_path);
+    }
+
+    #[test]
+    fn typed_paths_are_checked_before_the_disk() {
+        assert!(check_path_text("C:/Pictures/a.PNG").is_ok());
+        assert!(check_path_text("  /x/y.jpeg ").is_ok());
+        assert!(check_path_text("/x/y.webp").is_ok());
+        assert!(check_path_text("").is_err());
+        assert!(check_path_text("   ").is_err());
+        assert!(check_path_text("/x/y.svg").unwrap_err().contains("PNG"));
+        assert!(check_path_text("/x/y").is_err());
+        assert!(check_path_text("/x/\ny.png").is_err());
+        assert!(check_path_text(&format!("/{}.png", "a".repeat(2000))).is_err());
+    }
+
+    #[test]
+    fn dimensions_are_bounded() {
+        assert!(check_dimensions(1920, 1080).is_ok());
+        assert!(check_dimensions(0, 10).is_err());
+        assert!(check_dimensions(MAX_SIDE + 1, 10).unwrap_err().contains("too large"));
+        assert!(
+            check_dimensions(8000, 8000)
+                .unwrap_err()
+                .contains("too many pixels")
+        );
+        assert!(check_dimensions(6000, 6000).is_ok());
+    }
+
+    #[test]
+    fn big_pictures_are_kept_smaller() {
+        assert_eq!(texture_size(1920, 1080), (1920, 1080));
+        assert_eq!(texture_size(7680, 4320), (3840, 2160));
+        assert_eq!(texture_size(1000, 8000), (480, 3840));
+        assert_eq!(texture_size(16000, 1), (3840, 1));
+    }
+
+    #[test]
+    fn files_are_judged_by_their_content_and_say_why() {
+        let dir = tempfile::tempdir().unwrap();
+        // A real picture passes.
+        let ok = dir.path().join("a.png");
+        image::RgbaImage::from_pixel(40, 20, image::Rgba([10, 20, 30, 255]))
+            .save(&ok)
+            .unwrap();
+        assert_eq!(check_file(&ok), Ok((40, 20)));
+        let loaded = load(&ok).unwrap();
+        assert_eq!(loaded.size, (40, 20));
+        // BGRA: the blue and red bytes are swapped.
+        assert_eq!(loaded.image.as_bytes(0).unwrap()[..4], [30, 20, 10, 255]);
+        // A text file with a picture name is not a picture.
+        let fake = dir.path().join("b.png");
+        std::fs::write(&fake, "hello, not a picture").unwrap();
+        assert!(check_file(&fake).unwrap_err().contains("not a PNG"));
+        assert!(load(&fake).is_err());
+        // A file that is not there, and a folder.
+        assert!(
+            check_file(&dir.path().join("nope.png"))
+                .unwrap_err()
+                .contains("does not exist")
+        );
+        assert!(check_file(dir.path()).unwrap_err().contains("not a file"));
+        // A truncated picture is reported, not a crash.
+        let bytes = std::fs::read(&ok).unwrap();
+        let cut = dir.path().join("c.png");
+        std::fs::write(&cut, &bytes[..bytes.len() / 2]).unwrap();
+        assert!(load(&cut).is_err());
+    }
+
+    #[test]
+    fn a_file_over_the_size_cap_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let big = dir.path().join("big.png");
+        let f = std::fs::File::create(&big).unwrap();
+        f.set_len(MAX_FILE_BYTES + 1).unwrap();
+        let e = check_file(&big).unwrap_err();
+        assert!(e.contains("too large"), "{e}");
+    }
+
+    #[test]
+    fn fill_covers_fit_contains_center_keeps_size() {
+        let area = (200.0, 100.0);
+        let img = (100.0, 100.0);
+        let r = placements(Fit::Fill, Position::Center, img, area);
+        assert_eq!(
+            r,
+            vec![Rect {
+                x: 0.0,
+                y: -50.0,
+                w: 200.0,
+                h: 200.0
+            }]
+        );
+        let r = placements(Fit::Fit, Position::Center, img, area);
+        assert_eq!(
+            r,
+            vec![Rect {
+                x: 50.0,
+                y: 0.0,
+                w: 100.0,
+                h: 100.0
+            }]
+        );
+        let r = placements(Fit::Center, Position::Center, (400.0, 50.0), area);
+        assert_eq!(
+            r,
+            vec![Rect {
+                x: -100.0,
+                y: 25.0,
+                w: 400.0,
+                h: 50.0
+            }]
+        );
+    }
+
+    #[test]
+    fn position_moves_the_picture_within_the_free_space() {
+        let area = (200.0, 100.0);
+        let img = (100.0, 50.0);
+        let at = |p| placements(Fit::Center, p, img, area)[0];
+        assert_eq!((at(Position::TopLeft).x, at(Position::TopLeft).y), (0.0, 0.0));
+        assert_eq!(
+            (at(Position::BottomRight).x, at(Position::BottomRight).y),
+            (100.0, 50.0)
+        );
+        assert_eq!((at(Position::Top).x, at(Position::Top).y), (50.0, 0.0));
+        assert_eq!((at(Position::Left).x, at(Position::Left).y), (0.0, 25.0));
+    }
+
+    #[test]
+    fn tiles_cover_the_area_from_the_anchor() {
+        let area = (250.0, 120.0);
+        let t = placements(Fit::Tile, Position::TopLeft, (100.0, 50.0), area);
+        assert_eq!(t[0], Rect { x: 0.0, y: 0.0, w: 100.0, h: 50.0 });
+        assert_eq!(t.len(), 3 * 3);
+        // Every point of the area is inside some tile.
+        for (px, py) in [(0.0, 0.0), (249.0, 119.0), (130.0, 60.0)] {
+            assert!(
+                t.iter()
+                    .any(|r| px >= r.x && px < r.x + r.w && py >= r.y && py < r.y + r.h),
+                "{px},{py}"
+            );
+        }
+        // Centered: a tile sits in the middle, others cover the rest.
+        let t = placements(Fit::Tile, Position::Center, (100.0, 50.0), area);
+        assert!(t.iter().any(|r| r.x == 75.0 && r.y == 35.0));
+        for (px, py) in [(0.0, 0.0), (249.0, 119.0)] {
+            assert!(
+                t.iter()
+                    .any(|r| px >= r.x && px < r.x + r.w && py >= r.y && py < r.y + r.h)
+            );
+        }
+    }
+
+    #[test]
+    fn a_tiny_tile_is_enlarged_instead_of_drawing_thousands() {
+        let t = placements(Fit::Tile, Position::TopLeft, (2.0, 2.0), (1600.0, 900.0));
+        assert!(t.len() as u32 <= MAX_TILES, "{}", t.len());
+        assert!(!t.is_empty());
+    }
+
+    #[test]
+    fn empty_sizes_draw_nothing() {
+        assert!(placements(Fit::Fill, Position::Center, (0.0, 10.0), (10.0, 10.0)).is_empty());
+        assert!(placements(Fit::Tile, Position::Center, (10.0, 10.0), (0.0, 10.0)).is_empty());
+    }
+
+    #[test]
+    fn the_cache_loads_once_and_notices_a_changed_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("a.png");
+        std::fs::write(&p, b"x").unwrap();
+        let mut c = Cache::default();
+        let Lookup::Start(stamp) = c.lookup(&p) else {
+            panic!("first lookup starts a load")
+        };
+        assert!(matches!(c.lookup(&p), Lookup::Loading));
+        c.finish(stamp.clone(), Err("bad".into()));
+        assert!(matches!(c.lookup(&p), Lookup::Failed(e) if e == "bad"));
+        // The file changes (another size): looked at again, the old entry is gone.
+        std::fs::write(&p, b"xyz").unwrap();
+        assert!(matches!(c.lookup(&p), Lookup::Start(_)));
+        assert_eq!(c.len(), 1);
+        // A late result for the old file is dropped.
+        c.finish(stamp, Err("late".into()));
+        assert!(matches!(c.lookup(&p), Lookup::Loading));
+    }
+}

@@ -18,6 +18,8 @@ pub struct TabSpec {
     pub attention: bool,
     /// The tab shows one pane of several (`Tab::zoom_indicator`): a short marker by the title.
     pub zoomed: bool,
+    /// A colour for the tab (a bar on top and a faint wash): marks a host, e.g. production.
+    pub tint: Option<nekoterm_store::Color>,
 }
 
 /// Index after moving `delta` tabs from `active` (wrapping). `active` stays when there is nothing to cycle.
@@ -70,6 +72,14 @@ pub fn tab_strip(
         } else {
             t.title.clone()
         };
+        let tint = t.tint.map(|c| crate::tab_tint::look(c, &p, is_active));
+        let (tab_bg, tab_fg) = match &tint {
+            Some(l) => (l.wash, l.text),
+            None => (
+                if is_active { p.raised } else { p.panel },
+                if is_active { p.text } else { p.text_dim },
+            ),
+        };
         let mut tab = div()
             .id(("tab", tid))
             .flex()
@@ -84,15 +94,27 @@ pub fn tab_strip(
             .text_size(px(13.0))
             .cursor_pointer()
             .border_b_2()
-            .bg(hsla(if is_active { p.raised } else { p.panel }))
-            .text_color(hsla(if is_active { p.text } else { p.text_dim }))
+            .bg(hsla(tab_bg))
+            .text_color(hsla(tab_fg))
             .border_color(hsla(if is_active { p.accent } else { p.panel }))
-            .hover(move |s| s.bg(hsla(if is_active { p.raised } else { p.hover })))
+            .hover(move |s| s.bg(hsla(if is_active { tab_bg } else { p.hover })))
             .on_click(move |_: &ClickEvent, w, cx| sel(tid, w, cx))
             .on_mouse_down(MouseButton::Middle, move |_, w, cx| {
                 mid(tid, w, cx);
                 cx.stop_propagation();
             });
+        if let Some(l) = &tint {
+            // The colour bar along the top of the tab, drawn over its border.
+            tab = tab.relative().child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .right_0()
+                    .h(px(3.0))
+                    .bg(hsla(l.bar)),
+            );
+        }
         if is_active && focused {
             tab = tab.border_1().border_color(hsla(p.focus_ring));
         }
