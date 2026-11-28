@@ -14,16 +14,95 @@ use nekoterm_store::profiles::resolve;
 pub(super) struct WindowLook {
     pub mode: Mode,
     pub alpha: f32,
+    /// The window frame is extended into the client area (a material was applied), so it has to
+    /// be given back when the window goes solid or clear.
+    pub frame_extended: bool,
 }
 
 impl WindowLook {
     pub const SOLID: WindowLook = WindowLook {
         mode: Mode::Solid,
         alpha: 1.0,
+        frame_extended: false,
     };
 
     pub fn see_through(&self) -> bool {
         self.mode != Mode::Solid
+    }
+}
+
+/// The window for a tab: see-through when any of its panes wants that (the active pane's choice
+/// first, else the first other pane that is see-through), solid only when every pane is solid.
+pub(super) fn tab_plan(active: Plan, others: &[Plan]) -> Plan {
+    if active.mode != Mode::Solid {
+        return active;
+    }
+    others
+        .iter()
+        .find(|p| p.mode != Mode::Solid)
+        .copied()
+        .unwrap_or(active)
+}
+
+/// The opacity of one pane's fill: solid when its own look is solid, or when the window is not
+/// see-through (nothing behind it, or the effect failed); otherwise its own opacity.
+pub(super) fn pane_alpha(pane: &Plan, window: &WindowLook) -> f32 {
+    if pane.mode == Mode::Solid || !window.see_through() {
+        1.0
+    } else {
+        pane.alpha()
+    }
+}
+
+/// Which panes a look is pushed to: the ones asked for, or every pane of the tab when the
+/// window's own look changed (each pane's fill depends on it).
+pub(super) fn panes_to_refresh(
+    window_changed: bool,
+    wanted: &[PaneId],
+    all: &[PaneId],
+) -> Vec<PaneId> {
+    if window_changed {
+        all.to_vec()
+    } else {
+        wanted.to_vec()
+    }
+}
+
+/// What follows a change of the panes' layout (a pane closed): the panes are refilled when the
+/// window's look changed, otherwise the pictures are looked after.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Follow {
+    AllPanes,
+    ImagesOnly,
+}
+
+pub(super) fn follow(window_changed: bool) -> Follow {
+    if window_changed {
+        Follow::AllPanes
+    } else {
+        Follow::ImagesOnly
+    }
+}
+
+/// What to do with the window frame after the window takes mode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct FrameStep {
+    /// Whether the frame is extended afterwards.
+    pub extended: bool,
+    /// Give the frame back now (margins to 0).
+    pub reset: bool,
+}
+
+pub(super) fn frame_step(extended: bool, mode: Mode) -> FrameStep {
+    match mode {
+        Mode::Material(_) => FrameStep {
+            extended: true,
+            reset: false,
+        },
+        Mode::Solid | Mode::Clear => FrameStep {
+            extended: false,
+            reset: extended,
+        },
     }
 }
 
@@ -46,12 +125,34 @@ impl Root {
             .unwrap_or_default()
     }
 
-    /// Opacity and effect of the window, from the active tab. Applies a change to the window and
-    /// remembers what is really in force; a failure leaves the window solid and is shown on the
-    /// settings page, and the next call tries again.
-    pub(super) fn sync_window_effect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let l = self.active_layers();
-        let plan = bg_effect::plan_for(&self.resolved_for(&l));
+    /// Opacity and effect of the window, from the panes of the shown tab (see `tab_plan`).
+    /// Applies a change to the window and remembers what is really in force; a failure leaves the
+    /// window solid and is shown on the settings page, and the next call tries again. Returns
+    /// whether the look the panes are filled for changed.
+    pub(super) fn sync_window_effect(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let active_id = self.ws.active_pane_id();
+        let (mut active, mut others) = (None, Vec::new());
+        for (id, ps) in self.ws.panes_of(self.ws.active) {
+            let plan = bg_effect::plan_for(&self.resolved_for(&ps.layers));
+            if Some(id) == active_id {
+                active = Some(plan);
+            } else {
+                others.push(plan);
+            }
+        }
+        let active = active.unwrap_or_else(|| {
+            bg_effect::plan(
+                bg_effect::SOLID,
+                bg_effect::chosen_effect(&self.settings),
+                &bg_effect::system_support,
+            )
+        });
+        let plan = tab_plan(active, &others);
+        let before = (self.window.mode, self.window.alpha);
         if cx
             .try_global::<WindowStatus>()
             .is_none_or(|s| s.plan != plan)
@@ -60,8 +161,9 @@ impl Root {
         }
         if plan.mode == self.window.mode && self.backdrop_failure.is_none() {
             self.window.alpha = plan.alpha();
-            return;
+            return before != (self.window.mode, self.window.alpha);
         }
+        let step = frame_step(self.window.frame_extended, plan.mode);
         let done = match plan.mode {
             Mode::Solid => crate::backdrop_setting::apply_to_window(
                 window,
@@ -70,13 +172,22 @@ impl Root {
             Mode::Clear => crate::backdrop_setting::apply_clear(window),
             Mode::Material(b) => crate::backdrop_setting::apply_to_window(window, b),
         };
+        if step.reset {
+            crate::backdrop_setting::reset_frame(window);
+        }
         let failed = done.failure.is_some();
+        // A material that failed may still have extended the frame: stay on the safe side.
+        let frame_extended = step.extended || (failed && matches!(plan.mode, Mode::Material(_)));
         self.window = if failed {
-            WindowLook::SOLID
+            WindowLook {
+                frame_extended,
+                ..WindowLook::SOLID
+            }
         } else {
             WindowLook {
                 mode: plan.mode,
                 alpha: plan.alpha(),
+                frame_extended,
             }
         };
         if done.failure != self.backdrop_failure {
@@ -86,10 +197,12 @@ impl Root {
             ));
             cx.refresh_windows();
         }
+        before != (self.window.mode, self.window.alpha)
     }
 
-    /// Start decoding the pictures the panes ask for (once per file; a changed file is read
-    /// again) and say why the active one is not shown, if it is not.
+    /// Start decoding the pictures the panes ask for (once per file) and say why the active one
+    /// is not shown, if it is not. Nothing here touches the disk on this thread: the loading task
+    /// reads the file's stamp itself, and `recheck_images` looks for changed files.
     pub(super) fn ensure_images(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let active = self.active_layers();
         let active_path = bg_image::spec_of(&self.resolved_for(&active)).map(|s| s.path);
@@ -102,28 +215,20 @@ impl Root {
             }
         }
         let mut shown_failure: Option<String> = None;
-        for path in paths {
-            match self.bg_cache.lookup(&path) {
-                Lookup::Start(stamp) => {
-                    let p = path.clone();
-                    self._tasks.push(cx.spawn_in(window, async move |this, cx| {
-                        let r = cx
-                            .background_executor()
-                            .spawn(async move { bg_image::load(&p).map(|l| l.image) })
-                            .await;
-                        let _ = this.update_in(cx, |root, window, cx| {
-                            root.bg_cache.finish(stamp, r);
-                            root.apply_to_panes(window, cx);
-                        });
-                    }));
-                }
+        for path in &paths {
+            match self.bg_cache.lookup(path) {
+                Lookup::Start => self.start_image_load(path.clone(), window, cx),
                 Lookup::Failed(e) => {
-                    if active_path.as_ref() == Some(&path) {
+                    if active_path.as_ref() == Some(path) {
                         shown_failure = Some(e);
                     }
                 }
                 Lookup::Loading | Lookup::Ready => {}
             }
+        }
+        // Pictures no pane uses any more leave the cache and the window's texture memory.
+        for old in self.bg_cache.evict(&paths) {
+            let _ = window.drop_image(old);
         }
         let current = cx
             .try_global::<bg_image::Failure>()
@@ -195,11 +300,93 @@ impl Root {
         false
     }
 
+    fn start_image_load(
+        &mut self,
+        path: std::path::PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let stat = self.bg_cache.stat_fn();
+        cx.spawn_in(window, async move |this, cx| {
+            let p = path.clone();
+            let (stamp, result) = cx
+                .background_executor()
+                .spawn(async move {
+                    let stamp = stat(&p);
+                    (stamp, bg_image::load(&p).map(|l| l.image))
+                })
+                .await;
+            let _ = this.update_in(cx, move |root, window, cx| {
+                if let Some(old) = root.bg_cache.finish(&path, stamp, result) {
+                    let _ = window.drop_image(old);
+                }
+                root.apply_to_panes(window, cx);
+            });
+        })
+        .detach();
+    }
+
+    /// Look, off this thread, at whether a loaded picture's file changed on disk, and read it
+    /// again if so. Runs when settings change and on a slow timer (`watch_images`).
+    pub(super) fn recheck_images(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let paths = self.bg_cache.to_check();
+        if paths.is_empty() {
+            return;
+        }
+        let stat = self.bg_cache.stat_fn();
+        cx.spawn_in(window, async move |this, cx| {
+            let stamps = cx
+                .background_executor()
+                .spawn(async move {
+                    paths
+                        .into_iter()
+                        .map(|p| {
+                            let s = stat(&p);
+                            (p, s)
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .await;
+            let _ = this.update_in(cx, move |root, window, cx| {
+                let mut changed = false;
+                for (p, s) in stamps {
+                    let (c, old) = root.bg_cache.note_stamp(&p, s);
+                    changed |= c;
+                    if let Some(old) = old {
+                        let _ = window.drop_image(old);
+                    }
+                }
+                if changed {
+                    root.apply_to_panes(window, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Re-check the pictures' files now and then (one task for the life of the window).
+    pub(super) fn watch_images(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self._tasks.push(cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_secs(30))
+                    .await;
+                if this
+                    .update_in(cx, |root, window, cx| root.recheck_images(window, cx))
+                    .is_err()
+                {
+                    return;
+                }
+            }
+        }));
+    }
+
     /// Everything about the look of one pane that is not font or theme: the fill opacity, the
     /// picture and the minimum contrast (the last goes with the theme, see `pane_look`).
     pub(super) fn pane_background(&self, l: &Layers, s: &mut TermSettings) {
         let r = self.resolved_for(l);
-        s.bg_alpha = self.window.alpha;
+        let alpha = pane_alpha(&bg_effect::plan_for(&r), &self.window);
+        s.bg_alpha = alpha;
         let spec = bg_image::spec_of(&r);
         s.bg_image = spec.as_ref().and_then(|sp| {
             self.bg_cache.ready(&sp.path).map(|image| bg_image::Paint {
@@ -209,10 +396,108 @@ impl Root {
                 dim: f32::from(sp.dim) / 100.0,
             })
         });
-        s.min_contrast = crate::readable::effective(
-            crate::readable::setting(&r),
-            spec.is_some(),
-            self.window.see_through(),
+        s.min_contrast =
+            crate::readable::effective(crate::readable::setting(&r), spec.is_some(), alpha < 1.0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bg_effect::{Effect, plan};
+    use nekoterm_core::platform::backdrop::Backdrop;
+
+    fn ok(_: Backdrop) -> Result<(), String> {
+        Ok(())
+    }
+    fn solid() -> Plan {
+        plan(100, Effect::Frosted, &ok)
+    }
+    fn see_through(opacity: u8) -> Plan {
+        plan(opacity, Effect::Frosted, &ok)
+    }
+    fn look_of(p: &Plan) -> WindowLook {
+        WindowLook {
+            mode: p.mode,
+            alpha: p.alpha(),
+            frame_extended: false,
+        }
+    }
+
+    #[test]
+    fn a_changed_window_look_reaches_every_pane_of_the_tab() {
+        let all = [PaneId::alloc(), PaneId::alloc(), PaneId::alloc()];
+        assert_eq!(
+            panes_to_refresh(true, &[all[1]], &all),
+            all.to_vec(),
+            "the fill of each pane depends on the window"
         );
+        assert_eq!(panes_to_refresh(false, &[all[1]], &all), vec![all[1]]);
+    }
+
+    #[test]
+    fn closing_a_pane_refills_the_panes_when_the_window_look_changed() {
+        assert_eq!(follow(true), Follow::AllPanes);
+        assert_eq!(follow(false), Follow::ImagesOnly);
+    }
+
+    #[test]
+    fn a_tab_is_see_through_when_any_pane_wants_it() {
+        // The active pane is solid, the other one is not: the window is see-through.
+        let t = tab_plan(solid(), &[see_through(70)]);
+        assert_eq!(t.mode, Mode::Material(Backdrop::Acrylic));
+        assert!((t.alpha() - 0.7).abs() < 1e-6);
+        // The active pane's own choice comes first.
+        let t = tab_plan(see_through(60), &[see_through(80)]);
+        assert_eq!(t.opacity, 60);
+        // All solid, or alone and solid: solid.
+        assert_eq!(tab_plan(solid(), &[solid(), solid()]).mode, Mode::Solid);
+        assert_eq!(tab_plan(solid(), &[]).mode, Mode::Solid);
+    }
+
+    #[test]
+    fn each_pane_gets_its_own_fill_in_a_split_with_a_solid_and_a_see_through_pane() {
+        let (a, b) = (solid(), see_through(70));
+        let window = look_of(&tab_plan(a, &[b]));
+        assert!(window.see_through());
+        assert_eq!(pane_alpha(&a, &window), 1.0, "the solid pane stays solid");
+        assert!((pane_alpha(&b, &window) - 0.7).abs() < 1e-6);
+        // Switching the active pane does not change either fill.
+        let window = look_of(&tab_plan(b, &[a]));
+        assert_eq!(pane_alpha(&a, &window), 1.0);
+        assert!((pane_alpha(&b, &window) - 0.7).abs() < 1e-6);
+        // A window that is not see-through (the effect failed) fills everything solid.
+        assert_eq!(pane_alpha(&b, &WindowLook::SOLID), 1.0);
+    }
+
+    #[test]
+    fn the_frame_is_given_back_when_the_material_goes_away() {
+        let material = Mode::Material(Backdrop::Mica);
+        let s = frame_step(false, material);
+        assert_eq!(
+            s,
+            FrameStep {
+                extended: true,
+                reset: false
+            }
+        );
+        // Material to Clear or Solid: reset once, then not again.
+        for next in [Mode::Clear, Mode::Solid] {
+            let s = frame_step(true, next);
+            assert_eq!(
+                s,
+                FrameStep {
+                    extended: false,
+                    reset: true
+                },
+                "{next:?}"
+            );
+            let again = frame_step(s.extended, next);
+            assert!(!again.reset, "{next:?}");
+        }
+        // Material to another material keeps the frame; never extended: nothing to give back.
+        assert!(!frame_step(true, Mode::Material(Backdrop::Acrylic)).reset);
+        assert!(!frame_step(false, Mode::Clear).reset);
+        assert!(!frame_step(false, Mode::Solid).reset);
     }
 }

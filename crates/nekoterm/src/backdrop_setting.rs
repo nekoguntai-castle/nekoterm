@@ -4,8 +4,8 @@
 
 use nekoterm_core::platform::backdrop::{self, Backdrop};
 
-/// The stored window effect (the one used below 100% opacity). A generic settings key, kept on
-/// this machine and not part of exports.
+/// The stored window effect (the one used below 100% opacity). A generic settings key; it is
+/// part of a profile's values, so it travels with profile exports.
 pub const KEY: &str = "ui.window_backdrop";
 
 /// What a backdrop request came to: the backdrop in force and, when the request could not be
@@ -53,6 +53,16 @@ pub fn apply_clear(window: &mut gpui::Window) -> Settled {
     window.set_background_appearance(gpui::WindowBackgroundAppearance::Transparent);
     // `None` only resets the system backdrop type; the window stays transparent.
     finish(window, Backdrop::None)
+}
+
+/// Give the window frame back after a material extended it (the window went clear or solid).
+/// A failure is logged and otherwise ignored: the window keeps working, only the frame differs.
+pub fn reset_frame(window: &gpui::Window) {
+    if let Some(hwnd) = hwnd_of(window)
+        && let Err(e) = backdrop::reset_frame(hwnd)
+    {
+        eprintln!("nekoterm: could not reset the window frame: {e}");
+    }
 }
 
 fn finish(window: &mut gpui::Window, b: Backdrop) -> Settled {

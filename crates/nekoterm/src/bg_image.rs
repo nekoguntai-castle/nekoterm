@@ -326,6 +326,8 @@ pub struct Stamp {
     pub modified: Option<SystemTime>,
 }
 
+/// Reads the file's metadata. This touches the disk: only ever call it off the UI thread (the
+/// loading task and the re-check task do; `Cache::lookup` and `Cache::ready` never do).
 pub fn stamp_of(path: &Path) -> Stamp {
     let m = std::fs::metadata(path).ok();
     Stamp {
@@ -335,6 +337,9 @@ pub fn stamp_of(path: &Path) -> Stamp {
     }
 }
 
+/// How the cache reads a file's stamp (replaced in tests to count disk access).
+pub type StatFn = Arc<dyn Fn(&Path) -> Stamp + Send + Sync>;
+
 #[derive(Clone, Debug)]
 pub enum State {
     Loading,
@@ -342,60 +347,174 @@ pub enum State {
     Failed(String),
 }
 
-/// What the root keeps: one decoded picture per file as it was (at most a few at a time).
-#[derive(Default)]
+struct Entry {
+    /// The stamp the picture was read at (none while the first load runs).
+    stamp: Option<Stamp>,
+    state: State,
+    /// Last time a pane asked for it (a counter, not a clock).
+    used: u64,
+    /// The file changed: the next lookup starts a new load.
+    restart: bool,
+}
+
+/// What the root keeps: one decoded picture per path. Nothing here reads the disk; a file that
+/// changed is noticed by `note_stamp`, fed from a background re-check.
 pub struct Cache {
-    map: HashMap<Stamp, State>,
+    map: HashMap<PathBuf, Entry>,
+    tick: u64,
+    stat: StatFn,
+}
+
+impl Entry {
+    /// A load is running. An entry waiting for a restart is `Loading` too but nothing runs for
+    /// it until a pane asks again, so it can be forgotten.
+    fn loading(&self) -> bool {
+        matches!(self.state, State::Loading) && !self.restart
+    }
+}
+
+impl Default for Cache {
+    fn default() -> Self {
+        Cache::with_stat(Arc::new(stamp_of))
+    }
 }
 
 /// What a lookup found; `Start` means the caller must begin the load (the entry is `Loading`).
 pub enum Lookup {
-    Start(Stamp),
+    Start,
     Loading,
     Ready,
     Failed(String),
 }
 
-/// Most pictures kept at once (one per profile at most in practice).
+/// Most entries kept once none of the extra ones is in use or loading.
 const KEEP: usize = 6;
 
 impl Cache {
+    pub fn with_stat(stat: StatFn) -> Cache {
+        Cache {
+            map: HashMap::new(),
+            tick: 0,
+            stat,
+        }
+    }
+
+    /// The function the background tasks use to read a stamp.
+    pub fn stat_fn(&self) -> StatFn {
+        self.stat.clone()
+    }
+
+    /// Mark the path as wanted now and say what to do about it. No disk access.
     pub fn lookup(&mut self, path: &Path) -> Lookup {
-        let stamp = stamp_of(path);
-        match self.map.get(&stamp) {
-            Some(State::Ready(_)) => Lookup::Ready,
-            Some(State::Failed(e)) => Lookup::Failed(e.clone()),
-            Some(State::Loading) => Lookup::Loading,
-            None => {
-                // The file changed or is new: forget older entries for the same path, then
-                // the oldest ones beyond the limit.
-                self.map.retain(|k, _| k.path != stamp.path);
-                if self.map.len() >= KEEP {
-                    self.map.clear();
+        self.tick += 1;
+        let tick = self.tick;
+        match self.map.get_mut(path) {
+            Some(e) => {
+                e.used = tick;
+                if e.restart {
+                    e.restart = false;
+                    return Lookup::Start;
                 }
-                self.map.insert(stamp.clone(), State::Loading);
-                Lookup::Start(stamp)
+                match &e.state {
+                    State::Ready(_) => Lookup::Ready,
+                    State::Failed(m) => Lookup::Failed(m.clone()),
+                    State::Loading => Lookup::Loading,
+                }
+            }
+            None => {
+                self.map.insert(
+                    path.to_path_buf(),
+                    Entry {
+                        stamp: None,
+                        state: State::Loading,
+                        used: tick,
+                        restart: false,
+                    },
+                );
+                Lookup::Start
             }
         }
     }
 
-    pub fn finish(&mut self, stamp: Stamp, result: Result<Arc<RenderImage>, String>) {
+    /// A load ended. Returns a picture this replaced, which the caller drops from the window.
+    /// An entry that is gone meanwhile is not brought back.
+    pub fn finish(
+        &mut self,
+        path: &Path,
+        stamp: Stamp,
+        result: Result<Arc<RenderImage>, String>,
+    ) -> Option<Arc<RenderImage>> {
+        let e = self.map.get_mut(path)?;
         let state = match result {
             Ok(i) => State::Ready(i),
-            Err(e) => State::Failed(e),
+            Err(msg) => State::Failed(msg),
         };
-        // An entry that was dropped meanwhile (the file changed again) is not brought back.
-        if let Some(slot) = self.map.get_mut(&stamp) {
-            *slot = state;
+        e.stamp = Some(stamp);
+        match std::mem::replace(&mut e.state, state) {
+            State::Ready(old) => Some(old),
+            _ => None,
         }
     }
 
-    /// The decoded picture for this file, if it is loaded (no side effects).
+    /// The decoded picture for this file, if it is loaded. No disk access.
     pub fn ready(&self, path: &Path) -> Option<Arc<RenderImage>> {
-        match self.map.get(&stamp_of(path)) {
-            Some(State::Ready(i)) => Some(i.clone()),
+        match self.map.get(path) {
+            Some(Entry {
+                state: State::Ready(i),
+                ..
+            }) => Some(i.clone()),
             _ => None,
         }
+    }
+
+    /// Paths worth re-checking on disk (those not being loaded right now).
+    pub fn to_check(&self) -> Vec<PathBuf> {
+        self.map
+            .iter()
+            .filter(|(_, e)| !matches!(e.state, State::Loading))
+            .map(|(p, _)| p.clone())
+            .collect()
+    }
+
+    /// A fresh stamp from the background re-check. When it differs from the one the picture was
+    /// read at, the picture is forgotten and the next lookup starts a load. Returns whether it
+    /// changed and the picture to drop from the window.
+    pub fn note_stamp(&mut self, path: &Path, stamp: Stamp) -> (bool, Option<Arc<RenderImage>>) {
+        let Some(e) = self.map.get_mut(path) else {
+            return (false, None);
+        };
+        if matches!(e.state, State::Loading) || e.stamp.as_ref() == Some(&stamp) {
+            return (false, None);
+        }
+        e.restart = true;
+        let old = match std::mem::replace(&mut e.state, State::Loading) {
+            State::Ready(i) => Some(i),
+            _ => None,
+        };
+        (true, old)
+    }
+
+    /// Forget the least recently used entries beyond `KEEP` that no pane uses and that are not
+    /// loading (one waiting for a restart is not). Returns the pictures to drop from the window.
+    pub fn evict(&mut self, in_use: &[PathBuf]) -> Vec<Arc<RenderImage>> {
+        let mut dropped = Vec::new();
+        while self.map.len() > KEEP {
+            let victim = self
+                .map
+                .iter()
+                .filter(|(p, e)| !e.loading() && !in_use.contains(p))
+                .min_by_key(|(_, e)| e.used)
+                .map(|(p, _)| p.clone());
+            let Some(p) = victim else { break };
+            if let Some(Entry {
+                state: State::Ready(i),
+                ..
+            }) = self.map.remove(&p)
+            {
+                dropped.push(i);
+            }
+        }
+        dropped
     }
 
     #[cfg(test)]
@@ -775,24 +894,166 @@ mod tests {
         assert!(placements(Fit::Tile, Position::Center, (10.0, 10.0), (0.0, 10.0)).is_empty());
     }
 
+    fn img() -> Arc<RenderImage> {
+        Arc::new(RenderImage::new(vec![image::Frame::new(
+            image::RgbaImage::new(1, 1),
+        )]))
+    }
+
+    fn stamp(p: &Path, len: u64) -> Stamp {
+        Stamp {
+            path: p.to_path_buf(),
+            len,
+            modified: None,
+        }
+    }
+
+    fn pics(n: usize) -> Vec<PathBuf> {
+        (0..n)
+            .map(|i| PathBuf::from(format!("/pics/{i}.png")))
+            .collect()
+    }
+
+    /// Asks for each path, finishing the load of those in `ready` (with this picture).
+    fn load_into(c: &mut Cache, p: &Path, ok: Option<Arc<RenderImage>>) {
+        assert!(matches!(c.lookup(p), Lookup::Start));
+        match ok {
+            Some(i) => c.finish(p, stamp(p, 1), Ok(i)),
+            None => None,
+        };
+    }
+
     #[test]
     fn the_cache_loads_once_and_notices_a_changed_file() {
-        let dir = tempfile::tempdir().unwrap();
-        let p = dir.path().join("a.png");
-        std::fs::write(&p, b"x").unwrap();
+        let p = PathBuf::from("/pics/a.png");
         let mut c = Cache::default();
-        let Lookup::Start(stamp) = c.lookup(&p) else {
-            panic!("first lookup starts a load")
-        };
+        assert!(matches!(c.lookup(&p), Lookup::Start));
         assert!(matches!(c.lookup(&p), Lookup::Loading));
-        c.finish(stamp.clone(), Err("bad".into()));
+        c.finish(&p, stamp(&p, 1), Err("bad".into()));
         assert!(matches!(c.lookup(&p), Lookup::Failed(e) if e == "bad"));
-        // The file changes (another size): looked at again, the old entry is gone.
-        std::fs::write(&p, b"xyz").unwrap();
-        assert!(matches!(c.lookup(&p), Lookup::Start(_)));
-        assert_eq!(c.len(), 1);
-        // A late result for the old file is dropped.
-        c.finish(stamp, Err("late".into()));
+        // The same stamp again: nothing to do.
+        assert!(!c.note_stamp(&p, stamp(&p, 1)).0);
+        assert!(matches!(c.lookup(&p), Lookup::Failed(_)));
+        // The file changed: the next lookup starts a load, once.
+        assert!(c.note_stamp(&p, stamp(&p, 2)).0);
+        assert!(matches!(c.lookup(&p), Lookup::Start));
         assert!(matches!(c.lookup(&p), Lookup::Loading));
+        assert_eq!(c.len(), 1);
+        // While loading a stamp is not looked at.
+        assert!(!c.note_stamp(&p, stamp(&p, 3)).0);
+    }
+
+    #[test]
+    fn many_pictures_in_use_are_never_evicted_or_reloaded() {
+        let all = pics(KEEP + 3);
+        let mut c = Cache::default();
+        for p in &all {
+            load_into(&mut c, p, Some(img()));
+        }
+        assert!(c.evict(&all).is_empty());
+        for p in &all {
+            assert!(matches!(c.lookup(p), Lookup::Ready), "{p:?}");
+            assert!(c.ready(p).is_some());
+        }
+        assert_eq!(c.len(), KEEP + 3);
+    }
+
+    #[test]
+    fn eviction_takes_the_oldest_unused_ready_ones_and_reports_them() {
+        let all = pics(9);
+        let imgs: Vec<_> = (0..9).map(|_| img()).collect();
+        let mut c = Cache::default();
+        for (i, p) in all.iter().enumerate() {
+            match i {
+                3 => {
+                    // Still loading.
+                    assert!(matches!(c.lookup(p), Lookup::Start));
+                }
+                2 => {
+                    assert!(matches!(c.lookup(p), Lookup::Start));
+                    c.finish(p, stamp(p, 1), Err("bad".into()));
+                }
+                _ => load_into(&mut c, p, Some(imgs[i].clone())),
+            }
+        }
+        // Only the second picture is in use.
+        let dropped = c.evict(&all[1..2]);
+        // Nine entries, six kept: the oldest three that are neither in use nor loading go
+        // (0, the failed 2, and 4); only the pictures among them are reported.
+        assert_eq!(dropped.len(), 2);
+        assert!(Arc::ptr_eq(&dropped[0], &imgs[0]));
+        assert!(Arc::ptr_eq(&dropped[1], &imgs[4]));
+        assert_eq!(c.len(), 6);
+        assert!(
+            matches!(c.lookup(&all[3]), Lookup::Loading),
+            "loading survives"
+        );
+        assert!(c.ready(&all[1]).is_some(), "in use survives");
+        assert!(c.ready(&all[0]).is_none());
+        // Using a picture again makes it newer than the rest.
+        assert!(matches!(c.lookup(&all[5]), Lookup::Ready));
+        assert!(c.evict(&all[1..2]).is_empty(), "six is within the limit");
+    }
+
+    #[test]
+    fn an_unused_entry_waiting_for_a_restart_is_evicted() {
+        let all = pics(KEEP + 1);
+        let mut c = Cache::default();
+        for p in &all {
+            load_into(&mut c, p, Some(img()));
+        }
+        // The first file changed (it now waits for a restart) and no pane asks for it again.
+        let (changed, _) = c.note_stamp(&all[0], stamp(&all[0], 99));
+        assert!(changed);
+        // Every other entry is in use, so only the waiting one can go.
+        c.evict(&all[1..]);
+        assert_eq!(c.len(), KEEP, "the cache is back within the limit");
+    }
+
+    #[test]
+    fn a_changed_file_reports_the_old_picture_for_dropping() {
+        let p = PathBuf::from("/pics/a.png");
+        let mut c = Cache::default();
+        let first = img();
+        load_into(&mut c, &p, Some(first.clone()));
+        let (changed, old) = c.note_stamp(&p, stamp(&p, 9));
+        assert!(changed);
+        assert!(Arc::ptr_eq(&old.unwrap(), &first));
+        assert!(c.ready(&p).is_none());
+        assert!(matches!(c.lookup(&p), Lookup::Start));
+        // The result of the new load: nothing older to drop.
+        assert!(c.finish(&p, stamp(&p, 9), Ok(img())).is_none());
+        // A result for an entry that is gone brings nothing back.
+        assert!(
+            c.finish(Path::new("/gone.png"), stamp(&p, 1), Ok(img()))
+                .is_none()
+        );
+        assert_eq!(c.len(), 1);
+    }
+
+    #[test]
+    fn asking_for_a_picture_never_touches_the_disk() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let n = Arc::new(AtomicUsize::new(0));
+        let n2 = n.clone();
+        let mut c = Cache::with_stat(Arc::new(move |p: &Path| {
+            n2.fetch_add(1, Ordering::SeqCst);
+            stamp(p, 1)
+        }));
+        let p = PathBuf::from("/pics/a.png");
+        for _ in 0..3 {
+            let _ = c.lookup(&p);
+            let _ = c.ready(&p);
+        }
+        c.finish(&p, stamp(&p, 1), Ok(img()));
+        for _ in 0..3 {
+            let _ = c.lookup(&p);
+            let _ = c.ready(&p);
+            let _ = c.to_check();
+        }
+        assert_eq!(n.load(Ordering::SeqCst), 0, "no stat on the UI thread");
+        // The background tasks get the function and use it.
+        (c.stat_fn())(&p);
+        assert_eq!(n.load(Ordering::SeqCst), 1);
     }
 }
