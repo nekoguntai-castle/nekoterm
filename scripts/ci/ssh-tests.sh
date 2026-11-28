@@ -49,13 +49,16 @@ ports=$(echo "$env_out" | sed -n 's/^PORT_[A-Z_0-9]*=//p')
 # integration tests already run in the `test` job. Using --all-features keeps one unified
 # nekoterm-core build across ssh-tests.sh, telnet-tests.sh and inband-tests.sh.
 test_args=()
-while IFS= read -r f; do
-  name=$(basename "$f" .rs)
+while IFS= read -r name; do
   case "$name" in
-    inband_* | *_bench | *_bench_*) continue ;;
+    common | inband_* | perf_benches | *_bench | *_bench_*) continue ;;
   esac
   test_args+=(--test "$name")
-done < <(grep -l 'fx!(' "$ROOT"/crates/nekoterm-core/tests/*.rs | LC_ALL=C sort)
+done < <(
+  grep -rl 'fx!(' "$ROOT"/crates/nekoterm-core/tests/ \
+    | sed -En 's|.*crates/nekoterm-core/tests/([^/.]+)(/.*\|\.rs)$|\1|p' \
+    | LC_ALL=C sort -u
+)
 
 if [ "${#test_args[@]}" -eq 0 ]; then
   echo "ssh-tests: found no SSH fixture test targets" >&2

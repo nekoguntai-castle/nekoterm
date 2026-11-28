@@ -300,16 +300,19 @@ jobs:
         shell: bash
         run: |
           test_args=(--lib)
-          while IFS= read -r f; do
-            name=$(basename "$f" .rs)
+          while IFS= read -r name; do
             case "$name" in
-              inband_* | *_bench | *_bench_*) continue ;;
+              common | inband_* | perf_benches | *_bench | *_bench_*) continue ;;
             esac
             test_args+=(--test "$name")
-          done < <(grep -l 'fx!(' crates/nekoterm-core/tests/*.rs | LC_ALL=C sort)
+          done < <(
+            grep -rl 'fx!(' crates/nekoterm-core/tests/ \
+              | sed -En 's|.*crates/nekoterm-core/tests/([^/.]+)(/.*\|\.rs)$|\1|p' \
+              | LC_ALL=C sort -u
+          )
           [ -f crates/nekoterm-core/tests/fixture/telnet-fixture.sh ] && test_args+=(--test telnet_docker)
           if [ -f crates/nekoterm-core/tests/fixture/inband-fixture.sh ]; then
-            test_args+=(--test inband_driver --test inband_regress --test inband_sink --test inband_sink2 --test inband_fuzz --test inband_random --test inband_interop)
+            test_args+=(--test inband_suite --test inband_regress --test inband_interop)
           fi
           cargo test --release -p nekoterm-core --all-features "${test_args[@]}" --no-run
 
