@@ -38,6 +38,7 @@
                       one the stage is skipped).
 .PARAMETER SshKey     Private key for the smoke SSH stage (smoke.ps1's default when omitted).
 .PARAMETER SkipBuild  Package the exe already in the target directory instead of building.
+.PARAMETER AllowUnchecked  Accept an exe that cannot be run on this host (an arm64 exe on an x64 host). Without it such a build FAILS (only the test-hooks scan of its bytes could be done). With it the build goes on and the summary says "version not checked".
 #>
 #requires -Version 7
 [CmdletBinding()]
@@ -51,7 +52,8 @@ param(
     [switch]$PortableSmoke,
     [string]$SshTarget = $env:NEKOTERM_SMOKE_SSH_TARGET,
     [string]$SshKey = '',
-    [switch]$SkipBuild
+    [switch]$SkipBuild,
+    [switch]$AllowUnchecked
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version 2.0
@@ -235,7 +237,7 @@ $envBackup = @{}
 foreach ($e in Get-ChildItem Env:) { $envBackup[$e.Name] = $e.Value }
 
 foreach ($a in $Arches) {
-    $r = [ordered]@{ Arch = $a; Exe = $null; ExeMB = $null; Zip = $null; Sha256 = $null; BuildSec = $null; Smoke = 'not requested'; InstallSmoke = 'not requested'; Setup = $null; SetupSha256 = $null; SetupSmoke = 'not requested'; Portable = $null; PortableSha256 = $null; PortableSmoke = 'not requested'; Failed = $null }
+    $r = [ordered]@{ Arch = $a; VersionChecked = $null; Exe = $null; ExeMB = $null; Zip = $null; Sha256 = $null; BuildSec = $null; Smoke = 'not requested'; InstallSmoke = 'not requested'; Setup = $null; SetupSha256 = $null; SetupSmoke = 'not requested'; Portable = $null; PortableSha256 = $null; PortableSmoke = 'not requested'; Failed = $null }
     $results.Add($r)
     try {
         $exe = Join-Path $targetRoot "$($Triples[$a])\release\nekoterm.exe"
@@ -253,12 +255,13 @@ foreach ($a in $Arches) {
         }
         if (-not (Test-Path -LiteralPath $exe)) { throw "built exe not found: $exe" }
         Step "Check the exe $a (no test hooks, right version)"
-        & (Join-Path $PSScriptRoot check-exe-version.ps1) -Exe $exe
+        $chk = @(& (Join-Path $PSScriptRoot check-exe-version.ps1) -Exe $exe -AllowUnchecked:$AllowUnchecked)[-1]
+        $r.VersionChecked = [bool]$chk.VersionChecked
         $r.Exe = $exe
         $r.ExeMB = [math]::Round((Get-Item -LiteralPath $exe).Length / 1MB, 2)
 
         Step "Package $a"
-        $lines = @(& (Join-Path $PSScriptRoot 'package.ps1') -Arch $a -Exe $exe -ConptyDir $ConptyDir -OutDir $OutDir 6>&1 |
+        $lines = @(& (Join-Path $PSScriptRoot 'package.ps1') -Arch $a -Exe $exe -ConptyDir $ConptyDir -OutDir $OutDir -AllowUnchecked:$AllowUnchecked 6>&1 |
             ForEach-Object { $t = "$_"; Write-Host $t; $t })
         $wrote = @($lines | Where-Object { $_ -match '^Wrote (.+) \(\d+(\.\d+)? MB\)$' })
         if ($wrote.Count -ne 1) { throw 'could not find the zip path in package.ps1 output' }
@@ -268,7 +271,7 @@ foreach ($a in $Arches) {
 
         # ---- Setup installer: stub + zip. build-setup.ps1 builds the stub in this developer environment.
         Step "Setup installer $a"
-        $slines = @(& (Join-Path $PSScriptRoot 'build-setup.ps1') -Arch $a -Zip $zip.FullName -OutDir $OutDir 6>&1 |
+        $slines = @(& (Join-Path $PSScriptRoot 'build-setup.ps1') -Arch $a -Zip $zip.FullName -OutDir $OutDir -AllowUnchecked:$AllowUnchecked 6>&1 |
             ForEach-Object { $t = "$_"; Write-Host $t; $t })
         $swrote = @($slines | Where-Object { $_ -match '^Wrote (.+\.exe) \(' })
         if ($swrote.Count -ne 1) { throw 'could not find the setup exe path in build-setup.ps1 output' }
@@ -277,7 +280,7 @@ foreach ($a in $Arches) {
 
         # ---- Portable exe: the same release exe, shipped alone (inbox ConPTY, data in the normal per-user folder).
         Step "Portable exe $a"
-        $plines = @(& (Join-Path $PSScriptRoot 'build-portable.ps1') -Arch $a -OutDir $OutDir -SkipBuild 6>&1 |
+        $plines = @(& (Join-Path $PSScriptRoot 'build-portable.ps1') -Arch $a -OutDir $OutDir -SkipBuild -AllowUnchecked:$AllowUnchecked 6>&1 |
             ForEach-Object { $t = "$_"; Write-Host $t; $t })
         $pwrote = @($plines | Where-Object { $_ -match '^Wrote (.+\.exe) \(' })
         if ($pwrote.Count -ne 1) { throw 'could not find the portable exe path in build-portable.ps1 output' }
@@ -370,6 +373,7 @@ $bad = 0
 foreach ($r in $results) {
     Write-Host ("[{0}] {1}" -f $r.Arch, $(if ($r.Failed) { 'FAILED: ' + $r.Failed } else { 'ok' }))
     if ($r.Exe) { Write-Host ("    exe     {0} ({1} MB)" -f $r.Exe, $r.ExeMB) }
+    if ($r.Exe) { Write-Host ("    version {0}" -f $(if ($r.VersionChecked) { "checked (no test hooks, reports the expected version)" } else { "version not checked (the exe cannot run on this host; only the test-hooks scan of its bytes was done; -AllowUnchecked)" })) }
     if ($r.Zip) { Write-Host ("    zip     {0}`n    sha256  {1}" -f $r.Zip, $r.Sha256) }
     if ($r.Setup) { Write-Host ("    setup   {0}`n    sha256  {1}" -f $r.Setup, $r.SetupSha256) }
     if ($r.Portable) { Write-Host ("    portable {0}`n    sha256  {1}" -f $r.Portable, $r.PortableSha256) }

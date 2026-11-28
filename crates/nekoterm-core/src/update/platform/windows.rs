@@ -32,11 +32,12 @@ fn wide(s: &str) -> Vec<u16> {
 }
 
 /// `InstallLocation` of the uninstall entry at `key` (under HKCU), if the entry exists. Any length:
-/// the size is asked first, so a long path is read whole instead of being taken for "no entry".
+/// the size is asked first, so a long path is read whole instead of being taken for "no entry",
+/// and a value that grows in between is read again (see [`super::read_sized_utf16`]).
 fn install_location_at(key: &str) -> Option<String> {
     use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_SZ, RegGetValueW};
     let (key, value) = (wide(key), wide("InstallLocation"));
-    let get = |buf: *mut u16, size: &mut u32| -> u32 {
+    let buf = super::read_sized_utf16(|buf, size| {
         // SAFETY: both names are NUL-terminated, and the buffer (or null with size 0) agrees with `size`.
         unsafe {
             RegGetValueW(
@@ -49,15 +50,7 @@ fn install_location_at(key: &str) -> Option<String> {
                 size,
             )
         }
-    };
-    let mut size = 0u32;
-    if get(std::ptr::null_mut(), &mut size) != 0 || size == 0 || size > 64 * 1024 {
-        return None;
-    }
-    let mut buf = vec![0u16; (size as usize).div_ceil(2)];
-    if get(buf.as_mut_ptr(), &mut size) != 0 {
-        return None;
-    }
+    })?;
     let n = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
     Some(String::from_utf16_lossy(&buf[..n])).filter(|s| !s.is_empty())
 }
@@ -65,8 +58,8 @@ fn install_location_at(key: &str) -> Option<String> {
 /// The `InstallLocation` as stored, if this is an installed build (the rule is
 /// [`super::installed_rule`]); anything else is a portable exe.
 fn installed_location() -> Option<String> {
-    let exe_dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
-    super::installed_rule(install_location_at(UNINSTALL_KEY), &exe_dir)
+    let exe = std::env::current_exe().ok()?;
+    super::installed_rule(install_location_at(UNINSTALL_KEY), &exe)
 }
 
 pub(super) fn installer_supported() -> bool {
@@ -98,27 +91,48 @@ pub(super) fn start_installer(path: &Path) -> io::Result<()> {
 mod tests {
     use super::*;
     use std::io::Write;
+    use std::sync::atomic::{AtomicU32, Ordering};
     use windows_sys::Win32::System::Registry::{
-        HKEY, HKEY_CURRENT_USER, KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey,
-        RegCreateKeyExW, RegDeleteKeyW, RegSetValueExW,
+        HKEY, HKEY_CURRENT_USER, KEY_WRITE, REG_DWORD, REG_EXPAND_SZ, REG_OPTION_NON_VOLATILE,
+        REG_SZ, RegCloseKey, RegCreateKeyExW, RegDeleteKeyW, RegSetValueExW,
     };
+
+    /// Closes the registry handle on every path (a failed assert included).
+    struct OpenKey(HKEY);
+
+    impl Drop for OpenKey {
+        fn drop(&mut self) {
+            // SAFETY: the handle came from `RegCreateKeyExW` and is closed once.
+            unsafe { RegCloseKey(self.0) };
+        }
+    }
 
     /// A throwaway key (never the real `NekoTerm` entry), deleted when dropped.
     struct TempKey(String);
 
+    static COUNTER: AtomicU32 = AtomicU32::new(0);
+
     impl TempKey {
         fn new(location: &str) -> TempKey {
+            let data: Vec<u8> = wide(location)
+                .iter()
+                .flat_map(|c| c.to_le_bytes())
+                .collect();
+            TempKey::with_value(REG_SZ, &data)
+        }
+
+        /// A key whose `InstallLocation` has this registry type and these raw bytes.
+        fn with_value(kind: u32, data: &[u8]) -> TempKey {
             let name = format!(
-                r"Software\NekoTermTest-update-{}-{:p}",
+                r"Software\NekoTermTest-update-{}-{}",
                 std::process::id(),
-                &location
+                COUNTER.fetch_add(1, Ordering::Relaxed)
             );
             let (k, v) = (wide(&name), wide("InstallLocation"));
-            let data = wide(location);
             let mut h: HKEY = std::ptr::null_mut();
-            // SAFETY: NUL-terminated names, a valid out pointer, and a byte count that matches `data`.
-            unsafe {
-                let r = RegCreateKeyExW(
+            // SAFETY: NUL-terminated names and a valid out pointer.
+            let r = unsafe {
+                RegCreateKeyExW(
                     HKEY_CURRENT_USER,
                     k.as_ptr(),
                     0,
@@ -128,20 +142,18 @@ mod tests {
                     std::ptr::null(),
                     &mut h,
                     std::ptr::null_mut(),
-                );
-                assert_eq!(r, 0, "could not create the test key");
-                let r = RegSetValueExW(
-                    h,
-                    v.as_ptr(),
-                    0,
-                    REG_SZ,
-                    data.as_ptr().cast(),
-                    (data.len() * 2) as u32,
-                );
-                assert_eq!(r, 0, "could not set the test value");
-                RegCloseKey(h);
-            }
-            TempKey(name)
+                )
+            };
+            assert_eq!(r, 0, "could not create the test key");
+            // Both guards exist before anything can fail: the handle is closed, then the key deleted.
+            let guard = TempKey(name);
+            let key = OpenKey(h);
+            // SAFETY: a valid handle, a NUL-terminated name, and a byte count that matches `data`.
+            let r = unsafe {
+                RegSetValueExW(key.0, v.as_ptr(), 0, kind, data.as_ptr(), data.len() as u32)
+            };
+            assert_eq!(r, 0, "could not set the test value");
+            guard
         }
     }
 
@@ -151,6 +163,10 @@ mod tests {
             // SAFETY: NUL-terminated name.
             unsafe { RegDeleteKeyW(HKEY_CURRENT_USER, k.as_ptr()) };
         }
+    }
+
+    fn utf16_bytes(s: &str) -> Vec<u8> {
+        s.encode_utf16().flat_map(|c| c.to_le_bytes()).collect()
     }
 
     #[test]
@@ -170,14 +186,36 @@ mod tests {
     }
 
     #[test]
-    fn an_installed_copy_is_found_by_the_entry_case_insensitively() {
+    fn the_install_location_is_read_whatever_its_stored_shape() {
+        // No terminating NUL stored: the OS adds one, the text is whole.
+        let key = TempKey::with_value(REG_SZ, &utf16_bytes(r"C:\no\nul"));
+        assert_eq!(install_location_at(&key.0), Some(r"C:\no\nul".to_string()));
+        // Empty: with a NUL, and with no data at all.
+        let key = TempKey::with_value(REG_SZ, &utf16_bytes("\0"));
+        assert_eq!(install_location_at(&key.0), None);
+        let key = TempKey::with_value(REG_SZ, &[]);
+        assert_eq!(install_location_at(&key.0), None);
+        // A number is not a folder.
+        let key = TempKey::with_value(REG_DWORD, &1u32.to_le_bytes());
+        assert_eq!(install_location_at(&key.0), None);
+        // An expandable string comes back expanded (the flag asks for plain strings and the OS expands
+        // them), so the rule below then sees a real folder, not "%...%".
+        let key = TempKey::with_value(REG_EXPAND_SZ, &utf16_bytes("%SystemDrive%\\Programs\0"));
+        let got = install_location_at(&key.0);
+        let drive = std::env::var("SystemDrive").unwrap();
+        assert_eq!(got, Some(format!(r"{drive}\Programs")));
+    }
+
+    #[test]
+    fn an_entry_spelled_in_another_letter_case_is_found() {
         let t = tempfile::tempdir().unwrap();
         let dir = t.path().join("NekoTerm");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("install-manifest.txt"), b"x").unwrap();
         let shouted = dir.to_string_lossy().to_uppercase();
         let key = TempKey::new(&shouted);
-        let found = super::super::installed_rule(install_location_at(&key.0), &dir);
+        let found =
+            super::super::installed_rule(install_location_at(&key.0), &dir.join("nekoterm.exe"));
         assert_eq!(found, Some(shouted));
     }
 
@@ -185,15 +223,23 @@ mod tests {
     /// write, rename or delete the file, which is what the verification relied on.
     #[test]
     fn a_held_file_can_be_started_but_not_replaced() {
+        const SHARING_VIOLATION: i32 = 32;
         let t = tempfile::tempdir().unwrap();
         let exe = t.path().join("held.exe");
         std::fs::copy(std::env::current_exe().unwrap(), &exe).unwrap();
         let mut o = OpenOptions::new();
         super::super::configure_sealed(&mut o);
         let held = o.open(&exe).unwrap();
-        assert!(std::fs::OpenOptions::new().write(true).open(&exe).is_err());
-        assert!(std::fs::remove_file(&exe).is_err());
-        assert!(std::fs::rename(&exe, t.path().join("moved.exe")).is_err());
+        let code = |e: io::Error| e.raw_os_error();
+        let write = std::fs::OpenOptions::new().write(true).open(&exe);
+        assert_eq!(
+            write.map(|_| ()).map_err(code),
+            Err(Some(SHARING_VIOLATION))
+        );
+        let del = std::fs::remove_file(&exe);
+        assert_eq!(del.map_err(code), Err(Some(SHARING_VIOLATION)));
+        let mv = std::fs::rename(&exe, t.path().join("moved.exe"));
+        assert_eq!(mv.map_err(code), Err(Some(SHARING_VIOLATION)));
         let status = std::process::Command::new(&exe)
             .arg("--list")
             .stdout(std::process::Stdio::null())
@@ -201,7 +247,20 @@ mod tests {
             .expect("the held file could not be started");
         assert!(status.success());
         drop(held);
-        let mut f = std::fs::OpenOptions::new().write(true).open(&exe).unwrap();
+        // A scanner may hold a fresh exe for a moment after the handle is gone: retry for up to 2 s.
+        let start = std::time::Instant::now();
+        let mut f = loop {
+            match std::fs::OpenOptions::new().write(true).open(&exe) {
+                Ok(f) => break f,
+                Err(e)
+                    if e.raw_os_error() == Some(SHARING_VIOLATION)
+                        && start.elapsed().as_secs() < 2 =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                Err(e) => panic!("the file stayed locked after the handle was dropped: {e}"),
+            }
+        };
         f.write_all(b"x").unwrap();
     }
 }
