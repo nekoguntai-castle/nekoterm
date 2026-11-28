@@ -1,0 +1,444 @@
+//! The release document: parsed strictly into the few fields used, then turned into an [`Offer`]
+//! or "no update". Everything in it is the server's word: the tag and the sizes are only checked,
+//! the title and notes are bounded and written out as plain text ([`super::text`]), and the file to
+//! download is chosen by the exact name this app expects for this system and version, never by
+//! position and never by anything in the notes.
+
+use super::MAX_DOWNLOAD_BYTES;
+use super::MAX_SIGNATURE_BYTES;
+use super::config::Config;
+use super::error::{UpdateError, short};
+use super::text;
+use super::version::Version;
+use serde::Deserialize;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Os {
+    Windows,
+    Linux,
+    MacOs,
+    Other,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Arch {
+    X64,
+    Arm64,
+    Other,
+}
+
+/// The system this build runs on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Target {
+    pub os: Os,
+    pub arch: Arch,
+}
+
+impl Target {
+    pub fn current() -> Target {
+        let os = if cfg!(windows) {
+            Os::Windows
+        } else if cfg!(target_os = "macos") {
+            Os::MacOs
+        } else if cfg!(target_os = "linux") {
+            Os::Linux
+        } else {
+            Os::Other
+        };
+        let arch = if cfg!(target_arch = "aarch64") {
+            Arch::Arm64
+        } else if cfg!(target_arch = "x86_64") {
+            Arch::X64
+        } else {
+            Arch::Other
+        };
+        Target { os, arch }
+    }
+
+    /// The exact file name of the installer of `version` for this system, or `None` where there
+    /// is no installer (Linux, macOS: the notice points to the releases page instead). The Windows
+    /// names are those `scripts/windows/release.ps1` writes: `NekoTerm-Setup-<version>-<arch>.exe`
+    /// with `<arch>` `arm64` or `x64`.
+    pub fn installer_name(&self, version: &Version) -> Option<String> {
+        let arch = match (self.os, self.arch) {
+            (Os::Windows, Arch::Arm64) => "arm64",
+            (Os::Windows, Arch::X64) => "x64",
+            _ => return None,
+        };
+        Some(format!("NekoTerm-Setup-{version}-{arch}.exe"))
+    }
+}
+
+/// The installer file and its signature, as the release lists them (already checked).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Installer {
+    pub name: String,
+    pub url: String,
+    /// Declared size in bytes, `1..=MAX_DOWNLOAD_BYTES`. The download must be exactly this long.
+    pub size: u64,
+    pub signature_url: String,
+    pub signature_size: u64,
+}
+
+/// A newer release this system could be told about.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Offer {
+    pub version: Version,
+    /// One line, bounded, control and bidi characters written out.
+    pub title: String,
+    /// Plain multi-line text, bounded, control and bidi characters written out.
+    pub notes: String,
+    /// `None` when this release has no installer for this system (or a listed one failed the
+    /// checks): the user is told a new version exists and where to get it.
+    pub installer: Option<Installer>,
+}
+
+/// Why a document is not an update (this is not an error).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoUpdate {
+    /// The newest release is the running version.
+    Same,
+    /// The newest release is older than the running version (never a downgrade).
+    Older,
+    Draft,
+    Prerelease,
+    /// The tag is not `vX.Y.Z`.
+    UnrecognisedTag,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CheckOutcome {
+    NoUpdate(NoUpdate),
+    Available(Offer),
+}
+
+#[derive(Deserialize)]
+struct RawRelease {
+    tag_name: String,
+    draft: bool,
+    prerelease: bool,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    body: Option<String>,
+    #[serde(default)]
+    assets: Vec<RawAsset>,
+}
+
+#[derive(Deserialize)]
+struct RawAsset {
+    name: String,
+    size: u64,
+    browser_download_url: String,
+}
+
+/// Turn the API's answer into an outcome. `body` is at most [`super::MAX_API_BYTES`] already.
+pub(crate) fn parse_release(
+    body: &[u8],
+    current: &Version,
+    target: Target,
+    cfg: &Config,
+) -> Result<CheckOutcome, UpdateError> {
+    let raw: RawRelease = serde_json::from_slice(body)
+        .map_err(|e| UpdateError::BadResponse(short(&format!("not a release document: {e}"))))?;
+    if raw.draft {
+        return Ok(CheckOutcome::NoUpdate(NoUpdate::Draft));
+    }
+    if raw.prerelease {
+        return Ok(CheckOutcome::NoUpdate(NoUpdate::Prerelease));
+    }
+    let Some(version) = Version::parse_tag(&raw.tag_name) else {
+        return Ok(CheckOutcome::NoUpdate(NoUpdate::UnrecognisedTag));
+    };
+    if version == *current {
+        return Ok(CheckOutcome::NoUpdate(NoUpdate::Same));
+    }
+    if version < *current {
+        return Ok(CheckOutcome::NoUpdate(NoUpdate::Older));
+    }
+    let installer = choose_installer(&raw.assets, &version, target, cfg);
+    let title = text::title(raw.name.as_deref().unwrap_or(""), text::TITLE_MAX);
+    let notes = text::notes(raw.body.as_deref().unwrap_or(""));
+    Ok(CheckOutcome::Available(Offer {
+        version,
+        title,
+        notes,
+        installer,
+    }))
+}
+
+/// The one asset with exactly the expected name (and its `.minisig`), at exactly the expected
+/// address, with a sane declared size. Anything else gives `None`: two assets of one name, a
+/// different address, a size of zero or over the cap.
+fn choose_installer(
+    assets: &[RawAsset],
+    version: &Version,
+    target: Target,
+    cfg: &Config,
+) -> Option<Installer> {
+    let name = target.installer_name(version)?;
+    let sig_name = format!("{name}.minisig");
+    let tag = version.tag();
+    let one = |wanted: &str| -> Option<&RawAsset> {
+        let mut it = assets.iter().filter(|a| a.name == wanted);
+        let first = it.next()?;
+        it.next().is_none().then_some(first)
+    };
+    let file = one(&name)?;
+    let sig = one(&sig_name)?;
+    if file.browser_download_url != cfg.asset_url(&tag, &name)
+        || sig.browser_download_url != cfg.asset_url(&tag, &sig_name)
+    {
+        return None;
+    }
+    if file.size == 0 || file.size > MAX_DOWNLOAD_BYTES {
+        return None;
+    }
+    if sig.size == 0 || sig.size > MAX_SIGNATURE_BYTES {
+        return None;
+    }
+    Some(Installer {
+        name,
+        url: file.browser_download_url.clone(),
+        size: file.size,
+        signature_url: sig.browser_download_url.clone(),
+        signature_size: sig.size,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn win(arch: Arch) -> Target {
+        Target {
+            os: Os::Windows,
+            arch,
+        }
+    }
+
+    fn cfg() -> Config {
+        Config::production()
+    }
+
+    fn v(a: u32, b: u32, c: u32) -> Version {
+        Version {
+            major: a,
+            minor: b,
+            patch: c,
+        }
+    }
+
+    fn release(tag: &str, draft: bool, pre: bool, assets: &str) -> String {
+        format!(
+            r#"{{"tag_name":"{tag}","draft":{draft},"prerelease":{pre},"name":"N","body":"B","assets":[{assets}],"extra":{{"x":[1,2]}}}}"#
+        )
+    }
+
+    fn asset(name: &str, size: u64, tag: &str) -> String {
+        format!(
+            r#"{{"name":"{name}","size":{size},"browser_download_url":"https://github.com/nekoguntai-castle/nekoterm/releases/download/{tag}/{name}","id":1}}"#
+        )
+    }
+
+    fn both(tag: &str, arch: &str) -> String {
+        let n = format!("NekoTerm-Setup-{}-{arch}.exe", &tag[1..]);
+        format!(
+            "{},{}",
+            asset(&n, 1000, tag),
+            asset(&format!("{n}.minisig"), 300, tag)
+        )
+    }
+
+    fn parse(json: &str, cur: Version, t: Target) -> Result<CheckOutcome, UpdateError> {
+        parse_release(json.as_bytes(), &cur, t, &cfg())
+    }
+
+    #[test]
+    fn installer_names_are_the_ones_release_ps1_writes() {
+        assert_eq!(
+            win(Arch::Arm64).installer_name(&v(1, 2, 3)).as_deref(),
+            Some("NekoTerm-Setup-1.2.3-arm64.exe")
+        );
+        assert_eq!(
+            win(Arch::X64).installer_name(&v(1, 2, 3)).as_deref(),
+            Some("NekoTerm-Setup-1.2.3-x64.exe")
+        );
+        let lin = Target {
+            os: Os::Linux,
+            arch: Arch::X64,
+        };
+        assert_eq!(lin.installer_name(&v(1, 2, 3)), None);
+    }
+
+    #[test]
+    fn a_newer_release_is_offered_with_its_installer() {
+        let j = release("v0.2.0", false, false, &both("v0.2.0", "arm64"));
+        let CheckOutcome::Available(o) = parse(&j, v(0, 1, 0), win(Arch::Arm64)).unwrap() else {
+            panic!("not offered");
+        };
+        assert_eq!(o.version, v(0, 2, 0));
+        let i = o.installer.unwrap();
+        assert_eq!(i.name, "NekoTerm-Setup-0.2.0-arm64.exe");
+        assert_eq!(i.size, 1000);
+    }
+
+    #[test]
+    fn same_older_draft_prerelease_and_odd_tags_are_no_update() {
+        let a = both("v0.2.0", "x64");
+        let t = win(Arch::X64);
+        let no = |j: String, cur| match parse(&j, cur, t).unwrap() {
+            CheckOutcome::NoUpdate(n) => n,
+            other => panic!("offered {other:?}"),
+        };
+        assert_eq!(
+            no(release("v0.2.0", false, false, &a), v(0, 2, 0)),
+            NoUpdate::Same
+        );
+        assert_eq!(
+            no(release("v0.2.0", false, false, &a), v(0, 3, 0)),
+            NoUpdate::Older
+        );
+        assert_eq!(
+            no(release("v0.2.0", true, false, &a), v(0, 1, 0)),
+            NoUpdate::Draft
+        );
+        assert_eq!(
+            no(release("v0.2.0", false, true, &a), v(0, 1, 0)),
+            NoUpdate::Prerelease
+        );
+        for tag in [
+            "0.2.0",
+            "v0.2",
+            "v0.2.0-rc1",
+            "V0.2.0",
+            "latest",
+            "v1.2.3.4",
+            "v01.2.3",
+            "",
+        ] {
+            assert_eq!(
+                no(release(tag, false, false, &a), v(0, 1, 0)),
+                NoUpdate::UnrecognisedTag,
+                "{tag}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_asset_for_another_architecture_gives_no_installer() {
+        let j = release("v0.2.0", false, false, &both("v0.2.0", "x64"));
+        let CheckOutcome::Available(o) = parse(&j, v(0, 1, 0), win(Arch::Arm64)).unwrap() else {
+            panic!("not offered");
+        };
+        assert!(o.installer.is_none());
+    }
+
+    #[test]
+    fn the_installer_is_chosen_by_exact_name_address_and_size() {
+        let t = win(Arch::X64);
+        let n = "NekoTerm-Setup-0.2.0-x64.exe";
+        let sig = asset(&format!("{n}.minisig"), 300, "v0.2.0");
+        let none = |assets: String| {
+            let j = release("v0.2.0", false, false, &assets);
+            match parse(&j, v(0, 1, 0), t).unwrap() {
+                CheckOutcome::Available(o) => assert!(o.installer.is_none(), "{assets}"),
+                other => panic!("{other:?}"),
+            }
+        };
+        // No signature file; two files of one name; a wrong or lookalike name.
+        none(asset(n, 10, "v0.2.0"));
+        none(format!(
+            "{},{},{}",
+            asset(n, 10, "v0.2.0"),
+            asset(n, 10, "v0.2.0"),
+            sig
+        ));
+        none(format!("{},{}", asset(&format!("x{n}"), 10, "v0.2.0"), sig));
+        none(format!(
+            "{},{}",
+            asset(&n.replace("0.2.0", "0.1.0"), 10, "v0.2.0"),
+            sig
+        ));
+        // Sizes: zero, over the cap, signature too big.
+        none(format!("{},{}", asset(n, 0, "v0.2.0"), sig));
+        none(format!(
+            "{},{}",
+            asset(n, MAX_DOWNLOAD_BYTES + 1, "v0.2.0"),
+            sig
+        ));
+        none(format!(
+            "{},{}",
+            asset(n, 10, "v0.2.0"),
+            asset(&format!("{n}.minisig"), 9000, "v0.2.0")
+        ));
+        // The address: another host, another path, a query, another tag.
+        for url in [
+            "https://evil.test/nekoguntai-castle/nekoterm/releases/download/v0.2.0/",
+            "https://github.com/evil/repo/releases/download/v0.2.0/",
+            "http://github.com/nekoguntai-castle/nekoterm/releases/download/v0.2.0/",
+            "https://github.com/nekoguntai-castle/nekoterm/releases/download/v0.1.0/",
+        ] {
+            let bad = format!(r#"{{"name":"{n}","size":10,"browser_download_url":"{url}{n}"}}"#);
+            none(format!("{bad},{sig}"));
+        }
+        let q = format!(
+            r#"{{"name":"{n}","size":10,"browser_download_url":"https://github.com/nekoguntai-castle/nekoterm/releases/download/v0.2.0/{n}?x=1"}}"#
+        );
+        none(format!("{q},{sig}"));
+    }
+
+    #[test]
+    fn malformed_documents_are_errors_not_offers() {
+        let t = win(Arch::X64);
+        for bad in [
+            "",
+            "null",
+            "[]",
+            "{}",
+            r#"{"tag_name":"v9.9.9"}"#,
+            r#"{"tag_name":9,"draft":false,"prerelease":false}"#,
+            r#"{"tag_name":"v9.9.9","draft":"no","prerelease":false}"#,
+            r#"{"tag_name":"v9.9.9","draft":false,"prerelease":false,"assets":{}}"#,
+            r#"{"tag_name":"v9.9.9","draft":false,"prerelease":false,"assets":[{"name":"a"}]}"#,
+            r#"{"tag_name":"v9.9.9","draft":false,"prerelease":false} trailing"#,
+            "<html>rate limited</html>",
+        ] {
+            assert!(
+                matches!(parse(bad, v(0, 1, 0), t), Err(UpdateError::BadResponse(_))),
+                "{bad}"
+            );
+        }
+        // Absurd nesting where a field is read is refused; where it is ignored the parser is
+        // iterative (no stack to blow), and the 1 MB bound limits the memory.
+        let deep = format!(
+            r#"{{"tag_name":"v9.9.9","draft":false,"prerelease":false,"assets":{}{}}}"#,
+            "[".repeat(5000),
+            "]".repeat(5000)
+        );
+        assert!(parse(&deep, v(0, 1, 0), t).is_err());
+    }
+
+    #[test]
+    fn hostile_text_is_bounded_and_written_out() {
+        let t = win(Arch::X64);
+        let body = format!(
+            "{}\u{202e}{}",
+            "A".repeat(500_000),
+            "\u{1b}[2J".repeat(1000)
+        );
+        let j = serde_json::json!({
+            "tag_name": "v0.2.0", "draft": false, "prerelease": false,
+            "name": format!("\u{202e}evil\n{}", "n".repeat(10_000)),
+            "body": body, "assets": []
+        })
+        .to_string();
+        let CheckOutcome::Available(o) = parse(&j, v(0, 1, 0), t).unwrap() else {
+            panic!("not offered");
+        };
+        assert!(o.title.chars().count() <= text::TITLE_MAX + 1);
+        assert!(!o.title.contains('\u{202e}') && !o.title.contains('\n'));
+        assert!(o.notes.chars().count() <= text::NOTES_MAX + 40);
+        assert!(!o.notes.contains('\u{1b}') && !o.notes.contains('\u{202e}'));
+    }
+}

@@ -22,6 +22,13 @@ serial = ["dep:serialport"]
 # In-band file transfer over a terminal session (src/inband/): ZMODEM, XMODEM/YMODEM, trzsz. No extra crates.
 inband = ["tokio/time", "tokio/rt", "tokio/macros", "dep:base64", "dep:getrandom"]
 
+# Update check and verified download (src/update/): GitHub release lookup, strict parsing, bounded download,
+# minisign (Ed25519) verification. ureq with rustls on the ring provider (aws-lc does not build for Windows ARM64).
+update = ["dep:ureq", "dep:minisign-verify", "dep:serde_json", "dep:serde"]
+# Test overrides for the update module (base URL, extra public key, plain http to loopback). Release builds never
+# enable it; the app says so in --version and in its log when it is on.
+update-test-hooks = ["update"]
+
 [dependencies]
 socket2 = { version = "0.6", optional = true, features = ["all"] }
 serialport = { version = "4", optional = true, default-features = false }
@@ -37,6 +44,9 @@ memchr = "2"
 tokio = { version = "1.54.1", features = ["sync"] }
 futures-util = { version = "0.3.34", optional = true }
 serde = { version = "1.0.229", features = ["derive"], optional = true }
+serde_json = { version = "1.0.154", optional = true }
+minisign-verify = { version = "0.3", optional = true }
+ureq = { version = "3.5", optional = true, default-features = false, features = ["rustls", "platform-verifier"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.191"
@@ -67,6 +77,10 @@ windows-sys = { version = "0.61", features = [
 ] }
 
 [dev-dependencies]
+# Turns the test hooks on for this package own tests (tests/update_*.rs); a normal build never sees it.
+nekoterm-core = { path = ".", features = ["update-test-hooks"] }
+# Signs the throwaway releases of the update tests.
+minisign = "0.9"
 sha2 = "0.11.2"
 base64 = "0.22.1"
 futures-util = "0.3.34"
