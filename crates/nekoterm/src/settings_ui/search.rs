@@ -100,6 +100,9 @@ impl SettingsDialog {
             l.keep.read(cx).focus_handle(cx),
             self.font.read(cx).focus_handle(cx),
             self.theme.read(cx).focus_handle(cx),
+            self.quick.name.read(cx).focus_handle(cx),
+            self.quick.text.read(cx).focus_handle(cx),
+            self.quick.description.read(cx).focus_handle(cx),
         ];
         handles.contains(&f)
     }

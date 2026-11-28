@@ -1,9 +1,11 @@
-//! The Settings dialog (Ctrl+,): General, Terminal, Themes, Keybindings, Secrets.
+//! The Settings dialog (Ctrl+,): General, Terminal, Logging, Themes, Keybindings, Secrets,
+//! Quick commands.
 //! Every change is written straight to the store (debounced for typed values); the root
 //! listens to the store's settings subscription and applies it live to all terminals.
 
 mod json_view;
 mod logging;
+mod quick_commands;
 mod search;
 
 use crate::actions::{Action, BindError, Chord, Keymap};
@@ -45,6 +47,8 @@ pub const SECTIONS: &[(SettingsSection, &str)] = &[
     (SettingsSection::Themes, "Themes"),
     (SettingsSection::Keybindings, "Keybindings"),
     (SettingsSection::Secrets, "Secrets"),
+    // Last, so the rows above keep their places (scripts click the categories by position).
+    (SettingsSection::QuickCommands, "Quick commands"),
 ];
 
 /// Move the section selection (clamped, no wrap).
@@ -348,6 +352,7 @@ pub struct SettingsDialog {
     selected_theme: String,
     log_ui: logging::LogUi,
     json: json_view::JsonView,
+    quick: quick_commands::QuickUi,
     // keybindings
     keymap: Keymap,
     capture: Option<Action>,
@@ -628,6 +633,7 @@ impl SettingsDialog {
         );
         let snapshot = s.clone();
         let log_ui = logging::LogUi::new(&s, cx);
+        let quick = quick_commands::QuickUi::new(cx);
         let keymap = cx
             .try_global::<KeymapGlobal>()
             .map(|k| k.0.clone())
@@ -662,6 +668,7 @@ impl SettingsDialog {
             themes_msg: None,
             selected_theme,
             log_ui,
+            quick,
             keymap,
             capture: None,
             conflict: None,
@@ -1257,6 +1264,7 @@ impl SettingsDialog {
             f.update(cx, |f, _| f.set_palette(p));
         }
         self.log_ui.push_palette(p, cx);
+        self.quick.push_palette(p, cx);
         let opts = theme_options(cx);
         let cur = self.theme.read(cx).selected().map(str::to_string);
         self.theme.update(cx, |s, cx| {
@@ -2144,6 +2152,14 @@ impl SettingsDialog {
             return;
         }
         if dialog_key(ev, window, cx) == Some(ModalKey::Cancel) {
+            // Esc inside the quick-command editor leaves the editor, not the dialog.
+            if self.section == SettingsSection::QuickCommands
+                && self.search.read(cx).text().is_empty()
+                && self.quick_escape(cx)
+            {
+                cx.stop_propagation();
+                return;
+            }
             self.escape(cx);
             cx.stop_propagation();
         }
@@ -2232,6 +2248,7 @@ impl Render for SettingsDialog {
                 SettingsSection::Themes => self.render_themes(&p, cx),
                 SettingsSection::Keybindings => self.render_keys(&p, cx),
                 SettingsSection::Secrets => self.render_secrets(&p, cx),
+                SettingsSection::QuickCommands => self.render_quick_commands(&p, cx),
             };
             right.child(pane)
         };
@@ -2476,8 +2493,31 @@ mod tests {
         );
         assert_eq!(
             step_section(SettingsSection::Secrets, 1),
-            SettingsSection::Secrets
+            SettingsSection::QuickCommands
         );
+        assert_eq!(
+            step_section(SettingsSection::QuickCommands, 1),
+            SettingsSection::QuickCommands
+        );
+    }
+
+    /// The categories that existed before keep their rows (the end-to-end scripts click them by
+    /// position): a new category goes after them.
+    #[test]
+    fn existing_categories_keep_their_positions() {
+        let names: Vec<&str> = SECTIONS.iter().map(|(_, n)| *n).collect();
+        assert_eq!(
+            &names[..6],
+            [
+                "General",
+                "Terminal",
+                "Logging",
+                "Themes",
+                "Keybindings",
+                "Secrets"
+            ]
+        );
+        assert_eq!(names.get(6), Some(&"Quick commands"));
     }
 }
 
