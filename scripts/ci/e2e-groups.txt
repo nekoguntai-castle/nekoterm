@@ -11,7 +11,7 @@
 #   ssh-1    SSH fixture; docker-socket runner
 #   ssh-2    SSH fixture; docker-socket runner
 #   telnet   telnet fixture (deep-links also uses the SSH one); docker-socket runner
-# Balance: keep every group under about 25 minutes (the job timeout is 40).
+# Balance: keep every group under about 25 minutes (the job timeout is 45 minutes, and e2e-run.sh stops starting scripts after 27 minutes: E2E_GROUP_BUDGET).
 #
 # group   script
 gui       e2e.sh

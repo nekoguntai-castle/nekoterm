@@ -452,9 +452,11 @@ jobs:
   # docker-socket runner and talk to the host's rootless podman through its socket, the same way the
   # `docker` job does (published ports bind the host; scripts/ci/docker-publish-all.sh and
   # forward-ports.sh bring them to the job's 127.0.0.1). The `gui` group needs no container runtime.
-  # Each group builds the app once. On failure the screenshots and logs are uploaded.
+  # Each group builds the app once. On failure only the screenshots (*.png) and logs (*.log) are uploaded: data directories, databases, vault files and keys are deleted first.
   e2e:
     name: e2e (${{ matrix.group }})
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ${{ matrix.runner }}
     container:
       image: ${{ vars.CI_REGISTRY }}/nekoguntai-castle/nekoterm-ci-linux@sha256:4a08a55df87c1d627642c46606da188a4e16c39ff4ee789fbf5ac93ae01c42a2
@@ -540,10 +542,14 @@ jobs:
         if: always() && matrix.fixtures == '1'
         run: scripts/ci/e2e-run.sh cleanup
 
-      # Sockets and fifos in the output (X11, agents) make the artifact upload fail.
-      - name: Remove sockets from the output
+      # Only screenshots and logs are uploaded: the scripts leave databases, vault files, keys and sockets
+      # (which also break the upload) in their output directories.
+      - name: Keep only screenshots and logs in the output
         if: failure()
-        run: find target/e2e-out \( -type s -o -type p \) -delete
+        run: |
+          find target/e2e-out \( -type s -o -type p \) -delete
+          find target/e2e-out -type f ! -name '*.png' ! -name '*.log' -delete
+          find target/e2e-out -mindepth 1 -type d -empty -delete
 
       - name: Upload screenshots and logs
         if: failure()
@@ -552,3 +558,8 @@ jobs:
           name: e2e-${{ matrix.group }}
           path: target/e2e-out
           if-no-files-found: warn
+
+      # Per-run output must not go into the cache (the cache is saved after the last step).
+      - name: Drop per-run output before the cache is saved
+        if: always()
+        run: rm -rf target/e2e-out target/update-hooks

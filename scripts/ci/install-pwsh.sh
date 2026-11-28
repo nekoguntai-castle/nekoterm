@@ -14,11 +14,11 @@ URL=https://github.com/PowerShell/PowerShell/releases/download/v$VERSION/powersh
 [ "$(uname -m)" = x86_64 ] || { echo "install-pwsh: only linux-x64 is pinned (this is $(uname -m))" >&2; exit 1; }
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-curl --proto '=https' --tlsv1.2 -fsSL --retry 3 -o "$tmp/pwsh.tar.gz" "$URL"
+curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL --retry 3 -o "$tmp/pwsh.tar.gz" "$URL"
 echo "$SHA256  $tmp/pwsh.tar.gz" | sha256sum -c -
 dest=/opt/microsoft/powershell/$VERSION
 mkdir -p "$dest"
-tar -xzf "$tmp/pwsh.tar.gz" -C "$dest"
+tar --no-same-owner -xzf "$tmp/pwsh.tar.gz" -C "$dest"
 chmod +x "$dest/pwsh"
 ln -sf "$dest/pwsh" /usr/local/bin/pwsh
 pwsh -NoProfile -Command '$PSVersionTable.PSVersion.ToString()'
