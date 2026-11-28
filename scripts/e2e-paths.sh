@@ -138,13 +138,18 @@ check "3: no quick-connect history row for it" '[ "$(dbq "SELECT count(*) FROM h
 check "3: no connection history row" '[ "$(dbq "SELECT count(*) FROM history_connections WHERE target LIKE '"'"'%localhost%'"'"'")" = 0 ]'
 check "3: no bookmark for it" '[ "$(dbq "SELECT count(*) FROM bookmarks WHERE host='"'"'localhost'"'"'")" = 0 ]'
 check "3: known_hosts is byte for byte what it was (the key was trusted for the tab only)" '[ "$(md5sum "$OUT/known_hosts" 2>/dev/null | cut -d" " -f1)" = "$KH0" ]'
-key ctrl+shift+w 1.0
+# End the session from the shell: exit status 0 closes the tab. (Ctrl+Shift+W on a live session asks
+# "Close this tab?" first, and that question would take the keys meant for the next quick connect.)
+$XI type "exit"; key Return 2.0
 # The same address without Private is recorded (and so listed under Recent connections in the sidebar).
 key ctrl+shift+n 1.0
 $XI type "$PRIV_TEXT"; key Return 2.5
 shot 21e-recent-connections-listed
 check "3: the same address, not private, is in the quick-connect history" '[ "$(dbq "SELECT count(*) FROM history_quick_connect WHERE text='"'"'$PRIV_TEXT'"'"'")" = 1 ]'
-key ctrl+shift+w 1.0
+# Not private, so the host key question is a normal one: trust it, log in, and leave the same way.
+$XI type "yes"; key Return 2.5
+$XI type "$PASSWORD"; key Return 3.0
+$XI type "exit"; key Return 2.0
 
 # --- 4. saved passwords: unlock, reveal, change master password, delete
 key ctrl+shift+p 0.8; $XI type "saved pass"; sleep 0.4; key Return 1.5
