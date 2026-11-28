@@ -153,6 +153,9 @@ pub enum Action {
     SplitPaneSameBookmark {
         direction: SplitDirection,
     },
+    /// Open the file browser (SFTP) for the active SSH pane's host, next to it. Where the active
+    /// pane is not SSH, it says to pick a bookmark ("Open files" in a bookmark's menu).
+    OpenFiles,
     /// Close the active pane (the last pane of a tab closes the tab).
     ClosePane,
     /// Move the keyboard to another pane of the tab.
@@ -436,6 +439,8 @@ pub const KINDS: &[KindInfo] = &[
             },
         ],
     },
+    // No default chord: every free one is a terminal chord somewhere. Bind it in Settings.
+    plain("open_files", "Open files for this host", &[]),
     plain("close_pane", "Close pane", &["ctrl-shift-x"]),
     KindInfo {
         id: "focus_pane",
@@ -866,6 +871,7 @@ impl Action {
                 "split_pane_same_bookmark",
                 vec![("direction", word_of(SPLIT_DIRECTIONS, *direction))],
             ),
+            Action::OpenFiles => ("open_files", vec![]),
             Action::ClosePane => ("close_pane", vec![]),
             Action::FocusPane { target } => (
                 "focus_pane",
@@ -1185,6 +1191,7 @@ fn build(kind: &'static KindInfo, given: Vec<(String, String)>) -> Result<Action
         "split_pane_same_bookmark" => Action::SplitPaneSameBookmark {
             direction: value_of(SPLIT_DIRECTIONS, "direction", get("direction")?)?,
         },
+        "open_files" => Action::OpenFiles,
         "close_pane" => Action::ClosePane,
         "focus_pane" => Action::FocusPane {
             target: value_of(FOCUS_TARGETS, "target", get("target")?)?,
@@ -2846,10 +2853,11 @@ mod tests {
                 Action::NextPrompt => 40,
                 Action::CopyLastOutput => 41,
                 Action::ShowShellIntegration => 42,
-                Action::RunQuickCommand { .. } => 43,
+                Action::OpenFiles => 43,
+                Action::RunQuickCommand { .. } => 44,
             }
         }
-        const VARIANTS: usize = 44;
+        const VARIANTS: usize = 45;
         assert_eq!(KINDS.len(), VARIANTS, "one KINDS row per Action variant");
         // Each row builds an action (so `build` has an arm), whose `parts` names the same row
         // and which is a different variant from every other row's.
@@ -3157,6 +3165,7 @@ mod tests {
                 | Action::Quit
                 | Action::SplitPane { .. }
                 | Action::SplitPaneSameBookmark { .. }
+                | Action::OpenFiles
                 | Action::ClosePane
                 | Action::FocusPane { .. }
                 | Action::ResizePane { .. }

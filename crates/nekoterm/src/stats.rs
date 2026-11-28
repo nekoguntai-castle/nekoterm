@@ -14,10 +14,15 @@ static LAST_PAINT_NS: AtomicU64 = AtomicU64::new(0);
 /// `NEKOTERM_PERF=1` prints `PERF <label> <ms since start>` lines to stderr (the performance run
 /// reads them). Off by default; one cached environment lookup otherwise.
 pub fn trace(label: &str) {
-    static ON: OnceLock<bool> = OnceLock::new();
-    if *ON.get_or_init(|| std::env::var_os("NEKOTERM_PERF").is_some()) {
+    if enabled() {
         eprintln!("PERF {label} {:.2}", now_ns() as f64 / 1e6);
     }
+}
+
+/// Is `NEKOTERM_PERF` set (so that building a label is worth it)?
+pub fn enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("NEKOTERM_PERF").is_some())
 }
 
 /// Call first thing in `main`.
