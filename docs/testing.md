@@ -103,10 +103,14 @@ excluded today.
 **How a script counts as passed** (`scripts/ci/e2e-run.sh`): it exits 0, prints at least one passing
 check (`ok:` or `PASS`: a script that prints nothing fails), prints no line starting with `FAIL` and no
 line starting with `skip` (a case that did not run must not look like a pass). Expected skips are
-listed as `allow-skip` lines (today: the PowerShell snippet in `e2e-shell-integration.sh`; PowerShell is
-not packaged for Debian and the snippet is run on Windows by `pwsh_snippet.rs`). Every script of a group
-runs even after one failed. On failure the job uploads `target/e2e-out/` (numbered screenshots,
-`app.log`, the script's output) as an artifact named `e2e-<group>`.
+listed as `allow-skip` lines (none today: the `gui` job installs PowerShell with `scripts/ci/install-pwsh.sh`,
+the official 7.7.0 tarball pinned by the sha256 GitHub publishes for the release asset, so the pwsh part of
+`test-shell-snippets.sh` runs; the Windows runs stay in `pwsh_snippet.rs`). Every script of a group
+runs even after one failed. `e2e-run.sh` also refuses a `target/release/nekoterm` whose `--version` says
+"test hooks", and stops starting scripts after 30 minutes (`E2E_GROUP_BUDGET`): the rest are listed as
+"NOT RUN" and fail the group. On failure the job uploads the numbered screenshots and the logs
+(`*.png`, `*.log`) of `target/e2e-out/` as an artifact named `e2e-<group>`; data directories, databases,
+vault files and keys are deleted first.
 
 **Where it runs**: the GUI needs the Debian 13 container (Ubuntu 22.04's Mesa gives black
 screenshots); the fixtures need a container runtime. The fixture groups run in the Debian 13 container
@@ -118,6 +122,7 @@ nekoterm` and `cargo test --release -p nekoterm --no-run`) before the first scri
 
 **Fixtures**: names carry the id from `scripts/ci/fixture-id.sh` (run, attempt, job and the group
 through `NEKOTERM_CI_MATRIX`), so concurrent runs on one host never share a container. The wrapper
+builds the fixture images under a tag of its own per run (`NEKOTERM_FIXTURE_IMAGE`, `NEKOTERM_TELNET_IMAGE`; groups on one host build at the same time) and removes them in the final step. It
 removes this run's containers, networks and volumes before and after every script and in a final step
 that runs even when the job failed. A job that is cancelled hard can still leave containers on the
 runner host (as the `docker` job can).

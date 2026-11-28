@@ -227,9 +227,10 @@ stop_app
 # through the unlock dialog, and the 8 s countdown (set here; 2 minutes normally) does not run while that
 # dialog is open.
 reseed
+# (Generous waits before the host key question and the password: a slow login in CI once let the typed text land early.)
 NEKOTERM_OFFER_SECONDS=8 start_app
-key ctrl+shift+f 0.5; $XI type "Typed"; sleep 0.8; key Down 0.4; key Return 3.0
-$XI type "yes"; key Return 4.5
+key ctrl+shift+f 0.5; $XI type "Typed"; sleep 0.8; key Down 0.4; key Return 6.0
+$XI type "yes"; key Return 6.0
 $XI type "$PASSWORD"; key Return 4.0
 shot g40-offer-with-the-vault-locked
 $XI click $((WX+850)) $((WY+612)); sleep 2.0

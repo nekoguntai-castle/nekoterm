@@ -12,7 +12,7 @@ set -eu
 HERE=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$HERE/../../../.." && pwd)
 RT=${NEKOTERM_FIXTURE_RUNTIME:-docker}
-IMG=nekoterm-telnetd-fixture:1
+IMG=${NEKOTERM_TELNET_IMAGE:-nekoterm-telnetd-fixture:1}
 FID=${NEKOTERM_FIXTURE_ID:-$(printf %s "$ROOT/target/telnet-fixture" | cksum | cut -d' ' -f1)}
 NAME=nekoterm-telnet-fixture-$FID
 
