@@ -1136,3 +1136,19 @@ fn rename_retry(from: &Path, to: &Path) -> std::io::Result<()> {
     }
     Err(last.unwrap_or_else(|| std::io::Error::other("rename failed")))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::valid_version;
+
+    #[test]
+    fn release_candidate_versions_are_valid_payload_versions() {
+        // version.txt of an rc package, what DisplayVersion and the manifest then hold.
+        for ok in ["0.1.0", "0.1.0-rc.1", "10.20.30-rc.12"] {
+            assert!(valid_version(ok), "{ok}");
+        }
+        for bad in ["", "-rc.1", "0.1.0 rc", "0.1.0/rc.1"] {
+            assert!(!valid_version(bad), "{bad}");
+        }
+    }
+}

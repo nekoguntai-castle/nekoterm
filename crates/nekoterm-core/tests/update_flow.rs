@@ -15,11 +15,7 @@ use nekoterm_core::update::{
 use std::sync::atomic::{AtomicBool, Ordering};
 use update_support::{API_PATH, Fixture, Resp, TARGET, count, payload};
 
-const CURRENT: Version = Version {
-    major: 0,
-    minor: 1,
-    patch: 0,
-};
+const CURRENT: Version = Version::new(0, 1, 0);
 
 fn offer(fx: &Fixture) -> Offer {
     match check(&fx.cfg, &CURRENT, TARGET) {
@@ -79,14 +75,7 @@ fn a_correctly_signed_newer_release_is_offered_and_its_download_verifies() {
     let data = payload(300_000);
     let name = fx.publish_good("0.2.0", &data);
     let o = offer(&fx);
-    assert_eq!(
-        o.version,
-        Version {
-            major: 0,
-            minor: 2,
-            patch: 0
-        }
-    );
+    assert_eq!(o.version, Version::new(0, 2, 0));
     // The check downloaded nothing but the release document.
     assert_eq!(fx.server.paths(), vec![API_PATH.to_string()]);
     assert_eq!(count(&fx.updates_dir()), 0);

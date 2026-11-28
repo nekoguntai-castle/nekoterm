@@ -166,13 +166,26 @@ pub fn version_numbers(v: &str) -> Vec<u64> {
     head.split('.').filter_map(|p| p.parse().ok()).collect()
 }
 
-/// True when `new` is strictly older than `old` by their numeric prefixes (missing parts count as 0).
+/// The release-candidate number of `X.Y.Z-rc.N` (`N` positive); `None` for any other text after the numbers.
+fn rc_number(v: &str) -> Option<u64> {
+    let rest = v.trim_start_matches(|c: char| c.is_ascii_digit() || c == '.');
+    let n: u64 = rest.strip_prefix("-rc.")?.parse().ok()?;
+    (n > 0).then_some(n)
+}
+
+/// True when `new` is strictly older than `old` by their numeric prefixes (missing parts count as 0). For the same
+/// numbers a release candidate (`-rc.N`) is older than the final release and `rc.N` older than `rc.N+1`; any other
+/// suffix counts as the final release.
 pub fn is_downgrade(new: &str, old: &str) -> bool {
     let (mut a, mut b) = (version_numbers(new), version_numbers(old));
     let n = a.len().max(b.len());
     a.resize(n, 0);
     b.resize(n, 0);
-    !b.is_empty() && a < b
+    let (ra, rb) = (
+        rc_number(new).unwrap_or(u64::MAX),
+        rc_number(old).unwrap_or(u64::MAX),
+    );
+    !b.is_empty() && (a, ra) < (b, rb)
 }
 
 /// Reads every file of the zip into memory, checking sizes and CRC-32, and strips the one top-level folder
@@ -401,6 +414,14 @@ mod tests {
         assert!(!is_downgrade("0.1.1", "0.1.1-smoke"));
         assert!(!is_downgrade("1.0", "0.9.9"));
         assert!(!is_downgrade("0.1.0", ""));
+        // Release candidates: rc.1 < rc.2 < final.
+        assert!(is_downgrade("0.1.0-rc.1", "0.1.0"));
+        assert!(is_downgrade("0.1.0-rc.1", "0.1.0-rc.2"));
+        assert!(!is_downgrade("0.1.0-rc.2", "0.1.0-rc.1"));
+        assert!(!is_downgrade("0.1.0", "0.1.0-rc.9"));
+        assert!(!is_downgrade("0.1.0-rc.1", "0.1.0-rc.1"));
+        assert!(is_downgrade("0.1.0-rc.5", "0.1.1"));
+        assert!(!is_downgrade("0.1.1-rc.1", "0.1.0"));
         let z = stored_zip(&[("P/a.txt", b"1"), ("P/A.txt", b"2")]);
         assert!(read_zip(&z).unwrap_err().contains("twice"));
         for bad in ["nul", "licenses/Com1.txt", "AUX.x.y", "lpt9"] {

@@ -591,11 +591,7 @@ mod tests {
     use std::rc::Rc;
 
     fn v(a: u32, b: u32, c: u32) -> Version {
-        Version {
-            major: a,
-            minor: b,
-            patch: c,
-        }
+        Version::new(a, b, c)
     }
 
     fn offer(ver: Version) -> Offer {
@@ -713,7 +709,7 @@ mod tests {
         // The real value: if this stops parsing, updating would silently be off.
         assert!(
             parse_running(env!("CARGO_PKG_VERSION")).is_some(),
-            "{} does not parse as X.Y.Z",
+            "{} does not parse as X.Y.Z or X.Y.Z-rc.N",
             env!("CARGO_PKG_VERSION")
         );
         for bad in ["", "1", "1.2", "1.2.3-rc1", "1.2.3.4", "v1.2.3", "x.y.z"] {
@@ -732,6 +728,18 @@ mod tests {
                 .is_none()
         );
         assert!(m.offer().is_none());
+    }
+
+    #[test]
+    fn a_release_candidate_build_keeps_updating_on() {
+        let rc = parse_running("1.2.3-rc.1").expect("an rc version parses");
+        assert_eq!(rc.to_string(), "1.2.3-rc.1");
+        let mut m: Machine<Fake> = Machine::new(Some(rc));
+        assert!(m.enabled());
+        assert_eq!(m.running(), Some(rc));
+        // The final release it leads up to is an offer.
+        assert!(rc < v(1, 2, 3));
+        assert!(!matches!(m.start_check(true, 0), Start::Disabled));
     }
 
     #[test]
