@@ -51,9 +51,17 @@ CONPTY
   Without them NekoTerm falls back to the console built into Windows.
 
 LICENCES
-  NekoTerm is licensed under the PolyForm Noncommercial License 1.0.0; the full text is in
-  licenses\NekoTerm-LICENSE.txt.
-  NOT FINISHED: this package does not yet include OpenConsole's third-party notices or the licences of
-  NekoTerm's Rust dependencies. These must be added before any public release.
-  See the licenses folder. ConPTY-MIT-LICENSE.txt is the microsoft/terminal MIT licence
-  (Copyright (c) Microsoft Corporation.), which covers conpty.dll and OpenConsole.exe.
+  The licenses folder holds everything the package is required to carry:
+    NekoTerm-LICENSE.txt     NekoTerm's own licence (PolyForm Noncommercial License 1.0.0).
+    THIRD-PARTY-RUST.txt     the licence texts and notices of every Rust crate compiled into
+                             nekoterm.exe and the installer (name, version, declared licence, text).
+    ConPTY-MIT-LICENSE.txt   the microsoft/terminal MIT licence (Copyright (c) Microsoft
+                             Corporation.), which covers conpty.dll and OpenConsole.exe.
+    ConPTY-NOTICE.txt        what the ConPTY package is, and where the third-party notices of
+                             OpenConsole are published.
+  The single-file portable NekoTerm has no folder: run "NekoTerm-portable-<version>-<arch>.exe
+  --license" for NekoTerm's licence and "--third-party" for the Rust crate notices (it uses the
+  console built into Windows, so it contains no ConPTY components).
+  NOT FINISHED: ConPTY-NOTICE.txt does not yet include the text of the upstream NOTICE.md of
+  microsoft/terminal (OpenConsole's third-party notices). It must be pasted in before any public
+  release (see the TODO in that file).
