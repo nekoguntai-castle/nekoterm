@@ -119,6 +119,8 @@ One branch and one pull request per feature; `main` is protected and CI must be 
 
 ## License
 
-The repository has no top-level license file yet; the license and release terms are still to be decided
-(see the tracker). The `nekoterm-store` and `nekoterm-setup` manifests declare MIT. Third-party code under
+NekoTerm is source-available under the [PolyForm Noncommercial License 1.0.0](LICENSE): free to use,
+change and share for personal and other non-commercial purposes. Commercial use needs the owner's
+permission. This is not an open-source licence.
+
 `third_party/` keeps its upstream licenses, and [docs/licences.md](docs/licences.md) lists dependency licenses.
