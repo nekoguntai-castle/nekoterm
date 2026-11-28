@@ -656,13 +656,23 @@ fn load_opened(store: Store, path: &std::path::Path) -> Result<Opened, OpenFailu
         settings = store.settings().map_err(fail)?;
     }
     // One-time: a window effect stored by an earlier build keeps its see-through look.
-    if crate::bg_effect::migrate_legacy(&mut settings.clone()) {
-        store
-            .update_settings(|st| {
-                crate::bg_effect::migrate_legacy(st);
-            })
-            .map_err(fail)?;
-        settings = store.settings().map_err(fail)?;
+    // A failed write is not worth refusing to open for: the migrated values are used for this run
+    // and the write is tried again at the next start.
+    let mut migrated = settings.clone();
+    if crate::bg_effect::migrate_legacy(&mut migrated) {
+        let written = store.update_settings(|st| {
+            crate::bg_effect::migrate_legacy(st);
+        });
+        match written.and_then(|_| store.settings()) {
+            Ok(s) => settings = s,
+            Err(e) => {
+                eprintln!(
+                    "nekoterm: could not store the appearance migration: {}",
+                    app::describe_store_error(&e)
+                );
+                settings = migrated;
+            }
+        }
     }
     let themes = store.list_themes().map_err(fail)?;
     let profiles = store.list_profiles().map_err(fail)?;
@@ -1338,10 +1348,12 @@ impl Root {
 
     /// Resolve again and push the look to these panes only.
     fn apply_to_pane_ids(&mut self, ids: &[PaneId], window: &mut Window, cx: &mut Context<Self>) {
-        // The window effect and the pictures follow the settings of the tab now shown.
-        self.sync_window_effect(window, cx);
+        // The window effect and the pictures follow the settings of the tab now shown. When the
+        // window's look changed, every pane of the tab is refilled, not only the ones asked for.
+        let changed = self.sync_window_effect(window, cx);
         self.ensure_images(window, cx);
-        for &id in ids {
+        let all: Vec<PaneId> = self.ws.panes().map(|(id, _)| id).collect();
+        for id in look::panes_to_refresh(changed, ids, &all) {
             let Some((s, t)) = self.pane_look(id) else {
                 continue;
             };
@@ -2789,6 +2801,11 @@ impl Root {
                 // The survivors take the freed space.
                 self.apply_sizes(window, cx);
                 self.refresh_titles(window, cx);
+                // The panes left decide the window's look and which pictures are still wanted.
+                match look::follow(self.sync_window_effect(window, cx)) {
+                    look::Follow::AllPanes => self.apply_to_panes(window, cx),
+                    look::Follow::ImagesOnly => self.ensure_images(window, cx),
+                }
             }
         }
     }
@@ -5686,6 +5703,32 @@ mod tests {
             crate::bg_effect::opacity(&o.settings),
             100,
             "a reset stays reset"
+        );
+    }
+
+    #[test]
+    fn a_failed_migration_write_does_not_stop_the_store_opening() {
+        let store = Store::open_in_memory().unwrap();
+        store
+            .set_setting_raw("ui.window_backdrop", serde_json::json!("mica"))
+            .unwrap();
+        // Writing the marker fails (a read-only or locked database, in effect).
+        store
+            .with_raw_for_tests(|c| {
+                c.execute_batch(
+                    "CREATE TRIGGER no_marker BEFORE INSERT ON settings
+                     WHEN NEW.key = 'appearance.migrated'
+                     BEGIN SELECT RAISE(ABORT, 'read only'); END;",
+                )
+            })
+            .unwrap();
+        let Ok(o) = load_opened(store, std::path::Path::new("x")) else {
+            panic!("opens anyway");
+        };
+        assert_eq!(
+            crate::bg_effect::opacity(&o.settings),
+            85,
+            "the migrated values are used for this run"
         );
     }
 
