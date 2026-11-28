@@ -31,6 +31,7 @@ mod editor;
 mod files;
 mod import_export;
 mod keys;
+mod mark_cache;
 mod mouse;
 mod pacer;
 mod palette_view;

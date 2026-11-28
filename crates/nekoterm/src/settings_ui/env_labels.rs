@@ -5,6 +5,7 @@
 //! and what makes an entry usable is `nekoterm_store::env_label`, the one place that decides.
 
 use super::SettingsDialog;
+use crate::app::{AppRequest, ConfirmSpec, DialogKind, with_store};
 use crate::tab_mark;
 use crate::ui::palette::{Palette, hsla};
 use crate::ui::text_field::{FieldEvent, TextField};
@@ -13,6 +14,7 @@ use gpui::{AppContext, Context, Div, Entity, ParentElement, Styled, Subscription
 use nekoterm_store::Color;
 use nekoterm_store::env_label::{self, EnvLabel, MAX_CUSTOM, MAX_NAME, MAX_SHORT, SETTING_KEY};
 use serde_json::{Value, json};
+use std::collections::HashSet;
 
 pub struct EnvRow {
     pub id: String,
@@ -28,6 +30,9 @@ pub struct EnvUi {
     /// Whether the rows were read from the settings yet (done when the page is first drawn).
     pub opened: bool,
     pub rows: Vec<EnvRow>,
+    /// Labels whose row was deleted here, until the saved list no longer has them (so a read
+    /// of the settings in between does not bring the row back).
+    pub deleted: HashSet<String>,
 }
 
 /// The stored entry for a row's texts, and whether it is usable (the store's own check).
@@ -41,6 +46,95 @@ fn entry(id: &str, name: &str, short: &str, color: &str, badge: bool) -> (Value,
     });
     let ok = env_label::labels(Some(&json!([v]))).len() == 4;
     (v, ok)
+}
+/// What a row holds in its text fields.
+#[derive(Clone, Debug)]
+pub struct RowInput {
+    pub id: String,
+    pub name: String,
+    pub short: String,
+    pub color: String,
+    pub badge: bool,
+}
+
+/// What is wrong with a row (nothing: both false).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RowCheck {
+    pub bad_name: bool,
+    pub bad_color: bool,
+}
+
+/// The own labels to store, and one check per input row.
+#[derive(Debug)]
+pub struct RowPlan {
+    pub customs: Vec<EnvLabel>,
+    pub checks: Vec<RowCheck>,
+}
+
+/// The stored entry for a row's texts when they make a usable label.
+fn usable(r: &RowInput) -> Option<EnvLabel> {
+    let (v, ok) = entry(&r.id, &r.name, &r.short, &r.color, r.badge);
+    if !ok {
+        return None;
+    }
+    env_label::labels(Some(&json!([v])))
+        .into_iter()
+        .find(|l| !l.builtin)
+}
+
+/// The own labels to store for these rows. A usable row is stored as typed. A row with a
+/// problem keeps the entry stored for it so far (it is marked, not deleted: a half-typed colour
+/// must not delete a label that bookmarks use); a new row that was never usable stores nothing.
+/// Stored labels that have no row (added elsewhere, such as by an import) are kept, unless
+/// the row was just deleted (`deleted`).
+pub fn plan_rows(stored: &[EnvLabel], rows: &[RowInput], deleted: &HashSet<String>) -> RowPlan {
+    let mut customs: Vec<EnvLabel> = Vec::new();
+    let mut checks = Vec::new();
+    for r in rows {
+        let ok = usable(r);
+        let bad_color = env_label::parse_color(r.color.trim()).is_none();
+        checks.push(RowCheck {
+            bad_name: ok.is_none() && !bad_color,
+            bad_color,
+        });
+        let keep = ok.or_else(|| stored.iter().find(|l| !l.builtin && l.id == r.id).cloned());
+        customs.extend(keep);
+    }
+    for l in stored {
+        if !l.builtin && !deleted.contains(&l.id) && !rows.iter().any(|r| r.id == l.id) {
+            customs.push(l.clone());
+        }
+    }
+    RowPlan { customs, checks }
+}
+
+/// The question before a label is deleted. `uses`: how many bookmarks, folders and profiles name
+/// it (`None`: could not be counted).
+pub fn delete_question(name: &str, uses: Option<usize>) -> String {
+    match uses {
+        Some(1) => format!(
+            "Delete the label \"{name}\"? 1 bookmark, folder or profile uses it and will show no mark."
+        ),
+        Some(n) => format!(
+            "Delete the label \"{name}\"? {n} bookmarks, folders and profiles use it and will show no mark."
+        ),
+        None => format!(
+            "Delete the label \"{name}\"? Bookmarks, folders or profiles that use it may show no mark."
+        ),
+    }
+}
+
+/// Ids stored but with no row and not just deleted: the rows an open page is missing.
+pub fn rows_to_add(
+    row_ids: &[String],
+    stored: &[EnvLabel],
+    deleted: &HashSet<String>,
+) -> Vec<String> {
+    stored
+        .iter()
+        .filter(|l| !l.builtin && !deleted.contains(&l.id) && !row_ids.contains(&l.id))
+        .map(|l| l.id.clone())
+        .collect()
 }
 
 impl SettingsDialog {
@@ -106,35 +200,70 @@ impl SettingsDialog {
         }
     }
 
-    /// Write the rows that are usable (and mark the ones that are not), keeping the built-ins'
-    /// badge choices as they are now.
+    /// Write the rows (a row with a problem is marked and keeps what was stored for it, see
+    /// [`plan_rows`]), keeping the built-ins' badge choices as they are now and every stored label
+    /// that has no row here.
     fn env_save(&mut self, cx: &mut Context<Self>) {
-        let mut all: Vec<EnvLabel> = self
-            .env_labels_now()
-            .into_iter()
-            .filter(|l| l.builtin)
+        let stored = self.env_labels_now();
+        let inputs: Vec<RowInput> = self
+            .env
+            .rows
+            .iter()
+            .map(|r| RowInput {
+                id: r.id.clone(),
+                name: r.name.read(cx).text().to_string(),
+                short: r.short.read(cx).text().to_string(),
+                color: r.color.read(cx).text().to_string(),
+                badge: r.badge,
+            })
             .collect();
-        for row in &self.env.rows {
-            let (n, s, c) = (
-                row.name.read(cx).text().to_string(),
-                row.short.read(cx).text().to_string(),
-                row.color.read(cx).text().to_string(),
-            );
-            let (v, ok) = entry(&row.id, &n, &s, &c, row.badge);
-            if ok {
-                all.extend(
-                    env_label::labels(Some(&json!([v])))
-                        .into_iter()
-                        .filter(|l| !l.builtin),
-                );
-            }
-            let bad_color = env_label::parse_color(c.trim()).is_none();
-            let bad_name = !ok && !bad_color;
-            row.name.update(cx, |f, cx| f.set_invalid(bad_name, cx));
-            row.color.update(cx, |f, cx| f.set_invalid(bad_color, cx));
+        let plan = plan_rows(&stored, &inputs, &self.env.deleted);
+        for (row, c) in self.env.rows.iter().zip(&plan.checks) {
+            row.name.update(cx, |f, cx| f.set_invalid(c.bad_name, cx));
+            row.color.update(cx, |f, cx| f.set_invalid(c.bad_color, cx));
         }
-        let v = env_label::to_setting(&all);
-        self.env_queue(v, cx);
+        let mut all: Vec<EnvLabel> = stored.into_iter().filter(|l| l.builtin).collect();
+        all.extend(plan.customs);
+        self.env_queue(env_label::to_setting(&all), cx);
+    }
+
+    /// The saved list changed under an open page (an import): take it over unless an edit of
+    /// ours is still waiting to be written, and add a row for each label that has none.
+    pub(super) fn env_resync(&mut self, cx: &mut Context<Self>) {
+        if self.pending.contains_key(SETTING_KEY) {
+            return;
+        }
+        let fresh = crate::app::settings(cx).extra.get(SETTING_KEY).cloned();
+        match &fresh {
+            Some(v) => {
+                self.s.extra.insert(SETTING_KEY.to_string(), v.clone());
+            }
+            None => {
+                self.s.extra.remove(SETTING_KEY);
+            }
+        }
+        let stored = env_label::labels(fresh.as_ref());
+        self.env
+            .deleted
+            .retain(|id| stored.iter().any(|l| &l.id == id));
+        if !self.env.opened {
+            return;
+        }
+        let ids: Vec<String> = self.env.rows.iter().map(|r| r.id.clone()).collect();
+        for id in rows_to_add(&ids, &stored, &self.env.deleted) {
+            if let Some(l) = env_label::find(&stored, &id).cloned() {
+                let row = self.env_row(
+                    l.id.clone(),
+                    &l.name,
+                    &l.short,
+                    &l.color.to_hex(),
+                    l.badge,
+                    cx,
+                );
+                self.env.rows.push(row);
+            }
+        }
+        cx.notify();
     }
 
     fn env_queue(&mut self, v: Value, cx: &mut Context<Self>) {
@@ -168,8 +297,58 @@ impl SettingsDialog {
         cx.notify();
     }
 
+    /// Delete a row. A stored label that bookmarks, folders or profiles use is asked about first
+    /// (they would show no mark); one nothing uses, or one that was never saved, goes at once.
     fn env_delete(&mut self, id: &str, cx: &mut Context<Self>) {
+        let stored = self
+            .env_labels_now()
+            .into_iter()
+            .any(|l| !l.builtin && l.id == id);
+        if !stored {
+            self.env_remove(id, cx);
+            return;
+        }
+        let id = id.to_string();
+        let lookup = id.clone();
+        with_store(
+            cx,
+            move |svc| svc.store().env_label_uses(&lookup).ok(),
+            move |this, r, cx| match r.flatten() {
+                Some(0) => this.env_remove(&id, cx),
+                // The count is not known: ask as if it were used.
+                n => this.env_ask_delete(id, n, cx),
+            },
+        );
+    }
+
+    fn env_ask_delete(&mut self, id: String, uses: Option<usize>, cx: &mut Context<Self>) {
+        let name = self
+            .env_labels_now()
+            .into_iter()
+            .find(|l| l.id == id)
+            .map(|l| crate::ui::display::display_text(&l.name, 40))
+            .unwrap_or_default();
+        let message = delete_question(&name, uses);
+        let me = cx.entity();
+        cx.emit(AppRequest::Open(DialogKind::Confirm(ConfirmSpec {
+            title: "Delete label".into(),
+            message,
+            confirm_label: "Delete".into(),
+            danger: true,
+            unattended: false,
+            quiet_period: false,
+            alt: None,
+            details: Vec::new(),
+            then: std::rc::Rc::new(move |_w, cx| {
+                let id = id.clone();
+                me.update(cx, |this, cx| this.env_remove(&id, cx));
+            }),
+        })));
+    }
+
+    fn env_remove(&mut self, id: &str, cx: &mut Context<Self>) {
         self.env.rows.retain(|r| r.id != id);
+        self.env.deleted.insert(id.to_string());
         self.env_save(cx);
         cx.notify();
     }
@@ -292,5 +471,71 @@ impl SettingsDialog {
             p,
             cx.listener(|this, _e, _w, cx| this.env_add(cx)),
         )))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row(id: &str, name: &str, color: &str) -> RowInput {
+        RowInput {
+            id: id.into(),
+            name: name.into(),
+            short: "X".into(),
+            color: color.into(),
+            badge: true,
+        }
+    }
+
+    fn stored(rows: &[RowInput]) -> Vec<EnvLabel> {
+        plan_rows(&[], rows, &HashSet::new()).customs
+    }
+
+    #[test]
+    fn an_invalid_row_keeps_its_last_valid_entry_and_is_marked() {
+        let good = stored(&[row("c-a", "Lab", "#112233")]);
+        assert_eq!(good.len(), 1);
+        // The colour is half typed: still stored as it was, marked.
+        let p = plan_rows(&good, &[row("c-a", "Lab", "#11223")], &HashSet::new());
+        assert_eq!(p.customs, good, "the label is not deleted while invalid");
+        assert!(p.checks[0].bad_color && !p.checks[0].bad_name);
+        // An empty name: same.
+        let p = plan_rows(&good, &[row("c-a", "", "#112233")], &HashSet::new());
+        assert_eq!(p.customs, good);
+        assert!(p.checks[0].bad_name && !p.checks[0].bad_color);
+        // Fixed again: the new text is stored.
+        let p = plan_rows(&good, &[row("c-a", "Lab 2", "#112233")], &HashSet::new());
+        assert_eq!(p.customs[0].name, "Lab 2");
+        assert_eq!(p.checks[0], RowCheck::default());
+    }
+
+    #[test]
+    fn the_delete_question_gives_the_count() {
+        assert!(delete_question("Lab", Some(1)).contains("1 bookmark, folder or profile uses"));
+        assert!(delete_question("Lab", Some(7)).contains("7 bookmarks, folders and profiles"));
+        assert!(delete_question("Lab", None).contains("may show no mark"));
+    }
+    #[test]
+    fn a_new_row_that_was_never_usable_stores_nothing() {
+        let p = plan_rows(&[], &[row("c-a", "", "")], &HashSet::new());
+        assert!(p.customs.is_empty());
+    }
+
+    #[test]
+    fn stored_labels_without_a_row_are_kept_unless_just_deleted() {
+        let both = stored(&[row("c-a", "A", "#112233"), row("c-b", "B", "#112233")]);
+        // An import added c-b while the page only has the row for c-a.
+        let rows = [row("c-a", "A", "#112233")];
+        let none = HashSet::new();
+        assert_eq!(plan_rows(&both, &rows, &none).customs.len(), 2);
+        assert_eq!(
+            rows_to_add(&["c-a".to_string()], &both, &none),
+            ["c-b".to_string()]
+        );
+        // The user deleted c-b: it goes, and no row comes back for it.
+        let gone: HashSet<String> = ["c-b".to_string()].into();
+        assert_eq!(plan_rows(&both, &rows, &gone).customs.len(), 1);
+        assert!(rows_to_add(&["c-a".to_string()], &both, &gone).is_empty());
     }
 }

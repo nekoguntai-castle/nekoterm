@@ -1324,7 +1324,12 @@ fn apply(
             let v = if k == crate::env_label::SETTING_KEY {
                 match crate::env_label::clean_list(v, &mut report.warnings) {
                     Some(c) => {
-                        cleaned_labels = c;
+                        // Labels merge by id whatever the strategy: nothing local is dropped.
+                        cleaned_labels = crate::env_label::merge_imported(
+                            current.get(k),
+                            &c,
+                            &mut report.warnings,
+                        );
                         &cleaned_labels
                     }
                     None => {
@@ -1354,6 +1359,15 @@ fn apply(
             let existing = current.get(k);
             let write = match (existing, strat) {
                 (None, _) => Some(Action::Created),
+                // The merged label list replaces the stored one under every strategy.
+                (Some(old), _) if k == crate::env_label::SETTING_KEY => {
+                    if old == v {
+                        report.record("setting", k, k, Action::Skipped);
+                        None
+                    } else {
+                        Some(Action::Updated)
+                    }
+                }
                 // Settings have no identity: Duplicate behaves like Skip.
                 (Some(_), MergeStrategy::Skip | MergeStrategy::Duplicate) => {
                     report.record("setting", k, k, Action::Skipped);
@@ -1382,10 +1396,33 @@ fn apply(
             }
         }
     }
+
+    // Labels the file's folders, bookmarks and profiles point at that nothing defines here.
+    let all = crate::env_label::labels(
+        crate::settings::settings_map_on(tx)?.get(crate::env_label::SETTING_KEY),
+    );
+    let used = doc
+        .groups
+        .iter()
+        .filter_map(|g| g.env_label())
+        .chain(doc.bookmarks.iter().filter_map(|b| b.env_label()))
+        .chain(doc.profiles.iter().filter_map(|p| {
+            p.values
+                .get(crate::env_label::PROFILE_KEY)
+                .and_then(Value::as_str)
+                .filter(|s| crate::env_label::valid_ref(s))
+        }));
+    let missing = crate::env_label::undefined_refs(&all, used);
+    if !missing.is_empty() {
+        report.warnings.push(format!(
+            "environment label(s) used by the file have no definition here and show no mark: {}",
+            missing.join(", ")
+        ));
+    }
     Ok(())
 }
 
-/// `name (copy)`, `name (copy 2)`, ...: the first one no profile has (names compare without
+/// `name (copy)`,`name (copy 2)`, ...: the first one no profile has (names compare without
 /// regard to case), cut to fit the name limit.
 fn copy_profile_name(tx: &Connection, name: &str) -> Result<String> {
     for n in 1..10_000 {

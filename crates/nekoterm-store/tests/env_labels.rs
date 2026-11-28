@@ -128,10 +128,10 @@ fn a_hostile_file_cannot_plant_a_bad_label_anywhere() {
         .get(SETTING_KEY)
         .cloned()
         .unwrap();
+    // A file never changes a built-in's badge flag, so only the valid custom label is kept.
     assert_eq!(
         stored,
         json!([
-            {"id": "production", "badge": false},
             {"id": "c-ok", "name": "Fine", "short": "OK", "color": "#00aa00", "badge": true}
         ])
     );
@@ -147,4 +147,145 @@ fn a_profile_keeps_a_good_label() {
         s.get_profile(&p.id).unwrap().values.get(PROFILE_KEY),
         Some(&json!("development"))
     );
+}
+
+fn store_with_local_label() -> Store {
+    let s = Store::open_in_memory().unwrap();
+    s.update_settings(|c| {
+        c.extra.insert(
+            SETTING_KEY.into(),
+            json!([
+                {"id": "staging", "badge": false},
+                {"id": "c-mine", "name": "Mine", "short": "MN", "color": "#112233", "badge": true}
+            ]),
+        );
+    })
+    .unwrap();
+    let mut b = Bookmark::ssh("local host", "h", "u");
+    b.set_env_label(Some("c-mine"));
+    s.create_bookmark(b).unwrap();
+    s
+}
+
+fn stored_labels(s: &Store) -> Vec<env_label::EnvLabel> {
+    env_label::labels(s.settings().unwrap().extra.get(SETTING_KEY))
+}
+
+fn label_file() -> String {
+    export_text(json!({
+        "settings": {SETTING_KEY: [
+            {"id": "staging", "badge": true},
+            {"id": "production", "badge": false},
+            {"id": "c-mine", "name": "Theirs", "short": "TH", "color": "#445566"},
+            {"id": "c-new", "name": "New", "short": "NW", "color": "#778899"}
+        ]}
+    }))
+}
+
+#[test]
+fn an_import_never_drops_or_rewrites_a_local_label() {
+    for strategy in [
+        MergeStrategy::Overwrite,
+        MergeStrategy::Skip,
+        MergeStrategy::Duplicate,
+    ] {
+        let s = store_with_local_label();
+        let opts = ImportOptions {
+            strategy,
+            ..ImportOptions::default()
+        };
+        let r = s.import_json(&label_file(), &opts).unwrap();
+        let all = stored_labels(&s);
+        let mine = env_label::find(&all, "c-mine")
+            .unwrap_or_else(|| panic!("{strategy:?}: the local label was dropped"));
+        assert_eq!(mine.name, "Mine", "{strategy:?}: id collision keeps local");
+        assert_eq!(
+            env_label::find(&all, "c-new").map(|l| l.name.as_str()),
+            Some("New"),
+            "{strategy:?}: unknown label added"
+        );
+        assert!(
+            !env_label::find(&all, "staging").unwrap().badge,
+            "{strategy:?}: local badge flag"
+        );
+        assert!(
+            env_label::find(&all, "production").unwrap().badge,
+            "{strategy:?}: a file cannot switch a built-in's badge off"
+        );
+        assert!(
+            r.warnings.iter().any(|w| w.contains("already exist")),
+            "{strategy:?}: {:?}",
+            r.warnings
+        );
+    }
+}
+
+#[test]
+fn an_import_names_labels_that_nothing_defines() {
+    let s = Store::open_in_memory().unwrap();
+    let doc = export_text(json!({
+        "groups": [{"id": "g1", "name": "G", "env_label": "c-gone"}],
+        "bookmarks": [{
+            "id": "b1", "title": "web", "env_label": "c-gone2",
+            "session": {"kind": "ssh", "host": "h", "username": "u"}
+        }],
+        "profiles": [{"id": "p1", "name": "P", "values": {PROFILE_KEY: "c-gone3"}}],
+    }));
+    let r = s.import_json(&doc, &ImportOptions::default()).unwrap();
+    let w = r
+        .warnings
+        .iter()
+        .find(|w| w.contains("no definition"))
+        .unwrap_or_else(|| panic!("no warning: {:?}", r.warnings));
+    for id in ["c-gone", "c-gone2", "c-gone3"] {
+        assert!(w.contains(id), "{w}");
+    }
+}
+
+#[test]
+fn the_summary_carries_the_bookmarks_profile_and_counts_label_uses() {
+    let s = Store::open_in_memory().unwrap();
+    let prof = s.create_profile("p", Map::new()).unwrap();
+    let mut b = Bookmark::ssh("web", "h", "u");
+    b.profile_id = Some(prof.id.clone());
+    b.set_env_label(Some("c-lab"));
+    s.create_bookmark(b).unwrap();
+    s.create_bookmark(Bookmark::ssh("plain", "h", "u")).unwrap();
+    let tree = s.tree().unwrap();
+    let web = tree.bookmarks.iter().find(|b| b.title == "web").unwrap();
+    let plain = tree.bookmarks.iter().find(|b| b.title == "plain").unwrap();
+    assert_eq!(web.profile_id.as_deref(), Some(prof.id.as_str()));
+    assert_eq!(plain.profile_id, None);
+
+    let g = s.create_group("g", None).unwrap();
+    s.set_group_env_label(&g.id, Some("c-lab")).unwrap();
+    let mut v = Map::new();
+    v.insert(PROFILE_KEY.into(), json!("c-lab"));
+    s.create_profile("labelled", v).unwrap();
+    assert_eq!(s.env_label_uses("c-lab").unwrap(), 3);
+    assert_eq!(s.env_label_uses("c-other").unwrap(), 0);
+}
+
+#[test]
+fn a_summary_ignores_a_label_or_profile_that_is_not_a_string() {
+    let s = Store::open_in_memory().unwrap();
+    for (i, bad) in [
+        json!(7),
+        json!({"x": 1}),
+        json!(["production"]),
+        json!(true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut b = Bookmark::ssh(format!("odd{i}"), "h", "u");
+        b.extra.insert(EXTRA_KEY.into(), bad);
+        s.create_bookmark(b).unwrap();
+    }
+    let tree = s.tree().unwrap();
+    assert_eq!(tree.bookmarks.len(), 4);
+    for b in &tree.bookmarks {
+        assert_eq!(b.env_label, None, "{}", b.title);
+        assert_eq!(b.profile_id, None, "{}", b.title);
+    }
 }

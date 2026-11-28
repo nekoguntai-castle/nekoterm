@@ -778,6 +778,10 @@ pub struct BookmarkSummary {
     /// The environment label set on the bookmark itself (`env_label`), read from its document.
     #[serde(default)]
     pub env_label: Option<String>,
+    /// The profile the bookmark uses (`profile_id`), read from its document the same way, so the
+    /// sidebar can resolve the profile's environment label.
+    #[serde(default)]
+    pub profile_id: Option<String>,
     pub sort_order: i64,
     pub last_used_at: Option<i64>,
     pub use_count: u64,
