@@ -67,7 +67,10 @@ fn no_control(what: &str, v: &Option<String>) -> Result<()> {
 }
 
 /// Checks every write goes through (create, update, import, bulk): the same rules whatever the caller.
-pub(crate) fn validate(b: &Bookmark) -> Result<()> {
+pub(crate) fn validate(
+    b: &Bookmark,
+    stored_overrides: Option<&serde_json::Map<String, serde_json::Value>>,
+) -> Result<()> {
     if b.id.is_empty() {
         return Err(Error::Invalid("bookmark id is empty".into()));
     }
@@ -103,6 +106,17 @@ pub(crate) fn validate(b: &Bookmark) -> Result<()> {
             }
         }
     }
+    if let Some(p) = &b.profile_id {
+        if !crate::util::valid_id(p) {
+            return Err(Error::Invalid("the profile id is not acceptable".into()));
+        }
+    }
+    crate::profiles::validate_layer_against(
+        crate::settings_registry::Scope::Connection,
+        &b.overrides,
+        stored_overrides,
+    )
+    .map_err(|why| Error::Invalid(format!("overrides: {why}")))?;
     // Inline jump hosts carry their secrets under their id: it must exist and be unique.
     let hops = crate::secrets::inline_hop_ids(b);
     let mut seen = HashSet::new();
@@ -140,7 +154,7 @@ fn next_group_order(conn: &Connection, parent: Option<&str>) -> Result<i64> {
 
 /// Insert a bookmark exactly as given (ids, times and order are kept).
 pub(crate) fn insert_raw(conn: &Connection, b: &Bookmark) -> Result<()> {
-    validate(b)?;
+    validate(b, None)?;
     if let Some(g) = &b.group_id {
         if !group_exists(conn, g)? {
             return Err(Error::not_found("group", g));
@@ -190,7 +204,10 @@ pub(crate) fn insert_raw(conn: &Connection, b: &Bookmark) -> Result<()> {
 }
 
 pub(crate) fn update_raw(conn: &Connection, b: &Bookmark) -> Result<()> {
-    validate(b)?;
+    // Overrides a newer build wrote and this one does not allow are kept as stored: only what
+    // this write adds or changes is checked.
+    let stored = get_raw(conn, &b.id).ok().flatten().map(|s| s.overrides);
+    validate(b, stored.as_ref())?;
     if let Some(g) = &b.group_id {
         if !group_exists(conn, g)? {
             return Err(Error::not_found("group", g));

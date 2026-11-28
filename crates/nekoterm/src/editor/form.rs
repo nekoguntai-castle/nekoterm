@@ -249,11 +249,13 @@ impl FormModel {
             shell: String::new(),
             args: String::new(),
             st: Default::default(),
-            theme_id: b.terminal.theme_id.clone(),
-            font_family: b.terminal.font_family.clone().unwrap_or_default(),
+            theme_id: b.override_str("theme_id").map(str::to_string),
+            font_family: b
+                .override_str("font_family")
+                .unwrap_or_default()
+                .to_string(),
             font_size: b
-                .terminal
-                .font_size
+                .override_f64("font_size")
                 .map(|f| format!("{f}"))
                 .unwrap_or_default(),
             other_info: Vec::new(),
@@ -455,9 +457,30 @@ impl FormModel {
             .map(|t| t.trim().to_string())
             .filter(|t| !t.is_empty())
             .collect();
-        b.terminal.theme_id = self.theme_id.clone();
-        b.terminal.font_family = opt(&self.font_family);
-        b.terminal.font_size = self.font_size.trim().parse::<f32>().ok();
+        b.set_override(
+            "theme_id",
+            self.theme_id.clone().map(serde_json::Value::from),
+        );
+        b.set_override(
+            "font_family",
+            opt(&self.font_family).map(serde_json::Value::from),
+        );
+        // The store accepts 1 to 200; the terminal shows 6 to 72 (clamped). Keep what shows.
+        b.set_override(
+            "font_size",
+            self.font_size
+                .trim()
+                .parse::<f32>()
+                .ok()
+                .filter(|f| f.is_finite())
+                .and_then(|f| {
+                    // Through text, so 13.1 stays 13.1 and not the f32 neighbour of it.
+                    let c = crate::appearance::clamp_font_size(f);
+                    let d = format!("{c}").parse::<f64>().unwrap_or(f64::from(c));
+                    serde_json::Number::from_f64(d)
+                })
+                .map(serde_json::Value::Number),
+        );
         b.log = self.st.log_overrides(b.log.take());
         let env: BTreeMap<String, String> = self
             .env
@@ -1315,9 +1338,9 @@ mod tests {
         b.color = Some("#3b82f6".into());
         b.description = "the box".into();
         b.tags = vec!["a".into(), "b".into()];
-        b.terminal.theme_id = Some("builtin:nord".into());
-        b.terminal.font_family = Some("Fira Code".into());
-        b.terminal.font_size = Some(15.5);
+        b.set_override("theme_id", Some(json!("builtin:nord")));
+        b.set_override("font_family", Some(json!("Fira Code")));
+        b.set_override("font_size", Some(json!(15.5)));
         b.extra.insert("bk".into(), json!(1));
         if let Session::Ssh(s) = &mut b.session {
             s.port = 2222;
@@ -1477,7 +1500,7 @@ mod tests {
         m.apply_to(&mut b2);
         assert!(matches!(&b2.session, Session::Local(l) if l.shell.as_deref() == Some("/bin/sh")));
         assert_eq!(b2.color, b.color);
-        assert_eq!(b2.terminal.font_size, Some(15.5));
+        assert_eq!(b2.override_f64("font_size"), Some(15.5));
     }
 
     #[test]
@@ -1759,7 +1782,7 @@ mod tests {
         m.color = "3B82F6".into();
         m.apply_to(&mut b);
         assert_eq!(b.color.as_deref(), Some("#3b82f6"));
-        assert_eq!(b.terminal.font_size, Some(13.5));
+        assert_eq!(b.override_f64("font_size"), Some(13.5));
     }
 
     #[test]

@@ -16,6 +16,7 @@ pub(crate) struct Inner {
     pub(crate) path: Option<PathBuf>,
     pub(crate) listeners: Mutex<Vec<(u64, Listener)>>,
     pub(crate) next_listener: Mutex<u64>,
+    pub(crate) profile_listeners: Mutex<Vec<(u64, crate::profiles::ProfileListener)>>,
     /// Derived vault key while unlocked; shared by every `Vault` handle.
     pub(crate) vault_key: Mutex<Option<crate::vault::CachedKey>>,
     /// Lock generation and the holders to wipe when it advances (see `lease.rs`).
@@ -110,6 +111,7 @@ impl Store {
                 path,
                 listeners: Mutex::new(Vec::new()),
                 next_listener: Mutex::new(1),
+                profile_listeners: Mutex::new(Vec::new()),
                 vault_key: Mutex::new(None),
                 lock_state: Arc::default(),
             }),
