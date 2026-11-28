@@ -75,7 +75,7 @@ waitfile() { for _ in $(seq $(( ${2:-5} * 5 ))); do [ -e "$1" ] && return 0; sle
 # 46 px lower for every row in it (247 for an empty list: its message is a little shorter).
 # Settings has a search field above the pages (the content sits 40 px lower than without it).
 open_quick() { key ctrl+comma 1.2; click 165 362 0.8; }
-btn_y() { local n; n=$(dbq "SELECT count(*) FROM quick_commands"); [ "$n" = 0 ] && echo 287 || echo $((251 + 46 * n)); }
+btn_y() { local n; n=$(dbq "SELECT count(*) FROM quick_commands"); [ "$n" = 0 ] && echo "${E2E_QC_ADD_Y:-298}" || echo $((251 + 46 * n)); }
 close_settings() { click 843 578 0.8; }
 # The editor with a one-line text (Enter row at 405, Save at 495) or a two-line one (424, 516).
 new_command() { # new_command NAME DESC ENTER LINES TEXT...

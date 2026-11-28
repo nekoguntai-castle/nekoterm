@@ -226,7 +226,8 @@ $XI click $((WX+752)) $((WY+580)); sleep 1.5
 check "an unconfirmed risky import changed nothing" "[ \"\$(DBQ \"SELECT count(*) FROM bookmarks WHERE host = 'evil.example'\")\" = 0 ]"
 $XI move $((WX+500)) $((WY+400)); $XI wheel down 10; sleep 0.6
 shot 42-import-hostile-review-and-confirm
-$XI click $((WX+167)) $((WY+306)); sleep 0.5
+# The review box's checkbox: y 285 in the CI image (its fonts); E2E_CONFIRM_Y overrides it where the layout differs.
+$XI click $((WX+167)) $((WY+${E2E_CONFIRM_Y:-285})); sleep 0.5
 shot 43-import-hostile-confirmed
 $XI click $((WX+752)) $((WY+580))
 # Wait (bounded) for the import to land instead of a fixed sleep; a short pause lets the done state draw.
