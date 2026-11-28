@@ -1422,7 +1422,7 @@ fn apply(
     Ok(())
 }
 
-/// `name (copy)`,`name (copy 2)`, ...: the first one no profile has (names compare without
+/// `name (copy)`, `name (copy 2)`, ...: the first one no profile has (names compare without
 /// regard to case), cut to fit the name limit.
 fn copy_profile_name(tx: &Connection, name: &str) -> Result<String> {
     for n in 1..10_000 {

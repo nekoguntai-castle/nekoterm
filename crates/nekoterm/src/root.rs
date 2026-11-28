@@ -404,7 +404,7 @@ pub struct Root {
     /// The tree generation the root last drew with (a tree that loads redraws the tab marks).
     seen_tree_gen: u64,
     mark_cache: look::MarkCacheCell,
-    last_env: std::cell::RefCell<HashMap<PaneId, crate::sidebar::BookmarkEnv>>,
+    last_env: std::cell::RefCell<crate::mark_cache::LastEnvMap<PaneId>>,
     label_cache: std::cell::RefCell<Option<(u64, Arc<Vec<nekoterm_store::env_label::EnvLabel>>)>>,
     /// The generation of the newest settings read started, and of the newest one applied
     /// (`reload_all`).
@@ -1218,7 +1218,11 @@ impl Root {
                 if full || *settings != *root.settings || *themes != *root.themes {
                     root.apply_settings(settings, themes, profiles, window, cx);
                 } else {
-                    root.profiles = profiles.clone();
+                    crate::mark_cache::assign_profiles(
+                        &mut root.profiles,
+                        &mut root.look_gen,
+                        profiles.clone(),
+                    );
                     cx.set_global(app::ProfilesGlobal(profiles));
                     root.apply_to_pane_ids(&ids, window, cx);
                     cx.notify();
@@ -1266,8 +1270,11 @@ impl Root {
         self.update
             .update(cx, |u, cx| u.apply_settings(&settings, cx));
         self.themes = themes.clone();
-        self.profiles = profiles.clone();
-        self.look_gen += 1;
+        crate::mark_cache::assign_profiles(
+            &mut self.profiles,
+            &mut self.look_gen,
+            profiles.clone(),
+        );
         cx.set_global(app::ProfilesGlobal(profiles));
         self.theme_cache.clear();
         cx.set_global(SettingsGlobal(settings.clone()));

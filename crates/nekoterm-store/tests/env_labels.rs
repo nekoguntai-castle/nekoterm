@@ -289,3 +289,14 @@ fn a_summary_ignores_a_label_or_profile_that_is_not_a_string() {
         assert_eq!(b.profile_id, None, "{}", b.title);
     }
 }
+
+#[test]
+fn a_global_profile_level_label_counts_as_a_use() {
+    let s = Store::open_in_memory().unwrap();
+    s.update_settings(|c| {
+        c.extra.insert(PROFILE_KEY.into(), json!("c-lab"));
+    })
+    .unwrap();
+    assert_eq!(s.env_label_uses("c-lab").unwrap(), 1);
+    assert_eq!(s.env_label_uses("c-other").unwrap(), 0);
+}
