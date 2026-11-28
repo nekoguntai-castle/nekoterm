@@ -532,3 +532,48 @@ async fn socks_handshake_times_out_and_connections_are_capped() {
     c.read_exact(&mut rep).await.unwrap();
     assert_eq!(rep, [5, 0]);
 }
+
+// ------------------------------------------------- private connections: session-only host keys
+
+/// A private connection (`session_trust`) still asks about a new key, but the answer lives in
+/// memory: `known_hosts` is never created, and the same key is not asked about again while the
+/// set lives. Without it the key is recorded in the file, as always.
+#[tokio::test(flavor = "multi_thread")]
+async fn session_trusted_host_keys_are_never_written_to_known_hosts() {
+    let h = Hostile::start(Behavior::default()).await;
+    let mut o = hostile_opts(h.port);
+    o.strict_host_key_checking = StrictHostKeyChecking::Ask;
+    o.target.auth = vec![AuthMethod::Password];
+    let known = o.known_hosts.clone().expect("known_hosts path");
+    std::fs::create_dir_all(known.parent().unwrap()).unwrap();
+    let _ = std::fs::remove_file(&known);
+
+    // Control: an ordinary connection records the key it was told to trust.
+    let script = Arc::new(Script::new().accepting());
+    let _ = connect(&o, &script).await.map(drop);
+    assert_eq!(script.unknown_asked.load(Ordering::SeqCst), 1);
+    assert!(known.exists(), "an ordinary accepted key is written");
+    std::fs::remove_file(&known).unwrap();
+
+    // Private: asked once, accepted, nothing written; a second connection is not asked.
+    o.session_trust = Some(Arc::new(SessionHostKeys::new()));
+    let script = Arc::new(Script::new().accepting());
+    let _ = connect(&o, &script).await.map(drop);
+    assert_eq!(script.unknown_asked.load(Ordering::SeqCst), 1);
+    assert!(!known.exists(), "a session-trusted key never reaches known_hosts");
+    let _ = connect(&o, &script).await.map(drop);
+    assert_eq!(
+        script.unknown_asked.load(Ordering::SeqCst),
+        1,
+        "the same key is not asked about again in this session"
+    );
+    assert!(!known.exists());
+
+    // A refused key is not trusted, and the file is still not touched.
+    o.session_trust = Some(Arc::new(SessionHostKeys::new()));
+    let script = Arc::new(Script::new());
+    assert!(connect(&o, &script).await.is_err());
+    assert_eq!(script.unknown_asked.load(Ordering::SeqCst), 1);
+    assert!(!known.exists());
+    assert!(o.session_trust.as_ref().unwrap().is_empty());
+}
