@@ -29,6 +29,7 @@
 # The shots must be looked at by eye; the checks are the facts the script can see.
 set -u
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
+. "$ROOT/scripts/lib-xvfb.sh"
 OUT=${1:-$ROOT/target/e2e-bindings}
 BIN=${NEKOTERM_BIN:-$ROOT/target/release/nekoterm}
 export PATH="$HOME/.cargo/bin:$PATH"
@@ -53,6 +54,7 @@ key() { $XI key "$1"; sleep "${2:-0.25}"; }
 click() { $XI click $((WX+$1)) $((WY+$2)); sleep "${3:-0.6}"; }
 alive() { kill -0 "$APP" 2>/dev/null; }
 start_app() {
+  ensure_xvfb || exit 1
   "$BIN" >>"$OUT/app.log" 2>&1 & APP=$!
   W=""; for _ in $(seq 150); do W=$(xwininfo -root -tree | grep -E '1000x640' | grep -oE '0x[0-9a-f]+' | head -1); [ -n "$W" ] && break; sleep 0.1; done
   [ -z "$W" ] && { echo "no window"; cat "$OUT/app.log"; exit 1; }
