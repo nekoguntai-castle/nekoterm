@@ -251,13 +251,21 @@ pub fn check_file(path: &Path) -> Result<(u32, u32), String> {
             MAX_FILE_BYTES / (1024 * 1024)
         ));
     }
+    // The format comes from the first bytes of the file, never from its name.
+    let mut head = [0u8; 32];
+    let n = {
+        use std::io::Read;
+        std::fs::File::open(path)
+            .and_then(|mut f| f.read(&mut head))
+            .map_err(|_| "That file cannot be read.".to_string())?
+    };
+    match image::guess_format(&head[..n]) {
+        Ok(f) if format_ok(f) => {}
+        _ => return Err("That is not a PNG, JPEG, WebP, GIF or BMP picture.".into()),
+    }
     let reader = image::ImageReader::open(path)
         .and_then(|r| r.with_guessed_format())
         .map_err(|_| "That file cannot be read.".to_string())?;
-    match reader.format() {
-        Some(f) if format_ok(f) => {}
-        _ => return Err("That is not a PNG, JPEG, WebP, GIF or BMP picture.".into()),
-    }
     let (w, h) = reader
         .into_dimensions()
         .map_err(|_| "The picture is damaged or not supported.".to_string())?;
