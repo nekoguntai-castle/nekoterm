@@ -50,10 +50,8 @@ fn run(exe: &str, term_program: Option<&str>, dir: &std::path::Path, script: &st
 }
 
 fn events(bytes: &[u8]) -> Vec<ShellEvent> {
-    let host = std::env::var("COMPUTERNAME")
-        .or_else(|_| std::env::var("HOSTNAME"))
-        .unwrap_or_default();
-    let mut sc = OscScanner::new(host);
+    // The name the app itself compares with.
+    let mut sc = OscScanner::new(nekoterm_core::platform::local_hostname());
     let mut out = Vec::new();
     let mut rest = bytes;
     while !rest.is_empty() {
@@ -129,6 +127,12 @@ fn osc7_and_prompt_marks_reach_the_app_scanner() {
         let got = cwds(&ev);
         assert_eq!(got.len(), 4, "{exe}: {got:?}");
         assert!(got.iter().all(|p| *p == want), "{exe}: {got:?} want {want}");
+        // The host the snippet wrote is this machine for the app (no "host:" shown).
+        assert!(
+            ev.iter()
+                .all(|e| !matches!(e, ShellEvent::Cwd(w) if w.host.is_some())),
+            "{exe}: host not seen as local: {ev:?}"
+        );
     }
 }
 
@@ -243,4 +247,79 @@ fn a_captured_sample_parses() {
     // A network-style path is refused whatever the shell sent.
     assert!(cwds(&events(b"\x1b]7;file://HOST//srv/share/x\x07")).is_empty());
     assert!(cwds(&events(b"\x1b]7;file://HOST/%5C%5Csrv%5Cshare\x07")).is_empty());
+}
+
+#[test]
+fn c_is_sent_only_for_a_line_our_prompt_drew_and_a_replaced_prompt_leaves_no_marks() {
+    for exe in shells() {
+        let (_t, d) = dir_with_odd_name();
+        // A stand-in for PSReadLine's line reader exists before the snippet is sourced.
+        let script = format!(
+            "function PSConsoleHostReadLine {{ 'ls' }}; {START}\
+             [Console]::Out.Write((prompt)); \
+             $null = PSConsoleHostReadLine; \
+             $null = PSConsoleHostReadLine; \
+             function global:prompt {{ 'X> ' }}; \
+             $null = PSConsoleHostReadLine; \
+             [Console]::Out.Write((prompt))"
+        );
+        let out = String::from_utf8_lossy(&run(exe, Some("NekoTerm"), &d, &script)).into_owned();
+        let n = |m: &str| out.matches(m).count();
+        assert_eq!(n("\x1b]133;A\x07"), 1, "{exe}: {out:?}");
+        assert_eq!(n("\x1b]133;B\x07"), 1, "{exe}: {out:?}");
+        assert_eq!(n("\x1b]133;C\x07"), 1, "{exe}: {out:?}");
+        assert_eq!(n("\x1b]133;D;"), 0, "{exe}: {out:?}");
+        assert!(out.ends_with("X> "), "{exe}: {out:?}");
+    }
+}
+
+#[test]
+fn d_uses_the_native_exit_code_only_when_it_changed() {
+    use MarkKind::*;
+    for exe in shells() {
+        let (_t, d) = dir_with_odd_name();
+        let script = format!(
+            "{START}[Console]::Out.Write((prompt)); \
+             & $env:NT_EXE -NoProfile -Command 'exit 7'; \
+             [Console]::Out.Write((prompt)); \
+             $null = Get-Item -LiteralPath (Join-Path $env:NT_DIR nope) -ErrorAction Ignore; \
+             [Console]::Out.Write((prompt))"
+        );
+        let ev = events(&run(exe, Some("NekoTerm"), &d, &script));
+        let ends: Vec<_> = marks(&ev)
+            .into_iter()
+            .filter(|(k, _)| *k == CommandEnd)
+            .collect();
+        // 7 from the program; then a failed cmdlet is 1, not the stale 7.
+        assert_eq!(
+            ends,
+            vec![(CommandEnd, Some(7)), (CommandEnd, Some(1))],
+            "{exe}"
+        );
+    }
+}
+
+#[test]
+fn an_empty_prompt_falls_back_to_the_default_one() {
+    for exe in shells() {
+        let (_t, d) = dir_with_odd_name();
+        let script = format!(
+            "function prompt {{ '' }}; {START}Set-Location -LiteralPath $env:NT_DIR; \
+             [Console]::Out.Write((prompt))"
+        );
+        let out = String::from_utf8_lossy(&run(exe, Some("NekoTerm"), &d, &script)).into_owned();
+        assert!(
+            out.contains("PS ") && out.contains("> \x1b]133;B"),
+            "{exe}: {out:?}"
+        );
+    }
+}
+
+#[test]
+fn the_snippet_has_no_top_level_return() {
+    let s = std::fs::read_to_string(SNIPPET).unwrap();
+    assert!(
+        s.lines().all(|l| !l.starts_with("return")),
+        "a top-level return would end a profile early"
+    );
 }
