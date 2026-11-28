@@ -94,12 +94,16 @@ export VK_ICD_FILENAMES=${VK_ICD_FILENAMES:-$(ls /usr/share/vulkan/icd.d/lvp_icd
 # As root, real sudo never asks for a password, so e2e-logging.sh would skip its sudo-prompt case;
 # the stand-in asks like sudo does. Non-root runs (a developer's machine) use the real one.
 [ "$(id -u)" != 0 ] || export PATH="$ROOT/scripts/ci/shims:$PATH"
-# When the pre-built seed test binary is present (uploaded by the `test` job in CI), route
-# `cargo test ... -p nekoterm seed_* -- --ignored` directly to it with no Cargo build/cache.
+# When pre-built seed/fixture test binaries are present (uploaded by the `test` job in CI), route
+# `cargo test ... -- --ignored` directly to them with no Cargo build/cache.
 if [ -z "${NEKOTERM_SEED_BIN:-}" ] && [ -x "$ROOT/target/release/nekoterm-seed-tests" ]; then
   export NEKOTERM_SEED_BIN="$ROOT/target/release/nekoterm-seed-tests"
 fi
-if [ -n "${NEKOTERM_SEED_BIN:-}" ] && [ -x "$NEKOTERM_SEED_BIN" ]; then
+if [ -z "${NEKOTERM_UPDATE_FIXTURE_BIN:-}" ] && [ -x "$ROOT/target/update-hooks/release/nekoterm-update-fixture" ]; then
+  export NEKOTERM_UPDATE_FIXTURE_BIN="$ROOT/target/update-hooks/release/nekoterm-update-fixture"
+fi
+if { [ -n "${NEKOTERM_SEED_BIN:-}" ] && [ -x "$NEKOTERM_SEED_BIN" ]; } \
+   || { [ -n "${NEKOTERM_UPDATE_FIXTURE_BIN:-}" ] && [ -x "$NEKOTERM_UPDATE_FIXTURE_BIN" ]; }; then
   export PATH="$ROOT/scripts/ci/shims-seed:$PATH"
 fi
 [ -x "$ROOT/target/release/nekoterm" ] || { echo "e2e-run: target/release/nekoterm is not built" >&2; exit 1; }
@@ -119,7 +123,11 @@ for s in $scripts; do
   t0=$(date +%s)
   prefix=()
   if [ "$(id -u)" = 0 ] && wants_drop_dac "$s"; then prefix=(setpriv --bounding-set=-dac_override); fi
-  timeout -k 30 "${E2E_SCRIPT_TIMEOUT:-1500}" "${prefix[@]}" bash "$ROOT/scripts/$s" "$out" 2>&1 | tee "$log"
+  env_prefix=()
+  if [ "$s" = "e2e-update.sh" ] && [ -x "$ROOT/target/update-hooks/release/nekoterm" ]; then
+    env_prefix=(env "NEKOTERM_BIN=$ROOT/target/update-hooks/release/nekoterm")
+  fi
+  timeout -k 30 "${E2E_SCRIPT_TIMEOUT:-1500}" "${env_prefix[@]}" "${prefix[@]}" bash "$ROOT/scripts/$s" "$out" 2>&1 | tee "$log"
   status=${PIPESTATUS[0]}
   secs=$(($(date +%s) - t0))
   echo "::endgroup::"
