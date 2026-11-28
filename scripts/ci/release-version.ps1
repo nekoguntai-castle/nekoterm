@@ -41,6 +41,15 @@ if (-not $crateVersion) { throw 'no version found in [package] of crates/nekoter
 if ($crateVersion -notmatch $ReleaseVersionPattern) { throw "crate version '$crateVersion' is not X.Y.Z or X.Y.Z-rc.N (releases are named and signed with exactly that)" }
 if ($wsVersion -and $wsVersion -ne $crateVersion) { throw "[workspace.package] version $wsVersion differs from the nekoterm crate version $crateVersion" }
 
+# The setup exe has its own crate and shows its own version in Properties: it must be the release version too.
+$setupToml = Join-Path $root 'crates\nekoterm-setup\Cargo.toml'
+if (Test-Path -LiteralPath $setupToml) {
+    $setupRaw = Get-TomlTableValue $setupToml 'package' 'version'
+    $setupWs = Get-TomlTableValue $setupToml 'package' 'version.workspace'
+    $setupVersion = if ($setupWs -eq 'true' -or ($setupRaw -and $setupRaw -match '^\{\s*workspace\s*=\s*true\s*\}$')) { $wsVersion } else { Unquote $setupRaw }
+    if ($setupVersion -and $setupVersion -ne $crateVersion) { throw "crates/nekoterm-setup version $setupVersion differs from the nekoterm crate version $crateVersion (the setup exe's Properties would show the wrong version)" }
+}
+
 $version = $crateVersion
 if ($EventName -eq 'push') {
     $tagVersion = if ($RefName -match "^v(.+)$") { $Matches[1] } else { $null }
