@@ -211,6 +211,8 @@ for b in d["bookmarks"]:
 json.dump(d, open(sys.argv[2], "w"))
 PY
 DBQ() { python3 -c 'import sqlite3,sys; print(sqlite3.connect(sys.argv[1]).execute(sys.argv[2]).fetchone()[0])' "$DATA/nekoterm.db" "$1"; }
+# Wait until a command succeeds (run with eval), up to N seconds (default 20).
+until_ok() { for _ in $(seq $(( ${2:-20} * 5 ))); do eval "$1" >/dev/null 2>&1 && return 0; sleep 0.2; done; return 1; }
 SECRETS_BEFORE=$(DBQ "SELECT count(*) FROM vault_secrets")
 key ctrl+shift+p 0.8; $XI type "import"; sleep 0.4; key Return 1.5
 $XI click $((WX+239)) $((WY+221)); sleep 0.8
@@ -226,7 +228,9 @@ $XI move $((WX+500)) $((WY+400)); $XI wheel down 10; sleep 0.6
 shot 42-import-hostile-review-and-confirm
 $XI click $((WX+167)) $((WY+306)); sleep 0.5
 shot 43-import-hostile-confirmed
-$XI click $((WX+752)) $((WY+580)); sleep 2.5
+$XI click $((WX+752)) $((WY+580))
+# Wait (bounded) for the import to land instead of a fixed sleep; a short pause lets the done state draw.
+until_ok "[ \"\$(DBQ \"SELECT count(*) FROM bookmarks WHERE host = 'evil.example'\")\" = 1 ]" 20; sleep 1.0
 shot 44-import-hostile-done
 check "the confirmed import moved the bookmark" "[ \"\$(DBQ \"SELECT count(*) FROM bookmarks WHERE host = 'evil.example'\")\" = 1 ]"
 check "the saved password of the moved bookmark was dropped, not sent to the new host" "[ \"\$(DBQ 'SELECT count(*) FROM vault_secrets')\" = $((SECRETS_BEFORE - 1)) ]"

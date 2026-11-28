@@ -121,6 +121,8 @@ for s in $scripts; do
   fi
   # The 300 MB download of e2e-sftp-browser and the like are not worth uploading.
   find "$out" -type f -size +5M -delete 2>/dev/null
+  # Sockets, fifos and devices (X11 sockets, ssh agent sockets) cannot be uploaded as artifacts.
+  find "$out" \( -type s -o -type p -o -type b -o -type c \) -delete 2>/dev/null
 done
 
 echo

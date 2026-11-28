@@ -457,7 +457,7 @@ jobs:
     name: e2e (${{ matrix.group }})
     runs-on: ${{ matrix.runner }}
     container:
-      image: docker.io/library/debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
+      image: ${{ vars.CI_REGISTRY }}/nekoguntai-castle/nekoterm-ci-linux@sha256:4a08a55df87c1d627642c46606da188a4e16c39ff4ee789fbf5ac93ae01c42a2
     timeout-minutes: 45
     strategy:
       fail-fast: false
@@ -470,12 +470,10 @@ jobs:
     env:
       E2E_FIXTURES: ${{ matrix.fixtures }}
       NEKOTERM_CI_MATRIX: ${{ matrix.group }}
+      RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
+      # The sudo case of e2e-logging.sh runs as this throwaway user (created below).
+      NEKOTERM_E2E_SUDO_USER: nktest
     steps:
-      - name: Bootstrap container
-        run: |
-          apt-get update -qq
-          apt-get install -y -qq --no-install-recommends nodejs git ca-certificates curl
-
       - name: Checkout
         uses: https://data.forgejo.org/actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
 
@@ -491,20 +489,34 @@ jobs:
         uses: https://data.forgejo.org/actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            ~/.rustup
+            /usr/local/cargo/registry/index
+            /usr/local/cargo/registry/cache
+            /usr/local/cargo/git
             target
-          key: ${{ runner.os }}-trixie-e2e-${{ matrix.group }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          key: ${{ runner.os }}-trixie-e2e-v3-${{ matrix.group }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
           restore-keys: |
-            ${{ runner.os }}-trixie-e2e-${{ matrix.group }}-
-            ${{ runner.os }}-trixie-release-v2-
+            ${{ runner.os }}-trixie-e2e-v3-${{ matrix.group }}-
+            ${{ runner.os }}-trixie-release-v3-
 
-      - name: Install system packages
-        run: scripts/ci/apt-deps.sh e2e
-
-      - name: Install Rust toolchain
+      - name: Check Rust toolchain
         run: scripts/ci/setup-rust.sh
+
+      # The pre-baked image has everything the scripts call except sudo (a sudo prompt to test) and
+      # pwsh (the PowerShell snippet of test-shell-snippets.sh); libicu is pwsh's only runtime need.
+      - name: Install sudo, libicu and PowerShell
+        run: |
+          apt-get update -qq
+          apt-get install -y -qq --no-install-recommends sudo libicu76 util-linux
+          scripts/ci/install-pwsh.sh
+
+      # CI runs as root, which never gets a sudo prompt: this user may use sudo but needs a password.
+      - name: Create the sudo test user
+        run: |
+          useradd --create-home --shell /bin/bash "$NEKOTERM_E2E_SUDO_USER"
+          echo "$NEKOTERM_E2E_SUDO_USER:not-a-secret-ci-only" | chpasswd
+          echo "$NEKOTERM_E2E_SUDO_USER ALL=(ALL) ALL" > "/etc/sudoers.d/$NEKOTERM_E2E_SUDO_USER"
+          chmod 440 "/etc/sudoers.d/$NEKOTERM_E2E_SUDO_USER"
+          if runuser -u "$NEKOTERM_E2E_SUDO_USER" -- sudo -n true; then echo "sudo does not ask for a password" >&2; exit 1; fi
 
       - name: Build the app and its seed tests
         run: |
@@ -525,6 +537,11 @@ jobs:
       - name: Remove this run's fixtures
         if: always() && matrix.fixtures == '1'
         run: scripts/ci/e2e-run.sh cleanup
+
+      # Sockets and fifos in the output (X11, agents) make the artifact upload fail.
+      - name: Remove sockets from the output
+        if: failure()
+        run: find target/e2e-out \( -type s -o -type p \) -delete
 
       - name: Upload screenshots and logs
         if: failure()

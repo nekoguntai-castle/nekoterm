@@ -86,9 +86,12 @@ accentpx() { python3 -W ignore -c "
 import sys
 from PIL import Image
 im = Image.open(sys.argv[1]).convert('RGB').crop(tuple(int(v) for v in sys.argv[2:6]))
-print(sum(1 for p in im.getdata() if p == (36, 114, 200)))" "$OUT/$1.png" "$2" "$3" "$4" "$5"; }
+tol = int(sys.argv[6]) if len(sys.argv) > 6 else 0
+print(sum(1 for p in im.getdata() if sum(abs(a - b) for a, b in zip(p, (36, 114, 200))) <= tol))" "$OUT/$1.png" "$2" "$3" "$4" "$5" "${6:-0}"; }
 chippx() { accentpx "$1" 900 605 990 636; }
-tabpx() { accentpx "$1" 100 4 240 26; }
+# The tab box is counted with a tolerance (sum of channel differences, 90): the marker is blended with the
+# tab background, so on some renderers (CI's software Vulkan) its pixels are not exactly the accent.
+tabpx() { accentpx "$1" 100 4 240 26 90; }
 hits() { cat "$OUT"/hit.* 2>/dev/null | wc -l; }
 hitsof() { [ -s "$OUT/hit.$(tr / _ < "$OUT/t$1")" ] && wc -l < "$OUT/hit.$(tr / _ < "$OUT/t$1")" || echo 0; }
 

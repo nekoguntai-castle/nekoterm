@@ -232,17 +232,20 @@ RATE=$(grep "files-transfer-done" "$OUT/app.log" | tail -4)
 echo "info: transfers:"; echo "$RATE"
 
 # ---- 10b. a transfer that FAILED keeps its partial file for a retry; Clear removes it first, on both sides.
-#           The folder is made read-only while the data flows: the rename that publishes the file is refused.
+#           A directory takes the final name while the data flows: the rename that publishes the file is refused.
 mkdir -p "$OUT/dl5"
 k ctrl+l 0.5
 $XI type '/home/tester/e2e'; $XI key Return; sleep 1.5
 $XI type 'big30'; sleep 0.5
 FA0=$(grep -ac "PERF files-transfer-failed" "$OUT/app.log")
 k ctrl+d 1.0
-$XI type "$OUT/dl5"; $XI key Return; sleep 3
-chmod 555 "$OUT/dl5"
+$XI type "$OUT/dl5"; $XI key Return
+# Once the partial file exists, a directory takes the final name: publishing never replaces anything, so
+# the transfer fails and keeps its partial file. (chmod 555 would not do: CI runs as root.)
+until_ok 'ls -a "$OUT/dl5" | grep -q nekopart' 20
+mkdir "$OUT/dl5/big30.bin"
 until_ok '[ "$(grep -ac "PERF files-transfer-failed" "$OUT/app.log")" -gt "$FA0" ]' 40
-chmod 755 "$OUT/dl5"
+rmdir "$OUT/dl5/big30.bin" 2>/dev/null
 shot s27-failed-download
 check "failed download: it failed and its partial file is still there" '[ "$(grep -ac "PERF files-transfer-failed" "$OUT/app.log")" -gt "$FA0" ] && [ -n "$(ls -a "$OUT/dl5" | grep nekopart)" ]'
 SW0=$(grep -ac "PERF files-row-swept" "$OUT/app.log")
