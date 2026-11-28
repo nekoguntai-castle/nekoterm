@@ -34,6 +34,7 @@ $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version 2.0
 $ci = Join-Path $PSScriptRoot '..\ci'
 . (Join-Path $ci 'release-assets.ps1')
+. (Join-Path $PSScriptRoot 'key-store-lib.ps1')
 if (-not $PubKeyFile) { $PubKeyFile = Join-Path $PSScriptRoot '..\..\packaging\minisign.pub' }
 if (-not $IsWindows) { throw 'store-release-key.ps1 runs on Windows only (DPAPI).' }
 
@@ -66,19 +67,14 @@ try {
     $blob = [System.Security.Cryptography.ProtectedData]::Protect($bytes, [Text.Encoding]::UTF8.GetBytes($KeyStoreEntropy), [System.Security.Cryptography.DataProtectionScope]::CurrentUser)
 
     # 4. Owner-only folder, then the blob.
-    $dir = Split-Path -Parent $store
-    New-Item -ItemType Directory -Force -Path $dir | Out-Null
-    $sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
-    & icacls.exe $dir /inheritance:r /grant:r "*${sid}:(OI)(CI)F" | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw "icacls failed on $dir" }
-    $part = "$store.new"
-    [IO.File]::WriteAllBytes($part, $blob)
-    Move-Item -LiteralPath $part -Destination $store -Force
-    # Read it back as a last check.
-    $back = [System.Security.Cryptography.ProtectedData]::Unprotect([IO.File]::ReadAllBytes($store), [Text.Encoding]::UTF8.GetBytes($KeyStoreEntropy), [System.Security.Cryptography.DataProtectionScope]::CurrentUser)
-    $same = ($back.Length -eq $bytes.Length) -and [System.Linq.Enumerable]::SequenceEqual([byte[]]$back, [byte[]]$bytes)
-    [Array]::Clear($back, 0, $back.Length)
-    if (-not $same) { Remove-Item -LiteralPath $store -Force; throw 'the stored blob does not decrypt to the key; removed it' }
+    # Only a folder made here is locked down; an old blob is kept as .bak until the read-back below passes (key-store-lib.ps1).
+    $readBack = {
+        param($path)
+        $back = [System.Security.Cryptography.ProtectedData]::Unprotect([IO.File]::ReadAllBytes($path), [Text.Encoding]::UTF8.GetBytes($KeyStoreEntropy), [System.Security.Cryptography.DataProtectionScope]::CurrentUser)
+        try { ($back.Length -eq $bytes.Length) -and [System.Linq.Enumerable]::SequenceEqual([byte[]]$back, [byte[]]$bytes) }
+        finally { [Array]::Clear($back, 0, $back.Length) }
+    }
+    Install-KeyStoreBlob $store $blob $readBack ([bool]$Force)
 } finally {
     [Array]::Clear($bytes, 0, $bytes.Length)
     if ($blob) { [Array]::Clear($blob, 0, $blob.Length) }

@@ -7,6 +7,8 @@
     - the version is X.Y.Z-rc.N, or X.Y.Z with -AllowFinal (a final release needs the owner's go);
     - -Dir holds exactly the signed release files and every signature verifies with packaging\minisign.pub
       (scripts\ci\verify-release-assets.ps1);
+    - the commit record next to -Dir (<Dir>.commit.txt, written by release.ps1 -Sign) names the tag's commit: the files were
+      built from the tagged commit;
     - the tag v<version> exists locally (git rev-parse v<version>^{commit}) and on GitHub, and points at the same commit;
     - no release for the tag exists yet (published or draft).
   Then: creates a DRAFT release (a pre-release and not "latest" for -rc.N), uploads every file, downloads the files back from
@@ -46,7 +48,7 @@ $Tag = "v$Version"
 
 Assert-VersionAllowed $Version ([bool]$AllowFinal)
 $isRc = -not (Test-FinalVersion $Version)
-$makeLatest = if ($isRc) { 'false' } else { 'true' }
+$makeLatest = Get-MakeLatest $isRc
 $Dir = (Resolve-Path -LiteralPath $Dir).Path
 $Minisign = Resolve-Minisign $Minisign
 $pubFile = if ($PubKeyFile) { (Resolve-Path -LiteralPath $PubKeyFile).Path } else { Join-Path $RepoRoot 'packaging\minisign.pub' }
@@ -59,6 +61,8 @@ if (-not $ExpectedCommit) {
 }
 if ($ExpectedCommit -notmatch '^[0-9a-f]{40}$') { throw "commit '$ExpectedCommit' is not a 40-digit hash" }
 Write-Host "tag $Tag is commit $ExpectedCommit locally"
+Assert-CommitRecord $Dir $ExpectedCommit
+Write-Host "the files were built at that commit (record: $(Get-CommitRecordPath $Dir))"
 $pubLine = Get-Content -LiteralPath $pubFile | Where-Object { $_.Trim() -match '^RW[A-Za-z0-9+/]{54}$' } | Select-Object -First 1
 if (-not $Notes) { $Notes = Get-ReleaseNotesText $Version $pubLine.Trim() }
 $files = @(Get-ChildItem -LiteralPath $Dir -File | Sort-Object Name)
@@ -94,12 +98,11 @@ try {
     $remote = $ref.object.sha
     if ($ref.object.type -eq 'tag') { $remote = (Invoke-Gh GET "$api/git/tags/$($ref.object.sha)").object.sha }
 } catch {
-    if ($_.Exception.Response -and [int]$_.Exception.Response.StatusCode -eq 404) { $remote = $null } else { throw }
+    if (Test-HttpNotFound $_.Exception) { $remote = $null } else { throw }
 }
 Assert-TagMatches $Tag $ExpectedCommit $remote
 Write-Host "tag $Tag exists on GitHub at the same commit"
-$releases = @(Invoke-Gh GET "$api/releases?per_page=100")
-Assert-NoExistingRelease $releases $Tag
+Assert-NoReleaseForTag { param($url) Invoke-Gh GET $url } $api $Tag
 Write-Host "no release for $Tag yet"
 
 Write-Host "`n== Draft =="
