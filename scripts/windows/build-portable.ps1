@@ -18,13 +18,15 @@
 .PARAMETER Arch    arm64, x64, or all. Default: the architecture of this machine.
 .PARAMETER OutDir  Where the exe and .sha256 go. Default: <repo>\dist.
 .PARAMETER SkipBuild  Use the exe already in the target directory (built without extra features).
+.PARAMETER AllowUnchecked  Accept an exe that cannot be run on this host (an arm64 exe on an x64 host): its version is then not checked (see check-exe-version.ps1).
 #>
 #requires -Version 7
 [CmdletBinding()]
 param(
     [ValidateSet('arm64', 'x64', 'all')][string]$Arch = '',
     [string]$OutDir = '',
-    [switch]$SkipBuild
+    [switch]$SkipBuild,
+    [switch]$AllowUnchecked
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version 2.0
@@ -62,20 +64,8 @@ function Get-PeMachine([string]$Path) {
     switch ($m) { 0xAA64 { 'arm64' } 0x8664 { 'x64' } 0x014C { 'x86' } default { 'unknown(0x{0:X4})' -f $m } }
 }
 
-# Version: [package] version of crates/nekoterm/Cargo.toml, or [workspace.package] of the root one.
-function Get-Version {
-    $crate = Get-Content -LiteralPath (Join-Path $RepoRoot 'crates\nekoterm\Cargo.toml') -Raw
-    $pkg = [regex]::Match($crate, '(?ms)^\[package\]\s*$(.*?)(?=^\[|\z)').Groups[1].Value
-    $m = [regex]::Match($pkg, '(?m)^\s*version\s*=\s*"([^"]+)"')
-    if ($m.Success) { return $m.Groups[1].Value }
-    if ($pkg -match '(?m)^\s*version\.workspace\s*=\s*true') {
-        $root = Get-Content -LiteralPath (Join-Path $RepoRoot 'Cargo.toml') -Raw
-        $ws = [regex]::Match($root, '(?ms)^\[workspace\.package\]\s*$(.*?)(?=^\[|\z)').Groups[1].Value
-        $m = [regex]::Match($ws, '(?m)^\s*version\s*=\s*"([^"]+)"')
-        if ($m.Success) { return $m.Groups[1].Value }
-    }
-    Fail 'no version found in crates/nekoterm/Cargo.toml'
-}
+# Version: the one parser (get-nekoterm-version.ps1).
+function Get-Version { & (Join-Path $PSScriptRoot get-nekoterm-version.ps1) }
 
 function Find-VsRoot {
     $pf86 = ${env:ProgramFiles(x86)}
@@ -138,13 +128,14 @@ foreach ($a in $Arches) {
         if ($code -ne 0) { Fail "cargo build failed for $a (exit $code)" }
     }
     if (-not (Test-Path -LiteralPath $built)) { Fail "built exe not found: $built" }
-    & (Join-Path $PSScriptRoot check-exe-version.ps1) -Exe $built -Version $Version
+    $chk = @(& (Join-Path $PSScriptRoot check-exe-version.ps1) -Exe $built -Version $Version -AllowUnchecked:$AllowUnchecked)[-1]
     $name = "NekoTerm-portable-$Version-$a.exe"
     $out = Join-Path $OutDir $name
     Copy-Item -LiteralPath $built -Destination $out -Force
     $machine = Get-PeMachine $out
     if ($machine -ne $a) { Remove-Item -LiteralPath $out -Force; Fail "$name has PE machine '$machine', expected '$a'" }
     $hash = (Get-FileHash -LiteralPath $out -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($hash -ne $chk.Sha256) { Remove-Item -LiteralPath $out -Force; Fail "$name is not the file that check-exe-version.ps1 checked (sha256 $($chk.Sha256), the copy has $hash)" }
     [IO.File]::WriteAllText("$out.sha256", "$hash  $name`n")
     $results += [pscustomobject]@{ Arch = $a; File = $out; SizeMB = [math]::Round((Get-Item -LiteralPath $out).Length / 1MB, 2); Machine = $machine; Sha256 = $hash }
 }

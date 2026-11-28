@@ -17,6 +17,7 @@
 .PARAMETER ConptyDir Extracted nupkg directory (contains runtimes\ and build\native\runtimes\).
 .PARAMETER OutDir    Where the zip and .sha256 are written (created if missing).
 .PARAMETER SkipSignatureCheck  Only for tests with unsigned stand-in files. Never for a release.
+.PARAMETER AllowUnchecked  Accept an exe that cannot be run on this host (an arm64 exe on an x64 host): its version is then not checked (see check-exe-version.ps1).
 #>
 [CmdletBinding()]
 param(
@@ -24,7 +25,8 @@ param(
     [Parameter(Mandatory)][string]$Exe,
     [Parameter(Mandatory)][string]$ConptyDir,
     [Parameter(Mandatory)][string]$OutDir,
-    [switch]$SkipSignatureCheck
+    [switch]$SkipSignatureCheck,
+    [switch]$AllowUnchecked
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version 2.0
@@ -122,27 +124,11 @@ if ($SkipSignatureCheck) {
     foreach ($k in 'conpty.dll', 'OpenConsole.exe') { Assert-MicrosoftSigned $k $files[$k] }
 }
 
-# 3. Version from [package] in crates/nekoterm/Cargo.toml; "version.workspace = true" reads [workspace.package] in the root Cargo.toml.
-function Get-TomlTableValue([string]$File, [string]$Table, [string]$Key) {
-    $in = $false
-    foreach ($line in (Get-Content -LiteralPath $File)) {
-        $t = $line.Trim()
-        if ($t -match '^\[\[?\s*([^\]]+?)\s*\]\]?\s*(#.*)?$') { $in = ($Matches[1] -eq $Table); continue }
-        if ($in -and $t -match ('^' + [regex]::Escape($Key) + '\s*=\s*(.+?)\s*(#.*)?$')) { return $Matches[1] }
-    }
-    return $null
-}
-$crateToml = Join-Path $RepoRoot 'crates\nekoterm\Cargo.toml'
-$raw = Get-TomlTableValue $crateToml 'package' 'version'
-$ws = Get-TomlTableValue $crateToml 'package' 'version.workspace'
-if ($ws -eq 'true' -or ($raw -and $raw -match '^\{\s*workspace\s*=\s*true\s*\}$')) {
-    $raw = Get-TomlTableValue (Join-Path $RepoRoot 'Cargo.toml') 'workspace.package' 'version'
-}
-if (-not $raw -or $raw -notmatch '^"([^"]+)"$') { Fail 'no version found in [package] of crates/nekoterm/Cargo.toml (or [workspace.package] of Cargo.toml)' }
-$Version = $Matches[1]
+# 3. Version: the one parser (get-nekoterm-version.ps1).
+$Version = & (Join-Path $PSScriptRoot get-nekoterm-version.ps1)
 
-# 3b. Never package an exe built with the update test hooks, or one that is not this version.
-& (Join-Path $PSScriptRoot check-exe-version.ps1) -Exe $Exe -Version $Version
+# 3b. Never package an exe built with the update test hooks, or one that is not this version (or one that cannot be asked, without -AllowUnchecked).
+$chk = @(& (Join-Path $PSScriptRoot check-exe-version.ps1) -Exe $Exe -Version $Version -AllowUnchecked:$AllowUnchecked)[-1]
 
 # 4. Stage.
 $name = "NekoTerm-$Version-windows-$Arch"
@@ -155,6 +141,7 @@ try {
     foreach ($k in $files.Keys) {
         $staged = Join-Path $root $k
         if ((Get-FileHash -LiteralPath $staged -Algorithm SHA256).Hash -ne (Get-FileHash -LiteralPath $files[$k] -Algorithm SHA256).Hash) { Fail "staged $k differs from its source" }
+        if ($k -eq 'nekoterm.exe' -and (Get-FileHash -LiteralPath $staged -Algorithm SHA256).Hash.ToLowerInvariant() -ne $chk.Sha256) { Fail "the staged nekoterm.exe is not the file that check-exe-version.ps1 checked (sha256 $($chk.Sha256))" }
         if ((Get-PeMachine $staged) -ne $Arch) { Fail "staged $k is not $Arch" }
         if (-not $SkipSignatureCheck -and $k -ne 'nekoterm.exe') { Assert-MicrosoftSigned "$k (staged)" $staged }
     }

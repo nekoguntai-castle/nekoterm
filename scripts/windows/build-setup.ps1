@@ -16,13 +16,15 @@
 .PARAMETER Zip     NekoTerm-<version>-windows-<arch>.zip made by package.ps1.
 .PARAMETER OutDir  Where the setup exe and its .sha256 are written (created if missing).
 .PARAMETER Stub    Use this nekoterm-setup.exe instead of building one (tests).
+.PARAMETER AllowUnchecked  Accept a nekoterm.exe in the zip that cannot be run on this host (arm64 on x64): its version is then not checked (see check-exe-version.ps1).
 #>
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][ValidateSet('arm64', 'x64')][string]$Arch,
     [Parameter(Mandatory)][string]$Zip,
     [Parameter(Mandatory)][string]$OutDir,
-    [string]$Stub = ''
+    [string]$Stub = '',
+    [switch]$AllowUnchecked
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version 2.0
@@ -58,6 +60,20 @@ $Version = Read-ZipLine 'version.txt'
 $ZipArch = Read-ZipLine 'arch.txt'
 if ($Version -notmatch '^[0-9A-Za-z][0-9A-Za-z.+_-]*$') { Fail "version.txt in the zip holds '$Version'" }
 if ($ZipArch -ne $Arch) { Fail "the zip is for $ZipArch, not $Arch" }
+
+# The exe inside the payload is what the installer will install: check that one (extracted to a temp folder), however this
+# script was started (package.ps1 and release.ps1 check the exe they were given, this checks what ended up in the zip).
+$chkDir = Join-Path ([System.IO.Path]::GetTempPath()) ('nekoterm-setup-check-' + [guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $chkDir | Out-Null
+try {
+    $z = [System.IO.Compression.ZipFile]::OpenRead($Zip)
+    try {
+        $e = @($z.Entries | Where-Object { $_.FullName -match '^[^/]+/nekoterm\.exe$' })
+        if ($e.Count -ne 1) { Fail "the zip must hold exactly one <folder>/nekoterm.exe (found $($e.Count))" }
+        [System.IO.Compression.ZipFileExtensions]::ExtractToFile($e[0], (Join-Path $chkDir 'nekoterm.exe'))
+    } finally { $z.Dispose() }
+    $null = & (Join-Path $PSScriptRoot check-exe-version.ps1) -Exe (Join-Path $chkDir 'nekoterm.exe') -Version $Version -AllowUnchecked:$AllowUnchecked
+} finally { Remove-Item -LiteralPath $chkDir -Recurse -Force -ErrorAction SilentlyContinue }
 
 if (-not $Stub) {
     $triple = $Triples[$Arch]
