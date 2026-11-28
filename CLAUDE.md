@@ -40,6 +40,9 @@ cargo fmt --all --check                    # rustfmt defaults; CI fails on unfor
 cargo build --release --workspace
 cargo clippy --release --workspace --all-targets -- -D warnings
 cargo test --release --workspace          # SSH and telnet tests need Docker; a missing fixture fails unless NEKOTERM_SSH_TESTS=skip / NEKOTERM_TELNET_TESTS=skip
+scripts/test-update-hooks.sh              # the update tests that need the cargo feature `update-test-hooks` (own target directory target/update-hooks)
+scripts/ci/check-no-test-hooks.sh          # builds --workspace --all-targets and fails if `nekoterm --version` says "test hooks"
+scripts/e2e-update.sh                      # update check, notice, install (local throwaway server and key; uses the hook build); no fixture needed
 scripts/selftest.sh
 scripts/e2e.sh
 scripts/e2e-ssh.sh

@@ -1,5 +1,5 @@
 //! The notice: a slim strip under the tab bar (like the temporary-profile banner), not a modal.
-//! "NekoTerm X.Y.Z is available", Details, and a close button that means Later.
+//! "NekoTerm X.Y.Z is available" (or "... is downloaded and ready to install"), Details, and a close button that means Later.
 
 use super::{UpdateController, UpdateEvent};
 use crate::ui::palette::{Palette, hsla};
@@ -10,6 +10,7 @@ use nekoterm_core::update::Version;
 pub fn strip(
     p: &Palette,
     version: Version,
+    ready: bool,
     cx: &mut Context<UpdateController>,
 ) -> Stateful<gpui::Div> {
     div()
@@ -28,7 +29,11 @@ pub fn strip(
         .text_size(px(12.0))
         .text_color(hsla(p.text))
         // The version is digits and dots (parsed strictly); nothing from the server is in this line.
-        .child(div().child(format!("NekoTerm {version} is available.")))
+        .child(div().child(if ready {
+            format!("NekoTerm {version} is downloaded and ready to install.")
+        } else {
+            format!("NekoTerm {version} is available.")
+        }))
         .child(button(
             "update-details",
             "Details",

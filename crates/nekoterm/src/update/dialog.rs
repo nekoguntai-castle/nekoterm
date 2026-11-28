@@ -54,8 +54,17 @@ impl UpdateDialog {
         if let Some(o) = ctl.read(cx).offer() {
             // What the dialog will show (already written out by the core): the end-to-end script reads it.
             let shown: String = o.notes.chars().take(160).collect();
+            // How many characters of the notes as shown are controls or invisible: must be 0.
+            let unsafe_n = o
+                .notes
+                .chars()
+                .filter(|c| {
+                    (c.is_control() && *c != '\n')
+                        || nekoterm_core::stream::text::is_hidden_char(*c)
+                })
+                .count();
             eprintln!(
-                "nekoterm: update: details opened for {} (notes: {shown:?})",
+                "nekoterm: update: details opened for {} (notes_unsafe={unsafe_n}, notes: {shown:?})",
                 o.version
             );
         }
@@ -92,6 +101,9 @@ impl Render for UpdateDialog {
         let ctl = self.ctl.clone();
         let c = ctl.read(cx);
         let phase = c.phase();
+        let ready = c.ready();
+        let checking = c.checking();
+        let cancellable = c.cancellable();
         let installable = c.installable();
         let problem = c.problem().map(str::to_string);
         let (done, total) = c.progress();
@@ -111,7 +123,10 @@ impl Render for UpdateDialog {
             .gap(px(8.0))
             .text_color(hsla(p.text));
         body = body.child(div().child(match version {
-            Some(v) => format!("Version {v} is available. You have {running}."),
+            Some(v) => match running {
+                Some(r) => format!("Version {v} is available. You have {r}."),
+                None => format!("Version {v} is available."),
+            },
             None => "There is no new version.".to_string(),
         }));
         if !title.is_empty() {
@@ -160,12 +175,21 @@ impl Render for UpdateDialog {
                             ),
                     );
             }
-            Phase::Ready => {
-                body = body.child(div().child(
-                    "The installer was downloaded and its signature checked. It will start now, and NekoTerm will close.",
-                ));
+            Phase::Quitting | Phase::Started => {
+                body = body.child(
+                    div().child("NekoTerm is closing. The installer starts when it has closed."),
+                );
             }
             _ => {
+                if ready {
+                    body = body.child(div().child(
+                        "The installer was downloaded and its signature checked. Install and close starts it and closes NekoTerm.",
+                    ));
+                } else if checking {
+                    body = body.child(div().text_color(hsla(p.text_dim)).child(
+                        "NekoTerm is checking for updates. Install is available when that is done.",
+                    ));
+                }
                 if !installable {
                     body = body.child(div().text_color(hsla(p.text_dim)).child(format!(
                         "NekoTerm cannot install this itself on this computer yet. Get the new version from {}",
@@ -195,7 +219,7 @@ impl Render for UpdateDialog {
                 "update-dlg-cancel",
                 "Cancel",
                 ButtonKind::Secondary,
-                true,
+                cancellable,
                 &p,
                 cx.listener(|this, _e: &gpui::ClickEvent, _w, cx| {
                     this.ctl.update(cx, |c, cx| c.cancel_download(cx))
@@ -203,17 +227,17 @@ impl Render for UpdateDialog {
             )),
             _ => {
                 let mut f = div().flex().gap(px(8.0));
-                if phase == Phase::Ready || installable {
+                if ready || installable {
                     f = f.child(
                         button(
                             "update-dlg-install",
-                            if phase == Phase::Ready {
+                            if ready {
                                 "Install and close"
                             } else {
                                 "Install"
                             },
                             ButtonKind::Primary,
-                            true,
+                            !checking && matches!(phase, Phase::Idle | Phase::Checking { .. }),
                             &p,
                             cx.listener(|this, _e: &gpui::ClickEvent, _w, cx| {
                                 this.ctl.update(cx, |c, cx| c.install(cx))
