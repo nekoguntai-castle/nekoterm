@@ -1,0 +1,1194 @@
+//! The rules of the update notice and of the install, with no UI and no network, in one place.
+//!
+//! **The install is one transaction with one state.** [`Machine`] holds everything that belongs
+//! together: what the controller is doing ([`Phase`]), the offer, the verified installer file, the
+//! cancel request, the 70-second "an installer was started" guard and the persisted record (last
+//! check, skipped version). Every change is a method here, so each can be tested without gpui; the
+//! controller (`mod.rs`) only runs what these say.
+//!
+//! ```text
+//!   Idle ──check──▶ Checking ──▶ Idle            (an offer is kept, or dropped)
+//!   Idle ──click Install, no file──▶ Downloading ──▶ Idle (+ a verified file: "ready to install")
+//!   Idle + file ──click Install, file still valid──▶ [the root asks its questions]
+//!        ──user confirms (commit_quit)──▶ Quitting ──spawn ok──▶ Started
+//!                                              └─spawn failed: file dropped──▶ Idle (the app closes)
+//! ```
+//!
+//! "Ready to install" is `Idle` with a verified file ([`Machine::ready`]); nothing is shut down for
+//! an install until [`Machine::commit_quit`] has re-opened that file and agreed that an installer
+//! may be started. A cancelled question changes nothing, so automatic checks go on.
+
+use nekoterm_core::update::{CheckOutcome, NoUpdate, Offer, UpdateError, VerifiedFile, Version};
+
+/// The automatic check runs about once in this time (seconds).
+pub const INTERVAL_SECS: u64 = 24 * 60 * 60;
+/// After a failed automatic check, the next one waits this long (seconds).
+pub const RETRY_SECS: u64 = 60 * 60;
+/// How long after start-up the first automatic check waits.
+pub const START_DELAY: std::time::Duration = std::time::Duration::from_secs(20);
+/// How often the schedule looks at the clock while the app runs.
+pub const TICK: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
+/// Is an automatic check due? `last` is the stored time of the last completed check (seconds
+/// since the epoch). A time in the future (the clock was set back) counts as due.
+pub fn due(now: u64, last: Option<u64>) -> bool {
+    match last {
+        None => true,
+        Some(l) => l > now || now - l >= INTERVAL_SECS,
+    }
+}
+
+/// The version this build runs, parsed strictly. `None` (never a fallback such as `0.0.0`, which
+/// would offer every release forever) turns updating off.
+pub fn parse_running(cargo_pkg_version: &str) -> Option<Version> {
+    Version::parse(cargo_pkg_version)
+}
+
+/// What the controller is doing. One of these at a time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Phase {
+    Idle,
+    /// A check is running. `manual`: a person asked (a manual request during an automatic check
+    /// joins it and turns this on, so its result is reported).
+    Checking {
+        manual: bool,
+    },
+    /// The installer is being downloaded and verified.
+    Downloading,
+    /// The user agreed to quit for the install; the app is shutting down and will start the installer.
+    Quitting,
+    /// The installer was started (at that moment the app exits).
+    Started,
+}
+
+/// What asking for a check did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Start {
+    /// A new check must be started; its result must come back with this id.
+    Started(u64),
+    /// One is already running; this request joined it (no second request goes out).
+    Joined,
+    /// A download or an install-quit is in progress: no check now.
+    Busy,
+    /// This build does not know its own version: nothing is checked, ever.
+    Disabled,
+}
+
+/// What a finished check means for the UI.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Report {
+    /// A message for a toast: level and text. Never for an automatic check that failed or found
+    /// nothing.
+    pub toast: Option<(Level, String)>,
+    /// Show the notice strip for this offer.
+    pub announce: bool,
+    /// Open the details dialog (a manual check that found a version).
+    pub open_details: bool,
+    /// The check completed (not an error): store the time.
+    pub completed: bool,
+    /// The verified installer that was held is not wanted any more (the release it belonged to is
+    /// gone or replaced by a newer one): it was deleted.
+    pub dropped_file: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Level {
+    Info,
+    Error,
+}
+
+/// What a click on Install means now.
+#[derive(Debug, PartialEq, Eq)]
+pub enum InstallStep {
+    /// Nothing to install (no offer, or this build cannot install).
+    Nothing,
+    /// A check is running; the click is answered when it ends (the person is told to click again).
+    WaitForCheck,
+    /// A download or a quit is already in progress.
+    Busy,
+    /// An installer was started a moment ago and may still be waiting for this process to close.
+    InstallerAlreadyStarted,
+    /// Download now (the phase is `Downloading`). `lost` is set when a verified file was held and
+    /// is gone: it was dropped, and the person is told why before a new download.
+    Download { lost: Option<String> },
+    /// The verified file is there: ask the questions, then call [`Machine::commit_quit`].
+    Quit,
+}
+
+/// How a download ended.
+#[derive(Debug, PartialEq, Eq)]
+pub enum DownloadEnd {
+    /// Verified and held: "ready to install".
+    Verified,
+    /// Cancelled (a cancel that arrived after the file was verified counts: the file was deleted).
+    Cancelled,
+    /// Failed, in plain words.
+    Failed(String),
+    /// Nobody waits for this result any more (it was deleted).
+    Stale,
+}
+
+/// What the machine needs of a verified installer file: the part of `VerifiedFile` the rules use.
+pub trait Held {
+    fn version(&self) -> Version;
+    /// Is the file still there, the one that was verified?
+    fn revalidate(&self) -> Result<(), String>;
+    /// Close and delete it.
+    fn discard(self);
+}
+
+impl Held for VerifiedFile {
+    fn version(&self) -> Version {
+        VerifiedFile::version(self)
+    }
+    fn revalidate(&self) -> Result<(), String> {
+        VerifiedFile::revalidate(self)
+    }
+    fn discard(self) {
+        VerifiedFile::discard(self)
+    }
+}
+
+/// What is stored between runs (settings rows `update.last_check`, `update.skipped_version`).
+/// The app is the only writer of these two rows: they are read from the store once, at the first
+/// load, and from then on this in-memory value is the truth. A settings reload that read the store
+/// before one of our writes reached it cannot revert them.
+#[derive(Debug, Default)]
+pub struct Record {
+    loaded: bool,
+    last_check: Option<u64>,
+    skipped: Option<Version>,
+}
+
+impl Record {
+    pub fn last_check(&self) -> Option<u64> {
+        self.last_check
+    }
+    #[cfg_attr(not(test), allow(dead_code))] // the machine reads its own copy; the tests read this one
+    pub fn skipped(&self) -> Option<Version> {
+        self.skipped
+    }
+}
+
+/// The install and check state of the app, in one place.
+#[derive(Debug)]
+pub struct Machine<F: Held> {
+    running: Option<Version>,
+    phase: Phase,
+    offer: Option<Offer>,
+    verified: Option<F>,
+    /// A cancel was asked for during `Downloading`.
+    cancel_requested: bool,
+    /// The setting "Check for updates automatically".
+    auto: bool,
+    /// Which check a result belongs to; a result with another id is stale and dropped.
+    check_id: u64,
+    /// When (seconds on the controller's clock) an installer was last started successfully.
+    started_at: Option<u64>,
+    record: Record,
+}
+
+impl<F: Held> Machine<F> {
+    /// `running` is `None` when the version of this build does not parse: updating is then off.
+    pub fn new(running: Option<Version>) -> Machine<F> {
+        Machine {
+            running,
+            phase: Phase::Idle,
+            offer: None,
+            verified: None,
+            cancel_requested: false,
+            auto: true,
+            check_id: 0,
+            started_at: None,
+            record: Record::default(),
+        }
+    }
+
+    // ---- what the UI reads
+
+    pub fn running(&self) -> Option<Version> {
+        self.running
+    }
+    pub fn enabled(&self) -> bool {
+        self.running.is_some()
+    }
+    /// The setting "Check for updates automatically".
+    pub fn auto(&self) -> bool {
+        self.auto
+    }
+    pub fn phase(&self) -> Phase {
+        self.phase
+    }
+    pub fn offer(&self) -> Option<&Offer> {
+        self.offer.as_ref()
+    }
+    pub fn record(&self) -> &Record {
+        &self.record
+    }
+    pub fn verified(&self) -> Option<&F> {
+        self.verified.as_ref()
+    }
+    /// A verified installer is held and nothing else is going on: "ready to install".
+    pub fn ready(&self) -> bool {
+        self.verified.is_some() && matches!(self.phase, Phase::Idle | Phase::Checking { .. })
+    }
+    pub fn checking(&self) -> bool {
+        matches!(self.phase, Phase::Checking { .. })
+    }
+    /// Is Cancel meaningful? Only while the download runs and no cancel was asked yet.
+    pub fn cancellable(&self) -> bool {
+        self.phase == Phase::Downloading && !self.cancel_requested
+    }
+
+    // ---- settings and the stored record
+
+    /// The setting changed. Turning it off while an automatic check runs drops that check: its
+    /// result will be stale. (A manual request that joined it keeps it.)
+    pub fn set_auto(&mut self, on: bool) {
+        self.auto = on;
+        if !on && self.phase == (Phase::Checking { manual: false }) {
+            self.phase = Phase::Idle;
+            self.check_id += 1;
+        }
+    }
+
+    /// The store was read. Only the first call takes anything: after that the values are ours.
+    pub fn load_record(&mut self, last_check: Option<u64>, skipped: Option<Version>) {
+        if self.record.loaded {
+            return;
+        }
+        self.record.loaded = true;
+        self.record.last_check = last_check;
+        self.record.skipped = skipped;
+    }
+
+    fn settle(&mut self, now: u64) {
+        if self.phase == Phase::Started
+            && may_start_installer(self.started_at.map(|t| now.saturating_sub(t)))
+        {
+            // The installer gave up waiting for us and we are still here: a new start is allowed
+            // (the verified file, if still held, is ready again).
+            self.phase = Phase::Idle;
+        }
+    }
+
+    // ---- checking
+
+    pub fn start_check(&mut self, manual: bool, now: u64) -> Start {
+        if self.running.is_none() {
+            return Start::Disabled;
+        }
+        self.settle(now);
+        match self.phase {
+            Phase::Idle => {
+                self.phase = Phase::Checking { manual };
+                self.check_id += 1;
+                Start::Started(self.check_id)
+            }
+            Phase::Checking { manual: m } => {
+                self.phase = Phase::Checking {
+                    manual: m || manual,
+                };
+                Start::Joined
+            }
+            Phase::Downloading | Phase::Quitting | Phase::Started => Start::Busy,
+        }
+    }
+
+    /// A check ended. Returns what to show; `None` when the result is stale (not the running
+    /// check, or the setting was turned off for an automatic one) and was dropped.
+    pub fn finish_check(
+        &mut self,
+        id: u64,
+        result: Result<CheckOutcome, UpdateError>,
+    ) -> Option<Report> {
+        let running = self.running?;
+        let Phase::Checking { manual } = self.phase else {
+            return None;
+        };
+        if id != self.check_id {
+            return None;
+        }
+        self.phase = Phase::Idle;
+        if !manual && !self.auto {
+            // The setting was turned off while the check ran: its result is not wanted.
+            return None;
+        }
+        let mut dropped_file = false;
+        let mut report = match result {
+            Err(e) => Report {
+                toast: manual.then(|| (Level::Error, format!("Could not check for updates. {e}"))),
+                announce: false,
+                open_details: false,
+                completed: false,
+                dropped_file: false,
+            },
+            Ok(CheckOutcome::NoUpdate(why)) => {
+                self.offer = None;
+                dropped_file = self.drop_file();
+                Report {
+                    toast: manual.then(|| (Level::Info, up_to_date_text(&running, why))),
+                    announce: false,
+                    open_details: false,
+                    completed: true,
+                    dropped_file: false,
+                }
+            }
+            Ok(CheckOutcome::Available(offer)) => {
+                // A held installer belongs to one version: a different offer makes it obsolete.
+                if self.verified.as_ref().map(|f| f.version()) != Some(offer.version) {
+                    dropped_file = self.drop_file();
+                }
+                let skipped = self.record.skipped == Some(offer.version);
+                let show = manual || !skipped || self.verified.is_some();
+                self.offer = Some(offer);
+                Report {
+                    toast: None,
+                    announce: show,
+                    open_details: manual,
+                    completed: true,
+                    dropped_file: false,
+                }
+            }
+        };
+        report.dropped_file = dropped_file;
+        Some(report)
+    }
+
+    /// Delete the held installer, if any. Returns whether there was one.
+    fn drop_file(&mut self) -> bool {
+        match self.verified.take() {
+            Some(f) => {
+                f.discard();
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// The completed check's time, remembered in memory (the caller writes it to the store).
+    pub fn record_last_check(&mut self, t: u64) {
+        self.record.last_check = Some(t);
+    }
+
+    /// The user chose "Skip this version" for the offered one: remembered in memory (the caller
+    /// writes it to the store). A held installer for it is dropped. Only when nothing is running.
+    pub fn skip_offered(&mut self) -> Option<Version> {
+        if self.phase != Phase::Idle {
+            return None;
+        }
+        let v = self.offer.as_ref()?.version;
+        self.record.skipped = Some(v);
+        self.drop_file();
+        Some(v)
+    }
+
+    // ---- installing
+
+    /// The user clicked Install (`installable`: this build can run an installer for the offer).
+    pub fn install_click(&mut self, installable: bool, now: u64) -> InstallStep {
+        if self.offer.is_none() || !installable || self.running.is_none() {
+            return InstallStep::Nothing;
+        }
+        self.settle(now);
+        match self.phase {
+            Phase::Checking { .. } => return InstallStep::WaitForCheck,
+            Phase::Downloading | Phase::Quitting => return InstallStep::Busy,
+            Phase::Started => return InstallStep::InstallerAlreadyStarted,
+            Phase::Idle => {}
+        }
+        if let Some(f) = self.verified.as_ref() {
+            match f.revalidate() {
+                Ok(()) => return InstallStep::Quit,
+                Err(why) => {
+                    // Not ready after all: reset, and download again (the person asked to install).
+                    self.drop_file();
+                    return self.begin_download(Some(why));
+                }
+            }
+        }
+        self.begin_download(None)
+    }
+
+    fn begin_download(&mut self, lost: Option<String>) -> InstallStep {
+        self.phase = Phase::Downloading;
+        self.cancel_requested = false;
+        InstallStep::Download { lost }
+    }
+
+    /// The download could not be started after all (no folder, no thread): back to `Idle`.
+    pub fn download_not_started(&mut self) {
+        if self.phase == Phase::Downloading {
+            self.phase = Phase::Idle;
+            self.cancel_requested = false;
+        }
+    }
+
+    /// Cancel was pressed. True when it can still be honoured (the download is running).
+    pub fn request_cancel(&mut self) -> bool {
+        if self.cancellable() {
+            self.cancel_requested = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// The download thread ended.
+    pub fn download_finished(&mut self, r: Result<F, UpdateError>) -> DownloadEnd {
+        if self.phase != Phase::Downloading {
+            // Nobody waits for it: a file that arrives is not kept.
+            if let Ok(f) = r {
+                f.discard();
+            }
+            return DownloadEnd::Stale;
+        }
+        let cancelled = std::mem::take(&mut self.cancel_requested);
+        self.phase = Phase::Idle;
+        match r {
+            Ok(f) if cancelled => {
+                // Cancel wins until the app commits to quitting: the file is not kept.
+                f.discard();
+                DownloadEnd::Cancelled
+            }
+            Ok(f) => {
+                self.verified = Some(f);
+                DownloadEnd::Verified
+            }
+            Err(UpdateError::Cancelled) => DownloadEnd::Cancelled,
+            Err(e) => DownloadEnd::Failed(e.to_string()),
+        }
+    }
+
+    /// The person agreed to quit for the install (the questions were answered, or none were
+    /// needed): before anything is shut down, re-open the file and check that an installer may
+    /// be started. `Ok`: the phase is `Quitting`; go ahead. `Err`: nothing may be shut down; the
+    /// reason is in plain words, and a file that is gone was dropped (the state is `Idle`, a new
+    /// download is possible).
+    pub fn commit_quit(&mut self, now: u64) -> Result<(), String> {
+        self.settle(now);
+        match self.phase {
+            Phase::Downloading => return Err("The installer is still downloading.".into()),
+            Phase::Quitting => return Err("NekoTerm is already closing for the update.".into()),
+            Phase::Started => {
+                return Err(
+                    "The installer was already started and may still be waiting for NekoTerm to close."
+                        .into(),
+                );
+            }
+            Phase::Checking { .. } => {
+                // The running check no longer matters: the app is leaving.
+                self.check_id += 1;
+            }
+            Phase::Idle => {}
+        }
+        let Some(f) = self.verified.as_ref() else {
+            return Err("There is no verified installer to start.".into());
+        };
+        if let Err(why) = f.revalidate() {
+            self.drop_file();
+            self.phase = Phase::Idle;
+            return Err(format!(
+                "The downloaded installer is gone ({why}). Click Install to download it again."
+            ));
+        }
+        self.phase = Phase::Quitting;
+        Ok(())
+    }
+
+    /// The installer was started (the spawn succeeded). Only now does the 70-second guard start.
+    pub fn installer_started(&mut self, now: u64) {
+        if self.phase == Phase::Quitting {
+            self.phase = Phase::Started;
+            self.started_at = Some(now);
+        }
+    }
+
+    /// The installer could not be started: the verified file is dropped and the state is `Idle`
+    /// again (a new download is possible). No guard time is set.
+    pub fn installer_failed(&mut self) {
+        if self.phase == Phase::Quitting {
+            self.drop_file();
+            self.phase = Phase::Idle;
+        }
+    }
+}
+
+fn up_to_date_text(running: &Version, why: NoUpdate) -> String {
+    match why {
+        NoUpdate::Older => format!(
+            "NekoTerm {running} is newer than the latest release. There is nothing to update."
+        ),
+        NoUpdate::NoRelease => {
+            format!("NekoTerm {running} is up to date. No release has been published yet.")
+        }
+        _ => format!("NekoTerm {running} is up to date."),
+    }
+}
+
+/// The setup waits this long for the app to exit; a second installer is not started inside it.
+pub const INSTALLER_WAIT_SECS: u64 = 70;
+
+/// May an installer be started now, `since` seconds after the last one was started (None: never)?
+/// One apply at a time: while an earlier one may still be waiting for this process, no second one.
+pub fn may_start_installer(since: Option<u64>) -> bool {
+    since.is_none_or(|s| s >= INSTALLER_WAIT_SECS)
+}
+
+/// What the stored `update.pending_version` means at start-up.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Pending {
+    /// Nothing stored.
+    Nothing,
+    /// Clear the row, say nothing (the update happened, or the value is not a version).
+    ClearSilently,
+    /// The update to this version was started but the running version is lower: say so, clear the row.
+    NotInstalled(Version),
+}
+
+/// The row holds a version only, parsed strictly; anything else is cleared without a notice.
+pub fn pending_outcome(stored: Option<&str>, running: &Version) -> Pending {
+    let Some(text) = stored else {
+        return Pending::Nothing;
+    };
+    match Version::parse(text) {
+        None => Pending::ClearSilently,
+        Some(v) if *running < v => Pending::NotInstalled(v),
+        Some(_) => Pending::ClearSilently,
+    }
+}
+
+/// A download finished and is verified: may the app go on to quit for the install by itself? Only
+/// when the person is still looking at the Details dialog (it is the topmost dialog) and no quit is
+/// under way or being asked. Otherwise the update just becomes "ready to install".
+pub fn proceed_after_download(details_dialog_on_top: bool, quit_in_progress: bool) -> bool {
+    details_dialog_on_top && !quit_in_progress
+}
+
+/// Must a quit ask about the live sessions? A plain quit asks when "confirm on close" is on. An
+/// install-quit asks whenever a session is live: it is caused by a download that finished, not by the
+/// person at that moment.
+pub fn ask_about_sessions(install: bool, confirm_on_close: bool, live: usize) -> bool {
+    live > 0 && (install || confirm_on_close)
+}
+
+/// Should the schedule start an automatic check now?
+pub fn auto_check_now(
+    enabled: bool,
+    eligible: bool,
+    phase: Phase,
+    now: u64,
+    last: Option<u64>,
+    retry_after: u64,
+) -> bool {
+    enabled && eligible && phase == Phase::Idle && now >= retry_after && due(now, last)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    fn v(a: u32, b: u32, c: u32) -> Version {
+        Version {
+            major: a,
+            minor: b,
+            patch: c,
+        }
+    }
+
+    fn offer(ver: Version) -> Offer {
+        Offer {
+            version: ver,
+            title: String::new(),
+            notes: String::new(),
+            installer: None,
+        }
+    }
+
+    /// A stand-in for the verified file: what it says about itself, and a log of what happened to it.
+    #[derive(Debug)]
+    struct Fake {
+        version: Version,
+        valid: Rc<RefCell<Result<(), String>>>,
+        discarded: Rc<RefCell<bool>>,
+    }
+
+    impl Held for Fake {
+        fn version(&self) -> Version {
+            self.version
+        }
+        fn revalidate(&self) -> Result<(), String> {
+            self.valid.borrow().clone()
+        }
+        fn discard(self) {
+            *self.discarded.borrow_mut() = true;
+        }
+    }
+
+    type Probe = (Rc<RefCell<Result<(), String>>>, Rc<RefCell<bool>>);
+
+    fn fake(ver: Version) -> (Fake, Probe) {
+        let valid = Rc::new(RefCell::new(Ok(())));
+        let discarded = Rc::new(RefCell::new(false));
+        (
+            Fake {
+                version: ver,
+                valid: valid.clone(),
+                discarded: discarded.clone(),
+            },
+            (valid, discarded),
+        )
+    }
+
+    fn machine() -> Machine<Fake> {
+        Machine::new(Some(v(0, 1, 0)))
+    }
+
+    /// A machine that has an offer for 0.2.0 and is Idle.
+    fn offered() -> Machine<Fake> {
+        let mut m = machine();
+        let Start::Started(id) = m.start_check(true, 0) else {
+            panic!("not started")
+        };
+        m.finish_check(id, Ok(CheckOutcome::Available(offer(v(0, 2, 0)))));
+        assert!(m.offer().is_some());
+        m
+    }
+
+    /// A machine that holds a verified file for 0.2.0.
+    fn ready() -> (Machine<Fake>, Probe) {
+        let mut m = offered();
+        assert_eq!(
+            m.install_click(true, 0),
+            InstallStep::Download { lost: None }
+        );
+        let (f, probe) = fake(v(0, 2, 0));
+        assert_eq!(m.download_finished(Ok(f)), DownloadEnd::Verified);
+        assert!(m.ready());
+        (m, probe)
+    }
+
+    #[test]
+    fn due_after_a_day_or_when_never_checked_or_the_clock_went_back() {
+        assert!(due(1_000, None));
+        assert!(!due(1_000 + INTERVAL_SECS - 1, Some(1_000)));
+        assert!(due(1_000 + INTERVAL_SECS, Some(1_000)));
+        assert!(due(10, Some(1_000)), "a stored time in the future");
+    }
+
+    #[test]
+    fn the_schedule_needs_the_setting_eligibility_idleness_and_the_retry_wait() {
+        let ok = |e, el, ph, now, last, retry| auto_check_now(e, el, ph, now, last, retry);
+        assert!(ok(true, true, Phase::Idle, 100_000, None, 0));
+        assert!(
+            !ok(false, true, Phase::Idle, 100_000, None, 0),
+            "setting off"
+        );
+        assert!(
+            !ok(true, false, Phase::Idle, 100_000, None, 0),
+            "temporary profile or test dir"
+        );
+        for p in [
+            Phase::Checking { manual: false },
+            Phase::Downloading,
+            Phase::Quitting,
+            Phase::Started,
+        ] {
+            assert!(!ok(true, true, p, 100_000, None, 0), "{p:?}");
+        }
+        assert!(
+            !ok(true, true, Phase::Idle, 100_000, None, 100_001),
+            "waiting after a failure"
+        );
+        assert!(
+            !ok(true, true, Phase::Idle, 100_000, Some(99_000), 0),
+            "checked an hour ago"
+        );
+    }
+
+    #[test]
+    fn the_version_of_this_build_parses_and_a_bad_one_turns_updating_off() {
+        // The real value: if this stops parsing, updating would silently be off.
+        assert!(
+            parse_running(env!("CARGO_PKG_VERSION")).is_some(),
+            "{} does not parse as X.Y.Z",
+            env!("CARGO_PKG_VERSION")
+        );
+        for bad in ["", "1", "1.2", "1.2.3-rc1", "1.2.3.4", "v1.2.3", "x.y.z"] {
+            assert_eq!(parse_running(bad), None, "{bad}");
+        }
+        // Disabled: no check starts, no offer, no install, whatever is asked.
+        let mut m: Machine<Fake> = Machine::new(parse_running("1.2.3-rc1"));
+        assert!(!m.enabled());
+        assert_eq!(m.start_check(true, 0), Start::Disabled);
+        assert_eq!(m.start_check(false, 0), Start::Disabled);
+        assert_eq!(m.phase(), Phase::Idle);
+        assert!(m.offer().is_none());
+        assert_eq!(m.install_click(true, 0), InstallStep::Nothing);
+        assert!(
+            m.finish_check(1, Ok(CheckOutcome::Available(offer(v(9, 9, 9)))))
+                .is_none()
+        );
+        assert!(m.offer().is_none());
+    }
+
+    #[test]
+    fn one_check_at_a_time_and_a_manual_request_joins_an_automatic_one() {
+        let mut m = machine();
+        let Start::Started(id) = m.start_check(false, 0) else {
+            panic!()
+        };
+        assert_eq!(m.start_check(false, 0), Start::Joined);
+        assert_eq!(m.start_check(true, 0), Start::Joined);
+        assert_eq!(m.phase(), Phase::Checking { manual: true });
+        // The joined request is answered when the one check ends.
+        let r = m
+            .finish_check(id, Ok(CheckOutcome::NoUpdate(NoUpdate::Same)))
+            .expect("report");
+        assert!(r.toast.is_some());
+        assert_eq!(m.phase(), Phase::Idle);
+        // A result nobody waits for is dropped.
+        assert!(
+            m.finish_check(id, Ok(CheckOutcome::NoUpdate(NoUpdate::Same)))
+                .is_none()
+        );
+        assert!(matches!(m.start_check(false, 0), Start::Started(_)));
+    }
+
+    #[test]
+    fn no_check_while_a_download_or_an_install_quit_is_in_progress() {
+        let mut m = offered();
+        m.install_click(true, 0);
+        assert_eq!(m.phase(), Phase::Downloading);
+        assert_eq!(m.start_check(true, 0), Start::Busy);
+        assert_eq!(m.phase(), Phase::Downloading);
+        let (mut m, _) = ready();
+        m.commit_quit(0).unwrap();
+        assert_eq!(m.start_check(true, 0), Start::Busy);
+        m.installer_started(0);
+        assert_eq!(m.phase(), Phase::Started);
+        assert_eq!(m.start_check(true, 1), Start::Busy);
+    }
+
+    #[test]
+    fn a_failed_automatic_check_is_silent_and_a_failed_manual_one_says_why() {
+        let e = || Err(UpdateError::Network("timed out".into()));
+        let mut m = machine();
+        let Start::Started(id) = m.start_check(false, 0) else {
+            panic!()
+        };
+        let r = m.finish_check(id, e()).expect("report");
+        assert_eq!(r.toast, None);
+        assert!(!r.announce && !r.completed);
+        let Start::Started(id) = m.start_check(true, 0) else {
+            panic!()
+        };
+        let r = m.finish_check(id, e()).expect("report");
+        let (level, text) = r.toast.expect("toast");
+        assert_eq!(level, Level::Error);
+        assert!(text.contains("timed out"), "{text}");
+    }
+
+    #[test]
+    fn no_published_release_is_reported_as_up_to_date_not_as_an_error() {
+        let mut m = machine();
+        let Start::Started(id) = m.start_check(true, 0) else {
+            panic!()
+        };
+        let r = m
+            .finish_check(id, Ok(CheckOutcome::NoUpdate(NoUpdate::NoRelease)))
+            .expect("report");
+        let (level, text) = r.toast.expect("toast");
+        assert_eq!(level, Level::Info);
+        assert!(text.contains("up to date"), "{text}");
+        assert!(!text.contains("error"), "{text}");
+        assert!(r.completed, "the check completed");
+    }
+
+    #[test]
+    fn a_skipped_version_is_not_announced_by_the_automatic_check_but_the_manual_one_shows_it() {
+        let mut m = machine();
+        m.load_record(None, Some(v(0, 2, 0)));
+        let Start::Started(id) = m.start_check(false, 0) else {
+            panic!()
+        };
+        let r = m
+            .finish_check(id, Ok(CheckOutcome::Available(offer(v(0, 2, 0)))))
+            .expect("report");
+        assert!(!r.announce && !r.open_details);
+        assert!(
+            r.completed,
+            "a skipped version still counts as a completed check"
+        );
+        // The manual check shows it.
+        let Start::Started(id) = m.start_check(true, 0) else {
+            panic!()
+        };
+        let r = m
+            .finish_check(id, Ok(CheckOutcome::Available(offer(v(0, 2, 0)))))
+            .expect("report");
+        assert!(r.announce && r.open_details);
+        // A newer version than the skipped one is announced again.
+        let Start::Started(id) = m.start_check(false, 0) else {
+            panic!()
+        };
+        let r = m
+            .finish_check(id, Ok(CheckOutcome::Available(offer(v(0, 3, 0)))))
+            .expect("report");
+        assert!(r.announce);
+    }
+
+    #[test]
+    fn a_settings_reload_cannot_revert_the_skip_or_the_last_check() {
+        // The first load takes what the store has.
+        let mut m = machine();
+        m.load_record(Some(50), None);
+        assert_eq!(m.record().last_check(), Some(50));
+        let Start::Started(id) = m.start_check(true, 0) else {
+            panic!()
+        };
+        m.finish_check(id, Ok(CheckOutcome::Available(offer(v(0, 2, 0)))));
+        assert_eq!(m.skip_offered(), Some(v(0, 2, 0)));
+        m.record_last_check(900);
+        // A reload that read the store before our two writes reached it:
+        m.load_record(Some(50), None);
+        assert_eq!(
+            m.record().skipped(),
+            Some(v(0, 2, 0)),
+            "the skip was reverted"
+        );
+        assert_eq!(
+            m.record().last_check(),
+            Some(900),
+            "the last check was reverted"
+        );
+    }
+
+    #[test]
+    fn skip_records_the_offered_version_only_and_drops_a_held_file() {
+        let mut m = machine();
+        assert_eq!(m.skip_offered(), None);
+        let (mut m, (_, discarded)) = ready();
+        assert_eq!(m.skip_offered(), Some(v(0, 2, 0)));
+        assert_eq!(m.record().skipped(), Some(v(0, 2, 0)));
+        assert!(
+            *discarded.borrow(),
+            "the held installer was kept after a skip"
+        );
+        assert!(!m.ready());
+    }
+
+    #[test]
+    fn the_pending_update_row_at_start_up() {
+        let run = v(0, 1, 0);
+        assert_eq!(pending_outcome(None, &run), Pending::Nothing);
+        assert_eq!(
+            pending_outcome(Some("0.2.0"), &run),
+            Pending::NotInstalled(v(0, 2, 0))
+        );
+        assert_eq!(pending_outcome(Some("0.1.0"), &run), Pending::ClearSilently);
+        assert_eq!(pending_outcome(Some("0.0.9"), &run), Pending::ClearSilently);
+        for bad in [
+            "",
+            "x",
+            "0.2",
+            "0.2.0-rc1",
+            " 0.2.0",
+            "0.2.0\n",
+            "9999999.0.0",
+        ] {
+            assert_eq!(
+                pending_outcome(Some(bad), &run),
+                Pending::ClearSilently,
+                "{bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn one_installer_at_a_time() {
+        assert!(may_start_installer(None));
+        assert!(!may_start_installer(Some(0)));
+        assert!(!may_start_installer(Some(INSTALLER_WAIT_SECS - 1)));
+        assert!(may_start_installer(Some(INSTALLER_WAIT_SECS)));
+    }
+
+    #[test]
+    fn a_finished_download_quits_by_itself_only_while_the_details_dialog_is_in_front() {
+        assert!(proceed_after_download(true, false));
+        assert!(
+            !proceed_after_download(false, false),
+            "Details was closed meanwhile"
+        );
+        assert!(
+            !proceed_after_download(true, true),
+            "a quit is already under way"
+        );
+        assert!(!proceed_after_download(false, true));
+    }
+
+    #[test]
+    fn an_install_quit_asks_about_live_sessions_whatever_confirm_on_close_says() {
+        assert!(ask_about_sessions(true, false, 1));
+        assert!(ask_about_sessions(true, true, 3));
+        assert!(
+            !ask_about_sessions(true, false, 0),
+            "nothing live: nothing to ask"
+        );
+        // A plain quit still follows the setting.
+        assert!(!ask_about_sessions(false, false, 2));
+        assert!(ask_about_sessions(false, true, 2));
+    }
+
+    // ---- the install transaction
+
+    #[test]
+    fn install_while_a_check_runs_is_not_silently_ignored() {
+        let mut m = offered();
+        let Start::Started(_) = m.start_check(false, 0) else {
+            panic!()
+        };
+        assert_eq!(m.install_click(true, 0), InstallStep::WaitForCheck);
+        assert_eq!(m.phase(), Phase::Checking { manual: false });
+    }
+
+    #[test]
+    fn install_needs_an_offer_and_an_installable_build() {
+        let mut m = machine();
+        assert_eq!(m.install_click(true, 0), InstallStep::Nothing);
+        let mut m = offered();
+        assert_eq!(m.install_click(false, 0), InstallStep::Nothing);
+        assert_eq!(m.phase(), Phase::Idle);
+    }
+
+    #[test]
+    fn a_cancel_that_arrives_after_the_file_was_verified_still_wins() {
+        let mut m = offered();
+        m.install_click(true, 0);
+        assert!(m.cancellable());
+        assert!(m.request_cancel());
+        assert!(!m.cancellable(), "Cancel is not offered twice");
+        // The download thread had already finished and verified.
+        let (f, (_, discarded)) = fake(v(0, 2, 0));
+        assert_eq!(m.download_finished(Ok(f)), DownloadEnd::Cancelled);
+        assert!(*discarded.borrow(), "the cancelled file was kept");
+        assert!(!m.ready());
+        assert_eq!(m.phase(), Phase::Idle);
+        // And a download without a cancel is kept.
+        m.install_click(true, 0);
+        let (f, _) = fake(v(0, 2, 0));
+        assert_eq!(m.download_finished(Ok(f)), DownloadEnd::Verified);
+    }
+
+    #[test]
+    fn cancel_is_only_honoured_while_downloading() {
+        let (mut m, _) = ready();
+        assert!(!m.request_cancel(), "cancel with nothing downloading");
+        m.commit_quit(0).unwrap();
+        assert!(!m.request_cancel(), "cancel once the app is quitting");
+        assert!(!m.cancellable());
+    }
+
+    #[test]
+    fn download_ends_are_classified() {
+        let mut m = offered();
+        m.install_click(true, 0);
+        assert_eq!(
+            m.download_finished(Err(UpdateError::Cancelled)),
+            DownloadEnd::Cancelled
+        );
+        m.install_click(true, 0);
+        let end = m.download_finished(Err(UpdateError::Refused("no".into())));
+        assert!(matches!(end, DownloadEnd::Failed(t) if t.contains("refused")));
+        assert_eq!(m.phase(), Phase::Idle);
+        // A result nobody waits for: the file is deleted.
+        let (f, (_, discarded)) = fake(v(0, 2, 0));
+        assert_eq!(m.download_finished(Ok(f)), DownloadEnd::Stale);
+        assert!(*discarded.borrow());
+    }
+
+    #[test]
+    fn a_verified_file_that_is_gone_is_not_ready_and_is_reset_on_use() {
+        let (mut m, (valid, discarded)) = ready();
+        *valid.borrow_mut() = Err("the downloaded installer is no longer there".into());
+        // Install: reset and download again, saying why.
+        let step = m.install_click(true, 0);
+        assert!(
+            matches!(&step, InstallStep::Download { lost: Some(w) } if w.contains("no longer there")),
+            "{step:?}"
+        );
+        assert!(*discarded.borrow());
+        assert!(!m.ready());
+        assert_eq!(m.phase(), Phase::Downloading);
+    }
+
+    #[test]
+    fn nothing_is_shut_down_for_a_file_that_vanished_while_the_question_was_open() {
+        let (mut m, (valid, discarded)) = ready();
+        assert_eq!(m.install_click(true, 0), InstallStep::Quit);
+        // The question is open; the file disappears; the person confirms.
+        *valid.borrow_mut() = Err("gone".into());
+        let err = m.commit_quit(0).unwrap_err();
+        assert!(
+            err.contains("gone") && err.contains("download it again"),
+            "{err}"
+        );
+        assert_eq!(
+            m.phase(),
+            Phase::Idle,
+            "the state must not stay in Quitting"
+        );
+        assert!(*discarded.borrow());
+        assert!(!m.ready());
+        // A new download is possible.
+        assert_eq!(
+            m.install_click(true, 0),
+            InstallStep::Download { lost: None }
+        );
+    }
+
+    #[test]
+    fn a_cancelled_question_changes_nothing_and_checks_go_on() {
+        let (mut m, (_, discarded)) = ready();
+        assert_eq!(m.install_click(true, 0), InstallStep::Quit);
+        // The person said Cancel: the root simply does not call commit_quit.
+        assert_eq!(m.phase(), Phase::Idle);
+        assert!(m.ready());
+        assert!(!*discarded.borrow());
+        // Automatic checks continue, and a newer release replaces the held file.
+        assert!(auto_check_now(true, true, m.phase(), 10_000_000, None, 0));
+        let Start::Started(id) = m.start_check(false, 0) else {
+            panic!("a check must be possible after a cancelled question")
+        };
+        let r = m
+            .finish_check(id, Ok(CheckOutcome::Available(offer(v(0, 3, 0)))))
+            .expect("report");
+        assert!(r.announce && r.dropped_file);
+        assert!(
+            *discarded.borrow(),
+            "the file of the older release was kept"
+        );
+        assert!(!m.ready());
+        assert_eq!(m.offer().map(|o| o.version), Some(v(0, 3, 0)));
+    }
+
+    #[test]
+    fn the_same_release_found_again_keeps_the_held_file_and_none_found_drops_it() {
+        let (mut m, (_, discarded)) = ready();
+        let Start::Started(id) = m.start_check(false, 0) else {
+            panic!()
+        };
+        // While a check runs the file is still "ready", and is still valid.
+        assert!(m.ready());
+        let r = m
+            .finish_check(id, Ok(CheckOutcome::Available(offer(v(0, 2, 0)))))
+            .expect("report");
+        assert!(!r.dropped_file && m.ready() && !*discarded.borrow());
+        let Start::Started(id) = m.start_check(false, 0) else {
+            panic!()
+        };
+        let r = m
+            .finish_check(id, Ok(CheckOutcome::NoUpdate(NoUpdate::NoRelease)))
+            .expect("report");
+        assert!(r.dropped_file && !m.ready() && *discarded.borrow());
+    }
+
+    #[test]
+    fn the_guard_starts_only_after_a_successful_spawn() {
+        let (mut m, (_, discarded)) = ready();
+        m.commit_quit(100).unwrap();
+        assert_eq!(m.phase(), Phase::Quitting);
+        // Spawn failed: no guard time, the file is dropped, a new download is possible at once.
+        m.installer_failed();
+        assert_eq!(m.phase(), Phase::Idle);
+        assert!(*discarded.borrow(), "the failed installer was kept");
+        assert!(!m.ready());
+        assert_eq!(
+            m.install_click(true, 101),
+            InstallStep::Download { lost: None },
+            "a failed start must not lock out the next attempt for 70 s"
+        );
+        // Spawn succeeded: the guard holds for 70 s and then lets go.
+        let (f, _) = fake(v(0, 2, 0));
+        m.download_finished(Ok(f));
+        m.commit_quit(200).unwrap();
+        m.installer_started(200);
+        assert_eq!(m.phase(), Phase::Started);
+        assert_eq!(
+            m.install_click(true, 210),
+            InstallStep::InstallerAlreadyStarted
+        );
+        assert!(m.commit_quit(210).is_err());
+        assert_eq!(
+            m.install_click(true, 200 + INSTALLER_WAIT_SECS),
+            InstallStep::Quit
+        );
+    }
+
+    #[test]
+    fn a_second_commit_while_quitting_is_refused() {
+        let (mut m, _) = ready();
+        m.commit_quit(0).unwrap();
+        assert!(m.commit_quit(0).is_err());
+        assert_eq!(m.install_click(true, 0), InstallStep::Busy);
+    }
+
+    #[test]
+    fn commit_without_a_file_or_during_a_download_is_refused() {
+        let mut m = offered();
+        assert!(m.commit_quit(0).is_err());
+        assert_eq!(m.phase(), Phase::Idle);
+        m.install_click(true, 0);
+        assert!(m.commit_quit(0).is_err());
+        assert_eq!(m.phase(), Phase::Downloading);
+    }
+
+    #[test]
+    fn turning_the_setting_off_drops_a_running_automatic_check_and_its_result() {
+        let mut m = machine();
+        let Start::Started(id) = m.start_check(false, 0) else {
+            panic!()
+        };
+        m.set_auto(false);
+        assert_eq!(m.phase(), Phase::Idle);
+        // The late result of the dropped check changes nothing.
+        assert!(
+            m.finish_check(id, Ok(CheckOutcome::Available(offer(v(0, 2, 0)))))
+                .is_none()
+        );
+        assert!(m.offer().is_none());
+        // A manual check that joined it survives the setting change.
+        m.set_auto(true);
+        let Start::Started(id) = m.start_check(false, 0) else {
+            panic!()
+        };
+        m.start_check(true, 0);
+        m.set_auto(false);
+        assert_eq!(m.phase(), Phase::Checking { manual: true });
+        assert!(
+            m.finish_check(id, Ok(CheckOutcome::Available(offer(v(0, 2, 0)))))
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn a_stale_check_result_is_dropped_even_when_another_check_runs() {
+        let mut m = machine();
+        let Start::Started(old) = m.start_check(false, 0) else {
+            panic!()
+        };
+        m.set_auto(false);
+        m.set_auto(true);
+        let Start::Started(new) = m.start_check(false, 0) else {
+            panic!()
+        };
+        assert_ne!(old, new);
+        assert!(
+            m.finish_check(old, Ok(CheckOutcome::Available(offer(v(0, 9, 0)))))
+                .is_none()
+        );
+        assert_eq!(m.phase(), Phase::Checking { manual: false });
+    }
+}

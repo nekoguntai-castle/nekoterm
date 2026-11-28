@@ -21,6 +21,8 @@ pub mod ssh;
 pub mod stream;
 #[cfg(feature = "telnet")]
 pub mod telnet;
+#[cfg(feature = "update")]
+pub mod update;
 pub mod utf8;
 #[cfg(windows)]
 mod winjob;
