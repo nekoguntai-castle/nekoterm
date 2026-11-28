@@ -121,10 +121,12 @@ for target in "${TARGETS[@]}"; do
   rustup target add "$target" >/dev/null 2>&1 || die "cannot add rustup target $target"
   echo "=== $target ==="
   : > "$LOG"
-  # A small crate first: it has no C dependencies, and the run makes cargo-xwin download the
-  # sysroot. Then the case-sensitivity quirk is fixed before any crate with C code (bundled
-  # SQLite) is compiled.
-  run cargo xwin check --cross-compiler clang --target "$target" -p nekoterm-core || FAILED=1
+  # If the sysroot is not populated yet, run a small crate with no C deps first so cargo-xwin
+  # downloads the sysroot before we verify it and apply the case-sensitivity symlink for bundled
+  # SQLite. On a warm cache we skip this extra Cargo invocation.
+  if ! cache_has_arch "${target%%-*}"; then
+    run cargo xwin check --cross-compiler clang --target "$target" -p nekoterm-core || FAILED=1
+  fi
   # The sysroot exists now: stop unless it is the recorded one (once per run is enough).
   if [ "${CROSS_VERIFY_SYSROOT:-1}" != "0" ] && [ -z "$VERIFIED" ]; then
     scripts/ci/verify-xwin-sysroot.sh "$SYSROOT/windows-msvc-sysroot" || die "Windows sysroot checksum check failed"
@@ -132,11 +134,12 @@ for target in "${TARGETS[@]}"; do
   fi
   INC="$SYSROOT/windows-msvc-sysroot/include"
   if [ -f "$INC/windows.h" ] && [ ! -e "$INC/Windows.h" ]; then ln -s windows.h "$INC/Windows.h" 2>/dev/null || true; fi
-  run cargo xwin check --cross-compiler clang --target "$target" --workspace --all-targets || FAILED=1
+  # Clippy is a superset of check; enabling nekoterm-core/inband here checks the whole workspace
+  # (including the in-band transfer engine and all tests/benches) in a single pass.
   if [ "${CROSS_SKIP_CLIPPY:-0}" != "1" ]; then
-    run cargo xwin clippy --cross-compiler clang --target "$target" --workspace --all-targets -- -D warnings || FAILED=1
-    # The in-band transfer engine is behind a feature the workspace build does not enable.
-    run cargo xwin clippy --cross-compiler clang --target "$target" -p nekoterm-core --features "inband ssh" --all-targets -- -D warnings || FAILED=1
+    run cargo xwin clippy --cross-compiler clang --target "$target" --workspace --features nekoterm-core/inband --all-targets -- -D warnings || FAILED=1
+  else
+    run cargo xwin check --cross-compiler clang --target "$target" --workspace --features nekoterm-core/inband --all-targets || FAILED=1
   fi
   if [ "${CROSS_BUILD:-0}" = "1" ]; then
     run cargo xwin build --cross-compiler clang --target "$target" -p nekoterm || FAILED=1
