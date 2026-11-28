@@ -101,8 +101,8 @@ pub enum NoUpdate {
     /// The newest release is older than the running version (never a downgrade).
     Older,
     Draft,
-    /// Marked a prerelease, or a release candidate by its tag (`vX.Y.Z-rc.N`): never offered, to a final
-    /// install or to an rc install.
+    /// Stable channel only: marked a prerelease, or a release candidate by its tag
+    /// (`vX.Y.Z-rc.N`): never offered there.
     Prerelease,
     /// The tag is not `vX.Y.Z` or `vX.Y.Z-rc.N`.
     UnrecognisedTag,
@@ -155,8 +155,9 @@ pub(crate) fn parse_release(
     let Some(version) = Version::parse_tag(&raw.tag_name) else {
         return Ok(CheckOutcome::NoUpdate(NoUpdate::UnrecognisedTag));
     };
-    // A release candidate is never offered, whatever the document says about "prerelease": the
-    // lookup is "the latest release", which GitHub keeps to final releases, and this is the second line.
+    // On the stable channel a release candidate is never offered, whatever the document says about
+    // "prerelease": the lookup is "the latest release", which GitHub keeps to final releases, and
+    // this is the second line.
     if version.is_rc() {
         return Ok(CheckOutcome::NoUpdate(NoUpdate::Prerelease));
     }
@@ -166,15 +167,63 @@ pub(crate) fn parse_release(
     if version < *current {
         return Ok(CheckOutcome::NoUpdate(NoUpdate::Older));
     }
+    Ok(CheckOutcome::Available(make_offer(
+        raw, version, target, cfg,
+    )))
+}
+
+/// Turn the API's answer for the release list (the release-candidate channel) into an outcome.
+/// Drafts and tags that are not strictly `vX.Y.Z` or `vX.Y.Z-rc.N` are skipped (the `prerelease`
+/// flag is not looked at: GitHub sets it on every candidate). The highest version above `current`
+/// is the offer, a candidate or a final release; nothing at or below `current` ever is.
+pub(crate) fn parse_release_list(
+    body: &[u8],
+    current: &Version,
+    target: Target,
+    cfg: &Config,
+) -> Result<CheckOutcome, UpdateError> {
+    let list: Vec<RawRelease> = serde_json::from_slice(body)
+        .map_err(|e| UpdateError::BadResponse(short(&format!("not a release list: {e}"))))?;
+    if list.is_empty() {
+        return Ok(CheckOutcome::NoUpdate(NoUpdate::NoRelease));
+    }
+    let mut best: Option<(Version, RawRelease)> = None;
+    let mut seen_same = false;
+    let mut seen_any = false;
+    for raw in list {
+        if raw.draft {
+            continue;
+        }
+        let Some(version) = Version::parse_tag(&raw.tag_name) else {
+            continue;
+        };
+        seen_any = true;
+        if version == *current {
+            seen_same = true;
+        }
+        if version > *current && best.as_ref().is_none_or(|(b, _)| version > *b) {
+            best = Some((version, raw));
+        }
+    }
+    Ok(match best {
+        Some((version, raw)) => CheckOutcome::Available(make_offer(raw, version, target, cfg)),
+        None if seen_same => CheckOutcome::NoUpdate(NoUpdate::Same),
+        None if seen_any => CheckOutcome::NoUpdate(NoUpdate::Older),
+        None => CheckOutcome::NoUpdate(NoUpdate::UnrecognisedTag),
+    })
+}
+
+/// The offer for a chosen release: the same for both channels (asset names come from the tag).
+fn make_offer(raw: RawRelease, version: Version, target: Target, cfg: &Config) -> Offer {
     let installer = choose_installer(&raw.assets, &version, target, cfg);
     let title = text::title(raw.name.as_deref().unwrap_or(""), text::TITLE_MAX);
     let notes = text::notes(raw.body.as_deref().unwrap_or(""));
-    Ok(CheckOutcome::Available(Offer {
+    Offer {
         version,
         title,
         notes,
         installer,
-    }))
+    }
 }
 
 /// The one asset with exactly the expected name (and its `.minisig`), at exactly the expected
@@ -341,7 +390,7 @@ mod tests {
     }
 
     #[test]
-    fn a_release_candidate_is_never_offered() {
+    fn a_release_candidate_is_never_offered_on_the_stable_channel() {
         let t = win(Arch::Arm64);
         let tag = "v0.2.0-rc.1";
         let a = both(tag, "arm64");
@@ -365,7 +414,7 @@ mod tests {
     }
 
     #[test]
-    fn an_rc_install_is_offered_the_final_release() {
+    fn an_rc_build_on_the_stable_channel_is_offered_the_final_release() {
         let t = win(Arch::Arm64);
         let j = release("v0.2.0", false, false, &both("v0.2.0", "arm64"));
         for cur in [rc(0, 2, 0, 1), rc(0, 2, 0, 7), rc(0, 1, 5, 2)] {
@@ -380,6 +429,67 @@ mod tests {
             parse(&j, rc(0, 3, 0, 1), t).unwrap(),
             CheckOutcome::NoUpdate(NoUpdate::Older)
         );
+    }
+
+    fn list(items: &[(&str, bool)]) -> String {
+        let docs: Vec<String> = items
+            .iter()
+            .map(|(tag, draft)| release(tag, *draft, tag.contains("-rc"), &both(tag, "arm64")))
+            .collect();
+        format!("[{}]", docs.join(","))
+    }
+
+    fn offered(items: &[(&str, bool)], cur: Version) -> Option<Version> {
+        match parse_release_list(list(items).as_bytes(), &cur, win(Arch::Arm64), &cfg()).unwrap() {
+            CheckOutcome::Available(o) => Some(o.version),
+            CheckOutcome::NoUpdate(_) => None,
+        }
+    }
+
+    #[test]
+    fn the_list_offers_the_highest_version_above_the_running_one() {
+        let items = [
+            ("v0.1.0-rc.2", false),
+            ("v0.1.0-rc.4", false),
+            ("v0.1.0-rc.3", false),
+            ("v0.0.9", false),
+        ];
+        assert_eq!(offered(&items, rc(0, 1, 0, 1)), Some(rc(0, 1, 0, 4)));
+        assert_eq!(offered(&items, rc(0, 1, 0, 4)), None);
+        // A final release beats its own candidates, and an rc build is offered it.
+        let with_final = [("v0.1.0-rc.4", false), ("v0.1.0", false)];
+        assert_eq!(offered(&with_final, rc(0, 1, 0, 1)), Some(v(0, 1, 0)));
+        // Never a downgrade: a final build is not offered a candidate of its own version.
+        assert_eq!(offered(&with_final, v(0, 1, 0)), None);
+        // An rc of the next version is an upgrade for a final build.
+        assert_eq!(
+            offered(&[("v0.1.1-rc.1", false)], v(0, 1, 0)),
+            Some(rc(0, 1, 1, 1))
+        );
+    }
+
+    #[test]
+    fn the_list_skips_drafts_and_unrecognised_tags() {
+        let items = [
+            ("v0.3.0", true),
+            ("v0.2.0-rc1", false),
+            ("latest", false),
+            ("v0.2.0-beta.1", false),
+            ("v0.1.5", false),
+        ];
+        assert_eq!(offered(&items, v(0, 1, 0)), Some(v(0, 1, 5)));
+        assert_eq!(offered(&items[..4], v(0, 1, 0)), None);
+        let empty = parse_release_list(b"[]", &v(0, 1, 0), win(Arch::Arm64), &cfg()).unwrap();
+        assert_eq!(empty, CheckOutcome::NoUpdate(NoUpdate::NoRelease));
+        for bad in ["", "{}", "null", r#"[{"tag_name":"v1.0.0"}]"#, "[] x"] {
+            assert!(
+                matches!(
+                    parse_release_list(bad.as_bytes(), &v(0, 1, 0), win(Arch::Arm64), &cfg()),
+                    Err(UpdateError::BadResponse(_))
+                ),
+                "{bad}"
+            );
+        }
     }
 
     #[test]

@@ -5,6 +5,7 @@
 
 Serves the files made by `cargo test -p nekoterm-core --test update_fixture -- --ignored`:
   /repos/nekoguntai-castle/nekoterm/releases/latest        -> DIR/api.json
+  /repos/nekoguntai-castle/nekoterm/releases?per_page=30   -> [DIR/api.json]  (the release-candidate channel)
   /nekoguntai-castle/nekoterm/releases/download/v0.2.0/F   -> DIR/<scenario>/F
 where <scenario> is the text in DIR/scenario ("good" or "bad"), read on every request; "norelease" makes the
 release lookup answer 404 (no published release).
@@ -17,6 +18,7 @@ import sys
 PORT = int(sys.argv[1])
 ROOT = os.path.abspath(sys.argv[2])
 API = "/repos/nekoguntai-castle/nekoterm/releases/latest"
+LIST = "/repos/nekoguntai-castle/nekoterm/releases?per_page=30"
 DL = "/nekoguntai-castle/nekoterm/releases/download/v0.2.0/"
 
 
@@ -54,6 +56,11 @@ class H(http.server.BaseHTTPRequestHandler):
             path = None
         if path and os.path.isfile(path):
             body = open(path, "rb").read()
+        if self.path == LIST and scenario_now != "norelease":
+            try:
+                body = b"[" + open(os.path.join(ROOT, "api.json"), "rb").read() + b"]"
+            except OSError:
+                body = None
         if body is None:
             self.send_response(404)
             self.send_header("Content-Length", "0")
