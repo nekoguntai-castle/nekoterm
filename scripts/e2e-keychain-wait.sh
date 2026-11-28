@@ -63,6 +63,9 @@ shot() { xwd -id "$W" -out "$OUT/$1.xwd" && python3 "$ROOT/scripts/xwd2png.py" "
 key() { $XI key "$1"; sleep "${2:-0.25}"; }
 dbc() { python3 -c 'import sqlite3,sys; print(sqlite3.connect(sys.argv[1]).execute(sys.argv[2]).fetchone()[0])' "$DATA/nekoterm.db" "$1"; }
 tab() { for _ in $(seq "$1"); do $XI key Tab; sleep 0.12; done; }
+. "$ROOT/scripts/lib-editor.sh"
+. "$ROOT/scripts/lib-xvfb.sh"
+ensure_xvfb || exit 1
 "$BIN" >>"$OUT/app.log" 2>&1 & APP=$!
 W=""; for _ in $(seq 150); do W=$(xwininfo -root -tree | grep -E '1000x640' | grep -oE '0x[0-9a-f]+' | head -1); [ -n "$W" ] && break; sleep 0.1; done
 [ -z "$W" ] && { echo "no window"; cat "$OUT/app.log"; exit 1; }
@@ -75,11 +78,11 @@ $XI move $((WX+600)) $((WY+300))
 new_bookmark() {
   key ctrl+shift+o 1.2
   $XI type "$1"; sleep 0.4
-  tab 20   # to Host (the kind selector has telnet and serial too)
+  tab 21   # to Host (the kind selector has telnet and serial too)
   $XI type "127.0.0.1"; sleep 0.2; key Tab 0.2; $XI key ctrl+a; $XI type "22"; sleep 0.2; key Tab 0.2
   $XI type "tester"; sleep 0.4
   $XI move $((WX+500)) $((WY+300)); $XI wheel down 7; sleep 0.6
-  $XI click $((WX+595)) $((WY+427)); sleep 0.3; $XI type "$PASSWORD"; sleep 0.3
+  editor_type_password "$PASSWORD"
 }
 
 # --- A: the unlock takes 8 s; the save waits for it and succeeds

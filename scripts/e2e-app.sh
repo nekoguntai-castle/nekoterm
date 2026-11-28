@@ -62,7 +62,10 @@ from PIL import Image, ImageChops
 a=Image.open('$1').convert('RGB').crop(($3,$4,$5,$6)); b=Image.open('$2').convert('RGB').crop(($3,$4,$5,$6))
 print(sum(1 for p in ImageChops.difference(a,b).getdata() if sum(p)>60))"; }
 tab() { for _ in $(seq "$1"); do $XI key Tab; sleep 0.12; done; }
+. "$ROOT/scripts/lib-editor.sh"
+. "$ROOT/scripts/lib-xvfb.sh"
 start_app() {
+  ensure_xvfb || exit 1
   "$BIN" "$@" >>"$OUT/app.log" 2>&1 & APP=$!
   W=""; for _ in $(seq 150); do W=$(xwininfo -root -tree | grep -E '1000x640' | grep -oE '0x[0-9a-f]+' | head -1); [ -n "$W" ] && break; sleep 0.1; done
   [ -z "$W" ] && { echo "no window"; cat "$OUT/app.log"; exit 1; }
@@ -91,13 +94,13 @@ $XI type "Fixture"; sleep 0.4
 shot 06-editor-title-only
 reds() { python3 -W ignore -c "from PIL import Image; im=Image.open('$1').convert('RGB').crop((165, 400, 835, 560)); print(sum(1 for p in im.getdata() if p[0]>190 and p[1]<120 and p[2]<120))"; }
 check "9: typing a title does not judge the untouched host and user fields (no red in the Host and User name rows)" '[ "$(reds "$OUT/06-editor-title-only.png")" -lt 50 ]'
-tab 20                                                                            # to Host (the four type segments and the swatches are tab stops)
+tab 21                                                                            # to Host (the four type segments and the swatches are tab stops)
 $XI type "127.0.0.1"; sleep 0.2; key Tab 0.2; $XI key ctrl+a; $XI type "$PORT_MODERN"; sleep 0.2; key Tab 0.2
 $XI type "tester"; sleep 0.4
 shot 07-editor-filled
 $XI move $((WX+500)) $((WY+300)); $XI wheel down 7; sleep 0.6
 shot 08-editor-scrolled-password
-$XI click $((WX+595)) $((WY+427)); sleep 0.3; $XI type "$PASSWORD"; sleep 0.3
+editor_type_password "$PASSWORD"
 shot 09-editor-password-typed-masked
 # The first save resolves the secret backend (no keychain here, so the vault).
 key ctrl+Return 5.0

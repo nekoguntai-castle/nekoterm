@@ -3,6 +3,7 @@
 # start_app / stop_app / shot / key / check / pick (open a bookmark from the sidebar by name).
 #
 # The window must be looked at by eye: every script saves numbered screenshots in $OUT.
+. "$ROOT/scripts/lib-xvfb.sh"
 BIN=${NEKOTERM_BIN:-$ROOT/target/release/nekoterm}
 DATA="$OUT/data"
 export NEKOTERM_DATA_DIR="$DATA" SHELL=/bin/bash
@@ -28,6 +29,7 @@ seed() { # seed [VAR=value ...]: write the stream bookmarks into the throwaway d
   ( cd "$ROOT" && env "$@" NEKOTERM_DATA_DIR="$DATA" cargo test -q --release -p nekoterm seed_stream_bookmarks -- --ignored >"$OUT/seed.log" 2>&1 ) || { cat "$OUT/seed.log"; exit 1; }
 }
 start_app() {
+  ensure_xvfb || exit 1
   "$BIN" ${APP_ARGS:-} >>"$OUT/app.log" 2>&1 & APP=$!
   W=""; for _ in $(seq 150); do W=$(xwininfo -root -tree | grep -E '1000x640' | grep -oE '0x[0-9a-f]+' | head -1); [ -n "$W" ] && break; sleep 0.1; done
   [ -z "$W" ] && { echo "no window"; cat "$OUT/app.log"; exit 1; }
