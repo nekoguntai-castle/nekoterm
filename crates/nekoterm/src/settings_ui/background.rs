@@ -877,6 +877,7 @@ impl SettingsDialog {
         &self,
         info: &'static nekoterm_store::settings_registry::SettingInfo,
         state: &super::profiles::RowState,
+        solid: bool,
         p: &Palette,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
@@ -921,7 +922,7 @@ impl SettingsDialog {
                             e.label(),
                             cur == e,
                             e.tip().to_string(),
-                            None,
+                            solid.then(|| ONLY_BELOW_100.to_string()),
                             p,
                             move |_e, _w, app| {
                                 me.update(app, |d, cx| {

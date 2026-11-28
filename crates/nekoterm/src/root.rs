@@ -655,6 +655,15 @@ fn load_opened(store: Store, path: &std::path::Path) -> Result<Opened, OpenFailu
             .map_err(fail)?;
         settings = store.settings().map_err(fail)?;
     }
+    // One-time: a window effect stored by an earlier build keeps its see-through look.
+    if crate::bg_effect::migrate_legacy(&mut settings.clone()) {
+        store
+            .update_settings(|st| {
+                crate::bg_effect::migrate_legacy(st);
+            })
+            .map_err(fail)?;
+        settings = store.settings().map_err(fail)?;
+    }
     let themes = store.list_themes().map_err(fail)?;
     let profiles = store.list_profiles().map_err(fail)?;
     Ok(Opened {
@@ -5604,6 +5613,29 @@ fn preview_survives_close(closed_tab: usize, active_tab: usize) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn start_up_writes_the_migration_once() {
+        let store = Store::open_in_memory().unwrap();
+        store
+            .set_setting_raw("ui.window_backdrop", serde_json::json!("mica"))
+            .unwrap();
+        let o = load_opened(store.clone(), std::path::Path::new("x"))
+            .ok()
+            .unwrap();
+        assert_eq!(crate::bg_effect::opacity(&o.settings), 85);
+        assert_eq!(
+            store.settings().unwrap().extra.get("ui.window_opacity"),
+            Some(&serde_json::json!(85))
+        );
+        store.reset_setting("ui.window_opacity").unwrap();
+        let o = load_opened(store, std::path::Path::new("x")).ok().unwrap();
+        assert_eq!(
+            crate::bg_effect::opacity(&o.settings),
+            100,
+            "a reset stays reset"
+        );
+    }
+
     #[test]
     fn plain_esc_is_never_bound_so_it_reaches_the_terminal_while_the_keychain_bar_shows() {
         // The key handler only consumes a key that the keymap binds (or a dialog/sidebar owner
