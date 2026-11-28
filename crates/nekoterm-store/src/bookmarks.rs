@@ -889,8 +889,6 @@ impl Store {
         })
     }
 
-    /// The whole hierarchy: nested groups, each with its bookmarks (summaries),
-    /// plus top-level bookmarks. Two queries, no JSON parsing.
     /// How many bookmarks, folders and profiles name the environment label `id` (the question
     /// before a custom label is deleted).
     pub fn env_label_uses(&self, id: &str) -> Result<usize> {
@@ -914,9 +912,20 @@ impl Store {
                     == Some(id)
             })
             .count();
-        Ok(bookmarks + folders + profiles)
+        // A global value of the profile-level key resolves for every tab, so it counts as one use.
+        let global = usize::from(
+            self.settings_map()?
+                .get(crate::env_label::PROFILE_KEY)
+                .and_then(|v| v.as_str())
+                == Some(id),
+        );
+        // Not counted: a bookmark's own `overrides`. `ui.env_label` is a profile-level key, so
+        // the editor cannot set it on a bookmark and an import drops it from the connection layer.
+        Ok(bookmarks + folders + profiles + global)
     }
 
+    /// The whole hierarchy: nested groups, each with its bookmarks (summaries),
+    /// plus top-level bookmarks. Two queries, no JSON parsing.
     pub fn tree(&self) -> Result<Tree> {
         let groups = self.list_groups()?;
         let summaries = self.list_summaries()?;

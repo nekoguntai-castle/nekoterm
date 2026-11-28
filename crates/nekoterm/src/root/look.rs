@@ -305,7 +305,7 @@ impl Root {
         let live = ps.bookmark_id.as_deref().and_then(|id| sidebar.env_of(id));
         let mut last = self.last_env.borrow_mut();
         if let Some(env) = &live {
-            last.insert(pane, env.clone());
+            crate::mark_cache::remember_last(&mut last, pane, ps.bookmark_id.as_deref(), env);
         }
         let opened = crate::sidebar::BookmarkEnv {
             label: ps.layers.env_label.clone(),
@@ -315,7 +315,11 @@ impl Root {
                 .unwrap_or_default(),
             profile_label: None,
         };
-        let env = crate::mark_cache::env_for(live, last.get(&pane), opened);
+        let env = crate::mark_cache::env_for(
+            live,
+            crate::mark_cache::last_for(&last, &pane, ps.bookmark_id.as_deref()),
+            opened,
+        );
         drop(last);
 
         // One resolve of the settings serves the profile's label and the tab's colour.
