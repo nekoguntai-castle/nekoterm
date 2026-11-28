@@ -134,6 +134,8 @@ pub(crate) struct ClientHandler {
     /// The fingerprint of the host key this hop's server presented (set before the key is
     /// judged; the connection only goes on when the key was accepted).
     pub seen_key: Arc<Mutex<Option<String>>>,
+    /// Private connection: accepted keys stay in memory (see `session_trust`).
+    pub session_trust: Option<Arc<super::SessionHostKeys>>,
 }
 
 impl ClientHandler {
@@ -142,6 +144,25 @@ impl ClientHandler {
         let r = fut.await;
         self.deadline.extend(t0.elapsed());
         r
+    }
+
+    /// This key was accepted earlier by this private connection (never true without `session_trust`).
+    fn trusted_for_session(&self, fingerprint: &str) -> bool {
+        self.session_trust
+            .as_ref()
+            .is_some_and(|t| t.is_trusted(&self.key_host, self.key_port, fingerprint))
+    }
+
+    /// Private connection: remember an accepted key in memory instead of writing `known_hosts`.
+    /// False when this connection is not private (the caller records the key in the file).
+    fn trust_for_session(&self, fingerprint: &str) -> bool {
+        match &self.session_trust {
+            Some(t) => {
+                t.trust(&self.key_host, self.key_port, fingerprint);
+                true
+            }
+            None => false,
+        }
     }
 
     async fn verify(&self, key: &russh::keys::ssh_key::PublicKey) -> Result<bool, SshError> {
@@ -164,6 +185,10 @@ impl ClientHandler {
             HostKeyStatus::Known => Ok(true),
             HostKeyStatus::Revoked => Err(SshError::HostKeyRevoked { host, port }),
             HostKeyStatus::Unknown { other_types } => {
+                // A private connection that already trusted this key for the session does not ask again.
+                if self.trusted_for_session(&fingerprint) {
+                    return Ok(true);
+                }
                 let rejected = || SshError::HostKeyRejected {
                     host: host.clone(),
                     port,
@@ -188,6 +213,9 @@ impl ClientHandler {
                 if !accept {
                     return Err(rejected());
                 }
+                if self.trust_for_session(&fingerprint) {
+                    return Ok(true);
+                }
                 // A failure to record the key (read-only file, ...) must not
                 // block a connection the user just approved; it will be asked again next time.
                 if let Err(e) = known_hosts::append(
@@ -205,6 +233,9 @@ impl ClientHandler {
                 Ok(true)
             }
             HostKeyStatus::Changed { known } => {
+                if self.trusted_for_session(&fingerprint) {
+                    return Ok(true);
+                }
                 let refused = || SshError::HostKeyChanged {
                     host: host.clone(),
                     port,
@@ -237,6 +268,9 @@ impl ClientHandler {
                     .await
                 {
                     return Err(refused());
+                }
+                if self.trust_for_session(&fingerprint) {
+                    return Ok(true);
                 }
                 if let Err(e) = known_hosts::replace(
                     &self.known_hosts,
