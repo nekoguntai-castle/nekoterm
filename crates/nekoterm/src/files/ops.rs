@@ -417,7 +417,9 @@ pub fn delete_summary(
     s
 }
 
-#[cfg(test)]
+// These tests run the walk against OpenSSH's `sftp-server` on this machine's file system (file
+// modes, symbolic links), so they are Unix-only.
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use nekoterm_core::ssh::sftp::SftpOptions;
