@@ -1,0 +1,40 @@
+#!/bin/bash
+# A normal build must never contain the update test hooks (a local server, an extra trusted key, plain
+# http to loopback). The hooks are a cargo feature (`update-test-hooks`) that nothing in the workspace turns
+# on by itself; this check builds the workspace the documented way, tests and benches included
+# (`cargo build --workspace --all-targets` is what a person or an IDE runs, and used to switch the feature
+# on through a dev-dependency), and fails if the resulting `nekoterm` says it has the hooks.
+#
+#   scripts/ci/check-no-test-hooks.sh [--release]      (default: the release profile, like the other gates)
+#
+# Checks, in this order:
+#   1. `nekoterm --version` of the all-targets build does not contain "test hooks";
+#   2. as a control that the check can fail: a build WITH the feature, in its own target directory, does
+#      (skip with NEKOTERM_SKIP_HOOKS_CONTROL=1).
+set -eu
+ROOT=$(cd "$(dirname "$0")/../.." && pwd)
+export PATH="$HOME/.cargo/bin:$PATH"
+cd "$ROOT"
+PROFILE_FLAG="--release"; DIR=release
+[ "${1:-}" = "--debug" ] && { PROFILE_FLAG=""; DIR=debug; }
+
+cargo build $PROFILE_FLAG --workspace --all-targets
+BIN="${CARGO_TARGET_DIR:-$ROOT/target}/$DIR/nekoterm"
+[ -x "$BIN" ] || { echo "FAIL: $BIN was not built"; exit 1; }
+V=$("$BIN" --version 2>&1) || { echo "FAIL: $BIN --version failed: $V"; exit 1; }
+echo "all-targets build: $V"
+case "$V" in
+  *"test hooks"*) echo "FAIL: the workspace build has the update test hooks ON"; exit 1 ;;
+esac
+
+if [ "${NEKOTERM_SKIP_HOOKS_CONTROL:-0}" != 1 ]; then
+  HT="${NEKOTERM_HOOKS_TARGET:-$ROOT/target/update-hooks}"
+  CARGO_TARGET_DIR="$HT" cargo build $PROFILE_FLAG -p nekoterm --features update-test-hooks
+  C=$("$HT/$DIR/nekoterm" --version 2>&1)
+  echo "feature build:    $C"
+  case "$C" in
+    *"test hooks"*) ;;
+    *) echo "FAIL: the control build does not say 'test hooks': this check could not fail"; exit 1 ;;
+  esac
+fi
+echo "OK: no test hooks in a normal build"

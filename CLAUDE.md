@@ -40,6 +40,9 @@ cargo fmt --all --check                    # rustfmt defaults; CI fails on unfor
 cargo build --release --workspace
 cargo clippy --release --workspace --all-targets -- -D warnings
 cargo test --release --workspace          # SSH and telnet tests need Docker; a missing fixture fails unless NEKOTERM_SSH_TESTS=skip / NEKOTERM_TELNET_TESTS=skip
+scripts/test-update-hooks.sh              # the update tests that need the cargo feature `update-test-hooks` (own target directory target/update-hooks)
+scripts/ci/check-no-test-hooks.sh          # builds --workspace --all-targets and fails if `nekoterm --version` says "test hooks"
+scripts/e2e-update.sh                      # update check, notice, install (local throwaway server and key; uses the hook build); no fixture needed
 scripts/selftest.sh
 scripts/e2e.sh
 scripts/e2e-ssh.sh
@@ -53,6 +56,7 @@ scripts/e2e-x11.sh                         # X11 forwarding (restricted, the tru
 scripts/e2e-quick-commands.sh              # quick commands (made in Settings, run from the palette, multi-line and broadcast questions, refused at a password prompt, stale entries, imported ones ask first); needs the SSH fixture
 scripts/e2e-bindings.sh                    # imported keyboard shortcuts that open a bookmark ask before their first run; no SSH fixture needed
 scripts/e2e-sftp-browser.sh                 # Files pane (SFTP): transfers, conflicts, resume, cancel, reconnect; needs the SSH fixture
+scripts/e2e-update.sh                      # update check, notice, details, skip, bad signature refused, installer start after the quit question, setting off; builds its own binary with update-test-hooks (target/update-hooks); no fixture needed
 scripts/e2e-paths.sh                       # settings, keybindings, manager, auto-lock, temporary profile (about 6 minutes); needs the SSH fixture
 scripts/e2e-telnet.sh                      # telnet tabs: quick connect, saved-password login automation, lock/unlock variants, resize, remote close, reconnect; needs the telnet fixture
 scripts/e2e-serial.sh                      # serial tabs on a pty pair: open, type, echo, unplug/replug notices, bar controls, close
