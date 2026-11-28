@@ -252,6 +252,8 @@ foreach ($a in $Arches) {
             if ($code -ne 0) { throw "cargo build failed (exit $code)" }
         }
         if (-not (Test-Path -LiteralPath $exe)) { throw "built exe not found: $exe" }
+        Step "Check the exe $a (no test hooks, right version)"
+        & (Join-Path $PSScriptRoot check-exe-version.ps1) -Exe $exe
         $r.Exe = $exe
         $r.ExeMB = [math]::Round((Get-Item -LiteralPath $exe).Length / 1MB, 2)
 

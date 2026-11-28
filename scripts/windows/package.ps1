@@ -141,6 +141,9 @@ if ($ws -eq 'true' -or ($raw -and $raw -match '^\{\s*workspace\s*=\s*true\s*\}$'
 if (-not $raw -or $raw -notmatch '^"([^"]+)"$') { Fail 'no version found in [package] of crates/nekoterm/Cargo.toml (or [workspace.package] of Cargo.toml)' }
 $Version = $Matches[1]
 
+# 3b. Never package an exe built with the update test hooks, or one that is not this version.
+& (Join-Path $PSScriptRoot check-exe-version.ps1) -Exe $Exe -Version $Version
+
 # 4. Stage.
 $name = "NekoTerm-$Version-windows-$Arch"
 $stage = Join-Path ([System.IO.Path]::GetTempPath()) ("nekoterm-pkg-" + [guid]::NewGuid().ToString('N'))

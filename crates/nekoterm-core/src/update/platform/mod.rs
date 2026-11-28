@@ -136,6 +136,25 @@ pub(crate) fn same_folder_text(a: &str, b: &str) -> bool {
     !a.is_empty() && a == b
 }
 
+/// The rule for "this is an installed copy", with its inputs given: `location` is the
+/// `InstallLocation` of the per-user uninstall entry (None when there is no entry) and `exe_dir`
+/// the folder of the running exe. Installed means: the entry exists, its folder is the exe's
+/// folder (both canonical, compared without regard to case) and `install-manifest.txt` is in that
+/// folder. Returns the location as stored (what `/dir=` gets), else None (a portable exe).
+#[cfg_attr(not(windows), allow(dead_code))] // run on Windows; unit-tested everywhere
+pub(crate) fn installed_rule(location: Option<String>, exe_dir: &Path) -> Option<String> {
+    let loc = location.filter(|l| !l.is_empty())?;
+    let exe_dir = std::fs::canonicalize(exe_dir).ok()?;
+    let loc_canon = std::fs::canonicalize(&loc).ok()?;
+    if !same_folder_text(&exe_dir.to_string_lossy(), &loc_canon.to_string_lossy()) {
+        return None;
+    }
+    exe_dir
+        .join("install-manifest.txt")
+        .is_file()
+        .then_some(loc)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -176,6 +195,30 @@ mod tests {
         for ok in [r"C:\x", "d:/x", r"\\server\share\x", r"\\?\C:\x"] {
             assert!(installer_args(ok, 1).is_ok(), "{ok:?}");
         }
+    }
+
+    #[test]
+    fn installed_means_entry_same_folder_and_manifest() {
+        let t = tempfile::tempdir().unwrap();
+        let dir = t.path().join("NekoTerm");
+        let other = t.path().join("Other");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        let loc = Some(dir.to_string_lossy().into_owned());
+        // No manifest: portable, even with an entry that names this folder.
+        assert_eq!(installed_rule(loc.clone(), &dir), None);
+        std::fs::write(dir.join("install-manifest.txt"), b"x").unwrap();
+        assert_eq!(installed_rule(loc.clone(), &dir), loc);
+        // No entry, an empty entry, or an entry for another folder: portable.
+        assert_eq!(installed_rule(None, &dir), None);
+        assert_eq!(installed_rule(Some(String::new()), &dir), None);
+        assert_eq!(installed_rule(loc.clone(), &other), None);
+        let gone = t.path().join("gone").to_string_lossy().into_owned();
+        assert_eq!(installed_rule(Some(gone), &dir), None);
+        // A manifest that is a folder is not a manifest.
+        std::fs::remove_file(dir.join("install-manifest.txt")).unwrap();
+        std::fs::create_dir(dir.join("install-manifest.txt")).unwrap();
+        assert_eq!(installed_rule(loc, &dir), None);
     }
 
     #[test]

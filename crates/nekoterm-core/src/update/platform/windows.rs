@@ -31,46 +31,42 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-/// `InstallLocation` of the per-user uninstall entry the setup writes, if the entry exists.
-fn install_location() -> Option<String> {
+/// `InstallLocation` of the uninstall entry at `key` (under HKCU), if the entry exists. Any length:
+/// the size is asked first, so a long path is read whole instead of being taken for "no entry".
+fn install_location_at(key: &str) -> Option<String> {
     use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_SZ, RegGetValueW};
-    let mut buf = [0u16; 1024];
-    let mut size = (buf.len() * 2) as u32;
-    let (key, value) = (wide(UNINSTALL_KEY), wide("InstallLocation"));
-    // SAFETY: both names are NUL-terminated, and the buffer and its size agree.
-    let r = unsafe {
-        RegGetValueW(
-            HKEY_CURRENT_USER,
-            key.as_ptr(),
-            value.as_ptr(),
-            RRF_RT_REG_SZ,
-            std::ptr::null_mut(),
-            buf.as_mut_ptr().cast(),
-            &mut size,
-        )
+    let (key, value) = (wide(key), wide("InstallLocation"));
+    let get = |buf: *mut u16, size: &mut u32| -> u32 {
+        // SAFETY: both names are NUL-terminated, and the buffer (or null with size 0) agrees with `size`.
+        unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                key.as_ptr(),
+                value.as_ptr(),
+                RRF_RT_REG_SZ,
+                std::ptr::null_mut(),
+                buf.cast(),
+                size,
+            )
+        }
     };
-    if r != 0 {
+    let mut size = 0u32;
+    if get(std::ptr::null_mut(), &mut size) != 0 || size == 0 || size > 64 * 1024 {
+        return None;
+    }
+    let mut buf = vec![0u16; (size as usize).div_ceil(2)];
+    if get(buf.as_mut_ptr(), &mut size) != 0 {
         return None;
     }
     let n = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
     Some(String::from_utf16_lossy(&buf[..n])).filter(|s| !s.is_empty())
 }
 
-/// The `InstallLocation` as stored, if this is an installed build: the uninstall entry exists, its
-/// `InstallLocation` is the folder of the running exe (canonical paths, case-insensitive) and
-/// `install-manifest.txt` is in that folder. Anything else is a portable exe.
+/// The `InstallLocation` as stored, if this is an installed build (the rule is
+/// [`super::installed_rule`]); anything else is a portable exe.
 fn installed_location() -> Option<String> {
-    let loc = install_location()?;
     let exe_dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
-    let exe_dir = std::fs::canonicalize(exe_dir).ok()?;
-    let loc_canon = std::fs::canonicalize(&loc).ok()?;
-    if !super::same_folder_text(&exe_dir.to_string_lossy(), &loc_canon.to_string_lossy()) {
-        return None;
-    }
-    exe_dir
-        .join("install-manifest.txt")
-        .is_file()
-        .then_some(loc)
+    super::installed_rule(install_location_at(UNINSTALL_KEY), &exe_dir)
 }
 
 pub(super) fn installer_supported() -> bool {
@@ -96,4 +92,116 @@ pub(super) fn start_installer(path: &Path) -> io::Result<()> {
         .args(args)
         .spawn()
         .map(|_child| ())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use windows_sys::Win32::System::Registry::{
+        HKEY, HKEY_CURRENT_USER, KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey,
+        RegCreateKeyExW, RegDeleteKeyW, RegSetValueExW,
+    };
+
+    /// A throwaway key (never the real `NekoTerm` entry), deleted when dropped.
+    struct TempKey(String);
+
+    impl TempKey {
+        fn new(location: &str) -> TempKey {
+            let name = format!(
+                r"Software\NekoTermTest-update-{}-{:p}",
+                std::process::id(),
+                &location
+            );
+            let (k, v) = (wide(&name), wide("InstallLocation"));
+            let data = wide(location);
+            let mut h: HKEY = std::ptr::null_mut();
+            // SAFETY: NUL-terminated names, a valid out pointer, and a byte count that matches `data`.
+            unsafe {
+                let r = RegCreateKeyExW(
+                    HKEY_CURRENT_USER,
+                    k.as_ptr(),
+                    0,
+                    std::ptr::null(),
+                    REG_OPTION_NON_VOLATILE,
+                    KEY_WRITE,
+                    std::ptr::null(),
+                    &mut h,
+                    std::ptr::null_mut(),
+                );
+                assert_eq!(r, 0, "could not create the test key");
+                let r = RegSetValueExW(
+                    h,
+                    v.as_ptr(),
+                    0,
+                    REG_SZ,
+                    data.as_ptr().cast(),
+                    (data.len() * 2) as u32,
+                );
+                assert_eq!(r, 0, "could not set the test value");
+                RegCloseKey(h);
+            }
+            TempKey(name)
+        }
+    }
+
+    impl Drop for TempKey {
+        fn drop(&mut self) {
+            let k = wide(&self.0);
+            // SAFETY: NUL-terminated name.
+            unsafe { RegDeleteKeyW(HKEY_CURRENT_USER, k.as_ptr()) };
+        }
+    }
+
+    #[test]
+    fn the_install_location_is_read_whole_whatever_its_length() {
+        assert_eq!(
+            install_location_at(r"Software\NekoTermTest-no-such-key"),
+            None
+        );
+        for loc in [
+            r"C:\Users\a b\AppData\Local\Programs\NekoTerm".to_string(),
+            // Longer than the 1024 characters a fixed buffer used to hold.
+            format!(r"C:\{}", "x".repeat(1500)),
+        ] {
+            let key = TempKey::new(&loc);
+            assert_eq!(install_location_at(&key.0), Some(loc));
+        }
+    }
+
+    #[test]
+    fn an_installed_copy_is_found_by_the_entry_case_insensitively() {
+        let t = tempfile::tempdir().unwrap();
+        let dir = t.path().join("NekoTerm");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("install-manifest.txt"), b"x").unwrap();
+        let shouted = dir.to_string_lossy().to_uppercase();
+        let key = TempKey::new(&shouted);
+        let found = super::super::installed_rule(install_location_at(&key.0), &dir);
+        assert_eq!(found, Some(shouted));
+    }
+
+    /// The sealed handle must let the installer start (it is run from that file) while nobody can
+    /// write, rename or delete the file, which is what the verification relied on.
+    #[test]
+    fn a_held_file_can_be_started_but_not_replaced() {
+        let t = tempfile::tempdir().unwrap();
+        let exe = t.path().join("held.exe");
+        std::fs::copy(std::env::current_exe().unwrap(), &exe).unwrap();
+        let mut o = OpenOptions::new();
+        super::super::configure_sealed(&mut o);
+        let held = o.open(&exe).unwrap();
+        assert!(std::fs::OpenOptions::new().write(true).open(&exe).is_err());
+        assert!(std::fs::remove_file(&exe).is_err());
+        assert!(std::fs::rename(&exe, t.path().join("moved.exe")).is_err());
+        let status = std::process::Command::new(&exe)
+            .arg("--list")
+            .stdout(std::process::Stdio::null())
+            .status()
+            .expect("the held file could not be started");
+        assert!(status.success());
+        drop(held);
+        let mut f = std::fs::OpenOptions::new().write(true).open(&exe).unwrap();
+        f.write_all(b"x").unwrap();
+    }
 }

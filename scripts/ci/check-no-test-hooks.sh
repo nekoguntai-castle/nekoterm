@@ -19,7 +19,8 @@ PROFILE_FLAG="--release"; DIR=release
 [ "${1:-}" = "--debug" ] && { PROFILE_FLAG=""; DIR=debug; }
 
 cargo build $PROFILE_FLAG --workspace --all-targets
-BIN="${CARGO_TARGET_DIR:-$ROOT/target}/$DIR/nekoterm"
+EXE=""; case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) EXE=".exe" ;; esac
+BIN="${CARGO_TARGET_DIR:-$ROOT/target}/$DIR/nekoterm$EXE"
 [ -x "$BIN" ] || { echo "FAIL: $BIN was not built"; exit 1; }
 V=$("$BIN" --version 2>&1) || { echo "FAIL: $BIN --version failed: $V"; exit 1; }
 echo "all-targets build: $V"
@@ -30,7 +31,7 @@ esac
 if [ "${NEKOTERM_SKIP_HOOKS_CONTROL:-0}" != 1 ]; then
   HT="${NEKOTERM_HOOKS_TARGET:-$ROOT/target/update-hooks}"
   CARGO_TARGET_DIR="$HT" cargo build $PROFILE_FLAG -p nekoterm --features update-test-hooks
-  C=$("$HT/$DIR/nekoterm" --version 2>&1)
+  C=$("$HT/$DIR/nekoterm$EXE" --version 2>&1)
   echo "feature build:    $C"
   case "$C" in
     *"test hooks"*) ;;
