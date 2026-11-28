@@ -103,6 +103,13 @@ fn inherited_value(info: &SettingInfo, global: &AppSettings) -> Value {
     }
 }
 
+/// Whether a tab with this profile is solid (opacity 100%), which turns the effect choice off.
+pub fn profile_is_solid(profile: &Profile, global: &AppSettings) -> bool {
+    crate::bg_effect::opacity(
+        &nekoterm_store::profiles::resolve(global, Some(profile), &Default::default()).values,
+    ) >= crate::bg_effect::SOLID
+}
+
 pub fn row_state(info: &SettingInfo, profile: &Profile, global: &AppSettings) -> RowState {
     let inherited = inherited_value(info, global);
     match profile.values.get(info.key) {
@@ -1363,7 +1370,7 @@ impl SettingsDialog {
         let key = info.key;
         let control: AnyElement = match (key, info.kind) {
             (k, _) if super::background::is_profile_bg_key(k) => self
-                .pf_bg_control(info, &state, p, cx)
+                .pf_bg_control(info, &state, profile_is_solid(profile, global), p, cx)
                 .unwrap_or_else(|| div().into_any_element()),
             ("font_family", _) => self.pf.font.clone().into_any_element(),
             ("theme_id", _) => self.pf.theme.clone().into_any_element(),
@@ -1753,6 +1760,32 @@ mod tests {
         assert!(error_text(&clash).contains("already exists"));
         let invalid = StoreError::Invalid("a profile needs a name".into());
         assert_eq!(error_text(&invalid), "A profile needs a name");
+    }
+
+    #[test]
+    fn a_profile_at_full_opacity_is_solid_for_the_effect_pills() {
+        let g = AppSettings::default();
+        assert!(profile_is_solid(&profile(json!({})), &g));
+        assert!(profile_is_solid(
+            &profile(json!({"ui.window_opacity": 100})),
+            &g
+        ));
+        assert!(!profile_is_solid(
+            &profile(json!({"ui.window_opacity": 70})),
+            &g
+        ));
+        // A profile that only picks an effect is still solid.
+        assert!(profile_is_solid(
+            &profile(json!({"ui.window_backdrop": "acrylic"})),
+            &g
+        ));
+        let mut seen = AppSettings::default();
+        seen.extra.insert("ui.window_opacity".into(), json!(60));
+        assert!(!profile_is_solid(&profile(json!({})), &seen));
+        assert!(profile_is_solid(
+            &profile(json!({"ui.window_opacity": 100})),
+            &seen
+        ));
     }
 
     #[test]
