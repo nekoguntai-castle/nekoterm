@@ -186,6 +186,8 @@ pub enum Action {
     CopyLastOutput,
     /// Show the lines to add to a shell's start-up file for shell integration, with a Copy button.
     ShowShellIntegration,
+    /// Look for a newer release now and say what was found (the automatic check stays quiet).
+    CheckForUpdates,
 }
 
 /// What an argument may hold. (Free text is not here: no action takes any yet.)
@@ -591,6 +593,7 @@ pub const KINDS: &[KindInfo] = &[
         "Show shell integration setup",
         &[],
     ),
+    plain("check_for_updates", "Check for updates", &[]),
 ];
 
 /// Why a stored or typed action text was not accepted.
@@ -818,6 +821,7 @@ impl Action {
             Action::NextPrompt => ("next_prompt", vec![]),
             Action::CopyLastOutput => ("copy_last_output", vec![]),
             Action::ShowShellIntegration => ("show_shell_integration", vec![]),
+            Action::CheckForUpdates => ("check_for_updates", vec![]),
         }
     }
 
@@ -1119,6 +1123,7 @@ fn build(kind: &'static KindInfo, given: Vec<(String, String)>) -> Result<Action
         "next_prompt" => Action::NextPrompt,
         "copy_last_output" => Action::CopyLastOutput,
         "show_shell_integration" => Action::ShowShellIntegration,
+        "check_for_updates" => Action::CheckForUpdates,
         other => return Err(ParseError::UnknownAction(other.into())),
     };
     Ok(action)
@@ -2758,9 +2763,10 @@ mod tests {
                 Action::CopyLastOutput => 41,
                 Action::ShowShellIntegration => 42,
                 Action::OpenFiles => 43,
+                Action::CheckForUpdates => 44,
             }
         }
-        const VARIANTS: usize = 44;
+        const VARIANTS: usize = 45;
         assert_eq!(KINDS.len(), VARIANTS, "one KINDS row per Action variant");
         // Each row builds an action (so `build` has an arm), whose `parts` names the same row
         // and which is a different variant from every other row's.
@@ -3078,6 +3084,7 @@ mod tests {
                 | Action::NextPrompt
                 | Action::CopyLastOutput
                 | Action::ShowShellIntegration
+                | Action::CheckForUpdates
                 | Action::SwitchToTab { .. } => false,
                 Action::OpenBookmark { .. } | Action::ToggleBroadcast { .. } => true,
             }

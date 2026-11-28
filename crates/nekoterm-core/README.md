@@ -1135,3 +1135,125 @@ Measured (Linux x86_64, release build, loopback; limits stated):
   the count again). The start is therefore delayed by one repeat interval of the receiver (lrz's tools repeat every few
   seconds; the first prompt came before the call and was shown as output) plus the 200 ms of silence after the second one:
   expect the first block roughly 3 to 10 s after `start()` and a few hundred ms after the receiver's second request.
+
+## Updates (`update` feature, `src/update/`)
+
+UI-free: release lookup, version comparison, asset choice, bounded download and the signature check. The app part (schedule, notice,
+dialog, setting) is in `crates/nekoterm/src/update/`. Owner decisions (2026-11-27): releases are on GitHub
+(`https://github.com/nekoguntai-castle/nekoterm`); every release file is signed with the project's minisign (Ed25519) key, whose public
+half is built into the app (`update::PUBLIC_KEY`, `RWSZqzyOPqWL6jIWkeehARYgs9tILzDRBo41KKANQ7gKVuxwb78s3LxY`, key id `EA8BA53E8E3CAB99`).
+
+### The two rules
+
+1. **Nothing is installed or run that the built-in key did not sign for exactly this file name and exactly this version.** HTTPS, a
+   checksum, or anything the server says never takes the place of the signature (`verify.rs`).
+2. **Nothing is downloaded until the user clicks**, and the check sends nothing about the user: one `GET` with the header
+   `User-Agent: NekoTerm/<version>` (plus the `Host` and `Accept` headers every client sends). No id, data directory, host name, cookie
+   or credential. A test (`the_check_sends_only_a_user_agent_and_the_standard_request_headers`) fails when another header appears.
+
+### Lookup (`check.rs`, `release.rs`)
+
+`GET https://api.github.com/repos/nekoguntai-castle/nekoterm/releases/latest`. https only; 15 s to connect, 30 s for the whole request;
+the body is read to at most 1 MB (a declared or actual excess is `TooLarge`); the JSON is parsed by `serde_json` into the few fields used
+(`tag_name`, `draft`, `prerelease` are required and typed; `name`, `body` and `assets[].name/size/browser_download_url` are the rest;
+other fields are ignored). Drafts and prereleases are "no update".
+
+* **Version**: the tag must be exactly `vX.Y.Z` (three parts of one to five digits, no leading zeros, no sign, no suffix); anything else
+  is "no update". Only a version strictly greater than the running one is offered: never the same, never a downgrade.
+* **Text from the server** (release name, notes) is untrusted: cut to 80 characters (name) and 8,000 characters / 200 lines (notes; only
+  the first 24,000 characters of the input are looked at), with control, bidi and invisible characters *written out* (`\u{202e}`), shown
+  as plain text only, never as markup, never as a link (`text.rs`).
+* **Asset**: chosen by exact name for this OS and architecture, never by position or by anything in the notes. Windows:
+  `NekoTerm-Setup-<version>-<arch>.exe` with `<arch>` `arm64` or `x64` (the names `scripts/windows/release.ps1` writes) and its signature
+  `<that name>.minisig`. Exactly one asset of each name must exist, its `browser_download_url` must be exactly
+  `https://github.com/nekoguntai-castle/nekoterm/releases/download/v<version>/<name>` (no query, no other path), its declared size
+  `1..=400 MB` (signature `1..=4 KB`). Otherwise the release is still announced but has no installer (the notice only says where to
+  get it). Linux and macOS have no installer yet, so nothing is chosen there.
+
+### Signature and the trusted comment (`verify.rs`)
+
+minisign signs the BLAKE2b-512 hash of the file ("pre-hashed", the default of current minisign; the legacy mode is refused because the
+streaming verifier, which never reads 400 MB into memory, does not accept it), then signs that signature together with the **trusted
+comment**, so the comment cannot be changed without the key. NekoTerm requires the trusted comment to be exactly
+
+```
+file:<asset name> version:<X.Y.Z>
+```
+
+for example `file:NekoTerm-Setup-1.2.3-arm64.exe version:1.2.3`: one space between the two fields, nothing before or after, the version
+without a `v`. Both are compared to what the app expected for the release it is installing. Without this, a genuinely signed old
+installer could be served as the new version, or one architecture's file as another's. **The release workflow must write exactly this
+comment**, for example `minisign -S -s <key> -m <file> -t "file:<name> version:<X.Y.Z>"` (the signature file is `<file>.minisig`,
+uploaded next to it). The comment is checked twice: on the signature file *before* the installer is downloaded (a refusal costs 4 KB),
+and again inside the final check of the file on disk. A signature by another key, with another comment, over other bytes (one byte
+changed, shorter, longer) or one that does not parse is refused and the file deleted.
+
+### Download (`download.rs`)
+
+Only after the click, `download_and_verify` fetches the signature, then the installer into a **new** file (`create_new`, never an
+existing one) named `<name>.<pid>-<n>.part` in the `updates` directory under the app's data directory (`<data dir>/updates`, created
+owner-only: 0700 on Unix, the protected access list on Windows; the file 0600 / the same list). Size is bounded twice: the declared size
+(at most 400 MB; a `Content-Length` that differs is refused) and the actual bytes (one more than declared, or fewer when the stream ends,
+is refused). Progress is a shared counter; cancel is a flag read between chunks. The signature is then verified **on the file as it is
+on disk**, through a handle that stays open and (Windows) is closed to other writers; the file gets its final name only after that, and
+the same handle is kept in `VerifiedFile` until the installer has been started. On any failure or cancel everything the call created
+is deleted (a drop guard); at app start the whole `updates` directory is emptied (`clean_updates_dir`; links are removed, never
+followed).
+
+**What this does and does not protect against.** Protected: a network attacker or a compromised server or CDN (everything arrives
+through the signature check), a replayed old installer, another architecture's file, a truncated or padded file, a redirect off GitHub.
+Not protected, and out of scope: a local attacker running with the user's own rights, who can replace the verified file between the
+check and the start of the installer (the user's own account owns the file and the directory; other accounts cannot write them), or who
+can replace the app or its key. The window is as small as the design allows (verify through the open handle, rename, start from that
+path), not closed. On Unix the file is closed for writing (mode 0400) before it gets its name; on Windows the open handle denies other
+writers until the installer is started.
+
+### Hosts, redirects, TLS (`config.rs`, `http.rs`)
+
+Redirects are followed by the code itself, one at a time, at most 5, and **every hop is checked before it is requested**: https only, no
+user name in the address, and the host must be on the list. The lookup may only talk to `api.github.com`. A download starts at
+`github.com` (the `browser_download_url`) and may be redirected to exactly these hosts, no suffix matching:
+
+| host | why |
+| --- | --- |
+| `github.com` | the release asset URL itself |
+| `release-assets.githubusercontent.com` | where GitHub currently serves release assets after the redirect |
+| `objects.githubusercontent.com` | where it served them before |
+| `github-releases.githubusercontent.com` | and before that |
+
+The signature, not these hosts, is what makes a download trustworthy; the list limits where the app talks to and keeps a hostile
+redirect from probing the user's network.
+
+HTTP client: `ureq` 3 with rustls on the **`ring`** provider (aws-lc does not build for Windows ARM64) and the **operating system's
+certificate store** through `rustls-platform-verifier` (Windows: the system store and its chain building; Linux: the system roots;
+macOS: the Security framework). The bundled web PKI roots (`webpki-roots`) are compiled in by ureq's `rustls` feature but not used.
+Proxies: `ureq` reads the usual `HTTPS_PROXY` / `ALL_PROXY` variables; the Windows system proxy setting is not read; none of it is
+tested, so treat proxy support as absent in this version.
+
+### Where the OS matters (`update/platform/`)
+
+One backend per OS (`unix.rs`, `windows.rs`): how the download file is opened (Windows: others may read and rename but not write it
+while it is open), whether this build can run an installer at all, and how it is started. Linux and macOS: no installer; the notice
+says a new version exists and shows the fixed address `https://github.com/nekoguntai-castle/nekoterm/releases` (built into the app,
+never a URL from the server). Windows: `installer_supported()` is true for an *installed* build only (the setup puts `uninstall.exe`
+and `install-manifest.txt` next to `nekoterm.exe`); the **portable exe** has neither, and the app had no other way to tell the two
+apart, so it is treated like Linux (notice only). `start_installer` runs the setup exe with no arguments (its normal wizard) and the
+app then quits through its ordinary quit path. **Compiled for both Windows targets, not run on Windows.**
+
+### Test hooks (`update-test-hooks`)
+
+The built-in key and the fixed URLs cannot be replaced in a normal build: `Config::for_test` (base URL, an extra public key, plain http
+to loopback only) exists only with the cargo feature `update-test-hooks`, which release builds never enable. The app prints
+`update test hooks ON (this is not a release build)` in `--version` and once in its log when it is on, and reads
+`NEKOTERM_UPDATE_TEST_BASE` and `NEKOTERM_UPDATE_TEST_KEY` only in such a build.
+
+### Tests
+
+`tests/update_flow.rs` (needs the feature; the crate's dev-dependency on itself turns it on for `cargo test`) runs the whole flow
+against a local server (`tests/update_support/`, plain std sockets) with a throwaway key made in the test (`minisign` crate): a
+correctly signed newer release is offered and verifies; refused, with the `updates` directory left empty: no signature, another key,
+another file name, an older or different version in the trusted comment, one byte changed, truncated, larger than declared, declared
+over the cap, redirects to http / another host / another port / with a user name / too many, oversized or malformed JSON, a tag that
+is not `vX.Y.Z`, the same and a lower version, a prerelease, a draft, an asset for another architecture only; cancel during the
+download; hostile notes. Unit tests next to the code cover version parsing, the host list (including look-alike hosts), text bounding
+and the signature check.

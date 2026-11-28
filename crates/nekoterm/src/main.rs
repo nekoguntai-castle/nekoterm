@@ -48,6 +48,7 @@ mod streams;
 mod terminal;
 mod theme;
 mod ui;
+mod update;
 mod view;
 mod x11;
 mod x11_dialog;
@@ -129,6 +130,9 @@ fn main() -> std::process::ExitCode {
                 return std::process::ExitCode::from(2);
             }
         }
+    }
+    if let Some(b) = update::hooks_banner() {
+        eprintln!("nekoterm: {b}");
     }
     let mut args = argv.into_iter().filter(|_| older);
     while let Some(a) = args.next() {

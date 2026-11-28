@@ -570,6 +570,15 @@ static REGISTRY: &[SettingInfo] = &[
     .portable()
     .keywords(&["quit", "exit", "warn", "confirmation", "close window"]),
     row(
+        "check_updates",
+        Kind::Bool,
+        DefaultValue::Bool(true),
+        Some(Page::General),
+        "Check for updates automatically",
+        "",
+    )
+    .keywords(&["update", "upgrade", "new version", "release", "download"]),
+    row(
         "history_enabled",
         Kind::Bool,
         DefaultValue::Bool(true),
