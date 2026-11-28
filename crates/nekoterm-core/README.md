@@ -291,9 +291,11 @@ conn.x11_status();                     // Option<X11Status>: poll instead of (or
 * **Local X server.** From the display name: `:N` / `unix:N` is the platform's local transport (Unix: the Linux abstract socket, then
   `/tmp/.X11-unix/XN`; Windows: TCP `127.0.0.1:6000+N`, the address and never the name `localhost`), `host:N` and `[v6]:N` is TCP to
   `host:6000+N`, `/path/name:N` (macOS launchd style) is that Unix socket. The platform choice lives in one seam,
-  `platform::connect_local_x11`. `platform::x11_unavailable_reason()` is the seam the app asks before forwarding at all: `None` on
-  Unix, "X11 forwarding is not available on Windows yet" on Windows (no `DISPLAY` would otherwise mean TCP 127.0.0.1:6000, which
-  another local user could be listening on). A TCP host is resolved once (`localhost` is `127.0.0.1` without asking the resolver); the same addresses
+  `platform::connect_local_x11`. `platform::x11_unavailable_reason()` is the seam the app asks before forwarding at all; it returns `None` on
+  every platform now and is kept for a future platform that cannot forward. Every TCP connection to an X server goes through
+  `platform::connect_x11_tcp`; on Windows (no `DISPLAY` means TCP 127.0.0.1:6000) a loopback server is owner-checked there: the process
+  holding the server end of that very connection (found in the TCP table) must run as the current user, else the connection is
+  refused; on Unix it is a plain connect. A TCP host is resolved once (`localhost` is `127.0.0.1` without asking the resolver); the same addresses
   choose the cookie from the authority file and are connected to. **A display on another machine is refused** (`RemoteDisplay`) unless
   `allow_remote_display` is set: the X connection setup carries the cookie in plaintext, so across a network anyone on the path could
   take it (and with it the user's X session in trusted mode). Loopback addresses and Unix sockets are always allowed.

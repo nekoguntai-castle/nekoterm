@@ -11,12 +11,19 @@ the local display, the open and total windows, one line for refused windows (a c
 most four times a second) and "Stop forwarding for this session".
 
 **When the session ends (any status) forwarding stops and its
-open X11 windows' connections are closed**: nothing keeps a window open that the user can no longer see or stop. **On Windows
-forwarding is off** ("X11 forwarding is not available on Windows yet"; the editor shows the control disabled) until the Windows session
-has checked for an X server and run it.
+open X11 windows' connections are closed**: nothing keeps a window open that the user can no longer see or stop. **On Windows**
+the local display is `localhost:0` when `DISPLAY` is unset: TCP to `127.0.0.1:6000+n` (the engine resolves `localhost` to
+`127.0.0.1` itself, so forwarding is always attempted). It needs an X server such as VcXsrv. The authorization cookie is read from the
+file named by `XAUTHORITY`, else `%USERPROFILE%\.Xauthority`; if no cookie for the display is found there the engine still
+connects without one, and a server that wants a cookie refuses ("no cookie was found in the X authority file" in the refusal line).
+A TCP loopback port has no owner, so after each connection to a loopback X server the engine finds the process holding the
+server end of that very connection in the Windows TCP table and compares its user with the current user. Another user's
+listener, a process that cannot be opened, or a connection that is gone is refused ("the X server on port N belongs to another
+user or could not be checked ..."). An X server started with "Run as administrator" cannot be checked from a normal process and is
+refused with that hint: start it without elevation. IPv6 loopback (`[::1]:0`) is refused; use `localhost:N` or `127.0.0.1:N`. A display
+on another machine is not checked (it is the user's explicit choice; `allow_remote_display` rules apply).
 
-Without a local display (`DISPLAY` unset)
-nothing is forwarded, the session connects and the chip says why.
+On Unix, without a local display (`DISPLAY` unset) nothing is forwarded, the session connects and the chip says why.
 
 **Trusted** asks before its first use for each host key (a danger dialog that starts on
 Cancel: cancel the connection / use restricted this time / allow trusted for this host); an allowed host key is remembered on this machine
