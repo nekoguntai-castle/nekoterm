@@ -5,20 +5,56 @@ import sys
 
 from PIL import Image
 
+RAW_MODES = {"RGB", "BGR", "RGBX", "BGRX", "XRGB", "XBGR"}
 
-def main(src, dst):
-    data = open(src, "rb").read()
+
+def raw_mode_for(bpp, byte_order, rmask, gmask, bmask):
+    if bpp not in (24, 32) or byte_order not in (0, 1):
+        return None
+    bpx = bpp // 8
+    chars = ["X"] * bpx
+    seen = set()
+    for ch, mask in (("R", rmask), ("G", gmask), ("B", bmask)):
+        matched = None
+        for k in range(bpx):
+            if mask == (0xFF << (8 * k)):
+                matched = k
+                break
+        if matched is None or matched in seen:
+            return None
+        seen.add(matched)
+        idx = matched if byte_order == 0 else (bpx - 1 - matched)
+        chars[idx] = ch
+    mode = "".join(chars)
+    return mode if mode in RAW_MODES else None
+
+
+def decode_xwd(data):
+    if len(data) < 100:
+        sys.exit(f"truncated xwd header: {len(data)} bytes")
     (header_size, version, fmt, depth, width, height, xoff, byte_order, bitmap_unit, bitmap_bit_order,
      bitmap_pad, bpp, bytes_per_line, visual_class, rmask, gmask, bmask, bits_rgb, cmap_entries,
      ncolors, win_w, win_h, win_x, win_y, border) = struct.unpack(">25I", data[:100])
     if bpp not in (24, 32) or fmt != 2:
         sys.exit(f"unsupported xwd format: bpp={bpp} format={fmt}")
-    pix = data[header_size + ncolors * 12:]
-    mode_order = "little" if byte_order == 0 else "big"
-    img = Image.new("RGB", (width, height))
-    out = bytearray(width * height * 3)
+    pix_off = header_size + ncolors * 12
+    if header_size < 100 or pix_off > len(data):
+        sys.exit(f"truncated xwd data: len={len(data)} header={header_size} ncolors={ncolors}")
+    pix = data[pix_off:]
     bpx = bpp // 8
-    shifts = [(m & -m).bit_length() - 1 for m in (rmask, gmask, bmask)]
+    if bytes_per_line < width * bpx or len(pix) < height * bytes_per_line:
+        sys.exit(
+            f"truncated xwd pixels: got {len(pix)} bytes, need {height * bytes_per_line} "
+            f"(width={width} height={height} bpl={bytes_per_line})"
+        )
+
+    raw_mode = raw_mode_for(bpp, byte_order, rmask, gmask, bmask)
+    if raw_mode is not None:
+        return Image.frombytes("RGB", (width, height), pix, "raw", raw_mode, bytes_per_line, 1)
+
+    mode_order = "little" if byte_order == 0 else "big"
+    out = bytearray(width * height * 3)
+    shifts = [((m & -m).bit_length() - 1) if m else 0 for m in (rmask, gmask, bmask)]
     for y in range(height):
         row = pix[y * bytes_per_line:(y + 1) * bytes_per_line]
         for x in range(width):
@@ -27,8 +63,14 @@ def main(src, dst):
             out[o] = (v & rmask) >> shifts[0]
             out[o + 1] = (v & gmask) >> shifts[1]
             out[o + 2] = (v & bmask) >> shifts[2]
-    img.frombytes(bytes(out))
-    img.save(dst)
+    return Image.frombytes("RGB", (width, height), bytes(out))
+
+
+def main(src, dst):
+    with open(src, "rb") as f:
+        data = f.read()
+    img = decode_xwd(data)
+    img.save(dst, compress_level=1)
 
 
 if __name__ == "__main__":
