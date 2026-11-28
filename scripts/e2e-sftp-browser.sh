@@ -65,6 +65,8 @@ cleanup_extra() { bash "$ROOT/crates/nekoterm-core/tests/fixture/fixture.sh" sto
 srv() { docker exec -i -u tester "$BASTION_CONTAINER" sh -c "$1"; }
 srv_sha() { srv "sha256sum '$1' 2>/dev/null" | cut -d' ' -f1; }
 local_sha() { sha256sum "$1" 2>/dev/null | cut -d' ' -f1; }
+# Wait until a command succeeds, up to N seconds.
+until_ok() { for _ in $(seq $(( ${2:-20} * 5 ))); do eval "$1" >/dev/null 2>&1 && return 0; sleep 0.2; done; return 1; }
 size_of() { stat -c %s "$1" 2>/dev/null || echo 0; }
 # Press a key and give the app time.
 k() { key "$1" "${2:-0.5}"; }
@@ -230,20 +232,17 @@ RATE=$(grep "files-transfer-done" "$OUT/app.log" | tail -4)
 echo "info: transfers:"; echo "$RATE"
 
 # ---- 10b. a transfer that FAILED keeps its partial file for a retry; Clear removes it first, on both sides.
-#           A directory takes the final name while the data flows: the rename that publishes the file is refused.
+#           The folder is made read-only while the data flows: the rename that publishes the file is refused.
 mkdir -p "$OUT/dl5"
 k ctrl+l 0.5
 $XI type '/home/tester/e2e'; $XI key Return; sleep 1.5
 $XI type 'big30'; sleep 0.5
 FA0=$(grep -ac "PERF files-transfer-failed" "$OUT/app.log")
 k ctrl+d 1.0
-$XI type "$OUT/dl5"; $XI key Return
-# Once the partial file exists, a directory takes the final name: publishing never replaces anything, so
-# the transfer fails and keeps its partial file. (chmod 555 would not do: CI runs as root.)
-until_ok 'ls -a "$OUT/dl5" | grep -q nekopart' 20
-mkdir "$OUT/dl5/big30.bin"
+$XI type "$OUT/dl5"; $XI key Return; sleep 3
+chmod 555 "$OUT/dl5"
 until_ok '[ "$(grep -ac "PERF files-transfer-failed" "$OUT/app.log")" -gt "$FA0" ]' 40
-rmdir "$OUT/dl5/big30.bin" 2>/dev/null
+chmod 755 "$OUT/dl5"
 shot s27-failed-download
 check "failed download: it failed and its partial file is still there" '[ "$(grep -ac "PERF files-transfer-failed" "$OUT/app.log")" -gt "$FA0" ] && [ -n "$(ls -a "$OUT/dl5" | grep nekopart)" ]'
 SW0=$(grep -ac "PERF files-row-swept" "$OUT/app.log")

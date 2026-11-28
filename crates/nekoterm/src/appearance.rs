@@ -5,7 +5,7 @@
 use crate::view::{TermSettings, pick_font};
 use gpui::Font;
 use nekoterm_store::Theme;
-use nekoterm_store::profiles::{Values, resolve};
+use nekoterm_store::profiles::{Profile, Values, resolve};
 use nekoterm_store::settings::AppSettings;
 use nekoterm_store::theme::DEFAULT_DARK_ID;
 
@@ -39,10 +39,47 @@ pub fn step_font_size(current: f32, delta: f32) -> f32 {
     clamp_font_size((current + delta).round())
 }
 
-/// Live terminal settings for one tab: the app settings with the bookmark's overrides on top,
-/// layered by the store's resolver. (No profile layer yet: the app has no UI to choose one.)
-pub fn term_settings(s: &AppSettings, ov: &Values, available: &[String]) -> TermSettings {
-    let r = resolve(s, None, ov).values;
+/// What a tab was opened with besides the global settings: the profile its bookmark names (the
+/// id recorded when the tab opened; `None` for a local tab or a bookmark that names none) and the
+/// bookmark's own overrides. Resolved values are never kept: every look is worked out again from
+/// these, the current settings and the current profiles.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Layers {
+    pub overrides: Values,
+    pub profile_id: Option<String>,
+}
+
+impl Layers {
+    pub fn of(b: &nekoterm_store::Bookmark) -> Layers {
+        Layers {
+            overrides: b.overrides.clone(),
+            profile_id: b.profile_id.clone(),
+        }
+    }
+}
+
+/// The profile a tab uses: the one it names when that exists, else the default profile when that
+/// exists (a dangling id resolves as the default, like the store's `resolve_for`).
+pub fn pick_profile<'a>(
+    profiles: &'a [Profile],
+    tab_profile_id: Option<&str>,
+    default_profile_id: Option<&str>,
+) -> Option<&'a Profile> {
+    let find = |id: &str| profiles.iter().find(|p| p.id == id);
+    tab_profile_id
+        .and_then(find)
+        .or_else(|| default_profile_id.and_then(find))
+}
+
+/// Live terminal settings for one tab: the app settings with the tab's profile and the bookmark's
+/// overrides on top, layered by the store's resolver.
+pub fn term_settings(
+    s: &AppSettings,
+    profile: Option<&Profile>,
+    ov: &Values,
+    available: &[String],
+) -> TermSettings {
+    let r = resolve(s, profile, ov).values;
     TermSettings {
         font: font_for_setting(&r.font_family, available),
         font_size: clamp_font_size(r.font_size),
@@ -56,9 +93,10 @@ pub fn term_settings(s: &AppSettings, ov: &Values, available: &[String]) -> Term
 }
 
 /// Which theme a tab shows: the preview (active tab only) beats the resolved value (the
-/// bookmark's override over the global setting).
+/// bookmark's override over the profile over the global setting).
 pub fn theme_id_for(
     s: &AppSettings,
+    profile: Option<&Profile>,
     ov: &Values,
     preview: Option<&str>,
     is_active: bool,
@@ -66,7 +104,7 @@ pub fn theme_id_for(
     if is_active && let Some(p) = preview {
         return p.to_string();
     }
-    resolve(s, None, ov).values.theme_id
+    resolve(s, profile, ov).values.theme_id
 }
 
 /// Look a theme up, falling back to the first built-in (a deleted theme must not break tabs).
@@ -140,7 +178,7 @@ mod tests {
             copy_on_select: true,
             ..AppSettings::default()
         };
-        let t = term_settings(&s, &Values::default(), &fonts());
+        let t = term_settings(&s, None, &Values::default(), &fonts());
         assert_eq!(
             (
                 t.font_size,
@@ -157,18 +195,21 @@ mod tests {
     fn bookmark_overrides_beat_settings() {
         let s = AppSettings::default();
         let ov = ovr(serde_json::json!({"font_family": "Fira Code", "font_size": 20.0}));
-        let t = term_settings(&s, &ov, &fonts());
+        let t = term_settings(&s, None, &ov, &fonts());
         assert_eq!((t.font.family.as_ref(), t.font_size), ("Fira Code", 20.0));
         // Above the app's range but valid in the store: shown at the largest size.
         let big = ovr(serde_json::json!({"font_size": 100.0}));
-        assert_eq!(term_settings(&s, &big, &fonts()).font_size, 72.0);
+        assert_eq!(term_settings(&s, None, &big, &fonts()).font_size, 72.0);
         // Outside what the store accepts: skipped, the global size is used.
         let bad = ovr(serde_json::json!({"font_size": 900.0}));
-        assert_eq!(term_settings(&s, &bad, &fonts()).font_size, 14.0);
+        assert_eq!(term_settings(&s, None, &bad, &fonts()).font_size, 14.0);
         // An empty family means "not set", as before.
         let blank = ovr(serde_json::json!({"font_family": " "}));
         assert_eq!(
-            term_settings(&s, &blank, &fonts()).font.family.as_ref(),
+            term_settings(&s, None, &blank, &fonts())
+                .font
+                .family
+                .as_ref(),
             "DejaVu Sans Mono"
         );
     }
@@ -181,16 +222,16 @@ mod tests {
         };
         let none = Values::default();
         let o = ovr(serde_json::json!({"theme_id": "o"}));
-        assert_eq!(theme_id_for(&g, &none, None, true), "g");
-        assert_eq!(theme_id_for(&g, &o, None, true), "o");
-        assert_eq!(theme_id_for(&g, &o, Some("p"), true), "p");
+        assert_eq!(theme_id_for(&g, None, &none, None, true), "g");
+        assert_eq!(theme_id_for(&g, None, &o, None, true), "o");
+        assert_eq!(theme_id_for(&g, None, &o, Some("p"), true), "p");
         assert_eq!(
-            theme_id_for(&g, &o, Some("p"), false),
+            theme_id_for(&g, None, &o, Some("p"), false),
             "o",
             "preview only on the active tab"
         );
         let empty = ovr(serde_json::json!({"theme_id": ""}));
-        assert_eq!(theme_id_for(&g, &empty, None, false), "g");
+        assert_eq!(theme_id_for(&g, None, &empty, None, false), "g");
     }
 
     #[test]
@@ -198,5 +239,81 @@ mod tests {
         let all = builtin_themes();
         assert_eq!(find_theme(&all, "nope").id, DEFAULT_DARK_ID);
         assert_eq!(find_theme(&all, "builtin:nord").id, "builtin:nord");
+    }
+
+    fn profile(id: &str, values: serde_json::Value) -> Profile {
+        Profile {
+            id: id.into(),
+            name: id.into(),
+            sort_order: 0,
+            values: values.as_object().cloned().unwrap_or_default(),
+            created_at: 0,
+            updated_at: 0,
+        }
+    }
+
+    #[test]
+    fn a_tab_uses_its_profile_else_the_default_else_none() {
+        let list = vec![
+            profile("a", serde_json::json!({})),
+            profile("b", serde_json::json!({})),
+        ];
+        let id = |p: Option<&Profile>| p.map(|p| p.id.clone());
+        assert_eq!(
+            id(pick_profile(&list, Some("a"), Some("b"))),
+            Some("a".into())
+        );
+        assert_eq!(id(pick_profile(&list, None, Some("b"))), Some("b".into()));
+        // A recorded id that names nothing follows the default, as the store does.
+        assert_eq!(
+            id(pick_profile(&list, Some("gone"), Some("b"))),
+            Some("b".into())
+        );
+        assert_eq!(id(pick_profile(&list, None, None)), None);
+        assert_eq!(id(pick_profile(&list, None, Some("gone"))), None);
+        assert_eq!(id(pick_profile(&[], Some("a"), Some("a"))), None);
+    }
+
+    #[test]
+    fn the_profile_sits_between_settings_and_the_bookmark() {
+        let s = AppSettings {
+            font_size: 14.0,
+            theme_id: "g".into(),
+            ..AppSettings::default()
+        };
+        let p = profile(
+            "p",
+            serde_json::json!({"font_size": 18.0, "theme_id": "p", "cursor_style": "beam"}),
+        );
+        let none = Values::default();
+        let t = term_settings(&s, Some(&p), &none, &fonts());
+        assert_eq!((t.font_size, t.cursor_style), (18.0, CursorStyle::Beam));
+        assert_eq!(theme_id_for(&s, Some(&p), &none, None, false), "p");
+        // The bookmark's own value beats the profile's; the profile still supplies the rest.
+        let o = ovr(serde_json::json!({"font_size": 22.0, "theme_id": "o"}));
+        let t = term_settings(&s, Some(&p), &o, &fonts());
+        assert_eq!((t.font_size, t.cursor_style), (22.0, CursorStyle::Beam));
+        assert_eq!(theme_id_for(&s, Some(&p), &o, None, false), "o");
+        // The preview still beats everything on the active tab.
+        assert_eq!(theme_id_for(&s, Some(&p), &o, Some("x"), true), "x");
+        // No profile: the global values.
+        assert_eq!(term_settings(&s, None, &none, &fonts()).font_size, 14.0);
+        // A profile value that is not valid is skipped.
+        let bad = profile("q", serde_json::json!({"font_size": 9999.0}));
+        assert_eq!(
+            term_settings(&s, Some(&bad), &none, &fonts()).font_size,
+            14.0
+        );
+    }
+
+    #[test]
+    fn layers_come_from_the_bookmark() {
+        let mut b = nekoterm_store::Bookmark::ssh("t", "h", "u");
+        b.profile_id = Some("p".into());
+        b.set_override("font_size", Some(serde_json::json!(20.0)));
+        let l = Layers::of(&b);
+        assert_eq!(l.profile_id.as_deref(), Some("p"));
+        assert_eq!(l.overrides.get("font_size"), Some(&serde_json::json!(20.0)));
+        assert_eq!(Layers::default().profile_id, None);
     }
 }

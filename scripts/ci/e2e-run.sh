@@ -13,7 +13,8 @@
 #   - it printed at least one passing check ("ok:" or "PASS" at the start of a line): a script that
 #     prints nothing and exits 0 is a failure;
 #   - it printed no line starting with FAIL;
-#   - it printed no line starting with "skip" (a check that did not run must not look like a pass).
+#   - it printed no line starting with "skip" (a check that did not run must not look like a pass),
+#     except the ones listed as "allow-skip" in e2e-groups.txt.
 # Every script of the group runs even after one failed; the exit status is non-zero if any did.
 #
 # With E2E_FIXTURES=1 (docker-socket runners) the fixtures use scripts/ci/docker-publish-all.sh as
@@ -32,7 +33,14 @@ SSH_FIXTURE=$ROOT/crates/nekoterm-core/tests/fixture/fixture.sh
 TELNET_FIXTURE=$ROOT/crates/nekoterm-core/tests/fixture/telnet-fixture.sh
 
 # entries GROUP SCRIPT [REASON...] without comments and blank lines
-entries() { sed -e 's/#.*//' -e '/^[[:space:]]*$/d' "$GROUPS_FILE"; }
+all_lines() { sed -e 's/#.*//' -e '/^[[:space:]]*$/d' "$GROUPS_FILE"; }
+entries() { all_lines | awk '$1 != "allow-skip" && $1 != "drop-dac"'; }
+# drop-dac lines: "drop-dac <script>": the script tests a refused write (a read-only folder). Root ignores
+# file modes (CAP_DAC_OVERRIDE), so as root it runs without that capability and the modes apply.
+wants_drop_dac() { all_lines | awk -v n="$1" '$1 == "drop-dac" && $2 == n' | grep -q .; }
+# allow-skip lines: "allow-skip <script> <text>": a skip line of that script that contains <text>
+# is expected (the tool it needs is not available in CI) and does not fail the script.
+allowed_skips() { all_lines | awk -v n="$1" '$1 == "allow-skip" && $2 == n { $1 = ""; $2 = ""; sub(/^ +/, ""); print }'; }
 
 check_list() {
   local bad=0 f n g s
@@ -92,6 +100,21 @@ scripts=$(entries | awk -v g="$GROUP" '$1 == g { print $2 }')
 # A short prefix in front of every line would hide the script's own output; keep it plain.
 export DBUS_SESSION_BUS_ADDRESS=${DBUS_SESSION_BUS_ADDRESS:-unix:path=/nonexistent}
 export VK_ICD_FILENAMES=${VK_ICD_FILENAMES:-$(ls /usr/share/vulkan/icd.d/lvp_icd*.json 2>/dev/null | head -1)}
+# As root, real sudo never asks for a password, so e2e-logging.sh would skip its sudo-prompt case;
+# the stand-in asks like sudo does. Non-root runs (a developer's machine) use the real one.
+[ "$(id -u)" != 0 ] || export PATH="$ROOT/scripts/ci/shims:$PATH"
+# When pre-built seed/fixture test binaries are present (uploaded by the `test` job in CI), route
+# `cargo test ... -- --ignored` directly to them with no Cargo build/cache.
+if [ -z "${NEKOTERM_SEED_BIN:-}" ] && [ -x "$ROOT/target/release/nekoterm-seed-tests" ]; then
+  export NEKOTERM_SEED_BIN="$ROOT/target/release/nekoterm-seed-tests"
+fi
+if [ -z "${NEKOTERM_UPDATE_FIXTURE_BIN:-}" ] && [ -x "$ROOT/target/update-hooks/release/nekoterm-update-fixture" ]; then
+  export NEKOTERM_UPDATE_FIXTURE_BIN="$ROOT/target/update-hooks/release/nekoterm-update-fixture"
+fi
+if { [ -n "${NEKOTERM_SEED_BIN:-}" ] && [ -x "$NEKOTERM_SEED_BIN" ]; } \
+   || { [ -n "${NEKOTERM_UPDATE_FIXTURE_BIN:-}" ] && [ -x "$NEKOTERM_UPDATE_FIXTURE_BIN" ]; }; then
+  export PATH="$ROOT/scripts/ci/shims-seed:$PATH"
+fi
 [ -x "$ROOT/target/release/nekoterm" ] || { echo "e2e-run: target/release/nekoterm is not built" >&2; exit 1; }
 # The binary must be the normal build: the update test hooks (a local server, an extra trusted key) must never
 # be in what the scripts run (scripts/ci/check-no-test-hooks.sh is the gate for that).
@@ -100,12 +123,10 @@ case "$("$ROOT/target/release/nekoterm" --version 2>&1)" in
 esac
 
 trap fixtures_stop EXIT
-# Output of an earlier run (a restored cache) must not be mixed with this one.
-rm -rf "$OUTROOT"
 mkdir -p "$OUTROOT"
-# Group time budget: no script is started after this many seconds (the job limit is 45 minutes, of which a
-# cold build takes part). Scripts left over are listed as "not run" and count as a failure.
-BUDGET=${E2E_GROUP_BUDGET:-1620}
+# Group time budget: no script is started after this many seconds (the job limit is 40 minutes). Scripts left
+# over are listed as "NOT RUN" and count as a failure.
+BUDGET=${E2E_GROUP_BUDGET:-1800}
 T_START=$(date +%s)
 summary=()
 failed=0
@@ -123,14 +144,24 @@ for s in $scripts; do
   echo "::group::$s"
   echo "e2e-run: $s starts at $(date -u +%H:%M:%S)"
   t0=$(date +%s)
-  timeout -k 30 "${E2E_SCRIPT_TIMEOUT:-1500}" bash "$ROOT/scripts/$s" "$out" 2>&1 | tee "$log"
+  prefix=()
+  if [ "$(id -u)" = 0 ] && wants_drop_dac "$s"; then prefix=(setpriv --bounding-set=-dac_override); fi
+  env_prefix=()
+  if [ "$s" = "e2e-update.sh" ] && [ -x "$ROOT/target/update-hooks/release/nekoterm" ]; then
+    env_prefix=(env "NEKOTERM_BIN=$ROOT/target/update-hooks/release/nekoterm")
+  fi
+  timeout -k 30 "${E2E_SCRIPT_TIMEOUT:-1500}" "${env_prefix[@]}" "${prefix[@]}" bash "$ROOT/scripts/$s" "$out" 2>&1 | tee "$log"
   status=${PIPESTATUS[0]}
   secs=$(($(date +%s) - t0))
   echo "::endgroup::"
   fixtures_stop
   checks=$(grep -cE '^(ok:|PASS)' "$log")
   nfail=$(grep -cE '^FAIL' "$log")
-  nskip=$(grep -cE '^skip' "$log")
+  grep -E '^skip' "$log" >"$log.skips" || true
+  while IFS= read -r allowed; do
+    [ -n "$allowed" ] && { grep -vF -- "$allowed" "$log.skips" >"$log.skips2"; mv "$log.skips2" "$log.skips"; }
+  done < <(allowed_skips "$s")
+  nskip=$(wc -l <"$log.skips")
   why=""
   [ "$status" -eq 0 ] || why="exit status $status"
   [ "$checks" -gt 0 ] || why="${why:+$why, }reported no checks"
@@ -146,8 +177,9 @@ for s in $scripts; do
   fi
   # The 300 MB download of e2e-sftp-browser and the like are not worth uploading.
   find "$out" -type f -size +5M -delete 2>/dev/null
-  # Sockets, fifos and devices (X11 sockets, ssh agent sockets) cannot be uploaded as artifacts.
-  find "$out" \( -type s -o -type p -o -type b -o -type c \) -delete 2>/dev/null
+  # Sockets, pipes and links (the app's control socket, the fake serial device) make the artifact
+  # upload fail.
+  find "$out" ! -type f ! -type d -delete 2>/dev/null
 done
 
 echo

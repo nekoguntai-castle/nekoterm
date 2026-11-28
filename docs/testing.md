@@ -78,19 +78,59 @@ every pull request and on manual dispatch: `lint` (clippy, plus a report-only
 Windows targets from Linux, see [windows-arm64.md](windows-arm64.md)), `selftest`
 (headless GUI under Xvfb + lavapipe, uploads `result.json` and the screenshot) and
 `docker` (container runtime check; runs the SSH integration tests once the
-fixture exists) and `e2e` (every `scripts/e2e*.sh` in four groups; see "End-to-end scripts in CI" below). The toolchain is pinned in `rust-toolchain.toml`; helper scripts
+fixture exists) and `e2e` (every `scripts/e2e*.sh`, below). The toolchain is pinned in `rust-toolchain.toml`; helper scripts
 live in `scripts/ci/`.
 
 ### End-to-end scripts in CI
 
-The `e2e` job runs every `scripts/e2e*.sh` in four groups (`gui`, `ssh-1`, `ssh-2`, `telnet`) listed in
-`scripts/ci/e2e-groups.txt`; `scripts/ci/e2e-run.sh` fails a script that exits non-zero, prints a `FAIL` or
-`skip` line, or reports no checks. It runs in the pre-baked CI image (`scripts/ci/images/nekoterm-ci-linux.Dockerfile`)
-plus, installed by the job, `sudo`, `libicu76` and PowerShell. On failure only the screenshots (`*.png`) and logs (`*.log`) of the group are uploaded; data directories, databases, vault files and keys are deleted first. Like the other code jobs, `e2e` is skipped on doc-only pull requests. `e2e-run.sh` refuses a binary that says "test hooks", clears `target/e2e-out` first, stops starting scripts after 27 minutes (`E2E_GROUP_BUDGET`; the rest are listed as "NOT RUN" and fail the group), and each group builds its fixture images under a tag of its own so groups on one container host do not race. `target/e2e-out` and `target/update-hooks` are deleted before the cache is saved.
+Every `scripts/e2e*.sh` runs in the `e2e` job on every pull request and push to `main`. The job is a
+matrix of groups; which script belongs to which group is `scripts/ci/e2e-groups.txt`:
 
-- PowerShell: `scripts/ci/install-pwsh.sh` installs the official `pwsh` tarball, pinned by version and by the
-  sha256 GitHub publishes for the release asset, so `scripts/test-shell-snippets.sh` runs its pwsh part in CI.
-- sudo prompt: CI runs as root, which is never asked for a password. The job creates a throwaway user with sudo
-  rights that needs a password and names it in `NEKOTERM_E2E_SUDO_USER`; `scripts/e2e-logging.sh` then runs its
-  sudo case as that user (`runuser`). Without the variable the script uses the current user, and prints a
-  `skip:` line if that user has passwordless sudo.
+| group | needs | scripts |
+|---|---|---|
+| `gui` | nothing (own fake devices and servers) | `e2e.sh`, `e2e-shell-integration.sh`, `e2e-bindings.sh`, `e2e-serial.sh`, `e2e-keychain-wait.sh` |
+| `ssh-1` | SSH fixture | `e2e-ssh.sh`, `e2e-app.sh`, `e2e-focus.sh`, `e2e-secrets.sh`, `e2e-x11.sh` |
+| `ssh-2` | SSH fixture | `e2e-paths.sh`, `e2e-panes.sh`, `e2e-sftp-browser.sh`, `e2e-quick-commands.sh` |
+| `mixed` | telnet fixture (`e2e-telnet.sh`, `e2e-logging.sh`), both (`e2e-deep-links.sh`) or SSH (`e2e-batch.sh`) | `e2e-telnet.sh`, `e2e-logging.sh`, `e2e-deep-links.sh`, `e2e-batch.sh` |
+
+**Adding a script**: create `scripts/e2e-<name>.sh` and add one line `<group> e2e-<name>.sh` to
+`scripts/ci/e2e-groups.txt`. A script listed nowhere (or twice, or a group the workflow does not
+have) fails every `e2e` job at its first step (`scripts/ci/e2e-run.sh check`), so a new script cannot
+be forgotten. Keep each group under about 25 minutes; a new group is one line in the workflow's
+matrix. A script that cannot run in CI goes on a line `excluded <script> <reason>`; none is
+excluded today.
+
+**How a script counts as passed** (`scripts/ci/e2e-run.sh`): it exits 0, prints at least one passing
+check (`ok:` or `PASS`: a script that prints nothing fails), prints no line starting with `FAIL` and no
+line starting with `skip` (a case that did not run must not look like a pass). Expected skips are
+listed as `allow-skip` lines (none today: the `gui` job installs PowerShell with `scripts/ci/install-pwsh.sh`,
+the official 7.7.0 tarball pinned by the sha256 GitHub publishes for the release asset, so the pwsh part of
+`test-shell-snippets.sh` runs; the Windows runs stay in `pwsh_snippet.rs`). Every script of a group
+runs even after one failed. `e2e-run.sh` also refuses a `target/release/nekoterm` whose `--version` says
+"test hooks", and stops starting scripts after 30 minutes (`E2E_GROUP_BUDGET`): the rest are listed as
+"NOT RUN" and fail the group. On failure the job uploads the numbered screenshots and the logs
+(`*.png`, `*.log`) of `target/e2e-out/` as an artifact named `e2e-<group>`; data directories, databases,
+vault files and keys are deleted first.
+
+**Where it runs**: the GUI needs the Debian 13 container (Ubuntu 22.04's Mesa gives black
+screenshots); the fixtures need a container runtime. The fixture groups run in the Debian 13 container
+on the `docker-socket` runner: the runner mounts the host's podman socket into the job container, so
+`docker-cli` from Debian works against it, and the existing wrappers (`docker-publish-all.sh`,
+`forward-ports.sh`) bring published ports to the job's `127.0.0.1`. The `gui` group runs on
+`ubuntu-latest` in the same container image. Each job builds the app once (`cargo build --release -p
+nekoterm` and `cargo test --release -p nekoterm --no-run`) before the first script.
+
+**Fixtures**: names carry the id from `scripts/ci/fixture-id.sh` (run, attempt, job and the group
+through `NEKOTERM_CI_MATRIX`), so concurrent runs on one host never share a container. The wrapper
+builds the fixture images under a tag of its own per run (`NEKOTERM_FIXTURE_IMAGE`, `NEKOTERM_TELNET_IMAGE`; groups on one host build at the same time) and removes them in the final step. It
+removes this run's containers, networks and volumes before and after every script and in a final step
+that runs even when the job failed. A job that is cancelled hard can still leave containers on the
+runner host (as the `docker` job can).
+
+**Differences from a desktop that mattered** (fixed in the scripts, no check weakened): CI runs as
+root, so root's write access ignores a read-only folder (`e2e-sftp-browser.sh` runs without
+`CAP_DAC_OVERRIDE`, see `drop-dac` in the list) and `sudo` never asks root for a password
+(`scripts/ci/shims/sudo` stands in, so the "sudo prompt is not logged" case of `e2e-logging.sh` runs
+instead of skipping); the window fonts are Debian's DejaVu, so text wraps differently (`e2e-app.sh`
+finds the review box's tick box in the screenshot instead of clicking a fixed row); software-rendered
+floods take longer (`e2e-logging.sh` waits for the flood to reach the log).

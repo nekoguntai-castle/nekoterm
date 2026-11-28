@@ -192,6 +192,8 @@ pub enum Action {
     },
     /// Look for a newer release now and say what was found (the automatic check stays quiet).
     CheckForUpdates,
+    /// Open Settings on the Profiles page.
+    OpenProfiles,
 }
 
 /// What an argument may hold. (Free text is not here: no action takes any yet.)
@@ -613,6 +615,7 @@ pub const KINDS: &[KindInfo] = &[
         external: true,
     },
     plain("check_for_updates", "Check for updates", &[]),
+    plain("open_profiles", "Open profiles", &[]),
 ];
 
 /// Why a stored or typed action text was not accepted.
@@ -913,6 +916,7 @@ impl Action {
             Action::ShowShellIntegration => ("show_shell_integration", vec![]),
             Action::RunQuickCommand { id } => ("run_quick_command", vec![("id", id.clone())]),
             Action::CheckForUpdates => ("check_for_updates", vec![]),
+            Action::OpenProfiles => ("open_profiles", vec![]),
         }
     }
 
@@ -1234,6 +1238,7 @@ fn build(kind: &'static KindInfo, given: Vec<(String, String)>) -> Result<Action
             id: get("id")?.to_string(),
         },
         "check_for_updates" => Action::CheckForUpdates,
+        "open_profiles" => Action::OpenProfiles,
         other => return Err(ParseError::UnknownAction(other.into())),
     };
     Ok(action)
@@ -2875,9 +2880,10 @@ mod tests {
                 Action::OpenFiles => 43,
                 Action::RunQuickCommand { .. } => 44,
                 Action::CheckForUpdates => 45,
+                Action::OpenProfiles => 46,
             }
         }
-        const VARIANTS: usize = 46;
+        const VARIANTS: usize = 47;
         assert_eq!(KINDS.len(), VARIANTS, "one KINDS row per Action variant");
         // Each row builds an action (so `build` has an arm), whose `parts` names the same row
         // and which is a different variant from every other row's.
@@ -3196,6 +3202,7 @@ mod tests {
                 | Action::CopyLastOutput
                 | Action::ShowShellIntegration
                 | Action::CheckForUpdates
+                | Action::OpenProfiles
                 | Action::SwitchToTab { .. } => false,
                 Action::OpenBookmark { .. }
                 | Action::ToggleBroadcast { .. }
