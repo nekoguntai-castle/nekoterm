@@ -67,9 +67,19 @@ pub fn builtins() -> Vec<EnvLabel> {
         builtin: true,
     };
     vec![
-        b(PRODUCTION, "Production", "PROD", Color::new(0xd6, 0x3a, 0x3a)),
+        b(
+            PRODUCTION,
+            "Production",
+            "PROD",
+            Color::new(0xd6, 0x3a, 0x3a),
+        ),
         b(STAGING, "Staging", "STG", Color::new(0xdd, 0xa0, 0x1c)),
-        b(DEVELOPMENT, "Development", "DEV", Color::new(0x3a, 0xa8, 0x55)),
+        b(
+            DEVELOPMENT,
+            "Development",
+            "DEV",
+            Color::new(0x3a, 0xa8, 0x55),
+        ),
     ]
 }
 
@@ -355,7 +365,9 @@ mod tests {
     #[test]
     fn colours_must_be_six_hex_digits() {
         assert_eq!(parse_color("#00ff7f"), Some(Color::new(0, 255, 127)));
-        for bad in ["", "00ff7f", "#0f7", "#+f0000", "#gggggg", "#00ff7f0", "red"] {
+        for bad in [
+            "", "00ff7f", "#0f7", "#+f0000", "#gggggg", "#00ff7f0", "red",
+        ] {
             assert_eq!(parse_color(bad), None, "{bad:?}");
         }
     }
@@ -476,7 +488,12 @@ mod tests {
 
     #[test]
     fn an_import_drops_a_bad_label_and_says_so() {
-        for bad in [json!(7), json!("prod uction"), json!(["production"]), json!("")] {
+        for bad in [
+            json!(7),
+            json!("prod uction"),
+            json!(["production"]),
+            json!(""),
+        ] {
             let mut m = Map::new();
             m.insert(EXTRA_KEY.into(), bad);
             m.insert("other".into(), json!(1));

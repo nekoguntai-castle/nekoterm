@@ -54,6 +54,7 @@ mod ssh_session;
 mod ssh_view;
 mod stats;
 mod streams;
+mod tab_mark;
 mod tab_tint;
 mod terminal;
 mod theme;

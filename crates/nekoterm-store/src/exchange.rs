@@ -484,8 +484,7 @@ impl Store {
         }
         doc.settings = self.settings_map()?;
         // Only the allow-list leaves the machine.
-        doc.settings
-            .retain(|k, _| crate::settings::is_exchanged(k));
+        doc.settings.retain(|k, _| crate::settings::is_exchanged(k));
         if let Some((store, passphrase)) = opts.secrets {
             match store.state()? {
                 BackendState::Ready => {}

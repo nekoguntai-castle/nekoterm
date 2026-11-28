@@ -50,6 +50,7 @@ pub const PROFILE_KEYS: &[&str] = &[
     "ui.bg_image_dim",
     "ui.min_contrast",
     "ui.tab_tint",
+    "ui.env_label",
 ];
 
 /// The value of the "no default profile" entry of the default selector.
@@ -147,7 +148,13 @@ pub fn describe_value(
                 Ok(n) => n,
                 Err(fallback) => format!("Theme not found (uses {fallback})"),
             },
-            "ui.bg_image" | "ui.tab_tint" if s.trim().is_empty() => "none".to_string(),
+            "ui.bg_image" | "ui.tab_tint" | "ui.env_label" if s.trim().is_empty() => {
+                "none".to_string()
+            }
+            "ui.env_label" => nekoterm_store::env_label::builtins()
+                .into_iter()
+                .find(|l| l.id == *s)
+                .map_or_else(|| "one of your own labels".to_string(), |l| l.name),
             "font_family" if s.trim().is_empty() || s == "monospace" => {
                 "automatic (best installed monospace)".to_string()
             }

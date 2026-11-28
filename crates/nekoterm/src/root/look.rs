@@ -134,10 +134,65 @@ impl Root {
         }
     }
 
-    /// The tab's colour (bookmark, then profile, then none), from its active pane.
-    pub(super) fn tab_tint(&self, pane: PaneId) -> Option<nekoterm_store::Color> {
-        let ps = self.ws.pane(pane)?;
-        crate::tab_tint::for_layers(&self.settings, self.profile_for(&ps.layers), &ps.layers)
+    /// What a pane's mark is (`tab_mark`) and the colour that washes its tab: where the session came
+    /// from, the environment label that applies (the bookmark's own, then its folders', then the
+    /// profile's), the user's own colour for the bookmark and whether the tab is private. The
+    /// bookmark and its folders are read from the sidebar's copy of the tree at every draw, so an
+    /// edit shows at once; the values the tab opened with are the fallback.
+    pub(super) fn pane_marking(
+        &self,
+        pane: PaneId,
+        cx: &gpui::App,
+    ) -> (crate::tab_mark::Mark, Option<nekoterm_store::Color>) {
+        use crate::tab_mark::{self, Source};
+        use nekoterm_store::env_label;
+        let Some(ps) = self.ws.pane(pane) else {
+            return (tab_mark::Mark::NONE, None);
+        };
+        let sidebar = self.sidebar.read(cx);
+        let mut layers = ps.layers.clone();
+        let (own, folders) = match ps.bookmark_id.as_deref().and_then(|id| sidebar.env_of(id)) {
+            Some(env) => {
+                layers.tint = env.color.clone();
+                (env.label, env.folders)
+            }
+            None => (
+                layers.env_label.clone(),
+                sidebar
+                    .folder_labels_of(layers.group_id.as_deref())
+                    .unwrap_or_default(),
+            ),
+        };
+        let profile = self.profile_for(&layers);
+        let resolved = resolve(&self.settings, profile, &layers.overrides);
+        let profile_label = resolved
+            .values
+            .extra
+            .get(env_label::PROFILE_KEY)
+            .and_then(|v| v.as_str());
+        let all = env_label::labels(self.settings.extra.get(env_label::SETTING_KEY));
+        let label = tab_mark::label_for(&all, own.as_deref(), &folders, profile_label);
+        let own_colour = crate::tab_tint::for_layers(&self.settings, profile, &layers);
+        let source = match (&ps.view, ps.bookmark_id.as_deref()) {
+            (Pane::Local(_), _) => Source::Local,
+            (_, Some(id)) => Source::Bookmark(id),
+            (_, None) => Source::Quick,
+        };
+        let mark = tab_mark::tab_mark(
+            source,
+            label,
+            own_colour,
+            self.pane_is_private(pane),
+            &self.palette,
+        );
+        (mark, tab_mark::wash(label, own_colour))
+    }
+
+    /// Whether a pane belongs to a private tab, which shows the private style of the mark instead
+    /// of the dashed bar. Private tabs come with the quick-connect branch; until it is merged
+    /// there are none.
+    fn pane_is_private(&self, _pane: PaneId) -> bool {
+        false
     }
 
     /// Everything about the look of one pane that is not font or theme: the fill opacity, the

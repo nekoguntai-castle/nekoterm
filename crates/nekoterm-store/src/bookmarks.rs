@@ -16,7 +16,8 @@ use crate::util::{fold, new_id, now_ms};
 
 /// The label is read out of the document (`json_extract`) rather than kept in a column of its
 /// own, so labels need no schema change; a document that is not valid JSON has none.
-const SUMMARY_COLS: &str = "id, title, group_id, kind, host, username, tags, color, sort_order, last_used_at, use_count, \
+const SUMMARY_COLS: &str =
+    "id, title, group_id, kind, host, username, tags, color, sort_order, last_used_at, use_count, \
      CASE WHEN json_valid(data) THEN json_extract(data, '$.env_label') END";
 
 fn split_tags(s: &str) -> Vec<String> {
