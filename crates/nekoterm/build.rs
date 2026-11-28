@@ -16,10 +16,14 @@ use std::path::PathBuf;
 
 #[path = "windows/manifest_res.rs"]
 mod manifest_res;
+#[path = "windows/version_res.rs"]
+mod version_res;
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=windows/manifest_res.rs");
+    println!("cargo:rerun-if-changed=windows/version_res.rs");
+    println!("cargo:rerun-if-changed=../../LICENSE");
     println!("cargo:rustc-check-cfg=cfg(nekoterm_gui_subsystem)");
     println!("cargo:rerun-if-changed=windows/nekoterm.manifest");
     println!("cargo:rerun-if-changed=windows/icon/nekoterm.ico");
@@ -60,13 +64,40 @@ fn main() {
             std::process::exit(1);
         }
     };
-    let res = match manifest_res::app_res(&manifest, &ico) {
+    let mut res = match manifest_res::app_res(&manifest, &ico) {
         Ok(r) => r,
         Err(e) => {
             println!("cargo:warning=windows/icon/nekoterm.ico: {e}");
             std::process::exit(1);
         }
     };
+    // VERSIONINFO: the licence notice travels inside the exe (the portable exe ships alone).
+    let license = match std::fs::read_to_string(dir.join("../../LICENSE")) {
+        Ok(t) => t,
+        Err(e) => {
+            println!("cargo:warning=cannot read the repo LICENSE: {e}");
+            std::process::exit(1);
+        }
+    };
+    let (copyright, notice) = match version_res::notice_from_license(&license) {
+        Ok(n) => n,
+        Err(e) => {
+            println!("cargo:warning=LICENSE: {e}");
+            std::process::exit(1);
+        }
+    };
+    let comments = version_res::comments(&notice);
+    let version = std::env::var("CARGO_PKG_VERSION").unwrap_or_default();
+    version_res::push_version(
+        &mut res,
+        &version_res::Info {
+            file_description: "NekoTerm terminal",
+            version: &version,
+            original_filename: "nekoterm.exe",
+            legal_copyright: &copyright,
+            comments: &comments,
+        },
+    );
     let out = PathBuf::from(std::env::var_os("OUT_DIR").unwrap_or_default())
         .join("nekoterm-resources.res");
     if let Err(e) = std::fs::write(&out, res) {
