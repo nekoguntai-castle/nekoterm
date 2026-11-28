@@ -27,6 +27,7 @@ pub mod migrations;
 pub mod model;
 pub mod secrets;
 pub mod settings;
+pub mod settings_json;
 pub mod settings_registry;
 pub mod store;
 pub mod stream_model;

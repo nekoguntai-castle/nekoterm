@@ -2,6 +2,7 @@
 //! Every change is written straight to the store (debounced for typed values); the root
 //! listens to the store's settings subscription and applies it live to all terminals.
 
+mod json_view;
 mod logging;
 mod search;
 
@@ -346,6 +347,7 @@ pub struct SettingsDialog {
     themes_msg: Option<(bool, String)>,
     selected_theme: String,
     log_ui: logging::LogUi,
+    json: json_view::JsonView,
     // keybindings
     keymap: Keymap,
     capture: Option<Action>,
@@ -671,6 +673,7 @@ impl SettingsDialog {
             results: Vec::new(),
             sel: 0,
             snapshot,
+            json: Default::default(),
             highlight: None,
             highlight_task: None,
             scroll_to: Rc::new(Cell::new(None)),
