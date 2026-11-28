@@ -34,7 +34,10 @@ one profile would be handed over to the first (see "One instance per profile" in
 `scripts/e2e-update.sh [dir]` drives the update notice against a local throwaway release server and a throwaway key, with a build made
 with `update-test-hooks` into `target/update-hooks` (no fixture needed): the automatic check and its one request, Details with the notes
 written out, Later, Skip and the restart, the manual check after a skip, a bad signature refused with no file left, the quit question before
-the installer starts, and the setting that turns the check off (the server must see no request).
+the installer starts, a failed installer start, a lookup that answers 404, a symlinked `updates` folder, and the setting that turns the
+check off (the server must see no request). The unit and integration tests that need the same feature run with
+`scripts/test-update-hooks.sh` (own target directory; no dev-dependency turns the feature on), and `scripts/ci/check-no-test-hooks.sh`
+fails if a normal `--workspace --all-targets` build says "test hooks" in `--version`.
 
 `scripts/e2e-focus.sh`, `scripts/e2e-secrets.sh` and `scripts/e2e-paths.sh` are regression scripts of the same kind (they need the
 SSH fixture and use a throwaway data directory seeded by `cargo test seed_vault_bookmarks -- --ignored`):

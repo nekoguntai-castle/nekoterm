@@ -14,29 +14,58 @@ into the app. The full rules (what is checked, the accepted hosts, the exact sig
   settings table, so a restart does not check again within a day). A failed automatic check is silent (it is written to the log and
   tried again in an hour). It never runs in a temporary profile, nor when `NEKOTERM_DATA_DIR` is set (the test and end-to-end hook).
 - **Settings, General, "Check for updates automatically"** (on by default) turns the automatic check off completely: no request is
-  made. The palette action **Check for updates** always works and always says what it found (up to date, a new version, or why the
-  check failed).
+  made, and the result of an automatic check that was already running is dropped. The palette action **Check for updates** always works
+  and always says what it found (up to date, "no release published yet", a new version, or why the check failed). A build whose own
+  version is not `X.Y.Z` has updating switched off (no check, no offer, one log line).
 - A thin notice under the tab bar says "NekoTerm X.Y.Z is available" with **Details**; its close button means Later. Details opens a
   dialog with the version, the release notes as plain text (control, bidi and invisible characters are written out, never markup, never
   a link) and the buttons Install (only where this build can install), **Later** (the default) and **Skip this version**. A skipped
   version is not announced again by the automatic check; the manual check still shows it, and a newer version is announced again.
-- **Install** (an installed Windows build): shows download progress with Cancel, verifies the file, then says the installer will start
-  and NekoTerm will close; NekoTerm quits through its normal quit path (so the questions about running sessions and unfinished
-  transfers are asked first, and Cancel there starts nothing). The installer is started at the last moment. This part is compiled for
-  Windows ARM64 and x64 but **has not been run on Windows**.
-  The installer is started as `/S /waitpid=<pid> /relaunch` after the quit questions (it waits 60 s for the app to exit, upgrades in
-  place and relaunches). The app never sees its exit code (0 installed, 1 failed and rolled back, 2 bad command line, 3 NekoTerm still
+- **Install** (an installed Windows build): shows download progress with Cancel (offered only while it can still be honoured; a cancel
+  that arrives after the file was verified still wins and deletes it), verifies the file, and then: if the Details dialog is still in
+  front and no quit is under way, NekoTerm asks to close (the question about running sessions is **always** asked when a session is live,
+  whatever "confirm on close" says: the quit is caused by a download that finished); otherwise nothing quits by itself, the notice says
+  "downloaded and ready to install" and you click Install again. Cancel on the question changes nothing. Nothing is shut down before the
+  app has re-opened the verified file and checked that an installer may be started. If the installer cannot be started, the pending row
+  is removed, the file is dropped, you are told in plain words, and NekoTerm closes after the notice (the transfers were already shut down).
+  This part is compiled for Windows ARM64 and x64 but **has not been run on Windows**.
+  The installer is started as `NekoTerm-Setup-<v>-<arch>.exe /S /dir=<InstallLocation> /waitpid=<pid> /relaunch` after the quit
+  questions (it waits 60 s for the app to exit, upgrades in place and relaunches). The app never sees its exit code (0 installed, 1 failed and rolled back, 2 bad command line, 3 NekoTerm still
   running, 4 timed out waiting; log `%TEMP%\NekoTerm-Setup.log`), so the version is stored first (`update.pending_version`); if the next
-  start runs a lower version, one notice says the update was not installed and where the log is. A second Install within 70 s does
-  not start a second installer.
+  start runs a lower version, one notice says the update was not installed and where the log is. The row is written right before the
+  start and removed again if the start fails. A second Install within 70 s of a successful start does not start a second installer (the
+  guard starts only after a start that worked). All of this is one state machine (`crates/nekoterm/src/update/state.rs`: Idle, Checking,
+  Downloading, ready = Idle with a verified file, Quitting, Started) with unit-tested transitions.
 - **Linux, macOS and the portable Windows exe** have no package to install: the notice says a new version exists and gives the fixed
-  releases page address (built into the app, never taken from the server), with a Copy address button. The portable exe is told from an
-  installed build by the setup's `uninstall.exe` and `install-manifest.txt` next to `nekoterm.exe`; the app has no other way to know.
+  releases page address (built into the app, never taken from the server), with a Copy address button. An installed Windows build is: the
+  per-user key `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\NekoTerm` exists, its `InstallLocation` is the folder of the
+  running `nekoterm.exe` (canonical paths, case-insensitive) and `install-manifest.txt` is in that folder; anything else is portable.
+- The `updates` folder (under the data folder) is only ever a real folder the app made: a link or file under that name is removed itself,
+  never followed.
 - Not protected against: a local attacker running as you, who can replace the verified installer file before it starts, or the app
   itself. Proxies are not supported in this version (the HTTP client reads the usual proxy variables, which is untested).
 
-Test builds: the cargo feature `update-test-hooks` (never enabled in release builds; `nekoterm --version` and the log say so when it is
-on) lets a build talk to a local server over plain http on loopback and trust one extra public key
-(`NEKOTERM_UPDATE_TEST_BASE`, `NEKOTERM_UPDATE_TEST_KEY`). `scripts/e2e-update.sh` builds such a binary into its own target directory and
-drives the notice, the dialog, Later, Skip, the manual check after a skip, a bad signature (plain refusal, no file left) and the
-setting that turns the check off (the local server must see no request).
+Test builds: the cargo feature `update-test-hooks` (never enabled by any cargo invocation of the workspace, and never in release
+builds; `nekoterm --version` and the log say so when it is on) lets a build talk to a local server on loopback and trust one extra
+public key (`NEKOTERM_UPDATE_TEST_BASE`, `NEKOTERM_UPDATE_TEST_KEY`). `scripts/test-update-hooks.sh` runs the tests that need it in their
+own target directory; `scripts/ci/check-no-test-hooks.sh` (run by CI) fails if a normal `--workspace --all-targets` build says "test
+hooks". `scripts/e2e-update.sh` builds such a binary into its own target directory and drives the notice, the dialog, Later, Skip, the
+manual check after a skip, a bad signature (plain refusal, no file left), the install question, a failed installer start, a lookup that
+answers 404, a symlinked `updates` folder, and the setting that turns the check off (the local server must see no request).
+
+## What the review found, and what is still not covered
+
+An independent review of the first version (and the coordinator's own run against the real GitHub) found, and this round fixed with
+regression tests: test hooks reachable from `cargo build --workspace --all-targets` (a self dev-dependency); a symlinked `updates`
+folder making the start-up clean-up delete what the link pointed to; nothing re-checking the verified file or the installer start
+before the app shut down (and the 70 s guard set before the spawn); a cancel that lost to a finished download; an install-quit that
+skipped the session question when "confirm on close" was off, or that fired after the Details dialog was closed; a version that did not
+parse falling back to 0.0.0; a 404 from the real GitHub (no release yet) shown as a server error; the Windows handle held with delete
+sharing; a redirect chain that could outlive the 30 s lookup; invisible Hangul fillers, soft hyphen and unbounded combining marks in
+release notes; tests that proved less than their names (endless body, wrong `Content-Length`, redirect cap, trusted comment before the
+installer request, signature size bound, "last check stored", "no raw escape").
+
+Still not covered: **the Windows install path has never run** (the registry read, the handle sharing, the setup start, the relaunch:
+compiled only); **proxies** are not supported or tested; the TLS handshake against the real release server and a download from the real
+CDN have not been exercised; a **same-user local attacker** (who owns the app, its key and the update folder) is out of scope; the
+app never sees the installer's exit code (only the next start's version tells); Linux, macOS and the portable exe get a notice only.
