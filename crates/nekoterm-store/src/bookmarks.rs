@@ -14,8 +14,10 @@ use crate::store::Store;
 use crate::theme::optional;
 use crate::util::{fold, new_id, now_ms};
 
-const SUMMARY_COLS: &str =
-    "id, title, group_id, kind, host, username, tags, color, sort_order, last_used_at, use_count";
+/// The label is read out of the document (`json_extract`) rather than kept in a column of its
+/// own, so labels need no schema change; a document that is not valid JSON has none.
+const SUMMARY_COLS: &str = "id, title, group_id, kind, host, username, tags, color, sort_order, last_used_at, use_count, \
+     CASE WHEN json_valid(data) THEN json_extract(data, '$.env_label') END";
 
 fn split_tags(s: &str) -> Vec<String> {
     s.split('\n')
@@ -37,6 +39,10 @@ fn row_summary(r: &Row<'_>) -> rusqlite::Result<BookmarkSummary> {
         sort_order: r.get(8)?,
         last_used_at: r.get(9)?,
         use_count: r.get::<_, i64>(10)? as u64,
+        env_label: r
+            .get::<_, Option<String>>(11)
+            .unwrap_or(None)
+            .filter(|s| crate::env_label::valid_ref(s)),
     })
 }
 
@@ -691,6 +697,25 @@ impl Store {
             return Err(Error::not_found("group", id));
         }
         Ok(())
+    }
+
+    /// Set (`Some`) or clear (`None`) the environment label of a folder (see [`crate::env_label`]).
+    /// An id that is not a well-formed label id is refused.
+    pub fn set_group_env_label(&self, id: &str, label: Option<&str>) -> Result<()> {
+        if label.is_some_and(|l| !crate::env_label::valid_ref(l)) {
+            return Err(Error::Invalid("the environment label is not valid".into()));
+        }
+        self.with_tx(|tx| {
+            let mut g = optional(tx.query_row(
+                &format!("SELECT {GROUP_COLS} FROM groups WHERE id = ?1"),
+                [id],
+                row_group,
+            ))?
+            .ok_or_else(|| Error::not_found("group", id))?;
+            crate::env_label::set_extra(&mut g.extra, label);
+            g.updated_at = now_ms();
+            update_group_raw(tx, &g)
+        })
     }
 
     /// Move a group under `new_parent` (`None` = top level) at `position`
