@@ -33,12 +33,12 @@ $crateWs = Get-TomlTableValue $crateToml 'package' 'version.workspace'
 if ($crateWs -eq 'true' -or ($crateRaw -and $crateRaw -match '^\{\s*workspace\s*=\s*true\s*\}$')) { $crateVersion = $wsVersion }
 else { $crateVersion = Unquote $crateRaw }
 if (-not $crateVersion) { throw 'no version found in [package] of crates/nekoterm/Cargo.toml (or [workspace.package] of Cargo.toml)' }
-if ($crateVersion -notmatch '^\d+\.\d+\.\d+$') { throw "crate version '$crateVersion' is not X.Y.Z (releases are named and signed with exactly that)" }
+if ($crateVersion -notmatch '^[0-9]+\.[0-9]+\.[0-9]+$') { throw "crate version '$crateVersion' is not X.Y.Z (releases are named and signed with exactly that)" }
 if ($wsVersion -and $wsVersion -ne $crateVersion) { throw "[workspace.package] version $wsVersion differs from the nekoterm crate version $crateVersion" }
 
 $version = $crateVersion
 if ($EventName -eq 'push') {
-    if ($RefName -notmatch '^v(\d+\.\d+\.\d+)$') { throw "tag '$RefName' is not v<X.Y.Z>" }
+    if ($RefName -notmatch '^v([0-9]+\.[0-9]+\.[0-9]+)$') { throw "tag '$RefName' is not v<X.Y.Z>" }
     $tagVersion = $Matches[1]
     if ($tagVersion -ne $crateVersion) { throw "tag $RefName says $tagVersion but Cargo.toml says $crateVersion. Fix the version or the tag." }
     Write-Host "tag $RefName matches Cargo.toml ($crateVersion)"
