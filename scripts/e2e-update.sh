@@ -74,7 +74,9 @@ wait_for "$LOG" "update: found 0.2.0" 15
 shot a1-notice
 check "A: exactly one request to the release lookup" '[ "$(api_requests)" = 1 ]'
 check "A: nothing was downloaded (no click yet)" '[ "$(downloads)" = 0 ]'
-check "A: the request carries User-Agent NekoTerm/0.1.0 and only Host, Accept and User-Agent" 'grep "^$API " "$SRV/requests.log" | grep -q "UA=NekoTerm/0.1.0 HEADERS=accept,host,user-agent$"'
+APP_VERSION=$(sed -n 's/^version *= *"\(.*\)"/\1/p' "$ROOT/crates/nekoterm/Cargo.toml" | head -1)
+APP_VERSION_RE=$(printf '%s' "$APP_VERSION" | sed 's/\./\\./g')
+check "A: the request carries User-Agent NekoTerm/$APP_VERSION and only Host, Accept and User-Agent" 'grep "^$API " "$SRV/requests.log" | grep -q "UA=NekoTerm/$APP_VERSION_RE HEADERS=accept,host,user-agent$"'
 check "A: the newer version was announced" 'grep -aq "update: found 0.2.0 (announced: true" "$LOG"'
 check "A: no details dialog yet" '[ "$(count_log "details opened")" = 0 ]'
 check "A: no file in the updates folder" '[ -z "$(ls -A "$DATA/updates" 2>/dev/null)" ]'
