@@ -485,7 +485,7 @@ impl Store {
         doc.settings = self.settings_map()?;
         // Only the allow-list leaves the machine.
         doc.settings
-            .retain(|k, _| crate::settings::PORTABLE_SETTINGS.contains(&k.as_str()));
+            .retain(|k, _| crate::settings::is_exchanged(k));
         if let Some((store, passphrase)) = opts.secrets {
             match store.state()? {
                 BackendState::Ready => {}
@@ -1031,6 +1031,11 @@ fn apply(
                 "",
                 &mut report.warnings,
             );
+            crate::env_label::sanitize_extra(
+                &mut g2.extra,
+                &format!("group {:?}", g.name),
+                &mut report.warnings,
+            );
             let now = now_ms();
             if g2.created_at == 0 {
                 g2.created_at = now;
@@ -1145,6 +1150,11 @@ fn apply(
         }
         let mut nb = b.clone();
         scrub_bookmark(&mut nb, &mut report.warnings);
+        crate::env_label::sanitize_extra(
+            &mut nb.extra,
+            &format!("bookmark {:?}", b.title),
+            &mut report.warnings,
+        );
         // The connection layer: known keys are checked one by one, unknown ones are bounded.
         crate::profiles::sanitize_layer(
             crate::settings_registry::Scope::Connection,
@@ -1303,13 +1313,32 @@ fn apply(
             _ => Map::new(),
         };
         for (k, v) in &doc.settings {
-            if !crate::settings::PORTABLE_SETTINGS.contains(&k.as_str()) {
+            if !crate::settings::is_exchanged(k) {
                 report.warnings.push(format!(
                     "setting {k:?} is not portable (it stays on this machine) and was not imported"
                 ));
                 report.record("setting", k, k, Action::Skipped);
                 continue;
             }
+            // The user's own environment labels are checked entry by entry.
+            let cleaned_labels;
+            let v = if k == crate::env_label::SETTING_KEY {
+                match crate::env_label::clean_list(v, &mut report.warnings) {
+                    Some(c) => {
+                        cleaned_labels = c;
+                        &cleaned_labels
+                    }
+                    None => {
+                        report
+                            .warnings
+                            .push(format!("setting {k:?} skipped: invalid value (not a list)"));
+                        report.record("setting", k, k, Action::Invalid);
+                        continue;
+                    }
+                }
+            } else {
+                v
+            };
             let mut probe = base_map.clone();
             probe.insert(k.clone(), v.clone());
             let valid =

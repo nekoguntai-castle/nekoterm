@@ -16,6 +16,7 @@
 pub mod binding;
 pub mod bookmarks;
 pub mod crypto;
+pub mod env_label;
 pub mod error;
 pub mod exchange;
 pub mod history;

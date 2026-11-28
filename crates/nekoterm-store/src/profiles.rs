@@ -102,6 +102,7 @@ fn check_known(info: &SettingInfo, v: &Value) -> bool {
     match (info.key, v.as_str()) {
         ("font_family", Some(s)) => s.len() <= 512,
         ("theme_id", Some(s)) => s.len() <= 256,
+        ("ui.env_label", Some(s)) => s.is_empty() || crate::env_label::valid_ref(s),
         _ => true,
     }
 }
@@ -1020,6 +1021,7 @@ mod tests {
             "ui.bg_image_dim",
             "ui.min_contrast",
             "ui.tab_tint",
+            "ui.env_label",
         ];
         want.sort_unstable();
         assert_eq!(prof, want);

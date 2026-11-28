@@ -1950,6 +1950,7 @@ mod tests {
             username: "u".into(),
             tags: vec![],
             color: None,
+            env_label: None,
             sort_order: order,
             last_used_at: used,
             use_count: 0,
