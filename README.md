@@ -106,6 +106,7 @@ nekoterm --help
 | [docs/features/application-shell.md](docs/features/application-shell.md) | profiles, sidebar, bookmarks, secrets, panes, broadcast typing |
 | [docs/features/shell-integration.md](docs/features/shell-integration.md) | working directory, command marks |
 | [docs/features/quick-commands.md](docs/features/quick-commands.md) | quick commands |
+| [docs/handover-linux.md](docs/handover-linux.md) | handover from the Linux session: open branches, how features were verified, open decisions |
 | [docs/testing.md](docs/testing.md) | self-test, benchmarks, end-to-end scripts, test hooks, CI |
 | [docs/status.md](docs/status.md) | earlier status list (partial and missing items) |
 | [docs/windows-arm64.md](docs/windows-arm64.md) | Windows state, verification, packaging |
