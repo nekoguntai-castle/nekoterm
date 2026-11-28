@@ -5204,7 +5204,7 @@ impl Render for Root {
             .on_scroll_wheel(cx.listener(|this, _e, _w, cx| this.touch(cx)))
             .capture_key_down(cx.listener(Self::on_key))
             .capture_key_up(cx.listener(|this, ev: &gpui::KeyUpEvent, _w, _cx| {
-                this.key_repeat.release(&ev.keystroke.key);
+                this.key_repeat.release(&ev.keystroke.key, Instant::now());
             }))
             .child(tab_bar);
         if let Some(b) = temp_banner {
