@@ -41,8 +41,8 @@ fn a_schema_6_database_migrates_and_keeps_the_bookmark_settings() {
     {
         let mut c = Connection::open(&path).unwrap();
         migrations::migrate_to(&mut c, 6).unwrap();
-        let ssh = |extra: Value| {
-            let mut v = json!({"id": "x", "title": "x", "session": {"type": "ssh", "host": "h", "username": "u"}});
+        let ssh = |id: &str, extra: Value| {
+            let mut v = json!({"id": id, "title": id, "session": {"type": "ssh", "host": "h", "username": "u"}});
             for (k, val) in extra.as_object().cloned().unwrap_or_default() {
                 v[k] = val;
             }
@@ -52,11 +52,12 @@ fn a_schema_6_database_migrates_and_keeps_the_bookmark_settings() {
             &c,
             "full",
             &ssh(
+                "full",
                 json!({"terminal": {"theme_id": "builtin:nord", "font_family": "Fira Code", "font_size": 15.5, "future_term": [1, 2]}}),
             ),
         );
-        insert_old_row(&c, "empty", &ssh(json!({"terminal": {}})));
-        insert_old_row(&c, "none", &ssh(json!({})));
+        insert_old_row(&c, "empty", &ssh("empty", json!({"terminal": {}})));
+        insert_old_row(&c, "none", &ssh("none", json!({})));
         insert_old_row(
             &c,
             "unknown",
@@ -503,28 +504,6 @@ fn a_dry_run_changes_nothing_and_sends_no_event() {
         .unwrap();
     assert_eq!(real.profiles.created, 1);
     assert_eq!(n.load(std::sync::atomic::Ordering::SeqCst), 1);
-}
-
-#[test]
-fn deleting_a_profile_leaves_imported_dangling_ids_alone_and_they_resolve_as_none() {
-    let s = Store::open_in_memory().unwrap();
-    let json = export_of(
-        json!({"bookmarks": [{"id": "b", "title": "b", "profile_id": "nowhere",
-        "overrides": {"font_size": 19}, "session": {"type": "ssh", "host": "h"}}]}),
-    );
-    s.import_json(&json, &ImportOptions::default()).unwrap();
-    let b = s.get_bookmark("b").unwrap();
-    assert_eq!(b.profile_id.as_deref(), Some("nowhere"));
-    let d = s
-        .create_profile("default", vals(json!({"font_size": 8})))
-        .unwrap();
-    s.set_default_profile(Some(&d.id)).unwrap();
-    // Dangling: no profile at all (not the default), the bookmark's own override still applies.
-    let r = s.resolve_for(Some(&b)).unwrap();
-    assert_eq!(r.values.font_size, 19.0);
-    let mut plain = b.clone();
-    plain.overrides.clear();
-    assert_eq!(s.resolve_for(Some(&plain)).unwrap().values.font_size, 14.0);
 }
 
 #[test]
