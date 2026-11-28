@@ -88,7 +88,7 @@ from PIL import Image
 im = Image.open(sys.argv[1]).convert('RGB').crop(tuple(int(v) for v in sys.argv[2:6]))
 print(sum(1 for p in im.getdata() if p == (36, 114, 200)))" "$OUT/$1.png" "$2" "$3" "$4" "$5"; }
 chippx() { accentpx "$1" 900 605 990 636; }
-tabpx() { accentpx "$1" 100 4 240 26; }
+tabpx() { accentpx "$1" 45 4 240 26; }
 hits() { cat "$OUT"/hit.* 2>/dev/null | wc -l; }
 hitsof() { [ -s "$OUT/hit.$(tr / _ < "$OUT/t$1")" ] && wc -l < "$OUT/hit.$(tr / _ < "$OUT/t$1")" || echo 0; }
 
