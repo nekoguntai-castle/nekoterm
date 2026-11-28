@@ -47,18 +47,18 @@ pub enum Fit {
     #[default]
     Fill,
     /// Show all of the picture inside the area.
-    Fit,
+    Contain,
     /// Natural size, not scaled.
     Center,
     Tile,
 }
 
 impl Fit {
-    pub const ALL: [Fit; 4] = [Fit::Fill, Fit::Fit, Fit::Center, Fit::Tile];
+    pub const ALL: [Fit; 4] = [Fit::Fill, Fit::Contain, Fit::Center, Fit::Tile];
     pub fn stored(self) -> &'static str {
         match self {
             Fit::Fill => "fill",
-            Fit::Fit => "fit",
+            Fit::Contain => "fit",
             Fit::Center => "center",
             Fit::Tile => "tile",
         }
@@ -66,7 +66,7 @@ impl Fit {
     pub fn label(self) -> &'static str {
         match self {
             Fit::Fill => "Fill",
-            Fit::Fit => "Fit",
+            Fit::Contain => "Fit",
             Fit::Center => "Center",
             Fit::Tile => "Tile",
         }
@@ -296,8 +296,8 @@ pub fn load(path: &Path) -> Result<Loaded, String> {
     if (tw, th) != (rgba.width(), rgba.height()) {
         rgba = image::imageops::resize(&rgba, tw, th, image::imageops::FilterType::Triangle);
     }
-    for px in rgba.chunks_exact_mut(4) {
-        px.swap(0, 2);
+    for px in rgba.pixels_mut() {
+        px.0.swap(0, 2);
     }
     let frame = image::Frame::new(rgba);
     Ok(Loaded {
@@ -432,7 +432,7 @@ pub fn placements(fit: Fit, pos: Position, img: (f32, f32), area: (f32, f32)) ->
     };
     match fit {
         Fit::Fill => one((aw / iw).max(ah / ih)),
-        Fit::Fit => one((aw / iw).min(ah / ih)),
+        Fit::Contain => one((aw / iw).min(ah / ih)),
         Fit::Center => one(1.0),
         Fit::Tile => {
             let mut scale = 1.0f32;
@@ -451,12 +451,7 @@ pub fn placements(fit: Fit, pos: Position, img: (f32, f32), area: (f32, f32)) ->
             while y < ah {
                 let mut x = x0;
                 while x < aw {
-                    out.push(Rect {
-                        x,
-                        y,
-                        w: tw,
-                        h: th,
-                    });
+                    out.push(Rect { x, y, w: tw, h: th });
                     x += tw;
                 }
                 y += th;
@@ -478,7 +473,10 @@ pub struct Paint {
 
 impl PartialEq for Paint {
     fn eq(&self, o: &Self) -> bool {
-        self.image == o.image && self.fit == o.fit && self.position == o.position && self.dim == o.dim
+        self.image == o.image
+            && self.fit == o.fit
+            && self.position == o.position
+            && self.dim == o.dim
     }
 }
 
@@ -607,7 +605,11 @@ mod tests {
     fn dimensions_are_bounded() {
         assert!(check_dimensions(1920, 1080).is_ok());
         assert!(check_dimensions(0, 10).is_err());
-        assert!(check_dimensions(MAX_SIDE + 1, 10).unwrap_err().contains("too large"));
+        assert!(
+            check_dimensions(MAX_SIDE + 1, 10)
+                .unwrap_err()
+                .contains("too large")
+        );
         assert!(
             check_dimensions(8000, 8000)
                 .unwrap_err()
@@ -680,7 +682,7 @@ mod tests {
                 h: 200.0
             }]
         );
-        let r = placements(Fit::Fit, Position::Center, img, area);
+        let r = placements(Fit::Contain, Position::Center, img, area);
         assert_eq!(
             r,
             vec![Rect {
@@ -707,7 +709,10 @@ mod tests {
         let area = (200.0, 100.0);
         let img = (100.0, 50.0);
         let at = |p| placements(Fit::Center, p, img, area)[0];
-        assert_eq!((at(Position::TopLeft).x, at(Position::TopLeft).y), (0.0, 0.0));
+        assert_eq!(
+            (at(Position::TopLeft).x, at(Position::TopLeft).y),
+            (0.0, 0.0)
+        );
         assert_eq!(
             (at(Position::BottomRight).x, at(Position::BottomRight).y),
             (100.0, 50.0)
@@ -720,7 +725,15 @@ mod tests {
     fn tiles_cover_the_area_from_the_anchor() {
         let area = (250.0, 120.0);
         let t = placements(Fit::Tile, Position::TopLeft, (100.0, 50.0), area);
-        assert_eq!(t[0], Rect { x: 0.0, y: 0.0, w: 100.0, h: 50.0 });
+        assert_eq!(
+            t[0],
+            Rect {
+                x: 0.0,
+                y: 0.0,
+                w: 100.0,
+                h: 50.0
+            }
+        );
         assert_eq!(t.len(), 3 * 3);
         // Every point of the area is inside some tile.
         for (px, py) in [(0.0, 0.0), (249.0, 119.0), (130.0, 60.0)] {

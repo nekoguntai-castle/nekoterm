@@ -5503,13 +5503,11 @@ impl Render for Root {
             .flex()
             .flex_col()
             // With a window backdrop the material shows through where the terminal fill is translucent.
-            .bg(
-                if !self.window.see_through() {
-                    hsla(p.bg)
-                } else {
-                    gpui::transparent_black()
-                },
-            )
+            .bg(if !self.window.see_through() {
+                hsla(p.bg)
+            } else {
+                gpui::transparent_black()
+            })
             .on_mouse_down(
                 gpui::MouseButton::Left,
                 cx.listener(|this, _e, _w, cx| this.touch(cx)),

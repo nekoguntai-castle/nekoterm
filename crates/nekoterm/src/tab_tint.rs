@@ -120,7 +120,10 @@ mod tests {
         let p = profile(json!({"ui.tab_tint": "#cc0000"}));
         let none = Layers::default();
         assert_eq!(for_layers(&s, None, &none), None);
-        assert_eq!(for_layers(&s, Some(&p), &none), Some(Color::new(0xcc, 0, 0)));
+        assert_eq!(
+            for_layers(&s, Some(&p), &none),
+            Some(Color::new(0xcc, 0, 0))
+        );
         let own = Layers {
             tint: Some("#0000ff".into()),
             ..Layers::default()

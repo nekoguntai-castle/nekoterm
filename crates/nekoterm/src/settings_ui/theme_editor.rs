@@ -1,0 +1,236 @@
+//! The colour editor on the Themes page: for a custom theme, a field per colour (hex text and a
+//! swatch) with the preview above it showing the edits as they are typed. Built-in themes are
+//! read-only (the page offers Duplicate for them). The model is `theme_edit`.
+
+use super::SettingsDialog;
+use crate::app::{AppRequest, with_store};
+use crate::theme_edit::{self, Draft, Slot};
+use crate::ui::palette::{Palette, hsla};
+use crate::ui::text_field::{FieldEvent, TextField};
+use crate::ui::toast::ToastLevel;
+use crate::ui::widgets::{ButtonKind, button, message, section_title};
+use gpui::{AppContext, Context, Div, Entity, ParentElement, Styled, Subscription, div, px};
+use nekoterm_store::Theme;
+
+#[derive(Default)]
+pub struct ThemeEditUi {
+    pub draft: Option<Draft>,
+    pub fields: Vec<(Slot, Entity<TextField>)>,
+    pub msg: Option<(bool, String)>,
+    pub _subs: Vec<Subscription>,
+}
+
+impl ThemeEditUi {
+    pub fn push_palette(&self, p: Palette, cx: &mut Context<SettingsDialog>) {
+        for (_, f) in &self.fields {
+            f.update(cx, |f, _| f.set_palette(p));
+        }
+    }
+}
+
+impl SettingsDialog {
+    /// Open or refresh the draft for the theme shown. Called before the page is drawn: a custom
+    /// theme gets a draft and its fields; a built-in one (or none) drops them.
+    pub(super) fn te_sync(&mut self, shown: Option<&Theme>, cx: &mut Context<Self>) {
+        let Some(t) = shown.filter(|t| !t.is_builtin()) else {
+            if self.te.draft.is_some() {
+                self.te = Default::default();
+            }
+            return;
+        };
+        match &self.te.draft {
+            Some(d) if d.id() == t.id => {
+                // Changed elsewhere (renamed, imported over): follow it while there are no edits.
+                if !d.is_dirty() && d.theme() != t {
+                    self.te_open(t, cx);
+                }
+            }
+            _ => self.te_open(t, cx),
+        }
+    }
+
+    fn te_open(&mut self, t: &Theme, cx: &mut Context<Self>) {
+        let Ok(draft) = Draft::open(t) else {
+            self.te = Default::default();
+            return;
+        };
+        let p = crate::ui::palette::current(cx);
+        let mut fields = Vec::new();
+        let mut subs = Vec::new();
+        for slot in theme_edit::slots() {
+            let text = draft.color(slot).to_hex();
+            let f = cx.new(|cx| {
+                TextField::new(format!("theme-color-{}", slot.id()), cx)
+                    .with_text(&text)
+                    .with_max_chars(9)
+            });
+            f.update(cx, |f, _| f.set_palette(p));
+            subs.push(
+                cx.subscribe(&f, move |this, f, ev: &FieldEvent, cx| match ev {
+                    FieldEvent::Changed => {
+                        let text = f.read(cx).text().to_string();
+                        let ok = this
+                            .te
+                            .draft
+                            .as_mut()
+                            .is_some_and(|d| d.set_hex(slot, &text).is_ok());
+                        f.update(cx, |f, cx| f.set_invalid(!ok, cx));
+                        this.te.msg = None;
+                        cx.notify();
+                    }
+                    FieldEvent::Submit => this.te_save(cx),
+                    FieldEvent::Cancel => this.close(cx),
+                }),
+            );
+            fields.push((slot, f));
+        }
+        self.te = ThemeEditUi {
+            draft: Some(draft),
+            fields,
+            msg: None,
+            _subs: subs,
+        };
+    }
+
+    /// The theme the page previews: the draft with its edits when there is one for it.
+    pub(super) fn te_shown(&self, t: Theme) -> Theme {
+        match &self.te.draft {
+            Some(d) if d.id() == t.id => d.theme().clone(),
+            _ => t,
+        }
+    }
+
+    fn te_save(&mut self, cx: &mut Context<Self>) {
+        let Some(d) = &self.te.draft else { return };
+        if !d.is_dirty() {
+            return;
+        }
+        let t = d.theme().clone();
+        with_store(
+            cx,
+            move |svc| {
+                svc.store()
+                    .update_theme(&t)
+                    .map_err(|e| crate::app::describe_store_error(&e))
+            },
+            |this, r, cx| match r {
+                Some(Ok(())) => {
+                    if let Some(d) = this.te.draft.as_mut() {
+                        d.mark_saved();
+                    }
+                    this.te.msg = Some((true, "Colours saved.".into()));
+                    cx.emit(AppRequest::ThemesChanged);
+                    this.toast(ToastLevel::Success, "Theme colours saved", cx);
+                    cx.notify();
+                }
+                Some(Err(e)) => {
+                    this.te.msg = Some((false, e));
+                    cx.notify();
+                }
+                None => {}
+            },
+        );
+    }
+
+    fn te_revert(&mut self, cx: &mut Context<Self>) {
+        if let Some(d) = self.te.draft.as_mut() {
+            d.revert();
+            let texts: Vec<(Slot, String)> = theme_edit::slots()
+                .into_iter()
+                .map(|s| (s, d.color(s).to_hex()))
+                .collect();
+            for ((slot, f), (s2, text)) in self.te.fields.iter().zip(texts) {
+                debug_assert_eq!(*slot, s2);
+                f.update(cx, |f, cx| {
+                    f.set_text(&text, cx);
+                    f.set_invalid(false, cx);
+                });
+            }
+        }
+        self.te.msg = None;
+        cx.notify();
+    }
+
+    /// The editor below the preview. Nothing for a built-in theme (the page says to duplicate it).
+    pub(super) fn render_theme_editor(
+        &mut self,
+        p: &Palette,
+        cx: &mut Context<Self>,
+    ) -> Option<Div> {
+        let d = self.te.draft.as_ref()?;
+        let dirty = d.is_dirty();
+        let mut grid = div()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .gap_x(px(16.0))
+            .gap_y(px(4.0));
+        for (slot, f) in &self.te.fields {
+            let c = d.color(*slot);
+            let changed = d.slot_changed(*slot);
+            grid = grid.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .w(px(250.0))
+                    .child(
+                        div()
+                            .size(px(20.0))
+                            .flex_none()
+                            .rounded(px(3.0))
+                            .border_1()
+                            .border_color(hsla(p.border))
+                            .bg(hsla(c)),
+                    )
+                    .child(
+                        div()
+                            .w(px(92.0))
+                            .flex_none()
+                            .text_size(px(12.0))
+                            .text_color(hsla(if changed { p.accent } else { p.text }))
+                            .child(slot.label()),
+                    )
+                    .child(div().w(px(92.0)).child(f.clone())),
+            );
+        }
+        let mut col = div()
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .child(section_title("Colours", p))
+            .child(
+                div()
+                    .text_size(px(12.0))
+                    .text_color(hsla(p.text_dim))
+                    .child("Type a colour like #3b82f6. The preview above shows the change; Save keeps it."),
+            )
+            .child(grid)
+            .child(
+                div()
+                    .flex()
+                    .gap(px(8.0))
+                    .child(button(
+                        "theme-colors-save",
+                        "Save colours",
+                        ButtonKind::Primary,
+                        dirty,
+                        p,
+                        cx.listener(|this, _e, _w, cx| this.te_save(cx)),
+                    ))
+                    .child(button(
+                        "theme-colors-revert",
+                        "Revert",
+                        ButtonKind::Secondary,
+                        dirty,
+                        p,
+                        cx.listener(|this, _e, _w, cx| this.te_revert(cx)),
+                    )),
+            );
+        if let Some((ok, m)) = &self.te.msg {
+            col = col.child(message(m.clone(), if *ok { p.ok } else { p.danger }));
+        }
+        Some(col)
+    }
+}

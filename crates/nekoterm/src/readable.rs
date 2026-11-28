@@ -132,7 +132,10 @@ mod tests {
         let bg = rgb(0x11, 0x11, 0x11);
         assert_eq!(ensure(fg, bg, 4.5), fg);
         // Off.
-        assert_eq!(ensure(rgb(0x20, 0x20, 0x20), bg, 0.0), rgb(0x20, 0x20, 0x20));
+        assert_eq!(
+            ensure(rgb(0x20, 0x20, 0x20), bg, 0.0),
+            rgb(0x20, 0x20, 0x20)
+        );
     }
 
     #[test]

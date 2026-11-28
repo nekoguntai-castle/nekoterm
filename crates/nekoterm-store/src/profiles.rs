@@ -1575,8 +1575,12 @@ mod tests {
         assert!(v.contains_key("ui.bg_image_dim"));
         assert_eq!(w.len(), 1);
         // The write path (a person choosing the picture on this machine) still takes it.
-        assert!(validate_layer(Scope::Profile, &vals(json!({"ui.bg_image": "/pics/a.png"}))).is_ok());
+        assert!(
+            validate_layer(Scope::Profile, &vals(json!({"ui.bg_image": "/pics/a.png"}))).is_ok()
+        );
         // A bookmark cannot set any of these.
-        assert!(validate_layer(Scope::Connection, &vals(json!({"ui.window_opacity": 80}))).is_err());
+        assert!(
+            validate_layer(Scope::Connection, &vals(json!({"ui.window_opacity": 80}))).is_err()
+        );
     }
 }
