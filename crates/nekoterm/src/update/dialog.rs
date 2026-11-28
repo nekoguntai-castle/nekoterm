@@ -51,6 +51,14 @@ impl UpdateDialog {
         window.focus(&later_focus);
         // The controller changes while the dialog is open (progress, a failed download).
         let obs = cx.observe(&ctl, |_this, _ctl, cx| cx.notify());
+        if let Some(o) = ctl.read(cx).offer() {
+            // What the dialog will show (already written out by the core): the end-to-end script reads it.
+            let shown: String = o.notes.chars().take(160).collect();
+            eprintln!(
+                "nekoterm: update: details opened for {} (notes: {shown:?})",
+                o.version
+            );
+        }
         UpdateDialog {
             ctl,
             focus: cx.focus_handle(),

@@ -10,8 +10,11 @@ use std::path::PathBuf;
 #[test]
 #[ignore = "writes the fixture of scripts/e2e-update.sh"]
 fn write_update_fixture() {
-    let dir = PathBuf::from(std::env::var("NEKOTERM_UPDATE_FIXTURE_DIR").expect("set NEKOTERM_UPDATE_FIXTURE_DIR"));
-    let base = std::env::var("NEKOTERM_UPDATE_FIXTURE_BASE").expect("set NEKOTERM_UPDATE_FIXTURE_BASE");
+    let dir = PathBuf::from(
+        std::env::var("NEKOTERM_UPDATE_FIXTURE_DIR").expect("set NEKOTERM_UPDATE_FIXTURE_DIR"),
+    );
+    let base =
+        std::env::var("NEKOTERM_UPDATE_FIXTURE_BASE").expect("set NEKOTERM_UPDATE_FIXTURE_BASE");
     std::fs::create_dir_all(dir.join("good")).expect("dir");
     std::fs::create_dir_all(dir.join("bad")).expect("dir");
     let kp = minisign::KeyPair::generate_unencrypted_keypair().expect("keypair");

@@ -42,8 +42,22 @@ pub fn seal_file(path: &Path) -> io::Result<()> {
     os::seal_file(path)
 }
 
+/// Test builds only (`update-test-hooks`): where `start_installer` writes the path instead of running
+/// anything (`NEKOTERM_UPDATE_TEST_INSTALLER_LOG`). Setting it also makes `installer_supported` true,
+/// so the end-to-end script can drive the Install path on Linux.
+#[cfg(feature = "update-test-hooks")]
+fn test_installer_log() -> Option<std::path::PathBuf> {
+    std::env::var_os("NEKOTERM_UPDATE_TEST_INSTALLER_LOG")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+}
+
 /// Can this build run a downloaded installer?
 pub fn installer_supported() -> bool {
+    #[cfg(feature = "update-test-hooks")]
+    if test_installer_log().is_some() {
+        return true;
+    }
     os::installer_supported()
 }
 
@@ -51,5 +65,11 @@ pub fn installer_supported() -> bool {
 ///
 /// **Not run on Windows** (see the crate README): compiled for both Windows targets only.
 pub fn start_installer(path: &Path) -> io::Result<()> {
+    #[cfg(feature = "update-test-hooks")]
+    if let Some(log) = test_installer_log() {
+        use std::io::Write;
+        let mut f = OpenOptions::new().create(true).append(true).open(log)?;
+        return writeln!(f, "{}", path.display());
+    }
     os::start_installer(path)
 }

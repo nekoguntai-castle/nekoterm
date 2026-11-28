@@ -1,0 +1,159 @@
+#!/bin/bash
+# Update check, notice, details dialog and verified download, headless (Xvfb + lavapipe), against a local
+# throwaway release server (scripts/update_server.py) and a throwaway signing key. No SSH fixture needed.
+#
+#   scripts/e2e-update.sh [output-dir]      (default: target/e2e-update)
+#
+# Uses a build with the cargo feature `update-test-hooks` (built into target/update-hooks, so the release
+# binary other scripts use is not touched; set NEKOTERM_BIN to use another one). That build talks to the
+# local server over plain http on loopback, trusts the throwaway key besides the built-in one, pretends to
+# be Windows x64 so the Install path exists on Linux, and "runs" the installer by writing its path to a log.
+#
+#   A. the automatic check at start: exactly one request (User-Agent NekoTerm/<version>, no other header
+#      but Host and Accept), the notice is announced, and nothing was downloaded.
+#   B. Details (from the notice) shows the notes with control and bidi characters written out; Later
+#      hides the notice and stores nothing.
+#   C. the manual check (palette) opens Details at once; Skip stores the version.
+#   D. a restart: the automatic check finds the skipped version and does not announce it; the manual check
+#      still shows it.
+#   E. Install with a bad signature (one byte changed after signing): a plain refusal, no file left in
+#      `updates`, no installer started.
+#   F. Install with the good file: verified; the quit question comes first (Cancel starts nothing); then
+#      Install and close + Quit starts the installer (its path is logged), the app exits, and the file is
+#      the signed one.
+#   G. "Check for updates automatically" off: no request at all (the server sees none); the manual check
+#      still works.
+# Every check is a log line, a stored row, the server's request log or a file; screenshots are saved for the eye.
+set -u
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+OUT=$(realpath -m "${1:-$ROOT/target/e2e-update}")
+rm -rf "$OUT"; mkdir -p "$OUT"
+export PATH="$HOME/.cargo/bin:$PATH"
+export DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent
+HOOKS_TARGET="$ROOT/target/update-hooks"
+if [ -z "${NEKOTERM_BIN:-}" ]; then
+  ( cd "$ROOT" && CARGO_TARGET_DIR="$HOOKS_TARGET" cargo build -q --release -p nekoterm --features update-test-hooks ) || { echo "build failed"; exit 1; }
+  export NEKOTERM_BIN="$HOOKS_TARGET/release/nekoterm"
+fi
+. "$ROOT/scripts/lib-e2e.sh"
+
+# --- the throwaway release server and its files
+PORT=$(python3 -c "import socket; s=socket.socket(); s.bind(('127.0.0.1',0)); print(s.getsockname()[1])")
+SRV="$OUT/srv"; mkdir -p "$SRV"
+( cd "$ROOT" && NEKOTERM_UPDATE_FIXTURE_DIR="$SRV" NEKOTERM_UPDATE_FIXTURE_BASE="http://127.0.0.1:$PORT" cargo test -q --release -p nekoterm-core --test update_fixture -- --ignored >"$OUT/fixture.log" 2>&1 ) || { cat "$OUT/fixture.log"; exit 1; }
+[ -s "$SRV/api.json" ] && [ -s "$SRV/pub.txt" ] || { echo "FATAL: the fixture was not written"; exit 1; }
+echo good > "$SRV/scenario"
+python3 "$ROOT/scripts/update_server.py" "$PORT" "$SRV" >"$OUT/server.log" 2>&1 & SERVER=$!
+cleanup_extra() { kill "$SERVER" 2>/dev/null; }
+for _ in $(seq 50); do python3 -c "import socket; socket.create_connection(('127.0.0.1',$PORT),1)" 2>/dev/null && break; sleep 0.1; done
+: > "$SRV/requests.log"
+
+export NEKOTERM_UPDATE_TEST_BASE="http://127.0.0.1:$PORT" NEKOTERM_UPDATE_TEST_KEY="$(cat "$SRV/pub.txt")"
+export NEKOTERM_UPDATE_TEST_TARGET=windows-x64 NEKOTERM_UPDATE_TEST_DELAY_MS=1500
+export NEKOTERM_UPDATE_TEST_INSTALLER_LOG="$OUT/installer.log"
+API=/repos/nekoguntai-castle/nekoterm/releases/latest
+DL=/nekoguntai-castle/nekoterm/releases/download/v0.2.0/
+LOG="$OUT/app.log"
+
+api_requests() { grep -c "^$API " "$SRV/requests.log"; }
+downloads() { grep -c "^$DL" "$SRV/requests.log"; }
+count_log() { grep -ac -- "$1" "$LOG"; }
+# Rows of the throwaway database (read-only; the running app has it open, WAL allows readers).
+dbq() { python3 -I -c "import sqlite3,sys; c=sqlite3.connect('file:'+sys.argv[1]+'?mode=ro',uri=True); r=c.execute(sys.argv[2]).fetchone(); print('' if r is None else r[0])" "$DATA/nekoterm.db" "$1" 2>/dev/null; }
+dbw() { python3 -I -c "import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); c.execute(sys.argv[2]); c.commit()" "$DATA/nekoterm.db" "$1"; }
+palette_check() { key ctrl+shift+p 0.8; $XI type "check for updates"; sleep 0.5; key Return 1.5; }
+click() { $XI click $((WX+$1)) $((WY+$2)); sleep "${3:-0.6}"; }
+
+# --- A: the automatic check at start
+start_app
+wait_for "$LOG" "update: found 0.2.0" 15
+shot a1-notice
+check "A: exactly one request to the release lookup" '[ "$(api_requests)" = 1 ]'
+check "A: nothing was downloaded (no click yet)" '[ "$(downloads)" = 0 ]'
+check "A: the request carries User-Agent NekoTerm/0.1.0 and only Host, Accept and User-Agent" 'grep "^$API " "$SRV/requests.log" | grep -q "UA=NekoTerm/0.1.0 HEADERS=accept,host,user-agent$"'
+check "A: the newer version was announced" 'grep -aq "update: found 0.2.0 (announced: true" "$LOG"'
+check "A: no details dialog yet" '[ "$(count_log "details opened")" = 0 ]'
+check "A: no file in the updates folder" '[ -z "$(ls -A "$DATA/updates" 2>/dev/null)" ]'
+
+# --- B: Details from the notice, then Later
+click 204 49
+shot b1-details
+check "B: Details opened" '[ "$(count_log "details opened for 0.2.0")" = 1 ]'
+check "B: the notes show control and bidi characters written out" 'grep -a "details opened" "$LOG" | grep -aF "\\u{1b}" | grep -aqF "\\u{202e}"'
+check "B: no raw escape or bidi character reached the log line" '! grep -a "details opened" "$LOG" | grep -aqP "\x1b|\xe2\x80\xae"'
+key Return 0.8
+check "B: Later (the default button) was chosen" '[ "$(count_log "update: later")" = 1 ]'
+check "B: Later stores nothing" '[ -z "$(dbq "SELECT value FROM settings WHERE key=\"update.skipped_version\"")" ]'
+shot b2-after-later
+
+# --- C: the manual check, then Skip
+palette_check
+check "C: the manual check made a request" '[ "$(api_requests)" = 2 ]'
+check "C: the manual check opened Details" '[ "$(count_log "details opened for 0.2.0")" = 2 ]'
+shot c1-details
+key Tab 0.3; key Return 0.8
+check "C: Skip was logged" 'grep -aq "update: skipped 0.2.0" "$LOG"'
+sleep 1
+check "C: the skipped version is stored" '[ "$(dbq "SELECT value FROM settings WHERE key=\"update.skipped_version\"")" = "\"0.2.0\"" ]'
+check "C: the time of the last check is stored" '[ -n "$(dbq "SELECT value FROM settings WHERE key=\"update.last_check\"")" ]'
+stop_app
+
+# --- D: restart; the automatic check does not announce the skipped version, the manual one shows it
+dbw "DELETE FROM settings WHERE key='update.last_check'"
+start_app
+wait_for "$LOG" "announced: false" 15
+check "D: the automatic check ran again" '[ "$(api_requests)" = 3 ]'
+check "D: the skipped version was found and not announced" 'grep -aq "update: found 0.2.0 (announced: false" "$LOG"'
+check "D: no Details dialog opened by it" '[ "$(count_log "details opened")" = 2 ]'
+shot d1-no-notice
+palette_check
+check "D: the manual check made a request" '[ "$(api_requests)" = 4 ]'
+check "D: the manual check shows the skipped version" '[ "$(count_log "details opened for 0.2.0")" = 3 ]'
+shot d2-manual-after-skip
+
+# --- E: Install with a bad signature (a byte changed after signing)
+echo bad > "$SRV/scenario"
+key shift+Tab 0.3; key Return 3
+shot e1-refused
+check "E: the download was started by the click" 'grep -aq "update: download started" "$LOG"'
+check "E: the file was refused" 'grep -aq "update download failed: .*refused" "$LOG"'
+check "E: the refusal is in plain words" 'grep -a "update download failed" "$LOG" | grep -aq "The downloaded file was refused and deleted: the signature does not match the file"'
+check "E: no file is left in the updates folder" '[ -z "$(ls -A "$DATA/updates" 2>/dev/null)" ]'
+check "E: nothing was verified or started" '! grep -aq "installer verified" "$LOG" && [ ! -s "$OUT/installer.log" ]'
+
+# --- F: the good file; the quit question comes first
+echo good > "$SRV/scenario"
+key Return 4
+shot f1-quit-question
+check "F: the installer was verified" 'grep -aq "update: installer verified (0.2.0)" "$LOG"'
+check "F: the quit question is asked before anything starts" '[ ! -s "$OUT/installer.log" ] && alive'
+key Escape 1
+check "F: Cancel on the question starts nothing and the app stays" '[ ! -s "$OUT/installer.log" ] && alive'
+shot f2-ready
+key Return 3
+shot f3-quit-question-again
+key Tab 0.4; key Return 3
+check "F: the installer was started after the question (its path is logged)" '[ -s "$OUT/installer.log" ] && grep -aq "update: installer started" "$LOG"'
+INST=$(head -1 "$OUT/installer.log" 2>/dev/null)
+check "F: the path is the signed file in the updates folder" '[ "$INST" = "$DATA/updates/NekoTerm-Setup-0.2.0-x64.exe" ] && cmp -s "$INST" "$SRV/good/NekoTerm-Setup-0.2.0-x64.exe"'
+check "F: the app quit" '! alive'
+APP=""
+
+# --- G: the setting off: no request at all
+BEFORE=$(api_requests)
+AUTO_BEFORE=$(count_log "check started (automatic)")
+dbw "INSERT OR REPLACE INTO settings(key,value,updated_at) VALUES('check_updates','false',0)"
+dbw "DELETE FROM settings WHERE key='update.last_check'"
+start_app
+sleep 8
+shot g1-setting-off
+check "G: with the setting off the server saw no request" '[ "$(api_requests)" = "$BEFORE" ]'
+check "G: no automatic check was started" '[ "$(count_log "check started (automatic)")" = "$AUTO_BEFORE" ]'
+palette_check
+check "G: the manual check still works" '[ "$(api_requests)" = $((BEFORE + 1)) ]'
+stop_app
+dbw "DELETE FROM settings WHERE key='check_updates'"
+
+echo
+[ "$FAIL" = 0 ] && echo "ALL OK" || echo "SOME CHECKS FAILED (see $OUT)"
+exit "$FAIL"
