@@ -11,7 +11,8 @@
     - -Throwaway: a one-time key made here (dry run), never the release key.
   The key is written to a new owner-only file ($RUNNER_TEMP\release-signing.key, or -KeyFile, or for -KeyFromStore a random
   file in the temp folder; its ACL is set to the current user before any content goes in), checked for shape without printing
-  it, used, and removed in the finally block. Byte arrays that held the key are zeroed after use. A later always-run workflow
+  it, used, and removed in the finally block. A path that already exists is refused (never truncated or deleted); only a file
+  this run created is removed. Byte arrays that held the key are zeroed after use. A later always-run workflow
   step removes the CI file again in case this process was killed.
   The key may be unencrypted (minisign -G -W) or encrypted with an EMPTY password (minisign -G, Enter twice). minisign gets the
   empty password on stdin and is killed after 20 s; a key with any other password fails with a clear message instead of hanging.
@@ -53,20 +54,26 @@ if (-not $KeyFile) {
         $KeyFile = Join-Path $env:RUNNER_TEMP 'release-signing.key'
     }
 }
+# The key file is always a NEW file: a path that exists (a caller's -KeyFile, a stale file) is refused, never truncated, and
+# the finally block below deletes only a file this run created.
+if (Test-Path -LiteralPath $KeyFile) { throw "the key file path $KeyFile already exists; this script only writes a new file there and deletes it afterwards. Pass a path that does not exist (or remove the stale file yourself)." }
 $Dir = (Resolve-Path -LiteralPath $Dir).Path
 $names = @(Get-ReleaseAssetNames $Version $Arches)
 foreach ($n in $names) { if (-not (Test-Path -LiteralPath (Join-Path $Dir $n))) { throw "missing release asset $n in $Dir" } }
 
 # New file readable and writable by the current user only, before any key content goes in.
 function New-OwnerOnlyFile([string]$Path) {
-    New-Item -ItemType File -Path $Path -Force | Out-Null
+    [IO.File]::Open($Path, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None).Dispose()   # fails if it exists
+    $script:keyFileCreated = $true
     $me = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
     & icacls.exe $Path /inheritance:r /grant:r "${me}:(R,W,D)" | Out-Null
 }
 
+$keyFileCreated = $false
 try {
     if ($Throwaway) {
         if (-not $PubOut) { throw '-Throwaway needs -PubOut' }
+        $keyFileCreated = $true   # minisign -G makes the file; the path did not exist (checked above)
         & $Minisign -G -W -f -p $PubOut -s $KeyFile | Out-Null
         $pubLine = Get-Content -LiteralPath $PubOut | Where-Object { $_ -match '^RW[A-Za-z0-9+/]{54}$' } | Select-Object -First 1
         $KeyId = Get-KeyId (ConvertFrom-B64Line $pubLine) 2
@@ -106,5 +113,5 @@ try {
         Write-Host "signed $n"
     }
 } finally {
-    Remove-Item -LiteralPath $KeyFile -Force -ErrorAction SilentlyContinue
+    if ($keyFileCreated) { Remove-Item -LiteralPath $KeyFile -Force -ErrorAction SilentlyContinue }
 }

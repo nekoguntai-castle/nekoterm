@@ -47,3 +47,50 @@ function Get-ReleaseNotesText([string]$Version, [string]$PubKeyLine) {
     )
     ($lines -join $nl) + $nl
 }
+
+# make_latest for the GitHub API: never for a candidate; a final release goes by the usual rule (date and version order).
+function Get-MakeLatest([bool]$IsRc) { if ($IsRc) { 'false' } else { 'legacy' } }
+
+# True when an exception from Invoke-RestMethod / HttpClient is an HTTP 404.
+function Test-HttpNotFound([Exception]$E) {
+    $code = $null
+    if ($E.PSObject.Properties['Response'] -and $E.Response -and $E.Response.PSObject.Properties['StatusCode']) { $code = [int]$E.Response.StatusCode }
+    elseif ($E.PSObject.Properties['StatusCode'] -and $null -ne $E.StatusCode) { $code = [int]$E.StatusCode }
+    $code -eq 404
+}
+
+# $Get: a script block taking a URL and returning the parsed JSON. The first 100 releases are listed (this also finds a draft,
+# which the tag lookup does not return), and the tag is looked up by name too, so more than 100 releases cannot hide one.
+function Assert-NoReleaseForTag([scriptblock]$Get, [string]$Api, [string]$Tag) {
+    Assert-NoExistingRelease @(& $Get "$Api/releases?per_page=100") $Tag
+    try { $one = & $Get "$Api/releases/tags/$Tag" }
+    catch { if (Test-HttpNotFound $_.Exception) { return }; throw }
+    if ($one -and $one.tag_name -ceq $Tag) { Assert-NoExistingRelease @($one) $Tag }
+}
+
+# The built files must come from the tagged commit: no uncommitted changes (untracked files under -ExcludePath, such as the
+# output folder, do not count) and HEAD is exactly the commit of tag v<Version>. Returns that commit.
+function Assert-BuildMatchesTag([string]$RepoRoot, [string]$Version, [string[]]$ExcludePath = @()) {
+    $tag = "v$Version"
+    $tagCommit = @(& git -C $RepoRoot rev-parse --verify --quiet "$tag^{commit}" 2>$null)[0]
+    if ($LASTEXITCODE -ne 0 -or -not $tagCommit) { throw "tag $tag does not exist in this repository (git rev-parse $tag^{commit}); create the tag on the commit to release first" }
+    $head = @(& git -C $RepoRoot rev-parse --verify HEAD 2>$null)[0]
+    if ($LASTEXITCODE -ne 0 -or -not $head) { throw 'cannot read HEAD of this repository' }
+    $spec = @('.') + @($ExcludePath | ForEach-Object { ':(exclude)' + ($_ -replace '\\', '/') })
+    $dirty = @(& git -C $RepoRoot status --porcelain -- @spec 2>&1)
+    if ($LASTEXITCODE -ne 0) { throw "git status failed: $($dirty -join ' ')" }
+    if ($dirty.Count) { throw "the working tree has uncommitted changes ($($dirty.Count) entries, first: $($dirty[0])); a release is built from the tagged commit only" }
+    if ($head -cne $tagCommit) { throw "HEAD $head is not the commit of tag $tag ($tagCommit); check out the tag before building" }
+    $head
+}
+
+# The commit the files in -Dir were built at is recorded next to the folder (not inside it: the folder holds exactly the assets).
+function Get-CommitRecordPath([string]$Dir) { $Dir.TrimEnd('\', '/') + '.commit.txt' }
+
+function Assert-CommitRecord([string]$Dir, [string]$TagCommit) {
+    $p = Get-CommitRecordPath $Dir
+    if (-not (Test-Path -LiteralPath $p -PathType Leaf)) { throw "no commit record at ${p}: it is written by release.ps1 -Sign next to the folder, and says which commit the files were built at. Without it nothing ties these files to the tag." }
+    $c = (Get-Content -LiteralPath $p -Raw).Trim()
+    if ($c -notmatch '^[0-9a-f]{40}$') { throw "the commit record $p does not hold a 40-digit commit hash" }
+    if ($c -cne $TagCommit) { throw "the files in $Dir were built at $c but the tag points at $TagCommit; build again from the tagged commit" }
+}
