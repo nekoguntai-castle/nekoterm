@@ -94,6 +94,14 @@ export VK_ICD_FILENAMES=${VK_ICD_FILENAMES:-$(ls /usr/share/vulkan/icd.d/lvp_icd
 # As root, real sudo never asks for a password, so e2e-logging.sh would skip its sudo-prompt case;
 # the stand-in asks like sudo does. Non-root runs (a developer's machine) use the real one.
 [ "$(id -u)" != 0 ] || export PATH="$ROOT/scripts/ci/shims:$PATH"
+# When the pre-built seed test binary is present (uploaded by the `test` job in CI), route
+# `cargo test ... -p nekoterm seed_* -- --ignored` directly to it with no Cargo build/cache.
+if [ -z "${NEKOTERM_SEED_BIN:-}" ] && [ -x "$ROOT/target/release/nekoterm-seed-tests" ]; then
+  export NEKOTERM_SEED_BIN="$ROOT/target/release/nekoterm-seed-tests"
+fi
+if [ -n "${NEKOTERM_SEED_BIN:-}" ] && [ -x "$NEKOTERM_SEED_BIN" ]; then
+  export PATH="$ROOT/scripts/ci/shims-seed:$PATH"
+fi
 [ -x "$ROOT/target/release/nekoterm" ] || { echo "e2e-run: target/release/nekoterm is not built" >&2; exit 1; }
 
 trap fixtures_stop EXIT
