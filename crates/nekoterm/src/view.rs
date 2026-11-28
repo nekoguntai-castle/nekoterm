@@ -1443,14 +1443,22 @@ fn next_session_token() -> u64 {
     NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Every line ending in pasted text (CR LF from Windows, LF, a lone CR) becomes one CR, the key a
+/// terminal's Enter sends, in both modes: inside a bracketed paste a CR LF pair would otherwise
+/// reach the program as two line breaks plus a stray CR (bash runs an empty line and sees `^M`).
+fn normalize_paste_newlines(text: &str) -> String {
+    text.replace("\r\n", "\r").replace('\n', "\r")
+}
+
 pub fn paste_bytes(text: &str, bracketed: bool) -> Vec<u8> {
+    let text = normalize_paste_newlines(text);
     if bracketed {
         let mut v = b"\x1b[200~".to_vec();
         v.extend(text.replace('\x1b', "").as_bytes());
         v.extend(b"\x1b[201~");
         v
     } else {
-        text.replace("\r\n", "\r").replace('\n', "\r").into_bytes()
+        text.into_bytes()
     }
 }
 
@@ -1925,6 +1933,25 @@ mod tests {
             paste_bytes("a\x1b[201~b", true),
             b"\x1b[200~a[201~b\x1b[201~"
         );
+    }
+
+    #[test]
+    fn windows_line_endings_are_one_enter_each_in_both_paste_modes() {
+        // rc.1 testing: text copied on Windows (CR LF) and pasted into a Linux shell with
+        // bracketed paste on arrived as CR LF, so every line ran an extra empty line and `^M`.
+        let text = "ls -l\r\necho one\r\necho two\nlast\rend";
+        assert_eq!(
+            paste_bytes(text, false),
+            b"ls -l\recho one\recho two\rlast\rend".to_vec()
+        );
+        assert_eq!(
+            paste_bytes(text, true),
+            b"\x1b[200~ls -l\recho one\recho two\rlast\rend\x1b[201~".to_vec()
+        );
+        for bracketed in [false, true] {
+            let bytes = paste_bytes("a\r\n\r\nb\r\n", bracketed);
+            assert!(!bytes.contains(&b'\n'), "{bytes:?}");
+        }
     }
 
     #[test]
