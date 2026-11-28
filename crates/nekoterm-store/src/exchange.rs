@@ -479,6 +479,9 @@ impl Store {
         doc.themes = self.list_user_themes()?;
         doc.quick_commands = self.list_quick_commands()?;
         doc.profiles = self.list_profiles()?;
+        for p in &mut doc.profiles {
+            crate::profiles::strip_local_paths(&mut p.values);
+        }
         doc.settings = self.settings_map()?;
         // Only the allow-list leaves the machine.
         doc.settings
