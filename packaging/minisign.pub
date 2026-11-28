@@ -1,0 +1,2 @@
+untrusted comment: PLACEHOLDER - replace this whole file with the release public key (key id EA8BA53E8E3CAB99)
+PLACEHOLDER: add the public key line (56 characters starting with RW) here. Copy the .pub file that `minisign -G -W` wrote, comment line and key line. The release workflow refuses to run while this is a placeholder.
