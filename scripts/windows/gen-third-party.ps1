@@ -43,6 +43,10 @@ function Fail([string]$m) { throw "gen-third-party.ps1: $m" }
 $Targets = [ordered]@{ arm64 = 'aarch64-pc-windows-msvc'; x64 = 'x86_64-pc-windows-msvc' }
 $Packages = 'nekoterm', 'nekoterm-setup'
 $env:RUSTUP_AUTO_INSTALL = '0'
+# cargo prints UTF-8 (author names in cargo metadata). Decode it as UTF-8 whatever the console code page is, or a run
+# from another host (git bash, a CI shell) gives mojibake and the check reports the file as stale.
+$prevOut = [Console]::OutputEncoding
+[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
 
 # ---- 1. Cargo: metadata (licence, files) and the real set per package and target.
 Push-Location $RepoRoot
@@ -61,7 +65,7 @@ try {
             $sets["$pkg|$arch"] = $set
         }
     }
-} finally { Pop-Location }
+} finally { Pop-Location; [Console]::OutputEncoding = $prevOut }
 
 $byKey = @{}
 foreach ($p in $meta.packages) { $byKey["$($p.name) $($p.version)"] = $p }
