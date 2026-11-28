@@ -1,0 +1,13 @@
+# Pin for the ConPTY redistributable the Windows release workflow (.github/workflows/release.yml) ships.
+# Read by scripts/ci/fetch-conpty.ps1, which downloads the exact URL below, checks the SHA-256 of the
+# .nupkg against the last line, and only then extracts it.
+#
+# Package: Microsoft.Windows.Console.ConPTY (MIT, Microsoft). The same version is described in
+# docs/windows-arm64.md ("conpty.dll and OpenConsole.exe"); its hash there is the same value in upper case.
+#
+# Update: change "version" and "url", delete the hash line, run scripts/ci/fetch-conpty.ps1 -OutDir <empty dir>
+# (it prints the computed value and fails), check the package on nuget.org and the Authenticode signature of
+# the two binaries, put the hash back as the last line, and commit.
+version 1.25.261109001
+url https://api.nuget.org/v3-flatcontainer/microsoft.windows.console.conpty/1.25.261109001/microsoft.windows.console.conpty.1.25.261109001.nupkg
+3d77f535df848e44225c2a8912ac844fecb23f3057732b639f3034b587496f09
