@@ -86,7 +86,18 @@ pub fn run() {
     let r = if opts.uninstall {
         uninstall(&opts)
     } else {
-        wait_phase(&opts).and_then(|deadline| install(&opts, deadline))
+        wait_phase(&opts).and_then(|deadline| {
+            let r = install(&opts, deadline);
+            // The app has gone (it was waited for); a failed install must not leave the user without it.
+            if opts.relaunch && opts.waitpid.is_some() {
+                if let Err(f) = &r {
+                    if matches!(f.code, 1 | 3) {
+                        relaunch_existing(&opts);
+                    }
+                }
+            }
+            r
+        })
     };
     match r {
         Ok(()) => {
@@ -102,6 +113,26 @@ pub fn run() {
             }
             std::process::exit(f.code);
         }
+    }
+}
+
+/// After a failed install with `/relaunch`: starts the installed nekoterm.exe (the old version, intact after a
+/// rollback) if there is one. The failure exit code is kept; this only logs.
+fn relaunch_existing(o: &Options) {
+    let Ok(dir) = resolve_dir(o) else { return };
+    let exe = dir.join("nekoterm.exe");
+    if !exe.is_file() {
+        log("install failed; no installed nekoterm.exe to relaunch");
+        return;
+    }
+    let workdir = std::env::var_os("USERPROFILE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| dir.clone());
+    match sys::launch_unelevated(&exe, &workdir) {
+        Ok(()) => log("install failed; relaunched the existing NekoTerm"),
+        Err(e) => log(&format!(
+            "warning: install failed and the existing NekoTerm could not be relaunched: {e}"
+        )),
     }
 }
 
@@ -216,9 +247,13 @@ fn running_error(dir: &Path, pids: &[u32]) -> Fail {
     }
 }
 
+/// After the waited-for process has gone, how long the "still running" check keeps polling for helpers
+/// (OpenConsole.exe) that exit a little after it.
+const EXIT_GRACE_SECS: u64 = 5;
+
 /// `/waitpid`: waits for that process to exit (default 60 s, `/waittimeout` shortens it for tests). Returns the
-/// moment the wait budget ends, so the running-process checks can allow helpers (OpenConsole.exe) that exit
-/// a little after the app. Exit 4 on timeout; a pid that is not running, or cannot be waited on, carries on.
+/// end of the grace period for the running-process checks. Exit 4 on timeout; a pid that is not running (or is
+/// not a nekoterm.exe), or cannot be waited on, carries on.
 fn wait_phase(o: &Options) -> R<Option<Instant>> {
     let Some(pid) = o.waitpid else {
         return Ok(None);
@@ -230,7 +265,6 @@ fn wait_phase(o: &Options) -> R<Option<Instant>> {
         });
     }
     let ms = o.waittimeout.unwrap_or(cli::DEFAULT_WAIT_MS);
-    let deadline = Instant::now() + Duration::from_millis(ms);
     log(&format!("waiting up to {ms} ms for process {pid} to exit"));
     match sys::wait_for_exit(pid, ms as u32) {
         sys::Wait::Exited => log(&format!("process {pid} has exited")),
@@ -242,13 +276,13 @@ fn wait_phase(o: &Options) -> R<Option<Instant>> {
             return Err(Fail {
                 code: 4,
                 msg: format!(
-                    "Timed out after {} s waiting for process {pid} to exit. Close NekoTerm and run Setup again.",
-                    ms / 1000
+                    "Timed out after {:.1} s waiting for process {pid} to exit. Close NekoTerm and run Setup again.",
+                    ms as f64 / 1000.0
                 ),
             })
         }
     }
-    Ok(Some(deadline))
+    Ok(Some(Instant::now() + Duration::from_secs(EXIT_GRACE_SECS)))
 }
 
 /// Exit 3 while NekoTerm still runs from `dir`; with a `/waitpid` deadline, polls until it ends.
