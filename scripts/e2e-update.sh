@@ -23,6 +23,10 @@
 #      the signed one.
 #   G. "Check for updates automatically" off: no request at all (the server sees none); the manual check
 #      still works.
+#   H. no published release (the lookup answers 404): "no newer version", not a failed check.
+#   R. a symbolic link named `updates`: the link goes, what it points to survives.
+#   I. the installer cannot be started: the failure is logged, the pending row is gone, the file is
+#      dropped, the app closes by itself.
 # Every check is a log line, a stored row, the server's request log or a file; screenshots are saved for the eye.
 set -u
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -40,7 +44,7 @@ fi
 # --- the throwaway release server and its files
 PORT=$(python3 -c "import socket; s=socket.socket(); s.bind(('127.0.0.1',0)); print(s.getsockname()[1])")
 SRV="$OUT/srv"; mkdir -p "$SRV"
-( cd "$ROOT" && NEKOTERM_UPDATE_FIXTURE_DIR="$SRV" NEKOTERM_UPDATE_FIXTURE_BASE="http://127.0.0.1:$PORT" cargo test -q --release -p nekoterm-core --test update_fixture -- --ignored >"$OUT/fixture.log" 2>&1 ) || { cat "$OUT/fixture.log"; exit 1; }
+( cd "$ROOT" && CARGO_TARGET_DIR="$HOOKS_TARGET" NEKOTERM_UPDATE_FIXTURE_DIR="$SRV" NEKOTERM_UPDATE_FIXTURE_BASE="http://127.0.0.1:$PORT" cargo test -q --release -p nekoterm-core --features update-test-hooks --test update_fixture -- --ignored >"$OUT/fixture.log" 2>&1 ) || { cat "$OUT/fixture.log"; exit 1; }
 [ -s "$SRV/api.json" ] && [ -s "$SRV/pub.txt" ] || { echo "FATAL: the fixture was not written"; exit 1; }
 echo good > "$SRV/scenario"
 python3 "$ROOT/scripts/update_server.py" "$PORT" "$SRV" >"$OUT/server.log" 2>&1 & SERVER=$!
@@ -80,13 +84,16 @@ click 204 49
 shot b1-details
 check "B: Details opened" '[ "$(count_log "details opened for 0.2.0")" = 1 ]'
 check "B: the notes show control and bidi characters written out" 'grep -a "details opened" "$LOG" | grep -aF "\\u{1b}" | grep -aqF "\\u{202e}"'
-check "B: no raw escape or bidi character reached the log line" '! grep -a "details opened" "$LOG" | grep -aqP "\x1b|\xe2\x80\xae"'
+check "B: the notes as shown hold no control or invisible character (counted by the app on what it draws)" 'grep -a "details opened" "$LOG" | grep -aq "notes_unsafe=0,"'
 key Return 0.8
 check "B: Later (the default button) was chosen" '[ "$(count_log "update: later")" = 1 ]'
 check "B: Later stores nothing" '[ -z "$(dbq "SELECT value FROM settings WHERE key=\"update.skipped_version\"")" ]'
 shot b2-after-later
 
 # --- C: the manual check, then Skip
+# The stored time of the last check is removed first, so a value found afterwards was written by THIS check.
+dbw "DELETE FROM settings WHERE key='update.last_check'"
+T0=$(date +%s)
 palette_check
 check "C: the manual check made a request" '[ "$(api_requests)" = 2 ]'
 check "C: the manual check opened Details" '[ "$(count_log "details opened for 0.2.0")" = 2 ]'
@@ -95,7 +102,7 @@ key Tab 0.3; key Return 0.8
 check "C: Skip was logged" 'grep -aq "update: skipped 0.2.0" "$LOG"'
 sleep 1
 check "C: the skipped version is stored" '[ "$(dbq "SELECT value FROM settings WHERE key=\"update.skipped_version\"")" = "\"0.2.0\"" ]'
-check "C: the time of the last check is stored" '[ -n "$(dbq "SELECT value FROM settings WHERE key=\"update.last_check\"")" ]'
+check "C: the manual check stored the time of the last check (the row was deleted before it)" 'LC=$(dbq "SELECT value FROM settings WHERE key=\"update.last_check\""); [ -n "$LC" ] && [ "$LC" -ge "$T0" ]'
 stop_app
 
 # --- D: restart; the automatic check does not announce the skipped version, the manual one shows it
@@ -153,6 +160,50 @@ palette_check
 check "G: the manual check still works" '[ "$(api_requests)" = $((BEFORE + 1)) ]'
 stop_app
 dbw "DELETE FROM settings WHERE key='check_updates'"
+
+# --- H: no published release (the lookup answers 404): "up to date", not an error
+echo norelease > "$SRV/scenario"
+dbw "DELETE FROM settings WHERE key='update.skipped_version'"
+BEFORE_H=$(api_requests)
+NOREL=$(count_log "update: no newer version")
+FAILS_H=$(count_log "update check failed")
+start_app
+palette_check
+shot h1-no-release
+check "H: the manual check made a request" '[ "$(api_requests)" -gt "$BEFORE_H" ]'
+check "H: a 404 on the lookup is 'no newer version'" '[ "$(count_log "update: no newer version")" -gt "$NOREL" ]'
+check "H: it is not logged as a failed check" '[ "$(count_log "update check failed")" = "$FAILS_H" ]'
+stop_app
+echo good > "$SRV/scenario"
+
+# --- R: a symbolic link named `updates` is replaced, and what it points to is left alone
+mkdir -p "$OUT/precious/sub"; echo keep > "$OUT/precious/keep.txt"; echo deep > "$OUT/precious/sub/deep.txt"
+rm -rf "$DATA/updates"; ln -s "$OUT/precious" "$DATA/updates"
+start_app
+sleep 3
+check "R: the link target kept its file and its sub-folder" '[ -f "$OUT/precious/keep.txt" ] && [ -f "$OUT/precious/sub/deep.txt" ]'
+check "R: the link itself is gone (start-up clean-up removed the entry, not what it points to)" '[ ! -L "$DATA/updates" ]'
+stop_app
+
+# --- I: the installer cannot be started: no half state, the row is gone, the app closes
+rm -rf "$DATA/updates"
+INSTALLS=$(wc -l < "$OUT/installer.log" 2>/dev/null || echo 0)
+VERIFIED0=$(count_log "update: installer verified")
+export NEKOTERM_UPDATE_TEST_INSTALLER_FAIL=1
+start_app
+palette_check
+key shift+Tab 0.3; key Return 3
+check "I: the installer was verified" '[ "$(count_log "update: installer verified")" -gt "$VERIFIED0" ]'
+key Tab 0.4; key Return 3
+shot i1-spawn-failed
+check "I: the failed start is logged in plain words" 'grep -aq "update: the installer could not be started" "$LOG"'
+check "I: nothing was written to the installer log" '[ "$(wc -l < "$OUT/installer.log" 2>/dev/null || echo 0)" = "$INSTALLS" ]'
+check "I: the pending-update row was removed again" '[ -z "$(dbq "SELECT value FROM settings WHERE key=\"update.pending_version\"")" ]'
+check "I: the failed installer file was dropped" '[ -z "$(ls -A "$DATA/updates" 2>/dev/null)" ]'
+for _ in $(seq 150); do alive || break; sleep 0.2; done
+check "I: the app closed by itself after telling the person" '! alive'
+APP=""
+unset NEKOTERM_UPDATE_TEST_INSTALLER_FAIL
 
 echo
 [ "$FAIL" = 0 ] && echo "ALL OK" || echo "SOME CHECKS FAILED (see $OUT)"

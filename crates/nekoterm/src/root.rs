@@ -432,6 +432,8 @@ pub struct Root {
     update: Entity<crate::update::UpdateController>,
     /// The details dialog while it is open (gone from here once it is closed).
     update_dialog: Option<gpui::WeakEntity<crate::update::dialog::UpdateDialog>>,
+    /// A quit is under way (the shutdown has begun): a finished download must not start another.
+    quitting: bool,
     last_activity: Instant,
     /// The vault was locked for this idle period (so the timer does not repeat).
     idle_locked: bool,
@@ -715,6 +717,7 @@ impl Root {
             temporary: false,
             update: update.clone(),
             update_dialog: None,
+            quitting: false,
             last_activity: Instant::now(),
             idle_locked: false,
             lock_task: None,
@@ -740,6 +743,7 @@ impl Root {
                     this.toast(*level, text.clone(), cx)
                 }
                 crate::update::UpdateEvent::InstallNow => this.request_quit_to_install(window, cx),
+                crate::update::UpdateEvent::DownloadReady => this.on_download_ready(window, cx),
             },
         ));
         // Every tab, shown or hidden, follows the window size.
@@ -2283,11 +2287,39 @@ impl Root {
         self.request_quit_with(false, window, cx);
     }
 
-    /// The verified installer is ready: quit through the same path (the questions about running
-    /// sessions and unfinished transfers are asked first) and start the installer at the last
-    /// moment. If the user answers Cancel, nothing starts and the update dialog stays usable.
+    /// The person clicked Install and the verified installer is there: quit through the same path
+    /// (the questions about running sessions and unfinished transfers are asked first, always when
+    /// a session is live) and start the installer at the last moment. If the answer is Cancel,
+    /// nothing was changed and the update dialog stays usable.
     fn request_quit_to_install(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.quitting {
+            return;
+        }
         self.request_quit_with(true, window, cx);
+    }
+
+    /// A download finished and is verified. It goes on to the install-quit only when the person
+    /// is still looking at the Details dialog (it is the topmost dialog) and no quit is under way
+    /// or being asked; otherwise nothing quits by itself: the notice strip says the update is
+    /// ready, and a toast does too. The person clicks Install again to go on.
+    fn on_download_ready(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let dialog_id = self
+            .update_dialog
+            .as_ref()
+            .and_then(|d| d.upgrade())
+            .map(|d| d.entity_id());
+        let on_top = dialog_id
+            .is_some_and(|id| self.modals.last().is_some_and(|m| m.view.entity_id() == id));
+        if crate::update::state::proceed_after_download(on_top, self.quitting) {
+            self.request_quit_to_install(window, cx);
+        } else {
+            self.toast(
+                ToastLevel::Info,
+                "The update is downloaded and ready. Open Details and click Install and close."
+                    .into(),
+                cx,
+            );
+        }
     }
 
     /// Show the details dialog (once: a second request while it is open does nothing).
@@ -2315,7 +2347,11 @@ impl Root {
         let live = self.ws.panes().filter(|(_, p)| p.view.is_live(cx)).count();
         let all: Vec<PaneId> = self.ws.panes().map(|(id, _)| id).collect();
         let transfers = self.transfers_note(&all, cx);
-        if (self.settings.confirm_on_close && live > 0) || transfers.is_some() {
+        // An install-quit is caused by a download that finished, not by the person at that moment:
+        // it asks whenever a session is live, whatever "confirm on close" says.
+        let ask_for_sessions =
+            crate::update::state::ask_about_sessions(install, self.settings.confirm_on_close, live);
+        if ask_for_sessions || transfers.is_some() {
             let this = cx.entity();
             let mut message = match live {
                 0 => String::new(),
@@ -2325,10 +2361,18 @@ impl Root {
             if let Some(note) = &transfers {
                 message = format!("{message} {note}").trim().to_string();
             }
+            let (title, confirm_label) = if install {
+                (
+                    "Install the update and close NekoTerm?",
+                    "Install and close",
+                )
+            } else {
+                ("Quit NekoTerm?", "Quit")
+            };
             let spec = app::ConfirmSpec {
-                title: "Quit NekoTerm?".into(),
+                title: title.into(),
                 message,
-                confirm_label: "Quit".into(),
+                confirm_label: confirm_label.into(),
                 danger: true,
                 unattended: false,
                 quiet_period: false,
@@ -2401,8 +2445,18 @@ impl Root {
     }
 
     /// [`Self::quit_now`]; with `install` the verified installer is started at the very end, just
-    /// before the process exits. If it cannot be started the app stays open and says why.
+    /// before the process exits. Before anything is shut down for an install the controller
+    /// re-opens the verified file and agrees that an installer may be started; if not, nothing is
+    /// shut down and the person is told why.
     fn quit_now_with(&mut self, install: bool, cx: &mut Context<Self>) {
+        if install {
+            let ok = self.update.update(cx, |u, cx| u.commit_install_quit(cx));
+            if let Err(why) = ok {
+                self.toast(ToastLevel::Error, why, cx);
+                return;
+            }
+        }
+        self.quitting = true;
         let ids: Vec<PaneId> = self.ws.panes().map(|(id, _)| id).collect();
         let mut waits = std::mem::take(&mut self.cleanups);
         for id in ids {
@@ -2427,12 +2481,24 @@ impl Root {
         .detach();
     }
 
-    /// The last step of quitting: start the installer when one was asked for, then exit.
+    /// The last step of quitting: start the installer when one was asked for, then exit. If the
+    /// installer cannot be started the person has already agreed to quit and the file transfers
+    /// are shut down, so the app does not stay as a half-closed window: it says so in plain words
+    /// (an error notice stays 8 seconds) and closes after that.
     fn finish_quit(&mut self, install: bool, cx: &mut Context<Self>) {
         if install {
             let started = self.update.update(cx, |u, cx| u.start_installer(cx));
             if let Err(why) = started {
-                self.toast(ToastLevel::Error, why, cx);
+                self.toast(
+                    ToastLevel::Error,
+                    format!("{why} NekoTerm closes in a few seconds."),
+                    cx,
+                );
+                cx.spawn(async move |_this, cx| {
+                    cx.background_executor().timer(Duration::from_secs(8)).await;
+                    let _ = cx.update(|cx| cx.quit());
+                })
+                .detach();
                 return;
             }
         }

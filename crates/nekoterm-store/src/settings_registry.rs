@@ -575,7 +575,7 @@ static REGISTRY: &[SettingInfo] = &[
         DefaultValue::Bool(true),
         Some(Page::General),
         "Check for updates automatically",
-        "",
+        "Checks the GitHub releases page for a newer version; nothing is downloaded or installed without your click.",
     )
     .keywords(&["update", "upgrade", "new version", "release", "download"]),
     row(
