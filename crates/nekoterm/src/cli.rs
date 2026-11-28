@@ -17,6 +17,7 @@ use std::fmt;
 pub enum Cli {
     Help,
     Version,
+    License,
     /// Start (or hand over to the running instance) with at most one thing to open.
     Run(Option<Open>),
 }
@@ -63,6 +64,7 @@ usage: nekoterm [URL]
   --                   end of options
   -h, --help           show this help and exit
   -V, --version        show the version and exit
+  --license            show the licence text and its required notice, and exit
 
 Passwords, key passphrases, commands to run and proxy commands cannot be given on the command
 line or in a link; NekoTerm asks for them itself. If NekoTerm is already running for this
@@ -72,6 +74,9 @@ profile, the request is handed to that window.
 pub fn version_text() -> String {
     format!("nekoterm {}", env!("CARGO_PKG_VERSION"))
 }
+
+/// The repo's `LICENSE` file itself (terms, URL and the `Required Notice:` line), no second copy.
+pub const LICENSE_TEXT: &str = include_str!("../../../LICENSE");
 
 fn plain_option_name(a: &str) -> Option<String> {
     let ok = a.len() <= 24
@@ -116,6 +121,7 @@ where
             "--" if inline.is_none() => options_ended = true,
             "-h" | "--help" if inline.is_none() => return Ok(Cli::Help),
             "-V" | "--version" if inline.is_none() => return Ok(Cli::Version),
+            "--license" if inline.is_none() => return Ok(Cli::License),
             "--bookmark" => {
                 let v = match inline {
                     Some(v) => v,
@@ -174,6 +180,7 @@ mod tests {
         assert_eq!(p(&["-h"]), Ok(Cli::Help));
         assert_eq!(p(&["--version"]), Ok(Cli::Version));
         assert_eq!(p(&["-V"]), Ok(Cli::Version));
+        assert_eq!(p(&["--license"]), Ok(Cli::License));
         assert_eq!(
             p(&["ssh://u@h:22"]),
             Ok(Cli::Run(Some(Open::Url("ssh://u@h:22".into()))))
@@ -300,5 +307,9 @@ mod tests {
             HELP.contains("--bookmark") && HELP.contains("--connect") && HELP.contains("--version")
         );
         assert!(version_text().starts_with("nekoterm "));
+        assert!(
+            LICENSE_TEXT.contains("PolyForm Noncommercial")
+                && LICENSE_TEXT.contains("\nRequired Notice: Copyright ")
+        );
     }
 }

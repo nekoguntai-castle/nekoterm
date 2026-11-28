@@ -3,7 +3,7 @@ name = "nekoterm-store"
 version = "0.1.0"
 edition = "2021"
 description = "UI-agnostic persistent data store for NekoTerm: bookmarks, secrets, themes, settings, history"
-license = "MIT"
+license = "PolyForm-Noncommercial-1.0.0"
 
 [dependencies]
 rusqlite = { version = "0.43", features = ["bundled"] }

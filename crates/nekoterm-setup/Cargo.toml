@@ -3,7 +3,7 @@ name = "nekoterm-setup"
 version = "0.1.0"
 edition = "2021"
 description = "NekoTerm per-user Windows installer and uninstaller (one small exe; the payload zip is appended to it by scripts/windows/build-setup.ps1)"
-license = "MIT"
+license = "PolyForm-Noncommercial-1.0.0"
 publish = false
 
 [[bin]]
