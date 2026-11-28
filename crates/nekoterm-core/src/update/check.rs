@@ -34,13 +34,16 @@ impl Channel {
 /// Ask the release server whether a version newer than `current` exists for `target` on the stable
 /// channel. See [`check_on`].
 pub fn check(cfg: &Config, current: &Version, target: Target) -> Result<CheckOutcome, UpdateError> {
-    check_on(cfg, current, target, Channel::Stable)
+    check_on(cfg, current, target, Channel::Stable, None)
 }
 
 /// Ask the release server whether a version newer than `current` exists for `target` on `channel`.
 /// Sends one request with the header `User-Agent: NekoTerm/<current>` and nothing about the user.
 /// Nothing is downloaded but the release document or list (at most [`MAX_API_BYTES`]). The whole
-/// lookup, every redirect hop included, takes at most [`CHECK_TIMEOUT`]. Everything after the choice
+/// lookup, every redirect hop included, takes at most [`CHECK_TIMEOUT`]. `skipped` (an automatic check
+/// passes the version the person chose to skip, a manual one `None`) is left out of the choice on the
+/// release-candidate channel, so a skipped candidate never hides a newer version that is not
+/// skipped; the stable channel has one release and ignores it (the app hides that one itself). Everything after the choice
 /// of release (asset names, signature, trusted comment) is the same on both channels.
 ///
 /// GitHub answers `404` to "the latest release" when the repository has no published release (and
@@ -51,8 +54,9 @@ pub fn check_on(
     current: &Version,
     target: Target,
     channel: Channel,
+    skipped: Option<Version>,
 ) -> Result<CheckOutcome, UpdateError> {
-    check_within(cfg, current, target, channel, CHECK_TIMEOUT)
+    check_within(cfg, current, target, channel, skipped, CHECK_TIMEOUT)
 }
 
 /// [`check_on`] with another total time (the test hook for the one-deadline rule).
@@ -63,7 +67,7 @@ pub fn check_with_timeout(
     target: Target,
     total: std::time::Duration,
 ) -> Result<CheckOutcome, UpdateError> {
-    check_within(cfg, current, target, Channel::Stable, total)
+    check_within(cfg, current, target, Channel::Stable, None, total)
 }
 
 fn check_within(
@@ -71,6 +75,7 @@ fn check_within(
     current: &Version,
     target: Target,
     channel: Channel,
+    skipped: Option<Version>,
     total: std::time::Duration,
 ) -> Result<CheckOutcome, UpdateError> {
     let client = Client::new(cfg, &current.to_string(), total);
@@ -86,7 +91,7 @@ fn check_within(
     let body = read_bounded(resp, MAX_API_BYTES)?;
     match channel {
         Channel::Stable => parse_release(&body, current, target, cfg),
-        Channel::ReleaseCandidates => parse_release_list(&body, current, target, cfg),
+        Channel::ReleaseCandidates => parse_release_list(&body, current, skipped, target, cfg),
     }
 }
 

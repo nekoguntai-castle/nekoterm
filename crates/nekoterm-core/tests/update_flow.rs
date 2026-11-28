@@ -790,7 +790,7 @@ fn rc(n: u32) -> Version {
 }
 
 fn check_rc(fx: &Fixture, current: &Version, ch: Channel) -> Result<CheckOutcome, UpdateError> {
-    check_on(&fx.cfg, current, TARGET, ch)
+    check_on(&fx.cfg, current, TARGET, ch, None)
 }
 
 fn offered_on(fx: &Fixture, current: &Version, ch: Channel) -> Offer {
@@ -963,4 +963,58 @@ fn the_list_lookup_sends_the_same_headers_and_a_bounded_page() {
         .expect("ua")
         .1;
     assert_eq!(ua, "NekoTerm/0.1.0-rc.1");
+}
+
+#[test]
+fn a_404_on_the_list_is_no_release_not_an_error() {
+    let fx = Fixture::new();
+    fx.server.route(LIST_PATH, Resp::status(404));
+    assert_eq!(
+        check_rc(&fx, &rc(1), RC).unwrap(),
+        CheckOutcome::NoUpdate(NoUpdate::NoRelease)
+    );
+    fx.server.route(LIST_PATH, Resp::ok(b"[]".to_vec()));
+    assert_eq!(
+        check_rc(&fx, &rc(1), RC).unwrap(),
+        CheckOutcome::NoUpdate(NoUpdate::NoRelease)
+    );
+}
+
+#[test]
+fn an_asset_on_a_foreign_host_in_the_list_is_not_an_installer() {
+    let fx = Fixture::new();
+    let name = "NekoTerm-Setup-0.1.0-rc.2-x64.exe";
+    let sig = format!("{name}.minisig");
+    let foreign = |n: &str| {
+        serde_json::json!({
+            "name": n, "size": 100,
+            "browser_download_url": format!("https://evil.test/nekoguntai-castle/nekoterm/releases/download/v0.1.0-rc.2/{n}"),
+        })
+    };
+    let doc = serde_json::json!([{
+        "tag_name": "v0.1.0-rc.2", "draft": false, "prerelease": true,
+        "name": "x", "body": "", "assets": [foreign(name), foreign(&sig)],
+    }]);
+    fx.server.route(LIST_PATH, Resp::ok(doc.to_string()));
+    let o = offered_on(&fx, &rc(1), RC);
+    assert_eq!(o.version, rc(2));
+    assert!(
+        o.installer.is_none(),
+        "an installer on another host was accepted"
+    );
+}
+
+#[test]
+fn a_skipped_version_is_passed_over_on_the_list_and_a_manual_check_shows_it() {
+    let fx = Fixture::new();
+    fx.publish_list(
+        &[("v0.1.0-rc.2", false), ("v0.1.0-rc.3", false)],
+        &payload(100),
+    );
+    let skipped = check_on(&fx.cfg, &rc(1), TARGET, RC, Some(rc(3))).unwrap();
+    match skipped {
+        CheckOutcome::Available(o) => assert_eq!(o.version, rc(2)),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(offered_on(&fx, &rc(1), RC).version, rc(3));
 }
