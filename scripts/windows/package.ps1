@@ -154,18 +154,12 @@ try {
     [System.IO.File]::WriteAllText((Join-Path $root 'version.txt'), "$Version`r`n")
     [System.IO.File]::WriteAllText((Join-Path $root 'arch.txt'), "$Arch`r`n")
 
-    # NekoTerm's own licence, if the repo has one (it has none yet: say so rather than invent one).
-    $own = @(Get-ChildItem -LiteralPath $RepoRoot -File | Where-Object { $_.Name -match '^(LICEN[SC]E|COPYING)' } | Sort-Object Name)
-    if ($own.Count -gt 0) {
-        foreach ($o in $own) {
-            $dn = 'NekoTerm-' + $o.Name
-            if (-not [System.IO.Path]::GetExtension($o.Name)) { $dn += '.txt' }
-            Copy-Item -LiteralPath $o.FullName -Destination (Join-Path $root "licenses\$dn")
-        }
-    } else {
-        Write-Warning 'No LICENSE file in the repo root: the package has no NekoTerm licence text. The owner must decide the licence before a public release.'
+    # Licences: NekoTerm-LICENSE.txt, ConPTY-MIT-LICENSE.txt, ConPTY-NOTICE.txt, THIRD-PARTY-RUST.txt (copy-licences.ps1; it fails when a source is missing or THIRD-PARTY-RUST.txt is stale).
+    & (Join-Path $PSScriptRoot 'copy-licences.ps1') -Dest $root
+    if ($LASTEXITCODE -ne 0 -and $null -ne $LASTEXITCODE) { Fail 'copy-licences.ps1 failed' }
+    foreach ($l in 'NekoTerm-LICENSE.txt', 'ConPTY-MIT-LICENSE.txt', 'ConPTY-NOTICE.txt', 'THIRD-PARTY-RUST.txt') {
+        if (-not (Test-Path -LiteralPath (Join-Path $root "licenses\$l") -PathType Leaf)) { Fail "licenses\$l is missing from the staged package" }
     }
-    Copy-Item -LiteralPath (Join-Path $PkgSrc 'licenses\ConPTY-MIT-LICENSE.txt') -Destination (Join-Path $root 'licenses\ConPTY-MIT-LICENSE.txt')
 
     # 5. Zip with forward-slash entry names, sorted order and a fixed entry timestamp (the output differs only by what the inputs differ in).
     $OutDirFull = [System.IO.Path]::GetFullPath($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutDir))

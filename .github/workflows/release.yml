@@ -1,5 +1,6 @@
-# Windows release: build on GitHub-hosted runners when a v<X.Y.Z> tag is pushed, sign every asset with
-# minisign, verify the signatures, publish a GitHub release. Details: docs/windows-arm64.md,
+# Windows release: build on GitHub-hosted runners when a v<X.Y.Z> or v<X.Y.Z-rc.N> tag is pushed, sign every
+# asset with minisign, verify the signatures, publish a GitHub release (a pre-release, never "latest", for an
+# rc tag). Details: docs/windows-arm64.md,
 # "Release workflow (GitHub)".
 #
 # Forgejo ignores this directory: its runner reads the first of .forgejo/workflows, .gitea/workflows,
@@ -47,6 +48,29 @@ jobs:
           REF_NAME: ${{ github.ref_name }}
           EVENT_NAME: ${{ github.event_name }}
         run: ./scripts/ci/release-version.ps1 -RefName $env:REF_NAME -EventName $env:EVENT_NAME
+
+      # The third-party notices (packaging/windows/licenses/THIRD-PARTY-RUST.txt) are checked here, before the long build,
+      # and again by package.ps1. The check needs the toolchain from rust-toolchain.toml (its standard-library notice is
+      # part of the file) and the sources of the Windows crates, which `cargo fetch --target` downloads and nothing else.
+      - name: Rust toolchain from rust-toolchain.toml (for the notices check)
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $m = Select-String -LiteralPath rust-toolchain.toml -Pattern '^\s*channel\s*=\s*"([^"]+)"'
+          if (-not $m) { throw 'no channel in rust-toolchain.toml' }
+          $channel = $m.Matches[0].Groups[1].Value
+          rustup toolchain install $channel --profile minimal --no-self-update
+          $v = (& rustc "+$channel" --version)
+          Write-Host $v
+          if ($v -notmatch [regex]::Escape($channel)) { throw "rustc reports '$v', rust-toolchain.toml pins $channel" }
+
+      - name: Third-party notices are up to date
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo fetch --locked --target aarch64-pc-windows-msvc --target x86_64-pc-windows-msvc
+          ./scripts/windows/gen-third-party.ps1 -Check
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Tagged commit is on main and the tag has not moved
         if: github.event_name == 'push'
@@ -112,6 +136,14 @@ jobs:
           $v = (& rustc "+$channel" --version)
           Write-Host $v
           if ($v -notmatch [regex]::Escape($channel)) { throw "rustc reports '$v', rust-toolchain.toml pins $channel" }
+
+      # package.ps1 checks the third-party notices (gen-third-party.ps1 -Check) offline, for both Windows targets: fetch
+      # their crate sources first (only the Windows ones; --target leaves the Linux-only crates out).
+      - name: Fetch crate sources of both Windows targets
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo fetch --locked --target aarch64-pc-windows-msvc --target x86_64-pc-windows-msvc
 
       - name: ConPTY package (pinned by SHA-256)
         env:
@@ -281,8 +313,11 @@ jobs:
           TAG: ${{ github.ref_name }}
           SHA: ${{ github.sha }}
           VERSION: ${{ steps.version.outputs.version }}
+          PRERELEASE: ${{ steps.version.outputs.prerelease }}
         run: |
           $ErrorActionPreference = 'Stop'
+          $isRc = $env:PRERELEASE -eq 'true'
+          if ($isRc -ne ($env:VERSION -match '-rc\.')) { throw "prerelease=$env:PRERELEASE does not fit version $env:VERSION" }
           $files = @(Get-ChildItem -LiteralPath dist -File | Sort-Object Name)
           if ($files.Count -ne 12) { throw "expected 12 files (6 assets and 6 signatures), found $($files.Count)" }
 
@@ -294,7 +329,10 @@ jobs:
             Write-Host "resuming the existing draft release $env:TAG"
           } elseif (("$json") -match 'release not found') {
             $notes = "NekoTerm $env:VERSION for Windows, ARM64 and x64: installer (Setup), portable exe and zip package. Every file has a .minisig signature made with the NekoTerm release key (key id EA8BA53E8E3CAB99); the signed comment is 'file:<name> version:$env:VERSION'."
-            gh release create $env:TAG --draft --verify-tag --target $env:SHA --title "NekoTerm $env:VERSION" --notes $notes
+            # A release candidate is a pre-release from the start (never "latest").
+            $kind = if ($isRc) { @('--prerelease') } else { @() }
+            if ($isRc) { $notes = "Release candidate. $notes" }
+            gh release create $env:TAG --draft @kind --verify-tag --target $env:SHA --title "NekoTerm $env:VERSION" --notes $notes
             if ($LASTEXITCODE -ne 0) { throw 'gh release create failed' }
           } else { throw "gh release view failed: $json" }
 
@@ -306,6 +344,9 @@ jobs:
           $want = @($files | ForEach-Object Name)
           if (($have -join '|') -cne ($want -join '|')) { throw "draft has [$($have -join ', ')], expected [$($want -join ', ')]" }
 
-          gh release edit $env:TAG --draft=false
+          # The draft goes public here, for a final release and for a release candidate alike. A candidate is
+          # published as a pre-release and explicitly not "latest" (also when an earlier run's draft is resumed).
+          if ($isRc) { gh release edit $env:TAG --draft=false --prerelease --latest=false }
+          else { gh release edit $env:TAG --draft=false --prerelease=false --latest }
           if ($LASTEXITCODE -ne 0) { throw 'gh release edit failed' }
           Write-Host "published $env:TAG"

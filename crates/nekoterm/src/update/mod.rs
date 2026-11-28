@@ -18,7 +18,7 @@
 //!   releases page address.
 //! * All of it (check, offer, download, verified file, cancel, quit, spawn guard, the stored last
 //!   check and skipped version) is one [`state::Machine`] with unit-tested transitions.
-//! * A build whose own version is not `X.Y.Z` has updating switched off: no check, no offer.
+//! * A build whose own version is not `X.Y.Z` or `X.Y.Z-rc.N` has updating switched off: no check, no offer.
 
 pub mod dialog;
 mod hooks;
@@ -120,7 +120,7 @@ impl UpdateController {
         if running.is_none() {
             // Never a fallback such as 0.0.0: that would offer every release forever.
             eprintln!(
-                "nekoterm: update: this build's version ({}) is not X.Y.Z; updating is off",
+                "nekoterm: update: this build's version ({}) is not X.Y.Z or X.Y.Z-rc.N; updating is off",
                 env!("CARGO_PKG_VERSION")
             );
         }

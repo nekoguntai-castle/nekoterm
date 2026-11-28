@@ -2,7 +2,7 @@
 .SYNOPSIS
   Check that -Dir holds exactly the release assets and their signatures, and that every signature verifies
   with the public key in packaging/minisign.pub, has key id EA8BA53E8E3CAB99, and carries the trusted comment
-  "file:<asset name> version:<X.Y.Z>".
+  "file:<asset name> version:<X.Y.Z or X.Y.Z-rc.N>".
 #>
 #requires -Version 7
 [CmdletBinding()]
@@ -18,6 +18,7 @@ $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version 2.0
 . (Join-Path $PSScriptRoot 'release-assets.ps1')
 if (-not $PubKeyFile) { $PubKeyFile = Join-Path $PSScriptRoot '..\..\packaging\minisign.pub' }
+if ($Version -notmatch $ReleaseVersionPattern) { throw "version '$Version' is not X.Y.Z or X.Y.Z-rc.N" }
 $Dir = (Resolve-Path -LiteralPath $Dir).Path
 
 # Public key: a "RW" line of 56 base64 characters. A placeholder file has none.

@@ -1,7 +1,7 @@
 <#
 .SYNOPSIS
   Sign every release asset in -Dir with minisign. One <asset>.minisig per asset, trusted comment
-  "file:<asset name> version:<X.Y.Z>".
+  "file:<asset name> version:<X.Y.Z or X.Y.Z-rc.N>".
 .DESCRIPTION
   The secret key comes only from the environment variable NEKOTERM_RELEASE_SIGNING_KEY (the contents of the
   minisign secret key file). It is written to $RUNNER_TEMP\release-signing.key (a new file whose ACL is set to the
@@ -31,7 +31,7 @@ $PSNativeCommandUseErrorActionPreference = $true
 Set-StrictMode -Version 2.0
 . (Join-Path $PSScriptRoot 'release-assets.ps1')
 
-if ($Version -notmatch '^[0-9]+\.[0-9]+\.[0-9]+$') { throw "version '$Version' is not X.Y.Z" }
+if ($Version -notmatch $ReleaseVersionPattern) { throw "version '$Version' is not X.Y.Z or X.Y.Z-rc.N" }
 $secret = if ($Throwaway) { $null } else { $env:NEKOTERM_RELEASE_SIGNING_KEY }
 if (-not $Throwaway -and (-not $secret -or -not $secret.Trim())) { throw 'NEKOTERM_RELEASE_SIGNING_KEY is empty or not set: add the release signing key as a repository secret of that name.' }
 if (-not $KeyFile) {
