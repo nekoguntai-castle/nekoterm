@@ -56,7 +56,7 @@ fi
 unset NEKOTERM_TELNET_TESTS
 
 set +e
-cargo test --release -p nekoterm-core --features telnet --test telnet_docker --no-fail-fast -- --nocapture --test-threads 1 2>&1 | tee "$LOG"
+cargo test --release -p nekoterm-core --all-features --test telnet_docker --no-fail-fast -- --nocapture --test-threads 1 2>&1 | tee "$LOG"
 status=${PIPESTATUS[0]}
 set -e
 [ "$status" -eq 0 ] || exit "$status"
@@ -76,7 +76,7 @@ fi
 repeat=${TELNET_TEST_REPEAT:-0}
 failed=0
 for i in $(seq 1 "$repeat"); do
-  if ! cargo test --release -p nekoterm-core --features telnet --test telnet_docker all_256_byte_values -- --test-threads 1 >"$ROOT/target/telnet-repeat.log" 2>&1; then
+  if ! cargo test --release -p nekoterm-core --all-features --test telnet_docker all_256_byte_values -- --test-threads 1 >"$ROOT/target/telnet-repeat.log" 2>&1; then
     failed=$((failed + 1))
     echo "telnet-tests: repeat $i failed" >&2
     tail -n 20 "$ROOT/target/telnet-repeat.log" >&2
