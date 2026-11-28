@@ -18,7 +18,8 @@ use crate::util::{fold, new_id, now_ms};
 /// own, so labels need no schema change; a document that is not valid JSON has none.
 const SUMMARY_COLS: &str =
     "id, title, group_id, kind, host, username, tags, color, sort_order, last_used_at, use_count, \
-     CASE WHEN json_valid(data) THEN json_extract(data, '$.env_label') END";
+     CASE WHEN json_valid(data) THEN json_extract(data, '$.env_label') END, \
+     CASE WHEN json_valid(data) THEN json_extract(data, '$.profile_id') END";
 
 fn split_tags(s: &str) -> Vec<String> {
     s.split('\n')
@@ -44,6 +45,10 @@ fn row_summary(r: &Row<'_>) -> rusqlite::Result<BookmarkSummary> {
             .get::<_, Option<String>>(11)
             .unwrap_or(None)
             .filter(|s| crate::env_label::valid_ref(s)),
+        profile_id: r
+            .get::<_, Option<String>>(12)
+            .unwrap_or(None)
+            .filter(|s| crate::util::valid_id(s)),
     })
 }
 
@@ -886,6 +891,32 @@ impl Store {
 
     /// The whole hierarchy: nested groups, each with its bookmarks (summaries),
     /// plus top-level bookmarks. Two queries, no JSON parsing.
+    /// How many bookmarks, folders and profiles name the environment label `id` (the question
+    /// before a custom label is deleted).
+    pub fn env_label_uses(&self, id: &str) -> Result<usize> {
+        let bookmarks = self
+            .list_summaries()?
+            .iter()
+            .filter(|b| b.env_label.as_deref() == Some(id))
+            .count();
+        let folders = self
+            .list_groups()?
+            .iter()
+            .filter(|g| g.env_label() == Some(id))
+            .count();
+        let profiles = self
+            .list_profiles()?
+            .iter()
+            .filter(|p| {
+                p.values
+                    .get(crate::env_label::PROFILE_KEY)
+                    .and_then(|v| v.as_str())
+                    == Some(id)
+            })
+            .count();
+        Ok(bookmarks + folders + profiles)
+    }
+
     pub fn tree(&self) -> Result<Tree> {
         let groups = self.list_groups()?;
         let summaries = self.list_summaries()?;

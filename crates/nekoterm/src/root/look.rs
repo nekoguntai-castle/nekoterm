@@ -239,58 +239,112 @@ impl Root {
         }
     }
 
+    /// The labels the settings define, worked out once per settings change (not per tab per draw).
+    fn env_labels_cached(&self) -> Arc<Vec<nekoterm_store::env_label::EnvLabel>> {
+        let mut c = self.label_cache.borrow_mut();
+        if let Some((g, l)) = &*c
+            && *g == self.look_gen
+        {
+            return l.clone();
+        }
+        let l = Arc::new(nekoterm_store::env_label::labels(
+            self.settings
+                .extra
+                .get(nekoterm_store::env_label::SETTING_KEY),
+        ));
+        *c = Some((self.look_gen, l.clone()));
+        l
+    }
+
+    /// Forget the marks of panes that no longer exist.
+    pub(super) fn prune_marks(&self) {
+        self.mark_cache
+            .borrow_mut()
+            .retain(|p| self.ws.pane(*p).is_some());
+        self.last_env
+            .borrow_mut()
+            .retain(|p, _| self.ws.pane(*p).is_some());
+    }
+
     /// What a pane's mark is (`tab_mark`) and the colour that washes its tab: where the session came
     /// from, the environment label that applies (the bookmark's own, then its folders', then the
     /// profile's), the user's own colour for the bookmark and whether the tab is private. The
-    /// bookmark and its folders are read from the sidebar's copy of the tree at every draw, so an
-    /// edit shows at once; the values the tab opened with are the fallback.
+    /// bookmark and its folders are read from the sidebar's copy of the tree; an edit shows at
+    /// once because the answer is kept only while nothing it is worked out from has changed (the
+    /// settings, the profiles, the theme, the loaded tree, the pane's own layers). A bookmark or
+    /// folder that has left the tree keeps the mark it last had (`mark_cache::env_for`).
     pub(super) fn pane_marking(
         &self,
         pane: PaneId,
         cx: &gpui::App,
     ) -> (crate::tab_mark::Mark, Option<nekoterm_store::Color>) {
         use crate::tab_mark::{self, Source};
-        use nekoterm_store::env_label;
         let Some(ps) = self.ws.pane(pane) else {
             return (tab_mark::Mark::NONE, None);
         };
         let sidebar = self.sidebar.read(cx);
-        let mut layers = ps.layers.clone();
-        let (own, folders) = match ps.bookmark_id.as_deref().and_then(|id| sidebar.env_of(id)) {
-            Some(env) => {
-                layers.tint = env.color.clone();
-                (env.label, env.folders)
-            }
-            None => (
-                layers.env_label.clone(),
-                sidebar
-                    .folder_labels_of(layers.group_id.as_deref())
-                    .unwrap_or_default(),
-            ),
+        let tree_gen = sidebar.tree_gen();
+        let private = self.pane_is_private(pane);
+        let kind: u8 = match (&ps.view, ps.bookmark_id.as_deref()) {
+            (Pane::Local(_), _) => 0,
+            (_, Some(_)) => 1,
+            (_, None) => 2,
         };
-        let profile = self.profile_for(&layers);
-        let resolved = resolve(&self.settings, profile, &layers.overrides);
+        let same = |k: &MarkKey| {
+            k.look_gen == self.look_gen
+                && k.tree_gen == tree_gen
+                && k.kind == kind
+                && k.private == private
+                && k.bookmark.as_deref() == ps.bookmark_id.as_deref()
+                && k.layers == ps.layers
+        };
+        if let Some(hit) = self.mark_cache.borrow().lookup(pane, same) {
+            return hit;
+        }
+
+        let live = ps.bookmark_id.as_deref().and_then(|id| sidebar.env_of(id));
+        let mut last = self.last_env.borrow_mut();
+        if let Some(env) = &live {
+            last.insert(pane, env.clone());
+        }
+        let opened = crate::sidebar::BookmarkEnv {
+            label: ps.layers.env_label.clone(),
+            color: ps.layers.tint.clone(),
+            folders: sidebar
+                .folder_labels_of(ps.layers.group_id.as_deref())
+                .unwrap_or_default(),
+            profile_label: None,
+        };
+        let env = crate::mark_cache::env_for(live, last.get(&pane), opened);
+        drop(last);
+
+        // One resolve of the settings serves the profile's label and the tab's colour.
+        let profile = self.profile_for(&ps.layers);
+        let resolved = resolve(&self.settings, profile, &ps.layers.overrides);
         let profile_label = resolved
             .values
             .extra
-            .get(env_label::PROFILE_KEY)
+            .get(nekoterm_store::env_label::PROFILE_KEY)
             .and_then(|v| v.as_str());
-        let all = env_label::labels(self.settings.extra.get(env_label::SETTING_KEY));
-        let label = tab_mark::label_for(&all, own.as_deref(), &folders, profile_label);
-        let own_colour = crate::tab_tint::for_layers(&self.settings, profile, &layers);
+        let all = self.env_labels_cached();
+        let label = tab_mark::label_for(&all, env.label.as_deref(), &env.folders, profile_label);
+        let own_colour = crate::tab_tint::for_resolved(env.color.as_deref(), &resolved.values);
         let source = match (&ps.view, ps.bookmark_id.as_deref()) {
             (Pane::Local(_), _) => Source::Local,
             (_, Some(id)) => Source::Bookmark(id),
             (_, None) => Source::Quick,
         };
-        let mark = tab_mark::tab_mark(
-            source,
-            label,
-            own_colour,
-            self.pane_is_private(pane),
-            &self.palette,
-        );
-        (mark, tab_mark::wash(label, own_colour))
+        let mark = tab_mark::tab_mark(source, label, own_colour, private, &self.palette);
+        let answer = (mark, tab_mark::wash(label, own_colour));
+        let key = MarkKey {
+            look_gen: self.look_gen,
+            tree_gen,
+            kind,
+            private,
+            bookmark: ps.bookmark_id.clone(),
+            layers: ps.layers.clone(),
+        };
+        self.mark_cache.borrow_mut().fill(pane, key, answer)
     }
 
     /// Whether a pane belongs to a private tab, which shows the private style of the mark instead
@@ -401,6 +455,23 @@ impl Root {
     }
 }
 
+/// What a kept tab mark was worked out from (see `pane_marking`).
+pub(super) struct MarkKey {
+    look_gen: u64,
+    tree_gen: u64,
+    kind: u8,
+    private: bool,
+    bookmark: Option<String>,
+    layers: Layers,
+}
+
+pub(super) type MarkCacheCell = std::cell::RefCell<
+    crate::mark_cache::MarkCache<
+        PaneId,
+        MarkKey,
+        (crate::tab_mark::Mark, Option<nekoterm_store::Color>),
+    >,
+>;
 #[cfg(test)]
 mod tests {
     use super::*;

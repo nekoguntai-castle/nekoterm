@@ -65,6 +65,9 @@ pub struct BookmarkEnv {
     pub label: Option<String>,
     pub color: Option<String>,
     pub folders: Vec<Option<String>>,
+    /// The label of the profile the bookmark uses (the tab's third level). The root works it out
+    /// from the tab's resolved settings; the sidebar's dot uses `profile_label_for`.
+    pub profile_label: Option<String>,
 }
 
 /// The labels of a folder and its ancestors, nearest first.
@@ -87,6 +90,7 @@ pub fn bookmark_env(index: &HashMap<String, NodeInfo>, id: &str) -> Option<Bookm
             label: b.env_label.clone(),
             color: b.color.clone(),
             folders: folder_labels(index, b.group_id.as_deref()),
+            profile_label: None,
         }),
         NodeInfo::Group { .. } => None,
     }
@@ -103,7 +107,12 @@ pub fn dot_color(
     p: &Palette,
 ) -> Option<nekoterm_store::Color> {
     use crate::tab_mark::{Source, label_for, tab_mark};
-    let label = label_for(labels, env.label.as_deref(), &env.folders, None);
+    let label = label_for(
+        labels,
+        env.label.as_deref(),
+        &env.folders,
+        env.profile_label.as_deref(),
+    );
     let own = env.color.as_deref().and_then(crate::tab_tint::parse);
     let source = if kind == "local" {
         Source::Local
@@ -114,17 +123,43 @@ pub fn dot_color(
     m.is_shown().then_some(m.color)
 }
 
+/// The environment label a profile gives: the profile the bookmark names, else the default
+/// profile, with the global value under it; a value that is not a well-formed id is skipped, as
+/// the settings resolver skips it. (Whether the id is defined is the label list's business.)
+pub fn profile_label_for(
+    s: &nekoterm_store::settings::AppSettings,
+    profiles: &[nekoterm_store::profiles::Profile],
+    bookmark_profile: Option<&str>,
+) -> Option<String> {
+    use nekoterm_store::env_label::{PROFILE_KEY, valid_ref};
+    let ok = |v: Option<&serde_json::Value>| {
+        v.and_then(|v| v.as_str())
+            .filter(|t| valid_ref(t))
+            .map(str::to_string)
+    };
+    let profile = crate::appearance::pick_profile(
+        profiles,
+        bookmark_profile,
+        s.default_profile_id.as_deref(),
+    );
+    profile
+        .and_then(|p| ok(p.values.get(PROFILE_KEY)))
+        .or_else(|| ok(s.extra.get(PROFILE_KEY)))
+}
+
 /// The dot of a row: a bookmark's (`dot_color`), or a folder's own colour, else the colour of its
 /// label.
 pub fn row_dot(
     info: Option<&NodeInfo>,
     index: &HashMap<String, NodeInfo>,
     labels: &[nekoterm_store::env_label::EnvLabel],
+    profile_label: &dyn Fn(Option<&str>) -> Option<String>,
     p: &Palette,
 ) -> Option<nekoterm_store::Color> {
     match info? {
         NodeInfo::Bookmark(b) => {
-            let env = bookmark_env(index, &b.id)?;
+            let mut env = bookmark_env(index, &b.id)?;
+            env.profile_label = profile_label(b.profile_id.as_deref());
             dot_color(labels, &env, &b.id, &b.kind, p)
         }
         NodeInfo::Group {
@@ -483,6 +518,8 @@ pub struct Sidebar {
     search: Entity<TextField>,
     _search_sub: Subscription,
     loaded: Option<Loaded>,
+    /// Counts the trees applied, so what is worked out from the tree can tell it changed.
+    tree_gen: u64,
     load_gen: u64,
     expanded: HashSet<String>,
     expanded_initialised: bool,
@@ -528,6 +565,7 @@ impl Sidebar {
             search,
             _search_sub: sub,
             loaded: None,
+            tree_gen: 0,
             load_gen: 0,
             expanded: HashSet::new(),
             expanded_initialised: false,
@@ -609,6 +647,7 @@ impl Sidebar {
                                 this.expanded.insert(RECENT_KEY.into());
                             }
                         }
+                        this.tree_gen += 1;
                         this.loaded = Some(Loaded {
                             tree: Arc::new(tree),
                             nodes: Arc::new(nodes),
@@ -716,6 +755,11 @@ impl Sidebar {
     }
 
     // ------------------------------------------------------------- helpers
+
+    /// Which tree is loaded (0: none yet); it changes whenever a tree is applied.
+    pub fn tree_gen(&self) -> u64 {
+        self.tree_gen
+    }
 
     /// The environment of a bookmark from the loaded tree (`None` before the tree is loaded or
     /// when the bookmark is gone).
@@ -1812,6 +1856,11 @@ impl Render for Sidebar {
                                 .extra
                                 .get(nekoterm_store::env_label::SETTING_KEY),
                         );
+                        let app_settings = crate::app::settings(cx);
+                        let app_profiles = crate::app::profiles(cx);
+                        let profile_label = |pid: Option<&str>| {
+                            profile_label_for(&app_settings, &app_profiles, pid)
+                        };
                         range
                             .filter_map(|ix| {
                                 let r = rows.get(ix)?;
@@ -1829,7 +1878,7 @@ impl Render for Sidebar {
                                     focused,
                                     hint.as_ref(),
                                     dragging,
-                                    row_dot(info, &index, &labels, &p),
+                                    row_dot(info, &index, &labels, &profile_label, &p),
                                     p,
                                     &me2,
                                 ))
@@ -2123,6 +2172,7 @@ mod tests {
             tags: vec![],
             color: None,
             env_label: None,
+            profile_id: None,
             sort_order: order,
             last_used_at: used,
             use_count: 0,
@@ -2508,6 +2558,7 @@ mod tests {
             label: None,
             color: None,
             folders: vec![None, Some("staging".into())],
+            profile_label: None,
         };
         assert_eq!(
             dot_color(&all, &inherited, "x", "ssh", &p),
@@ -2539,18 +2590,66 @@ mod tests {
     }
 
     #[test]
+    fn the_dot_follows_the_profiles_label_below_the_bookmark_and_folder() {
+        use nekoterm_store::env_label::{PROFILE_KEY, labels};
+        use nekoterm_store::profiles::Profile;
+        let p = Palette::from_theme(&nekoterm_store::theme::builtin_themes()[0]);
+        let all = labels(None);
+        let prof = |id: &str, label: &str| Profile {
+            id: id.into(),
+            name: id.into(),
+            sort_order: 0,
+            values: serde_json::json!({ PROFILE_KEY: label })
+                .as_object()
+                .cloned()
+                .unwrap_or_default(),
+            created_at: 0,
+            updated_at: 0,
+        };
+        let profiles = vec![prof("pp", "production"), prof("bad", "not valid")];
+        let s = nekoterm_store::settings::AppSettings::default();
+        assert_eq!(
+            profile_label_for(&s, &profiles, Some("pp")).as_deref(),
+            Some("production")
+        );
+        assert_eq!(profile_label_for(&s, &profiles, Some("bad")), None);
+        assert_eq!(profile_label_for(&s, &profiles, Some("gone")), None);
+        let mut d = s.clone();
+        d.default_profile_id = Some("pp".into());
+        assert_eq!(
+            profile_label_for(&d, &profiles, None).as_deref(),
+            Some("production")
+        ); /* a bookmark with only a profile label is drawn in the label's colour */
+        let env = BookmarkEnv {
+            profile_label: Some("production".into()),
+            ..BookmarkEnv::default()
+        };
+        assert_eq!(
+            dot_color(&all, &env, "x", "ssh", &p),
+            Some(crate::tab_mark::visible(all[0].color, &p))
+        ); /* a bookmark's own label still beats the profile's */
+        let env = BookmarkEnv {
+            label: Some("development".into()),
+            ..env
+        };
+        assert_eq!(
+            dot_color(&all, &env, "x", "ssh", &p),
+            Some(crate::tab_mark::visible(all[2].color, &p))
+        );
+    }
+    #[test]
     fn a_rows_dot_follows_the_kind_of_row() {
         use nekoterm_store::env_label::labels;
         let p = Palette::from_theme(&nekoterm_store::theme::builtin_themes()[0]);
         let all = labels(None);
         let idx = env_index();
-        assert!(row_dot(idx.get("plain"), &idx, &all, &p).is_some());
-        assert!(row_dot(idx.get("shell"), &idx, &all, &p).is_none());
+        assert!(row_dot(idx.get("plain"), &idx, &all, &|_| None, &p).is_some());
+        assert!(row_dot(idx.get("shell"), &idx, &all, &|_| None, &p).is_none());
         assert!(
-            row_dot(idx.get("top"), &idx, &all, &p).is_some(),
+            row_dot(idx.get("top"), &idx, &all, &|_| None, &p).is_some(),
             "a labelled folder shows its label"
         );
-        assert!(row_dot(idx.get("leaf"), &idx, &all, &p).is_none());
-        assert!(row_dot(None, &idx, &all, &p).is_none());
+        assert!(row_dot(idx.get("leaf"), &idx, &all, &|_| None, &p).is_none());
+        assert!(row_dot(None, &idx, &all, &|_| None, &p).is_none());
     }
 }

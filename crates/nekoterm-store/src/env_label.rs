@@ -87,8 +87,8 @@ pub fn is_builtin(id: &str) -> bool {
     matches!(id, PRODUCTION | STAGING | DEVELOPMENT)
 }
 
-/// Whether `id` is an id a label can have: a built-in, or `c-` and 1 to 37 lower-case letters,
-/// digits or dashes (what [`new_custom_id`] makes).
+/// Whether `id` is an id a label can have: a built-in, or `c-` and 1 to 38 lower-case letters,
+/// digits or dashes (40 characters in all; [`new_custom_id`] makes 14).
 pub fn valid_ref(id: &str) -> bool {
     if is_builtin(id) {
         return true;
@@ -324,10 +324,154 @@ pub fn clean_list(v: &Value, warnings: &mut Vec<String>) -> Option<Value> {
     Some(to_setting(&all))
 }
 
+/// Merge a cleaned imported list (see [`clean_list`]) into the local one, whatever the import
+/// strategy: labels are matched by id; an unknown id is added (up to [`MAX_CUSTOM`]); an id the
+/// local list has keeps its local definition, and a built-in keeps its local badge flag (a file
+/// never changes it). No local label is ever dropped, because bookmarks, folders and profiles
+/// point at them by id. A collision whose definition differs, or a label that did not fit, is
+/// reported in `warnings`.
+pub fn merge_imported(
+    local: Option<&Value>,
+    imported: &Value,
+    warnings: &mut Vec<String>,
+) -> Value {
+    let mut all = labels(local);
+    let mut collided = 0;
+    let mut surplus = 0;
+    let mut custom = all.iter().filter(|l| !l.builtin).count();
+    for l in labels(Some(imported)).into_iter().filter(|l| !l.builtin) {
+        match all.iter().find(|x| x.id == l.id) {
+            Some(mine) => {
+                if *mine != l {
+                    collided += 1;
+                }
+            }
+            None if custom >= MAX_CUSTOM => surplus += 1,
+            None => {
+                custom += 1;
+                all.push(l);
+            }
+        }
+    }
+    if collided > 0 {
+        warnings.push(format!(
+            "settings: {collided} environment label(s) already exist here with another definition; the local ones were kept"
+        ));
+    }
+    if surplus > 0 {
+        warnings.push(format!(
+            "settings: {surplus} environment label(s) were not imported (at most {MAX_CUSTOM} of your own)"
+        ));
+    }
+    to_setting(&all)
+}
+
+/// The ids in `used` that no label in `all` defines, each once, in first-seen order.
+pub fn undefined_refs<'a>(
+    all: &[EnvLabel],
+    used: impl IntoIterator<Item = &'a str>,
+) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for id in used {
+        if find(all, id).is_none() && !out.iter().any(|o| o == id) {
+            out.push(id.to_string());
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn merging_keeps_local_labels_and_adds_unknown_ones() {
+        let local = json!([
+            {"id": "staging", "badge": false},
+            {"id": "c-mine", "name": "Mine", "short": "M", "color": "#112233", "badge": true},
+        ]);
+        let imported = json!([
+            {"id": "staging", "badge": true},
+            {"id": "production", "badge": false},
+            {"id": "c-mine", "name": "Theirs", "short": "T", "color": "#445566", "badge": true},
+            {"id": "c-new", "name": "New", "short": "N", "color": "#778899", "badge": true},
+        ]);
+        let mut w = Vec::new();
+        let out = merge_imported(Some(&local), &imported, &mut w);
+        let all = labels(Some(&out));
+        assert!(
+            !find(&all, "staging").unwrap().badge,
+            "local badge flag kept"
+        );
+        assert!(
+            find(&all, "production").unwrap().badge,
+            "a file cannot switch a badge off"
+        );
+        assert_eq!(find(&all, "c-mine").unwrap().name, "Mine");
+        assert_eq!(find(&all, "c-new").unwrap().name, "New");
+        assert_eq!(w.len(), 1, "{w:?}");
+        let mut w = Vec::new();
+        let out = merge_imported(None, &imported, &mut w);
+        assert_eq!(labels(Some(&out)).len(), 3 + 2);
+        assert!(w.is_empty());
+    }
+
+    #[test]
+    fn merging_respects_the_limit_and_names_undefined_refs() {
+        let many = |p: &str, n: usize| {
+            Value::Array(
+                (0..n)
+                    .map(|i| json!({"id": format!("c-{p}{i}"), "name": "x", "color": "#336699"}))
+                    .collect(),
+            )
+        };
+        let mut w = Vec::new();
+        let out = merge_imported(Some(&many("a", 30)), &many("b", 5), &mut w);
+        assert_eq!(labels(Some(&out)).len(), 3 + MAX_CUSTOM);
+        assert_eq!(w.len(), 1);
+        let all = labels(None);
+        assert_eq!(
+            undefined_refs(&all, ["production", "c-x", "c-y", "c-x"]),
+            ["c-x", "c-y"]
+        );
+    }
+
+    #[test]
+    fn clean_list_limits_and_valid_ref_boundary() {
+        // More than 96 entries: the surplus is dropped and counted.
+        let list: Vec<Value> = (0..200)
+            .map(|i| json!({"id": format!("c-{i}"), "name": "x", "color": "#336699"}))
+            .collect();
+        let mut w = Vec::new();
+        let out = clean_list(&Value::Array(list), &mut w).unwrap();
+        assert_eq!(out.as_array().unwrap().len(), MAX_CUSTOM);
+        assert_eq!(w.len(), 1);
+        assert!(w[0].starts_with("settings: 168 "), "{w:?}");
+        // Huge strings are refused, not stored.
+        let huge = "x".repeat(1_000_000);
+        let mut w = Vec::new();
+        let out = clean_list(
+            &json!([
+                {"id": "c-a", "name": huge, "color": "#336699"},
+                {"id": "c-b", "name": "ok", "short": huge, "color": "#336699"},
+                {"id": huge, "name": "ok", "color": "#336699"},
+            ]),
+            &mut w,
+        )
+        .unwrap();
+        assert_eq!(out, json!([]));
+        assert_eq!(w.len(), 1);
+    }
+
+    #[test]
+    fn valid_ref_accepts_exactly_the_documented_length() {
+        // `c-` plus 1 to 38 characters: 40 in all (MAX_CUSTOM_ID).
+        assert!(valid_ref(&format!("c-{}", "a".repeat(38))));
+        assert!(!valid_ref(&format!("c-{}", "a".repeat(39))));
+        assert!(valid_ref("c-a"));
+        assert!(!valid_ref("c-"));
+    }
 
     #[test]
     fn built_ins_are_fixed_and_distinct() {

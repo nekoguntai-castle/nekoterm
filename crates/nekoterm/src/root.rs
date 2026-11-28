@@ -398,6 +398,14 @@ pub struct Root {
     /// The named profiles as last read (raw data, refreshed after every profile event and
     /// settings change; resolved values are never kept).
     profiles: Arc<Vec<Profile>>,
+    /// Counts changes of the settings, the profiles and the palette: what a tab mark is worked
+    /// out from (`look::pane_marking`).
+    look_gen: u64,
+    /// The tree generation the root last drew with (a tree that loads redraws the tab marks).
+    seen_tree_gen: u64,
+    mark_cache: look::MarkCacheCell,
+    last_env: std::cell::RefCell<HashMap<PaneId, crate::sidebar::BookmarkEnv>>,
+    label_cache: std::cell::RefCell<Option<(u64, Arc<Vec<nekoterm_store::env_label::EnvLabel>>)>>,
     /// The generation of the newest settings read started, and of the newest one applied
     /// (`reload_all`).
     read_gen: u64,
@@ -730,6 +738,11 @@ impl Root {
             themes,
             theme_cache: HashMap::new(),
             profiles: Arc::new(Vec::new()),
+            look_gen: 0,
+            seen_tree_gen: 0,
+            mark_cache: Default::default(),
+            last_env: Default::default(),
+            label_cache: Default::default(),
             read_gen: 0,
             applied_gen: 0,
             preview: None,
@@ -769,6 +782,14 @@ impl Root {
             _sidebar_sub: None,
             cleanups: Vec::new(),
         };
+        // A tree that loads or changes redraws the marks that depend on it.
+        root._subs.push(cx.observe(&sidebar, |this, sb, cx| {
+            let g = sb.read(cx).tree_gen();
+            if g != this.seen_tree_gen {
+                this.seen_tree_gen = g;
+                cx.notify();
+            }
+        }));
         root._sidebar_sub = Some(cx.subscribe_in(
             &sidebar,
             window,
@@ -1241,10 +1262,12 @@ impl Root {
             self.preview = None;
         }
         self.settings = settings.clone();
+        self.look_gen += 1;
         self.update
             .update(cx, |u, cx| u.apply_settings(&settings, cx));
         self.themes = themes.clone();
         self.profiles = profiles.clone();
+        self.look_gen += 1;
         cx.set_global(app::ProfilesGlobal(profiles));
         self.theme_cache.clear();
         cx.set_global(SettingsGlobal(settings.clone()));
@@ -1290,6 +1313,7 @@ impl Root {
         .to_string();
         let t = appearance::find_theme(&self.themes, &id);
         self.palette = Palette::from_theme(t);
+        self.look_gen += 1;
         cx.set_global(self.palette);
     }
 
@@ -5421,6 +5445,7 @@ impl Render for Root {
             t.set_palette(p);
             t.set_anchor(crate::ui::toast::anchor_for(modal_open));
         });
+        self.prune_marks();
         let specs: Vec<TabSpec> = self
             .ws
             .tabs

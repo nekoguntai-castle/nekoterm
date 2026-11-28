@@ -640,6 +640,10 @@ impl SettingsDialog {
                 FieldEvent::Cancel => this.escape(cx),
             }),
         );
+        // An import (or another window) changed the settings: the label rows follow.
+        subs.push(cx.observe_global::<crate::app::SettingsGlobal>(
+            |this: &mut SettingsDialog, cx| this.env_resync(cx),
+        ));
         let snapshot = s.clone();
         let log_ui = logging::LogUi::new(&s, cx);
         let quick = quick_commands::QuickUi::new(cx);
