@@ -49,9 +49,10 @@ pub fn comments(notice: &str) -> String {
 
 /// `1.2.3-rc.1+x` -> [1, 2, 3, 0]. Missing or non-numeric parts are 0.
 ///
-/// The numeric FileVersion/ProductVersion of `X.Y.Z-rc.N` is `X.Y.Z.0`, the same as the final release: the fourth
+/// The numeric FILEVERSION/PRODUCTVERSION of `X.Y.Z-rc.N` is `X.Y.Z.0`, the same as the final release: the fourth
 /// field cannot carry `N` (`X.Y.Z.N` would sort an rc after the final `X.Y.Z.0`). The full string (`1.2.3-rc.1`)
-/// is in the FileVersion and ProductVersion text fields, which Explorer shows.
+/// is in the FileVersion and ProductVersion string fields. Explorer's Details tab shows "File version" from the
+/// numeric value (`1.2.3.0` for the rc) and "Product version" from the string (`1.2.3-rc.1`).
 pub fn numeric_version(v: &str) -> [u16; 4] {
     let core = v.split(['-', '+']).next().unwrap_or("");
     let mut out = [0u16; 4];

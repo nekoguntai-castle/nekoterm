@@ -166,11 +166,16 @@ pub fn version_numbers(v: &str) -> Vec<u64> {
     head.split('.').filter_map(|p| p.parse().ok()).collect()
 }
 
-/// The release-candidate number of `X.Y.Z-rc.N` (`N` positive); `None` for any other text after the numbers.
+/// The release-candidate number of `X.Y.Z-rc.N`, by the same rule as the update client (`Version::parse`): `N` is
+/// one to five digits, no leading zero, not 0, nothing after it (no `+build`, no further suffix). `None` for any
+/// other text after the numbers.
 fn rc_number(v: &str) -> Option<u64> {
     let rest = v.trim_start_matches(|c: char| c.is_ascii_digit() || c == '.');
-    let n: u64 = rest.strip_prefix("-rc.")?.parse().ok()?;
-    (n > 0).then_some(n)
+    let n = rest.strip_prefix("-rc.")?;
+    if n.is_empty() || n.len() > 5 || !n.bytes().all(|b| b.is_ascii_digit()) || n.starts_with('0') {
+        return None;
+    }
+    n.parse().ok()
 }
 
 /// True when `new` is strictly older than `old` by their numeric prefixes (missing parts count as 0). For the same
@@ -422,6 +427,11 @@ mod tests {
         assert!(!is_downgrade("0.1.0-rc.1", "0.1.0-rc.1"));
         assert!(is_downgrade("0.1.0-rc.5", "0.1.1"));
         assert!(!is_downgrade("0.1.1-rc.1", "0.1.0"));
+        // Not an rc by the strict rule (leading zero, build metadata, other suffix): counts as the final release.
+        assert!(!is_downgrade("0.1.0", "0.1.0-rc.01"));
+        assert!(!is_downgrade("0.1.0", "0.1.0-rc.1+b"));
+        assert!(!is_downgrade("0.1.0-rc.0", "0.1.0"));
+        assert!(!is_downgrade("0.1.0-rc.2+b", "0.1.0-rc.1"));
         let z = stored_zip(&[("P/a.txt", b"1"), ("P/A.txt", b"2")]);
         assert!(read_zip(&z).unwrap_err().contains("twice"));
         for bad in ["nul", "licenses/Com1.txt", "AUX.x.y", "lpt9"] {
