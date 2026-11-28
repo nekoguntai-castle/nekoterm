@@ -164,6 +164,7 @@ impl Record {
     pub fn last_check(&self) -> Option<u64> {
         self.last_check
     }
+    #[cfg_attr(not(test), allow(dead_code))] // the machine reads its own copy; the tests read this one
     pub fn skipped(&self) -> Option<Version> {
         self.skipped
     }

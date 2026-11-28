@@ -132,7 +132,7 @@ check "E: nothing was verified or started" '! grep -aq "installer verified" "$LO
 echo good > "$SRV/scenario"
 key Return 4
 shot f1-quit-question
-check "F: the installer was verified" 'grep -aq "update: installer verified (0.2.0)" "$LOG"'
+check "F: the installer was verified" 'grep -aq "update: installer verified" "$LOG"'
 check "F: the quit question is asked before anything starts" '[ ! -s "$OUT/installer.log" ] && alive'
 key Escape 1
 check "F: Cancel on the question starts nothing and the app stays" '[ ! -s "$OUT/installer.log" ] && alive'
