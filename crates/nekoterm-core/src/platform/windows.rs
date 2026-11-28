@@ -7,17 +7,22 @@
 
 use std::path::Path;
 
+#[cfg(test)]
+pub(crate) use win_foreground::{directory_of_pid, foreground_now, group_now};
+#[path = "win_foreground.rs"]
+mod win_foreground;
+
 pub(super) fn user_name() -> Option<String> {
     std::env::var("USERNAME").ok().filter(|u| !u.is_empty())
 }
 
-/// Not implemented on Windows: asking another process for its directory needs its PEB.
-pub(super) fn foreground(_shell_pid: u32) -> Option<super::Foreground> {
-    None
+/// The foreground of the shell's ConPTY (see `win_foreground`).
+pub(super) fn foreground(shell_pid: u32) -> Option<super::Foreground> {
+    win_foreground::foreground(shell_pid)
 }
 
-pub(super) fn foreground_group(_shell_pid: u32) -> Option<u32> {
-    None
+pub(super) fn foreground_group(shell_pid: u32) -> Option<u32> {
+    win_foreground::foreground_group(shell_pid)
 }
 
 /// `%USERPROFILE%` unset or empty: ask the OS for the profile directory.

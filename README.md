@@ -489,9 +489,12 @@ shell**: it is off until you add a few lines to your shell's start-up file, and 
 * **Working directory per pane.** **Terminal output never chooses a directory NekoTerm acts on.** What a program prints (OSC 7
   `file://host/path`, OSC 9;9 a plain path) is only ever *shown*; where a new tab or split starts comes only from the operating system.
   * *Where a new tab or split starts* (Settings, Terminal, "New tab and split open in the pane's working directory"; on by default;
-    the stored key is `ui.shell_new_in_cwd`): the directory of the pane's foreground process group (the shell at its prompt, or the
-    program it started), read from the OS (`/proc` on Linux). Where the OS source is not there yet, **on Windows and macOS, new
-    tabs and splits start in the default directory, exactly as before this feature** (listed in the tracker as remaining). Nothing
+    the stored key is `ui.shell_new_in_cwd`): the directory of the pane's foreground program (the shell at its prompt, or the
+    program it started), read from the OS: the terminal's foreground process group (`/proc`) on Linux; on Windows the newest live
+    program the shell started on the same console, with its current directory read from its PEB (details and limits in
+    `docs/windows-arm64.md`, "Working directory and foreground program": a PowerShell pane (`powershell.exe`, `pwsh.exe`) gets no OS directory, because `Set-Location` does not change
+    the process directory (its shell reports are shown instead; new tabs use the default directory); cmd and Git Bash are followed). **On macOS
+    new tabs and splits start in the default directory** (listed in the tracker as remaining). Nothing
     that a program printed is used: `cat` of a file, an `ssh` session or a container shell cannot decide it. The directory is not
     looked up on disk by the interface (a dead network mount cannot freeze it): the spawn checks it with a time limit and falls
     back to the default directory when it is not a directory, when it does not answer, or when the shell cannot enter it.

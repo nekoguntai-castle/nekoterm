@@ -10,7 +10,7 @@
 //!
 //! * The start directory of a new local shell comes only from the operating system: the pane's
 //!   foreground process group's directory, else the shell's ([`crate::platform::foreground`],
-//!   type [`OsDir`]). Where the OS cannot say (Windows, macOS for now) a new shell starts in the
+//!   type [`OsDir`]). Where the OS cannot say (macOS for now) a new shell starts in the
 //!   default directory.
 //! * [`WorkingDir`], the type that carries a reported directory, has no method that gives a
 //!   filesystem path and its source file uses no path or file-system type (a test enforces it).

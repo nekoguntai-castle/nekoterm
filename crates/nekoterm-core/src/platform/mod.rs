@@ -32,6 +32,8 @@ mod windows;
 use windows as os;
 #[cfg(all(windows, test, feature = "ssh"))]
 pub(crate) use windows::test_support;
+#[cfg(all(windows, test))]
+pub(crate) use windows::{directory_of_pid, foreground_now, group_now};
 
 /// The user's home directory, as the OS names it in the environment: `$HOME` on Unix,
 /// `%USERPROFILE%` on Windows (then, only there, the profile directory the OS reports).
@@ -143,8 +145,8 @@ pub struct Foreground {
     pub cwd: OsDir,
 }
 
-/// The foreground of the local shell `shell_pid`'s terminal, from the OS. Only Linux can tell
-/// for now: `None` elsewhere (new tabs and splits then start in the default directory, and a
+/// The foreground of the local shell `shell_pid`'s terminal, from the OS. Linux and Windows can tell
+/// (Windows: see `win_foreground`): `None` elsewhere (new tabs and splits then start in the default directory, and a
 /// reported directory is shown as it is). The caller makes sure the process is still the one
 /// it started (a pid can be reused after it ends). Reads `/proc`: cheap, and it never touches
 /// the directory it names.
