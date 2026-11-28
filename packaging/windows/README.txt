@@ -51,8 +51,9 @@ CONPTY
   Without them NekoTerm falls back to the console built into Windows.
 
 LICENCES
+  NekoTerm is licensed under the PolyForm Noncommercial License 1.0.0; the full text is in
+  licenses\NekoTerm-LICENSE.txt.
   NOT FINISHED: this package does not yet include OpenConsole's third-party notices or the licences of
-  NekoTerm's Rust dependencies, and NekoTerm's own licence is not decided. These must be added before
-  any public release.
+  NekoTerm's Rust dependencies. These must be added before any public release.
   See the licenses folder. ConPTY-MIT-LICENSE.txt is the microsoft/terminal MIT licence
   (Copyright (c) Microsoft Corporation.), which covers conpty.dll and OpenConsole.exe.
