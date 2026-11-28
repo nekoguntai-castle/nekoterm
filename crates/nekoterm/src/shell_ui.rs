@@ -122,6 +122,18 @@ impl ShellKind {
         }
     }
 
+    /// Extra setup text for shells that need it.
+    pub fn note(self) -> Option<&'static str> {
+        match self {
+            ShellKind::PowerShell => Some(
+                "If $PROFILE does not exist yet, create it first: New-Item -Force $PROFILE. \
+                 Windows PowerShell 5.1 blocks profile scripts by default; to allow your own \
+                 scripts run: Set-ExecutionPolicy -Scope CurrentUser RemoteSigned",
+            ),
+            _ => None,
+        }
+    }
+
     /// The shell named by a `$SHELL`-style path.
     pub fn of_path(p: &str) -> Option<ShellKind> {
         let name = p.rsplit(['/', '\\']).next().unwrap_or(p);
@@ -226,6 +238,11 @@ impl Render for ShellSetupDialog {
                     .child(format!("Add this to {}:", self.shell.target())),
             )
             .child(text)
+            .children(
+                self.shell
+                    .note()
+                    .map(|n| div().text_color(hsla(p.text_dim)).child(n)),
+            )
             .child(div().text_color(hsla(p.text_dim)).child(
                 "It sends the working directory (OSC 7) and prompt marks (OSC 133). Over SSH, \
                  add it on the remote machine too.",
