@@ -39,7 +39,7 @@ into the app. The full rules (what is checked, the accepted hosts, the exact sig
 - **Linux, macOS and the portable Windows exe** have no package to install: the notice says a new version exists and gives the fixed
   releases page address (built into the app, never taken from the server), with a Copy address button. An installed Windows build is: the
   per-user key `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\NekoTerm` exists, its `InstallLocation` is the folder of the
-  running `nekoterm.exe` (canonical paths, case-insensitive) and `install-manifest.txt` is in that folder; anything else is portable.
+  running `nekoterm.exe` (canonical paths, case-insensitive) and `install-manifest.txt` is in that folder; anything else is portable. The rule is one function (`installed_rule`) tested on every OS; the registry value is read at any length, and the held-file sharing and the junction case are tested on Windows.
 - The `updates` folder (under the data folder) is only ever a real folder the app made: a link or file under that name is removed itself,
   never followed.
 - Not protected against: a local attacker running as you, who can replace the verified installer file before it starts, or the app
@@ -49,7 +49,7 @@ Test builds: the cargo feature `update-test-hooks` (never enabled by any cargo i
 builds; `nekoterm --version` and the log say so when it is on) lets a build talk to a local server on loopback and trust one extra
 public key (`NEKOTERM_UPDATE_TEST_BASE`, `NEKOTERM_UPDATE_TEST_KEY`). `scripts/test-update-hooks.sh` runs the tests that need it in their
 own target directory; `scripts/ci/check-no-test-hooks.sh` (run by CI) fails if a normal `--workspace --all-targets` build says "test
-hooks". `scripts/e2e-update.sh` builds such a binary into its own target directory and drives the notice, the dialog, Later, Skip, the
+hooks". On Windows, `scripts/windows/check-exe-version.ps1` (run by `release.ps1`, `package.ps1` and `build-portable.ps1`, so the zip, the setup payload and the portable exe all pass it) refuses an exe whose `--version` says "test hooks" or is not `nekoterm <version>`. `scripts/e2e-update.sh` builds such a binary into its own target directory and drives the notice, the dialog, Later, Skip, the
 manual check after a skip, a bad signature (plain refusal, no file left), the install question, a failed installer start, a lookup that
 answers 404, a symlinked `updates` folder, and the setting that turns the check off (the local server must see no request).
 

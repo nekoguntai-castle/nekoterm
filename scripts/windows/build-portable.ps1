@@ -138,6 +138,7 @@ foreach ($a in $Arches) {
         if ($code -ne 0) { Fail "cargo build failed for $a (exit $code)" }
     }
     if (-not (Test-Path -LiteralPath $built)) { Fail "built exe not found: $built" }
+    & (Join-Path $PSScriptRoot check-exe-version.ps1) -Exe $built -Version $Version
     $name = "NekoTerm-portable-$Version-$a.exe"
     $out = Join-Path $OutDir $name
     Copy-Item -LiteralPath $built -Destination $out -Force
