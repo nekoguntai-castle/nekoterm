@@ -12,7 +12,7 @@ set -euo pipefail
 SUDO=""
 [ "$(id -u)" = 0 ] || SUDO="sudo"
 
-build=(build-essential pkg-config libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev
+build=(build-essential pkg-config lld libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev
   libwayland-dev libfontconfig-dev libvulkan1 libssl-dev)
 runtime=(xvfb x11-utils x11-apps python3-pil mesa-vulkan-drivers vulkan-tools
   fontconfig fonts-dejavu-core fonts-noto-cjk libxkbcommon-x11-0)
@@ -40,7 +40,7 @@ case "${1:-build}" in
   # the SSH fixture; nc is the ProxyCommand the tests use; xvfb is the local X server of the X11 forwarding tests;
   # nekoterm-core alone needs no X11/Wayland dev packages.
   e2e) pkgs=("${build[@]}" "${runtime[@]}" "${e2e[@]}") ;;
-  docker) pkgs=(build-essential pkg-config libssl-dev socat openssh-client netcat-openbsd xvfb) ;;
+  docker) pkgs=(build-essential pkg-config lld libssl-dev socat openssh-client netcat-openbsd xvfb) ;;
   cross) pkgs=("${cross[@]}") ;;
   *) echo "usage: $0 build|test|selftest|e2e|docker|cross" >&2; exit 2 ;;
 esac

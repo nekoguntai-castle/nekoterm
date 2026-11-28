@@ -223,8 +223,8 @@ now uses `checked_add` and falls back to "now"; the file sink identified its tem
 Windows restores for a file that reuses a deleted name (file system tunneling), so it removed someone else's file
 (now the volume serial and file index, in `inband/fsys/windows.rs`); and the X11 test helper read `/dev/urandom`
 (now the `getrandom` crate). Still gated: the X11 tests that start Xvfb or use the Docker fixture (Unix; skipped with
-`NEKOTERM_SSH_TESTS=skip`), the named-pipe case of the authority-file test (`mkfifo`, Unix only), and forwarding to
-a Windows X server such as VcXsrv, which has not been run.
+`NEKOTERM_SSH_TESTS=skip`), the named-pipe case of the authority-file test (`mkfifo`, Unix only), and the X
+server side is covered under "X11 forwarding" in "Verified on Windows 11 ARM64".
 
 ## Closing a tab: what ends and what keeps running
 
@@ -543,6 +543,15 @@ window takes the foreground), and only the window's client area was captured.
 - Selection and copy: a left-button drag over an output line highlights exactly that text. The drag alone does not
   copy (no copy-on-select by default). Ctrl+Shift+C put exactly `nekoterm-copy-check-42` on the clipboard, and
   Ctrl+Shift+V pasted it back into the shell unchanged.
+
+### X11 forwarding
+
+Run against VcXsrv 21.1.16.1 (x64, under emulation) and a Debian test host: restricted and trusted forwarding both worked
+(`xdpyinfo` ran on the host, window counts 1 and 0 respectively), a wrong cookie was refused cleanly, and with no X server running
+the failure was clean in about 2.4 s. The owner check on the local X server (the listener's user SID must equal ours; looked up
+in the TCP table through the connection itself) is unit-tested: row matching and port byte order on every OS, and on Windows
+that this process's own listener passes and a connection without a matching row is refused. Not covered: a second Windows
+user's listener, the app's GUI flow on screen (bookmark setting, chip, trusted dialog), windowed clients.
 
 ### Not run on the device
 

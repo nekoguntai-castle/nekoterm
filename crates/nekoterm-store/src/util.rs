@@ -24,6 +24,14 @@ pub(crate) fn fold(s: &str) -> String {
     s.to_lowercase()
 }
 
+/// A name for a report line: the first 60 characters, control characters shown as spaces.
+pub(crate) fn shown_name(s: &str) -> String {
+    s.chars()
+        .take(60)
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
+}
+
 pub(crate) fn is_false(b: &bool) -> bool {
     !*b
 }
@@ -63,6 +71,30 @@ pub fn strip_password_from_userinfo(text: &str) -> String {
 /// Text that is typed into a shell or used as a directory must contain none.
 pub fn has_control_chars(s: &str) -> bool {
     s.chars().any(|c| (c as u32) < 0x20 || c as u32 == 0x7f)
+}
+
+/// Characters that must not be in an id that is shown to the user or stored in a setting:
+/// controls, and everything that hides itself or reorders text (bidi controls, zero-width
+/// characters, soft hyphen, the Arabic and other Unicode "format" characters, tag characters).
+/// The one rule for action ids (bookmark and quick-command ids in a keybinding) and for ids read
+/// from an imported file.
+pub fn is_unsafe_id_char(c: char) -> bool {
+    c.is_control()
+        || matches!(c,
+            '\u{00AD}' | '\u{061C}' | '\u{FEFF}' | '\u{FFF9}'..='\u{FFFB}'
+            | '\u{0600}'..='\u{0605}' | '\u{06DD}' | '\u{070F}' | '\u{0890}'..='\u{0891}'
+            | '\u{08E2}' | '\u{180E}' | '\u{200B}'..='\u{200F}' | '\u{2028}'..='\u{202E}'
+            | '\u{2060}'..='\u{206F}' | '\u{110BD}' | '\u{110CD}' | '\u{1BCA0}'..='\u{1BCA3}'
+            | '\u{1D173}'..='\u{1D17A}' | '\u{E0000}'..='\u{E007F}')
+}
+
+/// Longest id, in characters.
+pub const MAX_ID_CHARS: usize = 128;
+
+/// Is `id` acceptable as an id: 1 to [`MAX_ID_CHARS`] characters, none of them
+/// [`is_unsafe_id_char`]?
+pub fn valid_id(id: &str) -> bool {
+    (1..=MAX_ID_CHARS).contains(&id.chars().count()) && !id.chars().any(is_unsafe_id_char)
 }
 
 #[cfg(test)]

@@ -236,6 +236,11 @@ fn options_that_never_complete_do_not_block_data() {
 fn eof_in_the_middle_of_a_command_ends_cleanly_once() {
     let port = serve(|mut s| {
         s.write_all(&[b'a', b'b', b'c', IAC]).unwrap();
+        // End the stream with a FIN: closing a socket that still holds unread input (the
+        // client's opening offers) sends a reset instead, and the client then reports a read
+        // error, not a remote close (seen in CI). So half-close, then read what the client sent.
+        let _ = s.shutdown(std::net::Shutdown::Write);
+        let _ = read_quiet(&mut s, Duration::from_millis(500));
     });
     let (_s, mut c) = client(port);
     assert_eq!(c.wait_end(T), Some(SessionEnd::ClosedByRemote));
