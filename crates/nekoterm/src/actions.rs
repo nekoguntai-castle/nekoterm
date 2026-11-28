@@ -443,8 +443,9 @@ pub const KINDS: &[KindInfo] = &[
             },
         ],
     },
-    // No default chord: every free one is a terminal chord somewhere. Bind it in Settings.
-    plain("open_files", "Open files for this host", &[]),
+    // Ctrl+Shift+Y: Ctrl+Shift+F is the bookmark search, and the other free Ctrl+Shift letters
+    // are kept for tests, the shell or the platform; no terminal program uses this one.
+    plain("open_files", "Open files for this host", &["ctrl-shift-y"]),
     plain("close_pane", "Close pane", &["ctrl-shift-x"]),
     KindInfo {
         id: "focus_pane",

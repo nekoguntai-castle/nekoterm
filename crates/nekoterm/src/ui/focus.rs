@@ -99,6 +99,12 @@ impl FocusState {
 
     /// Layers above the content: while one of these is the owner, terminal and sidebar
     /// shortcuts must not fire.
+    /// Is the keyboard in the panes (the terminal or a prompt in it), not in the sidebar, the
+    /// quick-connect bar or a layer above? The pane border shows the focus colour only then.
+    pub fn keyboard_in_panes(&self) -> bool {
+        matches!(self.owner(), Layer::Terminal | Layer::SshPrompt)
+    }
+
     pub fn blocks_content(&self) -> bool {
         matches!(self.owner(), Layer::Menu | Layer::Palette | Layer::Modal(_))
     }
@@ -123,6 +129,37 @@ pub enum Place {
     /// dialog focuses its first field in its constructor, before the field has been drawn)
     /// or is no longer in it (the focused button was removed).
     Unknown,
+}
+
+/// How a pane's border is drawn (rule: exactly one area shows the focus colour at a time).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PaneMark {
+    /// No border (a tab with one pane, or a pane that is neither active nor waiting).
+    None,
+    /// The active pane while the keyboard is in the panes: the accent colour.
+    Active,
+    /// The active pane while the keyboard is elsewhere (the sidebar, a dialog, the palette, the
+    /// quick-connect bar): the same border, quieter, so no second area looks focused.
+    ActiveQuiet,
+    /// A pane that is not the active one and waits for an answer: the attention colour.
+    Waiting,
+}
+
+/// The border of a pane. `several`: the tab has more than one pane; `active`: this is the tab's
+/// active pane; `keyboard_in_panes`: the keyboard owner is the panes' layer (terminal or prompt),
+/// not the sidebar or a layer above; `waiting`: the pane waits for an answer.
+pub fn pane_mark(several: bool, active: bool, keyboard_in_panes: bool, waiting: bool) -> PaneMark {
+    if several && active {
+        if keyboard_in_panes {
+            PaneMark::Active
+        } else {
+            PaneMark::ActiveQuiet
+        }
+    } else if several && waiting {
+        PaneMark::Waiting
+    } else {
+        PaneMark::None
+    }
 }
 
 /// Does focus have to move? `settled` is false right after a state change (a freshly built
@@ -242,6 +279,44 @@ mod tests {
         }
     }
 
+    #[test]
+    fn the_active_pane_is_quiet_while_the_keyboard_is_elsewhere() {
+        use PaneMark::*;
+        // (several, active, keyboard_in_panes, waiting) -> mark
+        assert_eq!(pane_mark(true, true, true, false), Active);
+        assert_eq!(pane_mark(true, true, false, false), ActiveQuiet);
+        // A pane that is not active never shows the focus colour, wherever the keyboard is.
+        assert_eq!(pane_mark(true, false, true, false), None);
+        assert_eq!(pane_mark(true, false, false, false), None);
+        // Waiting panes keep the attention colour; the active one is not "waiting" to itself.
+        assert_eq!(pane_mark(true, false, true, true), Waiting);
+        assert_eq!(pane_mark(true, false, false, true), Waiting);
+        assert_eq!(pane_mark(true, true, false, true), ActiveQuiet);
+        // One pane: no border at all.
+        for kb in [true, false] {
+            assert_eq!(pane_mark(false, true, kb, false), None);
+            assert_eq!(pane_mark(false, true, kb, true), None);
+        }
+    }
+
+    #[test]
+    fn the_panes_show_the_focus_colour_only_when_they_own_the_keyboard() {
+        // The derived owner decides: only the panes' layers (terminal, prompt) count.
+        let in_panes = |s: &FocusState| s.keyboard_in_panes();
+        let mut s = base();
+        assert!(in_panes(&s));
+        s.sidebar_active = true;
+        assert!(!in_panes(&s));
+        let mut s = base();
+        s.palette_open = true;
+        assert!(!in_panes(&s));
+        let mut s = base();
+        s.modals = vec![1];
+        assert!(!in_panes(&s));
+        let mut s = base();
+        s.ssh_prompt_in_active_tab = true;
+        assert!(in_panes(&s));
+    }
     #[test]
     fn default_owner_is_the_terminal() {
         assert_eq!(base().owner(), Layer::Terminal);

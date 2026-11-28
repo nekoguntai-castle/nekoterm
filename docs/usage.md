@@ -14,6 +14,8 @@ Back to the [README](../README.md). Links and command-line forms are in
 | Ctrl+Shift+C / Ctrl+Shift+V (also Shift+Insert) | copy selection / paste (bracketed when the app asked for it) |
 | Shift+PageUp / Shift+PageDown, mouse wheel | scroll back 10,000 lines |
 | mouse drag, double click, triple click | select text, word, line |
+| Ctrl+Shift+Y | open the Files pane (SFTP) for the active SSH pane's host (the same as the **Files** button on the pane's top right corner) |
+| right click | in the terminal: the menu (see below); with a full-screen program that uses the mouse the click goes to the program, hold Shift to get the menu |
 | Ctrl+Shift+B | toggle the sidebar (width is draggable and remembered) |
 | Ctrl+Shift+E / Ctrl+Shift+F | focus the bookmark list / the search box |
 | Ctrl+Shift+O | new bookmark |
@@ -24,6 +26,21 @@ Back to the [README](../README.md). Links and command-line forms are in
 
 All shortcuts can be rebound in Settings, Keybindings (conflicts are detected; overrides are stored in the
 `keybindings` setting).
+
+## Right-click menu and the Files button
+
+Right click in a terminal opens a menu (arrow keys, Enter and Esc work; it closes when the window loses focus):
+
+* **With a selection**: Copy, Paste, Select all, Copy as one line (line breaks become single spaces), Open link (only when the selection is a web link) and Search the web for the selection.
+* **Without a selection**: Paste, Select all, Split right, Split down and, on an SSH pane, Open files for this host. A web link under the cursor adds Open link on top.
+* Open link and Search the web always ask first and show the address (and, for a search, the text that is sent: the search is on duckduckgo.com in your browser). Only `http` and `https` links open. Do not search for passwords.
+* Paste follows the same rules as Ctrl+Shift+V (bracketed paste when the program asked for it, and the question before a multi-line paste into several panes).
+* When a full-screen program has turned the mouse on (vim, htop, tmux with mouse), a plain right click goes to the program; Shift+right-click opens the menu, as Shift+drag selects.
+* Settings, Terminal, **Right-click with a selection**: *Menu* (default) or *Copy / paste*. The second works like PuTTY: with a selection, right click copies it and clears the selection; with none, it pastes.
+
+SSH panes have a small **Files** button at the top right. It opens the Files pane for that host (the action `open_files`, Ctrl+Shift+Y by default, also in the command palette and in a bookmark's menu in the sidebar). Notices that used to sit at the top right appear just below it. Telnet, serial and local panes have no button.
+
+The pane that is active in a tab with several panes has a border; it is drawn in the accent colour only while the keyboard is in the panes, and in a quieter colour while the sidebar, a dialog, the palette or the quick-connect bar has the keyboard.
 
 ## SSH
 
