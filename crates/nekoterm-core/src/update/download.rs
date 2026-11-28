@@ -428,6 +428,44 @@ mod tests {
         untouched(&target);
     }
 
+    /// A junction (no administrator rights needed) is the Windows link a user can make.
+    #[cfg(windows)]
+    fn junction(link: &Path, target: &Path) {
+        let s = std::process::Command::new("cmd")
+            .arg("/C")
+            .arg("mklink")
+            .arg("/J")
+            .arg(link)
+            .arg(target)
+            .stdout(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(s.success(), "mklink /J failed");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_junctioned_updates_directory_is_removed_itself_and_its_target_survives() {
+        let t = tempfile::tempdir().unwrap();
+        let target = precious(t.path());
+        let d = t.path().join("updates");
+        junction(&d, &target);
+        clean_updates_dir(&d);
+        assert!(
+            std::fs::symlink_metadata(&d).is_err(),
+            "the junction is still there"
+        );
+        untouched(&target);
+        // And preparing it never writes through it.
+        junction(&d, &target);
+        prepare_updates_dir(&d).unwrap();
+        let m = std::fs::symlink_metadata(&d).unwrap();
+        assert!(m.file_type().is_dir() && !m.file_type().is_symlink());
+        assert_eq!(std::fs::read_dir(&d).unwrap().count(), 0);
+        untouched(&target);
+        assert_eq!(std::fs::read_dir(&target).unwrap().count(), 2);
+    }
+
     #[cfg(unix)]
     #[test]
     fn preparing_replaces_a_link_or_a_file_by_a_real_directory_and_never_writes_through() {
