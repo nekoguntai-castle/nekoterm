@@ -66,8 +66,7 @@ unset NEKOTERM_INBAND_TESTS
 #   4. remaining inband_interop tests serialized (keeps zmodem pkill cancel tests isolated)
 cargo test --release -p nekoterm-core --all-features \
   --lib \
-  --test inband_driver --test inband_regress --test inband_sink --test inband_sink2 \
-  --test inband_fuzz --test inband_random --test inband_interop \
+  --test inband_suite --test inband_regress --test inband_interop \
   --no-run
 
 WORK=$(mktemp -d)
@@ -82,8 +81,7 @@ set +e
   cargo test --release -p nekoterm-core --all-features --lib inband::trzsz --no-fail-fast -- --ignored --nocapture --test-threads 1
   s2=$?
   cargo test --release -p nekoterm-core --all-features \
-    --test inband_driver --test inband_regress --test inband_sink --test inband_sink2 \
-    --test inband_fuzz --test inband_random --no-fail-fast -- --nocapture
+    --test inband_suite --test inband_regress --no-fail-fast -- --nocapture
   s3=$?
   [ "$s1" -eq 0 ] && [ "$s2" -eq 0 ] && [ "$s3" -eq 0 ]
 ) >"$WORK/1-core.log" 2>&1 &
@@ -133,7 +131,7 @@ fi
 repeat=${INBAND_TEST_REPEAT:-0}
 failed=0
 for i in $(seq 1 "$repeat"); do
-  if ! cargo test --release -p nekoterm-core --all-features --test inband_interop --test inband_random -- --test-threads 1 >"$ROOT/target/inband-repeat.log" 2>&1; then
+  if ! cargo test --release -p nekoterm-core --all-features --test inband_interop --test inband_suite -- --test-threads 1 >"$ROOT/target/inband-repeat.log" 2>&1; then
     failed=$((failed + 1))
     echo "inband-tests: repeat $i failed" >&2
     grep -E '^test .*FAILED|panicked' "$ROOT/target/inband-repeat.log" | head -n 20 >&2

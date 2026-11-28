@@ -9,7 +9,9 @@
 pub fn is_hidden_char(c: char) -> bool {
     matches!(c,
         '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{206F}' | '\u{FEFF}'
-        | '\u{2028}' | '\u{2029}' | '\u{061C}' | '\u{180E}' | '\u{FFF9}'..='\u{FFFB}' | '\u{E0000}'..='\u{E007F}')
+        | '\u{2028}' | '\u{2029}' | '\u{061C}' | '\u{180E}' | '\u{FFF9}'..='\u{FFFB}' | '\u{E0000}'..='\u{E007F}'
+        // Soft hyphen, combining grapheme joiner and the Hangul fillers: invisible, or blank.
+        | '\u{00AD}' | '\u{034F}' | '\u{115F}' | '\u{1160}' | '\u{3164}' | '\u{FFA0}')
 }
 
 /// One line of untrusted text: whitespace controls become spaces, other control and hidden
@@ -39,6 +41,31 @@ pub fn clean_line(raw: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn invisible_fillers_are_hidden_characters() {
+        for c in [
+            '\u{00AD}', '\u{034F}', '\u{115F}', '\u{1160}', '\u{3164}', '\u{FFA0}',
+        ] {
+            assert!(is_hidden_char(c), "{c:?}");
+            assert_eq!(clean_line(&format!("a{c}b"), 64), "ab");
+        }
+    }
+
+    /// The SSH prompter keeps its own copy of the rule (`ssh/` is not touched from here).
+    #[cfg(feature = "ssh")]
+    #[test]
+    fn the_prompter_rule_agrees_with_this_one() {
+        for n in 0..=0x10FFFFu32 {
+            if let Some(c) = char::from_u32(n) {
+                assert_eq!(
+                    is_hidden_char(c),
+                    crate::ssh::prompter::is_hidden_char(c),
+                    "{n:#x}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn controls_and_bidi_are_removed() {

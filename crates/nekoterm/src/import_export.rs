@@ -523,6 +523,7 @@ pub fn run_import(
         secrets: secrets.as_deref(),
         include_settings: input.include_settings,
         expect,
+        ..Default::default()
     };
     Ok(svc.store().import_json(&input.json, &opts)?)
 }
