@@ -160,8 +160,11 @@ pub fn items(st: &MenuState) -> Vec<MenuItem> {
 
 /// The selection as it reads in a menu label: one line, short, quoted.
 fn short_label(sel: &str) -> String {
+    // Control characters become spaces; bidi controls, zero-width and other invisible format
+    // characters are dropped (they could reorder or hide what the label shows).
     let one: String = one_line(sel)
         .chars()
+        .filter(|c| !crate::ui::display::is_hidden_format_char(*c))
         .map(|c| if c.is_control() { ' ' } else { c })
         .collect();
     let mut shown: String = one.chars().take(LABEL_CHARS).collect();
@@ -188,6 +191,17 @@ pub fn one_line(text: &str) -> String {
     out
 }
 
+/// Must the open menu close without an answer? The window lost focus, its pane is no longer the
+/// active one (closed, another tab or pane), or a palette or dialog opened over it.
+pub fn menu_is_stale(
+    window_active: bool,
+    pane_is_active: bool,
+    palette_open: bool,
+    modal_open: bool,
+) -> bool {
+    !window_active || !pane_is_active || palette_open || modal_open
+}
+
 // ---------------------------------------------------------------- links and web search
 
 /// Longest link that is recognised or opened.
@@ -199,8 +213,22 @@ pub const SEARCH_MAX_CHARS: usize = 200;
 /// The search engine's address, up to the encoded query.
 pub const SEARCH_BASE: &str = "https://duckduckgo.com/?q=";
 
-/// `s` as a web link (`http` or `https`, a host, no spaces or control characters), or None.
-pub fn as_http_url(s: &str) -> Option<String> {
+/// A web link as it will be opened: the parsed address and its host.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Link {
+    /// `Url::as_str()` of the parsed address: what opens, exactly (a backslash is a slash, a
+    /// non-ASCII character is percent-encoded, an upper-case host is lower-case).
+    pub href: String,
+    /// The host as the address means it: letters, digits, dots (an internationalised name in its
+    /// `xn--` form), or an IP address.
+    pub host: String,
+}
+
+/// `s` as a web link: `http` or `https`, parsed by the `url` crate, with a host and no user name
+/// or password (`https://good.example@evil.example/` is refused: the part before `@` is a
+/// disguise more often than a login), no spaces, control or invisible characters, and an address
+/// that stays within [`URL_MAX`] characters after parsing. Only the parsed form is ever used.
+pub fn parse_link(s: &str) -> Option<Link> {
     let s = s.trim();
     if s.is_empty() || s.chars().count() > URL_MAX {
         return None;
@@ -210,16 +238,26 @@ pub fn as_http_url(s: &str) -> Option<String> {
     }) {
         return None;
     }
-    let lower = s.to_ascii_lowercase();
-    let rest = lower
-        .strip_prefix("https://")
-        .or_else(|| lower.strip_prefix("http://"))?;
-    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
-    // A host part: something before an optional port, with no `@` tricks left unexplained (the
-    // confirmation shows the whole address, userinfo included).
-    let host_name = host.rsplit('@').next().unwrap_or("");
-    let host_name = host_name.split(':').next().unwrap_or("");
-    (!host_name.is_empty()).then(|| s.to_string())
+    // The parser forgives extra slashes (`https:///x` becomes `https://x/`); what is shown and
+    // opened must be what was written, so an empty authority is refused here.
+    if let Some((_, rest)) = s.split_once("://")
+        && rest.starts_with(['/', '\\'])
+    {
+        return None;
+    }
+    let u = url::Url::parse(s).ok()?;
+    if !matches!(u.scheme(), "http" | "https") || !u.username().is_empty() || u.password().is_some()
+    {
+        return None;
+    }
+    let host = u.host_str().filter(|h| !h.is_empty())?.to_string();
+    let href = u.as_str().to_string();
+    (href.chars().count() <= URL_MAX).then_some(Link { href, host })
+}
+
+/// The address [`parse_link`] makes of `s`.
+pub fn as_http_url(s: &str) -> Option<String> {
+    parse_link(s).map(|l| l.href)
 }
 
 /// The link under column `col` of a row of text (one char per cell), if the word there is one.
@@ -618,13 +656,14 @@ mod tests {
         ] {
             assert_eq!(as_http_url(s), None, "{s:?}");
         }
+        // What opens is the parsed address, not the text.
         assert_eq!(
             as_http_url(" HTTP://Example.com "),
-            Some("HTTP://Example.com".into())
+            Some("http://example.com/".into())
         );
         assert_eq!(
-            as_http_url("https://user@example.com:8080/x"),
-            Some("https://user@example.com:8080/x".into())
+            as_http_url("https://example.com:8080/x"),
+            Some("https://example.com:8080/x".into())
         );
         let long = format!("https://a.example/{}", "x".repeat(URL_MAX));
         assert_eq!(as_http_url(&long), None);
@@ -632,16 +671,94 @@ mod tests {
     }
 
     #[test]
+    fn a_link_with_a_user_name_or_password_is_refused() {
+        for s in [
+            "https://good.example@evil.example/",
+            "https://good.example:443@evil.example/",
+            "https://user:pass@example.com/",
+            "https://good.example%40evil.example@evil.example/",
+        ] {
+            assert_eq!(parse_link(s), None, "{s}");
+        }
+        // The same text in a row of the grid is no link either.
+        assert_eq!(
+            url_in_row(&row("x https://good.example@evil.example/ y"), 6),
+            None
+        );
+    }
+
+    #[test]
+    fn a_backslash_is_read_the_way_the_parser_reads_it() {
+        // `\` ends the host like `/` does: the host is evil.example, and the part after it is a
+        // path; there is no userinfo to hide behind. The parsed address is what opens.
+        let l = parse_link(r"http://evil.example\@good.example/").expect("a link");
+        assert_eq!(l.host, "evil.example");
+        assert_eq!(l.href, "http://evil.example/@good.example/");
+    }
+
+    #[test]
+    fn the_host_is_shown_in_ascii_and_the_address_is_what_opens() {
+        let l = parse_link("https://B\u{fc}cher.example/Path?q=\u{e9}").expect("a link");
+        assert_eq!(l.host, "xn--bcher-kva.example");
+        assert_eq!(l.href, "https://xn--bcher-kva.example/Path?q=%C3%A9");
+        let l = parse_link("HTTPS://Example.COM:443/a/../b").expect("a link");
+        assert_eq!(
+            (l.host.as_str(), l.href.as_str()),
+            ("example.com", "https://example.com/b")
+        );
+        let l = parse_link("http://[::1]:8080/").expect("a link");
+        assert_eq!(l.host, "[::1]");
+        assert_eq!(
+            as_http_url("https://a.example/x").as_deref(),
+            Some("https://a.example/x")
+        );
+    }
+
+    #[test]
+    fn the_full_address_is_always_within_the_cap_the_dialog_shows() {
+        // A link whose parsed form would be longer than the cap is refused, not cut.
+        let tail = "\u{e9}".repeat(URL_MAX / 3);
+        assert_eq!(parse_link(&format!("https://a.example/{tail}")), None);
+        let ok = format!("https://a.example/{}", "x".repeat(100));
+        let l = parse_link(&ok).expect("a link");
+        assert!(l.href.chars().count() <= URL_MAX);
+        // A search address is shown whole by the dialog; its length is bounded by the text cap.
+        let u = search_url(&"\u{10348}".repeat(500)).expect("url");
+        assert!(u.len() <= SEARCH_BASE.len() + SEARCH_MAX_CHARS * 12);
+    }
+
+    #[test]
+    fn the_menu_label_drops_bidi_and_invisible_characters() {
+        let s = st(Some("pay\u{202e}drowssap\u{200b}x\u{2066}y"), None, false);
+        let label = items(&s).pop().expect("items").label;
+        assert_eq!(label, "Search the web for \"paydrowssapxy\"");
+        for c in label.chars() {
+            assert!(!crate::ui::display::is_hidden_format_char(c), "{c:?}");
+        }
+    }
+
+    #[test]
+    fn the_open_menu_closes_when_what_it_was_for_goes_away() {
+        // (window active, pane active, palette open, dialog open)
+        assert!(!menu_is_stale(true, true, false, false));
+        assert!(
+            menu_is_stale(false, true, false, false),
+            "window lost focus"
+        );
+        assert!(
+            menu_is_stale(true, false, false, false),
+            "pane closed or not active"
+        );
+        assert!(menu_is_stale(true, true, true, false), "palette opened");
+        assert!(menu_is_stale(true, true, false, true), "dialog opened");
+    }
+    #[test]
     fn the_second_half_of_a_wide_character_is_inside_a_word() {
-        // `\0` marks that cell; it is skipped in the link and never ends the word.
+        // `\0` marks that cell; it is skipped in the link and never ends the word. The address
+        // that opens is the parsed one (the character is percent-encoded).
+        let want = "https://a.example/%E3%81%82b";
         let r = row("https://a.example/\u{3042}\0b end");
-        assert_eq!(
-            url_in_row(&r, 2).as_deref(),
-            Some("https://a.example/\u{3042}b")
-        );
-        assert_eq!(
-            url_in_row(&r, 19),
-            Some("https://a.example/\u{3042}b".into())
-        );
+        assert_eq!(url_in_row(&r, 2).as_deref(), Some(want));
+        assert_eq!(url_in_row(&r, 19).as_deref(), Some(want));
     }
 }

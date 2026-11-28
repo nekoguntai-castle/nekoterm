@@ -31,8 +31,8 @@ use crate::streams::{StreamEvent, StreamPlan, StreamView, logging::LogMeta};
 use crate::theme::Theme;
 use crate::ui::broadcast::{self, Broadcast};
 use crate::ui::focus::{
-    ActiveContainer, FocusState, Intent, KeyboardGate, Layer, PaneMark, Place, needs_move,
-    pane_mark,
+    ActiveContainer, FocusState, Intent, KeyboardGate, Layer, PaneMark, Place, border_has_focus,
+    needs_move, pane_mark,
 };
 use crate::ui::palette::{Palette, hsla};
 use crate::ui::panes::{self, Axis, PaneEntry, PaneId, TabFate, Workspace};
@@ -1653,7 +1653,7 @@ impl Root {
             SshEvent::ContextMenu(r) => this.open_term_menu(id, r.clone(), window, cx),
             SshEvent::OpenFiles => {
                 this.pane_clicked(id, window, cx);
-                if this.ws.is_active(id) {
+                if this.ws.is_active(id) && !this.focus_state(window, cx).blocks_content() {
                     this.open_files(None, window, cx);
                 }
             }
@@ -5139,8 +5139,10 @@ impl Root {
         let active = tab.active;
         let active_tab = self.ws.active;
         let waiting = self.prompt_panes(active_tab, cx);
-        let keyboard_in_panes =
-            self.term_menu.is_some() || self.focus_state(window, cx).keyboard_in_panes();
+        let keyboard_in_panes = border_has_focus(
+            self.term_menu.is_some(),
+            self.focus_state(window, cx).keyboard_in_panes(),
+        );
         let eligible = self.eligible_panes(cx);
         let bc = nekoterm_store::Color::new(
             broadcast::COLOUR.0,
