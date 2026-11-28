@@ -7,7 +7,7 @@
   1. Static, always, on any host architecture: the exe's bytes must not contain the name of a test-hook environment
      variable (NEKOTERM_UPDATE_TEST_*). Those names are referenced only under #[cfg(feature = "update-test-hooks")]
      (crates/nekoterm/src/update/hooks.rs, crates/nekoterm-core/src/update/platform/mod.rs), so a normal build has none.
-  2. Dynamic: `<exe> --version` must print exactly `nekoterm <version>`; a hooks build prints
+  2. Dynamic: `<exe> --version` must print exactly `nekoterm <version>` (X.Y.Z or X.Y.Z-rc.N, whatever -Version is); a hooks build prints
      `nekoterm <version> (update test hooks ON ...)`.
   An exe this host cannot run (an arm64 exe on an x64 host) cannot be asked. That is a FAILURE (only the static check
   could be done) unless -AllowUnchecked is given, which turns it into a warning and says so in the result.
