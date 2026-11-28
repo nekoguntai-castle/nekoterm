@@ -103,6 +103,13 @@ pub(crate) fn validate(b: &Bookmark) -> Result<()> {
             }
         }
     }
+    if let Some(p) = &b.profile_id {
+        if !crate::util::valid_id(p) {
+            return Err(Error::Invalid("the profile id is not acceptable".into()));
+        }
+    }
+    crate::profiles::validate_layer(crate::settings_registry::Scope::Connection, &b.overrides)
+        .map_err(|why| Error::Invalid(format!("overrides: {why}")))?;
     // Inline jump hosts carry their secrets under their id: it must exist and be unique.
     let hops = crate::secrets::inline_hop_ids(b);
     let mut seen = HashSet::new();

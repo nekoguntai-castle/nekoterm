@@ -25,6 +25,7 @@ pub(crate) mod keychain_live;
 pub mod lease;
 pub mod migrations;
 pub mod model;
+pub mod profiles;
 pub mod quick_commands;
 pub mod secrets;
 pub mod settings;
