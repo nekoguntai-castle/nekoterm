@@ -376,6 +376,8 @@ pub const SHELL_EMIT_GAP: std::time::Duration = std::time::Duration::from_millis
 
 pub struct TerminalView {
     terminal: Option<Terminal>,
+    /// See [`TerminalView::session_token`].
+    session_token: u64,
     error: Option<String>,
     focus: FocusHandle,
     theme: Arc<Theme>,
@@ -440,6 +442,7 @@ impl TerminalView {
             font_size: settings.font_size,
             settings,
             terminal: None,
+            session_token: 0,
             error: None,
             focus: cx.focus_handle(),
             theme,
@@ -768,6 +771,7 @@ impl TerminalView {
             Ok((terminal, mut wake_rx)) => {
                 let shared = terminal.shared.clone();
                 self.terminal = Some(terminal);
+                self.session_token = next_session_token();
                 self._wake_task = Some(cx.spawn(async move |this, cx| {
                     let mut pacer = Pacer::new();
                     while wake_rx.next().await.is_some() {
@@ -794,6 +798,14 @@ impl TerminalView {
     /// A live session is attached (not ended, not failed to start).
     pub fn is_running(&self) -> bool {
         self.terminal.is_some() && self.ended.is_none()
+    }
+
+    /// Identifies the session running in this view: a number no other session of this process has
+    /// had, new each time a session is installed (a restart, a reconnect, a serial device
+    /// plugged back in), 0 while there is none. A question asked about "this pane" is only
+    /// answered into the same session.
+    pub fn session_token(&self) -> u64 {
+        self.session_token
     }
 
     pub fn terminal(&self) -> Option<&Terminal> {
@@ -920,6 +932,7 @@ impl TerminalView {
         }
         let (cols, rows) = self.terminal.as_ref().map_or((80, 24), Terminal::size);
         self.terminal = None;
+        self.session_token = 0;
         self._wake_task = None;
         self.frame = Frame::default();
         self.ended = None;
@@ -1053,6 +1066,18 @@ impl TerminalView {
         let bracketed = t.term.lock().mode().contains(TermMode::BRACKETED_PASTE);
         t.type_input(&paste_bytes(text, bracketed));
         self.scroll_to_bottom(cx);
+    }
+
+    /// Send a quick command: the text as a paste (this terminal's bracketed-paste mode), then
+    /// Enter when asked. An ended pane ignores it; the host checked the pane was ready.
+    pub fn run_text(&mut self, text: &str, enter: bool, cx: &mut Context<Self>) {
+        if self.ended.is_some() || self.terminal.is_none() {
+            return;
+        }
+        self.paste_text(&quick_text_bytes(text), cx);
+        if enter {
+            self.send_key("enter", None, Mods::default(), cx);
+        }
     }
 
     fn on_key_down(&mut self, ev: &KeyDownEvent, _w: &mut Window, cx: &mut Context<Self>) {
@@ -1299,6 +1324,21 @@ impl TerminalView {
 
 /// Bytes to send for pasted text. Bracketed paste strips ESC so the pasted
 /// text cannot terminate the bracket early; plain paste converts newlines to CR.
+/// The text of a quick command as it is sent: line breaks and tabs stay, every other control
+/// character is dropped. The store refuses such text, and the run checks again; this is the last
+/// guard, so that a plain (non-bracketed) paste can never carry an interrupt or an escape.
+pub fn quick_text_bytes(text: &str) -> String {
+    text.chars()
+        .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
+        .collect()
+}
+
+/// A session token no earlier one had (see [`TerminalView::session_token`]).
+fn next_session_token() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 pub fn paste_bytes(text: &str, bracketed: bool) -> Vec<u8> {
     if bracketed {
         let mut v = b"\x1b[200~".to_vec();
@@ -1781,6 +1821,28 @@ mod tests {
             paste_bytes("a\x1b[201~b", true),
             b"\x1b[200~a[201~b\x1b[201~"
         );
+    }
+
+    #[test]
+    fn a_quick_command_never_carries_control_characters_other_than_line_break_and_tab() {
+        let hostile = "a\x03b\x1b[2Jc\x04d\x7fe\u{85}f\u{9b}g\rh\ti\nj";
+        let clean = quick_text_bytes(hostile);
+        assert_eq!(clean, "ab[2Jcdefgh\ti\nj");
+        for bracketed in [false, true] {
+            let bytes = paste_bytes(&clean, bracketed);
+            let body = if bracketed {
+                &bytes[6..bytes.len() - 6]
+            } else {
+                &bytes[..]
+            };
+            // Plain paste turns line breaks into CR; nothing else below 0x20 but tab.
+            assert!(
+                body.iter()
+                    .all(|b| *b >= 0x20 && *b != 0x7f || matches!(b, b'\t' | b'\r' | b'\n')),
+                "{body:?}"
+            );
+        }
+        assert_eq!(quick_text_bytes("ls -l\n\tx"), "ls -l\n\tx");
     }
 
     #[test]

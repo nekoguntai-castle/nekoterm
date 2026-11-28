@@ -53,6 +53,7 @@ scripts/e2e-panes.sh                       # split panes (split, focus, divider 
 scripts/e2e-batch.sh                       # broadcast typing (bar, borders, per-pane key encoding, paste question, prompt panes excluded, scope all tabs); needs the SSH fixture; not in CI
 scripts/e2e-shell-integration.sh           # working directory title, new tab / split in it, prompt marks and jumps, copy last output, hostile OSC 7; no fixture needed
 scripts/e2e-x11.sh                         # X11 forwarding (restricted, the trusted question, remembered hosts, stop, no display); needs the SSH fixture and xdpyinfo; not in CI
+scripts/e2e-quick-commands.sh              # quick commands (made in Settings, run from the palette, multi-line and broadcast questions, refused at a password prompt, stale entries, imported ones ask first); needs the SSH fixture; not in CI
 scripts/e2e-bindings.sh                    # imported keyboard shortcuts that open a bookmark ask before their first run; no SSH fixture needed
 scripts/e2e-sftp-browser.sh                 # Files pane (SFTP): transfers, conflicts, resume, cancel, reconnect; needs the SSH fixture
 scripts/e2e-update.sh                      # update check, notice, details, skip, bad signature refused, installer start after the quit question, setting off; builds its own binary with update-test-hooks (target/update-hooks); no fixture needed

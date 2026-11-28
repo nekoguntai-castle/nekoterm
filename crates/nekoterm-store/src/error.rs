@@ -89,6 +89,8 @@ pub enum Error {
     ImportChanged,
     #[error("theme parse error: {0}")]
     ThemeParse(String),
+    #[error(transparent)]
+    QuickCommand(#[from] crate::quick_commands::QuickCommandError),
     #[error("no suitable data directory could be determined")]
     NoDataDir,
 }

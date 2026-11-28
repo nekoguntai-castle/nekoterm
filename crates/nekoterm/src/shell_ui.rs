@@ -76,22 +76,30 @@ pub fn home_text() -> Option<String> {
 pub const BASH: &str = include_str!("../../../assets/shell-integration/nekoterm.bash");
 pub const ZSH: &str = include_str!("../../../assets/shell-integration/nekoterm.zsh");
 pub const FISH: &str = include_str!("../../../assets/shell-integration/nekoterm.fish");
+pub const POWERSHELL: &str = include_str!("../../../assets/shell-integration/nekoterm.ps1");
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ShellKind {
     Bash,
     Zsh,
     Fish,
+    PowerShell,
 }
 
 impl ShellKind {
-    pub const ALL: [ShellKind; 3] = [ShellKind::Bash, ShellKind::Zsh, ShellKind::Fish];
+    pub const ALL: [ShellKind; 4] = [
+        ShellKind::Bash,
+        ShellKind::Zsh,
+        ShellKind::Fish,
+        ShellKind::PowerShell,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
             ShellKind::Bash => "bash",
             ShellKind::Zsh => "zsh",
             ShellKind::Fish => "fish",
+            ShellKind::PowerShell => "PowerShell",
         }
     }
 
@@ -100,6 +108,7 @@ impl ShellKind {
             ShellKind::Bash => BASH,
             ShellKind::Zsh => ZSH,
             ShellKind::Fish => FISH,
+            ShellKind::PowerShell => POWERSHELL,
         }
     }
 
@@ -109,15 +118,30 @@ impl ShellKind {
             ShellKind::Bash => "the end of ~/.bashrc",
             ShellKind::Zsh => "the end of ~/.zshrc, after the prompt theme",
             ShellKind::Fish => "~/.config/fish/config.fish",
+            ShellKind::PowerShell => "the end of $PROFILE (notepad $PROFILE)",
+        }
+    }
+
+    /// Extra setup text for shells that need it.
+    pub fn note(self) -> Option<&'static str> {
+        match self {
+            ShellKind::PowerShell => Some(
+                "If $PROFILE does not exist yet, create it first: New-Item -Force $PROFILE. \
+                 Windows PowerShell 5.1 blocks profile scripts by default; to allow your own \
+                 scripts run: Set-ExecutionPolicy -Scope CurrentUser RemoteSigned",
+            ),
+            _ => None,
         }
     }
 
     /// The shell named by a `$SHELL`-style path.
     pub fn of_path(p: &str) -> Option<ShellKind> {
         let name = p.rsplit(['/', '\\']).next().unwrap_or(p);
-        ShellKind::ALL
-            .into_iter()
-            .find(|k| name.trim_end_matches(".exe") == k.label())
+        let name = name.trim_end_matches(".exe");
+        if name.eq_ignore_ascii_case("pwsh") || name.eq_ignore_ascii_case("powershell") {
+            return Some(ShellKind::PowerShell);
+        }
+        ShellKind::ALL.into_iter().find(|k| name == k.label())
     }
 }
 
@@ -214,6 +238,11 @@ impl Render for ShellSetupDialog {
                     .child(format!("Add this to {}:", self.shell.target())),
             )
             .child(text)
+            .children(
+                self.shell
+                    .note()
+                    .map(|n| div().text_color(hsla(p.text_dim)).child(n)),
+            )
             .child(div().text_color(hsla(p.text_dim)).child(
                 "It sends the working directory (OSC 7) and prompt marks (OSC 133). Over SSH, \
                  add it on the remote machine too.",
@@ -325,6 +354,10 @@ mod tests {
         assert_eq!(ShellKind::of_path("/usr/bin/zsh"), Some(ShellKind::Zsh));
         assert_eq!(ShellKind::of_path("C:\\x\\bash.exe"), Some(ShellKind::Bash));
         assert_eq!(ShellKind::of_path("/bin/sh"), None);
+        assert_eq!(
+            ShellKind::of_path("C:\\Program Files\\PowerShell\\7\\pwsh.exe"),
+            Some(ShellKind::PowerShell)
+        );
     }
 
     #[test]

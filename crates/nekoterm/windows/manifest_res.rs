@@ -13,7 +13,7 @@ pub const RT_GROUP_ICON: u16 = 14;
 pub const APP_ICON_GROUP_ID: u16 = 1;
 
 /// The mandatory empty first record: DataSize 0, HeaderSize 32, type 0xFFFF 0, name 0xFFFF 0.
-fn push_null_record(out: &mut Vec<u8>) {
+pub fn push_null_record(out: &mut Vec<u8>) {
     out.extend_from_slice(&0u32.to_le_bytes());
     out.extend_from_slice(&32u32.to_le_bytes());
     out.extend_from_slice(&[0xFF, 0xFF, 0, 0, 0xFF, 0xFF, 0, 0]);
@@ -21,7 +21,7 @@ fn push_null_record(out: &mut Vec<u8>) {
 }
 
 /// One resource record with ordinal type and name, language en-US, data padded to 4 bytes.
-fn push_record(out: &mut Vec<u8>, rtype: u16, id: u16, memory_flags: u16, data: &[u8]) {
+pub fn push_record(out: &mut Vec<u8>, rtype: u16, id: u16, memory_flags: u16, data: &[u8]) {
     out.extend_from_slice(&(data.len() as u32).to_le_bytes()); // DataSize
     out.extend_from_slice(&32u32.to_le_bytes()); // HeaderSize
     out.extend_from_slice(&0xFFFFu16.to_le_bytes());
