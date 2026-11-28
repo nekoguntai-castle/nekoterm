@@ -103,6 +103,7 @@ pub struct FormModel {
     // telnet, serial and logging (see `streams::form`)
     pub st: crate::streams::form::StreamForm,
     // overrides
+    pub profile_id: Option<String>,
     pub theme_id: Option<String>,
     pub font_family: String,
     pub font_size: String,
@@ -249,6 +250,7 @@ impl FormModel {
             shell: String::new(),
             args: String::new(),
             st: Default::default(),
+            profile_id: b.profile_id.clone(),
             theme_id: b.override_str("theme_id").map(str::to_string),
             font_family: b
                 .override_str("font_family")
@@ -457,6 +459,7 @@ impl FormModel {
             .map(|t| t.trim().to_string())
             .filter(|t| !t.is_empty())
             .collect();
+        b.profile_id = self.profile_id.clone();
         b.set_override(
             "theme_id",
             self.theme_id.clone().map(serde_json::Value::from),

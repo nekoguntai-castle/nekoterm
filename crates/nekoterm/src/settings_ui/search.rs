@@ -34,6 +34,111 @@ use std::time::Duration;
 /// How long a row stays highlighted after it was opened from the search results.
 const HIGHLIGHT: Duration = Duration::from_millis(1800);
 
+/// A search result that is not a registry setting: a row or page of Settings that has its own
+/// controls (the Profiles page).
+pub struct PageHit {
+    /// What the row is highlighted by; not a registry key.
+    pub key: &'static str,
+    pub title: &'static str,
+    pub description: &'static str,
+    pub keywords: &'static [&'static str],
+    pub section: SettingsSection,
+}
+
+pub const PAGE_HITS: &[PageHit] = &[
+    PageHit {
+        key: "profiles",
+        title: "Profiles",
+        description: "Named sets of terminal settings that bookmarks can use",
+        keywords: &["profile", "named", "preset"],
+        section: SettingsSection::Profiles,
+    },
+    PageHit {
+        key: "profiles.manage",
+        title: "Create, rename, duplicate or delete a profile",
+        description: "The list of profiles, and their order",
+        keywords: &[
+            "profile",
+            "new profile",
+            "delete profile",
+            "reorder",
+            "copy",
+        ],
+        section: SettingsSection::Profiles,
+    },
+    PageHit {
+        key: "profiles.default",
+        title: "Default profile",
+        description: "The profile local tabs and bookmarks that name none use",
+        keywords: &["profile", "new tab", "local"],
+        section: SettingsSection::Profiles,
+    },
+    PageHit {
+        key: "profiles.values",
+        title: "Profile settings",
+        description: "Theme, font, cursor, scrollback and copy on select, set for one profile or taken from Settings",
+        keywords: &[
+            "profile",
+            "inherit",
+            "inherited",
+            "override",
+            "global",
+            "theme",
+            "font",
+            "cursor",
+            "scrollback",
+            "copy on select",
+            "use global value",
+        ],
+        section: SettingsSection::Profiles,
+    },
+];
+
+/// One search result.
+#[derive(Clone, Copy)]
+pub enum Hit {
+    Setting(&'static SettingInfo),
+    Page(&'static PageHit),
+}
+
+impl Hit {
+    pub fn key(&self) -> &'static str {
+        match self {
+            Hit::Setting(i) => i.key,
+            Hit::Page(h) => h.key,
+        }
+    }
+}
+
+/// Page hits that match every word of `query` (title, keywords or description, case-insensitive).
+pub fn page_hits(query: &str) -> Vec<&'static PageHit> {
+    let tokens: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
+    if tokens.is_empty() {
+        return Vec::new();
+    }
+    PAGE_HITS
+        .iter()
+        .filter(|h| {
+            let hay = format!(
+                "{} {} {}",
+                h.title.to_lowercase(),
+                h.keywords.join(" "),
+                h.description.to_lowercase()
+            );
+            tokens.iter().all(|t| hay.contains(t.as_str()))
+        })
+        .collect()
+}
+
+/// Registry settings first, then the rows of pages that have their own controls.
+pub fn search_hits(query: &str) -> Vec<Hit> {
+    registry::search(query)
+        .into_iter()
+        .map(Hit::Setting)
+        .chain(page_hits(query).into_iter().map(Hit::Page))
+        .collect()
+}
+
 pub fn section_of(p: Page) -> SettingsSection {
     match p {
         Page::General => SettingsSection::General,
@@ -103,6 +208,12 @@ impl SettingsDialog {
             self.quick.name.read(cx).focus_handle(cx),
             self.quick.text.read(cx).focus_handle(cx),
             self.quick.description.read(cx).focus_handle(cx),
+            self.pf.name.read(cx).focus_handle(cx),
+            self.pf.font.read(cx).focus_handle(cx),
+            self.pf.theme.read(cx).focus_handle(cx),
+            self.pf.default_sel.read(cx).focus_handle(cx),
+            self.pf.size.read(cx).focus_handle(cx),
+            self.pf.scrollback.read(cx).focus_handle(cx),
         ];
         handles.contains(&f)
     }
@@ -142,7 +253,7 @@ impl SettingsDialog {
     /// The query changed: look it up again.
     pub(super) fn search_changed(&mut self, cx: &mut Context<Self>) {
         let q = self.search.read(cx).text().to_string();
-        self.results = registry::search(&q);
+        self.results = search_hits(&q);
         self.sel = 0;
         self.scroll.set_offset(gpui::point(px(0.0), px(0.0)));
         cx.notify();
@@ -165,21 +276,29 @@ impl SettingsDialog {
     }
 
     pub(super) fn open_selected_result(&mut self, cx: &mut Context<Self>) {
-        if let Some(i) = self.results.get(self.sel).copied() {
-            self.open_result(i, cx);
+        if let Some(h) = self.results.get(self.sel).copied() {
+            self.open_hit(h, cx);
         }
     }
 
     /// Show the page of a result, scroll to its row and highlight it for a moment.
-    pub(super) fn open_result(&mut self, info: &'static SettingInfo, cx: &mut Context<Self>) {
-        let Some(page) = info.page else {
-            return;
+    pub(super) fn open_hit(&mut self, hit: Hit, cx: &mut Context<Self>) {
+        let section = match hit {
+            Hit::Setting(info) => match info.page {
+                Some(page) => section_of(page),
+                None => return,
+            },
+            Hit::Page(h) => h.section,
         };
-        self.section = section_of(page);
+        self.show_row(section, hit.key(), cx);
+    }
+
+    fn show_row(&mut self, section: SettingsSection, key: &'static str, cx: &mut Context<Self>) {
+        self.section = section;
         self.clear_search(cx);
         self.scroll.set_offset(gpui::point(px(0.0), px(0.0)));
-        self.highlight = Some(info.key);
-        self.scroll_to.set(Some(info.key));
+        self.highlight = Some(key);
+        self.scroll_to.set(Some(key));
         self.highlight_task = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(HIGHLIGHT).await;
             let _ = this.update(cx, |d, cx| {
@@ -378,22 +497,29 @@ impl SettingsDialog {
             return vec![message("No settings match.", p.text_dim).into_any_element()];
         }
         let mut out: Vec<AnyElement> = Vec::new();
-        for (n, info) in self.results.iter().copied().enumerate() {
+        for (n, hit) in self.results.iter().copied().enumerate() {
             let on = n == self.sel;
-            let changed = info.is_resettable() && info.is_changed(&self.s);
+            let (title, page, description, changed) = match hit {
+                Hit::Setting(info) => (
+                    info.title,
+                    info.page.map_or("", |p| p.label()),
+                    info.description,
+                    info.is_resettable() && info.is_changed(&self.s),
+                ),
+                Hit::Page(h) => (h.title, "Profiles", h.description, false),
+            };
             let (fg, dim) = if on {
                 (p.selected_text, p.selected_text)
             } else {
                 (p.text, p.text_dim)
             };
-            let page = info.page.map_or("", |p| p.label());
-            let sub = if info.description.is_empty() {
+            let sub = if description.is_empty() {
                 page.to_string()
             } else {
-                format!("{page}: {}", info.description)
+                format!("{page}: {description}")
             };
             let mut item = div()
-                .id(ElementId::Name(format!("result-{}", info.key).into()))
+                .id(ElementId::Name(format!("result-{}", hit.key()).into()))
                 .flex()
                 .flex_row()
                 .items_center()
@@ -405,14 +531,14 @@ impl SettingsDialog {
                 .cursor_pointer()
                 .bg(hsla(if on { p.selected } else { p.raised }))
                 .text_color(hsla(fg))
-                .on_click(cx.listener(move |this, _e, _w, cx| this.open_result(info, cx)))
+                .on_click(cx.listener(move |this, _e, _w, cx| this.open_hit(hit, cx)))
                 .child(
                     div()
                         .flex()
                         .flex_col()
                         .flex_1()
                         .min_w(px(0.0))
-                        .child(div().text_size(px(13.0)).child(info.title))
+                        .child(div().text_size(px(13.0)).child(title))
                         .child(div().text_size(px(11.0)).text_color(hsla(dim)).child(sub)),
                 );
             if changed {
@@ -525,6 +651,37 @@ mod tests {
         }
     }
 
+    #[test]
+    fn search_finds_the_profiles_page_and_its_rows() {
+        let keys =
+            |q: &str| -> Vec<&'static str> { search_hits(q).iter().map(|h| h.key()).collect() };
+        assert!(keys("profile").contains(&"profiles"));
+        assert!(keys("profiles").contains(&"profiles.default"));
+        assert!(keys("default profile").contains(&"profiles.default"));
+        assert!(keys("use global value").contains(&"profiles.values"));
+        assert!(keys("delete profile").contains(&"profiles.manage"));
+        assert!(keys("inherited").contains(&"profiles.values"));
+        // A word nothing has finds nothing; a blank query finds nothing.
+        assert!(keys("zzzzqq").is_empty());
+        assert!(search_hits("  ").is_empty());
+        // Registry settings still come first.
+        let h = search_hits("font size");
+        assert!(matches!(h.first(), Some(Hit::Setting(i)) if i.key == "font_size"));
+    }
+
+    #[test]
+    fn every_page_hit_opens_the_profiles_section_and_keys_are_unique() {
+        let mut seen = std::collections::HashSet::new();
+        for h in PAGE_HITS {
+            assert_eq!(h.section, SettingsSection::Profiles);
+            assert!(seen.insert(h.key), "{}", h.key);
+            assert!(
+                registry::find(h.key).is_none(),
+                "{} is a registry key",
+                h.key
+            );
+        }
+    }
     #[test]
     fn results_start_after_the_scrollbar_overlay() {
         assert_eq!(result_child_index(0), 1);
