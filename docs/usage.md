@@ -55,3 +55,14 @@ exits with status 0 or when you close it; any other end (non-zero status, killed
 the tab with its output and a line such as `[process exited with status 127]` or `[killed by signal TERM]`; Enter starts the
 shell again in that tab, Ctrl+Shift+W closes it. The font is the first installed of JetBrains Mono, DejaVu Sans Mono, Menlo,
 Consolas, Liberation Mono, Noto Sans Mono, Cascadia Mono, Courier New; CJK glyphs fall back to whatever CJK font is installed. Colours live in `crates/nekoterm/src/theme.rs`.
+
+## Profiles
+
+A profile is a named set of terminal settings: theme, font family and size, cursor style and blinking, scrollback lines, copy on select. A profile sets only the values you give it; every other value follows Settings. A bookmark's own theme, font family and font size (in its editor, under "Appearance for this bookmark") still win over the profile.
+
+- **Make and manage them**: Settings, Profiles (or the command palette, "Open profiles"). New, Rename, Duplicate, Move up / Move down and Delete work on the selected profile. Names are unique without regard to case, at most 100 characters. Delete asks first and says how many bookmarks use the profile; those bookmarks then use the default profile.
+- **Edit values**: select a profile and change a row. A row the profile does not set shows "Inherited from Settings: <value>". Changing it makes the profile set it; "Use global value" removes the profile's own value again.
+- **Default profile**: used by local tabs and by bookmarks that name no profile. "No default profile" means the Settings values. The choice is kept on this computer only and is not exported.
+- **Use one in a bookmark**: the editor's "Profile" choice (Default profile, or a profile by name). A bookmark that names a profile that no longer exists shows "Profile not found (uses the default)".
+- **Live**: open tabs follow a profile change as soon as it is made (values edited, profile created or deleted, default changed). A rename or a reorder changes nothing in a tab. Tabs opened from a bookmark keep the profile the bookmark named when they opened; changing the bookmark applies to the next tab.
+- Search in Settings finds the Profiles page and its rows ("profile", "default profile", "inherited").
