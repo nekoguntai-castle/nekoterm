@@ -24,7 +24,7 @@ inband = ["tokio/time", "tokio/rt", "tokio/macros", "dep:base64", "dep:getrandom
 
 # Update check and verified download (src/update/): GitHub release lookup, strict parsing, bounded download,
 # minisign (Ed25519) verification. ureq with rustls on the ring provider (aws-lc does not build for Windows ARM64).
-update = ["dep:ureq", "dep:minisign-verify", "dep:serde_json", "dep:serde"]
+update = ["dep:ureq", "dep:rustls", "dep:minisign-verify", "dep:serde_json", "dep:serde"]
 # Test overrides for the update module (base URL, extra public key, plain http to loopback). Release builds never
 # enable it; the app says so in --version and in its log when it is on.
 update-test-hooks = ["update"]
@@ -46,7 +46,8 @@ futures-util = { version = "0.3.34", optional = true }
 serde = { version = "1.0.229", features = ["derive"], optional = true }
 serde_json = { version = "1.0.154", optional = true }
 minisign-verify = { version = "0.3", optional = true }
-ureq = { version = "3.5", optional = true, default-features = false, features = ["rustls", "platform-verifier"] }
+ureq = { version = "3.5", optional = true, default-features = false, features = ["rustls-no-provider", "platform-verifier"] }
+rustls = { version = "0.23", optional = true, default-features = false, features = ["ring", "std", "tls12"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.191"

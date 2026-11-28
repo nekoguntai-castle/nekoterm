@@ -282,8 +282,10 @@ mod tests {
 
     #[test]
     fn a_skipped_version_is_not_announced_by_the_automatic_check_but_the_manual_one_shows_it() {
-        let mut m = Machine::default();
-        m.skipped = Some(v(0, 2, 0));
+        let mut m = Machine {
+            skipped: Some(v(0, 2, 0)),
+            ..Machine::default()
+        };
         m.start_check(false);
         let r = m
             .finish_check(&v(0, 1, 0), Ok(CheckOutcome::Available(offer(v(0, 2, 0)))))
