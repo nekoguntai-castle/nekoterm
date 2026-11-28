@@ -1,0 +1,15 @@
+#!/bin/bash
+# The tests that need the update test hooks (cargo feature `update-test-hooks`): the update module against a
+# local throwaway server and key (crates/nekoterm-core/tests/update_flow.rs, update_fixture.rs) and the app's
+# hook tests. They run in their OWN target directory with the feature on, so nothing built here is ever the
+# binary other scripts or releases use. Nothing in the workspace turns the feature on by itself
+# (see scripts/ci/check-no-test-hooks.sh).
+#
+#   scripts/test-update-hooks.sh
+set -eu
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+export PATH="$HOME/.cargo/bin:$PATH"
+export CARGO_TARGET_DIR="${NEKOTERM_HOOKS_TARGET:-$ROOT/target/update-hooks}"
+cd "$ROOT"
+cargo test --release -p nekoterm-core --features update-test-hooks --test update_flow --test update_fixture
+cargo test --release -p nekoterm --features update-test-hooks update

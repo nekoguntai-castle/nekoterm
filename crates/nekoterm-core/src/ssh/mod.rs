@@ -24,7 +24,7 @@ mod handler;
 pub mod known_hosts;
 mod names;
 mod options;
-mod prompter;
+pub(crate) mod prompter;
 pub mod runtime;
 pub mod sftp;
 mod shell;

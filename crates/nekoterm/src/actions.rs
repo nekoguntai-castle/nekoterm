@@ -190,6 +190,8 @@ pub enum Action {
     RunQuickCommand {
         id: String,
     },
+    /// Look for a newer release now and say what was found (the automatic check stays quiet).
+    CheckForUpdates,
 }
 
 /// What an argument may hold. (Free text is not here: no action takes any yet.)
@@ -610,6 +612,7 @@ pub const KINDS: &[KindInfo] = &[
         presets: &[],
         external: true,
     },
+    plain("check_for_updates", "Check for updates", &[]),
 ];
 
 /// Why a stored or typed action text was not accepted.
@@ -909,6 +912,7 @@ impl Action {
             Action::CopyLastOutput => ("copy_last_output", vec![]),
             Action::ShowShellIntegration => ("show_shell_integration", vec![]),
             Action::RunQuickCommand { id } => ("run_quick_command", vec![("id", id.clone())]),
+            Action::CheckForUpdates => ("check_for_updates", vec![]),
         }
     }
 
@@ -1229,6 +1233,7 @@ fn build(kind: &'static KindInfo, given: Vec<(String, String)>) -> Result<Action
         "run_quick_command" => Action::RunQuickCommand {
             id: get("id")?.to_string(),
         },
+        "check_for_updates" => Action::CheckForUpdates,
         other => return Err(ParseError::UnknownAction(other.into())),
     };
     Ok(action)
@@ -2869,9 +2874,10 @@ mod tests {
                 Action::ShowShellIntegration => 42,
                 Action::OpenFiles => 43,
                 Action::RunQuickCommand { .. } => 44,
+                Action::CheckForUpdates => 45,
             }
         }
-        const VARIANTS: usize = 45;
+        const VARIANTS: usize = 46;
         assert_eq!(KINDS.len(), VARIANTS, "one KINDS row per Action variant");
         // Each row builds an action (so `build` has an arm), whose `parts` names the same row
         // and which is a different variant from every other row's.
@@ -3189,6 +3195,7 @@ mod tests {
                 | Action::NextPrompt
                 | Action::CopyLastOutput
                 | Action::ShowShellIntegration
+                | Action::CheckForUpdates
                 | Action::SwitchToTab { .. } => false,
                 Action::OpenBookmark { .. }
                 | Action::ToggleBroadcast { .. }

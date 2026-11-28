@@ -31,6 +31,14 @@ checksums and temporary files on both sides and saves numbered screenshots to `t
 
 Each script starts the app on its own temporary profile (its own `NEKOTERM_DATA_DIR`), so several can run at once; a second launch on
 one profile would be handed over to the first (see "One instance per profile" in [application-shell.md](features/application-shell.md)).
+`scripts/e2e-update.sh [dir]` drives the update notice against a local throwaway release server and a throwaway key, with a build made
+with `update-test-hooks` into `target/update-hooks` (no fixture needed): the automatic check and its one request, Details with the notes
+written out, Later, Skip and the restart, the manual check after a skip, a bad signature refused with no file left, the quit question before
+the installer starts, a failed installer start, a lookup that answers 404, a symlinked `updates` folder, and the setting that turns the
+check off (the server must see no request). The unit and integration tests that need the same feature run with
+`scripts/test-update-hooks.sh` (own target directory; no dev-dependency turns the feature on), and `scripts/ci/check-no-test-hooks.sh`
+fails if a normal `--workspace --all-targets` build says "test hooks" in `--version`.
+
 `scripts/e2e-focus.sh`, `scripts/e2e-secrets.sh` and `scripts/e2e-paths.sh` are regression scripts of the same kind (they need the
 SSH fixture and use a throwaway data directory seeded by `cargo test seed_vault_bookmarks -- --ignored`):
 keyboard ownership (see [shell and focus notes](features/application-shell.md)); the secrets lifecycle (a password in the quick-connect address is refused, a cancelled unlock does
@@ -56,6 +64,11 @@ Environment variables that exist for the end-to-end scripts (they run release bu
 the app more cautious or point it at throwaway data: `NEKOTERM_DATA_DIR`, `NEKOTERM_SSH_CONFIG`, `NEKOTERM_KNOWN_HOSTS`, and
 `NEKOTERM_TEST_NO_X11_DISPLAY=1` (the app behaves as if no local X display existed, so X11 forwarding is skipped; the scripts cannot unset
 `DISPLAY` for a window that needs it).
+
+The update check has its own, stricter hooks: only a build with the cargo feature `update-test-hooks` (never a release build; `--version`
+and the log say so) can be pointed at a local server and a throwaway public key (`NEKOTERM_UPDATE_TEST_BASE`, `NEKOTERM_UPDATE_TEST_KEY`,
+and for the end-to-end script `NEKOTERM_UPDATE_TEST_TARGET`, `NEKOTERM_UPDATE_TEST_DELAY_MS`, `NEKOTERM_UPDATE_TEST_INSTALLER_LOG`). See
+[features/updates.md](features/updates.md).
 
 ## CI
 
