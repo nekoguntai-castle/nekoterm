@@ -147,12 +147,12 @@ check "I: two tabs wrote two different files" '[ "$(ls "$LOGS"/*.log 2>/dev/null
 check "I: tab one text is in one file only" '[ "$(grep -al TAB_ONE_2 "$LOGS"/*.log | wc -l)" = 1 ]'
 check "I: tab two text is in the other file only" '[ "$(grep -al TAB_TWO_4 "$LOGS"/*.log | wc -l)" = 1 ]'
 $XI type 'head -c 1500000 /dev/zero | tr "\0" "x" | fold -w 100; echo FLOOD_$((40+2))'; key Return 7.0
-$XI click $((WX+120)) $((WY+14)); sleep 1.0
+key ctrl+shift+Tab 1.0
 $XI type 'echo TAB_ONE_AFTER_$((3+3))'; key Return 1.5
 shot i02-after-rotation
 check "I: tab two rotated its own file" 'ls "$LOGS"/*.log.1 >/dev/null 2>&1'
 check "I: tab one still logs after tab two rotated" 'grep -aqF TAB_ONE_AFTER_6 "$LOGS"/*.log'
-check "I: tab one's file does not hold tab two's flood" '[ "$(grep -al TAB_ONE_AFTER_6 "$LOGS"/*.log | xargs grep -al FLOOD_42 | wc -l)" = 0 ]'
+check "I: tab one's file does not hold tab two's flood" '[ "$(grep -al TAB_ONE_AFTER_6 "$LOGS"/*.log | xargs -r grep -al FLOOD_42 | wc -l)" = 0 ]'
 stop_app
 
 # --- J: input logging in a local shell: secrets typed with echo off never reach the file
@@ -164,8 +164,17 @@ $XI type 'hunter2-typed-secret'; key Return 1.0
 $XI type 'echo AFTER_CMD_$((3+3))'; key Return 1.0
 $XI type 'python3 -c "import getpass; getpass.getpass(\"gp: \")"'; key Return 1.5
 $XI type 'getpass-secret-xyz'; key Return 1.0
-if sudo -n true 2>/dev/null; then echo "skip: passwordless sudo here, no sudo prompt to test"; SUDO=0; else
-  SUDO=1; $XI type 'sudo -k; sudo -p "[sudo] password: " true'; key Return 1.5
+# CI runs as root, which never gets a sudo prompt: the job makes a throwaway user that has sudo rights
+# but needs a password, and NEKOTERM_E2E_SUDO_USER names it. The sudo case then runs as that user.
+SUDO_RUN=""
+[ -n "${NEKOTERM_E2E_SUDO_USER:-}" ] && SUDO_RUN="runuser -u $NEKOTERM_E2E_SUDO_USER -- sh -c"
+if [ -z "$SUDO_RUN" ] && sudo -n true 2>/dev/null; then echo "skip: passwordless sudo here, no sudo prompt to test"; SUDO=0; else
+  SUDO=1
+  if [ -n "$SUDO_RUN" ]; then
+    $XI type "chmod a+rw \$(tty); $SUDO_RUN 'cd /tmp; sudo -k; sudo -p \"[sudo] password: \" true'"; key Return 1.5
+  else
+    $XI type 'sudo -k; sudo -p "[sudo] password: " true'; key Return 1.5
+  fi
   $XI type 'sudo-typed-secret'; key Return 2.5; for _i in 1 2 3; do key ctrl+c 1.5; done; fi
 $XI type 'echo END_CMD_$((4*4))'; key Return 1.5
 # A raw-mode program between the shell and the prompt: the local pty reports "echo on", only the wording tells.

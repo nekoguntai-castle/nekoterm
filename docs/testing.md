@@ -80,3 +80,17 @@ Windows targets from Linux, see [windows-arm64.md](windows-arm64.md)), `selftest
 `docker` (container runtime check; runs the SSH integration tests once the
 fixture exists). The toolchain is pinned in `rust-toolchain.toml`; helper scripts
 live in `scripts/ci/`.
+
+### End-to-end scripts in CI
+
+The `e2e` job runs every `scripts/e2e*.sh` in four groups (`gui`, `ssh-1`, `ssh-2`, `telnet`) listed in
+`scripts/ci/e2e-groups.txt`; `scripts/ci/e2e-run.sh` fails a script that exits non-zero, prints a `FAIL` or
+`skip` line, or reports no checks. It runs in the pre-baked CI image (`scripts/ci/images/nekoterm-ci-linux.Dockerfile`)
+plus, installed by the job, `sudo`, `libicu76` and PowerShell. On failure the screenshots and logs of the group are uploaded.
+
+- PowerShell: `scripts/ci/install-pwsh.sh` installs the official `pwsh` tarball, pinned by version and by the
+  sha256 GitHub publishes for the release asset, so `scripts/test-shell-snippets.sh` runs its pwsh part in CI.
+- sudo prompt: CI runs as root, which is never asked for a password. The job creates a throwaway user with sudo
+  rights that needs a password and names it in `NEKOTERM_E2E_SUDO_USER`; `scripts/e2e-logging.sh` then runs its
+  sudo case as that user (`runuser`). Without the variable the script uses the current user, and prints a
+  `skip:` line if that user has passwordless sudo.

@@ -62,6 +62,8 @@ dbx() { python3 -c 'import sqlite3,sys; c=sqlite3.connect(sys.argv[1], timeout=1
 qc_reviewed() { python3 -c '
 import hashlib, sqlite3, sys
 r = sqlite3.connect(sys.argv[1]).execute("SELECT text, enter, reviewed_fp FROM quick_commands WHERE name = ?1 OR id = ?1", (sys.argv[2],)).fetchone()
+if r is None:
+    print(0); sys.exit(0)
 fp = hashlib.sha256(b"nekoterm-quick-command-v1\0" + bytes([r[1]]) + r[0].encode()).hexdigest()
 print(1 if r[2] == fp else 0)' "$DATA/nekoterm.db" "$1"; }
 # Lines in the file KIND.<tty> over all ttys: files and total lines.
@@ -85,16 +87,20 @@ new_command() { # new_command NAME DESC ENTER LINES TEXT...
   local ey=405 sy=495 dy=439; [ "$lines" = 2 ] && { ey=424; sy=516; dy=460; }
   if [ -n "$desc" ]; then click 668 "$dy" 0.3; $XI type "$desc"; sleep 0.3; fi
   [ "$enter" = 1 ] && click 484 "$ey" 0.4
+  local n0; n0=$(dbq "SELECT count(*) FROM quick_commands")
   click 297 "$sy" 0.9
+  # The store writes after the click: wait (bounded) for the row instead of reading it at once.
+  until_ok '[ "$(dbq "SELECT count(*) FROM quick_commands")" -gt "$n0" ]' 15
 }
 
+export QC="$OUT"   # the typed texts say $QC, not the (long) path
 start_app
 shot 00-start
 
 # --- 1. one made in Settings, run from the palette
 open_quick
 shot q01-settings-quick-commands-empty
-new_command "mark one" "" 1 1 "touch $OUT/m1"
+new_command "mark one" "" 1 1 "touch \$QC/m1"
 shot q02-saved-in-settings
 check "the command is in the database, with its Enter flag and marked reviewed" '[ "$(dbq "SELECT enter || name FROM quick_commands")" = "1mark one" ] && [ "$(dbq "SELECT reviewed_fp IS NOT NULL FROM quick_commands")" = 1 ]'
 close_settings
@@ -104,7 +110,7 @@ check "the palette entry ran it: its marker file exists (the text was pasted and
 
 # --- 2. two lines ask first; found by description
 open_quick
-new_command "two lines" "runs two touches" 1 2 "touch $OUT/m2a" "touch $OUT/m2b"
+new_command "two lines" "runs two touches" 1 2 "touch \$QC/m2a" "touch \$QC/m2b"
 shot q04-two-lines-editor-saved
 check "two commands stored, in the order made" '[ "$(dbq "SELECT group_concat(name, \"|\") FROM (SELECT name FROM quick_commands ORDER BY sort_order)")" = "mark one|two lines" ]'
 close_settings
@@ -142,7 +148,7 @@ $XI type "x"; key Return 1.0
 
 # --- 3. broadcast
 open_quick
-new_command "bc" "" 1 1 "echo QC >> $OUT/bc.\$(tty | tr / _)"
+new_command "bc" "" 1 1 "echo QC >> \$QC/bc.\$(tty | tr / _)"
 check "three commands stored" '[ "$(dbq "SELECT count(*) FROM quick_commands")" = 3 ]'
 close_settings
 palette "run quick command bc" 1.2
