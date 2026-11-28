@@ -1,0 +1,196 @@
+//! The conflict dialog: one question about one destination file that already exists, with the
+//! answers the engine offers. The default (Enter on the dialog, Esc) is Skip: nothing is replaced
+//! unless the user picks Overwrite on purpose.
+
+use super::board::describe_sizes;
+use super::model::format_mtime;
+use crate::confirm::in_grace;
+use crate::ui::modal::{ModalKey, dialog_key, modal_frame};
+use crate::ui::palette::{self, hsla};
+use crate::ui::widgets::{ButtonKind, button, checkbox};
+use gpui::{
+    Context, EventEmitter, FocusHandle, Focusable, InteractiveElement, IntoElement, KeyDownEvent,
+    ParentElement, Render, Styled, Window, div, px,
+};
+use nekoterm_core::ssh::sftp::{Conflict, ConflictAction};
+
+/// What the user chose.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ConflictChoice {
+    pub action: ConflictAction,
+    /// Also for the other conflicts of this batch of transfers.
+    pub for_batch: bool,
+}
+
+pub struct ConflictDialog {
+    conflict: Conflict,
+    /// The transfer the question is about, as its row draws it (from the real name).
+    of: String,
+    /// How many more questions wait behind this one.
+    more: usize,
+    focus: FocusHandle,
+    skip_focus: FocusHandle,
+    for_batch: bool,
+    opened: std::time::Instant,
+    /// The keyboard was put on Skip (done at the first draw, where a window is at hand).
+    did_focus: bool,
+}
+
+impl EventEmitter<ConflictChoice> for ConflictDialog {}
+
+impl Focusable for ConflictDialog {
+    fn focus_handle(&self, _cx: &gpui::App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+impl ConflictDialog {
+    pub fn new(
+        conflict: Conflict,
+        of: String,
+        more: usize,
+        cx: &mut Context<Self>,
+    ) -> ConflictDialog {
+        let skip_focus = cx.focus_handle().tab_stop(true);
+        ConflictDialog {
+            did_focus: false,
+            conflict,
+            of,
+            more,
+            focus: cx.focus_handle(),
+            skip_focus,
+            for_batch: false,
+            opened: std::time::Instant::now(),
+        }
+    }
+
+    fn choose(&mut self, action: ConflictAction, cx: &mut Context<Self>) {
+        // A key typed before the dialog could be seen must not answer it (Esc excepted: it is Skip).
+        if action != ConflictAction::Skip && in_grace(self.opened, std::time::Instant::now()) {
+            return;
+        }
+        cx.emit(ConflictChoice {
+            action,
+            for_batch: self.for_batch,
+        });
+    }
+
+    fn on_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if dialog_key(ev, window, cx) == Some(ModalKey::Cancel) {
+            self.choose(ConflictAction::Skip, cx);
+            cx.stop_propagation();
+        }
+    }
+}
+
+impl Render for ConflictDialog {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Skip is where the keyboard starts: a stray Enter or Space replaces nothing.
+        if !self.did_focus {
+            self.did_focus = true;
+            window.focus(&self.skip_focus);
+        }
+        let p = palette::current(cx);
+        let c = &self.conflict;
+        let mut body = div()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .text_color(hsla(p.text))
+            .child(div().child(format!(
+                "\"{}\" already exists in the destination.",
+                super::model::safe_text(c.destination.as_str().as_bytes())
+            )))
+            .child(
+                // The engine's text has its invisible characters removed; the row's name is drawn
+                // from the real bytes, so the two can be matched.
+                div()
+                    .text_size(px(12.0))
+                    .text_color(hsla(p.text_dim))
+                    .child(format!("Part of: {}", self.of)),
+            )
+            .child(
+                div()
+                    .text_color(hsla(p.text_dim))
+                    .child(describe_sizes(c.source_size, c.destination_size)),
+            )
+            .child(div().text_color(hsla(p.text_dim)).child(format!(
+                "New file modified {} (UTC). Existing file modified {} (UTC).",
+                format_mtime(c.source_mtime),
+                format_mtime(c.destination_mtime)
+            )))
+            .child(checkbox(
+                "conflict-batch",
+                "Do the same for the other conflicts of this batch",
+                self.for_batch,
+                true,
+                &p,
+                cx.listener(|this, _e, _w, cx| {
+                    this.for_batch = !this.for_batch;
+                    cx.notify();
+                }),
+            ));
+        if self.more > 0 {
+            body = body.child(
+                div()
+                    .text_size(px(12.0))
+                    .text_color(hsla(p.text_dim))
+                    .child(format!(
+                        "{} more question{} will follow.",
+                        self.more,
+                        if self.more == 1 { "" } else { "s" }
+                    )),
+            );
+        }
+        let footer = div()
+            .flex()
+            .gap(px(8.0))
+            .child(
+                button(
+                    "conflict-skip",
+                    "Skip",
+                    ButtonKind::Primary,
+                    true,
+                    &p,
+                    cx.listener(|this, _e, _w, cx| this.choose(ConflictAction::Skip, cx)),
+                )
+                .track_focus(&self.skip_focus),
+            )
+            .child(button(
+                "conflict-rename",
+                "Keep both",
+                ButtonKind::Secondary,
+                true,
+                &p,
+                cx.listener(|this, _e, _w, cx| this.choose(ConflictAction::Rename, cx)),
+            ))
+            .child(button(
+                "conflict-overwrite",
+                "Overwrite",
+                ButtonKind::Danger,
+                true,
+                &p,
+                cx.listener(|this, _e, _w, cx| this.choose(ConflictAction::Overwrite, cx)),
+            ))
+            .child(button(
+                "conflict-cancel",
+                "Cancel transfer",
+                ButtonKind::Secondary,
+                true,
+                &p,
+                cx.listener(|this, _e, _w, cx| this.choose(ConflictAction::Cancel, cx)),
+            ))
+            .into_any_element();
+        div()
+            .id("conflict-dialog")
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(Self::on_key))
+            .child(modal_frame(
+                &p,
+                "File already exists".to_string(),
+                520.0,
+                body.into_any_element(),
+                Some(footer),
+            ))
+    }
+}

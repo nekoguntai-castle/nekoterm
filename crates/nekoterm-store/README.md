@@ -104,7 +104,10 @@ Common fields: `id`, `title`, `group_id`, `color`, `tags`, `sort_order`, `descri
   `default_auth_order()` = public key, password, keyboard-interactive), `use_agent`,
   `agent_path`, key and certificate path, `jump_chain` (a saved SSH bookmark by id, or an
   inline host with a stable id), `proxy`, `keepalive_interval_secs`, `keepalive_max`,
-  `legacy_algorithms`, `start_directory`, `startup_input`, `env`, `term`, `forwards`.
+  `legacy_algorithms`, `start_directory`, `startup_input`, `env`, `term`, `forwards`, `x11`.
+  * `x11` is `off` (the default, never written), `restricted` or `trusted` (`model::X11Mode`). Old
+    databases and exports read as off; it is part of the session JSON, so a bookmark fingerprint covers it.
+    The remembered trusted hosts are the machine-local setting `ui.trusted_x11_hosts` (host key fingerprint and label; never exported).
   * `proxy` is one value: `socks5 {host, port, username}`, `http {...}` or
     `command {command}` (so a proxy and a ProxyCommand cannot both exist).
   * `forwards` are `local`, `remote` (name, `bind_host`, `bind_port`, `dest_host`,

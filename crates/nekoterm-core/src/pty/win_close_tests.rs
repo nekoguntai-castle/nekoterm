@@ -73,7 +73,7 @@ fn alive(pid: u32) -> bool {
     }
 }
 
-fn terminate(pid: u32) {
+pub(super) fn terminate(pid: u32) {
     // SAFETY: the handle is closed before returning.
     unsafe {
         let h = OpenProcess(PROCESS_TERMINATE, 0, pid);
@@ -148,7 +148,7 @@ fn gone(pid: u32, within: Duration) -> bool {
 
 /// On drop (also while a test panics): ends the given processes and everything below them in the
 /// process tree, so a timed-out discovery or a failed assertion never leaves a sleeper running.
-struct Cleanup(Vec<u32>);
+pub(super) struct Cleanup(pub(super) Vec<u32>);
 impl Drop for Cleanup {
     fn drop(&mut self) {
         let all = processes();
@@ -167,7 +167,7 @@ impl Drop for Cleanup {
     }
 }
 
-fn child_named(parent: u32, name: &str) -> Option<u32> {
+pub(super) fn child_named(parent: u32, name: &str) -> Option<u32> {
     processes()
         .into_iter()
         .find(|p| p.ppid == parent && p.name == name)
@@ -207,7 +207,7 @@ fn wscript() -> Option<PathBuf> {
     }
 }
 
-fn spawn_cmd() -> (Session, tokio::sync::mpsc::Receiver<Event>) {
+pub(super) fn spawn_cmd() -> (Session, tokio::sync::mpsc::Receiver<Event>) {
     let spec = SpawnSpec {
         exec: "cmd.exe".into(),
         args: vec!["/Q".into(), "/K".into()],

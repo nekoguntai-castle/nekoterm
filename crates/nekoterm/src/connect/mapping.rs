@@ -252,6 +252,10 @@ pub struct ConnectPlan {
     pub warnings: Vec<String>,
     pub title: String,
     pub hops: Vec<HopRef>,
+    /// X11 forwarding this connection asks for and where that came from. `options.forward_x11`
+    /// stays off in the plan: the tab switches it on at connect time, when it knows whether
+    /// there is a local display, and decides trusted or restricted once the host key is known.
+    pub x11: crate::x11::Plan,
 }
 
 impl ConnectPlan {
@@ -731,9 +735,12 @@ pub fn plan_from_bookmark(
         hash_known_hosts: d.hash_known_hosts,
         ..ConnectOptions::default()
     });
-    // X11 forwarding is off for now whatever ssh_config says (`Host * / ForwardX11 yes` is common):
-    // the app has no screen that shows it, which mode it is in, or asks before trusted access.
-    // See "X11 forwarding" in crates/nekoterm-core/README.md for what that screen must show.
+    // The bookmark's own X11 setting is the only thing that decides (`crate::x11::Plan`): Off means
+    // off, whatever ssh_config says for this host (`Host * / ForwardX11 yes` is common). The
+    // options leave here with forwarding off too: the tab switches it on when the plan asks for
+    // it, there is a local display and the platform offers it, and decides trusted or restricted
+    // once the host key is known.
+    let x11_plan = crate::x11::Plan::for_bookmark(s.x11);
     force_x11_off(&mut opts);
     let config_jumps = std::mem::take(&mut opts.jumps);
     let config_proxy = opts.proxy.take();
@@ -886,6 +893,7 @@ pub fn plan_from_bookmark(
         warnings: Vec::new(),
         title: b.title.clone(),
         hops: hop_refs,
+        x11: x11_plan,
     })
 }
 
@@ -936,9 +944,8 @@ pub fn forward_failures(infos: &[ForwardInfo]) -> Vec<String> {
         .collect()
 }
 
-/// X11 forwarding is not offered by the app yet: whatever ssh_config (or anything else) set, the
-/// connection does not request it. Switch this off only together with the screen that shows it
-/// (see the README of `nekoterm-core`, "X11 forwarding").
+/// Plans and resolved options leave with X11 forwarding off whatever ssh_config says: whether it
+/// is requested is decided by the tab (`crate::x11`), which knows the display and the host key.
 pub fn force_x11_off(opts: &mut ConnectOptions) {
     opts.forward_x11 = false;
     opts.forward_x11_trusted = false;
@@ -1509,22 +1516,50 @@ mod tests {
     }
 
     #[test]
-    fn ssh_config_cannot_switch_x11_forwarding_on_for_a_bookmark() {
-        let text = "Host *\n  ForwardX11 yes\n  ForwardX11Trusted yes\n";
-        // The config says yes (the test would otherwise prove nothing).
-        let c = cfg(text);
-        let r = c
-            .resolve("web.example", None, None)
-            .expect("resolve")
-            .options;
-        assert!(r.forward_x11 && r.forward_x11_trusted);
-        let d = PlanDefaults::from_config(&c);
-        // A bookmark whose host is an ordinary name, and one that is an alias.
-        for host in ["web.example", "prod"] {
-            let p = plan_from_bookmark(&ssh("t", host, "me"), &none, &d).expect("plan");
-            assert!(!p.options.forward_x11, "{host}");
-            assert!(!p.options.forward_x11_trusted, "{host}");
+    fn an_off_bookmark_never_forwards_whatever_ssh_config_says() {
+        use nekoterm_store::model::X11Mode;
+        // `Host *` with ForwardX11 is common; neither it nor ForwardX11Trusted may switch anything
+        // on for a bookmark whose own setting is Off, and no question is ever asked for it.
+        for text in [
+            "Host *\n  ForwardX11 yes\n",
+            "Host *\n  ForwardX11 yes\n  ForwardX11Trusted yes\n",
+            "Host prod\n  ForwardX11 yes\n  ForwardX11Trusted yes\n",
+        ] {
+            let c = cfg(text);
+            // The config says yes (the test would otherwise prove nothing).
+            let r = c.resolve("prod", None, None).expect("resolve").options;
+            assert!(r.forward_x11, "{text}");
+            let d = PlanDefaults::from_config(&c);
+            for host in ["web.example", "prod"] {
+                let p = plan_from_bookmark(&ssh("t", host, "me"), &none, &d).expect("plan");
+                assert!(!p.options.forward_x11, "{host} {text}");
+                assert!(!p.options.forward_x11_trusted, "{host} {text}");
+                assert_eq!(
+                    p.x11,
+                    crate::x11::Plan::for_bookmark(X11Mode::Off),
+                    "{host} {text}"
+                );
+                assert_eq!(
+                    crate::x11::decide(p.x11.mode, None, true, &[], Some("SHA256:k")),
+                    crate::x11::Decision::Off,
+                    "no forward and no dialog: {host} {text}"
+                );
+                // The bookmark's own setting is what is used, whatever the config says.
+                let mut own = ssh("t", host, "me");
+                s_mut(&mut own).x11 = X11Mode::Restricted;
+                let p = plan_from_bookmark(&own, &none, &d).expect("plan");
+                assert_eq!(p.x11.mode, X11Mode::Restricted);
+                assert_eq!(p.x11.source, crate::x11::Source::Bookmark);
+                assert!(!p.options.forward_x11 && !p.options.forward_x11_trusted);
+            }
         }
+        let p = plan_from_bookmark(
+            &ssh("t", "web.example", "me"),
+            &none,
+            &PlanDefaults::default(),
+        )
+        .expect("plan");
+        assert_eq!(p.x11, crate::x11::Plan::for_bookmark(X11Mode::Off));
     }
 
     #[test]

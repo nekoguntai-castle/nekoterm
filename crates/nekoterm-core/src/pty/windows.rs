@@ -904,3 +904,7 @@ mod close_tests;
 #[cfg(test)]
 #[path = "win_stress_tests.rs"]
 mod stress_tests;
+
+#[cfg(test)]
+#[path = "win_foreground_tests.rs"]
+mod foreground_tests;

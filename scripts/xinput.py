@@ -11,6 +11,8 @@
   xinput.py drag X1 Y1 X2 Y2    press, drag and release the left button
   xinput.py resize WINID W H    resize a window (no window manager needed)
   xinput.py focus WINID         give a window the X input focus (no window manager needed)
+  xinput.py close WINID         ask a window to close, as a window manager does for the close button
+                                (a WM_DELETE_WINDOW client message)
 """
 import ctypes
 import sys
@@ -82,6 +84,33 @@ def type_text(text):
             sys.exit(f"cannot type {ch!r}")
 
 
+class ClientMessage(ctypes.Structure):
+    _fields_ = [("type", ctypes.c_int), ("serial", ctypes.c_ulong), ("send_event", ctypes.c_int),
+                ("display", ctypes.c_void_p), ("window", ctypes.c_ulong), ("message_type", ctypes.c_ulong),
+                ("format", ctypes.c_int), ("data", ctypes.c_long * 5)]
+
+
+def close_window(win):
+    """What the close button of a title bar sends: ClientMessage WM_PROTOCOLS / WM_DELETE_WINDOW."""
+    x11.XInternAtom.restype = ctypes.c_ulong
+    x11.XInternAtom.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]
+    x11.XSendEvent.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int, ctypes.c_long, ctypes.c_void_p]
+    ev = ClientMessage()
+    ev.type = 33  # ClientMessage
+    ev.send_event = 1
+    ev.display = dpy
+    ev.window = win
+    ev.message_type = x11.XInternAtom(dpy, b"WM_PROTOCOLS", 0)
+    ev.format = 32
+    ev.data[0] = x11.XInternAtom(dpy, b"WM_DELETE_WINDOW", 0)
+    ev.data[1] = 0  # CurrentTime
+    # XEvent is a union of 24 longs: the structure is copied into a buffer of that size.
+    buf = ctypes.create_string_buffer(192)
+    ctypes.memmove(buf, ctypes.byref(ev), ctypes.sizeof(ev))
+    x11.XSendEvent(dpy, win, 0, 0, buf)
+    x11.XSync(dpy, 0)
+
+
 def main():
     a = sys.argv[1:]
     if not a:
@@ -90,6 +119,8 @@ def main():
     if cmd == "move":
         xt.XTestFakeMotionEvent(dpy, -1, int(a[1]), int(a[2]), 0)
         x11.XSync(dpy, 0)
+    elif cmd == "close":
+        close_window(int(a[1], 0))
     elif cmd == "type":
         type_text(a[1])
     elif cmd == "key":

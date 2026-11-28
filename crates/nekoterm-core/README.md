@@ -254,7 +254,7 @@ superset"). Anything russh 0.65.4 does not implement (blowfish, arcfour, `sntrup
 
 ### X11 forwarding
 
-Engine only (`src/ssh/x11/`); there is no screen for it yet, so the app forces `forward_x11 = false` whatever ssh_config says (see "Before the app switches it on" below). Set `ConnectOptions::forward_x11` (ssh_config `ForwardX11`) and every
+Engine in `src/ssh/x11/`; the app's use of it is described under "What the app does with it" below. Set `ConnectOptions::forward_x11` (ssh_config `ForwardX11`) and every
 shell or command session of the connection sends `x11-req` before its shell, as `ssh -X` does.
 
 ```rust
@@ -281,7 +281,8 @@ conn.x11_status();                     // Option<X11Status>: poll instead of (or
   summed up here: how many, and the first and last reason), `Ended` (once each time the last session that had forwarding ends). `X11Status`
   carries the state, derived from the sessions that have forwarding and the windows that are open
   (`NotRequested | Requested | Active | RefusedByServer | Unavailable | Ended | EndedWindowsOpen | Stopped`; `EndedWindowsOpen` is "the session
-  ended, N windows are still open"), open and total windows (a connection the local X server refused is a refused channel, not a window),
+  ended, N windows are still open"; the engine does not close them by itself. The NekoTerm app does not use that state: it calls
+  `x11_halt()` when a session ends, whatever its status, so nothing outlives what the user can see and stop), open and total windows (a connection the local X server refused is a refused channel, not a window),
   the number of refused channels, the last refusal and bytes each way. `X11Refusal` implements `Display` for the text; `LocalServerDenied` carries the local
   server's own wording as `Untrusted`. The events channel is bounded (64): a subscriber that falls behind loses the oldest, `x11_status()` is the truth.
 * **Parsed from ssh_config:** `ForwardX11`, `ForwardX11Trusted`, `ForwardX11Timeout` (`90`, `20m`, `1h30m`; a value that does not parse is
@@ -290,7 +291,9 @@ conn.x11_status();                     // Option<X11Status>: poll instead of (or
 * **Local X server.** From the display name: `:N` / `unix:N` is the platform's local transport (Unix: the Linux abstract socket, then
   `/tmp/.X11-unix/XN`; Windows: TCP `127.0.0.1:6000+N`, the address and never the name `localhost`), `host:N` and `[v6]:N` is TCP to
   `host:6000+N`, `/path/name:N` (macOS launchd style) is that Unix socket. The platform choice lives in one seam,
-  `platform::connect_local_x11`. A TCP host is resolved once (`localhost` is `127.0.0.1` without asking the resolver); the same addresses
+  `platform::connect_local_x11`. `platform::x11_unavailable_reason()` is the seam the app asks before forwarding at all: `None` on
+  Unix, "X11 forwarding is not available on Windows yet" on Windows (no `DISPLAY` would otherwise mean TCP 127.0.0.1:6000, which
+  another local user could be listening on). A TCP host is resolved once (`localhost` is `127.0.0.1` without asking the resolver); the same addresses
   choose the cookie from the authority file and are connected to. **A display on another machine is refused** (`RemoteDisplay`) unless
   `allow_remote_display` is set: the X connection setup carries the cookie in plaintext, so across a network anyone on the path could
   take it (and with it the user's X session in trusted mode). Loopback addresses and Unix sockets are always allowed.
@@ -348,13 +351,16 @@ connection that made it and every user of it are gone), or open channels without
 without the fake cookie (closed before the X server is touched). Text from the server (the originator address of an X11 channel) is not
 used or shown. Windows that were open when the session ended keep working until their programs close them (`EndedWindowsOpen`).
 
-**Before the app switches it on.** The app forces `forward_x11 = false` for every bookmark and quick connect (`force_x11_off` in
-`crates/nekoterm/src/connect/mapping.rs`, also applied in `ssh_view::resolve`), because ssh_config's `Host * / ForwardX11 yes` is common and
-nothing in the app shows it. Remove that call only together with a screen that shows: a per-tab indicator that says whether forwarding is
-trusted or restricted (and `Unavailable` / refused-by-server with the reason); where the setting came from (this bookmark, ssh_config
-file and line, command line); a first-use confirmation for **trusted** mode, per host, before the first trusted request to it; the number
-of windows open (and "ended, N windows open"); and refusals, rate limited (`ChannelRefused` then the summed `ChannelsRefused`), not one
-line per attempt.
+**What the app does with it** (`crates/nekoterm/src/x11.rs`, `x11_dialog.rs`, `ssh_view.rs`). The setting is per bookmark: off (default),
+restricted or trusted. A bookmark whose own setting is off takes `ForwardX11` / `ForwardX11Trusted` from the user's ssh_config block for
+its host (the pane says so); quick connect never forwards. Plans and resolved options still leave `connect::mapping` with `forward_x11 = false`
+(`force_x11_off`); the tab switches it on at connect time only when there is a local display (`ssh::x11::local_display`; unset `DISPLAY`
+is skipped with the reason shown, the session still connects) and starts **restricted**. For trusted, the app waits until the target's host
+key is verified (`SshConnection::host_key_fingerprint`, the final hop's key), asks (or finds the key in its remembered list), and only
+then calls `SshConnection::x11_set_trusted(true)`, which works until the first session has asked for forwarding and not after. Restricted
+never asks. "Stop forwarding" is `SshConnection::x11_halt()`: the flag is set, every serving task closes its channel properly, later
+channels are refused (`X11Refusal::Halted`, state `X11State::Halted`), later sessions on the connection do not request forwarding; a channel
+the server opens at the same moment is either refused or closed.
 
 **Per OS.** Linux: Xorg, or Xwayland on a Wayland desktop (Xwayland may not provide the SECURITY extension; where it does not, `-X` is refused with the error above and
 `-Y` must be chosen on purpose; `$DISPLAY` is set by the session). macOS: needs XQuartz (`$DISPLAY` is a launchd socket path, handled as
@@ -629,6 +635,8 @@ Partial files of a source that changed (another mtime or size) are not found aga
 (only permission bits of local directories, after their contents). A tree restarted after a pause or failure walks again and skips what its ledger says it finished (and that is still in place).
 Two *sessions* to one server cannot be recognised as the same server by the same-file check (only one session can).
 
+**First UI on the engine (the Files pane, `crates/nekoterm/src/files/`).** No engine change was needed. Things the UI does with it that the engine does not: one `TransferQueue` per pane with a `ClientProvider` that hands out the pane's *current* session (a transient `ConnectionLost` while the pane is offline), so the queue entries and their `TempFiles` ledgers outlive a reconnect and `requeue` resumes from the partial file; `TransferOptions::conflict = Ask` always (a `ConflictRequest` is kept by the pane until answered or closed, one dialog at a time, "apply to all" answers kept per batch); a random `resume_key` per run (the ledgers do not survive a restart, so a per-installation key would only matter for `find_orphans`); `shutdown(5 s)` when a pane or the app closes with transfers running. `remove_all` reports only when it is done, so the pane has its own small recursive delete (`files/ops.rs`: links removed never followed, counters read while it runs, cancel by dropping the future) built on the public single-request calls. Hostile names are drawn through the UI's own `safe_name` (control and bidi characters made visible) rather than the engine's `display()` (which removes them).
+
 ### Measured
 
 Docker loopback (OpenSSH 10 `sftp-server` in an alpine container, 24-core Linux host, local files on the host's disk), release build, `tests/sftp_bench.rs`
@@ -802,7 +810,7 @@ UI-free parsing for what a shell reports about itself; the app wires it to the t
 * `marks::MarkTracker`: the OSC 133 state machine over `LineId`s (lines that keep their number while they scroll), bounded to 2,000
   records; ordering rules are in the module comment and tested (out of order, missing, repeated, overwritten, trimmed, remapped).
 * `platform::foreground(shell_pid)` -> `Foreground { group, shell_is_foreground, cwd: OsDir }` (Linux: `/proc/<pid>/stat` field
-  `tpgid`, then `/proc/<group>/cwd`; `None` on Windows and macOS, where new shells start in the default directory),
+  `tpgid`, then `/proc/<group>/cwd`; Windows: the newest live descendant on the same console host, its directory from the PEB (`platform/win_foreground.rs`, docs/windows-arm64.md); `None` on macOS, where new shells start in the default directory),
   `platform::foreground_group` and `platform::local_hostname()`.
 * The spawn (`pty/unix_spawn.rs`) checks the start directory on a helper thread with a 400 ms limit (a dead network mount
   must not freeze the interface) and tries start directory, then home, in the child: a directory that cannot be entered no

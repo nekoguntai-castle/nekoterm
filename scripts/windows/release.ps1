@@ -10,6 +10,8 @@
   2. Enters the Visual Studio developer environment for the target in this process and runs
      cargo build --release -p nekoterm --target <triple> (CARGO_TARGET_DIR is honoured).
   3. Runs package.ps1 for that architecture into -OutDir.
+  3b. Runs build-setup.ps1: builds crates/nekoterm-setup (static CRT) and appends the zip to it, giving
+     NekoTerm-Setup-<version>-<arch>.exe and its .sha256 next to the zip.
   4. With -Smoke: extracts the zip to a temporary folder and runs smoke.ps1 against the extracted
      nekoterm.exe. The smoke test opens a few short windows that close themselves.
   5. Prints a summary (exe size, zip, SHA-256, build time, smoke result). Exit code 0 only if every
@@ -25,6 +27,13 @@
                       Start Menu, no registry), manifest and shortcut checks, smoke.ps1 and a ConPTY module check against the
                       INSTALLED exe, uninstall.ps1, and a check that user data is untouched. Installer side runs under Windows
                       PowerShell 5.1 (full) and under pwsh (install/uninstall and the ConPTY check only). Opens 4 short windows.
+.PARAMETER SetupSmoke  Run scripts\windows\setup-smoke.ps1 on the setup exe (needs the package for this machine's architecture, like
+                      -Smoke): silent install into a throwaway folder, uninstall registry entry, app start, upgrade, refusal while
+                      the app runs, silent uninstall, /purge. Uses and then removes the real HKCU uninstall entry and Start menu
+                      shortcut when no NekoTerm is installed on this PC (otherwise redirects them). Opens a few short windows.
+.PARAMETER PortableSmoke  Run scripts\windows\portable-smoke.ps1 on the portable exe (NekoTerm-portable-<ver>-<arch>.exe,
+                      written for every architecture): runs it alone from a temp folder with a throwaway data folder and
+                      checks that nothing lands beside it. Opens a few short windows.
 .PARAMETER SshTarget  user@host for the smoke SSH stage (default: $env:NEKOTERM_SMOKE_SSH_TARGET; without
                       one the stage is skipped).
 .PARAMETER SshKey     Private key for the smoke SSH stage (smoke.ps1's default when omitted).
@@ -38,6 +47,8 @@ param(
     [string]$OutDir = '',
     [switch]$Smoke,
     [switch]$InstallSmoke,
+    [switch]$SetupSmoke,
+    [switch]$PortableSmoke,
     [string]$SshTarget = $env:NEKOTERM_SMOKE_SSH_TARGET,
     [string]$SshKey = '',
     [switch]$SkipBuild
@@ -182,7 +193,7 @@ foreach ($a in $Arches) {
         $missing.Add("ConPTY package for $a at -ConptyDir '$ConptyDir' (expected runtimes\win-$a\native\conpty.dll and build\native\runtimes\$a\OpenConsole.exe). Download Microsoft.Windows.Console.ConPTY from https://www.nuget.org/api/v2/package/Microsoft.Windows.Console.ConPTY/<version>, unzip the .nupkg and pass that folder (docs/windows-arm64.md, `"conpty.dll and OpenConsole.exe`").")
     }
 }
-foreach ($f in 'package.ps1', 'smoke.ps1') {
+foreach ($f in 'package.ps1', 'build-setup.ps1', 'setup-smoke.ps1', 'build-portable.ps1', 'portable-smoke.ps1', 'smoke.ps1') {
     if (-not (Test-Path -LiteralPath (Join-Path $PSScriptRoot $f))) { $missing.Add("scripts\windows\$f is missing from the checkout.") }
 }
 
@@ -224,15 +235,15 @@ $envBackup = @{}
 foreach ($e in Get-ChildItem Env:) { $envBackup[$e.Name] = $e.Value }
 
 foreach ($a in $Arches) {
-    $r = [ordered]@{ Arch = $a; Exe = $null; ExeMB = $null; Zip = $null; Sha256 = $null; BuildSec = $null; Smoke = 'not requested'; InstallSmoke = 'not requested'; Failed = $null }
+    $r = [ordered]@{ Arch = $a; Exe = $null; ExeMB = $null; Zip = $null; Sha256 = $null; BuildSec = $null; Smoke = 'not requested'; InstallSmoke = 'not requested'; Setup = $null; SetupSha256 = $null; SetupSmoke = 'not requested'; Portable = $null; PortableSha256 = $null; PortableSmoke = 'not requested'; Failed = $null }
     $results.Add($r)
     try {
         $exe = Join-Path $targetRoot "$($Triples[$a])\release\nekoterm.exe"
+        Enter-VsEnvironment $VsPath[$a] $VcArgs[$HostArch][$a]
+        if ($clang -is [string] -and -not (Get-Command clang-cl.exe -ErrorAction SilentlyContinue)) { $env:PATH = "$clang;$env:PATH" }
         if ($SkipBuild) { Step "Build $a skipped (-SkipBuild)" }
         else {
             Step "Build $a ($($Triples[$a]))"
-            Enter-VsEnvironment $VsPath[$a] $VcArgs[$HostArch][$a]
-            if ($clang -is [string] -and -not (Get-Command clang-cl.exe -ErrorAction SilentlyContinue)) { $env:PATH = "$clang;$env:PATH" }
             $sw = [System.Diagnostics.Stopwatch]::StartNew()
             Push-Location $RepoRoot
             try { & cargo build --release -p nekoterm --target $Triples[$a]; $code = $LASTEXITCODE } finally { Pop-Location }
@@ -252,6 +263,35 @@ foreach ($a in $Arches) {
         $zip = Get-Item -LiteralPath ([regex]::Match($wrote[0], '^Wrote (.+) \(\d').Groups[1].Value)
         $r.Zip = $zip.FullName
         $r.Sha256 = Get-Sha256 $zip.FullName
+
+        # ---- Setup installer: stub + zip. build-setup.ps1 builds the stub in this developer environment.
+        Step "Setup installer $a"
+        $slines = @(& (Join-Path $PSScriptRoot 'build-setup.ps1') -Arch $a -Zip $zip.FullName -OutDir $OutDir 6>&1 |
+            ForEach-Object { $t = "$_"; Write-Host $t; $t })
+        $swrote = @($slines | Where-Object { $_ -match '^Wrote (.+\.exe) \(' })
+        if ($swrote.Count -ne 1) { throw 'could not find the setup exe path in build-setup.ps1 output' }
+        $r.Setup = [regex]::Match($swrote[0], '^Wrote (.+\.exe) \(').Groups[1].Value
+        $r.SetupSha256 = Get-Sha256 $r.Setup
+
+        # ---- Portable exe: the same release exe, shipped alone (inbox ConPTY, data in the normal per-user folder).
+        Step "Portable exe $a"
+        $plines = @(& (Join-Path $PSScriptRoot 'build-portable.ps1') -Arch $a -OutDir $OutDir -SkipBuild 6>&1 |
+            ForEach-Object { $t = "$_"; Write-Host $t; $t })
+        $pwrote = @($plines | Where-Object { $_ -match '^Wrote (.+\.exe) \(' })
+        if ($pwrote.Count -ne 1) { throw 'could not find the portable exe path in build-portable.ps1 output' }
+        $r.Portable = [regex]::Match($pwrote[0], '^Wrote (.+\.exe) \(').Groups[1].Value
+        $r.PortableSha256 = Get-Sha256 $r.Portable
+        if ($PortableSmoke) {
+            if ($a -ne $HostArch -and $HostArch -ne 'arm64') {
+                $r.PortableSmoke = "SKIPPED: an $a exe cannot run on this $HostArch host"
+                Write-Warning $r.PortableSmoke
+            } else {
+                Step "Portable smoke $a"
+                & pwsh -NoProfile -File (Join-Path $PSScriptRoot 'portable-smoke.ps1') -Exe $r.Portable
+                if ($LASTEXITCODE -ne 0) { $r.PortableSmoke = "FAILED (exit $LASTEXITCODE)"; throw "portable-smoke.ps1 exited $LASTEXITCODE" }
+                $r.PortableSmoke = 'passed (runs alone, nothing beside the exe, data only in the data folder)'
+            }
+        }
 
         # A failed smoke does not stop the install smoke (they test different things); it is rethrown after it.
         $smokeErr = $null
@@ -296,7 +336,23 @@ foreach ($a in $Arches) {
                 } finally { Remove-Item -LiteralPath $isDir -Recurse -Force -ErrorAction SilentlyContinue }
             }
         }
+        $setupSmokeErr = $null
+        if ($SetupSmoke) {
+            Step "Setup smoke $a"
+            if (($a -eq 'arm64' -and $HostArch -eq 'x64')) {
+                $r.SetupSmoke = 'SKIPPED: an arm64 package cannot run on this x64 host'
+                Write-Warning $r.SetupSmoke
+            } else {
+                $ssDir = Join-Path ([IO.Path]::GetTempPath()) ('nekoterm-setup-smoke-' + [guid]::NewGuid().ToString('N'))
+                try {
+                    & $pwshExe -NoProfile -File (Join-Path $PSScriptRoot 'setup-smoke.ps1') -Setup $r.Setup -ScratchDir $ssDir
+                    if ($LASTEXITCODE -ne 0) { $r.SetupSmoke = "FAILED (exit $LASTEXITCODE)"; $setupSmokeErr = "setup-smoke.ps1 exited $LASTEXITCODE" }
+                    else { $r.SetupSmoke = 'passed (install, registry, start, upgrade, refusal while running, uninstall, purge)' }
+                } finally { Remove-Item -LiteralPath $ssDir -Recurse -Force -ErrorAction SilentlyContinue }
+            }
+        }
         if ($smokeErr) { throw $smokeErr }
+        if ($setupSmokeErr) { throw $setupSmokeErr }
     } catch {
         $r.Failed = $_.Exception.Message
         Write-Host "FAILED ($a): $($r.Failed)" -ForegroundColor Red
@@ -313,9 +369,13 @@ foreach ($r in $results) {
     Write-Host ("[{0}] {1}" -f $r.Arch, $(if ($r.Failed) { 'FAILED: ' + $r.Failed } else { 'ok' }))
     if ($r.Exe) { Write-Host ("    exe     {0} ({1} MB)" -f $r.Exe, $r.ExeMB) }
     if ($r.Zip) { Write-Host ("    zip     {0}`n    sha256  {1}" -f $r.Zip, $r.Sha256) }
+    if ($r.Setup) { Write-Host ("    setup   {0}`n    sha256  {1}" -f $r.Setup, $r.SetupSha256) }
+    if ($r.Portable) { Write-Host ("    portable {0}`n    sha256  {1}" -f $r.Portable, $r.PortableSha256) }
     Write-Host ("    build   {0}" -f $(if ($null -ne $r.BuildSec) { "$($r.BuildSec) s" } else { 'not run' }))
     Write-Host ("    smoke   {0}" -f $r.Smoke)
     Write-Host ("    install {0}" -f $r.InstallSmoke)
+    Write-Host ("    setup   {0}" -f $r.SetupSmoke)
+    Write-Host ("    portable smoke {0}" -f $r.PortableSmoke)
     if ($r.Failed) { $bad++ }
 }
 exit $(if ($bad) { 1 } else { 0 })
