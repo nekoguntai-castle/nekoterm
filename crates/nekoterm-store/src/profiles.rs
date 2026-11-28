@@ -179,8 +179,14 @@ pub fn validate_layer_against(
 
 /// Remove the values that name a file on this machine (`SettingInfo::local_path`) from a
 /// profile's values: they are not exported.
+/// An empty value (\"No picture\") names no file, so it stays: it is a choice, not a path.
 pub fn strip_local_paths(values: &mut Values) {
-    values.retain(|k, _| !registry::find(k).is_some_and(|i| i.local_path));
+    values.retain(|k, v| !registry::find(k).is_some_and(|i| i.local_path) || is_no_path(v));
+}
+
+/// A local-path value that names nothing (empty or blank text).
+fn is_no_path(v: &Value) -> bool {
+    v.as_str().is_some_and(|s| s.trim().is_empty())
 }
 
 /// Lenient check for an import: drop, one key at a time, a known key with a bad value, a known
@@ -196,7 +202,7 @@ pub fn sanitize_layer(scope: Scope, map: &mut Values, label: &str, warnings: &mu
             continue;
         }
         match classify(scope, k) {
-            KeyClass::Known(i) if i.local_path && scope == Scope::Profile => {
+            KeyClass::Known(i) if i.local_path && scope == Scope::Profile && !is_no_path(v) => {
                 drop_known.push((k.clone(), "it names a file on another computer"))
             }
             KeyClass::Known(i) => {
