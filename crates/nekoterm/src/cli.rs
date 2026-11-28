@@ -72,7 +72,11 @@ profile, the request is handed to that window.
 ";
 
 pub fn version_text() -> String {
-    format!("nekoterm {}", env!("CARGO_PKG_VERSION"))
+    let v = format!("nekoterm {}", env!("CARGO_PKG_VERSION"));
+    match crate::update::hooks_banner() {
+        Some(b) => format!("{v} ({b})"),
+        None => v,
+    }
 }
 
 /// The repo's `LICENSE` file itself (terms, URL and the `Required Notice:` line), no second copy.

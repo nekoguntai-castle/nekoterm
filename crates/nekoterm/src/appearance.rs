@@ -5,7 +5,7 @@
 use crate::view::{TermSettings, pick_font};
 use gpui::Font;
 use nekoterm_store::Theme;
-use nekoterm_store::model::TerminalOverrides;
+use nekoterm_store::profiles::{Values, resolve};
 use nekoterm_store::settings::AppSettings;
 use nekoterm_store::theme::DEFAULT_DARK_ID;
 
@@ -39,41 +39,34 @@ pub fn step_font_size(current: f32, delta: f32) -> f32 {
     clamp_font_size((current + delta).round())
 }
 
-/// Live terminal settings for one tab: the app settings with the bookmark's overrides on top.
-pub fn term_settings(
-    s: &AppSettings,
-    ov: &TerminalOverrides,
-    available: &[String],
-) -> TermSettings {
-    let family = ov
-        .font_family
-        .as_deref()
-        .filter(|f| !f.trim().is_empty())
-        .unwrap_or(&s.font_family);
+/// Live terminal settings for one tab: the app settings with the bookmark's overrides on top,
+/// layered by the store's resolver. (No profile layer yet: the app has no UI to choose one.)
+pub fn term_settings(s: &AppSettings, ov: &Values, available: &[String]) -> TermSettings {
+    let r = resolve(s, None, ov).values;
     TermSettings {
-        font: font_for_setting(family, available),
-        font_size: clamp_font_size(ov.font_size.unwrap_or(s.font_size)),
-        scrollback_lines: s.scrollback_lines,
-        cursor_style: s.cursor_style,
-        cursor_blink: s.cursor_blink,
-        copy_on_select: s.copy_on_select,
+        font: font_for_setting(&r.font_family, available),
+        font_size: clamp_font_size(r.font_size),
+        scrollback_lines: r.scrollback_lines,
+        cursor_style: r.cursor_style,
+        cursor_blink: r.cursor_blink,
+        copy_on_select: r.copy_on_select,
         log: None,
         bg_alpha: 1.0, // the root sets it from the window backdrop actually in force
     }
 }
 
-/// Which theme a tab shows: the preview (active tab only) beats the bookmark override, which
-/// beats the global setting.
-pub fn theme_id_for<'a>(
-    global: &'a str,
-    tab_override: Option<&'a str>,
-    preview: Option<&'a str>,
+/// Which theme a tab shows: the preview (active tab only) beats the resolved value (the
+/// bookmark's override over the global setting).
+pub fn theme_id_for(
+    s: &AppSettings,
+    ov: &Values,
+    preview: Option<&str>,
     is_active: bool,
-) -> &'a str {
+) -> String {
     if is_active && let Some(p) = preview {
-        return p;
+        return p.to_string();
     }
-    tab_override.filter(|t| !t.is_empty()).unwrap_or(global)
+    resolve(s, None, ov).values.theme_id
 }
 
 /// Look a theme up, falling back to the first built-in (a deleted theme must not break tabs).
@@ -90,6 +83,10 @@ mod tests {
     use super::*;
     use nekoterm_store::settings::CursorStyle;
     use nekoterm_store::theme::builtin_themes;
+
+    fn ovr(v: serde_json::Value) -> Values {
+        v.as_object().cloned().unwrap_or_default()
+    }
 
     fn fonts() -> Vec<String> {
         ["DejaVu Sans Mono", "Fira Code", "Noto Sans CJK JP"]
@@ -143,7 +140,7 @@ mod tests {
             copy_on_select: true,
             ..AppSettings::default()
         };
-        let t = term_settings(&s, &TerminalOverrides::default(), &fonts());
+        let t = term_settings(&s, &Values::default(), &fonts());
         assert_eq!(
             (
                 t.font_size,
@@ -159,31 +156,41 @@ mod tests {
     #[test]
     fn bookmark_overrides_beat_settings() {
         let s = AppSettings::default();
-        let ov = TerminalOverrides {
-            font_family: Some("Fira Code".into()),
-            font_size: Some(20.0),
-            ..Default::default()
-        };
+        let ov = ovr(serde_json::json!({"font_family": "Fira Code", "font_size": 20.0}));
         let t = term_settings(&s, &ov, &fonts());
         assert_eq!((t.font.family.as_ref(), t.font_size), ("Fira Code", 20.0));
-        let bad = TerminalOverrides {
-            font_size: Some(900.0),
-            ..Default::default()
-        };
-        assert_eq!(term_settings(&s, &bad, &fonts()).font_size, 72.0);
+        // Above the app's range but valid in the store: shown at the largest size.
+        let big = ovr(serde_json::json!({"font_size": 100.0}));
+        assert_eq!(term_settings(&s, &big, &fonts()).font_size, 72.0);
+        // Outside what the store accepts: skipped, the global size is used.
+        let bad = ovr(serde_json::json!({"font_size": 900.0}));
+        assert_eq!(term_settings(&s, &bad, &fonts()).font_size, 14.0);
+        // An empty family means "not set", as before.
+        let blank = ovr(serde_json::json!({"font_family": " "}));
+        assert_eq!(
+            term_settings(&s, &blank, &fonts()).font.family.as_ref(),
+            "DejaVu Sans Mono"
+        );
     }
 
     #[test]
     fn theme_choice_preview_override_global() {
-        assert_eq!(theme_id_for("g", None, None, true), "g");
-        assert_eq!(theme_id_for("g", Some("o"), None, true), "o");
-        assert_eq!(theme_id_for("g", Some("o"), Some("p"), true), "p");
+        let g = AppSettings {
+            theme_id: "g".into(),
+            ..AppSettings::default()
+        };
+        let none = Values::default();
+        let o = ovr(serde_json::json!({"theme_id": "o"}));
+        assert_eq!(theme_id_for(&g, &none, None, true), "g");
+        assert_eq!(theme_id_for(&g, &o, None, true), "o");
+        assert_eq!(theme_id_for(&g, &o, Some("p"), true), "p");
         assert_eq!(
-            theme_id_for("g", Some("o"), Some("p"), false),
+            theme_id_for(&g, &o, Some("p"), false),
             "o",
             "preview only on the active tab"
         );
-        assert_eq!(theme_id_for("g", Some(""), None, false), "g");
+        let empty = ovr(serde_json::json!({"theme_id": ""}));
+        assert_eq!(theme_id_for(&g, &empty, None, false), "g");
     }
 
     #[test]

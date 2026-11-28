@@ -1012,6 +1012,43 @@ mod tests {
         assert_eq!(fp(&k, &x, &[]), fp(&k, &t, &[]));
     }
 
+    /// Named profiles folded `Bookmark.terminal` into a sparse `overrides` map and added
+    /// `profile_id`. The fingerprint covers each entry's id and whole session and nothing else, so
+    /// an unchanged bookmark keeps its fingerprint (every confirmed shortcut stays valid; the
+    /// remembered trusted-X11 decisions are keyed by host key, not by bookmark): before and after
+    /// the migration, and whatever its
+    /// appearance settings or profile are.
+    #[test]
+    fn the_fingerprint_does_not_depend_on_appearance_settings_or_profiles() {
+        let k = TrustKey::ephemeral();
+        let old: Bookmark = serde_json::from_value(serde_json::json!({
+            "id": "b", "title": "t",
+            "terminal": {"theme_id": "builtin:nord", "font_size": 15.5, "future": 1},
+            "session": {"type": "ssh", "host": "h", "username": "u", "x11": "trusted",
+                        "proxy": {"kind": "command", "command": "nc %h %p"}}
+        }))
+        .expect("old shape");
+        // The same bookmark as the migration writes it back.
+        let migrated: Bookmark =
+            serde_json::from_value(serde_json::to_value(&old).expect("to json"))
+                .expect("new shape");
+        assert!(!migrated.overrides.is_empty());
+        assert_eq!(fp(&k, &old, &[]), fp(&k, &migrated, &[]));
+        // Without the old object at all, and with a profile and other overrides.
+        let mut bare = migrated.clone();
+        bare.overrides.clear();
+        bare.profile_id = Some("p".into());
+        bare.overrides
+            .insert("font_size".into(), serde_json::json!(30));
+        assert_eq!(fp(&k, &old, &[]), fp(&k, &bare, &[]));
+        // What does change it is still in the session.
+        let mut other = migrated;
+        if let Session::Ssh(s) = &mut other.session {
+            s.host = "elsewhere".into();
+        }
+        assert_ne!(fp(&k, &old, &[]), fp(&k, &other, &[]));
+    }
+
     /// Regression (seen failing before the change: the fingerprint covered only the target's own
     /// session, so overwriting a jump-host bookmark did not ask again).
     #[test]

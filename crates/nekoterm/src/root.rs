@@ -46,7 +46,7 @@ use gpui::{
     IntoElement, ParentElement, Render, StatefulInteractiveElement, Styled, Subscription, Task,
     Window, div, px,
 };
-use nekoterm_store::model::TerminalOverrides;
+use nekoterm_store::profiles::Values;
 use nekoterm_store::settings::AppSettings;
 use nekoterm_store::{Store, Theme as StoreTheme};
 use std::cell::Cell;
@@ -184,7 +184,7 @@ struct PaneState {
     /// The fingerprint of the resolved bookmark this tab was opened (or last connected) with; a
     /// reconnect whose bookmark now differs asks first. `None` for tabs without a bookmark.
     fingerprint: Option<String>,
-    overrides: TerminalOverrides,
+    overrides: Values,
     /// Where this session's logging settings come from (`streams::logging`), including the
     /// "stop logging" choice. A reconnect keeps it.
     log: LogMeta,
@@ -432,6 +432,12 @@ pub struct Root {
     unlock_dialog: Option<Entity<crate::secrets_ui::UnlockDialog>>,
     /// The in-memory profile is in use: nothing is saved (a banner says so).
     temporary: bool,
+    /// Update check, notice and downloads (`update/`).
+    update: Entity<crate::update::UpdateController>,
+    /// The details dialog while it is open (gone from here once it is closed).
+    update_dialog: Option<gpui::WeakEntity<crate::update::dialog::UpdateDialog>>,
+    /// A quit is under way (the shutdown has begun): a finished download must not start another.
+    quitting: bool,
     last_activity: Instant,
     /// The vault was locked for this idle period (so the timer does not repeat).
     idle_locked: bool,
@@ -674,6 +680,7 @@ impl Root {
 
         let sidebar = cx.new(|cx| Sidebar::new(window, cx));
         let toasts = cx.new(|_| ToastHost::new(palette));
+        let update = cx.new(|_| crate::update::UpdateController::new());
         let mut root = Root {
             ws: Workspace::default(),
             broadcast: Broadcast::default(),
@@ -713,6 +720,9 @@ impl Root {
             unlock_modal: None,
             unlock_dialog: None,
             temporary: false,
+            update: update.clone(),
+            update_dialog: None,
+            quitting: false,
             last_activity: Instant::now(),
             idle_locked: false,
             lock_task: None,
@@ -727,6 +737,18 @@ impl Root {
             window,
             |this, _s, req: &AppRequest, window, cx| {
                 this.handle_request(req.clone(), None, window, cx)
+            },
+        ));
+        root._subs.push(cx.subscribe_in(
+            &update,
+            window,
+            |this, _u, ev: &crate::update::UpdateEvent, window, cx| match ev {
+                crate::update::UpdateEvent::OpenDetails => this.open_update_details(window, cx),
+                crate::update::UpdateEvent::Toast(level, text) => {
+                    this.toast(*level, text.clone(), cx)
+                }
+                crate::update::UpdateEvent::InstallNow => this.request_quit_to_install(window, cx),
+                crate::update::UpdateEvent::DownloadReady => this.on_download_ready(window, cx),
             },
         ));
         // Every tab, shown or hidden, follows the window size.
@@ -762,7 +784,7 @@ impl Root {
                     Ok(start) => self.open_ssh(
                         start,
                         SavedSecrets::default(),
-                        TerminalOverrides::default(),
+                        Values::default(),
                         None,
                         window,
                         cx,
@@ -962,7 +984,7 @@ impl Root {
             self.new_local_with(
                 None,
                 None,
-                TerminalOverrides::default(),
+                Values::default(),
                 None,
                 hand_over(prefetched, usable),
                 None,
@@ -1026,6 +1048,8 @@ impl Root {
             self.preview = None;
         }
         self.settings = settings.clone();
+        self.update
+            .update(cx, |u, cx| u.apply_settings(&settings, cx));
         // Apply the chosen backdrop; also retry one that failed earlier. What is in force (not what was
         // asked for) drives the root fill and the terminal opacity.
         let want = crate::backdrop_setting::effective(&settings);
@@ -1057,7 +1081,7 @@ impl Root {
     }
 
     /// Terminal settings for a tab; the background opacity follows the backdrop in force.
-    fn term_settings(&self, ov: &TerminalOverrides) -> TermSettings {
+    fn term_settings(&self, ov: &Values) -> TermSettings {
         let mut s = appearance::term_settings(&self.settings, ov, &self.fonts);
         s.bg_alpha = crate::backdrop_setting::terminal_bg_alpha(self.backdrop);
         s
@@ -1072,9 +1096,13 @@ impl Root {
     }
 
     fn refresh_palette(&mut self, cx: &mut Context<Self>) {
-        let id =
-            appearance::theme_id_for(&self.settings.theme_id, None, self.preview.as_deref(), true)
-                .to_string();
+        let id = appearance::theme_id_for(
+            &self.settings,
+            &Values::default(),
+            self.preview.as_deref(),
+            true,
+        )
+        .to_string();
         let t = appearance::find_theme(&self.themes, &id);
         self.palette = Palette::from_theme(t);
         cx.set_global(self.palette);
@@ -1098,13 +1126,8 @@ impl Root {
         let log = ps.log.spec(&self.settings.session_log);
         let mut s = self.term_settings(&ov);
         s.log = log;
-        let id = appearance::theme_id_for(
-            &self.settings.theme_id,
-            ov.theme_id.as_deref(),
-            self.preview.as_deref(),
-            in_active_tab,
-        )
-        .to_string();
+        let id =
+            appearance::theme_id_for(&self.settings, &ov, self.preview.as_deref(), in_active_tab);
         Some((s, self.renderer_theme(&id)))
     }
 
@@ -1224,7 +1247,7 @@ impl Root {
         view: Pane,
         title: String,
         bookmark_id: Option<String>,
-        overrides: TerminalOverrides,
+        overrides: Values,
         log: LogMeta,
         sub: Subscription,
         at: Placement,
@@ -1275,7 +1298,7 @@ impl Root {
         self.new_local_with(
             None,
             None,
-            TerminalOverrides::default(),
+            Values::default(),
             None,
             None,
             start_dir,
@@ -1303,7 +1326,7 @@ impl Root {
         &mut self,
         local: Option<(nekoterm_store::model::LocalSession, String)>,
         bookmark_id: Option<String>,
-        ov: TerminalOverrides,
+        ov: Values,
         log_overrides: Option<nekoterm_store::model::LogOverrides>,
         prefetched: Option<Connected>,
         start_dir: Option<std::path::PathBuf>,
@@ -1328,7 +1351,7 @@ impl Root {
         &mut self,
         local: Option<(nekoterm_store::model::LocalSession, String)>,
         bookmark_id: Option<String>,
-        ov: TerminalOverrides,
+        ov: Values,
         log_overrides: Option<nekoterm_store::model::LogOverrides>,
         prefetched: Option<Connected>,
         start_dir: Option<std::path::PathBuf>,
@@ -1339,7 +1362,7 @@ impl Root {
         // A prefetched shell is the plain default shell: no bookmark, no per-tab overrides.
         debug_assert!(
             prefetched.is_none()
-                || (local.is_none() && bookmark_id.is_none() && ov == TerminalOverrides::default()),
+                || (local.is_none() && bookmark_id.is_none() && ov == Values::default()),
             "a prefetched shell can only serve a plain default local tab"
         );
         let id = PaneId::alloc();
@@ -1357,9 +1380,7 @@ impl Root {
         };
         let mut settings = self.term_settings(&ov);
         settings.log = meta.spec(&self.settings.session_log);
-        let tid =
-            appearance::theme_id_for(&self.settings.theme_id, ov.theme_id.as_deref(), None, true)
-                .to_string();
+        let tid = appearance::theme_id_for(&self.settings, &ov, None, true).to_string();
         let theme = self.renderer_theme(&tid);
         let (cols, rows) = estimate_grid_for(window, &settings.font, settings.font_size, size);
         let app_settings = self.settings.clone();
@@ -1418,7 +1439,7 @@ impl Root {
         &mut self,
         start: SshStart,
         saved: SavedSecrets,
-        ov: TerminalOverrides,
+        ov: Values,
         log_overrides: Option<nekoterm_store::model::LogOverrides>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -1439,7 +1460,7 @@ impl Root {
         &mut self,
         start: SshStart,
         saved: SavedSecrets,
-        ov: TerminalOverrides,
+        ov: Values,
         log_overrides: Option<nekoterm_store::model::LogOverrides>,
         at: Placement,
         window: &mut Window,
@@ -1458,9 +1479,7 @@ impl Root {
         };
         let mut settings = self.term_settings(&ov);
         settings.log = meta.spec(&self.settings.session_log);
-        let tid =
-            appearance::theme_id_for(&self.settings.theme_id, ov.theme_id.as_deref(), None, true)
-                .to_string();
+        let tid = appearance::theme_id_for(&self.settings, &ov, None, true).to_string();
         let theme = self.renderer_theme(&tid);
         let label = start.label.clone();
         let bookmark_id = start.bookmark_id.clone();
@@ -1563,9 +1582,7 @@ impl Root {
         };
         let mut settings = self.term_settings(&ov);
         settings.log = meta.spec(&self.settings.session_log);
-        let tid =
-            appearance::theme_id_for(&self.settings.theme_id, ov.theme_id.as_deref(), None, true)
-                .to_string();
+        let tid = appearance::theme_id_for(&self.settings, &ov, None, true).to_string();
         let theme = self.renderer_theme(&tid);
         let (label, bookmark_id, target, kind) = (
             plan.label.clone(),
@@ -2265,10 +2282,74 @@ impl Root {
     /// Quit the application. With sessions still running and "confirm on close" on, ask first,
     /// the way closing one tab does.
     fn request_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.request_quit_with(false, window, cx);
+    }
+
+    /// The person clicked Install and the verified installer is there: quit through the same path
+    /// (the questions about running sessions and unfinished transfers are asked first, always when
+    /// a session is live) and start the installer at the last moment. If the answer is Cancel,
+    /// nothing was changed and the update dialog stays usable.
+    fn request_quit_to_install(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.quitting {
+            return;
+        }
+        self.request_quit_with(true, window, cx);
+    }
+
+    /// A download finished and is verified. It goes on to the install-quit only when the person
+    /// is still looking at the Details dialog (it is the topmost dialog) and no quit is under way
+    /// or being asked; otherwise nothing quits by itself: the notice strip says the update is
+    /// ready, and a toast does too. The person clicks Install again to go on.
+    fn on_download_ready(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let dialog_id = self
+            .update_dialog
+            .as_ref()
+            .and_then(|d| d.upgrade())
+            .map(|d| d.entity_id());
+        let on_top = dialog_id
+            .is_some_and(|id| self.modals.last().is_some_and(|m| m.view.entity_id() == id));
+        if crate::update::state::proceed_after_download(on_top, self.quitting) {
+            self.request_quit_to_install(window, cx);
+        } else {
+            self.toast(
+                ToastLevel::Info,
+                "The update is downloaded and ready. Open Details and click Install and close."
+                    .into(),
+                cx,
+            );
+        }
+    }
+
+    /// Show the details dialog (once: a second request while it is open does nothing).
+    fn open_update_details(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self
+            .update_dialog
+            .as_ref()
+            .is_some_and(|d| d.upgrade().is_some())
+        {
+            return;
+        }
+        let ctl = self.update.clone();
+        let d = cx.new(|cx| crate::update::dialog::UpdateDialog::new(ctl, window, cx));
+        self.update_dialog = Some(d.downgrade());
+        self.prev_for_next_modal = window.focused(cx);
+        self.palette_view = None;
+        self.palette_prev = None;
+        self.push_modal(d, window, cx);
+        self.prev_for_next_modal = None;
+        self.sync_focus(window, cx);
+        cx.notify();
+    }
+
+    fn request_quit_with(&mut self, install: bool, window: &mut Window, cx: &mut Context<Self>) {
         let live = self.ws.panes().filter(|(_, p)| p.view.is_live(cx)).count();
         let all: Vec<PaneId> = self.ws.panes().map(|(id, _)| id).collect();
         let transfers = self.transfers_note(&all, cx);
-        if (self.settings.confirm_on_close && live > 0) || transfers.is_some() {
+        // An install-quit is caused by a download that finished, not by the person at that moment:
+        // it asks whenever a session is live, whatever "confirm on close" says.
+        let ask_for_sessions =
+            crate::update::state::ask_about_sessions(install, self.settings.confirm_on_close, live);
+        if ask_for_sessions || transfers.is_some() {
             let this = cx.entity();
             let mut message = match live {
                 0 => String::new(),
@@ -2278,20 +2359,30 @@ impl Root {
             if let Some(note) = &transfers {
                 message = format!("{message} {note}").trim().to_string();
             }
+            let (title, confirm_label) = if install {
+                (
+                    "Install the update and close NekoTerm?",
+                    "Install and close",
+                )
+            } else {
+                ("Quit NekoTerm?", "Quit")
+            };
             let spec = app::ConfirmSpec {
-                title: "Quit NekoTerm?".into(),
+                title: title.into(),
                 message,
-                confirm_label: "Quit".into(),
+                confirm_label: confirm_label.into(),
                 danger: true,
                 unattended: false,
                 quiet_period: false,
                 alt: None,
                 details: Vec::new(),
-                then: std::rc::Rc::new(move |_window, cx| this.update(cx, |r, cx| r.quit_now(cx))),
+                then: std::rc::Rc::new(move |_window, cx| {
+                    this.update(cx, |r, cx| r.quit_now_with(install, cx))
+                }),
             };
             self.open_dialog(DialogKind::Confirm(spec), window, cx);
         } else {
-            self.quit_now(cx);
+            self.quit_now_with(install, cx);
         }
     }
 
@@ -2348,6 +2439,22 @@ impl Root {
     /// bounded time ([`crate::files::SHUTDOWN_BOUND`]) to remove the partly copied files; closed
     /// browsers' clean-ups are waited for too.
     fn quit_now(&mut self, cx: &mut Context<Self>) {
+        self.quit_now_with(false, cx);
+    }
+
+    /// [`Self::quit_now`]; with `install` the verified installer is started at the very end, just
+    /// before the process exits. Before anything is shut down for an install the controller
+    /// re-opens the verified file and agrees that an installer may be started; if not, nothing is
+    /// shut down and the person is told why.
+    fn quit_now_with(&mut self, install: bool, cx: &mut Context<Self>) {
+        if install {
+            let ok = self.update.update(cx, |u, cx| u.commit_install_quit(cx));
+            if let Err(why) = ok {
+                self.toast(ToastLevel::Error, why, cx);
+                return;
+            }
+        }
+        self.quitting = true;
         let ids: Vec<PaneId> = self.ws.panes().map(|(id, _)| id).collect();
         let mut waits = std::mem::take(&mut self.cleanups);
         for id in ids {
@@ -2356,17 +2463,44 @@ impl Root {
             }
         }
         if waits.is_empty() {
-            cx.quit();
+            self.finish_quit(install, cx);
             return;
         }
         let bound = crate::files::SHUTDOWN_BOUND + Duration::from_secs(1);
-        cx.spawn(async move |_this, cx| {
+        cx.spawn(async move |this, cx| {
             let all = Box::pin(futures::future::join_all(waits));
             let timer = Box::pin(cx.background_executor().timer(bound));
             futures::future::select(all, timer).await;
-            let _ = cx.update(|cx| cx.quit());
+            // The root is gone (the window closed meanwhile): exit as before.
+            if this.update(cx, |r, cx| r.finish_quit(install, cx)).is_err() {
+                let _ = cx.update(|cx| cx.quit());
+            }
         })
         .detach();
+    }
+
+    /// The last step of quitting: start the installer when one was asked for, then exit. If the
+    /// installer cannot be started the person has already agreed to quit and the file transfers
+    /// are shut down, so the app does not stay as a half-closed window: it says so in plain words
+    /// (an error notice stays 8 seconds) and closes after that.
+    fn finish_quit(&mut self, install: bool, cx: &mut Context<Self>) {
+        if install {
+            let started = self.update.update(cx, |u, cx| u.start_installer(cx));
+            if let Err(why) = started {
+                self.toast(
+                    ToastLevel::Error,
+                    format!("{why} NekoTerm closes in a few seconds."),
+                    cx,
+                );
+                cx.spawn(async move |_this, cx| {
+                    cx.background_executor().timer(Duration::from_secs(8)).await;
+                    let _ = cx.update(|cx| cx.quit());
+                })
+                .detach();
+                return;
+            }
+        }
+        cx.quit();
     }
 
     /// Close a tab: each of its panes closes, and the last one takes the tab with it.
@@ -3413,6 +3547,7 @@ impl Root {
             // Run from the palette or Settings: the user's own request. A bound key goes through
             // `run_bound_quick_command` instead (`run_bound_external`).
             Action::RunQuickCommand { id } => self.run_quick_command(id, None, false, window, cx),
+            Action::CheckForUpdates => self.update.update(cx, |u, cx| u.manual_check(cx)),
             Action::QuickConnect => self.open_quick_connect(None, window, cx),
             Action::ToggleSidebar => self.set_sidebar_visible(!self.sidebar_visible, window, cx),
             Action::FocusSidebar => {
@@ -3553,7 +3688,7 @@ impl Root {
                 self.new_local_at(
                     None,
                     None,
-                    TerminalOverrides::default(),
+                    Values::default(),
                     None,
                     None,
                     start_dir,
@@ -4260,7 +4395,7 @@ impl Root {
                             this.open_ssh(
                                 start,
                                 SavedSecrets::default(),
-                                TerminalOverrides::default(),
+                                Values::default(),
                                 None,
                                 window,
                                 cx,
@@ -4543,7 +4678,7 @@ impl Root {
                         if let Some(id) = self.open_ssh_at(
                             start,
                             saved,
-                            bookmark.terminal.clone(),
+                            bookmark.overrides.clone(),
                             bookmark.log.clone(),
                             dest.placement(),
                             window,
@@ -4611,7 +4746,7 @@ impl Root {
                     && let Some(pane) = self.new_local_at(
                         Some((l.clone(), bookmark.title.clone())),
                         Some(bookmark.id.clone()),
-                        bookmark.terminal.clone(),
+                        bookmark.overrides.clone(),
                         bookmark.log.clone(),
                         None,
                         None,
@@ -5236,6 +5371,8 @@ impl Render for Root {
         if let Some(b) = temp_banner {
             root = root.child(b);
         }
+        // The update notice: a thin strip like the banner above, empty unless there is one.
+        root = root.child(self.update.clone());
         if let Some((q, _)) = &self.quick {
             root = root.child(q.clone());
         }

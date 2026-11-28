@@ -369,7 +369,7 @@ impl Root {
             Resolved::Ssh(start) => self.open_ssh(
                 *start,
                 SavedSecrets::default(),
-                TerminalOverrides::default(),
+                Values::default(),
                 None,
                 window,
                 cx,

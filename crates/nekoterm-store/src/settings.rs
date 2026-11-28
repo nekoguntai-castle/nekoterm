@@ -47,6 +47,9 @@ pub struct AppSettings {
     pub cursor_blink: bool,
     pub copy_on_select: bool,
     pub confirm_on_close: bool,
+    /// Look for a newer release at start and once a day (the app only tells; nothing is downloaded
+    /// until the user clicks). Machine-local, not portable.
+    pub check_updates: bool,
     pub default_shell: Option<String>,
     pub default_shell_args: Vec<String>,
     /// action name -> key chord (e.g. `"new_tab": "ctrl-shift-t"`).
@@ -64,6 +67,9 @@ pub struct AppSettings {
     /// Session logging defaults. Machine-local (a log directory and "log typed input" must not
     /// come from an imported file): not in [`PORTABLE_SETTINGS`].
     pub session_log: crate::stream_model::LogSettings,
+    /// The profile local tabs and bookmarks that name none use (`None`: no profile layer). Machine-local:
+    /// not in [`PORTABLE_SETTINGS`].
+    pub default_profile_id: Option<String>,
     /// Settings written by newer versions (or plugins); preserved verbatim.
     #[serde(flatten)]
     pub extra: Map<String, Value>,
@@ -80,6 +86,7 @@ impl Default for AppSettings {
             cursor_blink: false,
             copy_on_select: false,
             confirm_on_close: true,
+            check_updates: true,
             default_shell: None,
             default_shell_args: Vec::new(),
             keybindings: BTreeMap::new(),
@@ -90,6 +97,7 @@ impl Default for AppSettings {
             history_max_connections: 100,
             history_max_quick_connect: 50,
             session_log: Default::default(),
+            default_profile_id: None,
             extra: Map::new(),
         }
     }
@@ -194,7 +202,7 @@ impl SettingsChange {
 
 /// Token returned by [`Store::subscribe_settings`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SubscriptionId(u64);
+pub struct SubscriptionId(pub(crate) u64);
 
 impl Store {
     pub(crate) fn settings_map(&self) -> Result<Map<String, Value>> {

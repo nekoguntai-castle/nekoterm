@@ -246,8 +246,9 @@ impl SettingsDialog {
 
     /// Put back what Settings opened with. Not reverted: keyboard shortcuts (the list has its own
     /// reset) and the secrets storage choice (changing it needs its own warning). The snapshot
-    /// is the dialog's own state: the changed dot and this button compare against it, so a change
-    /// made elsewhere while Settings is open (an import) is not reflected.
+    /// is the dialog's own state: the changed dot and this button compare against it. A change
+    /// imported from the settings JSON file while Settings is open updates the dialog's state, so
+    /// it counts as changed and a revert undoes it.
     pub(super) fn revert_since_opened(&mut self, cx: &mut Context<Self>) {
         let plan = self.changed_since_opened();
         if plan.is_empty() {
@@ -271,7 +272,7 @@ impl SettingsDialog {
     /// After a reset or revert: put the widgets that hold their own copy of a value back in step
     /// with the settings. (Setting a widget's value does not emit its change event, so nothing
     /// is written twice.)
-    fn sync_widgets(&mut self, keys: &[&str], cx: &mut Context<Self>) {
+    pub(super) fn sync_widgets(&mut self, keys: &[&str], cx: &mut Context<Self>) {
         for key in keys {
             match *key {
                 "font_family" => {
@@ -353,6 +354,7 @@ impl SettingsDialog {
             .mb(px(8.0))
             .flex_none()
             .child(div().flex_1().min_w(px(0.0)).child(self.search.clone()));
+        h = h.child(self.json_button(p, cx));
         if !self.changed_since_opened().is_empty() {
             h = h.child(button(
                 "settings-revert",
