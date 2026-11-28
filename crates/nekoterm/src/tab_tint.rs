@@ -1,4 +1,4 @@
-//! Colour by host: a tab can carry a colour (a bar on the tab and a faint wash behind its title)
+//! Colour by host: a tab can carry a colour (a faint wash behind its title, in the colour of its mark)
 //! so a production server is unmistakable among the tabs.
 //!
 //! Where the colour comes from, strongest first: the bookmark's own colour (the one it already
@@ -44,8 +44,6 @@ pub fn for_layers(s: &AppSettings, profile: Option<&Profile>, l: &Layers) -> Opt
 /// What the tab strip draws for a tinted tab.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Look {
-    /// The bar along the top of the tab.
-    pub bar: Color,
     /// The tab's background.
     pub wash: Color,
     /// The title colour, kept readable on the wash.
@@ -56,11 +54,7 @@ pub fn look(tint: Color, p: &Palette, active: bool) -> Look {
     let base = if active { p.raised } else { p.panel };
     let wash = base.mix(tint, if active { WASH_ACTIVE } else { WASH_IDLE });
     let text = palette::ensure_contrast(if active { p.text } else { p.text_dim }, wash, 4.5);
-    Look {
-        bar: tint,
-        wash,
-        text,
-    }
+    Look { wash, text }
 }
 
 #[cfg(test)]
@@ -145,7 +139,6 @@ mod tests {
         ] {
             for active in [true, false] {
                 let l = look(tint, &p, active);
-                assert_eq!(l.bar, tint);
                 assert_ne!(l.wash, tint, "a wash, not a fill");
                 assert!(palette::contrast(l.text, l.wash) >= 4.5);
             }

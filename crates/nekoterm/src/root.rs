@@ -5156,6 +5156,13 @@ impl Root {
             } else {
                 None
             };
+            // In a split every pane says what kind of session it holds (the tab's own mark
+            // follows the active pane): its mark in the top-left corner.
+            if several
+                && let Some(chip) = crate::ui::mark_bar::chip(&self.pane_marking(id, cx).0, &p)
+            {
+                cell = cell.child(div().absolute().top(px(4.0)).left(px(4.0)).child(chip));
+            }
             let receiving =
                 broadcast::shows_receiving(&self.broadcast, id, Some(active), &eligible);
             if let Some(color) = mark {
@@ -5341,23 +5348,27 @@ impl Render for Root {
             .iter()
             .enumerate()
             // A prompt in a tab that is not shown cannot take the keyboard: the tab gets a marker.
-            .map(|(i, t)| TabSpec {
-                id: t.id,
-                title: t.title.clone(),
-                modified: false,
-                // The active pane's badge, else any pane's: a tab with a pane being logged shows it.
-                kind_icon: std::iter::once(t.active)
-                    .chain(t.layout.leaves())
-                    .filter_map(|id| self.ws.pane(id))
-                    .filter_map(|p| p.view.terminal(cx))
-                    .find_map(|v| v.read(cx).log_status().badge()),
-                zoomed: t.zoom_indicator().is_some(),
-                tint: self.tab_tint(t.active),
-                attention: panes::tab_attention(
-                    i == self.ws.active,
-                    t.active,
-                    &self.attention_panes(i, cx),
-                ),
+            .map(|(i, t)| {
+                let marking = self.pane_marking(t.active, cx);
+                TabSpec {
+                    id: t.id,
+                    title: t.title.clone(),
+                    modified: false,
+                    // The active pane's badge, else any pane's: a tab with a pane being logged shows it.
+                    kind_icon: std::iter::once(t.active)
+                        .chain(t.layout.leaves())
+                        .filter_map(|id| self.ws.pane(id))
+                        .filter_map(|p| p.view.terminal(cx))
+                        .find_map(|v| v.read(cx).log_status().badge()),
+                    zoomed: t.zoom_indicator().is_some(),
+                    tint: marking.1,
+                    mark: marking.0,
+                    attention: panes::tab_attention(
+                        i == self.ws.active,
+                        t.active,
+                        &self.attention_panes(i, cx),
+                    ),
+                }
             })
             .collect();
         let this = cx.entity();

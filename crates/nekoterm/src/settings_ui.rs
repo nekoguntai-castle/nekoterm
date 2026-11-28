@@ -4,6 +4,7 @@
 //! listens to the store's settings subscription and applies it live to all terminals.
 
 mod background;
+mod env_labels;
 mod json_view;
 mod logging;
 mod profiles;
@@ -360,6 +361,7 @@ pub struct SettingsDialog {
     pf: profiles::ProfilesUi,
     bg: background::BgUi,
     te: theme_editor::ThemeEditUi,
+    env: env_labels::EnvUi,
     // keybindings
     keymap: Keymap,
     capture: Option<Action>,
@@ -681,6 +683,7 @@ impl SettingsDialog {
             pf,
             bg,
             te: Default::default(),
+            env: Default::default(),
             keymap,
             capture: None,
             conflict: None,
@@ -1394,6 +1397,7 @@ impl SettingsDialog {
                         cx.listener(|this, _e, _w, cx| this.clear_history(true, cx)),
                     )),
             )
+            .child(self.render_env_labels(p, cx))
     }
 
     fn clear_history(&mut self, quick: bool, cx: &mut Context<Self>) {

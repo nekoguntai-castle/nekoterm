@@ -7,6 +7,7 @@ pub mod broadcast;
 pub mod display;
 pub mod focus;
 pub mod list;
+pub mod mark_bar;
 pub mod menu;
 pub mod modal;
 pub mod number;

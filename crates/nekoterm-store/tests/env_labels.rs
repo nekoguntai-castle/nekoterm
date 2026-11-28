@@ -76,11 +76,12 @@ fn labels_travel_in_an_export_and_come_back_checked() {
     );
 
     let c = Store::open_in_memory().unwrap();
-    let report = c
-        .import_json(&text, &ImportOptions::default())
-        .unwrap();
+    let report = c.import_json(&text, &ImportOptions::default()).unwrap();
     assert!(report.warnings.is_empty(), "{:?}", report.warnings);
-    assert_eq!(c.tree().unwrap().bookmarks[0].env_label.as_deref(), Some("staging"));
+    assert_eq!(
+        c.tree().unwrap().bookmarks[0].env_label.as_deref(),
+        Some("staging")
+    );
     let groups = c.list_groups().unwrap();
     assert_eq!(groups[0].env_label(), Some("c-lab"));
     let st = c.settings().unwrap();
@@ -120,7 +121,13 @@ fn a_hostile_file_cannot_plant_a_bad_label_anywhere() {
     let p = s.get_profile("p1").unwrap();
     assert!(!p.values.contains_key(PROFILE_KEY));
     assert_eq!(p.values.get("ui.tab_tint"), Some(&json!("#112233")));
-    let stored = s.settings().unwrap().extra.get(SETTING_KEY).cloned().unwrap();
+    let stored = s
+        .settings()
+        .unwrap()
+        .extra
+        .get(SETTING_KEY)
+        .cloned()
+        .unwrap();
     assert_eq!(
         stored,
         json!([

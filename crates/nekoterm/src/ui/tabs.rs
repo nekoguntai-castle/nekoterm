@@ -18,8 +18,11 @@ pub struct TabSpec {
     pub attention: bool,
     /// The tab shows one pane of several (`Tab::zoom_indicator`): a short marker by the title.
     pub zoomed: bool,
-    /// A colour for the tab (a bar on top and a faint wash): marks a host, e.g. production.
+    /// A colour for the tab (a faint wash behind it): the label's colour, else the user's own
+    /// colour for the bookmark. The same colour as the mark's bar.
     pub tint: Option<nekoterm_store::Color>,
+    /// The bar on the left edge and the badge: what kind of session the tab holds.
+    pub mark: crate::tab_mark::Mark,
 }
 
 /// Index after moving `delta` tabs from `active` (wrapping). `active` stays when there is nothing to cycle.
@@ -103,16 +106,14 @@ pub fn tab_strip(
                 mid(tid, w, cx);
                 cx.stop_propagation();
             });
-        if let Some(l) = &tint {
-            // The colour bar along the top of the tab, drawn over its border.
+        if t.mark.is_shown() {
+            // The mark on the left edge: its style says what kind of session, its colour which.
             tab = tab.relative().child(
                 div()
                     .absolute()
                     .top_0()
                     .left_0()
-                    .right_0()
-                    .h(px(3.0))
-                    .bg(hsla(l.bar)),
+                    .child(crate::ui::mark_bar::bar(&t.mark, TAB_BAR_HEIGHT - 2.0)),
             );
         }
         if is_active && focused {
@@ -123,6 +124,9 @@ pub fn tab_strip(
         }
         if let Some(icon) = t.kind_icon {
             tab = tab.child(div().flex_none().text_color(hsla(p.text_dim)).child(icon));
+        }
+        if let Some(b) = crate::ui::mark_bar::badge(&t.mark) {
+            tab = tab.child(b);
         }
         tab = tab.child(div().flex_1().min_w_0().truncate().child(title));
         if t.zoomed {
