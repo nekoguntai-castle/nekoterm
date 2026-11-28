@@ -179,9 +179,9 @@ jobs:
         uses: https://data.forgejo.org/actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: target
-          key: ${{ runner.os }}-cross-target-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          key: ${{ runner.os }}-cross-target-v2-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
           restore-keys: |
-            ${{ runner.os }}-cross-target-
+            ${{ runner.os }}-cross-target-v2-
 
       - name: Install system packages
         run: scripts/ci/apt-deps.sh cross
