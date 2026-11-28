@@ -2,7 +2,7 @@ name: ci
 
 on:
   push:
-    branches: [main]
+    branches: [main, 'gitea-mq/*']
   pull_request:
   schedule:
     # Nightly full run on main (including all e2e groups) at 00:00 HST / 10:00 UTC.
@@ -72,10 +72,20 @@ jobs:
         shell: bash
         env:
           EVENT_NAME: ${{ github.event_name }}
+          REF: ${{ github.ref }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           BEFORE_SHA: ${{ github.event.before }}
         run: |
           set -euo pipefail
+          is_mq_push=false
+          if [ "$EVENT_NAME" = "push" ] && [[ "$REF" == refs/heads/gitea-mq/* ]]; then
+            is_mq_push=true
+          fi
+          is_main_push=false
+          if [ "$EVENT_NAME" = "push" ] && [ "$is_mq_push" != "true" ]; then
+            is_main_push=true
+          fi
+
           files=""
           if [ "$EVENT_NAME" = "pull_request" ] && [ -n "$BASE_SHA" ]; then
             mkdir -p "$HOME"
@@ -83,6 +93,11 @@ jobs:
             git cat-file -e "$BASE_SHA^{commit}" 2>/dev/null || git fetch --no-tags origin "$BASE_SHA" 2>/dev/null || true
             files=$(git -c core.quotepath=false diff --no-renames --name-only "$BASE_SHA...HEAD" 2>/dev/null \
               || git -c core.quotepath=false diff --no-renames --name-only "$BASE_SHA" HEAD 2>/dev/null || true)
+          elif [ "$is_mq_push" = "true" ]; then
+            mkdir -p "$HOME"
+            printf '[safe]\n\tdirectory = %s\n' "$PWD" >> "$HOME/.gitconfig"
+            git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main 2>/dev/null || true
+            files=$(git -c core.quotepath=false diff --no-renames --name-only "origin/main...HEAD" 2>/dev/null || true)
           elif [ "$EVENT_NAME" = "push" ] && [ -n "$BEFORE_SHA" ] && [ "$BEFORE_SHA" != "0000000000000000000000000000000000000000" ]; then
             mkdir -p "$HOME"
             printf '[safe]\n\tdirectory = %s\n' "$PWD" >> "$HOME/.gitconfig"
@@ -125,7 +140,7 @@ jobs:
           fi
 
           need_gui_artifact=false
-          if [ "$selftest" = "true" ] || { [ "$EVENT_NAME" != "push" ] && [ "$run_e2e" = "true" ]; }; then
+          if [ "$selftest" = "true" ] || { [ "$is_main_push" != "true" ] && [ "$run_e2e" = "true" ]; }; then
             need_gui_artifact=true
           fi
 
@@ -227,10 +242,11 @@ jobs:
         shell: bash
         env:
           EVENT_NAME: ${{ github.event_name }}
+          REF: ${{ github.ref }}
           E2E_GUI: ${{ needs.changes.outputs.e2e_gui }}
         run: |
           cargo build --release -p nekoterm
-          if [ "$EVENT_NAME" != "push" ] && [ "$E2E_GUI" = "true" ]; then
+          if { [ "$EVENT_NAME" != "push" ] || [[ "$REF" == refs/heads/gitea-mq/* ]]; } && [ "$E2E_GUI" = "true" ]; then
             CARGO_TARGET_DIR="$PWD/target/update-hooks" cargo build --release -p nekoterm --features update-test-hooks
           fi
 
@@ -263,6 +279,7 @@ jobs:
         shell: bash
         env:
           EVENT_NAME: ${{ github.event_name }}
+          REF: ${{ github.ref }}
           RUN_E2E: ${{ needs.changes.outputs.run_e2e }}
           E2E_GUI: ${{ needs.changes.outputs.e2e_gui }}
           STAGE_DIR: ${{ runner.temp }}/ci-bin
@@ -270,13 +287,13 @@ jobs:
           rm -rf "$STAGE_DIR"
           mkdir -p "$STAGE_DIR"
           cp target/release/nekoterm "$STAGE_DIR/nekoterm"
-          if [ "$EVENT_NAME" != "push" ] && [ "$RUN_E2E" = "true" ]; then
+          if { [ "$EVENT_NAME" != "push" ] || [[ "$REF" == refs/heads/gitea-mq/* ]]; } && [ "$RUN_E2E" = "true" ]; then
             seed_bin=$(cargo test --release -p nekoterm --bin nekoterm --no-run --message-format=json \
               | python3 -c 'import json,sys; bins=[d["executable"] for l in sys.stdin if l.startswith("{") for d in [json.loads(l)] if d.get("reason")=="compiler-artifact" and d.get("profile",{}).get("test") and d.get("executable")]; print(bins[-1] if bins else "")')
             [ -n "$seed_bin" ] && [ -x "$seed_bin" ] || { echo "could not locate nekoterm test binary" >&2; exit 1; }
             cp "$seed_bin" "$STAGE_DIR/nekoterm-seed-tests"
           fi
-          if [ "$EVENT_NAME" != "push" ] && [ "$E2E_GUI" = "true" ]; then
+          if { [ "$EVENT_NAME" != "push" ] || [[ "$REF" == refs/heads/gitea-mq/* ]]; } && [ "$E2E_GUI" = "true" ]; then
             fix_bin=$(CARGO_TARGET_DIR="$PWD/target/update-hooks" cargo test --release -p nekoterm-core --features update-test-hooks --test update_fixture --no-run --message-format=json \
               | python3 -c 'import json,sys; bins=[d["executable"] for l in sys.stdin if l.startswith("{") for d in [json.loads(l)] if d.get("reason")=="compiler-artifact" and d.get("profile",{}).get("test") and d.get("executable")]; print(bins[-1] if bins else "")')
             [ -n "$fix_bin" ] && [ -x "$fix_bin" ] || { echo "could not locate update_fixture test binary" >&2; exit 1; }
@@ -292,7 +309,7 @@ jobs:
           retention-days: 1
 
       - name: Upload update-hooks binaries for e2e
-        if: github.event_name != 'push' && needs.changes.outputs.e2e_gui == 'true'
+        if: (github.event_name != 'push' || startsWith(github.ref, 'refs/heads/gitea-mq/')) && needs.changes.outputs.e2e_gui == 'true'
         uses: https://data.forgejo.org/actions/upload-artifact@c6a3b2bd78b3985e4b2f15397fec357f0fd808de # v3.2.2-node20
         with:
           name: nekoterm-update-hooks-bin
@@ -566,15 +583,15 @@ jobs:
   # job fails if a script is listed nowhere). scripts/ci/e2e-run.sh fails a script that exits
   # non-zero, prints a FAIL or skip line, or reports no checks at all.
   #
-  # Runs on pull requests (when code changes), manual dispatches, and the nightly main schedule
-  # (not duplicated on every push to main, where the fast core suite still verifies merges and warms
-  # caches). Uses the pre-baked Debian 13 image (nekoterm-ci-linux) and downloads the binaries built
-  # once by `test` — no apt-get, no target cache restore, and no duplicate builds.
-  # On failure the screenshots and logs are uploaded.
+  # Runs on pull requests, merge-queue test branches (`gitea-mq/*`), manual dispatches, and the
+  # nightly main schedule (not duplicated on every push to main, where the fast core suite still
+  # verifies merges and warms caches). Uses the pre-baked Debian 13 image (nekoterm-ci-linux) and
+  # downloads the binaries built once by `test` — no apt-get, no target cache restore, and no
+  # duplicate builds. On failure the screenshots and logs are uploaded.
   e2e:
     name: e2e (${{ matrix.group }})
     needs: [changes, test]
-    if: github.event_name != 'push' && needs.changes.outputs.run_e2e == 'true'
+    if: (github.event_name != 'push' || startsWith(github.ref, 'refs/heads/gitea-mq/')) && needs.changes.outputs.run_e2e == 'true'
     runs-on: ${{ matrix.runner }}
     container:
       image: ${{ vars.CI_REGISTRY }}/nekoguntai-castle/nekoterm-ci-linux@sha256:4a08a55df87c1d627642c46606da188a4e16c39ff4ee789fbf5ac93ae01c42a2
