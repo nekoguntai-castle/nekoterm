@@ -79,6 +79,8 @@ if [ "${E2E_FIXTURES:-0}" = 1 ]; then
   # group's build (or removal) from touching the image another group is starting containers from.
   export NEKOTERM_FIXTURE_IMAGE="nekoterm-sshd-fixture:${NEKOTERM_FIXTURE_ID:-e2e}"
   export NEKOTERM_TELNET_IMAGE="nekoterm-telnetd-fixture:${NEKOTERM_FIXTURE_ID:-e2e}"
+  # Only reuse the built image when tagged with a unique per-run id (removed by cleanup).
+  [ -z "${NEKOTERM_FIXTURE_ID:-}" ] || export NEKOTERM_FIXTURE_REUSE_IMAGE=1
 fi
 
 case "${1:-}" in

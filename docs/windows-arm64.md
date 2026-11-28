@@ -673,7 +673,7 @@ The Visual Studio, Windows SDK and clang-cl versions are those of the runner ima
 
 **Runner availability and cost.** GitHub's runner documentation lists `windows-11-arm` among the standard hosted runners for public and for private repositories (2 CPUs, 8 GB RAM, 14 GB storage in the private table; source: docs.github.com, "GitHub-hosted runners reference"). Standard hosted runners are free and unlimited on public repositories; on private repositories they draw from the account's included minutes and are then billed per minute. The mirror is public, so this costs nothing.
 
-**Signing.** `scripts/ci/sign-release-assets.ps1` takes the key from the secret `NEKOTERM_RELEASE_SIGNING_KEY` through an environment variable of that one step, writes it to `$RUNNER_TEMP\release-signing.key` (a new file, access limited to the current user with `icacls` before the content is written), checks its shape without printing it (a secret key file, not password-protected, key id `EA8BA53E8E3CAB99`), signs, and deletes the file in a `finally` block. A later step with `if: always()` deletes it again. minisign cannot take a password without a terminal prompt (`-W` only creates and uses a key without one), so the key must have been created without a password. The script refuses a password-protected key with a message instead of hanging.
+**Signing.** `scripts/ci/sign-release-assets.ps1` takes the key from the secret `NEKOTERM_RELEASE_SIGNING_KEY` through an environment variable of that one step, writes it to `$RUNNER_TEMP\release-signing.key` (a new file, access limited to the current user with `icacls` before the content is written), checks its shape without printing it (a secret key file, unencrypted or encrypted with an empty password; the key id `EA8BA53E8E3CAB99` is checked on the signatures it makes), signs, and deletes the file in a `finally` block. A later step with `if: always()` deletes it again. minisign gets the empty password on its standard input (a newline) and is killed after 20 seconds, so a key whose password is not empty fails with a clear message instead of hanging.
 
 Each asset gets `<asset>.minisig`, made with `minisign -S -s <key> -m <asset> -t "file:<asset name> version:<ver>"` (`<ver>` as above). minisign signs the BLAKE2b-512 hash of the file (algorithm `ED`, its default); a verifier must support that, as the `minisign-verify` crate does. `.sha256` files are not published: the signatures cover the files, and an unsigned hash next to a download adds nothing a client should trust.
 
@@ -696,7 +696,7 @@ Each of the six has a sibling `<name>.minisig`, so a release has 12 files. The u
 
 **What only the owner can do.**
 
-1. Create the key without a password: `minisign -G -W -p minisign.pub -s minisign.key`; its key id must be `EA8BA53E8E3CAB99`. If the existing key has a password, make a new key and change the key id in the scripts and docs.
+1. Create the key with an empty password (`minisign -G -p minisign.pub -s minisign.key`, Enter twice) or without one (`-G -W`); its key id must be `EA8BA53E8E3CAB99`. If the existing key has a password that is not empty, make a new key and change the key id in the scripts and docs.
 2. Create the environment `release` (Settings, Environments). Under "Deployment branches and tags" choose selected branches and tags and add the tag rule `v*` only (no branch rule: the dry run does not use the environment). Optionally add yourself as a required reviewer.
 3. Store the contents of the secret key file as the secret `NEKOTERM_RELEASE_SIGNING_KEY` **in that environment** (not as a repository secret; delete any repository-level secret of that name).
 4. Tag rulesets (Settings, Rules, Rulesets; both target tags, pattern `v*`, enforcement active; done 2026-11-28): "release tags" restricts update and deletion, with only repository admins on the bypass list (so the owner can still delete a bad tag by hand); "release tag creation" restricts creation, with deploy keys and repository admins on the bypass list, so the Forgejo push mirror (a deploy key) can deliver tags. They are two rulesets because a bypass list applies to every rule in its ruleset. The release workflow creates no tags (`gh release create --verify-tag`), so it needs no bypass.
@@ -728,3 +728,38 @@ How to cut one. The owner's working rule is that candidates may be cut freely an
 * A second push of the same tag while a run is active waits (the concurrency group is per tag).
 
 **Not covered.** The workflow has not run on GitHub. Whether the runner images carry the ARM64 and x64 MSVC components and clang-cl is only known from the image documentation for the tool versions; the check step will tell. There is no cargo cache, so a release build is slow. The smoke scripts are not run in CI. The binaries are not Authenticode-signed, so SmartScreen still warns; the minisign signatures are for the update client.
+
+## Releasing from the Windows machine while GitHub Actions is unavailable
+
+While Actions cannot run on the mirror, a release candidate is built, signed and published from this machine. The release workflow stays as it is for when Actions works again.
+
+**One-time key setup** (the owner runs it; it only reads the key file, never changes or deletes it):
+
+```
+pwsh scripts\windows\store-release-key.ps1 -KeyFile <path of the minisign secret key file>
+```
+
+It checks the file's shape (two lines, 158-byte key, algorithm `Ed`), proves that an empty password unlocks it by signing a temporary file and verifying that signature against `packaging/minisign.pub` (key id `EA8BA53E8E3CAB99`), then writes the file's bytes encrypted with Windows DPAPI (current user, entropy `nekoterm-release-signing-v1`) to `%LOCALAPPDATA%\NekoTerm-release\signing-key.dpapi`. The folder has inheritance removed and grants only the current user. It prints the key id and the path, never the key. `-Force` replaces a stored key: the old blob is kept as `signing-key.dpapi.bak` until the new one reads back correctly and is put back if it does not. Only a folder the script creates gets the restricted ACL; an existing folder is used as it is when it is empty or already a store, and any other non-empty folder is refused.
+
+**What is protected, and how.** The blob can only be decrypted by the same Windows user on the same machine; another user, another machine or a copy of the file cannot. Any program running as that user can ask DPAPI the same question, so this is not protection from malware running as the owner. At signing time the key is written to a new temporary file whose ACL is set to the current user before the content goes in, used by minisign, and deleted in a `finally` block (a killed process can leave it in the temp folder, named `nekoterm-signing-<guid>.key`; delete it). The decrypted byte arrays are zeroed after use; PowerShell strings cannot be, so the plain key text can stay in the process memory until it exits. Nothing is written to the repository or the logs.
+
+**Build, sign and verify** (candidates only; a final `X.Y.Z` is refused unless `-AllowFinal` is added, which needs the owner's go):
+
+```
+pwsh scripts\windows\release.ps1 -Arch all -ConptyDir <conpty> -Smoke -Sign
+```
+
+`-Sign` runs after every architecture has been built, checked and smoke-tested; if any failed nothing is signed and the run fails. It copies the six assets (no `.sha256` files) to `dist\upload-<version>`, signs them with `scripts\ci\sign-release-assets.ps1 -KeyFromStore`, and verifies them with `scripts\ci\verify-release-assets.ps1` against `packaging/minisign.pub`. It needs `minisign.exe` (`-Minisign`, `NEKOTERM_MINISIGN` or `PATH`; `scripts\ci\fetch-minisign.ps1` gets the pinned one). The key check happens before the build starts.
+
+The built files are tied to the tagged commit. Before the build, and again before signing, `-Sign` requires a clean working tree (untracked files under the output folders are ignored; `dist\` is not git-ignored) and `HEAD` equal to `git rev-parse v<version>^{commit}`; otherwise it exits 2 before any build. After signing it writes that commit to `<upload folder>.commit.txt`, next to the folder and not inside it (the verify script rejects extra files). `publish-github-release.ps1` refuses a folder without that record, or whose record differs from the tag's commit. The final-version guard (`-AllowFinal`) is in `release.ps1` and in `publish-github-release.ps1`; `scripts\ci\sign-release-assets.ps1` itself has no such guard and signs any `X.Y.Z` or `X.Y.Z-rc.N` it is given. `sign-release-assets.ps1` only writes its key file to a path that does not exist (a `-KeyFile` that exists is refused, never truncated or deleted) and deletes only a file it created.
+
+**Publish to the GitHub mirror** (tag `v<version>` must already be on GitHub, copied by the Forgejo mirror, at the commit you built):
+
+```
+pwsh scripts\windows\publish-github-release.ps1 -Dir dist\upload-0.1.0-rc.1 -Version 0.1.0-rc.1 -DryRun
+pwsh scripts\windows\publish-github-release.ps1 -Dir dist\upload-0.1.0-rc.1 -Version 0.1.0-rc.1
+```
+
+The token is read from the User environment variable `GITHUB_TOKEN` (needs `contents: write` on the repository) and is never printed. The script verifies the folder, checks that the tag exists locally and on GitHub at the same commit (`git rev-parse v<version>^{commit}`), and that no release for the tag exists (published or draft; the list of the first 100 releases and a lookup of the tag by name are both checked). It also compares the commit record described above with the tag's commit. A final release is created with `make_latest=legacy`. Then it creates a draft (pre-release, not latest, for `-rc.N`), uploads all 12 files, downloads them back, compares them with the local files, verifies every signature again, and only then publishes. A failure leaves the draft unpublished. A final version needs `-AllowFinal`. `-DryRun` makes no network call. The release notes text is `Get-ReleaseNotesText` in `scripts\windows\publish-lib.ps1`.
+
+**Tests.** `pwsh scripts\windows\test-local-signing.ps1` uses throwaway keys and a temporary key store: the store, sign and verify round trip (encrypted key with an empty password, unencrypted key, the CI environment-variable path), a key with a real password failing fast, a hanging minisign being killed, a wrong key id refused, and the publish guards (no network).
