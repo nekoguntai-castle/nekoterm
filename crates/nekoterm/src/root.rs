@@ -46,7 +46,7 @@ use gpui::{
     IntoElement, ParentElement, Render, StatefulInteractiveElement, Styled, Subscription, Task,
     Window, div, px,
 };
-use nekoterm_store::model::TerminalOverrides;
+use nekoterm_store::profiles::Values;
 use nekoterm_store::settings::AppSettings;
 use nekoterm_store::{Store, Theme as StoreTheme};
 use std::cell::Cell;
@@ -184,7 +184,7 @@ struct PaneState {
     /// The fingerprint of the resolved bookmark this tab was opened (or last connected) with; a
     /// reconnect whose bookmark now differs asks first. `None` for tabs without a bookmark.
     fingerprint: Option<String>,
-    overrides: TerminalOverrides,
+    overrides: Values,
     /// Where this session's logging settings come from (`streams::logging`), including the
     /// "stop logging" choice. A reconnect keeps it.
     log: LogMeta,
@@ -762,7 +762,7 @@ impl Root {
                     Ok(start) => self.open_ssh(
                         start,
                         SavedSecrets::default(),
-                        TerminalOverrides::default(),
+                        Values::default(),
                         None,
                         window,
                         cx,
@@ -962,7 +962,7 @@ impl Root {
             self.new_local_with(
                 None,
                 None,
-                TerminalOverrides::default(),
+                Values::default(),
                 None,
                 hand_over(prefetched, usable),
                 None,
@@ -1057,7 +1057,7 @@ impl Root {
     }
 
     /// Terminal settings for a tab; the background opacity follows the backdrop in force.
-    fn term_settings(&self, ov: &TerminalOverrides) -> TermSettings {
+    fn term_settings(&self, ov: &Values) -> TermSettings {
         let mut s = appearance::term_settings(&self.settings, ov, &self.fonts);
         s.bg_alpha = crate::backdrop_setting::terminal_bg_alpha(self.backdrop);
         s
@@ -1072,9 +1072,13 @@ impl Root {
     }
 
     fn refresh_palette(&mut self, cx: &mut Context<Self>) {
-        let id =
-            appearance::theme_id_for(&self.settings.theme_id, None, self.preview.as_deref(), true)
-                .to_string();
+        let id = appearance::theme_id_for(
+            &self.settings,
+            &Values::default(),
+            self.preview.as_deref(),
+            true,
+        )
+        .to_string();
         let t = appearance::find_theme(&self.themes, &id);
         self.palette = Palette::from_theme(t);
         cx.set_global(self.palette);
@@ -1098,13 +1102,8 @@ impl Root {
         let log = ps.log.spec(&self.settings.session_log);
         let mut s = self.term_settings(&ov);
         s.log = log;
-        let id = appearance::theme_id_for(
-            &self.settings.theme_id,
-            ov.theme_id.as_deref(),
-            self.preview.as_deref(),
-            in_active_tab,
-        )
-        .to_string();
+        let id =
+            appearance::theme_id_for(&self.settings, &ov, self.preview.as_deref(), in_active_tab);
         Some((s, self.renderer_theme(&id)))
     }
 
@@ -1224,7 +1223,7 @@ impl Root {
         view: Pane,
         title: String,
         bookmark_id: Option<String>,
-        overrides: TerminalOverrides,
+        overrides: Values,
         log: LogMeta,
         sub: Subscription,
         at: Placement,
@@ -1275,7 +1274,7 @@ impl Root {
         self.new_local_with(
             None,
             None,
-            TerminalOverrides::default(),
+            Values::default(),
             None,
             None,
             start_dir,
@@ -1303,7 +1302,7 @@ impl Root {
         &mut self,
         local: Option<(nekoterm_store::model::LocalSession, String)>,
         bookmark_id: Option<String>,
-        ov: TerminalOverrides,
+        ov: Values,
         log_overrides: Option<nekoterm_store::model::LogOverrides>,
         prefetched: Option<Connected>,
         start_dir: Option<std::path::PathBuf>,
@@ -1328,7 +1327,7 @@ impl Root {
         &mut self,
         local: Option<(nekoterm_store::model::LocalSession, String)>,
         bookmark_id: Option<String>,
-        ov: TerminalOverrides,
+        ov: Values,
         log_overrides: Option<nekoterm_store::model::LogOverrides>,
         prefetched: Option<Connected>,
         start_dir: Option<std::path::PathBuf>,
@@ -1339,7 +1338,7 @@ impl Root {
         // A prefetched shell is the plain default shell: no bookmark, no per-tab overrides.
         debug_assert!(
             prefetched.is_none()
-                || (local.is_none() && bookmark_id.is_none() && ov == TerminalOverrides::default()),
+                || (local.is_none() && bookmark_id.is_none() && ov == Values::default()),
             "a prefetched shell can only serve a plain default local tab"
         );
         let id = PaneId::alloc();
@@ -1357,9 +1356,7 @@ impl Root {
         };
         let mut settings = self.term_settings(&ov);
         settings.log = meta.spec(&self.settings.session_log);
-        let tid =
-            appearance::theme_id_for(&self.settings.theme_id, ov.theme_id.as_deref(), None, true)
-                .to_string();
+        let tid = appearance::theme_id_for(&self.settings, &ov, None, true).to_string();
         let theme = self.renderer_theme(&tid);
         let (cols, rows) = estimate_grid_for(window, &settings.font, settings.font_size, size);
         let app_settings = self.settings.clone();
@@ -1418,7 +1415,7 @@ impl Root {
         &mut self,
         start: SshStart,
         saved: SavedSecrets,
-        ov: TerminalOverrides,
+        ov: Values,
         log_overrides: Option<nekoterm_store::model::LogOverrides>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -1439,7 +1436,7 @@ impl Root {
         &mut self,
         start: SshStart,
         saved: SavedSecrets,
-        ov: TerminalOverrides,
+        ov: Values,
         log_overrides: Option<nekoterm_store::model::LogOverrides>,
         at: Placement,
         window: &mut Window,
@@ -1458,9 +1455,7 @@ impl Root {
         };
         let mut settings = self.term_settings(&ov);
         settings.log = meta.spec(&self.settings.session_log);
-        let tid =
-            appearance::theme_id_for(&self.settings.theme_id, ov.theme_id.as_deref(), None, true)
-                .to_string();
+        let tid = appearance::theme_id_for(&self.settings, &ov, None, true).to_string();
         let theme = self.renderer_theme(&tid);
         let label = start.label.clone();
         let bookmark_id = start.bookmark_id.clone();
@@ -1563,9 +1558,7 @@ impl Root {
         };
         let mut settings = self.term_settings(&ov);
         settings.log = meta.spec(&self.settings.session_log);
-        let tid =
-            appearance::theme_id_for(&self.settings.theme_id, ov.theme_id.as_deref(), None, true)
-                .to_string();
+        let tid = appearance::theme_id_for(&self.settings, &ov, None, true).to_string();
         let theme = self.renderer_theme(&tid);
         let (label, bookmark_id, target, kind) = (
             plan.label.clone(),
@@ -3553,7 +3546,7 @@ impl Root {
                 self.new_local_at(
                     None,
                     None,
-                    TerminalOverrides::default(),
+                    Values::default(),
                     None,
                     None,
                     start_dir,
@@ -4260,7 +4253,7 @@ impl Root {
                             this.open_ssh(
                                 start,
                                 SavedSecrets::default(),
-                                TerminalOverrides::default(),
+                                Values::default(),
                                 None,
                                 window,
                                 cx,
@@ -4543,7 +4536,7 @@ impl Root {
                         if let Some(id) = self.open_ssh_at(
                             start,
                             saved,
-                            bookmark.terminal.clone(),
+                            bookmark.overrides.clone(),
                             bookmark.log.clone(),
                             dest.placement(),
                             window,
@@ -4611,7 +4604,7 @@ impl Root {
                     && let Some(pane) = self.new_local_at(
                         Some((l.clone(), bookmark.title.clone())),
                         Some(bookmark.id.clone()),
-                        bookmark.terminal.clone(),
+                        bookmark.overrides.clone(),
                         bookmark.log.clone(),
                         None,
                         None,
