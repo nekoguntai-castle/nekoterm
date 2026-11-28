@@ -16,3 +16,14 @@ that check passes. The installed `uninstall.exe` is the stub alone (no payload).
 Flags: `/S` silent, `/uninstall`, `/dir=<path>`, `/desktop` (desktop shortcut, off by default), `/purge`
 (uninstall only: also delete the NekoTerm database and exports). Exit codes: 0 ok, 1 failed, 2 bad
 command line, 3 NekoTerm is running from the install folder. Errors go to `%TEMP%\NekoTerm-Setup.log`.
+
+Update flow (the app's "install update" click): `NekoTerm-Setup-<ver>-<arch>.exe /S /waitpid=<pid> /relaunch`.
+`/waitpid=<pid>` (digits only, positive; the setup's own pid is refused) waits up to 60 s for that process to
+exit, then runs the normal checks; a pid that is not running carries on at once, and the running-process check
+keeps polling for the rest of the 60 s (OpenConsole.exe children exit a moment later). `/relaunch` starts the
+installed `nekoterm.exe` after a successful install or upgrade: same user, not elevated (skipped if Setup is
+itself elevated), no arguments, no inherited handles; a failed start is only logged. Neither goes with
+`/uninstall`. Hidden test hook: `/waittimeout=<ms>` (1 to 600000, with `/waitpid`) replaces the 60 s.
+
+Exit codes: 0 done (also "cancelled"), 1 failed, 2 bad command line, 3 NekoTerm still running from the
+install folder, 4 timed out waiting for `/waitpid`.

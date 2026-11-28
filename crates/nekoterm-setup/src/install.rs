@@ -6,6 +6,7 @@ use std::io::Write;
 use std::os::windows::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use crate::cli::{self, Options};
 use crate::payload::{self, Entry};
@@ -85,7 +86,7 @@ pub fn run() {
     let r = if opts.uninstall {
         uninstall(&opts)
     } else {
-        install(&opts)
+        wait_phase(&opts).and_then(|deadline| install(&opts, deadline))
     };
     match r {
         Ok(()) => {
@@ -212,6 +213,55 @@ fn running_error(dir: &Path, pids: &[u32]) -> Fail {
             dir.display(),
             ids.join(", ")
         ),
+    }
+}
+
+/// `/waitpid`: waits for that process to exit (default 60 s, `/waittimeout` shortens it for tests). Returns the
+/// moment the wait budget ends, so the running-process checks can allow helpers (OpenConsole.exe) that exit
+/// a little after the app. Exit 4 on timeout; a pid that is not running, or cannot be waited on, carries on.
+fn wait_phase(o: &Options) -> R<Option<Instant>> {
+    let Some(pid) = o.waitpid else {
+        return Ok(None);
+    };
+    if pid == std::process::id() {
+        return Err(Fail {
+            code: 2,
+            msg: "/waitpid names this Setup process itself.".into(),
+        });
+    }
+    let ms = o.waittimeout.unwrap_or(cli::DEFAULT_WAIT_MS);
+    let deadline = Instant::now() + Duration::from_millis(ms);
+    log(&format!("waiting up to {ms} ms for process {pid} to exit"));
+    match sys::wait_for_exit(pid, ms as u32) {
+        sys::Wait::Exited => log(&format!("process {pid} has exited")),
+        sys::Wait::NotRunning => log(&format!("process {pid} is not running")),
+        sys::Wait::Unwaitable(e) => log(&format!(
+            "cannot wait for process {pid} (error {e}); carrying on"
+        )),
+        sys::Wait::TimedOut => {
+            return Err(Fail {
+                code: 4,
+                msg: format!(
+                    "Timed out after {} s waiting for process {pid} to exit. Close NekoTerm and run Setup again.",
+                    ms / 1000
+                ),
+            })
+        }
+    }
+    Ok(Some(deadline))
+}
+
+/// Exit 3 while NekoTerm still runs from `dir`; with a `/waitpid` deadline, polls until it ends.
+fn ensure_not_running(dir: &Path, deadline: Option<Instant>) -> R<()> {
+    loop {
+        let pids = sys::processes_running_from(dir);
+        if pids.is_empty() {
+            return Ok(());
+        }
+        match deadline {
+            Some(d) if Instant::now() < d => std::thread::sleep(Duration::from_millis(200)),
+            _ => return Err(running_error(dir, &pids)),
+        }
     }
 }
 
@@ -411,7 +461,7 @@ fn commit_files(dir: &Path, files: &[(String, Vec<u8>)]) -> Result<(), String> {
 
 // ---- install ----
 
-fn install(o: &Options) -> R<()> {
+fn install(o: &Options, deadline: Option<Instant>) -> R<()> {
     let exe = std::env::current_exe().map_err(|e| s2f(format!("cannot find this program: {e}")))?;
     let bytes = fs::read(&exe).map_err(|e| s2f(format!("cannot read {}: {e}", exe.display())))?;
     // Nothing is written anywhere before the payload hash and the zip are verified.
@@ -484,10 +534,7 @@ fn install(o: &Options) -> R<()> {
             }
         },
     };
-    let pids = sys::processes_running_from(&dir);
-    if !pids.is_empty() {
-        return Err(running_error(&dir, &pids));
-    }
+    ensure_not_running(&dir, deadline)?;
 
     let downgrade = old
         .as_ref()
@@ -520,10 +567,7 @@ fn install(o: &Options) -> R<()> {
         }
     }
     // Closed between the first check and the prompts?
-    let pids = sys::processes_running_from(&dir);
-    if !pids.is_empty() {
-        return Err(running_error(&dir, &pids));
-    }
+    ensure_not_running(&dir, deadline)?;
 
     // Shortcut and registry names (test hooks may redirect them).
     let regkey = o.regkey.clone().unwrap_or_else(|| DEFAULT_REGKEY.into());
@@ -627,7 +671,12 @@ fn install(o: &Options) -> R<()> {
     for w in &warnings {
         log(&format!("warning: {w}"));
     }
-    if !o.silent {
+    if o.relaunch {
+        match sys::launch_unelevated(&exe_path, &workdir) {
+            Ok(()) => log("relaunched NekoTerm"),
+            Err(e) => log(&format!("warning: could not relaunch NekoTerm: {e}")),
+        }
+    } else if !o.silent {
         let mut msg = format!("NekoTerm {version} is installed.\n\nStart NekoTerm now?");
         if !warnings.is_empty() {
             msg = format!(
