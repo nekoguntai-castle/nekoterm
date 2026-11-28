@@ -383,6 +383,10 @@ impl UpdateController {
     ) {
         let failed = r.as_ref().err().map(|e| e.to_string());
         let succeeded = r.is_ok();
+        let only_skipped = matches!(
+            r,
+            Ok(update::CheckOutcome::NoUpdate(update::NoUpdate::Skipped))
+        );
         let Some(report) = self.m.finish_check(id, r) else {
             eprintln!("nekoterm: update: a check result was dropped (not wanted any more)");
             cx.notify();
@@ -400,6 +404,8 @@ impl UpdateController {
                 report.announce,
                 o.installer.is_some()
             );
+        } else if only_skipped {
+            eprintln!("nekoterm: update: no newer version (only the skipped one)");
         } else if succeeded {
             eprintln!("nekoterm: update: no newer version");
         }
