@@ -77,8 +77,8 @@ matrix of groups; which script belongs to which group is `scripts/ci/e2e-groups.
 |---|---|---|
 | `gui` | nothing (own fake devices and servers) | `e2e.sh`, `e2e-shell-integration.sh`, `e2e-bindings.sh`, `e2e-serial.sh`, `e2e-keychain-wait.sh` |
 | `ssh-1` | SSH fixture | `e2e-ssh.sh`, `e2e-app.sh`, `e2e-focus.sh`, `e2e-secrets.sh`, `e2e-x11.sh` |
-| `ssh-2` | SSH fixture | `e2e-paths.sh`, `e2e-panes.sh`, `e2e-batch.sh`, `e2e-sftp-browser.sh` |
-| `telnet` | telnet fixture (deep links also the SSH one) | `e2e-telnet.sh`, `e2e-logging.sh`, `e2e-deep-links.sh` |
+| `ssh-2` | SSH fixture | `e2e-paths.sh`, `e2e-panes.sh`, `e2e-sftp-browser.sh` |
+| `mixed` | telnet fixture (`e2e-telnet.sh`, `e2e-logging.sh`), both (`e2e-deep-links.sh`) or SSH (`e2e-batch.sh`) | `e2e-telnet.sh`, `e2e-logging.sh`, `e2e-deep-links.sh`, `e2e-batch.sh` |
 
 **Adding a script**: create `scripts/e2e-<name>.sh` and add one line `<group> e2e-<name>.sh` to
 `scripts/ci/e2e-groups.txt`. A script listed nowhere (or twice, or a group the workflow does not

@@ -342,7 +342,7 @@ jobs:
           - {group: gui, runner: ubuntu-latest, fixtures: "0"}
           - {group: ssh-1, runner: docker-socket, fixtures: "1"}
           - {group: ssh-2, runner: docker-socket, fixtures: "1"}
-          - {group: telnet, runner: docker-socket, fixtures: "1"}
+          - {group: mixed, runner: docker-socket, fixtures: "1"}
     env:
       E2E_FIXTURES: ${{ matrix.fixtures }}
       NEKOTERM_CI_MATRIX: ${{ matrix.group }}
