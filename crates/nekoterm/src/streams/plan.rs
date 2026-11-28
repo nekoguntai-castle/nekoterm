@@ -58,8 +58,8 @@ pub struct StreamPlan {
     /// bookmark; `None` for quick connect and the command line).
     pub trust: Option<Box<crate::binding_trust::Trust>>,
     pub log: Option<LogOverrides>,
-    /// The bookmark's appearance overrides (theme, font).
-    pub terminal: nekoterm_store::profiles::Values,
+    /// The bookmark's profile and appearance overrides (theme, font).
+    pub terminal: crate::appearance::Layers,
     /// Said in the tab when it opens (a saved password that was not used, ...).
     pub notices: Vec<String>,
 }
@@ -283,7 +283,7 @@ pub fn prepare(
             Some(why) => Prepared::Failed(format!("\"{title}\": {why}.")),
             None => {
                 let mut plan = StreamPlan::from_serial(label, Some(id), s, bookmark.log.clone());
-                plan.terminal = bookmark.overrides.clone();
+                plan.terminal = crate::appearance::Layers::of(&bookmark);
                 Prepared::Stream(Box::new(plan))
             }
         },
@@ -293,7 +293,7 @@ pub fn prepare(
             }
             let mut plan =
                 StreamPlan::from_telnet(label, Some(id.clone()), t.clone(), bookmark.log.clone());
-            plan.terminal = bookmark.overrides.clone();
+            plan.terminal = crate::appearance::Layers::of(&bookmark);
             if t.login.is_none() {
                 return Prepared::Stream(Box::new(plan));
             }

@@ -148,6 +148,17 @@ pub fn themes(cx: &gpui::App) -> Arc<Vec<Theme>> {
         .unwrap_or_else(|| Arc::new(nekoterm_store::theme::builtin_themes()))
 }
 
+/// The named profiles, in their order (a snapshot; the root replaces it after every profile
+/// event and every settings change). Dialogs read it instead of keeping a list of their own.
+pub struct ProfilesGlobal(pub Arc<Vec<nekoterm_store::profiles::Profile>>);
+impl Global for ProfilesGlobal {}
+
+pub fn profiles(cx: &gpui::App) -> Arc<Vec<nekoterm_store::profiles::Profile>> {
+    cx.try_global::<ProfilesGlobal>()
+        .map(|g| g.0.clone())
+        .unwrap_or_default()
+}
+
 pub fn services(cx: &gpui::App) -> Option<Services> {
     cx.try_global::<Services>().cloned()
 }
@@ -200,6 +211,7 @@ pub enum SettingsSection {
     Keybindings,
     Secrets,
     QuickCommands,
+    Profiles,
 }
 
 #[derive(Clone)]

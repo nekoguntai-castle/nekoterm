@@ -16,7 +16,7 @@ use crate::app::{
     self, AppRequest, ContentArea, DialogKind, EditTarget, KeymapGlobal, Services, SettingsGlobal,
     SettingsSection, ThemesGlobal,
 };
-use crate::appearance;
+use crate::appearance::{self, Layers};
 use crate::binding_trust;
 use crate::connect::PlanDefaults;
 use crate::connect::SavedSecrets;
@@ -46,7 +46,7 @@ use gpui::{
     IntoElement, ParentElement, Render, StatefulInteractiveElement, Styled, Subscription, Task,
     Window, div, px,
 };
-use nekoterm_store::profiles::Values;
+use nekoterm_store::profiles::Profile;
 use nekoterm_store::settings::AppSettings;
 use nekoterm_store::{Store, Theme as StoreTheme};
 use std::cell::Cell;
@@ -184,7 +184,7 @@ struct PaneState {
     /// The fingerprint of the resolved bookmark this tab was opened (or last connected) with; a
     /// reconnect whose bookmark now differs asks first. `None` for tabs without a bookmark.
     fingerprint: Option<String>,
-    overrides: Values,
+    layers: Layers,
     /// Where this session's logging settings come from (`streams::logging`), including the
     /// "stop logging" choice. A reconnect keeps it.
     log: LogMeta,
@@ -228,6 +228,7 @@ struct Opened {
     store: Store,
     settings: AppSettings,
     themes: Vec<StoreTheme>,
+    profiles: Vec<Profile>,
     trust_key: Arc<binding_trust::TrustKey>,
 }
 
@@ -390,6 +391,13 @@ pub struct Root {
     /// Why the chosen backdrop is not in force, when it is not.
     backdrop_failure: Option<String>,
     themes: Arc<Vec<StoreTheme>>,
+    /// The named profiles as last read (raw data, refreshed after every profile event and
+    /// settings change; resolved values are never kept).
+    profiles: Arc<Vec<Profile>>,
+    /// The generation of the newest settings read started, and of the newest one applied
+    /// (`reload_all`).
+    read_gen: u64,
+    applied_gen: u64,
     theme_cache: HashMap<String, Arc<Theme>>,
     preview: Option<String>,
     palette: Palette,
@@ -644,10 +652,12 @@ fn load_opened(store: Store, path: &std::path::Path) -> Result<Opened, OpenFailu
         settings = store.settings().map_err(fail)?;
     }
     let themes = store.list_themes().map_err(fail)?;
+    let profiles = store.list_profiles().map_err(fail)?;
     Ok(Opened {
         store,
         settings,
         themes,
+        profiles,
         trust_key: Arc::new(binding_trust::TrustKey::ephemeral()),
     })
 }
@@ -695,6 +705,9 @@ impl Root {
             backdrop_failure: None,
             themes,
             theme_cache: HashMap::new(),
+            profiles: Arc::new(Vec::new()),
+            read_gen: 0,
+            applied_gen: 0,
             preview: None,
             palette,
             keymap,
@@ -784,7 +797,7 @@ impl Root {
                     Ok(start) => self.open_ssh(
                         start,
                         SavedSecrets::default(),
-                        Values::default(),
+                        Layers::default(),
                         None,
                         window,
                         cx,
@@ -928,6 +941,25 @@ impl Root {
                         }
                     }
                 }));
+                // Profile writes (created, edited, deleted, imported ...) reach the UI the same way.
+                // Not coalesced: what a pane does depends on the kind of each event.
+                let (ptx, mut prx) =
+                    futures::channel::mpsc::unbounded::<nekoterm_store::profiles::ProfileChange>();
+                o.store.subscribe_profiles(move |c| {
+                    let _ = ptx.unbounded_send(c.clone());
+                });
+                self._tasks.push(cx.spawn_in(window, async move |this, cx| {
+                    while let Some(change) = prx.next().await {
+                        if this
+                            .update_in(cx, |root, window, cx| {
+                                root.on_profile_change(change, window, cx)
+                            })
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                }));
                 // Every lock reaches the UI the same way, whoever caused it: "Lock now", the idle timer,
                 // or another window / process that re-keyed or reset the vault (`VaultChanged`).
                 // The watch is one-shot, so it is armed again before the lock is handled; a lock
@@ -958,7 +990,13 @@ impl Root {
                     }
                 }));
                 self.phase = Phase::Ready;
-                self.apply_settings(Arc::new(o.settings), Arc::new(o.themes), window, cx);
+                self.apply_settings(
+                    Arc::new(o.settings),
+                    Arc::new(o.themes),
+                    Arc::new(o.profiles),
+                    window,
+                    cx,
+                );
                 self.sidebar.update(cx, |s, cx| s.reload(cx));
             }
         }
@@ -984,7 +1022,7 @@ impl Root {
             self.new_local_with(
                 None,
                 None,
-                Values::default(),
+                Layers::default(),
                 None,
                 hand_over(prefetched, usable),
                 None,
@@ -994,21 +1032,106 @@ impl Root {
         }
     }
 
+    /// A profile was written. The panes the event touches (`profile_events`) resolve again from
+    /// fresh data; after a delete, a pane that recorded the deleted id first reads its bookmark
+    /// again, because the delete cleared its `profile_id` and a pane must never keep the deleted id.
+    fn on_profile_change(
+        &mut self,
+        change: nekoterm_store::profiles::ProfileChange,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::profile_events::{Redo, panes_to_redo};
+        let work = panes_to_redo(
+            &change,
+            self.settings.default_profile_id.as_deref(),
+            self.ws
+                .panes()
+                .map(|(id, ps)| (id, ps.layers.profile_id.as_deref())),
+        );
+        let ids: Vec<PaneId> = work.iter().map(|(id, _)| *id).collect();
+        let reads: Vec<(PaneId, Option<String>)> = work
+            .iter()
+            .filter(|(_, r)| *r == Redo::ReadBookmarkThenResolve)
+            .map(|(id, _)| (*id, self.ws.pane(*id).and_then(|p| p.bookmark_id.clone())))
+            .collect();
+        self.reload_all(false, ids, reads, window, cx);
+    }
+
     fn reload_settings(&mut self, _keys: Vec<String>, window: &mut Window, cx: &mut Context<Self>) {
+        self.reload_all(true, Vec::new(), Vec::new(), window, cx);
+    }
+
+    /// The one read path for settings, themes and profiles (and, after a profile delete, the
+    /// bookmarks of the panes that named it). Every read takes a generation number when it starts
+    /// and a result is applied only if no read that started later has been applied already, so
+    /// an older read finishing late can never put older data over newer (`accept_read`). A stale
+    /// result still gives its panes their rebound profile id and a fresh look; only the data it
+    /// carries is dropped, because the newer read carries it.
+    ///
+    /// `full`: apply everything (a settings change). Otherwise (a profile event) only `ids`
+    /// resolve again, unless the settings or themes turn out to have changed too.
+    fn reload_all(
+        &mut self,
+        full: bool,
+        ids: Vec<PaneId>,
+        reads: Vec<(PaneId, Option<String>)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.read_gen += 1;
+        let generation = self.read_gen;
+        let svc = app::services(cx);
         app::bg_in(
             window,
             cx,
-            {
-                let svc = app::services(cx);
-                move || {
-                    svc.and_then(|s| {
-                        Some((s.store().settings().ok()?, s.store().list_themes().ok()?))
+            move || {
+                let st = svc.as_ref()?.store().clone();
+                let settings = st.settings().ok()?;
+                let themes = st.list_themes().ok()?;
+                // A failed profile read keeps the list the app has (logged once).
+                let profiles = match st.list_profiles() {
+                    Ok(p) => Some(p),
+                    Err(e) => {
+                        crate::profile_events::log_read_failure(&e);
+                        None
+                    }
+                };
+                let rebound: Vec<(PaneId, Option<String>)> = reads
+                    .into_iter()
+                    .map(|(pane, b)| {
+                        let now = b
+                            .and_then(|b| st.get_bookmark(&b).ok())
+                            .and_then(|bm| bm.profile_id);
+                        (pane, now)
                     })
-                }
+                    .collect();
+                Some((settings, themes, profiles, rebound))
             },
-            |root: &mut Root, r, window, cx| {
-                if let Some((s, t)) = r {
-                    root.apply_settings(Arc::new(s), Arc::new(t), window, cx);
+            move |root: &mut Root, r, window, cx| {
+                let Some((settings, themes, profiles, rebound)) = r else {
+                    return;
+                };
+                for (pane, now) in rebound {
+                    if let Some(ps) = root.ws.pane_mut(pane) {
+                        ps.layers.profile_id = now;
+                    }
+                }
+                if !crate::profile_events::accept_read(&mut root.applied_gen, generation) {
+                    root.apply_to_pane_ids(&ids, window, cx);
+                    return;
+                }
+                let profiles = profiles
+                    .map(Arc::new)
+                    .unwrap_or_else(|| root.profiles.clone());
+                let (settings, themes) = (Arc::new(settings), Arc::new(themes));
+                if full || *settings != *root.settings || *themes != *root.themes {
+                    root.apply_settings(settings, themes, profiles, window, cx);
+                } else {
+                    root.profiles = profiles.clone();
+                    cx.set_global(app::ProfilesGlobal(profiles));
+                    root.apply_to_pane_ids(&ids, window, cx);
+                    cx.notify();
                 }
             },
         );
@@ -1019,6 +1142,7 @@ impl Root {
         &mut self,
         settings: Arc<AppSettings>,
         themes: Arc<Vec<StoreTheme>>,
+        profiles: Arc<Vec<Profile>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1065,6 +1189,8 @@ impl Root {
             }
         }
         self.themes = themes.clone();
+        self.profiles = profiles.clone();
+        cx.set_global(app::ProfilesGlobal(profiles));
         self.theme_cache.clear();
         cx.set_global(SettingsGlobal(settings.clone()));
         cx.set_global(ThemesGlobal(themes));
@@ -1081,8 +1207,9 @@ impl Root {
     }
 
     /// Terminal settings for a tab; the background opacity follows the backdrop in force.
-    fn term_settings(&self, ov: &Values) -> TermSettings {
-        let mut s = appearance::term_settings(&self.settings, ov, &self.fonts);
+    fn term_settings(&self, ov: &Layers) -> TermSettings {
+        let profile = self.profile_for(ov);
+        let mut s = appearance::term_settings(&self.settings, profile, &ov.overrides, &self.fonts);
         s.bg_alpha = crate::backdrop_setting::terminal_bg_alpha(self.backdrop);
         s
     }
@@ -1098,7 +1225,8 @@ impl Root {
     fn refresh_palette(&mut self, cx: &mut Context<Self>) {
         let id = appearance::theme_id_for(
             &self.settings,
-            &Values::default(),
+            None,
+            &Default::default(),
             self.preview.as_deref(),
             true,
         )
@@ -1122,18 +1250,42 @@ impl Root {
     fn pane_look(&mut self, pane: PaneId) -> Option<(TermSettings, Arc<Theme>)> {
         let in_active_tab = self.ws.tab_index_of(pane) == Some(self.ws.active);
         let ps = self.ws.pane(pane)?;
-        let ov = ps.overrides.clone();
+        let ov = ps.layers.clone();
         let log = ps.log.spec(&self.settings.session_log);
         let mut s = self.term_settings(&ov);
         s.log = log;
-        let id =
-            appearance::theme_id_for(&self.settings, &ov, self.preview.as_deref(), in_active_tab);
+        let id = self.theme_id_of(&ov, self.preview.as_deref(), in_active_tab);
         Some((s, self.renderer_theme(&id)))
+    }
+
+    /// The profile a pane's layers resolve to: the one its bookmark named when it opened if it
+    /// still exists, else the default profile.
+    fn profile_for(&self, l: &Layers) -> Option<&Profile> {
+        appearance::pick_profile(
+            &self.profiles,
+            l.profile_id.as_deref(),
+            self.settings.default_profile_id.as_deref(),
+        )
+    }
+
+    fn theme_id_of(&self, l: &Layers, preview: Option<&str>, active: bool) -> String {
+        appearance::theme_id_for(
+            &self.settings,
+            self.profile_for(l),
+            &l.overrides,
+            preview,
+            active,
+        )
     }
 
     fn apply_to_panes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let ids: Vec<PaneId> = self.ws.panes().map(|(id, _)| id).collect();
-        for id in ids {
+        self.apply_to_pane_ids(&ids, window, cx);
+    }
+
+    /// Resolve again and push the look to these panes only.
+    fn apply_to_pane_ids(&mut self, ids: &[PaneId], window: &mut Window, cx: &mut Context<Self>) {
+        for &id in ids {
             let Some((s, t)) = self.pane_look(id) else {
                 continue;
             };
@@ -1247,7 +1399,7 @@ impl Root {
         view: Pane,
         title: String,
         bookmark_id: Option<String>,
-        overrides: Values,
+        layers: Layers,
         log: LogMeta,
         sub: Subscription,
         at: Placement,
@@ -1259,7 +1411,7 @@ impl Root {
             title: title.clone(),
             bookmark_id,
             fingerprint: None,
-            overrides,
+            layers,
             log,
             _sub: sub,
         };
@@ -1298,7 +1450,7 @@ impl Root {
         self.new_local_with(
             None,
             None,
-            Values::default(),
+            Layers::default(),
             None,
             None,
             start_dir,
@@ -1326,7 +1478,7 @@ impl Root {
         &mut self,
         local: Option<(nekoterm_store::model::LocalSession, String)>,
         bookmark_id: Option<String>,
-        ov: Values,
+        ov: Layers,
         log_overrides: Option<nekoterm_store::model::LogOverrides>,
         prefetched: Option<Connected>,
         start_dir: Option<std::path::PathBuf>,
@@ -1351,7 +1503,7 @@ impl Root {
         &mut self,
         local: Option<(nekoterm_store::model::LocalSession, String)>,
         bookmark_id: Option<String>,
-        ov: Values,
+        ov: Layers,
         log_overrides: Option<nekoterm_store::model::LogOverrides>,
         prefetched: Option<Connected>,
         start_dir: Option<std::path::PathBuf>,
@@ -1362,7 +1514,7 @@ impl Root {
         // A prefetched shell is the plain default shell: no bookmark, no per-tab overrides.
         debug_assert!(
             prefetched.is_none()
-                || (local.is_none() && bookmark_id.is_none() && ov == Values::default()),
+                || (local.is_none() && bookmark_id.is_none() && ov == Layers::default()),
             "a prefetched shell can only serve a plain default local tab"
         );
         let id = PaneId::alloc();
@@ -1380,7 +1532,7 @@ impl Root {
         };
         let mut settings = self.term_settings(&ov);
         settings.log = meta.spec(&self.settings.session_log);
-        let tid = appearance::theme_id_for(&self.settings, &ov, None, true).to_string();
+        let tid = self.theme_id_of(&ov, None, true).to_string();
         let theme = self.renderer_theme(&tid);
         let (cols, rows) = estimate_grid_for(window, &settings.font, settings.font_size, size);
         let app_settings = self.settings.clone();
@@ -1439,7 +1591,7 @@ impl Root {
         &mut self,
         start: SshStart,
         saved: SavedSecrets,
-        ov: Values,
+        ov: Layers,
         log_overrides: Option<nekoterm_store::model::LogOverrides>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -1460,7 +1612,7 @@ impl Root {
         &mut self,
         start: SshStart,
         saved: SavedSecrets,
-        ov: Values,
+        ov: Layers,
         log_overrides: Option<nekoterm_store::model::LogOverrides>,
         at: Placement,
         window: &mut Window,
@@ -1479,7 +1631,7 @@ impl Root {
         };
         let mut settings = self.term_settings(&ov);
         settings.log = meta.spec(&self.settings.session_log);
-        let tid = appearance::theme_id_for(&self.settings, &ov, None, true).to_string();
+        let tid = self.theme_id_of(&ov, None, true).to_string();
         let theme = self.renderer_theme(&tid);
         let label = start.label.clone();
         let bookmark_id = start.bookmark_id.clone();
@@ -1582,7 +1734,7 @@ impl Root {
         };
         let mut settings = self.term_settings(&ov);
         settings.log = meta.spec(&self.settings.session_log);
-        let tid = appearance::theme_id_for(&self.settings, &ov, None, true).to_string();
+        let tid = self.theme_id_of(&ov, None, true).to_string();
         let theme = self.renderer_theme(&tid);
         let (label, bookmark_id, target, kind) = (
             plan.label.clone(),
@@ -3573,6 +3725,9 @@ impl Root {
             Action::Settings => {
                 self.open_dialog(DialogKind::Settings(SettingsSection::General), window, cx)
             }
+            Action::OpenProfiles => {
+                self.open_dialog(DialogKind::Settings(SettingsSection::Profiles), window, cx)
+            }
             Action::Themes => {
                 self.open_dialog(DialogKind::Settings(SettingsSection::Themes), window, cx)
             }
@@ -3688,7 +3843,7 @@ impl Root {
                 self.new_local_at(
                     None,
                     None,
-                    Values::default(),
+                    Layers::default(),
                     None,
                     None,
                     start_dir,
@@ -3749,7 +3904,7 @@ impl Root {
                 id,
                 matches!(ps.view, Pane::Ssh(_)),
                 ps.bookmark_id.clone(),
-                ps.overrides.clone(),
+                ps.layers.clone(),
                 match &ps.view {
                     Pane::Ssh(v) => Some(v.clone()),
                     _ => None,
@@ -4395,7 +4550,7 @@ impl Root {
                             this.open_ssh(
                                 start,
                                 SavedSecrets::default(),
-                                Values::default(),
+                                Layers::default(),
                                 None,
                                 window,
                                 cx,
@@ -4678,7 +4833,7 @@ impl Root {
                         if let Some(id) = self.open_ssh_at(
                             start,
                             saved,
-                            bookmark.overrides.clone(),
+                            Layers::of(&bookmark),
                             bookmark.log.clone(),
                             dest.placement(),
                             window,
@@ -4746,7 +4901,7 @@ impl Root {
                     && let Some(pane) = self.new_local_at(
                         Some((l.clone(), bookmark.title.clone())),
                         Some(bookmark.id.clone()),
-                        bookmark.overrides.clone(),
+                        Layers::of(&bookmark),
                         bookmark.log.clone(),
                         None,
                         None,
