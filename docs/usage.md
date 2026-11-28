@@ -32,28 +32,38 @@ button of the empty sidebar and the palette entry "Quick connect (SSH, telnet, s
 strip. The first row takes an address; the second row has the fields:
 
 * **Protocol**: SSH, Telnet or Serial. The host field's hint changes with it.
-* **Host** (alias, host name or address; for Serial the port such as `COM3` or `/dev/ttyUSB0`), **Port** (empty means the default:
-  22 for SSH, 23 for Telnet), **User** (SSH), **Baud** (Serial, empty means 9600).
+* **Host** (alias, host name or address; for Serial the port such as `COM3` or `/dev/ttyUSB0`), **Port**, **User** (SSH),
+  **Baud** (Serial). An empty Port means the default: 22 for SSH (or the `Port` of the `~/.ssh/config` entry when the host is an
+  alias), 23 for Telnet. An empty Baud means 9600. Changing the protocol clears a Port that still holds the old protocol's
+  default; a Port you typed stays. Tab and Shift+Tab move between the bar's controls and stay inside it.
 * **Private (save nothing)**, see below.
 
 A whole address can be typed in the first field instead: `user@host:port`, an `~/.ssh/config` alias, `telnet://host[:port]` or
 `serial:<port>[?baud=N]`. A `telnet://` or `serial:` address moves the protocol and fills the other fields; what the address
 names wins over the separate fields. Enter (or the Connect button) connects, Esc closes the bar; Up and Down pick from the
-suggestions (your earlier quick connects). "Save as bookmark" opens the bookmark editor filled in from the fields, for any
-protocol. A password is never part of an address: `user:password@host` is refused.
+suggestions (your earlier quick connects, only while history is on). "Save as bookmark" opens the bookmark editor filled in from
+the fields, for any protocol. A password is never part of an address: `user:password@host` is refused, and so is a password
+typed into the User field (the field is cleared).
 
 **Private.** A private connection writes nothing to the profile: no history entry, no bookmark, no offer to save a password,
-and it is not listed under Recent connections. The connection itself works as usual, and the tab carries a small "Private"
-marker. Host keys are still checked against `known_hosts`; a host that is listed there is verified as usual. A new or changed
-key is asked about as usual, but when you accept it, it is trusted for that tab only: it is kept in memory and never written to
-`known_hosts` (a reconnect of the same tab does not ask again). Session logging does not start by itself in a private tab (start
-it from the palette if you want a log). Closing the tab forgets everything.
+and it is not listed under Recent connections. The connection itself works as usual. A private tab looks private: a purple
+tint, a small mask icon and a "Private" marker, also when it is not the active tab or when only one pane of the tab is private.
+Session logging does not start by itself in a private tab (start it from the palette if you want a log). Closing the tab forgets
+everything.
+
+Host keys in a private tab: `known_hosts` is read and checked exactly as always, and a private tab never changes it. A key that
+matches the file passes without a question; a revoked key is refused; `StrictHostKeyChecking yes` still refuses an unknown key.
+A new or changed key is asked about as usual, with the note "Trusted for this tab only. Nothing is written to known_hosts", and
+when you accept it, it is kept in memory for that tab together with what the file said at that moment (new, or changed from
+these recorded keys). A reconnect of the tab, or its Files pane, does not ask again while the file still says the same; if the
+file later holds a different key for that host, you are asked again. A key you refuse is not remembered.
 
 **Recent connections.** Under the bookmarks, the sidebar lists what you connected to with quick connect without Private
 (history must be on in Settings, History): the protocol, the address, and when. Click an entry to connect again; "Save" opens the
-bookmark editor filled in from it; "x" removes it; "Clear" in the section header removes all of them (Settings, History has the
-same buttons, and the limits: how many connections and how many quick-connect entries are kept). Nothing becomes a bookmark
-automatically. Bookmarks you used lately are in the separate "Recent" group at the top of the bookmark list.
+bookmark editor filled in from it; "x" removes it; "Clear" in the section header removes all of them. Settings, History has
+"Clear quick-connect history" (the same effect) and the limits for how many entries are kept; the list follows those settings at
+once, and the ages ("5 min ago") are refreshed every minute. Nothing becomes a bookmark automatically. Bookmarks you used
+lately are in the separate "Recent" group at the top of the bookmark list.
 
 ## SSH
 

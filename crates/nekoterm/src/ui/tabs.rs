@@ -18,8 +18,48 @@ pub struct TabSpec {
     pub attention: bool,
     /// The tab shows one pane of several (`Tab::zoom_indicator`): a short marker by the title.
     pub zoomed: bool,
-    /// The active pane is a private quick connect (`SshStart::private`): a small "Private" marker.
+    /// Some pane of the tab is a private quick connect (`SshStart::private`): the tab is tinted, has the mask icon and a small "Private" marker.
     pub private: bool,
+}
+
+/// The muted purple that marks a private tab (readable on dark and light themes because only a
+/// little of it is mixed into the tab's own colours).
+pub fn private_purple() -> nekoterm_store::Color {
+    nekoterm_store::Color::new(138, 99, 210)
+}
+
+/// How a private tab differs from an ordinary one.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PrivateLook {
+    /// How much of the purple is mixed into the tab's background (0 to 1).
+    pub tint: f32,
+}
+
+/// The look of a tab: `None` for an ordinary one. A private tab is tinted and has the mask icon
+/// whether or not it is the active tab (the active one a little stronger).
+pub fn private_look(private: bool, active: bool) -> Option<PrivateLook> {
+    private.then_some(PrivateLook {
+        tint: if active { 0.22 } else { 0.13 },
+    })
+}
+
+/// A small mask: a rounded bar with two eye holes, drawn with shapes (no icon font needed).
+fn mask_icon(tab_bg: nekoterm_store::Color) -> impl IntoElement {
+    let hole = || div().size(px(3.0)).rounded(px(2.0)).bg(hsla(tab_bg));
+    div()
+        .flex_none()
+        .w(px(14.0))
+        .h(px(8.0))
+        .rounded_b(px(4.0))
+        .rounded_t(px(2.0))
+        .bg(hsla(private_purple()))
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .gap(px(3.0))
+        .child(hole())
+        .child(hole())
 }
 
 /// Index after moving `delta` tabs from `active` (wrapping). `active` stays when there is nothing to cycle.
@@ -95,6 +135,19 @@ pub fn tab_strip(
                 mid(tid, w, cx);
                 cx.stop_propagation();
             });
+        let look = private_look(t.private, is_active);
+        if let Some(l) = look {
+            let base = if is_active { p.raised } else { p.panel };
+            let tinted = base.mix(private_purple(), l.tint);
+            tab = tab
+                .bg(hsla(tinted))
+                .border_color(hsla(if is_active {
+                    private_purple()
+                } else {
+                    p.panel.mix(private_purple(), 0.5)
+                }))
+                .hover(move |s| s.bg(hsla(base.mix(private_purple(), l.tint + 0.08))));
+        }
         if is_active && focused {
             tab = tab.border_1().border_color(hsla(p.focus_ring));
         }
@@ -103,6 +156,10 @@ pub fn tab_strip(
         }
         if let Some(icon) = t.kind_icon {
             tab = tab.child(div().flex_none().text_color(hsla(p.text_dim)).child(icon));
+        }
+        if let Some(l) = look {
+            let base = if is_active { p.raised } else { p.panel };
+            tab = tab.child(mask_icon(base.mix(private_purple(), l.tint)));
         }
         tab = tab.child(div().flex_1().min_w_0().truncate().child(title));
         if t.private {
@@ -201,5 +258,26 @@ mod tests {
         assert_eq!(after_close(2, 2, 2), 1, "the last tab closed");
         assert_eq!(after_close(0, 0, 2), 0);
         assert_eq!(after_close(0, 0, 0), 0);
+    }
+}
+
+#[cfg(test)]
+mod private_look_tests {
+    use super::*;
+
+    #[test]
+    fn only_private_tabs_have_the_look_and_it_shows_whether_or_not_they_are_active() {
+        assert_eq!(private_look(false, true), None);
+        assert_eq!(private_look(false, false), None);
+        let (a, b) = (
+            private_look(true, true).expect("active"),
+            private_look(true, false).expect("inactive"),
+        );
+        assert!(b.tint > 0.0, "an inactive private tab is still tinted");
+        assert!(a.tint > b.tint, "the active one is a little stronger");
+        assert!(
+            a.tint <= 0.3,
+            "never so strong that the title is hard to read"
+        );
     }
 }

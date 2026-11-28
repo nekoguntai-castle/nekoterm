@@ -1175,6 +1175,12 @@ impl Root {
             self.preview = None;
         }
         self.settings = settings.clone();
+        // The Recent connections section follows the history settings (on/off, how many are kept).
+        if old.history_enabled != settings.history_enabled
+            || old.history_max_quick_connect != settings.history_max_quick_connect
+        {
+            self.sidebar.update(cx, |s, cx| s.reload(cx));
+        }
         self.update
             .update(cx, |u, cx| u.apply_settings(&settings, cx));
         // Apply the chosen backdrop; also retry one that failed earlier. What is in force (not what was
@@ -2892,7 +2898,7 @@ impl Root {
         let owner = self.focus_state(window, cx).owner();
         KeyboardGate::set(cx, owner);
         let container = match owner {
-            Layer::Palette | Layer::Modal(_) => self.focus_target(owner, cx),
+            Layer::Palette | Layer::Modal(_) | Layer::QuickConnect => self.focus_target(owner, cx),
             _ => None,
         };
         cx.set_global(ActiveContainer(container));
@@ -4544,7 +4550,7 @@ impl Root {
 
     /// Connect to quick-connect text (typed, picked from the suggestions, or a Recent entry).
     /// Unless `private`, the text goes to the history; a private connection writes nothing to the
-    /// store (`quick_form::record`). On success the bar is closed.
+    /// store (`Prepared::history_write`). On success the bar is closed.
     fn connect_quick_text(
         &mut self,
         text: &str,
@@ -4553,12 +4559,12 @@ impl Root {
         cx: &mut Context<Self>,
     ) -> Result<(), quick_form::Refusal> {
         let prepared = quick_form::prepare(text, private)?;
-        if !private {
-            let t = text.to_string();
+        // The history entry comes from the prepared connection: a private one has none.
+        if let Some(w) = prepared.history_write(text) {
             app::with_store(
                 cx,
                 move |s| {
-                    quick_form::record(s.store(), &t, false);
+                    w.run(s.store());
                 },
                 // The Recent list shows it now, not at the next reload.
                 |root: &mut Root, _, cx| root.sidebar.update(cx, |s, cx| s.reload(cx)),
@@ -5364,7 +5370,12 @@ impl Render for Root {
                     .filter_map(|p| p.view.terminal(cx))
                     .find_map(|v| v.read(cx).log_status().badge()),
                 zoomed: t.zoom_indicator().is_some(),
-                private: self.ws.pane(t.active).is_some_and(|p| p.private),
+                // Any pane of the tab, so the look does not depend on which pane is active.
+                private: t
+                    .layout
+                    .leaves()
+                    .into_iter()
+                    .any(|id| self.ws.pane(id).is_some_and(|p| p.private)),
                 attention: panes::tab_attention(
                     i == self.ws.active,
                     t.active,

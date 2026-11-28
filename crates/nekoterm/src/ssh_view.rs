@@ -1635,8 +1635,12 @@ impl SshView {
                     ));
                 }
                 lines.push((
-                    "No credentials were sent to this host. Type yes to trust it and remember it."
-                        .into(),
+                    if info.session_only {
+                        "No credentials were sent to this host. Type yes to trust it. Trusted for this tab only. Nothing is written to known_hosts."
+                    } else {
+                        "No credentials were sent to this host. Type yes to trust it and remember it."
+                    }
+                    .into(),
                     pal.text,
                 ));
                 hint = "Type yes then Enter to trust this host, or no then Enter (or the Refuse button) to refuse. Esc does nothing here.".into();
@@ -1668,7 +1672,13 @@ impl SshView {
                     };
                     lines.push((format!("Recorded (line {line}): {ty} {fp}{how}"), pal.text));
                 }
-                if info.pattern_lines.is_empty() {
+                if info.session_only {
+                    lines.push((
+                        "Type yes only if you know why the key changed. Trusted for this tab only. Nothing is written to known_hosts."
+                            .into(),
+                        pal.text,
+                    ));
+                } else if info.pattern_lines.is_empty() {
                     lines.push(("Type yes only if you know why the key changed; it will replace the old one.".into(), pal.text));
                 } else {
                     lines.push(("A wildcard line cannot be replaced automatically: accepting adds a separate entry for this host.".into(), pal.warn));

@@ -124,6 +124,7 @@ pub struct Script {
     pub kbd_rounds: AtomicU32,
     pub kbd_prompts: Mutex<Vec<(String, bool)>>,
     pub unknown_asked: AtomicUsize,
+    pub unknown_session_only: std::sync::atomic::AtomicBool,
     pub changed_asked: AtomicUsize,
     pub last_fingerprint: Mutex<String>,
     pub stages: Mutex<Vec<String>>,
@@ -212,6 +213,8 @@ impl Prompter for Script {
     }
     fn confirm_unknown_host(&self, info: UnknownHost) -> BoxFuture<'_, bool> {
         self.unknown_asked.fetch_add(1, Ordering::SeqCst);
+        self.unknown_session_only
+            .store(info.session_only, Ordering::SeqCst);
         *self.last_fingerprint.lock().unwrap() = info.fingerprint;
         let a = self.accept_unknown;
         Box::pin(async move { a })

@@ -105,6 +105,7 @@ impl QuickConnect {
                     move |this, f, ev: &FieldEvent, _window, cx| match ev {
                         FieldEvent::Changed => {
                             this.error = None;
+                            this.selected = None;
                             if ix == 0 {
                                 let typed = f.read(cx).text().to_string();
                                 this.typed_in_host(&typed, cx);
@@ -169,7 +170,17 @@ impl QuickConnect {
     }
 
     fn set_protocol(&mut self, p: Protocol, cx: &mut Context<Self>) {
+        let old = self.protocol;
         self.protocol = p;
+        // A port that still holds the old protocol's default goes back to "default"; one the user
+        // typed stays.
+        if old != p {
+            let cur = self.port.read(cx).text().to_string();
+            let next = quick_form::port_after_protocol_change(old, &cur);
+            if next != cur {
+                self.port.update(cx, |t, cx| t.set_text(&next, cx));
+            }
+        }
         let hint = p.host_hint();
         self.host.update(cx, |t, cx| t.set_placeholder(hint, cx));
         let dp = p.default_port().map(|p| p.to_string()).unwrap_or_default();
@@ -181,6 +192,15 @@ impl QuickConnect {
         app::with_store(
             cx,
             |s| {
+                // With history off there are no suggestions.
+                if !s
+                    .store()
+                    .settings()
+                    .map(|c| c.history_enabled)
+                    .unwrap_or(true)
+                {
+                    return Vec::new();
+                }
                 s.store()
                     .recent_quick_connects(50)
                     .unwrap_or_default()
@@ -227,11 +247,26 @@ impl QuickConnect {
         }
         match quick_form::compose(&f) {
             Ok(text) => cx.emit(QuickEvent::Connect { text, private }),
-            Err(e) => self.set_error(Some(e), cx),
+            Err(e) => self.compose_failed(e, cx),
         }
     }
 
-    fn on_key(&mut self, ev: &KeyDownEvent, _w: &mut Window, cx: &mut Context<Self>) {
+    /// The form could not be turned into an address. A password typed in the User field is
+    /// cleared, so it does not stay on screen.
+    fn compose_failed(&mut self, e: String, cx: &mut Context<Self>) {
+        if crate::ssh_view::user_has_password(self.user.read(cx).text()) {
+            self.user.update(cx, |t, cx| t.clear(cx));
+        }
+        self.set_error(Some(e), cx);
+    }
+
+    fn on_key(&mut self, ev: &KeyDownEvent, w: &mut Window, cx: &mut Context<Self>) {
+        if ev.keystroke.key == "tab" {
+            // Tab and Shift+Tab move between the bar's controls and stay inside it.
+            crate::ui::focus::move_focus(w, cx, !ev.keystroke.modifiers.shift);
+            cx.stop_propagation();
+            return;
+        }
         let n = self.shown.len();
         match ev.keystroke.key.as_str() {
             "down" if n > 0 => {
@@ -359,7 +394,7 @@ impl Render for QuickConnect {
                             }
                             match quick_form::compose(&f) {
                                 Ok(t) => cx.emit(AppRequest::SaveQuickAsBookmark(t)),
-                                Err(e) => this.set_error(Some(e), cx),
+                                Err(e) => this.compose_failed(e, cx),
                             }
                         }),
                     )),
