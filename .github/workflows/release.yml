@@ -49,6 +49,29 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
         run: ./scripts/ci/release-version.ps1 -RefName $env:REF_NAME -EventName $env:EVENT_NAME
 
+      # The third-party notices (packaging/windows/licenses/THIRD-PARTY-RUST.txt) are checked here, before the long build,
+      # and again by package.ps1. The check needs the toolchain from rust-toolchain.toml (its standard-library notice is
+      # part of the file) and the sources of the Windows crates, which `cargo fetch --target` downloads and nothing else.
+      - name: Rust toolchain from rust-toolchain.toml (for the notices check)
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $m = Select-String -LiteralPath rust-toolchain.toml -Pattern '^\s*channel\s*=\s*"([^"]+)"'
+          if (-not $m) { throw 'no channel in rust-toolchain.toml' }
+          $channel = $m.Matches[0].Groups[1].Value
+          rustup toolchain install $channel --profile minimal --no-self-update
+          $v = (& rustc "+$channel" --version)
+          Write-Host $v
+          if ($v -notmatch [regex]::Escape($channel)) { throw "rustc reports '$v', rust-toolchain.toml pins $channel" }
+
+      - name: Third-party notices are up to date
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo fetch --locked --target aarch64-pc-windows-msvc --target x86_64-pc-windows-msvc
+          ./scripts/windows/gen-third-party.ps1 -Check
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - name: Tagged commit is on main and the tag has not moved
         if: github.event_name == 'push'
         env:
@@ -113,6 +136,14 @@ jobs:
           $v = (& rustc "+$channel" --version)
           Write-Host $v
           if ($v -notmatch [regex]::Escape($channel)) { throw "rustc reports '$v', rust-toolchain.toml pins $channel" }
+
+      # package.ps1 checks the third-party notices (gen-third-party.ps1 -Check) offline, for both Windows targets: fetch
+      # their crate sources first (only the Windows ones; --target leaves the Linux-only crates out).
+      - name: Fetch crate sources of both Windows targets
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo fetch --locked --target aarch64-pc-windows-msvc --target x86_64-pc-windows-msvc
 
       - name: ConPTY package (pinned by SHA-256)
         env:
@@ -316,6 +347,6 @@ jobs:
           # The draft goes public here, for a final release and for a release candidate alike. A candidate is
           # published as a pre-release and explicitly not "latest" (also when an earlier run's draft is resumed).
           if ($isRc) { gh release edit $env:TAG --draft=false --prerelease --latest=false }
-          else { gh release edit $env:TAG --draft=false }
+          else { gh release edit $env:TAG --draft=false --prerelease=false --latest }
           if ($LASTEXITCODE -ne 0) { throw 'gh release edit failed' }
           Write-Host "published $env:TAG"

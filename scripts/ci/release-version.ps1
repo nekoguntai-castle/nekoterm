@@ -47,7 +47,8 @@ if (Test-Path -LiteralPath $setupToml) {
     $setupRaw = Get-TomlTableValue $setupToml 'package' 'version'
     $setupWs = Get-TomlTableValue $setupToml 'package' 'version.workspace'
     $setupVersion = if ($setupWs -eq 'true' -or ($setupRaw -and $setupRaw -match '^\{\s*workspace\s*=\s*true\s*\}$')) { $wsVersion } else { Unquote $setupRaw }
-    if ($setupVersion -and $setupVersion -ne $crateVersion) { throw "crates/nekoterm-setup version $setupVersion differs from the nekoterm crate version $crateVersion (the setup exe's Properties would show the wrong version)" }
+    if (-not $setupVersion) { throw "no version found in [package] of crates/nekoterm-setup/Cargo.toml (or it is not a plain string)" }
+    if ($setupVersion -ne $crateVersion) { throw "crates/nekoterm-setup version $setupVersion differs from the nekoterm crate version $crateVersion (the setup exe's Properties would show the wrong version)" }
 }
 
 $version = $crateVersion
