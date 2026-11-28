@@ -62,6 +62,16 @@ patch once upstream fixes it.
 cargo build --release --workspace
 ```
 
+#### Licence notices (Windows)
+
+`packaging/windows/licenses/THIRD-PARTY-RUST.txt` lists every crate compiled into the Windows `nekoterm.exe` and `nekoterm-setup.exe` (both targets, release, default features) with its licence text. It is generated and checked in:
+
+```powershell
+scripts\windows\gen-third-party.ps1          # rewrite the file after a Cargo.lock change (offline; run `cargo fetch --locked` first if a crate source is missing)
+scripts\windows\gen-third-party.ps1 -Check   # fail if the committed file is stale
+```
+
+`scripts\windows\copy-licences.ps1 -Dest <package folder>` copies the licence files into the package and runs the check. The portable exe embeds the same file (`nekoterm --third-party`; about 1 MB of the exe).
 ## Run
 
 ```bash

@@ -131,7 +131,11 @@ fn main() -> std::process::ExitCode {
                 return std::process::ExitCode::SUCCESS;
             }
             Ok(cli::Cli::License) => {
-                print!("{}", cli::LICENSE_TEXT);
+                print!("{}{}", cli::LICENSE_TEXT, cli::LICENSE_POINTER);
+                return std::process::ExitCode::SUCCESS;
+            }
+            Ok(cli::Cli::ThirdParty) => {
+                print!("{}", cli::third_party_text());
                 return std::process::ExitCode::SUCCESS;
             }
             Ok(cli::Cli::Run(open)) => opens.extend(open),

@@ -7,7 +7,7 @@
 //! the key. NekoTerm requires the trusted comment to be exactly
 //!
 //! ```text
-//! file:<asset name> version:<X.Y.Z>
+//! file:<asset name> version:<version>      (<version> is X.Y.Z or X.Y.Z-rc.N)
 //! ```
 //!
 //! (one space between the two fields, nothing before or after; for example
@@ -112,11 +112,7 @@ mod tests {
     use minisign::KeyPair;
 
     fn v(a: u32, b: u32, c: u32) -> Version {
-        Version {
-            major: a,
-            minor: b,
-            patch: c,
-        }
+        Version::new(a, b, c)
     }
 
     fn sign(kp: &KeyPair, data: &[u8], comment: &str) -> String {

@@ -109,6 +109,9 @@ if (-not ($env:GPUI_FXC_PATH -and (Test-Path -LiteralPath $env:GPUI_FXC_PATH))) 
 }
 
 $Version = Get-Version
+# The single exe has no licenses folder, but it must not be built from a tree whose third-party notices are stale (the same check package.ps1 makes).
+& (Join-Path $PSScriptRoot gen-third-party.ps1) -Check
+if ($LASTEXITCODE -ne 0) { Fail 'THIRD-PARTY-RUST.txt is stale or could not be checked (scripts\windows\gen-third-party.ps1)' }
 Push-Location $RepoRoot
 try {
     $targetRoot = ((& cargo metadata --format-version 1 --no-deps 2>$null) -join '' | ConvertFrom-Json).target_directory

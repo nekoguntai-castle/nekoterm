@@ -46,14 +46,22 @@ NOT SIGNED
 
 CONPTY
   conpty.dll and OpenConsole.exe are Microsoft's Windows Terminal console components
-  (Microsoft.Windows.Console.ConPTY, signed by Microsoft Corporation, MIT licence). They must stay
-  next to nekoterm.exe and must match its CPU architecture; this package ships the matching pair.
-  Without them NekoTerm falls back to the console built into Windows.
+  (Microsoft.Windows.Console.ConPTY, signed by Microsoft Corporation, MIT licence). Keep them next
+  to nekoterm.exe; both are built for this package's CPU architecture, and the package ships that
+  pair. If they are missing, NekoTerm uses the console built into Windows instead.
 
 LICENCES
-  NekoTerm is licensed under the PolyForm Noncommercial License 1.0.0; the full text is in
-  licenses\NekoTerm-LICENSE.txt.
-  NOT FINISHED: this package does not yet include OpenConsole's third-party notices or the licences of
-  NekoTerm's Rust dependencies. These must be added before any public release.
-  See the licenses folder. ConPTY-MIT-LICENSE.txt is the microsoft/terminal MIT licence
-  (Copyright (c) Microsoft Corporation.), which covers conpty.dll and OpenConsole.exe.
+  The licenses folder holds the licence texts and notices that go with this package:
+    NekoTerm-LICENSE.txt     NekoTerm's own licence (PolyForm Noncommercial License 1.0.0).
+    THIRD-PARTY-RUST.txt     the licence texts and notices of every Rust crate compiled into
+                             nekoterm.exe and the installer (name, version, declared licence, text),
+                             and the notices of the Rust standard library (Part 3).
+    ConPTY-MIT-LICENSE.txt   the microsoft/terminal MIT licence (Copyright (c) Microsoft
+                             Corporation.), which covers conpty.dll and OpenConsole.exe.
+    ConPTY-NOTICE.txt        what the ConPTY package is, its version, and the third-party
+                             notices of OpenConsole (NOTICE.md of microsoft/terminal).
+  The single-file portable NekoTerm has no folder: run "NekoTerm-portable-<version>-<arch>.exe
+  --license" for NekoTerm's licence and "--third-party" for the Rust crate notices (it uses the
+  console built into Windows, so it contains no ConPTY components).
+  ConPTY-NOTICE.txt includes the third-party notices of OpenConsole (NOTICE.md of microsoft/terminal,
+  pinned to a commit; see the top of that file).

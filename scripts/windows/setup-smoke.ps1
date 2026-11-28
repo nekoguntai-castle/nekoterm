@@ -289,7 +289,7 @@ try {
     [IO.File]::WriteAllBytes($stubFile, $setupBytes[0..($stubLen - 1)])
     $archName = ($Setup -replace '^.*-(arm64|x64)\.exe$', '$1')
     $bOut = Join-Path $work 'b'
-    & $BuildScript -Arch $archName -Zip $zipA -OutDir $bOut -Stub $stubFile | Out-Null
+    & $BuildScript -Arch $archName -Zip $zipA -OutDir $bOut -Stub $stubFile -TestPayloadVersionMismatch | Out-Null
     $setupB = Join-Path $bOut "NekoTerm-Setup-0.1.1-smoke-$archName.exe"
     if (-not (Test-Path -LiteralPath $setupB)) { throw "setup B was not built: $setupB" }
     # Setups C and D: the same package as B with newer versions, so the update scenarios are real upgrades
@@ -305,7 +305,7 @@ try {
             $sw = New-Object IO.StreamWriter($zv.CreateEntry($rt + 'version.txt').Open()); $sw.WriteLine($Ver); $sw.Dispose()
         } finally { $zv.Dispose() }
         $od = Join-Path $work "v-$Ver"
-        & $BuildScript -Arch $archName -Zip $z -OutDir $od -Stub $stubFile | Out-Null
+        & $BuildScript -Arch $archName -Zip $z -OutDir $od -Stub $stubFile -TestPayloadVersionMismatch | Out-Null
         $p = Join-Path $od "NekoTerm-Setup-$Ver-$archName.exe"
         if (-not (Test-Path -LiteralPath $p)) { throw "setup $Ver was not built: $p" }
         $p
