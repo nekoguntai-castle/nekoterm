@@ -394,6 +394,10 @@ pub struct Root {
     /// The named profiles as last read (raw data, refreshed after every profile event and
     /// settings change; resolved values are never kept).
     profiles: Arc<Vec<Profile>>,
+    /// The generation of the newest settings read started, and of the newest one applied
+    /// (`reload_all`).
+    read_gen: u64,
+    applied_gen: u64,
     theme_cache: HashMap<String, Arc<Theme>>,
     preview: Option<String>,
     palette: Palette,
@@ -702,6 +706,8 @@ impl Root {
             themes,
             theme_cache: HashMap::new(),
             profiles: Arc::new(Vec::new()),
+            read_gen: 0,
+            applied_gen: 0,
             preview: None,
             palette,
             keymap,
@@ -1027,8 +1033,8 @@ impl Root {
     }
 
     /// A profile was written. The panes the event touches (`profile_events`) resolve again from
-    /// fresh data; after a delete they first read their bookmark again, because the delete cleared
-    /// its `profile_id` and a pane must never keep the deleted id.
+    /// fresh data; after a delete, a pane that recorded the deleted id first reads its bookmark
+    /// again, because the delete cleared its `profile_id` and a pane must never keep the deleted id.
     fn on_profile_change(
         &mut self,
         change: nekoterm_store::profiles::ProfileChange,
@@ -1049,13 +1055,48 @@ impl Root {
             .filter(|(_, r)| *r == Redo::ReadBookmarkThenResolve)
             .map(|(id, _)| (*id, self.ws.pane(*id).and_then(|p| p.bookmark_id.clone())))
             .collect();
+        self.reload_all(false, ids, reads, window, cx);
+    }
+
+    fn reload_settings(&mut self, _keys: Vec<String>, window: &mut Window, cx: &mut Context<Self>) {
+        self.reload_all(true, Vec::new(), Vec::new(), window, cx);
+    }
+
+    /// The one read path for settings, themes and profiles (and, after a profile delete, the
+    /// bookmarks of the panes that named it). Every read takes a generation number when it starts
+    /// and a result is applied only if no read that started later has been applied already, so
+    /// an older read finishing late can never put older data over newer (`accept_read`). A stale
+    /// result still gives its panes their rebound profile id and a fresh look; only the data it
+    /// carries is dropped, because the newer read carries it.
+    ///
+    /// `full`: apply everything (a settings change). Otherwise (a profile event) only `ids`
+    /// resolve again, unless the settings or themes turn out to have changed too.
+    fn reload_all(
+        &mut self,
+        full: bool,
+        ids: Vec<PaneId>,
+        reads: Vec<(PaneId, Option<String>)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.read_gen += 1;
+        let generation = self.read_gen;
         let svc = app::services(cx);
         app::bg_in(
             window,
             cx,
             move || {
                 let st = svc.as_ref()?.store().clone();
-                let profiles = st.list_profiles().ok()?;
+                let settings = st.settings().ok()?;
+                let themes = st.list_themes().ok()?;
+                // A failed profile read keeps the list the app has (logged once).
+                let profiles = match st.list_profiles() {
+                    Ok(p) => Some(p),
+                    Err(e) => {
+                        crate::profile_events::log_read_failure(&e);
+                        None
+                    }
+                };
                 let rebound: Vec<(PaneId, Option<String>)> = reads
                     .into_iter()
                     .map(|(pane, b)| {
@@ -1065,43 +1106,32 @@ impl Root {
                         (pane, now)
                     })
                     .collect();
-                Some((profiles, rebound))
+                Some((settings, themes, profiles, rebound))
             },
             move |root: &mut Root, r, window, cx| {
-                let Some((profiles, rebound)) = r else { return };
-                let profiles = Arc::new(profiles);
-                root.profiles = profiles.clone();
-                cx.set_global(app::ProfilesGlobal(profiles));
+                let Some((settings, themes, profiles, rebound)) = r else {
+                    return;
+                };
                 for (pane, now) in rebound {
                     if let Some(ps) = root.ws.pane_mut(pane) {
                         ps.layers.profile_id = now;
                     }
                 }
-                root.apply_to_pane_ids(&ids, window, cx);
-                cx.notify();
-            },
-        );
-    }
-
-    fn reload_settings(&mut self, _keys: Vec<String>, window: &mut Window, cx: &mut Context<Self>) {
-        app::bg_in(
-            window,
-            cx,
-            {
-                let svc = app::services(cx);
-                move || {
-                    svc.and_then(|s| {
-                        Some((
-                            s.store().settings().ok()?,
-                            s.store().list_themes().ok()?,
-                            s.store().list_profiles().ok()?,
-                        ))
-                    })
+                if !crate::profile_events::accept_read(&mut root.applied_gen, generation) {
+                    root.apply_to_pane_ids(&ids, window, cx);
+                    return;
                 }
-            },
-            |root: &mut Root, r, window, cx| {
-                if let Some((s, t, pr)) = r {
-                    root.apply_settings(Arc::new(s), Arc::new(t), Arc::new(pr), window, cx);
+                let profiles = profiles
+                    .map(Arc::new)
+                    .unwrap_or_else(|| root.profiles.clone());
+                let (settings, themes) = (Arc::new(settings), Arc::new(themes));
+                if full || *settings != *root.settings || *themes != *root.themes {
+                    root.apply_settings(settings, themes, profiles, window, cx);
+                } else {
+                    root.profiles = profiles.clone();
+                    cx.set_global(app::ProfilesGlobal(profiles));
+                    root.apply_to_pane_ids(&ids, window, cx);
+                    cx.notify();
                 }
             },
         );

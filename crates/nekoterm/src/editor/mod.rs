@@ -187,7 +187,7 @@ fn profile_id_on_save(
     }
     let current = match st.get_bookmark(id) {
         Ok(b) => b.profile_id,
-        Err(_) => return edited,
+        Err(_) => return edited.filter(|p| exists(p)),
     }?;
     match st.find_profile(&current) {
         Ok(None) => None,
@@ -510,6 +510,11 @@ impl BookmarkEditor {
                 this.on_changed(cx);
             }),
         );
+        subs.push(cx.observe_global::<app::ProfilesGlobal>(|this, cx| {
+            let profiles = app::profiles(cx);
+            this.fill_profile_select(&profiles, cx);
+            cx.notify();
+        }));
         let st_ui = stream_ui::StreamUi::new(p, cx);
         let mut ed = BookmarkEditor {
             st_ui,
@@ -1104,6 +1109,7 @@ impl BookmarkEditor {
 
     fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let bookmark = self.build_bookmark();
+        let chosen_profile = bookmark.profile_id.clone();
         let existing = self.base.is_some();
         let opened_profile = self.initial.profile_id.clone();
         let typed = self.typed_secrets(cx);
@@ -1136,6 +1142,12 @@ impl BookmarkEditor {
                 match r {
                     Ok((saved, lost, left_behind)) => {
                         let title = saved.title.clone();
+                        if chosen_profile.is_some() && saved.profile_id != chosen_profile {
+                            cx.emit(AppRequest::Toast(
+                                ToastLevel::Warning,
+                                format!("Saved \"{title}\". The profile it named no longer exists, so it uses the default profile."),
+                            ));
+                        }
                         for f in [&this.password, &this.passphrase, &this.proxy_password] {
                             f.update(cx, |f, cx| f.clear(cx));
                         }
@@ -2644,6 +2656,12 @@ mod tests {
         // A choice that names nothing (the profile was deleted meanwhile) is dropped.
         assert_eq!(
             profile_id_on_save(&st, &bm.id, Some("gone".into()), None),
+            None
+        );
+        // A new bookmark, choice left as it opened (a copy of a bookmark that named a profile
+        // that is gone): dropped too.
+        assert_eq!(
+            profile_id_on_save(&st, "new-id", Some("gone".into()), Some("gone")),
             None
         );
         // A new bookmark has no stored row: the choice stands.

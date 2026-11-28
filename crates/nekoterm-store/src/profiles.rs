@@ -470,10 +470,12 @@ impl ProfileChange {
     ///
     /// What a tab does on each event kind: `Created`, `ValuesChanged`, `Imported`: when `affects`,
     /// resolve again (`Store::resolve_for` with the bookmark read afresh). `Deleted`: when
-    /// `affects`, read the bookmark again (its `profile_id` was cleared in the same transaction),
-    /// record that id, and resolve again; never keep the deleted id. `Renamed`, `Reordered`:
-    /// nothing. When `default_cleared`, the settings subscribers have been told as well
-    /// (`default_profile_id`), after the commit.
+    /// `affects`, resolve again; a tab that recorded the deleted id also reads its bookmark again
+    /// first (its `profile_id` was cleared in the same transaction) and records that id, so it
+    /// never keeps the deleted id. A tab on another profile that still exists, or that only
+    /// followed the default, keeps its recorded id. `Renamed`, `Reordered`: nothing. When
+    /// `default_cleared`, the settings subscribers have been told as well (`default_profile_id`),
+    /// after the commit.
     pub fn affects(&self, tab_profile_id: Option<&str>, default_profile_id: Option<&str>) -> bool {
         if matches!(
             self.kind,

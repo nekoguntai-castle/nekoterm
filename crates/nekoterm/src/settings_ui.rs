@@ -637,7 +637,7 @@ impl SettingsDialog {
         let snapshot = s.clone();
         let log_ui = logging::LogUi::new(&s, cx);
         let quick = quick_commands::QuickUi::new(cx);
-        let pf = profiles::ProfilesUi::new(&s, &fonts, p, cx);
+        let pf = profiles::ProfilesUi::new(&s, &fonts, p, window, cx);
         let keymap = cx
             .try_global::<KeymapGlobal>()
             .map(|k| k.0.clone())

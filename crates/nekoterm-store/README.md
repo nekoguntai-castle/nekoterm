@@ -383,9 +383,10 @@ bookmark's profile (or the default profile), the bookmark's own `overrides`. A p
   settings change for `default_profile_id` (before the profile event), so a cached `AppSettings` never keeps the deleted id;
   `set_default_profile` sends it too. `ProfileChange::affects(tab_profile_id, default_profile_id)` tells a tab whether to
   re-resolve; it is deliberately generous (a tab that recorded an id that no longer names a profile follows the default).
-  What a tab does: `Created`, `ValuesChanged`, `Imported`: when `affects`, resolve again. `Deleted`: when `affects`, read its
-  bookmark again (the delete cleared `profile_id` in the same transaction), record that id, resolve again; never keep the
-  deleted id. `Renamed`, `Reordered`: nothing. The settings window's revert never writes `default_profile_id` (it has no
+  What a tab does: `Created`, `ValuesChanged`, `Imported`: when `affects`, resolve again. `Deleted`: when `affects`, resolve
+  again; a tab that recorded the deleted id first reads its bookmark again (the delete cleared `profile_id` in the same
+  transaction) and records that id, so it never keeps the deleted id; a tab on another profile that still exists, or that
+  only followed the default, keeps its recorded id. `Renamed`, `Reordered`: nothing. The settings window's revert never writes `default_profile_id` (it has no
   control, so it is not resettable).
 * **Validation.** Only what is new or changed is checked on a write: a known key must belong at the layer and pass the
   registry; unknown keys are kept verbatim, never shown or resolved, and bounded (64 keys, 128 characters per key, 4 KiB per

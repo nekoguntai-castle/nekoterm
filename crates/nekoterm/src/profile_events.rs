@@ -31,8 +31,16 @@ pub fn redo_for(
         return Redo::Nothing;
     }
     match change.kind {
-        ProfileChangeKind::Deleted => Redo::ReadBookmarkThenResolve,
-        ProfileChangeKind::Created
+        // Only a pane that recorded the deleted id has to read its bookmark again (the delete
+        // cleared the bookmark's `profile_id`). A pane on another profile that still exists, or
+        // one that only followed the default, resolves again with what it has.
+        ProfileChangeKind::Deleted
+            if tab_profile_id.is_some_and(|t| change.ids.iter().any(|i| i == t)) =>
+        {
+            Redo::ReadBookmarkThenResolve
+        }
+        ProfileChangeKind::Deleted
+        | ProfileChangeKind::Created
         | ProfileChangeKind::ValuesChanged
         | ProfileChangeKind::Imported => Redo::Resolve,
         // `affects` is already false for these.
@@ -53,6 +61,27 @@ pub fn panes_to_redo<'a, K: Copy>(
             r => Some((k, r)),
         })
         .collect()
+}
+
+/// The ordering rule for reads of the store: results apply in the order the reads started. A
+/// result is accepted only when no read that started later has been applied already; accepting
+/// records its generation. (Generations count up from 1 as reads start.)
+pub fn accept_read(applied: &mut u64, generation: u64) -> bool {
+    if generation > *applied {
+        *applied = generation;
+        true
+    } else {
+        false
+    }
+}
+
+/// Say once per process that the profile list could not be read (the app keeps the list it has).
+pub fn log_read_failure(e: &nekoterm_store::Error) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static LOGGED: AtomicBool = AtomicBool::new(false);
+    if !LOGGED.swap(true, Ordering::Relaxed) {
+        eprintln!("nekoterm: the profiles could not be read, the list in use is kept: {e}");
+    }
 }
 
 #[cfg(test)]
@@ -101,13 +130,16 @@ mod tests {
     }
 
     #[test]
-    fn deleting_the_default_reaches_every_pane_that_followed_it() {
+    fn deleting_the_default_re_reads_only_the_panes_that_named_it() {
         // `default_profile_id` as the root knows it may still be the old one, or already None:
-        // `default_cleared` covers both.
+        // `default_cleared` makes every pane resolve again either way.
         let c = change(ProfileChangeKind::Deleted, &["a"], true);
-        assert_eq!(redo_for(&c, None, None), Redo::ReadBookmarkThenResolve);
-        assert_eq!(redo_for(&c, None, Some("a")), Redo::ReadBookmarkThenResolve);
-        assert_eq!(redo_for(&c, Some("b"), None), Redo::ReadBookmarkThenResolve);
+        assert_eq!(redo_for(&c, None, None), Redo::Resolve);
+        assert_eq!(redo_for(&c, None, Some("a")), Redo::Resolve);
+        // A tab on another profile that still exists keeps it: no bookmark read.
+        assert_eq!(redo_for(&c, Some("b"), None), Redo::Resolve);
+        // Only a tab that recorded the deleted id reads its bookmark again.
+        assert_eq!(redo_for(&c, Some("a"), None), Redo::ReadBookmarkThenResolve);
     }
 
     #[test]
@@ -120,6 +152,24 @@ mod tests {
         }
     }
 
+    #[test]
+    fn an_older_read_never_replaces_a_newer_one() {
+        let mut applied = 0;
+        // Reads 1, 2 and 3 start in that order and finish as 2, 3, 1.
+        assert!(accept_read(&mut applied, 2));
+        assert!(accept_read(&mut applied, 3));
+        assert!(
+            !accept_read(&mut applied, 1),
+            "read 1 started first and finished last"
+        );
+        assert_eq!(applied, 3);
+        // The same generation twice is not applied twice.
+        assert!(!accept_read(&mut applied, 3));
+        // In order, every one applies.
+        let mut applied = 0;
+        assert!(accept_read(&mut applied, 1));
+        assert!(accept_read(&mut applied, 2));
+    }
     #[test]
     fn the_pane_list_is_filtered_by_the_rule() {
         let c = change(ProfileChangeKind::ValuesChanged, &["a"], false);
