@@ -1,0 +1,774 @@
+//! The "Background" group of Settings, Terminal page: a look picked by plain name (Solid,
+//! Frosted, Tinted, Clear, Image), the window opacity with the effect behind it, a background
+//! picture with how it is placed and dimmed, and the minimum text contrast.
+//!
+//! The rules (what turns the effect on, what each name means, what is a preset and what is
+//! Custom) are in `bg_effect`, `bg_image` and `readable`; this file draws them and writes the
+//! settings through the dialog's `queue`. Changes reach the open window at once.
+//!
+//! The words Mica and Acrylic appear only in tooltips.
+
+use super::SettingsDialog;
+use crate::bg_effect::{self, Effect, Look, Preset};
+use crate::bg_image::{self, Fit, Position};
+use crate::ui::palette::{Palette, hsla};
+use crate::ui::slider::slider;
+use crate::ui::text_field::{FieldEvent, TextField};
+use crate::ui::tooltip::with_tooltip;
+use crate::ui::widgets::{ButtonKind, button, focus_ring, form_row, message, section_title, segmented};
+use gpui::{
+    AnyElement, App, AppContext, ClickEvent, Context, Div, ElementId, Entity, InteractiveElement,
+    IntoElement, ParentElement, PathPromptOptions, SharedString, StatefulInteractiveElement,
+    Styled, Subscription, Window, div, px,
+};
+use nekoterm_store::Color;
+use nekoterm_store::settings::AppSettings;
+use serde_json::{Value, json};
+use std::time::{Duration, Instant};
+
+pub struct BgUi {
+    pub path: Entity<TextField>,
+    /// The last answer about a picture the person picked or typed: (ok, text).
+    pub msg: Option<(bool, String)>,
+    last_flush: Option<Instant>,
+    pub _subs: Vec<Subscription>,
+}
+
+/// What the tooltip on the info icon says.
+pub const OPACITY_INFO: &str =
+    "Below 100% the GPU blends the window with what's behind it (more with blur).";
+/// What the effect options say while the window is solid.
+pub const ONLY_BELOW_100: &str = "Only visible below 100%";
+
+impl BgUi {
+    pub fn new(s: &AppSettings, cx: &mut Context<SettingsDialog>) -> BgUi {
+        let current = bg_image::spec_of(s).map_or(String::new(), |sp| sp.path.display().to_string());
+        let path = cx.new(|cx| {
+            TextField::new("settings-bg-image", cx)
+                .placeholder("or type the path of a picture")
+                .with_text(&current)
+        });
+        let sub = cx.subscribe(&path, |this, _f, ev: &FieldEvent, cx| match ev {
+            FieldEvent::Submit => this.bg_use_typed_path(cx),
+            FieldEvent::Cancel => this.close(cx),
+            FieldEvent::Changed => {
+                if this.bg.msg.take().is_some() {
+                    cx.notify();
+                }
+            }
+        });
+        BgUi {
+            path,
+            msg: None,
+            last_flush: None,
+            _subs: vec![sub],
+        }
+    }
+}
+
+/// The values of the three things a look is about, from settings.
+pub fn look_of(s: &AppSettings) -> Look {
+    Look {
+        opacity: bg_effect::opacity(s),
+        effect: bg_effect::chosen_effect(s),
+        has_image: bg_image::spec_of(s).is_some(),
+    }
+}
+
+/// The bar-and-stripes colours of the preview tiles (a pretend desktop behind a pretend window).
+const STRIPES: [u32; 4] = [0x2563eb, 0x16a34a, 0xea580c, 0xa855f7];
+
+fn with_alpha(c: Color, a: f32) -> gpui::Hsla {
+    let mut h = hsla(c);
+    h.a = a;
+    h
+}
+
+/// A small picture of what a look does, drawn live with the current theme's colours: a desktop of
+/// coloured stripes with a window of text lines over it.
+fn swatch(preset: Preset, bg: Color, fg: Color, accent: Color) -> Div {
+    let mut desktop = div().absolute().inset_0().flex().flex_row();
+    for c in STRIPES {
+        desktop = desktop.child(div().flex_1().h_full().bg(gpui::rgb(c)));
+    }
+    // How much of the window's own colour covers the desktop, and with what tint.
+    let (cover, tint, has_desktop) = match preset {
+        Preset::Solid | Preset::Custom => (1.0, bg, false),
+        Preset::Frosted => (0.62, bg.mix(Color::new(255, 255, 255), 0.25), true),
+        Preset::Tinted => (0.9, bg.mix(accent, 0.18), true),
+        Preset::Clear => (0.3, bg, true),
+        Preset::Image => (0.45, bg, false),
+    };
+    let mut tile = div()
+        .relative()
+        .w(px(64.0))
+        .h(px(40.0))
+        .rounded(px(4.0))
+        .overflow_hidden()
+        .border_1()
+        .border_color(hsla(fg).opacity(0.35));
+    if has_desktop {
+        tile = tile.child(desktop);
+    }
+    if preset == Preset::Image {
+        // A picture: sky, a hill and a sun.
+        tile = tile
+            .child(div().absolute().inset_0().bg(gpui::rgb(0x3b82f6)))
+            .child(
+                div()
+                    .absolute()
+                    .left(px(8.0))
+                    .top(px(5.0))
+                    .size(px(9.0))
+                    .rounded(px(5.0))
+                    .bg(gpui::rgb(0xfacc15)),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .left(px(-6.0))
+                    .bottom(px(-12.0))
+                    .w(px(80.0))
+                    .h(px(28.0))
+                    .rounded(px(40.0))
+                    .bg(gpui::rgb(0x15803d)),
+            );
+    }
+    tile.child(div().absolute().inset_0().bg(with_alpha(tint, cover)))
+        .child(
+            div()
+                .absolute()
+                .left(px(6.0))
+                .top(px(10.0))
+                .w(px(34.0))
+                .h(px(3.0))
+                .rounded(px(1.0))
+                .bg(hsla(fg)),
+        )
+        .child(
+            div()
+                .absolute()
+                .left(px(6.0))
+                .top(px(18.0))
+                .w(px(46.0))
+                .h(px(3.0))
+                .rounded(px(1.0))
+                .bg(hsla(fg).opacity(0.7)),
+        )
+        .child(
+            div()
+                .absolute()
+                .left(px(6.0))
+                .top(px(26.0))
+                .w(px(24.0))
+                .h(px(3.0))
+                .rounded(px(1.0))
+                .bg(hsla(fg).opacity(0.5)),
+        )
+}
+
+impl SettingsDialog {
+    // ------------------------------------------------------------- writing
+
+    fn bg_set(&mut self, key: &'static str, v: Option<Value>, cx: &mut Context<Self>) {
+        self.queue(
+            key,
+            move |s| match &v {
+                Some(x) => {
+                    s.extra.insert(key.to_string(), x.clone());
+                }
+                None => {
+                    s.extra.remove(key);
+                }
+            },
+            cx,
+        );
+    }
+
+    /// Opacity from the slider. Written to the store at once (not after the usual pause) so the
+    /// window follows the thumb, but not more often than every 70 ms while dragging.
+    fn bg_set_opacity(&mut self, v: u8, cx: &mut Context<Self>) {
+        let v = v.clamp(bg_effect::MIN_OPACITY, bg_effect::SOLID);
+        self.bg_set(bg_effect::OPACITY_KEY, Some(json!(v)), cx);
+        let now = Instant::now();
+        if self
+            .bg
+            .last_flush
+            .is_none_or(|t| now.duration_since(t) > Duration::from_millis(70))
+        {
+            self.bg.last_flush = Some(now);
+            self.flush(cx);
+        }
+    }
+
+    fn bg_set_effect(&mut self, e: Effect, cx: &mut Context<Self>) {
+        self.bg_set(bg_effect::EFFECT_KEY, Some(json!(e.stored())), cx);
+        self.flush(cx);
+    }
+
+    fn bg_pick_preset(&mut self, p: Preset, cx: &mut Context<Self>) {
+        let c = bg_effect::preset_change(p, &look_of(&self.s));
+        self.bg_set(bg_effect::OPACITY_KEY, Some(json!(c.opacity)), cx);
+        if let Some(e) = c.effect {
+            self.bg_set(bg_effect::EFFECT_KEY, Some(json!(e.stored())), cx);
+        }
+        if c.clear_image {
+            self.bg_remove_image(cx);
+        }
+        self.flush(cx);
+        if c.needs_image {
+            self.bg_browse(cx);
+        }
+    }
+
+    fn bg_remove_image(&mut self, cx: &mut Context<Self>) {
+        self.bg_set(bg_image::KEY, None, cx);
+        self.bg.msg = None;
+        self.bg.path.update(cx, |f, cx| f.set_text("", cx));
+        self.flush(cx);
+    }
+
+    /// Check a picture off the UI thread and use it when it is fine.
+    fn bg_try_path(&mut self, text: String, cx: &mut Context<Self>) {
+        if let Err(e) = bg_image::check_path_text(&text) {
+            self.bg.msg = Some((false, e));
+            cx.notify();
+            return;
+        }
+        let path = std::path::PathBuf::from(text.trim());
+        let p2 = path.clone();
+        crate::app::bg(
+            cx,
+            move || bg_image::check_file(&p2).map(|dims| (p2, dims)),
+            move |this, r, cx| match r {
+                Ok((p, (w, h))) => {
+                    let shown = p.display().to_string();
+                    this.bg_set(bg_image::KEY, Some(json!(shown.clone())), cx);
+                    this.bg.path.update(cx, |f, cx| f.set_text(&shown, cx));
+                    this.bg.msg = Some((true, format!("Using this picture ({w} x {h}).")));
+                    this.flush(cx);
+                    cx.notify();
+                }
+                Err(e) => {
+                    this.bg.msg = Some((false, e));
+                    cx.notify();
+                }
+            },
+        );
+    }
+
+    fn bg_use_typed_path(&mut self, cx: &mut Context<Self>) {
+        let text = self.bg.path.read(cx).text().to_string();
+        self.bg_try_path(text, cx);
+    }
+
+    fn bg_browse(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Choose a background picture".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let msg = match rx.await {
+                Ok(Ok(Some(paths))) => {
+                    if let Some(p) = paths.into_iter().next() {
+                        let _ = this.update(cx, |d, cx| {
+                            let s = p.to_string_lossy().to_string();
+                            d.bg.path.update(cx, |f, cx| f.set_text(&s, cx));
+                            d.bg_try_path(s, cx);
+                        });
+                    }
+                    return;
+                }
+                Ok(Ok(None)) => return,
+                Ok(Err(e)) => {
+                    format!("The system file picker is not available ({e}). Type the path instead.")
+                }
+                Err(_) => "The file picker closed unexpectedly. Type the path instead.".to_string(),
+            };
+            let _ = this.update(cx, |d, cx| {
+                d.bg.msg = Some((false, msg));
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    // ----------------------------------------------------------- drawing
+
+    /// A choice button with a tooltip. `disabled` set means it cannot be used now: dimmed, not
+    /// clickable, and that text is the tooltip.
+    #[allow(clippy::too_many_arguments)]
+    fn bg_pill(
+        id: impl Into<ElementId>,
+        label: impl Into<SharedString>,
+        selected: bool,
+        tip: String,
+        disabled: Option<String>,
+        p: &Palette,
+        on_pick: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> AnyElement {
+        let usable = disabled.is_none();
+        let mut el = div()
+            .id(id)
+            .px(px(10.0))
+            .py(px(4.0))
+            .text_size(px(13.0))
+            .bg(hsla(if selected { p.accent } else { p.input_bg }))
+            .text_color(hsla(if selected { p.accent_text } else { p.text }))
+            .border_1()
+            .border_color(hsla(if selected { p.accent } else { p.input_bg }))
+            .child(label.into());
+        if usable {
+            el = el.tab_index(0).cursor_pointer().on_click(on_pick);
+        } else {
+            el = el.opacity(0.5);
+        }
+        let el = with_tooltip(el, disabled.unwrap_or(tip), *p);
+        if usable {
+            focus_ring(el, p).into_any_element()
+        } else {
+            el.into_any_element()
+        }
+    }
+
+    fn bg_presets(&mut self, p: &Palette, cx: &mut Context<Self>) -> Div {
+        let look = look_of(&self.s);
+        let current = bg_effect::preset_of(&look);
+        let theme_bg = p.bg;
+        let mut row = div().flex().flex_row().flex_wrap().gap(px(8.0));
+        for preset in Preset::PICKABLE {
+            let on = preset == current;
+            let tile = div()
+                .id(ElementId::Name(format!("bg-preset-{}", preset.label()).into()))
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(px(4.0))
+                .p(px(5.0))
+                .rounded(px(5.0))
+                .border_1()
+                .border_color(hsla(if on { p.accent } else { p.border }))
+                .bg(hsla(if on { p.raised } else { p.input_bg }))
+                .tab_index(0)
+                .cursor_pointer()
+                .child(swatch(preset, theme_bg, p.text, p.accent))
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(hsla(if on { p.accent } else { p.text }))
+                        .child(preset.label()),
+                )
+                .on_click(cx.listener(move |this, _e, _w, cx| this.bg_pick_preset(preset, cx)));
+            row = row.child(focus_ring(with_tooltip(tile, preset.tip(), *p), p));
+        }
+        if current == Preset::Custom {
+            row = row.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .px(px(8.0))
+                    .text_size(px(12.0))
+                    .text_color(hsla(p.text_dim))
+                    .child("Custom"),
+            );
+        }
+        row
+    }
+
+    fn bg_opacity_row(&mut self, p: &Palette, cx: &mut Context<Self>) -> Div {
+        let opacity = bg_effect::opacity(&self.s);
+        let me = cx.entity();
+        let info = with_tooltip(
+            div()
+                .id("bg-opacity-info")
+                .flex()
+                .items_center()
+                .justify_center()
+                .size(px(16.0))
+                .rounded(px(8.0))
+                .border_1()
+                .border_color(hsla(p.text_dim))
+                .text_size(px(11.0))
+                .text_color(hsla(p.text_dim))
+                .cursor_default()
+                .child("i"),
+            OPACITY_INFO,
+            *p,
+        );
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(10.0))
+            .child(slider(
+                "bg-opacity",
+                f32::from(opacity),
+                f32::from(bg_effect::MIN_OPACITY),
+                f32::from(bg_effect::SOLID),
+                1.0,
+                true,
+                p,
+                move |v, _w, app| {
+                    me.update(app, |d, cx| d.bg_set_opacity(v.round() as u8, cx));
+                },
+            ))
+            .child(
+                div()
+                    .w(px(40.0))
+                    .text_size(px(13.0))
+                    .text_color(hsla(p.text))
+                    .child(format!("{opacity}%")),
+            )
+            .child(info)
+    }
+
+    fn bg_effect_row(&mut self, p: &Palette, cx: &mut Context<Self>) -> Div {
+        let opacity = bg_effect::opacity(&self.s);
+        let solid = opacity >= bg_effect::SOLID;
+        let chosen = bg_effect::chosen_effect(&self.s);
+        let mut segs: Vec<AnyElement> = Vec::new();
+        let mut unavailable: Vec<String> = Vec::new();
+        for (e, why) in bg_effect::availability(&bg_effect::system_support) {
+            if let Some(w) = &why
+                && !unavailable.contains(w)
+            {
+                unavailable.push(w.clone());
+            }
+            // While solid every option is shown disabled (the remembered one stays marked);
+            // one the system cannot provide says why.
+            let disabled = if solid {
+                Some(ONLY_BELOW_100.to_string())
+            } else {
+                why.map(|w| format!("{} Not available: {w}.", e.tip()))
+            };
+            segs.push(Self::bg_pill(
+                ElementId::Name(format!("bg-effect-{}", e.label()).into()),
+                e.label(),
+                chosen == e,
+                e.tip().to_string(),
+                disabled,
+                p,
+                cx.listener(move |this, _e, _w, cx| this.bg_set_effect(e, cx)),
+            ));
+        }
+        let mut col = div()
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .child(segmented("bg-effect", p, segs));
+        if solid {
+            col = col.child(message(
+                "Used when the opacity is below 100%.",
+                p.text_dim,
+            ));
+        }
+        if !unavailable.is_empty() && !solid {
+            col = col.child(message(
+                format!("Not available here: {}", unavailable.join("; ")),
+                p.text_dim,
+            ));
+        }
+        if let Some(status) = cx.try_global::<crate::root::WindowStatus>()
+            && status.plan.substituted()
+            && let Some(used) = status.plan.used
+        {
+            col = col.child(message(
+                format!(
+                    "{} is not available on this system, so {} is used.",
+                    status.plan.wanted.label(),
+                    used.label()
+                ),
+                p.warn,
+            ));
+        }
+        if let Some(why) = cx
+            .try_global::<crate::backdrop_setting::Failure>()
+            .and_then(|f| f.0.clone())
+        {
+            col = col.child(message(format!("Could not apply: {why}"), p.warn));
+        }
+        col
+    }
+
+    fn bg_image_row(&mut self, p: &Palette, cx: &mut Context<Self>) -> Div {
+        let has = bg_image::spec_of(&self.s).is_some();
+        let mut col = div().flex().flex_col().gap(px(4.0)).child(
+            div()
+                .flex()
+                .flex_row()
+                .gap(px(6.0))
+                .child(div().flex_1().child(self.bg.path.clone()))
+                .child(button(
+                    "bg-image-browse",
+                    "Browse...",
+                    ButtonKind::Secondary,
+                    true,
+                    p,
+                    cx.listener(|this, _e, _w, cx| this.bg_browse(cx)),
+                ))
+                .child(button(
+                    "bg-image-use",
+                    "Use",
+                    ButtonKind::Secondary,
+                    true,
+                    p,
+                    cx.listener(|this, _e, _w, cx| this.bg_use_typed_path(cx)),
+                ))
+                .child(button(
+                    "bg-image-remove",
+                    "Remove",
+                    ButtonKind::Secondary,
+                    has,
+                    p,
+                    cx.listener(|this, _e, _w, cx| this.bg_remove_image(cx)),
+                )),
+        );
+        if let Some((ok, m)) = &self.bg.msg {
+            col = col.child(message(m.clone(), if *ok { p.ok } else { p.danger }));
+        }
+        if let Some(why) = cx
+            .try_global::<bg_image::Failure>()
+            .and_then(|f| f.0.clone())
+        {
+            col = col.child(message(format!("The picture is not shown: {why}"), p.warn));
+        }
+        col
+    }
+
+    fn bg_fit_row(&mut self, p: &Palette, cx: &mut Context<Self>) -> Div {
+        let spec = bg_image::spec_of(&self.s);
+        let cur = spec.as_ref().map_or(Fit::Fill, |s| s.fit);
+        let enabled = spec.is_some();
+        let tips = [
+            "Covers the whole area; the edges that do not fit are cut off.",
+            "Shows the whole picture; the rest of the area shows the background colour.",
+            "Keeps the picture's own size.",
+            "Repeats the picture to cover the area.",
+        ];
+        let segs: Vec<AnyElement> = Fit::ALL
+            .iter()
+            .zip(tips)
+            .map(|(f, tip)| {
+                let f = *f;
+                Self::bg_pill(
+                    ElementId::Name(format!("bg-fit-{}", f.stored()).into()),
+                    f.label(),
+                    cur == f,
+                    tip.to_string(),
+                    (!enabled).then(|| "Choose a picture first.".to_string()),
+                    p,
+                    cx.listener(move |this, _e, _w, cx| {
+                        this.bg_set(bg_image::FIT_KEY, Some(json!(f.stored())), cx);
+                        this.flush(cx);
+                    }),
+                )
+            })
+            .collect();
+        div().child(segmented("bg-fit", p, segs))
+    }
+
+    fn bg_position_row(&mut self, p: &Palette, cx: &mut Context<Self>) -> Div {
+        let spec = bg_image::spec_of(&self.s);
+        let cur = spec.as_ref().map_or(Position::Center, |s| s.position);
+        let enabled = spec.is_some();
+        let mut grid = div().flex().flex_col().gap(px(3.0));
+        for r in 0..3 {
+            let mut line = div().flex().flex_row().gap(px(3.0));
+            for c in 0..3 {
+                let pos = Position::ALL[r * 3 + c];
+                let on = pos == cur;
+                let mut cell = div()
+                    .id(ElementId::Name(format!("bg-pos-{}", pos.stored()).into()))
+                    .size(px(20.0))
+                    .rounded(px(3.0))
+                    .border_1()
+                    .border_color(hsla(if on { p.accent } else { p.border }))
+                    .bg(hsla(if on { p.accent } else { p.input_bg }));
+                if enabled {
+                    cell = cell
+                        .tab_index(0)
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _e, _w, cx| {
+                            this.bg_set(
+                                bg_image::POSITION_KEY,
+                                Some(json!(pos.stored())),
+                                cx,
+                            );
+                            this.flush(cx);
+                        }));
+                } else {
+                    cell = cell.opacity(0.5);
+                }
+                line = line.child(focus_ring(cell, p));
+            }
+            grid = grid.child(line);
+        }
+        grid
+    }
+
+    fn bg_dim_row(&mut self, p: &Palette, cx: &mut Context<Self>) -> Div {
+        let spec = bg_image::spec_of(&self.s);
+        let dim = spec.as_ref().map_or(bg_image::DEFAULT_DIM, |s| s.dim);
+        let me = cx.entity();
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(10.0))
+            .child(slider(
+                "bg-dim",
+                f32::from(dim),
+                0.0,
+                f32::from(bg_image::MAX_DIM),
+                1.0,
+                spec.is_some(),
+                p,
+                move |v, _w, app| {
+                    me.update(app, |d, cx| {
+                        d.bg_set(bg_image::DIM_KEY, Some(json!(v.round() as i64)), cx);
+                        let now = Instant::now();
+                        if d.bg
+                            .last_flush
+                            .is_none_or(|t| now.duration_since(t) > Duration::from_millis(70))
+                        {
+                            d.bg.last_flush = Some(now);
+                            d.flush(cx);
+                        }
+                    });
+                },
+            ))
+            .child(
+                div()
+                    .w(px(40.0))
+                    .text_size(px(13.0))
+                    .text_color(hsla(p.text))
+                    .child(format!("{dim}%")),
+            )
+    }
+
+    fn bg_contrast_row(&mut self, p: &Palette, cx: &mut Context<Self>) -> Div {
+        use nekoterm_store::settings_registry::{Kind, find};
+        let cur = self
+            .s
+            .extra
+            .get(crate::readable::KEY)
+            .and_then(|v| v.as_str())
+            .unwrap_or("auto")
+            .to_string();
+        let choices = match find(crate::readable::KEY).map(|i| i.kind) {
+            Some(Kind::Choice(c)) => c,
+            _ => &[],
+        };
+        let segs: Vec<AnyElement> = choices
+            .iter()
+            .map(|c| {
+                let value = c.value;
+                let tip = match value {
+                    "auto" => "Uses 4.5 : 1 when a picture is set or the window is see-through; otherwise leaves colours alone.",
+                    "off" => "Never changes text colours.",
+                    "3" => "3 : 1: large text.",
+                    "4.5" => "4.5 : 1: the usual minimum for readable text.",
+                    _ => "7 : 1: the strictest common level.",
+                };
+                Self::bg_pill(
+                    ElementId::Name(format!("bg-contrast-{value}").into()),
+                    c.label,
+                    cur == value,
+                    tip.to_string(),
+                    None,
+                    p,
+                    cx.listener(move |this, _e, _w, cx| {
+                        if value == "auto" {
+                            this.bg_set(crate::readable::KEY, None, cx);
+                        } else {
+                            this.bg_set(crate::readable::KEY, Some(json!(value)), cx);
+                        }
+                        this.flush(cx);
+                    }),
+                )
+            })
+            .collect();
+        div().child(segmented("bg-contrast", p, segs))
+    }
+
+    /// The whole group.
+    pub(super) fn render_background(&mut self, p: &Palette, cx: &mut Context<Self>) -> Div {
+        let presets = self.bg_presets(p, cx);
+        let opacity = self.bg_opacity_row(p, cx);
+        let effect = self.bg_effect_row(p, cx);
+        let image = self.bg_image_row(p, cx);
+        let fit = self.bg_fit_row(p, cx);
+        let pos = self.bg_position_row(p, cx);
+        let dim = self.bg_dim_row(p, cx);
+        let contrast = self.bg_contrast_row(p, cx);
+        div()
+            .flex()
+            .flex_col()
+            .child(section_title("Background", p))
+            .child(form_row(
+                "Look",
+                Some("Pick one, then adjust below. Changing a value by hand shows Custom".into()),
+                presets,
+                p,
+            ))
+            .child(self.setting_row(
+                bg_effect::OPACITY_KEY,
+                form_row(
+                    "Window opacity",
+                    Some("30 to 100%. Solid at 100%".into()),
+                    opacity,
+                    p,
+                ),
+                p,
+                cx,
+            ))
+            .child(self.setting_row(
+                bg_effect::EFFECT_KEY,
+                form_row("Window effect", None, effect, p),
+                p,
+                cx,
+            ))
+            .child(self.setting_row(
+                bg_image::KEY,
+                form_row(
+                    "Background image",
+                    Some("PNG, JPEG, WebP, GIF or BMP, up to 20 MB".into()),
+                    image,
+                    p,
+                ),
+                p,
+                cx,
+            ))
+            .child(self.setting_row(
+                bg_image::FIT_KEY,
+                form_row("Image fit", None, fit, p),
+                p,
+                cx,
+            ))
+            .child(self.setting_row(
+                bg_image::POSITION_KEY,
+                form_row("Image position", None, pos, p),
+                p,
+                cx,
+            ))
+            .child(self.setting_row(
+                bg_image::DIM_KEY,
+                form_row("Image dimming", Some("keeps text readable".into()), dim, p),
+                p,
+                cx,
+            ))
+            .child(self.setting_row(
+                crate::readable::KEY,
+                form_row(
+                    "Minimum contrast",
+                    Some("adjusts hard-to-read text colours".into()),
+                    contrast,
+                    p,
+                ),
+                p,
+                cx,
+            ))
+    }
+}

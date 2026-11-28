@@ -55,6 +55,8 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+mod look;
+pub use look::WindowStatus;
 mod quick;
 
 const DEFAULT_SIDEBAR_WIDTH: f32 = 260.0;
@@ -386,8 +388,10 @@ pub struct Root {
     initial: Option<Vec<Initial>>,
     fonts: Vec<String>,
     settings: Arc<AppSettings>,
-    /// The window backdrop in effect (the window starts opaque, so `None`).
-    backdrop: nekoterm_core::platform::backdrop::Backdrop,
+    /// The window look in force (the window starts opaque): see `root/look.rs`.
+    window: look::WindowLook,
+    /// The decoded background pictures.
+    bg_cache: crate::bg_image::Cache,
     /// Why the chosen backdrop is not in force, when it is not.
     backdrop_failure: Option<String>,
     themes: Arc<Vec<StoreTheme>>,
@@ -701,7 +705,8 @@ impl Root {
             initial: None,
             fonts,
             settings,
-            backdrop: nekoterm_core::platform::backdrop::Backdrop::None,
+            window: look::WindowLook::SOLID,
+            bg_cache: Default::default(),
             backdrop_failure: None,
             themes,
             theme_cache: HashMap::new(),
@@ -1174,20 +1179,6 @@ impl Root {
         self.settings = settings.clone();
         self.update
             .update(cx, |u, cx| u.apply_settings(&settings, cx));
-        // Apply the chosen backdrop; also retry one that failed earlier. What is in force (not what was
-        // asked for) drives the root fill and the terminal opacity.
-        let want = crate::backdrop_setting::effective(&settings);
-        if want != self.backdrop || self.backdrop_failure.is_some() {
-            let done = crate::backdrop_setting::apply_to_window(window, want);
-            self.backdrop = done.in_force;
-            if done.failure != self.backdrop_failure {
-                self.backdrop_failure = done.failure;
-                cx.set_global(crate::backdrop_setting::Failure(
-                    self.backdrop_failure.clone(),
-                ));
-                cx.refresh_windows();
-            }
-        }
         self.themes = themes.clone();
         self.profiles = profiles.clone();
         cx.set_global(app::ProfilesGlobal(profiles));
@@ -1206,11 +1197,12 @@ impl Root {
         cx.notify();
     }
 
-    /// Terminal settings for a tab; the background opacity follows the backdrop in force.
+    /// Terminal settings for a tab; the fill opacity follows the window in force and the picture
+    /// and minimum contrast follow the tab's resolved settings.
     fn term_settings(&self, ov: &Layers) -> TermSettings {
         let profile = self.profile_for(ov);
         let mut s = appearance::term_settings(&self.settings, profile, &ov.overrides, &self.fonts);
-        s.bg_alpha = crate::backdrop_setting::terminal_bg_alpha(self.backdrop);
+        self.pane_background(ov, &mut s);
         s
     }
 
@@ -1236,12 +1228,17 @@ impl Root {
         cx.set_global(self.palette);
     }
 
-    fn renderer_theme(&mut self, id: &str) -> Arc<Theme> {
-        if let Some(t) = self.theme_cache.get(id) {
+    /// The renderer's theme for a theme id, with the tab's minimum contrast (0 = off). Cached per
+    /// (theme, contrast): the theme changes when either does, which restyles the rows.
+    fn renderer_theme(&mut self, id: &str, min_contrast: f32) -> Arc<Theme> {
+        let key = format!("{id}\u{0}{min_contrast}");
+        if let Some(t) = self.theme_cache.get(&key) {
             return t.clone();
         }
-        let t = Arc::new(Theme::from_store(appearance::find_theme(&self.themes, id)));
-        self.theme_cache.insert(id.to_string(), t.clone());
+        let mut t = Theme::from_store(appearance::find_theme(&self.themes, id));
+        t.min_contrast = min_contrast;
+        let t = Arc::new(t);
+        self.theme_cache.insert(key, t.clone());
         t
     }
 
@@ -1255,7 +1252,8 @@ impl Root {
         let mut s = self.term_settings(&ov);
         s.log = log;
         let id = self.theme_id_of(&ov, self.preview.as_deref(), in_active_tab);
-        Some((s, self.renderer_theme(&id)))
+        let theme = self.renderer_theme(&id, s.min_contrast);
+        Some((s, theme))
     }
 
     /// The profile a pane's layers resolve to: the one its bookmark named when it opened if it
@@ -1285,6 +1283,9 @@ impl Root {
 
     /// Resolve again and push the look to these panes only.
     fn apply_to_pane_ids(&mut self, ids: &[PaneId], window: &mut Window, cx: &mut Context<Self>) {
+        // The window effect and the pictures follow the settings of the tab now shown.
+        self.sync_window_effect(window, cx);
+        self.ensure_images(window, cx);
         for &id in ids {
             let Some((s, t)) = self.pane_look(id) else {
                 continue;
@@ -1533,7 +1534,7 @@ impl Root {
         let mut settings = self.term_settings(&ov);
         settings.log = meta.spec(&self.settings.session_log);
         let tid = self.theme_id_of(&ov, None, true).to_string();
-        let theme = self.renderer_theme(&tid);
+        let theme = self.renderer_theme(&tid, settings.min_contrast);
         let (cols, rows) = estimate_grid_for(window, &settings.font, settings.font_size, size);
         let app_settings = self.settings.clone();
         let ls = local.as_ref().map(|(l, _)| l.clone());
@@ -1632,7 +1633,7 @@ impl Root {
         let mut settings = self.term_settings(&ov);
         settings.log = meta.spec(&self.settings.session_log);
         let tid = self.theme_id_of(&ov, None, true).to_string();
-        let theme = self.renderer_theme(&tid);
+        let theme = self.renderer_theme(&tid, settings.min_contrast);
         let label = start.label.clone();
         let bookmark_id = start.bookmark_id.clone();
         let target = format!(
@@ -1735,7 +1736,7 @@ impl Root {
         let mut settings = self.term_settings(&ov);
         settings.log = meta.spec(&self.settings.session_log);
         let tid = self.theme_id_of(&ov, None, true).to_string();
-        let theme = self.renderer_theme(&tid);
+        let theme = self.renderer_theme(&tid, settings.min_contrast);
         let (label, bookmark_id, target, kind) = (
             plan.label.clone(),
             plan.bookmark_id.clone(),
@@ -5351,6 +5352,7 @@ impl Render for Root {
                     .filter_map(|p| p.view.terminal(cx))
                     .find_map(|v| v.read(cx).log_status().badge()),
                 zoomed: t.zoom_indicator().is_some(),
+                tint: self.tab_tint(t.active),
                 attention: panes::tab_attention(
                     i == self.ws.active,
                     t.active,
@@ -5502,7 +5504,7 @@ impl Render for Root {
             .flex_col()
             // With a window backdrop the material shows through where the terminal fill is translucent.
             .bg(
-                if self.backdrop == nekoterm_core::platform::backdrop::Backdrop::None {
+                if !self.window.see_through() {
                     hsla(p.bg)
                 } else {
                     gpui::transparent_black()

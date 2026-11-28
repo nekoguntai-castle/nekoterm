@@ -60,6 +60,10 @@ pub struct TermSettings {
     pub log: Option<crate::streams::logging::LogSpec>,
     /// Opacity of the default background fill (below 1 only with a window backdrop on).
     pub bg_alpha: f32,
+    /// The background picture (decoded), with how it is placed and dimmed.
+    pub bg_image: Option<crate::bg_image::Paint>,
+    /// Minimum text contrast (0 = off); applied through the theme (`Theme::min_contrast`).
+    pub min_contrast: f32,
 }
 
 impl Default for TermSettings {
@@ -73,6 +77,8 @@ impl Default for TermSettings {
             copy_on_select: false,
             log: None,
             bg_alpha: 1.0,
+            bg_image: None,
+            min_contrast: 0.0,
         }
     }
 }
@@ -1611,7 +1617,10 @@ fn paint_grid(
     cx: &mut App,
 ) {
     stats::note_paint();
-    let bg_alpha = view.read(cx).settings.bg_alpha;
+    let (bg_alpha, bg_image) = {
+        let s = &view.read(cx).settings;
+        (s.bg_alpha, s.bg_image.clone())
+    };
     let (
         font,
         font_size,
@@ -1640,6 +1649,9 @@ fn paint_grid(
         )
     });
     window.paint_quad(fill(bounds, with_alpha(hsla(theme.background), bg_alpha)));
+    if let Some(img) = &bg_image {
+        crate::bg_image::paint(window, bounds, img, hsla(theme.background));
+    }
     let (Some(term), Some(shared), Some(layout)) = (term, shared, layout) else {
         view.update(cx, |v, _| v.frame = frame);
         return;

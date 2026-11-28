@@ -35,6 +35,8 @@ hmac = "0.13"
 sha2 = "0.11"
 # The key mixed into the names of partly copied files (files/mod.rs).
 getrandom = "0.4"
+# Decoding the background image with limits (bg_image.rs); the same crate gpui uses.
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "bmp", "gif"] }
 
 [dev-dependencies]
 tempfile = "3"
