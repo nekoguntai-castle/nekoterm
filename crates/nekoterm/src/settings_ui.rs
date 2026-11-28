@@ -1632,8 +1632,8 @@ impl SettingsDialog {
                 }),
             ), p, cx))
             .child(self.setting_row("ui.right_click", form_row(
-                "Right-click with a selection",
-                Some("Menu: Copy, Paste, Search the web and more (Shift+right-click while a full-screen program uses the mouse). Copy / paste: copy the selection and clear it; with nothing selected, paste".into()),
+                "Right-click",
+                Some("Menu: right click opens a menu with Copy, Paste, Search the web and more (Shift+right-click while a full-screen program uses the mouse). Copy / paste: with a selection, right click copies it and clears the selection; with none, it pastes".into()),
                 segmented("right-click", p, rc_segs),
                 p,
             ), p, cx))

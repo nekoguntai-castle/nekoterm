@@ -438,6 +438,10 @@ pub struct SshView {
     /// connection alive.
     x11_conn: Option<std::sync::Weak<SshConnection>>,
     x11_popover: bool,
+    /// The terminal inside has a mouse mode on (kept in step by `_term_obs`): the Files button is
+    /// hidden then, so it never covers cells a program is using the mouse on.
+    term_mouse: bool,
+    _term_obs: Option<Subscription>,
     /// The trusted question of this pane waits behind another dialog (said once in the log).
     x11_waiting: bool,
     /// A Files pane (the view's kind never changes after it is made).
@@ -686,6 +690,8 @@ impl SshView {
             x11,
             x11_conn: None,
             x11_popover: false,
+            term_mouse: false,
+            _term_obs: None,
             x11_waiting: false,
             pane_size,
             restart_guard: Default::default(),
@@ -989,6 +995,8 @@ impl SshView {
         // stays (its listing, selection and transfer queue outlive a reconnect) and is told.
         self.term = None;
         self._term_sub = None;
+        self._term_obs = None;
+        self.term_mouse = false;
         self._watch = None;
         if let Some(f) = &self.files {
             f.update(cx, |f, cx| f.set_link(crate::files::Link::Connecting, cx));
@@ -1352,6 +1360,14 @@ impl SshView {
                             ViewEvent::Ended(end) => this.on_end(end.clone(), cx),
                         }),
                     );
+                self.term_mouse = view.read(cx).mouse_reporting();
+                self._term_obs = Some(cx.observe(&view, |this, term, cx| {
+                    let m = term.read(cx).mouse_reporting();
+                    if m != this.term_mouse {
+                        this.term_mouse = m;
+                        cx.notify();
+                    }
+                }));
                 self.term = Some(view);
                 self.state = State::Running;
                 for f in failures {
@@ -1875,11 +1891,22 @@ impl SshView {
         Some(bar.into_any_element())
     }
 
-    /// The Files button is on a running shell pane (not on a Files pane, not while connecting).
-    fn files_button_shown(&self) -> bool {
-        self.term.is_some() && !self.files_mode && matches!(self.state, State::Running)
+    /// This pane has a host to open files for: a running shell, not a Files pane. The right-click
+    /// menu offers "Open files for this host" on the same condition.
+    pub fn files_available(&self) -> bool {
+        files_available(
+            self.term.is_some(),
+            self.files_mode,
+            matches!(self.state, State::Running),
+        )
     }
 
+    /// The Files button is drawn: the pane has files to open, and no program in it is using the
+    /// mouse (a chip over its cells would swallow clicks meant for it; the menu and the action
+    /// are still there).
+    fn files_button_shown(&self) -> bool {
+        files_button_visible(self.files_available(), self.term_mouse)
+    }
     /// A small "Files" button at the top right of an SSH shell pane: the same action as "Open
     /// files for this host" in the palette. It stays out of the terminal's way (small, and the
     /// notices sit below it); a press on it is not a click in the terminal.
@@ -2273,5 +2300,42 @@ mod tests {
         for t in ["", "  ", "y", "n", "nope", "yes please", "maybe"] {
             assert_eq!(host_key_answer(t), None, "{t:?}");
         }
+    }
+}
+
+/// A running SSH shell has a host to open files for (not a Files pane, not while connecting or
+/// after it ended).
+fn files_available(has_terminal: bool, files_mode: bool, running: bool) -> bool {
+    has_terminal && !files_mode && running
+}
+
+/// The Files button is drawn when files are available and no program uses the mouse.
+fn files_button_visible(available: bool, mouse_reporting: bool) -> bool {
+    available && !mouse_reporting
+}
+
+#[cfg(test)]
+mod files_button_tests {
+    use super::*;
+
+    #[test]
+    fn files_are_available_only_for_a_running_shell() {
+        // (has terminal, files mode, running)
+        assert!(files_available(true, false, true));
+        assert!(
+            !files_available(false, false, true),
+            "connecting: no terminal yet"
+        );
+        assert!(!files_available(true, true, true), "a Files pane");
+        assert!(!files_available(true, false, false), "ended or failed");
+        assert!(!files_available(false, true, false));
+    }
+
+    #[test]
+    fn the_button_gives_way_to_a_program_using_the_mouse() {
+        assert!(files_button_visible(true, false));
+        assert!(!files_button_visible(true, true));
+        assert!(!files_button_visible(false, false));
+        assert!(!files_button_visible(false, true));
     }
 }

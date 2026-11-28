@@ -97,14 +97,14 @@ impl FocusState {
         }
     }
 
-    /// Layers above the content: while one of these is the owner, terminal and sidebar
-    /// shortcuts must not fire.
     /// Is the keyboard in the panes (the terminal or a prompt in it), not in the sidebar, the
     /// quick-connect bar or a layer above? The pane border shows the focus colour only then.
     pub fn keyboard_in_panes(&self) -> bool {
         matches!(self.owner(), Layer::Terminal | Layer::SshPrompt)
     }
 
+    /// Layers above the content: while one of these is the owner, terminal and sidebar
+    /// shortcuts must not fire.
     pub fn blocks_content(&self) -> bool {
         matches!(self.owner(), Layer::Menu | Layer::Palette | Layer::Modal(_))
     }
@@ -160,6 +160,19 @@ pub fn pane_mark(several: bool, active: bool, keyboard_in_panes: bool, waiting: 
     } else {
         PaneMark::None
     }
+}
+
+/// Does the active pane's border show the focus colour? The keyboard is in the panes, or the pane's
+/// own right-click menu is open (the menu belongs to that pane, so its border stays full).
+pub fn border_has_focus(term_menu_open: bool, keyboard_in_panes: bool) -> bool {
+    term_menu_open || keyboard_in_panes
+}
+
+/// After a context menu was dismissed: should the keyboard go back to the active pane? Only when
+/// nothing has focus or the menu itself still does; a click that moved focus to the sidebar or
+/// anything else is never undone.
+pub fn restore_after_dismiss<T: PartialEq>(current: Option<T>, menu: T) -> bool {
+    current.is_none_or(|c| c == menu)
 }
 
 /// Does focus have to move? `settled` is false right after a state change (a freshly built
@@ -316,6 +329,30 @@ mod tests {
         let mut s = base();
         s.ssh_prompt_in_active_tab = true;
         assert!(in_panes(&s));
+    }
+
+    #[test]
+    fn the_border_stays_full_while_the_panes_own_menu_is_open() {
+        // The term menu is the owner `Layer::Menu` (not "in the panes"), but it is the pane's.
+        let mut s = base();
+        s.menu_open = true;
+        assert!(!s.keyboard_in_panes());
+        assert!(border_has_focus(true, s.keyboard_in_panes()));
+        // Without it, the border follows the keyboard.
+        assert!(!border_has_focus(false, s.keyboard_in_panes()));
+        assert!(border_has_focus(false, base().keyboard_in_panes()));
+        // A sidebar menu is not the pane's: the sidebar has the keyboard, the border is quiet.
+        let mut s = base();
+        s.menu_open = true;
+        s.sidebar_active = true;
+        assert!(!border_has_focus(false, s.keyboard_in_panes()));
+    }
+
+    #[test]
+    fn a_dismissed_menu_never_steals_focus_back_from_where_a_click_put_it() {
+        assert!(restore_after_dismiss::<u32>(None, 1), "nothing focused");
+        assert!(restore_after_dismiss(Some(1), 1), "the menu itself");
+        assert!(!restore_after_dismiss(Some(2), 1), "the sidebar or a field");
     }
     #[test]
     fn default_owner_is_the_terminal() {

@@ -37,7 +37,8 @@ impl Root {
             return;
         }
         let Some(ps) = self.ws.pane(pane) else { return };
-        let ssh = matches!(&ps.view, Pane::Ssh(v) if v.read(cx).terminal_view().is_some());
+        // The same predicate as the Files button (a running shell, in a pane that has one).
+        let ssh = matches!(&ps.view, Pane::Ssh(v) if v.read(cx).files_available());
         let state = MenuState {
             selection: req.selection,
             url: req.url,
@@ -45,20 +46,26 @@ impl Root {
         };
         let items = term_menu::items(&state);
         let menu = cx.new(|cx| ContextMenu::new(items, req.at, self.palette, cx));
-        let sub = cx.subscribe_in(
-            &menu,
-            window,
-            move |this, _m, ev: &MenuEvent, window, cx| {
-                let open = this.term_menu.take();
-                // The keyboard goes back to the pane before its answer runs.
+        let sub = cx.subscribe_in(&menu, window, move |this, m, ev: &MenuEvent, window, cx| {
+            let open = this.term_menu.take();
+            // A choice sends the keyboard back to the pane before its answer runs. A dismissal
+            // does so only when focus is on nothing or on the menu itself: a click that moved
+            // it to the sidebar (or anywhere else) keeps it there.
+            let back = match ev {
+                MenuEvent::Chosen(_) => true,
+                MenuEvent::Dismissed => {
+                    crate::ui::focus::restore_after_dismiss(window.focused(cx), m.focus_handle(cx))
+                }
+            };
+            if back {
                 this.intent = Some(Intent::ActivePane);
                 this.sync_focus(window, cx);
-                if let (MenuEvent::Chosen(id), Some(open)) = (ev, open) {
-                    this.term_menu_chosen(id, open, window, cx);
-                }
-                cx.notify();
-            },
-        );
+            }
+            if let (MenuEvent::Chosen(id), Some(open)) = (ev, open) {
+                this.term_menu_chosen(id, open, window, cx);
+            }
+            cx.notify();
+        });
         self.term_menu = Some(TermMenu {
             pane,
             state,
@@ -72,10 +79,12 @@ impl Root {
     /// pane closed, or another pane or tab became the active one.
     pub(super) fn check_term_menu(&mut self, window: &Window, cx: &mut Context<Self>) {
         let Some(open) = &self.term_menu else { return };
-        let stale = !window.is_window_active()
-            || !self.ws.is_active(open.pane)
-            || self.palette_view.is_some()
-            || !self.modals.is_empty();
+        let stale = term_menu::menu_is_stale(
+            window.is_window_active(),
+            self.ws.is_active(open.pane),
+            self.palette_view.is_some(),
+            !self.modals.is_empty(),
+        );
         if stale {
             self.term_menu = None;
             let this = cx.entity();
@@ -158,24 +167,33 @@ impl Root {
     /// Ask before a link from the terminal opens in the browser. The text came from a program or
     /// a server, so the dialog shows the whole address, neutralised.
     fn confirm_open_link(&mut self, url: String, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(url) = term_menu::as_http_url(&url) else {
+        let Some(link) = term_menu::parse_link(&url) else {
             return;
         };
-        let shown = binding_trust::quote(&url, 600);
+        let href = link.href.clone();
+        // The whole address, never cut (the details scroll), and the host on a line of its own.
         let spec = app::ConfirmSpec {
             title: "Open this link?".into(),
-            message: "The link opens in your web browser. It was written by a program or a server, so check the address first.".into(),
+            message: "The link opens in your web browser. It was written by a program or a server, so check the host and the address first.".into(),
             confirm_label: "Open".into(),
             danger: false,
             unattended: false,
-            quiet_period: false,
+            // The Enter that chose the menu entry must not answer this question.
+            quiet_period: true,
             alt: None,
-            details: vec![binding_trust::DetailLine {
-                label: "Address".into(),
-                text: shown,
-                danger: false,
-            }],
-            then: Rc::new(move |_window, cx| cx.open_url(&url)),
+            details: vec![
+                binding_trust::DetailLine {
+                    label: "Host".into(),
+                    text: binding_trust::quote(&link.host, link.host.chars().count()),
+                    danger: false,
+                },
+                binding_trust::DetailLine {
+                    label: "Address".into(),
+                    text: binding_trust::quote(&href, href.chars().count()),
+                    danger: false,
+                },
+            ],
+            then: Rc::new(move |_window, cx| cx.open_url(&href)),
         };
         self.open_dialog(DialogKind::Confirm(spec), window, cx);
     }
@@ -200,7 +218,7 @@ impl Root {
             },
             binding_trust::DetailLine {
                 label: "Address".into(),
-                text: binding_trust::quote(&url, 800),
+                text: binding_trust::quote(&url, url.chars().count()),
                 danger: false,
             },
         ];
@@ -210,7 +228,8 @@ impl Root {
             confirm_label: "Search".into(),
             danger: false,
             unattended: false,
-            quiet_period: false,
+            // The Enter that chose the menu entry must not answer this question.
+            quiet_period: true,
             alt: None,
             details,
             then: Rc::new(move |_window, cx| cx.open_url(&url)),
