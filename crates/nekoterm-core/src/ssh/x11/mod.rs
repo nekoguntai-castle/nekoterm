@@ -647,6 +647,11 @@ impl Inner {
                     for ip in ips {
                         match tokio::net::TcpStream::connect((ip, port)).await {
                             Ok(s) => {
+                                // Windows: a loopback X server must belong to this user.
+                                if let Err(e) = platform::check_local_x11_peer(&s) {
+                                    last = e;
+                                    continue;
+                                }
                                 let _ = s.set_nodelay(true);
                                 return Ok(Box::new(s) as Box<dyn LocalIo>);
                             }

@@ -11,6 +11,9 @@ use std::path::Path;
 pub(crate) use win_foreground::{directory_of_pid, foreground_now, group_now};
 #[path = "win_foreground.rs"]
 mod win_foreground;
+#[cfg(feature = "ssh")]
+#[path = "win_x11peer.rs"]
+mod win_x11peer;
 
 pub(super) fn user_name() -> Option<String> {
     std::env::var("USERNAME").ok().filter(|u| !u.is_empty())
@@ -31,11 +34,9 @@ pub(super) fn home_fallback() -> Option<std::path::PathBuf> {
 }
 
 /// Local X server by display number: TCP to `127.0.0.1:6000+number` (the address, never the name
-/// `localhost`, which a hosts file or resolver could point elsewhere). UNTESTED on Windows.
-///
-/// Risk: when no X server is running, any other local user can listen on that port and receive the
-/// connection, including the cookie the X setup carries (restricted, or the user's own in trusted
-/// mode). A TCP loopback display has no owner check.
+/// `localhost`, which a hosts file or resolver could point elsewhere). A TCP loopback port has no
+/// owner of its own, so the connection is checked afterwards: the process listening there must run
+/// as the same user ([`check_local_x11_peer`]); another user's listener is refused.
 #[cfg(feature = "ssh")]
 pub(super) async fn connect_local_x11(number: u32) -> std::io::Result<Box<dyn super::LocalIo>> {
     let port = 6000u32
@@ -43,8 +44,33 @@ pub(super) async fn connect_local_x11(number: u32) -> std::io::Result<Box<dyn su
         .and_then(|p| u16::try_from(p).ok())
         .ok_or_else(|| std::io::Error::other("display number out of range"))?;
     let s = tokio::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port)).await?;
+    check_local_x11_peer(&s)?;
     let _ = s.set_nodelay(true);
     Ok(Box::new(s))
+}
+
+/// Owner check for a loopback TCP connection to the X server: the listener's process must belong
+/// to the current user. A connection to another machine is the user's own choice and passes.
+/// IPv6 loopback is refused (the table lookup is IPv4 only).
+#[cfg(feature = "ssh")]
+pub(super) fn check_local_x11_peer(s: &tokio::net::TcpStream) -> std::io::Result<()> {
+    use std::net::SocketAddr;
+    let peer = s.peer_addr()?;
+    if !peer.ip().is_loopback() {
+        return Ok(());
+    }
+    match (peer, s.local_addr()?) {
+        (SocketAddr::V4(server), SocketAddr::V4(client)) => {
+            win_x11peer::check_owner(server, client)
+        }
+        _ => Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "the X server on port {} belongs to another user or could not be checked (IPv6 loopback)",
+                peer.port()
+            ),
+        )),
+    }
 }
 
 #[cfg(feature = "ssh")]
@@ -263,7 +289,7 @@ mod acl {
             // SAFETY: `ptr` points at a valid SID that we filled in.
             unsafe { GetLengthSid(self.ptr()) as usize }
         }
-        fn equals(&self, other: &Sid) -> bool {
+        pub(super) fn equals(&self, other: &Sid) -> bool {
             // SAFETY: both point at valid SIDs.
             unsafe { EqualSid(self.ptr(), other.ptr()) != 0 }
         }
@@ -294,7 +320,11 @@ mod acl {
         if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
             return Err(std::io::Error::last_os_error());
         }
-        let token = OwnedHandle::new(token);
+        token_user(&OwnedHandle::new(token))
+    }
+
+    /// The user SID of `token` (needs `TOKEN_QUERY`).
+    pub(super) fn token_user(token: &OwnedHandle) -> std::io::Result<Sid> {
         let mut needed = 0u32;
         // SAFETY: a size query with a null buffer; fails with ERROR_INSUFFICIENT_BUFFER and sets `needed`.
         unsafe {
@@ -669,7 +699,7 @@ mod tests {
     }
 }
 
-/// Not offered until the Windows session has checked for an X server and run forwarding there.
+/// X11 forwarding is offered here (a TCP loopback display is owner-checked).
 pub(super) fn x11_unavailable_reason() -> Option<&'static str> {
-    Some("X11 forwarding is not available on Windows yet")
+    None
 }

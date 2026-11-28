@@ -11,9 +11,14 @@ the local display, the open and total windows, one line for refused windows (a c
 most four times a second) and "Stop forwarding for this session".
 
 **When the session ends (any status) forwarding stops and its
-open X11 windows' connections are closed**: nothing keeps a window open that the user can no longer see or stop. **On Windows
-forwarding is off** ("X11 forwarding is not available on Windows yet"; the editor shows the control disabled) until the Windows session
-has checked for an X server and run it.
+open X11 windows' connections are closed**: nothing keeps a window open that the user can no longer see or stop. **On Windows**
+forwarding works as on Linux. With `DISPLAY` unset the local display is `localhost:0`, which is TCP to `127.0.0.1:6000+n`
+(the engine resolves `localhost` to `127.0.0.1` itself). It needs an X server such as VcXsrv, and an authorization cookie
+file, named by `XAUTHORITY` or `%USERPROFILE%.Xauthority`, that holds the server's cookie. A TCP loopback port has no owner,
+so after each connection to a loopback X server the engine finds the listener's process in the Windows TCP table (the row for
+that very connection) and compares its user with the current user; another user's listener, a process that cannot be opened, or
+a connection that is not found is refused ("the X server on port N belongs to another user or could not be checked").
+A display on another machine is not checked (it is the user's explicit choice and `allow_remote_display` rules apply).
 
 Without a local display (`DISPLAY` unset)
 nothing is forwarded, the session connects and the chip says why.
