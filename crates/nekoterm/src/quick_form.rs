@@ -139,6 +139,24 @@ fn split_host_port(s: &str) -> (String, Option<String>) {
     }
 }
 
+/// A device name for `serial:`: a `%` that is not already an escape (`%XX`) becomes `%25`, so
+/// a typed `serial:My%20Port` stays as it is and a name with a literal `%` survives.
+fn escape_percent(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    for (pos, c) in s.char_indices() {
+        if c == '%'
+            && !(b.get(pos + 1).is_some_and(u8::is_ascii_hexdigit)
+                && b.get(pos + 2).is_some_and(u8::is_ascii_hexdigit))
+        {
+            out.push_str("%25");
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 fn bracketed(h: &str) -> String {
     if h.contains(':') && !h.starts_with('[') {
         format!("[{h}]")
@@ -170,6 +188,10 @@ pub fn compose(f: &Fields) -> Result<String, String> {
             let (u, h, p) = parse_target(host);
             if h.is_empty() {
                 return Err("Enter a host name, an address or an ssh_config alias.".into());
+            }
+            // A password typed in the User field is refused (the view clears the field).
+            if user_has_password(f.user.trim()) {
+                return Err(PASSWORD_IN_TARGET.into());
             }
             let user = u.or_else(|| Some(f.user.trim().to_string()).filter(|u| !u.is_empty()));
             let port = match p {
@@ -224,7 +246,7 @@ pub fn compose(f: &Fields) -> Result<String, String> {
                 // A whole `port?baud=...` address: as typed.
                 return Ok(format!("serial:{dev}"));
             }
-            let dev = dev.trim().replace('%', "%25");
+            let dev = escape_percent(dev.trim());
             Ok(if baud.is_empty() {
                 format!("serial:{dev}")
             } else {
@@ -425,14 +447,47 @@ pub fn prepare_in(
     }
 }
 
-/// Write what a connection from quick-connect text leaves in the store: one history entry (which
-/// the Recent list and the suggestions read), unless history is off. A private connection writes
-/// nothing, whatever else is configured. True when something was written.
-pub fn record(store: &Store, text: &str, private: bool) -> bool {
-    if private {
-        return false;
+/// What a connection leaves in the store: one history entry (which the Recent list and the
+/// suggestions read), and only when it is not private. The only way to get one is from the
+/// prepared connection itself, so the window cannot record a private connection by passing the
+/// wrong flag.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HistoryWrite {
+    text: String,
+}
+
+impl HistoryWrite {
+    /// Write it (a no-op when history is off in the settings). True when the call succeeded.
+    pub fn run(&self, store: &Store) -> bool {
+        store.record_quick_connect(&self.text).is_ok()
     }
-    store.record_quick_connect(text).is_ok()
+}
+
+impl Prepared {
+    pub fn is_private(&self) -> bool {
+        match self {
+            Prepared::Ssh(s) => s.private,
+            Prepared::Stream(p) => p.private,
+        }
+    }
+
+    /// The history entry for this connection made from `text`: `None` for a private one.
+    pub fn history_write(&self, text: &str) -> Option<HistoryWrite> {
+        (!self.is_private()).then(|| HistoryWrite {
+            text: text.to_string(),
+        })
+    }
+}
+
+/// The port field after the protocol changed: what was the old protocol's default (or nothing)
+/// goes back to "default" (empty); anything the user typed stays.
+pub fn port_after_protocol_change(old: Protocol, port: &str) -> String {
+    let t = port.trim();
+    if t.is_empty() || old.default_port().is_some_and(|d| t == d.to_string()) {
+        String::new()
+    } else {
+        port.to_string()
+    }
 }
 
 #[cfg(test)]
@@ -710,17 +765,85 @@ mod tests {
 
     #[test]
     fn a_private_connection_writes_nothing_to_the_store() {
+        // The window gets its history write from the prepared connection, so this is the path it
+        // takes: a private one yields none, whatever the text.
         let s = Store::open_in_memory().unwrap();
-        assert!(!record(&s, "alice@host", true));
-        assert!(!record(&s, "telnet://router", true));
-        assert!(!record(&s, "serial:COM3?baud=9600", true));
+        for t in ["alice@host", "telnet://router", "serial:COM3?baud=9600"] {
+            let p = prepare_in(t, true, no_config).expect("prepared");
+            assert!(p.is_private());
+            assert_eq!(p.history_write(t), None, "{t}");
+        }
         assert!(s.recent_quick_connects(10).unwrap().is_empty());
         assert!(s.recent_connections(10).unwrap().is_empty());
         assert!(s.tree().unwrap().bookmarks.is_empty(), "never a bookmark");
         assert_eq!(s.recent_bookmarks(10).unwrap().len(), 0);
         // The same text, not private, is recorded.
-        assert!(record(&s, "alice@host", false));
+        let p = prepare_in("alice@host", false, no_config)
+            .expect("prepared");
+        assert!(!p.is_private());
+        assert!(p.history_write("alice@host").expect("write").run(&s));
         assert_eq!(s.recent_quick_connects(10).unwrap()[0].text, "alice@host");
+        assert!(s.recent_connections(10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn two_private_connections_never_share_trusted_host_keys() {
+        let (Ok(Prepared::Ssh(a)), Ok(Prepared::Ssh(b))) = (
+            prepare_in("u@h.example", true, no_config),
+            prepare_in("u@h.example", true, no_config),
+        ) else {
+            panic!("ssh");
+        };
+        let (sa, sb) = (
+            a.opts.session_trust.expect("set"),
+            b.opts.session_trust.expect("set"),
+        );
+        assert!(!Arc::ptr_eq(&sa, &sb));
+        sa.trust(
+            "h.example",
+            22,
+            "SHA256:x",
+            nekoterm_core::ssh::SessionBasis::Unknown,
+        );
+        assert!(sb.is_empty());
+    }
+
+    #[test]
+    fn a_password_in_the_user_field_is_refused() {
+        let mut x = f(Protocol::Ssh, "h");
+        x.user = "bob:hunter2".into();
+        let e = compose(&x).unwrap_err();
+        assert_eq!(e, PASSWORD_IN_TARGET);
+        assert!(!e.contains("hunter2"));
+    }
+
+    #[test]
+    fn escaped_serial_names_round_trip() {
+        let x = absorb("serial:My%20Port?baud=9600", &Fields::default()).unwrap();
+        let text = compose(&x).unwrap();
+        assert_eq!(text, "serial:My%20Port?baud=9600");
+        let ser = crate::streams::quick::parse(&text)
+            .unwrap()
+            .unwrap()
+            .serial
+            .unwrap();
+        assert_eq!((ser.port.as_str(), ser.baud), ("My Port", 9600));
+        let x = absorb("serial:My%20Port", &Fields::default()).unwrap();
+        assert_eq!(compose(&x).unwrap(), "serial:My%20Port");
+        // A literal percent that is not an escape is still protected.
+        assert_eq!(
+            compose(&f(Protocol::Serial, "100%")).unwrap(),
+            "serial:100%25"
+        );
+    }
+
+    #[test]
+    fn the_port_follows_a_protocol_change_only_when_it_was_the_default() {
+        assert_eq!(port_after_protocol_change(Protocol::Ssh, "22"), "");
+        assert_eq!(port_after_protocol_change(Protocol::Telnet, "23"), "");
+        assert_eq!(port_after_protocol_change(Protocol::Ssh, ""), "");
+        assert_eq!(port_after_protocol_change(Protocol::Ssh, "2222"), "2222");
+        assert_eq!(port_after_protocol_change(Protocol::Telnet, "22"), "22");
     }
 
     #[test]
@@ -729,7 +852,11 @@ mod tests {
         s.update_settings(|c| c.history_max_quick_connect = 3)
             .unwrap();
         for t in ["a@one", "telnet://two", "serial:COM3", "a@one", "b@four"] {
-            record(&s, t, false);
+            prepare_in(t, false, no_config)
+                .ok()
+                .and_then(|p| p.history_write(t))
+                .expect("write")
+                .run(&s);
         }
         let texts: Vec<String> = s
             .recent_quick_connects(10)
@@ -747,7 +874,9 @@ mod tests {
         assert_eq!(s.recent_quick_connects(10).unwrap().len(), 2);
         // History off: nothing is recorded, though the call succeeds.
         s.update_settings(|c| c.history_enabled = false).unwrap();
-        record(&s, "c@five", false);
+        let p = prepare_in("c@five", false, no_config)
+            .expect("prepared");
+        p.history_write("c@five").expect("write").run(&s);
         assert!(
             s.recent_quick_connects(10)
                 .unwrap()

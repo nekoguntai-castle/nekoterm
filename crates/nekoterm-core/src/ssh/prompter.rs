@@ -213,6 +213,8 @@ pub struct UnknownHost {
     pub fingerprint: String,
     /// Fingerprints of other key types already known for this host.
     pub other_known_types: Vec<String>,
+    /// A private connection: accepting trusts the key for this tab only; `known_hosts` is not written.
+    pub session_only: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -226,6 +228,8 @@ pub struct ChangedHostKey {
     /// edited: accepting adds a separate entry for this host and the pattern line stays.
     pub pattern_lines: Vec<usize>,
     pub known_hosts_path: PathBuf,
+    /// A private connection: accepting trusts the key for this tab only; `known_hosts` is not written.
+    pub session_only: bool,
 }
 
 /// Progress notifications for the UI.

@@ -139,6 +139,20 @@ pub fn show_recent(recent: &Option<TreeNode>, has_query: bool) -> bool {
     recent.is_some() && !has_query
 }
 
+/// What the Recent connections section is made from: nothing, and no section, while history is off;
+/// otherwise the newest entries, as many as the section shows and the history limit keeps.
+pub fn recents_for<E>(
+    history_enabled: bool,
+    history_max_quick_connect: u32,
+    fetch: impl FnOnce(usize) -> Result<Vec<nekoterm_store::history::QuickConnectEntry>, E>,
+) -> Result<(Vec<nekoterm_store::history::QuickConnectEntry>, bool), E> {
+    if !history_enabled {
+        return Ok((Vec::new(), false));
+    }
+    let n = RECENT_CONN_LIMIT.min(history_max_quick_connect as usize);
+    Ok((fetch(n)?, true))
+}
+
 /// One line of the Recent connections section.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RecentRow {
@@ -502,6 +516,23 @@ impl Sidebar {
         if services(cx).is_some() {
             s.reload(cx);
         }
+        // The ages ("5 min ago") are drawn from the clock: redraw once a minute while there is a list.
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_secs(60))
+                    .await;
+                let alive = this.update(cx, |s, cx| {
+                    if s.recent_open && s.loaded.as_ref().is_some_and(|l| !l.recents.is_empty()) {
+                        cx.notify();
+                    }
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
         s
     }
 
@@ -548,19 +579,17 @@ impl Sidebar {
                 let recent = svc.store().recent_bookmarks(RECENT_LIMIT)?;
                 let (nodes, index) = build_nodes(&tree);
                 let st = svc.store().settings()?;
-                let shown = RECENT_CONN_LIMIT.min(st.history_max_quick_connect as usize);
-                let recents = if st.history_enabled {
-                    svc.store().recent_quick_connects(shown)?
-                } else {
-                    Vec::new()
-                };
+                let (recents, history_on) =
+                    recents_for(st.history_enabled, st.history_max_quick_connect, |n| {
+                        svc.store().recent_quick_connects(n)
+                    })?;
                 Ok((
                     tree,
                     nodes,
                     index,
                     recent_node(&recent),
                     recents,
-                    st.history_enabled,
+                    history_on,
                 ))
             },
             move |this, r, cx| {
@@ -2261,6 +2290,37 @@ mod tests {
         );
         let none = rebuild_rows(&nodes, None, &HashSet::new(), Some(&filter_set(&[])));
         assert!(none.is_empty());
+    }
+
+    #[test]
+    fn the_recent_section_follows_the_history_settings() {
+        use nekoterm_store::history::QuickConnectEntry as E;
+        let entry = E {
+            text: "a@b".into(),
+            used_at: 1,
+            use_count: 1,
+        };
+        let mut asked = None;
+        let off = recents_for::<()>(false, 50, |n| {
+            asked = Some(n);
+            Ok(vec![entry.clone()])
+        })
+        .unwrap();
+        assert_eq!((off.0.len(), off.1), (0, false));
+        assert_eq!(asked, None, "history off: the list is not even read");
+        let on = recents_for::<()>(true, 50, |n| {
+            asked = Some(n);
+            Ok(vec![entry.clone()])
+        })
+        .unwrap();
+        assert_eq!((on.0.len(), on.1), (1, true));
+        assert_eq!(asked, Some(RECENT_CONN_LIMIT));
+        recents_for::<()>(true, 3, |n| {
+            asked = Some(n);
+            Ok(Vec::new())
+        })
+        .unwrap();
+        assert_eq!(asked, Some(3), "the history limit caps the list");
     }
 
     #[test]
