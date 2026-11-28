@@ -1,0 +1,570 @@
+//! "Open settings as JSON" (`docs/ui-design.md`, principle 8 and D4). The store stays the source:
+//! the button writes the current settings to `settings.json` in the data folder, opens it in the
+//! system's default editor, and while Settings is open watches the file. A saved change goes
+//! through `nekoterm_store::settings_json::import_since` (checked against the registry) and then
+//! the ordinary settings write, so the rest of the app updates the way it does for any edit. What
+//! the file holds and how a bad value is handled are in that module's docs.
+//!
+//! The file is a snapshot. The text last written or last imported is kept as a baseline, and only
+//! keys whose value in the file differs from the baseline are applied, so a change made in
+//! Settings after the snapshot is not undone by saving the file. Clicking the button again with
+//! unimported edits in the file imports them first; the file is rewritten only after that.
+//!
+//! The file is the owner's only: written to a temporary name, given the owner-only permissions
+//! (`platform::restrict_file`, 0600 on Unix), then renamed over the target, so an editor or the
+//! watcher never sees half a file. Editors that truncate and then write can still show a short
+//! or empty file, so a changed file is read only after it looked the same on two polls in a row,
+//! and an empty or unreadable file is retried on the next poll instead of reported.
+
+use super::{SettingsDialog, Write};
+use crate::app::{AppRequest, with_store};
+use crate::ui::toast::ToastLevel;
+use crate::ui::widgets::{ButtonKind, button};
+use gpui::{Context, Div, ParentElement, Styled, Task};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime};
+
+/// File name inside the data folder.
+pub const FILE_NAME: &str = "settings.json";
+
+/// Where the previous file goes when it cannot be compared with what Settings holds.
+const BACKUP_NAME: &str = "settings.json.bak";
+
+/// How often the file is looked at while Settings is open.
+const POLL: Duration = Duration::from_secs(1);
+
+/// Reads that found nothing usable (empty, locked) before the problem is reported.
+const MAX_RETRIES: u32 = 5;
+
+/// What identifies one version of the file: modification time and length.
+pub type Stamp = (SystemTime, u64);
+
+/// What one poll tick does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Step {
+    /// Nothing to do.
+    Idle,
+    /// The file changed; wait for the next tick to see whether it is still changing.
+    Wait,
+    /// The file has the same version as on the previous tick: read it.
+    Read,
+}
+
+/// The poll decision, pure. `handled` is the version already written by us or imported, `seen`
+/// what the previous tick found and is waiting on, `now` what the file is now (`None` when it is
+/// missing, for instance during an editor's save-by-rename). Returns the step and the new `seen`.
+/// An empty file is never read: it is the middle of a truncating save, or the user emptied it.
+pub fn poll_step(
+    handled: Option<Stamp>,
+    seen: Option<Stamp>,
+    now: Option<Stamp>,
+) -> (Step, Option<Stamp>) {
+    match now {
+        None => (Step::Idle, None),
+        Some(n) if Some(n) == handled => (Step::Idle, None),
+        Some((_, 0)) => (Step::Idle, None),
+        Some(n) if seen == Some(n) => (Step::Read, Some(n)),
+        Some(n) => (Step::Wait, Some(n)),
+    }
+}
+
+/// What to do with the result of reading the file.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ReadOutcome {
+    /// Nothing usable yet (a read error such as a sharing violation, or no text): try again on
+    /// the next tick without telling the user.
+    Retry,
+    Import(String),
+}
+
+pub fn classify_read(r: Result<String, String>) -> ReadOutcome {
+    match r {
+        Ok(t) if !t.trim().is_empty() => ReadOutcome::Import(t),
+        _ => ReadOutcome::Retry,
+    }
+}
+
+#[derive(Default)]
+pub struct JsonView {
+    path: Option<PathBuf>,
+    /// The version of the file already handled (written by us, or imported).
+    handled: Option<Stamp>,
+    /// The version the previous tick saw and waits to see unchanged.
+    seen: Option<Stamp>,
+    /// The file text as last written or last imported; empty before the first write.
+    baseline: String,
+    /// Consecutive reads that gave nothing usable.
+    retries: u32,
+    /// The button's work (read, import, write, open) is running: the poll stays out of the way,
+    /// so it can never take our own write for an edit.
+    busy: bool,
+    /// Polls every second while the dialog lives; dropped with it.
+    watch: Option<Task<()>>,
+    /// A stat or a read in progress, so a slow disk never stacks them.
+    working: Option<Task<()>>,
+}
+
+pub fn stamp_of(path: &Path) -> Option<Stamp> {
+    let m = std::fs::metadata(path).ok()?;
+    Some((m.modified().ok()?, m.len()))
+}
+
+/// Write `text` to `path` through a temporary file in the same folder: owner-only from the
+/// start, flushed to disk, then renamed over `path`.
+pub fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    let nonce: u64 = nekoterm_store::util::random_bytes::<8>()
+        .map(u64::from_le_bytes)
+        .unwrap_or_else(|_| u64::from(std::process::id()));
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(FILE_NAME);
+    let tmp = dir.join(format!("{name}.{}.{nonce:x}.tmp", std::process::id()));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    nekoterm_core::platform::private_file(&mut opts);
+    let mut f = opts.open(&tmp)?;
+    let written = (|| {
+        nekoterm_core::platform::restrict_file(&tmp)?;
+        f.write_all(text.as_bytes())?;
+        f.sync_all()
+    })();
+    drop(f);
+    let done = written.and_then(|()| std::fs::rename(&tmp, path));
+    if done.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    done
+}
+
+/// Read the file, refusing one over the import limit without reading it all.
+fn read_limited(path: &Path) -> Result<String, String> {
+    use std::io::Read as _;
+    let f = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let mut buf = Vec::new();
+    f.take(nekoterm_store::settings_json::MAX_BYTES as u64 + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| e.to_string())?;
+    String::from_utf8(buf).map_err(|_| "the file is not valid UTF-8 text".to_string())
+}
+
+/// What the button's first step found.
+struct Found {
+    path: PathBuf,
+    /// The file as it is now: `None` when there is none.
+    existing: Option<Result<String, String>>,
+}
+
+impl SettingsDialog {
+    /// The "Open settings as JSON" button, shown in the header beside the search field.
+    pub(super) fn json_button(
+        &mut self,
+        p: &crate::ui::palette::Palette,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        gpui::div().flex_none().child(button(
+            "settings-open-json",
+            "Open settings as JSON",
+            ButtonKind::Secondary,
+            true,
+            p,
+            cx.listener(|this, _e, _w, cx| this.open_json(cx)),
+        ))
+    }
+
+    fn open_json(&mut self, cx: &mut Context<Self>) {
+        if crate::app::is_temporary(cx) {
+            self.toast(
+                ToastLevel::Warning,
+                "The temporary profile saves nothing, so there is no settings file.",
+                cx,
+            );
+            return;
+        }
+        if self.json.busy {
+            return;
+        }
+        self.json.busy = true;
+        // Settings still waiting in the debounce queue belong in the file.
+        self.flush(cx);
+        with_store(
+            cx,
+            |svc| -> Result<Found, String> {
+                let dir = svc
+                    .store()
+                    .path()
+                    .and_then(Path::parent)
+                    .map(Path::to_path_buf)
+                    .ok_or_else(|| "This profile has no data folder.".to_string())?;
+                let path = dir.join(FILE_NAME);
+                let existing = path.exists().then(|| read_limited(&path));
+                Ok(Found { path, existing })
+            },
+            |this, r, cx| match r {
+                Some(Ok(found)) => this.json_found(found, cx),
+                Some(Err(e)) => {
+                    this.json.busy = false;
+                    this.toast(ToastLevel::Error, e, cx);
+                }
+                None => this.json.busy = false,
+            },
+        );
+    }
+
+    /// Second step: take in unimported edits from a file that is already there, then write.
+    fn json_found(&mut self, found: Found, cx: &mut Context<Self>) {
+        let Found { path, existing } = found;
+        let mut backup: Option<String> = None;
+        match existing {
+            Some(Ok(text)) if !text.trim().is_empty() && text != self.json.baseline => {
+                if self.json.baseline.is_empty() {
+                    // A file from an earlier run: it cannot be told apart from stale values, so it
+                    // is kept as a backup instead of being imported or overwritten silently.
+                    if text != nekoterm_store::settings_json::export(&self.s) {
+                        backup = Some(text);
+                    }
+                } else {
+                    // Edits saved but not imported yet: import them before the file is rewritten.
+                    self.json_import(&text, cx);
+                }
+            }
+            Some(Err(e)) => {
+                self.json.busy = false;
+                self.toast(
+                    ToastLevel::Error,
+                    format!(
+                        "Could not read {}: {e}. Nothing was changed.",
+                        path.display()
+                    ),
+                    cx,
+                );
+                return;
+            }
+            _ => {}
+        }
+        let text = nekoterm_store::settings_json::export(&self.s);
+        let written = text.clone();
+        let target = path.clone();
+        let bak = backup.is_some();
+        with_store(
+            cx,
+            move |_svc| -> Result<(Option<Stamp>, Option<String>), String> {
+                if let Some(old) = &backup {
+                    let b = target.with_file_name(BACKUP_NAME);
+                    write_atomic(&b, old).map_err(|e| {
+                        format!("Could not keep the old file as {}: {e}", b.display())
+                    })?;
+                }
+                write_atomic(&target, &text).map_err(|e| {
+                    format!(
+                        "Could not replace {} ({e}). If an editor has the file open and locks it, close it there and try again.",
+                        target.display()
+                    )
+                })?;
+                // The stamp is taken before the editor starts, so nothing it does is mistaken
+                // for our own write.
+                let stamp = stamp_of(&target);
+                let open_err = nekoterm_core::platform::open_in_file_manager(&target)
+                    .err()
+                    .map(|e| format!("Could not open an editor: {e}"));
+                Ok((stamp, open_err))
+            },
+            move |this, r, cx| {
+                this.json.busy = false;
+                match r {
+                    Some(Ok((stamp, open_err))) => {
+                        this.json.path = Some(path.clone());
+                        this.json.baseline = written;
+                        this.json.handled = stamp;
+                        this.json.seen = None;
+                        this.json.retries = 0;
+                        this.start_json_watch(cx);
+                        let mut msg = match open_err {
+                            None => "Opened the settings file. Save it to apply changes; \
+                                     this stops when Settings is closed."
+                                .to_string(),
+                            Some(e) => format!("{e}. The file is {}.", path.display()),
+                        };
+                        if bak {
+                            msg.push_str(&format!(" The previous file is kept as {BACKUP_NAME}."));
+                        }
+                        this.toast(ToastLevel::Info, msg, cx);
+                    }
+                    Some(Err(e)) => this.toast(ToastLevel::Error, e, cx),
+                    None => {}
+                }
+            },
+        );
+    }
+
+    fn start_json_watch(&mut self, cx: &mut Context<Self>) {
+        if self.json.watch.is_some() {
+            return;
+        }
+        self.json.watch = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(POLL).await;
+                if this.update(cx, |d, cx| d.json_poll(cx)).is_err() {
+                    break;
+                }
+            }
+        }));
+    }
+
+    /// One tick: look at the file on a background thread, then decide on the UI thread.
+    fn json_poll(&mut self, cx: &mut Context<Self>) {
+        if self.json.busy || self.json.working.is_some() {
+            return;
+        }
+        let Some(path) = self.json.path.clone() else {
+            return;
+        };
+        self.json.working = Some(cx.spawn(async move |this, cx| {
+            let now = cx
+                .background_executor()
+                .spawn(async move { (stamp_of(&path), path) })
+                .await;
+            let _ = this.update(cx, |d, cx| {
+                d.json.working = None;
+                d.json_polled(now.0, now.1, cx)
+            });
+        }));
+    }
+
+    fn json_polled(&mut self, now: Option<Stamp>, path: PathBuf, cx: &mut Context<Self>) {
+        if self.json.busy {
+            return;
+        }
+        let (step, seen) = poll_step(self.json.handled, self.json.seen, now);
+        self.json.seen = seen;
+        let (Step::Read, Some(stamp)) = (step, now) else {
+            return;
+        };
+        self.json.working = Some(cx.spawn(async move |this, cx| {
+            let r = cx
+                .background_executor()
+                .spawn(async move { read_limited(&path) })
+                .await;
+            let _ = this.update(cx, |d, cx| {
+                d.json.working = None;
+                d.json_read(stamp, r, cx)
+            });
+        }));
+    }
+
+    /// The file was read. The version counts as handled only when it was usable, or after enough
+    /// retries; until then the next tick reads it again.
+    fn json_read(&mut self, stamp: Stamp, read: Result<String, String>, cx: &mut Context<Self>) {
+        if self.json.busy {
+            return;
+        }
+        let err = read.as_ref().err().cloned();
+        match classify_read(read) {
+            ReadOutcome::Retry => {
+                self.json.retries += 1;
+                if self.json.retries >= MAX_RETRIES {
+                    self.json.retries = 0;
+                    self.json.handled = Some(stamp);
+                    if let Some(e) = err {
+                        self.toast(
+                            ToastLevel::Error,
+                            format!("Could not read the settings file: {e}"),
+                            cx,
+                        );
+                    }
+                }
+            }
+            ReadOutcome::Import(text) => {
+                self.json.retries = 0;
+                self.json.handled = Some(stamp);
+                self.json_import(&text, cx);
+            }
+        }
+    }
+
+    /// Import `text` against the baseline and apply what it changes, then make it the baseline.
+    fn json_import(&mut self, text: &str, cx: &mut Context<Self>) {
+        // Compare against what the dialog holds now, edits still queued included.
+        self.flush(cx);
+        let mut imp =
+            nekoterm_store::settings_json::import_since(&self.s, text, &self.json.baseline);
+        self.json.baseline = text.to_string();
+        // The registry checks type and range; the installed themes are known here.
+        let known_theme = crate::app::themes(cx)
+            .iter()
+            .any(|t| t.id == imp.settings.theme_id);
+        if !known_theme && imp.report.applied.iter().any(|k| k == "theme_id") {
+            let cur = self.s.clone();
+            imp.reject_applied(&cur, "theme_id", "no theme has this id");
+        }
+        let report = &imp.report;
+        let level = if report.failed.is_some() {
+            ToastLevel::Error
+        } else if report.has_problems() {
+            ToastLevel::Warning
+        } else if report.applied.is_empty() {
+            ToastLevel::Info
+        } else {
+            ToastLevel::Success
+        };
+        let mut summary = report.summary();
+        if report.applied.iter().any(|k| k == "font_family") {
+            summary.push_str(" The font name is not checked against the installed fonts.");
+        }
+        if !report.applied.is_empty() {
+            let keys: Vec<String> = report.applied.clone();
+            let for_store = imp.clone();
+            let w: Write = Arc::new(move |s| for_store.apply_to(s));
+            imp.apply_to(&mut self.s);
+            if keys.iter().any(|k| k == "keybindings") {
+                self.keymap = crate::actions::Keymap::from_overrides(&self.s.keybindings);
+                self.kb_base = self.s.keybindings.clone();
+                // Anything half-done in the shortcut list refers to the old bindings.
+                self.capture = None;
+                self.pending_warn = None;
+                self.conflict = None;
+                self.key_msg = None;
+            }
+            self.write_all(vec![w], cx);
+            let refs: Vec<&str> = keys.iter().map(String::as_str).collect();
+            self.sync_widgets(&refs, cx);
+        }
+        cx.emit(AppRequest::Toast(level, summary));
+        cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::UNIX_EPOCH;
+
+    fn st(secs: u64, len: u64) -> Stamp {
+        (UNIX_EPOCH + Duration::from_secs(secs), len)
+    }
+
+    #[test]
+    fn our_own_write_is_never_read() {
+        let ours = Some(st(10, 500));
+        assert_eq!(poll_step(ours, None, ours), (Step::Idle, None));
+        assert_eq!(poll_step(ours, ours, ours), (Step::Idle, None));
+    }
+
+    #[test]
+    fn a_change_is_read_only_after_it_is_stable_across_two_ticks() {
+        let handled = Some(st(10, 500));
+        let a = Some(st(20, 480));
+        let (s1, seen) = poll_step(handled, None, a);
+        assert_eq!(s1, Step::Wait);
+        assert_eq!(seen, a);
+        assert_eq!(poll_step(handled, seen, a), (Step::Read, a));
+        // Still changing: the wait starts over.
+        let b = Some(st(21, 490));
+        assert_eq!(poll_step(handled, seen, b), (Step::Wait, b));
+    }
+
+    #[test]
+    fn an_empty_or_missing_file_is_left_alone() {
+        let handled = Some(st(10, 500));
+        assert_eq!(
+            poll_step(handled, None, Some(st(20, 0))),
+            (Step::Idle, None)
+        );
+        assert_eq!(
+            poll_step(handled, Some(st(20, 0)), None),
+            (Step::Idle, None)
+        );
+        // Without a baseline version a new file is also read once stable.
+        let a = Some(st(5, 9));
+        assert_eq!(poll_step(None, a, a), (Step::Read, a));
+    }
+
+    #[test]
+    fn an_unreadable_or_blank_file_is_retried_not_reported() {
+        assert_eq!(
+            classify_read(Err("sharing violation".into())),
+            ReadOutcome::Retry
+        );
+        assert_eq!(classify_read(Ok(String::new())), ReadOutcome::Retry);
+        assert_eq!(classify_read(Ok("  \r\n".into())), ReadOutcome::Retry);
+        assert_eq!(
+            classify_read(Ok("{}".into())),
+            ReadOutcome::Import("{}".into())
+        );
+    }
+
+    #[test]
+    fn baseline_diff_import_keeps_a_ui_change_made_after_the_snapshot() {
+        use nekoterm_store::settings::AppSettings;
+        use nekoterm_store::settings_json::{export, import_since};
+        let file = export(&AppSettings::default());
+        let now = AppSettings {
+            scrollback_lines: 123,
+            ..AppSettings::default()
+        };
+        let edited = file.replace("\"cursor_blink\": false", "\"cursor_blink\": true");
+        let imp = import_since(&now, &edited, &file);
+        assert_eq!(imp.settings.scrollback_lines, 123);
+        assert!(imp.settings.cursor_blink);
+    }
+
+    #[test]
+    fn write_atomic_replaces_the_file_and_leaves_no_temporary() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE_NAME);
+        write_atomic(&path, "first").unwrap();
+        write_atomic(&path, "second").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "second");
+        let names: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        assert_eq!(names, vec![FILE_NAME.to_string()]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_file_is_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE_NAME);
+        write_atomic(&path, "x").unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o077, 0, "{mode:o}");
+    }
+
+    #[test]
+    fn a_failed_write_leaves_the_old_file_and_no_temporary() {
+        let dir = tempfile::tempdir().unwrap();
+        // The target is a directory, so the final rename fails.
+        let path = dir.path().join(FILE_NAME);
+        std::fs::create_dir(&path).unwrap();
+        assert!(write_atomic(&path, "x").is_err());
+        let count = std::fs::read_dir(dir.path()).unwrap().count();
+        assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn the_stamp_changes_when_the_content_length_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE_NAME);
+        assert!(stamp_of(&path).is_none());
+        write_atomic(&path, "a").unwrap();
+        let a = stamp_of(&path);
+        write_atomic(&path, "abc").unwrap();
+        assert_ne!(a, stamp_of(&path));
+    }
+
+    #[test]
+    fn an_oversized_file_is_not_read_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE_NAME);
+        let big = "x".repeat(nekoterm_store::settings_json::MAX_BYTES + 10);
+        std::fs::write(&path, &big).unwrap();
+        let t = read_limited(&path).unwrap();
+        assert_eq!(t.len(), nekoterm_store::settings_json::MAX_BYTES + 1);
+    }
+}
