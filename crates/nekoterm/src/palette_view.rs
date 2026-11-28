@@ -1,5 +1,12 @@
 //! Command palette (Ctrl+Shift+P): every action with its current shortcut, filtered as
-//! you type, Up/Down/Enter/Esc.
+//! you type, Up/Down/Enter/Esc. Saved quick commands are listed after the actions as
+//! "Run quick command: <name>", found by name and by description.
+//!
+//! The quick-command entries are a snapshot read when the palette opens (the root fills them in a
+//! moment later, off the UI thread). Settings is a modal dialog and closes the palette, so the list
+//! cannot be edited while the palette is open; and an entry only carries an id: running it reads
+//! the command from the store at that moment, so an entry that is out of date runs the current
+//! command, or says it no longer exists.
 
 use crate::actions::{Action, listed};
 use crate::app::{AppRequest, KeymapGlobal};
@@ -52,6 +59,7 @@ fn subsequence_score(q: &[char], title: &str) -> Option<usize> {
 
 /// Actions matching `query`, best first (stable for equal scores, so the list order is
 /// the registry order when the query is empty).
+#[cfg(test)]
 pub fn filter_actions(query: &str) -> Vec<Action> {
     let mut v: Vec<(usize, usize, Action)> = listed()
         .into_iter()
@@ -62,11 +70,108 @@ pub fn filter_actions(query: &str) -> Vec<Action> {
     v.into_iter().map(|(_, _, a)| a).collect()
 }
 
+/// A saved quick command as the palette lists it (the text is not here: it is read when run).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QuickEntry {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+}
+
+impl QuickEntry {
+    /// The title shown (the name is untrusted text: sanitised, one line).
+    pub fn title(&self) -> String {
+        format!(
+            "Run quick command: {}",
+            crate::ui::display::display_text(&self.name, 60)
+        )
+    }
+
+    pub fn action(&self) -> Action {
+        Action::RunQuickCommand {
+            id: self.id.clone(),
+        }
+    }
+}
+
+/// One row of the palette.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Entry {
+    Action(Action),
+    Quick(QuickEntry),
+}
+
+impl Entry {
+    pub fn title(&self) -> String {
+        match self {
+            Entry::Action(a) => a.title(),
+            Entry::Quick(q) => q.title(),
+        }
+    }
+
+    pub fn action(&self) -> Action {
+        match self {
+            Entry::Action(a) => a.clone(),
+            Entry::Quick(q) => q.action(),
+        }
+    }
+}
+
+/// Added to a description match so that a name match always ranks first.
+const DESCRIPTION_PENALTY: usize = 5000;
+
+/// Rows matching `query`: actions, then quick commands, each group in its own order when the
+/// scores tie. A quick command matches by its title ("Run quick command: name", so typing "run
+/// quick" lists them all) or by its description.
+pub fn filter_entries(query: &str, quick: &[QuickEntry]) -> Vec<Entry> {
+    let mut v: Vec<(usize, usize, Entry)> = listed()
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, a)| match_score(query, &a.title()).map(|s| (s, i, Entry::Action(a))))
+        .collect();
+    let base = v.len() + listed().len();
+    for (i, q) in quick.iter().enumerate() {
+        let by_name = match_score(query, &q.title());
+        let by_description = if q.description.trim().is_empty() {
+            None
+        } else {
+            match_score(query, &q.description).map(|s| s + DESCRIPTION_PENALTY)
+        };
+        if let Some(s) = by_name.into_iter().chain(by_description).min() {
+            v.push((s, base + i, Entry::Quick(q.clone())));
+        }
+    }
+    v.sort_by_key(|(s, i, _)| (*s, *i));
+    v.into_iter().map(|(_, _, e)| e).collect()
+}
+
+/// How many rows the palette draws at once.
+pub const VISIBLE_ROWS: usize = 12;
+
+/// The first row to draw so that `selected` is on screen: `first` stays where it is while the
+/// selection is inside the window (the list does not jump), and moves just enough when it is
+/// not (a wrap from the first row to the last, or the other way). Never past the point where the
+/// window would run beyond the list. For `len > 0` and `selected < len` the result `f` always
+/// satisfies `f <= selected < f + cap` and `f + cap <= len.max(cap)`.
+pub fn scroll_into_view(first: usize, selected: usize, len: usize, cap: usize) -> usize {
+    let cap = cap.max(1);
+    let mut f = first;
+    if selected < f {
+        f = selected;
+    } else if selected >= f + cap {
+        f = selected + 1 - cap;
+    }
+    f.min(len.saturating_sub(cap))
+}
+
 pub struct CommandPalette {
     field: Entity<TextField>,
     focus: FocusHandle,
-    results: Vec<Action>,
+    results: Vec<Entry>,
+    quick: Vec<QuickEntry>,
     selected: usize,
+    /// The first row drawn (see [`scroll_into_view`]).
+    first: usize,
     /// The active tab's session has ended: "Start / stop logging" says it cannot run.
     log_ended: bool,
     _sub: Subscription,
@@ -89,8 +194,9 @@ impl CommandPalette {
             |this, f, ev: &FieldEvent, _window, cx| match ev {
                 FieldEvent::Changed => {
                     let q = f.read(cx).text().to_string();
-                    this.results = filter_actions(&q);
+                    this.results = filter_entries(&q, &this.quick);
                     this.selected = 0;
+                    this.first = 0;
                     cx.notify();
                 }
                 FieldEvent::Submit => this.run_selected(cx),
@@ -101,17 +207,34 @@ impl CommandPalette {
         CommandPalette {
             field,
             focus: cx.focus_handle(),
-            results: filter_actions(""),
+            results: filter_entries("", &[]),
+            quick: Vec::new(),
             selected: 0,
+            first: 0,
             log_ended,
             _sub: sub,
         }
     }
 
+    /// The quick commands read from the store: listed from now on. The query typed meanwhile
+    /// stays; the selection stays on the same row when that row is still there.
+    pub fn set_quick(&mut self, quick: Vec<QuickEntry>, cx: &mut Context<Self>) {
+        let keep = self.results.get(self.selected).cloned();
+        self.quick = quick;
+        let q = self.field.read(cx).text().to_string();
+        self.results = filter_entries(&q, &self.quick);
+        self.selected = keep
+            .and_then(|k| self.results.iter().position(|r| *r == k))
+            .unwrap_or(0);
+        self.first = scroll_into_view(self.first, self.selected, self.results.len(), VISIBLE_ROWS);
+        cx.notify();
+    }
+
     fn run_selected(&mut self, cx: &mut Context<Self>) {
-        let Some(a) = self.results.get(self.selected).cloned() else {
+        let Some(e) = self.results.get(self.selected) else {
             return;
         };
+        let a = e.action();
         // The root closes the palette before it runs the action.
         cx.emit(AppRequest::Run(a));
     }
@@ -122,6 +245,8 @@ impl CommandPalette {
                 if !self.results.is_empty() {
                     self.selected = (self.selected + 1) % self.results.len();
                 }
+                self.first =
+                    scroll_into_view(self.first, self.selected, self.results.len(), VISIBLE_ROWS);
                 cx.stop_propagation();
                 cx.notify();
             }
@@ -129,6 +254,8 @@ impl CommandPalette {
                 if !self.results.is_empty() {
                     self.selected = (self.selected + self.results.len() - 1) % self.results.len();
                 }
+                self.first =
+                    scroll_into_view(self.first, self.selected, self.results.len(), VISIBLE_ROWS);
                 cx.stop_propagation();
                 cx.notify();
             }
@@ -145,7 +272,7 @@ impl Render for CommandPalette {
             .try_global::<KeymapGlobal>()
             .map(|k| k.0.clone())
             .unwrap_or_default();
-        let mut list = div().flex().flex_col().max_h(px(360.0)).overflow_hidden();
+        let mut list = div().flex().flex_col().overflow_hidden();
         if self.results.is_empty() {
             list = list.child(
                 div()
@@ -154,9 +281,29 @@ impl Render for CommandPalette {
                     .child("No matching command"),
             );
         }
-        for (i, a) in self.results.iter().take(14).enumerate() {
+        // The selected row is always among the rows drawn.
+        let first = scroll_into_view(self.first, self.selected, self.results.len(), VISIBLE_ROWS);
+        let total = self.results.len();
+        for (i, a) in self
+            .results
+            .iter()
+            .enumerate()
+            .skip(first)
+            .take(VISIBLE_ROWS)
+        {
             let sel = i == self.selected;
-            let act = a.clone();
+            let right = match a {
+                Entry::Action(x) => keymap.label(x).unwrap_or_default(),
+                Entry::Quick(q) => keymap
+                    .label(&q.action())
+                    .unwrap_or_else(|| crate::ui::display::display_text(&q.description, 36)),
+            };
+            let title = match a {
+                Entry::Action(x) if self.log_ended && *x == Action::ToggleLogging => {
+                    format!("{} (session ended)", x.title())
+                }
+                other => other.title(),
+            };
             list = list.child(
                 div()
                     .id(("palette-row", i))
@@ -169,19 +316,22 @@ impl Render for CommandPalette {
                     .text_color(hsla(if sel { p.selected_text } else { p.text }))
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _e, _window, cx| {
-                        this.selected = this.results.iter().position(|x| *x == act).unwrap_or(0);
+                        this.selected = i;
                         this.run_selected(cx);
                     }))
-                    .child(if self.log_ended && *a == Action::ToggleLogging {
-                        format!("{} (session ended)", a.title())
-                    } else {
-                        a.title()
-                    })
-                    .child(
-                        div()
-                            .text_color(hsla(p.text_dim))
-                            .child(keymap.label(a).unwrap_or_default()),
-                    ),
+                    .child(title)
+                    .child(div().text_color(hsla(p.text_dim)).child(right)),
+            );
+        }
+        if total > VISIBLE_ROWS {
+            let last = (first + VISIBLE_ROWS).min(total);
+            list = list.child(
+                div()
+                    .px(px(10.0))
+                    .py(px(3.0))
+                    .text_size(px(11.0))
+                    .text_color(hsla(p.text_dim))
+                    .child(format!("Rows {}-{} of {total}", first + 1, last)),
             );
         }
         div()
@@ -208,6 +358,43 @@ impl Render for CommandPalette {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_selected_row_is_always_in_the_rows_drawn() {
+        // Every list length and window size, walked through every wrap in both directions.
+        for len in 1..40usize {
+            for cap in [1usize, 2, 5, 14] {
+                let mut first = 0;
+                let mut sel = 0usize;
+                // Down past the end (wraps to the first), then Up past the start (wraps to the
+                // last), then a mixed walk.
+                let mut moves: Vec<bool> = vec![true; len + 2];
+                moves.extend(vec![false; len + 2]);
+                moves.extend((0..200).map(|i| (i * 7 + i / 3) % 5 < 2));
+                for down in moves {
+                    sel = if down {
+                        (sel + 1) % len
+                    } else {
+                        (sel + len - 1) % len
+                    };
+                    first = scroll_into_view(first, sel, len, cap);
+                    assert!(
+                        first <= sel && sel < first + cap,
+                        "len {len} cap {cap} sel {sel} first {first}"
+                    );
+                    assert!(first + cap <= len.max(cap), "window runs past the list");
+                }
+            }
+        }
+        // The wrap that was not drawn: Up from the first row of a long list lands on the last row,
+        // and the window shows it.
+        let first = scroll_into_view(0, 99, 100, VISIBLE_ROWS);
+        assert_eq!(first, 100 - VISIBLE_ROWS);
+        // Inside the window the list does not move.
+        assert_eq!(scroll_into_view(10, 12, 100, VISIBLE_ROWS), 10);
+        // A short list never scrolls.
+        assert_eq!(scroll_into_view(0, 3, 5, VISIBLE_ROWS), 0);
+    }
 
     #[test]
     fn empty_query_lists_everything_in_registry_order() {
@@ -238,6 +425,70 @@ mod tests {
                 < match_score("new", "Open a new thing").unwrap()
         );
         assert_eq!(filter_actions("settings").first(), Some(&Action::Settings));
+    }
+
+    fn quick(id: &str, name: &str, description: &str) -> QuickEntry {
+        QuickEntry {
+            id: id.into(),
+            name: name.into(),
+            description: description.into(),
+        }
+    }
+
+    #[test]
+    fn quick_commands_are_listed_after_the_actions_and_found_by_name_and_description() {
+        let q = vec![
+            quick("1", "Restart nginx", ""),
+            quick("2", "disk", "show free space on every mount"),
+            quick("3", "Tail logs", "follow the journal"),
+        ];
+        let all = filter_entries("", &q);
+        assert_eq!(all.len(), listed().len() + 3);
+        assert!(matches!(all[0], Entry::Action(_)));
+        assert!(matches!(all.last(), Some(Entry::Quick(e)) if e.id == "3"));
+        // By name, with the "Run quick command" wording.
+        let hit = filter_entries("run quick restart", &q);
+        assert!(
+            matches!(hit.first(), Some(Entry::Quick(e)) if e.id == "1"),
+            "{hit:?}"
+        );
+        let title = hit.first().map(Entry::title).unwrap_or_default();
+        assert_eq!(title, "Run quick command: Restart nginx");
+        // By description only.
+        let hit = filter_entries("journal", &q);
+        assert!(
+            hit.iter()
+                .any(|e| matches!(e, Entry::Quick(x) if x.id == "3"))
+        );
+        assert!(
+            !hit.iter()
+                .any(|e| matches!(e, Entry::Quick(x) if x.id == "1"))
+        );
+        // Typing "run quick" lists every quick command first.
+        let hit = filter_entries("run quick", &q);
+        assert!(
+            hit.iter().take(3).all(|e| matches!(e, Entry::Quick(_))),
+            "{hit:?}"
+        );
+        // A name match outranks a description match of another command.
+        let q = vec![
+            quick("a", "x", "backup the database"),
+            quick("b", "backup", ""),
+        ];
+        let hit = filter_entries("backup", &q);
+        let pos = |id: &str| {
+            hit.iter()
+                .position(|e| matches!(e, Entry::Quick(x) if x.id == id))
+        };
+        assert!(pos("b") < pos("a"), "{hit:?}");
+    }
+
+    #[test]
+    fn a_quick_entry_runs_the_action_for_its_id_and_a_hostile_name_is_one_clean_line() {
+        let e = quick("id-1", "a\nb\u{202e}c", "");
+        assert_eq!(e.action(), Action::RunQuickCommand { id: "id-1".into() });
+        let t = e.title();
+        assert!(!t.contains('\n') && !t.contains('\u{202e}'), "{t:?}");
     }
 
     #[test]

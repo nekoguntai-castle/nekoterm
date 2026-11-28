@@ -13,7 +13,8 @@
 #   3. A divider drag changes the columns `stty size` reports in both neighbours.
 #   4. Resize by keyboard (ctrl+alt+shift+arrows) changes `stty size` in both panes.
 #   5. Zoom: the pane fills the tab (its columns grow), zoom again restores the size; a focus
-#      move ends the zoom.
+#      move ends the zoom. A zoomed tab shows a "Zoomed, 1 of N" chip in the pane and a marker on
+#      the tab (accent pixels in fixed boxes of the shots); a click on the chip unzooms; both go.
 #   6. Close the middle pane (asks; Tab, Enter confirms): only its shell ends, the others live on and
 #      the neighbour takes the keyboard.
 #   7. `exit` in one pane closes only that pane (the others keep running).
@@ -78,6 +79,16 @@ start_app() {
   sleep 2.5
   $XI move $((WX+600)) $((WY+300))
 }
+# Pixels of exactly the accent colour (the zoom chip's border, the tab's "zoom" marker) in a box of
+# a shot: the chip is at the zoomed pane's bottom right, the marker beside the tab title. The pane
+# border of an unzoomed tab lies outside both boxes.
+accentpx() { python3 -W ignore -c "
+import sys
+from PIL import Image
+im = Image.open(sys.argv[1]).convert('RGB').crop(tuple(int(v) for v in sys.argv[2:6]))
+print(sum(1 for p in im.getdata() if p == (36, 114, 200)))" "$OUT/$1.png" "$2" "$3" "$4" "$5"; }
+chippx() { accentpx "$1" 900 605 990 636; }
+tabpx() { accentpx "$1" 100 4 240 26; }
 hits() { cat "$OUT"/hit.* 2>/dev/null | wc -l; }
 hitsof() { [ -s "$OUT/hit.$(tr / _ < "$OUT/t$1")" ] && wc -l < "$OUT/hit.$(tr / _ < "$OUT/t$1")" || echo 0; }
 
@@ -156,6 +167,15 @@ key ctrl+shift+z 1.0
 run "stty size > \"$OUT/z_after\"" 0.6
 check "zoom again: the size is back ($(cols "$OUT/z_after"))" '[ "$(cols "$OUT/z_after")" = "$(cols "$OUT/z_before")" ]'
 shot p08-unzoomed
+check "zoomed: the chip is drawn in the pane ($(chippx p07-zoomed) accent pixels) and the tab says zoom ($(tabpx p07-zoomed))" '[ "$(chippx p07-zoomed)" -gt 150 ] && [ "$(tabpx p07-zoomed)" -gt 20 ]'
+check "not zoomed: no chip and no tab marker ($(chippx p08-unzoomed), $(tabpx p08-unzoomed))" '[ "$(chippx p08-unzoomed)" = 0 ] && [ "$(tabpx p08-unzoomed)" = 0 ]'
+key ctrl+shift+z 0.8
+shot p08b-zoomed-again
+check "zoomed again: the chip is back ($(chippx p08b-zoomed-again))" '[ "$(chippx p08b-zoomed-again)" -gt 150 ]'
+$XI click $((WX+950)) $((WY+625)); sleep 0.8
+shot p08c-chip-clicked
+run "stty size > \"$OUT/z_chip\"" 0.6
+check "a click on the chip ended the zoom (columns $(cols "$OUT/z_chip") = $(cols "$OUT/z_before"), chip and marker gone)" '[ "$(cols "$OUT/z_chip")" = "$(cols "$OUT/z_before")" ] && [ "$(chippx p08c-chip-clicked)" = 0 ] && [ "$(tabpx p08c-chip-clicked)" = 0 ]'
 key ctrl+shift+z 0.8
 key alt+shift+Right 0.8
 shot p09-focus-move-ended-the-zoom

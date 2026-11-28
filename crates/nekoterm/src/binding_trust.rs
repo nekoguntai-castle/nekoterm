@@ -36,6 +36,10 @@
 //! confirmed (the record is written with the binding). Records of bindings that no longer exist
 //! are dropped whenever keybindings are loaded or written ([`apply`]).
 //!
+//! A binding for `run_quick_command` is confirmed against a fingerprint of the command's id and
+//! content ([`TrustKey::quick_command_fingerprint`]): editing the text, or an import that changes
+//! it, asks again. The dialog shows the whole text (`quick_run::detail_lines`).
+//!
 //! # Marking new actions
 //!
 //! Any future action that sends text to a session, runs a snippet, opens a URL or starts
@@ -169,6 +173,22 @@ impl TrustKey {
             *b = u8::from_str_radix(s.get(i * 2..i * 2 + 2)?, 16).ok()?;
         }
         Some(TrustKey(zeroize::Zeroizing::new(out)))
+    }
+
+    /// The keyed fingerprint of a quick command's content (`content` is the store's own
+    /// fingerprint of its text and Enter flag) for the command `id`. A binding that runs a quick
+    /// command is confirmed against this, so editing the text asks again.
+    pub fn quick_command_fingerprint(&self, id: &str, content: &str) -> String {
+        let Ok(mut m) = <Hmac<sha2::Sha256> as KeyInit>::new_from_slice(&self.0[..]) else {
+            return "h2:invalid".into();
+        };
+        m.update(b"nekoterm-binding-trust-v2\0quick-command\0");
+        m.update(id.as_bytes());
+        m.update(b"\0");
+        m.update(content.as_bytes());
+        let tag = m.finalize().into_bytes();
+        let hex: String = tag.iter().map(|b| format!("{b:02x}")).collect();
+        format!("{FP_PREFIX}{hex}")
     }
 
     /// A keyed tag (hex) over `data`, separated from every other use of the key by `domain`.
@@ -1348,5 +1368,47 @@ mod tests {
         assert!(!s.extra.contains_key(SETTING_KEY));
         // It is not an allow-listed (exported) setting.
         assert!(!nekoterm_store::settings::PORTABLE_SETTINGS.contains(&SETTING_KEY));
+    }
+
+    /// A binding that runs a quick command is confirmed against the command's id and content:
+    /// the same text confirms again, an edited text or another id does not.
+    #[test]
+    fn a_quick_command_confirmation_is_bound_to_id_and_content() {
+        use nekoterm_store::quick_commands::content_fingerprint;
+        let key = TrustKey::ephemeral();
+        let fp = |id: &str, text: &str, enter: bool| {
+            key.quick_command_fingerprint(id, &content_fingerprint(text, enter))
+        };
+        let base = fp("q1", "ls -l", false);
+        assert!(base.starts_with(FP_PREFIX));
+        assert_eq!(base, fp("q1", "ls -l", false));
+        assert_ne!(base, fp("q1", "ls -la", false), "an edited text asks again");
+        assert_ne!(base, fp("q1", "ls -l", true), "the Enter flag counts");
+        assert_ne!(base, fp("q2", "ls -l", false), "another command");
+        assert_ne!(
+            base,
+            TrustKey::ephemeral()
+                .quick_command_fingerprint("q1", &content_fingerprint("ls -l", false)),
+            "another machine's key never matches"
+        );
+        // The record is kept while the binding exists and goes with it.
+        let c = Chord::parse("alt-1").expect("chord");
+        let action = Action::RunQuickCommand { id: "q1".into() };
+        let mut s = AppSettings {
+            keybindings: BTreeMap::from([(
+                "run_quick_command:id=q1".to_string(),
+                "alt-1".to_string(),
+            )]),
+            ..AppSettings::default()
+        };
+        let r = record(&c, &action, &base);
+        assert!(apply(&mut s, std::slice::from_ref(&r)));
+        assert!(records(&s).contains(&r));
+        // The edited command's record is a different line: the old one does not confirm it.
+        let edited = record(&c, &action, &fp("q1", "rm -rf x", false));
+        assert!(!records(&s).contains(&edited));
+        s.keybindings.clear();
+        assert!(apply(&mut s, &[]));
+        assert!(records(&s).is_empty());
     }
 }

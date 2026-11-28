@@ -31,10 +31,12 @@ What works today (the live state is in [docs/TRACKER.md](docs/TRACKER.md)):
 - **Split panes**, tabs, a command palette, rebindable keyboard shortcuts and broadcast typing to several panes.
 - **Shell integration**: per-pane working directory, command marks, jump to previous or next prompt
   ([details](docs/features/shell-integration.md)).
+- **Quick commands**: saved text sent to the active pane from the palette or a shortcut; anything that came from an
+  import or would run several lines asks first and shows the whole text ([details](docs/features/quick-commands.md)).
 - **Links and command line**: `ssh://` and `telnet://` links (always asked about first), `--bookmark`, `--connect`.
 - One instance per profile, so a second launch hands its request to the running window.
 
-Not built yet: remote desktop (RDP/VNC), sync, quick commands, an in-band transfer UI (the engine exists),
+Not built yet: remote desktop (RDP/VNC), sync, an in-band transfer UI (the engine exists),
 translations, auto-update, drag to rearrange panes. See the tracker's build order.
 
 ## Install
@@ -103,6 +105,8 @@ nekoterm --help
 | [docs/features/sftp-files.md](docs/features/sftp-files.md) | Files pane, SFTP transfers |
 | [docs/features/application-shell.md](docs/features/application-shell.md) | profiles, sidebar, bookmarks, secrets, panes, broadcast typing |
 | [docs/features/shell-integration.md](docs/features/shell-integration.md) | working directory, command marks |
+| [docs/features/quick-commands.md](docs/features/quick-commands.md) | quick commands |
+| [docs/handover-linux.md](docs/handover-linux.md) | handover from the Linux session: open branches, how features were verified, open decisions |
 | [docs/testing.md](docs/testing.md) | self-test, benchmarks, end-to-end scripts, test hooks, CI |
 | [docs/status.md](docs/status.md) | earlier status list (partial and missing items) |
 | [docs/windows-arm64.md](docs/windows-arm64.md) | Windows state, verification, packaging |

@@ -16,6 +16,8 @@ pub struct TabSpec {
     pub kind_icon: Option<&'static str>,
     /// A background tab is waiting for the user (a password prompt): drawn as a marker.
     pub attention: bool,
+    /// The tab shows one pane of several (`Tab::zoom_indicator`): a short marker by the title.
+    pub zoomed: bool,
 }
 
 /// Index after moving `delta` tabs from `active` (wrapping). `active` stays when there is nothing to cycle.
@@ -100,23 +102,36 @@ pub fn tab_strip(
         if let Some(icon) = t.kind_icon {
             tab = tab.child(div().flex_none().text_color(hsla(p.text_dim)).child(icon));
         }
-        tab = tab
-            .child(div().flex_1().min_w_0().truncate().child(title))
-            .child(
+        tab = tab.child(div().flex_1().min_w_0().truncate().child(title));
+        if t.zoomed {
+            tab = tab.child(
                 div()
-                    .id(("tab-close", tid))
+                    .id(("tab-zoomed", tid))
                     .flex_none()
-                    .px_1()
-                    .rounded_sm()
-                    .text_color(hsla(p.text_dim))
-                    .hover(move |s| s.bg(hsla(p.hover)).text_color(hsla(p.text)))
-                    .child("\u{00d7}")
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(move |_, w, cx| {
-                        close(tid, w, cx);
-                        cx.stop_propagation();
-                    }),
+                    .px(px(4.0))
+                    .rounded(px(3.0))
+                    .border_1()
+                    .border_color(hsla(p.accent))
+                    .text_size(px(10.0))
+                    .text_color(hsla(p.accent))
+                    .child("zoom"),
             );
+        }
+        tab = tab.child(
+            div()
+                .id(("tab-close", tid))
+                .flex_none()
+                .px_1()
+                .rounded_sm()
+                .text_color(hsla(p.text_dim))
+                .hover(move |s| s.bg(hsla(p.hover)).text_color(hsla(p.text)))
+                .child("\u{00d7}")
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(move |_, w, cx| {
+                    close(tid, w, cx);
+                    cx.stop_propagation();
+                }),
+        );
         row = row.child(tab);
     }
     div()

@@ -66,7 +66,10 @@ behaviour of the window itself.
   would make one is refused with a message, and a resize, a divider drag or a shrinking window keeps every pane at that minimum
   while the space allows it. When the active pane closes (or ends) the next pane in layout order takes the keyboard, else the
   previous one. Zoom shows the active pane at the tab's full size and ends when another pane becomes active, the zoomed pane
-  closes, one pane is left, or a split, a resize or a focus move is asked for; a hidden pane ending leaves it alone. A press on a
+  closes, one pane is left, or a split, a resize or a focus move is asked for; a hidden pane ending leaves it alone. A zoomed tab says so twice: a small "zoom" marker beside its title on the tab strip, and a
+  "Zoomed, 1 of N" chip at the bottom right of the zoomed pane (N counts the hidden panes); a click on the chip is the zoom action
+  again. Both are worked out at every draw from the tab's zoom and layout (`Tab::zoom_indicator`), never stored, so they follow a
+  pane that closes or is added and are gone when the zoom ends. A press on a
   pane makes it the active one. A prompt (host key, password, login) never stays hidden: it ends a zoom that hides it (or
   refuses to start one), and a waiting pane that is not the active one has its border in the attention colour and marks the tab.
   A split whose connect finishes late adds its pane to its own tab and leaves the shown tab and the keyboard where they are; one
