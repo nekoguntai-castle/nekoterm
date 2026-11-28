@@ -1,0 +1,31 @@
+[package]
+name = "nekoterm-setup"
+version = "0.1.0"
+edition = "2021"
+description = "NekoTerm per-user Windows installer and uninstaller (one small exe; the payload zip is appended to it by scripts/windows/build-setup.ps1)"
+license = "MIT"
+publish = false
+
+[[bin]]
+name = "nekoterm-setup"
+path = "src/main.rs"
+
+[dependencies]
+# Pure Rust and tiny; the payload is read, hashed and unzipped with these two. No GUI, no async, no network.
+sha2 = "0.11"
+miniz_oxide = "0.8"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Com",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Registry",
+    "Win32_System_SystemInformation",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }

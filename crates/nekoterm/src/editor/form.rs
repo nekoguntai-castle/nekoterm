@@ -89,6 +89,8 @@ pub struct FormModel {
     pub keepalive_interval: String,
     pub keepalive_max: String,
     pub legacy: bool,
+    /// X11 forwarding (off / restricted / trusted).
+    pub x11: nekoterm_store::model::X11Mode,
     pub forwards: Vec<FwdForm>,
     pub term: String,
     // shared by SSH and Local
@@ -238,6 +240,7 @@ impl FormModel {
             keepalive_interval: String::new(),
             keepalive_max: String::new(),
             legacy: false,
+            x11: nekoterm_store::model::X11Mode::Off,
             forwards: Vec::new(),
             term: "xterm-256color".into(),
             start_dir: String::new(),
@@ -318,6 +321,7 @@ impl FormModel {
                     .unwrap_or_default();
                 m.keepalive_max = s.keepalive_max.map(|v| v.to_string()).unwrap_or_default();
                 m.legacy = s.legacy_algorithms;
+                m.x11 = s.x11;
                 m.forwards = s
                     .forwards
                     .iter()
@@ -578,6 +582,7 @@ impl FormModel {
         s.keepalive_interval_secs = self.keepalive_interval.trim().parse().ok();
         s.keepalive_max = self.keepalive_max.trim().parse().ok();
         s.legacy_algorithms = self.legacy;
+        s.x11 = self.x11;
         s.start_directory = opt(&self.start_dir);
         s.startup_input = opt(&self.startup_input);
         s.env = env;

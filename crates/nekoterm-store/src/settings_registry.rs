@@ -896,6 +896,15 @@ static REGISTRY: &[SettingInfo] = &[
         "Imported keyboard shortcuts you allowed to open a bookmark",
     )
     .secret(),
+    row(
+        "ui.trusted_x11_hosts",
+        Kind::TextList,
+        DefaultValue::Absent(&DefaultValue::EmptyList),
+        None,
+        "Hosts allowed trusted X11 forwarding",
+        "records of host keys the user allowed to get trusted X11 forwarding (full access to the local X session)",
+    )
+    .secret(),
 ];
 
 #[cfg(test)]
