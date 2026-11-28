@@ -393,10 +393,7 @@ mod tests {
             assert!(!again.reset, "{next:?}");
         }
         // Material to another material keeps the frame; never extended: nothing to give back.
-        assert_eq!(
-            frame_step(true, Mode::Material(Backdrop::Acrylic)).reset,
-            false
-        );
+        assert!(!frame_step(true, Mode::Material(Backdrop::Acrylic)).reset);
         assert!(!frame_step(false, Mode::Clear).reset);
         assert!(!frame_step(false, Mode::Solid).reset);
     }
