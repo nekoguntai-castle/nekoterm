@@ -32,6 +32,17 @@ foreach ($k in $files.Keys) {
     if ((Get-Item -LiteralPath $files[$k]).Length -eq 0) { Fail "$($files[$k]) is empty" }
 }
 
+
+# ConPTY-NOTICE.txt must describe the ConPTY package the release ships: the version pinned in scripts/ci/conpty-nupkg.sha256.
+$pin = Join-Path (Join-Path (Join-Path $RepoRoot 'scripts') 'ci') 'conpty-nupkg.sha256'
+$pinLine = Get-Content -LiteralPath $pin | Where-Object { $_ -match '^version\s+\S+\s*$' } | Select-Object -First 1
+if (-not $pinLine) { Fail "no 'version <x>' line in $pin" }
+$conptyVersion = ($pinLine.Trim() -split '\s+')[1]
+$noticeText = [System.IO.File]::ReadAllText($files['ConPTY-NOTICE.txt'])
+if ($noticeText -notmatch ('(?m)^\s*Version:\s+' + [regex]::Escape($conptyVersion) + '\s*$')) {
+    Fail "ConPTY-NOTICE.txt does not name the pinned ConPTY version $conptyVersion (scripts/ci/conpty-nupkg.sha256). Update the notice (and its pinned NOTICE.md) when the pin changes."
+}
+
 & (Join-Path $PSScriptRoot 'gen-third-party.ps1') -Check
 if ($LASTEXITCODE -ne 0) { Fail 'THIRD-PARTY-RUST.txt is stale or could not be checked' }
 

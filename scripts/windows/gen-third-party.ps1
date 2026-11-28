@@ -5,21 +5,29 @@
 
 .DESCRIPTION
   Which crates: the union, for both Windows targets (aarch64-pc-windows-msvc and x86_64-pc-windows-msvc), of
-  `cargo tree -p <package> --target <triple> -e normal --prefix none` for the packages nekoterm and
+  `cargo tree -p <package> --target <triple> -e normal,no-proc-macro --prefix none` for the packages nekoterm and
   nekoterm-setup (default features, so what `cargo build --release -p <package> --target <triple>` links).
-  Crates that exist only for other operating systems, build scripts and dev dependencies are not listed.
+  Not listed: crates that exist only for other operating systems, dev dependencies, and everything that runs only at
+  build time (build scripts, procedural macros and the crates only they use: `no-proc-macro`, with build
+  dependencies left out by `normal`). The Rust standard library is not a crate of the lock; its notices are Part 3.
   NekoTerm's own crates (crates/*) are left out: their licence is the repository LICENSE.
 
-  Licence texts: the LICENSE*, COPYING*, UNLICENSE* and NOTICE* files in each crate's own source folder (the
-  cargo registry, or third_party/ for the patched crates). Files whose name says (L/A)GPL are skipped: for a
+  Licence texts: the LICENSE*, COPYING*, COPYRIGHT*, AUTHORS*, UNLICENSE* and NOTICE* files in each crate's own source folder (the
+  cargo registry, or third_party/ for the patched crates), plus the `license-file` of Cargo.toml when it exists. Files
+  whose name says (L/A)GPL are skipped (a crate whose used licence is GPL or LGPL fails the run): for a
   dual-licensed crate the permissive option is used (docs/licences.md, "How dual-licensed crates are used").
   A crate that ships no licence file gets the standard SPDX text of the licence it is used under, from
   packaging/windows/licenses/spdx/; the file lists those crates.
 
   Identical texts are written once (Part 2) and each crate points to them (Part 1).
 
+  Part 3 is the Rust standard library: the text of share/doc/rust/COPYRIGHT-library.html of the toolchain that
+  rust-toolchain.toml pins (`rustc --print sysroot`, no download), turned into plain text. The run fails if that file
+  is missing.
+
   Output is sorted and has no dates or paths, so a rerun gives the same bytes. No network: it runs
-  `cargo metadata --offline --locked`. If a crate source is missing, run `cargo fetch --locked` first.
+  `cargo metadata --offline --locked --filter-platform <triple>` (once per Windows triple, so only the Windows
+  crates' sources are needed). If a crate source is missing, run `cargo fetch --locked --target <triple>` first.
 
 .PARAMETER Check   Regenerate into a temporary file and fail (exit 1) if the committed file differs.
 .PARAMETER Output  Where to write. Default: packaging/windows/licenses/THIRD-PARTY-RUST.txt.
@@ -51,13 +59,26 @@ $prevOut = [Console]::OutputEncoding
 # ---- 1. Cargo: metadata (licence, files) and the real set per package and target.
 Push-Location $RepoRoot
 try {
-    $json = (& cargo metadata --format-version 1 --offline --locked) -join ''
-    if ($LASTEXITCODE -ne 0) { Fail 'cargo metadata failed. If a crate source is missing, run `cargo fetch --locked` once (it is the only step that uses the network).' }
-    $meta = $json | ConvertFrom-Json
+    # One metadata call per Windows triple (--filter-platform), so only the sources the Windows builds need must be present
+    # (a runner that fetched only the Windows crates has no sources for the Linux-only ones). Host-only crates
+    # (build scripts, proc-macros) resolve too: they are in the metadata of both calls. The packages are the union.
+    $metaPackages = @()
+    $ownIds = @{}
+    foreach ($arch in $Targets.Keys) {
+        $json = (& cargo metadata --format-version 1 --offline --locked --filter-platform $Targets[$arch]) -join ''
+        if ($LASTEXITCODE -ne 0) { Fail "cargo metadata failed for $($Targets[$arch]). If a crate source is missing, run `cargo fetch --locked --target $($Targets[$arch])` once (it is the only step that uses the network)." }
+        $m = $json | ConvertFrom-Json
+        $metaPackages += @($m.packages)
+        foreach ($id in $m.workspace_members) { $ownIds[[string]$id] = $true }
+    }
+    $rustVersion = ((& rustc --version) -join '').Trim()
+    if ($LASTEXITCODE -ne 0 -or -not $rustVersion) { Fail 'rustc --version failed' }
+    $sysroot = ((& rustc --print sysroot) -join '').Trim()
+    if ($LASTEXITCODE -ne 0 -or -not $sysroot) { Fail 'rustc --print sysroot failed' }
     $sets = @{}   # "<package>|<arch>" -> hashtable of "name version"
     foreach ($pkg in $Packages) {
         foreach ($arch in $Targets.Keys) {
-            $lines = @(& cargo tree --offline --locked -p $pkg --target $Targets[$arch] -e normal --prefix none)
+            $lines = @(& cargo tree --offline --locked -p $pkg --target $Targets[$arch] -e normal,no-proc-macro --prefix none)
             if ($LASTEXITCODE -ne 0) { Fail "cargo tree failed for $pkg on $($Targets[$arch])" }
             $set = @{}
             foreach ($l in $lines) { if ($l -match '^(\S+) v(\S+)') { $set["$($Matches[1]) $($Matches[2])"] = $true } }
@@ -68,20 +89,19 @@ try {
 } finally { Pop-Location; [Console]::OutputEncoding = $prevOut }
 
 $byKey = @{}
-foreach ($p in $meta.packages) { $byKey["$($p.name) $($p.version)"] = $p }
+foreach ($p in $metaPackages) { $byKey["$($p.name) $($p.version)"] = $p }
 
 $crates = @{}  # key -> metadata package, third-party only
-$ownRoot = (Join-Path $RepoRoot 'crates') + '\'
 foreach ($set in $sets.Values) {
     foreach ($k in $set.Keys) {
         $p = $byKey[$k]
         if (-not $p) { Fail "$k is in the dependency tree but not in cargo metadata" }
-        if ($p.manifest_path.StartsWith($ownRoot, [StringComparison]::OrdinalIgnoreCase)) { continue }
+        # NekoTerm's own crates are the workspace members (by package id, not by path: a subst drive or a junction
+        # gives another spelling of the same folder).
+        if ($ownIds.ContainsKey([string]$p.id)) { continue }
         $crates[$k] = $p
     }
 }
-$ownCount = @{}
-foreach ($pkg in $Packages) { $ownCount[$pkg] = 0 }
 
 # ---- 2. Licence expressions: pick the permissive option of every OR.
 $Rank = @{
@@ -154,16 +174,20 @@ function Get-LicenceFiles([string]$Dir, $Pkg) {
     $names = New-Object System.Collections.Generic.List[string]
     foreach ($f in [System.IO.Directory]::GetFiles($Dir)) {
         $n = [System.IO.Path]::GetFileName($f)
-        if ($n -notmatch '^(?i)(LICEN[CS]E|COPYING|UNLICEN[CS]E|NOTICE)') { continue }
+        if ($n -notmatch '^(?i)(LICEN[CS]E|COPYING|COPYRIGHT|AUTHORS|UNLICEN[CS]E|NOTICE)') { continue }
         if ($n -match '(?i)\.(rs|toml|py|json|yml|yaml|sh|c|h)$') { continue }
         if ($n -match '(?i)GPL|LESSER') { continue }
         $names.Add($n)
     }
-    $lf = $Pkg.license_file
+    # Cargo.toml license-file: a name or a relative path inside the crate. Included (under its relative path) when it exists.
+    $lf = [string]$Pkg.license_file
     if ($lf) {
-        $p = Join-Path (Split-Path $Pkg.manifest_path) $lf
-        $n = [System.IO.Path]::GetFileName($lf)
-        if ((Test-Path -LiteralPath $p -PathType Leaf) -and $lf -notmatch '[\\/]' -and -not $names.Contains($n)) { $names.Add($n) }
+        $full = [System.IO.Path]::GetFullPath([System.IO.Path]::Combine($Dir, $lf))
+        $root = [System.IO.Path]::GetFullPath($Dir).TrimEnd([char]92, [char]47) + [System.IO.Path]::DirectorySeparatorChar
+        if ($full.StartsWith($root, [StringComparison]::Ordinal) -and (Test-Path -LiteralPath $full -PathType Leaf)) {
+            $rel = $full.Substring($root.Length).Replace([string][char]92, '/')
+            if (-not $names.Contains($rel)) { $names.Add($rel) }
+        }
     }
     $arr = $names.ToArray(); [Array]::Sort($arr, [StringComparer]::Ordinal); $arr
 }
@@ -182,6 +206,7 @@ foreach ($k in $keys) {
     $declared = [string]$p.license
     $used = @()
     if ($declared) { $used = @(Resolve-Expression $declared) }
+    foreach ($u in $used) { if ($u -match 'GPL') { Fail "$k is used under $u (declared '$declared'): a GPL or LGPL licence is not allowed in the Windows builds; give the crate a permissive option or remove it" } }
     $files = @(Get-LicenceFiles $dir $p)
     $refs = New-Object System.Collections.Generic.List[string]
     $isFallback = $false
@@ -220,10 +245,11 @@ foreach ($k in $keys) {
         }
         $fallbacks.Add($k)
     }
+    $norm = $dir.Replace([string][char]92, '/')
     $src = if ($p.source -and $p.source -match '^registry\+') { 'crates.io' }
            elseif ($p.source) { [string]$p.source }
-           else { 'path ' + ((Split-Path $dir).Substring($RepoRoot.Length + 1) -replace '\\', '/') + '/' + (Split-Path $dir -Leaf) }
-    if (-not $p.source) { $src = 'path ' + ($dir.Substring($RepoRoot.Length + 1) -replace '\\', '/') + ' (patched copy kept in this repository)' }
+           elseif ($norm -match '(third_party/[^/]+)$') { 'path ' + $Matches[1] + ' (patched copy kept in this repository)' }
+           else { Fail "$k is a path dependency outside third_party/: $norm" }
     $infos += [pscustomobject]@{
         Key = $k; Name = $p.name; Version = $p.version; Declared = $(if ($declared) { $declared } else { '(none declared; see the licence file)' })
         Used = ($used -join ' AND '); Source = $src; Repo = [string]$p.repository; Authors = @($p.authors); Refs = $refs.ToArray(); Fallback = $isFallback
@@ -282,25 +308,32 @@ package (conpty.dll, OpenConsole.exe) are covered by ConPTY-NOTICE.txt and
 ConPTY-MIT-LICENSE.txt, not by this file.
 
 Scope. The set of crates is the union, for the targets below and for release builds
-with default features, of what `cargo tree -e normal` reports for the two programs.
-Crates that only other operating systems use, build-time tools and test-only
-crates are not in the programs and are not listed.
+with default features, of what `cargo tree -e normal,no-proc-macro` reports for the
+two programs. Not listed: crates that only other operating systems use, test-only
+crates, and everything that runs only while building (build scripts, procedural
+macros and the crates only they use). The Rust standard library is Part 3.
 
 $($counts -join "`n")
 
 Total: $($allUnion.Count) distinct crate versions (third-party only).
 
 How a licence is chosen. A crate declared "A OR B" may be used under either; NekoTerm
-uses the most permissive option (MIT, then Apache-2.0, BSD, ISC, Zlib and so on) and
-never a GPL or LGPL option. "A AND B" means both apply. The "Used under" line says
-which. Every licence file a crate ships (LICENSE*, COPYING*, UNLICENSE*, NOTICE*) is
-reproduced, except files for a GPL/LGPL option that is not used.
+uses the option that comes first in this fixed order: MIT, MIT-0 and 0BSD, Apache-2.0,
+BSD-2-Clause, BSD-3-Clause, ISC, Zlib, Unicode-3.0, BSL-1.0, Unlicense, CC0-1.0, MPL-2.0;
+a licence not in the order comes after all of these. A GPL or LGPL option is never
+used, and a crate that could only be used under one makes the build of this file fail.
+"A AND B" means both apply. The "Used under" line says which. Every licence file a crate
+ships (LICENSE*, COPYING*, COPYRIGHT*, AUTHORS*, UNLICENSE*, NOTICE*, and the
+license-file named in its Cargo.toml) is reproduced, except files named for a GPL/LGPL
+option that is not used.
 
 How to read this file.
   Part 1 lists the crates in alphabetical order, with the licence each declares,
          what it is used under, and the text numbers (T001, T002, ...) that apply.
   Part 2 holds the licence texts, each written once, followed by the list of crates
          it applies to. A copyright line in a text is the crate authors' own.
+  Part 3 is the Rust standard library, which is part of every program built with
+         this toolchain: $rustVersion.
 
 "@.Replace("`r`n", "`n"))
 [void]$sb.Append("`n")
@@ -312,6 +345,10 @@ if ($mpl.Count -gt 0) {
 $fb = @($infos | Where-Object { $_.Fallback })
 [void]$sb.Append("Crates whose source ships no licence file ($($fb.Count)). For these, the standard SPDX text of the licence they are used under is given (Part 2, marked 'SPDX standard text'); the copyright holders are the crate authors listed in Part 1.`n")
 foreach ($f in $fb) { [void]$sb.Append("  - $($f.Name) $($f.Version) ($($f.Used))`n") }
+$fbPatched = @($infos | Where-Object { $_.Fallback -and $_.Source -like 'path third_party/*' })
+foreach ($f in $fbPatched) {
+    [void]$sb.Append("Note: $($f.Name) is a patched copy kept in this repository (third_party/) and it carries no licence file there; upstream's licence is $($f.Used), so the standard text is used, with the upstream authors listed in Part 1.`n")
+}
 [void]$sb.Append("`n$rule`nPART 1: CRATES`n$rule`n")
 foreach ($i in $infos) {
     [void]$sb.Append("`n$($i.Name) $($i.Version)`n")
@@ -333,6 +370,19 @@ foreach ($id in $ids) {
     if ($t.Fallback) { [void]$sb.Append("(Standard text. The crates above ship no licence file; the copyright holders are in Part 1.)`n") }
     [void]$sb.Append("$thin`n$($t.Text)")
 }
+
+# ---- 6b. Part 3: the Rust standard library, from the pinned toolchain's own files (no download).
+$stdFile = [System.IO.Path]::Combine($sysroot, 'share', 'doc', 'rust', 'COPYRIGHT-library.html')
+if (-not (Test-Path -LiteralPath $stdFile -PathType Leaf)) { Fail "the toolchain has no $stdFile (the pinned toolchain's own copyright notice of the standard library)" }
+$html = $utf8.GetString([System.IO.File]::ReadAllBytes($stdFile))
+$plain = [regex]::Replace($html, '(?is)<(script|style)\b.*?</\1>', '')
+$plain = [regex]::Replace($plain, '(?i)<br\s*/?>|</(p|li|h\d|tr|pre|div|ul|ol|table|summary|details)>', "`n")
+$plain = [System.Net.WebUtility]::HtmlDecode([regex]::Replace($plain, '<[^>]+>', ''))
+$plainLines = ($plain -replace "`r`n", "`n" -replace "`r", "`n") -split "`n" | ForEach-Object { $_.TrimEnd() }
+$plain = [regex]::Replace(($plainLines -join "`n"), "`n{3,}", "`n`n").Trim("`n") + "`n"
+if ($plain.Length -lt 10000 -or $plain -notmatch 'Rust Standard Library') { Fail "$stdFile does not look like the standard library's copyright notice" }
+[void]$sb.Append("`n$rule`nPART 3: RUST STANDARD LIBRARY`n$rule`n`n")
+[void]$sb.Append("Every NekoTerm program contains the Rust standard library of the toolchain that builds it ($rustVersion, pinned by rust-toolchain.toml). The text below is that toolchain's own file share/doc/rust/COPYRIGHT-library.html, converted to plain text. The standard library is under Apache-2.0 OR MIT; NekoTerm uses it under MIT.`n$thin`n$plain")
 $result = $sb.ToString()
 
 # ---- 7. Write or check.
@@ -347,7 +397,7 @@ if ($Check) {
         # A checkout with autocrlf has CRLF line ends in the committed file; compare on LF.
         $have = $utf8.GetString([System.IO.File]::ReadAllBytes($Committed)) -replace "`r`n", "`n"
         $want = $utf8.GetString([System.IO.File]::ReadAllBytes($tmp))
-        if ($have -ne $want) {
+        if ($have -cne $want) {
             Write-Host 'gen-third-party.ps1: packaging\windows\licenses\THIRD-PARTY-RUST.txt is out of date (Cargo.lock or the generator changed).' -ForegroundColor Red
             Write-Host '  Run scripts\windows\gen-third-party.ps1 and commit the result.' -ForegroundColor Red
             exit 1
