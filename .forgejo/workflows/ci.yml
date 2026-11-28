@@ -115,12 +115,7 @@ jobs:
         shell: bash
         run: |
           seed_bin=$(cargo test --release -p nekoterm --bin nekoterm --no-run --message-format=json \
-            | python3 -c 'import json,sys
-for line in sys.stdin:
-    try: d=json.loads(line)
-    except Exception: continue
-    if d.get("reason")=="compiler-artifact" and d.get("profile",{}).get("test") and d.get("executable"):
-        print(d["executable"])' | tail -n 1)
+            | python3 -c 'import json,sys; bins=[d["executable"] for l in sys.stdin if l.startswith("{") for d in [json.loads(l)] if d.get("reason")=="compiler-artifact" and d.get("profile",{}).get("test") and d.get("executable")]; print(bins[-1] if bins else "")')
           [ -n "$seed_bin" ] && [ -x "$seed_bin" ] || { echo "could not locate nekoterm test binary" >&2; exit 1; }
           cp "$seed_bin" target/release/nekoterm-seed-tests
 
