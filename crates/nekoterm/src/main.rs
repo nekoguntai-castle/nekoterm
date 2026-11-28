@@ -49,6 +49,8 @@ mod terminal;
 mod theme;
 mod ui;
 mod view;
+mod x11;
+mod x11_dialog;
 
 use gpui::{AppContext, Application, Bounds, WindowBounds, WindowOptions, px, size};
 use std::path::PathBuf;

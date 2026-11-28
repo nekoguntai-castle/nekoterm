@@ -721,15 +721,21 @@ struct Remote {
     _session: ShellSession,
     port: u16,
     fake: Vec<u8>,
+    /// The shell ended, with this status (`None` while it runs).
+    ended: Arc<std::sync::Mutex<Option<ShellEnd>>>,
 }
 
 async fn remote_display(c: &SshConnection) -> Remote {
+    remote_display_then(c, "sleep 600").await
+}
+
+/// Like [`remote_display`], with `after` run once the display is ready (it ends the session).
+async fn remote_display_then(c: &SshConnection, after: &str) -> Remote {
     let mut o = c.shell_defaults();
     o.pty = false;
-    o.command = Some(
-        "echo D=$DISPLAY; for i in 1 2 3 4 5 6; do xauth list \"$DISPLAY\" 2>&1 | grep MIT && break; sleep 0.5; done; echo READY; sleep 600"
-            .into(),
-    );
+    o.command = Some(format!(
+        "echo D=$DISPLAY; for i in 1 2 3 4 5 6; do xauth list \"$DISPLAY\" 2>&1 | grep MIT && break; sleep 0.5; done; echo READY; {after}"
+    ));
     let (s, mut rx) = c.open_shell(&o).await.expect("shell");
     let mut out = String::new();
     while !out.contains("READY") {
@@ -739,7 +745,15 @@ async fn remote_display(c: &SshConnection) -> Remote {
         }
     }
     // Keep reading so the session never stalls on output.
-    tokio::spawn(async move { while rx.recv().await.is_some() {} });
+    let ended = Arc::new(std::sync::Mutex::new(None));
+    let e2 = ended.clone();
+    tokio::spawn(async move {
+        while let Some(ev) = rx.recv().await {
+            if let ShellEvent::End(end) = ev {
+                *e2.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(end);
+            }
+        }
+    });
     let d = field(&out, "D=");
     // localhost:10.0
     let n: u16 = d
@@ -756,6 +770,7 @@ async fn remote_display(c: &SshConnection) -> Remote {
         _session: s,
         port: 6000 + n,
         fake: unhex(cookie),
+        ended,
     }
 }
 
@@ -837,6 +852,43 @@ async fn ending_the_session_ends_forwarding() {
         ev.seen
     );
     assert_eq!(c.x11_status().unwrap().state, X11State::Ended);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_that_ends_with_a_failure_leaves_its_window_open_until_forwarding_is_halted() {
+    let fx = fx!();
+    let _serial = remote_lock().await;
+    let x = FakeX::start(Mode::Sink).await;
+    let auth = x.auth(&random16());
+    let (c, _ev) = fixture_conn(fx, &x.display(), &auth.path, true).await;
+    // The shell exits with status 1 a moment after the display is ready.
+    let r = remote_display_then(&c, "sleep 3; exit 1").await;
+    let _client = raw_client(&c, &r).await;
+    assert!(until(10, || x.conns.load(SeqCst) == 1).await);
+    assert!(until(10, || c.x11_status().unwrap().open_windows == 1).await);
+    assert!(
+        until(20, || r
+            .ended
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some())
+        .await,
+        "the shell did not end"
+    );
+    // The engine on its own keeps an open window after the session ends (its documented
+    // "ended, windows open" state). The app does not want that: it halts when the session ends.
+    assert_ne!(c.x11_status().unwrap().state, X11State::Halted);
+    c.x11_halt();
+    assert!(
+        until(10, || c.x11_status().unwrap().open_windows == 0).await,
+        "{:?}",
+        c.x11_status()
+    );
+    assert!(
+        until(10, || x.closed.load(SeqCst) == 1).await,
+        "the local X connection was left open after the halt"
+    );
+    assert_eq!(c.x11_status().unwrap().state, X11State::Halted);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2030,5 +2082,87 @@ async fn a_restarted_x_server_is_noticed_and_never_replaced_by_trusted_access() 
     assert!(
         !cl.extension_present(b"XTEST").await,
         "the new authorization is restricted too"
+    );
+}
+
+// ------------------------------------------------------------------ stop forwarding (no docker)
+
+#[tokio::test(flavor = "multi_thread")]
+async fn halting_closes_open_channels_and_refuses_later_ones() {
+    let s = hostile_setup(Mode::Echo, Behavior::default(), true).await;
+    let mut open = s.h.open_x11_channel().await.expect("accepted");
+    open.data(&setup_bytes(true, MIT, &s.fake)[..])
+        .await
+        .unwrap();
+    assert!(until(10, || s.c.x11_status().unwrap().open_windows == 1).await);
+    s.c.x11_halt();
+    assert!(
+        closed_by_client(&mut open, 10).await,
+        "the open channel must be closed"
+    );
+    assert!(until(10, || s.c.x11_status().unwrap().open_windows == 0).await);
+    assert_eq!(s.c.x11_status().unwrap().state, X11State::Halted);
+    let before = s.c.x11_status().unwrap().total_windows;
+    // A server that opens channels after the stop gets none, and each is counted as a refusal.
+    for _ in 0..3 {
+        assert!(s.h.open_x11_channel().await.is_err());
+    }
+    let st = s.c.x11_status().unwrap();
+    assert_eq!(st.total_windows, before);
+    assert_eq!(st.refused_channels, 3);
+    assert_eq!(st.last_refusal, Some(X11Refusal::Halted));
+    assert_eq!(st.state, X11State::Halted);
+    // A shell opened after the stop does not request forwarding again.
+    let mut so = s.c.shell_defaults();
+    so.pty = false;
+    let _again = s.c.open_shell(&so).await.expect("shell");
+    assert_eq!(s.h.x11_requests().len(), 1, "no new x11-req after the stop");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_racing_a_server_that_opens_channels_in_a_loop_leaves_none_open() {
+    let s = hostile_setup(Mode::Sink, Behavior::default(), true).await;
+    let h = Arc::new(s.h);
+    let opener = {
+        let h = h.clone();
+        tokio::spawn(async move {
+            for _ in 0..200 {
+                let _ = h.open_x11_channel().await;
+            }
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    s.c.x11_halt();
+    let _ = opener.await;
+    assert!(
+        until(10, || s.c.x11_status().unwrap().open_windows == 0).await,
+        "{:?}",
+        s.c.x11_status()
+    );
+    assert_eq!(s.c.x11_status().unwrap().state, X11State::Halted);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_mode_can_change_only_before_the_first_session_asks() {
+    let h = Hostile::start(Behavior::default()).await;
+    let x = FakeX::start(Mode::Sink).await;
+    let auth = x.auth(&random16());
+    let mut o = hostile_opts(h.port, &x.display(), &auth.path);
+    o.forward_x11_trusted = false;
+    let c = connect(&o, &Arc::new(Script::new()))
+        .await
+        .expect("connect");
+    assert!(
+        c.host_key_fingerprint()
+            .is_some_and(|f| f.starts_with("SHA256:"))
+    );
+    assert!(c.x11_set_trusted(true));
+    assert!(c.x11_set_trusted(false));
+    let mut so = c.shell_defaults();
+    so.pty = false;
+    let _s = c.open_shell(&so).await.expect("shell");
+    assert!(
+        !c.x11_set_trusted(true),
+        "too late once a session has asked"
     );
 }
