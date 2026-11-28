@@ -663,38 +663,51 @@ pub type ModKeys = (bool, bool, bool);
 /// them are dropped), so the app tracks it itself. A press of the key that is already down
 /// (no release seen since, same modifiers) is a repeat.
 ///
-/// gpui's X11 backend can lose a key release that is followed by the release of a modifier in
-/// the same batch of events (a chord let go all at once), and its modifier-change event did not
-/// reach a listener here (seen under Xvfb: none arrived). A lost release must not lock the key
-/// out, so two more things end a hold: the press of any other key ([`KeyRepeat::other_key`]; the
-/// system stops repeating a key when another goes down), and a gap of more than
-/// [`KeyRepeat::WINDOW`] since the previous press. The gap is measured when the press is handled,
-/// so the window is a trade: longer than a real hold's initial delay (1 s at most) with room for a
-/// busy main thread, and short enough that pressing the same shortcut again after a lost release
-/// is refused only for that long. What is left: after a lost release, the same shortcut pressed
-/// again within the window with no other key in between is taken for a repeat; and a main thread
-/// stalled for longer than the window during a hold lets one more press through.
+/// Two things in gpui's X11 backend make this harder than it sounds. A repeat is a release and a
+/// press together, and the release is dropped only when both arrive in one batch of events, so
+/// some releases of a held key do get through ([`KeyRepeat::BOUNCE`] deals with those). And a real
+/// release can be lost when the release of a modifier follows it in the same batch (a chord let
+/// go all at once); the modifier-change event did not reach a listener here (under Xvfb none
+/// arrived). A lost release must not lock the key out, so two more things end a hold: the press
+/// of any other key ([`KeyRepeat::other_key`]; the system stops repeating a key when another goes
+/// down), and a gap of more than [`KeyRepeat::WINDOW`] since the previous press. What is left:
+/// after a lost release, the same shortcut pressed again within the window with no other key in
+/// between is taken for a repeat (the action does not run; press it again).
 #[derive(Debug, Default)]
 pub struct KeyRepeat {
     down: Option<(String, ModKeys, std::time::Instant)>,
+    /// When the held key was last reported released. A release is only believed once no press
+    /// of the same key follows it at once: see [`KeyRepeat::BOUNCE`].
+    released: Option<std::time::Instant>,
 }
 
 impl KeyRepeat {
     pub const WINDOW: std::time::Duration = std::time::Duration::from_secs(2);
+    /// X11 key repeat is a release and a press with the same time stamp. gpui drops that release
+    /// only when both arrive in one batch of events; split across two batches (seen under load:
+    /// a 2 s hold ran a command twice) the release is delivered. So a press that follows the
+    /// release of the same key by less than this is a repeat, not a new press. Nobody lets go of
+    /// a key and presses it again this fast; the two events of a repeat are handled one after the
+    /// other, with at most a frame drawn between them.
+    pub const BOUNCE: std::time::Duration = std::time::Duration::from_millis(100);
 
     /// A press of `key` with `mods` at `now`: is it a repeat of a press that is still held?
     pub fn press(&mut self, key: &str, mods: ModKeys, now: std::time::Instant) -> bool {
+        let released = self.released.take();
         let repeat = self.down.as_ref().is_some_and(|(k, m, at)| {
-            k == key && *m == mods && now.saturating_duration_since(*at) < Self::WINDOW
+            k == key
+                && *m == mods
+                && now.saturating_duration_since(*at) < Self::WINDOW
+                && released.is_none_or(|r| now.saturating_duration_since(r) < Self::BOUNCE)
         });
         self.down = Some((key.to_string(), mods, now));
         repeat
     }
 
-    /// `key` was released.
-    pub fn release(&mut self, key: &str) {
+    /// `key` was reported released at `now`.
+    pub fn release(&mut self, key: &str, now: std::time::Instant) {
         if self.down.as_ref().is_some_and(|(k, _, _)| k == key) {
-            self.down = None;
+            self.released = Some(now);
         }
     }
 
@@ -702,6 +715,7 @@ impl KeyRepeat {
     pub fn other_key(&mut self, key: &str) {
         if self.down.as_ref().is_some_and(|(k, _, _)| k != key) {
             self.down = None;
+            self.released = None;
         }
     }
 }
@@ -3425,11 +3439,11 @@ mod tests {
             assert!(k.press("r", ca, ms(600 + i * 33)), "repeat {i}");
         }
         // Released: the next press is a new one, and a second hold again repeats.
-        k.release("r");
+        k.release("r", ms(2600));
         assert!(!k.press("r", ca, ms(3000)));
         assert!(k.press("r", ca, ms(3600)));
         // Another key's release does not end it; another key's press replaces it.
-        k.release("x");
+        k.release("x", ms(3610));
         assert!(k.press("r", ca, ms(3633)));
         assert!(!k.press("x", ca, ms(3700)));
         assert!(!k.press("r", ca, ms(3733)));
@@ -3452,9 +3466,20 @@ mod tests {
         // Quick separate presses with their releases are never repeats.
         let mut k = KeyRepeat::default();
         for i in 0..5 {
-            assert!(!k.press("r", ca, ms(i * 120)));
-            k.release("r");
+            assert!(!k.press("r", ca, ms(i * 300)));
+            k.release("r", ms(i * 300 + 60));
         }
+        // A repeat whose release got through (X11 sends release and press together; the toolkit
+        // drops the release only when both are in one batch): still a repeat.
+        let mut k = KeyRepeat::default();
+        assert!(!k.press("r", ca, ms(0)));
+        for i in 1..40u64 {
+            k.release("r", ms(600 + i * 33));
+            assert!(k.press("r", ca, ms(600 + i * 33 + 20)), "repeat {i}");
+        }
+        // The real release at the end of that hold, then a press: new.
+        k.release("r", ms(2000));
+        assert!(!k.press("r", ca, ms(2000 + 100)));
     }
 
     #[test]
