@@ -21,6 +21,7 @@
 .PARAMETER Version  The version it must report. Default: get-nekoterm-version.ps1.
 .PARAMETER AllowUnchecked  Accept an exe that cannot be run on this host (the static scan still applies).
 .PARAMETER SimulateHostArch  Test only: act as if the host were this architecture (arm64, x64) when deciding whether the exe can be run.
+.PARAMETER SkipVersionEquality  TEST ONLY (setup-smoke.ps1, through build-setup.ps1 -TestPayloadVersionMismatch): do not require `--version` to equal -Version. The test-hooks refusal (static scan and the "test hooks" text of `--version`) stays active. Never passed by release.ps1, package.ps1 or build-portable.ps1.
 .PARAMETER SkipStaticScan  Test only: skip step 1, to show that step 2 refuses a hooks exe by itself. Never passed by the packaging scripts.
 #>
 [CmdletBinding()]
@@ -29,7 +30,8 @@ param(
     [string]$Version = '',
     [switch]$AllowUnchecked,
     [ValidateSet('', 'arm64', 'x64')][string]$SimulateHostArch = '',
-    [switch]$SkipStaticScan
+    [switch]$SkipStaticScan,
+    [switch]$SkipVersionEquality
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version 2.0
@@ -79,7 +81,7 @@ if ($code -ne 0) { throw "check-exe-version.ps1: '$Exe --version' exited $code (
 if ($out -match 'test hooks') {
     throw "check-exe-version.ps1: REFUSING to package ${Exe}: it was built with the update test hooks (--version says: $out). Build without --features update-test-hooks."
 }
-if ($out -cne "nekoterm $Version") {
+if (-not $SkipVersionEquality -and $out -cne "nekoterm $Version") {
     throw "check-exe-version.ps1: REFUSING to package ${Exe}: --version says '$out', expected 'nekoterm $Version'."
 }
 # The file must still be the one that was read.
