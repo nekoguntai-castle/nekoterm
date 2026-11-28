@@ -254,12 +254,31 @@ pub fn wait_for_exit(pid: u32, ms: u32) -> Wait {
     const SYNCHRONIZE: u32 = 0x0010_0000;
     // SAFETY: the handle is closed before returning.
     unsafe {
-        let h = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        let mut h = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        let mut can_query = true;
+        if h.is_null() && GetLastError() == 5 {
+            // Access denied: try again with the wait right alone (then the image name cannot be checked).
+            h = OpenProcess(SYNCHRONIZE, 0, pid);
+            can_query = false;
+        }
         if h.is_null() {
             return match GetLastError() {
                 87 => Wait::NotRunning, // ERROR_INVALID_PARAMETER: no such pid
                 e => Wait::Unwaitable(e),
             };
+        }
+        if can_query {
+            // A pid can be reused by another program: only a nekoterm.exe is waited for.
+            let mut buf = [0u16; 1024];
+            let mut len = buf.len() as u32;
+            if QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut len) != 0 {
+                let path = String::from_utf16_lossy(&buf[..len as usize]);
+                let name = path.rsplit(['\\', '/']).next().unwrap_or("");
+                if !name.eq_ignore_ascii_case("nekoterm.exe") {
+                    CloseHandle(h);
+                    return Wait::NotRunning;
+                }
+            }
         }
         let r = WaitForSingleObject(h, ms);
         CloseHandle(h);
