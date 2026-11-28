@@ -9,6 +9,7 @@
 use crate::connect::{
     SavedSecrets, SavedSecretsPrompter, SharedCapture, TypedCapture, forward_failures,
 };
+use crate::files::{FilesEvent, FilesView};
 use crate::session::SessionEnd;
 use crate::ssh_session;
 use crate::theme::Theme;
@@ -25,6 +26,7 @@ use gpui::{
     IntoElement, KeyDownEvent, ParentElement, Render, StatefulInteractiveElement, Styled,
     Subscription, Task, Window, div, px,
 };
+use nekoterm_core::ssh::sftp::{SftpClient, SftpOptions};
 use nekoterm_core::ssh::{
     ChangedHostKey, ConnectOptions, KbdIntRequest, PassphraseRequest, PasswordRequest, Progress,
     Prompter, Secret, SshConfig, SshConnection, SshError, UnknownHost, parse_target, runtime,
@@ -123,6 +125,9 @@ pub struct SshStart {
     pub notices: Vec<String>,
     /// X11 forwarding this connection asks for (before display and host are looked at).
     pub x11: crate::x11::Plan,
+    /// Open the file browser (SFTP) on this connection instead of a shell. Only read when the
+    /// view is made: a view keeps its kind through reconnects.
+    pub files: bool,
 }
 
 impl SshStart {
@@ -147,6 +152,7 @@ impl SshStart {
             destination: None,
             notices: Vec::new(),
             x11: crate::x11::Plan::QUICK,
+            files: false,
         })
     }
 }
@@ -191,6 +197,13 @@ enum UiMsg {
         u16,
         Vec<String>,
     ),
+    /// A Files pane's connection and SFTP session are ready (or why not).
+    FilesConnected(
+        Result<(Arc<SshConnection>, SftpClient), SshError>,
+        Vec<String>,
+    ),
+    /// The connection under a Files pane was lost.
+    Lost(String),
 }
 
 /// The core's `Prompter`, answered by the tab's overlay.
@@ -364,6 +377,8 @@ pub enum SshEvent {
     /// The connection wants trusted X11 forwarding for a host key. The root answers it (from the
     /// remembered hosts, or with a dialog, one at a time) through the request's reply.
     X11Ask(crate::x11::AskRequest),
+    /// A request from the file browser inside (a dialog, a toast).
+    App(crate::app::AppRequest),
 }
 
 /// Where a line of the connection log came from. Server text is never drawn like our own.
@@ -421,6 +436,15 @@ pub struct SshView {
     x11_popover: bool,
     /// The trusted question of this pane waits behind another dialog (said once in the log).
     x11_waiting: bool,
+    /// A Files pane (the view's kind never changes after it is made).
+    files_mode: bool,
+    /// The file browser, once the first connection succeeded; it stays through reconnects.
+    files: Option<Entity<crate::files::FilesView>>,
+    _files_sub: Option<Subscription>,
+    /// Waits for the connection under the browser to be lost.
+    _watch: Option<AbortOnDrop>,
+    /// Messages of the current connection attempt (kept to hand the watcher its sender).
+    msg_tx: Option<mpsc::UnboundedSender<UiMsg>>,
 }
 
 /// How long the "save password?" notice stays (the secret is dropped when it goes).
@@ -488,9 +512,10 @@ impl Focusable for SshView {
         {
             return f.read(cx).focus_handle(cx);
         }
-        match &self.term {
-            Some(t) => t.read(cx).focus_handle(cx),
-            None => self.focus.clone(),
+        match (&self.term, &self.files) {
+            (Some(t), _) => t.read(cx).focus_handle(cx),
+            (None, Some(f)) => f.read(cx).focus_handle(cx),
+            (None, None) => self.focus.clone(),
         }
     }
 }
@@ -646,6 +671,7 @@ impl SshView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> SshView {
+        let files_mode = start.files;
         let notices = start
             .notices
             .iter()
@@ -675,6 +701,11 @@ impl SshView {
             first_saved: Some(saved),
             last_method: None,
             offer: None,
+            files_mode,
+            files: None,
+            _files_sub: None,
+            _watch: None,
+            msg_tx: None,
         };
         let first = v.first_saved.take().unwrap_or_default();
         v.start_connect(first, window, cx);
@@ -745,6 +776,9 @@ impl SshView {
         let mut v = vec![self.focus.clone()];
         if let Some(t) = &self.term {
             v.push(t.read(cx).focus_handle(cx));
+        }
+        if let Some(f) = &self.files {
+            v.extend(f.read(cx).handles(cx));
         }
         if let Some(p) = &self.prompt {
             v.extend(p.fields.iter().map(|f| f.read(cx).focus_handle(cx)));
@@ -905,10 +939,27 @@ impl SshView {
 
     pub fn title(&self, cx: &App) -> String {
         use crate::ui::display::title_text;
+        if self.files_mode {
+            return match &self.files {
+                Some(f) => f.read(cx).title(),
+                None => format!("Files \u{2014} {}", title_text(&self.start.label, "ssh")),
+            };
+        }
         match &self.term {
             Some(t) => t.read(cx).title.clone(),
             None => title_text(&self.start.label, "ssh"),
         }
+    }
+
+    pub fn files_view(&self) -> Option<Entity<crate::files::FilesView>> {
+        self.files.clone()
+    }
+
+    /// The options this view connects with (for opening a Files pane next to a quick-connect tab).
+    pub fn start_for_files(&self) -> SshStart {
+        let mut s = self.start.clone();
+        s.files = true;
+        s
     }
 
     /// The pane's size changed (layout change); a later (re)start begins with it.
@@ -930,9 +981,14 @@ impl SshView {
 
     fn start_connect(&mut self, saved: SavedSecrets, window: &mut Window, cx: &mut Context<Self>) {
         self.restart_guard.new_attempt();
-        // Dropping the previous terminal/connection releases everything it held.
+        // Dropping the previous terminal/connection releases everything it held. A file browser
+        // stays (its listing, selection and transfer queue outlive a reconnect) and is told.
         self.term = None;
         self._term_sub = None;
+        self._watch = None;
+        if let Some(f) = &self.files {
+            f.update(cx, |f, cx| f.set_link(crate::files::Link::Connecting, cx));
+        }
         if let Some(mut p) = self.prompt.take() {
             p.finish(false, cx);
         }
@@ -961,7 +1017,9 @@ impl SshView {
         opts.rows = rows;
         // X11: the plan says what is asked for; whether it is forwarded depends on a local display
         // (decided now), and trusted or restricted on the host key (decided after connecting).
-        let plan = self.start.x11;
+        // A Files pane opens no shell, so its connection never forwards X11, whatever the bookmark
+        // says: the plan is off (no forwarder, no chip, no trusted question).
+        let plan = x11_plan_for(self.files_mode, self.start.x11);
         self.x11 = crate::x11::PaneX11::new(plan);
         self.x11_conn = None;
         self.x11_popover = false;
@@ -992,7 +1050,9 @@ impl SshView {
         let host_label = format!("{}:{}", opts.target.host, opts.target.port);
         let title = self.start.label.clone();
         let post_login = self.start.post_login.clone();
+        let files_mode = self.files_mode;
         let (tx, mut rx) = mpsc::unbounded::<UiMsg>();
+        self.msg_tx = Some(tx.clone());
         let inner: Arc<dyn Prompter> = Arc::new(GuiPrompter { tx: tx.clone() });
         let prompter = Arc::new(SavedSecretsPrompter::new(
             inner,
@@ -1000,6 +1060,27 @@ impl SshView {
             self.capture.clone(),
         ));
         let spawned = runtime::spawn(async move {
+            if files_mode {
+                let r = async {
+                    let conn = Arc::new(SshConnection::connect(&opts, prompter).await?);
+                    let failures = forward_failures(&conn.forwards());
+                    let sftp = SftpClient::open(&conn, SftpOptions::default())
+                        .await
+                        .map_err(|e| match e {
+                            nekoterm_core::ssh::sftp::SftpError::Ssh(s) => s,
+                            other => SshError::ConnectionLost(format!(
+                                "the server did not start the file service (SFTP): {other}"
+                            )),
+                        })?;
+                    Ok::<_, SshError>(((conn, sftp), failures))
+                }
+                .await;
+                let _ = tx.unbounded_send(match r {
+                    Ok((pair, f)) => UiMsg::FilesConnected(Ok(pair), f),
+                    Err(e) => UiMsg::FilesConnected(Err(e), Vec::new()),
+                });
+                return;
+            }
             let r = async {
                 let conn = Arc::new(SshConnection::connect(&opts, prompter).await?);
                 // Startup forwards were applied by the core; report the ones that failed.
@@ -1303,14 +1384,69 @@ impl SshView {
                 cx.emit(SshEvent::TitleChanged);
                 cx.notify();
             }
+            UiMsg::FilesConnected(Ok((conn, sftp)), failures) => {
+                if let Some(mut p) = self.prompt.take() {
+                    p.finish(false, cx);
+                }
+                // A browser that could not start has set `Failed`: that is not turned into `Running`.
+                if !self.attach_files(conn, sftp, cx) {
+                    cx.emit(SshEvent::TitleChanged);
+                    cx.notify();
+                    return;
+                }
+                self.state = State::Running;
+                for f in failures {
+                    if let Some(f) = crate::ui::display::push_notice(&mut self.notices, &f) {
+                        cx.emit(SshEvent::Notice(f));
+                    }
+                }
+                let typed = self
+                    .capture
+                    .lock()
+                    .map(|mut c| c.take())
+                    .unwrap_or_default();
+                if should_offer_save(
+                    self.start.bookmark_id.is_some(),
+                    self.last_method,
+                    typed.password.is_some(),
+                ) && let Some(pw) = typed.password
+                    && let Some(dest) = self.start.destination.clone()
+                {
+                    self.set_offer(pw, dest, cx);
+                }
+                cx.emit(SshEvent::WantsFocus);
+                cx.emit(SshEvent::Established);
+                cx.emit(SshEvent::TitleChanged);
+                cx.notify();
+            }
+            UiMsg::FilesConnected(Err(e), _) => {
+                self.on_msg(UiMsg::Connected(Err(e), 0, 0, Vec::new()), window, cx)
+            }
+            UiMsg::Lost(why) => {
+                // The banner already says "connection lost".
+                let why = why
+                    .strip_prefix("connection lost: ")
+                    .map_or(why.clone(), str::to_string);
+                if matches!(self.state, State::Running) && self.files_mode {
+                    self.files_down(&why, cx);
+                    self.state = State::Ended(SessionEnd::Lost(why));
+                    cx.emit(SshEvent::WantsFocus);
+                    cx.emit(SshEvent::TitleChanged);
+                    cx.notify();
+                }
+            }
             UiMsg::Connected(Err(e), _, _, _) => {
                 if let Some(mut p) = self.prompt.take() {
                     p.finish(false, cx);
                 }
-                self.state = State::Failed(match e {
+                let why = match e {
                     SshError::Cancelled => "cancelled".to_string(),
                     other => other.to_string(),
-                });
+                };
+                if self.files_mode {
+                    self.files_down(&why, cx);
+                }
+                self.state = State::Failed(why);
                 if let Ok(mut c) = self.capture.lock() {
                     drop(c.take());
                 }
@@ -1335,12 +1471,67 @@ impl SshView {
         cx.notify();
     }
 
+    /// The browser inside learns that its connection is gone (or never came).
+    fn files_down(&mut self, why: &str, cx: &mut Context<Self>) {
+        if let Some(f) = &self.files {
+            let why = why.to_string();
+            f.update(cx, |f, cx| f.set_link(crate::files::Link::Down(why), cx));
+        }
+    }
+
+    /// A connection with an SFTP session is up: show it in the browser (made on the first one) and
+    /// watch the connection so that its loss is noticed.
+    /// False when the browser could not be made (the state is then `Failed`).
+    fn attach_files(
+        &mut self,
+        conn: Arc<SshConnection>,
+        sftp: SftpClient,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.files.is_none() {
+            let host = self.start.opts.target.host.clone();
+            let made = nekoterm_core::ssh::sftp::TransferQueue::new(Default::default());
+            match made {
+                Ok(queue) => {
+                    let view = cx.new(|cx| FilesView::new(host, queue, cx));
+                    self._files_sub = Some(cx.subscribe(&view, |_this, _v, ev, cx| match ev {
+                        FilesEvent::App(r) => cx.emit(SshEvent::App(r.clone())),
+                        FilesEvent::TitleChanged | FilesEvent::Attention => {
+                            cx.emit(SshEvent::TitleChanged)
+                        }
+                    }));
+                    self.files = Some(view);
+                }
+                Err(e) => {
+                    self.state = State::Failed(format!("the file browser could not start: {e}"));
+                    return false;
+                }
+            }
+        }
+        if let Some(f) = &self.files {
+            f.update(cx, |f, cx| f.attach(sftp, cx));
+        }
+        if let Some(tx) = self.msg_tx.clone() {
+            let c = conn.clone();
+            self._watch = runtime::spawn(async move {
+                let e = c.lost().await;
+                let _ = tx.unbounded_send(UiMsg::Lost(e.to_string()));
+            })
+            .ok()
+            .map(AbortOnDrop);
+        }
+        true
+    }
+
     fn cancel_connect(&mut self, cx: &mut Context<Self>) {
         if let Some(mut p) = self.prompt.take() {
             p.finish(false, cx);
         }
         self._connect = None;
         self._pump = None;
+        if self.files_mode {
+            self.files_down("cancelled", cx);
+        }
         self.state = State::Failed("cancelled".into());
         cx.emit(SshEvent::WantsFocus);
         cx.emit(SshEvent::TitleChanged);
@@ -1759,9 +1950,10 @@ impl Render for SshView {
             .bg(hsla(bgc))
             .track_focus(&self.focus)
             .capture_key_down(cx.listener(Self::on_key));
-        match &self.term {
-            Some(term) => root = root.child(div().size_full().child(term.clone())),
-            None => {
+        match (&self.term, &self.files) {
+            (Some(term), _) => root = root.child(div().size_full().child(term.clone())),
+            (None, Some(files)) => root = root.child(div().size_full().child(files.clone())),
+            (None, None) => {
                 let to_c = |c: alacritty_terminal::vte::ansi::Rgb| {
                     nekoterm_store::Color::new(c.r, c.g, c.b)
                 };
@@ -1841,9 +2033,32 @@ impl Drop for SshView {
     }
 }
 
+/// The X11 plan a connection of this view runs with: a Files pane (SFTP only, no shell) never
+/// forwards.
+fn x11_plan_for(files_mode: bool, wanted: crate::x11::Plan) -> crate::x11::Plan {
+    if files_mode {
+        crate::x11::Plan {
+            mode: nekoterm_store::model::X11Mode::Off,
+            source: wanted.source,
+        }
+    } else {
+        wanted
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_files_pane_never_forwards_x11_whatever_the_bookmark_says() {
+        use nekoterm_store::model::X11Mode;
+        for mode in [X11Mode::Off, X11Mode::Restricted, X11Mode::Trusted] {
+            let wanted = crate::x11::Plan::for_bookmark(mode);
+            assert_eq!(x11_plan_for(true, wanted).mode, X11Mode::Off);
+            assert_eq!(x11_plan_for(false, wanted).mode, mode);
+        }
+    }
 
     #[test]
     fn the_offer_countdown_does_not_run_while_a_save_waits_for_the_unlock_dialog() {
