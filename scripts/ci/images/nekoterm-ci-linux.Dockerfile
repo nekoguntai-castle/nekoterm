@@ -1,0 +1,50 @@
+# Pre-baked Debian 13 (trixie) CI job image for NekoTerm Linux jobs:
+# lint, test, selftest, docker, and end-to-end GUI suites.
+#
+# Base pinned by digest (same image as .forgejo/workflows/ci.yml).
+# Build and push (digest-pinned in .forgejo/workflows/ci.yml):
+#   DOCKER_BUILDKIT=0 docker build --build-arg RUST_VERSION=1.98.1 \
+#     -t <registry>/nekoguntai-castle/nekoterm-ci-linux:rust-1.98.1 \
+#     -f scripts/ci/images/nekoterm-ci-linux.Dockerfile .
+#   docker push <registry>/nekoguntai-castle/nekoterm-ci-linux:rust-1.98.1
+#   docker buildx imagetools inspect <registry>/nekoguntai-castle/nekoterm-ci-linux:rust-1.98.1 --format '{{.Manifest.Digest}}'
+FROM docker.io/library/debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
+
+ARG RUST_VERSION=1.98.1
+ENV DEBIAN_FRONTEND=noninteractive \
+    RUSTUP_HOME=/usr/local/rustup \
+    CARGO_HOME=/usr/local/cargo \
+    PATH=/usr/local/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+RUN set -eux; \
+    apt-get update -qq; \
+    apt-get install -y -qq --no-install-recommends \
+      nodejs git ca-certificates curl zstd \
+      build-essential pkg-config lld \
+      libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev \
+      libwayland-dev libfontconfig-dev libvulkan1 libssl-dev \
+      dbus-daemon python3 python3-dbus python3-gi openssl \
+      xvfb x11-utils x11-apps python3-pil mesa-vulkan-drivers vulkan-tools \
+      fontconfig fonts-dejavu-core fonts-noto-cjk libxkbcommon-x11-0 \
+      docker-cli socat openssh-client netcat-openbsd \
+      iproute2 procps bc tmux xauth; \
+    rm -rf /var/lib/apt/lists/*
+
+RUN set -eux; \
+    curl --proto '=https' --tlsv1.2 -fsSL --retry 3 https://sh.rustup.rs \
+      | sh -s -- -y --no-modify-path --profile minimal --default-toolchain "${RUST_VERSION}" \
+        --component clippy --component rustfmt; \
+    rustc --version; \
+    cargo --version; \
+    cargo clippy --version; \
+    cargo fmt --version; \
+    ld.lld --version; \
+    docker --version; \
+    python3 -c 'import PIL, dbus, gi; print("python deps ok")'; \
+    chmod -R a+rX "${RUSTUP_HOME}" "${CARGO_HOME}"
+
+RUN ln -sf "${CARGO_HOME}"/bin/* /usr/local/bin/
+
+LABEL org.opencontainers.image.title="nekoterm-ci-linux" \
+      org.opencontainers.image.description="Debian 13 CI image for NekoTerm (Rust ${RUST_VERSION}, lld, GUI/Vulkan/D-Bus/Docker test deps)" \
+      org.opencontainers.image.version="${RUST_VERSION}"
