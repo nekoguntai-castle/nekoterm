@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -27,6 +28,10 @@ pub struct Resp {
     pub declare_len: Option<usize>,
     /// Pause after every 4 KiB sent.
     pub slow: Option<Duration>,
+    /// Pause before the response head is sent.
+    pub delay: Option<Duration>,
+    /// Ignore `body` and send zeros until the client hangs up (no length announced).
+    pub endless: bool,
 }
 
 impl Resp {
@@ -38,7 +43,15 @@ impl Resp {
             declare_len: Some(body.len()),
             body,
             slow: None,
+            delay: None,
+            endless: false,
         }
+    }
+    pub fn endless() -> Resp {
+        let mut r = Resp::ok(Vec::new());
+        r.declare_len = None;
+        r.endless = true;
+        r
     }
     pub fn redirect(to: &str) -> Resp {
         let mut r = Resp::ok(Vec::new());
@@ -64,6 +77,7 @@ pub struct Server {
     pub port: u16,
     routes: Arc<Mutex<HashMap<String, Resp>>>,
     log: Arc<Mutex<Vec<Req>>>,
+    sent: Arc<AtomicU64>,
 }
 
 impl Server {
@@ -72,11 +86,12 @@ impl Server {
         let port = l.local_addr().expect("addr").port();
         let routes: Arc<Mutex<HashMap<String, Resp>>> = Arc::default();
         let log: Arc<Mutex<Vec<Req>>> = Arc::default();
-        let (r2, l2) = (routes.clone(), log.clone());
+        let sent: Arc<AtomicU64> = Arc::default();
+        let (r2, l2, s2) = (routes.clone(), log.clone(), sent.clone());
         std::thread::spawn(move || {
             for stream in l.incoming().flatten() {
-                let (r, lg) = (r2.clone(), l2.clone());
-                std::thread::spawn(move || serve(stream, r, lg));
+                let (r, lg, sn) = (r2.clone(), l2.clone(), s2.clone());
+                std::thread::spawn(move || serve(stream, r, lg, sn));
             }
         });
         Server {
@@ -84,7 +99,12 @@ impl Server {
             port,
             routes,
             log,
+            sent,
         }
+    }
+    /// Body bytes the server has written so far, all connections together.
+    pub fn bytes_sent(&self) -> u64 {
+        self.sent.load(Ordering::Relaxed)
     }
     pub fn route(&self, path: &str, r: Resp) {
         self.routes
@@ -100,7 +120,12 @@ impl Server {
     }
 }
 
-fn serve(mut s: TcpStream, routes: Arc<Mutex<HashMap<String, Resp>>>, log: Arc<Mutex<Vec<Req>>>) {
+fn serve(
+    mut s: TcpStream,
+    routes: Arc<Mutex<HashMap<String, Resp>>>,
+    log: Arc<Mutex<Vec<Req>>>,
+    sent: Arc<AtomicU64>,
+) {
     let _ = s.set_read_timeout(Some(Duration::from_secs(10)));
     let mut buf = Vec::new();
     let mut chunk = [0u8; 1024];
@@ -132,6 +157,9 @@ fn serve(mut s: TcpStream, routes: Arc<Mutex<HashMap<String, Resp>>>, log: Arc<M
         .get(&path)
         .cloned()
         .unwrap_or_else(|| Resp::status(404));
+    if let Some(d) = resp.delay {
+        std::thread::sleep(d);
+    }
     let mut head = format!("HTTP/1.1 {} X\r\nConnection: close\r\n", resp.status);
     if let Some(n) = resp.declare_len {
         head.push_str(&format!("Content-Length: {n}\r\n"));
@@ -143,10 +171,21 @@ fn serve(mut s: TcpStream, routes: Arc<Mutex<HashMap<String, Resp>>>, log: Arc<M
     if s.write_all(head.as_bytes()).is_err() {
         return;
     }
+    if resp.endless {
+        let zeros = [0u8; 4096];
+        while s.write_all(&zeros).is_ok() {
+            sent.fetch_add(zeros.len() as u64, Ordering::Relaxed);
+            if let Some(d) = resp.slow {
+                std::thread::sleep(d);
+            }
+        }
+        return;
+    }
     for part in resp.body.chunks(4096) {
         if s.write_all(part).is_err() {
             return;
         }
+        sent.fetch_add(part.len() as u64, Ordering::Relaxed);
         if let Some(d) = resp.slow {
             let _ = s.flush();
             std::thread::sleep(d);

@@ -8,13 +8,15 @@ use std::path::Path;
 const FILE_SHARE_READ: u32 = 0x1;
 const FILE_SHARE_DELETE: u32 = 0x4;
 
-/// Others may read the file and it may be renamed while open, but nobody else may write it.
+/// The part file while it is written: others may read it and it may be renamed, nobody else may write it.
 pub(super) fn configure_download_file(opts: &mut OpenOptions) {
     opts.share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE);
 }
 
+/// The verified handle: others may read the file, nobody may write, rename or delete it while the
+/// handle is held (no `FILE_SHARE_WRITE`, no `FILE_SHARE_DELETE`).
 pub(super) fn configure_sealed(opts: &mut OpenOptions) {
-    opts.share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE);
+    opts.share_mode(FILE_SHARE_READ);
 }
 
 /// Nothing to do: the owner-only access list was set when the file was created, and a read-only

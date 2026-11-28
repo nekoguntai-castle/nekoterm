@@ -12,8 +12,36 @@ pub const NOTES_MAX_LINES: usize = 200;
 /// How much of the input is looked at at all, in characters: a hostile megabyte is cut here.
 const SCAN_MAX: usize = 24_000;
 
+/// Most combining marks kept in a row on one base character; further ones are written out. A
+/// run of thousands of them piles up into a smear that covers the lines around it ("zalgo").
+pub const MAX_MARK_RUN: usize = 3;
+
 fn is_unsafe(c: char) -> bool {
     c.is_control() || crate::stream::text::is_hidden_char(c)
+}
+
+/// A combining mark (the blocks that stack above or below the letter before them).
+fn is_combining(c: char) -> bool {
+    matches!(c,
+        '\u{0300}'..='\u{036F}' | '\u{0483}'..='\u{0489}' | '\u{0591}'..='\u{05BD}'
+        | '\u{0610}'..='\u{061A}' | '\u{064B}'..='\u{065F}' | '\u{1AB0}'..='\u{1AFF}'
+        | '\u{1DC0}'..='\u{1DFF}' | '\u{20D0}'..='\u{20FF}' | '\u{FE20}'..='\u{FE2F}')
+}
+
+/// Counts the marks in a row; says when one is over [`MAX_MARK_RUN`].
+#[derive(Default)]
+struct MarkRun(usize);
+
+impl MarkRun {
+    fn too_many(&mut self, c: char) -> bool {
+        if is_combining(c) {
+            self.0 += 1;
+            self.0 > MAX_MARK_RUN
+        } else {
+            self.0 = 0;
+            false
+        }
+    }
 }
 
 /// `c` written as text (`\u{202e}`, `\0`, `\u{1b}`).
@@ -27,11 +55,13 @@ pub fn title(s: &str, max: usize) -> String {
     let mut out = String::new();
     let mut n = 0usize;
     let mut cut = false;
+    let mut marks = MarkRun::default();
     for c in s.chars().take(SCAN_MAX) {
         let mut piece = String::new();
+        let many = marks.too_many(c);
         if matches!(c, '\n' | '\r' | '\t') {
             piece.push(' ');
-        } else if is_unsafe(c) {
+        } else if is_unsafe(c) || many {
             written_out(c, &mut piece);
         } else {
             piece.push(c);
@@ -63,8 +93,10 @@ pub fn notes(s: &str) -> String {
     let mut lines = 1usize;
     let mut cut = false;
     let mut it = s.chars().take(SCAN_MAX).peekable();
+    let mut marks = MarkRun::default();
     while let Some(c) = it.next() {
         let mut piece = String::new();
+        let many = marks.too_many(c);
         match c {
             '\r' if it.peek() == Some(&'\n') => continue,
             '\n' | '\r' => {
@@ -76,7 +108,7 @@ pub fn notes(s: &str) -> String {
                 piece.push('\n');
             }
             '\t' => piece.push_str("    "),
-            c if is_unsafe(c) => written_out(c, &mut piece),
+            c if is_unsafe(c) || many => written_out(c, &mut piece),
             c => piece.push(c),
         }
         let len = piece.chars().count();
@@ -108,6 +140,42 @@ mod tests {
         assert!(!t.contains('\u{202e}') && !t.contains('\u{200b}'));
         assert!(t.contains("\\u{1b}") && t.contains("\\u{202e}") && t.contains("\\u{200b}"));
         assert!(t.contains("\\u{7}") && t.contains("\\u{0}"));
+    }
+
+    #[test]
+    fn invisible_and_blank_characters_are_written_out() {
+        for c in [
+            '\u{00AD}', '\u{034F}', '\u{115F}', '\u{1160}', '\u{3164}', '\u{FFA0}',
+        ] {
+            let n = notes(&format!("a{c}b"));
+            let t = title(&format!("a{c}b"), 80);
+            for out in [n, t] {
+                assert!(!out.contains(c), "{c:?} shown raw");
+                assert!(
+                    out.contains(&format!("\\u{{{:x}}}", c as u32)),
+                    "{c:?}: {out}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn runs_of_combining_marks_are_bounded() {
+        let zalgo = format!("e{}x", "\u{0301}".repeat(500));
+        for out in [notes(&zalgo), title(&zalgo, 80)] {
+            // Three marks stay, the rest is written out, and the next letter still follows.
+            assert!(
+                out.starts_with("e\u{0301}\u{0301}\u{0301}\\u{301}"),
+                "{out}"
+            );
+            assert_eq!(
+                out.chars().filter(|c| *c == '\u{0301}').count(),
+                MAX_MARK_RUN
+            );
+        }
+        // A mark after each of many letters is fine: it is the run that is bounded.
+        let ok = "e\u{0301}".repeat(50);
+        assert_eq!(notes(&ok), ok);
     }
 
     #[test]

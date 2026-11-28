@@ -104,6 +104,9 @@ pub enum NoUpdate {
     Prerelease,
     /// The tag is not `vX.Y.Z`.
     UnrecognisedTag,
+    /// The lookup answered `404`: the repository has no published release (GitHub says the same when
+    /// only prereleases or drafts exist).
+    NoRelease,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
