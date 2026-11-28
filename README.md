@@ -378,8 +378,8 @@ shell**: it is off until you add a few lines to your shell's start-up file, and 
     the stored key is `ui.shell_new_in_cwd`): the directory of the pane's foreground program (the shell at its prompt, or the
     program it started), read from the OS: the terminal's foreground process group (`/proc`) on Linux; on Windows the newest live
     program the shell started on the same console, with its current directory read from its PEB (details and limits in
-    `docs/windows-arm64.md`, "Working directory and foreground program": Windows PowerShell's `Set-Location` does not change
-    the process directory, so a PowerShell pane keeps the directory it started in; cmd and Git Bash are followed). **On macOS
+    `docs/windows-arm64.md`, "Working directory and foreground program": a PowerShell pane (`powershell.exe`, `pwsh.exe`) gets no OS directory, because `Set-Location` does not change
+    the process directory (its shell reports are shown instead; new tabs use the default directory); cmd and Git Bash are followed). **On macOS
     new tabs and splits start in the default directory** (listed in the tracker as remaining). Nothing
     that a program printed is used: `cat` of a file, an `ssh` session or a container shell cannot decide it. The directory is not
     looked up on disk by the interface (a dead network mount cannot freeze it): the spawn checks it with a time limit and falls

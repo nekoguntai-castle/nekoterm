@@ -33,7 +33,7 @@ use windows as os;
 #[cfg(all(windows, test, feature = "ssh"))]
 pub(crate) use windows::test_support;
 #[cfg(all(windows, test))]
-pub(crate) use windows::{directory_of_pid, foreground_now};
+pub(crate) use windows::{directory_of_pid, foreground_now, group_now};
 
 /// The user's home directory, as the OS names it in the environment: `$HOME` on Unix,
 /// `%USERPROFILE%` on Windows (then, only there, the profile directory the OS reports).

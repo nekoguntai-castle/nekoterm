@@ -249,3 +249,26 @@ fn this_process_has_a_directory_and_a_missing_one_has_none() {
     assert_eq!(foreground_group(u32::MAX - 1), None);
     assert!(foreground(u32::MAX - 1).is_none());
 }
+
+#[test]
+fn powershell_images_are_recognised_by_file_name() {
+    for p in [
+        r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+        r"C:\Program Files\PowerShell\7\pwsh.exe",
+        r"c:\x\PWSH.EXE",
+        "PowerShell.exe",
+        "/usr/bin/pwsh.exe",
+    ] {
+        assert!(is_powershell_image(&file_name_lower(p)), "{p}");
+    }
+    for p in [
+        r"C:\Windows\System32\cmd.exe",
+        r"C:\x\powershell.exe.bak",
+        r"C:\x\mypwsh.exe",
+        r"C:\x\pwsh",
+        "",
+        r"C:\powershell.exe\cmd.exe",
+    ] {
+        assert!(!is_powershell_image(&file_name_lower(p)), "{p}");
+    }
+}

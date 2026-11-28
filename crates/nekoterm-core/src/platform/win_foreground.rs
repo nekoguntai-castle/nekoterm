@@ -37,6 +37,7 @@ use windows_sys::Win32::System::Diagnostics::ToolHelp::{
 };
 use windows_sys::Win32::System::Threading::{
     GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_VM_READ,
+    QueryFullProcessImageNameW,
 };
 
 /// `ProcessConsoleHostProcess`: the console host a process is attached to (its pid in the bits
@@ -351,6 +352,8 @@ fn foreground_pid(shell_pid: u32) -> Option<u32> {
         pid: shell_pid,
         created,
     };
+    // No console host known for the shell (an unexpected answer): attached cannot be told, so
+    // no descendant counts and the shell is the foreground.
     let host = console_host(&sh);
     let edges = snapshot();
     let nodes = descendants(shell, &edges, &mut |pid| {
@@ -363,31 +366,97 @@ fn foreground_pid(shell_pid: u32) -> Option<u32> {
             return false;
         };
         let alive = times(&h).is_some_and(|(_, exited)| !exited);
-        // No console host known for the shell (an unexpected answer): attached cannot be told,
-        // so every live descendant counts.
-        alive && host.is_none_or(|host| console_host(&h) == Some(host))
+        alive && host.is_some_and(|host| console_host(&h) == Some(host))
     });
     Some(picked.pid)
 }
 
-fn compute_foreground(shell_pid: u32) -> Option<Foreground> {
-    let group = foreground_pid(shell_pid)?;
-    // The group's directory, else the shell's (the program may be one we cannot read).
-    let cwd = directory_of(group).or_else(|| directory_of(shell_pid))?;
-    Some(Foreground {
+/// Is the process still running? (`false` also when it cannot be asked about.)
+fn is_alive(pid: u32) -> bool {
+    open(pid, PROCESS_QUERY_LIMITED_INFORMATION)
+        .and_then(|h| times(&h))
+        .is_some_and(|(_, exited)| !exited)
+}
+
+/// The file name of the program image of `pid`, lower case. `None` when it cannot be read.
+fn image_name(pid: u32) -> Option<String> {
+    let h = open(pid, PROCESS_QUERY_LIMITED_INFORMATION)?;
+    for cap in [520usize, 32_768] {
+        let mut buf = vec![0u16; cap];
+        let mut len = u32::try_from(cap).ok()?;
+        // SAFETY: `buf` holds `len` units; the call writes at most that many and sets `len`.
+        let ok = unsafe { QueryFullProcessImageNameW(h.raw(), 0, buf.as_mut_ptr(), &mut len) };
+        if ok != 0 {
+            let n = usize::try_from(len).ok()?.min(cap);
+            return Some(file_name_lower(&String::from_utf16_lossy(&buf[..n])));
+        }
+    }
+    None
+}
+
+/// The last component of a path, lower case.
+pub(super) fn file_name_lower(path: &str) -> String {
+    path.rsplit(['\\', '/'])
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+}
+
+/// Windows PowerShell and PowerShell 7 keep their location apart from the process directory
+/// (`Set-Location` does not call `SetCurrentDirectory`), so the directory read from such a
+/// process is where it started, not where it is.
+pub(super) fn is_powershell_image(file_name: &str) -> bool {
+    matches!(
+        file_name.to_ascii_lowercase().as_str(),
+        "powershell.exe" | "pwsh.exe"
+    )
+}
+
+/// What one look at the shell's console found: the foreground program, and what the app needs
+/// to know about it. `fg` is `None` where the OS has no trustworthy directory (PowerShell, see
+/// [`is_powershell_image`]); the app then shows the shell's own reports. `Foreground` cannot hold
+/// a program without a directory, so the whole value is left out and the pid is kept here.
+#[derive(Clone, Debug)]
+struct Look {
+    group: u32,
+    fg: Option<Foreground>,
+}
+
+fn look(shell_pid: u32) -> Option<Look> {
+    let mut group = foreground_pid(shell_pid)?;
+    let mut cwd = None;
+    if group != shell_pid {
+        cwd = directory_of(group);
+        if cwd.is_none() && !is_alive(group) {
+            // It ended since it was picked: the shell is the foreground again, not a dead pid.
+            group = shell_pid;
+        }
+    }
+    if image_name(group).is_some_and(|n| is_powershell_image(&n)) {
+        return Some(Look { group, fg: None });
+    }
+    if group == shell_pid {
+        cwd = directory_of(shell_pid);
+    }
+    // A live program we cannot read: its directory is the shell's.
+    let cwd = cwd.or_else(|| directory_of(shell_pid))?;
+    Some(Look {
         group,
-        shell_is_foreground: group == shell_pid,
-        cwd: OsDir::from_os(cwd),
+        fg: Some(Foreground {
+            group,
+            shell_is_foreground: group == shell_pid,
+            cwd: OsDir::from_os(cwd),
+        }),
     })
 }
 
-type CacheEntry = (u32, Instant, Option<Foreground>);
+type CacheEntry = (u32, Instant, Look);
 static CACHE: Mutex<Vec<CacheEntry>> = Mutex::new(Vec::new());
 
-/// [`compute_foreground`] reused for [`CACHE_TTL`] (a snapshot, a few opens and four memory reads
-/// per call is far too much for every frame). The cache is small: entries older than the TTL are
-/// dropped whenever one is added.
-pub(super) fn foreground(shell_pid: u32) -> Option<Foreground> {
+/// [`look`] reused for [`CACHE_TTL`] (a snapshot, a few opens and four memory reads per call is
+/// far too much for every frame). A failed look is not kept. The cache is small: entries older
+/// than the TTL are dropped whenever one is added.
+fn cached_look(shell_pid: u32) -> Option<Look> {
     let now = Instant::now();
     {
         let c = CACHE
@@ -396,27 +465,37 @@ pub(super) fn foreground(shell_pid: u32) -> Option<Foreground> {
         if let Some((_, at, v)) = c.iter().find(|(p, ..)| *p == shell_pid)
             && now.duration_since(*at) < CACHE_TTL
         {
-            return v.clone();
+            return Some(v.clone());
         }
     }
-    let v = compute_foreground(shell_pid);
+    let v = look(shell_pid)?;
     let mut c = CACHE
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     c.retain(|(p, at, _)| *p != shell_pid && now.duration_since(*at) < CACHE_TTL);
     c.push((shell_pid, now, v.clone()));
-    v
+    Some(v)
 }
 
-/// The foreground's pid (not cached: it stamps a report with the program that is running now).
+pub(super) fn foreground(shell_pid: u32) -> Option<Foreground> {
+    cached_look(shell_pid)?.fg
+}
+
+/// The foreground's pid, from the same cached look as [`foreground`] so the two never disagree.
 pub(super) fn foreground_group(shell_pid: u32) -> Option<u32> {
-    foreground_pid(shell_pid)
+    cached_look(shell_pid).map(|l| l.group)
 }
 
 /// Not cached (tests poll for a change).
 #[cfg(test)]
 pub(crate) fn foreground_now(shell_pid: u32) -> Option<Foreground> {
-    compute_foreground(shell_pid)
+    look(shell_pid)?.fg
+}
+
+/// The foreground pid, not cached (tests).
+#[cfg(test)]
+pub(crate) fn group_now(shell_pid: u32) -> Option<u32> {
+    look(shell_pid).map(|l| l.group)
 }
 
 /// The current directory of any process we may read (tests).

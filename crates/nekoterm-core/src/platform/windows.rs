@@ -8,7 +8,7 @@
 use std::path::Path;
 
 #[cfg(test)]
-pub(crate) use win_foreground::{directory_of_pid, foreground_now};
+pub(crate) use win_foreground::{directory_of_pid, foreground_now, group_now};
 #[path = "win_foreground.rs"]
 mod win_foreground;
 

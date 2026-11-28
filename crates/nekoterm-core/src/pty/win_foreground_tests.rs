@@ -5,7 +5,7 @@
 
 use super::Session;
 use super::close_tests::{Cleanup, child_named, lock, spawn_cmd, terminate, wait_for};
-use crate::platform::{Foreground, directory_of_pid, foreground_group, foreground_now};
+use crate::platform::{Foreground, directory_of_pid, foreground_group, foreground_now, group_now};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -93,7 +93,7 @@ fn platform_foreground_reads_a_powershell_child() {
     let (s, _rx) = spawn_cmd();
     let shell = s.pid();
     let _c = Cleanup(vec![shell]);
-    // The process directory is what is read, so it is set where PowerShell sets it.
+    // The process directory is set where PowerShell sets it, so the reader could read it.
     type_line(
         &s,
         &format!(
@@ -101,22 +101,31 @@ fn platform_foreground_reads_a_powershell_child() {
             dir.display()
         ),
     );
-    let f = wait_fg("powershell in the foreground", shell, |f| {
-        !f.shell_is_foreground && same(f.cwd.as_path(), &dir)
+    let pid = wait_for("powershell in the foreground", WAIT, || {
+        group_now(shell).filter(|g| *g != shell)
     });
-    let pid = f.group;
-    // `Set-Location` moves PowerShell's own location and, in Windows PowerShell, not the process
-    // directory: what the PEB says is recorded here, not asserted.
+    // Its process directory is readable, but not trusted: the OS gives no directory for a
+    // PowerShell, so the app keeps showing what the shell reports.
+    wait_for("its process directory", WAIT, || {
+        directory_of_pid(pid).filter(|d| same(d, &dir))
+    });
+    assert!(
+        foreground_now(shell).is_none(),
+        "PowerShell must give no OS directory"
+    );
+    assert!(crate::platform::foreground(shell).is_none());
+    // `Set-Location` moves PowerShell's own location, not the process directory: the reason.
     type_line(&s, &format!("Set-Location '{}'", dir2.display()));
     std::thread::sleep(Duration::from_secs(2));
-    let after = foreground_now(shell).expect("foreground");
     println!(
-        "after Set-Location: group {} (powershell {pid}), cwd {:?}, target {:?}",
-        after.group, after.cwd, dir2
+        "after Set-Location: process directory {:?}, target {:?}",
+        directory_of_pid(pid),
+        dir2
     );
-    // Leaving PowerShell gives the shell back.
+    // Leaving PowerShell gives the shell back, with its directory.
     type_line(&s, "exit");
     wait_fg("the shell again", shell, |f| f.shell_is_foreground);
+    assert_eq!(group_now(shell), Some(shell));
 }
 
 #[test]
