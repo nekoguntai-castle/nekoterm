@@ -34,7 +34,10 @@ TELNET_FIXTURE=$ROOT/crates/nekoterm-core/tests/fixture/telnet-fixture.sh
 
 # entries GROUP SCRIPT [REASON...] without comments and blank lines
 all_lines() { sed -e 's/#.*//' -e '/^[[:space:]]*$/d' "$GROUPS_FILE"; }
-entries() { all_lines | awk '$1 != "allow-skip"'; }
+entries() { all_lines | awk '$1 != "allow-skip" && $1 != "drop-dac"'; }
+# drop-dac lines: "drop-dac <script>": the script tests a refused write (a read-only folder). Root ignores
+# file modes (CAP_DAC_OVERRIDE), so as root it runs without that capability and the modes apply.
+wants_drop_dac() { all_lines | awk -v n="$1" '$1 == "drop-dac" && $2 == n' | grep -q .; }
 # allow-skip lines: "allow-skip <script> <text>": a skip line of that script that contains <text>
 # is expected (the tool it needs is not available in CI) and does not fail the script.
 allowed_skips() { all_lines | awk -v n="$1" '$1 == "allow-skip" && $2 == n { $1 = ""; $2 = ""; sub(/^ +/, ""); print }'; }
@@ -106,7 +109,9 @@ for s in $scripts; do
   echo "::group::$s"
   echo "e2e-run: $s starts at $(date -u +%H:%M:%S)"
   t0=$(date +%s)
-  timeout -k 30 "${E2E_SCRIPT_TIMEOUT:-1500}" bash "$ROOT/scripts/$s" "$out" 2>&1 | tee "$log"
+  prefix=()
+  if [ "$(id -u)" = 0 ] && wants_drop_dac "$s"; then prefix=(setpriv --bounding-set=-dac_override); fi
+  timeout -k 30 "${E2E_SCRIPT_TIMEOUT:-1500}" "${prefix[@]}" bash "$ROOT/scripts/$s" "$out" 2>&1 | tee "$log"
   status=${PIPESTATUS[0]}
   secs=$(($(date +%s) - t0))
   echo "::endgroup::"
@@ -133,6 +138,9 @@ for s in $scripts; do
   fi
   # The 300 MB download of e2e-sftp-browser and the like are not worth uploading.
   find "$out" -type f -size +5M -delete 2>/dev/null
+  # Sockets, pipes and links (the app's control socket, the fake serial device) make the artifact
+  # upload fail.
+  find "$out" ! -type f ! -type d -delete 2>/dev/null
 done
 
 echo

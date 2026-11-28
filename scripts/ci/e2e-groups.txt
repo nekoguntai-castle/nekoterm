@@ -36,3 +36,7 @@ telnet    e2e-deep-links.sh
 # starting with "skip" fails the script.
 #   PowerShell is not packaged for Debian; the snippet is run by crates/nekoterm-core/tests/pwsh_snippet.rs on Windows.
 allow-skip e2e-shell-integration.sh pwsh not installed
+
+# Scripts that run without CAP_DAC_OVERRIDE when the job is root (see e2e-run.sh): they make a folder
+# read-only and expect a write into it to be refused.
+drop-dac e2e-sftp-browser.sh

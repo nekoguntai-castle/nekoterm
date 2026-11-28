@@ -65,5 +65,54 @@ every pull request and on manual dispatch: `lint` (clippy, plus a report-only
 Windows targets from Linux, see [windows-arm64.md](windows-arm64.md)), `selftest`
 (headless GUI under Xvfb + lavapipe, uploads `result.json` and the screenshot) and
 `docker` (container runtime check; runs the SSH integration tests once the
-fixture exists). The toolchain is pinned in `rust-toolchain.toml`; helper scripts
+fixture exists) and `e2e` (every `scripts/e2e*.sh`, below). The toolchain is pinned in `rust-toolchain.toml`; helper scripts
 live in `scripts/ci/`.
+
+### End-to-end scripts in CI
+
+Every `scripts/e2e*.sh` runs in the `e2e` job on every pull request and push to `main`. The job is a
+matrix of groups; which script belongs to which group is `scripts/ci/e2e-groups.txt`:
+
+| group | needs | scripts |
+|---|---|---|
+| `gui` | nothing (own fake devices and servers) | `e2e.sh`, `e2e-shell-integration.sh`, `e2e-bindings.sh`, `e2e-serial.sh`, `e2e-keychain-wait.sh` |
+| `ssh-1` | SSH fixture | `e2e-ssh.sh`, `e2e-app.sh`, `e2e-focus.sh`, `e2e-secrets.sh`, `e2e-x11.sh` |
+| `ssh-2` | SSH fixture | `e2e-paths.sh`, `e2e-panes.sh`, `e2e-batch.sh`, `e2e-sftp-browser.sh` |
+| `telnet` | telnet fixture (deep links also the SSH one) | `e2e-telnet.sh`, `e2e-logging.sh`, `e2e-deep-links.sh` |
+
+**Adding a script**: create `scripts/e2e-<name>.sh` and add one line `<group> e2e-<name>.sh` to
+`scripts/ci/e2e-groups.txt`. A script listed nowhere (or twice, or a group the workflow does not
+have) fails every `e2e` job at its first step (`scripts/ci/e2e-run.sh check`), so a new script cannot
+be forgotten. Keep each group under about 25 minutes; a new group is one line in the workflow's
+matrix. A script that cannot run in CI goes on a line `excluded <script> <reason>`; none is
+excluded today.
+
+**How a script counts as passed** (`scripts/ci/e2e-run.sh`): it exits 0, prints at least one passing
+check (`ok:` or `PASS`: a script that prints nothing fails), prints no line starting with `FAIL` and no
+line starting with `skip` (a case that did not run must not look like a pass). Expected skips are
+listed as `allow-skip` lines (today: the PowerShell snippet in `e2e-shell-integration.sh`; PowerShell is
+not packaged for Debian and the snippet is run on Windows by `pwsh_snippet.rs`). Every script of a group
+runs even after one failed. On failure the job uploads `target/e2e-out/` (numbered screenshots,
+`app.log`, the script's output) as an artifact named `e2e-<group>`.
+
+**Where it runs**: the GUI needs the Debian 13 container (Ubuntu 22.04's Mesa gives black
+screenshots); the fixtures need a container runtime. The fixture groups run in the Debian 13 container
+on the `docker-socket` runner: the runner mounts the host's podman socket into the job container, so
+`docker-cli` from Debian works against it, and the existing wrappers (`docker-publish-all.sh`,
+`forward-ports.sh`) bring published ports to the job's `127.0.0.1`. The `gui` group runs on
+`ubuntu-latest` in the same container image. Each job builds the app once (`cargo build --release -p
+nekoterm` and `cargo test --release -p nekoterm --no-run`) before the first script.
+
+**Fixtures**: names carry the id from `scripts/ci/fixture-id.sh` (run, attempt, job and the group
+through `NEKOTERM_CI_MATRIX`), so concurrent runs on one host never share a container. The wrapper
+removes this run's containers, networks and volumes before and after every script and in a final step
+that runs even when the job failed. A job that is cancelled hard can still leave containers on the
+runner host (as the `docker` job can).
+
+**Differences from a desktop that mattered** (fixed in the scripts, no check weakened): CI runs as
+root, so root's write access ignores a read-only folder (`e2e-sftp-browser.sh` runs without
+`CAP_DAC_OVERRIDE`, see `drop-dac` in the list) and `sudo` never asks root for a password
+(`scripts/ci/shims/sudo` stands in, so the "sudo prompt is not logged" case of `e2e-logging.sh` runs
+instead of skipping); the window fonts are Debian's DejaVu, so text wraps differently (`e2e-app.sh`
+finds the review box's tick box in the screenshot instead of clicking a fixed row); software-rendered
+floods take longer (`e2e-logging.sh` waits for the flood to reach the log).
