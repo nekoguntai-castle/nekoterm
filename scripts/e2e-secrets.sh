@@ -197,8 +197,7 @@ key ctrl+shift+p 0.8; $XI type "saved pass"; sleep 0.4; key Return 1.5
 key Tab 0.3; key Return 1.2
 $XI type "$MASTER"; key Return 5.0
 key Escape 1.0
-key ctrl+shift+f 0.5; $XI type "Typed"; sleep 0.8; key Down 0.4; key Return 3.0
-$XI type "yes"; key Return 4.5
+key ctrl+shift+f 0.5; $XI type "Typed"; sleep 0.8; key Down 0.4; key Return 3.5
 $XI type "$PASSWORD"; key Return 4.0
 shot f30-offer-bar
 python3 -I - "$DATA/nekoterm.db" <<'PY'
@@ -227,10 +226,9 @@ stop_app
 # through the unlock dialog, and the 8 s countdown (set here; 2 minutes normally) does not run while that
 # dialog is open.
 reseed
-# (Generous waits before the host key question and the password: a slow login in CI once let the typed text land early.)
+# Host key is already in $OUT/known_hosts from scenario E, so Typed goes straight to the password prompt.
 NEKOTERM_OFFER_SECONDS=8 start_app
-key ctrl+shift+f 0.5; $XI type "Typed"; sleep 0.8; key Down 0.4; key Return 6.0
-$XI type "yes"; key Return 6.0
+key ctrl+shift+f 0.5; $XI type "Typed"; sleep 0.8; key Down 0.4; key Return 3.5
 $XI type "$PASSWORD"; key Return 4.0
 shot g40-offer-with-the-vault-locked
 $XI click $((WX+850)) $((WY+612)); sleep 2.0
@@ -246,8 +244,7 @@ stop_app
 # --- H: cancelling that unlock leaves the offer in place (and the countdown, when it runs out, removes it).
 reseed
 NEKOTERM_OFFER_SECONDS=8 start_app
-key ctrl+shift+f 0.5; $XI type "Typed"; sleep 0.8; key Down 0.4; key Return 3.0
-$XI type "yes"; key Return 4.5
+key ctrl+shift+f 0.5; $XI type "Typed"; sleep 0.8; key Down 0.4; key Return 3.5
 $XI type "$PASSWORD"; key Return 4.0
 $XI click $((WX+850)) $((WY+612)); sleep 2.0
 key Escape 1.5
@@ -265,8 +262,7 @@ key ctrl+shift+p 0.8; $XI type "saved pass"; sleep 0.4; key Return 1.5
 key Tab 0.3; key Return 1.2
 $XI type "$MASTER"; key Return 5.0
 key Escape 1.0
-key ctrl+shift+f 0.5; $XI type "Typed"; sleep 0.8; key Down 0.4; key Return 3.0
-$XI type "yes"; key Return 4.5
+key ctrl+shift+f 0.5; $XI type "Typed"; sleep 0.8; key Down 0.4; key Return 3.5
 $XI type "$PASSWORD"; key Return 4.0
 shot i60-offer-bar-vault-unlocked
 python3 -I - "$DATA/nekoterm.db" <<'PY' &
