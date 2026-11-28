@@ -1,7 +1,7 @@
 <#
 .SYNOPSIS
   End-to-end test of NekoTerm-Setup-<version>-<arch>.exe: silent install, uninstall entry, launch, upgrade,
-  refusal while running, silent uninstall.
+  refusal while running, the in-app update flow (/waitpid, /relaunch), silent uninstall.
 
 .DESCRIPTION
   Install goes to a throwaway folder (/dir) with a throwaway NEKOTERM_DATA_DIR. Checks:
@@ -14,6 +14,12 @@
       DisplayVersion, manifest, no .nt-new/.nt-old leftovers, data folder unchanged;
    5. with the installed app running: install B and uninstall are refused (exit 3, message in the log) and the
       install tree is unchanged;
+   5b. update flow: with the app running, setup C /S /waitpid=<app pid> /relaunch waits; the script closes the app
+      with WM_CLOSE about 2 s later; setup upgrades B 0.1.1-smoke to C 0.1.2-smoke (exit 0) and starts a new
+      nekoterm.exe from the install folder (new by id or start time), which is then closed. Failure after the wait
+      (a locked file): exit 1, rolled back, the old app is relaunched. /waitpid timeout (hidden /waittimeout=1500):
+      exit 4, nothing changed, no relaunch. A pid that is not running, or belongs to another program: no wait.
+      Malformed /waitpid values: exit 2.
    6. silent uninstall (uninstall.exe /uninstall /S): exit 0, install folder (including uninstall.exe itself),
       registry entry and shortcuts gone, data folder unchanged; and a second install + uninstall /purge removes
       only nekoterm.db (+ sidecars, exports) from its data folder.
@@ -94,6 +100,39 @@ function Invoke-Setup([string]$Exe, [string[]]$SetupArgs, [hashtable]$EnvVars = 
         $code = $p.ExitCode
     } finally { foreach ($k in $old.Keys) { [Environment]::SetEnvironmentVariable($k, $old[$k]) } }
     [pscustomobject]@{ Code = $code; Log = (Get-LogSince $from) }
+}
+
+# Starts a process (not waited for) with extra environment variables, restored afterwards.
+function Start-ProcessWithEnv([string]$Exe, [string[]]$ArgList, [hashtable]$EnvVars = @{}) {
+    $old = @{}
+    foreach ($k in $EnvVars.Keys) { $old[$k] = [Environment]::GetEnvironmentVariable($k); [Environment]::SetEnvironmentVariable($k, $EnvVars[$k]) }
+    try {
+        if ($ArgList.Count) { $p = Start-Process -FilePath $Exe -ArgumentList $ArgList -PassThru } else { $p = Start-Process -FilePath $Exe -PassThru }
+    } finally { foreach ($k in $old.Keys) { [Environment]::SetEnvironmentVariable($k, $old[$k]) } }
+    $p
+}
+function Start-App { $p = Start-ProcessWithEnv $exe @() @{ NEKOTERM_DATA_DIR = $data }; $procs.Add($p); $p }
+
+if (-not ('SmokeWin' -as [type])) {
+    Add-Type -TypeDefinition @'
+using System; using System.Runtime.InteropServices;
+public static class SmokeWin {
+    [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h, uint m, IntPtr w, IntPtr l);
+    [DllImport("winsqlite3.dll", CallingConvention = CallingConvention.Cdecl)] static extern int sqlite3_open(byte[] file, out IntPtr db);
+    [DllImport("winsqlite3.dll", CallingConvention = CallingConvention.Cdecl)] static extern int sqlite3_busy_timeout(IntPtr db, int ms);
+    [DllImport("winsqlite3.dll", CallingConvention = CallingConvention.Cdecl)] static extern int sqlite3_exec(IntPtr db, byte[] sql, IntPtr cb, IntPtr arg, out IntPtr err);
+    [DllImport("winsqlite3.dll", CallingConvention = CallingConvention.Cdecl)] static extern int sqlite3_close(IntPtr db);
+    static byte[] Z(string s) { var b = System.Text.Encoding.UTF8.GetBytes(s); var r = new byte[b.Length + 1]; Array.Copy(b, r, b.Length); return r; }
+    // Runs one SQL text against a database file; throws on any error (for example no such table yet).
+    public static void Exec(string file, string sql) {
+        IntPtr db; int rc = sqlite3_open(Z(file), out db);
+        if (rc != 0) { if (db != IntPtr.Zero) sqlite3_close(db); throw new Exception("sqlite3_open rc=" + rc); }
+        sqlite3_busy_timeout(db, 5000);
+        try { IntPtr err; rc = sqlite3_exec(db, Z(sql), IntPtr.Zero, IntPtr.Zero, out err); if (rc != 0) throw new Exception("sqlite3_exec rc=" + rc); }
+        finally { sqlite3_close(db); }
+    }
+}
+'@
 }
 
 function Wait-Until([scriptblock]$Cond, [int]$Seconds = 20) {
@@ -253,6 +292,26 @@ try {
     & $BuildScript -Arch $archName -Zip $zipA -OutDir $bOut -Stub $stubFile | Out-Null
     $setupB = Join-Path $bOut "NekoTerm-Setup-0.1.1-smoke-$archName.exe"
     if (-not (Test-Path -LiteralPath $setupB)) { throw "setup B was not built: $setupB" }
+    # Setups C and D: the same package as B with newer versions, so the update scenarios are real upgrades
+    # (installed B 0.1.1-smoke -> C 0.1.2-smoke -> D 0.1.3-smoke).
+    function New-VersionSetup([string]$Ver) {
+        $z = Join-Path $work "v-$Ver.zip"
+        Copy-Item -LiteralPath $zipA -Destination $z -Force
+        $zv = [System.IO.Compression.ZipFile]::Open($z, 'Update')
+        try {
+            $e = $zv.Entries | Where-Object { $_.FullName -match '/version\.txt$' } | Select-Object -First 1
+            $rt = $e.FullName -replace 'version\.txt$', ''
+            $e.Delete()
+            $sw = New-Object IO.StreamWriter($zv.CreateEntry($rt + 'version.txt').Open()); $sw.WriteLine($Ver); $sw.Dispose()
+        } finally { $zv.Dispose() }
+        $od = Join-Path $work "v-$Ver"
+        & $BuildScript -Arch $archName -Zip $z -OutDir $od -Stub $stubFile | Out-Null
+        $p = Join-Path $od "NekoTerm-Setup-$Ver-$archName.exe"
+        if (-not (Test-Path -LiteralPath $p)) { throw "setup $Ver was not built: $p" }
+        $p
+    }
+    $setupC = New-VersionSetup '0.1.2-smoke'
+    $setupD = New-VersionSetup '0.1.3-smoke'
 
     $r = Invoke-Setup $setupB (@('/S', "/dir=$inst") + $hooks) $envData
     Check 'upgrade in place: exit 0, new version in registry and manifest' {
@@ -288,6 +347,141 @@ try {
     if (-not $app.WaitForExit(6000)) { try { $app.Kill($true) } catch { } }
     Stop-Procs $inst
     Check 'no process left in the install folder' { @(Get-Procs $inst).Count -eq 0 } | Out-Null
+
+    # 5b. the in-app update: the app runs "Setup /S /waitpid=<pid> /relaunch" and exits about 2 s later.
+    #     Installed now: B (0.1.1-smoke). C (0.1.2-smoke) is the real upgrade; D (0.1.3-smoke) comes later.
+    foreach ($badArg in '/waitpid=abc', '/waitpid=0', '/waitpid=-4', '/waitpid=', '/waittimeout=500') {
+        Check "bad argument $badArg is a usage error (exit 2)" { $c = (Invoke-Setup $setupC (@('/S', "/dir=$inst", $badArg) + $hooks) $envData).Code; if ($c -eq 2) { 'exit 2' } else { throw "exit $c" } } | Out-Null
+    }
+    # The close button asks "Quit NekoTerm?" while a shell runs; switch that question off in the throwaway profile
+    # (run the app once so the schema exists, write the setting, end it).
+    $app = Start-App
+    $dbFile = Join-Path $data 'nekoterm.db'
+    Check 'update: profile prepared (confirm_on_close off in the throwaway data folder)' {
+        $ok = Wait-Until { try { [SmokeWin]::Exec($dbFile, "INSERT OR REPLACE INTO settings(key,value,updated_at) VALUES('confirm_on_close','false',0);"); $true } catch { $false } } 20
+        if ($ok) { 'ok' } else { $false }
+    } | Out-Null
+    Start-Sleep -Milliseconds 1000
+    try { $app.Kill($true) } catch { }
+    $app.WaitForExit(5000) | Out-Null
+    Stop-Procs $inst
+
+    # A process counts as "new" when its id or its start time differs from the old one (ids get reused).
+    function Get-NewApp($Old) {
+        @(Get-Procs $inst | Where-Object { $_.ProcessName -eq 'nekoterm' -and ($_.Id -ne $Old.Id -or $_.StartTime -ne $Old.StartTime) })[0]
+    }
+
+    $app = Start-App
+    $alive = Wait-Until { $app.Refresh(); -not $app.HasExited -and $app.MainWindowHandle -ne 0 } 20
+    Check 'update: the installed app (0.1.1-smoke) started and shows a window' { if ($alive) { "pid $($app.Id)" } else { $false } } | Out-Null
+    $old = [pscustomobject]@{ Id = $app.Id; StartTime = $app.StartTime }
+    $treeBefore = Get-TreeHashes $inst
+    $from = Get-LogLength
+    $su = Start-ProcessWithEnv $setupC (@('/S', "/dir=$inst", "/waitpid=$($old.Id)", '/relaunch') + $hooks) $envData
+    Start-Sleep -Milliseconds 2000
+    $waiting = -not $su.HasExited
+    $treeWhileWaiting = Get-TreeHashes $inst
+    [void][SmokeWin]::PostMessage($app.MainWindowHandle, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero)   # WM_CLOSE
+    $exited = $su.WaitForExit(40000)
+    if (-not $exited) { try { $su.Kill() } catch { } }
+    $ulog = Get-LogSince $from
+    Check 'update: setup waited while the app ran, then finished (exit 0)' {
+        if ($waiting -and $exited -and $su.ExitCode -eq 0 -and $ulog -match 'waiting up to' -and $ulog -notmatch 'FAILED') { 'waited, exit 0' } else { throw "waiting=$waiting exited=$exited exit=$(if ($exited) { $su.ExitCode }): $ulog" }
+    } | Out-Null
+    Check 'update: the app had exited from WM_CLOSE (not killed by the script) and nothing was replaced while it ran' {
+        if ($app.HasExited -and $treeWhileWaiting -eq $treeBefore) { 'ok' } else { throw "app exited=$($app.HasExited), tree unchanged while waiting=$($treeWhileWaiting -eq $treeBefore)" }
+    } | Out-Null
+    Check 'update: upgraded 0.1.1-smoke -> 0.1.2-smoke (registry and manifest)' {
+        $k = Get-ItemProperty -LiteralPath $regPath
+        $mf = Get-Content -LiteralPath $manifestPath
+        if ($k.DisplayVersion -eq '0.1.2-smoke' -and ($mf -contains 'version=0.1.2-smoke') -and $ulog -notmatch 'downgrade') { 'DisplayVersion 0.1.2-smoke' } else { throw "DisplayVersion $($k.DisplayVersion), expected 0.1.2-smoke; log: $ulog" }
+    } | Out-Null
+    $fresh = $null
+    Check 'update: /relaunch started a new nekoterm.exe from the install folder' {
+        $ok = Wait-Until { $script:fresh = Get-NewApp $old; [bool]$script:fresh } 20
+        if ($ok -and (Get-LogSince $from) -match 'relaunched NekoTerm') { "pid $($script:fresh.Id)" } else { throw "no new nekoterm.exe: $(Get-LogSince $from)" }
+    } | Out-Null
+    if ($fresh) {
+        $procs.Add($fresh)
+        Wait-Until { $fresh.Refresh(); $fresh.MainWindowHandle -ne 0 } 15 | Out-Null
+        [void][SmokeWin]::PostMessage($fresh.MainWindowHandle, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero)
+        if (-not $fresh.WaitForExit(8000)) { try { $fresh.Kill($true) } catch { } }
+    }
+    Stop-Procs $inst
+    Check 'update: no process left in the install folder' { @(Get-Procs $inst).Count -eq 0 } | Out-Null
+
+    # 5b2. the install fails after the app has gone (a locked file makes the swap roll back): setup exits 1 and the
+    #      old, intact app is started again.
+    $lockFile = Join-Path $inst 'licenses\upgrade-extra.txt'
+    $app = Start-App
+    $alive = Wait-Until { $app.Refresh(); -not $app.HasExited -and $app.MainWindowHandle -ne 0 } 20
+    $old = [pscustomobject]@{ Id = $app.Id; StartTime = $app.StartTime }
+    $treeBefore = Get-TreeHashes $inst
+    $from = Get-LogLength
+    $lock = [IO.File]::Open($lockFile, 'Open', 'Read', 'None')
+    try {
+        $su = Start-ProcessWithEnv $setupD (@('/S', "/dir=$inst", "/waitpid=$($old.Id)", '/relaunch') + $hooks) $envData
+        Start-Sleep -Milliseconds 1500
+        [void][SmokeWin]::PostMessage($app.MainWindowHandle, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero)
+        $exited = $su.WaitForExit(40000)
+        if (-not $exited) { try { $su.Kill() } catch { } }
+        $fresh = $null
+        Wait-Until { $script:fresh = Get-NewApp $old; [bool]$script:fresh } 20 | Out-Null
+    } finally { $lock.Dispose() }
+    $ulog = Get-LogSince $from
+    Check 'failed update (locked file): exit 1, rolled back to 0.1.2-smoke, tree unchanged' {
+        $k = Get-ItemProperty -LiteralPath $regPath
+        if ($alive -and $app.HasExited -and $exited -and $su.ExitCode -eq 1 -and $ulog -match 'FAILED \(1\)' -and $k.DisplayVersion -eq '0.1.2-smoke' -and (Get-TreeHashes $inst) -eq $treeBefore) { 'exit 1' } else { throw "alive=$alive app exited=$($app.HasExited) exited=$exited exit=$(if ($exited) { $su.ExitCode }) version $($k.DisplayVersion): $ulog" }
+    } | Out-Null
+    Check 'failed update: the existing (old) nekoterm.exe was relaunched and the log says so' {
+        if ($fresh -and $ulog -match 'relaunched the existing NekoTerm') { "pid $($fresh.Id)" } else { throw "no relaunched app: $ulog" }
+    } | Out-Null
+    if ($fresh) {
+        $procs.Add($fresh)
+        Wait-Until { $fresh.Refresh(); $fresh.MainWindowHandle -ne 0 } 15 | Out-Null
+        [void][SmokeWin]::PostMessage($fresh.MainWindowHandle, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero)
+        if (-not $fresh.WaitForExit(8000)) { try { $fresh.Kill($true) } catch { } }
+    }
+    Stop-Procs $inst
+    Check 'failed update: no process left in the install folder' { @(Get-Procs $inst).Count -eq 0 } | Out-Null
+
+    # 5c. timeout: the app keeps running, setup gives up after the (test-shortened) wait with exit 4 and does not
+    #     relaunch (the app was never stopped)
+    $app = Start-App
+    $alive = Wait-Until { $app.Refresh(); -not $app.HasExited -and $app.MainWindowHandle -ne 0 } 20
+    $treeBefore = Get-TreeHashes $inst
+    $t0 = [DateTime]::UtcNow
+    $r = Invoke-Setup $setupD (@('/S', "/dir=$inst", "/waitpid=$($app.Id)", '/relaunch', '/waittimeout=1500') + $hooks) $envData
+    $dt = ([DateTime]::UtcNow - $t0).TotalMilliseconds
+    Check 'waitpid timeout: exit 4 after about the short wait, message with seconds in the log, app still running, no second app, tree unchanged' {
+        $still = -not $app.HasExited
+        $napps = @(Get-Procs $inst | Where-Object { $_.ProcessName -eq 'nekoterm' }).Count
+        if ($alive -and $r.Code -eq 4 -and $r.Log -match 'Timed out after 1\.5 s' -and $r.Log -notmatch 'relaunched' -and $dt -ge 1400 -and $dt -lt 15000 -and $still -and $napps -eq 1 -and (Get-TreeHashes $inst) -eq $treeBefore) { "exit 4 after $([math]::Round($dt)) ms" } else { throw "alive=$alive exit $($r.Code) after $([math]::Round($dt)) ms, still running=${still}, apps=${napps}: $($r.Log)" }
+    } | Out-Null
+    try { [void]$app.CloseMainWindow() } catch { }
+    if (-not $app.WaitForExit(6000)) { try { $app.Kill($true) } catch { } }
+    Stop-Procs $inst
+
+    # 5d. a pid that is not running: carry on at once (no wait) and install the real upgrade 0.1.2 -> 0.1.3
+    $gp = Start-Process -FilePath (Get-Process -Id $PID).Path -ArgumentList '-NoProfile', '-Command', 'exit 0' -PassThru -Wait
+    $gonePid = $gp.Id; $gp.Dispose(); [GC]::Collect(); [GC]::WaitForPendingFinalizers()
+    $t0 = [DateTime]::UtcNow
+    $r = Invoke-Setup $setupD (@('/S', "/dir=$inst", "/waitpid=$gonePid") + $hooks) $envData
+    $dt = ([DateTime]::UtcNow - $t0).TotalMilliseconds
+    Check 'waitpid with a pid that is not running: no wait, upgrades 0.1.2 -> 0.1.3 (exit 0), nothing started' {
+        $k = Get-ItemProperty -LiteralPath $regPath
+        if ($r.Code -eq 0 -and $r.Log -match 'is not running|has exited' -and $dt -lt 10000 -and $k.DisplayVersion -eq '0.1.3-smoke' -and @(Get-Procs $inst).Count -eq 0) { "exit 0 in $([math]::Round($dt)) ms" } else { throw "exit $($r.Code) in $([math]::Round($dt)) ms, version $($k.DisplayVersion): $($r.Log)" }
+    } | Out-Null
+    # a pid that belongs to another program (pid reuse): not waited for
+    $other = Start-Process -FilePath (Get-Process -Id $PID).Path -ArgumentList '-NoProfile', '-Command', 'Start-Sleep 60' -PassThru
+    try {
+        $t0 = [DateTime]::UtcNow
+        $r = Invoke-Setup $setupC (@('/S', "/dir=$inst", "/waitpid=$($other.Id)") + $hooks) $envData
+        $dt = ([DateTime]::UtcNow - $t0).TotalMilliseconds
+        Check 'waitpid with a pid that is not a nekoterm.exe: treated as not running (no 60 s wait)' {
+            if ($r.Code -eq 0 -and $r.Log -match 'is not running' -and $dt -lt 10000) { "exit 0 in $([math]::Round($dt)) ms" } else { throw "exit $($r.Code) in $([math]::Round($dt)) ms: $($r.Log)" }
+        } | Out-Null
+    } finally { try { $other.Kill() } catch { } }
 
     # 6. silent uninstall
     $dataBefore = Get-TreeHashes $data
