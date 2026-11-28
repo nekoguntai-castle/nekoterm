@@ -112,7 +112,17 @@ impl Hit {
 
 /// Page hits that match every word of `query` (title, keywords or description, case-insensitive).
 pub fn page_hits(query: &str) -> Vec<&'static PageHit> {
-    let tokens: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
+    // A plural matches its singular ("profiles" finds "Default profile").
+    let tokens: Vec<String> = query
+        .split_whitespace()
+        .map(|t| {
+            let t = t.to_lowercase();
+            match t.strip_suffix('s') {
+                Some(s) if s.chars().count() >= 4 => s.to_string(),
+                _ => t,
+            }
+        })
+        .collect();
     if tokens.is_empty() {
         return Vec::new();
     }
