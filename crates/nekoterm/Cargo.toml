@@ -8,8 +8,13 @@ description = "NekoTerm: a native, performance-first terminal and SSH client"
 name = "nekoterm"
 path = "src/main.rs"
 
+[features]
+# Test overrides for the update check (a local server and a throwaway key, see src/update/hooks.rs).
+# Never enabled in a release build; --version and the log say so when it is on.
+update-test-hooks = ["nekoterm-core/update-test-hooks"]
+
 [dependencies]
-nekoterm-core = { path = "../nekoterm-core", default-features = false, features = ["ssh", "telnet", "serial"] }
+nekoterm-core = { path = "../nekoterm-core", default-features = false, features = ["ssh", "telnet", "serial", "update"] }
 nekoterm-store = { path = "../nekoterm-store" }
 alacritty_terminal = "=0.26.0"
 # gpui's default `windows-manifest` feature embeds its own RT_MANIFEST #1, which collides with ours

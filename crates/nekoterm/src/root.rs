@@ -428,6 +428,10 @@ pub struct Root {
     unlock_dialog: Option<Entity<crate::secrets_ui::UnlockDialog>>,
     /// The in-memory profile is in use: nothing is saved (a banner says so).
     temporary: bool,
+    /// Update check, notice and downloads (`update/`).
+    update: Entity<crate::update::UpdateController>,
+    /// The details dialog while it is open (gone from here once it is closed).
+    update_dialog: Option<gpui::WeakEntity<crate::update::dialog::UpdateDialog>>,
     last_activity: Instant,
     /// The vault was locked for this idle period (so the timer does not repeat).
     idle_locked: bool,
@@ -670,6 +674,7 @@ impl Root {
 
         let sidebar = cx.new(|cx| Sidebar::new(window, cx));
         let toasts = cx.new(|_| ToastHost::new(palette));
+        let update = cx.new(|_| crate::update::UpdateController::new());
         let mut root = Root {
             ws: Workspace::default(),
             broadcast: Broadcast::default(),
@@ -708,6 +713,8 @@ impl Root {
             unlock_modal: None,
             unlock_dialog: None,
             temporary: false,
+            update: update.clone(),
+            update_dialog: None,
             last_activity: Instant::now(),
             idle_locked: false,
             lock_task: None,
@@ -722,6 +729,17 @@ impl Root {
             window,
             |this, _s, req: &AppRequest, window, cx| {
                 this.handle_request(req.clone(), None, window, cx)
+            },
+        ));
+        root._subs.push(cx.subscribe_in(
+            &update,
+            window,
+            |this, _u, ev: &crate::update::UpdateEvent, window, cx| match ev {
+                crate::update::UpdateEvent::OpenDetails => this.open_update_details(window, cx),
+                crate::update::UpdateEvent::Toast(level, text) => {
+                    this.toast(*level, text.clone(), cx)
+                }
+                crate::update::UpdateEvent::InstallNow => this.request_quit_to_install(window, cx),
             },
         ));
         // Every tab, shown or hidden, follows the window size.
@@ -1021,6 +1039,8 @@ impl Root {
             self.preview = None;
         }
         self.settings = settings.clone();
+        self.update
+            .update(cx, |u, cx| u.apply_settings(&settings, cx));
         // Apply the chosen backdrop; also retry one that failed earlier. What is in force (not what was
         // asked for) drives the root fill and the terminal opacity.
         let want = crate::backdrop_setting::effective(&settings);
@@ -2260,6 +2280,38 @@ impl Root {
     /// Quit the application. With sessions still running and "confirm on close" on, ask first,
     /// the way closing one tab does.
     fn request_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.request_quit_with(false, window, cx);
+    }
+
+    /// The verified installer is ready: quit through the same path (the questions about running
+    /// sessions and unfinished transfers are asked first) and start the installer at the last
+    /// moment. If the user answers Cancel, nothing starts and the update dialog stays usable.
+    fn request_quit_to_install(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.request_quit_with(true, window, cx);
+    }
+
+    /// Show the details dialog (once: a second request while it is open does nothing).
+    fn open_update_details(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self
+            .update_dialog
+            .as_ref()
+            .is_some_and(|d| d.upgrade().is_some())
+        {
+            return;
+        }
+        let ctl = self.update.clone();
+        let d = cx.new(|cx| crate::update::dialog::UpdateDialog::new(ctl, window, cx));
+        self.update_dialog = Some(d.downgrade());
+        self.prev_for_next_modal = window.focused(cx);
+        self.palette_view = None;
+        self.palette_prev = None;
+        self.push_modal(d, window, cx);
+        self.prev_for_next_modal = None;
+        self.sync_focus(window, cx);
+        cx.notify();
+    }
+
+    fn request_quit_with(&mut self, install: bool, window: &mut Window, cx: &mut Context<Self>) {
         let live = self.ws.panes().filter(|(_, p)| p.view.is_live(cx)).count();
         let all: Vec<PaneId> = self.ws.panes().map(|(id, _)| id).collect();
         let transfers = self.transfers_note(&all, cx);
@@ -2282,11 +2334,13 @@ impl Root {
                 quiet_period: false,
                 alt: None,
                 details: Vec::new(),
-                then: std::rc::Rc::new(move |_window, cx| this.update(cx, |r, cx| r.quit_now(cx))),
+                then: std::rc::Rc::new(move |_window, cx| {
+                    this.update(cx, |r, cx| r.quit_now_with(install, cx))
+                }),
             };
             self.open_dialog(DialogKind::Confirm(spec), window, cx);
         } else {
-            self.quit_now(cx);
+            self.quit_now_with(install, cx);
         }
     }
 
@@ -2343,6 +2397,12 @@ impl Root {
     /// bounded time ([`crate::files::SHUTDOWN_BOUND`]) to remove the partly copied files; closed
     /// browsers' clean-ups are waited for too.
     fn quit_now(&mut self, cx: &mut Context<Self>) {
+        self.quit_now_with(false, cx);
+    }
+
+    /// [`Self::quit_now`]; with `install` the verified installer is started at the very end, just
+    /// before the process exits. If it cannot be started the app stays open and says why.
+    fn quit_now_with(&mut self, install: bool, cx: &mut Context<Self>) {
         let ids: Vec<PaneId> = self.ws.panes().map(|(id, _)| id).collect();
         let mut waits = std::mem::take(&mut self.cleanups);
         for id in ids {
@@ -2351,17 +2411,32 @@ impl Root {
             }
         }
         if waits.is_empty() {
-            cx.quit();
+            self.finish_quit(install, cx);
             return;
         }
         let bound = crate::files::SHUTDOWN_BOUND + Duration::from_secs(1);
-        cx.spawn(async move |_this, cx| {
+        cx.spawn(async move |this, cx| {
             let all = Box::pin(futures::future::join_all(waits));
             let timer = Box::pin(cx.background_executor().timer(bound));
             futures::future::select(all, timer).await;
-            let _ = cx.update(|cx| cx.quit());
+            // The root is gone (the window closed meanwhile): exit as before.
+            if this.update(cx, |r, cx| r.finish_quit(install, cx)).is_err() {
+                let _ = cx.update(|cx| cx.quit());
+            }
         })
         .detach();
+    }
+
+    /// The last step of quitting: start the installer when one was asked for, then exit.
+    fn finish_quit(&mut self, install: bool, cx: &mut Context<Self>) {
+        if install {
+            let started = self.update.update(cx, |u, _| u.start_installer());
+            if let Err(why) = started {
+                self.toast(ToastLevel::Error, why, cx);
+                return;
+            }
+        }
+        cx.quit();
     }
 
     /// Close a tab: each of its panes closes, and the last one takes the tab with it.
@@ -3402,6 +3477,7 @@ impl Root {
             Action::NextPrompt => self.jump_prompt(false, cx),
             Action::CopyLastOutput => self.copy_last_output(cx),
             Action::ShowShellIntegration => self.open_dialog(DialogKind::ShellSetup, window, cx),
+            Action::CheckForUpdates => self.update.update(cx, |u, cx| u.manual_check(cx)),
             Action::QuickConnect => self.open_quick_connect(None, window, cx),
             Action::ToggleSidebar => self.set_sidebar_visible(!self.sidebar_visible, window, cx),
             Action::FocusSidebar => {
@@ -5168,6 +5244,8 @@ impl Render for Root {
         if let Some(b) = temp_banner {
             root = root.child(b);
         }
+        // The update notice: a thin strip like the banner above, empty unless there is one.
+        root = root.child(self.update.clone());
         if let Some((q, _)) = &self.quick {
             root = root.child(q.clone());
         }
