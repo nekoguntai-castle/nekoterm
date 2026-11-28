@@ -507,7 +507,7 @@ jobs:
         run: |
           apt-get update -qq
           apt-get install -y -qq --no-install-recommends sudo libicu76 util-linux
-          scripts/ci/install-pwsh.sh
+          bash scripts/ci/install-pwsh.sh
 
       # CI runs as root, which never gets a sudo prompt: this user may use sudo but needs a password.
       - name: Create the sudo test user
