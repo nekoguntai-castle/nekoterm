@@ -159,6 +159,25 @@ CREATE INDEX quick_commands_order ON quick_commands(sort_order);
 ",
         apply: None,
     },
+    Migration {
+        version: 7,
+        name: "named profiles and sparse bookmark overrides",
+        sql: "
+CREATE TABLE profiles (
+    id         TEXT PRIMARY KEY,
+    name       TEXT NOT NULL,
+    -- The name folded to lower case: what makes names unique regardless of case.
+    name_key   TEXT NOT NULL UNIQUE,
+    sort_order INTEGER NOT NULL DEFAULT 0,
+    -- JSON object of registry key to value, only the keys the profile sets.
+    data       TEXT NOT NULL DEFAULT '{}',
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE INDEX profiles_order ON profiles(sort_order);
+",
+        apply: Some(crate::profiles::migrate_terminal_rows),
+    },
 ];
 
 /// Migration 5: telnet and serial bookmarks are first-class now. Rows of those kinds written

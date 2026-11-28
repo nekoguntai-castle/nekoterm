@@ -78,7 +78,7 @@ fn credentials_in_extras_at_every_depth_are_dropped_with_a_warning_naming_the_ke
     );
     for key in [
         "apiToken",
-        "terminal.private_key",
+        "overrides.private_key",
         "session.password",
         "session.passphrase",
         "session.nested.deeper.client_secret",

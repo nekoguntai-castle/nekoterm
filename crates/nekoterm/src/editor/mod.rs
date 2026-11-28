@@ -160,12 +160,31 @@ type SecretFor<'a> = &'a dyn Fn(
     nekoterm_store::Error,
 >;
 
+/// The profile a saved bookmark names. The editor has no profile control yet, so the id it was
+/// opened with is not its own decision: it comes from the stored bookmark as it is now (a profile
+/// deleted while the editor was open has been cleared there), and an id that names no profile any
+/// more is dropped. A read that fails keeps what the editor holds rather than losing the choice.
+fn profile_id_on_save(
+    st: &nekoterm_store::Store,
+    id: &str,
+    edited: Option<String>,
+) -> Option<String> {
+    let current = match st.get_bookmark(id) {
+        Ok(b) => b.profile_id,
+        Err(_) => return edited,
+    }?;
+    match st.find_profile(&current) {
+        Ok(None) => None,
+        _ => Some(current),
+    }
+}
+
 /// The blocking part of a bookmark save: the database write, then the saved-password updates
 /// through `secret`. Runs on the background executor. When the secret store does not answer
 /// (a hung system keychain), the bookmark stays saved and the error says the passwords were not.
 fn save_blocking(
     svc: Option<crate::app::Services>,
-    bookmark: Bookmark,
+    mut bookmark: Bookmark,
     existing: bool,
     typed: TypedSecrets,
     (rm_pw, rm_pp, rm_proxy): (bool, bool, bool),
@@ -182,6 +201,9 @@ fn save_blocking(
         message: describe_store_error(&e),
         unlock: false,
     };
+    if existing {
+        bookmark.profile_id = profile_id_on_save(st, &bookmark.id, bookmark.profile_id.take());
+    }
     let (saved, keys) = if existing {
         st.update_bookmark_with_report(&bookmark).map_err(plain)?
     } else {
@@ -2481,6 +2503,31 @@ impl WhenSsh for gpui::Div {}
 mod tests {
     use super::*;
     use nekoterm_store::Group;
+
+    /// The editor opened a bookmark while it named profile P. P is deleted (the store clears the
+    /// bookmark), then the editor saves. It used to write P's id back, leaving a dangling id.
+    #[test]
+    fn saving_does_not_bring_back_a_deleted_profile() {
+        let st = nekoterm_store::Store::open_in_memory().unwrap();
+        let p = st.create_profile("p", Default::default()).unwrap();
+        let mut b = Bookmark::ssh("b", "h", "u");
+        b.profile_id = Some(p.id.clone());
+        let b = st.create_bookmark(b).unwrap();
+        let opened_with = b.profile_id.clone();
+        assert_eq!(opened_with, Some(p.id.clone()));
+        // Still named by the stored bookmark: kept.
+        assert_eq!(
+            profile_id_on_save(&st, &b.id, opened_with.clone()),
+            Some(p.id.clone())
+        );
+        st.delete_profile(&p.id).unwrap();
+        assert_eq!(profile_id_on_save(&st, &b.id, opened_with.clone()), None);
+        // A stored id that names nothing (an import) is dropped too.
+        let mut stale = st.get_bookmark(&b.id).unwrap();
+        stale.profile_id = Some("gone".into());
+        st.update_bookmark(&stale).unwrap();
+        assert_eq!(profile_id_on_save(&st, &b.id, opened_with), None);
+    }
 
     fn g(id: &str, name: &str, parent: Option<&str>, order: i64) -> Group {
         Group {

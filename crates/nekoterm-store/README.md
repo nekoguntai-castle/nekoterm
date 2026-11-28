@@ -43,7 +43,8 @@ before the commit). A database written by a newer build is refused with
 initial schema (the first release freezes it); version 2 adds `secret_bindings` and records the bindings of the vault
 secrets that already exist; version 3 adds the keyed digest column `mac` to it; version 4 the profile id, version 5 first-class
 telnet and serial rows, version 6 the `quick_commands` table (additive: an older database opens, keeps everything and gets an
-empty table). Later changes append version 7, ...
+empty table), version 7 the `profiles` table and rewrites every stored bookmark (the `terminal` object becomes the sparse
+`overrides` map; see "Profiles" below). Later changes append version 8, ...
 
 ### Tables
 
@@ -61,6 +62,7 @@ empty table). Later changes append version 7, ...
   row = default, so new settings never need a migration.
 * `themes(id, name, ..., data)`.
 * `history_connections`, `history_quick_connect`: capped, de-duplicated recents.
+* `profiles(id, name, name_key, sort_order, data, created_at, updated_at)` (schema 7): named profiles; see "Profiles" below.
 * `quick_commands(id, name, text, enter, description, sort_order, reviewed_fp, created_at, updated_at)`
   (schema 6): saved snippets of text; see "Quick commands" below.
 * `vault_meta` (one row) and `vault_secrets(owner, slot, nonce, ct, updated_at)`.
@@ -97,8 +99,8 @@ a field a newer build adds to them is not preserved.
 ## Bookmark model
 
 Common fields: `id`, `title`, `group_id`, `color`, `tags`, `sort_order`, `description`,
-`created_at`, `updated_at`, `last_used_at`, `use_count`, per-bookmark `terminal` overrides
-(theme, font family/size) and a `session` tagged by `"type"`:
+`created_at`, `updated_at`, `last_used_at`, `use_count`, `profile_id`, per-bookmark `overrides` (a sparse map of registry keys)
+and a `session` tagged by `"type"`:
 
 * `ssh`: host, port, username, `auth_order` (one default for every host:
   `default_auth_order()` = public key, password, keyboard-interactive), `use_agent`,
@@ -352,6 +354,60 @@ reads, applies the closure and writes only changed keys in one transaction and t
 outside the database lock. A row whose JSON has the wrong shape falls back to the
 default for that key only.
 
+## Profiles (`src/profiles.rs`)
+
+Named profiles (`docs/profiles-proposal.md`; no UI in this crate). A profile is an id, a name, a position and a sparse JSON
+object of registry keys to values. Values resolve in this order, later wins: registry default, the global settings, the
+bookmark's profile (or the default profile), the bookmark's own `overrides`. A profile has no parent.
+
+* **Scopes.** `Scope::Profile` is on `theme_id`, `font_family`, `font_size`, `cursor_style`, `cursor_blink`,
+  `scrollback_lines`, `copy_on_select`; `Scope::Connection` (what `Bookmark.overrides` accepts) on the first three. Every
+  profile key is portable, so an import can never reach a machine-local value (shell, log folder, secret backend, auto-lock).
+  `AppSettings.default_profile_id` (machine-local) is the profile for local tabs and for bookmarks that name none.
+* **Store API.** `create_profile`, `rename_profile`, `reorder_profiles`, `update_profile_values` (a closure over the stored
+  values, so keys this build does not know survive), `set_profile_value`, `delete_profile`, `list_profiles`, `get_profile`,
+  `find_profile`, `set_default_profile`, `resolve_for(Option<&Bookmark>)`. Names are trimmed, 1 to 100 characters, no control,
+  invisible or text-reordering characters (the rule for ids: `util::is_unsafe_id_char`); unique after Unicode lower-casing
+  (`str::to_lowercase`; this is not full case folding, so "ß" and "SS" are different names); at most 200 profiles. Deleting a
+  profile clears `profile_id` on every bookmark that names it (their `updated_at` moves) and `default_profile_id` if it was
+  the default, in one transaction.
+* **Resolver.** `profiles::resolve(global, profile, overrides) -> Resolved { values, source, skipped }` never fails: a value
+  that is invalid at its layer, or a key without that layer's scope, is skipped and the layer below decides. A blank font
+  family or theme means "not set here". `source` names the layer (`Default`, `Global`, `Profile`, `Connection`) of each
+  profile-capable key. A skipped value is written once to stderr per profile and key (once per key for a bookmark's own
+  overrides): `nekoterm: the value of font_size set by profile <id> is not valid and was skipped`, never the value, at most
+  256 lines per process, and never while the database connection is held. A bookmark whose `profile_id` names no profile
+  (an import or a sync brought the id) uses the default profile, exactly as one that names none.
+* **Events.** `subscribe_profiles(cb)`: one `ProfileChange` per profile write (an import is one write), after the commit and
+  outside the database lock; none when nothing changed or for a dry run. Deleting the default profile also sends the normal
+  settings change for `default_profile_id` (before the profile event), so a cached `AppSettings` never keeps the deleted id;
+  `set_default_profile` sends it too. `ProfileChange::affects(tab_profile_id, default_profile_id)` tells a tab whether to
+  re-resolve; it is deliberately generous (a tab that recorded an id that no longer names a profile follows the default).
+  What a tab does: `Created`, `ValuesChanged`, `Imported`: when `affects`, resolve again. `Deleted`: when `affects`, read its
+  bookmark again (the delete cleared `profile_id` in the same transaction), record that id, resolve again; never keep the
+  deleted id. `Renamed`, `Reordered`: nothing. The settings window's revert never writes `default_profile_id` (it has no
+  control, so it is not resettable).
+* **Validation.** Only what is new or changed is checked on a write: a known key must belong at the layer and pass the
+  registry; unknown keys are kept verbatim, never shown or resolved, and bounded (64 keys, 128 characters per key, 4 KiB per
+  value, 64 KiB per object, as compact JSON; the two object limits only when the object is not smaller than the stored
+  one). A key whose value equals the stored one is kept as it is, whatever it is, so a key or value written by a newer build
+  never makes a bookmark or profile unwritable (the resolver skips it). An import drops offending keys one at a time with a
+  warning that names the key and never the value (known keys are counted first). The checks live in `validate_layer_against`
+  and `sanitize_layer`.
+* **Old shape.** Bookmarks written before schema 7 have a `terminal` object (`theme_id`, `font_family`, `font_size`, unknown
+  keys). Migration 7 moves its keys into `overrides` under the same names and runs the result through the same checks a write
+  applies (`sanitize_layer`): an old unchecked `font_size` of 0 or 300, an extra over 4 KiB or beyond 64 keys is dropped, so
+  every later write of the bookmark succeeds. Reading still accepts the old object (export files, sync data). The bookmark
+  fingerprint of the app's confirmed shortcuts covers only the id and the session, so it does not change.
+* **Export and import.** **Exports are version 3 now; builds that know only version 2 or older refuse such a file** (rather
+  than dropping the profiles and per-bookmark settings silently); version 1 and 2 files still import. Version 3 has
+  `profiles` and, in each bookmark, `overrides` and `profile_id`; the default profile is never exported.
+  `ImportOptions::profile_name_clash`: `KeepBoth` (a new profile whose name is taken becomes `name (copy)`) or `Replace` (the
+  local profile keeps its id and place, bookmarks that name the file's id follow it). By id: `Skip` keeps, `Overwrite`
+  updates (never renames to "(copy)": a name another profile has is not taken, with a warning; an update that changes nothing
+  is counted as skipped and sends no event), `Duplicate` always makes a new profile (whatever the name-clash choice) with a
+  free name.
+
 ## Themes
 
 `Theme`: id, name, author, source/licence note, appearance, foreground,
@@ -443,13 +499,14 @@ One JSON document (`Store::export_json`, `Store::import_json`):
 ```json
 {
   "format": "nekoterm-export",
-  "version": 2,
+  "version": 3,
   "exported_at": 1764000000000,
   "app": "nekoterm-store 0.1.0",
   "groups":         [ { "id": "..", "name": "..", "parent_id": null, "sort_order": 0, ... } ],
   "bookmarks":      [ { "id": "..", "title": "..", "group_id": "..", "session": { "type": "ssh", ... }, ... } ],
   "themes":         [ { "id": "..", "name": "..", "ansi": ["#rrggbb", ...16], ... } ],
   "quick_commands": [ { "id": "..", "name": "..", "text": "..", "enter": false, "description": "", "sort_order": 0 } ],
+  "profiles":       [ { "id": "..", "name": "..", "sort_order": 0, "values": { "font_size": 14.0 }, "created_at": 1764000000000, "updated_at": 1764000000000 } ],
   "settings":       { "font_size": 14.0, ... },   // portable settings only
   "secrets": {
     "cipher": "xchacha20poly1305",
@@ -469,7 +526,7 @@ One JSON document (`Store::export_json`, `Store::import_json`):
   `version` greater than this build's is refused; `format` must match.
 * Built-in themes are never exported (the user's own are).
 
-Import (`ImportOptions { strategy, dry_run, passphrase, secrets, include_settings, expect }`)
+Import (`ImportOptions { strategy, dry_run, passphrase, secrets, include_settings, expect, profile_name_clash }`)
 merges **by id**:
 
 | strategy | an item whose id already exists |
@@ -529,7 +586,7 @@ anything in. Before any insert or update:
 ## Tests
 
 `cargo test --release -p nekoterm-store`: unit tests per module plus
-`tests/migrations.rs` (fresh database, reopen, newer-build refusal, failed-migration rollback, schema shape),
+`tests/profiles.rs` (migration from schema 6, the old bookmark shape, profile import and export, name clashes, bounds), `tests/migrations.rs` (fresh database, reopen, newer-build refusal, failed-migration rollback, schema shape),
 `tests/import_hostile.rs` (hostile native imports: credential scrub, risky lists, moved
 hosts and saved secrets, control characters, preview equals apply, `Unknown` round trip),
 `tests/secrets_no_leak.rs` (Debug, errors, exports, raw database bytes), `tests/review_fixes.rs` (multi-handle vault staleness, busy locks, migration race, backend resolution, import atomicity, cycles, leak scans), `tests/perf.rs` (5,000 bookmarks in 200
