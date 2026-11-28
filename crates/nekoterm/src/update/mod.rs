@@ -32,7 +32,7 @@ use gpui::{AppContext, Context, EventEmitter, IntoElement, Render, Task, Window,
 use nekoterm_core::update::{
     self, Config, Offer, Progress, Target, UpdateError, VerifiedFile, Version,
 };
-use nekoterm_store::settings::AppSettings;
+use nekoterm_store::settings::{AppSettings, UpdateChannel};
 use state::{DownloadEnd, InstallStep, Level, Machine, Phase, Report, Start};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -193,6 +193,21 @@ impl UpdateController {
     /// directory.
     pub fn apply_settings(&mut self, s: &AppSettings, cx: &mut Context<Self>) {
         self.m.set_auto(s.check_updates);
+        let was_started = self.started;
+        let choice = match s.update_channel {
+            UpdateChannel::Follow => None,
+            UpdateChannel::Stable => Some(update::Channel::Stable),
+            UpdateChannel::Rc => Some(update::Channel::ReleaseCandidates),
+        };
+        if self.m.set_channel(choice) && was_started {
+            // What was found on the other channel is gone; look again on this one.
+            self.strip = false;
+            self.problem = None;
+            eprintln!("nekoterm: update: channel is now {:?}", self.m.channel());
+            if self.m.auto() && self.env_eligible {
+                self.start_check(false, cx);
+            }
+        }
         self.m.load_record(
             s.extra.get(KEY_LAST_CHECK).and_then(|v| v.as_u64()),
             s.extra
@@ -311,13 +326,15 @@ impl UpdateController {
                     "nekoterm: update: check started ({})",
                     if manual { "manual" } else { "automatic" }
                 );
-                let (cfg, target) = (self.cfg.clone(), self.target);
+                let (cfg, target, channel) = (self.cfg.clone(), self.target, self.m.channel());
                 let Some(running) = self.m.running() else {
                     return;
                 };
                 cx.spawn(async move |this, cx| {
                     let r = cx
-                        .background_spawn(async move { update::check(&cfg, &running, target) })
+                        .background_spawn(async move {
+                            update::check_on(&cfg, &running, target, channel)
+                        })
                         .await;
                     let _ = this.update(cx, |c, cx| c.finish_check(id, r, cx));
                 })

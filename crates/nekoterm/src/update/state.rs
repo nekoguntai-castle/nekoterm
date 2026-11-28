@@ -18,7 +18,9 @@
 //! an install until [`Machine::commit_quit`] has re-opened that file and agreed that an installer
 //! may be started. A cancelled question changes nothing, so automatic checks go on.
 
-use nekoterm_core::update::{CheckOutcome, NoUpdate, Offer, UpdateError, VerifiedFile, Version};
+use nekoterm_core::update::{
+    Channel, CheckOutcome, NoUpdate, Offer, UpdateError, VerifiedFile, Version,
+};
 
 /// The automatic check runs about once in this time (seconds).
 pub const INTERVAL_SECS: u64 = 24 * 60 * 60;
@@ -181,6 +183,8 @@ pub struct Machine<F: Held> {
     cancel_requested: bool,
     /// The setting "Check for updates automatically".
     auto: bool,
+    /// The person's choice of channel (`None`: follow this build). See [`Machine::channel`].
+    channel_choice: Option<Channel>,
     /// Which check a result belongs to; a result with another id is stale and dropped.
     check_id: u64,
     /// When (seconds on the controller's clock) an installer was last started successfully.
@@ -198,6 +202,7 @@ impl<F: Held> Machine<F> {
             verified: None,
             cancel_requested: false,
             auto: true,
+            channel_choice: None,
             check_id: 0,
             started_at: None,
             record: Record::default(),
@@ -250,6 +255,42 @@ impl<F: Held> Machine<F> {
             self.phase = Phase::Idle;
             self.check_id += 1;
         }
+    }
+
+    /// The channel a check goes to: the choice, else the one that follows this build (release
+    /// candidates for an rc build, stable otherwise).
+    pub fn channel(&self) -> Channel {
+        match self.running {
+            Some(r) => Channel::resolve(self.channel_choice, &r),
+            None => self.channel_choice.unwrap_or(Channel::Stable),
+        }
+    }
+
+    /// The channel setting changed. When the channel it leads to is another one, what was found on
+    /// the old one is not trusted any more: a running check is dropped (its result will be stale),
+    /// and an idle machine forgets its offer and its held installer (an rc offer must not outlive a
+    /// switch to Stable). A download or an install-quit already under way is left alone. Returns
+    /// whether the channel changed, so the caller can check again.
+    pub fn set_channel(&mut self, choice: Option<Channel>) -> bool {
+        let before = self.channel();
+        self.channel_choice = choice;
+        if self.channel() == before {
+            return false;
+        }
+        match self.phase {
+            Phase::Checking { .. } => {
+                self.phase = Phase::Idle;
+                self.check_id += 1;
+                self.offer = None;
+                self.drop_file();
+            }
+            Phase::Idle => {
+                self.offer = None;
+                self.drop_file();
+            }
+            Phase::Downloading | Phase::Quitting | Phase::Started => {}
+        }
+        true
     }
 
     /// The store was read. Only the first call takes anything: after that the values are ours.
@@ -728,6 +769,53 @@ mod tests {
                 .is_none()
         );
         assert!(m.offer().is_none());
+    }
+
+    #[test]
+    fn the_channel_follows_the_build_and_a_choice_wins() {
+        let rc = parse_running("1.2.3-rc.1").expect("parses");
+        let mut m: Machine<Fake> = Machine::new(Some(rc));
+        assert_eq!(m.channel(), Channel::ReleaseCandidates);
+        assert!(m.set_channel(Some(Channel::Stable)));
+        assert_eq!(m.channel(), Channel::Stable);
+        assert!(!m.set_channel(Some(Channel::Stable)), "no change");
+        assert!(m.set_channel(None));
+        assert_eq!(m.channel(), Channel::ReleaseCandidates);
+        let mut f = machine();
+        assert_eq!(f.channel(), Channel::Stable);
+        assert!(f.set_channel(Some(Channel::ReleaseCandidates)));
+        assert_eq!(f.channel(), Channel::ReleaseCandidates);
+        // Choosing what "follow" already leads to changes nothing.
+        let mut g = machine();
+        assert!(!g.set_channel(Some(Channel::Stable)));
+    }
+
+    #[test]
+    fn a_channel_switch_drops_the_offer_the_file_and_a_running_check() {
+        let (mut m, (_, discarded)) = ready();
+        assert!(m.set_channel(Some(Channel::ReleaseCandidates)));
+        assert!(m.offer().is_none());
+        assert!(m.verified().is_none());
+        assert!(*discarded.borrow());
+        // A check that was running for the old channel is stale.
+        let mut c = machine();
+        let Start::Started(id) = c.start_check(false, 0) else {
+            panic!()
+        };
+        assert!(c.set_channel(Some(Channel::ReleaseCandidates)));
+        assert_eq!(c.phase(), Phase::Idle);
+        assert!(
+            c.finish_check(id, Ok(CheckOutcome::Available(offer(v(0, 2, 0)))))
+                .is_none()
+        );
+        assert!(c.offer().is_none());
+        // A download under way is left alone.
+        let mut d = offered();
+        d.install_click(true, 0);
+        assert_eq!(d.phase(), Phase::Downloading);
+        assert!(d.set_channel(Some(Channel::ReleaseCandidates)));
+        assert_eq!(d.phase(), Phase::Downloading);
+        assert!(d.offer().is_some());
     }
 
     #[test]

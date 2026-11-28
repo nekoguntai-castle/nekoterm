@@ -9,11 +9,11 @@ mod update_support;
 
 use minisign::KeyPair;
 use nekoterm_core::update::{
-    CheckOutcome, NoUpdate, Offer, Progress, UpdateError, VerifiedFile, Version, check,
-    check_with_timeout, download_and_verify, download_and_verify_hooked,
+    Channel, CheckOutcome, NoUpdate, Offer, Progress, UpdateError, VerifiedFile, Version, check,
+    check_on, check_with_timeout, download_and_verify, download_and_verify_hooked,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
-use update_support::{API_PATH, Fixture, Resp, TARGET, count, payload};
+use update_support::{API_PATH, Fixture, LIST_PATH, Resp, TARGET, count, payload};
 
 const CURRENT: Version = Version::new(0, 1, 0);
 
@@ -776,4 +776,191 @@ fn a_verified_file_is_revalidated_and_can_be_discarded() {
     }
     f.discard();
     assert!(!path.exists());
+}
+
+// ---- the release-candidate channel
+
+const RC: Channel = Channel::ReleaseCandidates;
+
+fn rc(n: u32) -> Version {
+    Version {
+        rc: Some(n),
+        ..Version::new(0, 1, 0)
+    }
+}
+
+fn check_rc(fx: &Fixture, current: &Version, ch: Channel) -> Result<CheckOutcome, UpdateError> {
+    check_on(&fx.cfg, current, TARGET, ch)
+}
+
+fn offered_on(fx: &Fixture, current: &Version, ch: Channel) -> Offer {
+    match check_rc(fx, current, ch) {
+        Ok(CheckOutcome::Available(o)) => o,
+        other => panic!("expected an offer, got {other:?}"),
+    }
+}
+
+fn not_offered_on(fx: &Fixture, current: &Version, ch: Channel) {
+    match check_rc(fx, current, ch) {
+        Ok(CheckOutcome::NoUpdate(_)) => {}
+        other => panic!("expected no update, got {other:?}"),
+    }
+}
+
+#[test]
+fn an_rc_build_sees_the_next_rc_on_the_release_candidate_channel_and_installs_it() {
+    let fx = Fixture::new();
+    let data = payload(5000);
+    fx.publish_list(&[("v0.1.0-rc.1", false), ("v0.1.0-rc.2", false)], &data);
+    let o = offered_on(&fx, &rc(1), RC);
+    assert_eq!(o.version, rc(2));
+    assert_eq!(fx.server.paths(), vec![LIST_PATH.to_string()]);
+    // The same signed download path: the trusted comment carries the full version.
+    let f = download_and_verify(
+        &fx.cfg,
+        "0.1.0-rc.1",
+        &o,
+        &fx.updates_dir(),
+        &Progress::new(),
+        &AtomicBool::new(false),
+    )
+    .expect("verified");
+    assert_eq!(std::fs::read(f.path()).expect("read"), data);
+    assert!(f.path().ends_with("NekoTerm-Setup-0.1.0-rc.2-x64.exe"));
+}
+
+#[test]
+fn the_release_candidate_channel_checks_the_signature_like_the_stable_one() {
+    let fx = Fixture::new();
+    let data = payload(2000);
+    fx.publish_list(&[("v0.1.0-rc.2", false)], &data);
+    let o = offered_on(&fx, &rc(1), RC);
+    // A signature that names another version in the trusted comment is refused.
+    let name = "NekoTerm-Setup-0.1.0-rc.2-x64.exe";
+    let sig = fx.sign(&data, &format!("file:{name} version:0.1.0-rc.3"));
+    fx.server.route(
+        &Fixture::asset_path("v0.1.0-rc.2", &format!("{name}.minisig")),
+        Resp::ok(sig),
+    );
+    let r = download_and_verify(
+        &fx.cfg,
+        "0.1.0-rc.1",
+        &o,
+        &fx.updates_dir(),
+        &Progress::new(),
+        &AtomicBool::new(false),
+    );
+    assert!(matches!(r, Err(UpdateError::Refused(_))));
+    assert_eq!(count(&fx.updates_dir()), 0);
+}
+
+#[test]
+fn a_stable_build_does_not_see_an_rc_of_the_next_version_unless_opted_in() {
+    let fx = Fixture::new();
+    fx.publish_list(&[("v0.1.1-rc.1", false), ("v0.1.0", false)], &payload(100));
+    let stable = Version::new(0, 1, 0);
+    // The stable channel asks `releases/latest` only; the list is never requested.
+    fx.server.route(
+        API_PATH,
+        Resp::ok(fx.release_json("v0.1.0", false, false, "x", "", &[])),
+    );
+    assert_eq!(no_update(&fx), NoUpdate::Same);
+    assert_eq!(fx.server.paths(), vec![API_PATH.to_string()]);
+    // Even a document that names an rc as the latest release is refused there.
+    fx.server.route(
+        API_PATH,
+        Resp::ok(fx.release_json("v0.1.1-rc.1", false, true, "x", "", &[])),
+    );
+    assert_eq!(no_update(&fx), NoUpdate::Prerelease);
+    // Opted into release candidates, the same build sees it.
+    let o = offered_on(&fx, &stable, RC);
+    assert_eq!(
+        o.version,
+        Version {
+            rc: Some(1),
+            ..Version::new(0, 1, 1)
+        }
+    );
+}
+
+#[test]
+fn drafts_and_malformed_tags_are_skipped_in_the_list() {
+    let fx = Fixture::new();
+    fx.publish_list(
+        &[
+            ("v0.1.0-rc.9", true),
+            ("latest", false),
+            ("v0.1.0-rc1", false),
+            ("v0.1.0-beta.1", false),
+            ("v0.1.0-rc.3", false),
+        ],
+        &payload(100),
+    );
+    assert_eq!(offered_on(&fx, &rc(1), RC).version, rc(3));
+    // Only skipped entries are above the running version: no update.
+    not_offered_on(&fx, &rc(3), RC);
+}
+
+#[test]
+fn the_highest_version_wins_whatever_the_order_and_a_final_beats_its_rcs() {
+    let fx = Fixture::new();
+    fx.publish_list(
+        &[
+            ("v0.1.0-rc.2", false),
+            ("v0.1.0", false),
+            ("v0.1.0-rc.3", false),
+            ("v0.0.9", false),
+        ],
+        &payload(100),
+    );
+    assert_eq!(offered_on(&fx, &rc(1), RC).version, Version::new(0, 1, 0));
+    // Never a downgrade: the final build is offered neither rc.3 nor its own version.
+    not_offered_on(&fx, &Version::new(0, 1, 0), RC);
+    not_offered_on(&fx, &Version::new(0, 1, 5), RC);
+}
+
+#[test]
+fn a_release_list_over_the_size_bound_is_refused() {
+    let fx = Fixture::new();
+    let go = |fx: &Fixture| check_rc(fx, &rc(1), RC).unwrap_err();
+    fx.server
+        .route(LIST_PATH, Resp::ok(vec![0x20u8; 1024 * 1024 + 10]));
+    assert_eq!(go(&fx), UpdateError::TooLarge);
+    let mut lie = Resp::ok(b"[]".to_vec());
+    lie.declare_len = Some(5 * 1024 * 1024);
+    fx.server.route(LIST_PATH, lie);
+    assert_eq!(go(&fx), UpdateError::TooLarge);
+    let mut endless = Resp::ok(vec![0x5bu8; 3 * 1024 * 1024]);
+    endless.declare_len = None;
+    fx.server.route(LIST_PATH, endless);
+    assert_eq!(go(&fx), UpdateError::TooLarge);
+    for bad in [&b"{"[..], b"{}", b"<html>rate limited</html>", b""] {
+        fx.server.route(LIST_PATH, Resp::ok(bad.to_vec()));
+        assert!(matches!(go(&fx), UpdateError::BadResponse(_)), "{bad:?}");
+    }
+    fx.server.route(LIST_PATH, Resp::status(500));
+    assert_eq!(go(&fx), UpdateError::Status(500));
+}
+
+#[test]
+fn the_list_lookup_sends_the_same_headers_and_a_bounded_page() {
+    let fx = Fixture::new();
+    fx.publish_list(&[("v0.1.0-rc.2", false)], &payload(10));
+    let _ = offered_on(&fx, &rc(1), RC);
+    let reqs = fx.server.requests();
+    assert_eq!(reqs.len(), 1);
+    assert!(reqs[0].path.ends_with("/releases?per_page=30"));
+    for (k, _) in &reqs[0].headers {
+        assert!(
+            ["host", "user-agent", "accept"].contains(&k.as_str()),
+            "{k}"
+        );
+    }
+    let ua = &reqs[0]
+        .headers
+        .iter()
+        .find(|(k, _)| k == "user-agent")
+        .expect("ua")
+        .1;
+    assert_eq!(ua, "NekoTerm/0.1.0-rc.1");
 }
