@@ -17,6 +17,7 @@ Working (verified by running it under Xvfb/lavapipe):
 - idle terminals do not repaint
 
 Partial / missing:
+- built but not yet verified on screen (rc.1 #1, #3, #4, `feat/context-menu-files-button`): the right-click menu in the terminal (copy, paste, select all, copy as one line, open link, search the web, pane actions; with mouse reporting on, a plain right click goes to the program and Shift+right-click opens the menu; setting `ui.right_click`, "Right-click": menu or copy / paste), the Files button on SSH panes with Ctrl+Shift+Y, and the quieter border of the active pane while the keyboard is elsewhere
 
 - no urxvt (1015) mouse encoding (alacritty_terminal does not expose it), no focus reporting, no OSC 52 clipboard, no bell
 - keypad digits and the keypad Enter cannot be told from the main keys through gpui's key events, so application keypad mode covers only the keypad operators

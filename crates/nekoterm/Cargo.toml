@@ -18,6 +18,7 @@ update-test-hooks = ["nekoterm-core/update-test-hooks"]
 nekoterm-core = { path = "../nekoterm-core", default-features = false, features = ["ssh", "telnet", "serial", "update"] }
 nekoterm-store = { path = "../nekoterm-store" }
 alacritty_terminal = "=0.26.0"
+url = "2"
 # gpui's default `windows-manifest` feature embeds its own RT_MANIFEST #1, which collides with ours
 # (build.rs / windows/nekoterm.manifest: adds UTF-8 code page and long paths). Native MSVC links fail with
 # CVT1100 "duplicate resource". Keep the rest of gpui's defaults.

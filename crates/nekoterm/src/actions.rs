@@ -447,8 +447,9 @@ pub const KINDS: &[KindInfo] = &[
             },
         ],
     },
-    // No default chord: every free one is a terminal chord somewhere. Bind it in Settings.
-    plain("open_files", "Open files for this host", &[]),
+    // Ctrl+Shift+Y: Ctrl+Shift+F is the bookmark search, and the other free Ctrl+Shift letters
+    // are kept for tests, the shell or the platform; no terminal program uses this one.
+    plain("open_files", "Open files for this host", &["ctrl-shift-y"]),
     plain("close_pane", "Close pane", &["ctrl-shift-x"]),
     KindInfo {
         id: "focus_pane",
@@ -1569,6 +1570,11 @@ fn stored_chord(v: &str) -> Result<Vec<Chord>, String> {
     Ok(vec![c])
 }
 
+/// Default chords that a later version added to an action that existed without one. A stored
+/// binding of the user's on the same chord keeps it (see
+/// `Keymap::drop_new_defaults_taken_by_user_bindings`).
+const NEW_DEFAULTS: &[(Action, &str)] = &[(Action::OpenFiles, "ctrl-shift-y")];
+
 fn default_chords(a: &Action) -> Vec<Chord> {
     a.defaults()
         .iter()
@@ -1734,8 +1740,32 @@ impl Keymap {
             km.bound.insert(a.clone(), def);
         }
         km.protect(overrides);
+        km.drop_new_defaults_taken_by_user_bindings(overrides);
         km.reindex();
         km
+    }
+
+    /// A user binding always wins over a default added by a later version. For each chord in
+    /// [`NEW_DEFAULTS`]: when the user has not bound that action themselves and another action's
+    /// stored binding uses the chord, the action goes without its new default (it is still in the
+    /// palette and Settings, and can be bound there). Without this the update would make the
+    /// user's own shortcut a conflict, which runs neither action.
+    fn drop_new_defaults_taken_by_user_bindings(&mut self, overrides: &BTreeMap<String, String>) {
+        for (a, chord) in NEW_DEFAULTS {
+            if overrides.contains_key(&a.text()) {
+                continue;
+            }
+            let Some(c) = Chord::parse(chord) else {
+                continue;
+            };
+            let taken = self
+                .bound
+                .iter()
+                .any(|(o, cs)| o != a && overrides.contains_key(&o.text()) && cs.contains(&c));
+            if taken && let Some(cs) = self.bound.get_mut(a) {
+                cs.retain(|x| *x != c);
+            }
+        }
     }
 
     /// Keep the [`PROTECTED`] actions reachable. A protected action whose stored chord is shared
@@ -2366,6 +2396,32 @@ mod tests {
         assert!(Chord::parse("ctrl a").is_none());
     }
 
+    #[test]
+    fn a_user_binding_wins_over_a_default_added_later() {
+        let y = || Chord::parse("ctrl-shift-y").expect("chord");
+        // Nothing stored: the new default is there.
+        let k = Keymap::from_overrides(&BTreeMap::new());
+        assert_eq!(k.lookup(&y()), Some(Action::OpenFiles));
+        assert_eq!(k.label(&Action::OpenFiles).as_deref(), Some("Ctrl+Shift+Y"));
+        // The user bound Ctrl+Shift+Y to another action before the default existed: theirs stays,
+        // the new default is dropped, and there is no conflict that would run neither.
+        let k = Keymap::from_overrides(&map(&[("new_tab", "ctrl-shift-y")]));
+        assert_eq!(k.lookup(&y()), Some(Action::NewTab));
+        assert!(k.chords(&Action::OpenFiles).is_empty());
+        assert!(k.conflicts().is_empty());
+        assert!(k.problems().is_empty());
+        // The user's own binding of the new action is untouched, and so is another chord.
+        let k = Keymap::from_overrides(&map(&[("open_files", "ctrl-alt-y")]));
+        assert_eq!(
+            k.lookup(&Chord::parse("ctrl-alt-y").expect("chord")),
+            Some(Action::OpenFiles)
+        );
+        assert_eq!(k.lookup(&y()), None);
+        let k = Keymap::from_overrides(&map(&[("open_files", "ctrl-shift-y")]));
+        assert_eq!(k.lookup(&y()), Some(Action::OpenFiles));
+        let k = Keymap::from_overrides(&map(&[("new_tab", "ctrl-alt-y")]));
+        assert_eq!(k.lookup(&y()), Some(Action::OpenFiles));
+    }
     #[test]
     fn default_keymap_has_no_conflicts_and_resolves_keys() {
         let k = Keymap::from_overrides(&BTreeMap::new());
