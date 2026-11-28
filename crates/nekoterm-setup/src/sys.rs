@@ -7,7 +7,12 @@ use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 
 use windows_sys::core::GUID;
-use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, GetLastError, INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+};
+use windows_sys::Win32::Security::{
+    GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
+};
 use windows_sys::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
 };
@@ -20,8 +25,9 @@ use windows_sys::Win32::System::Registry::{
     HKEY_CURRENT_USER, KEY_WRITE, REG_DWORD, REG_OPTION_NON_VOLATILE, REG_SZ, RRF_RT_REG_SZ,
 };
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcess, GetExitCodeProcess, IsWow64Process2, OpenProcess,
-    QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
+    CreateProcessW, GetCurrentProcess, GetExitCodeProcess, IsWow64Process2, OpenProcess,
+    OpenProcessToken, QueryFullProcessImageNameW, WaitForSingleObject, PROCESS_INFORMATION,
+    PROCESS_QUERY_LIMITED_INFORMATION, STARTUPINFOW,
 };
 use windows_sys::Win32::UI::Shell::{FOLDERID_Desktop, FOLDERID_Programs, SHGetKnownFolderPath};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -231,6 +237,119 @@ pub fn processes_running_from(dir: &Path) -> Vec<u32> {
     }
     hits
 }
+
+pub enum Wait {
+    /// The process was running and has exited.
+    Exited,
+    /// No such process (already gone).
+    NotRunning,
+    /// Still running when the time ran out.
+    TimedOut,
+    /// The process exists but cannot be waited on (access denied, ...); carry on to the normal checks.
+    Unwaitable(u32),
+}
+
+/// Waits up to `ms` milliseconds for process `pid` to exit.
+pub fn wait_for_exit(pid: u32, ms: u32) -> Wait {
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    // SAFETY: the handle is closed before returning.
+    unsafe {
+        let mut h = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        let mut can_query = true;
+        if h.is_null() && GetLastError() == 5 {
+            // Access denied: try again with the wait right alone (then the image name cannot be checked).
+            h = OpenProcess(SYNCHRONIZE, 0, pid);
+            can_query = false;
+        }
+        if h.is_null() {
+            return match GetLastError() {
+                87 => Wait::NotRunning, // ERROR_INVALID_PARAMETER: no such pid
+                e => Wait::Unwaitable(e),
+            };
+        }
+        if can_query {
+            // A pid can be reused by another program: only a nekoterm.exe is waited for.
+            let mut buf = [0u16; 1024];
+            let mut len = buf.len() as u32;
+            if QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut len) != 0 {
+                let path = String::from_utf16_lossy(&buf[..len as usize]);
+                let name = path.rsplit(['\\', '/']).next().unwrap_or("");
+                if !name.eq_ignore_ascii_case("nekoterm.exe") {
+                    CloseHandle(h);
+                    return Wait::NotRunning;
+                }
+            }
+        }
+        let r = WaitForSingleObject(h, ms);
+        CloseHandle(h);
+        match r {
+            WAIT_OBJECT_0 => Wait::Exited,
+            WAIT_TIMEOUT => Wait::TimedOut,
+            _ => Wait::Unwaitable(GetLastError()),
+        }
+    }
+}
+
+fn is_elevated() -> bool {
+    // SAFETY: the token handle is closed; the out buffer is a TOKEN_ELEVATION and its size is given.
+    unsafe {
+        let mut tok = null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut tok) == 0 {
+            return false;
+        }
+        let mut el = TOKEN_ELEVATION { TokenIsElevated: 0 };
+        let mut n = 0u32;
+        let ok = GetTokenInformation(
+            tok,
+            TokenElevation,
+            &mut el as *mut TOKEN_ELEVATION as *mut c_void,
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut n,
+        );
+        CloseHandle(tok);
+        ok != 0 && el.TokenIsElevated != 0
+    }
+}
+
+/// Starts `exe` with no arguments, as the current user with the current (non-elevated) token, in `workdir`.
+/// No handle is inherited (`bInheritHandles` false). Refuses when this process is elevated.
+pub fn launch_unelevated(exe: &Path, workdir: &Path) -> Result<(), String> {
+    if is_elevated() {
+        return Err("Setup is running elevated; not starting NekoTerm from it".into());
+    }
+    let mut cmd = w(&format!("\"{}\"", exe.display()));
+    let (app, wd) = (wide(exe.as_os_str()), wide(workdir.as_os_str()));
+    // SAFETY: zeroed STARTUPINFOW/PROCESS_INFORMATION are valid initial values; strings are NUL-terminated and
+    // `cmd` is writable as CreateProcessW requires; both returned handles are closed.
+    unsafe {
+        let mut si: STARTUPINFOW = std::mem::zeroed();
+        si.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
+        let mut pi: PROCESS_INFORMATION = std::mem::zeroed();
+        let ok = CreateProcessW(
+            app.as_ptr(),
+            cmd.as_mut_ptr(),
+            null(),
+            null(),
+            0,
+            0,
+            null(),
+            wd.as_ptr(),
+            &si,
+            &mut pi,
+        );
+        if ok == 0 {
+            return Err(format!(
+                "cannot start {} (error {})",
+                exe.display(),
+                GetLastError()
+            ));
+        }
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+    }
+    Ok(())
+}
+
 // ---- registry (HKCU only) ----
 
 fn uninstall_subkey(name: &str) -> Vec<u16> {
