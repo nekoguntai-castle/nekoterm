@@ -76,7 +76,7 @@ The owner set this order on 2026-11-26. Take items top to bottom; items in one g
      - A link handed over while the app is shutting down is lost without a message.
      - The link question shows a host or port change from ssh_config, not an added `User`, `ProxyJump` or `ProxyCommand`.
    - Translations
-   - Auto-update (needs an owner decision: where releases are published)
+   - Auto-update: first version in flight on `feat/auto-update` (see In flight). Remaining: macOS and Linux packages to install, a restart helper for the Windows installer (see the report of that branch), proxies, delta updates
 3. **X11 forwarding UI**: in flight on `feat/x11-ui` (see In flight). Remaining after it: per-application filtering; forwarding to a display other than the local default; detecting an X server on Windows and macOS beyond "no display" (today: `DISPLAY` unset is skipped and said so, anything else is tried and fails per channel); a quick-connect option; a keyboard action for "stop forwarding" (the popover button is the only way); optional: a visible "use ssh_config" state for a bookmark (today the bookmark's setting is the only thing that decides, and a host imported from ssh_config should copy `ForwardX11`/`ForwardX11Trusted` into the bookmark, with the X11 line in the import preview; there is no ssh_config host import yet); X11 forwarding on Windows: needs an X server check and a run on Windows (until then it is off in the app and the editor control is disabled)
 4. **macOS**
 5. **Remote desktop**: RDP, VNC, SPICE (owner: last but one; decide after using the rest)

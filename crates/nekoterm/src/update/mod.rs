@@ -105,7 +105,7 @@ impl UpdateController {
             m: Machine::default(),
             cfg,
             running,
-            target: Target::current(),
+            target: hooks::target(),
             auto: true,
             env_eligible: asked || std::env::var_os("NEKOTERM_DATA_DIR").is_none(),
             last_check: None,
@@ -174,7 +174,7 @@ impl UpdateController {
 
     fn start_schedule(&mut self, cx: &mut Context<Self>) {
         self._schedule = Some(cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(state::START_DELAY).await;
+            cx.background_executor().timer(hooks::start_delay()).await;
             loop {
                 let alive = this.update(cx, |c, cx| c.tick(cx)).is_ok();
                 if !alive {
@@ -223,6 +223,10 @@ impl UpdateController {
                 }
             }
             Start::Started => {
+                eprintln!(
+                    "nekoterm: update: check started ({})",
+                    if manual { "manual" } else { "automatic" }
+                );
                 let (cfg, running, target) = (self.cfg.clone(), self.running, self.target);
                 cx.spawn(async move |this, cx| {
                     let r = cx
@@ -241,6 +245,7 @@ impl UpdateController {
         cx: &mut Context<Self>,
     ) {
         let failed = r.as_ref().err().map(|e| e.to_string());
+        let failed_none = r.is_ok();
         let Some(report) = self.m.finish_check(&self.running, r) else {
             return;
         };
@@ -248,6 +253,16 @@ impl UpdateController {
             // An automatic failure is silent; it is logged, and tried again in an hour.
             eprintln!("nekoterm: update check failed: {why}");
             self.retry_after = now_secs() + state::RETRY_SECS;
+        }
+        if let Some(o) = self.m.offer.as_ref() {
+            eprintln!(
+                "nekoterm: update: found {} (announced: {}, installer: {})",
+                o.version,
+                report.announce,
+                o.installer.is_some()
+            );
+        } else if failed_none {
+            eprintln!("nekoterm: update: no newer version");
         }
         self.apply_report(report, cx);
     }
@@ -303,6 +318,7 @@ impl UpdateController {
     /// "Later" (and the notice's close button): hide the notice until the next check finds
     /// something. Nothing is remembered.
     pub fn later(&mut self, cx: &mut Context<Self>) {
+        eprintln!("nekoterm: update: later");
         self.strip = false;
         cx.notify();
     }
@@ -313,6 +329,7 @@ impl UpdateController {
             return;
         }
         if let Some(v) = self.m.skip_offered() {
+            eprintln!("nekoterm: update: skipped {v}");
             let text = v.to_string();
             self.store_write(
                 move |s| {
@@ -348,6 +365,7 @@ impl UpdateController {
             return;
         };
         self.problem = None;
+        eprintln!("nekoterm: update: download started");
         self.m.phase = Phase::Downloading;
         self.progress = Arc::new(Progress::new());
         self.cancel = Arc::new(AtomicBool::new(false));
@@ -396,6 +414,7 @@ impl UpdateController {
     fn finish_download(&mut self, r: Result<VerifiedFile, UpdateError>, cx: &mut Context<Self>) {
         match r {
             Ok(file) => {
+                eprintln!("nekoterm: update: installer verified ({})", file.version());
                 self.verified = Some(file);
                 self.m.phase = Phase::Ready;
                 cx.notify();
@@ -429,6 +448,7 @@ impl UpdateController {
             .as_ref()
             .ok_or("no verified installer is ready")?;
         update::platform::start_installer(file.path())
+            .map(|()| eprintln!("nekoterm: update: installer started"))
             .map_err(|e| format!("The installer could not be started ({e})."))
     }
 
