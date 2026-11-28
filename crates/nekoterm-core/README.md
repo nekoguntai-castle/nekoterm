@@ -802,7 +802,7 @@ UI-free parsing for what a shell reports about itself; the app wires it to the t
 * `marks::MarkTracker`: the OSC 133 state machine over `LineId`s (lines that keep their number while they scroll), bounded to 2,000
   records; ordering rules are in the module comment and tested (out of order, missing, repeated, overwritten, trimmed, remapped).
 * `platform::foreground(shell_pid)` -> `Foreground { group, shell_is_foreground, cwd: OsDir }` (Linux: `/proc/<pid>/stat` field
-  `tpgid`, then `/proc/<group>/cwd`; `None` on Windows and macOS, where new shells start in the default directory),
+  `tpgid`, then `/proc/<group>/cwd`; Windows: the newest live descendant on the same console host, its directory from the PEB (`platform/win_foreground.rs`, docs/windows-arm64.md); `None` on macOS, where new shells start in the default directory),
   `platform::foreground_group` and `platform::local_hostname()`.
 * The spawn (`pty/unix_spawn.rs`) checks the start directory on a helper thread with a 400 ms limit (a dead network mount
   must not freeze the interface) and tries start directory, then home, in the child: a directory that cannot be entered no
