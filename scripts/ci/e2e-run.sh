@@ -75,12 +75,21 @@ if [ "${E2E_FIXTURES:-0}" = 1 ]; then
   # shellcheck source=scripts/ci/fixture-id.sh
   . "$ROOT/scripts/ci/fixture-id.sh"
   export NEKOTERM_FIXTURE_RUNTIME=$ROOT/scripts/ci/docker-publish-all.sh
+  # Groups on one container host build the fixture images at the same time: a tag per run keeps one
+  # group's build (or removal) from touching the image another group is starting containers from.
+  export NEKOTERM_FIXTURE_IMAGE="nekoterm-sshd-fixture:${NEKOTERM_FIXTURE_ID:-e2e}"
+  export NEKOTERM_TELNET_IMAGE="nekoterm-telnetd-fixture:${NEKOTERM_FIXTURE_ID:-e2e}"
 fi
 
 case "${1:-}" in
   "") echo "usage: $0 GROUP|check|cleanup" >&2; exit 2 ;;
   check) check_list && echo "e2e-run: scripts/e2e*.sh and e2e-groups.txt agree"; exit $? ;;
-  cleanup) fixtures_stop; exit 0 ;;
+  cleanup)
+    fixtures_stop
+    if [ "${E2E_FIXTURES:-0}" = 1 ]; then
+      docker rmi -f "$NEKOTERM_FIXTURE_IMAGE" "$NEKOTERM_TELNET_IMAGE" >/dev/null 2>&1 || true
+    fi
+    exit 0 ;;
 esac
 
 GROUP=$1
@@ -107,12 +116,26 @@ if { [ -n "${NEKOTERM_SEED_BIN:-}" ] && [ -x "$NEKOTERM_SEED_BIN" ]; } \
   export PATH="$ROOT/scripts/ci/shims-seed:$PATH"
 fi
 [ -x "$ROOT/target/release/nekoterm" ] || { echo "e2e-run: target/release/nekoterm is not built" >&2; exit 1; }
+# The binary must be the normal build: the update test hooks (a local server, an extra trusted key) must never
+# be in what the scripts run (scripts/ci/check-no-test-hooks.sh is the gate for that).
+case "$("$ROOT/target/release/nekoterm" --version 2>&1)" in
+  *"test hooks"*) echo "e2e-run: target/release/nekoterm says it has the update test hooks; refusing to run" >&2; exit 1 ;;
+esac
 
 trap fixtures_stop EXIT
 mkdir -p "$OUTROOT"
+# Group time budget: no script is started after this many seconds (the job limit is 40 minutes). Scripts left
+# over are listed as "NOT RUN" and count as a failure.
+BUDGET=${E2E_GROUP_BUDGET:-1800}
+T_START=$(date +%s)
 summary=()
 failed=0
 for s in $scripts; do
+  if [ $(($(date +%s) - T_START)) -ge "$BUDGET" ]; then
+    failed=1
+    summary+=("NOT RUN $s: the group's ${BUDGET}s budget was used up")
+    continue
+  fi
   name=${s%.sh}
   out=$OUTROOT/$name
   log=$OUTROOT/$name.log

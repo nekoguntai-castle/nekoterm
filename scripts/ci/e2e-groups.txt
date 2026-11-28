@@ -34,10 +34,9 @@ mixed     e2e-logging.sh
 mixed     e2e-deep-links.sh
 mixed     e2e-batch.sh
 
-# Skips that are expected in CI (the script prints "skip: ..." when a tool is missing). Anything else
-# starting with "skip" fails the script.
-#   PowerShell is not packaged for Debian; the snippet is run by crates/nekoterm-core/tests/pwsh_snippet.rs on Windows.
-allow-skip e2e-shell-integration.sh pwsh not installed
+# Skips that are expected in CI (the script prints "skip: ..." when a tool is missing): none today. Anything
+# starting with "skip" fails the script. (An "allow-skip <script> <text>" line would list one.) The job installs
+# PowerShell (scripts/ci/install-pwsh.sh) so the pwsh part of test-shell-snippets.sh runs.
 
 # Scripts that run without CAP_DAC_OVERRIDE when the job is root (see e2e-run.sh): they make a folder
 # read-only and expect a write into it to be refused.
