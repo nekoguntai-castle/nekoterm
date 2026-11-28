@@ -23,6 +23,13 @@ serial = ["dep:serialport"]
 # In-band file transfer over a terminal session (src/inband/): ZMODEM, XMODEM/YMODEM, trzsz. No extra crates.
 inband = ["tokio/time", "tokio/rt", "tokio/macros", "dep:base64", "dep:getrandom"]
 
+# Update check and verified download (src/update/): GitHub release lookup, strict parsing, bounded download,
+# minisign (Ed25519) verification. ureq with rustls on the ring provider (aws-lc does not build for Windows ARM64).
+update = ["dep:ureq", "dep:rustls", "dep:minisign-verify", "dep:serde_json", "dep:serde"]
+# Test overrides for the update module (base URL, extra public key, plain http to loopback). Release builds never
+# enable it; the app says so in --version and in its log when it is on.
+update-test-hooks = ["update"]
+
 [dependencies]
 socket2 = { version = "0.6", optional = true, features = ["all"] }
 serialport = { version = "4", optional = true, default-features = false }
@@ -38,6 +45,10 @@ memchr = "2"
 tokio = { version = "1.54.1", features = ["sync"] }
 futures-util = { version = "0.3.34", optional = true }
 serde = { version = "1.0.229", features = ["derive"], optional = true }
+serde_json = { version = "1.0.154", optional = true }
+minisign-verify = { version = "0.3", optional = true }
+ureq = { version = "3.5", optional = true, default-features = false, features = ["rustls-no-provider", "platform-verifier"] }
+rustls = { version = "0.23", optional = true, default-features = false, features = ["ring", "std", "tls12"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.191"
@@ -70,8 +81,22 @@ windows-sys = { version = "0.61", features = [
 ] }
 
 [dev-dependencies]
+# Signs the throwaway releases of the update tests.
+minisign = "0.9"
 sha2 = "0.11.2"
 base64 = "0.22.1"
 futures-util = "0.3.34"
 tempfile = "3.27.0"
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "time", "net", "io-util", "process", "sync"] }
+
+# The tests that need the update test hooks run only with the feature (`scripts/test-update-hooks.sh`, in
+# their own target directory). There is no dev-dependency that turns the feature on: a plain
+# `cargo build --workspace --all-targets` must never produce a binary with the hooks (checked by
+# `scripts/ci/check-no-test-hooks.sh`).
+[[test]]
+name = "update_flow"
+required-features = ["update-test-hooks"]
+
+[[test]]
+name = "update_fixture"
+required-features = ["update-test-hooks"]

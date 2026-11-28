@@ -172,6 +172,16 @@ jobs:
           path: target/release/nekoterm
           retention-days: 1
 
+      # The update tests that need the test hooks run with the cargo feature, in their own target
+      # directory (target/update-hooks): nothing in the workspace turns the feature on by itself.
+      - name: Update tests with their hooks
+        run: scripts/test-update-hooks.sh
+
+      # Builds the workspace the way a person or an IDE does (--all-targets) and fails if `nekoterm
+      # --version` says "test hooks". It also builds the hook binary once to prove it could fail.
+      - name: A normal build has no test hooks
+        run: scripts/ci/check-no-test-hooks.sh
+
   # Compile-checks and lints the whole workspace for Windows on ARM64 and x64
   # from Linux (scripts/ci/cross-windows.sh: cargo-xwin, clang, lld-link).
   # Nothing here runs a Windows binary. Uses the pre-baked Debian 13 + LLVM 19 +
