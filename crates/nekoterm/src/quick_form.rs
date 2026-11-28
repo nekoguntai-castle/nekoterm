@@ -778,8 +778,7 @@ mod tests {
         assert!(s.tree().unwrap().bookmarks.is_empty(), "never a bookmark");
         assert_eq!(s.recent_bookmarks(10).unwrap().len(), 0);
         // The same text, not private, is recorded.
-        let p = prepare_in("alice@host", false, no_config)
-            .expect("prepared");
+        let p = prepare_in("alice@host", false, no_config).expect("prepared");
         assert!(!p.is_private());
         assert!(p.history_write("alice@host").expect("write").run(&s));
         assert_eq!(s.recent_quick_connects(10).unwrap()[0].text, "alice@host");
@@ -874,8 +873,7 @@ mod tests {
         assert_eq!(s.recent_quick_connects(10).unwrap().len(), 2);
         // History off: nothing is recorded, though the call succeeds.
         s.update_settings(|c| c.history_enabled = false).unwrap();
-        let p = prepare_in("c@five", false, no_config)
-            .expect("prepared");
+        let p = prepare_in("c@five", false, no_config).expect("prepared");
         p.history_write("c@five").expect("write").run(&s);
         assert!(
             s.recent_quick_connects(10)
