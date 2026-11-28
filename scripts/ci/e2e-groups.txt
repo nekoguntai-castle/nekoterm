@@ -31,3 +31,8 @@ ssh-2     e2e-sftp-browser.sh
 telnet    e2e-telnet.sh
 telnet    e2e-logging.sh
 telnet    e2e-deep-links.sh
+
+# Skips that are expected in CI (the script prints "skip: ..." when a tool is missing). Anything else
+# starting with "skip" fails the script.
+#   PowerShell is not packaged for Debian; the snippet is run by crates/nekoterm-core/tests/pwsh_snippet.rs on Windows.
+allow-skip e2e-shell-integration.sh pwsh not installed

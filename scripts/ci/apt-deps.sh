@@ -27,9 +27,9 @@ cross=(build-essential pkg-config libssl-dev ca-certificates curl clang-19 lld-1
 
 # scripts/e2e*.sh: docker-cli talks to the host's podman through the socket (fixture scripts run
 # `docker exec`); socat forwards fixture ports; ssh-keygen for the fixture; iproute2 (ss), procps
-# (pkill), bc, tmux and sudo are used by checks (a missing tmux or sudo would silently skip a case);
+# (pkill), bc and tmux are used by checks (a missing tmux would silently skip a case; sudo: see scripts/ci/shims/sudo);
 # xauth/x11-utils for the X11 forwarding test; sqlite3 module comes with python3.
-e2e=(docker-cli socat openssh-client netcat-openbsd iproute2 procps bc tmux sudo xauth x11-apps
+e2e=(docker-cli socat openssh-client netcat-openbsd iproute2 procps bc tmux xauth x11-apps
   python3 python3-dbus python3-gi dbus-daemon openssl ca-certificates curl git nodejs)
 
 case "${1:-build}" in
