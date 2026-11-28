@@ -232,6 +232,14 @@ pub struct ConfirmAlt {
     pub then: Rc<dyn Fn(&mut Window, &mut gpui::App)>,
 }
 
+/// The question before the first trusted X11 forward to a host (`x11_dialog`).
+#[derive(Clone)]
+pub struct X11TrustSpec {
+    pub ask: crate::x11::AskRequest,
+    /// Run when the user allows trusted forwarding for the host key (remembers it).
+    pub allow: Rc<dyn Fn(&mut Window, &mut gpui::App)>,
+}
+
 #[derive(Clone)]
 pub struct PromptSpec {
     pub title: String,
@@ -253,6 +261,8 @@ pub enum DialogKind {
         reason: String,
     },
     Confirm(ConfirmSpec),
+    /// Trusted X11 forwarding for a host key: cancel / restricted this time / allow.
+    X11Trust(X11TrustSpec),
     Prompt(PromptSpec),
     /// The lines that turn on shell integration, with a Copy button.
     ShellSetup,
@@ -278,6 +288,9 @@ pub enum AppRequest {
         new_tab: bool,
     },
     Toast(ToastLevel, String),
+    /// Settings: forget a host that was allowed trusted X11 forwarding (by host key fingerprint).
+    /// The root applies it to its own copy of the list at once and writes the store.
+    RevokeX11Host(String),
     /// Bookmarks, groups, themes or history changed: reload what shows them.
     BookmarksChanged,
     ThemesChanged,
@@ -475,7 +488,11 @@ mod tests {
                         rest = &rest[i + 1..];
                         let lit: String = rest
                             .chars()
-                            .take_while(|c| c.is_ascii_lowercase() || matches!(c, '_' | '.'))
+                            .take_while(|c| {
+                                c.is_ascii_lowercase()
+                                    || c.is_ascii_digit()
+                                    || matches!(c, '_' | '.')
+                            })
                             .collect();
                         if rest[lit.len()..].starts_with('"') {
                             found.insert(lit);
@@ -505,6 +522,7 @@ mod tests {
             ui_keys::EXPANDED_GROUPS,
             crate::backdrop_setting::KEY,
             crate::binding_trust::SETTING_KEY,
+            crate::x11::SETTING_KEY,
         ] {
             assert!(found.contains(key), "{key}");
         }
@@ -664,6 +682,31 @@ mod seed {
                     None,
                 )
                 .expect("save password");
+        }
+        // Optional (`scripts/e2e-x11.sh`): "Xoff" (off), "Xrestricted" and "Xtrusted" forward X11 in that mode,
+        // saved password like Alpha's.
+        if std::env::var_os("NEKOTERM_SEED_X11").is_some() {
+            for (title, mode) in [
+                ("Xoff", nekoterm_store::model::X11Mode::Off),
+                ("Xrestricted", nekoterm_store::model::X11Mode::Restricted),
+                ("Xtrusted", nekoterm_store::model::X11Mode::Trusted),
+            ] {
+                let mut b = Bookmark::ssh(title, "127.0.0.1", "tester");
+                if let nekoterm_store::Session::Ssh(s) = &mut b.session {
+                    s.port = port;
+                    s.auth_order = vec![nekoterm_store::model::AuthMethod::Password];
+                    s.x11 = mode;
+                }
+                let b = store.create_bookmark(b).expect("x11 bookmark");
+                store
+                    .save_secret(
+                        &store.vault(),
+                        &nekoterm_store::SecretKey::password(&b.id),
+                        &nekoterm_store::SecretString::new(password.clone()),
+                        None,
+                    )
+                    .expect("save password");
+            }
         }
         // Optional: "Legacy" has a password that was saved before bindings carried a digest (written
         // straight into the vault, no binding row at all): it must not be used until entered again.
