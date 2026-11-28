@@ -17,6 +17,10 @@ pub(super) fn installer_supported() -> bool {
     false
 }
 
+pub(super) fn installer_log_hint() -> Option<&'static str> {
+    None
+}
+
 pub(super) fn start_installer(_path: &Path) -> io::Result<()> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,

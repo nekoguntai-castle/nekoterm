@@ -1240,8 +1240,13 @@ while it is open), whether this build can run an installer at all, and how it is
 says a new version exists and shows the fixed address `https://github.com/nekoguntai-castle/nekoterm/releases` (built into the app,
 never a URL from the server). Windows: `installer_supported()` is true for an *installed* build only (the setup puts `uninstall.exe`
 and `install-manifest.txt` next to `nekoterm.exe`); the **portable exe** has neither, and the app had no other way to tell the two
-apart, so it is treated like Linux (notice only). `start_installer` runs the setup exe with no arguments (its normal wizard) and the
-app then quits through its ordinary quit path. **Compiled for both Windows targets, not run on Windows.**
+apart, so it is treated like Linux (notice only). `start_installer` runs the setup exe as `/S /waitpid=<this app's pid> /relaunch` (an argument
+list; the pid and the path are the only things the app supplies). The setup waits up to 60 s for the pid to exit, upgrades in place
+without admin and relaunches the app (the old version if the update failed). So the app asks every quit question first (running
+sessions, unfinished transfers) and starts the setup only at the last moment, when it is certain to exit; if the user cancels the
+quit, nothing is started and the verified file stays for another attempt in the same run (the next start deletes it). Setup exit
+codes, which the app cannot read because it has quit: 0 done, 1 update failed, 2 bad command line, 3 NekoTerm still running,
+4 timed out waiting for the pid. The release also carries a zip and the portable exe; the app never downloads those in this version. **Compiled for both Windows targets, not run on Windows.**
 
 ### Test hooks (`update-test-hooks`)
 

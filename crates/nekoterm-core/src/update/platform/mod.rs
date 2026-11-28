@@ -61,6 +61,11 @@ pub fn installer_supported() -> bool {
     os::installer_supported()
 }
 
+/// Where the installer writes its log, for the "the update was not installed" notice (Windows only).
+pub fn installer_log_hint() -> Option<&'static str> {
+    os::installer_log_hint()
+}
+
 /// Start the verified installer. The caller then quits the app through its normal quit path.
 ///
 /// **Not run on Windows** (see the crate README): compiled for both Windows targets only.
