@@ -87,6 +87,7 @@ pub fn term_settings(
         cursor_style: r.cursor_style,
         cursor_blink: r.cursor_blink,
         copy_on_select: r.copy_on_select,
+        right_click: crate::term_menu::chosen(s),
         log: None,
         bg_alpha: 1.0, // the root sets it from the window backdrop actually in force
     }

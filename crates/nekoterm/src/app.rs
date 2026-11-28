@@ -540,6 +540,7 @@ mod tests {
             ui_keys::SIDEBAR_VISIBLE,
             ui_keys::EXPANDED_GROUPS,
             crate::backdrop_setting::KEY,
+            crate::term_menu::KEY,
             crate::binding_trust::SETTING_KEY,
             crate::x11::SETTING_KEY,
         ] {

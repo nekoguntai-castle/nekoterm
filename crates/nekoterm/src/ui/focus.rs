@@ -97,6 +97,12 @@ impl FocusState {
         }
     }
 
+    /// Is the keyboard in the panes (the terminal or a prompt in it), not in the sidebar, the
+    /// quick-connect bar or a layer above? The pane border shows the focus colour only then.
+    pub fn keyboard_in_panes(&self) -> bool {
+        matches!(self.owner(), Layer::Terminal | Layer::SshPrompt)
+    }
+
     /// Layers above the content: while one of these is the owner, terminal and sidebar
     /// shortcuts must not fire.
     pub fn blocks_content(&self) -> bool {
@@ -123,6 +129,50 @@ pub enum Place {
     /// dialog focuses its first field in its constructor, before the field has been drawn)
     /// or is no longer in it (the focused button was removed).
     Unknown,
+}
+
+/// How a pane's border is drawn (rule: exactly one area shows the focus colour at a time).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PaneMark {
+    /// No border (a tab with one pane, or a pane that is neither active nor waiting).
+    None,
+    /// The active pane while the keyboard is in the panes: the accent colour.
+    Active,
+    /// The active pane while the keyboard is elsewhere (the sidebar, a dialog, the palette, the
+    /// quick-connect bar): the same border, quieter, so no second area looks focused.
+    ActiveQuiet,
+    /// A pane that is not the active one and waits for an answer: the attention colour.
+    Waiting,
+}
+
+/// The border of a pane. `several`: the tab has more than one pane; `active`: this is the tab's
+/// active pane; `keyboard_in_panes`: the keyboard owner is the panes' layer (terminal or prompt),
+/// not the sidebar or a layer above; `waiting`: the pane waits for an answer.
+pub fn pane_mark(several: bool, active: bool, keyboard_in_panes: bool, waiting: bool) -> PaneMark {
+    if several && active {
+        if keyboard_in_panes {
+            PaneMark::Active
+        } else {
+            PaneMark::ActiveQuiet
+        }
+    } else if several && waiting {
+        PaneMark::Waiting
+    } else {
+        PaneMark::None
+    }
+}
+
+/// Does the active pane's border show the focus colour? The keyboard is in the panes, or the pane's
+/// own right-click menu is open (the menu belongs to that pane, so its border stays full).
+pub fn border_has_focus(term_menu_open: bool, keyboard_in_panes: bool) -> bool {
+    term_menu_open || keyboard_in_panes
+}
+
+/// After a context menu was dismissed: should the keyboard go back to the active pane? Only when
+/// nothing has focus or the menu itself still does; a click that moved focus to the sidebar or
+/// anything else is never undone.
+pub fn restore_after_dismiss<T: PartialEq>(current: Option<T>, menu: T) -> bool {
+    current.is_none_or(|c| c == menu)
 }
 
 /// Does focus have to move? `settled` is false right after a state change (a freshly built
@@ -242,6 +292,68 @@ mod tests {
         }
     }
 
+    #[test]
+    fn the_active_pane_is_quiet_while_the_keyboard_is_elsewhere() {
+        use PaneMark::*;
+        // (several, active, keyboard_in_panes, waiting) -> mark
+        assert_eq!(pane_mark(true, true, true, false), Active);
+        assert_eq!(pane_mark(true, true, false, false), ActiveQuiet);
+        // A pane that is not active never shows the focus colour, wherever the keyboard is.
+        assert_eq!(pane_mark(true, false, true, false), None);
+        assert_eq!(pane_mark(true, false, false, false), None);
+        // Waiting panes keep the attention colour; the active one is not "waiting" to itself.
+        assert_eq!(pane_mark(true, false, true, true), Waiting);
+        assert_eq!(pane_mark(true, false, false, true), Waiting);
+        assert_eq!(pane_mark(true, true, false, true), ActiveQuiet);
+        // One pane: no border at all.
+        for kb in [true, false] {
+            assert_eq!(pane_mark(false, true, kb, false), None);
+            assert_eq!(pane_mark(false, true, kb, true), None);
+        }
+    }
+
+    #[test]
+    fn the_panes_show_the_focus_colour_only_when_they_own_the_keyboard() {
+        // The derived owner decides: only the panes' layers (terminal, prompt) count.
+        let in_panes = |s: &FocusState| s.keyboard_in_panes();
+        let mut s = base();
+        assert!(in_panes(&s));
+        s.sidebar_active = true;
+        assert!(!in_panes(&s));
+        let mut s = base();
+        s.palette_open = true;
+        assert!(!in_panes(&s));
+        let mut s = base();
+        s.modals = vec![1];
+        assert!(!in_panes(&s));
+        let mut s = base();
+        s.ssh_prompt_in_active_tab = true;
+        assert!(in_panes(&s));
+    }
+
+    #[test]
+    fn the_border_stays_full_while_the_panes_own_menu_is_open() {
+        // The term menu is the owner `Layer::Menu` (not "in the panes"), but it is the pane's.
+        let mut s = base();
+        s.menu_open = true;
+        assert!(!s.keyboard_in_panes());
+        assert!(border_has_focus(true, s.keyboard_in_panes()));
+        // Without it, the border follows the keyboard.
+        assert!(!border_has_focus(false, s.keyboard_in_panes()));
+        assert!(border_has_focus(false, base().keyboard_in_panes()));
+        // A sidebar menu is not the pane's: the sidebar has the keyboard, the border is quiet.
+        let mut s = base();
+        s.menu_open = true;
+        s.sidebar_active = true;
+        assert!(!border_has_focus(false, s.keyboard_in_panes()));
+    }
+
+    #[test]
+    fn a_dismissed_menu_never_steals_focus_back_from_where_a_click_put_it() {
+        assert!(restore_after_dismiss::<u32>(None, 1), "nothing focused");
+        assert!(restore_after_dismiss(Some(1), 1), "the menu itself");
+        assert!(!restore_after_dismiss(Some(2), 1), "the sidebar or a field");
+    }
     #[test]
     fn default_owner_is_the_terminal() {
         assert_eq!(base().owner(), Layer::Terminal);
