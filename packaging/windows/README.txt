@@ -62,6 +62,5 @@ LICENCES
   The single-file portable NekoTerm has no folder: run "NekoTerm-portable-<version>-<arch>.exe
   --license" for NekoTerm's licence and "--third-party" for the Rust crate notices (it uses the
   console built into Windows, so it contains no ConPTY components).
-  NOT FINISHED: ConPTY-NOTICE.txt does not yet include the text of the upstream NOTICE.md of
-  microsoft/terminal (OpenConsole's third-party notices). It must be pasted in before any public
-  release (see the TODO in that file).
+  ConPTY-NOTICE.txt includes the third-party notices of OpenConsole (NOTICE.md of microsoft/terminal,
+  pinned to a commit; see the top of that file).
