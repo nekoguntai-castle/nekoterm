@@ -65,7 +65,7 @@ Windows (PowerShell 7; needs Visual Studio Build Tools with MSVC and clang-cl, t
 Microsoft ConPTY package, see the prerequisites in [docs/windows-arm64.md](docs/windows-arm64.md)):
 
 ```powershell
-cargo build --release -p nekoterm
+# builds, then writes the zip, installer and portable exe to dist\
 scripts/windows/release.ps1 -ConptyDir <extracted ConPTY package> -Arch arm64 -OutDir dist
 ```
 
