@@ -658,20 +658,24 @@ pub type ModKeys = (bool, bool, bool);
 /// them are dropped), so the app tracks it itself. A press of the key that is already down
 /// (no release seen since, same modifiers) is a repeat.
 ///
-/// gpui's X11 backend can lose a key release that arrives in the same batch as the release of a
-/// modifier (a chord let go all at once). Such a release must not lock the key out, so the held
-/// key is also forgotten when the modifiers change ([`KeyRepeat::modifiers_changed`]): letting go
-/// of a chord always changes them. As a last bound, a press that follows the previous one by more
-/// than [`KeyRepeat::WINDOW`] counts as new. That window is deliberately long: it is measured when
-/// the press is handled, so a short one would let a busy main thread split one hold into several
-/// presses (seen with a 1 s window under load: a 2 s hold ran a command three times).
+/// gpui's X11 backend can lose a key release that is followed by the release of a modifier in
+/// the same batch of events (a chord let go all at once), and its modifier-change event did not
+/// reach a listener here (seen under Xvfb: none arrived). A lost release must not lock the key
+/// out, so two more things end a hold: the press of any other key ([`KeyRepeat::other_key`]; the
+/// system stops repeating a key when another goes down), and a gap of more than
+/// [`KeyRepeat::WINDOW`] since the previous press. The gap is measured when the press is handled,
+/// so the window is a trade: longer than a real hold's initial delay (1 s at most) with room for a
+/// busy main thread, and short enough that pressing the same shortcut again after a lost release
+/// is refused only for that long. What is left: after a lost release, the same shortcut pressed
+/// again within the window with no other key in between is taken for a repeat; and a main thread
+/// stalled for longer than the window during a hold lets one more press through.
 #[derive(Debug, Default)]
 pub struct KeyRepeat {
     down: Option<(String, ModKeys, std::time::Instant)>,
 }
 
 impl KeyRepeat {
-    pub const WINDOW: std::time::Duration = std::time::Duration::from_secs(10);
+    pub const WINDOW: std::time::Duration = std::time::Duration::from_secs(2);
 
     /// A press of `key` with `mods` at `now`: is it a repeat of a press that is still held?
     pub fn press(&mut self, key: &str, mods: ModKeys, now: std::time::Instant) -> bool {
@@ -689,10 +693,11 @@ impl KeyRepeat {
         }
     }
 
-    /// A modifier went down or up: whatever was held with the old modifiers is no longer the
-    /// same chord.
-    pub fn modifiers_changed(&mut self) {
-        self.down = None;
+    /// Some key went down. If it is not the held one, the hold is over.
+    pub fn other_key(&mut self, key: &str) {
+        if self.down.as_ref().is_some_and(|(k, _, _)| k != key) {
+            self.down = None;
+        }
     }
 }
 
@@ -3421,21 +3426,20 @@ mod tests {
         assert!(!k.press("r", ca, ms(3733)));
         // The same key with other modifiers is another press.
         assert!(!k.press("r", (true, false, false), ms(3766)));
-        // A release that never arrives does not lock the key out: letting go of the chord changes
-        // the modifiers, which forgets the key.
+        // A release that never arrives does not lock the key out: any other key ends the hold
+        // (the held key itself does not).
         let mut k = KeyRepeat::default();
         assert!(!k.press("r", ca, ms(0)));
-        k.modifiers_changed();
+        k.other_key("r");
+        assert!(k.press("r", ca, ms(100)));
+        k.other_key("escape");
         assert!(!k.press("r", ca, ms(200)));
-        // A busy main thread does not split a hold: repeats handled seconds late are still
-        // repeats.
+        // A busy main thread does not split a hold: a repeat handled late is still a repeat.
         let mut k = KeyRepeat::default();
         assert!(!k.press("r", ca, ms(0)));
-        assert!(k.press("r", ca, ms(2500)));
-        assert!(k.press("r", ca, ms(7000)));
-        // The last bound: with neither a release nor a modifier change, the key is new again
-        // after the window.
-        assert!(!k.press("r", ca, ms(7000 + 10_000)));
+        assert!(k.press("r", ca, ms(1500)));
+        // The last bound: with no release and no other key, the key is new after the window.
+        assert!(!k.press("r", ca, ms(1500 + 2000)));
         // Quick separate presses with their releases are never repeats.
         let mut k = KeyRepeat::default();
         for i in 0..5 {
