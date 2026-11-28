@@ -92,7 +92,9 @@ port_of() { $RT port "$1" "$2/tcp" | head -1 | sed 's/.*://'; }
 
 start() {
   gen
-  $RT build -q -t $IMG "$HERE" >/dev/null
+  if [ "${NEKOTERM_FIXTURE_REUSE_IMAGE:-0}" != 1 ] || ! $RT image inspect "$IMG" >/dev/null 2>&1; then
+    $RT build -q -t $IMG "$HERE" >/dev/null
+  fi
   $RT network inspect $NET_INT >/dev/null 2>&1 || $RT network create --internal $NET_INT >/dev/null
   if ! running $BASTION; then
     $RT rm -f $BASTION >/dev/null 2>&1 || true
