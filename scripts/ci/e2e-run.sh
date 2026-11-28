@@ -13,7 +13,8 @@
 #   - it printed at least one passing check ("ok:" or "PASS" at the start of a line): a script that
 #     prints nothing and exits 0 is a failure;
 #   - it printed no line starting with FAIL;
-#   - it printed no line starting with "skip" (a check that did not run must not look like a pass).
+#   - it printed no line starting with "skip" (a check that did not run must not look like a pass),
+#     except the ones listed as "allow-skip" in e2e-groups.txt.
 # Every script of the group runs even after one failed; the exit status is non-zero if any did.
 #
 # With E2E_FIXTURES=1 (docker-socket runners) the fixtures use scripts/ci/docker-publish-all.sh as
@@ -32,7 +33,11 @@ SSH_FIXTURE=$ROOT/crates/nekoterm-core/tests/fixture/fixture.sh
 TELNET_FIXTURE=$ROOT/crates/nekoterm-core/tests/fixture/telnet-fixture.sh
 
 # entries GROUP SCRIPT [REASON...] without comments and blank lines
-entries() { sed -e 's/#.*//' -e '/^[[:space:]]*$/d' "$GROUPS_FILE"; }
+all_lines() { sed -e 's/#.*//' -e '/^[[:space:]]*$/d' "$GROUPS_FILE"; }
+entries() { all_lines | awk '$1 != "allow-skip"'; }
+# allow-skip lines: "allow-skip <script> <text>": a skip line of that script that contains <text>
+# is expected (the tool it needs is not available in CI) and does not fail the script.
+allowed_skips() { all_lines | awk -v n="$1" '$1 == "allow-skip" && $2 == n { $1 = ""; $2 = ""; sub(/^ +/, ""); print }'; }
 
 check_list() {
   local bad=0 f n g s
@@ -83,6 +88,9 @@ scripts=$(entries | awk -v g="$GROUP" '$1 == g { print $2 }')
 # A short prefix in front of every line would hide the script's own output; keep it plain.
 export DBUS_SESSION_BUS_ADDRESS=${DBUS_SESSION_BUS_ADDRESS:-unix:path=/nonexistent}
 export VK_ICD_FILENAMES=${VK_ICD_FILENAMES:-$(ls /usr/share/vulkan/icd.d/lvp_icd*.json 2>/dev/null | head -1)}
+# As root, real sudo never asks for a password, so e2e-logging.sh would skip its sudo-prompt case;
+# the stand-in asks like sudo does. Non-root runs (a developer's machine) use the real one.
+[ "$(id -u)" != 0 ] || export PATH="$ROOT/scripts/ci/shims:$PATH"
 [ -x "$ROOT/target/release/nekoterm" ] || { echo "e2e-run: target/release/nekoterm is not built" >&2; exit 1; }
 
 trap fixtures_stop EXIT
@@ -105,7 +113,11 @@ for s in $scripts; do
   fixtures_stop
   checks=$(grep -cE '^(ok:|PASS)' "$log")
   nfail=$(grep -cE '^FAIL' "$log")
-  nskip=$(grep -cE '^skip' "$log")
+  grep -E '^skip' "$log" >"$log.skips" || true
+  while IFS= read -r allowed; do
+    [ -n "$allowed" ] && { grep -vF -- "$allowed" "$log.skips" >"$log.skips2"; mv "$log.skips2" "$log.skips"; }
+  done < <(allowed_skips "$s")
+  nskip=$(wc -l <"$log.skips")
   why=""
   [ "$status" -eq 0 ] || why="exit status $status"
   [ "$checks" -gt 0 ] || why="${why:+$why, }reported no checks"
