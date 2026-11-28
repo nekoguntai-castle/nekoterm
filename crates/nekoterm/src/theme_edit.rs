@@ -125,6 +125,26 @@ impl Draft {
         before.color(slot) != self.color(slot)
     }
 
+    /// What to write: resh (the theme as the store holds it now) with only the colours this
+    /// draft changed put on it, so a rename or other change made meanwhile is not undone.
+    pub fn merged_onto(&self, fresh: &Theme) -> Theme {
+        let mut out = fresh.clone();
+        for slot in slots() {
+            if self.slot_changed(slot) {
+                match slot {
+                    Slot::Foreground => out.foreground = self.edited.foreground,
+                    Slot::Background => out.background = self.edited.background,
+                    Slot::Cursor => out.cursor = self.edited.cursor,
+                    Slot::Selection => out.selection_bg = self.edited.selection_bg,
+                    Slot::Ansi(i) => {
+                        out.ansi[usize::from(i.min(15))] = self.edited.ansi[usize::from(i.min(15))]
+                    }
+                }
+            }
+        }
+        out
+    }
+
     /// Drop the edits.
     pub fn revert(&mut self) {
         self.edited = self.saved.clone();
@@ -175,6 +195,34 @@ mod tests {
         let mut forged = orig.clone();
         forged.background = Color::new(1, 2, 3);
         assert!(store.update_theme(&forged).is_err());
+    }
+
+    #[test]
+    fn saving_writes_only_the_changed_colours_onto_a_fresh_read() {
+        let store = Store::open_in_memory().expect("in-memory store");
+        let base = builtin_themes()[0].clone();
+        let copy = store.duplicate_theme(&base.id, "Copy").expect("duplicate");
+        let mut d = Draft::open(&copy).expect("editable");
+        d.set_hex(Slot::Background, "#102030").unwrap();
+        // Meanwhile the theme is renamed (and another colour changed) elsewhere.
+        let mut other = store.get_theme(&copy.id).unwrap();
+        other.name = "Renamed".into();
+        other.cursor = Color::new(9, 9, 9);
+        store.update_theme(&other).unwrap();
+        let fresh = store.get_theme(&copy.id).unwrap();
+        store.update_theme(&d.merged_onto(&fresh)).unwrap();
+        let back = store.get_theme(&copy.id).unwrap();
+        assert_eq!(
+            back.background,
+            Color::new(0x10, 0x20, 0x30),
+            "the edit is saved"
+        );
+        assert_eq!(back.name, "Renamed", "the rename stays");
+        assert_eq!(
+            back.cursor,
+            Color::new(9, 9, 9),
+            "a colour not edited here stays"
+        );
     }
 
     #[test]
