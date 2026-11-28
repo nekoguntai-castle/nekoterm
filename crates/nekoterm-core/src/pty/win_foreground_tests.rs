@@ -1,0 +1,230 @@
+//! Windows-only tests of `platform::foreground` on real ConPTY sessions: which process is in
+//! the foreground of a shell and what its current directory is (docs/windows-arm64.md,
+//! "Working directory"). Every test opens a session, so they take the same lock as the close
+//! tests. Nothing opens a window.
+
+use super::Session;
+use super::close_tests::{Cleanup, child_named, lock, spawn_cmd, terminate, wait_for};
+use crate::platform::{Foreground, directory_of_pid, foreground_group, foreground_now};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+const WAIT: Duration = Duration::from_secs(20);
+
+/// A temp directory with its final spelling (no 8.3 names, no `\\?\`), so it can be compared
+/// with what a process reports.
+fn temp_dir() -> (tempfile::TempDir, PathBuf) {
+    let t = tempfile::tempdir().expect("temp dir");
+    let p = std::fs::canonicalize(t.path()).expect("canonical");
+    let s = p.to_string_lossy();
+    let p = PathBuf::from(s.strip_prefix(r"\\?\").unwrap_or(&s).to_string());
+    (t, p)
+}
+
+fn same(a: &Path, b: &Path) -> bool {
+    a.to_string_lossy()
+        .eq_ignore_ascii_case(&b.to_string_lossy())
+}
+
+fn type_line(s: &Session, line: &str) {
+    assert!(s.write_blocking(bytes::Bytes::from(format!("{line}\r\n"))));
+}
+
+/// Wait until the foreground of `shell` satisfies `f`.
+fn wait_fg(what: &str, shell: u32, f: impl Fn(&Foreground) -> bool) -> Foreground {
+    wait_for(what, WAIT, || foreground_now(shell).filter(|x| f(x)))
+}
+
+#[test]
+fn platform_foreground_follows_cd_in_cmd() {
+    let _g = lock();
+    let (_t, dir) = temp_dir();
+    let (s, _rx) = spawn_cmd();
+    let shell = s.pid();
+    let _c = Cleanup(vec![shell]);
+    let first = wait_fg("the shell", shell, |_| true);
+    assert!(first.shell_is_foreground);
+    assert_eq!(first.group, shell);
+    type_line(&s, &format!("cd /d \"{}\"", dir.display()));
+    let f = wait_fg("cd", shell, |f| same(f.cwd.as_path(), &dir));
+    assert!(f.shell_is_foreground);
+    assert_eq!(foreground_group(shell), Some(shell));
+    // The cached answer used by the app agrees (within its time to live).
+    let cached = crate::platform::foreground(shell).expect("cached");
+    assert_eq!(cached.group, shell);
+}
+
+#[test]
+fn platform_foreground_is_a_running_child_and_the_shell_after_it() {
+    let _g = lock();
+    let (_t, dir) = temp_dir();
+    let (s, _rx) = spawn_cmd();
+    let shell = s.pid();
+    let _c = Cleanup(vec![shell]);
+    type_line(&s, &format!("cd /d \"{}\"", dir.display()));
+    wait_fg("cd", shell, |f| same(f.cwd.as_path(), &dir));
+    type_line(&s, "ping -t 127.0.0.1 > nul");
+    let ping = wait_for("ping", WAIT, || child_named(shell, "ping.exe"));
+    let f = wait_fg("ping in the foreground", shell, |f| f.group == ping);
+    assert!(!f.shell_is_foreground);
+    assert!(same(f.cwd.as_path(), &dir), "{:?}", f.cwd);
+    assert_eq!(foreground_group(shell), Some(ping));
+    terminate(ping);
+    let f = wait_fg("the shell again", shell, |f| f.shell_is_foreground);
+    assert_eq!(f.group, shell);
+    assert!(same(f.cwd.as_path(), &dir));
+}
+
+fn powershell() -> Option<String> {
+    let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+    let p = PathBuf::from(root).join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+    p.is_file().then(|| p.display().to_string()).or_else(|| {
+        println!("SKIPPED: powershell.exe is not installed");
+        None
+    })
+}
+
+#[test]
+fn platform_foreground_reads_a_powershell_child() {
+    let Some(ps) = powershell() else { return };
+    let _g = lock();
+    let (_t, dir) = temp_dir();
+    let (_t2, dir2) = temp_dir();
+    let (s, _rx) = spawn_cmd();
+    let shell = s.pid();
+    let _c = Cleanup(vec![shell]);
+    // The process directory is what is read, so it is set where PowerShell sets it.
+    type_line(
+        &s,
+        &format!(
+            "\"{ps}\" -NoLogo -NoProfile -NoExit -Command \"[Environment]::CurrentDirectory='{}'\"",
+            dir.display()
+        ),
+    );
+    let f = wait_fg("powershell in the foreground", shell, |f| {
+        !f.shell_is_foreground && same(f.cwd.as_path(), &dir)
+    });
+    let pid = f.group;
+    // `Set-Location` moves PowerShell's own location and, in Windows PowerShell, not the process
+    // directory: what the PEB says is recorded here, not asserted.
+    type_line(&s, &format!("Set-Location '{}'", dir2.display()));
+    std::thread::sleep(Duration::from_secs(2));
+    let after = foreground_now(shell).expect("foreground");
+    println!(
+        "after Set-Location: group {} (powershell {pid}), cwd {:?}, target {:?}",
+        after.group, after.cwd, dir2
+    );
+    // Leaving PowerShell gives the shell back.
+    type_line(&s, "exit");
+    wait_fg("the shell again", shell, |f| f.shell_is_foreground);
+}
+
+#[test]
+fn platform_foreground_reads_a_32_bit_process() {
+    let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+    let cmd32 = PathBuf::from(root).join(r"SysWOW64\cmd.exe");
+    if !cmd32.is_file() {
+        println!("SKIPPED: no SysWOW64\\cmd.exe");
+        return;
+    }
+    let _g = lock();
+    let (_t, dir) = temp_dir();
+    let (s, _rx) = spawn_cmd();
+    let shell = s.pid();
+    let _c = Cleanup(vec![shell]);
+    type_line(
+        &s,
+        &format!("\"{}\" /Q /K cd /d \"{}\"", cmd32.display(), dir.display()),
+    );
+    let f = wait_fg("the 32-bit cmd", shell, |f| {
+        !f.shell_is_foreground && same(f.cwd.as_path(), &dir)
+    });
+    assert!(same(
+        &directory_of_pid(f.group).expect("read through the 32-bit PEB"),
+        &dir
+    ));
+    type_line(&s, "exit");
+    wait_fg("the shell again", shell, |f| f.shell_is_foreground);
+}
+
+#[test]
+fn platform_foreground_in_git_bash_if_installed() {
+    let bash = PathBuf::from(r"C:\Program Files\Git\bin\bash.exe");
+    if !bash.is_file() {
+        println!("SKIPPED: Git Bash is not installed");
+        return;
+    }
+    let _g = lock();
+    let (_t, dir) = temp_dir();
+    let (s, _rx) = spawn_cmd();
+    let shell = s.pid();
+    let _c = Cleanup(vec![shell]);
+    // bash runs `sleep` in a directory it changed to with its own `cd` (a POSIX path).
+    let posix = format!(
+        "/{}{}",
+        dir.to_string_lossy()
+            .chars()
+            .next()
+            .unwrap_or('c')
+            .to_ascii_lowercase(),
+        dir.to_string_lossy()[2..].replace('\\', "/")
+    );
+    type_line(
+        &s,
+        &format!(
+            "\"{}\" -c \"cd '{posix}' && exec sleep 60\"",
+            bash.display()
+        ),
+    );
+    let f = wait_fg("bash or sleep in the foreground", shell, |f| {
+        !f.shell_is_foreground
+    });
+    let name = child_named(shell, "bash.exe").map(|_| "bash.exe");
+    println!(
+        "git bash: foreground pid {} (bash child of the shell: {name:?}), cwd {:?}, wanted {:?}",
+        f.group, f.cwd, dir
+    );
+    // An MSYS process keeps an ordinary Windows directory, so it is read like any other.
+    let f = wait_fg("the MSYS directory", shell, |f| same(f.cwd.as_path(), &dir));
+    assert!(!f.shell_is_foreground);
+    terminate(f.group);
+}
+
+#[test]
+fn platform_foreground_a_gui_program_is_not_the_foreground() {
+    let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+    let wscript = PathBuf::from(root).join(r"System32\wscript.exe");
+    if !wscript.is_file() {
+        println!("SKIPPED: wscript.exe is not installed");
+        return;
+    }
+    let _g = lock();
+    let tmp = tempfile::tempdir().unwrap();
+    let js = tmp.path().join("sleep.js");
+    std::fs::write(&js, "WScript.Sleep(600000);\r\n").unwrap();
+    let (s, _rx) = spawn_cmd();
+    let shell = s.pid();
+    let _c = Cleanup(vec![shell]);
+    // Without `start` the shell waits for it, but it has no console: the shell stays foreground.
+    type_line(
+        &s,
+        &format!(
+            "\"{}\" //B //Nologo \"{}\"",
+            wscript.display(),
+            js.display()
+        ),
+    );
+    let gui = wait_for("wscript", WAIT, || child_named(shell, "wscript.exe"));
+    std::thread::sleep(Duration::from_millis(500));
+    let f = foreground_now(shell).expect("foreground");
+    println!(
+        "gui program {gui}: foreground is {} (shell {shell})",
+        f.group
+    );
+    assert!(f.shell_is_foreground, "a GUI program is not on the console");
+}
+
+#[test]
+fn platform_foreground_of_a_dead_pid_is_none() {
+    assert!(foreground_now(u32::MAX - 1).is_none());
+}
