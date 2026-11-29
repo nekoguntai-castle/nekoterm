@@ -15,7 +15,10 @@
 //! The geometry is pure functions ([`slot_in_tab`], [`drop_move`]) and unit tested; the gpui part
 //! is a thin layer that cannot be driven headlessly.
 
-use crate::ui::palette::{Palette, hsla};
+use crate::ui::dock;
+use crate::ui::palette::{Palette, hsla, hsla_a};
+use crate::ui::panes::PaneId;
+use crate::ui::tiles::{Dir, Rect};
 use gpui::{
     App, AppContext, Context, Div, DragMoveEvent, InteractiveElement, IntoElement, MouseButton,
     ParentElement, Pixels, Point, Render, Stateful, StatefulInteractiveElement, Styled,
@@ -35,6 +38,9 @@ pub struct TabDrag {
 pub enum DropTarget {
     /// Between tabs: slot `i` is the gap before tab `i`; slot `len` is after the last tab.
     Slot(usize),
+    /// Onto the terminal area: on the `dir` side of the pane `pane` of the shown tab (a dock as
+    /// a split, `ui/dock.rs`).
+    Dock { pane: PaneId, dir: Dir },
 }
 
 type HoverFn = Rc<dyn Fn(u64, Option<DropTarget>, &mut Window, &mut App)>;
@@ -47,6 +53,9 @@ pub struct TabHooks {
     /// Where the insertion line is drawn (the window sets it only for a drop that would move the
     /// tab), or None.
     pub indicator: Option<usize>,
+    /// The side of a pane the tab would dock on (the window sets it only for a drop that would
+    /// dock), or None.
+    pub dock: Option<(PaneId, Dir)>,
     /// Show the number at the start of each tab (`ui/tab_number.rs`).
     pub numbers: bool,
     /// The pointer is over a place a drag could land, or None when it is over none (also called
@@ -202,6 +211,69 @@ pub fn attach_row(row: Stateful<Div>, hooks: &TabHooks) -> Stateful<Div> {
             hover(ev.drag(cx).tab_id, None, window, cx);
         }
     })
+}
+
+/// The tiled area of the shown tab (`tab_id`) while a tab is dragged: reports the side of the pane
+/// the pointer is on (`panes`: each pane's rectangle in the area, as drawn) and, once that is
+/// known, covers the area with a catcher that takes the drop and tints the half the tab would
+/// take. The tab being dragged is never a target for itself.
+pub fn attach_dock_area(
+    area: Stateful<Div>,
+    tab_id: u64,
+    panes: Vec<(PaneId, Rect)>,
+    hooks: &TabHooks,
+    p: &Palette,
+) -> Stateful<Div> {
+    let hover = hooks.on_hover.clone();
+    let dropped = hooks.on_drop.clone();
+    let shown = (hooks.dock).and_then(|(pane, dir)| {
+        let r = panes.iter().find(|(id, _)| *id == pane)?.1;
+        Some(dock::zone_rect(r, dir))
+    });
+    let mut area = area.on_drag_move::<TabDrag>(move |ev: &DragMoveEvent<TabDrag>, window, cx| {
+        let at = ev.event.position;
+        let id = ev.drag(cx).tab_id;
+        if ev.bounds.contains(&at) {
+            let target = (id != tab_id)
+                .then(|| {
+                    dock::pane_zone_at(
+                        &panes,
+                        f32::from(at.x - ev.bounds.left()),
+                        f32::from(at.y - ev.bounds.top()),
+                    )
+                })
+                .flatten()
+                .map(|(pane, dir)| DropTarget::Dock { pane, dir });
+            hover(id, target, window, cx);
+        } else if at.y >= ev.bounds.top() {
+            // Left the area sideways or downwards; above it is the strip, which reports itself.
+            hover(id, None, window, cx);
+        }
+    });
+    if let Some(z) = shown {
+        area = area.child(
+            div()
+                .id("dock-catcher")
+                .occlude()
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
+                .on_drop::<TabDrag>(move |d, window, cx| dropped(d.tab_id, window, cx))
+                .child(
+                    div()
+                        .absolute()
+                        .left(px(z.x))
+                        .top(px(z.y))
+                        .w(px(z.w))
+                        .h(px(z.h))
+                        .bg(hsla_a(p.accent, 0.25))
+                        .border_2()
+                        .border_color(hsla(p.accent)),
+                ),
+        );
+    }
+    area
 }
 
 fn indicator_line(p: &Palette, left: bool) -> impl IntoElement {
