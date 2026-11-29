@@ -30,6 +30,7 @@ mod dialogs;
 mod editor;
 mod files;
 mod files_toggle;
+mod host_question;
 mod import_export;
 mod keys;
 mod mouse;

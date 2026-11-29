@@ -57,7 +57,7 @@ everything.
 
 Host keys in a private tab: `known_hosts` is read and checked exactly as always, and a private tab never changes it. A key that
 matches the file passes without a question; a revoked key is refused; `StrictHostKeyChecking yes` still refuses an unknown key.
-A new or changed key is asked about as usual, with the note "Trusted for this tab only. Nothing is written to known_hosts", and
+A new or changed key is asked about as usual (see "Questions in the tab" below), with the note "Trusted for this tab only. Nothing is written to known_hosts", and
 when you accept it, it is kept in memory for that tab together with what the file said at that moment (new, or changed from
 these recorded keys). A reconnect of the tab, or its Files pane, does not ask again while the file still says the same; if the
 file later holds a different key for that host, you are asked again. A key you refuse is not remembered.
@@ -93,11 +93,18 @@ nekoterm ssh <alias-from-~/.ssh/config>
 
 opens an SSH tab (the quick-connect bar, Ctrl+Shift+N, takes the same; see "Quick connect" above). `~/.ssh/config` is honoured (HostName, User, Port, IdentityFile, IdentitiesOnly, ProxyJump, ProxyCommand,
 ServerAliveInterval, Include, Match, ... see the [core README](../crates/nekoterm-core/README.md) for the exact list). Auth is tried in OpenSSH's order: ssh-agent,
-key files, keyboard-interactive, password. Everything the server asks appears inside the tab: unknown / changed host key
-confirmation (type `yes`), password and passphrase (masked), keyboard-interactive prompts. Text the *server* writes (keyboard-interactive prompts, banners) is shown as the server's, in a separate yellow style that names the host
+key files, keyboard-interactive, password. Everything the server asks appears inside the tab: a host key seen for the first time (a simple Yes / No, see "Questions in the tab" below), a changed host key (type `yes`), a user name when none is known, password and passphrase (masked), keyboard-interactive prompts. Text the *server* writes (keyboard-interactive prompts, banners) is shown as the server's, in a separate yellow style that names the host
 and hop, with control and bidi characters stripped; NekoTerm's own dialogs (password, passphrase, host keys) are blue, say which hop is
 asking, and never reuse server text as a title. Nothing secret is logged or stored; new
 host keys go to `~/.ssh/known_hosts` (override with `NEKOTERM_KNOWN_HOSTS`; `NEKOTERM_SSH_CONFIG` overrides the config path).
+
+### Questions in the tab
+
+The order is always: host key, then user name (only if none is known), then authentication (agent, keys, keyboard-interactive, password; the password prompt appears when that step is reached).
+
+* **A host seen for the first time** is a simple question with two buttons, Yes and No. It shows the host, the key type and the fingerprint, and says whether the key is remembered (written to `known_hosts`) or, in a Private tab, trusted for this tab only. Y or Enter answers Yes; N or Esc answers No. Yes does not answer for a moment after the question appears or while keys are still being pressed, so the Enter that started the connection cannot accept a key (No answers at once). Nothing is sent to the host before you answer.
+* **A changed host key** (possible interception) stays a strong question: it is red, and you must type `yes` and press Enter (or press Refuse). Esc and an empty Enter do nothing. `StrictHostKeyChecking`, revoked keys and what is written to `known_hosts` are unchanged.
+* **User name.** When the address has no `user@`, the User field is empty, and `~/.ssh/config` has no `User` for the host, the tab asks "User name for host:" after the host key is accepted and before any login. The box shows your local account name as a hint: Enter with an empty box uses it, or type another name. Esc cancels the connection. The name is used for this connection (and for a reconnect of the tab); a connection that is not Private also records `user` in the quick-connect history. A bookmark always has a user name, so it never asks. A `ProxyCommand` that uses `%r` still sees the local account name, because it runs before the question.
 
 While connecting the tab shows progress, and a failure shows the reason ("Connection failed: ...") with Enter to retry. When the
 session ends the tab behaves as follows: exit status 0 closes the tab; a non-zero exit, a signal death or a lost connection keeps the

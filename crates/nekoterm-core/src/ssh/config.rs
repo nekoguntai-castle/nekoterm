@@ -145,6 +145,9 @@ pub struct HostSummary {
 pub struct ResolvedHost {
     pub alias: String,
     pub options: ConnectOptions,
+    /// The user name came from the caller or from a `User` line of ssh_config. False: it is the
+    /// local account name, filled in because nothing said otherwise.
+    pub user_known: bool,
     pub warnings: Vec<String>,
 }
 
@@ -661,6 +664,7 @@ impl SshConfig {
             || alias.to_string(),
             |h| h.replace("%h", alias).replace("%%", "%"),
         );
+        let user_known = user.is_some() || first("user").is_some();
         let user = user
             .map(str::to_string)
             .or_else(|| first("user"))
@@ -920,6 +924,7 @@ impl SshConfig {
         Ok(ResolvedHost {
             alias: alias.to_string(),
             options: opts,
+            user_known,
             warnings,
         })
     }
@@ -969,6 +974,24 @@ pub fn parse_target(s: &str) -> (Option<String>, String, Option<u16>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_user_name_nobody_gave_is_not_known() {
+        let c = cfg("Host web\n  User alice\nHost *\n  Port 22\n");
+        assert!(
+            !c.resolve("plain.example.com", None, None)
+                .expect("r")
+                .user_known
+        );
+        assert!(
+            c.resolve("plain.example.com", Some("bob"), None)
+                .expect("r")
+                .user_known
+        );
+        assert!(c.resolve("web", None, None).expect("r").user_known);
+        let c = cfg("Host *\n  User everyone\n");
+        assert!(c.resolve("anything", None, None).expect("r").user_known);
+    }
 
     fn cfg(text: &str) -> SshConfig {
         SshConfig::parse(text, Path::new("test"), Path::new("/nonexistent"))

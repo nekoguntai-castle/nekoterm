@@ -126,7 +126,7 @@ key Down 0.3; key Down 0.3; shot 16-sidebar-selection
 R0=$(reloads)
 key Return 2.5
 shot 17-host-key-prompt
-$XI type "yes"; sleep 0.3; key Return 4
+sleep 1.5; key y 4
 $XI type 'echo E2E-$((6*7)); hostname'; key Return 1.2
 shot 18-connected-without-password-prompt
 sleep 1.5
