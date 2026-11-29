@@ -203,6 +203,15 @@ pub(crate) fn insert_raw(conn: &Connection, b: &Bookmark) -> Result<()> {
     Ok(())
 }
 
+/// Clear a bookmark's "last used" time (column and stored data together, so they never disagree).
+fn forget_use(conn: &Connection, id: &str) -> Result<()> {
+    if let Some(mut b) = get_raw(conn, id)? {
+        b.last_used_at = None;
+        update_raw(conn, &b)?;
+    }
+    Ok(())
+}
+
 pub(crate) fn update_raw(conn: &Connection, b: &Bookmark) -> Result<()> {
     // Overrides a newer build wrote and this one does not allow are kept as stored: only what
     // this write adds or changes is checked.
@@ -515,6 +524,29 @@ impl Store {
             b.use_count += 1;
             // Keep `updated_at`: using a bookmark is not editing it.
             update_raw(tx, &b)
+        })
+    }
+
+    /// Take one bookmark out of the Recent list ("Remove" on its row). The bookmark stays, and so
+    /// does its use count; it is listed again the next time it is opened. A bookmark that is not
+    /// there is not an error: the row was already gone.
+    pub fn forget_bookmark_use(&self, id: &str) -> Result<()> {
+        self.with_tx(|tx| forget_use(tx, id))
+    }
+
+    /// Empty the bookmarks' share of the Recent list ("Clear"). No bookmark is changed otherwise.
+    pub fn clear_bookmark_use(&self) -> Result<()> {
+        self.with_tx(|tx| {
+            let ids: Vec<String> = {
+                let mut st =
+                    tx.prepare("SELECT id FROM bookmarks WHERE last_used_at IS NOT NULL")?;
+                let it = st.query_map([], |r| r.get(0))?;
+                it.collect::<std::result::Result<_, _>>()?
+            };
+            for id in ids {
+                forget_use(tx, &id)?;
+            }
+            Ok(())
         })
     }
 
@@ -1236,6 +1268,30 @@ mod tests {
         assert_eq!(s.search_bookmarks("brand", None).unwrap().len(), 1);
     }
 
+    #[test]
+    fn forgetting_bookmark_use_leaves_the_bookmark() {
+        let s = st();
+        let a = s.create_bookmark(ssh("a", "h", "u")).unwrap();
+        let b = s.create_bookmark(ssh("b", "h", "u")).unwrap();
+        s.touch_bookmark(&a.id).unwrap();
+        s.touch_bookmark(&b.id).unwrap();
+        s.forget_bookmark_use(&a.id).unwrap();
+        let r = s.recent_bookmarks(10).unwrap();
+        assert_eq!(r.len(), 1);
+        assert_eq!(r[0].id, b.id);
+        let kept = s.get_bookmark(&a.id).unwrap();
+        assert_eq!((kept.last_used_at, kept.use_count), (None, 1));
+        s.forget_bookmark_use("no-such-id").unwrap();
+        s.clear_bookmark_use().unwrap();
+        assert!(s.recent_bookmarks(10).unwrap().is_empty());
+        assert_eq!(s.tree().unwrap().bookmarks.len(), 2, "nothing was deleted");
+        s.touch_bookmark(&a.id).unwrap();
+        assert_eq!(
+            s.recent_bookmarks(10).unwrap().len(),
+            1,
+            "listed again once opened"
+        );
+    }
     #[test]
     fn recent_and_touch() {
         let s = st();

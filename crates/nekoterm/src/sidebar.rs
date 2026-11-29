@@ -9,6 +9,7 @@ use crate::app::{
     AppRequest, ConfirmSpec, DialogKind, EditTarget, PromptSpec, Services, describe_store_error,
     extra_strings, services, settings, ui_keys, with_store,
 };
+use crate::recent::{self, BookmarkUse};
 use crate::ui::list::{scroll_to, virtual_list};
 use crate::ui::menu::{ContextMenu, MenuEvent, MenuItem};
 use crate::ui::modal::{ModalKey, dialog_key, modal_frame};
@@ -36,11 +37,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 const ROW_HEIGHT: f32 = 26.0;
-pub const RECENT_KEY: &str = "__recent__";
-const RECENT_PREFIX: &str = "recent:";
-const RECENT_LIMIT: usize = 5;
-/// Recent connections listed in the sidebar section.
-const RECENT_CONN_LIMIT: usize = 8;
 /// Search result cap (the store caps by `limit`).
 const SEARCH_LIMIT: usize = 500;
 const EXPANDED_SAVE_DELAY: Duration = Duration::from_millis(400);
@@ -71,15 +67,6 @@ pub fn kind_glyph(kind: &str) -> &'static str {
         "serial" => "#",
         _ => "?",
     }
-}
-
-pub fn is_recent_key(key: &str) -> bool {
-    key == RECENT_KEY || key.starts_with(RECENT_PREFIX)
-}
-
-/// The bookmark id a row key stands for (recent rows carry a prefix).
-pub fn bookmark_id_of(key: &str) -> &str {
-    key.strip_prefix(RECENT_PREFIX).unwrap_or(key)
 }
 
 /// Turn the store's tree into tree-widget nodes plus a key -> info index. Groups come
@@ -114,94 +101,40 @@ pub fn build_nodes(tree: &Tree) -> (Vec<TreeNode>, HashMap<String, NodeInfo>) {
     (nodes, index)
 }
 
-/// The "Recent" pseudo group: bookmarks that have actually been used, most recent first.
-pub fn recent_node(recent: &[BookmarkSummary]) -> Option<TreeNode> {
-    let used: Vec<&BookmarkSummary> = recent
-        .iter()
-        .filter(|b| b.last_used_at.is_some())
-        .take(RECENT_LIMIT)
-        .collect();
-    if used.is_empty() {
-        return None;
-    }
-    Some(TreeNode {
-        key: RECENT_KEY.into(),
-        is_group: true,
-        children: used
-            .iter()
-            .map(|b| TreeNode::item(&format!("{RECENT_PREFIX}{}", b.id)))
-            .collect(),
-    })
-}
-
-/// The recent section shows only without a search query.
-pub fn show_recent(recent: &Option<TreeNode>, has_query: bool) -> bool {
-    recent.is_some() && !has_query
-}
-
-/// What the Recent connections section is made from: nothing, and no section, while history is off;
-/// otherwise the newest entries, as many as the section shows and the history limit keeps.
+/// What the Recent section is made from: nothing, and no section, while history is off;
+/// otherwise the newest quick connects (as many as the history limit keeps) and the newest used
+/// bookmarks, each at most as many as the section shows.
 pub fn recents_for<E>(
     history_enabled: bool,
     history_max_quick_connect: u32,
-    fetch: impl FnOnce(usize) -> Result<Vec<nekoterm_store::history::QuickConnectEntry>, E>,
-) -> Result<(Vec<nekoterm_store::history::QuickConnectEntry>, bool), E> {
+    fetch_quick: impl FnOnce(usize) -> Result<Vec<nekoterm_store::history::QuickConnectEntry>, E>,
+    fetch_bookmarks: impl FnOnce(usize) -> Result<Vec<BookmarkUse>, E>,
+) -> Result<
+    (
+        Vec<nekoterm_store::history::QuickConnectEntry>,
+        Vec<BookmarkUse>,
+        bool,
+    ),
+    E,
+> {
     if !history_enabled {
-        return Ok((Vec::new(), false));
+        return Ok((Vec::new(), Vec::new(), false));
     }
-    let n = RECENT_CONN_LIMIT.min(history_max_quick_connect as usize);
-    Ok((fetch(n)?, true))
-}
-
-/// One line of the Recent connections section.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RecentRow {
-    /// The quick-connect text: what Connect and "Save as bookmark" act on and Remove deletes.
-    pub text: String,
-    pub protocol: &'static str,
-    pub target: String,
-    pub when: String,
-}
-
-/// The rows for `entries` (already newest first): at most `limit`, each with its protocol, target
-/// and age.
-pub fn recent_rows(
-    entries: &[nekoterm_store::history::QuickConnectEntry],
-    now_ms: i64,
-    limit: usize,
-) -> Vec<RecentRow> {
-    entries
-        .iter()
-        .take(limit)
-        .map(|e| {
-            let (p, target) = crate::quick_form::describe(&e.text);
-            RecentRow {
-                text: e.text.clone(),
-                protocol: p.label(),
-                target,
-                when: crate::quick_form::ago(now_ms, e.used_at),
-            }
-        })
-        .collect()
+    let n = recent::LIMIT.min(history_max_quick_connect as usize);
+    Ok((fetch_quick(n)?, fetch_bookmarks(recent::LIMIT)?, true))
 }
 
 pub fn filter_set(ids: &[String]) -> HashSet<String> {
     ids.iter().cloned().collect()
 }
 
-/// Flatten recent section (if shown) and tree into the visible rows.
+/// Flatten the tree into the visible rows.
 pub fn rebuild_rows(
     nodes: &[TreeNode],
-    recent: Option<&TreeNode>,
     expanded: &HashSet<String>,
     filter: Option<&HashSet<String>>,
 ) -> Vec<FlatRow> {
-    let mut rows = Vec::new();
-    if let (Some(r), None) = (recent, filter) {
-        rows.extend(flatten(std::slice::from_ref(r), expanded, None));
-    }
-    rows.extend(flatten(nodes, expanded, filter));
-    rows
+    flatten(nodes, expanded, filter)
 }
 
 /// Index of the previously selected key after rows changed.
@@ -402,10 +335,10 @@ struct Loaded {
     tree: Arc<Tree>,
     nodes: Arc<Vec<TreeNode>>,
     index: Arc<HashMap<String, NodeInfo>>,
-    recent: Option<TreeNode>,
-    /// Recent quick connects (newest first, at most what the section shows) and whether history
-    /// is on; a switched-off history shows no section.
+    /// What the Recent section merges: quick connects (newest first) and used bookmarks, and
+    /// whether history is on; a switched-off history shows no section.
     recents: Vec<nekoterm_store::history::QuickConnectEntry>,
+    used: Vec<BookmarkUse>,
     history_on: bool,
 }
 
@@ -523,7 +456,11 @@ impl Sidebar {
                     .timer(Duration::from_secs(60))
                     .await;
                 let alive = this.update(cx, |s, cx| {
-                    if s.recent_open && s.loaded.as_ref().is_some_and(|l| !l.recents.is_empty()) {
+                    if s.recent_open
+                        && s.loaded
+                            .as_ref()
+                            .is_some_and(|l| !l.recents.is_empty() || !l.used.is_empty())
+                    {
                         cx.notify();
                     }
                 });
@@ -576,28 +513,36 @@ impl Sidebar {
             cx,
             |svc| -> Result<_, StoreError> {
                 let tree = svc.store().tree()?;
-                let recent = svc.store().recent_bookmarks(RECENT_LIMIT)?;
                 let (nodes, index) = build_nodes(&tree);
                 let st = svc.store().settings()?;
-                let (recents, history_on) =
-                    recents_for(st.history_enabled, st.history_max_quick_connect, |n| {
-                        svc.store().recent_quick_connects(n)
-                    })?;
-                Ok((
-                    tree,
-                    nodes,
-                    index,
-                    recent_node(&recent),
-                    recents,
-                    history_on,
-                ))
+                let (recents, used, history_on) = recents_for(
+                    st.history_enabled,
+                    st.history_max_quick_connect,
+                    |n| svc.store().recent_quick_connects(n),
+                    |n| {
+                        let mut out = Vec::new();
+                        for summary in svc.store().recent_bookmarks(n)? {
+                            // Deleted since the list was read: not listed.
+                            match svc.store().get_bookmark(&summary.id) {
+                                Ok(b) => out.push(BookmarkUse {
+                                    dest: recent::destination_of_bookmark(&b),
+                                    summary,
+                                }),
+                                Err(StoreError::NotFound { .. }) => {}
+                                Err(e) => return Err(e),
+                            }
+                        }
+                        Ok(out)
+                    },
+                )?;
+                Ok((tree, nodes, index, recents, used, history_on))
             },
             move |this, r, cx| {
                 if g != this.load_gen {
                     return;
                 }
                 match r {
-                    Some(Ok((tree, nodes, index, recent, recents, history_on))) => {
+                    Some(Ok((tree, nodes, index, recents, used, history_on))) => {
                         if !this.expanded_initialised {
                             this.expanded_initialised = true;
                             let s = settings(cx);
@@ -605,16 +550,14 @@ impl Sidebar {
                                 this.expanded = extra_strings(&s, ui_keys::EXPANDED_GROUPS)
                                     .into_iter()
                                     .collect();
-                            } else {
-                                this.expanded.insert(RECENT_KEY.into());
                             }
                         }
                         this.loaded = Some(Loaded {
                             tree: Arc::new(tree),
                             nodes: Arc::new(nodes),
                             index: Arc::new(index),
-                            recent,
                             recents,
+                            used,
                             history_on,
                         });
                         this.rebuild(cx);
@@ -634,12 +577,7 @@ impl Sidebar {
 
     fn rebuild(&mut self, cx: &mut Context<Self>) {
         let Some(l) = &self.loaded else { return };
-        let recent = if show_recent(&l.recent, !self.query.is_empty()) {
-            l.recent.as_ref()
-        } else {
-            None
-        };
-        let rows = rebuild_rows(&l.nodes, recent, &self.expanded, self.filter.as_ref());
+        let rows = rebuild_rows(&l.nodes, &self.expanded, self.filter.as_ref());
         if let Some(i) = restore_selection(&rows, self.selected_key.as_deref()) {
             let _ = i;
         } else {
@@ -720,10 +658,7 @@ impl Sidebar {
     // ------------------------------------------------------------- helpers
 
     fn info(&self, key: &str) -> Option<&NodeInfo> {
-        if key == RECENT_KEY {
-            return None;
-        }
-        self.loaded.as_ref()?.index.get(bookmark_id_of(key))
+        self.loaded.as_ref()?.index.get(key)
     }
 
     fn selected_index(&self) -> Option<usize> {
@@ -796,7 +731,6 @@ impl Sidebar {
                 }
             }
             Some(NodeInfo::Group { .. }) => self.toggle(key, None, cx),
-            None if key == RECENT_KEY => self.toggle(key, None, cx),
             None => {}
         }
     }
@@ -1331,7 +1265,7 @@ impl Sidebar {
         );
         let new = hit.and_then(|(ix, frac)| {
             let row = self.rows.get(ix)?;
-            if self.filter.is_some() || is_recent_key(&row.key) || is_recent_key(dragged_key) {
+            if self.filter.is_some() {
                 return None;
             }
             let target = drop_target(&self.rows, ix, frac, dragged_key)?;
@@ -1427,16 +1361,7 @@ impl Sidebar {
         me: &Entity<Sidebar>,
     ) -> AnyElement {
         let key = row.key.clone();
-        let is_recent_row = is_recent_key(&row.key);
         let (label, sub, glyph, color, available, kind) = match (row.key.as_str(), info) {
-            (RECENT_KEY, _) => (
-                "Recent".to_string(),
-                String::new(),
-                "",
-                None,
-                true,
-                String::new(),
-            ),
             (_, Some(NodeInfo::Group { name, color, .. })) => (
                 name.clone(),
                 String::new(),
@@ -1593,21 +1518,19 @@ impl Sidebar {
             });
             cx.stop_propagation();
         });
-        if !is_recent_row {
-            let m3 = me.clone();
-            let payload = DragPayload {
-                key: key.clone(),
-                label: label.clone(),
-            };
-            el = el.on_drag(payload, move |pl, _pos, _w, cx| {
-                m3.update(cx, |s, _| s.hint = None);
-                let (label, pal) = (pl.label.clone(), p);
-                cx.new(|_| DragGhost {
-                    label,
-                    palette: pal,
-                })
-            });
-        }
+        let m3 = me.clone();
+        let payload = DragPayload {
+            key: key.clone(),
+            label: label.clone(),
+        };
+        el = el.on_drag(payload, move |pl, _pos, _w, cx| {
+            m3.update(cx, |s, _| s.hint = None);
+            let (label, pal) = (pl.label.clone(), p);
+            cx.new(|_| DragGhost {
+                label,
+                palette: pal,
+            })
+        });
         let el: AnyElement = if available || kind.is_empty() {
             el.into_any_element()
         } else {
@@ -1621,11 +1544,15 @@ impl Sidebar {
         el
     }
 
-    /// Delete one Recent connection (its history entry; nothing else).
-    fn remove_recent(&mut self, text: String, cx: &mut Context<Self>) {
+    /// Take one row out of the Recent list: a quick connect's history entry, or a bookmark's
+    /// "last used" mark. The bookmark itself stays.
+    fn remove_recent(&mut self, source: recent::Source, cx: &mut Context<Self>) {
         with_store(
             cx,
-            move |svc| svc.store().remove_quick_connect(&text),
+            move |svc| match &source {
+                recent::Source::Quick(text) => svc.store().remove_quick_connect(text),
+                recent::Source::Bookmark(id) => svc.store().forget_bookmark_use(id),
+            },
             |this, r, cx| {
                 if let Some(Err(e)) = r {
                     cx.emit(AppRequest::Toast(
@@ -1638,11 +1565,14 @@ impl Sidebar {
         );
     }
 
-    /// "Clear" in the section header: forget every Recent connection.
+    /// "Clear" in the section header: empty the Recent list (history only: no bookmark is deleted).
     fn clear_recents(&mut self, cx: &mut Context<Self>) {
         with_store(
             cx,
-            |svc| svc.store().clear_quick_connect_history(),
+            |svc| {
+                svc.store().clear_quick_connect_history()?;
+                svc.store().clear_bookmark_use()
+            },
             |this, r, cx| {
                 if let Some(Err(e)) = r {
                     cx.emit(AppRequest::Toast(
@@ -1655,9 +1585,35 @@ impl Sidebar {
         );
     }
 
-    /// The Recent connections section under the bookmarks: protocol, target and age of what was
-    /// connected through quick connect without "Private", each with Connect (the row), Save as
-    /// bookmark and Remove. Nothing becomes a bookmark by itself. Not shown while history is off.
+    /// A click on a Recent row: connect. A bookmark deleted since the list was drawn is a message,
+    /// not a broken connect, and the list is read again.
+    fn connect_recent_row(&mut self, source: recent::Source, cx: &mut Context<Self>) {
+        match source {
+            recent::Source::Quick(text) => cx.emit(AppRequest::ConnectQuick(text)),
+            recent::Source::Bookmark(id) => match self.info(&id).cloned() {
+                Some(NodeInfo::Bookmark(b)) if kind_available(&b.kind) => {
+                    cx.emit(AppRequest::Connect {
+                        bookmark_id: id,
+                        new_tab: true,
+                    })
+                }
+                Some(NodeInfo::Bookmark(b)) => self.toast(
+                    cx,
+                    ToastLevel::Info,
+                    format!("{} sessions are not supported by this version.", b.kind),
+                ),
+                _ => {
+                    self.toast(cx, ToastLevel::Info, "That bookmark no longer exists.");
+                    self.reload(cx);
+                }
+            },
+        }
+    }
+
+    /// The one Recent section under the bookmarks: what was connected to lately, newest first,
+    /// as quiet history rows (smaller than bookmark rows, with how long ago and a mark that says
+    /// "Bookmark" or "Quick connect"). A quick connect also has Save as bookmark; every row has
+    /// Remove. Nothing becomes a bookmark by itself. Not shown while history is off.
     fn render_recents(&self, p: Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
         let l = self.loaded.as_ref()?;
         if !l.history_on {
@@ -1666,7 +1622,9 @@ impl Sidebar {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_millis() as i64);
-        let rows = recent_rows(&l.recents, now, RECENT_CONN_LIMIT);
+        let rows = recent::merge(&l.used, &l.recents, now, recent::LIMIT, |id| {
+            l.index.contains_key(id)
+        });
         let open = self.recent_open;
         let mut header = div()
             .id("sb-recent-header")
@@ -1684,7 +1642,7 @@ impl Sidebar {
                 cx.notify();
             }))
             .child(if open { "\u{25be}" } else { "\u{25b8}" })
-            .child(div().flex_1().child("Recent connections"));
+            .child(div().flex_1().child("Recent"));
         if !rows.is_empty() {
             header = header.child(
                 div()
@@ -1722,72 +1680,89 @@ impl Sidebar {
                         .py(px(6.0))
                         .text_size(px(12.0))
                         .text_color(hsla(p.text_dim))
-                        .child("Nothing yet. Connections made with Quick connect (Ctrl+Shift+N) appear here unless you tick Private."),
+                        .child("Nothing yet. Bookmarks you open and connections made with Quick connect (Ctrl+Shift+N) appear here, unless you tick Private."),
                 );
             }
             for (i, r) in rows.into_iter().enumerate() {
-                let (connect, save, remove) = (r.text.clone(), r.text.clone(), r.text.clone());
+                let (connect, remove) = (r.source.clone(), r.source.clone());
+                let save = match &r.source {
+                    recent::Source::Quick(text) => Some(text.clone()),
+                    recent::Source::Bookmark(_) => None,
+                };
                 let small = move |id: (&'static str, usize), label: &'static str| {
                     div()
                         .id(id)
                         .flex_none()
                         .px(px(5.0))
                         .rounded(px(3.0))
-                        .text_size(px(12.0))
+                        .text_size(px(11.0))
                         .text_color(hsla(p.text_dim))
                         .hover(move |s| s.bg(hsla(p.hover)).text_color(hsla(p.text)))
                         .child(label)
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 };
-                list = list.child(
-                    div()
-                        .id(("sb-recent-row", i))
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(4.0))
-                        .px(px(10.0))
-                        .py(px(3.0))
-                        .cursor_pointer()
-                        .hover(move |s| s.bg(hsla(p.hover)))
-                        .on_click(cx.listener(move |_s, _e, _w, cx| {
-                            cx.emit(AppRequest::ConnectQuick(connect.clone()))
-                        }))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(0.0))
-                                .flex()
-                                .flex_col()
-                                .child(
-                                    div()
-                                        .truncate()
-                                        .text_size(px(13.0))
-                                        .child(crate::ui::display::title_text(&r.target, "")),
-                                )
-                                .child(
-                                    div()
-                                        .truncate()
-                                        .text_size(px(11.0))
-                                        .text_color(hsla(p.text_dim))
-                                        .child(format!("{} \u{b7} {}", r.protocol, r.when)),
-                                ),
-                        )
-                        .child(small(("sb-recent-save", i), "Save").on_click(cx.listener(
-                            move |_s, _e, _w, cx| {
-                                cx.stop_propagation();
-                                cx.emit(AppRequest::SaveQuickAsBookmark(save.clone()))
-                            },
-                        )))
-                        .child(
-                            small(("sb-recent-remove", i), "\u{d7}").on_click(cx.listener(
-                                move |s, _e, _w, cx| {
-                                    cx.stop_propagation();
-                                    s.remove_recent(remove.clone(), cx)
-                                },
-                            )),
-                        ),
-                );
+                let detail = if r.detail.is_empty() {
+                    r.when.clone()
+                } else {
+                    format!(
+                        "{} \u{b7} {}",
+                        crate::ui::display::display_text(&r.detail, 60),
+                        r.when
+                    )
+                };
+                let mut row = div()
+                    .id(("sb-recent-row", i))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(4.0))
+                    .px(px(10.0))
+                    .py(px(2.0))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(hsla(p.hover)))
+                    .on_click(
+                        cx.listener(move |s, _e, _w, cx| s.connect_recent_row(connect.clone(), cx)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(12.0))
+                                    .text_color(hsla(p.text_dim))
+                                    .child(crate::ui::display::title_text(&r.label, "(untitled)")),
+                            )
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(10.5))
+                                    .text_color(hsla(p.text_dim))
+                                    .child(format!(
+                                        "{} {} \u{b7} {}",
+                                        r.mark.icon(),
+                                        r.mark.text(),
+                                        detail
+                                    )),
+                            ),
+                    );
+                if let Some(text) = save {
+                    row = row.child(small(("sb-recent-save", i), "Save").on_click(cx.listener(
+                        move |_s, _e, _w, cx| {
+                            cx.stop_propagation();
+                            cx.emit(AppRequest::SaveQuickAsBookmark(text.clone()))
+                        },
+                    )));
+                }
+                list = list.child(row.child(small(("sb-recent-remove", i), "\u{d7}").on_click(
+                    cx.listener(move |s, _e, _w, cx| {
+                        cx.stop_propagation();
+                        s.remove_recent(remove.clone(), cx)
+                    }),
+                )));
             }
             col = col.child(list);
         }
@@ -1917,7 +1892,12 @@ impl Render for Sidebar {
                     .into_any_element()
             }
             // The first-run welcome only when there are no bookmarks at all, not when a search found none.
-            Some(l) if l.nodes.is_empty() && l.recent.is_none() && self.query.is_empty() => {
+            Some(l)
+                if l.nodes.is_empty()
+                    && l.recents.is_empty()
+                    && l.used.is_empty()
+                    && self.query.is_empty() =>
+            {
                 self.render_empty(p, cx)
             }
             Some(_) if self.rows.is_empty() => div()
@@ -1948,11 +1928,7 @@ impl Render for Sidebar {
                         range
                             .filter_map(|ix| {
                                 let r = rows.get(ix)?;
-                                let info = if r.key == RECENT_KEY {
-                                    None
-                                } else {
-                                    index.get(bookmark_id_of(&r.key))
-                                };
+                                let info = index.get(&r.key);
                                 let sel = selected.as_deref() == Some(r.key.as_str());
                                 Some(Sidebar::row_element(
                                     ix,
@@ -2277,13 +2253,12 @@ mod tests {
         assert_eq!(index.len(), 7);
         let rows = rebuild_rows(
             &nodes,
-            None,
             &["g1".to_string(), "g1a".to_string()].into_iter().collect(),
             None,
         );
         // Groups first, then bookmarks, depth-first.
         assert_eq!(keys(&rows), vec!["g1", "g1a", "b3", "b1", "b2", "g2", "b4"]);
-        let collapsed = rebuild_rows(&nodes, None, &HashSet::new(), None);
+        let collapsed = rebuild_rows(&nodes, &HashSet::new(), None);
         assert_eq!(keys(&collapsed), vec!["g1", "g2", "b4"]);
     }
 
@@ -2291,13 +2266,13 @@ mod tests {
     fn filter_shows_matches_with_their_ancestors() {
         let (nodes, _) = build_nodes(&sample());
         let f = filter_set(&["b3".to_string()]);
-        let rows = rebuild_rows(&nodes, None, &HashSet::new(), Some(&f));
+        let rows = rebuild_rows(&nodes, &HashSet::new(), Some(&f));
         assert_eq!(
             keys(&rows),
             vec!["g1", "g1a", "b3"],
             "ancestors forced open, others hidden"
         );
-        let none = rebuild_rows(&nodes, None, &HashSet::new(), Some(&filter_set(&[])));
+        let none = rebuild_rows(&nodes, &HashSet::new(), Some(&filter_set(&[])));
         assert!(none.is_empty());
     }
 
@@ -2309,86 +2284,71 @@ mod tests {
             used_at: 1,
             use_count: 1,
         };
-        let mut asked = None;
-        let off = recents_for::<()>(false, 50, |n| {
-            asked = Some(n);
-            Ok(vec![entry.clone()])
-        })
+        let (mut asked_q, mut asked_b) = (None, None);
+        let off = recents_for::<()>(
+            false,
+            50,
+            |n| {
+                asked_q = Some(n);
+                Ok(vec![entry.clone()])
+            },
+            |n| {
+                asked_b = Some(n);
+                Ok(Vec::new())
+            },
+        )
         .unwrap();
-        assert_eq!((off.0.len(), off.1), (0, false));
-        assert_eq!(asked, None, "history off: the list is not even read");
-        let on = recents_for::<()>(true, 50, |n| {
-            asked = Some(n);
-            Ok(vec![entry.clone()])
-        })
+        assert_eq!((off.0.len(), off.1.len(), off.2), (0, 0, false));
+        assert_eq!(
+            (asked_q, asked_b),
+            (None, None),
+            "history off: nothing is read"
+        );
+        let on = recents_for::<()>(
+            true,
+            50,
+            |n| {
+                asked_q = Some(n);
+                Ok(vec![entry.clone()])
+            },
+            |n| {
+                asked_b = Some(n);
+                Ok(Vec::new())
+            },
+        )
         .unwrap();
-        assert_eq!((on.0.len(), on.1), (1, true));
-        assert_eq!(asked, Some(RECENT_CONN_LIMIT));
-        recents_for::<()>(true, 3, |n| {
-            asked = Some(n);
-            Ok(Vec::new())
-        })
+        assert_eq!((on.0.len(), on.2), (1, true));
+        assert_eq!(
+            (asked_q, asked_b),
+            (Some(recent::LIMIT), Some(recent::LIMIT))
+        );
+        recents_for::<()>(
+            true,
+            3,
+            |n| {
+                asked_q = Some(n);
+                Ok(Vec::new())
+            },
+            |_| Ok(Vec::new()),
+        )
         .unwrap();
-        assert_eq!(asked, Some(3), "the history limit caps the list");
+        assert_eq!(
+            asked_q,
+            Some(3),
+            "the history limit caps the quick connects"
+        );
     }
 
     #[test]
-    fn recent_connection_rows_keep_order_and_limit() {
-        use nekoterm_store::history::QuickConnectEntry as E;
-        let e = |t: &str, at: i64| E {
-            text: t.into(),
-            used_at: at,
-            use_count: 1,
-        };
-        let now = 100_000_000;
-        let entries = vec![
-            e("telnet://router:2323", now - 30_000),
-            e("alice:2222", now - 10 * 60_000),
-            e("serial:COM3?baud=9600", now - 2 * 3_600_000),
-        ];
-        let rows = recent_rows(&entries, now, 8);
-        assert_eq!(
-            rows.iter()
-                .map(|r| (r.protocol, r.target.as_str(), r.when.as_str()))
-                .collect::<Vec<_>>(),
-            vec![
-                ("Telnet", "router:2323", "just now"),
-                ("SSH", "alice:2222", "10 min ago"),
-                ("Serial", "COM3 @ 9600", "2 h ago"),
-            ]
-        );
-        assert_eq!(
-            rows[1].text, "alice:2222",
-            "Connect and Save act on the stored text"
-        );
-        assert_eq!(recent_rows(&entries, now, 2).len(), 2, "capped");
-        assert!(recent_rows(&[], now, 8).is_empty());
-    }
-
-    #[test]
-    fn recent_section_rules() {
-        let used = vec![bm("b2", Some("g1"), 1, Some(5)), bm("b9", None, 0, None)];
-        let r = recent_node(&used);
-        assert_eq!(
-            r.as_ref().map(|n| n.children.len()),
-            Some(1),
-            "unused bookmarks are not recent"
-        );
-        assert!(recent_node(&[bm("x", None, 0, None)]).is_none());
-        assert!(show_recent(&r, false));
-        assert!(!show_recent(&r, true));
+    fn the_tree_rows_carry_no_recent_group() {
+        // The Recent section is not part of the bookmark tree any more: the rows are the tree.
         let (nodes, _) = build_nodes(&sample());
-        let open: HashSet<String> = [RECENT_KEY.to_string()].into_iter().collect();
-        let rows = rebuild_rows(&nodes, r.as_ref(), &open, None);
-        assert_eq!(keys(&rows)[..2], [RECENT_KEY, "recent:b2"]);
-        assert_eq!(bookmark_id_of("recent:b2"), "b2");
-        assert_eq!(bookmark_id_of("b2"), "b2");
-        assert!(is_recent_key("recent:b2") && is_recent_key(RECENT_KEY) && !is_recent_key("b2"));
-        // While searching the recent section disappears.
+        let rows = rebuild_rows(&nodes, &HashSet::new(), None);
+        assert!(keys(&rows).iter().all(|k| !k.contains("recent")));
+        // While searching, the tree shows only the matches.
         let rows = rebuild_rows(
             &nodes,
-            r.as_ref(),
-            &open,
+            &HashSet::new(),
             Some(&filter_set(&["b4".to_string()])),
         );
         assert_eq!(keys(&rows), vec!["b4"]);
@@ -2398,12 +2358,12 @@ mod tests {
     fn selection_survives_a_rebuild_by_key() {
         let (nodes, _) = build_nodes(&sample());
         let open: HashSet<String> = ["g1".to_string()].into_iter().collect();
-        let rows = rebuild_rows(&nodes, None, &open, None);
+        let rows = rebuild_rows(&nodes, &open, None);
         assert_eq!(
             restore_selection(&rows, Some("b2")),
             Some(rows.iter().position(|r| r.key == "b2").unwrap())
         );
-        let collapsed = rebuild_rows(&nodes, None, &HashSet::new(), None);
+        let collapsed = rebuild_rows(&nodes, &HashSet::new(), None);
         assert_eq!(
             restore_selection(&collapsed, Some("b2")),
             None,
@@ -2611,16 +2571,16 @@ mod tests {
         let (nodes, index) = build_nodes(&tree);
         let t2 = std::time::Instant::now();
         assert_eq!(index.len(), 5200);
-        let collapsed = rebuild_rows(&nodes, None, &HashSet::new(), None);
+        let collapsed = rebuild_rows(&nodes, &HashSet::new(), None);
         assert_eq!(collapsed.len(), 200);
         let all: HashSet<String> = (0..200).map(|g| format!("g{g}")).collect();
         let t3 = std::time::Instant::now();
-        let open = rebuild_rows(&nodes, None, &all, None);
+        let open = rebuild_rows(&nodes, &all, None);
         let t4 = std::time::Instant::now();
         assert_eq!(open.len(), 5200);
         let hits: Vec<String> = (0..5000).step_by(7).map(|i| format!("b{i}")).collect();
         let f = filter_set(&hits);
-        let filtered = rebuild_rows(&nodes, None, &HashSet::new(), Some(&f));
+        let filtered = rebuild_rows(&nodes, &HashSet::new(), Some(&f));
         let t5 = std::time::Instant::now();
         assert!(filtered.len() > hits.len());
         eprintln!(
