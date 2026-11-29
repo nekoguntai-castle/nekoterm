@@ -45,7 +45,7 @@ Host *
   IdentityAgent none
   IdentitiesOnly yes
 CFG
-export NEKOTERM_SSH_CONFIG="$OUT/ssh_config" NEKOTERM_KNOWN_HOSTS="$OUT/known_hosts" NEKOTERM_DATA_DIR="$DATA" SHELL=/bin/bash
+export NEKOTERM_SSH_CONFIG="$OUT/ssh_config" NEKOTERM_KNOWN_HOSTS="$OUT/known_hosts" NEKOTERM_DATA_DIR="$DATA" SHELL=/bin/bash O="$OUT"
 unset SSH_AUTH_SOCK
 MASTER="correct horse battery staple"
 export VK_ICD_FILENAMES=${VK_ICD_FILENAMES:-/usr/share/vulkan/icd.d/lvp_icd.json}
@@ -66,7 +66,7 @@ alive() { kill -0 "$APP" 2>/dev/null; }
 wait_for() { for _ in $(seq $(( ${3:-15} * 5 ))); do grep -aqF -- "$2" "$1" 2>/dev/null && return 0; sleep 0.2; done; return 1; }
 run() { $XI type "$1"; key Return "${2:-0.4}"; }
 pid_alive() { [ -s "$1" ] && kill -0 "$(cat "$1")" 2>/dev/null; }
-ident() { run "tty > \"$OUT/t$1\"; echo \$\$ > \"$OUT/pid$1\"" 0.6; wait_for "$OUT/pid$1" "1" 5 || wait_for "$OUT/pid$1" "2" 2; }
+ident() { run "tty > \"\$O/t$1\"; echo \$\$ > \"\$O/pid$1\"" 0.6; wait_for "$OUT/pid$1" "1" 5 || wait_for "$OUT/pid$1" "2" 2; }
 # Lines in the file KIND.<tty of pane N> (0 when there is none).
 cnt() { local f="$OUT/$1.$(tr / _ < "$OUT/t$2")"; [ -s "$f" ] && wc -l < "$f" || echo 0; }
 fileof() { echo "$OUT/$1.$(tr / _ < "$OUT/t$2")"; }
@@ -104,23 +104,23 @@ check "three panes on three ttys" '[ "$(sort -u "$OUT/t1" "$OUT/t2" "$OUT/t3" | 
 palette "broadcast typing to this"
 shot b02-broadcast-on
 check "the bar and the receiving panes' borders are drawn ($(bcpx b02-broadcast-on) px of the broadcast colour)" '[ "$(bcpx b02-broadcast-on)" -gt 5000 ]'
-run "echo M1 >> \"$OUT/bc.\$(tty | tr / _)\"" 1.0
+run "echo M1 >> \"\$O/bc.\$(tty | tr / _)\"" 1.0
 check "typed once, ran in all three (pane 1: $(cnt bc 1), pane 2: $(cnt bc 2), pane 3: $(cnt bc 3))" '[ "$(cnt bc 1)" = 1 ] && [ "$(cnt bc 2)" = 1 ] && [ "$(cnt bc 3)" = 1 ]'
 
 # --- 2. stop: the active pane alone
 palette "stop broadcast typing"
 shot b03-stopped
 check "after Stop no broadcast colour is left ($(bcpx b03-stopped) px)" '[ "$(bcpx b03-stopped)" = 0 ]'
-run "echo M2 >> \"$OUT/bc.\$(tty | tr / _)\"" 1.0
+run "echo M2 >> \"\$O/bc.\$(tty | tr / _)\"" 1.0
 check "after Stop only the active pane ran it (pane 1: $(cnt bc 1), pane 2: $(cnt bc 2), pane 3: $(cnt bc 3))" '[ "$(cnt bc 1)" = 1 ] && [ "$(cnt bc 2)" = 1 ] && [ "$(cnt bc 3)" = 2 ]'
 
 # --- 3. each pane encodes with its own modes. Pane 1 application cursor keys, 2 and 3 normal.
 key alt+shift+Left 0.5
-run "printf '\\033[?1h'; stty -icanon -echo; cat -v > \"$OUT/cv.\$(tty | tr / _)\"" 0.5
+run "printf '\\033[?1h'; stty -icanon -echo; cat -v > \"\$O/cv.\$(tty | tr / _)\"" 0.5
 key alt+shift+Right 0.5
-run "stty -icanon -echo; cat -v > \"$OUT/cv.\$(tty | tr / _)\"" 0.5
+run "stty -icanon -echo; cat -v > \"\$O/cv.\$(tty | tr / _)\"" 0.5
 key alt+shift+Down 0.5
-run "stty -icanon -echo; cat -v > \"$OUT/cv.\$(tty | tr / _)\"" 0.5
+run "stty -icanon -echo; cat -v > \"\$O/cv.\$(tty | tr / _)\"" 0.5
 palette "broadcast typing to this"
 key Up 0.5
 $XI type "ab"; sleep 0.6
@@ -129,17 +129,17 @@ check "pane 1 (application cursor keys) got ESC O A ($(cat "$(fileof cv 1)" 2>/d
 check "pane 2 (normal mode) got ESC [ A ($(cat "$(fileof cv 2)" 2>/dev/null))" 'grep -qF "^[[Aab" "$(fileof cv 2)"'
 check "pane 3, the typing one (normal mode) got ESC [ A ($(cat "$(fileof cv 3)" 2>/dev/null))" 'grep -qF "^[[Aab" "$(fileof cv 3)"'
 key ctrl+c 0.8
-run "stty sane; echo AFTERC >> \"$OUT/bc.\$(tty | tr / _)\"" 1.0
+run "stty sane; echo AFTERC >> \"\$O/bc.\$(tty | tr / _)\"" 1.0
 check "Ctrl+C ended the program in every pane and the next command ran in all ($(cnt bc 1) $(cnt bc 2) $(cnt bc 3))" '[ "$(cnt bc 1)" = 2 ] && [ "$(cnt bc 2)" = 2 ] && [ "$(cnt bc 3)" = 3 ]'
 palette "stop broadcast typing"
 
 # --- 4. paste
 key alt+shift+Left 0.5
-run "stty -icanon -echo -icrnl; cat -v > \"$OUT/pf.\$(tty | tr / _)\"" 0.5
+run "stty -icanon -echo -icrnl; cat -v > \"\$O/pf.\$(tty | tr / _)\"" 0.5
 key alt+shift+Right 0.5
-run "printf '\\033[?2004h'; stty -icanon -echo -icrnl; cat -v > \"$OUT/pf.\$(tty | tr / _)\"" 0.5
+run "printf '\\033[?2004h'; stty -icanon -echo -icrnl; cat -v > \"\$O/pf.\$(tty | tr / _)\"" 0.5
 key alt+shift+Down 0.5
-run "stty -icanon -echo -icrnl; cat -v > \"$OUT/pf.\$(tty | tr / _)\"" 0.5
+run "stty -icanon -echo -icrnl; cat -v > \"\$O/pf.\$(tty | tr / _)\"" 0.5
 python3 "$ROOT/scripts/xclip.py" 120 $'L1\nL2' & CLIP=$!
 sleep 1.0
 key ctrl+shift+v 0.8
@@ -172,7 +172,7 @@ palette "stop broadcast typing"
 # --- 5. a logged-in SSH pane in a tab of its own (with a local pane)
 key ctrl+shift+e 0.5; key Down 0.3; key Return 2.5
 $XI type "$MASTER"; key Return 3.0
-$XI type "yes"; sleep 0.3; key Return 4.0
+key y 4.0
 run "echo SSH-READY-\$((6*7)); hostname" 1.5
 key ctrl+shift+d 1.5
 ident 4
@@ -202,8 +202,8 @@ key Return 2.0                      # reconnect: the password prompt comes (noth
 key alt+shift+Right 0.6
 F0=$(failed); A0=$(accepted)
 palette "broadcast typing to this" 0.5
-run "echo M6 >> \"$OUT/bc.\$(tty | tr / _)\"" 1.0
-run "stty -icanon -echo; cat -v > \"$OUT/pr.\$(tty | tr / _)\"" 0.5
+run "echo M6 >> \"\$O/bc.\$(tty | tr / _)\"" 1.0
+run "stty -icanon -echo; cat -v > \"\$O/pr.\$(tty | tr / _)\"" 0.5
 shot b11-prompt-pane-excluded
 check "the receiving panes and the bar are drawn ($(bcpx b11-prompt-pane-excluded) px)" '[ "$(bcpx b11-prompt-pane-excluded)" -gt 5000 ]'
 check "the two shells ran the command ($(cnt bc 5), $(cnt bc 6))" '[ "$(cnt bc 5)" = 1 ] && [ "$(cnt bc 6)" = 1 ]'
@@ -240,7 +240,7 @@ docker exec "$BASTION_CONTAINER" rm -f "/tmp/batch-$RID-m6c" >/dev/null 2>&1
 # --- 7. all tabs
 palette "broadcast typing to all"
 shot b15-all-tabs
-run "echo M7 >> \"$OUT/bc.\$(tty | tr / _)\"" 1.5
+run "echo M7 >> \"\$O/bc.\$(tty | tr / _)\"" 1.5
 check "scope all reached the hidden first tab: ($(cnt bc 1), $(cnt bc 2), $(cnt bc 3) were 2 2 3 before)" '[ "$(cnt bc 1)" = 3 ] && [ "$(cnt bc 2)" = 3 ] && [ "$(cnt bc 3)" = 4 ]'
 check "...and the other tab's local pane, and this tab's two ($(cnt bc 4), $(cnt bc 5), $(cnt bc 6))" '[ "$(cnt bc 4)" = 1 ] && [ "$(cnt bc 5)" = 2 ] && [ "$(cnt bc 6)" = 2 ]'
 check "...and no failed login attempt in all" '[ "$(failed)" = "$F0" ]'
@@ -249,14 +249,14 @@ shot b16-first-tab-still-broadcasting
 check "the first tab shows the bar and the borders ($(bcpx b16-first-tab-still-broadcasting) px)" '[ "$(bcpx b16-first-tab-still-broadcasting)" -gt 5000 ]'
 key ctrl+shift+z 1.0
 shot b17-zoomed-hidden-panes-receive
-run "echo M8 >> \"$OUT/bc.\$(tty | tr / _)\"" 1.5
+run "echo M8 >> \"\$O/bc.\$(tty | tr / _)\"" 1.5
 check "a zoom hides panes, they still receive ($(cnt bc 1), $(cnt bc 2), $(cnt bc 3))" '[ "$(cnt bc 1)" = 4 ] && [ "$(cnt bc 2)" = 4 ] && [ "$(cnt bc 3)" = 5 ]'
 key ctrl+shift+z 1.0
 # A tab created now does not join.
 key ctrl+shift+t 1.5
 ident 7
 shot b18-new-tab-not-joined
-run "echo M9 >> \"$OUT/bc.\$(tty | tr / _)\"" 1.2
+run "echo M9 >> \"\$O/bc.\$(tty | tr / _)\"" 1.2
 check "the new tab's pane typed alone ($(cnt bc 7) there; the others unchanged $(cnt bc 1) $(cnt bc 3) $(cnt bc 4))" '[ "$(cnt bc 7)" = 1 ] && [ "$(cnt bc 1)" = 4 ] && [ "$(cnt bc 3)" = 5 ] && [ "$(cnt bc 4)" = 2 ]'
 check "the bar is still there ($(bcpx b18-new-tab-not-joined) px)" '[ "$(bcpx b18-new-tab-not-joined)" -gt 2000 ]'
 # The Stop button on the bar: below the tab bar, at the right.
@@ -281,7 +281,7 @@ sleep 1.0
 shot b22-background-tab-closed
 check "the background tab's shell exited (it closed)" '! pid_alive "$OUT/pid10"'
 check "the broadcast of the shown tab is still on ($(bcpx b22-background-tab-closed) px)" '[ "$(bcpx b22-background-tab-closed)" -gt 2000 ]'
-run "echo M10 >> \"$OUT/bc.\$(tty | tr / _)\"" 1.2
+run "echo M10 >> \"\$O/bc.\$(tty | tr / _)\"" 1.2
 check "it reached its two members and not the pane made after it began ($(cnt bc 7), $(cnt bc 8), $(cnt bc 9))" '[ "$(cnt bc 7)" = 2 ] && [ "$(cnt bc 8)" = 1 ] && [ "$(cnt bc 9)" = 0 ]'
 key ctrl+Tab 1.0
 shot b23-switched-tabs
@@ -289,16 +289,16 @@ check "showing another tab ended the tab-scope broadcast ($(bcpx b23-switched-ta
 key ctrl+shift+Tab 1.0
 
 # --- 9. a secret typed in a no-echo pane is not broadcast to a pane that would show it
-run "read -s S; echo got-\$S > \"$OUT/secret.out\"" 0.6
+run "read -s S; echo got-\$S > \"\$O/secret.out\"" 0.6
 palette "broadcast typing to this" 0.5
 $XI type "SECRETXYZ"; key Return 1.0
 shot b24-secret-not-broadcast
 check "the typing pane got its own secret" 'grep -qx "got-SECRETXYZ" "$OUT/secret.out"'
 check "the broadcast ended: the two others left, and no broadcast colour is left ($(bcpx b24-secret-not-broadcast) px)" '[ "$(bcpx b24-secret-not-broadcast)" = 0 ]'
 key alt+shift+Left 0.6
-run "history | grep -c SECRET[X]YZ > \"$OUT/h7\"" 0.8
+run "history | grep -c SECRET[X]YZ > \"\$O/h7\"" 0.8
 key alt+shift+Right 0.5; key alt+shift+Down 0.6
-run "history | grep -c SECRET[X]YZ > \"$OUT/h9\"" 0.8
+run "history | grep -c SECRET[X]YZ > \"\$O/h9\"" 0.8
 check "neither plain shell saw the secret (history counts: $(cat "$OUT/h7") $(cat "$OUT/h9"))" '[ "$(cat "$OUT/h7")" = 0 ] && [ "$(cat "$OUT/h9")" = 0 ]'
 shot b25-after-secret
 check "no password in the app log" '! grep -aq "$PASSWORD" "$OUT/app.log"'

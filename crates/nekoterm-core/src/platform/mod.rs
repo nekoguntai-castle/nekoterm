@@ -102,6 +102,57 @@ pub fn user_name() -> String {
         .unwrap_or_else(|| "user".into())
 }
 
+/// A short description of the operating system for the problem report: the name and version
+/// only (never the machine's or the user's name).
+pub fn os_description() -> String {
+    #[cfg(windows)]
+    {
+        windows_description(backdrop::os_build())
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let pretty = std::fs::read_to_string("/etc/os-release")
+            .ok()
+            .and_then(|t| pretty_name_from_os_release(&t));
+        let kernel = std::fs::read_to_string("/proc/sys/kernel/osrelease")
+            .ok()
+            .map(|k| k.trim().to_string())
+            .filter(|k| !k.is_empty());
+        linux_description(pretty, kernel)
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        std::env::consts::OS.to_string()
+    }
+}
+
+/// "Windows 11 (build 28000)": Windows 11 is every build from 22000.
+pub fn windows_description(build: Option<u32>) -> String {
+    match build {
+        Some(b) if b >= 22000 => format!("Windows 11 (build {b})"),
+        Some(b) => format!("Windows 10 or older (build {b})"),
+        None => "Windows (build unknown)".to_string(),
+    }
+}
+
+/// The `PRETTY_NAME` of an `os-release` file.
+pub fn pretty_name_from_os_release(text: &str) -> Option<String> {
+    text.lines().find_map(|l| {
+        let v = l.strip_prefix("PRETTY_NAME=")?;
+        let v = v.trim().trim_matches(|c| c == '"' || c == '\'');
+        (!v.is_empty()).then(|| v.to_string())
+    })
+}
+
+/// "Debian GNU/Linux 13 (trixie), kernel 6.12.1".
+pub fn linux_description(pretty: Option<String>, kernel: Option<String>) -> String {
+    let name = pretty.unwrap_or_else(|| "Linux".to_string());
+    match kernel {
+        Some(k) => format!("{name}, kernel {k}"),
+        None => name,
+    }
+}
+
 /// This machine's host name (what a program's OSC 7 report carries as the host of a local path).
 /// Empty when it cannot be told.
 pub fn local_hostname() -> String {
@@ -607,6 +658,29 @@ pub fn shell_command(line: &str) -> Result<tokio::process::Command, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn os_descriptions() {
+        assert_eq!(windows_description(Some(28000)), "Windows 11 (build 28000)");
+        assert_eq!(
+            windows_description(Some(19045)),
+            "Windows 10 or older (build 19045)"
+        );
+        assert_eq!(windows_description(None), "Windows (build unknown)");
+        let text =
+            "NAME=\"Debian GNU/Linux\"\nPRETTY_NAME=\"Debian GNU/Linux 13 (trixie)\"\nID=debian\n";
+        assert_eq!(
+            pretty_name_from_os_release(text).as_deref(),
+            Some("Debian GNU/Linux 13 (trixie)")
+        );
+        assert_eq!(pretty_name_from_os_release("ID=x\n"), None);
+        assert_eq!(
+            linux_description(Some("Debian".into()), Some("6.12.1".into())),
+            "Debian, kernel 6.12.1"
+        );
+        assert_eq!(linux_description(None, None), "Linux");
+        assert!(!os_description().is_empty());
+    }
 
     #[test]
     fn tilde_expansion_unix_and_windows() {
