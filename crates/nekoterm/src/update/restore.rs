@@ -48,6 +48,9 @@ pub enum TabKind {
 pub struct TabRecord {
     pub kind: TabKind,
     pub title: String,
+    /// The name the user gave the tab ("Rename tab"), if any. Cleaned like a title.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
 }
 
 impl TabRecord {
@@ -69,7 +72,14 @@ impl TabRecord {
         Some(TabRecord {
             kind,
             title: text::title(title, TITLE_MAX),
+            name: None,
         })
+    }
+
+    /// The same record with the name the user gave the tab (cleaned; empty or none: no name).
+    pub fn with_name(mut self, name: Option<&str>) -> TabRecord {
+        self.name = name.and_then(crate::tab_label::clean_name);
+        self
     }
 }
 
@@ -140,7 +150,7 @@ pub fn parse(bytes: &[u8], now: u64, running: &str) -> Result<Snapshot, Reject> 
         .tabs
         .into_iter()
         .take(MAX_TABS)
-        .filter_map(|t| TabRecord::new(t.kind, &t.title))
+        .filter_map(|t| TabRecord::new(t.kind, &t.title).map(|r| r.with_name(t.name.as_deref())))
         .collect();
     Ok(s)
 }
@@ -170,11 +180,18 @@ pub struct LivePane<'a> {
     pub quick_text: Option<&'a str>,
     /// The bookmark's title, or the quick connect's host: what the tab was called when it opened.
     pub label: &'a str,
+    /// The name the user gave the tab, carried by its origin pane only (each pane comes back as
+    /// its own tab, and the name belongs to one of them).
+    pub name: Option<&'a str>,
 }
 
 /// The record one live pane leaves, or None (a Private tab, a Files pane, a session with no
 /// address to open again).
 pub fn record_for(p: &LivePane) -> Option<TabRecord> {
+    record_for_unnamed(p).map(|r| r.with_name(p.name))
+}
+
+fn record_for_unnamed(p: &LivePane) -> Option<TabRecord> {
     if p.private || p.files {
         return None;
     }
@@ -357,16 +374,19 @@ mod tests {
                 kind: TabKind::Bookmark {
                     id: format!("b{i}"),
                 },
-                title: "x\u{202e}".repeat(100),
+                title: "x{202e}".repeat(100),
+                name: None,
             })
             .chain([
                 TabRecord {
                     kind: TabKind::Bookmark { id: String::new() },
                     title: "empty id".into(),
+                    name: None,
                 },
                 TabRecord {
                     kind: TabKind::Quick { text: " ".into() },
                     title: "blank".into(),
+                    name: None,
                 },
             ])
             .collect();
@@ -562,5 +582,45 @@ mod tests {
         }
         let old = br#"{"format":1,"created":1800000000,"version":"0.1.0","title":"Release","notes":"- x","tabs":[]}"#;
         assert!(parse(old, NOW, "0.1.0").is_ok());
+    }
+
+    #[test]
+    fn a_tab_name_is_kept_in_the_record_and_cleaned_on_read() {
+        let r = record_for(&LivePane {
+            bookmark_id: Some("b1"),
+            label: "prod",
+            name: Some("  db \n"),
+            ..live()
+        })
+        .unwrap();
+        assert_eq!(r.name.as_deref(), Some("db"));
+        let l = record_for(&LivePane {
+            plain_local: true,
+            name: Some("scratch"),
+            ..live()
+        })
+        .unwrap();
+        assert_eq!(l.name.as_deref(), Some("scratch"));
+        // No name, or a blank one: none.
+        let n = record_for(&LivePane {
+            bookmark_id: Some("b1"),
+            name: Some("  "),
+            ..live()
+        })
+        .unwrap();
+        assert_eq!(n.name, None);
+        // Written, read back: the name survives, and a hostile one is cleaned.
+        let mut hostile = r.clone();
+        hostile.name = Some("a\u{202e}b\nc".into());
+        let s = sample("0.1.0", vec![r, hostile]);
+        let got = parse(&s.to_bytes(), NOW, "0.1.0").unwrap();
+        assert_eq!(got.tabs[0].name.as_deref(), Some("db"));
+        assert_eq!(got.tabs[1].name.as_deref(), Some("ab c"));
+        // A file from before names existed has none.
+        let old = format!(
+            r#"{{"format":1,"created":{NOW},"version":"0.1.0","tabs":[{{"kind":{{"type":"local"}},"title":""}}]}}"#
+        );
+        let got = parse(old.as_bytes(), NOW, "0.1.0").unwrap();
+        assert_eq!(got.tabs[0].name, None);
     }
 }

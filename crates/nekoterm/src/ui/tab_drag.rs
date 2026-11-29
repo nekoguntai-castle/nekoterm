@@ -56,6 +56,8 @@ pub struct TabHooks {
     pub on_drop: DropFn,
     /// Right click on the tab with this id, at this window position.
     pub on_menu: MenuFn,
+    /// Double click on the tab with this id: rename it.
+    pub on_rename: DropFn,
 }
 
 /// The insertion slot for a pointer at `x` over tab `index` that spans `left..left + width`:

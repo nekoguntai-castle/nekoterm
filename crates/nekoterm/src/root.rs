@@ -89,20 +89,19 @@ impl Pane {
             Pane::Notice(v) => v.read(cx).title(),
         }
     }
-    /// The pane's own sanitised title for the tab strip: what the shell or server set, or for a
-    /// local shell that has reported its directory and set no title, the directory's last name.
-    fn label(&self, cx: &gpui::App) -> String {
-        let t = crate::ui::display::tab_title_text(&self.title(cx), "tab");
-        if let Pane::Local(v) = self {
-            let v = v.read(cx);
-            return crate::shell_ui::tab_label(
-                &t,
-                v.title_is_default(),
-                v.shown_dir().as_ref(),
-                crate::shell_ui::home_text().as_deref(),
-            );
+    /// The pane's own sanitised title, as the program or server set it (OSC 0 and 2). Untrusted:
+    /// never a tab's label, only secondary text in its tooltip.
+    fn osc_title(&self, cx: &gpui::App) -> String {
+        match self {
+            Pane::Notice(_) => String::new(),
+            Pane::Ssh(v) if v.read(cx).is_files_pane() => String::new(),
+            _ => crate::ui::display::tab_title_text(&self.title(cx), ""),
         }
-        t
+    }
+    /// A pane's title as its own view reports it, sanitised: a file browser's or a notice tab's,
+    /// which carry no label of their own.
+    fn view_label(&self, cx: &gpui::App) -> String {
+        crate::ui::display::tab_title_text(&self.title(cx), "tab")
     }
     fn focus_handle(&self, cx: &gpui::App) -> FocusHandle {
         match self {
@@ -202,8 +201,11 @@ impl Pane {
 /// only its layout, its active pane id and the title shown on the strip.
 struct PaneState {
     view: Pane,
-    /// This pane's own sanitised title; the tab's strip title is derived from the active pane's.
+    /// This pane's stable label (`PaneState::stable_label`); the tab's strip title is its name, else
+    /// the origin pane's label. Never what a program set.
     title: String,
+    /// The title the program or server set (OSC 0 and 2), sanitised: secondary text in the tab's tooltip.
+    osc: String,
     /// The bookmark this session was opened from (reconnect reloads it).
     bookmark_id: Option<String>,
     /// The fingerprint of the resolved bookmark this tab was opened (or last connected) with; a
@@ -223,6 +225,47 @@ struct PaneState {
     open_label: String,
     /// The subscription to the view's events. Its closure captures the pane id, never a tab.
     _sub: Subscription,
+}
+
+impl PaneState {
+    /// The pane's stable label (`tab_label::pane_label`): what it was opened as, never what the
+    /// program in it later calls itself. A file browser and a notice tab have no open label and
+    /// use their own view's title.
+    fn stable_label(&self, cx: &gpui::App) -> String {
+        use crate::tab_label::{PaneKind, pane_label};
+        match &self.view {
+            Pane::Local(v) => {
+                let home = crate::shell_ui::home_text();
+                let leaf = v
+                    .read(cx)
+                    .shown_dir()
+                    .map(|(w, local)| w.leaf(home.as_deref(), local));
+                let leaf = leaf.map(|l| crate::ui::display::display_text(&l, 40));
+                pane_label(PaneKind::Local, &self.open_label, leaf.as_deref())
+            }
+            Pane::Ssh(v) if v.read(cx).is_files_pane() => self.view.view_label(cx),
+            Pane::Ssh(_) | Pane::Stream(_) => pane_label(PaneKind::Remote, &self.open_label, None),
+            Pane::Notice(_) => self.view.view_label(cx),
+        }
+    }
+
+    /// What `crate::tab_label::split_target` needs to know about this pane.
+    fn split_source(&self, cx: &gpui::App) -> crate::tab_label::SplitSource<'_> {
+        use crate::tab_label::{PaneKind, SplitSource};
+        let (kind, files) = match &self.view {
+            Pane::Local(_) => (PaneKind::Local, false),
+            Pane::Ssh(v) => (PaneKind::Remote, v.read(cx).is_files_pane()),
+            Pane::Stream(_) => (PaneKind::Remote, false),
+            Pane::Notice(_) => (PaneKind::Other, false),
+        };
+        SplitSource {
+            kind,
+            files,
+            private: self.private,
+            bookmark_id: self.bookmark_id.as_deref(),
+            quick_text: self.quick_text.as_deref(),
+        }
+    }
 }
 
 impl PaneEntry for PaneState {
@@ -311,6 +354,17 @@ enum Dest {
 enum Placement {
     NewTab,
     Split { target: PaneId, axis: Axis },
+}
+
+/// What a split opens (`Root::split_active`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SplitMode {
+    /// The pane's own kind: another session to the same host for a remote pane.
+    Plain,
+    /// A local shell, whatever the pane is.
+    Local,
+    /// The bookmark the pane was opened from.
+    SameBookmark,
 }
 
 /// The pane a split goes next to, for either kind of split.
@@ -555,18 +609,16 @@ fn auto_lock_minutes(settings: &AppSettings) -> u32 {
     settings.auto_lock_minutes.min(1440)
 }
 
-fn shell_name() -> String {
-    let shell = nekoterm_core::default_shell();
-    let base = shell
-        .rsplit(['/', '\\'])
-        .next()
-        .filter(|s| !s.is_empty())
-        .unwrap_or("shell");
-    // "pwsh.exe" -> "pwsh"
-    base.strip_suffix(".exe")
-        .or_else(|| base.strip_suffix(".EXE"))
-        .unwrap_or(base)
-        .to_string()
+/// The short name of the shell a plain local tab starts (`tab_label::shell_short_name`): the
+/// configured default shell, else the system's.
+fn shell_name(settings: &AppSettings) -> String {
+    let configured = settings
+        .default_shell
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let exec = configured.map_or_else(nekoterm_core::default_shell, str::to_string);
+    crate::tab_label::shell_short_name(&exec)
 }
 
 /// Open the store and load what the UI needs at startup. Runs on its own thread.
@@ -1216,10 +1268,30 @@ impl Root {
         for rec in tabs {
             match rec.kind {
                 TabKind::Local => {
-                    self.new_local_with(None, None, Layers::default(), None, None, None, window, cx)
+                    let before = self.ws.tabs.len();
+                    self.new_local_with(
+                        None,
+                        None,
+                        Layers::default(),
+                        None,
+                        None,
+                        None,
+                        window,
+                        cx,
+                    );
+                    if let (Some(n), true) = (&rec.name, self.ws.tabs.len() > before)
+                        && let Some(pane) = self.ws.tabs.last().map(|t| t.active)
+                    {
+                        self.name_tab_of_pane(pane, n, window, cx);
+                    }
                 }
                 _ => {
-                    self.open_notice_tab(NoticeKind::Reconnect(rec), window, cx);
+                    // The Reconnect tab carries the name; it moves to the tab that replaces it.
+                    let name = rec.name.clone();
+                    let pane = self.open_notice_tab(NoticeKind::Reconnect(rec), window, cx);
+                    if let (Some(n), Some(pane)) = (name, pane) {
+                        self.name_tab_of_pane(pane, &n, window, cx);
+                    }
                 }
             }
         }
@@ -1314,7 +1386,8 @@ impl Root {
                 let before = self.ws.tabs.len();
                 self.new_local_tab(window, cx);
                 if self.ws.tabs.len() > before {
-                    self.close_pane(id, window, cx);
+                    let new = self.ws.tabs.last().map(|t| t.active);
+                    self.close_replaced(&Dest::Replace(id), new, window, cx);
                 } else {
                     self.end_reconnect(id, cx);
                 }
@@ -1356,7 +1429,12 @@ impl Root {
         cx: &mut Context<Self>,
     ) {
         if let Some(old) = placeholder_to_close(dest, placed) {
+            // The name the person gave the Reconnect tab goes to the tab that replaces it.
+            let name = self.tab_name_of_pane(old);
             self.close_pane(old, window, cx);
+            if let (Some(n), Some(new)) = (name, placed) {
+                self.name_tab_of_pane(new, &n, window, cx);
+            }
         }
     }
 
@@ -1369,7 +1447,10 @@ impl Root {
         use crate::update::restore::{LivePane, record_for};
         let mut out = Vec::new();
         for tab in &self.ws.tabs {
+            let origin = tab.layout.leaves().first().copied();
             for id in tab.layout.leaves() {
+                // The tab's own name goes with its origin pane (each pane comes back as a tab).
+                let name = tab.name.as_deref().filter(|_| Some(id) == origin);
                 let Some(ps) = self.ws.pane(id) else { continue };
                 if ps.private {
                     continue;
@@ -1377,7 +1458,7 @@ impl Root {
                 let files = match &ps.view {
                     Pane::Notice(v) => {
                         if let Some(r) = v.read(cx).record() {
-                            out.push(r.clone());
+                            out.push(r.clone().with_name(name.or(r.name.as_deref())));
                         }
                         continue;
                     }
@@ -1393,6 +1474,7 @@ impl Root {
                     // Never the live terminal title: a program sets that, and it can hold a
                     // command line with a password in it.
                     label: &ps.open_label,
+                    name,
                 }));
             }
         }
@@ -1873,6 +1955,7 @@ impl Root {
         let state = PaneState {
             view,
             title: title.clone(),
+            osc: String::new(),
             bookmark_id,
             fingerprint: None,
             layers,
@@ -1989,7 +2072,7 @@ impl Root {
         let title = local
             .as_ref()
             .map(|(_, t)| t.clone())
-            .unwrap_or_else(shell_name);
+            .unwrap_or_else(|| shell_name(&self.settings));
         let meta = LogMeta {
             overrides: log_overrides,
             host: "local".into(),
@@ -2598,17 +2681,18 @@ impl Root {
         }
     }
 
-    /// A pane's title changed: record it on that pane (sanitised at the boundary) and let the
-    /// strip follow the tab's active pane.
+    /// A pane's own title changed (the program set it): record it as that pane's secondary text.
+    /// The tab's label does not change (`PaneState::stable_label`); only a working directory a
+    /// local shell reports can move a local pane's label.
     fn pane_title_changed(&mut self, pane: PaneId, window: &mut Window, cx: &mut Context<Self>) {
         self.broadcast_reconcile(true, cx);
-        let Some(raw) = self.ws.pane(pane).map(|p| p.view.title(cx)) else {
+        let Some(ps) = self.ws.pane(pane) else {
             return;
         };
-        let label = self.ws.pane(pane).map_or_else(
-            || crate::ui::display::tab_title_text(&raw, "tab"),
-            |p| p.view.label(cx),
-        );
+        let (label, osc) = (ps.stable_label(cx), ps.view.osc_title(cx));
+        if let Some(p) = self.ws.pane_mut(pane) {
+            p.osc = osc;
+        }
         self.ws.set_title(pane, label);
         self.finish_title_refresh(window, cx);
     }
@@ -2786,12 +2870,19 @@ impl Root {
         }
     }
 
-    /// Every pane's title is read afresh from its view (a title can come from the server (OSC)
-    /// or an imported file: sanitised at the boundary); each tab's strip title follows its
-    /// active pane.
+    /// Every pane's label is derived afresh (a program's own title is untrusted text: sanitised and
+    /// kept as secondary text); each tab's strip title is its name, else its origin pane's label.
     fn refresh_titles(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        for (_, p) in self.ws.panes_mut() {
-            p.title = p.view.label(cx);
+        let labels: Vec<(PaneId, String, String)> = self
+            .ws
+            .panes()
+            .map(|(id, p)| (id, p.stable_label(cx), p.view.osc_title(cx)))
+            .collect();
+        for (id, label, osc) in labels {
+            if let Some(p) = self.ws.pane_mut(id) {
+                p.title = label;
+                p.osc = osc;
+            }
         }
         self.ws.refresh_titles();
         self.finish_title_refresh(window, cx);
@@ -4082,7 +4173,7 @@ impl Root {
             let spec = app::ConfirmSpec {
                 title: "Run this keyboard shortcut?".into(),
                 message: format!(
-                    "{} is bound to start broadcast typing: what you type will also be sent to the other panes ({}). The binding came from imported or edited settings, not from the Settings dialog. Run it now and allow this shortcut?",
+                    "{} is bound to start broadcast typing: what you type will also be sent to the other panes ({}). This shortcut has not been confirmed yet (it is a new default, or it came from imported or edited settings rather than the Settings dialog). Run it now and allow this shortcut?",
                     chord.pretty(),
                     match &action {
                         Action::ToggleBroadcast {
@@ -4246,9 +4337,15 @@ impl Root {
             Action::OpenBookmark { id } => {
                 self.connect_bookmark(id, Dest::ActiveIfDead, window, cx)
             }
-            Action::SplitPane { direction } => self.split_active(direction, false, window, cx),
+            Action::SplitPane { direction } => {
+                self.split_active(direction, SplitMode::Plain, window, cx)
+            }
+            Action::SplitPaneLocal { direction } => {
+                self.split_active(direction, SplitMode::Local, window, cx)
+            }
+            Action::RenameTab => self.rename_tab_prompt(self.ws.active, window, cx),
             Action::SplitPaneSameBookmark { direction } => {
-                self.split_active(direction, true, window, cx)
+                self.split_active(direction, SplitMode::SameBookmark, window, cx)
             }
             Action::OpenFiles => self.open_files(None, window, cx),
             Action::ClosePane => {
@@ -4364,29 +4461,43 @@ impl Root {
     // `Workspace` (ui/panes.rs); these functions only decide what to ask of it, then size the
     // panes once (`apply_sizes`) and let `sync_focus` hand the keyboard on.
 
-    /// Split the active pane. A plain split opens a local shell with the default profile; with
-    /// `same_bookmark` the pane's bookmark opens again in the new pane through the ordinary
-    /// bookmark flow (trust prompts, secrets, unlock), asking first when the bookmark changed
-    /// since this pane opened. Ends the tab's zoom.
+    /// Split the active pane. A plain split of an SSH, telnet or serial pane opens another session
+    /// to the same host (its bookmark, or its quick-connect address, through the ordinary flow:
+    /// trust prompts, secrets, unlock); a Private pane, a local pane and a Files pane get a local
+    /// shell with the default profile. `Local` is always a local shell; `SameBookmark` opens the
+    /// pane's bookmark (local profiles too), asking first when the bookmark changed since this pane
+    /// opened. Ends the tab's zoom.
+    ///
+    /// A Private pane saved nothing (no bookmark, no address), so there is nothing to connect to
+    /// again, and a second private connection is the person's to ask for: the split is a local
+    /// shell and a toast says why.
     fn split_active(
         &mut self,
         direction: SplitDirection,
-        same_bookmark: bool,
+        mode: SplitMode,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        use crate::tab_label::{SplitTarget, split_target};
         let Some((target, ps)) = self.ws.active_pane() else {
             return;
         };
-        let bookmark = ps.bookmark_id.clone();
-        if same_bookmark && bookmark.is_none() {
-            self.toast(
-                ToastLevel::Info,
-                "This pane was not opened from a bookmark. Use a plain split instead.".into(),
-                cx,
-            );
-            return;
-        }
+        let choice = match mode {
+            SplitMode::Local => SplitTarget::LocalShell,
+            SplitMode::Plain => split_target(&ps.split_source(cx), false),
+            SplitMode::SameBookmark => match ps.bookmark_id.clone() {
+                Some(b) => SplitTarget::Bookmark(b),
+                None => {
+                    let text = if ps.private {
+                        "A private connection has no bookmark to open again."
+                    } else {
+                        "This pane was not opened from a bookmark. Use a plain split instead."
+                    };
+                    self.toast(ToastLevel::Info, text.into(), cx);
+                    return;
+                }
+            },
+        };
         let Some(tab) = self.ws.tab_index_of(target) else {
             return;
         };
@@ -4408,9 +4519,24 @@ impl Root {
             );
             return;
         }
-        match bookmark.filter(|_| same_bookmark) {
-            Some(b) => self.connect_bookmark(b, Dest::Split { target, axis }, window, cx),
-            None => {
+        let at = Placement::Split { target, axis };
+        match choice {
+            SplitTarget::Bookmark(b) => {
+                self.connect_bookmark(b, Dest::Split { target, axis }, window, cx)
+            }
+            SplitTarget::Quick(text) => {
+                if let Err(r) = self.connect_quick_text_at(&text, false, false, at, window, cx) {
+                    self.toast(ToastLevel::Warning, r.message, cx);
+                }
+            }
+            SplitTarget::LocalShell | SplitTarget::PrivateLocalShell => {
+                if choice == SplitTarget::PrivateLocalShell {
+                    self.toast(
+                        ToastLevel::Info,
+                        "This is a private connection, so the split opened a local shell. Use Quick connect with Private to open another private session.".into(),
+                        cx,
+                    );
+                }
                 let start_dir = self.start_dir_for_new_shell(cx);
                 self.new_local_at(
                     None,
@@ -4419,7 +4545,7 @@ impl Root {
                     None,
                     None,
                     start_dir,
-                    Placement::Split { target, axis },
+                    at,
                     window,
                     cx,
                 );
@@ -5179,6 +5305,20 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<PaneId, quick_form::Refusal> {
+        self.connect_quick_text_at(text, private, close_bar, Placement::NewTab, window, cx)
+    }
+
+    /// [`Self::connect_quick_text`] at `at`: a new tab, or a split next to a pane (a split of a
+    /// quick-connect pane opens its address again).
+    fn connect_quick_text_at(
+        &mut self,
+        text: &str,
+        private: bool,
+        close_bar: bool,
+        at: Placement,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<PaneId, quick_form::Refusal> {
         let mut prepared = quick_form::prepare(text, private)?;
         // The history entry comes from the prepared connection: a private one has none. One that will ask
         // for its user name waits for it (the entry then names the user).
@@ -5205,15 +5345,13 @@ impl Root {
             self.close_quick_connect(window, cx);
         }
         let placed = match prepared {
-            quick_form::Prepared::Stream(plan) => {
-                self.open_stream_at(*plan, Placement::NewTab, window, cx)
-            }
+            quick_form::Prepared::Stream(plan) => self.open_stream_at(*plan, at, window, cx),
             quick_form::Prepared::Ssh(start) => self.open_ssh_at(
                 *start,
                 SavedSecrets::default(),
                 Layers::default(),
                 None,
-                Placement::NewTab,
+                at,
                 window,
                 cx,
             ),
@@ -6345,6 +6483,10 @@ impl Render for Root {
                 TabSpec {
                     id: t.id,
                     title: t.title.clone(),
+                    tooltip: crate::tab_label::tooltip(
+                        &t.title,
+                        self.ws.pane(t.active).map_or("", |p| p.osc.as_str()),
+                    ),
                     modified: false,
                     // The active pane's badge, else any pane's: a tab with a pane being logged shows it.
                     kind_icon: std::iter::once(t.active)
