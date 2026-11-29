@@ -83,6 +83,15 @@ Work the owner approved for 0.1.0-rc.3. One row each; a branch name means it is 
 |---|---|---|---|---|
 | rc.3: report a problem | Windows | `feat/report-problem` | in progress | Command palette "Report a problem" and Settings, General, Updates, "Show report": a dialog with the redacted report (version, commit when the build recorded one, release type, architecture, installed or portable, OS, graphics adapter, a short list of bug-relevant settings, the last 200 lines of the app's own diagnostic log) and a Copy button. Nothing is sent. `crates/nekoterm/src/diag_log.rs` (bounded in-memory ring, 500 lines, fed by a crate-wide `eprintln!` that still prints to stderr; one seam), `report/redact.rs` (pure redaction), `report/mod.rs` (assembly), `report_ui.rs` (dialog). Fingerprints `SHA256:<43>` are kept on purpose. Not covered: lines printed by `nekoterm-store`/`nekoterm-core` themselves (one line in the store), nothing run on screen yet. |
 
+## Planned for 0.1.0-rc.4
+
+Confirmed by the owner on 2026-11-29. Not started; a branch name here means it is taken.
+
+| Item | Session | Branch | State | Notes |
+|---|---|---|---|---|
+| rc.4 #1: file browser in the left panel | Windows | — | not started | The Files browser docks in the left panel, with a Bookmarks / Files switch and an option to show both at once (stacked). Adds a local file browser next to the remote one, and drag and drop between local and remote on the existing transfer queue. Builds on the Files pane and the Ctrl+Shift+Y toggle. See `docs/ui-design.md` section 9, items 3 and 4 |
+| rc.4 #2: drag a tab onto another tab to split | Windows | — | not started | Dropping a dragged tab onto another tab docks it into that tab as a split pane (drop zones left, right, top, bottom). Builds on tab reorder by drag (`feat/tab-reorder`) and the split-pane tree. Estimated two to three days |
+
 ## Build order (not started)
 
 The owner set this order on 2026-11-26. Take items top to bottom; items in one group can run in parallel where they do not touch the same files.
