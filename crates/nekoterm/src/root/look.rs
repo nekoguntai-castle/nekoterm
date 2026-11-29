@@ -339,7 +339,13 @@ impl Root {
             (_, None) => Source::Quick,
         };
         let mark = tab_mark::tab_mark(source, label, own_colour, private, &self.palette);
-        let answer = (mark, tab_mark::wash(label, own_colour));
+        // A private tab takes no label or bookmark colour, in the bar or the wash.
+        let wash = if private {
+            None
+        } else {
+            tab_mark::wash(label, own_colour)
+        };
+        let answer = (mark, wash);
         let key = MarkKey {
             look_gen: self.look_gen,
             tree_gen,
@@ -351,11 +357,16 @@ impl Root {
         self.mark_cache.borrow_mut().fill(pane, key, answer)
     }
 
-    /// Whether a pane belongs to a private tab, which shows the private style of the mark instead
-    /// of the dashed bar. Private tabs come with the quick-connect branch; until it is merged
-    /// there are none.
-    fn pane_is_private(&self, _pane: PaneId) -> bool {
-        false
+    /// Whether a pane belongs to a private tab (some pane of its tab is a private quick connect),
+    /// which shows the private style of the mark instead of the dashed bar or a label.
+    fn pane_is_private(&self, pane: PaneId) -> bool {
+        pane_in_private_tab(&self.ws, pane, |p| p.private)
+    }
+
+    /// Whether a tab is private: any of its panes is, so the look does not depend on which pane is
+    /// active.
+    pub(super) fn tab_is_private(&self, tab: &panes::Tab) -> bool {
+        tab_has_private_pane(&self.ws, tab, |p| p.private)
     }
 
     fn start_image_load(
@@ -459,6 +470,29 @@ impl Root {
     }
 }
 
+/// Whether any pane of `tab` is private (`private_of` reads a pane's flag).
+pub(super) fn tab_has_private_pane<S>(
+    ws: &Workspace<S>,
+    tab: &panes::Tab,
+    private_of: impl Fn(&S) -> bool,
+) -> bool {
+    tab.layout
+        .leaves()
+        .into_iter()
+        .any(|id| ws.pane(id).is_some_and(&private_of))
+}
+
+/// Whether `pane` is in a tab that has a private pane. A pane that is in no tab is not private.
+pub(super) fn pane_in_private_tab<S>(
+    ws: &Workspace<S>,
+    pane: PaneId,
+    private_of: impl Fn(&S) -> bool,
+) -> bool {
+    ws.tab_index_of(pane)
+        .and_then(|i| ws.tabs.get(i))
+        .is_some_and(|t| tab_has_private_pane(ws, t, private_of))
+}
+
 /// What a kept tab mark was worked out from (see `pane_marking`).
 pub(super) struct MarkKey {
     look_gen: u64,
@@ -478,6 +512,49 @@ pub(super) type MarkCacheCell = std::cell::RefCell<
 >;
 #[cfg(test)]
 mod tests {
+
+    struct Fake {
+        title: String,
+        private: bool,
+    }
+    impl PaneEntry for Fake {
+        fn pane_title(&self) -> &str {
+            &self.title
+        }
+        fn set_pane_title(&mut self, title: String) {
+            self.title = title;
+        }
+    }
+    fn fake(private: bool) -> Fake {
+        Fake {
+            title: String::new(),
+            private,
+        }
+    }
+
+    #[test]
+    fn a_private_pane_gives_the_private_mark_style() {
+        use crate::tab_mark::{Source, Style, tab_mark};
+        let mut ws: Workspace<Fake> = Workspace::default();
+        let (plain, private, other) = (PaneId::alloc(), PaneId::alloc(), PaneId::alloc());
+        ws.push_tab(1, "a".into(), plain, fake(false));
+        ws.push_tab(2, "b".into(), private, fake(true));
+        // A second pane of the private tab, itself not private (a split).
+        ws.split_pane(private, Axis::Horizontal, other, fake(false));
+        let pal =
+            crate::ui::palette::Palette::from_theme(&nekoterm_store::theme::builtin_themes()[0]);
+        let style = |pane| {
+            let is_private = pane_in_private_tab(&ws, pane, |p| p.private);
+            tab_mark(Source::Quick, None, None, is_private, &pal).style
+        };
+        assert_eq!(style(private), Style::Private);
+        assert_eq!(style(other), Style::Private, "the whole tab is private");
+        assert_eq!(style(plain), Style::Dashed);
+        assert!(tab_has_private_pane(&ws, &ws.tabs[1], |p| p.private));
+        assert!(!tab_has_private_pane(&ws, &ws.tabs[0], |p| p.private));
+        // A pane that is in no tab is never private.
+        assert!(!pane_in_private_tab(&ws, PaneId::alloc(), |p| p.private));
+    }
     use super::*;
     use crate::bg_effect::{Effect, plan};
     use nekoterm_core::platform::backdrop::Backdrop;

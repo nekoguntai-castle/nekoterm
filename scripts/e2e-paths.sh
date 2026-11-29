@@ -7,7 +7,7 @@
 #   1. every Settings section (General, Terminal, Themes, Keybindings, Secrets)
 #   2. keybinding capture: a free chord, a conflict (Replace / Keep old), a chord terminal programs
 #      use (warning, Bind anyway), refusal to unbind Settings or the command palette
-#   3. quick connect: history suggestions, "Save as bookmark" prefilled editor
+#   3. quick connect: history suggestions, "Save as bookmark" prefilled editor, Private (nothing in the history, no bookmark)
 #   4. saved passwords: unlock, reveal (master password re-entered), change master password,
 #      delete a saved password
 #   5. a failed startup port forward is reported inside the tab
@@ -53,6 +53,9 @@ export DISPLAY=:$N
 Xvfb "$DISPLAY" -screen 0 1280x800x24 >"$OUT/xvfb.log" 2>&1 & XVFB=$!
 trap 'kill ${POKER:-0} ${APP:-0} $XVFB $BUSY 2>/dev/null' EXIT
 for _ in $(seq 50); do [ -e "/tmp/.X11-unix/X$N" ] && break; sleep 0.1; done
+# The socket file can exist before Xvfb accepts connections; the app panics ("Failed to initialize X11
+# client") if it starts too early. Wait until the server answers (scripts/lib-xvfb.sh).
+. "$ROOT/scripts/lib-xvfb.sh"; ensure_xvfb || exit 1
 XI="python3 $ROOT/scripts/xinput.py"
 FAIL=0
 check() { if eval "$2"; then echo "ok:   $1"; else echo "FAIL: $1"; FAIL=1; fi; }
@@ -112,6 +115,44 @@ key Escape 1.0
 shot 20-editor-closed
 key Escape 0.8
 shot 21-editor-esc
+
+# Private quick connect: a real login is made (the server sees it), and afterwards nothing was written: no
+# history row, no connection row, no bookmark, no known_hosts line. The bar's controls are reached with
+# Shift+Tab, which wraps inside the bar: from the address field the last two stops are the Private box and
+# Connect, whatever sits before them. "localhost" is a name the earlier steps never trusted, so the host key
+# is asked about (and trusted for the tab only).
+dbq() { python3 -I -c "import sqlite3,sys; c=sqlite3.connect('file:'+sys.argv[1]+'?mode=ro',uri=True); print(c.execute(sys.argv[2]).fetchone()[0])" "$DATA/nekoterm.db" "$1" 2>/dev/null || echo -1; }
+sshd_logins() { docker exec "$BASTION_CONTAINER" sh -c "grep -c 'Accepted password' /tmp/sshd_2201.conf.log 2>/dev/null || true" | tr -d '\r\n'; }
+PRIV_TEXT="tester@localhost:$PORT_MODERN"
+KH0=$(md5sum "$OUT/known_hosts" 2>/dev/null | cut -d' ' -f1)
+L0=$(sshd_logins)
+key ctrl+shift+n 1.0
+$XI type "$PRIV_TEXT"; sleep 0.3
+key shift+Tab 0.2; key shift+Tab 0.3
+key space 0.4
+shot 21b-private-ticked
+key Tab 0.3; key Return 2.5
+shot 21c-private-host-key-question
+$XI type "yes"; key Return 2.5
+$XI type "$PASSWORD"; key Return 3.0
+shot 21d-private-tab-marker
+check "3: the private quick connect really logged in (the server saw a new login)" '[ "$(sshd_logins)" -gt "$L0" ]'
+check "3: no quick-connect history row for it" '[ "$(dbq "SELECT count(*) FROM history_quick_connect WHERE text='"'"'$PRIV_TEXT'"'"'")" = 0 ]'
+check "3: no connection history row" '[ "$(dbq "SELECT count(*) FROM history_connections WHERE target LIKE '"'"'%localhost%'"'"'")" = 0 ]'
+check "3: no bookmark for it" '[ "$(dbq "SELECT count(*) FROM bookmarks WHERE host='"'"'localhost'"'"'")" = 0 ]'
+check "3: known_hosts is byte for byte what it was (the key was trusted for the tab only)" '[ "$(md5sum "$OUT/known_hosts" 2>/dev/null | cut -d" " -f1)" = "$KH0" ]'
+# End the session from the shell: exit status 0 closes the tab. (Ctrl+Shift+W on a live session asks
+# "Close this tab?" first, and that question would take the keys meant for the next quick connect.)
+$XI type "exit"; key Return 2.0
+# The same address without Private is recorded (and so listed under Recent connections in the sidebar).
+key ctrl+shift+n 1.0
+$XI type "$PRIV_TEXT"; key Return 2.5
+shot 21e-recent-connections-listed
+check "3: the same address, not private, is in the quick-connect history" '[ "$(dbq "SELECT count(*) FROM history_quick_connect WHERE text='"'"'$PRIV_TEXT'"'"'")" = 1 ]'
+# Not private, so the host key question is a normal one: trust it, log in, and leave the same way.
+$XI type "yes"; key Return 2.5
+$XI type "$PASSWORD"; key Return 3.0
+$XI type "exit"; key Return 2.0
 
 # --- 4. saved passwords: unlock, reveal, change master password, delete
 key ctrl+shift+p 0.8; $XI type "saved pass"; sleep 0.4; key Return 1.5
