@@ -51,7 +51,7 @@ export VK_ICD_FILENAMES=${VK_ICD_FILENAMES:-/usr/share/vulkan/icd.d/lvp_icd.json
 N=$((90 + RANDOM % 500)); while [ -e "/tmp/.X11-unix/X$N" ]; do N=$((N + 1)); done
 export DISPLAY=:$N
 Xvfb "$DISPLAY" -screen 0 1280x800x24 >"$OUT/xvfb.log" 2>&1 & XVFB=$!
-trap 'kill ${POKER:-0} ${APP:-0} $XVFB $BUSY 2>/dev/null' EXIT
+trap 'kill ${POKER:-} ${APP:-} ${XVFB:-} ${BUSY:-} ${HOLD:-} 2>/dev/null' EXIT
 for _ in $(seq 50); do [ -e "/tmp/.X11-unix/X$N" ] && break; sleep 0.1; done
 # The socket file can exist before Xvfb accepts connections; the app panics ("Failed to initialize X11
 # client") if it starts too early. Wait until the server answers (scripts/lib-xvfb.sh).
@@ -63,6 +63,8 @@ shot() { xwd -id "$W" -out "$OUT/$1.xwd" 2>/dev/null && python3 "$ROOT/scripts/x
 key() { $XI key "$1"; sleep "${2:-0.25}"; }
 click() { $XI click $((WX+$1)) $((WY+$2)); sleep "${3:-0.6}"; }
 alive() { kill -0 "$APP" 2>/dev/null; }
+until_ok() { for _ in $(seq $(( ${2:-15} * 5 ))); do eval "$1" >/dev/null 2>&1 && return 0; sleep 0.2; done; return 1; }
+connections() { ss -Htnp state established "( dport = :$PORT_MODERN )" 2>/dev/null | grep -c "pid=$APP,"; }
 start_app() {
   "$BIN" >>"$OUT/app.log" 2>&1 & APP=$!
   W=""; for _ in $(seq 150); do W=$(xwininfo -root -tree | grep -E '1000x640' | grep -oE '0x[0-9a-f]+' | head -1); [ -n "$W" ] && break; sleep 0.1; done
@@ -134,7 +136,7 @@ shot 21b-private-ticked
 key Tab 0.3; key Return 2.5
 shot 21c-private-host-key-question
 key y 2.5
-$XI type "$PASSWORD"; key Return 3.0
+$XI type "$PASSWORD"; key Return 0.5; until_ok '[ "$(sshd_logins)" -gt "$L0" ]' 10; sleep 1.0
 shot 21d-private-tab-marker
 check "3: the private quick connect really logged in (the server saw a new login)" '[ "$(sshd_logins)" -gt "$L0" ]'
 check "3: no quick-connect history row for it" '[ "$(dbq "SELECT count(*) FROM history_quick_connect WHERE text='"'"'$PRIV_TEXT'"'"'")" = 0 ]'
@@ -143,7 +145,7 @@ check "3: no bookmark for it" '[ "$(dbq "SELECT count(*) FROM bookmarks WHERE ho
 check "3: known_hosts is byte for byte what it was (the key was trusted for the tab only)" '[ "$(md5sum "$OUT/known_hosts" 2>/dev/null | cut -d" " -f1)" = "$KH0" ]'
 # End the session from the shell: exit status 0 closes the tab. (Ctrl+Shift+W on a live session asks
 # "Close this tab?" first, and that question would take the keys meant for the next quick connect.)
-$XI type "exit"; key Return 2.0
+$XI type "exit"; key Return 1.2
 # The same address without Private is recorded (and so listed under Recent in the sidebar).
 key ctrl+shift+n 1.0
 $XI type "$PRIV_TEXT"; key Return 2.5
@@ -151,19 +153,20 @@ shot 21e-recent-connections-listed
 check "3: the same address, not private, is in the quick-connect history" '[ "$(dbq "SELECT count(*) FROM history_quick_connect WHERE text='"'"'$PRIV_TEXT'"'"'")" = 1 ]'
 # Not private, so the host key question is a normal one: trust it, log in, and leave the same way.
 key y 2.5
-$XI type "$PASSWORD"; key Return 3.0
-$XI type "exit"; key Return 2.0
+L1=$(sshd_logins)
+$XI type "$PASSWORD"; key Return 0.5; until_ok '[ "$(sshd_logins)" -gt "$L1" ]' 10; sleep 1.0
+$XI type "exit"; key Return 1.2
 
 # --- 4. saved passwords: unlock, reveal, change master password, delete
 key ctrl+shift+p 0.8; $XI type "saved pass"; sleep 0.4; key Return 1.5
 key Tab 0.3; key Return 1.2
-$XI type "$MASTER"; key Return 3.0
+$XI type "$MASTER"; key Return 1.8
 shot 22-manager-unlocked
 click 708 207 0.8
 shot 23-reveal-asks-for-the-master-password
-$XI type "wrong master pw"; key Return 2.0
+$XI type "wrong master pw"; key Return 1.5
 shot 24-reveal-wrong-password
-$XI type "$MASTER"; key Return 2.5
+$XI type "$MASTER"; key Return 1.5
 shot 25-revealed-bullets
 click 500 375 0.6
 shot 26-revealed-shown
@@ -171,11 +174,11 @@ click 357 132 0.8
 shot 27-change-master-password-panel
 $XI type "$MASTER"; key Tab 0.2; $XI type "$NEWMASTER"; key Tab 0.2; $XI type "$NEWMASTER"; sleep 0.4
 shot 28-change-master-typed-strength
-key Return 3.0
+key Return 2.5
 shot 29-master-changed
 click 781 207 0.8
 shot 30-delete-saved-password-confirm
-key Tab 0.3; key Return 2.0
+key Tab 0.3; key Return 1.2
 shot 31-saved-password-deleted
 key Escape 0.8
 check "the manager flows left the app running" alive
@@ -183,11 +186,11 @@ stop_app
 
 # --- 5. a startup port forward that cannot bind is reported inside the tab
 start_app
-key ctrl+shift+f 0.5; $XI type "Forward"; sleep 0.6; key Down 0.4; key Return 2.5
+key ctrl+shift+f 0.5; $XI type "Forward"; sleep 0.6; key Down 0.4; key Return 1.5
 shot 32-forward-bookmark-unlock
-$XI type "$NEWMASTER"; key Return 3.0
+$XI type "$NEWMASTER"; key Return 0.4; until_ok '[ "$(connections)" -ge 1 ]' 12; sleep 1.4
 shot 33-forward-host-key
-key y 4.0
+key y 2.5
 shot 34-failed-forward-notice
 stop_app
 
@@ -245,20 +248,19 @@ NEKOTERM_DATA_DIR="$DATA" NEKOTERM_SEED_PORT="$PORT_MODERN" NEKOTERM_SEED_PASSWO
 P0=$(accepted)
 start_app
 key ctrl+shift+f 0.5; $XI type "Aliased"; sleep 0.8; key Down 0.4
-key shift+F10 0.8; key Down 0.3; key Down 0.3; key Return 3.0
+key shift+F10 0.8; key Down 0.3; key Down 0.3; key Return 1.8
 shot 43-editor-of-an-alias-bookmark-from-ssh-config
 key Escape 1.2
-key Return 2.5
-$XI type "$MASTER"; key Return 4.0
+key Return 1.5
+$XI type "$MASTER"; key Return 0.4; until_ok '[ "$(connections)" -ge 1 ]' 12; sleep 1.4
 shot 44-alias-bookmark-host-key-prompt
-key y 5.0
+key y 0.5; until_ok '[ "$(accepted)" -gt "$P0" ]' 12; sleep 1.0
 shot 45-alias-bookmark-connected
 check "8: the alias bookmark logged in (HostName, Port and User came from ssh_config; the saved password was used)" '[ "$(accepted)" -gt "$P0" ]'
 stop_app
 
 # --- 9. one running instance per profile: a second launch hands over and exits instead of opening the same database and
 # vault; one that cannot be handed to is refused with a message (never opened).
-connections() { ss -Htnp state established "( dport = :$PORT_MODERN )" 2>/dev/null | grep -c "pid=$APP,"; }
 windows() { xwininfo -root -tree | grep -cE '1000x640'; }
 rm -rf "$DATA"; rm -f "$OUT/known_hosts"
 start_app
@@ -270,7 +272,7 @@ sleep 1.0
 check "9: and opened no second window" '[ "$(windows)" = "$WIN1" ]'
 shot 46-after-a-second-launch-one-window
 "$BIN" ssh "tester@127.0.0.1:$PORT_MODERN" >"$OUT/second2.log" 2>&1; S2=$?
-sleep 4.0
+until_ok '[ "$(connections)" -ge 1 ]' 10
 check "9: a second launch with an ssh target exited with status 0" '[ $S2 -eq 0 ]'
 check "9: the running instance opened that tab (it holds the server connection)" '[ "$(connections)" -ge 1 ]'
 shot 47-the-handed-over-ssh-tab-in-the-running-window
@@ -285,7 +287,7 @@ T0=$SECONDS
 check "9: a profile held by an instance that cannot be reached is refused with status 1" '[ $S3 -eq 1 ]'
 check "9: with a message that says nothing was opened" 'grep -q "Nothing was opened" "$OUT/third.log"'
 check "9: after waiting for it to come up" '[ $((SECONDS - T0)) -ge 3 ]'
-wait $HOLD 2>/dev/null
+kill $HOLD 2>/dev/null; wait $HOLD 2>/dev/null
 
 # --- 7. a temporary profile after the data file could not be opened
 : > "$OUT/notadir"
