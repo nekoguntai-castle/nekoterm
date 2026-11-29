@@ -542,3 +542,220 @@ async fn socks_handshake_times_out_and_connections_are_capped() {
     c.read_exact(&mut rep).await.unwrap();
     assert_eq!(rep, [5, 0]);
 }
+
+// ------------------------------------------------- private connections: session-only host keys
+
+/// Another ed25519 public key (a throwaway), for "a different key was written into known_hosts".
+const OTHER_KEY: &str =
+    "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIJPzR7Sm8vtu9xp+0eG/xTJiQhJ4IATcd2PlvRcowEo+";
+const THIRD_KEY: &str =
+    "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILcDMJGEFlDiElX15VpXze+giDXmTLnadSaBXhViZLJ8";
+
+fn private_opts(port: u16) -> (ConnectOptions, std::path::PathBuf) {
+    let mut o = hostile_opts(port);
+    o.strict_host_key_checking = StrictHostKeyChecking::Ask;
+    o.target.auth = vec![AuthMethod::Password];
+    let known = o.known_hosts.clone().expect("known_hosts path");
+    std::fs::create_dir_all(known.parent().unwrap()).unwrap();
+    let _ = std::fs::remove_file(&known);
+    (o, known)
+}
+
+fn host_name(port: u16) -> String {
+    format!("[127.0.0.1]:{port}")
+}
+
+/// What a failed or finished connection did about the host key: it got past verification (any error
+/// other than a host-key one, usually the missing password) or was stopped by it.
+fn stopped_by_host_key<T>(r: &Result<T, SshError>) -> bool {
+    matches!(
+        r,
+        Err(SshError::HostKeyRejected { .. }
+            | SshError::HostKeyChanged { .. }
+            | SshError::HostKeyRevoked { .. })
+    )
+}
+
+/// The key the hostile server presents, as a `known_hosts` key field, learned from an ordinary
+/// accepted connection (which records it).
+async fn learn_server_key(h: &Hostile) -> String {
+    let (o, known) = private_opts(h.port);
+    let script = Arc::new(Script::new().accepting());
+    let _ = connect(&o, &script).await.map(drop);
+    let text = std::fs::read_to_string(&known).expect("the ordinary connection wrote known_hosts");
+    let _ = std::fs::remove_file(&known);
+    text.split_whitespace()
+        .skip(1)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// A private connection (`session_trust`) still asks about a new key, but the answer lives in
+/// memory: `known_hosts` is never created, and the same key is not asked about again while the
+/// set lives. Without it the key is recorded in the file, as always.
+#[tokio::test(flavor = "multi_thread")]
+async fn session_trusted_host_keys_are_never_written_to_known_hosts() {
+    let h = Hostile::start(Behavior::default()).await;
+    let (mut o, known) = private_opts(h.port);
+
+    // Control: an ordinary connection records the key it was told to trust.
+    let script = Arc::new(Script::new().accepting());
+    let _ = connect(&o, &script).await.map(drop);
+    assert_eq!(script.unknown_asked.load(Ordering::SeqCst), 1);
+    assert!(known.exists(), "an ordinary accepted key is written");
+    std::fs::remove_file(&known).unwrap();
+
+    // Private: asked once, accepted, nothing written; a second connection is not asked and is
+    // not stopped by the host key (it reached verification and went on to authentication).
+    o.session_trust = Some(Arc::new(SessionHostKeys::new()));
+    let script = Arc::new(Script::new().accepting());
+    let r1 = connect(&o, &script).await.map(drop);
+    assert!(!stopped_by_host_key(&r1), "{r1:?}");
+    assert_eq!(script.unknown_asked.load(Ordering::SeqCst), 1);
+    assert!(
+        std::fs::read(&known).is_err(),
+        "known_hosts was not created"
+    );
+    let r2 = connect(&o, &script).await.map(drop);
+    assert!(!stopped_by_host_key(&r2), "{r2:?}");
+    assert_eq!(
+        script.unknown_asked.load(Ordering::SeqCst),
+        1,
+        "the same key is not asked about again in this session"
+    );
+    assert!(std::fs::read(&known).is_err());
+
+    // A refused key is not remembered, and the file is still not touched.
+    o.session_trust = Some(Arc::new(SessionHostKeys::new()));
+    let script = Arc::new(Script::new());
+    let r = connect(&o, &script).await.map(drop);
+    assert!(matches!(r, Err(SshError::HostKeyRejected { .. })), "{r:?}");
+    assert_eq!(script.unknown_asked.load(Ordering::SeqCst), 1);
+    assert!(std::fs::read(&known).is_err());
+    assert!(o.session_trust.as_ref().unwrap().is_empty());
+    let r = connect(&o, &script).await.map(drop);
+    assert!(matches!(r, Err(SshError::HostKeyRejected { .. })));
+    assert_eq!(
+        script.unknown_asked.load(Ordering::SeqCst),
+        2,
+        "a refusal is asked about again"
+    );
+}
+
+/// A key accepted as new does not later pass silently as a changed key: if another key for the host
+/// is written into known_hosts meanwhile, the changed-key question is asked.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_trusted_new_key_does_not_pass_as_a_changed_one() {
+    let h = Hostile::start(Behavior::default()).await;
+    let (mut o, known) = private_opts(h.port);
+    o.session_trust = Some(Arc::new(SessionHostKeys::new()));
+    let script = Arc::new(Script::new().accepting());
+    let r = connect(&o, &script).await.map(drop);
+    assert!(!stopped_by_host_key(&r), "{r:?}");
+    assert_eq!(script.unknown_asked.load(Ordering::SeqCst), 1);
+
+    // Someone records a different key of the same type for this host.
+    std::fs::write(&known, format!("{} {OTHER_KEY}\n", host_name(h.port))).unwrap();
+    let before = std::fs::read(&known).unwrap();
+    let r = connect(&o, &script).await.map(drop);
+    assert!(
+        matches!(r, Err(SshError::HostKeyChanged { .. })),
+        "the changed key must be asked about (and refused here): {r:?}"
+    );
+    assert_eq!(script.changed_asked.load(Ordering::SeqCst), 1);
+    assert_eq!(std::fs::read(&known).unwrap(), before);
+}
+
+/// A changed key accepted privately: known_hosts is byte for byte unchanged; the same situation is
+/// not asked about again, but a different set of recorded keys is.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_changed_key_accepted_privately_leaves_known_hosts_alone() {
+    let h = Hostile::start(Behavior::default()).await;
+    let (mut o, known) = private_opts(h.port);
+    let recorded = format!("{} {OTHER_KEY}\n", host_name(h.port));
+    std::fs::write(&known, &recorded).unwrap();
+    o.session_trust = Some(Arc::new(SessionHostKeys::new()));
+    let script = Arc::new(Script::new().accepting_changed());
+    let r = connect(&o, &script).await.map(drop);
+    assert!(!stopped_by_host_key(&r), "{r:?}");
+    assert_eq!(script.changed_asked.load(Ordering::SeqCst), 1);
+    assert!(script.changed_infos.lock().unwrap()[0].session_only);
+    assert_eq!(std::fs::read(&known).unwrap(), recorded.as_bytes());
+    let r = connect(&o, &script).await.map(drop);
+    assert!(!stopped_by_host_key(&r), "{r:?}");
+    assert_eq!(
+        script.changed_asked.load(Ordering::SeqCst),
+        1,
+        "the same situation is not asked about again"
+    );
+    // The record changed (a second key line): asked again.
+    let more = format!("{recorded}{} {THIRD_KEY}\n", host_name(h.port));
+    std::fs::write(&known, &more).unwrap();
+    let r = connect(&o, &script).await.map(drop);
+    assert!(!stopped_by_host_key(&r), "{r:?}");
+    assert_eq!(script.changed_asked.load(Ordering::SeqCst), 2);
+    assert_eq!(std::fs::read(&known).unwrap(), more.as_bytes());
+}
+
+/// The checks are the same in a private connection: a revoked key is refused, a known key passes
+/// without a question, and a policy of `yes` is not overridden by a session-trusted key.
+#[tokio::test(flavor = "multi_thread")]
+async fn private_connections_keep_revoked_known_and_strict_policy() {
+    let h = Hostile::start(Behavior::default()).await;
+    let key = learn_server_key(&h).await;
+    let (mut o, known) = private_opts(h.port);
+    o.session_trust = Some(Arc::new(SessionHostKeys::new()));
+
+    // Revoked.
+    let revoked = format!("@revoked {} {key}\n", host_name(h.port));
+    std::fs::write(&known, &revoked).unwrap();
+    let script = Arc::new(Script::new().accepting().accepting_changed());
+    let r = connect(&o, &script).await.map(drop);
+    assert!(matches!(r, Err(SshError::HostKeyRevoked { .. })), "{r:?}");
+    assert_eq!(script.unknown_asked.load(Ordering::SeqCst), 0);
+    assert!(o.session_trust.as_ref().unwrap().is_empty());
+    assert_eq!(std::fs::read(&known).unwrap(), revoked.as_bytes());
+
+    // Known: verified as usual, no question, nothing remembered.
+    let line = format!("{} {key}\n", host_name(h.port));
+    std::fs::write(&known, &line).unwrap();
+    let script = Arc::new(Script::new());
+    let r = connect(&o, &script).await.map(drop);
+    assert!(!stopped_by_host_key(&r), "{r:?}");
+    assert_eq!(script.unknown_asked.load(Ordering::SeqCst), 0);
+    assert_eq!(script.changed_asked.load(Ordering::SeqCst), 0);
+    assert!(o.session_trust.as_ref().unwrap().is_empty());
+
+    // Strict policy: accepted once under `ask`, then the same set under `yes` still refuses.
+    let _ = std::fs::remove_file(&known);
+    let script = Arc::new(Script::new().accepting());
+    let r = connect(&o, &script).await.map(drop);
+    assert!(!stopped_by_host_key(&r), "{r:?}");
+    assert_eq!(o.session_trust.as_ref().unwrap().len(), 1);
+    o.strict_host_key_checking = StrictHostKeyChecking::Yes;
+    let r = connect(&o, &script).await.map(drop);
+    assert!(matches!(r, Err(SshError::HostKeyRejected { .. })), "{r:?}");
+    // And a changed key under `yes` is refused outright.
+    std::fs::write(&known, format!("{} {OTHER_KEY}\n", host_name(h.port))).unwrap();
+    let r = connect(&o, &script).await.map(drop);
+    assert!(matches!(r, Err(SshError::HostKeyChanged { .. })), "{r:?}");
+    assert_eq!(script.changed_asked.load(Ordering::SeqCst), 0);
+}
+
+/// The question says it is for this tab only.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_unknown_host_question_says_session_only_in_a_private_connection() {
+    let h = Hostile::start(Behavior::default()).await;
+    let (mut o, known) = private_opts(h.port);
+    let script = Arc::new(Script::new().accepting());
+    assert!(!script_unknown_session_only(&o, &script).await);
+    std::fs::remove_file(&known).unwrap();
+    o.session_trust = Some(Arc::new(SessionHostKeys::new()));
+    let script = Arc::new(Script::new().accepting());
+    assert!(script_unknown_session_only(&o, &script).await);
+}
+
+async fn script_unknown_session_only(o: &ConnectOptions, script: &Arc<Script>) -> bool {
+    let _ = connect(o, script).await.map(drop);
+    script.unknown_session_only.load(Ordering::SeqCst)
+}

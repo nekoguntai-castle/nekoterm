@@ -570,6 +570,7 @@ mod tests {
             key_type: "ssh-ed25519".into(),
             fingerprint: "SHA256:x".into(),
             other_known_types: vec![],
+            session_only: false,
         };
         assert!(block_on(p.confirm_unknown_host(info)));
     }

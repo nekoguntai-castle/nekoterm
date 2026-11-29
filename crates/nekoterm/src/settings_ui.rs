@@ -1427,15 +1427,21 @@ impl SettingsDialog {
                 }
             },
             move |this, r, cx| match r {
-                Some(Ok(())) => this.toast(
-                    ToastLevel::Success,
+                Some(Ok(())) => {
                     if quick {
-                        "Quick-connect history cleared"
-                    } else {
-                        "Connection history cleared"
-                    },
-                    cx,
-                ),
+                        // The sidebar's Recent connections list shows what was just cleared.
+                        cx.emit(AppRequest::BookmarksChanged);
+                    }
+                    this.toast(
+                        ToastLevel::Success,
+                        if quick {
+                            "Quick-connect history cleared"
+                        } else {
+                            "Connection history cleared"
+                        },
+                        cx,
+                    )
+                }
                 Some(Err(e)) => {
                     this.toast(ToastLevel::Error, crate::app::describe_store_error(&e), cx)
                 }

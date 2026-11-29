@@ -179,6 +179,7 @@ impl SshConnection {
                 banner_bytes: 0,
                 banners: 0,
                 seen_key: seen_key.clone(),
+                session_trust: opts.session_trust.clone(),
             };
             prompter.progress(Progress::Handshake {
                 host: ep.host.clone(),
