@@ -172,6 +172,30 @@ pub struct PasswordRequest {
     pub attempt: u32,
 }
 
+/// The user name is not known: asked after the host key is verified and before any authentication.
+#[derive(Debug, Clone)]
+pub struct UserRequest {
+    pub hop: Hop,
+    /// The local account name: what an empty answer means.
+    pub suggestion: String,
+}
+
+/// What a typed user name means: empty takes `suggestion`; anything that is not a plausible name
+/// is refused with a sentence for the person.
+pub fn user_answer(typed: &str, suggestion: &str) -> Result<String, &'static str> {
+    let name = typed.trim();
+    let name = if name.is_empty() { suggestion } else { name };
+    if name.is_empty() {
+        return Err("Enter a user name.");
+    }
+    if !super::names::valid_user(name) {
+        return Err(
+            "That is not a valid user name: no spaces, control or shell characters, and it cannot start with a dash.",
+        );
+    }
+    Ok(name.to_string())
+}
+
 #[derive(Debug, Clone)]
 pub struct PassphraseRequest {
     pub hop: Hop,
@@ -272,6 +296,11 @@ pub trait Prompter: Send + Sync + 'static {
     fn proxy_password(&self, _req: ProxyPasswordRequest) -> BoxFuture<'_, Option<Secret>> {
         Box::pin(async { None })
     }
+    /// The user name, when none is known (`Endpoint::ask_user`). `None` cancels the connection. The
+    /// default cancels, so a caller that cannot ask never connects as a guessed user.
+    fn user_name(&self, _req: UserRequest) -> BoxFuture<'_, Option<String>> {
+        Box::pin(async { None })
+    }
     /// One answer per prompt, in order.
     fn keyboard_interactive(&self, req: KbdIntRequest) -> BoxFuture<'_, Option<Vec<Secret>>>;
     /// Return true to trust the key and record it in known_hosts.
@@ -306,6 +335,18 @@ impl Prompter for DenyPrompter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_typed_user_name_is_taken_trimmed_and_empty_means_the_suggestion() {
+        assert_eq!(user_answer("alice", "me").as_deref(), Ok("alice"));
+        assert_eq!(user_answer("  alice \n", "me").as_deref(), Ok("alice"));
+        assert_eq!(user_answer("", "me").as_deref(), Ok("me"));
+        assert_eq!(user_answer("   ", "me").as_deref(), Ok("me"));
+        assert!(user_answer("", "").is_err(), "nothing to fall back on");
+        for bad in ["-oProxyCommand=x", "a b", "a;b", "a\nb"] {
+            assert!(user_answer(bad, "me").is_err(), "{bad:?}");
+        }
+    }
 
     #[test]
     fn untrusted_strips_control_bidi_and_zero_width() {

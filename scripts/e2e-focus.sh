@@ -18,10 +18,10 @@
 #   7. True modals stay modal under that rule: rapid tab switching with a prompt arriving in a background
 #      tab, and stacked dialogs with a tab ending and the window deactivated underneath.
 #   8. After keyboard use of the sidebar, a click on the terminal gives it the keyboard.
-#   9. Esc never refuses a host key (two Esc presses, an empty Enter: the question stays; "no" refuses), and
-#      Ctrl+Shift+N opens the quick-connect bar over a prompt like it does over any other layer.
+#   9. A new host key is a Yes / No question: Esc on the way (closing the quick-connect bar over it) and another key
+#      do not decide it, N refuses; Ctrl+Shift+N opens the quick-connect bar over a prompt like over any other layer.
 #  10. A prompt that arrives while the keyboard is in the sidebar search shows that it is waiting (dimmed, with
-#      a hint); Esc brings the keyboard back to it and a repeated Esc does not refuse the host key.
+#      a hint); the Esc that brings the keyboard back to it does not refuse the host key.
 # Needs the SSH fixture (scenarios 3, 4, 6, 7, 9 and 10). The shots must be looked at by eye.
 set -u
 # Never reach the developer's real keyring from a test (a locked one waits for an unlock dialog);
@@ -110,7 +110,7 @@ key ctrl+d 0.8
 check "a prompt in a background tab did not take the keyboard from the shell in front" 'grep -q "background-ok" "$OUT/bg.txt" 2>/dev/null'
 key ctrl+Tab 1.0
 shot 07-prompt-after-switching-to-its-tab
-$XI type "yes"; sleep 0.3; key Return 2.5
+key y 2.5
 $XI type "$PASSWORD"; key Return 3.0
 shot 08-connected
 $XI type "echo CONNECTED-$((6*7))"; key Return 1.0
@@ -128,7 +128,7 @@ check "app alive after a key typed over a dialog while a prompt arrived" alive
 key Escape 0.4   # clears the "q" typed into the search field
 key Escape 0.8
 shot 11-prompt-after-settings-closed
-$XI type "yes"; sleep 0.2; key Return 2.0
+key y 2.0
 shot 12-after-yes
 key Escape 0.5
 
@@ -235,8 +235,8 @@ $XI type "second"; key Return 0.8
 check "8: after keyboard navigation in the list, a click on the terminal and typing reaches the shell" 'grep -q second "$OUT/t8.txt"'
 check "8: alive" alive
 
-# --- 9: Esc never refuses a host key. Refusing needs "no" + Enter (or the Refuse button). Esc is what brings the
-# keyboard back from the sidebar, so a second Esc pressed by habit used to answer the question with "no".
+# --- 9: the Esc that closes the bar or brings the keyboard back is not an answer to the host-key question (Esc on the
+# question itself means No, but it never reaches it here). Another key does not decide; N refuses.
 # Also: Ctrl+Shift+N works the same whichever non-modal layer has the keyboard (it did nothing over a prompt).
 connections() { ss -Htnp state established "( dport = :$PORT_MODERN )" 2>/dev/null | grep -c "pid=$APP,"; }
 known() { grep -q "^\[127.0.0.1\]:$PORT_MODERN ssh-" "$OUT/known_hosts" 2>/dev/null; }
@@ -252,26 +252,25 @@ shot 24-quick-connect-over-a-prompt
 $XI type "zzz"; sleep 0.4
 shot 25-typed-into-the-quick-connect-bar-not-the-prompt
 key Escape 0.8
-key Escape 0.8; key Escape 0.8
-shot 26-after-two-escapes-the-host-key-is-still-being-asked
-$XI type "yes"; key Return 3.0
-shot 27-password-prompt-after-yes
-check "9: two Esc presses did not refuse the host key (it was trusted by the yes that followed)" 'known'
-check "9: nothing typed reached the local shell" '! grep -q "tester@\|yes" "$OUT/t9.txt" 2>/dev/null'
+shot 26-after-closing-the-bar-the-host-key-is-still-being-asked
+key y 3.0
+shot 27-password-prompt-after-y
+check "9: closing the bar over the prompt did not refuse the host key (it was trusted by the y that followed)" 'known'
+check "9: nothing typed reached the local shell" '! grep -q "tester@\|zzz" "$OUT/t9.txt" 2>/dev/null'
 key Escape 1.5
-# An empty Enter does not decide either; "no" does.
+# A new host is a Yes / No question: a key that is not Y, N, Enter or Esc does not decide it; N refuses.
 rm -f "$OUT/known_hosts"
 key Return 3.0
 shot 28-retry-asks-the-host-key-again
-key Return 0.8
-shot 29-empty-enter-did-not-refuse
-check "9: an empty Enter did not refuse the host key (the server connection is still waiting)" '[ "$(connections)" -ge 1 ]'
-$XI type "no"; key Return 2.0
+$XI type "q"; sleep 0.5
+shot 29-other-key-did-not-refuse
+check "9: another key did not refuse the host key (the server connection is still waiting)" '[ "$(connections)" -ge 1 ]'
+key n 2.0
 shot 30-no-refuses
-check "9: typing no refused it (nothing was recorded)" '! known'
+check "9: N refused it (nothing was recorded)" '! known'
 
 # --- 10: a prompt that arrives while the keyboard is in the sidebar search says so, and the Esc that brings the
-# keyboard back to it is not followed by a refusal when it is repeated.
+# keyboard back to it is not an answer.
 rm -f "$OUT/known_hosts"
 key ctrl+shift+n 1.0
 $XI type "tester@127.0.0.1:$PORT_MODERN"; sleep 0.3
@@ -281,10 +280,9 @@ sleep 3.0
 shot 31-prompt-arrived-while-in-search-dimmed-with-a-hint
 key Escape 0.8
 shot 32-keyboard-back-on-the-prompt
-key Escape 0.8
-$XI type "yes"; key Return 3.0
+key y 3.0
 shot 33-password-prompt
-check "10: the second Esc did not refuse the host key" 'known'
+check "10: the Esc that brought the keyboard back did not refuse the host key" 'known'
 key Escape 1.0
 check "alive at the end" alive
 

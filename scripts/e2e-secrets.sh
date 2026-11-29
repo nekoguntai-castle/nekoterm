@@ -123,7 +123,7 @@ key ctrl+shift+e 0.5; key Down 0.3; key Return 2.5
 shot c09-unlock-to-connect
 $XI type "$MASTER"; key Return 3.0
 shot c10-host-key-prompt
-$XI type "yes"; sleep 0.3; key Return 4.0
+key y 4.0
 shot c11-connected-with-saved-password
 ACC1=$(accepted)
 check "C: the saved password logged in without a password prompt" '[ "$ACC1" -ge 1 ]'
@@ -182,7 +182,7 @@ shot e20-host-key-prompt-saved-password-decrypted
 EA0=$(accepted)
 key ctrl+shift+p 0.8; $XI type "lock the"; sleep 0.4; key Return 1.5
 shot e21-locked-during-the-attempt
-$XI type "yes"; key Return 5.0
+key y 5.0
 shot e22-after-yes-no-saved-password-used
 EA1=$(accepted)
 check "E: after the lock, answering the host-key prompt did not log in with the saved password" '[ "$EA1" = "$EA0" ]'
@@ -310,7 +310,7 @@ key ctrl+shift+f 0.5; $XI type "Aliased"; sleep 0.8; key Down 0.4; key Return 2.
 shot k70-alias-unlock
 $XI type "$MASTER"; key Return 4.0
 shot k71-alias-host-key-prompt
-$XI type "yes"; key Return 4.5
+key y 4.5
 shot k72-alias-connected-with-the-saved-password
 check "K: the alias bookmark logged in with its saved password (HostName, Port and User came from ssh_config)" '[ "$(accepted)" -gt "$K0" ]'
 check "K: the host key was recorded for the resolved address" 'grep -q "^\[127.0.0.1\]:$PORT_MODERN ssh-" "$OUT/known_hosts"'
