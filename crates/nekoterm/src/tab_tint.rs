@@ -1,13 +1,15 @@
-//! Colour by host: a tab can carry a colour (a bar on the tab and a faint wash behind its title)
+//! Colour by host: a tab can carry a colour (a faint wash behind its title, in the colour of its mark)
 //! so a production server is unmistakable among the tabs.
 //!
 //! Where the colour comes from, strongest first: the bookmark's own colour (the one it already
 //! has for the sidebar), then the profile's `ui.tab_tint`, then the global value, then none. A
 //! value that is not a colour is skipped and the next one decides.
 
+#[cfg(test)]
 use crate::appearance::Layers;
 use crate::ui::palette::{self, Palette};
 use nekoterm_store::Color;
+#[cfg(test)]
 use nekoterm_store::profiles::{Profile, resolve};
 use nekoterm_store::settings::AppSettings;
 
@@ -35,17 +37,22 @@ pub fn pick(bookmark_color: Option<&str>, setting: Option<&str>) -> Option<Color
 }
 
 /// The tint of a tab opened with these layers.
+#[cfg(test)]
 pub fn for_layers(s: &AppSettings, profile: Option<&Profile>, l: &Layers) -> Option<Color> {
     let r = resolve(s, profile, &l.overrides);
-    let from_settings = r.values.extra.get(KEY).and_then(|v| v.as_str());
-    pick(l.tint.as_deref(), from_settings)
+    for_resolved(l.tint.as_deref(), &r.values)
+}
+
+/// The tint when the settings are already resolved (`resolved`: the result of `resolve(..).values`
+/// for the tab), so one resolve serves every question about the tab.
+pub fn for_resolved(bookmark_color: Option<&str>, resolved: &AppSettings) -> Option<Color> {
+    let from_settings = resolved.extra.get(KEY).and_then(|v| v.as_str());
+    pick(bookmark_color, from_settings)
 }
 
 /// What the tab strip draws for a tinted tab.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Look {
-    /// The bar along the top of the tab.
-    pub bar: Color,
     /// The tab's background.
     pub wash: Color,
     /// The title colour, kept readable on the wash.
@@ -56,11 +63,7 @@ pub fn look(tint: Color, p: &Palette, active: bool) -> Look {
     let base = if active { p.raised } else { p.panel };
     let wash = base.mix(tint, if active { WASH_ACTIVE } else { WASH_IDLE });
     let text = palette::ensure_contrast(if active { p.text } else { p.text_dim }, wash, 4.5);
-    Look {
-        bar: tint,
-        wash,
-        text,
-    }
+    Look { wash, text }
 }
 
 #[cfg(test)]
@@ -135,6 +138,23 @@ mod tests {
     }
 
     #[test]
+    fn an_already_resolved_tab_gives_the_same_tint() {
+        let s = AppSettings::default();
+        let p = profile(json!({"ui.tab_tint": "#cc0000"}));
+        let own = Layers {
+            tint: Some("#0000ff".into()),
+            ..Layers::default()
+        };
+        for l in [Layers::default(), own] {
+            let r = resolve(&s, Some(&p), &l.overrides).values;
+            assert_eq!(
+                for_resolved(l.tint.as_deref(), &r),
+                for_layers(&s, Some(&p), &l)
+            );
+        }
+    }
+
+    #[test]
     fn the_wash_is_faint_and_the_title_stays_readable() {
         let p = palette();
         for tint in [
@@ -145,7 +165,6 @@ mod tests {
         ] {
             for active in [true, false] {
                 let l = look(tint, &p, active);
-                assert_eq!(l.bar, tint);
                 assert_ne!(l.wash, tint, "a wash, not a fill");
                 assert!(palette::contrast(l.text, l.wash) >= 4.5);
             }

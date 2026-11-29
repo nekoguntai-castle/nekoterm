@@ -60,6 +60,9 @@ pub enum Kind {
     TextList,
     /// Object of strings to strings (action name to key chord).
     ChordMap,
+    /// A JSON array of objects; what each object holds is checked by the module that owns the
+    /// setting (`env_label`).
+    ObjectList,
 }
 
 /// The default, in a form a `static` can hold.
@@ -159,6 +162,7 @@ impl SettingInfo {
             Kind::TextList => value
                 .as_array()
                 .is_some_and(|a| a.iter().all(Value::is_string)),
+            Kind::ObjectList => crate::env_label::list_shape_ok(value),
             Kind::ChordMap => value
                 .as_object()
                 .is_some_and(|o| o.values().all(Value::is_string)),
@@ -914,6 +918,24 @@ static REGISTRY: &[SettingInfo] = &[
     )
     .profile()
     .keywords(&["tint", "colour", "color", "production", "tab"]),
+    row(
+        "ui.env_label",
+        Kind::Text,
+        DefaultValue::Absent(&DefaultValue::Text("")),
+        None,
+        "Environment label",
+        "The label (Production, Staging, Development or one of your own) of tabs that use this profile; a folder's or a bookmark's own label takes precedence",
+    )
+    .profile()
+    .keywords(&["environment", "label", "production", "staging", "development"]),
+    row(
+        "ui.env_labels",
+        Kind::ObjectList,
+        DefaultValue::Absent(&DefaultValue::EmptyList),
+        None,
+        "Environment labels",
+        "Your own labels (name, badge text, colour) and whether each label shows its badge on the tab",
+    ),
     row(
         "ui.right_click",
         Kind::Choice(RIGHT_CLICK),

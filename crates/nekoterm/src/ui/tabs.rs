@@ -20,8 +20,12 @@ pub struct TabSpec {
     pub attention: bool,
     /// The tab shows one pane of several (`Tab::zoom_indicator`): a short marker by the title.
     pub zoomed: bool,
-    /// A colour for the tab (a bar on top and a faint wash): marks a host, e.g. production. Ignored when `private` is set: the private look wins.
+    /// A colour for the tab (a faint wash behind it): the label's colour, else the user's own
+    /// colour for the bookmark. The same colour as the mark's bar.
+    /// Never set for a private tab.
     pub tint: Option<nekoterm_store::Color>,
+    /// The bar on the left edge and the badge: what kind of session the tab holds.
+    pub mark: crate::tab_mark::Mark,
     /// Some pane of the tab is a private quick connect (`SshStart::private`): the tab is tinted, has the mask icon and a small "Private" marker.
     pub private: bool,
 }
@@ -148,16 +152,14 @@ pub fn tab_strip(
                 mid(tid, w, cx);
                 cx.stop_propagation();
             });
-        if let Some(l) = &tint {
-            // The colour bar along the top of the tab, drawn over its border.
+        if t.mark.is_shown() {
+            // The mark on the left edge: its style says what kind of session, its colour which.
             tab = tab.relative().child(
                 div()
                     .absolute()
                     .top_0()
                     .left_0()
-                    .right_0()
-                    .h(px(3.0))
-                    .bg(hsla(l.bar)),
+                    .child(crate::ui::mark_bar::bar(&t.mark, TAB_BAR_HEIGHT - 2.0)),
             );
         }
         let look = private_look(t.private, is_active);
@@ -186,6 +188,9 @@ pub fn tab_strip(
         }
         if let Some(icon) = t.kind_icon {
             tab = tab.child(div().flex_none().text_color(hsla(p.text_dim)).child(icon));
+        }
+        if let Some(b) = crate::ui::mark_bar::badge(&t.mark) {
+            tab = tab.child(b);
         }
         if let Some(l) = look {
             let base = if is_active { p.raised } else { p.panel };
@@ -340,6 +345,7 @@ mod tint_precedence_tests {
             attention: false,
             zoomed: false,
             tint,
+            mark: crate::tab_mark::Mark::NONE,
             private,
         }
     }
