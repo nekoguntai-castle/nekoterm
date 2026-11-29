@@ -172,7 +172,8 @@ pub fn segmented(
         .rounded(px(4.0))
         .border_1()
         .border_color(hsla(p.border))
-        .overflow_hidden();
+        .overflow_hidden()
+        .debug_selector(|| "segmented-box".to_string());
     for s in segments {
         row = row.child(s);
     }
@@ -187,8 +188,11 @@ pub fn segment(
     p: &Palette,
     on_pick: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
+    let label: SharedString = label.into();
+    let selector = format!("segment-{label}");
     let el = div()
         .id(id)
+        .debug_selector(move || selector)
         .px(px(10.0))
         .py(px(4.0))
         .text_size(px(13.0))
@@ -199,7 +203,7 @@ pub fn segment(
         .tab_index(0)
         .cursor_pointer()
         .on_click(on_pick)
-        .child(label.into());
+        .child(label);
     focus_ring(el, p).into_any_element()
 }
 
@@ -280,4 +284,83 @@ pub fn badge(
         .text_color(hsla(fg))
         .text_size(px(12.0))
         .child(text.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{Bounds, Context, Pixels, Render, TestAppContext, VisualTestContext, size};
+
+    /// A window holding `form_row("Option", None, segmented(..))`, as Settings lays it out.
+    struct Probe {
+        labels: &'static [&'static str],
+    }
+
+    impl Render for Probe {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let p = Palette::from_theme(&nekoterm_store::theme::builtin_themes()[0]);
+            let segs = self
+                .labels
+                .iter()
+                .enumerate()
+                .map(|(i, l)| segment(("seg", i), *l, i == 0, &p, |_, _, _| {}))
+                .collect();
+            div()
+                .size_full()
+                .child(form_row("Option", None, segmented("seg-test", &p, segs), &p))
+        }
+    }
+
+    /// Open a window `width` wide and return the bounds of the bordered box and of each segment.
+    fn lay_out(
+        cx: &mut TestAppContext,
+        width: f32,
+        labels: &'static [&'static str],
+    ) -> (Bounds<Pixels>, Vec<Bounds<Pixels>>) {
+        let (_, cx): (_, &mut VisualTestContext) =
+            cx.add_window_view(|_, _| Probe { labels });
+        cx.simulate_resize(size(px(width), px(400.0)));
+        cx.run_until_parked();
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        let boxed = cx.debug_bounds("segmented-box").expect("box laid out");
+        let segs = labels
+            .iter()
+            .map(|l| {
+                let name: &'static str = Box::leak(format!("segment-{l}").into_boxed_str());
+                cx.debug_bounds(name).expect("segment laid out")
+            })
+            .collect();
+        (boxed, segs)
+    }
+
+    #[gpui::test]
+    fn the_box_hugs_its_segments_when_there_is_room(cx: &mut TestAppContext) {
+        let (boxed, segs) = lay_out(cx, 900.0, &["None", "Mica", "Mica Alt", "Acrylic"]);
+        let last = segs.last().expect("segments");
+        // The box ends one border width after the last segment: no empty space.
+        let gap = boxed.right() - last.right();
+        assert!(
+            gap >= px(0.0) && gap <= px(2.0),
+            "empty space after the last segment: box right {:?}, last segment right {:?}",
+            boxed.right(),
+            last.right()
+        );
+    }
+
+    #[gpui::test]
+    fn a_narrow_column_wraps_instead_of_cutting_a_label(cx: &mut TestAppContext) {
+        let labels: &'static [&'static str] = &["Stable", "Release candidates", "Nightly builds"];
+        let (boxed, segs) = lay_out(cx, 330.0, labels);
+        for (l, s) in labels.iter().zip(&segs) {
+            assert!(
+                s.right() <= boxed.right(),
+                "segment {l:?} is clipped: segment {s:?}, box {boxed:?}"
+            );
+        }
+        assert!(
+            segs.last().map(|s| s.origin.y) > segs.first().map(|s| s.origin.y),
+            "segments did not wrap: {segs:?}"
+        );
+    }
 }
