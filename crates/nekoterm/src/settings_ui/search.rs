@@ -6,7 +6,8 @@
 //! settings and the snapshot taken when it opened, so a change made elsewhere while Settings is
 //! open is not reflected. Keyboard shortcuts and the secrets storage choice are not reverted.
 //!
-//! Keyboard: the search field is focused when Settings opens. A printable key typed while the
+//! Keyboard: the search field is focused when Settings opens, shows a magnifier and a "Ctrl+F"
+//! hint, and Ctrl+F focuses it from anywhere in the dialog. A printable key typed while the
 //! dialog has the keyboard but no text field does (a section button, a checkbox) goes to the
 //! search field. Up/Down move the selection in the results, Enter opens the selected one, Esc
 //! clears the search and, with nothing to clear, closes the dialog. Focus only moves inside the
@@ -24,7 +25,8 @@ use crate::ui::toast::ToastLevel;
 use crate::ui::widgets::{ButtonKind, button, focus_ring, message};
 use gpui::{
     AnyElement, App, Context, Div, ElementId, Focusable, InteractiveElement, IntoElement,
-    ParentElement, StatefulInteractiveElement, Styled, Window, canvas, div, px,
+    MouseButton, ParentElement, PathBuilder, StatefulInteractiveElement, Styled, Window, canvas,
+    div, point, px,
 };
 use nekoterm_store::settings::AppSettings;
 use nekoterm_store::settings_registry::{self as registry, Page, SettingInfo};
@@ -33,6 +35,15 @@ use std::time::Duration;
 
 /// How long a row stays highlighted after it was opened from the search results.
 const HIGHLIGHT: Duration = Duration::from_millis(1800);
+
+/// Room the search field leaves for the magnifier on its left and the "Ctrl+F" hint on its right.
+pub const ICON_ROOM: f32 = 28.0;
+pub const HINT_ROOM: f32 = 52.0;
+
+/// Is this the keystroke that jumps to the search field (Ctrl+F, no other modifier)?
+pub fn is_find_chord(key: &str, ctrl: bool, alt: bool, shift: bool, platform: bool) -> bool {
+    key == "f" && ctrl && !alt && !shift && !platform
+}
 
 /// A search result that is not a registry setting: a row or page of Settings that has its own
 /// controls (the Profiles page).
@@ -245,6 +256,13 @@ impl SettingsDialog {
     ) -> bool {
         let ks = &ev.keystroke;
         let m = ks.modifiers;
+        // Ctrl+F: the search field takes the keyboard from wherever it is (a field, a button),
+        // and its text is selected so the next key starts a new search.
+        if is_find_chord(&ks.key, m.control, m.alt, m.shift, m.platform) {
+            self.search.read(cx).focus(window);
+            self.search.update(cx, |f, cx| f.select_all(cx));
+            return true;
+        }
         let in_input = self.text_input_focused(window, cx);
         let typed = typed_char(ks.key_char.as_deref(), m.control, m.alt, m.platform);
         if !in_input && let Some(t) = typed {
@@ -480,6 +498,84 @@ impl SettingsDialog {
 
     // ----------------------------------------------------------------- render
 
+    /// The search field with a magnifier on its left and, while it is empty, a "Ctrl+F" hint on
+    /// its right. Both are drawn over the field's own padding; a click on either focuses it.
+    fn search_box(&mut self, p: &Palette, cx: &mut Context<Self>) -> Div {
+        let empty = self.search.read(cx).text().is_empty();
+        let icon = hsla(p.text_dim);
+        let mut b = div()
+            .relative()
+            .flex_1()
+            .min_w(px(0.0))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _e, window, cx| this.search.read(cx).focus(window)),
+            )
+            .child(self.search.clone())
+            .child(
+                div()
+                    .absolute()
+                    .left(px(8.0))
+                    .top_0()
+                    .bottom_0()
+                    .flex()
+                    .items_center()
+                    .child(
+                        canvas(
+                            |_, _, _| (),
+                            move |bounds, _, window, _| {
+                                let o = bounds.origin;
+                                let mut ring = PathBuilder::stroke(px(1.5));
+                                ring.move_to(point(o.x + px(11.0), o.y + px(6.0)));
+                                for to in [(1.0, 6.0), (11.0, 6.0)] {
+                                    ring.arc_to(
+                                        point(px(5.0), px(5.0)),
+                                        px(0.0),
+                                        false,
+                                        true,
+                                        point(o.x + px(to.0), o.y + px(to.1)),
+                                    );
+                                }
+                                ring.close();
+                                if let Ok(path) = ring.build() {
+                                    window.paint_path(path, icon);
+                                }
+                                let mut handle = PathBuilder::stroke(px(1.8));
+                                handle.move_to(point(o.x + px(9.6), o.y + px(9.6)));
+                                handle.line_to(point(o.x + px(14.0), o.y + px(14.0)));
+                                if let Ok(path) = handle.build() {
+                                    window.paint_path(path, icon);
+                                }
+                            },
+                        )
+                        .w(px(15.0))
+                        .h(px(15.0)),
+                    ),
+            );
+        if empty {
+            b = b.child(
+                div()
+                    .absolute()
+                    .right(px(8.0))
+                    .top_0()
+                    .bottom_0()
+                    .flex()
+                    .items_center()
+                    .child(
+                        div()
+                            .px(px(5.0))
+                            .text_size(px(11.0))
+                            .text_color(hsla(p.text_dim))
+                            .border_1()
+                            .border_color(hsla(p.border))
+                            .rounded(px(3.0))
+                            .child("Ctrl+F"),
+                    ),
+            );
+        }
+        b
+    }
+
     /// The search field, and the revert button while something has changed.
     pub(super) fn render_header(&mut self, p: &Palette, cx: &mut Context<Self>) -> Div {
         let mut h = div()
@@ -490,7 +586,7 @@ impl SettingsDialog {
             .h(px(32.0))
             .mb(px(8.0))
             .flex_none()
-            .child(div().flex_1().min_w(px(0.0)).child(self.search.clone()));
+            .child(self.search_box(p, cx));
         h = h.child(self.json_button(p, cx));
         if !self.changed_since_opened().is_empty() {
             h = h.child(button(
@@ -654,6 +750,16 @@ fn dot(p: &Palette) -> Div {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_plain_ctrl_f_is_the_find_chord() {
+        assert!(is_find_chord("f", true, false, false, false));
+        assert!(!is_find_chord("f", false, false, false, false));
+        assert!(!is_find_chord("f", true, true, false, false));
+        assert!(!is_find_chord("f", true, false, true, false));
+        assert!(!is_find_chord("f", true, false, false, true));
+        assert!(!is_find_chord("g", true, false, false, false));
+    }
 
     #[test]
     fn every_registry_page_has_a_section_and_the_labels_agree() {
