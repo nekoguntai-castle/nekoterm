@@ -72,7 +72,7 @@ App (one store, services, settings, themes)
 - A **layout template** is the tab's tree with leaf specs instead of live sessions: kind (local shell profile / bookmark id / telnet / serial), working directory, optional startup command, ratios, floating rects. Stored in a new store table `layouts` (id, name, json, updated_at), exported with bookmarks.
 - **Open layout**: from the palette, the toolbar, the sidebar, or the new-tab menu. Optional parameters filled in at open time (Warp's Tab Configs do this with `{{name}}` placeholders [docs](https://docs.warp.dev/terminal/windows/tab-configs)).
 - **Save current tab as layout**: right-click a tab (Tabby has "Save layout as profile" [docs](https://github.com/Eugeny/tabby/discussions/5259)).
-- **Restore on start** (setting: off / last session / a named layout): restores windows, tabs and layouts, not scrollback, as WT's `persistedWindowLayout` does ([docs](https://learn.microsoft.com/en-us/windows/terminal/customize-settings/startup)). Remote panes come back as "Reconnect" placeholders rather than opening N connections and N password prompts at launch. Decided in D3 (opt-in).
+- **Restore on start** (setting: off / last session / a named layout): restores windows, tabs and layouts, not scrollback, as WT's `persistedWindowLayout` does ([docs](https://learn.microsoft.com/en-us/windows/terminal/customize-settings/startup)). Remote panes come back as "Reconnect" placeholders rather than opening N connections and N password prompts at launch. Decided in D3 (opt-in). One narrow exception: after an update installed from inside the app, the tabs come back once as Reconnect tabs (setting "After an update, reopen my tabs", default on); see `docs/features/updates.md`.
 
 ### What has to change in `crates/nekoterm`
 
@@ -392,6 +392,7 @@ All decided 2026-11-26 by the owner via decision cards in the project chat, each
 | D1 | What "snap to areas of the screen" means for v1 | Snap and arrange inside the app window only; OS windows are left to the OS's own tools (Snap Layouts etc.) | Arranging OS windows programmatically: needs per-OS code and cannot exist on Wayland |
 | D2 | Floating (cascaded) panes inside a tab | Yes, after tiling works (item 14) | Tiling only: leaves no way to cascade inside one window |
 | D3 | Restore on start | Opt-in setting, default off; remote panes come back as Reconnect placeholders | Reconnecting everything at launch: surprise connections and password prompts |
+| D3 exception | Reopen tabs after an in-app update | One time, only after an update installed from inside the app; Reconnect tabs, nothing connects; own setting "After an update, reopen my tabs" (default on); owner approved for rc.3 | A restart that loses all open sessions with no way back |
 | D4 | Settings storage | The store (SQLite) stays the source; a JSON view for export, diffing and backup | A settings file as the source: splits sync, secrets separation and validation across two places |
 | D5 | Toolbar scope | One global toolbar, the same in every window | Per-profile toolbars in v1 (the model still allows them later) |
 | D6 | Title bar | Custom title bar with the tabs in it; system title bar available as a setting | System title bar only: less room, dated look |

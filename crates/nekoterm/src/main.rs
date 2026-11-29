@@ -30,6 +30,7 @@ mod files;
 mod import_export;
 mod keys;
 mod mouse;
+mod notice_view;
 mod pacer;
 mod palette_view;
 mod profile_events;
