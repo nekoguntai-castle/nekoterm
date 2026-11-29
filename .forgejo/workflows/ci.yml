@@ -70,6 +70,7 @@ jobs:
         run: |
           bash scripts/ci/test-classify-changes.sh
           bash scripts/ci/test-restore-third-party-mtime.sh
+          bash scripts/ci/test-cache-keys-match.sh
           bash scripts/ci/test-fixture-id.sh
           bash scripts/ci/test-e2e-run.sh
           bash scripts/ci/e2e-run.sh check
@@ -233,9 +234,9 @@ jobs:
             /usr/local/cargo/registry/cache
             /usr/local/cargo/git
             target
-          key: ${{ runner.os }}-trixie-build-v4-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'third_party/*/Cargo.toml', 'third_party/*/build.rs', 'third_party/*/src/**') }}
+          key: ${{ runner.os }}-trixie-build-v5-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'third_party/*/Cargo.toml', 'third_party/*/build.rs', 'third_party/*/src/**') }}
           restore-keys: |
-            ${{ runner.os }}-trixie-build-v4-
+            ${{ runner.os }}-trixie-build-v5-
 
       - name: Check Rust toolchain
         run: scripts/ci/setup-rust.sh
@@ -260,9 +261,9 @@ jobs:
           mkdir -p "$STAGE_DIR"
           cp target/release/nekoterm "$STAGE_DIR/nekoterm"
           if { [ "$EVENT_NAME" != "push" ] || [[ "$REF" == refs/heads/forgejo-mq/* ]]; } && [ "$RUN_E2E" = "true" ]; then
-            seed_bin=$(cargo test --release -p nekoterm --bin nekoterm --no-run --message-format=json \
+            seed_bin=$(cargo test --release -p nekoterm-seed --lib --no-run --message-format=json \
               | python3 -c 'import json,sys; bins=[d["executable"] for l in sys.stdin if l.startswith("{") for d in [json.loads(l)] if d.get("reason")=="compiler-artifact" and d.get("profile",{}).get("test") and d.get("executable")]; print(bins[-1] if bins else "")')
-            [ -n "$seed_bin" ] && [ -x "$seed_bin" ] || { echo "could not locate nekoterm test binary" >&2; exit 1; }
+            [ -n "$seed_bin" ] && [ -x "$seed_bin" ] || { echo "could not locate nekoterm-seed test binary" >&2; exit 1; }
             cp "$seed_bin" "$STAGE_DIR/nekoterm-seed-tests"
           fi
 
@@ -350,7 +351,7 @@ jobs:
 
           (
             set -euo pipefail
-            export CARGO_BUILD_JOBS=2
+            export CARGO_BUILD_JOBS=4
             scripts/test-update-hooks.sh
             case "$NEKOTERM_HOOKS_TARGET" in
               /*) HT="$NEKOTERM_HOOKS_TARGET" ;;
@@ -688,6 +689,7 @@ jobs:
       E2E_FIXTURES: ${{ matrix.fixtures }}
       NEKOTERM_CI_MATRIX: ${{ matrix.group }}
       E2E_JOBS: "4"
+      RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
     steps:
       - name: Check if group is affected
         id: gate
@@ -754,8 +756,6 @@ jobs:
       - name: Build update-hooks binaries
         if: steps.gate.outputs.run == 'true' && matrix.group == 'gui'
         shell: bash
-        env:
-          RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
         run: |
           export CARGO_TARGET_DIR="$PWD/target-update-hooks"
           cargo build --release -p nekoterm --features update-test-hooks

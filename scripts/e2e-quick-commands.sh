@@ -40,7 +40,7 @@ eval "$(bash "$ROOT/crates/nekoterm-core/tests/fixture/fixture.sh" start)" || { 
 cleanup_extra() { bash "$ROOT/crates/nekoterm-core/tests/fixture/fixture.sh" stop >/dev/null 2>&1; }
 source "$ROOT/scripts/lib-e2e.sh"
 NEKOTERM_SEED_PORT="$PORT_MODERN" NEKOTERM_SEED_PASSWORD="$PASSWORD" \
-  timeout 600 cargo test -q --release -p nekoterm seed_vault_bookmarks -- --ignored >"$OUT/seed.log" 2>&1 || { cat "$OUT/seed.log"; exit 1; }
+  timeout 600 cargo test -q --release -p nekoterm-seed seed_vault_bookmarks -- --ignored >"$OUT/seed.log" 2>&1 || { cat "$OUT/seed.log"; exit 1; }
 cat > "$OUT/ssh_config" <<CFG
 Host *
   PreferredAuthentications password
@@ -254,7 +254,7 @@ shot q16-import-preview
 key Escape 1.0
 check "the preview changed nothing" '[ "$(dbq "SELECT count(*) FROM quick_commands WHERE id LIKE '"'"'q-imp%'"'"'")" = 0 ]'
 stop_app
-NEKOTERM_IMPORT_FILE="$OUT/export.json" cargo test -q --release -p nekoterm seed_import_file -- --ignored >"$OUT/seed2.log" 2>&1 || { cat "$OUT/seed2.log"; exit 1; }
+NEKOTERM_IMPORT_FILE="$OUT/export.json" cargo test -q --release -p nekoterm-seed seed_import_file -- --ignored >"$OUT/seed2.log" 2>&1 || { cat "$OUT/seed2.log"; exit 1; }
 check "both imported commands are stored and neither is reviewed" '[ "$(dbq "SELECT count(*) FROM quick_commands WHERE id LIKE '"'"'q-imp%'"'"' AND reviewed_fp IS NULL")" = 2 ]'
 check "the wide, big and last ones are stored too (the biggest text the store accepts)" '[ "$(dbq "SELECT count(*) FROM quick_commands WHERE id IN ('"'"'q-wide'"'"','"'"'q-big'"'"','"'"'q-zzz'"'"','"'"'q-rep'"'"')")" = 4 ]'
 start_app
