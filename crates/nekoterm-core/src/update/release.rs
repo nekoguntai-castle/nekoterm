@@ -101,8 +101,11 @@ pub enum NoUpdate {
     /// The newest release is older than the running version (never a downgrade).
     Older,
     Draft,
-    /// Marked a prerelease, or a release candidate by its tag (`vX.Y.Z-rc.N`): never offered, to a final
-    /// install or to an rc install.
+    /// Release-candidate channel, automatic check: every newer version in the list is the one the
+    /// person chose to skip.
+    Skipped,
+    /// Stable channel only: marked a prerelease, or a release candidate by its tag
+    /// (`vX.Y.Z-rc.N`): never offered there.
     Prerelease,
     /// The tag is not `vX.Y.Z` or `vX.Y.Z-rc.N`.
     UnrecognisedTag,
@@ -155,8 +158,9 @@ pub(crate) fn parse_release(
     let Some(version) = Version::parse_tag(&raw.tag_name) else {
         return Ok(CheckOutcome::NoUpdate(NoUpdate::UnrecognisedTag));
     };
-    // A release candidate is never offered, whatever the document says about "prerelease": the
-    // lookup is "the latest release", which GitHub keeps to final releases, and this is the second line.
+    // On the stable channel a release candidate is never offered, whatever the document says about
+    // "prerelease": the lookup is "the latest release", which GitHub keeps to final releases, and
+    // this is the second line.
     if version.is_rc() {
         return Ok(CheckOutcome::NoUpdate(NoUpdate::Prerelease));
     }
@@ -166,15 +170,88 @@ pub(crate) fn parse_release(
     if version < *current {
         return Ok(CheckOutcome::NoUpdate(NoUpdate::Older));
     }
+    Ok(CheckOutcome::Available(make_offer(
+        raw, version, target, cfg,
+    )))
+}
+
+/// Turn the API's answer for the release list (the release-candidate channel) into an outcome.
+/// The list is decoded entry by entry: an entry that does not have the expected shape is skipped,
+/// like a draft or a tag that is not strictly `vX.Y.Z` or `vX.Y.Z-rc.N` (the `prerelease` flag is
+/// not looked at: GitHub sets it on every candidate). Only a body that is not a JSON array is an
+/// error. The highest version above `current` that is not `skipped` is the offer, a candidate or a
+/// final release; nothing at or below `current` ever is. When several entries carry the same tag,
+/// the one with a usable installer for this system is preferred.
+pub(crate) fn parse_release_list(
+    body: &[u8],
+    current: &Version,
+    skipped: Option<Version>,
+    target: Target,
+    cfg: &Config,
+) -> Result<CheckOutcome, UpdateError> {
+    let list: Vec<serde_json::Value> = serde_json::from_slice(body)
+        .map_err(|e| UpdateError::BadResponse(short(&format!("not a release list: {e}"))))?;
+    if list.is_empty() {
+        return Ok(CheckOutcome::NoUpdate(NoUpdate::NoRelease));
+    }
+    let mut best: Option<(Version, RawRelease)> = None;
+    let mut seen_same = false;
+    let mut seen_any = false;
+    let mut seen_skipped = false;
+    for item in list {
+        let Ok(raw) = serde_json::from_value::<RawRelease>(item) else {
+            continue;
+        };
+        if raw.draft {
+            continue;
+        }
+        let Some(version) = Version::parse_tag(&raw.tag_name) else {
+            continue;
+        };
+        seen_any = true;
+        if version == *current {
+            seen_same = true;
+        }
+        if version <= *current {
+            continue;
+        }
+        if skipped == Some(version) {
+            seen_skipped = true;
+            continue;
+        }
+        let better = match &best {
+            None => true,
+            Some((b, held)) => {
+                version > *b
+                    || (version == *b
+                        && choose_installer(&held.assets, b, target, cfg).is_none()
+                        && choose_installer(&raw.assets, &version, target, cfg).is_some())
+            }
+        };
+        if better {
+            best = Some((version, raw));
+        }
+    }
+    Ok(match best {
+        Some((version, raw)) => CheckOutcome::Available(make_offer(raw, version, target, cfg)),
+        None if seen_skipped => CheckOutcome::NoUpdate(NoUpdate::Skipped),
+        None if seen_same => CheckOutcome::NoUpdate(NoUpdate::Same),
+        None if seen_any => CheckOutcome::NoUpdate(NoUpdate::Older),
+        None => CheckOutcome::NoUpdate(NoUpdate::UnrecognisedTag),
+    })
+}
+
+/// The offer for a chosen release: the same for both channels (asset names come from the tag).
+fn make_offer(raw: RawRelease, version: Version, target: Target, cfg: &Config) -> Offer {
     let installer = choose_installer(&raw.assets, &version, target, cfg);
     let title = text::title(raw.name.as_deref().unwrap_or(""), text::TITLE_MAX);
     let notes = text::notes(raw.body.as_deref().unwrap_or(""));
-    Ok(CheckOutcome::Available(Offer {
+    Offer {
         version,
         title,
         notes,
         installer,
-    }))
+    }
 }
 
 /// The one asset with exactly the expected name (and its `.minisig`), at exactly the expected
@@ -341,7 +418,7 @@ mod tests {
     }
 
     #[test]
-    fn a_release_candidate_is_never_offered() {
+    fn a_release_candidate_is_never_offered_on_the_stable_channel() {
         let t = win(Arch::Arm64);
         let tag = "v0.2.0-rc.1";
         let a = both(tag, "arm64");
@@ -365,7 +442,7 @@ mod tests {
     }
 
     #[test]
-    fn an_rc_install_is_offered_the_final_release() {
+    fn an_rc_build_on_the_stable_channel_is_offered_the_final_release() {
         let t = win(Arch::Arm64);
         let j = release("v0.2.0", false, false, &both("v0.2.0", "arm64"));
         for cur in [rc(0, 2, 0, 1), rc(0, 2, 0, 7), rc(0, 1, 5, 2)] {
@@ -380,6 +457,171 @@ mod tests {
             parse(&j, rc(0, 3, 0, 1), t).unwrap(),
             CheckOutcome::NoUpdate(NoUpdate::Older)
         );
+    }
+
+    fn list(items: &[(&str, bool)]) -> String {
+        let docs: Vec<String> = items
+            .iter()
+            .map(|(tag, draft)| release(tag, *draft, tag.contains("-rc"), &both(tag, "arm64")))
+            .collect();
+        format!("[{}]", docs.join(","))
+    }
+
+    fn offered(items: &[(&str, bool)], cur: Version) -> Option<Version> {
+        match parse_release_list(list(items).as_bytes(), &cur, None, win(Arch::Arm64), &cfg())
+            .unwrap()
+        {
+            CheckOutcome::Available(o) => Some(o.version),
+            CheckOutcome::NoUpdate(_) => None,
+        }
+    }
+
+    #[test]
+    fn the_list_offers_the_highest_version_above_the_running_one() {
+        let items = [
+            ("v0.1.0-rc.2", false),
+            ("v0.1.0-rc.4", false),
+            ("v0.1.0-rc.3", false),
+            ("v0.0.9", false),
+        ];
+        assert_eq!(offered(&items, rc(0, 1, 0, 1)), Some(rc(0, 1, 0, 4)));
+        assert_eq!(offered(&items, rc(0, 1, 0, 4)), None);
+        // A final release beats its own candidates, and an rc build is offered it.
+        let with_final = [("v0.1.0-rc.4", false), ("v0.1.0", false)];
+        assert_eq!(offered(&with_final, rc(0, 1, 0, 1)), Some(v(0, 1, 0)));
+        // Never a downgrade: a final build is not offered a candidate of its own version.
+        assert_eq!(offered(&with_final, v(0, 1, 0)), None);
+        // An rc of the next version is an upgrade for a final build.
+        assert_eq!(
+            offered(&[("v0.1.1-rc.1", false)], v(0, 1, 0)),
+            Some(rc(0, 1, 1, 1))
+        );
+    }
+
+    #[test]
+    fn the_list_skips_drafts_and_unrecognised_tags() {
+        let items = [
+            ("v0.3.0", true),
+            ("v0.2.0-rc1", false),
+            ("latest", false),
+            ("v0.2.0-beta.1", false),
+            ("v0.1.5", false),
+        ];
+        assert_eq!(offered(&items, v(0, 1, 0)), Some(v(0, 1, 5)));
+        assert_eq!(offered(&items[..4], v(0, 1, 0)), None);
+        let empty = parse_release_list(b"[]", &v(0, 1, 0), None, win(Arch::Arm64), &cfg()).unwrap();
+        assert_eq!(empty, CheckOutcome::NoUpdate(NoUpdate::NoRelease));
+        for bad in ["", "{}", "null", "[] x", "[1,"] {
+            assert!(
+                matches!(
+                    parse_release_list(bad.as_bytes(), &v(0, 1, 0), None, win(Arch::Arm64), &cfg()),
+                    Err(UpdateError::BadResponse(_))
+                ),
+                "{bad}"
+            );
+        }
+    }
+
+    fn list_with(
+        docs: &[String],
+        cur: Version,
+        skipped: Option<Version>,
+    ) -> Result<CheckOutcome, UpdateError> {
+        let body = format!("[{}]", docs.join(","));
+        parse_release_list(body.as_bytes(), &cur, skipped, win(Arch::Arm64), &cfg())
+    }
+
+    fn doc(tag: &str, assets: &str) -> String {
+        release(tag, false, tag.contains("-rc"), assets)
+    }
+
+    #[test]
+    fn a_bad_entry_is_skipped_and_the_rest_of_the_list_is_used() {
+        let good = doc("v0.1.0-rc.3", &both("v0.1.0-rc.3", "arm64"));
+        let docs = vec![
+            r#"{"tag_name":"v9.9.9"}"#.to_string(),
+            "17".to_string(),
+            "null".to_string(),
+            r#"{"tag_name":5,"draft":false,"prerelease":false}"#.to_string(),
+            good,
+        ];
+        let CheckOutcome::Available(o) = list_with(&docs, rc(0, 1, 0, 1), None).unwrap() else {
+            panic!("not offered");
+        };
+        assert_eq!(o.version, rc(0, 1, 0, 3));
+        // Only bad entries: nothing offered, and not an error.
+        let only_bad = vec!["1".to_string(), r#"{"tag_name":"v9.9.9"}"#.to_string()];
+        assert_eq!(
+            list_with(&only_bad, rc(0, 1, 0, 1), None).unwrap(),
+            CheckOutcome::NoUpdate(NoUpdate::UnrecognisedTag)
+        );
+    }
+
+    #[test]
+    fn a_skipped_version_does_not_hide_another_one() {
+        let rc3 = doc("v0.1.0-rc.3", &both("v0.1.0-rc.3", "arm64"));
+        let rc4 = doc("v0.1.0-rc.4", &both("v0.1.0-rc.4", "arm64"));
+        let fin = doc("v0.1.0", &both("v0.1.0", "arm64"));
+        let pick =
+            |docs: &[String], skip: Option<Version>| match list_with(docs, rc(0, 1, 0, 1), skip)
+                .unwrap()
+            {
+                CheckOutcome::Available(o) => Some(o.version),
+                CheckOutcome::NoUpdate(_) => None,
+            };
+        // The newest is skipped: the next highest that is not skipped is offered.
+        assert_eq!(
+            pick(&[rc3.clone(), rc4.clone()], Some(rc(0, 1, 0, 4))),
+            Some(rc(0, 1, 0, 3))
+        );
+        // A skip of an older candidate never hides the newer final release.
+        assert_eq!(
+            pick(&[rc3.clone(), fin.clone()], Some(rc(0, 1, 0, 3))),
+            Some(v(0, 1, 0))
+        );
+        // A skip of something that is not in the list changes nothing.
+        assert_eq!(
+            pick(std::slice::from_ref(&rc3), Some(rc(0, 1, 0, 9))),
+            Some(rc(0, 1, 0, 3))
+        );
+        // Everything newer is skipped: a distinct answer, not an offer.
+        assert_eq!(
+            list_with(&[rc3], rc(0, 1, 0, 1), Some(rc(0, 1, 0, 3))).unwrap(),
+            CheckOutcome::NoUpdate(NoUpdate::Skipped)
+        );
+        // No skip (a manual check): the skipped one is shown.
+        assert_eq!(pick(&[rc4], None), Some(rc(0, 1, 0, 4)));
+    }
+
+    #[test]
+    fn with_duplicate_tags_the_entry_with_a_usable_installer_wins() {
+        let tag = "v0.1.0-rc.2";
+        let bare = doc(tag, "");
+        let full = doc(tag, &both(tag, "arm64"));
+        for docs in [vec![bare.clone(), full.clone()], vec![full, bare]] {
+            let CheckOutcome::Available(o) = list_with(&docs, rc(0, 1, 0, 1), None).unwrap() else {
+                panic!("not offered");
+            };
+            assert!(o.installer.is_some());
+        }
+    }
+
+    #[test]
+    fn an_asset_on_another_host_in_the_list_gives_no_installer() {
+        let tag = "v0.1.0-rc.2";
+        let name = "NekoTerm-Setup-0.1.0-rc.2-arm64.exe";
+        let bad = |n: &str| {
+            format!(
+                r#"{{"name":"{n}","size":10,"browser_download_url":"https://evil.test/nekoguntai-castle/nekoterm/releases/download/{tag}/{n}"}}"#
+            )
+        };
+        let assets = format!("{},{}", bad(name), bad(&format!("{name}.minisig")));
+        let CheckOutcome::Available(o) =
+            list_with(&[doc(tag, &assets)], rc(0, 1, 0, 1), None).unwrap()
+        else {
+            panic!("not offered");
+        };
+        assert!(o.installer.is_none());
     }
 
     #[test]
