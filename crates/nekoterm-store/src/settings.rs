@@ -33,6 +33,17 @@ pub enum SecretBackendChoice {
     Vault,
 }
 
+/// Which releases the update check may offer. `Follow` (the default) uses release candidates in a
+/// release-candidate build and stable releases otherwise.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum UpdateChannel {
+    #[default]
+    Follow,
+    Stable,
+    Rc,
+}
+
 /// Idle minutes before the vault locks unless the user chose otherwise (a vault holds passwords).
 pub const DEFAULT_AUTO_LOCK_MINUTES: u32 = 15;
 
@@ -50,6 +61,8 @@ pub struct AppSettings {
     /// Look for a newer release at start and once a day (the app only tells; nothing is downloaded
     /// until the user clicks). Machine-local, not portable.
     pub check_updates: bool,
+    /// Which releases the check may offer (see [`UpdateChannel`]). Machine-local, not portable.
+    pub update_channel: UpdateChannel,
     pub default_shell: Option<String>,
     pub default_shell_args: Vec<String>,
     /// action name -> key chord (e.g. `"new_tab": "ctrl-shift-t"`).
@@ -87,6 +100,7 @@ impl Default for AppSettings {
             copy_on_select: false,
             confirm_on_close: true,
             check_updates: true,
+            update_channel: UpdateChannel::Follow,
             default_shell: None,
             default_shell_args: Vec::new(),
             keybindings: BTreeMap::new(),

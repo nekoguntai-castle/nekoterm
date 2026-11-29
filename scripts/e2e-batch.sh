@@ -150,7 +150,7 @@ key ctrl+shift+v 1.0
 key Tab 0.4; key Return 1.0
 shot b06-paste-done
 check "one answer pasted into all three, pane 1 (normal mode) exactly: $(cat "$(fileof pf 1)")" '[ "$(cat "$(fileof pf 1)")" = "L1^ML2" ]'
-check "pane 2 (bracketed paste on) got the bracket, exactly" '[ "$(cat "$(fileof pf 2)")" = $'"'"'^[[200~L1\nL2^[[201~'"'"' ]'
+check "pane 2 (bracketed paste on) got the bracket, with the line break sent as one CR as in normal mode, exactly: $(cat "$(fileof pf 2)")" '[ "$(cat "$(fileof pf 2)")" = "^[[200~L1^ML2^[[201~" ]'
 check "pane 3 got it once more after its first, exactly: $(cat "$(fileof pf 3)")" '[ "$(cat "$(fileof pf 3)")" = "L1^ML2L1^ML2" ]'
 # One line plus its newline to three panes also asks (a console without bracketed paste would run it).
 kill "$CLIP" 2>/dev/null

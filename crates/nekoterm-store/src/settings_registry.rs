@@ -430,6 +430,21 @@ const CURSOR_STYLES: &[Choice] = &[
     },
 ];
 
+const UPDATE_CHANNELS: &[Choice] = &[
+    Choice {
+        value: "follow",
+        label: "Follow this build",
+    },
+    Choice {
+        value: "stable",
+        label: "Stable",
+    },
+    Choice {
+        value: "rc",
+        label: "Release candidates",
+    },
+];
+
 const SECRET_BACKENDS: &[Choice] = &[
     Choice {
         value: "auto",
@@ -577,6 +592,17 @@ const MIN_CONTRASTS: &[Choice] = &[
     },
 ];
 
+const RIGHT_CLICK: &[Choice] = &[
+    Choice {
+        value: "menu",
+        label: "Show the menu",
+    },
+    Choice {
+        value: "copy",
+        label: "Copy, or paste with no selection",
+    },
+];
+
 /// A top-level setting.
 const fn row(
     key: &'static str,
@@ -684,6 +710,15 @@ static REGISTRY: &[SettingInfo] = &[
         "Checks the GitHub releases page for a newer version; nothing is downloaded or installed without your click.",
     )
     .keywords(&["update", "upgrade", "new version", "release", "download"]),
+    row(
+        "update_channel",
+        Kind::Choice(UPDATE_CHANNELS),
+        DefaultValue::Text("follow"),
+        Some(Page::General),
+        "Update channel",
+        "Stable offers final releases only. Release candidates also offers newer release candidates. Follow this build uses release candidates in a release-candidate build and Stable otherwise. Only a newer version is ever offered.",
+    )
+    .keywords(&["update", "channel", "release candidate", "rc", "pre-release", "prerelease", "beta"]),
     row(
         "history_enabled",
         Kind::Bool,
@@ -874,6 +909,25 @@ static REGISTRY: &[SettingInfo] = &[
         "Environment labels",
         "Your own labels (name, badge text, colour) and whether each label shows its badge on the tab",
     ),
+    row(
+        "ui.right_click",
+        Kind::Choice(RIGHT_CLICK),
+        DefaultValue::Absent(&DefaultValue::Text("menu")),
+        Some(Page::Terminal),
+        // Implementation note: absent means the menu; the app crate parses the same words.
+        "Right-click",
+        "Menu: right click opens a menu with Copy, Paste, Search the web and more (hold Shift to get it while a full-screen program uses the mouse). Copy / paste: with a selection, right click copies it and clears the selection; with none, it pastes",
+    )
+    .keywords(&[
+        "context",
+        "menu",
+        "right click",
+        "copy",
+        "paste",
+        "clipboard",
+        "putty",
+        "mouse",
+    ]),
     row(
         "ui.shell_new_in_cwd",
         Kind::Bool,
@@ -1135,7 +1189,7 @@ static REGISTRY: &[SettingInfo] = &[
 mod tests {
     use super::*;
     use crate::secrets::BackendKind;
-    use crate::settings::{CursorStyle, SecretBackendChoice, PORTABLE_SETTINGS};
+    use crate::settings::{CursorStyle, SecretBackendChoice, UpdateChannel, PORTABLE_SETTINGS};
     use crate::stream_model::{LogKind, LogSettings};
     use std::collections::BTreeSet;
 
@@ -1337,6 +1391,19 @@ mod tests {
                 SecretBackendChoice::Auto => 0,
                 SecretBackendChoice::Keychain => 1,
                 SecretBackendChoice::Vault => 2,
+            },
+        );
+        check_choices(
+            "update_channel",
+            &[
+                UpdateChannel::Follow,
+                UpdateChannel::Stable,
+                UpdateChannel::Rc,
+            ],
+            |v| match v {
+                UpdateChannel::Follow => 0,
+                UpdateChannel::Stable => 1,
+                UpdateChannel::Rc => 2,
             },
         );
         check_choices(

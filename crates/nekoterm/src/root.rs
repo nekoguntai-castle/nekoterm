@@ -31,7 +31,8 @@ use crate::streams::{StreamEvent, StreamPlan, StreamView, logging::LogMeta};
 use crate::theme::Theme;
 use crate::ui::broadcast::{self, Broadcast};
 use crate::ui::focus::{
-    ActiveContainer, FocusState, Intent, KeyboardGate, Layer, Place, needs_move,
+    ActiveContainer, FocusState, Intent, KeyboardGate, Layer, PaneMark, Place, border_has_focus,
+    needs_move, pane_mark,
 };
 use crate::ui::palette::{Palette, hsla};
 use crate::ui::panes::{self, Axis, PaneEntry, PaneId, TabFate, Workspace};
@@ -55,6 +56,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+mod ctx_menu;
 mod look;
 pub use look::WindowStatus;
 mod quick;
@@ -443,6 +445,8 @@ pub struct Root {
     focus_check_pending: bool,
     palette_prev: Option<FocusHandle>,
     palette_view: Option<(Entity<CommandPalette>, Subscription)>,
+    /// The terminal's right-click menu, while it is open (`root/ctx_menu.rs`).
+    term_menu: Option<ctx_menu::TermMenu>,
     quick: Option<(Entity<QuickConnect>, Vec<Subscription>)>,
     toasts: Entity<ToastHost>,
     pending: PendingQueue,
@@ -764,6 +768,7 @@ impl Root {
             focus_check_pending: false,
             palette_prev: None,
             palette_view: None,
+            term_menu: None,
             quick: None,
             toasts,
             pending: PendingQueue::default(),
@@ -1660,6 +1665,7 @@ impl Root {
         let sub = cx.subscribe_in(&view, window, move |this, _v, ev, window, cx| match ev {
             ViewEvent::TitleChanged => this.pane_title_changed(id, window, cx),
             ViewEvent::Typed(t) => this.typed_in(id, t, cx),
+            ViewEvent::ContextMenu(r) => this.open_term_menu(id, r.clone(), window, cx),
             ViewEvent::PasteRequested { text, hidden } => {
                 this.paste_in(id, text.clone(), *hidden, window, cx)
             }
@@ -1743,6 +1749,13 @@ impl Root {
         let sub = cx.subscribe_in(&view, window, move |this, v, ev, window, cx| match ev {
             SshEvent::TitleChanged => this.pane_title_changed(id, window, cx),
             SshEvent::Typed(t) => this.typed_in(id, t, cx),
+            SshEvent::ContextMenu(r) => this.open_term_menu(id, r.clone(), window, cx),
+            SshEvent::OpenFiles => {
+                this.pane_clicked(id, window, cx);
+                if this.ws.is_active(id) && !this.focus_state(window, cx).blocks_content() {
+                    this.open_files(None, window, cx);
+                }
+            }
             SshEvent::PasteRequested { text, hidden } => {
                 this.paste_in(id, text.clone(), *hidden, window, cx)
             }
@@ -1845,6 +1858,7 @@ impl Root {
         let sub = cx.subscribe_in(&view, window, move |this, v, ev, window, cx| match ev {
             StreamEvent::TitleChanged => this.pane_title_changed(id, window, cx),
             StreamEvent::Typed(t) => this.typed_in(id, t, cx),
+            StreamEvent::ContextMenu(r) => this.open_term_menu(id, r.clone(), window, cx),
             StreamEvent::PasteRequested { text, hidden } => {
                 this.paste_in(id, text.clone(), *hidden, window, cx)
             }
@@ -2856,7 +2870,7 @@ impl Root {
 
     fn focus_state(&self, window: &Window, cx: &gpui::App) -> FocusState {
         FocusState {
-            menu_open: self.sidebar.read(cx).menu_open(),
+            menu_open: self.sidebar.read(cx).menu_open() || self.term_menu.is_some(),
             palette_open: self.palette_view.is_some(),
             modals: self.modals.iter().map(|m| m.id).collect(),
             ssh_prompt_in_active_tab: self
@@ -5236,6 +5250,10 @@ impl Root {
         let active = tab.active;
         let active_tab = self.ws.active;
         let waiting = self.prompt_panes(active_tab, cx);
+        let keyboard_in_panes = border_has_focus(
+            self.term_menu.is_some(),
+            self.focus_state(window, cx).keyboard_in_panes(),
+        );
         let eligible = self.eligible_panes(cx);
         let bc = nekoterm_store::Color::new(
             broadcast::COLOUR.0,
@@ -5257,14 +5275,20 @@ impl Root {
                     cx.listener(move |this, _e, window, cx| this.pane_clicked(id, window, cx)),
                 )
                 .child(ps.view.element());
-            // The active pane has the accent border; a pane that is waiting for an answer and is
-            // not the active one has it in the attention colour.
-            let mark = if several && id == active {
-                Some(p.accent)
-            } else if several && waiting.contains(&id) {
-                Some(p.warn)
-            } else {
-                None
+            // The active pane has the accent border while the keyboard is in the panes, and the
+            // same border, quieter, while it is in the sidebar or a layer above (exactly one area
+            // shows the focus colour); a pane that is waiting for an answer and is not the active
+            // one has it in the attention colour.
+            let mark = match pane_mark(
+                several,
+                id == active,
+                keyboard_in_panes,
+                waiting.contains(&id),
+            ) {
+                PaneMark::Active => Some(p.accent),
+                PaneMark::ActiveQuiet => Some(p.accent.mix(p.bg, 0.65)),
+                PaneMark::Waiting => Some(p.warn),
+                PaneMark::None => None,
             };
             // In a split every pane says what kind of session it holds (the tab's own mark
             // follows the active pane): its mark in the top-left corner.
@@ -5432,6 +5456,7 @@ impl Root {
 
 impl Render for Root {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.check_term_menu(window, cx);
         let p = self.palette;
         // Safety net of the focus model (ui/focus.rs): if, after the last frame, focus sits
         // somewhere the owner does not accept, fix it once this frame has been drawn.
@@ -5657,6 +5682,9 @@ impl Render for Root {
             root = root.child(bar);
         }
         root = root.child(body);
+        if let Some(m) = &self.term_menu {
+            root = root.child(m.element());
+        }
         for m in &self.modals {
             root = root.child(crate::ui::modal::backdrop(m.view.clone()));
         }
