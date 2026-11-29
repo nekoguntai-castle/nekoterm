@@ -217,17 +217,13 @@ impl ReportDialog {
 impl Render for ReportDialog {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette::current(cx);
+        // The padding is on a frame around the scrolling text, not on the scrolling element: padding
+        // inside a scroll area scrolls away, leaving the first and last lines against the border.
         let mut text = scroll_container("report-text", &self.scroll, &p)
             .flex_1()
             .min_h_0()
-            .max_h(px(340.0))
             .flex()
             .flex_col()
-            .p(px(8.0))
-            .border_1()
-            .border_color(hsla(p.border))
-            .rounded(px(4.0))
-            .bg(hsla(p.input_bg))
             .text_size(px(12.0))
             .text_color(hsla(p.text));
         match self.model.shown() {
@@ -294,7 +290,20 @@ impl Render for ReportDialog {
             ));
         }
         let body = body
-            .child(text)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h_0()
+                    .max_h(px(340.0))
+                    .p(px(8.0))
+                    .border_1()
+                    .border_color(hsla(p.border))
+                    .rounded(px(4.0))
+                    .bg(hsla(p.input_bg))
+                    .child(text),
+            )
             .child(div().text_color(hsla(p.text_dim)).child(
                 "Read it through before you share it: the removal is automatic and cannot know \
                  every private word.",

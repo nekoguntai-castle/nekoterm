@@ -356,6 +356,8 @@ pub struct SettingsDialog {
     export_path: Entity<TextField>,
     themes_msg: Option<(bool, String)>,
     selected_theme: String,
+    /// A theme copy, rename or delete is running in the store: a repeated Enter must not start it again.
+    theme_op: crate::ui::in_flight::InFlight,
     log_ui: logging::LogUi,
     json: json_view::JsonView,
     quick: quick_commands::QuickUi,
@@ -494,8 +496,7 @@ impl SettingsDialog {
                 .with_text(&join_shell_args(&s.default_shell_args))
         });
         let import_path = cx.new(|cx| {
-            TextField::new("settings-import-path", cx)
-                .placeholder("path to .itermcolors / .nekotheme / .json")
+            TextField::new("settings-import-path", cx).placeholder("Path to a theme file")
         });
         let export_path =
             cx.new(|cx| TextField::new("settings-export-path", cx).placeholder("file to write"));
@@ -686,6 +687,7 @@ impl SettingsDialog {
             export_path,
             themes_msg: None,
             selected_theme,
+            theme_op: Default::default(),
             log_ui,
             quick,
             pf,
@@ -994,6 +996,9 @@ impl SettingsDialog {
     }
 
     fn duplicate_selected(&mut self, cx: &mut Context<Self>) {
+        if self.theme_op.is_running() {
+            return;
+        }
         let Some(t) = self.theme_by_id(&self.selected_theme.clone(), cx) else {
             return;
         };
@@ -1007,6 +1012,9 @@ impl SettingsDialog {
             then: std::rc::Rc::new(move |name, _w, cx| {
                 let id = id.clone();
                 me.update(cx, |d, cx| {
+                    if !d.theme_op.begin() {
+                        return;
+                    }
                     with_store(
                         cx,
                         move |svc| {
@@ -1018,13 +1026,15 @@ impl SettingsDialog {
                             this.theme_op_done(r.map(|r| r.map(|t| t.id)), "Theme duplicated.", cx)
                         },
                     );
-                    let _ = d;
                 });
             }),
         })));
     }
 
     fn rename_selected(&mut self, cx: &mut Context<Self>) {
+        if self.theme_op.is_running() {
+            return;
+        }
         let Some(t) = self.theme_by_id(&self.selected_theme.clone(), cx) else {
             return;
         };
@@ -1039,7 +1049,10 @@ impl SettingsDialog {
             confirm_label: "Rename".into(),
             then: std::rc::Rc::new(move |name, _w, cx| {
                 let mut t = t.clone();
-                me.update(cx, |_d, cx| {
+                me.update(cx, |d, cx| {
+                    if !d.theme_op.begin() {
+                        return;
+                    }
                     with_store(
                         cx,
                         move |svc| {
@@ -1057,6 +1070,9 @@ impl SettingsDialog {
     }
 
     fn delete_selected(&mut self, cx: &mut Context<Self>) {
+        if self.theme_op.is_running() {
+            return;
+        }
         let Some(t) = self.theme_by_id(&self.selected_theme.clone(), cx) else {
             return;
         };
@@ -1079,7 +1095,10 @@ impl SettingsDialog {
             details: Vec::new(),
             then: std::rc::Rc::new(move |_w, cx| {
                 let id = id.clone();
-                me.update(cx, |_d, cx| {
+                me.update(cx, |d, cx| {
+                    if !d.theme_op.begin() {
+                        return;
+                    }
                     with_store(
                         cx,
                         move |svc| {
@@ -1105,6 +1124,7 @@ impl SettingsDialog {
         ok: &str,
         cx: &mut Context<Self>,
     ) {
+        self.theme_op.finish();
         match r {
             Some(Ok(id)) => {
                 if !id.is_empty() {
@@ -1415,7 +1435,7 @@ impl SettingsDialog {
                 p,
                 cx,
             ))
-            .child(self.setting_row(
+            .child(self.setting_row_stacked(
                 "update_channel",
                 form_row_stacked(
                     "Update channel",
@@ -1428,7 +1448,7 @@ impl SettingsDialog {
             ))
             .child(form_row(
                 "Report a problem",
-                Some("shows a report with your version, system and recent log lines, with names, addresses and secrets removed; nothing is sent".into()),
+                Some("shows a report you can copy: your version, system and recent log lines, with names, addresses and secrets removed. Nothing is sent".into()),
                 button(
                     "report-problem-open",
                     "Show report",
@@ -1662,7 +1682,7 @@ impl SettingsDialog {
                 }),
             )))
             .child(self.render_background(p, cx))
-            .child(self.setting_row(
+            .child(self.setting_row_stacked(
                 "cursor_style",
                 form_row_stacked("Cursor", None, segmented("cursor-style", p, segs), p),
                 p,
@@ -1710,7 +1730,7 @@ impl SettingsDialog {
                 p,
                 cx,
             ))
-            .child(self.setting_row(
+            .child(self.setting_row_stacked(
                 "ui.right_click",
                 form_row_stacked(
                     "Right-click",
@@ -2312,7 +2332,7 @@ impl SettingsDialog {
             .child(message("Hosts you allowed to forward X11 in trusted mode (full access to your X session). Each is tied to the host key it was allowed for. Revoking asks again at the next trusted connection; connections that are open now keep their mode until you reconnect.", p.text_dim))
             .child(hosts)
             .child(section_title("Saved passwords", p))
-            .child(self.setting_row("secret_backend", form_row_stacked("Storage", Some("Automatic prefers the system keychain and falls back to the vault".into()), segmented("secret-backend", p, segs), p), p, cx))
+            .child(self.setting_row_stacked("secret_backend", form_row_stacked("Storage", Some("Automatic prefers the system keychain and falls back to the vault".into()), segmented("secret-backend", p, segs), p), p, cx))
             .child(message("Changing the storage does not move existing saved passwords; open the saved-passwords manager to review them.", p.warn))
             .child(self.setting_row("auto_lock_minutes", form_row("Auto-lock the vault after", Some("minutes idle; 0 = never".into()), self.auto_lock.clone(), p), p, cx))
             .child(div().py(px(8.0)).child(button("open-secrets", "Open saved passwords...", ButtonKind::Secondary, true, p, cx.listener(|_this, _e, _w, cx| cx.emit(AppRequest::Open(DialogKind::SecretsManager))))))

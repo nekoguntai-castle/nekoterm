@@ -26,7 +26,7 @@ shot() { xwd -id "$W" -out "$OUT/$1.xwd" 2>/dev/null && python3 "$ROOT/scripts/x
 key() { $XI key "$1"; sleep "${2:-0.25}"; }
 alive() { [ -n "${APP:-}" ] && kill -0 "$APP" 2>/dev/null; }
 seed() { # seed [VAR=value ...]: write the stream bookmarks into the throwaway data directory
-  ( cd "$ROOT" && env "$@" NEKOTERM_DATA_DIR="$DATA" cargo test -q --release -p nekoterm seed_stream_bookmarks -- --ignored >"$OUT/seed.log" 2>&1 ) || { cat "$OUT/seed.log"; exit 1; }
+  ( cd "$ROOT" && env "$@" NEKOTERM_DATA_DIR="$DATA" cargo test -q --release -p nekoterm-seed seed_stream_bookmarks -- --ignored >"$OUT/seed.log" 2>&1 ) || { cat "$OUT/seed.log"; exit 1; }
 }
 start_app() {
   ensure_xvfb || exit 1

@@ -40,7 +40,7 @@ check off (the server must see no request). The unit and integration tests that 
 fails if a normal `--workspace --all-targets` build says "test hooks" in `--version`.
 
 `scripts/e2e-focus.sh`, `scripts/e2e-secrets.sh` and `scripts/e2e-paths.sh` are regression scripts of the same kind (they need the
-SSH fixture and use a throwaway data directory seeded by `cargo test seed_vault_bookmarks -- --ignored`):
+SSH fixture and use a throwaway data directory seeded by `cargo test -p nekoterm-seed seed_vault_bookmarks -- --ignored`):
 keyboard ownership (see [shell and focus notes](features/application-shell.md)); the secrets lifecycle (a password in the quick-connect address is refused, a cancelled unlock does
 not start a connection later, a locked vault makes a dropped tab ask for the master password, the save offer does not take the
 keyboard; locking the vault during a connection attempt, the save offer after a retarget, with a locked vault and with a cancelled
@@ -78,8 +78,8 @@ Forgejo Actions (`.forgejo/workflows/ci.yml`) runs on pushes to `main`, pull req
 `schedule` on `main`, and manual `workflow_dispatch`. A `changes` job runs
 `scripts/ci/classify-changes.sh` on pull requests and pushes to `main` so only the jobs affected
 by the changed paths run (nightly schedules and manual runs always run the full suite): `lint`
-(format check and clippy), `build` (release GUI binary and `nekoterm-seed-tests` helper for
-`selftest` and `e2e`), `test` (compiles workspace tests once, then runs workspace tests in
+(format check and clippy), `build` (release GUI binary and UI-free `crates/nekoterm-seed`
+`nekoterm-seed-tests` helper for `selftest` and `e2e`), `test` (compiles workspace tests once, then runs workspace tests in
 `target/` and update-hook checks in `target-update-hooks/` via `NEKOTERM_HOOKS_TARGET` concurrently),
 `cross-windows`
 (compile and clippy for both Windows targets from Linux, see [windows-arm64.md](windows-arm64.md)),
@@ -88,8 +88,13 @@ by the changed paths run (nightly schedules and manual runs always run the full 
 (every `scripts/e2e*.sh`, below). The toolchain is pinned in `rust-toolchain.toml`; helper scripts
 live in `scripts/ci/`, including `scripts/ci/restore-third-party-mtime.sh`, a two-phase helper
 (`restore` before Cargo, `stamp` after Cargo succeeds) that restores fixed past mtimes
-(`2020-01-01T00:00:00Z`) on unchanged `third_party/*` crates when the target cache's tree stamp
-matches so Cargo skips rebuilding patched dependencies after checkout.
+(`2020-01-01T00:00:00Z`) on unchanged `third_party/*` crates as well as `crates/nekoterm-store` and
+`crates/nekoterm-core` when the target cache's tree stamp matches so Cargo skips rebuilding
+unchanged dependencies after checkout. A companion workflow (`.forgejo/workflows/cache-warm.yml`,
+kept in sync with `ci.yml` by `scripts/ci/test-cache-keys-match.sh`) runs compile-only jobs on
+`main` pushes that touch `Cargo.lock`, `rust-toolchain.toml`, `third_party/*`, Windows SDK
+inputs (`scripts/ci/setup-xwin.sh`, `scripts/ci/xwin-sysroot.sha256`), or `cache-warm.yml` itself
+so subsequent PRs land on warm caches.
 
 ### End-to-end scripts in CI
 

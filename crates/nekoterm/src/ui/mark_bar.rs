@@ -84,3 +84,36 @@ pub fn chip(mark: &Mark, p: &Palette) -> Option<gpui::Div> {
     }
     Some(c)
 }
+
+/// Height of the strip above a pane in a split that shows the pane's mark chip. The pane's
+/// terminal or list starts below it, so the chip never covers its first line or toolbar.
+pub const PANE_HEADER_HEIGHT: f32 = 22.0;
+
+/// The height reserved above a pane: the header when the tab is split and the pane's mark draws
+/// something, none otherwise (a single pane, a zoomed pane, an unmarked pane).
+pub fn header_height(several: bool, mark_shown: bool) -> f32 {
+    if several && mark_shown {
+        PANE_HEADER_HEIGHT
+    } else {
+        0.0
+    }
+}
+
+#[cfg(test)]
+mod header_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_marked_pane_in_a_split_reserves_a_header() {
+        assert_eq!(header_height(true, true), PANE_HEADER_HEIGHT);
+        assert_eq!(header_height(true, false), 0.0);
+        assert_eq!(header_height(false, true), 0.0, "a single or zoomed pane");
+        assert_eq!(header_height(false, false), 0.0);
+    }
+
+    #[test]
+    fn the_header_is_taller_than_the_chip_it_holds() {
+        // The chip: a 14 px bar, 2 px of padding above and below, a 1 px border each side.
+        const { assert!(PANE_HEADER_HEIGHT >= 14.0 + 4.0 + 2.0) };
+    }
+}

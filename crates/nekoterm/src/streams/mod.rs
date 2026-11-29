@@ -17,8 +17,6 @@ pub mod logging;
 pub mod plan;
 pub mod quick;
 pub mod restart;
-#[cfg(test)]
-mod seed;
 pub mod status;
 pub mod view;
 
