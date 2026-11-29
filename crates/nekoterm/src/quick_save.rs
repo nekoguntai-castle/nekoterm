@@ -187,6 +187,7 @@ pub fn could_match(text: &str, b: &BookmarkSummary) -> bool {
 }
 
 /// The bookmark that goes to the place `text` names (same protocol, host, port and, for SSH, user).
+#[cfg(test)]
 pub fn matching_bookmark<'a>(text: &str, candidates: &'a [Bookmark]) -> Option<&'a Bookmark> {
     matching_bookmark_since(text, candidates, i64::MIN)
 }
@@ -369,7 +370,7 @@ mod tests {
             Some(new.id.clone())
         );
         assert_eq!(id(matching_bookmark_since("alice@host", &[old], 100)), None);
-        assert_eq!(id(matching_bookmark_since("alice@host", &[new], 100)).is_some(), true);
+        assert!(id(matching_bookmark_since("alice@host", &[new], 100)).is_some());
     }
 
     #[test]

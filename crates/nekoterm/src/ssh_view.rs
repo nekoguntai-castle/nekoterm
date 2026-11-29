@@ -2256,8 +2256,14 @@ mod tests {
         // Through a jump host the last answer typed may be that host's password.
         assert!(!keeps_quick_password(false, false, 1, Some("password")));
         assert!(!keeps_quick_password(false, false, 2, Some("password")));
-        assert!(!keeps_quick_password(false, true, 0, Some("password")), "private");
-        assert!(!keeps_quick_password(true, false, 0, Some("password")), "a bookmark tab");
+        assert!(
+            !keeps_quick_password(false, true, 0, Some("password")),
+            "private"
+        );
+        assert!(
+            !keeps_quick_password(true, false, 0, Some("password")),
+            "a bookmark tab"
+        );
         assert!(!keeps_quick_password(false, false, 0, Some("publickey")));
         assert!(!keeps_quick_password(false, false, 0, None));
     }
