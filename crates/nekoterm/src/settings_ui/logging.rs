@@ -10,7 +10,8 @@ use crate::ui::number::{NumberEvent, NumberField};
 use crate::ui::palette::{Palette, hsla};
 use crate::ui::text_field::{FieldEvent, TextField};
 use crate::ui::widgets::{
-    ButtonKind, button, checkbox, form_row, message, section_title, segment, segmented,
+    ButtonKind, button, checkbox, form_row, form_row_stacked, message, section_title, segment,
+    segmented,
 };
 use gpui::{
     AnyElement, AppContext, Context, Div, Entity, ParentElement, Styled, Subscription, div, px,
@@ -249,7 +250,7 @@ impl SettingsDialog {
             .flex()
             .flex_col()
             .child(section_title("Session logs", p))
-            .child(self.setting_row("session_log.mode", form_row("New sessions", Some("A bookmark can override this. \"Start / stop logging this tab\" in the command palette logs one tab.".into()), segmented("log-mode", p, modes), p), p, cx))
+            .child(self.setting_row("session_log.mode", form_row_stacked("New sessions", Some("A bookmark can override this. \"Start / stop logging this tab\" in the command palette logs one tab.".into()), segmented("log-mode", p, modes), p), p, cx))
             .child(div().text_size(px(11.0)).text_color(hsla(p.text_dim)).child("Text: what the terminal showed, without escape sequences. Raw: the bytes as received."))
             .child(div().text_size(px(11.0)).text_color(hsla(p.text_dim)).child("A change applies to sessions started after it: tabs that are open keep what they started with, and a reconnect or a restarted shell counts as a new session. \"Stop logging this tab\" is remembered for that tab."))
             .child(self.setting_row("session_log.timestamps", form_row("Time stamps", Some("Text logs.".into()), checkbox("log-ts", "Start each line with the time it arrived (UTC)", ts, true, p, cx.listener(move |this, _e, _w, cx| this.queue("session_log.timestamps", move |s| s.session_log.timestamps = !ts, cx))), p), p, cx))
