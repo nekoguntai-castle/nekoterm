@@ -71,6 +71,15 @@ bookmark. A bookmark you delete drops out of the list. Settings, History has "Cl
 how many entries are kept; the list follows those settings at once, and the ages are refreshed every minute. Nothing becomes
 a bookmark automatically.
 
+**Save as bookmark after a quick connect.** When a quick connect (SSH, Telnet or Serial) has logged in, a small bar under the
+tab strip asks once "Save <address> as a bookmark?" with two buttons. It never takes the keyboard and is not a dialog.
+"Save as bookmark" opens the bookmark editor filled in from what you typed (host, port, user, protocol, baud rate); "Not now"
+ends the offer for that tab, and a reconnect of the same tab does not ask again. There is no offer in a Private tab, and none
+when the place already is a bookmark (same protocol, host, port and, for SSH, user). If you typed a password for the SSH login
+and then save the bookmark, the tab offers to remember that password in the vault through the usual "Save password" bar (it
+asks only then, goes to the vault or system keychain, and follows the vault's lock rules); the password is kept in the tab for
+two minutes at most and is dropped when the vault locks. Telnet and Serial tabs do not offer to keep a password.
+
 ## Right-click menu and the Files button
 
 Right click in a terminal opens a menu (arrow keys, Enter and Esc work; it closes when the window loses focus):

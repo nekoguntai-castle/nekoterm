@@ -15,7 +15,7 @@ behaviour of the window itself.
   directory (`NEKOTERM_DATA_DIR` overrides it; the e2e scripts use a throwaway one). It is opened on a background thread; an
   unopenable or newer database gives an error screen with the path (retry, quit, or a temporary in-memory profile) and is never
   modified. Nothing blocks the UI thread on SQLite, Argon2 or the keychain.
-* **Sidebar**: groups (expand state remembered), one Recent section (opened bookmarks and quick connects, newest first, each with its age and a Bookmark or Quick connect mark; Connect, Save, Remove, Clear; `src/recent.rs`) and a `>_` Quick connect button, search as you type, colour tags, context menu (connect, edit,
+* **Sidebar**: groups (expand state remembered), one Recent section (opened bookmarks and quick connects, newest first, each with its age and a Bookmark or Quick connect mark; Connect, Save, Remove, Clear; `src/recent.rs`) and a `>_` Quick connect button (after a quick connect logs in, a bar offers "Save as bookmark", never in a Private tab; `src/quick_save.rs`), search as you type, colour tags, context menu (connect, edit,
   duplicate, move to group, move up/down, delete with confirmation, group delete-or-keep-contents), drag and drop (see [status.md](../status.md)),
   keyboard navigation, first-run empty state.
 * **Bookmark editor**: SSH and local bookmarks with every field the store has (auth order, key, agent, jump chain, proxy,
