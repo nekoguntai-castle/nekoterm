@@ -205,12 +205,16 @@ pub(crate) fn insert_raw(conn: &Connection, b: &Bookmark) -> Result<()> {
 
 /// Clear a bookmark's "last used" time (column and stored data together, so they never disagree).
 fn forget_use(conn: &Connection, id: &str) -> Result<()> {
-    if let Some(mut b) = get_raw(conn, id)? {
-        b.last_used_at = None;
-        update_raw(conn, &b)?;
-    }
+    conn.execute(
+        &format!("UPDATE bookmarks SET {CLEAR_USE} WHERE id = ?1"),
+        [id],
+    )?;
     Ok(())
 }
+
+/// SQL that clears a bookmark's last-used time in the column and in the stored data, with no
+/// validation: forgetting history must work for a bookmark the validator would refuse.
+const CLEAR_USE: &str = "last_used_at = NULL, data = CASE WHEN json_valid(data) THEN json_remove(data, '$.last_used_at') ELSE data END";
 
 pub(crate) fn update_raw(conn: &Connection, b: &Bookmark) -> Result<()> {
     // Overrides a newer build wrote and this one does not allow are kept as stored: only what
@@ -518,9 +522,13 @@ impl Store {
 
     /// Record a connection: sets `last_used_at` to now and increments `use_count`.
     pub fn touch_bookmark(&self, id: &str) -> Result<()> {
+        let history_on = self.settings()?.history_enabled;
         self.with_tx(|tx| {
             let mut b = get_raw(tx, id)?.ok_or_else(|| Error::not_found("bookmark", id))?;
-            b.last_used_at = Some(now_ms());
+            // With history off nothing new becomes "recent"; the use count still counts.
+            if history_on {
+                b.last_used_at = Some(now_ms());
+            }
             b.use_count += 1;
             // Keep `updated_at`: using a bookmark is not editing it.
             update_raw(tx, &b)
@@ -536,16 +544,23 @@ impl Store {
 
     /// Empty the bookmarks' share of the Recent list ("Clear"). No bookmark is changed otherwise.
     pub fn clear_bookmark_use(&self) -> Result<()> {
+        self.with_conn(|c| {
+            c.execute(
+                &format!("UPDATE bookmarks SET {CLEAR_USE} WHERE last_used_at IS NOT NULL"),
+                [],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Empty the whole Recent list.
+    pub fn clear_recent_lists(&self) -> Result<()> {
         self.with_tx(|tx| {
-            let ids: Vec<String> = {
-                let mut st =
-                    tx.prepare("SELECT id FROM bookmarks WHERE last_used_at IS NOT NULL")?;
-                let it = st.query_map([], |r| r.get(0))?;
-                it.collect::<std::result::Result<_, _>>()?
-            };
-            for id in ids {
-                forget_use(tx, &id)?;
-            }
+            tx.execute("DELETE FROM history_quick_connect", [])?;
+            tx.execute(
+                &format!("UPDATE bookmarks SET {CLEAR_USE} WHERE last_used_at IS NOT NULL"),
+                [],
+            )?;
             Ok(())
         })
     }
@@ -1291,6 +1306,69 @@ mod tests {
             1,
             "listed again once opened"
         );
+    }
+
+    /// A bookmark the validator refuses (an empty title, as an odd import can leave it).
+    fn make_invalid(s: &Store, id: &str) {
+        s.with_conn(|c| {
+            c.execute(
+                "UPDATE bookmarks SET title = '', data = json_set(data, '$.title', '') WHERE id = ?1",
+                [id],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn forgetting_the_use_of_a_bookmark_that_fails_validation_still_works() {
+        let s = st();
+        let a = s.create_bookmark(ssh("a", "h", "u")).unwrap();
+        s.touch_bookmark(&a.id).unwrap();
+        make_invalid(&s, &a.id);
+        s.forget_bookmark_use(&a.id).unwrap();
+        assert!(s.recent_bookmarks(10).unwrap().is_empty());
+        // The stored data agrees with the column.
+        let data: String = s
+            .with_conn(|c| {
+                Ok(
+                    c.query_row("SELECT data FROM bookmarks WHERE id = ?1", [&a.id], |r| {
+                        r.get(0)
+                    })?,
+                )
+            })
+            .unwrap();
+        assert!(!data.contains("last_used_at\":1"), "{data}");
+        let v: serde_json::Value = serde_json::from_str(&data).unwrap();
+        assert!(v.get("last_used_at").is_none_or(|x| x.is_null()));
+    }
+
+    #[test]
+    fn clearing_the_recent_lists_is_all_or_nothing_and_ignores_validation() {
+        let s = st();
+        let a = s.create_bookmark(ssh("a", "h", "u")).unwrap();
+        let b = s.create_bookmark(ssh("b", "h2", "u")).unwrap();
+        s.touch_bookmark(&a.id).unwrap();
+        s.touch_bookmark(&b.id).unwrap();
+        s.record_quick_connect("alice@host").unwrap();
+        make_invalid(&s, &a.id);
+        s.clear_recent_lists().unwrap();
+        assert!(s.recent_bookmarks(10).unwrap().is_empty());
+        assert!(s.recent_quick_connects(10).unwrap().is_empty());
+        assert_eq!(s.tree().unwrap().bookmarks.len(), 2, "nothing was deleted");
+    }
+
+    #[test]
+    fn with_history_off_opening_a_bookmark_is_not_recorded_as_recent() {
+        let s = st();
+        let a = s.create_bookmark(ssh("a", "h", "u")).unwrap();
+        s.update_settings(|c| c.history_enabled = false).unwrap();
+        s.touch_bookmark(&a.id).unwrap();
+        assert!(s.recent_bookmarks(10).unwrap().is_empty());
+        assert_eq!(s.get_bookmark(&a.id).unwrap().last_used_at, None);
+        s.update_settings(|c| c.history_enabled = true).unwrap();
+        s.touch_bookmark(&a.id).unwrap();
+        assert_eq!(s.recent_bookmarks(10).unwrap().len(), 1);
     }
     #[test]
     fn recent_and_touch() {

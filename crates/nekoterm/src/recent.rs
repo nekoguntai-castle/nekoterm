@@ -65,6 +65,19 @@ pub struct Item {
     /// When it was last used, as `relative_time` words.
     pub when: String,
     pub when_ms: i64,
+    /// Entries folded into this row (see `sources`).
+    pub also: Vec<Source>,
+}
+
+impl Item {
+    /// Every entry this row stands for: its own and the ones folded into it (a quick connect to a
+    /// bookmarked place, another spelling of one address). Remove takes all of them out, or the
+    /// folded ones would come back as rows of their own.
+    pub fn sources(&self) -> Vec<Source> {
+        let mut v = vec![self.source.clone()];
+        v.extend(self.also.iter().cloned());
+        v
+    }
 }
 
 /// "just now", "5 min ago", "3 h ago", "yesterday", "5 days ago", from two millisecond clocks.
@@ -143,6 +156,7 @@ pub fn merge(
                 detail: who,
                 when: relative_time(now_ms, at),
                 when_ms: at,
+                also: Vec::new(),
             },
             b.dest.clone(),
         ));
@@ -157,6 +171,7 @@ pub fn merge(
                 detail: p.label().to_string(),
                 when: relative_time(now_ms, q.used_at),
                 when_ms: q.used_at,
+                also: Vec::new(),
             },
             // An address that cannot be read is its own destination.
             destination_of_text(&q.text).or_else(|| Some(format!("text|{}", q.text))),
@@ -170,12 +185,15 @@ pub fn merge(
         .filter_map(|(_, d)| d.clone())
         .collect();
     let mut latest_quick: HashMap<String, i64> = HashMap::new();
+    // Entries that do not get a row of their own, with the destination of the row they went into.
+    let mut folded: Vec<(Source, String)> = Vec::new();
     for (item, dest) in &items {
         if let (Mark::QuickConnect, Some(d)) = (item.mark, dest)
             && saved.contains(d)
         {
             let t = latest_quick.entry(d.clone()).or_insert(item.when_ms);
             *t = (*t).max(item.when_ms);
+            folded.push((item.source.clone(), d.clone()));
         }
     }
     let mut items: Vec<(Item, Option<String>)> = items
@@ -193,15 +211,22 @@ pub fn merge(
         }
     }
     // Newest first (a stable sort: at equal times a bookmark stays before a quick connect), then
-    // the first row of each destination is the one kept.
+    // the first row of each destination is the one kept; the others are folded into it.
     items.sort_by_key(|a| std::cmp::Reverse(a.0.when_ms));
     let mut seen: HashSet<String> = HashSet::new();
-    let mut out: Vec<Item> = Vec::new();
+    let mut out: Vec<(Item, Option<String>)> = Vec::new();
     for (item, dest) in items {
-        if dest.is_none_or(|d| seen.insert(d)) {
-            out.push(item);
+        match dest {
+            Some(d) if !seen.insert(d.clone()) => folded.push((item.source, d)),
+            dest => out.push((item, dest)),
         }
     }
+    for (source, d) in folded {
+        if let Some((row, _)) = out.iter_mut().find(|(_, rd)| rd.as_deref() == Some(&d)) {
+            row.also.push(source);
+        }
+    }
+    let mut out: Vec<Item> = out.into_iter().map(|(i, _)| i).collect();
     out.truncate(limit);
     out
 }
@@ -481,6 +506,86 @@ mod tests {
         assert_eq!(destination_of_text(""), None);
     }
 
+    /// What the lists hold after `gone` was removed from them.
+    fn without(
+        b: &[BookmarkUse],
+        q: &[QuickConnectEntry],
+        gone: &[Source],
+    ) -> (Vec<BookmarkUse>, Vec<QuickConnectEntry>) {
+        let b = b
+            .iter()
+            .filter(|x| !gone.contains(&Source::Bookmark(x.summary.id.clone())))
+            .cloned()
+            .collect();
+        let q = q
+            .iter()
+            .filter(|x| !gone.contains(&Source::Quick(x.text.clone())))
+            .cloned()
+            .collect();
+        (b, q)
+    }
+
+    #[test]
+    fn removing_a_bookmark_row_removes_the_quick_connects_folded_into_it() {
+        let b = [used("b1", "host", "alice", 22, NOW - 3 * HOUR)];
+        let q = [
+            quick("alice@host", NOW - MIN),
+            quick("alice@host:22", NOW - 2 * MIN),
+            quick("other@host", NOW - 5 * MIN),
+        ];
+        let v = merge(&b, &q, NOW, LIMIT, live);
+        assert_eq!(v.len(), 2);
+        let gone = v[0].sources();
+        assert_eq!(gone.len(), 3, "the bookmark and both spellings: {gone:?}");
+        let (b2, q2) = without(&b, &q, &gone);
+        let v = merge(&b2, &q2, NOW, LIMIT, live);
+        assert_eq!(sources(&v), vec![Source::Quick("other@host".into())]);
+    }
+
+    #[test]
+    fn removing_a_quick_row_removes_the_other_spellings_of_its_address() {
+        let q = [
+            quick("alice@host", NOW - MIN),
+            quick("alice@host:22", NOW - HOUR),
+        ];
+        let v = merge(&[], &q, NOW, LIMIT, live);
+        assert_eq!(v.len(), 1);
+        let (b2, q2) = without(&[], &q, &v[0].sources());
+        assert!(merge(&b2, &q2, NOW, LIMIT, live).is_empty());
+    }
+
+    #[test]
+    fn a_row_with_nothing_folded_removes_only_itself() {
+        let v = merge(&[], &[quick("alice@host", NOW - MIN)], NOW, LIMIT, live);
+        assert_eq!(v[0].sources(), vec![Source::Quick("alice@host".into())]);
+    }
+
+    #[test]
+    fn ipv6_literals_compare_by_address_and_port() {
+        let a = destination_of_text("alice@[2001:db8::1]").expect("a destination");
+        let b = destination_of_text("alice@[2001:db8::1]:22").expect("a destination");
+        let c = destination_of_text("alice@[2001:db8::1]:2222").expect("a destination");
+        assert_eq!(a, b, "the default port is port 22");
+        assert_ne!(a, c);
+        assert_ne!(
+            destination_of_text("alice@[2001:db8::2]:2222"),
+            Some(c.clone())
+        );
+        let bm = quick_form::bookmark_for("alice@[2001:db8::1]:2222").unwrap();
+        assert_eq!(destination_of_bookmark(&bm), Some(c));
+        // Two spellings of one IPv6 address are one row.
+        let v = merge(
+            &[],
+            &[
+                quick("alice@[2001:db8::1]", NOW - MIN),
+                quick("alice@[2001:db8::1]:22", NOW - HOUR),
+            ],
+            NOW,
+            LIMIT,
+            live,
+        );
+        assert_eq!(v.len(), 1);
+    }
     #[test]
     fn private_sessions_never_appear_in_the_list() {
         // The window records a connection through the prepared connection's own history write,
