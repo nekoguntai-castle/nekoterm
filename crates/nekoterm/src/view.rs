@@ -30,6 +30,8 @@ use std::sync::Arc;
 use std::time::Instant;
 use unicode_width::UnicodeWidthChar;
 
+mod find_ui;
+
 pub(crate) const PADDING: f32 = 4.0;
 pub(crate) const FONT_SIZE: f32 = 14.0;
 /// Half a blink period: the cursor is on for this long, then off for this long.
@@ -387,6 +389,8 @@ pub const SHELL_EMIT_GAP: std::time::Duration = std::time::Duration::from_millis
 
 pub struct TerminalView {
     terminal: Option<Terminal>,
+    /// The find bar, while it is open (`find_ui`).
+    find: Option<find_ui::FindBar>,
     /// See [`TerminalView::session_token`].
     session_token: u64,
     error: Option<String>,
@@ -453,6 +457,7 @@ impl TerminalView {
             font_size: settings.font_size,
             settings,
             terminal: None,
+            find: None,
             session_token: 0,
             error: None,
             focus: cx.focus_handle(),
@@ -506,7 +511,7 @@ impl TerminalView {
             }
             None => view.spawn_local(cols, rows),
         };
-        let started = connected.and_then(|c| view.start_term(c, cols, rows, theme));
+        let started = connected.and_then(|c| view.start_term(c, cols, rows, theme, None));
         view.install(started, cx);
         view
     }
@@ -519,12 +524,13 @@ impl TerminalView {
         cols: u16,
         rows: u16,
         theme: Arc<Theme>,
+        carry: Option<crate::terminal::Carried>,
     ) -> Result<(Terminal, futures::channel::mpsc::UnboundedReceiver<()>), String> {
         let emu = self.settings.emu();
         // The settings as they are when this session starts (`TermSettings::log`); opening the file
         // happens on the log's writer thread, so nothing here can wait on a disk.
         let log = self.settings.log.as_ref().map(|s| s.open());
-        Terminal::start_logged(c, cols, rows, theme, emu, log)
+        Terminal::start_carrying(c, cols, rows, theme, emu, log, carry)
     }
 
     /// What this tab's log is doing, from the live log handle. A tab whose session is over shows
@@ -543,6 +549,23 @@ impl TerminalView {
             .as_ref()
             .is_some_and(|t| !t.shared.exited.load(std::sync::atomic::Ordering::SeqCst))
             && self.ended.is_none()
+    }
+
+    /// Closing this local pane needs the "still has a running session" question: its shell runs
+    /// a program, or the OS cannot say (`close_ask`). A shell at its prompt does not ask.
+    pub fn needs_close_question(&self) -> bool {
+        let live = self.session_live();
+        let fg = self
+            .terminal
+            .as_ref()
+            .and_then(|t| t.session.local_pid())
+            .map(|pid| {
+                crate::close_ask::Foreground::from_os(
+                    nekoterm_core::platform::foreground(pid).as_ref(),
+                )
+            })
+            .unwrap_or(crate::close_ask::Foreground::Unknown);
+        crate::close_ask::needs_question(live, crate::close_ask::Session::Local(fg))
     }
 
     /// The directory to show for this terminal (window title, tab label), and whether it is a
@@ -659,12 +682,13 @@ impl TerminalView {
         theme: Arc<Theme>,
         title: String,
         connected: Connected,
+        carry: Option<crate::terminal::Carried>,
         cols: u16,
         rows: u16,
         cx: &mut Context<Self>,
     ) -> Self {
         let mut view = Self::blank(settings, theme.clone(), title, false, cx);
-        let started = view.start_term(connected, cols, rows, theme);
+        let started = view.start_term(connected, cols, rows, theme, carry);
         view.install(started, cx);
         view
     }
@@ -819,6 +843,13 @@ impl TerminalView {
         self.session_token
     }
 
+    /// The emulator of this session, for the one that replaces it (a reconnect), once this one has
+    /// shown something: a session that never printed (a failed attempt) has nothing worth keeping.
+    pub fn carry(&self) -> Option<crate::terminal::Carried> {
+        let t = self.terminal.as_ref()?;
+        (t.shared.bytes.load(std::sync::atomic::Ordering::Relaxed) > 0).then(|| t.term.clone())
+    }
+
     pub fn terminal(&self) -> Option<&Terminal> {
         self.terminal.as_ref()
     }
@@ -860,8 +891,15 @@ impl TerminalView {
 
     fn apply_size(&mut self) {
         let Some(l) = self.layout() else { return };
+        let mut resized = false;
         if let Some(t) = self.terminal.as_mut() {
+            let before = t.size();
             t.resize(l.cols as u16, l.rows as u16);
+            resized = t.size() != before;
+        }
+        // Lines were reflowed: the matches have new places.
+        if resized {
+            self.find_search_now();
         }
     }
 
@@ -933,6 +971,7 @@ impl TerminalView {
             self.ended = Some(end.clone());
             cx.emit(ViewEvent::Ended(end));
         }
+        self.find_follow_output(cx);
         cx.notify();
     }
 
@@ -952,7 +991,7 @@ impl TerminalView {
         self.title = self.default_title.clone();
         let theme = self.theme.clone();
         let started = match self.spawn_local(cols, rows) {
-            Ok(c) => self.start_term(c, cols, rows, theme),
+            Ok(c) => self.start_term(c, cols, rows, theme, None),
             Err(e) => Err(e),
         };
         self.install(started, cx);
@@ -1096,10 +1135,14 @@ impl TerminalView {
         }
     }
 
-    fn on_key_down(&mut self, ev: &KeyDownEvent, _w: &mut Window, cx: &mut Context<Self>) {
+    fn on_key_down(&mut self, ev: &KeyDownEvent, w: &mut Window, cx: &mut Context<Self>) {
         // Focus invariant (ui/focus.rs rule 3): a terminal never handles a key while a dialog,
         // menu, palette or prompt owns the keyboard, whatever gpui focus says at this instant.
         if !crate::ui::focus::terminal_accepts_input(cx) {
+            return;
+        }
+        // A key that bubbles up from the find field is the field's (or the bar's), never the shell's.
+        if self.find_has_focus(w, cx) {
             return;
         }
         if self.blink_task.is_some() || self.blink_expired {
@@ -1657,6 +1700,9 @@ impl Render for TerminalView {
         if let Some(b) = banner {
             root = root.child(b);
         }
+        if let Some(bar) = self.render_find_bar(window, cx) {
+            root = root.child(bar);
+        }
         root.into_any_element()
     }
 }
@@ -1775,6 +1821,7 @@ fn paint_grid(
 
     // Copy what changed out of the emulator, then draw without the lock.
     let gutter: Vec<(usize, bool)>;
+    let marks: Vec<(usize, std::ops::RangeInclusive<usize>, bool)>;
     {
         let mut t = term.lock();
         let (cols, rows) = {
@@ -1782,6 +1829,11 @@ fn paint_grid(
             (t.columns(), t.screen_lines())
         };
         frame.snap.update(&mut t, &theme, cols, rows);
+        let first_row = crate::find::stable_row(
+            &t,
+            alacritty_terminal::index::Line(-(t.grid().display_offset() as i32)),
+        );
+        marks = view.read(cx).find_marks(first_row, rows, cols);
         gutter = shared
             .shell
             .lock()
@@ -1807,6 +1859,22 @@ fn paint_grid(
                 size(cw * span.cols as f32, lh),
             );
             window.paint_quad(fill(b, hsla(span.color)));
+        }
+        for (_, cols, current) in marks.iter().filter(|m| m.0 == r) {
+            let b = Bounds::new(
+                point(origin.x + cw * *cols.start() as f32, y),
+                size(cw * (cols.end() - cols.start() + 1) as f32, lh),
+            );
+            if *current {
+                window.paint_quad(fill(b, with_alpha(hsla(theme.ansi[11]), 0.6)));
+                window.paint_quad(outline(
+                    b,
+                    hsla(theme.foreground),
+                    gpui::BorderStyle::default(),
+                ));
+            } else {
+                window.paint_quad(fill(b, with_alpha(hsla(theme.ansi[3]), 0.35)));
+            }
         }
         if let Some(sel) = &frame.snap.selection
             && let Some(cols) = selection_cols(sel, r, frame.snap.display_offset, &row.cells)

@@ -101,6 +101,7 @@ pub struct PaneKeys {
     pub zoom: Option<String>,
     pub close_pane: Option<String>,
     pub close_tab: Option<String>,
+    pub find: Option<String>,
 }
 
 /// What a menu entry does.
@@ -109,6 +110,7 @@ pub enum Cmd {
     Copy,
     Paste,
     SelectAll,
+    Find,
     CopyOneLine,
     OpenLink,
     SearchWeb,
@@ -123,6 +125,7 @@ const IDS: &[(&str, Cmd)] = &[
     ("copy", Cmd::Copy),
     ("paste", Cmd::Paste),
     ("select_all", Cmd::SelectAll),
+    ("find", Cmd::Find),
     ("copy_one_line", Cmd::CopyOneLine),
     ("open_link", Cmd::OpenLink),
     ("search_web", Cmd::SearchWeb),
@@ -156,6 +159,11 @@ pub fn items(st: &MenuState) -> Vec<MenuItem> {
     }
     v.push(MenuItem::new("paste", "Paste").shortcut("Ctrl+Shift+V"));
     v.push(MenuItem::new("select_all", "Select all"));
+    let mut find = MenuItem::new("find", "Find in terminal");
+    if let Some(k) = &st.keys.find {
+        find = find.shortcut(k.clone());
+    }
+    v.push(find);
     if let Some(sel) = &st.selection {
         v.push(MenuItem::new("copy_one_line", "Copy as one line"));
         if st.url.is_some() {
@@ -434,12 +442,26 @@ mod tests {
     fn with_a_selection_the_menu_has_copy_paste_select_all_one_line_and_search() {
         assert_eq!(
             ids(&st(Some("ls -l"), None, false)),
-            ["copy", "paste", "select_all", "copy_one_line", "search_web"]
+            [
+                "copy",
+                "paste",
+                "select_all",
+                "find",
+                "copy_one_line",
+                "search_web"
+            ]
         );
         // The pane actions are for the menu with no selection only.
         assert_eq!(
             ids(&st(Some("ls -l"), None, true)),
-            ["copy", "paste", "select_all", "copy_one_line", "search_web"]
+            [
+                "copy",
+                "paste",
+                "select_all",
+                "find",
+                "copy_one_line",
+                "search_web"
+            ]
         );
     }
 
@@ -465,6 +487,7 @@ mod tests {
             [
                 "paste",
                 "select_all",
+                "find",
                 "split_right",
                 "split_down",
                 "close_pane"
@@ -475,6 +498,7 @@ mod tests {
             [
                 "paste",
                 "select_all",
+                "find",
                 "split_right",
                 "split_down",
                 "open_files",
@@ -491,6 +515,7 @@ mod tests {
                 zoom: Some("Ctrl+Shift+Z".into()),
                 close_pane: Some("Ctrl+Shift+X".into()),
                 close_tab: Some("Ctrl+Shift+W".into()),
+                find: Some("Ctrl+Shift+G".into()),
             },
             ..st(None, None, false)
         }

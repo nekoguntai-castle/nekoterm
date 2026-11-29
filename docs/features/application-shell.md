@@ -160,6 +160,25 @@ behaviour of the window itself.
   resident set by about 20 MB that never came back (not a leak: the row list is built on a worker thread and freed on the UI thread,
   and each worker thread kept its own arena); it is now about 3 MB.
 
+## Find in the terminal, reconnect history, close questions
+
+* **Find bar** (`find.rs` the pure model, `view/find_ui.rs` the bar and its keys, `view.rs` the highlight painting). The action
+  `find_in_terminal` (Ctrl+Shift+G, palette, right-click menu "Find in terminal") opens a bar in the pane's terminal view, so it works for
+  local, SSH, telnet and serial panes alike. Ctrl+Shift+F is the bookmark search and plain Ctrl+F is never taken. The search runs over the
+  whole emulator grid, scrollback included, with `alacritty_terminal`'s `RegexIter`; the query is escaped unless the regex switch is on, and
+  the case rule is written into the pattern (the emulator's own default is smart case). Matches are kept in stable rows
+  (`Grid::scrolled_lines() + line`), so they stay put while output scrolls, and the current match survives a new search of the same query.
+  A search of a new query picks the match nearest above the bottom of the view. The field is part of the pane's focus handles
+  (`TerminalView::handles`), so the focus model treats it as the pane's; keys the bar uses (Enter, F3, Esc, Alt+C, Alt+R) are taken in the
+  capture phase, and a key that bubbles up from the field never reaches the shell.
+* **Reconnect keeps the text** (`history.rs`). A reconnecting SSH, telnet or serial tab starts a new emulator and copies the old grid into it
+  (`carry_over`): the new emulator's own modes, title, tab stops and colours stay at their defaults, so nothing the old remote set can
+  leak; a program on the alternate screen is not kept (the shell screen under it is). The marker line is dim and below the last used row.
+  The tab keeps the emulator of the last session that printed anything (`kept`), so a failed attempt does not lose it.
+* **Close questions** (`close_ask.rs`). `needs_question(live, session)`: a live remote session always asks; a local shell asks unless
+  `platform::foreground` says the shell itself is in the foreground; an ended session never asks; "cannot tell" asks. Used by close tab,
+  close pane and quit.
+
 ## Reordering tabs
 
 A tab can be dragged along the strip (gpui drag and drop: the drag value `TabDrag` carries the tab's id, gpui starts it after the pointer moves a couple of pixels, so a click without movement still selects). While it is dragged, a line between tabs shows where it would land (the left or right half of a tab picks the gap before or after it); releasing over the strip drops it there, releasing anywhere else or pressing Esc cancels (Esc is not typed into the terminal). Dropping in the gap next to the tab itself does nothing and shows no line. The way in without a mouse: the actions "Move tab left" and "Move tab right" (Ctrl+Alt+PageUp / PageDown, in the palette) move the shown tab one place and stop at the ends, and the same two entries, with "Close tab", are in the menu of a right click on a tab (an entry with nowhere to go is greyed). `Workspace::move_tab(from, to)` only reorders `tabs`: the shown tab stays the same tab (by id, not index), each tab keeps its panes, active pane and zoom, and `Workspace::check` holds. The geometry is pure (`ui/tab_drag.rs`: `slot_in_tab`, `drop_move`, `step`) and the window side is `root/tab_menu.rs`. The strip does not scroll by itself while a tab is dragged: with more tabs than fit, drop on a visible gap, or use the move actions. A drag in progress is ended when the window loses focus (Alt-Tab), so no ghost or line stays behind. A drop on the terminal area (docking a tab beside a pane) is not built; it would add a `DropTarget` variant and a drop handler on the pane area (`docs/ui-design.md` section 9).
