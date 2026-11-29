@@ -1750,6 +1750,12 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<PaneId> {
+        // The report redacts what the log says about this host, user and title.
+        crate::report::seen::note_connection(
+            &start.opts.target.host,
+            &start.opts.target.user,
+            &start.label,
+        );
         let id = PaneId::alloc();
         let size = self.plan_placement(id, at, window, cx)?;
         // The size the view starts its terminal with (it is corrected once at its first paint).
@@ -1789,6 +1795,16 @@ impl Root {
                 this.paste_in(id, text.clone(), *hidden, window, cx)
             }
             SshEvent::Close => this.close_pane(id, window, cx),
+            SshEvent::HistoryEntry(w) => {
+                let w = w.clone();
+                app::with_store(
+                    cx,
+                    move |s| {
+                        w.run(s.store());
+                    },
+                    |root: &mut Root, _, cx| root.sidebar.update(cx, |s, cx| s.reload(cx)),
+                );
+            }
             SshEvent::Established => {
                 if let Some(b) = v.read(cx).bookmark_id().map(str::to_string) {
                     let (t, tgt) = (title_for_history.clone(), target.clone());
@@ -1871,6 +1887,7 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<PaneId> {
+        crate::report::seen::note_connection(&plan.host(), "", &plan.label);
         let id = PaneId::alloc();
         let Some(size) = self.plan_placement(id, at, window, cx) else {
             plan.release_password();
@@ -3904,6 +3921,7 @@ impl Root {
             // `run_bound_quick_command` instead (`run_bound_external`).
             Action::RunQuickCommand { id } => self.run_quick_command(id, None, false, window, cx),
             Action::CheckForUpdates => self.update.update(cx, |u, cx| u.manual_check(cx)),
+            Action::ReportProblem => self.open_dialog(DialogKind::ReportProblem, window, cx),
             Action::QuickConnect => self.open_quick_connect(None, window, cx),
             Action::ToggleSidebar => self.set_sidebar_visible(!self.sidebar_visible, window, cx),
             Action::FocusSidebar => {
@@ -4806,9 +4824,18 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<(), quick_form::Refusal> {
-        let prepared = quick_form::prepare(text, private)?;
-        // The history entry comes from the prepared connection: a private one has none.
-        if let Some(w) = prepared.history_write(text) {
+        let mut prepared = quick_form::prepare(text, private)?;
+        // The history entry comes from the prepared connection: a private one has none. One that will ask
+        // for its user name waits for it (the entry then names the user).
+        let write = prepared.history_write(text);
+        let write = match (&mut prepared, write) {
+            (quick_form::Prepared::Ssh(start), Some(w)) if start.opts.target.ask_user => {
+                start.pending_history = Some(w);
+                None
+            }
+            (_, w) => w,
+        };
+        if let Some(w) = write {
             app::with_store(
                 cx,
                 move |s| {
@@ -5051,6 +5078,7 @@ impl Root {
                     x11: plan.x11,
                     files: matches!(dest, Dest::Files(_)),
                     private: false,
+                    pending_history: None,
                 };
                 // The secrets move into the one connection attempt; nothing here keeps them.
                 let existing = match dest {

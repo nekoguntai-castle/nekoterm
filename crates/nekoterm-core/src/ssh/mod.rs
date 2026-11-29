@@ -49,6 +49,7 @@ pub use options::{
 pub use prompter::{
     ChangedHostKey, DenyPrompter, Hop, KbdIntRequest, KbdPrompt, PassphraseRequest,
     PasswordRequest, Progress, Prompter, ProxyPasswordRequest, Secret, UnknownHost, Untrusted,
+    UserRequest, user_answer,
 };
 pub use session_trust::{SessionBasis, SessionHostKeys};
 pub use shell::{ShellEnd, ShellEvent, ShellOptions, ShellSession};
