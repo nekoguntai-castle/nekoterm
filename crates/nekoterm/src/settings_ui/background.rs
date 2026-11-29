@@ -742,15 +742,15 @@ impl SettingsDialog {
                 p,
                 cx,
             ))
-            .child(self.setting_row(
+            .child(self.setting_row_stacked(
                 bg_effect::EFFECT_KEY,
                 form_row_stacked("Window effect", None, effect, p),
                 p,
                 cx,
             ))
-            .child(self.setting_row(
+            .child(self.setting_row_stacked(
                 bg_image::KEY,
-                form_row(
+                form_row_stacked(
                     "Background image",
                     Some("PNG, JPEG, WebP, GIF or BMP, up to 20 MB".into()),
                     image,
@@ -759,7 +759,7 @@ impl SettingsDialog {
                 p,
                 cx,
             ))
-            .child(self.setting_row(
+            .child(self.setting_row_stacked(
                 bg_image::FIT_KEY,
                 form_row_stacked("Image fit", None, fit, p),
                 p,
@@ -777,7 +777,7 @@ impl SettingsDialog {
                 p,
                 cx,
             ))
-            .child(self.setting_row(
+            .child(self.setting_row_stacked(
                 crate::readable::KEY,
                 form_row_stacked(
                     "Minimum contrast",
