@@ -38,6 +38,42 @@ pub enum Answer {
     Cancel,
 }
 
+/// What "close and continue" does on a given question.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CloseRequest {
+    /// Ask the app's windows to close.
+    Post,
+    /// Only look again: the app was already asked, and may be waiting for the user's answer to its own question
+    /// (unsaved work); asking again would cancel that question.
+    RecheckOnly,
+}
+
+/// The first time the app is asked; after that, "Try again" only looks again.
+pub fn close_request(prompt: Prompt) -> CloseRequest {
+    match prompt {
+        Prompt::AskToClose => CloseRequest::Post,
+        Prompt::DidNotClose => CloseRequest::RecheckOnly,
+    }
+}
+
+/// What a running process of this install is for the "still running" check.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Role {
+    /// A nekoterm.exe whose image path is in the install folder: its windows may be asked to close.
+    Closable,
+    /// An OpenConsole.exe (the user's shells; it ends with the app) or a nekoterm.exe whose path cannot be read:
+    /// counted as running, never sent anything.
+    StillRunningOnly,
+}
+
+pub fn role(is_nekoterm: bool, path_known: bool) -> Role {
+    if is_nekoterm && path_known {
+        Role::Closable
+    } else {
+        Role::StillRunningOnly
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Outcome {
     /// Nothing from this install is running (any more): carry on.
@@ -64,7 +100,7 @@ pub fn dialog(prompt: Prompt, task: Task) -> Dialog {
         },
         Prompt::DidNotClose => Dialog {
             title: "NekoTerm is still running",
-            body: "NekoTerm did not close. It may be waiting for an answer in its own window, or still saving.\n\nAnswer it there or close it yourself, then choose Try again."
+            body: "NekoTerm did not close. It may be waiting for an answer in its own window, or still saving.\n\nAnswer it there, or close it yourself, then choose Try again."
                 .into(),
             primary: "Try again",
             cancel: "Cancel",
@@ -86,7 +122,7 @@ pub fn resolve(
     task: Task,
     is_running: &mut dyn FnMut() -> bool,
     ask: &mut dyn FnMut(&Dialog) -> Answer,
-    close: &mut dyn FnMut(),
+    close: &mut dyn FnMut(CloseRequest),
     sleep: &mut dyn FnMut(Duration),
 ) -> Outcome {
     if !is_running() {
@@ -100,7 +136,7 @@ pub fn resolve(
         if ask(&dialog(prompt, task)) == Answer::Cancel {
             return Outcome::Cancelled;
         }
-        close();
+        close(close_request(prompt));
         if wait_until_clear(CLOSE_WAIT, POLL, is_running, sleep) {
             return Outcome::Clear;
         }
@@ -175,15 +211,17 @@ mod tests {
         assert!(d.body.contains("did not close"), "{}", d.body);
     }
 
-    /// A scripted world: the app is "running" for the first `exits_after` polls once `close` was called
-    /// `closes_needed` times.
+    /// A scripted world: the app exits after `posts_needed` close requests were posted, or once the scripted user has
+    /// answered in its window (`user_closes_after` of waiting).
     struct World {
         running: bool,
-        closes: u32,
+        posts: u32,
+        rechecks: u32,
         asked: Vec<Prompt>,
         slept: Duration,
         answers: Vec<Answer>,
-        closes_needed: u32,
+        posts_needed: u32,
+        user_closes_after: Option<Duration>,
     }
 
     fn run(silent: bool, w: &mut World) -> Outcome {
@@ -205,25 +243,38 @@ mod tests {
                     w.answers.remove(0)
                 }
             },
-            &mut || {
+            &mut |r| {
                 let mut w = w.borrow_mut();
-                w.closes += 1;
-                if w.closes >= w.closes_needed {
+                match r {
+                    CloseRequest::Post => {
+                        w.posts += 1;
+                        if w.posts >= w.posts_needed {
+                            w.running = false;
+                        }
+                    }
+                    CloseRequest::RecheckOnly => w.rechecks += 1,
+                }
+            },
+            &mut |d| {
+                let mut w = w.borrow_mut();
+                w.slept += d;
+                if w.user_closes_after.is_some_and(|t| w.slept >= t) {
                     w.running = false;
                 }
             },
-            &mut |d| w.borrow_mut().slept += d,
         )
     }
 
-    fn world(running: bool, answers: Vec<Answer>, closes_needed: u32) -> World {
+    fn world(running: bool, answers: Vec<Answer>, posts_needed: u32) -> World {
         World {
             running,
-            closes: 0,
+            posts: 0,
+            rechecks: 0,
             asked: vec![],
             slept: Duration::ZERO,
             answers,
-            closes_needed,
+            posts_needed,
+            user_closes_after: None,
         }
     }
 
@@ -233,7 +284,7 @@ mod tests {
             let mut w = world(false, vec![], 1);
             assert_eq!(run(silent, &mut w), Outcome::Clear);
             assert!(w.asked.is_empty());
-            assert_eq!(w.closes, 0);
+            assert_eq!(w.posts, 0);
         }
     }
 
@@ -242,7 +293,7 @@ mod tests {
         let mut w = world(true, vec![Answer::Primary], 1);
         assert_eq!(run(true, &mut w), Outcome::Refused);
         assert!(w.asked.is_empty());
-        assert_eq!(w.closes, 0);
+        assert_eq!(w.posts, 0);
         assert!(w.running);
     }
 
@@ -250,7 +301,7 @@ mod tests {
     fn cancel_leaves_the_app_alone() {
         let mut w = world(true, vec![Answer::Cancel], 1);
         assert_eq!(run(false, &mut w), Outcome::Cancelled);
-        assert_eq!(w.closes, 0);
+        assert_eq!(w.posts, 0);
         assert!(w.running);
     }
 
@@ -259,17 +310,39 @@ mod tests {
         let mut w = world(true, vec![Answer::Primary], 1);
         assert_eq!(run(false, &mut w), Outcome::Clear);
         assert_eq!(w.asked, vec![Prompt::AskToClose]);
-        assert_eq!(w.closes, 1);
+        assert_eq!(w.posts, 1);
     }
 
     #[test]
-    fn an_app_that_stays_gets_a_second_question_after_the_full_wait() {
-        // Needs two close requests: the first wait runs out, the user says try again, the second works.
-        let mut w = world(true, vec![Answer::Primary, Answer::Primary], 2);
+    fn an_app_that_stays_gets_a_second_question_and_is_not_asked_again() {
+        // The first request is posted and the wait runs out (the app is asking its own question). "Try again" only
+        // looks again; the user answers in the app's window and it exits.
+        let mut w = world(true, vec![Answer::Primary, Answer::Primary], 99);
+        w.user_closes_after = Some(CLOSE_WAIT + Duration::from_secs(3));
         assert_eq!(run(false, &mut w), Outcome::Clear);
         assert_eq!(w.asked, vec![Prompt::AskToClose, Prompt::DidNotClose]);
-        assert_eq!(w.closes, 2);
+        assert_eq!(w.posts, 1, "a retry must not post a second close request");
+        assert_eq!(w.rechecks, 1);
         assert!(w.slept >= CLOSE_WAIT, "{:?}", w.slept);
+    }
+
+    #[test]
+    fn only_the_first_question_posts_a_close_request() {
+        assert_eq!(close_request(Prompt::AskToClose), CloseRequest::Post);
+        assert_eq!(
+            close_request(Prompt::DidNotClose),
+            CloseRequest::RecheckOnly
+        );
+    }
+
+    #[test]
+    fn only_a_nekoterm_from_the_install_folder_is_asked_to_close() {
+        // nekoterm.exe with a known path inside the install folder.
+        assert_eq!(role(true, true), Role::Closable);
+        // OpenConsole.exe (the user's shells), a nekoterm.exe whose path is unreadable: counted, never asked.
+        assert_eq!(role(false, true), Role::StillRunningOnly);
+        assert_eq!(role(true, false), Role::StillRunningOnly);
+        assert_eq!(role(false, false), Role::StillRunningOnly);
     }
 
     #[test]
@@ -277,7 +350,7 @@ mod tests {
         let mut w = world(true, vec![Answer::Primary, Answer::Cancel], 99);
         assert_eq!(run(false, &mut w), Outcome::Cancelled);
         assert_eq!(w.asked, vec![Prompt::AskToClose, Prompt::DidNotClose]);
-        assert_eq!(w.closes, 1);
+        assert_eq!(w.posts, 1);
         assert!(w.running);
     }
 

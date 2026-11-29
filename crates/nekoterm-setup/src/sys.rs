@@ -6,6 +6,7 @@ use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 
+use crate::running::{role, Role};
 use windows_sys::core::GUID;
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
@@ -188,6 +189,14 @@ pub fn canon(p: &Path) -> String {
 /// both paths to their long form). A nekoterm.exe whose path cannot be read (access denied, as for another
 /// user's process) counts as possibly running, like install.ps1 does; one that has already exited does not.
 pub fn processes_running_from(dir: &Path) -> Vec<u32> {
+    scan_running_from(dir)
+        .into_iter()
+        .map(|(pid, _)| pid)
+        .collect()
+}
+
+/// The same processes with what each one is for: only `Role::Closable` ones may be sent a close request.
+pub fn scan_running_from(dir: &Path) -> Vec<(u32, Role)> {
     let prefix = format!("{}\\", canon(dir));
     let mut hits = Vec::new();
     // SAFETY: plain ToolHelp enumeration; every handle opened here is closed.
@@ -212,7 +221,7 @@ pub fn processes_running_from(dir: &Path) -> Vec<u32> {
                 if h.is_null() {
                     // 5 = access denied: the process exists but is not ours to inspect.
                     if is_neko && GetLastError() == 5 {
-                        hits.push(e.th32ProcessID);
+                        hits.push((e.th32ProcessID, role(true, false)));
                     }
                 } else {
                     let mut buf = [0u16; 1024];
@@ -220,12 +229,12 @@ pub fn processes_running_from(dir: &Path) -> Vec<u32> {
                     if QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut len) != 0 {
                         let path = String::from_utf16_lossy(&buf[..len as usize]);
                         if canon(Path::new(&path)).starts_with(&prefix) {
-                            hits.push(e.th32ProcessID);
+                            hits.push((e.th32ProcessID, role(is_neko, true)));
                         }
                     } else if is_neko {
                         let mut code = 0u32;
                         if GetExitCodeProcess(h, &mut code) != 0 && code == 259 {
-                            hits.push(e.th32ProcessID);
+                            hits.push((e.th32ProcessID, role(true, false)));
                         }
                     }
                     CloseHandle(h);
