@@ -8,7 +8,7 @@
 //! 2. **Nothing is downloaded until the user clicks**, and the check sends nothing about the user:
 //!    one `GET` with a `User-Agent: NekoTerm/<version>` header ([`check`]).
 //!
-//! The pieces: [`version`] (strict `vX.Y.Z`), [`release`] (strict JSON, asset choice by exact
+//! The pieces: [`version`] (strict `vX.Y.Z` or `vX.Y.Z-rc.N`), [`release`] (strict JSON, asset choice by exact
 //! name), [`http`] (https only, host list, bounded redirects and bodies), [`verify`] (minisign and
 //! the trusted comment), [`download`] (bounded, cancellable, verified before it gets its name) and
 //! [`platform`] (what differs per OS: how the file is opened, whether and how the installer runs).
@@ -26,7 +26,7 @@ mod version;
 
 #[cfg(feature = "update-test-hooks")]
 pub use check::check_with_timeout;
-pub use check::{CheckOutcome, NoUpdate, check};
+pub use check::{Channel, CheckOutcome, NoUpdate, check, check_on};
 pub use config::Config;
 #[cfg(feature = "update-test-hooks")]
 pub use download::download_and_verify_hooked;
