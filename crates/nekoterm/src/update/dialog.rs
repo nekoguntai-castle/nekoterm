@@ -108,6 +108,7 @@ impl Render for UpdateDialog {
         let problem = c.problem().map(str::to_string);
         let (done, total) = c.progress();
         let running = c.running();
+        let reopen_tabs = crate::app::settings(cx).reopen_tabs_after_update;
         let (version, title, notes) = match c.offer() {
             Some(o) => (Some(o.version), o.title.clone(), o.notes.clone()),
             None => (None, String::new(), String::new()),
@@ -146,6 +147,21 @@ impl Render for UpdateDialog {
                     .rounded(px(4.0))
                     .child(lines),
             );
+        }
+        if notes.is_empty() && version.is_some() {
+            body = body.child(
+                div()
+                    .text_color(hsla(p.text_dim))
+                    .child("This release has no notes."),
+            );
+        }
+        if installable && version.is_some() {
+            let line = if reopen_tabs {
+                "After the update NekoTerm reopens your tabs as Reconnect tabs (nothing connects by itself) and shows these notes in a What's new tab. Change this in Settings, General."
+            } else {
+                "After the update NekoTerm shows these notes in a What's new tab. Your tabs are not reopened (Settings, General)."
+            };
+            body = body.child(div().text_color(hsla(p.text_dim)).child(line));
         }
         match phase {
             Phase::Downloading => {

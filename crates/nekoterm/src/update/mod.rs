@@ -22,6 +22,7 @@
 
 pub mod dialog;
 mod hooks;
+pub mod restore;
 pub mod state;
 mod strip;
 
@@ -99,7 +100,7 @@ pub struct UpdateController {
 
 impl EventEmitter<UpdateEvent> for UpdateController {}
 
-fn now_secs() -> u64 {
+pub(crate) fn now_secs() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -687,6 +688,16 @@ impl UpdateController {
                 ))
             }
         }
+    }
+
+    /// Version, title and notes of the offer being installed (already written out as plain text by
+    /// the core): what the "What's new" tab shows after the restart. Only while the verified
+    /// installer is the one for that offer.
+    pub fn install_notes(&self) -> Option<(String, String, String)> {
+        let o = self.m.offer()?;
+        let v = self.m.verified()?;
+        (v.version().to_string() == o.version.to_string())
+            .then(|| (o.version.to_string(), o.title.clone(), o.notes.clone()))
     }
 
     /// The fixed address to send people to where there is no installer.

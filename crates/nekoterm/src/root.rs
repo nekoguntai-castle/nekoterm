@@ -22,6 +22,7 @@ use crate::connect::PlanDefaults;
 use crate::connect::SavedSecrets;
 use crate::connect::flow::{self, Prepared};
 use crate::files::board;
+use crate::notice_view::{NoticeEvent, NoticeKind, NoticeView};
 use crate::palette_view::CommandPalette;
 use crate::quick_connect::{QuickConnect, QuickEvent};
 use crate::quick_form;
@@ -68,6 +69,8 @@ enum Pane {
     Ssh(Entity<SshView>),
     /// A telnet or serial tab.
     Stream(Entity<StreamView>),
+    /// A tab with no session: "What's new", or a Reconnect tab after an update (`notice_view`).
+    Notice(Entity<NoticeView>),
 }
 
 impl Pane {
@@ -76,6 +79,7 @@ impl Pane {
             Pane::Local(v) => v.read(cx).title.clone(),
             Pane::Ssh(v) => v.read(cx).title(cx),
             Pane::Stream(v) => v.read(cx).title(cx),
+            Pane::Notice(v) => v.read(cx).title(),
         }
     }
     /// The pane's own sanitised title for the tab strip: what the shell or server set, or for a
@@ -98,6 +102,7 @@ impl Pane {
             Pane::Local(v) => v.focus_handle(cx),
             Pane::Ssh(v) => v.focus_handle(cx),
             Pane::Stream(v) => v.focus_handle(cx),
+            Pane::Notice(v) => v.focus_handle(cx),
         }
     }
     fn element(&self) -> gpui::AnyElement {
@@ -105,6 +110,7 @@ impl Pane {
             Pane::Local(v) => v.clone().into_any_element(),
             Pane::Ssh(v) => v.clone().into_any_element(),
             Pane::Stream(v) => v.clone().into_any_element(),
+            Pane::Notice(v) => v.clone().into_any_element(),
         }
     }
     /// Every focus handle this pane can hold (terminal, prompt fields, the connecting screen).
@@ -113,6 +119,7 @@ impl Pane {
             Pane::Local(v) => vec![v.focus_handle(cx)],
             Pane::Ssh(v) => v.read(cx).handles(cx),
             Pane::Stream(v) => v.read(cx).handles(cx),
+            Pane::Notice(v) => v.read(cx).handles(),
         }
     }
     fn has_prompt(&self, cx: &gpui::App) -> bool {
@@ -129,6 +136,7 @@ impl Pane {
                 .read(cx)
                 .terminal_view()
                 .is_some_and(|t| t.read(cx).is_running()),
+            Pane::Notice(_) => false,
         }
     }
     /// The pane's session is live and the keyboard reaches its program: not ended, not
@@ -145,6 +153,7 @@ impl Pane {
                 let s = v.read(cx);
                 s.at_terminal(cx) && s.terminal_view().is_some_and(|t| t.read(cx).session_live())
             }
+            Pane::Notice(_) => false,
         }
     }
     /// The logging settings the next session of this pane starts with (the running log is untouched).
@@ -153,6 +162,7 @@ impl Pane {
             Pane::Local(v) => v.update(cx, |v, _| v.set_log_spec(spec)),
             Pane::Ssh(v) => v.update(cx, |v, _| v.set_log_spec(spec)),
             Pane::Stream(v) => v.update(cx, |v, _| v.set_log_spec(spec)),
+            Pane::Notice(_) => {}
         }
     }
     /// The file browser, when this pane is one and it is up.
@@ -172,6 +182,7 @@ impl Pane {
             Pane::Local(v) => Some(v.clone()),
             Pane::Ssh(v) => v.read(cx).terminal_view(),
             Pane::Stream(v) => v.read(cx).terminal_view(),
+            Pane::Notice(_) => None,
         }
     }
 }
@@ -193,6 +204,9 @@ struct PaneState {
     log: LogMeta,
     /// A private quick connect: the tab says so, and nothing about it was saved (`SshStart::private`).
     private: bool,
+    /// The text a (non-private) quick connect was opened from; what a Reconnect tab after an update
+    /// uses to open it again. Never holds a password (an address with one is refused before a tab exists).
+    quick_text: Option<String>,
     /// The subscription to the view's events. Its closure captures the pane id, never a tab.
     _sub: Subscription,
 }
@@ -1023,6 +1037,8 @@ impl Root {
         // instead of the default local shell (the shell was not prefetched either, see `main`).
         let asked = !initial.is_empty();
         self.open_requests(initial, window, cx);
+        // After an update installed from inside the app: the tabs that were open, as Reconnect tabs.
+        let whats_new = self.reopen_after_update(window, cx);
         // Always taken, so a prefetched shell the settings do not allow is killed right away.
         let prefetched = take_prefetched_shell();
         if self.ws.is_empty() && !asked {
@@ -1037,6 +1053,188 @@ impl Root {
                 window,
                 cx,
             );
+        }
+        // Last, so it is the tab in front: the notes of the version now running.
+        if let Some(w) = whats_new {
+            self.open_notice_tab(NoticeKind::WhatsNew(w), window, cx);
+        }
+    }
+
+    /// The one-time exception to "restore on start is opt-in" (docs/ui-design.md, D3): when the
+    /// previous run quit to install an update from inside the app, it left a file
+    /// (`update::restore`). If it is fresh and for exactly this version, the tabs that were open
+    /// come back (when the setting is on) and the notes are returned for the "What's new" tab.
+    /// The file is deleted whatever it held, so it applies once. Nothing connects: a saved or quick
+    /// connection becomes a Reconnect tab; a plain local shell starts fresh (it is no connection,
+    /// holds no secret and asks nothing). The one small file is read here on the UI thread, once,
+    /// bounded to 256 KB (not the store).
+    fn reopen_after_update(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<crate::update::restore::WhatsNew> {
+        use crate::update::restore::{self, TabKind, Taken};
+        // A temporary profile writes nothing and reads nothing; a store that did not open leaves
+        // the file for the next start.
+        if self.temporary || app::is_temporary(cx) || !matches!(self.phase, Phase::Ready) {
+            return None;
+        }
+        let dir = nekoterm_store::default_data_dir().ok()?;
+        let read = match restore::take(&dir, crate::update::now_secs(), env!("CARGO_PKG_VERSION")) {
+            Taken::NoFile => return None,
+            Taken::Rejected(why) => {
+                eprintln!(
+                    "nekoterm: update: the saved tabs from before a restart were ignored ({why:?})"
+                );
+                return None;
+            }
+            Taken::Found(s) => Ok(*s),
+        };
+        let plan = restore::decide(read, self.settings.reopen_tabs_after_update);
+        eprintln!(
+            "nekoterm: update: reopening {} tab(s) after the update{}",
+            plan.tabs.len(),
+            if plan.whats_new.is_some() {
+                " and showing what's new"
+            } else {
+                ""
+            }
+        );
+        for rec in plan.tabs {
+            match rec.kind {
+                TabKind::Local => {
+                    self.new_local_with(None, None, Layers::default(), None, None, None, window, cx)
+                }
+                _ => {
+                    self.open_notice_tab(NoticeKind::Reconnect(rec), window, cx);
+                }
+            }
+        }
+        plan.whats_new
+    }
+
+    /// A tab that holds no session (`notice_view`).
+    fn open_notice_tab(
+        &mut self,
+        kind: NoticeKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<PaneId> {
+        let id = PaneId::alloc();
+        let title = crate::notice_view::title_of(&kind);
+        let view = cx.new(|cx| NoticeView::new(kind, cx));
+        let sub = cx.subscribe_in(
+            &view,
+            window,
+            move |this, _v, ev: &NoticeEvent, window, cx| match ev {
+                NoticeEvent::Reconnect => this.reconnect_restored(id, window, cx),
+            },
+        );
+        self.push_tab(
+            id,
+            Pane::Notice(view),
+            title,
+            None,
+            Layers::default(),
+            LogMeta::default(),
+            sub,
+            Placement::NewTab,
+            window,
+            cx,
+        )
+        .then_some(id)
+    }
+
+    /// Enter (or the button) on a Reconnect tab: open that session the usual way (its questions
+    /// about host keys, unlocking and passwords are asked as always) and drop the placeholder.
+    /// The new tab opens at the end of the strip. A refused address keeps the placeholder.
+    fn reconnect_restored(&mut self, id: PaneId, window: &mut Window, cx: &mut Context<Self>) {
+        use crate::update::restore::TabKind;
+        let rec = self.ws.pane(id).and_then(|p| match &p.view {
+            Pane::Notice(v) => v.read(cx).record().cloned(),
+            _ => None,
+        });
+        let Some(rec) = rec else { return };
+        match rec.kind {
+            TabKind::Local => {
+                self.close_pane(id, window, cx);
+                self.new_local_tab(window, cx);
+            }
+            TabKind::Bookmark { id: bookmark } => {
+                self.close_pane(id, window, cx);
+                self.connect_bookmark(bookmark, Dest::NewTab, window, cx);
+            }
+            TabKind::Quick { text } => match self.connect_quick_text(&text, false, window, cx) {
+                Ok(()) => self.close_pane(id, window, cx),
+                Err(r) => self.toast(ToastLevel::Warning, r.message, cx),
+            },
+        }
+    }
+
+    /// The tabs to write down before an update restart: one record per session. Private quick
+    /// connects, Files panes and sessions with no address to open again (command line, deep link)
+    /// leave nothing; a Reconnect tab not yet used is carried over; the What's new tab is not.
+    fn restore_records(&self, cx: &gpui::App) -> Vec<crate::update::restore::TabRecord> {
+        use crate::update::restore::{TabKind, TabRecord};
+        let mut out = Vec::new();
+        for tab in &self.ws.tabs {
+            for id in tab.layout.leaves() {
+                let Some(ps) = self.ws.pane(id) else { continue };
+                if ps.private {
+                    continue;
+                }
+                let kind = match &ps.view {
+                    Pane::Notice(v) => {
+                        if let Some(r) = v.read(cx).record() {
+                            out.push(r.clone());
+                        }
+                        continue;
+                    }
+                    Pane::Ssh(v) if v.read(cx).is_files_pane() => continue,
+                    Pane::Local(_) if ps.bookmark_id.is_none() => TabKind::Local,
+                    _ => match (&ps.bookmark_id, &ps.quick_text) {
+                        (Some(b), _) => TabKind::Bookmark { id: b.clone() },
+                        (None, Some(t)) => TabKind::Quick { text: t.clone() },
+                        _ => continue,
+                    },
+                };
+                let title = match kind {
+                    TabKind::Local => String::new(),
+                    _ => ps.view.label(cx),
+                };
+                out.extend(TabRecord::new(kind, &title));
+            }
+        }
+        out
+    }
+
+    /// Right before the installer starts: write the snapshot (`update::restore`). A failure is
+    /// logged and the update goes on without it.
+    fn write_restore_snapshot(&self, cx: &gpui::App) {
+        use crate::update::restore::{self, Snapshot};
+        if self.temporary || app::is_temporary(cx) {
+            return;
+        }
+        let Some((version, title, notes)) = self.update.read(cx).install_notes() else {
+            return;
+        };
+        let tabs = if self.settings.reopen_tabs_after_update {
+            self.restore_records(cx)
+        } else {
+            Vec::new()
+        };
+        let n = tabs.len();
+        let snap = Snapshot::build(&version, &title, &notes, tabs, crate::update::now_secs());
+        match nekoterm_store::default_data_dir() {
+            Ok(dir) => match restore::write(&dir, &snap) {
+                Ok(()) => eprintln!(
+                    "nekoterm: update: saved {n} tab(s) and the notes of {version} for the restart"
+                ),
+                Err(e) => {
+                    eprintln!("nekoterm: update: could not save the tabs for the restart: {e}")
+                }
+            },
+            Err(e) => eprintln!("nekoterm: update: could not save the tabs for the restart: {e}"),
         }
     }
 
@@ -1308,6 +1506,7 @@ impl Root {
                     Pane::Local(v) => v.update(cx, |v, cx| v.apply(&s, t, window, cx)),
                     Pane::Ssh(v) => v.update(cx, |v, cx| v.apply(&s, t, window, cx)),
                     Pane::Stream(v) => v.update(cx, |v, cx| v.apply(&s, t, window, cx)),
+                    Pane::Notice(_) => {}
                 }
             }
         }
@@ -1428,6 +1627,7 @@ impl Root {
             layers,
             log,
             private: false,
+            quick_text: None,
             _sub: sub,
         };
         let idx = match at {
@@ -2068,7 +2268,7 @@ impl Root {
             .panes()
             .filter_map(|(id, p)| match &p.view {
                 Pane::Ssh(v) => v.read(cx).offer_target().map(|(b, d)| (id, b, d)),
-                Pane::Local(_) | Pane::Stream(_) => None,
+                Pane::Local(_) | Pane::Stream(_) | Pane::Notice(_) => None,
             })
             .collect();
         if offers.is_empty() {
@@ -2307,6 +2507,7 @@ impl Root {
                     }
                 }
                 Pane::Local(v) => v.update(cx, |v, _| v.set_viewport(sz, window)),
+                Pane::Notice(_) => {}
             }
         }
     }
@@ -2678,8 +2879,13 @@ impl Root {
     /// (an error notice stays 8 seconds) and closes after that.
     fn finish_quit(&mut self, install: bool, cx: &mut Context<Self>) {
         if install {
+            // Before the installer: its restart reads this (and a failed start removes it again).
+            self.write_restore_snapshot(cx);
             let started = self.update.update(cx, |u, cx| u.start_installer(cx));
             if let Err(why) = started {
+                if let Ok(dir) = nekoterm_store::default_data_dir() {
+                    crate::update::restore::remove(&dir);
+                }
                 self.toast(
                     ToastLevel::Error,
                     format!("{why} NekoTerm closes in a few seconds."),
@@ -4585,16 +4791,26 @@ impl Root {
             );
         }
         self.close_quick_connect(window, cx);
-        match prepared {
-            quick_form::Prepared::Stream(plan) => self.open_stream(*plan, window, cx),
-            quick_form::Prepared::Ssh(start) => self.open_ssh(
+        let placed = match prepared {
+            quick_form::Prepared::Stream(plan) => {
+                self.open_stream_at(*plan, Placement::NewTab, window, cx)
+            }
+            quick_form::Prepared::Ssh(start) => self.open_ssh_at(
                 *start,
                 SavedSecrets::default(),
                 Layers::default(),
                 None,
+                Placement::NewTab,
                 window,
                 cx,
             ),
+        };
+        // Kept so that an update restart can offer to open it again (never for a Private one).
+        if !private
+            && let Some(p) = placed.and_then(|id| self.ws.pane_mut(id))
+            && p.bookmark_id.is_none()
+        {
+            p.quick_text = Some(text.trim().to_string());
         }
         Ok(())
     }
@@ -4822,7 +5038,7 @@ impl Root {
                 let existing = match dest {
                     Dest::Pane(id) => self.ws.pane(id).and_then(|p| match &p.view {
                         Pane::Ssh(v) => Some((id, v.clone())),
-                        Pane::Local(_) | Pane::Stream(_) => None,
+                        Pane::Local(_) | Pane::Stream(_) | Pane::Notice(_) => None,
                     }),
                     Dest::ActiveIfDead => match self.ws.active_pane() {
                         Some((

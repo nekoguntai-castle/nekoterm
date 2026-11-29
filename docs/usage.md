@@ -122,3 +122,7 @@ A profile is a named set of terminal settings: theme, font family and size, curs
 - **Use one in a bookmark**: the editor's "Profile" choice (Default profile, or a profile by name). A bookmark that names a profile that no longer exists shows "Profile not found (uses the default)".
 - **Live**: open tabs follow a profile change as soon as it is made (values edited, profile created, deleted or imported, default changed). A rename or a reorder changes nothing in a tab. A tab opened from a bookmark keeps the profile the bookmark named when it opened; deleting that profile makes the tab fall back to what its bookmark names now (the default profile when it names none), while tabs on other profiles are unaffected. Changing a bookmark's profile applies to the next tab.
 - Search in Settings finds the Profiles page and its rows ("profile", "default profile", "inherited").
+
+## After an update
+
+If you install an update from inside NekoTerm (Install in the update details), the next start opens a **What's new in <version>** tab with the release notes, and brings your tabs back as **Reconnect** tabs: each one shows its title and a Reconnect button (or press Enter). Nothing connects until you do that, and no password is kept. A plain local shell simply starts again. Private quick connects are not brought back. This happens once, only after an in-app update. To turn it off: Settings, General, **After an update, reopen my tabs** (the What's new tab still opens).

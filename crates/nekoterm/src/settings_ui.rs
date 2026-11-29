@@ -1286,6 +1286,7 @@ impl SettingsDialog {
         let s = &self.s;
         let confirm = s.confirm_on_close;
         let check_updates = s.check_updates;
+        let reopen_tabs = s.reopen_tabs_after_update;
         let hist = s.history_enabled;
         let uc = self.s.update_channel;
         let uc_seg =
@@ -1341,6 +1342,25 @@ impl SettingsDialog {
                         this.queue(
                             "check_updates",
                             move |s| s.check_updates = !check_updates,
+                            cx,
+                        )
+                    }),
+                ),
+                p,
+                cx,
+            ))
+            .child(self.setting_row(
+                "reopen_tabs_after_update",
+                checkbox(
+                    "reopen-tabs-after-update",
+                    "After an update, reopen my tabs",
+                    reopen_tabs,
+                    true,
+                    p,
+                    cx.listener(move |this, _e, _w, cx| {
+                        this.queue(
+                            "reopen_tabs_after_update",
+                            move |s| s.reopen_tabs_after_update = !reopen_tabs,
                             cx,
                         )
                     }),

@@ -63,6 +63,10 @@ pub struct AppSettings {
     pub check_updates: bool,
     /// Which releases the check may offer (see [`UpdateChannel`]). Machine-local, not portable.
     pub update_channel: UpdateChannel,
+    /// After an update installed from inside the app restarts NekoTerm, reopen the tabs that were
+    /// open (as Reconnect tabs; nothing connects by itself). One time, and only after an in-app
+    /// update: this is not "restore on start". Machine-local, not portable.
+    pub reopen_tabs_after_update: bool,
     pub default_shell: Option<String>,
     pub default_shell_args: Vec<String>,
     /// action name -> key chord (e.g. `"new_tab": "ctrl-shift-t"`).
@@ -101,6 +105,7 @@ impl Default for AppSettings {
             confirm_on_close: true,
             check_updates: true,
             update_channel: UpdateChannel::Follow,
+            reopen_tabs_after_update: true,
             default_shell: None,
             default_shell_args: Vec::new(),
             keybindings: BTreeMap::new(),
