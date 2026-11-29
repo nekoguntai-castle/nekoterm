@@ -32,7 +32,7 @@ serial) drive the terminal through one interface (`nekoterm_core::stream`: `Byte
 * **Notices and the end**: NekoTerm's own messages (a link lost, input refused, a saved password not used, a log that cannot keep up)
   are shown only in the tab's notice bar, which the remote side cannot draw into: text a server prints into the terminal, however it
   imitates a notice, is terminal text. Each tab keeps a history of its notices ("Notices" in the bar), and the palette can dismiss
-  them. When a session ends the tab keeps its scrollback and says why; Enter reconnects (telnet and serial) once the banner has been
+  them. When a session ends the tab keeps its scrollback and shows the disconnect banner ([disconnect-banner.md](disconnect-banner.md): reason in plain words, R reconnect, E edit and retry, C close); Enter reconnects (telnet and serial) once the banner has been
   up for a moment (a held or too early key does nothing), waits 1 s, 2 s, 5 s, 10 s after attempts that never connected, never
   restarts a live session, and says when a reconnect sends the saved password again.
 * **Session logging** (Settings, Logging; per bookmark in the editor; palette commands "Start / stop logging this tab" and "Open the

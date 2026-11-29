@@ -136,7 +136,7 @@ fn open_returns_at_once_and_a_failure_is_the_final_event() {
         Some(SessionEvent::StateChanged(StateChange::Connecting))
     ));
     assert!(
-        matches!(ev.all.last(), Some(SessionEvent::End(SessionEnd::Failed(m))) if m.contains("could not open")),
+        matches!(ev.all.last(), Some(SessionEvent::End(SessionEnd::Faulted { why, .. })) if why.contains("could not open")),
         "{:?}",
         ev.all
     );

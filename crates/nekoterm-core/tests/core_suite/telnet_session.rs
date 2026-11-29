@@ -263,7 +263,13 @@ fn connect_timeout_is_bounded() {
     assert!(
         matches!(
             c.wait_end(Duration::from_secs(3)),
-            Some(SessionEnd::Failed(_))
+            Some(SessionEnd::Faulted {
+                fault: nekoterm_core::stream::Fault::TimedOut
+                    | nekoterm_core::stream::Fault::Refused
+                    | nekoterm_core::stream::Fault::NetworkUnreachable
+                    | nekoterm_core::stream::Fault::NameNotResolved,
+                ..
+            })
         ),
         "{:?}",
         c.end
@@ -277,7 +283,7 @@ fn connect_timeout_is_bounded() {
         assert!(t0.elapsed() < Duration::from_millis(200));
         let mut c = Collector::new(rx);
         assert!(
-            matches!(c.wait_end(T), Some(SessionEnd::Failed(m)) if m.contains("invalid host")),
+            matches!(c.wait_end(T), Some(SessionEnd::Faulted { why, .. }) if why.contains("invalid host")),
             "{bad:?}"
         );
     }
@@ -355,7 +361,13 @@ fn a_connection_failure_is_the_final_event_with_no_data_before_it() {
     // Port 1 on loopback: refused.
     let (_s, rx) = TelnetSession::connect("127.0.0.1", 1, TelnetOptions::new(80, 24)).unwrap();
     let mut c = Collector::new(rx);
-    assert!(matches!(c.wait_end(T), Some(SessionEnd::Failed(_))));
+    assert!(matches!(
+        c.wait_end(T),
+        Some(SessionEnd::Faulted {
+            fault: nekoterm_core::stream::Fault::Refused,
+            ..
+        })
+    ));
     assert!(c.data.is_empty());
     assert_eq!(c.after_end, 0);
 }

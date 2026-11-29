@@ -282,6 +282,7 @@ pub fn map_end(f: Flavour, e: stream::SessionEnd) -> SessionEnd {
                 .to_string(),
         ),
         stream::SessionEnd::Failed(m) => SessionEnd::Failed(m),
+        stream::SessionEnd::Faulted { fault, why } => SessionEnd::Faulted { fault, why },
     }
 }
 

@@ -25,6 +25,7 @@ mod confirm;
 mod connect;
 mod deep_link;
 mod dialogs;
+mod disconnect;
 mod editor;
 mod files;
 mod import_export;

@@ -1,9 +1,16 @@
 //! The status strip at the bottom of a tab whose session ended but stays open.
-//! Local and SSH tabs draw it with this one function.
+//! Local tabs draw it with `end_banner_sized`; remote tabs (SSH, telnet, serial) with `down_banner`:
+//! the reason in plain words, the letters R, E and C as buttons, or the inline edit form.
 
+use crate::disconnect::{Action, FormError, FormKind, Shown, Tone};
 use crate::theme::{Theme, hsla};
+use crate::ui::text_buffer::Charset;
+use crate::ui::text_field::{FieldEvent, TextField};
 use alacritty_terminal::vte::ansi::Rgb;
-use gpui::{AnyElement, IntoElement, ParentElement, SharedString, Styled, div, px};
+use gpui::{
+    AnyElement, AppContext as _, Context, Entity, InteractiveElement, IntoElement, ParentElement,
+    SharedString, StatefulInteractiveElement, Styled, Subscription, Window, div, px,
+};
 
 pub fn end_banner_sized(
     theme: &Theme,
@@ -29,5 +36,226 @@ pub fn end_banner_sized(
                 .text_color(hsla(color))
                 .child(msg),
         )
+        .into_any_element()
+}
+
+/// The inline form of "Edit and retry": one text field per value of [`FormKind::labels`].
+/// It exists only while its view's session is down; the view drops it when a new attempt starts.
+pub struct EditForm {
+    kind: FormKind,
+    fields: Vec<Entity<TextField>>,
+    pub error: Option<FormError>,
+    _subs: Vec<Subscription>,
+}
+
+impl EditForm {
+    /// Open the form with `initial` values (in the order of the labels). `on_event` receives what
+    /// the fields report (Enter, Esc, a change).
+    pub fn open<V: 'static>(
+        kind: FormKind,
+        initial: &[String],
+        on_event: impl Fn(&mut V, &FieldEvent, &mut Window, &mut Context<V>) + Clone + 'static,
+        window: &mut Window,
+        cx: &mut Context<V>,
+    ) -> EditForm {
+        let mut fields = Vec::new();
+        let mut subs = Vec::new();
+        for i in 0..kind.labels().len() {
+            let text = initial.get(i).cloned().unwrap_or_default();
+            let digits = i == 1 && kind != FormKind::Serial;
+            let f = cx.new(|cx| {
+                let t = TextField::new(format!("disconnect-edit-{i}"), cx)
+                    .with_text(&text)
+                    .with_max_chars(if digits { 5 } else { 253 });
+                if digits {
+                    t.with_charset(Charset::Digits)
+                } else {
+                    t
+                }
+            });
+            let cb = on_event.clone();
+            subs.push(
+                cx.subscribe_in(&f, window, move |this, _f, ev: &FieldEvent, window, cx| {
+                    cb(this, ev, window, cx)
+                }),
+            );
+            fields.push(f);
+        }
+        if let Some(first) = fields.first() {
+            first.update(cx, |f, _| f.focus(window));
+        }
+        EditForm {
+            kind,
+            fields,
+            error: None,
+            _subs: subs,
+        }
+    }
+
+    pub fn kind(&self) -> FormKind {
+        self.kind
+    }
+
+    pub fn values(&self, cx: &gpui::App) -> Vec<String> {
+        self.fields
+            .iter()
+            .map(|f| f.read(cx).text().to_string())
+            .collect()
+    }
+
+    pub fn handles(&self, cx: &gpui::App) -> Vec<gpui::FocusHandle> {
+        use gpui::Focusable as _;
+        self.fields
+            .iter()
+            .map(|f| f.read(cx).focus_handle(cx))
+            .collect()
+    }
+
+    pub fn mark_error(&mut self, e: Option<FormError>, cx: &mut gpui::App) {
+        self.error = e;
+        for f in &self.fields {
+            f.update(cx, |f, cx| f.set_invalid(e.is_some(), cx));
+        }
+    }
+}
+
+/// What a click on the banner means.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Click {
+    Act(Action),
+    /// Retry with the form's values.
+    Submit,
+    /// Close the form, back to the banner.
+    Back,
+}
+
+/// What the banner shows.
+pub struct DownBanner<'a> {
+    pub shown: &'a Shown,
+    /// Extra lines made by NekoTerm (attempt counts, a warning about a saved password).
+    pub notes: Vec<String>,
+    /// Seconds until Reconnect works again (retry back-off), if any.
+    pub wait: Option<u64>,
+    pub form: Option<&'a EditForm>,
+    pub hint: &'static str,
+}
+
+/// The banner of a remote session that is down: the reason in plain words, the letters as buttons,
+/// or the edit form. Colour: the error colour for a failure, a calmer one for a normal close.
+pub fn down_banner<V: 'static>(
+    theme: &Theme,
+    font_family: SharedString,
+    font_size: f32,
+    m: DownBanner<'_>,
+    cx: &mut Context<V>,
+    run: fn(&mut V, Click, &mut Window, &mut Context<V>),
+) -> AnyElement {
+    let color = match m.shown.tone {
+        Tone::Failure => theme.ansi[9],
+        Tone::Calm => theme.ansi[12],
+    };
+    let button = |id: &'static str, text: String, click: Click, cx: &mut Context<V>| {
+        div()
+            .id(id)
+            .flex_none()
+            .px(px(8.0))
+            .py(px(1.0))
+            .rounded(px(3.0))
+            .border_1()
+            .border_color(hsla(color))
+            .text_color(hsla(color))
+            .cursor_pointer()
+            .hover(move |s| s.bg(hsla(color).opacity(0.18)))
+            // A click on the banner must not take the keyboard from the terminal.
+            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(move |this, _e, window, cx| run(this, click, window, cx)))
+            .child(text)
+    };
+    let mut col = div()
+        .flex()
+        .flex_col()
+        .gap(px(3.0))
+        .font_family(font_family)
+        .text_size(px(font_size))
+        .text_color(hsla(color))
+        .child(m.shown.headline.clone());
+    if let Some(d) = &m.shown.detail {
+        col = col.child(format!(
+            "Details (from the system or server, not NekoTerm): {d}"
+        ));
+    }
+    for n in &m.notes {
+        col = col.child(n.clone());
+    }
+    if let Some(form) = m.form {
+        let mut row = div().flex().flex_row().items_center().gap(px(8.0));
+        for (i, (label, f)) in form.kind().labels().iter().zip(&form.fields).enumerate() {
+            let w = match (form.kind(), i) {
+                (FormKind::Serial, _) => 320.0,
+                (_, 1) => 90.0,
+                _ => 220.0,
+            };
+            row = row.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(4.0))
+                    .child(format!("{label}:"))
+                    .child(div().w(px(w)).child(f.clone())),
+            );
+        }
+        col = col.child(row);
+        if let Some(e) = form.error {
+            col = col.child(e.message());
+        }
+        col = col.child(m.hint);
+        col = col.child(
+            div()
+                .flex()
+                .flex_row()
+                .gap(px(8.0))
+                .child(button(
+                    "disconnect-retry",
+                    "Enter  Retry".into(),
+                    Click::Submit,
+                    cx,
+                ))
+                .child(button(
+                    "disconnect-back",
+                    "Esc  Back".into(),
+                    Click::Back,
+                    cx,
+                )),
+        );
+    } else {
+        let mut row = div().flex().flex_row().gap(px(8.0));
+        for a in Action::ALL {
+            let id = match a {
+                Action::Reconnect => "disconnect-r",
+                Action::Edit => "disconnect-e",
+                Action::Close => "disconnect-c",
+            };
+            let mut text = format!("{}  {}", a.letter(), a.label());
+            if a == Action::Reconnect
+                && let Some(s) = m.wait
+            {
+                text = format!("{text} (in {s} s)");
+            }
+            row = row.child(button(id, text, Click::Act(a), cx));
+        }
+        col = col.child(row);
+    }
+    div()
+        .absolute()
+        .left_0()
+        .right_0()
+        .bottom_0()
+        .px_3()
+        .py_1()
+        .bg(hsla(theme.tab_bar_bg))
+        .border_t_1()
+        .border_color(hsla(color))
+        .child(col)
         .into_any_element()
 }

@@ -127,7 +127,10 @@ fn check_host(host: &str) -> io::Result<()> {
 /// limit of its own here: sessions bound the whole thing with `connect_timeout`.)
 fn resolve_and_connect(host: &str, port: u16, timeout: Duration) -> io::Result<TcpStream> {
     check_host(host)?;
-    let addrs: Vec<SocketAddr> = (host, port).to_socket_addrs()?.collect();
+    let addrs: Vec<SocketAddr> = (host, port)
+        .to_socket_addrs()
+        .map_err(crate::stream::name_not_resolved)?
+        .collect();
     let mut last = io::Error::new(
         io::ErrorKind::NotFound,
         "the name did not resolve to an address",
@@ -465,7 +468,7 @@ impl TelnetSession {
                     Err(e) => stream::finish_early(
                         &shared,
                         launch.out_tx,
-                        SessionEnd::Failed(format!("connect failed: {e}")),
+                        SessionEnd::faulted("connect failed", &e),
                     ),
                 }
             })?;
