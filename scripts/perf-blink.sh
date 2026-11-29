@@ -15,7 +15,7 @@ rm -rf "$OUT"; mkdir -p "$OUT"
 export PATH="$HOME/.cargo/bin:$PATH"
 export NEKOTERM_DATA_DIR="$OUT/data"
 if [ "$MODE" = blink ]; then
-  NEKOTERM_SEED_JSON='{"cursor_blink":true}' cargo test -q --release -p nekoterm seed_settings_json -- --ignored >"$OUT/seed.log" 2>&1 || { cat "$OUT/seed.log"; exit 1; }
+  NEKOTERM_SEED_JSON='{"cursor_blink":true}' cargo test -q --release -p nekoterm-seed seed_settings_json -- --ignored >"$OUT/seed.log" 2>&1 || { cat "$OUT/seed.log"; exit 1; }
 fi
 export VK_ICD_FILENAMES=${VK_ICD_FILENAMES:-/usr/share/vulkan/icd.d/lvp_icd.json}
 export SHELL=/bin/bash

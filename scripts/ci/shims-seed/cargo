@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Lightweight cargo shim used by scripts/ci/e2e-run.sh when pre-built test binaries downloaded
-# from the `test` job are present. Intercepts:
+# from the `build` job are present. Intercepts:
+#   cargo test [-q] [--release] -p nekoterm-seed <seed_name> -- --ignored
 #   cargo test [-q] [--release] -p nekoterm <seed_name> -- --ignored
 #   cargo test [-q] [--release] -p nekoterm-core --features update-test-hooks --test update_fixture -- --ignored
 # and runs the compiled test binary directly so e2e jobs need no Rust build or target cache.
@@ -46,7 +47,7 @@ if [ "${1:-}" = test ]; then
     fi
   done
   if [ "$ok" -eq 1 ] && [ "$has_ignored" -eq 1 ]; then
-    if [ "$pkg" = nekoterm ] && [ -z "$features" ] && [ -z "$test_target" ] && [ -n "$filter" ] \
+    if { [ "$pkg" = nekoterm-seed ] || [ "$pkg" = nekoterm ]; } && [ -z "$features" ] && [ -z "$test_target" ] && [ -n "$filter" ] \
        && [ -n "${NEKOTERM_SEED_BIN:-}" ] && [ -x "$NEKOTERM_SEED_BIN" ]; then
       exec "$NEKOTERM_SEED_BIN" "$filter" --ignored
     fi

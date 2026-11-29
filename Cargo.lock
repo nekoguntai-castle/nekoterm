@@ -4151,6 +4151,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "nekoterm-seed"
+version = "0.1.0-rc.2"
+dependencies = [
+ "nekoterm-core",
+ "nekoterm-store",
+ "serde_json",
+]
+
+[[package]]
 name = "nekoterm-setup"
 version = "0.1.0-rc.2"
 dependencies = [

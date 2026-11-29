@@ -11,7 +11,7 @@ OUT=${1:-$ROOT/target/perf-sidebar}
 BIN=${NEKOTERM_BIN:-$ROOT/target/release/nekoterm}
 rm -rf "$OUT"; mkdir -p "$OUT"
 export PATH="$HOME/.cargo/bin:$PATH"
-NEKOTERM_DATA_DIR="$OUT/data" cargo test -q -p nekoterm seed_demo_data -- --ignored >"$OUT/seed.log" 2>&1 || { echo "seeding failed"; cat "$OUT/seed.log"; exit 1; }
+NEKOTERM_DATA_DIR="$OUT/data" cargo test -q -p nekoterm-seed seed_demo_data -- --ignored >"$OUT/seed.log" 2>&1 || { echo "seeding failed"; cat "$OUT/seed.log"; exit 1; }
 export VK_ICD_FILENAMES=${VK_ICD_FILENAMES:-/usr/share/vulkan/icd.d/lvp_icd.json}
 N=$((90 + RANDOM % 500)); while [ -e "/tmp/.X11-unix/X$N" ]; do N=$((N + 1)); done
 export DISPLAY=:$N

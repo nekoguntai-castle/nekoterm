@@ -247,7 +247,7 @@ check "the smuggled plaintext password was not stored" "! grep -aq PLAINTEXT-IN-
 key Escape 1.0
 # --- an export that holds saved passwords: the passphrase field is there before the first preview
 ENC="$OUT/encrypted-export.json"
-NEKOTERM_DATA_DIR="$OUT/data-enc" NEKOTERM_IMPORT_FILE="$ENC" NEKOTERM_SEED_PASSWORD="$PASSWORD" cargo test -q --release -p nekoterm seed_encrypted_export -- --ignored >"$OUT/seed-enc.log" 2>&1 || { cat "$OUT/seed-enc.log"; FAIL=1; }
+NEKOTERM_DATA_DIR="$OUT/data-enc" NEKOTERM_IMPORT_FILE="$ENC" NEKOTERM_SEED_PASSWORD="$PASSWORD" cargo test -q --release -p nekoterm-seed seed_encrypted_export -- --ignored >"$OUT/seed-enc.log" 2>&1 || { cat "$OUT/seed-enc.log"; FAIL=1; }
 key ctrl+shift+p 0.8; $XI type "import"; sleep 0.4; key Return 1.5
 $XI click $((WX+239)) $((WY+221)); sleep 0.8
 $XI click $((WX+380)) $((WY+179)); sleep 0.3; $XI key ctrl+a
