@@ -11,7 +11,7 @@
 
 mod external;
 
-use crate::actions::{Action, Chord, FontChange, Keymap, TabDirection};
+use crate::actions::{Action, Chord, FontChange, Keymap, TabDirection, TabMove};
 use crate::app::{
     self, AppRequest, ContentArea, DialogKind, EditTarget, KeymapGlobal, Services, SettingsGlobal,
     SettingsSection, ThemesGlobal,
@@ -59,6 +59,7 @@ use std::time::{Duration, Instant};
 
 mod ctx_menu;
 mod quick;
+mod tab_menu;
 
 const DEFAULT_SIDEBAR_WIDTH: f32 = 260.0;
 const MIN_SIDEBAR_WIDTH: f32 = 180.0;
@@ -438,6 +439,10 @@ pub struct Root {
     palette_view: Option<(Entity<CommandPalette>, Subscription)>,
     /// The terminal's right-click menu, while it is open (`root/ctx_menu.rs`).
     term_menu: Option<ctx_menu::TermMenu>,
+    /// A tab's right-click menu, while it is open (`root/tab_menu.rs`).
+    tab_menu: Option<tab_menu::TabMenu>,
+    /// While a tab is dragged: its id and the strip slot the pointer is over.
+    tab_drop: Option<(u64, usize)>,
     quick: Option<(Entity<QuickConnect>, Vec<Subscription>)>,
     toasts: Entity<ToastHost>,
     pending: PendingQueue,
@@ -735,6 +740,8 @@ impl Root {
             palette_prev: None,
             palette_view: None,
             term_menu: None,
+            tab_menu: None,
+            tab_drop: None,
             quick: None,
             toasts,
             pending: PendingQueue::default(),
@@ -2793,7 +2800,9 @@ impl Root {
 
     fn focus_state(&self, window: &Window, cx: &gpui::App) -> FocusState {
         FocusState {
-            menu_open: self.sidebar.read(cx).menu_open() || self.term_menu.is_some(),
+            menu_open: self.sidebar.read(cx).menu_open()
+                || self.term_menu.is_some()
+                || self.tab_menu.is_some(),
             palette_open: self.palette_view.is_some(),
             modals: self.modals.iter().map(|m| m.id).collect(),
             ssh_prompt_in_active_tab: self
@@ -3701,6 +3710,9 @@ impl Root {
         match a {
             Action::NewTab => self.new_local_tab(window, cx),
             Action::CloseTab => self.request_close_tab(self.ws.active, window, cx),
+            Action::MoveTab { direction } => {
+                self.move_active_tab(direction == TabMove::Right, window, cx)
+            }
             Action::CycleTab { direction } => self.cycle(
                 if direction == TabDirection::Next {
                     1
@@ -3712,7 +3724,9 @@ impl Root {
             ),
             // A position with no tab does nothing (`select` ignores it).
             Action::SwitchToTab { index } => {
-                self.select(usize::from(index).saturating_sub(1), window, cx)
+                if let Some(i) = crate::ui::tab_number::target(index, self.ws.tabs.len()) {
+                    self.select(i, window, cx)
+                }
             }
             Action::OpenBookmark { id } => {
                 self.connect_bookmark(id, Dest::ActiveIfDead, window, cx)
@@ -5358,6 +5372,7 @@ impl Root {
 impl Render for Root {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.check_term_menu(window, cx);
+        self.check_tab_menu(window, cx);
         let p = self.palette;
         // Safety net of the focus model (ui/focus.rs): if, after the last frame, focus sits
         // somewhere the owner does not accept, fix it once this frame has been drawn.
@@ -5409,6 +5424,7 @@ impl Render for Root {
             })
             .collect();
         let this = cx.entity();
+        let tab_hooks = self.tab_hooks(cx);
         let (t_sel, t_close, t_new, t_side, t_set) = (
             this.clone(),
             this.clone(),
@@ -5463,6 +5479,7 @@ impl Render for Root {
                     })
                 },
                 move |window, cx| t_new.update(cx, |r, cx| r.new_local_tab(window, cx)),
+                &tab_hooks,
             )))
             .child(
                 div()
@@ -5585,6 +5602,9 @@ impl Render for Root {
             root = root.child(bar);
         }
         root = root.child(body);
+        if let Some(m) = &self.tab_menu {
+            root = root.child(m.element());
+        }
         if let Some(m) = &self.term_menu {
             root = root.child(m.element());
         }
