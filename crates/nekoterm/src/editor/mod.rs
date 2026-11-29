@@ -1771,7 +1771,7 @@ impl BookmarkEditor {
             .child(div().w(px(160.0)).child(self.field("color")));
         c = c.child(form_row(
             "Colour tag",
-            Some("also colours this host's tab, so it stands out".into()),
+            Some("Colours this bookmark's tab and its dot in the sidebar.".into()),
             colour,
             &p,
         ));

@@ -65,6 +65,9 @@ pub struct RowInput {
 pub struct RowCheck {
     pub bad_name: bool,
     pub bad_color: bool,
+    /// The row would pass for a built-in label (`env_label::lookalike`): the reason is shown
+    /// under the row. Looked up from the texts again when drawing; this only marks the field.
+    pub lookalike: bool,
 }
 
 /// The own labels to store, and one check per input row.
@@ -85,6 +88,12 @@ fn usable(r: &RowInput) -> Option<EnvLabel> {
         .find(|l| !l.builtin)
 }
 
+/// Why a row is refused for looking like a built-in label (its name or colour), if it is.
+pub fn row_lookalike(r: &RowInput) -> Option<String> {
+    let color = env_label::parse_color(r.color.trim())?;
+    env_label::lookalike(&r.name, color)
+}
+
 /// The own labels to store for these rows. A usable row is stored as typed. A row with a
 /// problem keeps the entry stored for it so far (it is marked, not deleted: a half-typed colour
 /// must not delete a label that bookmarks use); a new row that was never usable stores nothing.
@@ -96,9 +105,11 @@ pub fn plan_rows(stored: &[EnvLabel], rows: &[RowInput], deleted: &HashSet<Strin
     for r in rows {
         let ok = usable(r);
         let bad_color = env_label::parse_color(r.color.trim()).is_none();
+        let lookalike = row_lookalike(r).is_some();
         checks.push(RowCheck {
             bad_name: ok.is_none() && !bad_color,
             bad_color,
+            lookalike,
         });
         let keep = ok.or_else(|| stored.iter().find(|l| !l.builtin && l.id == r.id).cloned());
         customs.extend(keep);
@@ -146,6 +157,15 @@ pub fn plan_write(
     let plan = plan_rows(&stored, inputs, deleted);
     all.extend(plan.customs);
     (env_label::to_setting(&all), plan.checks)
+}
+
+/// The badge choices made here are only "ours" until they are written. Once nothing of ours waits
+/// (`waiting` false) the stored list is the truth, so an old choice is forgotten and cannot be
+/// put back over a newer stored list (an import that changed the same badge).
+pub fn settle_badges(waiting: bool, badges: &mut HashMap<String, bool>) {
+    if !waiting {
+        badges.clear();
+    }
 }
 
 /// Ids stored but with no row and not just deleted: the rows an open page is missing.
@@ -269,7 +289,9 @@ impl SettingsDialog {
     /// The saved list changed under an open page (an import): take it over unless an edit of
     /// ours is still waiting to be written, and add a row for each label that has none.
     pub(super) fn env_resync(&mut self, cx: &mut Context<Self>) {
-        if self.pending.contains_key(SETTING_KEY) {
+        let waiting = self.pending.contains_key(SETTING_KEY);
+        settle_badges(waiting, &mut self.env.badges);
+        if waiting {
             return;
         }
         let fresh = crate::app::settings(cx).extra.get(SETTING_KEY).cloned();
@@ -450,6 +472,13 @@ impl SettingsDialog {
                 .map(|c| tab_mark::visible(c, p))
                 .unwrap_or(Color::new(0x80, 0x80, 0x80));
             let (id_b, id_d) = (id.clone(), id.clone());
+            let why = row_lookalike(&RowInput {
+                id: id.clone(),
+                name: name.read(cx).text().to_string(),
+                short: String::new(),
+                color: color.read(cx).text().to_string(),
+                badge,
+            });
             col = col.child(
                 div()
                     .flex()
@@ -483,6 +512,14 @@ impl SettingsDialog {
                         cx.listener(move |this, _e, _w, cx| this.env_delete(&id_d, cx)),
                     )),
             );
+            if let Some(why) = why {
+                col = col.child(
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(hsla(p.danger))
+                        .child(why),
+                );
+            }
         }
         col.child(div().flex().child(button(
             "env-add",
@@ -529,6 +566,53 @@ mod tests {
         let p = plan_rows(&good, &[row("c-a", "Lab 2", "#112233")], &HashSet::new());
         assert_eq!(p.customs[0].name, "Lab 2");
         assert_eq!(p.checks[0], RowCheck::default());
+    }
+
+    #[test]
+    fn an_old_badge_choice_is_not_put_back_over_a_newer_stored_list() {
+        let none = HashSet::new();
+        let mut badges = HashMap::new();
+        // The person switched Staging's badge off here; the write waits.
+        badges.insert("staging".to_string(), false);
+        settle_badges(true, &mut badges);
+        assert_eq!(badges.len(), 1, "kept while the write is waiting");
+        // It lands and nothing waits any more: the choice is forgotten.
+        settle_badges(false, &mut badges);
+        assert!(badges.is_empty());
+        // An import then turned Staging's badge back on in the stored list; a later write
+        // (another row edited) must keep what is stored.
+        let stored = json!([{"id": "production", "badge": false}]);
+        let (v, _) = plan_write(Some(&stored), &[], &none, &badges);
+        let all = env_label::labels(Some(&v));
+        assert!(env_label::find(&all, "staging").unwrap().badge);
+        assert!(!env_label::find(&all, "production").unwrap().badge);
+        // With the stale choice still in memory the old behaviour would have overridden it.
+        let stale = HashMap::from([("production".to_string(), true)]);
+        let (v, _) = plan_write(Some(&stored), &[], &none, &stale);
+        assert!(
+            env_label::find(&env_label::labels(Some(&v)), "production")
+                .unwrap()
+                .badge
+        );
+    }
+
+    #[test]
+    fn a_row_that_looks_like_a_built_in_label_is_refused_with_the_reason() {
+        let r = row("c-a", "production", "#112233");
+        assert!(row_lookalike(&r).is_some());
+        let p = plan_rows(&[], &[r], &HashSet::new());
+        assert!(p.customs.is_empty(), "not stored");
+        assert!(p.checks[0].lookalike);
+        let same_colour = row("c-b", "Mine", "#d63a3a");
+        assert!(row_lookalike(&same_colour).unwrap().contains("Production"));
+        assert!(
+            plan_rows(&[], &[same_colour], &HashSet::new())
+                .customs
+                .is_empty()
+        );
+        assert_eq!(row_lookalike(&row("c-c", "Mine", "#112233")), None);
+        // A half-typed colour is not a lookalike yet (it is just invalid).
+        assert_eq!(row_lookalike(&row("c-d", "Mine", "#d63a3")), None);
     }
 
     #[test]

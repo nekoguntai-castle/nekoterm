@@ -124,6 +124,28 @@ pub fn parse_color(s: &str) -> Option<Color> {
     Color::parse(s).ok()
 }
 
+/// Why a custom label with this name and colour is refused: it would pass for a built-in one
+/// (the same name in any letter case, or exactly the same colour), so a tab could look like
+/// Production, Staging or Development without being it. `None`: fine.
+pub fn lookalike(name: &str, color: Color) -> Option<String> {
+    let name = name.trim();
+    for b in builtins() {
+        if b.name.to_lowercase() == name.to_lowercase() {
+            return Some(format!(
+                "\"{}\" is the name of a built-in label. Pick another name.",
+                b.name
+            ));
+        }
+        if b.color == color {
+            return Some(format!(
+                "That colour is the {} label's colour. Pick another colour.",
+                b.name
+            ));
+        }
+    }
+    None
+}
+
 /// One entry of the stored list, checked. `None`: not usable.
 fn read_entry(v: &Value) -> Option<EnvLabel> {
     let o = v.as_object()?;
@@ -145,11 +167,15 @@ fn read_entry(v: &Value) -> Option<EnvLabel> {
     if name.is_empty() || !plain_text(name, MAX_NAME) || !plain_text(short, MAX_SHORT) {
         return None;
     }
+    let color = parse_color(o.get("color")?.as_str()?)?;
+    if lookalike(name, color).is_some() {
+        return None;
+    }
     Some(EnvLabel {
         id: id.into(),
         name: name.into(),
         short: short.into(),
-        color: parse_color(o.get("color")?.as_str()?)?,
+        color,
         badge,
         builtin: false,
     })
@@ -384,6 +410,34 @@ pub fn undefined_refs<'a>(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_custom_label_cannot_pass_for_a_built_in_one() {
+        let prod = builtins()[0].clone();
+        let other = Color::new(1, 2, 3);
+        // Same name, whatever the letter case or the spaces around it.
+        for name in ["Production", "production", "PRODUCTION", "  Staging "] {
+            assert!(lookalike(name, other).is_some(), "{name}");
+        }
+        // Same colour, exactly.
+        assert!(lookalike("Mine", prod.color).is_some());
+        assert!(lookalike("Mine", Color::new(prod.color.r, prod.color.g, 0)).is_none());
+        assert!(lookalike("Mine", other).is_none());
+        assert!(lookalike("Production 2", other).is_none());
+        // The stored list drops such an entry (a typed row, an import), keeps a good one.
+        let list = json!([
+            {"id": "c-a", "name": "production", "short": "P", "color": "#010203"},
+            {"id": "c-b", "name": "Mine", "short": "M", "color": prod.color.to_hex()},
+            {"id": "c-c", "name": "Fine", "short": "F", "color": "#010203"},
+        ]);
+        let all = labels(Some(&list));
+        assert_eq!(all.len(), 3 + 1);
+        assert!(find(&all, "c-c").is_some());
+        let mut w = Vec::new();
+        let cleaned = clean_list(&list, &mut w).unwrap();
+        assert_eq!(labels(Some(&cleaned)).len(), 4);
+        assert_eq!(w.len(), 1);
+    }
 
     #[test]
     fn merging_keeps_local_labels_and_adds_unknown_ones() {
