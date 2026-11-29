@@ -496,8 +496,7 @@ impl SettingsDialog {
                 .with_text(&join_shell_args(&s.default_shell_args))
         });
         let import_path = cx.new(|cx| {
-            TextField::new("settings-import-path", cx)
-                .placeholder("path to .itermcolors / .nekotheme / .json")
+            TextField::new("settings-import-path", cx).placeholder("Path to a theme file")
         });
         let export_path =
             cx.new(|cx| TextField::new("settings-export-path", cx).placeholder("file to write"));

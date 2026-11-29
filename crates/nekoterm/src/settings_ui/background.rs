@@ -50,7 +50,7 @@ impl BgUi {
             bg_image::spec_of(s).map_or(String::new(), |sp| sp.path.display().to_string());
         let path = cx.new(|cx| {
             TextField::new("settings-bg-image", cx)
-                .placeholder("or type the path of a picture")
+                .placeholder("Path to a picture")
                 .with_text(&current)
         });
         let sub = cx.subscribe(&path, |this, _f, ev: &FieldEvent, cx| match ev {
