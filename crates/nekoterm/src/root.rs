@@ -316,34 +316,44 @@ enum Placement {
 /// Why a split of a pane is refused, and the words for it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SplitRefusal {
-    /// The pane is a Files pane (the SFTP browser): a split opens a shell beside the pane that
-    /// was asked, and a browser is not split.
-    FilesPane,
-    /// The two halves would be smaller than the least pane size.
+    /// Side by side would leave a half narrower than the least pane width, but a split down fits.
+    TooNarrow,
+    /// A split down would leave a half shorter than the least pane height, but side by side fits.
+    TooShort,
+    /// Neither direction fits.
     NoRoom,
 }
 
 impl SplitRefusal {
     fn message(self) -> &'static str {
         match self {
-            SplitRefusal::FilesPane => {
-                "A Files pane cannot be split. Click the shell pane next to it and split that."
+            SplitRefusal::TooNarrow => {
+                "This pane is too narrow to split side by side. Split it down instead."
+            }
+            SplitRefusal::TooShort => {
+                "This pane is too short to split downwards. Split it side by side instead."
             }
             SplitRefusal::NoRoom => "There is not enough room to split this pane.",
         }
     }
 }
 
-/// The reason a split is refused, None when it may go ahead. The kind of pane comes before the
-/// room: a Files pane would never be split however much room it has.
-fn split_refusal(target_is_files: bool, fits: bool) -> Option<SplitRefusal> {
-    if target_is_files {
-        Some(SplitRefusal::FilesPane)
-    } else if !fits {
-        Some(SplitRefusal::NoRoom)
-    } else {
-        None
+/// The reason a split of the pane at `rect` along `axis` is refused, None when it fits. A pane
+/// that looks big can still be too narrow for side by side (two panes need 2 x the least width):
+/// then the other direction is named.
+fn split_refusal(rect: tiles::Rect, axis: Axis) -> Option<SplitRefusal> {
+    if tiles::can_split(rect, axis) {
+        return None;
     }
+    let other = match axis {
+        Axis::Horizontal => Axis::Vertical,
+        Axis::Vertical => Axis::Horizontal,
+    };
+    Some(match (tiles::can_split(rect, other), axis) {
+        (true, Axis::Horizontal) => SplitRefusal::TooNarrow,
+        (true, Axis::Vertical) => SplitRefusal::TooShort,
+        (false, _) => SplitRefusal::NoRoom,
+    })
 }
 
 /// The pane a split goes next to, for either kind of split.
@@ -3926,7 +3936,6 @@ impl Root {
     {
         let id = self.next_modal;
         self.next_modal += 1;
-        crate::ui::tooltip::modal_opened(cx);
         let focus = dialog.read(cx).focus_handle(cx);
         let sub = cx.subscribe_in(
             &dialog,
@@ -4434,11 +4443,7 @@ impl Root {
             return;
         };
         let axis = direction.axis(rect);
-        let is_files = matches!(
-            self.ws.pane(target).map(|p| &p.view),
-            Some(Pane::Ssh(v)) if v.read(cx).is_files_pane()
-        );
-        if let Some(why) = split_refusal(is_files, tiles::can_split(rect, axis)) {
+        if let Some(why) = split_refusal(rect, axis) {
             self.toast(ToastLevel::Info, why.message().into(), cx);
             return;
         }
@@ -6850,14 +6855,29 @@ mod tests {
 
     #[test]
     fn a_refused_split_names_its_real_reason() {
-        assert_eq!(split_refusal(false, true), None);
-        assert_eq!(split_refusal(false, false), Some(SplitRefusal::NoRoom));
-        // A Files pane is refused for being a Files pane, with room or without.
-        assert_eq!(split_refusal(true, true), Some(SplitRefusal::FilesPane));
-        assert_eq!(split_refusal(true, false), Some(SplitRefusal::FilesPane));
-        assert!(SplitRefusal::FilesPane.message().contains("Files pane"));
-        assert!(!SplitRefusal::FilesPane.message().contains("room"));
-        assert!(SplitRefusal::NoRoom.message().contains("room"));
+        use tiles::Rect;
+        // A tall, narrow pane (a Files pane beside a shell): side by side does not fit, down does.
+        let tall = Rect::new(0.0, 0.0, 365.0, 590.0);
+        assert_eq!(
+            split_refusal(tall, Axis::Horizontal),
+            Some(SplitRefusal::TooNarrow)
+        );
+        assert_eq!(split_refusal(tall, Axis::Vertical), None);
+        // A wide, flat pane the other way round.
+        let flat = Rect::new(0.0, 0.0, 900.0, 150.0);
+        assert_eq!(
+            split_refusal(flat, Axis::Vertical),
+            Some(SplitRefusal::TooShort)
+        );
+        assert_eq!(split_refusal(flat, Axis::Horizontal), None);
+        // Neither fits: the general message.
+        let small = Rect::new(0.0, 0.0, 365.0, 150.0);
+        assert_eq!(
+            split_refusal(small, Axis::Horizontal),
+            Some(SplitRefusal::NoRoom)
+        );
+        assert!(SplitRefusal::TooNarrow.message().contains("narrow"));
+        assert!(SplitRefusal::TooShort.message().contains("short"));
     }
 
     #[test]
