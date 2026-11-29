@@ -11,18 +11,21 @@ function Assert-VersionAllowed([string]$Version, [bool]$AllowFinal) {
 
 # $Releases: the releases of the repository (objects with tag_name and draft). A published one for the tag stops us; a
 # draft for the tag also does (resuming a half-uploaded draft is not done automatically: delete it on GitHub first).
-function Assert-NoExistingRelease([object[]]$Releases, [string]$Tag) {
+function Assert-NoExistingRelease([object[]]$Releases, [string]$Tag, [string]$Where = 'GitHub') {
     foreach ($r in @($Releases)) {
         if ($r.tag_name -ceq $Tag) {
-            if ($r.draft) { throw "a draft release for $Tag already exists. Check it on GitHub and delete it, then run this again." }
+            if ($r.draft) { throw "a draft release for $Tag already exists. Check it on $Where and delete it, then run this again." }
             throw "a release for $Tag is already published. A published release is never replaced (clients may already have its files); release the next version."
         }
     }
 }
 
-function Assert-TagMatches([string]$Tag, [string]$LocalCommit, [string]$RemoteCommit) {
-    if (-not $RemoteCommit) { throw "tag $Tag does not exist on GitHub yet (the Forgejo mirror has to copy it first)" }
-    if ($RemoteCommit -cne $LocalCommit) { throw "tag $Tag points at $RemoteCommit on GitHub but at $LocalCommit locally" }
+function Assert-TagMatches([string]$Tag, [string]$LocalCommit, [string]$RemoteCommit, [string]$Where = 'GitHub') {
+    if (-not $RemoteCommit) {
+        if ($Where -eq 'GitHub') { throw "tag $Tag does not exist on GitHub yet (the Forgejo mirror has to copy it first)" }
+        throw "tag $Tag does not exist on $Where yet (push it there first)"
+    }
+    if ($RemoteCommit -cne $LocalCommit) { throw "tag $Tag points at $RemoteCommit on $Where but at $LocalCommit locally" }
 }
 
 # The release notes text. Edit this template to change what every release says.
@@ -61,11 +64,18 @@ function Test-HttpNotFound([Exception]$E) {
 
 # $Get: a script block taking a URL and returning the parsed JSON. The first 100 releases are listed (this also finds a draft,
 # which the tag lookup does not return), and the tag is looked up by name too, so more than 100 releases cannot hide one.
-function Assert-NoReleaseForTag([scriptblock]$Get, [string]$Api, [string]$Tag) {
-    Assert-NoExistingRelease @(& $Get "$Api/releases?per_page=100") $Tag
+function Assert-NoReleaseForTag([scriptblock]$Get, [string]$Api, [string]$Tag, [string]$Where = 'GitHub') {
+    $found = Find-ReleaseForTag $Get $Api $Tag
+    if ($found) { Assert-NoExistingRelease @($found) $Tag $Where }
+}
+
+# The release (published or draft) for the tag, or $null. Same lookups as Assert-NoReleaseForTag.
+function Find-ReleaseForTag([scriptblock]$Get, [string]$Api, [string]$Tag) {
+    foreach ($r in @(& $Get "$Api/releases?per_page=100")) { if ($r.tag_name -ceq $Tag) { return $r } }
     try { $one = & $Get "$Api/releases/tags/$Tag" }
-    catch { if (Test-HttpNotFound $_.Exception) { return }; throw }
-    if ($one -and $one.tag_name -ceq $Tag) { Assert-NoExistingRelease @($one) $Tag }
+    catch { if (Test-HttpNotFound $_.Exception) { return $null }; throw }
+    if ($one -and $one.tag_name -ceq $Tag) { return $one }
+    $null
 }
 
 # The built files must come from the tagged commit: no uncommitted changes (untracked files under -ExcludePath, such as the
@@ -93,4 +103,64 @@ function Assert-CommitRecord([string]$Dir, [string]$TagCommit) {
     $c = (Get-Content -LiteralPath $p -Raw).Trim()
     if ($c -notmatch '^[0-9a-f]{40}$') { throw "the commit record $p does not hold a 40-digit commit hash" }
     if ($c -cne $TagCommit) { throw "the files in $Dir were built at $c but the tag points at $TagCommit; build again from the tagged commit" }
+}
+
+# ---------------------------------------------------------------- Forgejo mirror (publish-forgejo-release.ps1)
+
+# API root, owner and repository of a git remote URL, with any credentials dropped. Only https is accepted as the result (the
+# token goes over this connection). Handles https://[user[:pw]@]host[:port][/prefix]/owner/repo[.git],
+# ssh://[user@]host[:port]/[prefix/]owner/repo[.git] and user@host:owner/repo[.git] (an ssh port does not carry over to https).
+# The URL itself is never put in a message.
+function Get-ForgejoRemote([string]$RemoteUrl) {
+    $u = $RemoteUrl.Trim()
+    $hostPort = ''; $path = ''
+    if ($u -match '^(?<s>[A-Za-z][A-Za-z0-9+.-]*)://(?<rest>.+)$') {
+        $sch = $Matches.s.ToLowerInvariant(); $rest = $Matches.rest
+        $slash = $rest.IndexOf('/')
+        if ($slash -lt 0) { throw 'the git remote URL has no repository path' }
+        $auth = $rest.Substring(0, $slash); $path = $rest.Substring($slash)
+        $hostPort = $auth.Substring($auth.LastIndexOf('@') + 1)
+        if ($sch -in @('ssh', 'git+ssh', 'ssh+git')) { $hostPort = $hostPort -replace ':[0-9]*$', '' }
+        elseif ($sch -ne 'https') { throw "the git remote must be an https or ssh URL (not $sch): the token is only sent over https" }
+    } elseif ($u -match '^(?:[^@/:]+@)?(?<h>[^/:@]+):(?<p>[^/].*)$') {
+        $hostPort = $Matches.h; $path = '/' + $Matches.p
+    } else { throw 'the git remote URL has a form this script does not know (https://host/owner/repo, ssh://host/owner/repo or git@host:owner/repo)' }
+    if (-not $hostPort -or $hostPort -match '[\s@]') { throw 'the git remote URL has no usable host' }
+    $segs = @($path.Trim('/') -split '/' | Where-Object { $_ })
+    if ($segs.Count -lt 2) { throw 'the git remote URL does not name an owner and a repository' }
+    $repo = $segs[-1] -replace '\.git$', ''
+    $owner = $segs[-2]
+    if (-not $repo -or -not $owner) { throw 'the git remote URL does not name an owner and a repository' }
+    $prefix = if ($segs.Count -gt 2) { '/' + (($segs[0..($segs.Count - 3)]) -join '/') } else { '' }
+    $base = "https://$hostPort$prefix"
+    [pscustomobject]@{ Base = $base; Owner = $owner; Repo = $repo; Api = "$base/api/v1/repos/$owner/$repo" }
+}
+
+# $Text with every given secret replaced by ***, so that no message can carry a token.
+function Hide-Secret([string]$Text, [string[]]$Secrets) {
+    foreach ($s in @($Secrets)) { if ($s -and $s.Length -ge 4) { $Text = $Text.Replace($s, '***') } }
+    $Text
+}
+
+function Get-FileSha256([string]$Path) { (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant() }
+
+# The real HTTP function of publish-forgejo-release.ps1: a script block (Method, Url, Body, InFile, OutFile, Accept) that
+# returns the parsed JSON. The Forgejo token is sent as an Authorization header to URLs under ForgejoBase only (never to
+# another host, never in a URL or on a command line); the optional GitHub token only to https://api.github.com/. Tests pass
+# their own function instead.
+function New-HttpInvoker([string]$ForgejoBase, [string]$ForgejoToken, [string]$GitHubToken = '') {
+    {
+        param([string]$Method, [string]$Url, $Body = $null, [string]$InFile = '', [string]$OutFile = '', [string]$Accept = 'application/json')
+        $h = @{ Accept = $Accept; 'User-Agent' = 'nekoterm-release-script' }
+        if ($Url.StartsWith($ForgejoBase + '/', [StringComparison]::Ordinal)) { $h.Authorization = "token $ForgejoToken" }
+        elseif ($Url.StartsWith('https://api.github.com/', [StringComparison]::Ordinal)) {
+            $h['X-GitHub-Api-Version'] = '2022-11-28'
+            if ($GitHubToken) { $h.Authorization = "Bearer $GitHubToken" }
+        } else { throw 'refusing a request to an unexpected host' }
+        $p = @{ Method = $Method; Uri = $Url; Headers = $h; TimeoutSec = 1800 }
+        if ($null -ne $Body) { $p.Body = ($Body | ConvertTo-Json -Depth 5); $p.ContentType = 'application/json' }
+        if ($InFile) { $p.Form = @{ attachment = (Get-Item -LiteralPath $InFile) } }
+        if ($OutFile) { $p.OutFile = $OutFile }
+        Invoke-RestMethod @p
+    }.GetNewClosure()
 }
