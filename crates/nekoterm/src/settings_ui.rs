@@ -4,6 +4,7 @@
 //! listens to the store's settings subscription and applies it live to all terminals.
 
 mod background;
+mod env_labels;
 mod json_view;
 mod logging;
 mod profiles;
@@ -25,7 +26,8 @@ use crate::ui::select::{Select, SelectEvent, SelectOption};
 use crate::ui::text_field::{FieldEvent, TextField};
 use crate::ui::toast::ToastLevel;
 use crate::ui::widgets::{
-    ButtonKind, button, checkbox, form_row, message, section_title, segment, segmented,
+    ButtonKind, button, checkbox, form_row, form_row_stacked, message, section_title, segment,
+    segmented,
 };
 use gpui::{
     AnyElement, App, AppContext, ClickEvent, Context, Entity, EventEmitter, FocusHandle, Focusable,
@@ -360,6 +362,7 @@ pub struct SettingsDialog {
     pf: profiles::ProfilesUi,
     bg: background::BgUi,
     te: theme_editor::ThemeEditUi,
+    env: env_labels::EnvUi,
     // keybindings
     keymap: Keymap,
     capture: Option<Action>,
@@ -641,6 +644,10 @@ impl SettingsDialog {
                 FieldEvent::Cancel => this.escape(cx),
             }),
         );
+        // An import (or another window) changed the settings: the label rows follow.
+        subs.push(cx.observe_global::<crate::app::SettingsGlobal>(
+            |this: &mut SettingsDialog, cx| this.env_resync(cx),
+        ));
         let snapshot = s.clone();
         let log_ui = logging::LogUi::new(&s, cx);
         let quick = quick_commands::QuickUi::new(cx);
@@ -684,6 +691,7 @@ impl SettingsDialog {
             pf,
             bg,
             te: Default::default(),
+            env: Default::default(),
             keymap,
             capture: None,
             conflict: None,
@@ -1409,7 +1417,7 @@ impl SettingsDialog {
             ))
             .child(self.setting_row(
                 "update_channel",
-                form_row(
+                form_row_stacked(
                     "Update channel",
                     Some("Stable offers final releases only; Release candidates also offers newer release candidates. Follow this build uses release candidates in a release-candidate build.".into()),
                     segmented("update-channel", p, uc_segs),
@@ -1488,6 +1496,7 @@ impl SettingsDialog {
                         cx.listener(|this, _e, _w, cx| this.clear_history(true, cx)),
                     )),
             )
+            .child(self.render_env_labels(p, cx))
     }
 
     fn clear_history(&mut self, quick: bool, cx: &mut Context<Self>) {
@@ -1655,7 +1664,7 @@ impl SettingsDialog {
             .child(self.render_background(p, cx))
             .child(self.setting_row(
                 "cursor_style",
-                form_row("Cursor", None, segmented("cursor-style", p, segs), p),
+                form_row_stacked("Cursor", None, segmented("cursor-style", p, segs), p),
                 p,
                 cx,
             ))
@@ -1703,7 +1712,7 @@ impl SettingsDialog {
             ))
             .child(self.setting_row(
                 "ui.right_click",
-                form_row(
+                form_row_stacked(
                     "Right-click",
                     Some("Menu: right click opens a menu with Copy, Paste, Search the web and more (Shift+right-click while a full-screen program uses the mouse). Copy / paste: with a selection, right click copies it and clears the selection; with none, it pastes".into()),
                     segmented("right-click", p, rc_segs),
@@ -2303,7 +2312,7 @@ impl SettingsDialog {
             .child(message("Hosts you allowed to forward X11 in trusted mode (full access to your X session). Each is tied to the host key it was allowed for. Revoking asks again at the next trusted connection; connections that are open now keep their mode until you reconnect.", p.text_dim))
             .child(hosts)
             .child(section_title("Saved passwords", p))
-            .child(self.setting_row("secret_backend", form_row("Storage", Some("Automatic prefers the system keychain and falls back to the vault".into()), segmented("secret-backend", p, segs), p), p, cx))
+            .child(self.setting_row("secret_backend", form_row_stacked("Storage", Some("Automatic prefers the system keychain and falls back to the vault".into()), segmented("secret-backend", p, segs), p), p, cx))
             .child(message("Changing the storage does not move existing saved passwords; open the saved-passwords manager to review them.", p.warn))
             .child(self.setting_row("auto_lock_minutes", form_row("Auto-lock the vault after", Some("minutes idle; 0 = never".into()), self.auto_lock.clone(), p), p, cx))
             .child(div().py(px(8.0)).child(button("open-secrets", "Open saved passwords...", ButtonKind::Secondary, true, p, cx.listener(|_this, _e, _w, cx| cx.emit(AppRequest::Open(DialogKind::SecretsManager))))))
@@ -2412,7 +2421,8 @@ impl Render for SettingsDialog {
             .flex_1()
             .min_w(px(0.0))
             .h_full()
-            .pr(px(8.0));
+            .pr(px(8.0))
+            .debug_selector(|| "settings-pane".to_string());
         let right = if searching {
             right.children(self.render_results(&p, cx))
         } else {
@@ -2432,6 +2442,7 @@ impl Render for SettingsDialog {
         let body = div()
             .flex()
             .flex_col()
+            .min_h_0()
             .child(header)
             .child(
                 div()
@@ -2439,6 +2450,10 @@ impl Render for SettingsDialog {
                     .flex_row()
                     .gap(px(14.0))
                     .h(px(400.0))
+                    // In a short window the dialog is capped in height: this area gives way
+                    // (the page scrolls) instead of running out of the frame over the footer.
+                    .flex_shrink()
+                    .min_h_0()
                     .child(nav)
                     .child(right),
             )
@@ -2456,9 +2471,15 @@ impl Render for SettingsDialog {
             .id("settings-dialog")
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::on_key))
-            .child(modal_frame(&p, "Settings", 780.0, body, Some(footer)))
+            .child(
+                modal_frame(&p, "Settings", 780.0, body, Some(footer))
+                    .debug_selector(|| "settings-frame".to_string()),
+            )
     }
 }
+
+#[cfg(all(test, not(windows)))]
+mod layout_sweep;
 
 // ======================================================================== tests
 

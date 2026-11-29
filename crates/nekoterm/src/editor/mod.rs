@@ -1621,6 +1621,56 @@ impl BookmarkEditor {
         row.into_any_element()
     }
 
+    /// The environment label choice: None, the built-in labels and the user's own.
+    fn env_label_choices(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let p = self.palette;
+        let all = nekoterm_store::env_label::labels(
+            app::settings(cx)
+                .extra
+                .get(nekoterm_store::env_label::SETTING_KEY),
+        );
+        let current = self.m.env_label.as_deref();
+        let mut row = div().flex().flex_wrap().gap(px(6.0)).items_center();
+        row = row.child(segment(
+            "env-label-none",
+            "None",
+            current.is_none(),
+            &p,
+            cx.listener(|this, _e, _w, cx| {
+                this.m.env_label = None;
+                this.on_changed(cx);
+            }),
+        ));
+        for l in &all {
+            let id = l.id.clone();
+            row = row.child(segment(
+                eid(format!("env-label-{}", l.id)),
+                l.name.clone(),
+                current == Some(l.id.as_str()),
+                &p,
+                cx.listener(move |this, _e, _w, cx| {
+                    this.m.env_label = Some(id.clone());
+                    this.on_changed(cx);
+                }),
+            ));
+        }
+        // A label that was deleted since: said, so a save does not look like it kept a label.
+        if let Some(c) = current.filter(|c| !all.iter().any(|l| l.id == *c)) {
+            let _ = c;
+            return div()
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .child(row)
+                .child(message(
+                    "This bookmark's label no longer exists; choose another or None.",
+                    p.warn,
+                ))
+                .into_any_element();
+        }
+        row.into_any_element()
+    }
+
     fn set_color(&mut self, c: &str, cx: &mut Context<Self>) {
         if let Some(f) = self.fields.get("color") {
             f.update(cx, |f, cx| f.set_text(c, cx));
@@ -1722,8 +1772,17 @@ impl BookmarkEditor {
             .child(div().w(px(160.0)).child(self.field("color")));
         c = c.child(form_row(
             "Colour tag",
-            Some("also colours this host's tab, so it stands out".into()),
+            Some("Colours this bookmark's tab and its dot in the sidebar.".into()),
             colour,
+            &p,
+        ));
+        c = c.child(form_row(
+            "Environment label",
+            Some(
+                "Marks this host's tab with a bar and a badge (PROD, STG, DEV or your own). A bookmark's label beats its folder's and its profile's. Manage your own labels in Settings, Appearance"
+                    .into(),
+            ),
+            self.env_label_choices(cx),
             &p,
         ));
         c = c.child(self.row("Description", "description", None));
