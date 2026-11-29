@@ -1074,8 +1074,7 @@ impl TerminalView {
             return;
         }
         let Some(t) = &self.terminal else { return };
-        let bracketed = t.term.lock().mode().contains(TermMode::BRACKETED_PASTE);
-        t.type_input(&paste_bytes(text, bracketed));
+        t.paste(text);
         self.scroll_to_bottom(cx);
     }
 
