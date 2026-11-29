@@ -854,6 +854,7 @@ pub fn is_profile_bg_key(key: &str) -> bool {
             | bg_image::POSITION_KEY
             | bg_image::DIM_KEY
             | crate::tab_tint::KEY
+            | nekoterm_store::env_label::PROFILE_KEY
     )
 }
 
@@ -1029,6 +1030,47 @@ impl SettingsDialog {
                             .child(crate::ui::display::display_text(&shown, 40)),
                     )
                     .into_any_element()
+            }
+            nekoterm_store::env_label::PROFILE_KEY => {
+                let cur = v.as_str().unwrap_or_default().to_string();
+                let all = nekoterm_store::env_label::labels(
+                    self.s.extra.get(nekoterm_store::env_label::SETTING_KEY),
+                );
+                let mut row = div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(6.0));
+                let mut options: Vec<(String, String)> = vec![(String::new(), "None".into())];
+                options.extend(all.iter().map(|l| (l.id.clone(), l.name.clone())));
+                for (id, name) in options {
+                    let on = cur == id;
+                    let click_id = id.clone();
+                    row = row.child(focus_ring(
+                        div()
+                            .id(ElementId::Name(format!("pf-env-{id}").into()))
+                            .px(px(8.0))
+                            .py(px(3.0))
+                            .rounded(px(3.0))
+                            .border_1()
+                            .border_color(hsla(if on { p.accent } else { p.border }))
+                            .text_size(px(12.0))
+                            .text_color(hsla(p.text))
+                            .tab_index(0)
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _e, _w, cx| {
+                                this.pf_set_value(
+                                    nekoterm_store::env_label::PROFILE_KEY,
+                                    Some(json!(click_id.clone())),
+                                    cx,
+                                )
+                            }))
+                            .child(name),
+                        p,
+                    ));
+                }
+                row.into_any_element()
             }
             crate::tab_tint::KEY => {
                 let cur = crate::tab_tint::parse(v.as_str().unwrap_or_default());
