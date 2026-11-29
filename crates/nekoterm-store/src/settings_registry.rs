@@ -633,7 +633,7 @@ static REGISTRY: &[SettingInfo] = &[
         DefaultValue::Bool(true),
         Some(Page::General),
         "Remember connections and quick-connect entries",
-        "",
+        "When off, nothing new is recorded as recent and the Recent list is hidden.",
     )
     .portable()
     .keywords(&["recent", "remember", "privacy", "suggestions"]),

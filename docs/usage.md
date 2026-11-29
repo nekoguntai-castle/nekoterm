@@ -63,7 +63,7 @@ these recorded keys). A reconnect of the tab, or its Files pane, does not ask ag
 file later holds a different key for that host, you are asked again. A key you refuse is not remembered.
 
 **Recent.** Under the bookmarks, one "Recent" section lists what you connected to lately, newest first (history must be on in
-Settings, History; with history off there is no section). It reads as history, not as a second bookmark list: the rows are
+Settings, History; with history off nothing new is recorded as recent and the section is hidden). It reads as history, not as a second bookmark list: the rows are
 smaller, each says how long ago ("5 min ago", "yesterday") and carries a mark, an icon and words, that tells a "Bookmark" you
 opened from a "Quick connect" entry. The same destination is listed once; a quick connect to a place you have bookmarked shows
 as the bookmark. Private connections are never recorded, so they are never listed. Click a row to connect again. A quick
