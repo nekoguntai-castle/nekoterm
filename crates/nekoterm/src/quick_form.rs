@@ -324,24 +324,6 @@ pub fn describe(text: &str) -> (Protocol, String) {
     (p, target)
 }
 
-/// "just now", "5 min ago", "3 h ago", "2 days ago", from two millisecond clocks.
-pub fn ago(now_ms: i64, then_ms: i64) -> String {
-    let s = (now_ms - then_ms).max(0) / 1000;
-    match s {
-        0..=44 => "just now".to_string(),
-        45..=3_599 => format!("{} min ago", (s + 30) / 60),
-        3_600..=86_399 => format!("{} h ago", s / 3_600),
-        _ => {
-            let d = s / 86_400;
-            if d == 1 {
-                "1 day ago".to_string()
-            } else {
-                format!("{d} days ago")
-            }
-        }
-    }
-}
-
 /// The bookmark the editor opens with when a quick connect is saved: the same host, port, user (or
 /// telnet / serial settings) the address names. Nothing secret ever: a password in the address is
 /// refused here as it is everywhere.
@@ -683,17 +665,6 @@ mod tests {
             (Protocol::Serial, "/dev/ttyUSB0 @ 9600".into())
         );
         assert_eq!(describe("serial:COM3"), (Protocol::Serial, "COM3".into()));
-    }
-
-    #[test]
-    fn ages_are_short_and_never_negative() {
-        let now = 10_000_000_000;
-        assert_eq!(ago(now, now - 10_000), "just now");
-        assert_eq!(ago(now, now + 5_000), "just now");
-        assert_eq!(ago(now, now - 5 * 60_000), "5 min ago");
-        assert_eq!(ago(now, now - 3 * 3_600_000), "3 h ago");
-        assert_eq!(ago(now, now - 86_400_000), "1 day ago");
-        assert_eq!(ago(now, now - 5 * 86_400_000), "5 days ago");
     }
 
     #[test]
