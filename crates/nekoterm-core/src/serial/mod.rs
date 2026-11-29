@@ -477,8 +477,6 @@ struct SerialSource {
     next_attempt: Instant,
     /// A device change was already announced for this outage.
     mismatch_told: bool,
-    /// Events owed from the moment of opening.
-    initial: Vec<Side>,
 }
 
 impl SerialSource {
@@ -587,10 +585,6 @@ impl Source for SerialSource {
         side: &mut Vec<Side>,
         timeout: Option<Duration>,
     ) -> io::Result<Read> {
-        if !self.initial.is_empty() {
-            side.append(&mut self.initial);
-            return Ok(Read::Timeout);
-        }
         if let Some(e) = &self.echo {
             let mut g = lock(e);
             if !g.is_empty() {
@@ -864,7 +858,7 @@ fn start(
         return Err(SessionEnd::ClosedLocally);
     }
     *lock(&ctl.link) = Link::Up;
-    if !shared.life.connected() {
+    if !shared.life.opened() {
         return Err(SessionEnd::ClosedLocally);
     }
     let echo = opts.local_echo.then(|| Arc::new(Mutex::new(Vec::new())));
@@ -892,7 +886,6 @@ fn start(
         down_since: None,
         next_attempt: Instant::now(),
         mismatch_told: false,
-        initial: vec![Side::State(StateChange::Connected)],
     })
 }
 
