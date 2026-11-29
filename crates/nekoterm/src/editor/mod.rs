@@ -1779,7 +1779,7 @@ impl BookmarkEditor {
         c = c.child(form_row(
             "Environment label",
             Some(
-                "Marks this host's tab with a bar and a badge (PROD, STG, DEV or your own). A bookmark's label beats its folder's and its profile's. Manage your own labels in Settings, Appearance"
+                "Marks this host's tab with a bar and a badge (PROD, STG, DEV or your own). A bookmark's label beats its folder's and its profile's. Manage your own labels in Settings, General"
                     .into(),
             ),
             self.env_label_choices(cx),
