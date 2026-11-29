@@ -10,12 +10,16 @@ use gpui::{
     Bounds, ContentMask, Corners, Hsla, Pixels, RenderImage, Window, fill, point, px, size,
 };
 use nekoterm_store::settings::AppSettings;
+use serde_json::Value;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::SystemTime;
 
 pub const KEY: &str = "ui.bg_image";
+/// The path of a picture the person chose and then stopped showing (by picking Solid, Frosted,
+/// Tinted or Clear). Not drawn; the Image look brings it back.
+pub const KEPT_KEY: &str = "ui.bg_image_kept";
 pub const FIT_KEY: &str = "ui.bg_image_fit";
 pub const POSITION_KEY: &str = "ui.bg_image_position";
 pub const DIM_KEY: &str = "ui.bg_image_dim";
@@ -168,6 +172,51 @@ pub fn spec_of(s: &AppSettings) -> Option<Spec> {
         position: Position::parse(text(POSITION_KEY)),
         dim,
     })
+}
+
+/// Stop showing the picture but keep the person's choice: the path moves to `KEPT_KEY`.
+pub fn hide_picture(s: &mut AppSettings) {
+    if let Some(Value::String(p)) = s.extra.remove(KEY)
+        && !p.trim().is_empty()
+    {
+        s.extra.insert(KEPT_KEY.to_string(), Value::String(p));
+    }
+}
+
+/// Show the kept picture again (when none is shown). Returns whether there was one.
+pub fn show_kept(s: &mut AppSettings) -> bool {
+    if spec_of(s).is_some() {
+        return false;
+    }
+    match s.extra.remove(KEPT_KEY) {
+        Some(Value::String(p)) if !p.trim().is_empty() => {
+            s.extra.insert(KEY.to_string(), Value::String(p));
+            true
+        }
+        _ => false,
+    }
+}
+
+/// The person asked to remove the picture: forget the shown and the kept path.
+pub fn forget_picture(s: &mut AppSettings) {
+    s.extra.remove(KEY);
+    s.extra.remove(KEPT_KEY);
+}
+
+/// Numbers answers to checks that run in the background: only the newest may be used, so a slow
+/// older answer cannot undo what the person chose after asking.
+#[derive(Debug, Default)]
+pub struct Latest(u64);
+
+impl Latest {
+    /// A new request starts (or the choice changed): older answers are stale from now on.
+    pub fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(1);
+        self.0
+    }
+    pub fn is_current(&self, id: u64) -> bool {
+        self.0 == id
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -467,6 +516,21 @@ impl Cache {
         }
     }
 
+    /// Mark every picture that failed to load for another try at the next lookup (a failure can be
+    /// temporary: a share that was offline, a file still being written). Returns whether there was
+    /// any.
+    pub fn retry_failed(&mut self) -> bool {
+        let mut any = false;
+        for e in self.map.values_mut() {
+            if matches!(e.state, State::Failed(_)) {
+                e.restart = true;
+                e.state = State::Loading;
+                any = true;
+            }
+        }
+        any
+    }
+
     /// Paths worth re-checking on disk (those not being loaded right now).
     pub fn to_check(&self) -> Vec<PathBuf> {
         self.map
@@ -641,6 +705,42 @@ mod tests {
             s.extra.insert((*k).into(), v.clone());
         }
         s
+    }
+
+    #[test]
+    fn solid_keeps_the_chosen_picture_and_image_brings_it_back() {
+        let mut s = with(&[(KEY, json!("C:/pics/a.png"))]);
+        hide_picture(&mut s);
+        assert_eq!(spec_of(&s), None, "not shown");
+        assert_eq!(s.extra[KEPT_KEY], json!("C:/pics/a.png"), "not deleted");
+        assert!(show_kept(&mut s));
+        assert_eq!(spec_of(&s).map(|x| x.path), Some("C:/pics/a.png".into()));
+        assert!(!s.extra.contains_key(KEPT_KEY));
+        assert!(!show_kept(&mut s), "nothing kept now");
+        // Hiding with nothing shown keeps what was kept earlier.
+        let mut s = with(&[(KEPT_KEY, json!("b.png"))]);
+        hide_picture(&mut s);
+        assert_eq!(s.extra[KEPT_KEY], json!("b.png"));
+        // A picture that is shown is not replaced by the kept one.
+        let mut s = with(&[(KEY, json!("a.png")), (KEPT_KEY, json!("b.png"))]);
+        assert!(!show_kept(&mut s));
+        assert_eq!(s.extra[KEY], json!("a.png"));
+        // Remove forgets both.
+        forget_picture(&mut s);
+        assert!(!s.extra.contains_key(KEY) && !s.extra.contains_key(KEPT_KEY));
+    }
+
+    #[test]
+    fn only_the_newest_background_check_counts() {
+        let mut l = Latest::default();
+        let first = l.next();
+        let second = l.next();
+        assert!(!l.is_current(first), "the older submit must not win");
+        assert!(l.is_current(second));
+        // Choosing Solid while a check runs (the settings page bumps the counter) drops it.
+        let in_flight = l.next();
+        let _solid_chosen = l.next();
+        assert!(!l.is_current(in_flight));
     }
 
     #[test]
@@ -921,6 +1021,28 @@ mod tests {
             Some(i) => c.finish(p, stamp(p, 1), Ok(i)),
             None => None,
         };
+    }
+
+    #[test]
+    fn a_failed_picture_is_tried_again_when_asked_even_if_the_file_is_unchanged() {
+        let p = PathBuf::from("/pics/a.png");
+        let mut c = Cache::default();
+        assert!(matches!(c.lookup(&p), Lookup::Start));
+        c.finish(&p, stamp(&p, 1), Err("share offline".into()));
+        assert!(matches!(c.lookup(&p), Lookup::Failed(_)));
+        assert!(
+            !c.note_stamp(&p, stamp(&p, 1)).0,
+            "same stamp: no retry by stamp"
+        );
+        assert!(c.retry_failed());
+        assert!(matches!(c.lookup(&p), Lookup::Start), "starts a new load");
+        assert!(matches!(c.lookup(&p), Lookup::Loading));
+        assert!(!c.retry_failed(), "nothing failed now");
+        let q = PathBuf::from("/pics/b.png");
+        assert!(matches!(c.lookup(&q), Lookup::Start));
+        c.finish(&q, stamp(&q, 1), Ok(img()));
+        assert!(!c.retry_failed(), "a good picture is not reloaded");
+        assert!(matches!(c.lookup(&q), Lookup::Ready));
     }
 
     #[test]
