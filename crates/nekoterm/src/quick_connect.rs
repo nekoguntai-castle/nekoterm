@@ -12,7 +12,7 @@ use crate::quick_form::{self, Fields, PROTOCOLS, Protocol};
 use crate::ui::palette::{self, hsla};
 use crate::ui::text_buffer::Charset;
 use crate::ui::text_field::{FieldEvent, TextField};
-use crate::ui::widgets::{ButtonKind, button, checkbox, segment, segmented};
+use crate::ui::widgets::{ButtonKind, button, checkbox, segment, segmented_fit};
 use gpui::{
     AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable, InteractiveElement,
     IntoElement, KeyDownEvent, ParentElement, Render, StatefulInteractiveElement, Styled,
@@ -315,7 +315,7 @@ impl Render for QuickConnect {
             .flex_row()
             .items_center()
             .gap(px(8.0))
-            .child(segmented("qc-protocol", &p, segs));
+            .child(segmented_fit("qc-protocol", &p, segs));
         if proto.uses_user() {
             options = options
                 .child(dim("User"))
