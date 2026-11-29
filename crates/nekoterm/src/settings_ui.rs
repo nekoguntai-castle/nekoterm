@@ -86,6 +86,11 @@ impl PendingThemeFocus {
         self.0 = Some(id);
     }
 
+    /// Forget the wish (the user went elsewhere).
+    fn clear(&mut self) {
+        self.0 = None;
+    }
+
     /// The id to focus when its row is among `shown`; the wish is then spent. A wish whose row
     /// is not there yet is kept.
     fn take_if_shown<'a>(&mut self, shown: impl IntoIterator<Item = &'a str>) -> Option<String> {
@@ -96,6 +101,12 @@ impl PendingThemeFocus {
             None
         }
     }
+}
+
+/// Drop the focus handles of themes that are no longer listed (deleted ones).
+fn prune_rows<'a, T>(rows: &mut HashMap<String, T>, shown: impl IntoIterator<Item = &'a str>) {
+    let keep: Vec<&str> = shown.into_iter().collect();
+    rows.retain(|id, _| keep.contains(&id.as_str()));
 }
 
 pub fn looks_monospace(name: &str) -> bool {
@@ -1040,6 +1051,7 @@ impl SettingsDialog {
             self.scroll.set_offset(gpui::point(px(0.0), px(0.0)));
         }
         self.section = sec;
+        self.focus_theme.clear();
         self.clear_search(cx);
     }
 
@@ -1071,7 +1083,12 @@ impl SettingsDialog {
                                 .map_err(|e| crate::app::describe_store_error(&e))
                         },
                         |this, r, cx| {
-                            this.theme_op_done(r.map(|r| r.map(|t| t.id)), "Theme duplicated.", cx)
+                            this.theme_op_done(
+                                r.map(|r| r.map(|t| t.id)),
+                                "Theme duplicated.",
+                                true,
+                                cx,
+                            )
                         },
                     );
                 });
@@ -1110,7 +1127,7 @@ impl SettingsDialog {
                                 .map(|_| t.id.clone())
                                 .map_err(|e| crate::app::describe_store_error(&e))
                         },
-                        |this, r, cx| this.theme_op_done(r, "Theme renamed.", cx),
+                        |this, r, cx| this.theme_op_done(r, "Theme renamed.", false, cx),
                     );
                 });
             }),
@@ -1158,7 +1175,7 @@ impl SettingsDialog {
                         |this, r, cx| {
                             this.selected_theme =
                                 nekoterm_store::theme::DEFAULT_DARK_ID.to_string();
-                            this.theme_op_done(r, "Theme deleted.", cx)
+                            this.theme_op_done(r, "Theme deleted.", false, cx)
                         },
                     );
                 });
@@ -1170,13 +1187,16 @@ impl SettingsDialog {
         &mut self,
         r: Option<Result<String, String>>,
         ok: &str,
+        focus_new: bool,
         cx: &mut Context<Self>,
     ) {
         self.theme_op.finish();
+        // A wish from an earlier duplicate must not move the keyboard after a rename or delete.
+        self.focus_theme.clear();
         match r {
             Some(Ok(id)) => {
                 if !id.is_empty() {
-                    if ok == "Theme duplicated." {
+                    if focus_new {
                         // The dialog that asked for the name gave the keyboard back to the
                         // Duplicate button; a second Enter there would copy the copy.
                         self.focus_theme.set(id.clone());
@@ -1870,6 +1890,7 @@ impl SettingsDialog {
             .w(px(190.0))
             .flex_none()
             .gap(px(1.0));
+        prune_rows(&mut self.theme_rows, themes.iter().map(|t| t.id.as_str()));
         if let Some(id) = self
             .focus_theme
             .take_if_shown(themes.iter().map(|t| t.id.as_str()))
@@ -2596,6 +2617,24 @@ mod tests {
             SettingsSection::Terminal,
             SettingsSection::Terminal
         ));
+    }
+
+    #[test]
+    fn a_wish_is_forgotten_when_cleared() {
+        let mut f = PendingThemeFocus::default();
+        f.set("new".into());
+        f.clear();
+        assert_eq!(f.take_if_shown(["new"]), None);
+    }
+
+    #[test]
+    fn handles_of_deleted_themes_are_pruned() {
+        let mut rows: HashMap<String, u8> = HashMap::new();
+        rows.insert("a".into(), 1);
+        rows.insert("gone".into(), 2);
+        prune_rows(&mut rows, ["a", "b"]);
+        assert!(rows.contains_key("a"));
+        assert!(!rows.contains_key("gone"));
     }
 
     #[test]
