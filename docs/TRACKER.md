@@ -77,6 +77,16 @@ Problems the owner found testing 0.1.0-rc.1 as a new user. One row each; a branc
 | rc.2 #2: segmented controls: empty space after the last option, labels cut off | Windows | `fix/segmented-fit` | in progress | "Window backdrop" showed empty space inside its border after the last option, and "Update channel" cut "Release candidates" to "Release candic". The control filled its form column and clipped; now the bordered box hugs its segments (`ui::widgets::segmented`, flex item, `flex_none` + `whitespace_nowrap` segments) and wraps them onto a second line when the column is too narrow. Layout tests with gpui `test-support` (dev-dependency): `ui::widgets::tests` (box edge equals the last segment's edge; nothing past the box when narrow). All 15 call sites checked; none needs the old full width |
 | rc.2 #3: bookmark colour tag has no visible explanation | Windows | `fix/segmented-fit` | in progress | One-line hint under the colour field of the bookmark editor: "Colours this bookmark's dot in the sidebar." (true today: tabs are not tinted on main). When the rc.3 tab marks land, the hint should become "Colours this bookmark's tab and its dot in the sidebar." |
 
+## rc.2 testing
+
+Problems and requests from testing 0.1.0-rc.2. One row each; a branch name means it is taken.
+
+| Item | Session | Branch | State | Notes |
+|---|---|---|---|---|
+| rc.2 #5: reorder tabs by dragging | Windows | `feat/tab-reorder` | verifying | Drag a tab along the strip: an insertion line shows where it lands; release over the strip drops, release elsewhere or Esc cancels; a click without movement still selects (gpui drag and drop, `ui/tab_drag.rs`). `Workspace::move_tab` keeps the shown tab by identity. The strip does not scroll by itself while dragging (see `docs/features/application-shell.md`) |
+| rc.2 #6: move-tab actions and tab menu; dock a tab as a split | Windows | `feat/tab-reorder` | verifying (menu and actions); docking planned for rc.4 | Actions "Move tab left / right" (Ctrl+Alt+PageUp / PageDown) and a right-click menu on a tab (Move left / right, Close tab), `root/tab_menu.rs`. Docking a tab as a split is only designed (`docs/ui-design.md` section 9) |
+| rc.2 #7: numbered tabs, switch by number | Windows | `feat/tab-reorder` | verifying | The first eight tabs show a small dim number (worked out from the tab's place at draw time; 9 on the last tab once there are nine or more), setting "Show tab numbers" (`ui.tab_numbers`, General, default on). `switch_to_tab` gets default chords Ctrl+Alt+1 to 9 (9 = the last tab; a user's own binding of a chord wins, `NEW_DEFAULTS`). `ui/tab_number.rs` |
+
 ## Planned for 0.1.0-rc.4
 
 Confirmed by the owner on 2026-11-29. Not started; a branch name here means it is taken.
