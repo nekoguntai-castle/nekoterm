@@ -68,6 +68,8 @@ mod tab_menu;
 
 const DEFAULT_SIDEBAR_WIDTH: f32 = 260.0;
 const MIN_SIDEBAR_WIDTH: f32 = 180.0;
+/// Frames `reveal_active_tab` may wait for the tab strip to be laid out for the current tabs.
+const TAB_REVEAL_FRAMES: u8 = 4;
 
 enum Pane {
     Local(Entity<TerminalView>),
@@ -504,6 +506,12 @@ pub struct Root {
     term_menu: Option<ctx_menu::TermMenu>,
     /// A tab's right-click menu, while it is open (`root/tab_menu.rs`).
     tab_menu: Option<tab_menu::TabMenu>,
+    /// The tab strip's scroll, so the active tab can be brought into view (`reveal_active_tab`).
+    tab_scroll: gpui::ScrollHandle,
+    /// The tab strip last drawn for: (active tab id, tab count). A change means: reveal the active tab.
+    tab_seen: (u64, usize),
+    /// Frames left to try bringing the active tab into view (its bounds may be a frame away).
+    tab_reveal: u8,
     /// While a tab is dragged: its id and the strip slot the pointer is over.
     tab_drop: Option<(u64, usize)>,
     quick: Option<(Entity<QuickConnect>, Vec<Subscription>)>,
@@ -836,6 +844,9 @@ impl Root {
             palette_view: None,
             term_menu: None,
             tab_menu: None,
+            tab_scroll: gpui::ScrollHandle::new(),
+            tab_seen: (0, 0),
+            tab_reveal: 0,
             tab_drop: None,
             quick: None,
             toasts,
@@ -6183,6 +6194,49 @@ impl Root {
     }
 }
 
+impl Root {
+    /// Scroll the tab strip so the active tab is fully visible, when the active tab or the number
+    /// of tabs changed since the last draw (new tab, Ctrl+Tab, Ctrl+Alt+N, a closed tab) or a click
+    /// asked for it (`tab_reveal`). The strip's layout is read from the previous frame, so while it
+    /// still describes another set of tabs the move waits for the next frame, a few times at most.
+    fn reveal_active_tab(&mut self, cx: &mut Context<Self>) {
+        let Some(active) = self.ws.tabs.get(self.ws.active).map(|t| t.id) else {
+            return;
+        };
+        let seen = (active, self.ws.tabs.len());
+        if self.tab_seen != seen {
+            self.tab_seen = seen;
+            self.tab_reveal = TAB_REVEAL_FRAMES;
+        }
+        if self.tab_reveal == 0 {
+            return;
+        }
+        self.tab_reveal -= 1;
+        let (h, n) = (&self.tab_scroll, seen.1);
+        // The strip's children are the tabs, then the drop space: the previous frame matches the
+        // current tabs when exactly n + 1 children were laid out.
+        let fresh = h.bounds_for_item(n).is_some() && h.bounds_for_item(n + 1).is_none();
+        let Some(item) = h.bounds_for_item(self.ws.active).filter(|_| fresh) else {
+            cx.notify();
+            return;
+        };
+        let view = h.bounds();
+        let cur = h.offset();
+        let x = crate::ui::tabs::reveal_offset(
+            f32::from(view.left()),
+            f32::from(view.right()),
+            f32::from(item.left()),
+            f32::from(item.right()),
+            f32::from(cur.x),
+            f32::from(h.max_offset().width),
+        );
+        if (x - f32::from(cur.x)).abs() > 0.5 {
+            h.set_offset(gpui::point(px(x), cur.y));
+        }
+        self.tab_reveal = 0;
+    }
+}
+
 impl Render for Root {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.check_term_menu(window, cx);
@@ -6240,6 +6294,7 @@ impl Render for Root {
             })
             .collect();
         let this = cx.entity();
+        self.reveal_active_tab(cx);
         let tab_hooks = self.tab_hooks(cx);
         let (t_sel, t_close, t_new, t_side, t_set) = (
             this.clone(),
@@ -6284,6 +6339,8 @@ impl Render for Root {
                     t_sel.update(cx, |r, cx| {
                         if let Some(i) = r.ws.tab_index_by_id(id) {
                             r.select(i, window, cx);
+                            // A click on a tab that is partly hidden brings it fully into view.
+                            r.tab_reveal = TAB_REVEAL_FRAMES;
                         }
                     })
                 },
@@ -6296,6 +6353,7 @@ impl Render for Root {
                 },
                 move |window, cx| t_new.update(cx, |r, cx| r.new_local_tab(window, cx)),
                 &tab_hooks,
+                &self.tab_scroll,
             )))
             .child(
                 div()
