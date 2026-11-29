@@ -87,6 +87,12 @@ Problems and requests from testing 0.1.0-rc.2. One row each; a branch name means
 | rc.2 #6: move-tab actions and tab menu; dock a tab as a split | Windows | `feat/tab-reorder` | verifying (menu and actions); docking planned for rc.4 | Actions "Move tab left / right" (Ctrl+Alt+PageUp / PageDown) and a right-click menu on a tab (Move left / right, Close tab), `root/tab_menu.rs`. Docking a tab as a split is only designed (`docs/ui-design.md` section 9) |
 | rc.2 #7: numbered tabs, switch by number | Windows | `feat/tab-reorder` | verifying | The first eight tabs show a small dim number (worked out from the tab's place at draw time; 9 on the last tab once there are nine or more), setting "Show tab numbers" (`ui.tab_numbers`, General, default on). `switch_to_tab` gets default chords Ctrl+Alt+1 to 9 (9 = the last tab; a user's own binding of a chord wins, `NEW_DEFAULTS`). `ui/tab_number.rs` |
 
+## rc.3 items
+
+| Item | Session | Branch | State | Notes |
+|---|---|---|---|---|
+| rc.3: settings search is obvious | Windows | `feat/settings-search-obvious` | in review | The Settings search field has a magnifier icon, the placeholder "Search settings" and a "Ctrl+F" hint (while empty); Ctrl+F anywhere in the dialog focuses it and selects its text. Done with padding on the existing field and overlays, so the dialog height and the e2e click positions are unchanged. The chord test is a pure unit test (`is_find_chord`); no gpui test-support test, as the crate has none set up. Not seen on screen yet. |
+
 ## Planned for 0.1.0-rc.4
 
 Confirmed by the owner on 2026-11-29. Not started; a branch name here means it is taken.
