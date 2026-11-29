@@ -657,7 +657,7 @@ impl Render for UnlockDialog {
             UnlockPhase::Working => {
                 body = body.child(
                     div()
-                        .text_color(hsla(p.accent))
+                        .text_color(hsla(p.accent_fg))
                         .child("Working... (deriving the key takes a moment)"),
                 )
             }
@@ -1487,7 +1487,7 @@ impl Render for SecretsManagerDialog {
                 slot = slot
                     .child(
                         div()
-                            .text_color(hsla(p.accent))
+                            .text_color(hsla(p.accent_fg))
                             .child("Change master password"),
                     )
                     .child(self.old_pw.clone())
@@ -1635,7 +1635,7 @@ impl Render for SecretsManagerDialog {
         body = body.child(
             div()
                 .pt(px(6.0))
-                .text_color(hsla(p.accent))
+                .text_color(hsla(p.accent_fg))
                 .text_size(px(12.0))
                 .child("Bookmarks with saved passwords"),
         );

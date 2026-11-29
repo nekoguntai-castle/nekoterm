@@ -46,6 +46,7 @@ use crate::ui::tiles::{self, Rect, SplitDirection};
 use crate::ui::toast::{ToastHost, ToastLevel};
 use crate::view::{LocalLaunch, TermSettings, TerminalView, ViewEvent, estimate_grid_for};
 use futures::StreamExt;
+use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyView, AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable, InteractiveElement,
     IntoElement, ParentElement, Render, StatefulInteractiveElement, Styled, Subscription, Task,
@@ -6058,8 +6059,8 @@ impl Root {
                 keyboard_in_panes,
                 waiting.contains(&id),
             ) {
-                PaneMark::Active => Some(p.accent),
-                PaneMark::ActiveQuiet => Some(p.accent.mix(p.bg, 0.65)),
+                PaneMark::Active => Some(p.pane_active),
+                PaneMark::ActiveQuiet => Some(p.pane_active_quiet),
                 PaneMark::Waiting => Some(p.warn),
                 PaneMark::None => None,
             };
@@ -6391,11 +6392,17 @@ impl Render for Root {
                     .flex()
                     .items_center()
                     .cursor_pointer()
+                    // The state is a shape, not only a colour: while the sidebar is shown the
+                    // button looks pressed in (filled, with a bar under it) and its label is the
+                    // full text colour; hidden, it is flat and dim.
                     .text_color(hsla(if self.sidebar_visible {
-                        p.accent
+                        p.text
                     } else {
                         p.text_dim
                     }))
+                    .when(self.sidebar_visible, |d| {
+                        d.bg(hsla(p.hover)).border_b_2().border_color(hsla(p.text))
+                    })
                     .child("\u{2630}")
                     .on_click(move |_e, window, cx| {
                         t_side.update(cx, |r, cx| r.run_action(Action::ToggleSidebar, window, cx))

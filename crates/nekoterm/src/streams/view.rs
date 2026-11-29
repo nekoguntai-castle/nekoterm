@@ -1189,7 +1189,7 @@ impl StreamView {
             Popover::Notices => {
                 col = col.child(
                     div()
-                        .text_color(hsla(pal.accent))
+                        .text_color(hsla(pal.accent_fg))
                         .child("Messages from NekoTerm in this tab"),
                 );
                 if self.history.is_empty() {
@@ -1216,7 +1216,11 @@ impl StreamView {
                         .child(div().child(v))
                 };
                 let yes = |b: bool| if b { "yes" } else { "no" }.to_string();
-                col = col.child(div().text_color(hsla(pal.accent)).child("Telnet session"));
+                col = col.child(
+                    div()
+                        .text_color(hsla(pal.accent_fg))
+                        .child("Telnet session"),
+                );
                 match &self.status.negotiated {
                     Some(n) => {
                         col = col
@@ -1298,7 +1302,7 @@ impl StreamView {
                     .child(
                         div()
                             .flex_none()
-                            .text_color(hsla(pal.accent))
+                            .text_color(hsla(pal.accent_fg))
                             .child("NekoTerm"),
                     )
                     .child(div().flex_1().min_w_0().child(n.clone()))
