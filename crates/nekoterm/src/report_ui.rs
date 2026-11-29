@@ -4,11 +4,11 @@
 //! text) and never the vault.
 
 use crate::app::{AppRequest, with_store};
-use crate::report::{self, Facts};
+use crate::report::{self, Facts, Sections};
 use crate::ui::modal::{ModalKey, dialog_key, modal_frame};
 use crate::ui::palette::{self, hsla};
 use crate::ui::scroll::scroll_container;
-use crate::ui::widgets::{ButtonKind, button};
+use crate::ui::widgets::{ButtonKind, button, checkbox, message};
 use gpui::{
     ClipboardItem, Context, EventEmitter, FocusHandle, Focusable, InteractiveElement, IntoElement,
     KeyDownEvent, ParentElement, Render, ScrollHandle, Styled, Window, div, px,
@@ -58,12 +58,101 @@ fn facts(gpu: Option<String>) -> Facts {
     }
 }
 
-pub struct ReportDialog {
+/// One line of the preview, as drawn.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PreviewLine {
+    pub text: String,
+    /// A long line continues on the next row instead of being cut off at the edge.
+    pub wrap: bool,
+}
+
+/// The lines the preview draws for `text`. Joined with newlines they are `text` without its last
+/// newline, so nothing that is copied is hidden.
+pub fn preview_lines(text: &str) -> Vec<PreviewLine> {
+    text.lines()
+        .map(|l| PreviewLine {
+            text: l.to_string(),
+            wrap: true,
+        })
+        .collect()
+}
+
+/// Everything the dialog shows and copies, without the window. The preview and Copy both read
+/// [`Model::text`], so they cannot differ.
+pub struct Model {
     facts: Facts,
     settings: Vec<(String, String, bool)>,
     log: Vec<String>,
-    /// The redacted report; `None` until the bookmark list has been read.
-    text: Option<String>,
+    machine: report::Machine,
+    seen: report::seen::Seen,
+    /// `None` until the bookmark list has been read (or failed to be).
+    bookmarks: Option<Result<Vec<nekoterm_store::model::BookmarkSummary>, ()>>,
+    pub sections: Sections,
+}
+
+impl Model {
+    pub fn new(
+        facts: Facts,
+        settings: Vec<(String, String, bool)>,
+        log: Vec<String>,
+        machine: report::Machine,
+        seen: report::seen::Seen,
+    ) -> Model {
+        Model {
+            facts,
+            settings,
+            log,
+            machine,
+            seen,
+            bookmarks: None,
+            sections: Sections::default(),
+        }
+    }
+
+    /// The store's answer: the bookmarks, or `None` when it could not be read.
+    pub fn set_bookmarks(&mut self, b: Option<Vec<nekoterm_store::model::BookmarkSummary>>) {
+        self.bookmarks = Some(b.ok_or(()));
+    }
+
+    pub fn ready(&self) -> bool {
+        self.bookmarks.is_some()
+    }
+
+    /// The bookmark list could not be read: the log is left out.
+    pub fn bookmarks_unreadable(&self) -> bool {
+        matches!(self.bookmarks, Some(Err(())))
+    }
+
+    /// The report as shown and as copied; `None` while it is not ready.
+    pub fn text(&self) -> Option<String> {
+        let list = match self.bookmarks.as_ref()? {
+            Ok(b) => report::BookmarkList::Read(b),
+            Err(()) => report::BookmarkList::Unreadable,
+        };
+        Some(report::report_text(
+            &self.facts,
+            &self.settings,
+            &self.log,
+            &self.machine,
+            &list,
+            &self.seen,
+            self.sections,
+        ))
+    }
+
+    /// What Copy puts on the clipboard.
+    pub fn copy_text(&self) -> Option<String> {
+        self.text()
+    }
+
+    /// What the preview draws.
+    pub fn shown(&self) -> Option<Vec<PreviewLine>> {
+        self.text().map(|t| preview_lines(&t))
+    }
+}
+
+pub struct ReportDialog {
+    model: Model,
     focus: FocusHandle,
     scroll: ScrollHandle,
     copied: bool,
@@ -80,11 +169,19 @@ impl Focusable for ReportDialog {
 impl ReportDialog {
     pub fn new(gpu: Option<String>, cx: &mut Context<Self>) -> ReportDialog {
         let settings: std::sync::Arc<AppSettings> = crate::app::settings(cx);
+        let machine = report::Machine {
+            home: nekoterm_core::platform::home_dir().map(|h| h.display().to_string()),
+            user: nekoterm_core::platform::user_name(),
+            host: nekoterm_core::platform::local_hostname(),
+        };
         let d = ReportDialog {
-            facts: facts(gpu),
-            settings: report::settings_rows(&settings),
-            log: crate::diag_log::recent(report::LOG_LINES),
-            text: None,
+            model: Model::new(
+                facts(gpu),
+                report::settings_rows(&settings),
+                crate::diag_log::recent(report::LOG_LINES),
+                machine,
+                report::seen::snapshot(),
+            ),
             focus: cx.focus_handle(),
             scroll: ScrollHandle::new(),
             copied: false,
@@ -93,35 +190,27 @@ impl ReportDialog {
             cx,
             |svc| svc.store().list_summaries().ok(),
             |this: &mut ReportDialog, r, cx| {
-                let bookmarks = r.flatten().unwrap_or_default();
-                this.finish(&bookmarks, cx);
+                // No store at all counts as unreadable too: the saved names are unknown.
+                this.model.set_bookmarks(r.flatten());
+                cx.notify();
             },
         );
         d
     }
 
-    fn finish(
-        &mut self,
-        bookmarks: &[nekoterm_store::model::BookmarkSummary],
-        cx: &mut Context<Self>,
-    ) {
-        let ctx = report::redaction_context(
-            nekoterm_core::platform::home_dir().map(|h| h.display().to_string()),
-            nekoterm_core::platform::user_name(),
-            nekoterm_core::platform::local_hostname(),
-            bookmarks,
-        );
-        let red = report::redact::Redactor::new(ctx);
-        self.text = Some(report::render(&self.facts, &self.settings, &self.log, &red));
-        cx.notify();
-    }
-
     fn copy(&mut self, cx: &mut Context<Self>) {
-        if let Some(t) = &self.text {
-            cx.write_to_clipboard(ClipboardItem::new_string(t.clone()));
+        if let Some(t) = self.model.copy_text() {
+            cx.write_to_clipboard(ClipboardItem::new_string(t));
             self.copied = true;
             cx.notify();
         }
+    }
+
+    fn toggle(&mut self, which: fn(&mut Sections) -> &mut bool, cx: &mut Context<Self>) {
+        let b = which(&mut self.model.sections);
+        *b = !*b;
+        self.copied = false;
+        cx.notify();
     }
 }
 
@@ -131,7 +220,7 @@ impl Render for ReportDialog {
         let mut text = scroll_container("report-text", &self.scroll, &p)
             .flex_1()
             .min_h_0()
-            .max_h(px(380.0))
+            .max_h(px(340.0))
             .flex()
             .flex_col()
             .p(px(8.0))
@@ -141,20 +230,49 @@ impl Render for ReportDialog {
             .bg(hsla(p.input_bg))
             .text_size(px(12.0))
             .text_color(hsla(p.text));
-        match &self.text {
-            Some(t) => {
-                for line in t.lines() {
-                    text = text.child(
-                        div()
-                            .min_h(px(15.0))
-                            .whitespace_nowrap()
-                            .child(line.to_string()),
-                    );
+        match self.model.shown() {
+            Some(lines) => {
+                for line in lines {
+                    let row = div().min_h(px(15.0));
+                    text = text.child(if line.wrap {
+                        row.child(line.text)
+                    } else {
+                        row.whitespace_nowrap().child(line.text)
+                    });
                 }
             }
             None => text = text.child("Preparing the report..."),
         }
-        let body = div()
+        let sec = self.model.sections;
+        let unreadable = self.model.bookmarks_unreadable();
+        let toggles = div()
+            .flex()
+            .gap(px(16.0))
+            .child(checkbox(
+                "report-sec-system",
+                "System",
+                sec.system,
+                true,
+                &p,
+                cx.listener(|this, _e, _w, cx| this.toggle(|s| &mut s.system, cx)),
+            ))
+            .child(checkbox(
+                "report-sec-settings",
+                "Settings",
+                sec.settings,
+                true,
+                &p,
+                cx.listener(|this, _e, _w, cx| this.toggle(|s| &mut s.settings, cx)),
+            ))
+            .child(checkbox(
+                "report-sec-log",
+                "Log",
+                sec.log && !unreadable,
+                !unreadable,
+                &p,
+                cx.listener(|this, _e, _w, cx| this.toggle(|s| &mut s.log, cx)),
+            ));
+        let mut body = div()
             .flex()
             .flex_col()
             .flex_1()
@@ -166,13 +284,23 @@ impl Render for ReportDialog {
                  secret were removed; terminal contents and session logs are never included. \
                  Nothing is sent anywhere: paste it into your report yourself.",
             ))
+            .child(div().child("Include:"))
+            .child(toggles);
+        if unreadable {
+            body = body.child(message(
+                "The saved bookmarks could not be read, so their names cannot be removed from \
+                 the log. The log is left out.",
+                p.warn,
+            ));
+        }
+        let body = body
             .child(text)
             .child(div().text_color(hsla(p.text_dim)).child(
                 "Read it through before you share it: the removal is automatic and cannot know \
                  every private word.",
             ))
             .into_any_element();
-        let ready = self.text.is_some();
+        let ready = self.model.ready();
         let footer = div()
             .flex()
             .gap(px(8.0))
@@ -252,5 +380,77 @@ mod tests {
         if !cfg!(windows) {
             assert_eq!(f.install, InstallKind::NotApplicable);
         }
+    }
+
+    fn model(log: Vec<String>) -> Model {
+        Model::new(
+            facts(None),
+            report::settings_rows(&AppSettings::default()),
+            log,
+            report::Machine {
+                home: Some(r"C:\Users\alice".into()),
+                user: "alice".into(),
+                host: "ALICE-PC".into(),
+            },
+            report::seen::Seen::default(),
+        )
+    }
+
+    #[test]
+    fn every_copied_character_is_visible_in_the_preview() {
+        // A long line is wrapped, not cut: the preview draws every line with wrapping on, and
+        // the drawn lines are the copied text.
+        let long = format!("nekoterm: {}", "word ".repeat(80));
+        let mut m = model(vec![long.clone(), "short".into()]);
+        m.set_bookmarks(Some(vec![]));
+        let shown = m.shown().unwrap();
+        assert!(
+            shown.iter().all(|l| l.wrap),
+            "a line is drawn without wrapping"
+        );
+        assert!(shown.iter().any(|l| l.text.len() > 300));
+        let mut joined = shown
+            .iter()
+            .map(|l| l.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        joined.push('\n');
+        assert_eq!(Some(joined), m.copy_text());
+    }
+
+    #[test]
+    fn preview_follows_the_toggles_like_copy() {
+        let mut m = model(vec!["nekoterm: a log line".into()]);
+        assert!(m.text().is_none() && !m.ready());
+        m.set_bookmarks(Some(vec![]));
+        for (sys, set, log) in [
+            (true, true, true),
+            (false, true, true),
+            (true, false, false),
+            (false, false, true),
+        ] {
+            m.sections = Sections {
+                system: sys,
+                settings: set,
+                log,
+            };
+            let t = m.text().unwrap();
+            assert_eq!(t.contains("Version:"), sys);
+            assert_eq!(t.contains("== Settings"), set);
+            assert_eq!(t.contains("a log line"), log);
+            let shown: Vec<_> = m.shown().unwrap().into_iter().map(|l| l.text).collect();
+            assert_eq!(shown.join("\n") + "\n", m.copy_text().unwrap());
+        }
+    }
+
+    #[test]
+    fn unreadable_bookmarks_drop_the_log_from_view_and_copy() {
+        let mut m = model(vec!["nekoterm: ssh to payroll-db failed".into()]);
+        m.set_bookmarks(None);
+        assert!(m.ready() && m.bookmarks_unreadable());
+        let t = m.copy_text().unwrap();
+        assert!(!t.contains("payroll-db") && !t.contains("== NekoTerm log"));
+        let shown: Vec<_> = m.shown().unwrap().into_iter().map(|l| l.text).collect();
+        assert!(!shown.join("\n").contains("payroll-db"));
     }
 }

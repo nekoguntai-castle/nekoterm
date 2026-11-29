@@ -13,6 +13,7 @@
 //! unit tested.
 
 pub mod redact;
+pub mod seen;
 
 use nekoterm_store::settings::AppSettings;
 use nekoterm_store::settings_registry;
@@ -100,6 +101,9 @@ pub fn settings_rows(s: &AppSettings) -> Vec<(String, String, bool)> {
     SETTINGS
         .iter()
         .filter_map(|k| {
+            if is_local_path_key(k) {
+                return None;
+            }
             let info = settings_registry::find(k)?;
             let stored = info.stored_value(s);
             let (v, changed) = if stored.is_null() {
@@ -124,6 +128,7 @@ pub fn redaction_context(
     os_user: String,
     local_host: String,
     bookmarks: &[nekoterm_store::model::BookmarkSummary],
+    seen: &seen::Seen,
 ) -> Context {
     let mut c = Context::default();
     c.home_dirs.extend(home);
@@ -134,7 +139,95 @@ pub fn redaction_context(
         c.hosts.push(b.host.clone());
         c.user_names.push(b.username.clone());
     }
+    // Names of connections made since start-up, which the log may still mention although the
+    // bookmark was renamed, moved or deleted, or was never saved (quick connect).
+    c.hosts.extend(seen.hosts().cloned());
+    c.user_names.extend(seen.users().cloned());
+    c.bookmark_titles.extend(seen.titles().cloned());
     c
+}
+
+/// Which parts of the report are included. The text a person sees and copies follows these
+/// exactly.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Sections {
+    /// The build and the system (version, release type, architecture, install, OS, graphics).
+    pub system: bool,
+    /// The short list of settings.
+    pub settings: bool,
+    /// The app's diagnostic log.
+    pub log: bool,
+}
+
+impl Default for Sections {
+    fn default() -> Sections {
+        Sections {
+            system: true,
+            settings: true,
+            log: true,
+        }
+    }
+}
+
+/// This machine's names, for the redactor.
+#[derive(Clone, Debug)]
+pub struct Machine {
+    pub home: Option<String>,
+    pub user: String,
+    pub host: String,
+}
+
+/// The saved bookmarks, as far as they could be read.
+#[derive(Clone, Copy, Debug)]
+pub enum BookmarkList<'a> {
+    Read(&'a [nekoterm_store::model::BookmarkSummary]),
+    /// The store did not answer (or is not open): the redactor cannot know the saved names.
+    Unreadable,
+}
+
+/// Whether the log may be shown. Without the bookmark list the redactor cannot remove saved
+/// titles and hosts from it, so it fails closed.
+pub fn log_allowed(b: &BookmarkList<'_>) -> bool {
+    matches!(b, BookmarkList::Read(_))
+}
+
+/// The sections that are really included: what was asked for, less what cannot be made safe.
+pub fn effective_sections(want: Sections, b: &BookmarkList<'_>) -> Sections {
+    Sections {
+        log: want.log && log_allowed(b),
+        ..want
+    }
+}
+
+/// The whole report text, as shown and as copied.
+pub fn report_text(
+    facts: &Facts,
+    settings: &[(String, String, bool)],
+    log: &[String],
+    machine: &Machine,
+    bookmarks: &BookmarkList<'_>,
+    seen: &seen::Seen,
+    want: Sections,
+) -> String {
+    let list: &[nekoterm_store::model::BookmarkSummary] = match bookmarks {
+        BookmarkList::Read(b) => b,
+        BookmarkList::Unreadable => &[],
+    };
+    let ctx = redaction_context(
+        machine.home.clone(),
+        machine.user.clone(),
+        machine.host.clone(),
+        list,
+        seen,
+    );
+    let red = Redactor::new(ctx);
+    render(
+        facts,
+        settings,
+        log,
+        &red,
+        effective_sections(want, bookmarks),
+    )
 }
 
 /// The report text. `log` holds raw diagnostic lines, oldest first; only the last
@@ -144,6 +237,7 @@ pub fn render(
     settings: &[(String, String, bool)],
     log: &[String],
     red: &Redactor,
+    sections: Sections,
 ) -> String {
     let mut o = String::new();
     let mut put = |line: String| {
@@ -153,63 +247,91 @@ pub fn render(
     put("NekoTerm problem report".into());
     put("Review this text. Nothing was sent anywhere; Copy only puts it on your clipboard.".into());
     put(String::new());
-    put("== Build ==".into());
-    put(format!("Version: {}", red.line(&facts.version)));
-    put(format!(
-        "Commit: {}",
-        facts
-            .commit
-            .as_deref()
-            .map_or("not recorded in this build".to_string(), |c| red.line(c))
-    ));
-    put(format!("Release type: {}", release_type(&facts.version)));
-    put(format!("Architecture: {}", red.line(&facts.arch)));
-    put(format!("Install: {}", facts.install.label()));
-    put(format!(
-        "Profile: {}",
-        if facts.debug_build {
-            "debug"
-        } else {
-            "release"
-        }
-    ));
-    if let Some(h) = &facts.test_hooks {
-        put(format!("Test overrides: {}", red.line(h)));
-    }
-    put(String::new());
-    put("== System ==".into());
-    put(format!("OS: {}", red.line(&facts.os)));
-    put(format!(
-        "Graphics: {}",
-        facts
-            .gpu
-            .as_deref()
-            .map_or("not reported".to_string(), |g| red.line(g))
-    ));
-    put(String::new());
-    put("== Settings (only those that matter for bugs) ==".into());
-    for (k, v, default) in settings {
+    if sections.system {
+        put("== Build ==".into());
+        put(format!("Version: {}", red.line(&facts.version)));
         put(format!(
-            "{k} = {}{}",
-            red.line(v),
-            if *default { " (default)" } else { "" }
+            "Commit: {}",
+            facts
+                .commit
+                .as_deref()
+                .map_or("not recorded in this build".to_string(), |c| red.line(c))
         ));
+        put(format!("Release type: {}", release_type(&facts.version)));
+        put(format!("Architecture: {}", red.line(&facts.arch)));
+        put(format!("Install: {}", facts.install.label()));
+        put(format!(
+            "Profile: {}",
+            if facts.debug_build {
+                "debug"
+            } else {
+                "release"
+            }
+        ));
+        if let Some(h) = &facts.test_hooks {
+            put(format!("Test overrides: {}", red.line(h)));
+        }
+        put(String::new());
+        put("== System ==".into());
+        put(format!("OS: {}", red.line(&facts.os)));
+        put(format!(
+            "Graphics: {}",
+            facts
+                .gpu
+                .as_deref()
+                .map_or("not reported".to_string(), |g| red.line(g))
+        ));
+        put(String::new());
     }
-    put(String::new());
-    let start = log.len().saturating_sub(LOG_LINES);
-    let shown = &log[start..];
-    put(format!(
-        "== NekoTerm log (last {} of {} lines kept since start) ==",
-        shown.len(),
-        log.len()
-    ));
-    if shown.is_empty() {
-        put("(nothing logged yet)".into());
+    if sections.settings {
+        put("== Settings (only those that matter for bugs) ==".into());
+        for (k, v, default) in settings {
+            put(format!(
+                "{k} = {}{}",
+                red.line(v),
+                if *default { " (default)" } else { "" }
+            ));
+        }
+        put(String::new());
     }
-    for l in shown {
-        put(red.line(l));
+    if sections.log {
+        let start = log.len().saturating_sub(LOG_LINES);
+        let shown = &log[start..];
+        put(format!(
+            "== NekoTerm log (last {} of {} lines kept since start) ==",
+            shown.len(),
+            log.len()
+        ));
+        if shown.is_empty() {
+            put("(nothing logged yet)".into());
+        }
+        for l in shown {
+            put(red.line(l));
+        }
     }
     o
+}
+
+/// Whether a setting key names a local file or folder (a `local_path` setting: a background
+/// image, a log directory, a shell). Their values are paths on this machine and never go in a
+/// report. The registry has no `local_path` kind yet, so the key name decides.
+pub fn is_local_path_key(key: &str) -> bool {
+    const PATH_WORDS: &[&str] = &[
+        "path",
+        "paths",
+        "dir",
+        "dirs",
+        "directory",
+        "folder",
+        "file",
+        "files",
+        "image",
+        "bg",
+        "wallpaper",
+    ];
+    key.to_ascii_lowercase()
+        .split(['.', '_', '-'])
+        .any(|w| PATH_WORDS.contains(&w))
 }
 
 /// Used by the tests: a listed setting cannot hold a secret, a list or a map.
@@ -217,6 +339,7 @@ pub fn render(
 pub fn is_listed_setting_safe(key: &str) -> bool {
     settings_registry::find(key).is_some_and(|i| {
         !i.secret_adjacent
+            && !is_local_path_key(key)
             && !matches!(
                 i.kind,
                 settings_registry::Kind::TextList | settings_registry::Kind::ChordMap
@@ -264,6 +387,7 @@ mod tests {
             "alice".into(),
             "ALICE-PC".into(),
             &[summary("Payroll DB", "payroll-db", "svc-payroll")],
+            &seen::Seen::default(),
         ))
     }
 
@@ -288,6 +412,8 @@ mod tests {
         ] {
             assert!(!SETTINGS.contains(&banned), "{banned}");
         }
+        // Built, not written out: a `ui.` literal must be a registered key (see `app.rs` tests).
+        assert!(!SETTINGS.contains(&bg_image().as_str()));
     }
 
     #[test]
@@ -323,6 +449,7 @@ mod tests {
             &settings_rows(&AppSettings::default()),
             &[],
             &red(),
+            Sections::default(),
         );
         for needle in [
             "NekoTerm problem report",
@@ -358,7 +485,13 @@ mod tests {
         let mut f = facts();
         // Even the fixed facts go through the redactor.
         f.gpu = Some(r"Adapter at C:\Users\alice\gpu 10.9.8.7".into());
-        let t = render(&f, &settings_rows(&AppSettings::default()), &log, &red());
+        let t = render(
+            &f,
+            &settings_rows(&AppSettings::default()),
+            &log,
+            &red(),
+            Sections::default(),
+        );
         for bad in [
             "alice",
             "ALICE",
@@ -383,7 +516,7 @@ mod tests {
     #[test]
     fn only_the_last_lines_are_used() {
         let log: Vec<String> = (0..LOG_LINES + 50).map(|i| format!("line {i}")).collect();
-        let t = render(&facts(), &[], &log, &red());
+        let t = render(&facts(), &[], &log, &red(), Sections::default());
         assert!(!t.contains("line 49\n"));
         assert!(t.contains("line 50\n"));
         assert!(t.contains(&format!("line {}\n", LOG_LINES + 49)));
@@ -412,9 +545,178 @@ mod tests {
             "me".into(),
             "box".into(),
             &[summary("T", "h.example.com", "u")],
+            &seen::Seen::default(),
         );
         assert_eq!(c.bookmark_titles, vec!["T"]);
         assert!(c.hosts.contains(&"h.example.com".to_string()));
         assert!(c.user_names.contains(&"u".to_string()));
+    }
+
+    /// The background image setting's key (planned; not in the registry yet).
+    fn bg_image() -> String {
+        format!("{}.{}", "ui", "bg_image")
+    }
+
+    fn machine() -> Machine {
+        Machine {
+            home: Some(r"C:\Users\alice".into()),
+            user: "alice".into(),
+            host: "ALICE-PC".into(),
+        }
+    }
+
+    fn text_with(
+        log: &[String],
+        bookmarks: &BookmarkList<'_>,
+        seen: &seen::Seen,
+        want: Sections,
+    ) -> String {
+        report_text(
+            &facts(),
+            &settings_rows(&AppSettings::default()),
+            log,
+            &machine(),
+            bookmarks,
+            seen,
+            want,
+        )
+    }
+
+    #[test]
+    fn sections_follow_the_toggles_exactly() {
+        let log = vec!["nekoterm: hello log".to_string()];
+        let b = BookmarkList::Read(&[]);
+        let s = seen::Seen::default();
+        let all = text_with(&log, &b, &s, Sections::default());
+        assert!(all.contains("== Build ==") && all.contains("== System =="));
+        assert!(all.contains("== Settings") && all.contains("hello log"));
+        let no_sys = text_with(
+            &log,
+            &b,
+            &s,
+            Sections {
+                system: false,
+                ..Sections::default()
+            },
+        );
+        for gone in [
+            "== Build ==",
+            "== System ==",
+            "Version:",
+            "OS:",
+            "Graphics:",
+        ] {
+            assert!(!no_sys.contains(gone), "{gone} in\n{no_sys}");
+        }
+        assert!(no_sys.contains("== Settings") && no_sys.contains("hello log"));
+        let no_set = text_with(
+            &log,
+            &b,
+            &s,
+            Sections {
+                settings: false,
+                ..Sections::default()
+            },
+        );
+        assert!(!no_set.contains("== Settings") && !no_set.contains("ui.right_click"));
+        assert!(no_set.contains("Version:") && no_set.contains("hello log"));
+        let no_log = text_with(
+            &log,
+            &b,
+            &s,
+            Sections {
+                log: false,
+                ..Sections::default()
+            },
+        );
+        assert!(!no_log.contains("== NekoTerm log") && !no_log.contains("hello log"));
+        assert!(no_log.contains("Version:") && no_log.contains("== Settings"));
+        let none = text_with(
+            &log,
+            &b,
+            &s,
+            Sections {
+                system: false,
+                settings: false,
+                log: false,
+            },
+        );
+        assert!(!none.contains("==") && none.contains("NekoTerm problem report"));
+    }
+
+    #[test]
+    fn an_unreadable_bookmark_list_leaves_the_log_out() {
+        let log = vec!["nekoterm: ssh connect to payroll-db failed".to_string()];
+        let t = text_with(
+            &log,
+            &BookmarkList::Unreadable,
+            &seen::Seen::default(),
+            Sections::default(),
+        );
+        assert!(!t.contains("payroll-db"), "{t}");
+        assert!(!t.contains("== NekoTerm log"), "{t}");
+        // The other sections stay.
+        assert!(t.contains("Version:") && t.contains("== Settings"));
+        assert!(!log_allowed(&BookmarkList::Unreadable));
+        assert!(log_allowed(&BookmarkList::Read(&[])));
+        let eff = effective_sections(Sections::default(), &BookmarkList::Unreadable);
+        assert!(!eff.log && eff.system && eff.settings);
+    }
+
+    #[test]
+    fn names_of_renamed_or_quick_connected_hosts_are_removed_from_the_log() {
+        // The bookmark list no longer has them; the connection attempts do.
+        let mut s = seen::Seen::default();
+        s.note("oldname-box", "svc-old", "Old Title");
+        s.note("quick-host", "qu", "quick-host");
+        let log: Vec<String> = [
+            "nekoterm: ssh connect to oldname-box failed for svc-old",
+            "nekoterm: tab Old Title closed",
+            "nekoterm: quick-host refused the key",
+        ]
+        .iter()
+        .map(|x| x.to_string())
+        .collect();
+        let t = text_with(&log, &BookmarkList::Read(&[]), &s, Sections::default());
+        for bad in ["oldname-box", "svc-old", "Old Title", "quick-host"] {
+            assert!(!t.contains(bad), "{bad} in\n{t}");
+        }
+    }
+
+    #[test]
+    fn the_seen_set_is_bounded_and_prints_no_names() {
+        let mut s = seen::Seen::default();
+        for i in 0..seen::MAX_ENTRIES + 20 {
+            s.note(&format!("h{i}"), "", "");
+        }
+        assert_eq!(s.hosts().count(), seen::MAX_ENTRIES);
+        s.note("secret-host", "", "");
+        assert!(!format!("{s:?}").contains("secret-host"));
+        s.note("  ", "", "");
+        assert!(s.users().count() == 0 && s.titles().count() == 0);
+    }
+
+    #[test]
+    fn the_setting_guard_bans_local_path_settings() {
+        assert!(!SETTINGS.contains(&bg_image().as_str()));
+        assert!(is_local_path_key(&bg_image()));
+        assert!(!is_listed_setting_safe(&bg_image()));
+        for k in [
+            "session_log.directory",
+            "some.folder_path",
+            "some.logo_file",
+            "x.background_image",
+        ] {
+            assert!(is_local_path_key(k), "{k}");
+        }
+        for k in SETTINGS {
+            assert!(!is_local_path_key(k), "{k} looks like a path setting");
+        }
+        // Every key in the registry that looks like a path is refused by the guard.
+        for info in settings_registry::all() {
+            if is_local_path_key(info.key) {
+                assert!(!is_listed_setting_safe(info.key), "{}", info.key);
+            }
+        }
     }
 }
