@@ -85,6 +85,15 @@ Problems and requests from testing 0.1.0-rc.2. One row each; a branch name means
 | rc.2 #6: move-tab actions and tab menu; dock a tab as a split | Windows | `feat/tab-reorder` | verifying (menu and actions); docking planned for rc.4 | Actions "Move tab left / right" (Ctrl+Alt+PageUp / PageDown) and a right-click menu on a tab (Move left / right, Close tab), `root/tab_menu.rs`. Docking a tab as a split is only designed (`docs/ui-design.md` section 9) |
 | rc.2 #7: numbered tabs, switch by number | Windows | `feat/tab-reorder` | verifying | The first eight tabs show a small dim number (worked out from the tab's place at draw time; 9 on the last tab once there are nine or more), setting "Show tab numbers" (`ui.tab_numbers`, General, default on). `switch_to_tab` gets default chords Ctrl+Alt+1 to 9 (9 = the last tab; a user's own binding of a chord wins, `NEW_DEFAULTS`). `ui/tab_number.rs` |
 
+## Planned for 0.1.0-rc.4
+
+Confirmed by the owner on 2026-11-29. Not started; a branch name here means it is taken.
+
+| Item | Session | Branch | State | Notes |
+|---|---|---|---|---|
+| rc.4 #1: file browser in the left panel | Windows | — | not started | The Files browser docks in the left panel, with a Bookmarks / Files switch and an option to show both at once (stacked). Adds a local file browser next to the remote one, and drag and drop between local and remote on the existing transfer queue. Builds on the Files pane and the Ctrl+Shift+Y toggle. See `docs/ui-design.md` section 9, items 3 and 4 |
+| rc.4 #2: drag a tab onto another tab to split | Windows | — | not started | Dropping a dragged tab onto another tab docks it into that tab as a split pane (drop zones left, right, top, bottom). Builds on tab reorder by drag (`feat/tab-reorder`) and the split-pane tree. Estimated two to three days |
+
 ## Build order (not started)
 
 The owner set this order on 2026-11-26. Take items top to bottom; items in one group can run in parallel where they do not touch the same files.
