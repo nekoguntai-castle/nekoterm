@@ -62,6 +62,12 @@ pub fn supported(b: Backdrop) -> Result<(), Unsupported> {
     check(b, os::os_build(), cfg!(windows))
 }
 
+/// The Windows build number (`None` elsewhere, or when it cannot be read). The problem report
+/// prints it; it is the same number the backdrop rules use.
+pub fn os_build() -> Option<u32> {
+    os::os_build()
+}
+
 /// What [`apply`] managed to do.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Outcome {
@@ -87,6 +93,13 @@ pub enum Outcome {
 /// `MicaBackdrop` appearance, which would fight this.
 pub fn apply(hwnd: isize, b: Backdrop) -> io::Result<Outcome> {
     os::apply(hwnd, b)
+}
+
+/// Give the window frame back to the system (margins 0) after a material had extended it into
+/// the client area. Call it when the window goes solid or clear after a material; a no-op
+/// without a frame to give back (and off Windows).
+pub fn reset_frame(hwnd: isize) -> io::Result<()> {
+    os::reset_frame(hwnd)
 }
 
 /// The version rule over an explicit OS and build. Pure.

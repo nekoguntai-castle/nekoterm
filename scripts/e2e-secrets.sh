@@ -75,10 +75,10 @@ start_app() {
   [ -z "$W" ] && { echo "no window"; cat "$OUT/app.log"; exit 1; }
   ( while kill -0 $APP 2>/dev/null; do xprop -id "$W" -set WM_NAME poke 2>/dev/null; sleep 0.1; done ) & POKER=$!
   WX=$(xwininfo -id "$W" | awk '/Absolute upper-left X/{print $4}'); WY=$(xwininfo -id "$W" | awk '/Absolute upper-left Y/{print $4}')
-  sleep 2.5
+  sleep 1.2
   $XI move $((WX+600)) $((WY+300))
 }
-stop_app() { kill $APP 2>/dev/null; wait $APP 2>/dev/null; kill $POKER 2>/dev/null; sleep 0.8; }
+stop_app() { kill $APP 2>/dev/null; wait $APP 2>/dev/null; kill $POKER 2>/dev/null; sleep 0.15; }
 
 # --- A: a password in the quick-connect address
 start_app
@@ -98,6 +98,7 @@ stop_app
 
 # --- B: cancel an unlock that a connect waited for, then unlock for another purpose
 start_app
+sleep 1.0
 key ctrl+shift+e 0.5
 key Down 0.3
 shot b02-sidebar-selection
@@ -119,11 +120,12 @@ stop_app
 
 # --- C: lock the vault; a dropped tab must ask for the master password to reconnect
 start_app
+sleep 1.0
 key ctrl+shift+e 0.5; key Down 0.3; key Return 2.5
 shot c09-unlock-to-connect
 $XI type "$MASTER"; key Return 3.0
 shot c10-host-key-prompt
-$XI type "yes"; sleep 0.3; key Return 4.0
+sleep 1.5; key y 4.0
 shot c11-connected-with-saved-password
 ACC1=$(accepted)
 check "C: the saved password logged in without a password prompt" '[ "$ACC1" -ge 1 ]'
@@ -182,7 +184,7 @@ shot e20-host-key-prompt-saved-password-decrypted
 EA0=$(accepted)
 key ctrl+shift+p 0.8; $XI type "lock the"; sleep 0.4; key Return 1.5
 shot e21-locked-during-the-attempt
-$XI type "yes"; key Return 5.0
+sleep 1.5; key y 5.0
 shot e22-after-yes-no-saved-password-used
 EA1=$(accepted)
 check "E: after the lock, answering the host-key prompt did not log in with the saved password" '[ "$EA1" = "$EA0" ]'
@@ -310,7 +312,7 @@ key ctrl+shift+f 0.5; $XI type "Aliased"; sleep 0.8; key Down 0.4; key Return 2.
 shot k70-alias-unlock
 $XI type "$MASTER"; key Return 4.0
 shot k71-alias-host-key-prompt
-$XI type "yes"; key Return 4.5
+sleep 1.5; key y 4.5
 shot k72-alias-connected-with-the-saved-password
 check "K: the alias bookmark logged in with its saved password (HostName, Port and User came from ssh_config)" '[ "$(accepted)" -gt "$K0" ]'
 check "K: the host key was recorded for the resolved address" 'grep -q "^\[127.0.0.1\]:$PORT_MODERN ssh-" "$OUT/known_hosts"'

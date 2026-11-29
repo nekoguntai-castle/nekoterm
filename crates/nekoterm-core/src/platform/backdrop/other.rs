@@ -18,3 +18,7 @@ pub(super) fn apply(_hwnd: isize, b: Backdrop) -> io::Result<Outcome> {
         super::ONLY_WINDOWS,
     ))
 }
+
+pub(super) fn reset_frame(_hwnd: isize) -> io::Result<()> {
+    Ok(())
+}

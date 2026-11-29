@@ -27,6 +27,7 @@ fn main() {
     println!("cargo:rustc-check-cfg=cfg(nekoterm_gui_subsystem)");
     println!("cargo:rerun-if-changed=windows/nekoterm.manifest");
     println!("cargo:rerun-if-changed=windows/icon/nekoterm.ico");
+    record_git_commit();
     let os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     let env = std::env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
     let decision = manifest_res::embed_for(&os, &env);
@@ -105,4 +106,36 @@ fn main() {
         std::process::exit(1);
     }
     println!("cargo:rustc-link-arg-bins={}", out.display());
+}
+
+/// Hands the short git commit to the program as `NEKOTERM_GIT_COMMIT` for the problem report.
+/// `NEKOTERM_GIT_COMMIT` in the environment wins (a release build outside a checkout sets it);
+/// otherwise `git rev-parse` is asked, and with no git or no checkout the commit is simply not
+/// recorded (the report says so). Never fails the build.
+fn record_git_commit() {
+    println!("cargo:rerun-if-env-changed=NEKOTERM_GIT_COMMIT");
+    let git = |args: &[&str]| -> Option<String> {
+        let out = std::process::Command::new("git").args(args).output().ok()?;
+        out.status
+            .success()
+            .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+            .filter(|s| !s.is_empty())
+    };
+    // Rebuild when the checked-out commit moves.
+    if let Some(head) = git(&["rev-parse", "--git-path", "HEAD"]) {
+        println!("cargo:rerun-if-changed={head}");
+    }
+    if let Some(r) = git(&["symbolic-ref", "-q", "HEAD"])
+        && let Some(p) = git(&["rev-parse", "--git-path", &r])
+    {
+        println!("cargo:rerun-if-changed={p}");
+    }
+    let commit = std::env::var("NEKOTERM_GIT_COMMIT")
+        .ok()
+        .filter(|c| !c.trim().is_empty())
+        .or_else(|| git(&["rev-parse", "--short=12", "HEAD"]));
+    // Only a plain hex string goes into the binary.
+    if let Some(c) = commit.filter(|c| c.len() <= 40 && c.bytes().all(|b| b.is_ascii_hexdigit())) {
+        println!("cargo:rustc-env=NEKOTERM_GIT_COMMIT={c}");
+    }
 }

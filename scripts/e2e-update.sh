@@ -159,6 +159,55 @@ INST=$(head -1 "$OUT/installer.log" 2>/dev/null)
 check "F: the path is the signed file in the updates folder" '[ "$INST" = "$DATA/updates/NekoTerm-Setup-0.2.0-x64.exe" ] && cmp -s "$INST" "$SRV/good/NekoTerm-Setup-0.2.0-x64.exe"'
 check "F: the app quit" '! alive'
 APP=""
+RESTORE="$DATA/update-restore.json"
+check "F: the tabs were saved for the restart (file present, for version 0.2.0)" '[ -s "$RESTORE" ] && grep -q "\"version\":\"0.2.0\"" "$RESTORE" && grep -q "\"tabs\":\[{" "$RESTORE"'
+check "F: they were saved before the installer started" 'S1=$(grep -an "update: saved 1 tab(s) for the restart into 0.2.0" "$LOG" | head -1 | cut -d: -f1); S2=$(grep -an "update: installer started" "$LOG" | head -1 | cut -d: -f1); [ -n "$S1" ] && [ -n "$S2" ] && [ "$S1" -lt "$S2" ]'
+check "F: the file holds no password-like field" '! grep -qiE "password|passphrase|secret" "$RESTORE"'
+
+# --- S: the restart after the update (simulated: the fake installer does not change the running version,
+# so the file's version is set to the one running, as a real update would have made it)
+python3 -I - "$RESTORE" "$APP_VERSION" <<'PY'
+import json, sys, time
+p, v = sys.argv[1], sys.argv[2]
+d = json.load(open(p))
+d["version"] = v
+d["created"] = int(time.time())
+json.dump(d, open(p, "w"))
+PY
+REOPEN0=$(count_log "update: reopening 1 tab(s) after the update")
+start_app
+wait_for "$LOG" "update: reopening 1 tab(s) after the update" 15
+shot s1-whats-new
+check "S: the saved tabs were used" '[ "$(count_log "update: reopening 1 tab(s) after the update")" = $((REOPEN0 + 1)) ]'
+check "S: the file was deleted after use" '[ ! -e "$RESTORE" ]'
+stop_app
+# A second start finds nothing: it applies once.
+start_app
+sleep 3
+check "S: a second start does not reopen anything" '[ "$(count_log "update: reopening 1 tab(s) after the update")" = $((REOPEN0 + 1)) ]'
+stop_app
+# A file older than a day is ignored and removed.
+python3 -I - "$RESTORE" "$APP_VERSION" <<'PY'
+import json, sys, time
+p, v = sys.argv[1], sys.argv[2]
+json.dump({"format": 1, "created": int(time.time()) - 90000, "version": v, "title": "", "notes": "old", "tabs": []}, open(p, "w"))
+PY
+start_app
+wait_for "$LOG" "were ignored (Stale)" 15
+check "S: a file older than a day was ignored" 'grep -aq "were ignored (Stale)" "$LOG"'
+check "S: and removed" '[ ! -e "$RESTORE" ]'
+# A file for another version is ignored and removed.
+python3 -I - "$RESTORE" <<'PY'
+import json, sys, time
+json.dump({"format": 1, "created": int(time.time()), "version": "9.9.9", "title": "", "notes": "x", "tabs": []}, open(sys.argv[1], "w"))
+PY
+stop_app
+start_app
+wait_for "$LOG" "were ignored (OtherVersion)" 15
+check "S: a file for another version was ignored" 'grep -aq "were ignored (OtherVersion)" "$LOG"'
+check "S: and removed" '[ ! -e "$RESTORE" ]'
+stop_app
+APP=""
 
 # --- G: the setting off: no request at all
 BEFORE=$(api_requests)
@@ -203,6 +252,7 @@ stop_app
 rm -rf "$DATA/updates"
 INSTALLS=$(wc -l < "$OUT/installer.log" 2>/dev/null || echo 0)
 VERIFIED0=$(count_log "update: installer verified")
+SAVED0=$(count_log "update: saved")
 export NEKOTERM_UPDATE_TEST_INSTALLER_FAIL=1
 start_app
 palette_check
@@ -212,6 +262,8 @@ key Tab 0.4; key Return 3
 shot i1-spawn-failed
 check "I: the failed start is logged in plain words" 'grep -aq "update: the installer could not be started" "$LOG"'
 check "I: nothing was written to the installer log" '[ "$(wc -l < "$OUT/installer.log" 2>/dev/null || echo 0)" = "$INSTALLS" ]'
+check "I: the tabs were saved before the installer was tried" '[ "$(count_log "update: saved")" -gt "$SAVED0" ]'
+check "I: and the saved tabs file was removed again" '[ ! -e "$RESTORE" ]'
 check "I: the pending-update row was removed again" '[ -z "$(dbq "SELECT value FROM settings WHERE key=\"update.pending_version\"")" ]'
 check "I: the failed installer file was dropped" '[ -z "$(ls -A "$DATA/updates" 2>/dev/null)" ]'
 for _ in $(seq 150); do alive || break; sleep 0.2; done

@@ -22,6 +22,7 @@
 
 pub mod dialog;
 mod hooks;
+pub mod restore;
 pub mod state;
 mod strip;
 
@@ -99,7 +100,7 @@ pub struct UpdateController {
 
 impl EventEmitter<UpdateEvent> for UpdateController {}
 
-fn now_secs() -> u64 {
+pub(crate) fn now_secs() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -687,6 +688,13 @@ impl UpdateController {
                 ))
             }
         }
+    }
+
+    /// The version being installed: the offer, while the verified installer is the one for it.
+    pub fn install_version(&self) -> Option<String> {
+        let o = self.m.offer()?;
+        let v = self.m.verified()?;
+        (v.version().to_string() == o.version.to_string()).then(|| o.version.to_string())
     }
 
     /// The fixed address to send people to where there is no installer.

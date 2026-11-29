@@ -443,6 +443,13 @@ impl HistoryWrite {
     pub fn run(&self, store: &Store) -> bool {
         store.record_quick_connect(&self.text).is_ok()
     }
+
+    /// The same entry once the user name is known (an address that names a user is unchanged).
+    pub fn with_user(&self, user: &str) -> HistoryWrite {
+        HistoryWrite {
+            text: crate::host_question::address_with_user(&self.text, user),
+        }
+    }
 }
 
 impl Prepared {

@@ -12,7 +12,9 @@ use crate::ui::palette::{self, Palette, hsla};
 use crate::ui::scroll::scroll_container;
 use crate::ui::text_field::{FieldEvent, TextField};
 use crate::ui::toast::ToastLevel;
-use crate::ui::widgets::{ButtonKind, button, checkbox, message, segment, segmented};
+use crate::ui::widgets::{
+    ButtonKind, button, checkbox, message, segment, segmented, segmented_fit,
+};
 use gpui::{
     AnyElement, AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable,
     InteractiveElement, IntoElement, KeyDownEvent, ParentElement, PathPromptOptions, Render,
@@ -1108,7 +1110,14 @@ impl ImportExportDialog {
             window,
             cx,
             move || {
+                let before = svc.store().settings().ok();
                 let r = run_import(&svc, &input, false, Some(&expected))?;
+                // An older file can bring a material without an opacity: keep it see-through.
+                if let Some(before) = before {
+                    let _ = svc.store().update_settings(|st| {
+                        crate::bg_effect::migrate_imported(&before, st);
+                    });
+                }
                 // Shortcut confirmations whose binding the import removed or changed go now.
                 let _ = svc.store().update_settings(|st| {
                     crate::binding_trust::apply(st, &[]);
@@ -1325,7 +1334,7 @@ impl ImportExportDialog {
                     .items_center()
                     .gap(px(8.0))
                     .child("When it already exists")
-                    .child(segmented(
+                    .child(segmented_fit(
                         "strategy",
                         p,
                         vec![

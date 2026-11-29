@@ -166,6 +166,8 @@ pub struct TextField {
     id: SharedString,
     /// A font family for the text (a field that holds code or a command); `None`: the window's.
     family: Option<SharedString>,
+    /// Room left and right of the text, for something drawn over the field (an icon, a hint).
+    pad: (Pixels, Pixels),
 }
 
 impl EventEmitter<FieldEvent> for TextField {}
@@ -194,7 +196,14 @@ impl TextField {
             first_line: 0,
             id: id.into(),
             family: None,
+            pad: (px(6.0), px(6.0)),
         }
+    }
+
+    /// Leave `left` and `right` pixels of room beside the text (default 6 each).
+    pub fn with_padding(mut self, left: f32, right: f32) -> Self {
+        self.pad = (px(left), px(right));
+        self
     }
 
     /// Draw the text in this font family (for text that is code).
@@ -908,7 +917,8 @@ impl Render for TextField {
             .w_full()
             .min_w(px(MIN_FIELD_WIDTH))
             .text_size(px(13.0))
-            .px(px(6.0))
+            .pl(self.pad.0)
+            .pr(self.pad.1)
             .py(px(3.0))
             .bg(hsla(if self.enabled { p.input_bg } else { p.panel }))
             .text_color(hsla(if self.enabled { p.text } else { p.text_dim }))
