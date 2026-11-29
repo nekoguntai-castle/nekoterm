@@ -73,7 +73,8 @@ function Assert-NoReleaseForTag([scriptblock]$Get, [string]$Api, [string]$Tag, [
 function Find-ReleaseForTag([scriptblock]$Get, [string]$Api, [string]$Tag) {
     # Page through the list (50 a page, which is the usual server cap) until a page comes back empty; at most 40 pages.
     for ($page = 1; $page -le 40; $page++) {
-        $items = @(& $Get "$Api/releases?per_page=50&page=$page")
+        # Invoke-RestMethod returns a JSON array as one Object[]: unroll it, or the loop below sees a list, not releases.
+        $items = @(& $Get "$Api/releases?per_page=50&page=$page" | ForEach-Object { $_ })
         if ($items.Count -eq 0) { break }
         foreach ($r in $items) { if ($r.tag_name -ceq $Tag) { return $r } }
     }
