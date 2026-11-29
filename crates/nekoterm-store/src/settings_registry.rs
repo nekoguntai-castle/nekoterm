@@ -422,6 +422,21 @@ const CURSOR_STYLES: &[Choice] = &[
     },
 ];
 
+const UPDATE_CHANNELS: &[Choice] = &[
+    Choice {
+        value: "follow",
+        label: "Follow this build",
+    },
+    Choice {
+        value: "stable",
+        label: "Stable",
+    },
+    Choice {
+        value: "rc",
+        label: "Release candidates",
+    },
+];
+
 const SECRET_BACKENDS: &[Choice] = &[
     Choice {
         value: "auto",
@@ -594,6 +609,15 @@ static REGISTRY: &[SettingInfo] = &[
         "Checks the GitHub releases page for a newer version; nothing is downloaded or installed without your click.",
     )
     .keywords(&["update", "upgrade", "new version", "release", "download"]),
+    row(
+        "update_channel",
+        Kind::Choice(UPDATE_CHANNELS),
+        DefaultValue::Text("follow"),
+        Some(Page::General),
+        "Update channel",
+        "Stable offers final releases only. Release candidates also offers newer release candidates. Follow this build uses release candidates in a release-candidate build and Stable otherwise. Only a newer version is ever offered.",
+    )
+    .keywords(&["update", "channel", "release candidate", "rc", "pre-release", "prerelease", "beta"]),
     row(
         "history_enabled",
         Kind::Bool,
@@ -967,7 +991,7 @@ static REGISTRY: &[SettingInfo] = &[
 mod tests {
     use super::*;
     use crate::secrets::BackendKind;
-    use crate::settings::{CursorStyle, SecretBackendChoice, PORTABLE_SETTINGS};
+    use crate::settings::{CursorStyle, SecretBackendChoice, UpdateChannel, PORTABLE_SETTINGS};
     use crate::stream_model::{LogKind, LogSettings};
     use std::collections::BTreeSet;
 
@@ -1167,6 +1191,19 @@ mod tests {
                 SecretBackendChoice::Auto => 0,
                 SecretBackendChoice::Keychain => 1,
                 SecretBackendChoice::Vault => 2,
+            },
+        );
+        check_choices(
+            "update_channel",
+            &[
+                UpdateChannel::Follow,
+                UpdateChannel::Stable,
+                UpdateChannel::Rc,
+            ],
+            |v| match v {
+                UpdateChannel::Follow => 0,
+                UpdateChannel::Stable => 1,
+                UpdateChannel::Rc => 2,
             },
         );
         check_choices(
