@@ -76,6 +76,15 @@ Problems the owner found testing 0.1.0-rc.1 as a new user. One row each; a branc
 | rc.1 #2: quick connect for every protocol, Private, Recent | Windows | `feat/quick-connect-dialog` | in progress | Quick-connect bar extended (protocol SSH / Telnet / Serial, host, port, user, baud, Private box); `>_` button in the sidebar header, in the empty state, palette entry; Private = no history, no bookmark, no password offer, no auto session log, host keys trusted for the tab only (`ConnectOptions::session_trust`, never written to `known_hosts`), "Private" tab marker; "Recent connections" sidebar section (Connect, Save as bookmark, Remove, Clear). Pure parts in `quick_form.rs`. Not seen on screen yet; end-to-end checks (CI only): `scripts/e2e-paths.sh` section 3 (Private writes nothing, the same address without Private is recorded) |
 | rc.2 #1: quick connect: yes/no host key, ask for the user name | Linux | `feat/quick-connect-prompts` | in review (pushed, no PR yet; not seen on screen) | A host key seen for the first time is a Yes / No question (buttons, Y / N, Enter / Esc; Yes waits out the quiet period of `confirm::QuietGate` so the Enter that started the connection cannot answer it); a CHANGED key still needs the typed `yes`. With no user anywhere (address, User field, ssh_config) the tab asks "User name for host:" after the host key and before authentication (local account name as the hint, Esc cancels); core: `Endpoint::ask_user`, `Prompter::user_name`, `ResolvedHost::user_known`. The typed name goes into the quick-connect history unless Private; a name with a colon is refused. Yes answers only a y / Enter pressed after a pause with no other key before it (typing a word then Enter does not), and the pause restarts when the question first gets the keyboard (a prompt raised in a background tab). Pure parts in `host_question.rs`. Scripts that answer a new host key changed: see the branch commit. End-to-end scripts not run (CI only) |
 
+## Planned for 0.1.0-rc.4
+
+Confirmed by the owner on 2026-11-29. Not started; a branch name here means it is taken.
+
+| Item | Session | Branch | State | Notes |
+|---|---|---|---|---|
+| rc.4 #1: file browser in the left panel | Windows | — | not started | The Files browser docks in the left panel, with a Bookmarks / Files switch and an option to show both at once (stacked). Adds a local file browser next to the remote one, and drag and drop between local and remote on the existing transfer queue. Builds on the Files pane and the Ctrl+Shift+Y toggle. See `docs/ui-design.md` section 9, items 3 and 4 |
+| rc.4 #2: drag a tab onto another tab to split | Windows | — | not started | Dropping a dragged tab onto another tab docks it into that tab as a split pane (drop zones left, right, top, bottom). Builds on tab reorder by drag (`feat/tab-reorder`) and the split-pane tree. Estimated two to three days |
+
 ## Build order (not started)
 
 The owner set this order on 2026-11-26. Take items top to bottom; items in one group can run in parallel where they do not touch the same files.
