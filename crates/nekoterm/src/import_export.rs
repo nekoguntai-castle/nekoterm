@@ -12,7 +12,9 @@ use crate::ui::palette::{self, Palette, hsla};
 use crate::ui::scroll::scroll_container;
 use crate::ui::text_field::{FieldEvent, TextField};
 use crate::ui::toast::ToastLevel;
-use crate::ui::widgets::{ButtonKind, button, checkbox, message, segment, segmented};
+use crate::ui::widgets::{
+    ButtonKind, button, checkbox, message, segment, segmented, segmented_fit,
+};
 use gpui::{
     AnyElement, AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable,
     InteractiveElement, IntoElement, KeyDownEvent, ParentElement, PathPromptOptions, Render,
@@ -1325,7 +1327,7 @@ impl ImportExportDialog {
                     .items_center()
                     .gap(px(8.0))
                     .child("When it already exists")
-                    .child(segmented(
+                    .child(segmented_fit(
                         "strategy",
                         p,
                         vec![
