@@ -35,7 +35,13 @@ log() { echo "$LOGS/telnet_$1.log"; }
 # A reconnect is a new session and writes a new file (a name that is taken gets a unique part): search them all.
 wf() { for _ in $(seq 40); do grep -aqF -- "$2" $1 2>/dev/null && return 0; sleep 0.2; done; return 1; }
 # Kill the server side of the running session (the fixture container's telnetd child shells).
-drop_remote() { docker exec "$TELNET_CONTAINER" sh -c "pkill -9 -u tester" >/dev/null 2>&1; sleep 1.5; }
+# The banner's letters (and Enter) count only after a quiet second (disconnect.rs LetterGate): wait until the app's
+# connection is really gone, then past the quiet period, so the Enter that follows is a deliberate one on a slow runner.
+drop_remote() {
+  docker exec "$TELNET_CONTAINER" sh -c "pkill -9 -u tester" >/dev/null 2>&1
+  for _ in $(seq 50); do [ "$(conns "$TELNET_PORT")" = 0 ] && break; sleep 0.2; done
+  sleep 2.5
+}
 
 start_app
 shot a00-start
