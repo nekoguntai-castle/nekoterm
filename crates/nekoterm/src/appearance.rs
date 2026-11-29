@@ -49,6 +49,11 @@ pub struct Layers {
     pub profile_id: Option<String>,
     /// The bookmark's own colour, which tints the tab (`tab_tint`).
     pub tint: Option<String>,
+    /// The bookmark's own environment label, as it was when the tab opened (`tab_mark`). The live
+    /// value is read from the sidebar's copy of the tree whenever it has one.
+    pub env_label: Option<String>,
+    /// The folder the bookmark was in when the tab opened.
+    pub group_id: Option<String>,
 }
 
 impl Layers {
@@ -57,6 +62,8 @@ impl Layers {
             overrides: b.overrides.clone(),
             profile_id: b.profile_id.clone(),
             tint: b.color.clone(),
+            env_label: b.env_label().map(str::to_string),
+            group_id: b.group_id.clone(),
         }
     }
 }
