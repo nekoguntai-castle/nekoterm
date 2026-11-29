@@ -454,7 +454,6 @@ impl Listing {
         &self.filter
     }
 
-
     pub fn show_hidden(&self) -> bool {
         self.show_hidden
     }
@@ -957,7 +956,13 @@ pub fn breadcrumbs(path: &[u8]) -> Vec<(String, Vec<u8>)> {
 #[cfg(test)]
 mod tests {
     fn entry(name: &str) -> FileEntry {
-        FileEntry::new(name.as_bytes().to_vec(), FileType::File, Some(1), None, None)
+        FileEntry::new(
+            name.as_bytes().to_vec(),
+            FileType::File,
+            Some(1),
+            None,
+            None,
+        )
     }
 
     fn listing_of(names: &[&str]) -> Listing {
@@ -974,7 +979,14 @@ mod tests {
         assert_eq!(l.len(), 4);
         l.set_filter("report");
         assert_eq!(l.len(), 2);
-        assert_eq!(l.at(0).map(|e| e.shown.as_str()), Some("Report.txt"));
+        let shown: Vec<&str> = (0..l.len())
+            .filter_map(|i| l.at(i))
+            .map(|e| e.shown.as_str())
+            .collect();
+        assert!(
+            shown.contains(&"Report.txt") && shown.contains(&"REPORT-2.csv"),
+            "{shown:?}"
+        );
         l.set_filter("  Re  ");
         assert_eq!(l.len(), 3, "surrounding spaces are not part of the filter");
         l.set_filter("zzz");

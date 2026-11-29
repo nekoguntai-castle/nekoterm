@@ -247,6 +247,8 @@ pub enum LocalEvent {
     App(AppRequest),
     /// Esc with nothing left to cancel: the keyboard goes back to the terminal.
     Leave,
+    /// A right click on a row: the window draws the menu.
+    Menu(super::menu::MenuRequest),
 }
 
 enum Msg {
@@ -614,6 +616,81 @@ impl LocalView {
         }
     }
 
+    fn row_menu(&mut self, name: &[u8], at: gpui::Point<gpui::Pixels>, cx: &mut Context<Self>) {
+        let Some(row) = self.listing.row_of(name) else {
+            return;
+        };
+        if !self.sel.is_selected(name) {
+            self.sel.click(row, Mods::None, &self.listing);
+        }
+        let kind = self.listing.at(row).map_or(FileType::Unknown, |e| e.kind);
+        let items = super::menu::local_items(kind, self.sel.visible_count(&self.listing));
+        let me = cx.weak_entity();
+        cx.emit(LocalEvent::Menu(super::menu::MenuRequest {
+            items,
+            at,
+            choose: Rc::new(move |id, cx| {
+                let id = id.to_string();
+                let _ = me.update(cx, |v, cx| v.menu_chosen(&id, cx));
+            }),
+        }));
+        cx.notify();
+    }
+
+    fn path_of(&self, e: &FileEntry) -> PathBuf {
+        match &self.cwd {
+            Loc::Drives => PathBuf::from(String::from_utf8_lossy(&e.raw).as_ref()),
+            Loc::Dir(d) => path_from_raw(d, &e.raw),
+        }
+    }
+
+    fn menu_chosen(&mut self, id: &str, cx: &mut Context<Self>) {
+        use super::menu::Choice;
+        let cursor = self.sel.cursor_row(&self.listing);
+        match Choice::parse(id) {
+            Some(Choice::Open) => {
+                if let Some(r) = cursor {
+                    self.open_row(r, cx);
+                }
+            }
+            Some(Choice::CopyPath) => {
+                let names = self.sel.names_in_order(&self.listing);
+                let text: Vec<String> = names
+                    .iter()
+                    .filter_map(|n| self.listing.find(n))
+                    .map(|e| self.path_of(e).display().to_string())
+                    .collect();
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string(text.join(
+                    "
+",
+                )));
+                self.toast(ToastLevel::Info, "Path copied.".into(), cx);
+            }
+            Some(Choice::Properties) => {
+                if let Some(e) = cursor.and_then(|r| self.listing.at(r)).cloned() {
+                    let path = safe_text(self.path_of(&e).display().to_string().as_bytes());
+                    let details = super::menu::properties(&e, &path);
+                    cx.emit(LocalEvent::App(AppRequest::Open(
+                        crate::app::DialogKind::Confirm(crate::app::ConfirmSpec {
+                            title: "Properties".into(),
+                            message: String::new(),
+                            confirm_label: "OK".into(),
+                            danger: false,
+                            unattended: false,
+                            quiet_period: false,
+                            alt: None,
+                            details: super::menu::detail_lines(details),
+                            then: Rc::new(|_w, _cx| {}),
+                        }),
+                    )));
+                }
+            }
+            _ => {}
+        }
+        self.refocus = true;
+        cx.notify();
+    }
+
     /// Something was dropped on the folder `onto` of this browser.
     fn dropped(&mut self, d: &DragData, onto: Place, cx: &mut Context<Self>) {
         match drag::plan(&d.from, &d.items, &onto) {
@@ -712,6 +789,13 @@ impl LocalView {
             .collect();
         Hooks {
             key: "lrow",
+            menu: Some(Rc::new({
+                let m = me.clone();
+                move |name, at, _w, cx| {
+                    let name = name.to_vec();
+                    m.update(cx, |v, cx| v.row_menu(&name, at, cx));
+                }
+            })),
             focus: self.focus.clone(),
             click: Rc::new(move |name, mods, count, _w, cx| {
                 let name = name.to_vec();
@@ -805,8 +889,7 @@ impl Render for LocalView {
                     .flex_1()
                     .min_w(px(140.0))
                     .child(self.path_field.clone()),
-            )
-            ;
+            );
         let nav = if cfg!(windows) {
             nav.child(self.small_button(
                 "local-drives",
