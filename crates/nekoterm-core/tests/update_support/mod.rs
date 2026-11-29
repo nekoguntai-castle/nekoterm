@@ -305,3 +305,34 @@ pub fn payload(len: usize) -> Vec<u8> {
 pub fn count(dir: &std::path::Path) -> usize {
     std::fs::read_dir(dir).map(|r| r.count()).unwrap_or(0)
 }
+
+/// The path (with query) the release-candidate channel asks for.
+pub const LIST_PATH: &str = "/repos/nekoguntai-castle/nekoterm/releases?per_page=30";
+
+impl Fixture {
+    /// Publish `entries` (tag, draft) in the release list, each a good signed release with an
+    /// installer of `data`. A tag that does not parse (`latest`) is served as it is.
+    pub fn publish_list(&self, entries: &[(&str, bool)], data: &[u8]) {
+        let mut docs = Vec::new();
+        for (tag, draft) in entries {
+            let v = tag.strip_prefix('v').unwrap_or(tag);
+            let name = format!("NekoTerm-Setup-{v}-x64.exe");
+            let sig_name = format!("{name}.minisig");
+            let sig = self.sign(data, &format!("file:{name} version:{v}"));
+            docs.push(self.release_json(
+                tag,
+                *draft,
+                v.contains("-rc"),
+                &format!("Release {v}"),
+                "Notes.",
+                &[(&name, data.len() as u64), (&sig_name, sig.len() as u64)],
+            ));
+            self.server
+                .route(&Fixture::asset_path(tag, &name), Resp::ok(data.to_vec()));
+            self.server
+                .route(&Fixture::asset_path(tag, &sig_name), Resp::ok(sig));
+        }
+        self.server
+            .route(LIST_PATH, Resp::ok(format!("[{}]", docs.join(","))));
+    }
+}
