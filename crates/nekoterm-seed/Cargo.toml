@@ -1,0 +1,15 @@
+[package]
+name = "nekoterm-seed"
+version = "0.1.0-rc.2"
+edition = "2024"
+license = "PolyForm-Noncommercial-1.0.0"
+publish = false
+description = "Test data seed helpers for NekoTerm end-to-end scripts (UI-free)"
+
+[dependencies]
+# Match crates/nekoterm's exact nekoterm-core feature set so `cargo test -p nekoterm-seed`
+# reuses the compiled nekoterm-core/nekoterm-store artifacts from `cargo build -p nekoterm`
+# without recompiling them or pulling in gpui / gpui test-support.
+nekoterm-core = { path = "../nekoterm-core", default-features = false, features = ["ssh", "telnet", "serial", "update"] }
+nekoterm-store = { path = "../nekoterm-store" }
+serde_json = "1.0.154"

@@ -177,4 +177,85 @@ touch -d '2026-06-09T00:00:00Z' "$REPO/third_party/foo/a.txt"
 (cd "$REPO" && bash "$SCRIPT" restore "" >/dev/null)
 check "8: empty target arg leaves foo/a.txt untouched" test "$(mtime_of "$REPO/third_party/foo/a.txt")" = "$T8_EPOCH"
 
+# 9. Internal crates (crates/nekoterm-core, crates/nekoterm-store): stamp, restore, mismatch, dirty, no third_party.
+CREPO=$TMP/crates-repo
+mkdir -p "$CREPO/crates/nekoterm-core/src" "$CREPO/crates/nekoterm-store/src" "$CREPO/crates/nekoterm/src"
+printf 'pub fn core() {}\n' > "$CREPO/crates/nekoterm-core/src/lib.rs"
+printf 'pub fn store() {}\n' > "$CREPO/crates/nekoterm-store/src/lib.rs"
+printf 'fn main() {}\n' > "$CREPO/crates/nekoterm/src/main.rs"
+(
+  cd "$CREPO"
+  git init -q
+  git config user.name "Test User"
+  git config user.email "test@example.com"
+  git add crates
+  git commit -qm "initial crates"
+)
+
+C1_EPOCH=$(TZ=UTC0 date -d '2026-07-01T12:00:00Z' +%s)
+touch -d '2026-07-01T12:00:00Z' \
+  "$CREPO/crates/nekoterm-core/src/lib.rs" \
+  "$CREPO/crates/nekoterm-store/src/lib.rs" \
+  "$CREPO/crates/nekoterm/src/main.rs"
+
+# Cold restore must not backdate or create stamps (even without third_party/).
+(cd "$CREPO" && bash "$SCRIPT" restore target >/dev/null)
+check "9: cold restore leaves nekoterm-core untouched" test "$(mtime_of "$CREPO/crates/nekoterm-core/src/lib.rs")" = "$C1_EPOCH"
+check "9: cold restore leaves nekoterm-store untouched" test "$(mtime_of "$CREPO/crates/nekoterm-store/src/lib.rs")" = "$C1_EPOCH"
+check "9: cold restore writes no nekoterm-core stamp" test ! -e "$CREPO/target/.ci-tree-stamp-crate-nekoterm-core"
+check "9: cold restore writes no nekoterm-store stamp" test ! -e "$CREPO/target/.ci-tree-stamp-crate-nekoterm-store"
+
+# Stamp writes unambiguous crate stamps and ignores crates/nekoterm.
+(cd "$CREPO" && bash "$SCRIPT" stamp target >/dev/null)
+core_tree1=$(git -C "$CREPO" rev-parse HEAD:crates/nekoterm-core)
+store_tree1=$(git -C "$CREPO" rev-parse HEAD:crates/nekoterm-store)
+check "9: stamp writes nekoterm-core stamp" test "$(cat "$CREPO/target/.ci-tree-stamp-crate-nekoterm-core")" = "$core_tree1"
+check "9: stamp writes nekoterm-store stamp" test "$(cat "$CREPO/target/.ci-tree-stamp-crate-nekoterm-store")" = "$store_tree1"
+check "9: stamp does not stamp crates/nekoterm" test ! -e "$CREPO/target/.ci-tree-stamp-crate-nekoterm"
+
+# Restore backdates nekoterm-core and nekoterm-store, leaving crates/nekoterm untouched.
+touch -d '2026-07-02T00:00:00Z' \
+  "$CREPO/crates/nekoterm-core/src/lib.rs" \
+  "$CREPO/crates/nekoterm-store/src/lib.rs" \
+  "$CREPO/crates/nekoterm/src/main.rs"
+C2_EPOCH=$(TZ=UTC0 date -d '2026-07-02T00:00:00Z' +%s)
+(cd "$CREPO" && bash "$SCRIPT" restore target >/dev/null)
+check "9: restore backdates nekoterm-core" test "$(mtime_of "$CREPO/crates/nekoterm-core/src/lib.rs")" = "$FIXED_EPOCH"
+check "9: restore backdates nekoterm-store" test "$(mtime_of "$CREPO/crates/nekoterm-store/src/lib.rs")" = "$FIXED_EPOCH"
+check "9: restore leaves crates/nekoterm untouched" test "$(mtime_of "$CREPO/crates/nekoterm/src/main.rs")" = "$C2_EPOCH"
+
+# Mismatch rebuild safety: commit edit to nekoterm-core; restore backdates store, keeps core mtime, clears stale stamp.
+printf 'pub fn core() -> u32 { 2 }\n' > "$CREPO/crates/nekoterm-core/src/lib.rs"
+(
+  cd "$CREPO"
+  git add crates/nekoterm-core/src/lib.rs
+  git commit -qm "update core"
+)
+core_tree2=$(git -C "$CREPO" rev-parse HEAD:crates/nekoterm-core)
+C3_EPOCH=$(TZ=UTC0 date -d '2026-07-03T00:00:00Z' +%s)
+touch -d '2026-07-03T00:00:00Z' \
+  "$CREPO/crates/nekoterm-core/src/lib.rs" \
+  "$CREPO/crates/nekoterm-store/src/lib.rs"
+(cd "$CREPO" && bash "$SCRIPT" restore target >/dev/null)
+check "9: mismatch restore backdates unchanged nekoterm-store" test "$(mtime_of "$CREPO/crates/nekoterm-store/src/lib.rs")" = "$FIXED_EPOCH"
+check "9: mismatch restore leaves modified nekoterm-core at checkout mtime" test "$(mtime_of "$CREPO/crates/nekoterm-core/src/lib.rs")" = "$C3_EPOCH"
+check "9: mismatch restore clears stale nekoterm-core stamp" test ! -e "$CREPO/target/.ci-tree-stamp-crate-nekoterm-core"
+
+# Repeat restore after simulated failed build still does not backdate nekoterm-core.
+(cd "$CREPO" && bash "$SCRIPT" restore target >/dev/null)
+check "9: repeat restore leaves nekoterm-core at new mtime" test "$(mtime_of "$CREPO/crates/nekoterm-core/src/lib.rs")" = "$C3_EPOCH"
+
+(cd "$CREPO" && bash "$SCRIPT" stamp target >/dev/null)
+check "9: stamp updates nekoterm-core stamp to new tree hash" test "$(cat "$CREPO/target/.ci-tree-stamp-crate-nekoterm-core")" = "$core_tree2"
+
+# Dirty uncommitted edit in nekoterm-store: restore and stamp clear/skip its stamp and preserve dirty mtime.
+printf 'pub fn store() -> u32 { 99 }\n' > "$CREPO/crates/nekoterm-store/src/lib.rs"
+C4_EPOCH=$(TZ=UTC0 date -d '2026-07-04T00:00:00Z' +%s)
+touch -d '2026-07-04T00:00:00Z' "$CREPO/crates/nekoterm-store/src/lib.rs"
+(cd "$CREPO" && bash "$SCRIPT" restore target >/dev/null)
+check "9: dirty nekoterm-store mtime preserved" test "$(mtime_of "$CREPO/crates/nekoterm-store/src/lib.rs")" = "$C4_EPOCH"
+check "9: dirty nekoterm-store stamp cleared by restore" test ! -e "$CREPO/target/.ci-tree-stamp-crate-nekoterm-store"
+(cd "$CREPO" && bash "$SCRIPT" stamp target >/dev/null)
+check "9: dirty nekoterm-store not stamped" test ! -e "$CREPO/target/.ci-tree-stamp-crate-nekoterm-store"
+
 exit "$fail"

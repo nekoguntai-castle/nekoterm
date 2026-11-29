@@ -6,7 +6,7 @@
 #   scripts/ci/e2e-run.sh cleanup    remove this run's fixture containers and volumes
 #
 # The binary and the test binary must be built before (cargo build --release -p nekoterm and
-# cargo test --release -p nekoterm --no-run), so no script's time goes into compiling.
+# cargo test --release -p nekoterm-seed --lib --no-run), so no script's time goes into compiling.
 #
 # A script counts as passed only if ALL of these hold:
 #   - it exits 0 within E2E_SCRIPT_TIMEOUT seconds (default 1500);

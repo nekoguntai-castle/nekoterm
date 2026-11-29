@@ -52,8 +52,8 @@ while IFS= read -r f || [ -n "$f" ]; do
     continue
   fi
 
-  # Top-level *.md (no '/' in path).
-  if [[ "$f" != */* && "$f" == *.md ]]; then
+  # Top-level *.md (no '/' in path), except CHANGES.md which is embedded via include_str! in whats_new.rs.
+  if [[ "$f" != */* && "$f" == *.md && "$f" != "CHANGES.md" ]]; then
     continue
   fi
 
@@ -109,6 +109,43 @@ while IFS= read -r f || [ -n "$f" ]; do
       cross_windows=true
       ;;
 
+    # UI-free e2e seed helper crate (used by e2e scripts, not selftest or docker unit/integration tests).
+    crates/nekoterm-seed/*)
+      lint=true
+      rust_test=true
+      cross_windows=true
+      e2e_gui=true
+      e2e_ssh1=true
+      e2e_ssh2=true
+      e2e_mixed=true
+      ;;
+
+    # Telnet core module (docker telnet integration + mixed e2e telnet/logging/deep-links).
+    crates/nekoterm-core/src/telnet/*)
+      lint=true
+      rust_test=true
+      cross_windows=true
+      docker=true
+      e2e_mixed=true
+      ;;
+
+    # Serial core module (gui serial e2e + mixed e2e logging).
+    crates/nekoterm-core/src/serial/*)
+      lint=true
+      rust_test=true
+      cross_windows=true
+      e2e_gui=true
+      e2e_mixed=true
+      ;;
+
+    # Auto-update core module (gui e2e-update).
+    crates/nekoterm-core/src/update/*)
+      lint=true
+      rust_test=true
+      cross_windows=true
+      e2e_gui=true
+      ;;
+
     # In-band transfer engine & fixture/tests (crates/nekoterm does not enable feature `inband`;
     # update this arm if the GUI ever enables in-band transfer).
     crates/nekoterm-core/src/inband/* \
@@ -149,10 +186,11 @@ while IFS= read -r f || [ -n "$f" ]; do
       e2e_mixed=true
       ;;
 
-    # UI, store, terminal emulator, and embedded licence texts.
+    # UI, store, terminal emulator, and embedded licence/changelog texts.
     crates/nekoterm-store/* \
     | crates/nekoterm/* \
     | third_party/alacritty_terminal/* \
+    | CHANGES.md \
     | LICENSE \
     | packaging/windows/licenses/THIRD-PARTY-RUST.txt)
       lint=true
@@ -219,9 +257,11 @@ while IFS= read -r f || [ -n "$f" ]; do
     | packaging/minisign.pub \
     | Cargo.toml | Cargo.lock | rust-toolchain.toml \
     | .forgejo/workflows/ci.yml \
+    | .forgejo/workflows/cache-warm.yml \
     | scripts/ci/setup-rust.sh \
     | scripts/ci/restore-third-party-mtime.sh \
     | scripts/ci/test-restore-third-party-mtime.sh \
+    | scripts/ci/test-cache-keys-match.sh \
     | scripts/ci/classify-changes.sh \
     | scripts/ci/test-classify-changes.sh \
     | *)
