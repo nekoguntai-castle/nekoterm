@@ -1341,10 +1341,19 @@ impl SettingsDialog {
         let Some(ctl) = self.update.clone() else {
             return div();
         };
-        let (mark, checking, last) = {
+        let (mark, checking, last, enabled) = {
             let c = ctl.read(cx);
-            (c.mark(), c.checking(), c.last_check())
+            (c.mark(), c.checking(), c.last_check(), c.enabled())
         };
+        if !enabled {
+            // A build whose version does not parse never checks: say so, offer no button.
+            return form_row(
+                "Updates",
+                Some("Updating is off in this build.".into()),
+                div(),
+                p,
+            );
+        }
         let hint = format!(
             "Last checked: {}.",
             crate::update::mark::last_check_text(crate::update::now_secs(), last)

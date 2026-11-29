@@ -180,12 +180,11 @@ impl UpdateController {
     }
     /// The version the update mark announces (`mark::mark_version` over this controller's state).
     pub fn mark(&self) -> Option<Version> {
-        mark::mark_version(
-            self.m.running(),
-            self.m.offer().map(|o| o.version),
-            self.m.record().skipped(),
-            self.m.verified().is_some(),
-        )
+        self.m.mark()
+    }
+    /// Is updating on in this build (its version parses)?
+    pub fn enabled(&self) -> bool {
+        self.m.enabled()
     }
     /// Seconds since the epoch of the last completed check, if any.
     pub fn last_check(&self) -> Option<u64> {
@@ -232,6 +231,8 @@ impl UpdateController {
             } else if self.auto_eligible(cx) {
                 self.start_check(false, cx);
             }
+            // The mark and the Settings row follow, whether or not a check was started.
+            cx.notify();
         }
         self.m.load_record(
             s.extra.get(KEY_LAST_CHECK).and_then(|v| v.as_u64()),
