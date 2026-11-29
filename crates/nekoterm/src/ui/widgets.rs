@@ -9,6 +9,55 @@ use gpui::{
     SharedString, Stateful, StatefulInteractiveElement, Styled, Window, div, px,
 };
 
+// Layout probes for the Settings sweep test (`settings_ui/layout_sweep.rs`). A selector is only
+// built inside the `debug_selector` closure, which gpui runs in test builds alone, so a release
+// build allocates nothing. Each form row and segmented control gets a number from a per-thread
+// counter; the parts of one row share it. The test resets the counter before every draw.
+thread_local! {
+    static PROBE_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static PROBE_SEGMENTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static PROBE_EPOCH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The number of the item being built: taken from `counter` by the first part that asks.
+fn probe_number(
+    counter: &'static std::thread::LocalKey<std::cell::Cell<usize>>,
+    mine: &std::cell::Cell<Option<usize>>,
+) -> usize {
+    mine.get().unwrap_or_else(|| {
+        let n = counter.with(|c| {
+            let n = c.get();
+            c.set(n + 1);
+            n
+        });
+        mine.set(Some(n));
+        n
+    })
+}
+
+/// Which draw the numbers belong to: a name from an earlier draw never matches a later one
+/// (gpui keeps the bounds of names a frame no longer has).
+pub(crate) fn probe_epoch() -> usize {
+    PROBE_EPOCH.with(|c| c.get())
+}
+
+/// Start numbering again from 0 (the test calls it before each draw).
+#[cfg(test)]
+pub(crate) fn reset_probe_numbers() {
+    PROBE_ROWS.with(|c| c.set(0));
+    PROBE_SEGMENTED.with(|c| c.set(0));
+    PROBE_EPOCH.with(|c| c.set(c.get() + 1));
+}
+
+/// How many form rows and segmented controls were built since the last reset.
+#[cfg(test)]
+pub(crate) fn probe_counts() -> (usize, usize) {
+    (
+        PROBE_ROWS.with(|c| c.get()),
+        PROBE_SEGMENTED.with(|c| c.get()),
+    )
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ButtonKind {
     Primary,
@@ -183,7 +232,19 @@ pub fn segmented(
     for s in segments {
         boxed = boxed.child(s);
     }
-    div().id(id).flex().flex_row().child(boxed)
+    let mine = std::cell::Cell::new(None);
+    div()
+        .id(id)
+        .flex()
+        .flex_row()
+        .debug_selector(|| {
+            format!(
+                "segmented-wrap-{}-{}",
+                probe_epoch(),
+                probe_number(&PROBE_SEGMENTED, &mine)
+            )
+        })
+        .child(boxed)
 }
 
 /// [`segmented`] for a flex row: it keeps the width of its segments and never shrinks or wraps
@@ -233,33 +294,75 @@ pub fn form_row(
     control: impl IntoElement,
     p: &Palette,
 ) -> Div {
-    let mut left = div()
-        .flex()
-        .flex_col()
-        .w(px(190.0))
-        .flex_none()
-        .pt(px(4.0))
-        .child(
-            div()
-                .text_size(px(13.0))
-                .text_color(hsla(p.text))
-                .child(label.into()),
-        );
+    build_form_row(label.into(), hint, control, p, false)
+}
+
+/// [`form_row`] with the control on its own line under the label and hint, as wide as the row.
+/// For a control that needs more than the control column holds (a segmented control with long
+/// labels): it would wrap, or be cut off.
+pub fn form_row_stacked(
+    label: impl Into<SharedString>,
+    hint: Option<SharedString>,
+    control: impl IntoElement,
+    p: &Palette,
+) -> Div {
+    build_form_row(label.into(), hint, control, p, true)
+}
+
+fn build_form_row(
+    label: SharedString,
+    hint: Option<SharedString>,
+    control: impl IntoElement,
+    p: &Palette,
+    stacked: bool,
+) -> Div {
+    let mine = std::cell::Cell::new(None);
+    let probe = |part: &str| {
+        format!(
+            "form-{part}-{}-{}",
+            probe_epoch(),
+            probe_number(&PROBE_ROWS, &mine)
+        )
+    };
+    let mut left = div().flex().flex_col().flex_none().pt(px(4.0));
+    left = if stacked {
+        left.w_full()
+    } else {
+        left.w(px(190.0))
+    };
+    let mut left = left.debug_selector(|| probe("left")).child(
+        div()
+            .text_size(px(13.0))
+            .text_color(hsla(p.text))
+            .debug_selector(|| probe("label"))
+            .child(label),
+    );
     if let Some(h) = hint {
         left = left.child(
             div()
                 .text_size(px(11.0))
                 .text_color(hsla(p.text_dim))
+                .debug_selector(|| probe("hint"))
                 .child(h),
         );
     }
-    div()
+    let row = div()
         .flex()
-        .flex_row()
         .gap(px(12.0))
         .py(px(4.0))
-        .child(left)
-        .child(div().flex_1().min_w(px(0.0)).child(control))
+        .debug_selector(|| probe("row"))
+        .child(left);
+    let control = div()
+        .min_w(px(0.0))
+        .debug_selector(|| probe("control"))
+        .child(control);
+    if stacked {
+        row.flex_col()
+            .gap(px(2.0))
+            .child(control.w_full().pb(px(2.0)))
+    } else {
+        row.flex_row().child(control.flex_1())
+    }
 }
 
 pub fn section_title(text: impl Into<SharedString>, p: &Palette) -> Div {

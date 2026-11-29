@@ -140,7 +140,10 @@ pub fn backdrop(child: impl IntoElement) -> gpui::Stateful<gpui::Div> {
         .items_center()
         .justify_center()
         .occlude()
-        .child(child)
+        // A wrapper that may not be wider than the window: the dialog frame's own `max_w_full`
+        // resolves against it (the dialog views have no width of their own), so a dialog wider than
+        // the window shrinks to it instead of running off both sides.
+        .child(div().max_w_full().child(child))
 }
 
 #[cfg(test)]
