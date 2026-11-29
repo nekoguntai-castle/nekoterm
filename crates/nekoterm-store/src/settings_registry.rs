@@ -124,6 +124,10 @@ pub struct SettingInfo {
     /// Related to saved passwords or typed input: never log or show the value casually, and treat
     /// an imported value with suspicion.
     pub secret_adjacent: bool,
+    /// Holds a path on this machine. It may be set in a profile here, but a profile's export
+    /// leaves it out and an import drops it (a path from another PC means nothing, and an
+    /// imported file must not choose which local file is opened).
+    pub local_path: bool,
     /// The page it is on in today's settings window; `None` when it has no control (window state,
     /// internal records).
     pub page: Option<Page>,
@@ -478,22 +482,109 @@ const LOG_MODES: &[Choice] = &[
     },
 ];
 
+/// The window effect used below 100% opacity. `none` and `mica_alt` are older stored values
+/// (`none` meant "opaque"; `mica_alt` is shown as Tinted); the app reads them but no longer offers them.
 const BACKDROPS: &[Choice] = &[
     Choice {
         value: "none",
-        label: "None",
+        label: "Solid",
     },
     Choice {
         value: "mica",
-        label: "Mica",
+        label: "Tinted",
     },
     Choice {
         value: "mica_alt",
-        label: "Mica Alt",
+        label: "Tinted (alt)",
     },
     Choice {
         value: "acrylic",
-        label: "Acrylic",
+        label: "Frosted",
+    },
+    Choice {
+        value: "clear",
+        label: "Clear",
+    },
+];
+
+const IMAGE_FITS: &[Choice] = &[
+    Choice {
+        value: "fill",
+        label: "Fill",
+    },
+    Choice {
+        value: "fit",
+        label: "Fit",
+    },
+    Choice {
+        value: "center",
+        label: "Center",
+    },
+    Choice {
+        value: "tile",
+        label: "Tile",
+    },
+];
+
+const IMAGE_POSITIONS: &[Choice] = &[
+    Choice {
+        value: "center",
+        label: "Center",
+    },
+    Choice {
+        value: "top",
+        label: "Top",
+    },
+    Choice {
+        value: "bottom",
+        label: "Bottom",
+    },
+    Choice {
+        value: "left",
+        label: "Left",
+    },
+    Choice {
+        value: "right",
+        label: "Right",
+    },
+    Choice {
+        value: "top_left",
+        label: "Top left",
+    },
+    Choice {
+        value: "top_right",
+        label: "Top right",
+    },
+    Choice {
+        value: "bottom_left",
+        label: "Bottom left",
+    },
+    Choice {
+        value: "bottom_right",
+        label: "Bottom right",
+    },
+];
+
+const MIN_CONTRASTS: &[Choice] = &[
+    Choice {
+        value: "auto",
+        label: "Automatic",
+    },
+    Choice {
+        value: "off",
+        label: "Off",
+    },
+    Choice {
+        value: "3",
+        label: "3 : 1",
+    },
+    Choice {
+        value: "4.5",
+        label: "4.5 : 1",
+    },
+    Choice {
+        value: "7",
+        label: "7 : 1",
     },
 ];
 
@@ -527,6 +618,7 @@ const fn row(
         scopes: GLOBAL,
         portable: false,
         secret_adjacent: false,
+        local_path: false,
         page,
         title,
         description,
@@ -554,6 +646,7 @@ const fn field(
         scopes: GLOBAL,
         portable: false,
         secret_adjacent: false,
+        local_path: false,
         page: Some(Page::Logging),
         title,
         description,
@@ -564,6 +657,10 @@ const fn field(
 impl SettingInfo {
     const fn portable(mut self) -> Self {
         self.portable = true;
+        self
+    }
+    const fn local_path(mut self) -> Self {
+        self.local_path = true;
         self
     }
     const fn secret(mut self) -> Self {
@@ -627,6 +724,15 @@ static REGISTRY: &[SettingInfo] = &[
         "Stable offers final releases only. Release candidates also offers newer release candidates. Follow this build uses release candidates in a release-candidate build and Stable otherwise. Only a newer version is ever offered.",
     )
     .keywords(&["update", "channel", "release candidate", "rc", "pre-release", "prerelease", "beta"]),
+    row(
+        "reopen_tabs_after_update",
+        Kind::Bool,
+        DefaultValue::Bool(true),
+        Some(Page::General),
+        "After an update, reopen my tabs",
+        "Only after an update you installed from inside NekoTerm, once: the tabs that were open come back as Reconnect tabs (nothing connects by itself, no password is kept) and a What's new tab opens. Quick connects made as Private are never reopened. This is not a general restore-on-start.",
+    )
+    .keywords(&["update", "restore", "reopen", "tabs", "session", "restart", "reconnect", "whats new"]),
     row(
         "history_enabled",
         Kind::Bool,
@@ -702,24 +808,112 @@ static REGISTRY: &[SettingInfo] = &[
     .connection()
     .keywords(&["colors", "colours", "dark", "light", "palette", "scheme"]),
     row(
-        "ui.window_backdrop",
-        Kind::Choice(BACKDROPS),
-        DefaultValue::Absent(&DefaultValue::Text("none")),
+        "ui.window_opacity",
+        Kind::Int { min: 30, max: 100 },
+        DefaultValue::Absent(&DefaultValue::Int(100)),
         Some(Page::Terminal),
-        // Implementation note: absent means None; the window accepts the same choices.
-        "Window backdrop",
-        "A system material (Mica or Acrylic) behind a slightly see-through terminal background; None keeps the window opaque",
+        "Window opacity",
+        "100% keeps the window solid. Below 100% the GPU blends the window with what is behind it (more with blur), and the window effect turns on by itself",
     )
+    .profile()
     .keywords(&[
         "transparent",
         "transparency",
-        "mica",
-        "acrylic",
-        "blur",
         "see-through",
         "translucent",
         "opacity",
+        "background",
+        "frosted",
     ]),
+    row(
+        "ui.window_backdrop",
+        Kind::Choice(BACKDROPS),
+        DefaultValue::Absent(&DefaultValue::Text("acrylic")),
+        Some(Page::Terminal),
+        "Window effect",
+        "What shows below 100% opacity: Frosted (blur), Tinted (desktop colour) or Clear (no blur). Remembered while the window is solid",
+    )
+    .profile()
+    .keywords(&[
+        "blur",
+        "mica",
+        "acrylic",
+        "frosted",
+        "tinted",
+        "clear",
+        "backdrop",
+        "material",
+    ]),
+    row(
+        "ui.bg_image",
+        Kind::Text,
+        DefaultValue::Absent(&DefaultValue::Text("")),
+        Some(Page::Terminal),
+        "Background image",
+        "A picture behind the terminal text (PNG, JPEG, WebP, GIF or BMP, up to 20 MB). The path stays on this PC",
+    )
+    .profile()
+    .local_path()
+    .keywords(&["wallpaper", "picture", "photo", "background", "image"]),
+    row(
+        "ui.bg_image_kept",
+        Kind::Text,
+        DefaultValue::Absent(&DefaultValue::Text("")),
+        None,
+        "Kept background image",
+        "The picture the person chose before switching to a look without one; brought back by the Image look. The path stays on this PC",
+    )
+    .local_path(),
+    row(
+        "ui.bg_image_fit",
+        Kind::Choice(IMAGE_FITS),
+        DefaultValue::Absent(&DefaultValue::Text("fill")),
+        Some(Page::Terminal),
+        "Image fit",
+        "Fill covers the area (crops), Fit shows all of it, Center keeps its size, Tile repeats it",
+    )
+    .profile()
+    .keywords(&["background", "image", "stretch", "tile", "cover"]),
+    row(
+        "ui.bg_image_position",
+        Kind::Choice(IMAGE_POSITIONS),
+        DefaultValue::Absent(&DefaultValue::Text("center")),
+        Some(Page::Terminal),
+        "Image position",
+        "Where the image sits when it does not fill the area",
+    )
+    .profile()
+    .keywords(&["background", "image", "align", "anchor"]),
+    row(
+        "ui.bg_image_dim",
+        Kind::Int { min: 0, max: 90 },
+        DefaultValue::Absent(&DefaultValue::Int(60)),
+        Some(Page::Terminal),
+        "Image dimming",
+        "How much of the terminal background colour is laid over the image so text stays readable",
+    )
+    .profile()
+    .keywords(&["background", "image", "darken", "dim", "brightness"]),
+    row(
+        "ui.min_contrast",
+        Kind::Choice(MIN_CONTRASTS),
+        DefaultValue::Absent(&DefaultValue::Text("auto")),
+        Some(Page::Terminal),
+        "Minimum contrast",
+        "Adjusts text colours that would be hard to read against their background. Automatic uses 4.5 : 1 when an image is set or the window is see-through, and otherwise leaves colours alone",
+    )
+    .profile()
+    .keywords(&["readable", "legibility", "wcag", "accessibility", "contrast"]),
+    row(
+        "ui.tab_tint",
+        Kind::Text,
+        DefaultValue::Absent(&DefaultValue::Text("")),
+        None,
+        "Tab colour",
+        "A colour on the tab strip for tabs that use this profile, so a production host is unmistakable. A bookmark's own colour takes precedence",
+    )
+    .profile()
+    .keywords(&["tint", "colour", "color", "production", "tab"]),
     row(
         "ui.right_click",
         Kind::Choice(RIGHT_CLICK),
@@ -987,6 +1181,14 @@ static REGISTRY: &[SettingInfo] = &[
     )
     .secret(),
     row(
+        "last_run_version",
+        Kind::Text,
+        DefaultValue::Unset,
+        None,
+        "Last version run",
+        "The version of NekoTerm that ran last; decides whether the What's new tab opens by itself",
+    ),
+    row(
         "default_profile_id",
         Kind::Text,
         DefaultValue::Unset,
@@ -1121,7 +1323,9 @@ mod tests {
         let eff = |k: &str| find(k).unwrap().default.effective_json();
         assert_eq!(eff("ui.sidebar_width"), json!(260.0));
         assert_eq!(eff("ui.sidebar_visible"), json!(true));
-        assert_eq!(eff("ui.window_backdrop"), json!("none"));
+        assert_eq!(eff("ui.window_backdrop"), json!("acrylic"));
+        assert_eq!(eff("ui.window_opacity"), json!(100));
+        assert_eq!(eff("ui.bg_image_dim"), json!(60));
         assert_eq!(eff("ui.expanded_groups"), json!([]));
         assert_eq!(eff("ui.confirmed_bindings"), json!([]));
         assert_eq!(eff("default_shell"), Value::Null);
@@ -1401,8 +1605,8 @@ mod search_reset_tests {
     fn search_matches_title_keyword_and_description_case_insensitively() {
         assert_eq!(keys("Font size")[0], "font_size");
         assert_eq!(keys("FONT SIZE")[0], "font_size");
-        assert_eq!(keys("transparent")[0], "ui.window_backdrop");
-        assert_eq!(keys("TRANSPARENT")[0], "ui.window_backdrop");
+        assert_eq!(keys("transparent")[0], "ui.window_opacity");
+        assert_eq!(keys("TRANSPARENT")[0], "ui.window_opacity");
         assert!(keys("rotation").contains(&"session_log.keep"));
         assert!(keys("font zzzz").is_empty());
         assert!(keys("   ").is_empty());
@@ -1461,7 +1665,8 @@ mod search_reset_tests {
         let mut e = AppSettings::default();
         let b = info("ui.window_backdrop");
         assert!(!b.is_changed(&e));
-        e.extra.insert("ui.window_backdrop".into(), json!("none"));
+        e.extra
+            .insert("ui.window_backdrop".into(), json!("acrylic"));
         assert!(!b.is_changed(&e));
         e.extra.insert("ui.window_backdrop".into(), json!("mica"));
         assert!(b.is_changed(&e));

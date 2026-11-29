@@ -3,11 +3,13 @@
 //! Every change is written straight to the store (debounced for typed values); the root
 //! listens to the store's settings subscription and applies it live to all terminals.
 
+mod background;
 mod json_view;
 mod logging;
 mod profiles;
 mod quick_commands;
 mod search;
+mod theme_editor;
 
 use crate::actions::{Action, BindError, Chord, Keymap};
 use crate::app::{
@@ -356,6 +358,8 @@ pub struct SettingsDialog {
     json: json_view::JsonView,
     quick: quick_commands::QuickUi,
     pf: profiles::ProfilesUi,
+    bg: background::BgUi,
+    te: theme_editor::ThemeEditUi,
     // keybindings
     keymap: Keymap,
     capture: Option<Action>,
@@ -625,8 +629,11 @@ impl SettingsDialog {
             }),
         );
 
-        let search =
-            cx.new(|cx| TextField::new("settings-search", cx).placeholder("Search settings"));
+        let search = cx.new(|cx| {
+            TextField::new("settings-search", cx)
+                .placeholder("Search settings")
+                .with_padding(search::ICON_ROOM, search::HINT_ROOM)
+        });
         subs.push(
             cx.subscribe(&search, |this, _f, ev: &FieldEvent, cx| match ev {
                 FieldEvent::Changed => this.search_changed(cx),
@@ -638,6 +645,7 @@ impl SettingsDialog {
         let log_ui = logging::LogUi::new(&s, cx);
         let quick = quick_commands::QuickUi::new(cx);
         let pf = profiles::ProfilesUi::new(&s, &fonts, p, window, cx);
+        let bg = background::BgUi::new(&s, cx);
         let keymap = cx
             .try_global::<KeymapGlobal>()
             .map(|k| k.0.clone())
@@ -674,6 +682,8 @@ impl SettingsDialog {
             log_ui,
             quick,
             pf,
+            bg,
+            te: Default::default(),
             keymap,
             capture: None,
             conflict: None,
@@ -1265,6 +1275,7 @@ impl SettingsDialog {
             &self.shell_args,
             &self.import_path,
             &self.export_path,
+            &self.bg.path,
             &self.search,
         ] {
             f.update(cx, |f, _| f.set_palette(p));
@@ -1272,6 +1283,7 @@ impl SettingsDialog {
         self.log_ui.push_palette(p, cx);
         self.quick.push_palette(p, cx);
         self.pf.push_palette(p, cx);
+        self.te.push_palette(p, cx);
         let opts = theme_options(cx);
         let cur = self.theme.read(cx).selected().map(str::to_string);
         self.theme.update(cx, |s, cx| {
@@ -1286,6 +1298,7 @@ impl SettingsDialog {
         let s = &self.s;
         let confirm = s.confirm_on_close;
         let check_updates = s.check_updates;
+        let reopen_tabs = s.reopen_tabs_after_update;
         let hist = s.history_enabled;
         let uc = self.s.update_channel;
         let uc_seg =
@@ -1376,6 +1389,25 @@ impl SettingsDialog {
                 cx,
             ))
             .child(self.setting_row(
+                "reopen_tabs_after_update",
+                checkbox(
+                    "reopen-tabs-after-update",
+                    "After an update, reopen my tabs",
+                    reopen_tabs,
+                    true,
+                    p,
+                    cx.listener(move |this, _e, _w, cx| {
+                        this.queue(
+                            "reopen_tabs_after_update",
+                            move |s| s.reopen_tabs_after_update = !reopen_tabs,
+                            cx,
+                        )
+                    }),
+                ),
+                p,
+                cx,
+            ))
+            .child(self.setting_row(
                 "update_channel",
                 form_row(
                     "Update channel",
@@ -1385,6 +1417,21 @@ impl SettingsDialog {
                 ),
                 p,
                 cx,
+            ))
+            .child(form_row(
+                "Report a problem",
+                Some("shows a report with your version, system and recent log lines, with names, addresses and secrets removed; nothing is sent".into()),
+                button(
+                    "report-problem-open",
+                    "Show report",
+                    ButtonKind::Secondary,
+                    true,
+                    p,
+                    cx.listener(|_this, _e, _w, cx| {
+                        cx.emit(AppRequest::Open(DialogKind::ReportProblem))
+                    }),
+                ),
+                p,
             ))
             .child(section_title("History", p))
             .child(self.setting_row(
@@ -1545,70 +1592,6 @@ impl SettingsDialog {
         if let Some(w) = &self.font_warn {
             font_col = font_col.child(message(w.clone(), p.warn));
         }
-        let chosen = crate::backdrop_setting::chosen(&self.s);
-        let mut bd_segs: Vec<AnyElement> = Vec::new();
-        let mut bd_reasons: Vec<String> = Vec::new();
-        for (b, label, why) in crate::backdrop_setting::options() {
-            if let Some(why) = why {
-                // Unsupported here: shown but not clickable, with the reason below.
-                if !bd_reasons.contains(&why) {
-                    bd_reasons.push(why);
-                }
-                bd_segs.push(
-                    div()
-                        .id(gpui::SharedString::from(format!("bd-{label}")))
-                        .px(px(10.0))
-                        .py(px(4.0))
-                        .text_size(px(13.0))
-                        .bg(hsla(p.input_bg))
-                        .text_color(hsla(p.text_dim))
-                        .opacity(0.5)
-                        .child(label)
-                        .into_any_element(),
-                );
-                continue;
-            }
-            bd_segs.push(segment(
-                gpui::SharedString::from(format!("bd-{label}")),
-                label,
-                chosen == b,
-                p,
-                cx.listener(move |this, _e, _w, cx| {
-                    this.queue(
-                        crate::backdrop_setting::KEY,
-                        move |s| {
-                            if b == nekoterm_core::platform::backdrop::Backdrop::None {
-                                s.extra.remove(crate::backdrop_setting::KEY);
-                            } else {
-                                s.extra.insert(
-                                    crate::backdrop_setting::KEY.to_string(),
-                                    crate::backdrop_setting::serialize(b).into(),
-                                );
-                            }
-                        },
-                        cx,
-                    )
-                }),
-            ));
-        }
-        let mut bd_col =
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(2.0))
-                .child(segmented("window-backdrop", p, bd_segs));
-        if !bd_reasons.is_empty() {
-            bd_col = bd_col.child(message(
-                format!("Unavailable: {}", bd_reasons.join("; ")),
-                p.text_dim,
-            ));
-        }
-        if let Some(why) = cx
-            .try_global::<crate::backdrop_setting::Failure>()
-            .and_then(|f| f.0.clone())
-        {
-            bd_col = bd_col.child(message(format!("Could not apply: {why}"), p.warn));
-        }
         let mut shell_col = div()
             .flex()
             .flex_col()
@@ -1629,20 +1612,35 @@ impl SettingsDialog {
             .flex()
             .flex_col()
             .child(section_title("Font", p))
-            .child(self.setting_row("font_family", form_row(
-                "Font family",
-                Some("installed fonts; monospace-looking names first".into()),
-                font_col,
+            .child(self.setting_row(
+                "font_family",
+                form_row(
+                    "Font family",
+                    Some("installed fonts; monospace-looking names first".into()),
+                    font_col,
+                    p,
+                ),
                 p,
-            ), p, cx))
-            .child(self.setting_row("font_size", form_row("Font size", None, self.size.clone(), p), p, cx))
+                cx,
+            ))
+            .child(self.setting_row(
+                "font_size",
+                form_row("Font size", None, self.size.clone(), p),
+                p,
+                cx,
+            ))
             .child(section_title("Appearance", p))
-            .child(self.setting_row("theme_id", form_row(
-                "Theme",
-                Some("previewed on the active terminal until you press Apply".into()),
-                self.theme.clone(),
+            .child(self.setting_row(
+                "theme_id",
+                form_row(
+                    "Theme",
+                    Some("previewed on the active terminal until you press Apply".into()),
+                    self.theme.clone(),
+                    p,
+                ),
                 p,
-            ), p, cx))
+                cx,
+            ))
             .child(div().flex().justify_end().child(button(
                 "theme-apply-general",
                 "Apply theme",
@@ -1654,79 +1652,101 @@ impl SettingsDialog {
                     this.apply_theme(id, cx);
                 }),
             )))
-            .child(self.setting_row("ui.window_backdrop", form_row(
-                "Window backdrop",
-                Some("A system material (Mica or Acrylic) behind a slightly see-through terminal background; None keeps the window opaque".into()),
-                bd_col,
+            .child(self.render_background(p, cx))
+            .child(self.setting_row(
+                "cursor_style",
+                form_row("Cursor", None, segmented("cursor-style", p, segs), p),
                 p,
-            ), p, cx))
-            .child(self.setting_row("cursor_style", form_row(
-                "Cursor",
-                None,
-                segmented("cursor-style", p, segs),
+                cx,
+            ))
+            .child(self.setting_row(
+                "cursor_blink",
+                checkbox(
+                    "cursor-blink",
+                    "Blinking cursor",
+                    blink,
+                    true,
+                    p,
+                    cx.listener(move |this, _e, _w, cx| {
+                        this.queue("cursor_blink", move |s| s.cursor_blink = !blink, cx)
+                    }),
+                ),
                 p,
-            ), p, cx))
-            .child(self.setting_row("cursor_blink", checkbox(
-                "cursor-blink",
-                "Blinking cursor",
-                blink,
-                true,
-                p,
-                cx.listener(move |this, _e, _w, cx| {
-                    this.queue("cursor_blink", move |s| s.cursor_blink = !blink, cx)
-                }),
-            ), p, cx))
+                cx,
+            ))
             .child(section_title("Behaviour", p))
-            .child(self.setting_row("scrollback_lines", form_row(
-                "Scrollback lines",
-                Some("0 to 1,000,000".into()),
-                self.scrollback.clone(),
+            .child(self.setting_row(
+                "scrollback_lines",
+                form_row(
+                    "Scrollback lines",
+                    Some("0 to 1,000,000".into()),
+                    self.scrollback.clone(),
+                    p,
+                ),
                 p,
-            ), p, cx))
-            .child(self.setting_row("copy_on_select", checkbox(
-                "copy-on-select",
-                "Copy selection to the clipboard automatically",
-                cos,
-                true,
+                cx,
+            ))
+            .child(self.setting_row(
+                "copy_on_select",
+                checkbox(
+                    "copy-on-select",
+                    "Copy selection to the clipboard automatically",
+                    cos,
+                    true,
+                    p,
+                    cx.listener(move |this, _e, _w, cx| {
+                        this.queue("copy_on_select", move |s| s.copy_on_select = !cos, cx)
+                    }),
+                ),
                 p,
-                cx.listener(move |this, _e, _w, cx| {
-                    this.queue("copy_on_select", move |s| s.copy_on_select = !cos, cx)
-                }),
-            ), p, cx))
-            .child(self.setting_row("ui.right_click", form_row(
-                "Right-click",
-                Some("Menu: right click opens a menu with Copy, Paste, Search the web and more (Shift+right-click while a full-screen program uses the mouse). Copy / paste: with a selection, right click copies it and clears the selection; with none, it pastes".into()),
-                segmented("right-click", p, rc_segs),
+                cx,
+            ))
+            .child(self.setting_row(
+                "ui.right_click",
+                form_row(
+                    "Right-click",
+                    Some("Menu: right click opens a menu with Copy, Paste, Search the web and more (Shift+right-click while a full-screen program uses the mouse). Copy / paste: with a selection, right click copies it and clears the selection; with none, it pastes".into()),
+                    segmented("right-click", p, rc_segs),
+                    p,
+                ),
                 p,
-            ), p, cx))
+                cx,
+            ))
             .child(section_title("Shell integration", p))
-            .child(self.setting_row("ui.shell_new_in_cwd", checkbox(
-                "shell-new-in-cwd",
-                "New tab and split open in the pane's working directory",
-                crate::shell_ui::new_in_cwd(&self.s),
-                true,
+            .child(self.setting_row(
+                "ui.shell_new_in_cwd",
+                checkbox(
+                    "shell-new-in-cwd",
+                    "New tab and split open in the pane's working directory",
+                    crate::shell_ui::new_in_cwd(&self.s),
+                    true,
+                    p,
+                    cx.listener(move |this, _e, _w, cx| {
+                        let on = !crate::shell_ui::new_in_cwd(&this.s);
+                        this.queue(
+                            crate::shell_ui::NEW_IN_CWD_KEY,
+                            move |s| {
+                                if on {
+                                    s.extra.remove(crate::shell_ui::NEW_IN_CWD_KEY);
+                                } else {
+                                    s.extra.insert(
+                                        crate::shell_ui::NEW_IN_CWD_KEY.to_string(),
+                                        false.into(),
+                                    );
+                                }
+                            },
+                            cx,
+                        )
+                    }),
+                ),
                 p,
-                cx.listener(move |this, _e, _w, cx| {
-                    let on = !crate::shell_ui::new_in_cwd(&this.s);
-                    this.queue(
-                        crate::shell_ui::NEW_IN_CWD_KEY,
-                        move |s| {
-                            if on {
-                                s.extra.remove(crate::shell_ui::NEW_IN_CWD_KEY);
-                            } else {
-                                s.extra.insert(
-                                    crate::shell_ui::NEW_IN_CWD_KEY.to_string(),
-                                    false.into(),
-                                );
-                            }
-                        },
-                        cx,
-                    )
-                }),
-            ), p, cx))
+                cx,
+            ))
             .child(form_row(
                 "Directory and prompt marks",
-                Some("off until you add a few lines to your shell; NekoTerm never changes it".into()),
+                Some(
+                    "off until you add a few lines to your shell; NekoTerm never changes it".into(),
+                ),
                 button(
                     "shell-setup-open",
                     "Show shell integration setup",
@@ -1740,13 +1760,23 @@ impl SettingsDialog {
                 p,
             ))
             .child(section_title("Local shell (this machine only)", p))
-            .child(self.setting_row("default_shell", form_row(
-                "Shell",
-                Some("empty uses the system default".into()),
-                shell_col,
+            .child(self.setting_row(
+                "default_shell",
+                form_row(
+                    "Shell",
+                    Some("empty uses the system default".into()),
+                    shell_col,
+                    p,
+                ),
                 p,
-            ), p, cx))
-            .child(self.setting_row("default_shell_args", form_row("Shell arguments", None, args_col, p), p, cx))
+                cx,
+            ))
+            .child(self.setting_row(
+                "default_shell_args",
+                form_row("Shell arguments", None, args_col, p),
+                p,
+                cx,
+            ))
     }
 
     fn render_themes(&mut self, p: &Palette, cx: &mut Context<Self>) -> Div {
@@ -1780,7 +1810,9 @@ impl SettingsDialog {
                 .child(label);
             list = list.child(crate::ui::widgets::focus_ring(row, p));
         }
-        let cur = themes.iter().find(|t| t.id == self.selected_theme).cloned();
+        let shown = themes.iter().find(|t| t.id == self.selected_theme).cloned();
+        self.te_sync(shown.as_ref(), cx);
+        let cur = shown.map(|t| self.te_shown(t));
         let mut right = div().flex().flex_col().flex_1().min_w(px(0.0)).gap(px(8.0));
         if let Some(t) = cur {
             let m = theme_preview_model(&t);
@@ -1892,8 +1924,11 @@ impl SettingsDialog {
                     div()
                         .text_size(px(12.0))
                         .text_color(hsla(p.text_dim))
-                        .child("Built-in themes are read-only; duplicate one to edit its name."),
+                        .child("Built-in themes are read-only. Duplicate one to edit its colours and name."),
                 );
+            }
+            if let Some(editor) = self.render_theme_editor(p, cx) {
+                right = right.child(editor);
             }
             right = right
                 .child(section_title("Import", p))

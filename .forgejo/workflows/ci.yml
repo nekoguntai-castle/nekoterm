@@ -20,16 +20,20 @@ env:
   CARGO_TERM_COLOR: never
   CARGO_INCREMENTAL: "0"
   CARGO_NET_RETRY: "5"
-  # Cargo.toml sets fat LTO + codegen-units=1 for shipped release binaries; override in CI so
-  # test/selftest builds stay optimized (-O2, debug_assertions=false) without spending minutes
-  # per binary in LTO. Real releases (.github/workflows/release.yml) still use Cargo.toml as-is.
+  # Cargo.toml sets fat LTO + codegen-units=1 + panic=abort for shipped release binaries;
+  # override in CI so test/selftest builds stay optimized (-O2, debug_assertions=false) without
+  # spending minutes per binary in LTO, and set panic=unwind so `cargo build --release` and
+  # `cargo test --release` share compiled dependencies instead of compiling the dependency graph
+  # twice. Real releases (.github/workflows/release.yml) still use Cargo.toml as-is.
   CARGO_PROFILE_RELEASE_LTO: "off"
   CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
   CARGO_PROFILE_RELEASE_OPT_LEVEL: "2"
   CARGO_PROFILE_RELEASE_STRIP: "false"
+  CARGO_PROFILE_RELEASE_PANIC: "unwind"
   CARGO_PROFILE_BENCH_LTO: "off"
   CARGO_PROFILE_BENCH_CODEGEN_UNITS: "16"
   CARGO_PROFILE_BENCH_OPT_LEVEL: "2"
+  CARGO_PROFILE_BENCH_PANIC: "unwind"
 
 jobs:
   # Path-based filter: skips unaffected jobs on pull requests and merge-queue branches (`gitea-mq/*`)
@@ -65,6 +69,7 @@ jobs:
         shell: bash
         run: |
           bash scripts/ci/test-classify-changes.sh
+          bash scripts/ci/test-restore-third-party-mtime.sh
           bash scripts/ci/test-fixture-id.sh
           bash scripts/ci/test-e2e-run.sh
           bash scripts/ci/e2e-run.sh check
@@ -187,12 +192,19 @@ jobs:
             /usr/local/cargo/registry/cache
             /usr/local/cargo/git
             target
-          key: ${{ runner.os }}-trixie-lint-v3-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          key: ${{ runner.os }}-trixie-lint-v4-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'third_party/*/Cargo.toml', 'third_party/*/build.rs', 'third_party/*/src/**') }}
           restore-keys: |
+            ${{ runner.os }}-trixie-lint-v4-
             ${{ runner.os }}-trixie-lint-v3-
+
+      - name: Restore third_party mtimes
+        run: bash scripts/ci/restore-third-party-mtime.sh restore target
 
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Stamp third_party trees
+        run: bash scripts/ci/restore-third-party-mtime.sh stamp target
 
   build:
     name: build
@@ -221,25 +233,18 @@ jobs:
             /usr/local/cargo/registry/cache
             /usr/local/cargo/git
             target
-          key: ${{ runner.os }}-trixie-build-v3-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          key: ${{ runner.os }}-trixie-build-v4-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'third_party/*/Cargo.toml', 'third_party/*/build.rs', 'third_party/*/src/**') }}
           restore-keys: |
-            ${{ runner.os }}-trixie-build-v3-
-            ${{ runner.os }}-trixie-release-v3-
+            ${{ runner.os }}-trixie-build-v4-
 
       - name: Check Rust toolchain
         run: scripts/ci/setup-rust.sh
 
-      - name: Build GUI binaries
-        shell: bash
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          REF: ${{ github.ref }}
-          E2E_GUI: ${{ needs.changes.outputs.e2e_gui }}
-        run: |
-          cargo build --release -p nekoterm
-          if { [ "$EVENT_NAME" != "push" ] || [[ "$REF" == refs/heads/gitea-mq/* ]]; } && [ "$E2E_GUI" = "true" ]; then
-            CARGO_TARGET_DIR="$PWD/target/update-hooks" cargo build --release -p nekoterm --features update-test-hooks
-          fi
+      - name: Restore third_party mtimes
+        run: bash scripts/ci/restore-third-party-mtime.sh restore target
+
+      - name: Build GUI binary
+        run: cargo build --release -p nekoterm
 
       # Share the Debian 13 GUI binary and seed test binary with `selftest` and `e2e` so the
       # workspace is compiled once instead of rebuilding `nekoterm` in every GUI job.
@@ -249,7 +254,6 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           REF: ${{ github.ref }}
           RUN_E2E: ${{ needs.changes.outputs.run_e2e }}
-          E2E_GUI: ${{ needs.changes.outputs.e2e_gui }}
           STAGE_DIR: ${{ runner.temp }}/ci-bin
         run: |
           rm -rf "$STAGE_DIR"
@@ -261,28 +265,15 @@ jobs:
             [ -n "$seed_bin" ] && [ -x "$seed_bin" ] || { echo "could not locate nekoterm test binary" >&2; exit 1; }
             cp "$seed_bin" "$STAGE_DIR/nekoterm-seed-tests"
           fi
-          if { [ "$EVENT_NAME" != "push" ] || [[ "$REF" == refs/heads/gitea-mq/* ]]; } && [ "$E2E_GUI" = "true" ]; then
-            fix_bin=$(CARGO_TARGET_DIR="$PWD/target/update-hooks" cargo test --release -p nekoterm-core --features update-test-hooks --test update_fixture --no-run --message-format=json \
-              | python3 -c 'import json,sys; bins=[d["executable"] for l in sys.stdin if l.startswith("{") for d in [json.loads(l)] if d.get("reason")=="compiler-artifact" and d.get("profile",{}).get("test") and d.get("executable")]; print(bins[-1] if bins else "")')
-            [ -n "$fix_bin" ] && [ -x "$fix_bin" ] || { echo "could not locate update_fixture test binary" >&2; exit 1; }
-            cp "$fix_bin" target/update-hooks/release/nekoterm-update-fixture
-          fi
+
+      - name: Stamp third_party trees
+        run: bash scripts/ci/restore-third-party-mtime.sh stamp target
 
       - name: Upload GUI binary
         uses: https://data.forgejo.org/actions/upload-artifact@c6a3b2bd78b3985e4b2f15397fec357f0fd808de # v3.2.2-node20
         with:
           name: nekoterm-linux-bin
           path: ${{ runner.temp }}/ci-bin
-          retention-days: 1
-
-      - name: Upload update-hooks binaries for e2e
-        if: (github.event_name != 'push' || startsWith(github.ref, 'refs/heads/gitea-mq/')) && needs.changes.outputs.e2e_gui == 'true'
-        uses: https://data.forgejo.org/actions/upload-artifact@c6a3b2bd78b3985e4b2f15397fec357f0fd808de # v3.2.2-node20
-        with:
-          name: nekoterm-update-hooks-bin
-          path: |
-            target/update-hooks/release/nekoterm
-            target/update-hooks/release/nekoterm-update-fixture
           retention-days: 1
 
   test:
@@ -295,6 +286,7 @@ jobs:
     timeout-minutes: 45
     env:
       RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
+      NEKOTERM_HOOKS_TARGET: target-update-hooks
     steps:
       - name: Checkout
         uses: https://data.forgejo.org/actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
@@ -312,31 +304,85 @@ jobs:
             /usr/local/cargo/registry/cache
             /usr/local/cargo/git
             target
-          key: ${{ runner.os }}-trixie-release-v3-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          key: ${{ runner.os }}-trixie-release-v4-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'third_party/*/Cargo.toml', 'third_party/*/build.rs', 'third_party/*/src/**') }}
           restore-keys: |
-            ${{ runner.os }}-trixie-release-v3-
+            ${{ runner.os }}-trixie-release-v4-
+
+      - name: Restore update-hooks target cache
+        uses: https://data.forgejo.org/actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: target-update-hooks
+          key: ${{ runner.os }}-trixie-update-hooks-v4-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'third_party/*/Cargo.toml', 'third_party/*/build.rs', 'third_party/*/src/**') }}
+          restore-keys: |
+            ${{ runner.os }}-trixie-update-hooks-v4-
 
       - name: Check Rust toolchain
         run: scripts/ci/setup-rust.sh
 
+      - name: Restore third_party mtimes
+        run: bash scripts/ci/restore-third-party-mtime.sh restore target target-update-hooks
+
+      # Pre-compile workspace tests with full CPU, then run the disjoint workspace
+      # (`target/`) and update-hooks (`target-update-hooks/`) lanes concurrently.
+      - name: Compile workspace tests
+        shell: bash
+        run: cargo test --release --workspace --no-run
+
       # The SSH integration tests need containers and run for real in the
       # `docker` job, which fails if any is skipped. Skip them here on purpose.
-      - name: Test
+      - name: Run workspace tests and update-hooks checks in parallel
+        shell: bash
         env:
           NEKOTERM_SSH_TESTS: skip
           NEKOTERM_TELNET_TESTS: skip
           NEKOTERM_INBAND_TESTS: skip
-        run: cargo test --release --workspace
+        run: |
+          set +e
+          WORK=$(mktemp -d)
+          trap 'rm -rf "$WORK"' EXIT
 
-      # The update tests that need the test hooks run with the cargo feature, in their own target
-      # directory (target/update-hooks): nothing in the workspace turns the feature on by itself.
-      - name: Update tests with their hooks
-        run: scripts/test-update-hooks.sh
+          (
+            set -euo pipefail
+            cargo test --release --workspace
+            NEKOTERM_SKIP_HOOKS_CONTROL=1 scripts/ci/check-no-test-hooks.sh
+          ) >"$WORK/workspace.out" 2>&1 &
+          pid_ws=$!
 
-      # Builds the workspace the way a person or an IDE does (--all-targets) and fails if `nekoterm
-      # --version` says "test hooks". It also builds the hook binary once to prove it could fail.
-      - name: A normal build has no test hooks
-        run: scripts/ci/check-no-test-hooks.sh
+          (
+            set -euo pipefail
+            export CARGO_BUILD_JOBS=2
+            scripts/test-update-hooks.sh
+            case "$NEKOTERM_HOOKS_TARGET" in
+              /*) HT="$NEKOTERM_HOOKS_TARGET" ;;
+              *)  HT="$PWD/$NEKOTERM_HOOKS_TARGET" ;;
+            esac
+            CARGO_TARGET_DIR="$HT" cargo build --release -p nekoterm --features update-test-hooks
+            V=$("$HT/release/nekoterm" --version 2>&1)
+            echo "feature build:    $V"
+            case "$V" in
+              *"test hooks"*) ;;
+              *) echo "FAIL: the control build does not say 'test hooks': this check could not fail"; exit 1 ;;
+            esac
+            echo "OK: control build reports test hooks"
+          ) >"$WORK/hooks.out" 2>&1 &
+          pid_hooks=$!
+
+          wait "$pid_ws"; st_ws=$?
+          wait "$pid_hooks"; st_hooks=$?
+
+          echo "::group::Workspace tests and no-test-hooks check (exit $st_ws)"
+          cat "$WORK/workspace.out"
+          echo "::endgroup::"
+
+          echo "::group::Update-hooks tests and control build (exit $st_hooks)"
+          cat "$WORK/hooks.out"
+          echo "::endgroup::"
+
+          echo "summary: workspace=$st_ws hooks=$st_hooks"
+          [ "$st_ws" -eq 0 ] && [ "$st_hooks" -eq 0 ]
+
+      - name: Stamp third_party trees
+        run: bash scripts/ci/restore-third-party-mtime.sh stamp target target-update-hooks
   # Compile-checks and lints the whole workspace for Windows on ARM64 and x64
   # from Linux (scripts/ci/cross-windows.sh: cargo-xwin, clang, lld-link).
   # Nothing here runs a Windows binary. Uses the pre-baked Debian 13 + LLVM 19 +
@@ -398,12 +444,16 @@ jobs:
         uses: https://data.forgejo.org/actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: target
-          key: ${{ runner.os }}-trixie-cross-target-v3-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          key: ${{ runner.os }}-trixie-cross-target-v4-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'third_party/*/Cargo.toml', 'third_party/*/build.rs', 'third_party/*/src/**') }}
           restore-keys: |
+            ${{ runner.os }}-trixie-cross-target-v4-
             ${{ runner.os }}-trixie-cross-target-v3-
 
       - name: Check Rust toolchain
         run: scripts/ci/setup-rust.sh
+
+      - name: Restore third_party mtimes
+        run: bash scripts/ci/restore-third-party-mtime.sh restore target
 
       - name: Check cargo-xwin
         run: scripts/ci/setup-xwin.sh
@@ -415,6 +465,9 @@ jobs:
         run: |
           export PATH="$LLVM_BIN:$CARGO_HOME/bin:$PATH"
           scripts/ci/cross-windows.sh aarch64-pc-windows-msvc x86_64-pc-windows-msvc
+
+      - name: Stamp third_party trees
+        run: bash scripts/ci/restore-third-party-mtime.sh stamp target
 
   # Runs in the pre-baked Debian 13 image using the GUI binary built by `build`:
   # no apt-get, no Rust cache restore, and no duplicate compilation.
@@ -508,13 +561,18 @@ jobs:
             /usr/local/cargo/registry/cache
             /usr/local/cargo/git
             target
-          key: ${{ runner.os }}-trixie-ssh-v3-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          key: ${{ runner.os }}-trixie-ssh-v4-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'third_party/*/Cargo.toml', 'third_party/*/build.rs', 'third_party/*/src/**') }}
           restore-keys: |
+            ${{ runner.os }}-trixie-ssh-v4-
             ${{ runner.os }}-trixie-ssh-v3-
 
       - name: Check Rust toolchain
         if: hashFiles('crates/nekoterm-core/tests/fixture/fixture.sh') != ''
         run: scripts/ci/setup-rust.sh
+
+      - name: Restore third_party mtimes
+        if: hashFiles('crates/nekoterm-core/tests/fixture/fixture.sh') != ''
+        run: bash scripts/ci/restore-third-party-mtime.sh restore target
 
       # Build nekoterm-core once with --all-features for every Docker test target so
       # ssh-tests.sh, telnet-tests.sh and inband-tests.sh never recompile or contend on
@@ -539,6 +597,10 @@ jobs:
             test_args+=(--test inband_suite --test inband_regress --test inband_interop)
           fi
           cargo test --release -p nekoterm-core --all-features "${test_args[@]}" --no-run
+
+      - name: Stamp third_party trees
+        if: hashFiles('crates/nekoterm-core/tests/fixture/fixture.sh') != ''
+        run: bash scripts/ci/restore-third-party-mtime.sh stamp target
 
       # Run the three disjoint fixture suites concurrently (each gets its own fixture id via
       # NEKOTERM_CI_MATRIX so container and volume cleanup cannot collide).
@@ -625,7 +687,7 @@ jobs:
     env:
       E2E_FIXTURES: ${{ matrix.fixtures }}
       NEKOTERM_CI_MATRIX: ${{ matrix.group }}
-      E2E_JOBS: "2"
+      E2E_JOBS: "4"
     steps:
       - name: Check if group is affected
         id: gate
@@ -668,12 +730,46 @@ jobs:
           name: nekoterm-linux-bin
           path: target/release
 
-      - name: Download update-hooks binaries
+      - name: Restore update-hooks cache
         if: steps.gate.outputs.run == 'true' && matrix.group == 'gui'
-        uses: https://data.forgejo.org/actions/download-artifact@ad191675b41f6a5b46da9a048cb6893812da158b # v3.1.0-node20
+        uses: https://data.forgejo.org/actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
-          name: nekoterm-update-hooks-bin
-          path: target/update-hooks/release
+          path: |
+            /usr/local/cargo/registry/index
+            /usr/local/cargo/registry/cache
+            /usr/local/cargo/git
+            target-update-hooks
+          key: ${{ runner.os }}-trixie-e2e-hooks-v4-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'third_party/*/Cargo.toml', 'third_party/*/build.rs', 'third_party/*/src/**') }}
+          restore-keys: |
+            ${{ runner.os }}-trixie-e2e-hooks-v4-
+
+      - name: Check Rust toolchain
+        if: steps.gate.outputs.run == 'true' && matrix.group == 'gui'
+        run: scripts/ci/setup-rust.sh
+
+      - name: Restore third_party mtimes
+        if: steps.gate.outputs.run == 'true' && matrix.group == 'gui'
+        run: bash scripts/ci/restore-third-party-mtime.sh restore target-update-hooks
+
+      - name: Build update-hooks binaries
+        if: steps.gate.outputs.run == 'true' && matrix.group == 'gui'
+        shell: bash
+        env:
+          RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
+        run: |
+          export CARGO_TARGET_DIR="$PWD/target-update-hooks"
+          cargo build --release -p nekoterm --features update-test-hooks
+          fix_bin=$(cargo test --release -p nekoterm-core --features update-test-hooks --test update_fixture --no-run --message-format=json \
+            | python3 -c 'import json,sys; bins=[d["executable"] for l in sys.stdin if l.startswith("{") for d in [json.loads(l)] if d.get("reason")=="compiler-artifact" and d.get("profile",{}).get("test") and d.get("executable")]; print(bins[-1] if bins else "")')
+          [ -n "$fix_bin" ] && [ -x "$fix_bin" ] || { echo "could not locate update_fixture test binary" >&2; exit 1; }
+          mkdir -p target/update-hooks/release
+          cp target-update-hooks/release/nekoterm target/update-hooks/release/nekoterm
+          cp "$fix_bin" target/update-hooks/release/nekoterm-update-fixture
+          chmod +x target/update-hooks/release/nekoterm target/update-hooks/release/nekoterm-update-fixture
+
+      - name: Stamp third_party trees
+        if: steps.gate.outputs.run == 'true' && matrix.group == 'gui'
+        run: bash scripts/ci/restore-third-party-mtime.sh stamp target-update-hooks
 
       - name: Mark binaries executable
         if: steps.gate.outputs.run == 'true'

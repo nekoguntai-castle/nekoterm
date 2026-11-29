@@ -88,8 +88,9 @@ stop_app
 # --- C: input logging on
 fresh c NEKOTERM_SEED_LOG_MODE=text NEKOTERM_SEED_LOG_INPUT=1
 start_app
-login_by_hand
-$XI type 'echo INPUT_CMD_$((2*21))'; key Return 1.5
+# Section C checks that each typed character is echoed before the next arrives (doubled letters).
+NEKOTERM_XINPUT_TYPE_DELAY=0.05 login_by_hand
+NEKOTERM_XINPUT_TYPE_DELAY=0.05 $XI type 'echo INPUT_CMD_$((2*21))'; key Return 1.5
 LC=$(LOGFILE log)
 check "C: with input logging on the typed command line is in the log (keystrokes are interleaved with the echo, so each key shows twice)" 'grep -aq "eecchhoo" "$LC"'
 check "C: the password typed at the no-echo prompt is NOT in the log" '! grep -aq "secret-pw" "$LC"'
@@ -120,6 +121,7 @@ check "H: the first (start-up) local tab has a log file" '[ -n "$LH" ]'
 check "H: it holds what the first tab showed" 'wait_for "$LH" "FIRST_TAB_42" 6'
 stop_app
 APP_ARGS="telnet 127.0.0.1:$TELNET_PORT" start_app
+sleep 1.3
 $XI type "tester"; key Return 1.0
 $XI type "secret-pw"; key Return 2.5
 $XI type 'echo TELNET_ARG_$((5*5))'; key Return 1.5

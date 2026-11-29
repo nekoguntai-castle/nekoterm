@@ -30,7 +30,14 @@ PY
 }
 # Click into the Password field (scrolled into view) and type the argument.
 editor_type_password() {
-  local y; y=$(editor_password_y)
+  local y n; y=$(editor_password_y)
+  # The form grows (a hint line, a row) and the caller's scroll may stop short: the field is then at
+  # the bottom edge of the scroll area, where a click hits the dialog's border and misses it. Scroll on
+  # (the pointer is over the form) until the field is well inside the area (it ends at about y 530).
+  for n in 1 2 3 4; do
+    { [ -z "$y" ] || [ "$y" -gt 500 ]; } || break
+    $XI wheel down 3; sleep 0.5; y=$(editor_password_y)
+  done
   if [ -n "$y" ]; then echo "info: password field at $y (probe)"; else y=427; echo "info: password field at $y (fixed)"; fi
   $XI click $((WX+595)) $((WY+y)); sleep 0.3; $XI type "$1"; sleep 0.3
 }

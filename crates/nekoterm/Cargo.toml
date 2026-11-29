@@ -36,11 +36,19 @@ hmac = "0.13"
 sha2 = "0.11"
 # The key mixed into the names of partly copied files (files/mod.rs).
 getrandom = "0.4"
+# Decoding the background image with limits (bg_image.rs); the same crate gpui uses.
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "bmp", "gif"] }
 
 [dev-dependencies]
 tempfile = "3"
 # The tests of files/ops.rs run it against a real sftp-server over pipes.
 tokio = { version = "1.54.1", features = ["rt", "macros", "process", "io-util"] }
+
+# The layout tests of ui/widgets.rs draw into a test window (debug_selector, VisualTestContext).
+# Not on Windows: gpui test-support pulls in libgit2, whose C code does not cross-build with
+# cargo-xwin (scripts/ci/cross-windows.sh), so these tests run on Linux and macOS only.
+[target.'cfg(not(windows))'.dev-dependencies]
+gpui = { version = "0.2.2", default-features = false, features = ["font-kit", "wayland", "x11", "test-support"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.191"
