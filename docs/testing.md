@@ -58,6 +58,8 @@ Unit tests: `cargo test --release --workspace` (key mapping, cell-run batching,
 paste encoding, font choice, and the core library). The SSH integration tests need docker; without it they fail unless
 `NEKOTERM_SSH_TESTS=skip` is set (see the core README).
 
+The gpui layout tests (`ui/widgets.rs`, and `settings_ui/layout_sweep.rs`, which draws every Settings page at 1000x640 and 640x480 and fails on overflowing, overlapping, zero-sized or wrapped rows) run on Linux and macOS only, because gpui test-support is not built on Windows; they run with `cargo test --release -p nekoterm layout_sweep`.
+
 ## Test hooks
 
 Environment variables that exist for the end-to-end scripts (they run release builds, so they are not compiled out) and can only make

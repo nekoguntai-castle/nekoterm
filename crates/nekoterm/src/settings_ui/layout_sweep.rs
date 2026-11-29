@@ -14,8 +14,10 @@
 //! Windows).
 
 use super::*;
-use crate::ui::modal::{backdrop, set_max_height};
-use crate::ui::widgets::{probe_counts, probe_epoch, reset_probe_numbers, segment, segmented};
+use crate::ui::modal::{backdrop, raw_max_height, set_max_height};
+use crate::ui::widgets::{
+    probe_counts, probe_epoch, probe_text, reset_probe_numbers, segment, segmented,
+};
 use gpui::{Bounds, Pixels, TestAppContext, VisualTestContext, point, size};
 use nekoterm_store::settings_registry as registry;
 use std::collections::BTreeSet;
@@ -25,15 +27,27 @@ const NORMAL: (f32, f32) = (1000.0, 640.0);
 /// The smallest window we support. The app does not enforce a minimum yet; this is the size the
 /// layout is held to (the dialog is 780 wide and shrinks to the window).
 const SMALLEST: (f32, f32) = (640.0, 480.0);
-/// Segmented controls that still wrap at the smallest size, per page. At that width the row
-/// is only about 330 px wide once the "Reset to default" column is taken out, and these three have
-/// more option text than fits next to it. They are not cut off (the box wraps its segments); a fix needs the
-/// reset link to move under the row at narrow widths. Listed in `docs/TRACKER.md`. When one is
-/// fixed, lower its count here.
-const KNOWN_WRAPS_AT_SMALLEST: &[(SettingsSection, usize)] = &[
-    (SettingsSection::General, 1),
-    (SettingsSection::Terminal, 1),
-    (SettingsSection::Secrets, 1),
+/// Segmented controls that still wrap at the smallest size, by page and control id. At that width
+/// the row is only about 330 px wide once the "Reset to default" column is taken out, and these
+/// have more option text than fits next to it. They are not cut off (the box wraps its
+/// segments); a fix needs the reset link to move under the row at narrow widths. Listed in
+/// `docs/TRACKER.md`. The test fails when one of them stops wrapping (remove it here) and when any
+/// other control starts to.
+const KNOWN_WRAPS_AT_SMALLEST: &[(SettingsSection, &str)] = &[
+    (SettingsSection::General, "update-channel"),
+    (SettingsSection::Terminal, "bg-contrast"),
+    (SettingsSection::Secrets, "secret-backend"),
+];
+
+/// Fewest form rows and segmented controls the sweep must have measured on a page: a probe whose
+/// numbers stopped matching would otherwise make every check pass on nothing.
+/// (section, rows, segmented controls)
+const MIN_MEASURED: &[(SettingsSection, usize, usize)] = &[
+    (SettingsSection::General, 4, 1),
+    (SettingsSection::Terminal, 17, 5),
+    (SettingsSection::Logging, 7, 1),
+    (SettingsSection::Secrets, 2, 1),
+    (SettingsSection::Profiles, 1, 0),
 ];
 /// Layout rounding.
 const SLACK: f32 = 0.6;
@@ -100,14 +114,26 @@ fn one_line_segmented_height(cx: &mut TestAppContext) -> Pixels {
     seg.size.height + px(2.0)
 }
 
-/// Draw `section` in a `win`-sized window and return every problem found, plus the registry keys
-/// whose row was drawn.
+/// What one page's sweep found.
+#[derive(Default)]
+struct PageResult {
+    problems: Vec<String>,
+    /// Registry keys whose `setting-row:<key>` was drawn.
+    found: BTreeSet<&'static str>,
+    /// Most form rows and segmented controls measured in one draw.
+    rows: usize,
+    segmented: usize,
+    /// Ids of the segmented controls that wrapped.
+    wrapped: BTreeSet<String>,
+}
+
+/// Draw `section` in a `win`-sized window, scrolling from top to bottom.
 fn sweep_page(
     cx: &mut TestAppContext,
     section: SettingsSection,
     win: (f32, f32),
     line: Pixels,
-) -> (Vec<String>, BTreeSet<&'static str>) {
+) -> PageResult {
     let (host, cx): (_, &mut VisualTestContext) = cx.add_window_view(|window, cx| {
         let dialog = cx.new(|cx| SettingsDialog::new(section, window, cx));
         Host { dialog }
@@ -117,10 +143,8 @@ fn sweep_page(
     redraw(cx);
     let dialog = host.read_with(cx, |h, _| h.dialog.clone());
     let at = format!("{section:?} at {}x{}", win.0, win.1);
-    let mut problems: Vec<String> = Vec::new();
-    let mut found: BTreeSet<&'static str> = BTreeSet::new();
+    let mut res = PageResult::default();
     let keys: Vec<&'static str> = registry::all().iter().map(|i| i.key).collect();
-    let mut rows_seen = 0usize;
     let mut offset = 0.0f32;
     for _ in 0..200 {
         dialog.update(cx, |d, _| d.scroll.set_offset(point(px(0.0), px(-offset))));
@@ -130,13 +154,16 @@ fn sweep_page(
         let (rows, segs) = probe_counts();
         let epoch = probe_epoch();
         let Some(frame) = bounds(cx, "settings-frame".into()) else {
-            problems.push(format!("{at}: the dialog frame was not drawn"));
+            res.problems
+                .push(format!("{at}: the dialog frame was not drawn"));
             break;
         };
         let Some(pane) = bounds(cx, "settings-pane".into()) else {
-            problems.push(format!("{at}: the settings pane was not drawn"));
+            res.problems
+                .push(format!("{at}: the settings pane was not drawn"));
             break;
         };
+        let problems = &mut res.problems;
         let window = Bounds::new(point(px(0.0), px(0.0)), size(px(win.0), px(win.1)));
         if !inside(&frame, &window) {
             problems.push(format!(
@@ -150,22 +177,18 @@ fn sweep_page(
         }
         for k in &keys {
             if bounds(cx, format!("setting-row:{k}")).is_some() {
-                found.insert(k);
+                res.found.insert(k);
             }
         }
-        let mut drawn: Vec<(usize, Bounds<Pixels>)> = Vec::new();
+        let mut drawn: Vec<(String, Bounds<Pixels>)> = Vec::new();
         for n in 0..rows {
             let Some(row) = bounds(cx, format!("form-row-{epoch}-{n}")) else {
-                continue; // from an earlier draw, no longer in the frame
+                continue;
             };
-            rows_seen += 1;
             let part =
                 |cx: &mut VisualTestContext, p: &str| bounds(cx, format!("form-{p}-{epoch}-{n}"));
-            let label = part(cx, "label");
-            let tag = format!(
-                "{at}: row {n} (label {:?})",
-                label.map(|l| (l.origin.x, l.origin.y))
-            );
+            let title = probe_text("row", n).unwrap_or_else(|| format!("#{n}"));
+            let tag = format!("{at}: row {title:?}");
             if row.size.width <= px(0.0) || row.size.height <= px(0.0) {
                 problems.push(format!("{tag} is zero-sized: {row:?}"));
             }
@@ -191,69 +214,97 @@ fn sweep_page(
                     problems.push(format!("{tag}: {p} {b:?} is cut off by its column {l:?}"));
                 }
             }
-            drawn.push((n, row));
+            drawn.push((title, row));
+        }
+        // Every row built in this draw must have been measured: a missing one means the probe
+        // names no longer match, and nothing else would be checked.
+        if drawn.len() != rows {
+            problems.push(format!(
+                "{at}: {rows} form rows were built but {} measured (probe names out of step)",
+                drawn.len()
+            ));
         }
         for (i, (a, ra)) in drawn.iter().enumerate() {
             for (b, rb) in &drawn[i + 1..] {
                 if overlaps(ra, rb) && !inside(ra, rb) && !inside(rb, ra) {
-                    problems.push(format!("{at}: rows {a} {ra:?} and {b} {rb:?} overlap"));
+                    problems.push(format!(
+                        "{at}: rows {a:?} and {b:?} overlap: {ra:?}, {rb:?}"
+                    ));
                 }
             }
         }
+        let mut measured_segs = 0;
         for n in 0..segs {
             let Some(w) = bounds(cx, format!("segmented-wrap-{epoch}-{n}")) else {
                 continue;
             };
+            measured_segs += 1;
+            let id = probe_text("segmented", n).unwrap_or_else(|| format!("#{n}"));
             if w.right() > pane.right() + px(SLACK) || w.left() < pane.left() - px(SLACK) {
                 problems.push(format!(
-                    "{at}: segmented control {n} {w:?} is cut off by the content width {pane:?}"
+                    "{at}: segmented control {id:?} {w:?} is cut off by the content width {pane:?}"
                 ));
             }
             if w.size.height > line + px(SLACK) {
-                problems.push(format!(
-                    "{at}: segmented control {n} wraps ({:?} high, one line is {line:?})",
-                    w.size.height
-                ));
+                res.wrapped.insert(id);
             }
         }
+        if measured_segs != segs {
+            problems.push(format!(
+                "{at}: {segs} segmented controls were built but {measured_segs} measured (probe names out of step)"
+            ));
+        }
+        res.rows = res.rows.max(drawn.len());
+        res.segmented = res.segmented.max(measured_segs);
         let max = dialog.read_with(cx, |d, _| f32::from(d.scroll.max_offset().height));
         if offset >= max {
             break;
         }
         offset = (offset + 240.0).min(max);
     }
-    let _ = rows_seen;
-    (problems, found)
+    res
 }
 
 fn sweep(cx: &mut TestAppContext, win: (f32, f32), problems: &mut Vec<String>) {
     let line = one_line_segmented_height(cx);
     let mut found: BTreeSet<&'static str> = BTreeSet::new();
     for (section, _) in SECTIONS {
-        let (mut p, f) = sweep_page(cx, *section, win, line);
-        if win == SMALLEST {
-            // Known gap, see `KNOWN_WRAPS_AT_SMALLEST`: exactly these may wrap, no more, no fewer.
-            let (wraps, mut rest): (Vec<String>, Vec<String>) =
-                p.drain(..).partition(|m| m.contains(" wraps ("));
-            let mut wraps = wraps;
-            wraps.sort();
-            wraps.dedup();
-            let known = KNOWN_WRAPS_AT_SMALLEST
-                .iter()
-                .find(|(s, _)| s == section)
-                .map_or(0, |(_, n)| *n);
-            if wraps.len() != known {
-                rest.push(format!(
-                    "{section:?} at {}x{}: {} segmented control(s) wrap, {known} expected (KNOWN_WRAPS_AT_SMALLEST): {wraps:?}",
-                    win.0,
-                    win.1,
-                    wraps.len()
-                ));
-            }
-            p = rest;
+        let at = format!("{section:?} at {}x{}", win.0, win.1);
+        let r = sweep_page(cx, *section, win, line);
+        eprintln!(
+            "layout sweep: {at}: {} form rows, {} segmented controls measured",
+            r.rows, r.segmented
+        );
+        problems.extend(r.problems);
+        found.extend(r.found);
+        // A page that has rows must have had them measured.
+        if let Some((_, rows, segs)) = MIN_MEASURED.iter().find(|(s, _, _)| s == section)
+            && (r.rows < *rows || r.segmented < *segs)
+        {
+            problems.push(format!(
+                "{at}: measured {} form rows and {} segmented controls, at least {rows} and {segs} expected (MIN_MEASURED)",
+                r.rows, r.segmented
+            ));
         }
-        problems.extend(p);
-        found.extend(f);
+        // Wrapping: nothing may wrap at the normal size; at the smallest size exactly the
+        // known ones do.
+        let known: BTreeSet<String> = if win == SMALLEST {
+            KNOWN_WRAPS_AT_SMALLEST
+                .iter()
+                .filter(|(s, _)| s == section)
+                .map(|(_, id)| id.to_string())
+                .collect()
+        } else {
+            BTreeSet::new()
+        };
+        for id in r.wrapped.difference(&known) {
+            problems.push(format!("{at}: segmented control {id:?} wraps"));
+        }
+        for id in known.difference(&r.wrapped) {
+            problems.push(format!(
+                "{at}: segmented control {id:?} no longer wraps: remove it from KNOWN_WRAPS_AT_SMALLEST"
+            ));
+        }
     }
     // Every setting of the registry that has a page is drawn as a row on it.
     for info in registry::all() {
@@ -268,10 +319,20 @@ fn sweep(cx: &mut TestAppContext, win: (f32, f32), problems: &mut Vec<String>) {
     }
 }
 
+/// Puts the dialog height limit (a process-wide value) back when the test ends, pass or fail.
+struct RestoreMaxHeight(f32);
+
+impl Drop for RestoreMaxHeight {
+    fn drop(&mut self) {
+        set_max_height(self.0);
+    }
+}
+
 /// One test for both sizes: the dialog's height limit is a process-wide value (`set_max_height`),
 /// so two tests running side by side would change each other's window.
 #[gpui::test]
 fn every_settings_page_is_laid_out_at_the_normal_and_the_smallest_size(cx: &mut TestAppContext) {
+    let _restore = RestoreMaxHeight(raw_max_height());
     let mut problems = Vec::new();
     sweep(cx, NORMAL, &mut problems);
     sweep(cx, SMALLEST, &mut problems);
