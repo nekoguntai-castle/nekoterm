@@ -25,22 +25,18 @@ pub enum SessionEnd {
     Lost(String),
     /// A local session broke (reader failure, lost exit status); the text says why.
     Failed(String),
+    /// A telnet or serial session could not start or broke, and the cause is known by kind (see
+    /// `disconnect::Reason`); the text is the detail (untrusted).
+    Faulted {
+        fault: nekoterm_core::stream::Fault,
+        why: String,
+    },
 }
 
 impl SessionEnd {
     /// A normal end (status 0 or closed by us): the tab may close by itself.
     pub fn is_clean(&self) -> bool {
         matches!(self, SessionEnd::Exited(0) | SessionEnd::ClosedLocally)
-    }
-
-    /// The reason for a banner that already says "Disconnected" or "Connection failed": a failure
-    /// is its own text, everything else is [`SessionEnd::describe`]. Every session kind's end text
-    /// comes from these two functions (the exit-status formatter goes into `describe`).
-    pub fn reason(&self) -> String {
-        match self {
-            SessionEnd::Failed(why) | SessionEnd::Lost(why) => why.clone(),
-            other => other.describe(),
-        }
     }
 
     /// One line for the status bar of a tab that stays open.
@@ -59,6 +55,7 @@ impl SessionEnd {
             SessionEnd::ClosedByRemote => "closed by the remote side".into(),
             SessionEnd::Lost(why) => format!("connection lost: {why}"),
             SessionEnd::Failed(why) => format!("session failed: {why}"),
+            SessionEnd::Faulted { why, .. } => format!("session failed: {why}"),
         }
     }
 }

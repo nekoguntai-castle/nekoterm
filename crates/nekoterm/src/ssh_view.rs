@@ -6,9 +6,11 @@
 //! when taken); nothing secret is logged or written to disk. Saved passwords from a
 //! bookmark are supplied by the [`SavedSecretsPrompter`] so only missing answers are asked.
 
+use crate::banner::{Click, DownBanner, EditForm};
 use crate::connect::{
     SavedSecrets, SavedSecretsPrompter, SharedCapture, TypedCapture, forward_failures,
 };
+use crate::disconnect::{self, Action, FormKind, KeyOutcome, Mods, Reason, Transport};
 use crate::files::{FilesEvent, FilesView};
 use crate::host_question::{AnswerStyle, Verdict, YesNoKeys, host_key_question};
 use crate::session::SessionEnd;
@@ -154,6 +156,32 @@ impl SshStart {
         load: impl FnOnce() -> Result<Arc<SshConfig>, String>,
     ) -> Result<SshStart, String> {
         Self::from_resolved(resolve_in(args, load)?)
+    }
+
+    /// Point this start at an edited target for one retry ("Edit and retry"). It keeps the keys,
+    /// the agent and the jump and proxy route, and clears everything else the bookmark carried that
+    /// should not follow the user to another host: startup command, post-login text, forwards (remote
+    /// ones included), X11, the host key alias and the saved destination (so no saved password is
+    /// offered or used). The host key policy never gets looser than Ask.
+    pub fn retarget(&mut self, t: &crate::disconnect::Target) {
+        use nekoterm_core::ssh::StrictHostKeyChecking as Strict;
+        let o = &mut self.opts;
+        o.target.host = t.host.clone();
+        o.target.port = t.port;
+        o.target.user = t.user.clone();
+        o.target.host_key_alias = None;
+        o.startup_command = None;
+        o.forwards.clear();
+        o.forward_x11 = false;
+        o.forward_x11_trusted = false;
+        o.env.clear();
+        if matches!(o.strict_host_key_checking, Strict::AcceptNew | Strict::No) {
+            o.strict_host_key_checking = Strict::Ask;
+        }
+        self.post_login = None;
+        self.x11 = crate::x11::Plan::QUICK;
+        self.destination = None;
+        self.label = format!("{}@{}", t.user, t.host);
     }
 
     fn from_resolved((opts, label): (ConnectOptions, String)) -> Result<SshStart, String> {
@@ -371,10 +399,18 @@ pub enum State {
     Running,
     /// The session ended and the tab stays (non-zero exit, signal, lost connection).
     Ended(SessionEnd),
-    /// Could not connect (host unreachable, auth failed, host key refused, ...).
-    Failed(String),
+    /// Could not connect (host unreachable, auth failed, host key refused, ...), and why.
+    Failed(Reason),
     /// Ended cleanly; the tab is about to close.
     Closed,
+}
+
+impl State {
+    /// The session is down (ended, or never came up): the disconnect banner and its letters belong
+    /// to exactly these states and no others.
+    pub fn is_down(&self) -> bool {
+        matches!(self, State::Ended(_) | State::Failed(_))
+    }
 }
 
 pub enum SshEvent {
@@ -471,6 +507,9 @@ pub struct SshView {
     last_method: Option<&'static str>,
     /// "Save this password?" notice, shown inside the tab after a login with a typed password.
     offer: Option<SaveOffer>,
+    /// The password that logged in a quick-connect tab (no bookmark yet), leased like an offer and
+    /// dropped after the offer lifetime or when the vault locks. Only `adopt_bookmark` uses it.
+    quick_secret: Option<(Arc<Leased<Secret>>, Task<()>)>,
     /// What this connection does about X11 and how it stands; reset by every connect attempt
     /// (a reconnect decides again and its counts start at zero).
     x11: crate::x11::PaneX11,
@@ -493,6 +532,15 @@ pub struct SshView {
     _watch: Option<AbortOnDrop>,
     /// Messages of the current connection attempt (kept to hand the watcher its sender).
     msg_tx: Option<mpsc::UnboundedSender<UiMsg>>,
+    /// The "edit and retry" form of the disconnect banner. Only meaningful while the session is down
+    /// ([`SshView::edit_open`] checks that); a new attempt drops it.
+    edit: Option<EditForm>,
+    /// The quiet rule for the banner's letters; made when the banner first shows, dropped by a new attempt.
+    gate: Option<disconnect::LetterGate>,
+    /// A reconnect was asked of the root at this time and has not started yet: the letters are inert.
+    asked: Option<std::time::Instant>,
+    /// This tab was retargeted by "Edit and retry": R retries the edited target, not the bookmark.
+    edited: bool,
 }
 
 /// How long the "save password?" notice stays (the secret is dropped when it goes).
@@ -561,6 +609,14 @@ impl Focusable for SshView {
             }
             // A Yes / No question has no field: the tab itself reads its keys.
             return self.focus.clone();
+        }
+        if self.edit_open()
+            && let Some(h) = self
+                .edit
+                .as_ref()
+                .and_then(|e| e.handles(cx).into_iter().next())
+        {
+            return h;
         }
         match (&self.term, &self.files) {
             (Some(t), _) => t.read(cx).focus_handle(cx),
@@ -754,11 +810,16 @@ impl SshView {
             first_saved: Some(saved),
             last_method: None,
             offer: None,
+            quick_secret: None,
             files_mode,
             files: None,
             _files_sub: None,
             _watch: None,
             msg_tx: None,
+            edit: None,
+            gate: None,
+            asked: None,
+            edited: false,
         };
         // A question raised while the tab was in the background (or under a dialog) has not been
         // seen yet: its quiet period counts from the moment the keyboard reaches the tab.
@@ -776,7 +837,7 @@ impl SshView {
     /// A modal prompt (password, passphrase, host key, keyboard-interactive) is showing in this
     /// tab and owns the keyboard.
     pub fn has_prompt(&self) -> bool {
-        self.prompt.is_some()
+        self.prompt.is_some() || self.edit_open()
     }
 
     pub fn bookmark_id(&self) -> Option<&str> {
@@ -794,8 +855,41 @@ impl SshView {
 
     /// Ask the root to connect again. The root loads the saved secrets (asking for an unlock
     /// when the vault is locked) and calls [`SshView::restart`]; the tab keeps none.
-    pub fn request_reconnect(&mut self, cx: &mut Context<Self>) {
+    pub fn request_reconnect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.edited {
+            // An edited tab retries what was edited, with no saved secret (the root would reload the
+            // bookmark's own target).
+            self.restart_same(SavedSecrets::default(), window, cx);
+            return;
+        }
+        self.asked = Some(std::time::Instant::now());
         cx.emit(SshEvent::ReconnectRequested);
+        self.repaint_after(disconnect::RECONNECT_WAIT, cx);
+        cx.notify();
+    }
+
+    /// Repaint once after `d` (a note or a wait that runs out).
+    fn repaint_after(&self, d: std::time::Duration, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(d + std::time::Duration::from_millis(20))
+                .await;
+            let _ = this.update(cx, |_, cx| cx.notify());
+        })
+        .detach();
+    }
+
+    /// The root put a question to the user before it would reconnect (the bookmark changed since the tab
+    /// opened): the dialog is modal, so the wait ends here and a cancelled question gives the banner back
+    /// at once instead of after [`disconnect::RECONNECT_WAIT`].
+    pub fn reconnect_question_open(&mut self, cx: &mut Context<Self>) {
+        self.asked = None;
+        cx.notify();
+    }
+
+    /// The banner letters are inert while a reconnect asked of the root has not started.
+    fn reconnecting(&self) -> bool {
+        disconnect::reconnect_pending(self.asked, std::time::Instant::now())
     }
 
     /// Connect again with `start` (re-planned from the bookmark by the root) and the secrets
@@ -811,6 +905,7 @@ impl SshView {
             return;
         }
         self.start = start;
+        self.edited = false;
         self.start_connect(saved, window, cx);
     }
 
@@ -849,6 +944,9 @@ impl SshView {
         if let Some(p) = &self.prompt {
             v.extend(p.fields.iter().map(|f| f.read(cx).focus_handle(cx)));
         }
+        if let Some(e) = &self.edit {
+            v.extend(e.handles(cx));
+        }
         v
     }
 
@@ -856,6 +954,7 @@ impl SshView {
     /// (called when the vault is locked).
     pub fn clear_secrets(&mut self, cx: &mut Context<Self>) {
         self.drop_offer(cx);
+        self.quick_secret = None;
         if let Ok(mut c) = self.capture.lock() {
             drop(c.take());
         }
@@ -868,6 +967,45 @@ impl SshView {
             cx.emit(SshEvent::OfferGone);
             cx.notify();
         }
+    }
+
+    /// Hold the password of a quick-connect login (a lease: gone when the vault locks) until the
+    /// offer lifetime has passed.
+    fn keep_quick_secret(&mut self, secret: Secret, cx: &mut Context<Self>) {
+        let Some(svc) = crate::app::services(cx) else {
+            return;
+        };
+        let lease = svc.store().lease(svc.store().lock_token(), secret);
+        let timer = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(offer_lifetime()).await;
+            let _ = this.update(cx, |v, _| v.quick_secret = None);
+        });
+        self.quick_secret = Some((lease, timer));
+    }
+
+    /// The user saved a bookmark for the place this quick-connect tab went to: the tab belongs to
+    /// it from now on (reconnects count as its uses), and a password typed for this login is offered
+    /// for the vault through the ordinary "Save password" bar, for exactly this host, port and user.
+    pub fn adopt_bookmark(&mut self, id: String, saved: Destination, cx: &mut Context<Self>) {
+        if self.start.bookmark_id.is_some() || self.start.private {
+            return;
+        }
+        let t = &self.start.opts.target;
+        let login = Destination::new(&t.host, t.port, &t.user);
+        self.start.bookmark_id = Some(id);
+        let secret = self
+            .quick_secret
+            .take()
+            .and_then(|(lease, _)| lease.with(|s| s.clone()));
+        // The password was typed for `login`: it is offered only when the saved bookmark goes to
+        // exactly that place, so "Save password" can never meet a bookmark that moved.
+        if offer_matches_login(&saved, &login) {
+            self.start.destination = Some(login.clone());
+            if let Some(secret) = secret {
+                self.set_offer(secret, login, cx);
+            }
+        }
+        cx.notify();
     }
 
     /// Is there an offer at all (alive or not)?
@@ -1066,6 +1204,9 @@ impl SshView {
 
     fn start_connect(&mut self, saved: SavedSecrets, window: &mut Window, cx: &mut Context<Self>) {
         self.restart_guard.new_attempt();
+        self.edit = None;
+        self.gate = None;
+        self.asked = None;
         // Dropping the previous terminal/connection releases everything it held. A file browser
         // stays (its listing, selection and transfer queue outlive a reconnect) and is told.
         self.term = None;
@@ -1237,7 +1378,7 @@ impl SshView {
         });
         match spawned {
             Ok(h) => self._connect = Some(AbortOnDrop(h)),
-            Err(e) => self.state = State::Failed(e.to_string()),
+            Err(e) => self.state = State::Failed(Reason::Other(e.to_string())),
         }
         self._pump = Some(cx.spawn_in(window, async move |this, cx| {
             while let Some(m) = rx.next().await {
@@ -1534,6 +1675,16 @@ impl SshView {
                         cx.emit(SshEvent::Notice(n));
                     }
                 }
+                // A quick connect has no bookmark yet: keep the password that logged in for a short while,
+                // in case the user saves one from the "Save as bookmark" bar (then it is offered for the vault).
+                let quick_pw = keeps_quick_password(
+                    self.start.bookmark_id.is_some(),
+                    self.start.private,
+                    self.start.opts.jumps.len(),
+                    self.last_method,
+                )
+                .then(|| typed.password.clone())
+                .flatten();
                 // Offer to save only the password of the attempt that logged in: the latest method
                 // the core announced must be "password" (a wrong password followed by a key or agent
                 // login is never offered), and the capture holds the last answer typed.
@@ -1545,6 +1696,9 @@ impl SshView {
                     && let Some(dest) = self.start.destination.clone()
                 {
                     self.set_offer(pw, dest, cx);
+                }
+                if let Some(pw) = quick_pw {
+                    self.keep_quick_secret(pw, cx);
                 }
                 cx.emit(SshEvent::WantsFocus);
                 cx.emit(SshEvent::Established);
@@ -1606,6 +1760,7 @@ impl SshView {
                 if let Some(mut p) = self.prompt.take() {
                     p.finish(false, cx);
                 }
+                let reason = Reason::from_ssh(&e);
                 let why = match e {
                     SshError::Cancelled => "cancelled".to_string(),
                     other => other.to_string(),
@@ -1613,7 +1768,7 @@ impl SshView {
                 if self.files_mode {
                     self.files_down(&why, cx);
                 }
-                self.state = State::Failed(why);
+                self.state = State::Failed(reason);
                 if let Ok(mut c) = self.capture.lock() {
                     drop(c.take());
                 }
@@ -1670,7 +1825,9 @@ impl SshView {
                     self.files = Some(view);
                 }
                 Err(e) => {
-                    self.state = State::Failed(format!("the file browser could not start: {e}"));
+                    self.state = State::Failed(Reason::Other(format!(
+                        "the file browser could not start: {e}"
+                    )));
                     return false;
                 }
             }
@@ -1699,7 +1856,7 @@ impl SshView {
         if self.files_mode {
             self.files_down("cancelled", cx);
         }
-        self.state = State::Failed("cancelled".into());
+        self.state = State::Failed(Reason::Cancelled);
         cx.emit(SshEvent::WantsFocus);
         cx.emit(SshEvent::TitleChanged);
         cx.notify();
@@ -1707,7 +1864,7 @@ impl SshView {
 
     /// Keys for the reconnect / cancel states, ahead of the terminal. (Prompt keys are handled
     /// by the prompt's own fields.)
-    fn on_key(&mut self, ev: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+    fn on_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let ks = &ev.keystroke;
         let m = ks.modifiers;
         if let Some(p) = self.prompt.as_mut() {
@@ -1720,10 +1877,52 @@ impl SshView {
             }
             return;
         }
+        // The edit form's fields take every key while it is open.
+        if self.edit_open() {
+            return;
+        }
+        // The banner's letters, only while the session is down and the keyboard is in the panes.
+        let counts = self.press_gate(cx);
+        if disconnect::letters_active(self.down(), self.edit_open(), self.reconnecting())
+            && crate::ui::focus::terminal_accepts_input(cx)
+        {
+            let mods = Mods {
+                control: m.control,
+                alt: m.alt,
+                platform: m.platform,
+            };
+            match disconnect::key_outcome(&ks.key, mods, ev.is_held) {
+                KeyOutcome::Run(a) => {
+                    cx.stop_propagation();
+                    if counts {
+                        self.run_action(a, Some(ks.key.chars().next().unwrap_or(' ')), window, cx);
+                    }
+                    return;
+                }
+                KeyOutcome::Swallow => {
+                    cx.stop_propagation();
+                    return;
+                }
+                KeyOutcome::Pass => {}
+            }
+        }
         match (&self.state, ks.key.as_str()) {
-            (State::Ended(_) | State::Failed(_), "enter") if !m.control && !m.alt && !m.shift => {
+            (State::Ended(_) | State::Failed(_), "enter")
+                if disconnect::enter_reconnects(
+                    "enter",
+                    m.shift,
+                    Mods {
+                        control: m.control,
+                        alt: m.alt,
+                        platform: m.platform,
+                    },
+                    ev.is_held,
+                ) =>
+            {
                 cx.stop_propagation();
-                self.request_reconnect(cx);
+                if counts && !self.reconnecting() {
+                    self.request_reconnect(window, cx);
+                }
             }
             (State::Connecting | State::Authenticating, "escape") if self.term.is_none() => {
                 cx.stop_propagation();
@@ -2022,30 +2221,172 @@ impl SshView {
             .into_any_element()
     }
 
-    fn banner(&self) -> Option<AnyElement> {
-        let t = &self.theme;
-        let (msg, color) = match &self.state {
-            State::Ended(end) => (
-                format!(
-                    "Disconnected: {}. Press Enter to reconnect, Ctrl+Shift+X to close this pane.",
-                    end.describe()
-                ),
-                t.ansi[11],
-            ),
-            State::Failed(why) => (
-                format!(
-                    "Connection failed: {why}. Press Enter to retry, Ctrl+Shift+X to close this pane."
-                ),
-                t.ansi[9],
-            ),
-            _ => return None,
+    /// The session is down (ended, or never came up): the disconnect banner is showing and its
+    /// letters are live. Derived from the state, never a flag of its own.
+    fn down(&self) -> bool {
+        self.state.is_down()
+    }
+
+    /// The edit form is open: only while down, so a new attempt can never leave a form behind.
+    fn edit_open(&self) -> bool {
+        self.down() && self.edit.is_some()
+    }
+
+    /// Why the session is down, if it is.
+    fn reason(&self) -> Option<Reason> {
+        match &self.state {
+            State::Ended(end) => Some(Reason::from_end(Transport::Ssh, end, true)),
+            State::Failed(r) => Some(r.clone()),
+            _ => None,
+        }
+    }
+
+    /// Feed a key to the quiet rule (every key while down, held ones too). True when it counts as a
+    /// deliberate press; a too-soon one raises the note.
+    fn press_gate(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.down() {
+            return false;
+        }
+        let now = std::time::Instant::now();
+        let gate = self
+            .gate
+            .get_or_insert_with(|| disconnect::LetterGate::new(now));
+        let ok = gate.press(now);
+        if !ok {
+            self.repaint_after(std::time::Duration::from_millis(1500), cx);
+            cx.notify();
+        }
+        ok
+    }
+
+    /// `key`: the letter that asked for it (the form takes its echo back out), `None` for a click.
+    fn run_action(
+        &mut self,
+        a: Action,
+        key: Option<char>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !disconnect::letters_active(self.down(), self.edit_open(), self.reconnecting()) {
+            return;
+        }
+        match a {
+            Action::Reconnect => self.request_reconnect(window, cx),
+            Action::Edit => self.open_edit(key.unwrap_or('e'), window, cx),
+            Action::Close => cx.emit(SshEvent::Close),
+        }
+    }
+
+    fn open_edit(&mut self, opener: char, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.down() {
+            return;
+        }
+        let t = &self.start.opts.target;
+        let initial = [t.host.clone(), t.port.to_string(), t.user.clone()];
+        self.edit = Some(EditForm::open(
+            FormKind::Ssh,
+            &initial,
+            opener,
+            |this: &mut SshView, ev, window, cx| this.on_edit_event(ev, window, cx),
+            window,
+            cx,
+        ));
+        cx.emit(SshEvent::WantsFocus);
+        cx.notify();
+    }
+
+    fn on_edit_event(&mut self, ev: &FieldEvent, window: &mut Window, cx: &mut Context<Self>) {
+        match ev {
+            FieldEvent::Submit => self.submit_edit(window, cx),
+            FieldEvent::Cancel => self.close_edit(cx),
+            FieldEvent::Changed => {
+                if let Some(e) = self.edit.as_mut() {
+                    e.undo_opening_echo(cx);
+                    e.mark_error(None, cx);
+                }
+            }
+        }
+    }
+
+    fn close_edit(&mut self, cx: &mut Context<Self>) {
+        if self.edit.take().is_some() {
+            cx.emit(SshEvent::WantsFocus);
+            cx.notify();
+        }
+    }
+
+    fn submit_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.edit_open() {
+            return;
+        }
+        let Some(values) = self.edit.as_ref().map(|e| e.values(cx)) else {
+            return;
         };
-        Some(crate::banner::end_banner_sized(
-            t,
+        match disconnect::validate(FormKind::Ssh, &values) {
+            Ok(t) => self.retry_edited(t, window, cx),
+            Err(e) => {
+                if let Some(f) = self.edit.as_mut() {
+                    f.mark_error(Some(e), cx);
+                }
+                cx.notify();
+            }
+        }
+    }
+
+    /// Connect again to an edited host, port and user, in this same tab. A one-off: the bookmark is
+    /// not changed. What the edit keeps and clears is [`SshStart::retarget`].
+    fn retry_edited(&mut self, t: disconnect::Target, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.down() {
+            return;
+        }
+        self.start.retarget(&t);
+        self.edited = true;
+        // The log of this attempt describes the edited host.
+        if let Some(l) = self.settings.log.as_mut() {
+            l.host = t.host.clone();
+            l.title = self.start.label.clone();
+        }
+        self.restart_same(SavedSecrets::default(), window, cx);
+    }
+
+    fn on_banner_click(&mut self, c: Click, window: &mut Window, cx: &mut Context<Self>) {
+        match c {
+            Click::Act(a) => self.run_action(a, None, window, cx),
+            Click::Submit => self.submit_edit(window, cx),
+            Click::Back => self.close_edit(cx),
+        }
+    }
+
+    fn banner(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let reason = self.reason()?;
+        let shown = reason.shown();
+        let form = self.edit.as_ref().filter(|_| self.edit_open());
+        let hint = disconnect::form_hint(self.start.bookmark_id.is_some(), self.start.private);
+        let theme = self.theme.clone();
+        let mut notes = Vec::new();
+        if self
+            .gate
+            .as_ref()
+            .is_some_and(|g| g.note_visible(std::time::Instant::now()))
+        {
+            notes.push(disconnect::TOO_SOON.to_string());
+        }
+        let t = &self.start.opts.target;
+        Some(crate::banner::down_banner(
+            &theme,
             self.settings.font.family.clone(),
             self.settings.font_size,
-            msg,
-            color,
+            DownBanner {
+                shown: &shown,
+                notes,
+                reconnect_to: disconnect::target_label(&t.host, t.port),
+                pending: self.reconnecting(),
+                wait: None,
+                form,
+                hint,
+            },
+            cx,
+            |this: &mut SshView, c, window, cx| this.on_banner_click(c, window, cx),
         ))
     }
 
@@ -2204,6 +2545,23 @@ impl SshView {
     }
 }
 
+/// Keep the password of a quick-connect login (no bookmark yet, not private) for a bookmark saved
+/// from it: only when the last method was a password and the connection had no jump hops, because
+/// the last answer typed could then be a jump host's password, not this host's.
+pub fn keeps_quick_password(
+    has_bookmark: bool,
+    private: bool,
+    jump_hops: usize,
+    last_method: Option<&str>,
+) -> bool {
+    !has_bookmark && !private && jump_hops == 0 && last_method == Some("password")
+}
+
+/// A saved password may be offered for a bookmark only when it goes to the place the login went to.
+pub fn offer_matches_login(saved: &Destination, login: &Destination) -> bool {
+    saved == login
+}
+
 /// Offer to save a typed password only when it can be the one that logged in: the tab belongs to a
 /// bookmark, the last authentication method the core announced was a password, and the user typed one.
 /// A wrong password followed by a key, agent or keyboard-interactive login is never offered.
@@ -2222,6 +2580,10 @@ fn shared_id(i: usize) -> gpui::SharedString {
 
 impl Render for SshView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.down() && self.gate.is_none() {
+            // The banner comes up now: the quiet rule counts from here.
+            self.gate = Some(disconnect::LetterGate::new(std::time::Instant::now()));
+        }
         let t = self.theme.clone();
         let pal = palette::current(cx);
         let bgc = nekoterm_store::Color::new(t.background.r, t.background.g, t.background.b);
@@ -2292,7 +2654,7 @@ impl Render for SshView {
             let b = self.prompt_box(p, &pal, cx);
             root = root.child(b);
         }
-        if let Some(b) = self.banner() {
+        if let Some(b) = self.banner(cx) {
             root = root.child(b);
         }
         if let Some(n) = self.notice_bar(&pal, cx) {
@@ -2334,6 +2696,126 @@ fn x11_plan_for(files_mode: bool, wanted: crate::x11::Plan) -> crate::x11::Plan 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nekoterm_core::ssh::StrictHostKeyChecking as Strict;
+
+    /// A start that carries everything a bookmark can put on it.
+    fn loaded_start(policy: Strict) -> SshStart {
+        let args = SshArgs {
+            target: "bob@old.example".into(),
+            ..Default::default()
+        };
+        let mut s =
+            SshStart::from_args_in(&args, || Ok(Arc::new(SshConfig::default()))).expect("start");
+        s.opts.startup_command = Some("rm -rf x".into());
+        s.opts
+            .forwards
+            .push(nekoterm_core::ssh::ForwardSpec::Remote {
+                bind_host: None,
+                bind_port: 9000,
+                dest_host: "127.0.0.1".into(),
+                dest_port: 22,
+            });
+        s.opts.forward_x11 = true;
+        s.opts.forward_x11_trusted = true;
+        s.opts.env.push(("SECRET".into(), "v".into()));
+        s.opts.target.host_key_alias = Some("alias.example".into());
+        s.opts.target.identity_files = vec![PathBuf::from("id_ed25519")];
+        s.opts.strict_host_key_checking = policy;
+        s.post_login = Some("cd /srv".into());
+        s.destination = Some(Destination::new("old.example", 22, "bob"));
+        s.bookmark_id = Some("b1".into());
+        s
+    }
+
+    fn edited() -> crate::disconnect::Target {
+        crate::disconnect::Target {
+            host: "new.example".into(),
+            port: 2200,
+            user: "eve".into(),
+        }
+    }
+
+    #[test]
+    fn an_edited_retry_clears_what_must_not_follow_the_user_to_another_host() {
+        let mut s = loaded_start(Strict::No);
+        s.retarget(&edited());
+        let o = &s.opts;
+        assert_eq!(
+            (
+                o.target.host.as_str(),
+                o.target.port,
+                o.target.user.as_str()
+            ),
+            ("new.example", 2200, "eve")
+        );
+        assert_eq!(o.startup_command, None);
+        assert!(o.forwards.is_empty(), "no forward, remote ones included");
+        assert!(!o.forward_x11 && !o.forward_x11_trusted);
+        assert!(o.env.is_empty());
+        assert_eq!(o.target.host_key_alias, None);
+        assert_eq!(s.post_login, None);
+        assert_eq!(s.x11, crate::x11::Plan::QUICK);
+        assert!(s.destination.is_none(), "no saved password, no save offer");
+        assert_eq!(s.label, "eve@new.example");
+    }
+
+    #[test]
+    fn an_edited_retry_keeps_the_keys_and_never_loosens_the_host_key_policy() {
+        let mut s = loaded_start(Strict::AcceptNew);
+        s.retarget(&edited());
+        assert_eq!(
+            s.opts.target.identity_files,
+            vec![PathBuf::from("id_ed25519")]
+        );
+        assert_eq!(
+            s.bookmark_id.as_deref(),
+            Some("b1"),
+            "still the bookmark's tab"
+        );
+        assert_eq!(
+            s.opts.strict_host_key_checking,
+            Strict::Ask,
+            "looser becomes Ask"
+        );
+        for p in [Strict::Yes, Strict::Ask] {
+            let mut s = loaded_start(p);
+            s.retarget(&edited());
+            assert_eq!(
+                s.opts.strict_host_key_checking, p,
+                "never looser than it was"
+            );
+        }
+    }
+
+    #[test]
+    fn the_banner_letters_belong_to_the_down_states_only() {
+        let down = [
+            State::Ended(SessionEnd::ClosedByRemote),
+            State::Failed(Reason::Refused),
+        ];
+        let up = [
+            State::Connecting,
+            State::Authenticating,
+            State::Running,
+            State::Closed,
+        ];
+        for s in &down {
+            assert!(
+                s.is_down() && disconnect::letters_active(s.is_down(), false, false),
+                "{s:?}"
+            );
+            assert!(
+                !disconnect::letters_active(s.is_down(), true, false),
+                "form open: {s:?}"
+            );
+        }
+        for s in &up {
+            assert!(
+                !s.is_down() && !disconnect::letters_active(s.is_down(), false, false),
+                "{s:?}"
+            );
+        }
+    }
 
     #[test]
     fn a_files_pane_never_forwards_x11_whatever_the_bookmark_says() {
@@ -2369,6 +2851,45 @@ mod tests {
             );
         }
         assert!(!should_offer_save(true, None, true));
+    }
+
+    #[test]
+    fn a_quick_password_is_kept_only_for_a_direct_password_login() {
+        assert!(keeps_quick_password(false, false, 0, Some("password")));
+        // Through a jump host the last answer typed may be that host's password.
+        assert!(!keeps_quick_password(false, false, 1, Some("password")));
+        assert!(!keeps_quick_password(false, false, 2, Some("password")));
+        assert!(
+            !keeps_quick_password(false, true, 0, Some("password")),
+            "private"
+        );
+        assert!(
+            !keeps_quick_password(true, false, 0, Some("password")),
+            "a bookmark tab"
+        );
+        assert!(!keeps_quick_password(false, false, 0, Some("publickey")));
+        assert!(!keeps_quick_password(false, false, 0, None));
+    }
+
+    #[test]
+    fn a_password_is_offered_only_for_the_place_it_was_typed_for() {
+        let login = Destination::new("web.example", 22, "alice");
+        assert!(offer_matches_login(
+            &Destination::new("web.example", 22, "alice"),
+            &login
+        ));
+        assert!(!offer_matches_login(
+            &Destination::new("web.example", 2222, "alice"),
+            &login
+        ));
+        assert!(!offer_matches_login(
+            &Destination::new("web.example", 22, "bob"),
+            &login
+        ));
+        assert!(!offer_matches_login(
+            &Destination::new("other.example", 22, "alice"),
+            &login
+        ));
     }
 
     #[test]
