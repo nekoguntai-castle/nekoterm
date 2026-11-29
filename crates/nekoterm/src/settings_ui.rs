@@ -69,6 +69,29 @@ const MONO_HINTS: &[&str] = &[
     "iosevka", "fira",
 ];
 
+/// A theme row the keyboard should move to once the list shows it. Duplicating a theme closes
+/// a dialog that hands the keyboard back to the Duplicate button; the new theme only appears in
+/// the list a moment later, so the wish waits until its row exists.
+#[derive(Default)]
+struct PendingThemeFocus(Option<String>);
+
+impl PendingThemeFocus {
+    fn set(&mut self, id: String) {
+        self.0 = Some(id);
+    }
+
+    /// The id to focus when its row is among `shown`; the wish is then spent. A wish whose row
+    /// is not there yet is kept.
+    fn take_if_shown<'a>(&mut self, shown: impl IntoIterator<Item = &'a str>) -> Option<String> {
+        let id = self.0.as_deref()?;
+        if shown.into_iter().any(|s| s == id) {
+            self.0.take()
+        } else {
+            None
+        }
+    }
+}
+
 pub fn looks_monospace(name: &str) -> bool {
     let n = name.to_lowercase();
     MONO_HINTS.iter().any(|h| n.contains(h))
@@ -356,6 +379,12 @@ pub struct SettingsDialog {
     export_path: Entity<TextField>,
     themes_msg: Option<(bool, String)>,
     selected_theme: String,
+    /// A theme whose row should get the keyboard once listed (after a duplicate).
+    focus_theme: PendingThemeFocus,
+    /// One focus handle per theme row, so a row can be focused from code.
+    theme_rows: HashMap<String, FocusHandle>,
+    /// Set while drawing: the row to focus once the frame is built.
+    focus_now: Option<FocusHandle>,
     /// A theme copy, rename or delete is running in the store: a repeated Enter must not start it again.
     theme_op: crate::ui::in_flight::InFlight,
     log_ui: logging::LogUi,
@@ -687,6 +716,9 @@ impl SettingsDialog {
             export_path,
             themes_msg: None,
             selected_theme,
+            focus_theme: Default::default(),
+            theme_rows: HashMap::new(),
+            focus_now: None,
             theme_op: Default::default(),
             log_ui,
             quick,
@@ -1128,6 +1160,11 @@ impl SettingsDialog {
         match r {
             Some(Ok(id)) => {
                 if !id.is_empty() {
+                    if ok == "Theme duplicated." {
+                        // The dialog that asked for the name gave the keyboard back to the
+                        // Duplicate button; a second Enter there would copy the copy.
+                        self.focus_theme.set(id.clone());
+                    }
                     self.selected_theme = id;
                 }
                 self.themes_msg = Some((true, ok.to_string()));
@@ -1817,8 +1854,24 @@ impl SettingsDialog {
             .w(px(190.0))
             .flex_none()
             .gap(px(1.0));
+        if let Some(id) = self
+            .focus_theme
+            .take_if_shown(themes.iter().map(|t| t.id.as_str()))
+        {
+            self.focus_now = self.theme_rows.get(&id).cloned();
+            if self.focus_now.is_none() {
+                // Its handle is made below; ask again on the next frame.
+                self.focus_theme.set(id);
+                cx.notify();
+            }
+        }
         for t in themes.iter() {
             let id = t.id.clone();
+            let handle = self
+                .theme_rows
+                .entry(id.clone())
+                .or_insert_with(|| cx.focus_handle())
+                .clone();
             let sel = id == self.selected_theme;
             let label = format!(
                 "{}{}",
@@ -1833,6 +1886,7 @@ impl SettingsDialog {
                 .text_size(px(13.0))
                 .bg(hsla(if sel { p.selected } else { p.raised }))
                 .text_color(hsla(if sel { p.selected_text } else { p.text }))
+                .track_focus(&handle)
                 .tab_index(0)
                 .cursor_pointer()
                 .on_click(cx.listener(move |this, _e, _w, cx| this.preview_theme(id.clone(), cx)))
@@ -2393,7 +2447,7 @@ pub fn merge_keybindings(
 }
 
 impl Render for SettingsDialog {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette::current(cx);
         self.push_palettes(p, cx);
         let mut nav = div()
@@ -2458,6 +2512,9 @@ impl Render for SettingsDialog {
             };
             right.child(pane)
         };
+        if let Some(h) = self.focus_now.take() {
+            window.focus(&h);
+        }
         let header = self.render_header(&p, cx);
         let body = div()
             .flex()
@@ -2509,6 +2566,16 @@ mod tests {
 
     fn s(v: &[&str]) -> Vec<String> {
         v.iter().map(|x| x.to_string()).collect()
+    }
+
+    #[test]
+    fn theme_focus_waits_for_the_new_row_then_is_spent() {
+        let mut f = PendingThemeFocus::default();
+        assert_eq!(f.take_if_shown(["a", "b"]), None, "nothing wished");
+        f.set("new".into());
+        assert_eq!(f.take_if_shown(["a", "b"]), None, "row not listed yet");
+        assert_eq!(f.take_if_shown(["a", "new"]).as_deref(), Some("new"));
+        assert_eq!(f.take_if_shown(["a", "new"]), None, "spent");
     }
 
     #[test]
