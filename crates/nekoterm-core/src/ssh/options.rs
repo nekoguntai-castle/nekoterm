@@ -61,6 +61,11 @@ pub struct Endpoint {
     pub hash_known_hosts: Option<bool>,
     /// Look the host key up under this name (and port 22) instead of `host:port`.
     pub host_key_alias: Option<String>,
+    /// The user name is not known (none typed, none in ssh_config): ask the [`crate::ssh::Prompter`]
+    /// for it after the host key is verified and before any authentication, with `user` (the local
+    /// account name) as the suggestion. Set by the app for a quick connect; never by a bookmark.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub ask_user: bool,
 }
 
 impl Default for Endpoint {
@@ -78,6 +83,7 @@ impl Default for Endpoint {
             strict_host_key_checking: None,
             hash_known_hosts: None,
             host_key_alias: None,
+            ask_user: false,
         }
     }
 }

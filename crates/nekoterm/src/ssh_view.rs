@@ -10,6 +10,7 @@ use crate::connect::{
     SavedSecrets, SavedSecretsPrompter, SharedCapture, TypedCapture, forward_failures,
 };
 use crate::files::{FilesEvent, FilesView};
+use crate::host_question::{AnswerStyle, Verdict, YesNoKeys, host_key_question};
 use crate::session::SessionEnd;
 use crate::ssh_session;
 use crate::theme::Theme;
@@ -29,7 +30,8 @@ use gpui::{
 use nekoterm_core::ssh::sftp::{SftpClient, SftpOptions};
 use nekoterm_core::ssh::{
     ChangedHostKey, ConnectOptions, KbdIntRequest, PassphraseRequest, PasswordRequest, Progress,
-    Prompter, Secret, SshConfig, SshConnection, SshError, UnknownHost, parse_target, runtime,
+    Prompter, Secret, SshConfig, SshConnection, SshError, UnknownHost, UserRequest, parse_target,
+    runtime, user_answer,
 };
 use nekoterm_store::Destination;
 use nekoterm_store::lease::Leased;
@@ -95,7 +97,11 @@ pub(crate) fn resolve_in(
     let r = cfg
         .resolve(&host, user.as_deref(), port)
         .map_err(|e| e.to_string())?;
+    let user_known = r.user_known;
     let mut opts = r.options;
+    // Nobody said who to log in as (no `user@`, no User field, no `User` in ssh_config): the tab asks,
+    // after the host key and before any login. `target.user` stays the local account name, the hint.
+    opts.target.ask_user = !user_known;
     // Quick connect has no X11 option in this version: off whatever ssh_config says
     // (`Host * / ForwardX11 yes` is common). A bookmark can ask for it (`crate::x11`).
     crate::connect::mapping::force_x11_off(&mut opts);
@@ -132,6 +138,9 @@ pub struct SshStart {
     /// password, host keys trusted for this session only) and its tab says so. Kept through
     /// reconnects and the Files pane of the tab.
     pub private: bool,
+    /// The quick-connect history entry of this connection, held back while the user name is unknown
+    /// and written (with the name) once it is typed. Never set for a private connection.
+    pub pending_history: Option<crate::quick_form::HistoryWrite>,
 }
 
 impl SshStart {
@@ -158,6 +167,7 @@ impl SshStart {
             x11: crate::x11::Plan::QUICK,
             files: false,
             private: false,
+            pending_history: None,
         })
     }
 }
@@ -184,6 +194,11 @@ enum PromptReq {
     Changed {
         info: ChangedHostKey,
         reply: oneshot::Sender<bool>,
+    },
+    /// The user name, when nobody gave one.
+    User {
+        req: UserRequest,
+        reply: oneshot::Sender<Option<String>>,
     },
 }
 
@@ -243,6 +258,9 @@ impl Prompter for GuiPrompter {
     fn keyboard_interactive(&self, req: KbdIntRequest) -> BoxFuture<'_, Option<Vec<Secret>>> {
         self.ask(|reply| PromptReq::Kbd { req, reply }, None)
     }
+    fn user_name(&self, req: UserRequest) -> BoxFuture<'_, Option<String>> {
+        self.ask(|reply| PromptReq::User { req, reply }, None)
+    }
     fn confirm_unknown_host(&self, info: UnknownHost) -> BoxFuture<'_, bool> {
         self.ask(|reply| PromptReq::Unknown { info, reply }, false)
     }
@@ -268,6 +286,8 @@ struct Prompt {
     cur: usize,
     /// A line under the field (the answer was neither yes nor no, ...).
     note: Option<String>,
+    /// A Yes / No question (a new host key): its keys and the quiet period. No fields then.
+    keys: Option<YesNoKeys>,
     _subs: Vec<Subscription>,
 }
 
@@ -321,7 +341,18 @@ impl Prompt {
             PromptReq::Kbd { reply, .. } => {
                 let _ = reply.send(ok.then(secrets));
             }
-            PromptReq::Unknown { reply, .. } | PromptReq::Changed { reply, .. } => {
+            // A new host key: the answer is the button or key, there is no text.
+            PromptReq::Unknown { reply, .. } => {
+                let _ = reply.send(ok);
+            }
+            PromptReq::User { req, reply } => {
+                let name = texts
+                    .first()
+                    .and_then(|t| user_answer(t, &req.suggestion).ok())
+                    .filter(|_| ok);
+                let _ = reply.send(name);
+            }
+            PromptReq::Changed { reply, .. } => {
                 let yes = ok
                     && texts
                         .first()
@@ -363,6 +394,8 @@ pub enum SshEvent {
     Close,
     /// Login succeeded (for last-used, use count and history).
     Established,
+    /// A user name was typed in the tab for a quick connect: the history entry that waited for it.
+    HistoryEntry(crate::quick_form::HistoryWrite),
     /// The user pressed "Save password" in the tab's notice bar for the password that worked at
     /// `dest`. The offer stays in the tab until the root reports the outcome with
     /// [`SshView::offer_result`].
@@ -428,6 +461,8 @@ pub struct SshView {
     notices: Vec<String>,
     capture: SharedCapture,
     focus: FocusHandle,
+    /// Restarts the quiet period of a Yes / No question when the keyboard comes to this tab.
+    _focus_in: Option<Subscription>,
     _pump: Option<Task<()>>,
     _connect: Option<AbortOnDrop>,
     /// Secrets for the very first attempt only (taken by `start_connect`; never kept).
@@ -520,10 +555,12 @@ impl EventEmitter<SshEvent> for SshView {}
 
 impl Focusable for SshView {
     fn focus_handle(&self, cx: &App) -> FocusHandle {
-        if let Some(p) = &self.prompt
-            && let Some(f) = p.fields.get(p.cur)
-        {
-            return f.read(cx).focus_handle(cx);
+        if let Some(p) = &self.prompt {
+            if let Some(f) = p.fields.get(p.cur) {
+                return f.read(cx).focus_handle(cx);
+            }
+            // A Yes / No question has no field: the tab itself reads its keys.
+            return self.focus.clone();
         }
         match (&self.term, &self.files) {
             (Some(t), _) => t.read(cx).focus_handle(cx),
@@ -711,6 +748,7 @@ impl SshView {
             notices,
             capture: Arc::new(Mutex::new(TypedCapture::default())),
             focus: cx.focus_handle(),
+            _focus_in: None,
             _pump: None,
             _connect: None,
             first_saved: Some(saved),
@@ -722,6 +760,14 @@ impl SshView {
             _watch: None,
             msg_tx: None,
         };
+        // A question raised while the tab was in the background (or under a dialog) has not been
+        // seen yet: its quiet period counts from the moment the keyboard reaches the tab.
+        let focus = v.focus.clone();
+        v._focus_in = Some(cx.on_focus_in(&focus, window, |this, _window, _cx| {
+            if let Some(keys) = this.prompt.as_mut().and_then(|p| p.keys.as_mut()) {
+                keys.restart(std::time::Instant::now());
+            }
+        }));
         let first = v.first_saved.take().unwrap_or_default();
         v.start_connect(first, window, cx);
         v
@@ -1208,7 +1254,15 @@ impl SshView {
     }
 
     fn make_prompt(&mut self, req: PromptReq, window: &mut Window, cx: &mut Context<Self>) {
+        // A host key seen for the first time is a Yes / No question: no text field.
+        let yes_no = match &req {
+            PromptReq::Unknown { info, .. } => {
+                host_key_question(false, info.session_only).style == AnswerStyle::YesNo
+            }
+            _ => false,
+        };
         let n = match &req {
+            _ if yes_no => 0,
             PromptReq::Kbd { req, .. } => req.prompts.len().max(1),
             _ => 1,
         };
@@ -1218,6 +1272,11 @@ impl SshView {
             let masked = field_masked(&req, i);
             let f = cx.new(|cx| {
                 let t = TextField::new(shared_id(i), cx);
+                let t = match &req {
+                    // The local account name is the hint: Enter on an empty box takes it.
+                    PromptReq::User { req, .. } => t.placeholder(req.suggestion.clone()),
+                    _ => t,
+                };
                 if masked { t.masked() } else { t }
             });
             subs.push(
@@ -1247,6 +1306,7 @@ impl SshView {
             fields,
             cur: 0,
             note: None,
+            keys: yes_no.then(|| YesNoKeys::new(std::time::Instant::now())),
             _subs: subs,
         });
         // Ask for the keyboard; the root gives it to the prompt's field only if this is the
@@ -1268,10 +1328,26 @@ impl SshView {
                 .unwrap_or_default();
             if host_key_answer(&text).is_none() {
                 p.note = Some(
-                    "Type yes to trust this host, or no (or press Refuse) to refuse it.".into(),
+                    "Type yes to trust the new key, or no (or press Refuse) to refuse it.".into(),
                 );
                 cx.notify();
                 return;
+            }
+        }
+        let mut chosen = None;
+        if let Some(PromptReq::User { req, .. }) = &p.req {
+            let text = p
+                .fields
+                .first()
+                .map(|f| f.read(cx).text().to_string())
+                .unwrap_or_default();
+            match user_answer(&text, &req.suggestion) {
+                Ok(name) => chosen = Some(name),
+                Err(why) => {
+                    p.note = Some(why.into());
+                    cx.notify();
+                    return;
+                }
             }
         }
         let more =
@@ -1282,9 +1358,50 @@ impl SshView {
         } else {
             p.finish(true, cx);
             self.prompt = None;
+            if let Some(name) = chosen {
+                self.user_chosen(&name, cx);
+            }
             cx.emit(SshEvent::WantsFocus);
         }
         cx.emit(SshEvent::TitleChanged);
+        cx.notify();
+    }
+
+    /// The user name was typed in the tab: this connection (and a reconnect of the tab) is for that
+    /// user, the tab is named for it, and a quick-connect history entry held back for it is released.
+    fn user_chosen(&mut self, name: &str, cx: &mut Context<Self>) {
+        self.start.opts.target.user = name.to_string();
+        self.start.opts.target.ask_user = false;
+        // A host name has no '@', so the last one separates the user from the host.
+        self.start.label = match self.start.label.rsplit_once('@') {
+            Some((_, rest)) => format!("{name}@{rest}"),
+            None => self.start.label.clone(),
+        };
+        if let Some(w) = self.start.pending_history.take() {
+            cx.emit(SshEvent::HistoryEntry(w.with_user(name)));
+        }
+    }
+
+    /// A key or click answered the Yes / No question.
+    fn answer_yes_no(&mut self, v: Verdict, cx: &mut Context<Self>) {
+        match v {
+            Verdict::Yes | Verdict::No => {
+                if let Some(mut p) = self.prompt.take() {
+                    p.finish(v == Verdict::Yes, cx);
+                }
+                cx.emit(SshEvent::WantsFocus);
+                cx.emit(SshEvent::TitleChanged);
+            }
+            Verdict::TooSoon => {
+                if let Some(p) = self.prompt.as_mut() {
+                    p.note = Some(
+                        "Wait a moment, then answer: a key pressed while you were typing must not accept a host."
+                            .into(),
+                    );
+                }
+            }
+            Verdict::Ignored => {}
+        }
         cx.notify();
     }
 
@@ -1591,11 +1708,18 @@ impl SshView {
     /// Keys for the reconnect / cancel states, ahead of the terminal. (Prompt keys are handled
     /// by the prompt's own fields.)
     fn on_key(&mut self, ev: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
-        if self.prompt.is_some() {
-            return;
-        }
         let ks = &ev.keystroke;
         let m = ks.modifiers;
+        if let Some(p) = self.prompt.as_mut() {
+            // A Yes / No question reads its own keys (a text prompt has a field that does).
+            if let Some(keys) = p.keys.as_mut() {
+                let plain = !m.control && !m.alt && !m.platform;
+                let v = keys.key(&ks.key, plain, std::time::Instant::now());
+                cx.stop_propagation();
+                self.answer_yes_no(v, cx);
+            }
+            return;
+        }
         match (&self.state, ks.key.as_str()) {
             (State::Ended(_) | State::Failed(_), "enter") if !m.control && !m.alt && !m.shift => {
                 cx.stop_propagation();
@@ -1635,7 +1759,11 @@ impl SshView {
         let mut danger = false;
         match &p.req {
             Some(PromptReq::Password { req, .. }) => {
-                title = format!("Password for {}@{}", req.hop.user, req.hop.describe());
+                title = format!(
+                    "Password for {}@{}",
+                    crate::ui::display::display_text(&req.hop.user, 80),
+                    req.hop.describe()
+                );
                 if req.attempt > 1 {
                     lines.push((
                         format!("Wrong password, try again ({} of 3)", req.attempt),
@@ -1680,15 +1808,26 @@ impl SshView {
                     ));
                 }
                 lines.push((
-                    if info.session_only {
-                        "No credentials were sent to this host. Type yes to trust it. Trusted for this tab only. Nothing is written to known_hosts."
+                    "No credentials were sent to this host.".to_string(),
+                    pal.text,
+                ));
+                lines.push((
+                    if host_key_question(false, info.session_only).tab_only {
+                        "Trust this host? Trusted for this tab only. Nothing is written to known_hosts."
                     } else {
-                        "No credentials were sent to this host. Type yes to trust it and remember it."
+                        "Trust this host and remember it in known_hosts?"
                     }
                     .into(),
                     pal.text,
                 ));
-                hint = "Type yes then Enter to trust this host, or no then Enter (or the Refuse button) to refuse. Esc does nothing here.".into();
+                hint = "Y or Enter for Yes, N or Esc for No.".into();
+            }
+            Some(PromptReq::User { req, .. }) => {
+                title = format!("User name for {}:", req.hop.describe());
+                hint = format!(
+                    "Enter to continue (empty means {}), Esc to cancel",
+                    req.suggestion
+                );
             }
             Some(PromptReq::Changed { info, .. }) => {
                 danger = true;
@@ -1742,6 +1881,7 @@ impl SshView {
             ),
             Some(PromptReq::Password { .. }) => "Password".into(),
             Some(PromptReq::Passphrase { .. }) => "Passphrase".into(),
+            Some(PromptReq::User { .. }) => "User name".into(),
             _ => "Your answer".into(),
         };
         let server = server_hop.is_some();
@@ -1793,15 +1933,46 @@ impl SshView {
             col = col.child(self.text(l, c));
         }
         let field = p.fields.get(p.cur).cloned();
-        col = col.child(self.text(label, if server { pal.server_text } else { pal.text }));
         if let Some(f) = field {
+            col = col.child(self.text(label, if server { pal.server_text } else { pal.text }));
             col = col.child(f);
         }
         if let Some(n) = &p.note {
             col = col.child(self.text(n.clone(), pal.warn));
         }
         col = col.child(self.text(hint, pal.text_dim));
-        if p.is_host_key() {
+        if p.keys.is_some() {
+            col = col.child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .child(crate::ui::widgets::button(
+                        "host-yes",
+                        "Yes",
+                        crate::ui::widgets::ButtonKind::Primary,
+                        true,
+                        pal,
+                        cx.listener(|this, _e, _w, cx| {
+                            let v = this
+                                .prompt
+                                .as_ref()
+                                .and_then(|p| p.keys.as_ref())
+                                .map(|k| k.click_yes(std::time::Instant::now()));
+                            if let Some(v) = v {
+                                this.answer_yes_no(v, cx);
+                            }
+                        }),
+                    ))
+                    .child(crate::ui::widgets::button(
+                        "host-no",
+                        "No",
+                        crate::ui::widgets::ButtonKind::Secondary,
+                        true,
+                        pal,
+                        cx.listener(|this, _e, _w, cx| this.answer_yes_no(Verdict::No, cx)),
+                    )),
+            );
+        } else if p.is_host_key() {
             col = col.child(div().flex().child(crate::ui::widgets::button(
                 "refuse-host",
                 "Refuse",
@@ -2198,6 +2369,32 @@ mod tests {
             );
         }
         assert!(!should_offer_save(true, None, true));
+    }
+
+    #[test]
+    fn only_a_target_with_no_user_anywhere_asks_for_one() {
+        let cfg = Arc::new(SshConfig::parse(
+            "Host web\n  User alice\n",
+            std::path::Path::new("config"),
+            std::path::Path::new("."),
+        ));
+        let asks = |target: &str, user: Option<&str>| {
+            let (o, _) = resolve_in(
+                &SshArgs {
+                    target: target.into(),
+                    user: user.map(str::to_string),
+                    ..SshArgs::default()
+                },
+                || Ok(cfg.clone()),
+            )
+            .expect("resolve");
+            o.target.ask_user
+        };
+        assert!(asks("plain.example.org", None), "nobody said who");
+        assert!(asks("plain.example.org:2222", None));
+        assert!(!asks("bob@plain.example.org", None), "user@host");
+        assert!(!asks("plain.example.org", Some("bob")), "the User field");
+        assert!(!asks("web", None), "ssh_config User");
     }
 
     #[test]

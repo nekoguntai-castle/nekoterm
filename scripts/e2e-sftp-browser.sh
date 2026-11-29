@@ -84,7 +84,7 @@ check "the fixture has 5000 entries in the big folder" '[ "$(srv "ls ~/e2e/many 
 
 start_app
 shot s00-first-window
-$XI type 'yes'; $XI key Return; sleep 1.5
+$XI key y; sleep 1.5
 $XI type "$PASSWORD"; $XI key Return; sleep 3
 # ---- 1. a folder made through the terminal, then Files for this host
 $XI type 'mkdir ~/made-here && echo hello > ~/made-here/note.txt && echo MADE-OK'; $XI key Return; sleep 1
