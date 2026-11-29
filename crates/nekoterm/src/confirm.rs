@@ -368,6 +368,8 @@ pub struct PromptDialog {
     field: Entity<TextField>,
     focus: FocusHandle,
     error: Option<String>,
+    /// The answer was given: a repeated Enter (or a second click) before the dialog is gone does nothing.
+    answered: crate::ui::in_flight::InFlight,
     _sub: Subscription,
 }
 
@@ -404,6 +406,7 @@ impl PromptDialog {
             field,
             focus: cx.focus_handle(),
             error: None,
+            answered: Default::default(),
             _sub: sub,
         }
     }
@@ -413,6 +416,9 @@ impl PromptDialog {
         if text.is_empty() {
             self.error = Some("A name is required.".into());
             cx.notify();
+            return;
+        }
+        if !self.answered.begin() {
             return;
         }
         let then = self.spec.then.clone();

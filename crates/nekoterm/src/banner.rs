@@ -216,7 +216,15 @@ pub fn down_banner<V: 'static>(
         col = col.child(n.clone());
     }
     if let Some(form) = m.form {
-        let mut row = div().flex().flex_row().items_center().gap(px(8.0));
+        // A label and its field stay together at their size and a group never touches the next:
+        // when the row is too narrow it wraps instead of squeezing the groups into each other.
+        let mut row = div()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap_x(px(16.0))
+            .gap_y(px(6.0));
         for (i, (label, f)) in form.kind().labels().iter().zip(&form.fields).enumerate() {
             let w = match (form.kind(), i) {
                 (FormKind::Serial, _) => 320.0,
@@ -227,10 +235,11 @@ pub fn down_banner<V: 'static>(
                 div()
                     .flex()
                     .flex_row()
+                    .flex_none()
                     .items_center()
-                    .gap(px(4.0))
-                    .child(format!("{label}:"))
-                    .child(div().w(px(w)).child(f.clone())),
+                    .gap(px(6.0))
+                    .child(div().flex_none().child(format!("{label}:")))
+                    .child(div().w(px(w)).flex_none().child(f.clone())),
             );
         }
         col = col.child(row);

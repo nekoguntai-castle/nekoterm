@@ -243,8 +243,26 @@ impl SettingsDialog {
             self.pf.default_sel.read(cx).focus_handle(cx),
             self.pf.size.read(cx).focus_handle(cx),
             self.pf.scrollback.read(cx).focus_handle(cx),
+            self.bg.path.read(cx).focus_handle(cx),
         ];
-        handles.contains(&f)
+        if handles.contains(&f) {
+            return true;
+        }
+        // Fields made per row: your own environment labels and the theme colours.
+        for r in &self.env.rows {
+            let own = [
+                r.name.read(cx).focus_handle(cx),
+                r.short.read(cx).focus_handle(cx),
+                r.color.read(cx).focus_handle(cx),
+            ];
+            if own.contains(&f) {
+                return true;
+            }
+        }
+        self.te
+            .fields
+            .iter()
+            .any(|(_, e)| e.read(cx).focus_handle(cx) == f)
     }
 
     /// Key handling for search; `true` when the key was used.
@@ -664,11 +682,65 @@ impl SettingsDialog {
     }
 
     /// One setting's row: `content` plus, when the value differs from its default, a dot and
-    /// "Reset to default". The row is also what search highlights and scrolls to.
+    /// "Reset to default" in a column on the right. The row is also what search highlights and
+    /// scrolls to. For a control that needs the whole width use [`Self::setting_row_stacked`].
     pub(super) fn setting_row(
         &self,
         key: &'static str,
         content: impl IntoElement,
+        p: &Palette,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        self.setting_row_in(key, content, false, p, cx)
+    }
+
+    /// [`Self::setting_row`] for content laid out as wide as the row (`form_row_stacked`, a
+    /// control row with buttons): the "Reset to default" link goes on its own line under the
+    /// content instead of in a column beside it, so it takes no width from the control and is not
+    /// left far from it.
+    pub(super) fn setting_row_stacked(
+        &self,
+        key: &'static str,
+        content: impl IntoElement,
+        p: &Palette,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        self.setting_row_in(key, content, true, p, cx)
+    }
+
+    fn reset_link(&self, key: &'static str, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        let hover = hsla(p.hover);
+        focus_ring(
+            div()
+                .id(ElementId::Name(format!("reset-{key}").into()))
+                .flex()
+                .flex_none()
+                .flex_row()
+                .items_center()
+                .gap(px(5.0))
+                .px(px(4.0))
+                .py(px(1.0))
+                .rounded(px(3.0))
+                .border_1()
+                .border_color(gpui::transparent_black())
+                .text_size(px(11.0))
+                .text_color(hsla(p.accent))
+                .cursor_pointer()
+                .tab_index(0)
+                .hover(move |s| s.bg(hover))
+                .on_click(cx.listener(move |this, _e, _w, cx| this.reset_setting(key, cx)))
+                .child(dot(p))
+                .child("Reset to default"),
+            p,
+        )
+        .into_any_element()
+    }
+
+    fn setting_row_in(
+        &self,
+        key: &'static str,
+        content: impl IntoElement,
+        stacked: bool,
         p: &Palette,
         cx: &mut Context<Self>,
     ) -> Div {
@@ -687,36 +759,32 @@ impl SettingsDialog {
                 hsla(p.accent)
             } else {
                 gpui::transparent_black()
-            })
-            .child(div().flex_1().min_w(px(0.0)).child(content));
-        let mut side = div().w(px(122.0)).flex_none().pt(px(6.0)).pl(px(6.0));
-        if changed {
-            let hover = hsla(p.hover);
-            let ring = focus_ring(
-                div()
-                    .id(ElementId::Name(format!("reset-{key}").into()))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(5.0))
-                    .px(px(4.0))
-                    .py(px(1.0))
-                    .rounded(px(3.0))
-                    .border_1()
-                    .border_color(gpui::transparent_black())
-                    .text_size(px(11.0))
-                    .text_color(hsla(p.accent))
-                    .cursor_pointer()
-                    .tab_index(0)
-                    .hover(move |s| s.bg(hover))
-                    .on_click(cx.listener(move |this, _e, _w, cx| this.reset_setting(key, cx)))
-                    .child(dot(p))
-                    .child("Reset to default"),
-                p,
-            );
-            side = side.child(ring);
+            });
+        if stacked {
+            let mut col = div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_w(px(0.0))
+                .child(content);
+            if changed {
+                col = col.child(
+                    div()
+                        .flex()
+                        .pl(px(2.0))
+                        .pb(px(4.0))
+                        .child(self.reset_link(key, p, cx)),
+                );
+            }
+            row = row.child(col);
+        } else {
+            row = row.child(div().flex_1().min_w(px(0.0)).child(content));
+            let mut side = div().w(px(122.0)).flex_none().pt(px(6.0)).pl(px(6.0));
+            if changed {
+                side = side.child(self.reset_link(key, p, cx));
+            }
+            row = row.child(side);
         }
-        row = row.child(side);
         if hl && self.scroll_to.get() == Some(key) {
             let pending = self.scroll_to.clone();
             let handle = self.scroll.clone();
@@ -751,6 +819,69 @@ fn dot(p: &Palette) -> Div {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every text, number or drop-down field the dialog declares, as `(name, count)`.
+    fn declared_inputs(sources: &[&str]) -> Vec<(String, usize)> {
+        let mut out: Vec<(String, usize)> = Vec::new();
+        for src in sources {
+            for line in src.lines() {
+                let t = line.trim().trim_start_matches("pub ");
+                let Some((name, ty)) = t.split_once(": Entity<") else {
+                    continue;
+                };
+                let kind = ty.trim_end_matches(',').trim_end_matches('>');
+                let plain = name.chars().all(|c| c.is_alphanumeric() || c == '_');
+                if plain && ["TextField", "NumberField", "Select"].contains(&kind) {
+                    match out.iter_mut().find(|(n, _)| n == name) {
+                        Some(e) => e.1 += 1,
+                        None => out.push((name.to_string(), 1)),
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// The names of inputs the handle list in `body` does not cover (each declared field must be
+    /// read at least as often as it is declared).
+    fn uncovered_inputs(declared: &[(String, usize)], body: &str) -> Vec<String> {
+        declared
+            .iter()
+            .filter(|(n, c)| body.matches(&format!(".{n}.read(cx)")).count() < *c)
+            .map(|(n, _)| n.clone())
+            .collect()
+    }
+
+    #[test]
+    fn the_input_list_covers_every_field_the_dialog_declares() {
+        let sources = [
+            include_str!("../settings_ui.rs"),
+            include_str!("background.rs"),
+            include_str!("env_labels.rs"),
+            include_str!("logging.rs"),
+            include_str!("profiles.rs"),
+            include_str!("quick_commands.rs"),
+            include_str!("theme_editor.rs"),
+        ];
+        let me = include_str!("search.rs");
+        let from = me.find("fn text_input_focused").unwrap();
+        let to = me.find("/// Key handling for search").unwrap();
+        let body = &me[from..to];
+        let declared = declared_inputs(&sources);
+        assert!(declared.len() > 15, "the scan found {declared:?}");
+        assert_eq!(
+            uncovered_inputs(&declared, body),
+            Vec::<String>::new(),
+            "typing into these fields would be redirected to the search box"
+        );
+    }
+
+    #[test]
+    fn a_missing_field_is_reported() {
+        let declared = vec![("path".to_string(), 1), ("name".to_string(), 2)];
+        let body = "self.search.read(cx); a.name.read(cx); b.name.read(cx)";
+        assert_eq!(uncovered_inputs(&declared, body), vec!["path".to_string()]);
+    }
 
     #[test]
     fn only_plain_ctrl_f_is_the_find_chord() {
