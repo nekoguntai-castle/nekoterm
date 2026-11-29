@@ -1,0 +1,566 @@
+//! What survives an update restart, and the rules for using it once.
+//!
+//! Right before the installer starts, the window writes one small file in the profile data
+//! folder: the version being installed and the tabs that were open (kind, bookmark id or
+//! quick-connect text, title). The next start reads it, deletes it, and, only if it is fresh and
+//! for exactly the version now running, reopens the tabs as Reconnect tabs. Nothing here
+//! connects to anything and nothing secret is stored: a
+//! bookmark is its id, a quick connect is the text the Recent list already keeps (a password in an
+//! address is refused before it gets that far), and a Private quick connect is never recorded.
+//!
+//! Everything that decides is a pure function ([`Snapshot::build`], [`parse`], [`decide`]); the
+//! file functions at the end only move bytes.
+
+use nekoterm_core::update::{Version, text};
+use serde::{Deserialize, Serialize};
+use std::io::Read;
+use std::path::Path;
+
+/// The file's name in the data folder.
+pub const FILE: &str = "update-restore.json";
+/// A snapshot older than this (seconds) is ignored: the restart did not follow the update.
+pub const MAX_AGE_SECS: u64 = 24 * 60 * 60;
+/// A creation time this far ahead of the clock (seconds) is not believed.
+const MAX_FUTURE_SECS: u64 = 60 * 60;
+const FORMAT: u32 = 1;
+/// The file is never read past this many bytes.
+pub const MAX_FILE_BYTES: u64 = 256 * 1024;
+/// Most tabs kept.
+pub const MAX_TABS: usize = 30;
+const TITLE_MAX: usize = 120;
+const ID_MAX: usize = 200;
+const QUICK_MAX: usize = 512;
+
+/// What a tab was.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum TabKind {
+    /// A local shell: it starts fresh (no connection, no secret, no prompt).
+    Local,
+    /// A saved bookmark (any protocol), by id.
+    Bookmark { id: String },
+    /// A quick connect, by the text that opens it again.
+    Quick { text: String },
+}
+
+/// One tab (one session).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TabRecord {
+    pub kind: TabKind,
+    pub title: String,
+}
+
+impl TabRecord {
+    /// A record with bounded, single-line text; None when it carries nothing usable (an empty id
+    /// or text).
+    pub fn new(kind: TabKind, title: &str) -> Option<TabRecord> {
+        let kind = match kind {
+            TabKind::Local => TabKind::Local,
+            TabKind::Bookmark { id } if !id.is_empty() && id.chars().count() <= ID_MAX => {
+                TabKind::Bookmark { id }
+            }
+            TabKind::Quick { text }
+                if !text.trim().is_empty() && text.chars().count() <= QUICK_MAX =>
+            {
+                TabKind::Quick { text }
+            }
+            _ => return None,
+        };
+        Some(TabRecord {
+            kind,
+            title: text::title(title, TITLE_MAX),
+        })
+    }
+}
+
+/// The file's content.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Snapshot {
+    format: u32,
+    /// Seconds since the epoch when it was written.
+    created: u64,
+    /// The version the installer was started for.
+    version: String,
+    tabs: Vec<TabRecord>,
+}
+
+impl Snapshot {
+    /// The snapshot to write: the version being installed and the tabs. Record titles are cleaned
+    /// here and again when read. No release title or notes (server text) is kept.
+    pub fn build(version: &str, tabs: Vec<TabRecord>, now: u64) -> Snapshot {
+        Snapshot {
+            format: FORMAT,
+            created: now,
+            version: version.to_string(),
+            tabs: tabs.into_iter().take(MAX_TABS).collect(),
+        }
+    }
+
+    pub fn tab_count(&self) -> usize {
+        self.tabs.len()
+    }
+
+    pub fn to_bytes(&self) -> Vec<u8> {
+        serde_json::to_vec(self).unwrap_or_default()
+    }
+}
+
+/// Why a file was not used.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reject {
+    /// Not JSON of ours, an unknown format, or values that make no sense.
+    Malformed,
+    /// Older than [`MAX_AGE_SECS`] (or from the future).
+    Stale,
+    /// For another version than the one running now (the update did not happen, or another one did).
+    OtherVersion,
+}
+
+/// Read a snapshot. `running` is this build's version.
+pub fn parse(bytes: &[u8], now: u64, running: &str) -> Result<Snapshot, Reject> {
+    if bytes.len() as u64 > MAX_FILE_BYTES {
+        return Err(Reject::Malformed);
+    }
+    let mut s: Snapshot = serde_json::from_slice(bytes).map_err(|_| Reject::Malformed)?;
+    if s.format != FORMAT {
+        return Err(Reject::Malformed);
+    }
+    if s.created > now.saturating_add(MAX_FUTURE_SECS)
+        || now.saturating_sub(s.created) > MAX_AGE_SECS
+    {
+        return Err(Reject::Stale);
+    }
+    match (Version::parse(&s.version), Version::parse(running)) {
+        (Some(a), Some(b)) if a == b => {}
+        (Some(_), Some(_)) => return Err(Reject::OtherVersion),
+        _ => return Err(Reject::Malformed),
+    }
+    // Defence in depth: what was written is cleaned again, and re-checked tab by tab.
+    s.tabs = s
+        .tabs
+        .into_iter()
+        .take(MAX_TABS)
+        .filter_map(|t| TabRecord::new(t.kind, &t.title))
+        .collect();
+    Ok(s)
+}
+
+/// The tabs to reopen: those of a usable snapshot, and only when the setting "After an update,
+/// reopen my tabs" is on. Anything else opens nothing. (The What's new tab does not depend on the
+/// snapshot: see `whats_new`.)
+pub fn decide(read: Result<Snapshot, Reject>, reopen_tabs: bool) -> Vec<TabRecord> {
+    match read {
+        Ok(s) if reopen_tabs => s.tabs,
+        _ => Vec::new(),
+    }
+}
+
+/// What the live pane of a tab shows about itself, for [`record_for`]. Only things the person or
+/// the program chose at the start: never a title a program set afterwards (a terminal title can
+/// hold a command line, with a password in it).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct LivePane<'a> {
+    pub private: bool,
+    /// A Files (SFTP) pane.
+    pub files: bool,
+    /// A local shell that was not opened from a bookmark.
+    pub plain_local: bool,
+    pub bookmark_id: Option<&'a str>,
+    /// The text a (non-private) quick connect was opened from.
+    pub quick_text: Option<&'a str>,
+    /// The bookmark's title, or the quick connect's host: what the tab was called when it opened.
+    pub label: &'a str,
+}
+
+/// The record one live pane leaves, or None (a Private tab, a Files pane, a session with no
+/// address to open again).
+pub fn record_for(p: &LivePane) -> Option<TabRecord> {
+    if p.private || p.files {
+        return None;
+    }
+    if p.plain_local {
+        return TabRecord::new(TabKind::Local, "");
+    }
+    match (p.bookmark_id, p.quick_text) {
+        (Some(id), _) => TabRecord::new(TabKind::Bookmark { id: id.to_string() }, p.label),
+        (None, Some(t)) => TabRecord::new(
+            TabKind::Quick {
+                text: t.to_string(),
+            },
+            p.label,
+        ),
+        _ => None,
+    }
+}
+
+/// Make the file match what the next start should find: write `snap`, or with None remove an
+/// older one (a leftover from an update that did not happen must not apply to a later one).
+pub fn sync_file(dir: &Path, snap: Option<&Snapshot>) -> std::io::Result<()> {
+    match snap {
+        Some(s) => write(dir, s),
+        None => match std::fs::remove_file(dir.join(FILE)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        },
+    }
+}
+
+/// What a start found.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Taken {
+    NoFile,
+    Rejected(Reject),
+    Found(Box<Snapshot>),
+}
+
+/// Write the snapshot: to a new file in the same folder, flushed, then renamed over the real
+/// name, so a reader sees all of it or none of it.
+pub fn write(dir: &Path, s: &Snapshot) -> std::io::Result<()> {
+    use std::io::Write;
+    std::fs::create_dir_all(dir)?;
+    let tmp = dir.join(format!("{FILE}.{}.tmp", std::process::id()));
+    let _ = std::fs::remove_file(&tmp);
+    let res = (|| {
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
+        f.write_all(&s.to_bytes())?;
+        f.sync_all()?;
+        drop(f);
+        std::fs::rename(&tmp, dir.join(FILE))
+    })();
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    res
+}
+
+/// Remove the file (also a leftover temporary one of this process). Missing is fine.
+pub fn remove(dir: &Path) {
+    let _ = std::fs::remove_file(dir.join(FILE));
+}
+
+/// Read the file once: whatever it holds (usable or not) it is deleted, so it can never apply
+/// twice or linger.
+pub fn take(dir: &Path, now: u64, running: &str) -> Taken {
+    let path = dir.join(FILE);
+    let meta = match std::fs::symlink_metadata(&path) {
+        Ok(m) => m,
+        Err(_) => return Taken::NoFile,
+    };
+    let result = if meta.is_file() {
+        let mut buf = Vec::new();
+        match std::fs::File::open(&path)
+            .and_then(|f| f.take(MAX_FILE_BYTES + 1).read_to_end(&mut buf))
+        {
+            Ok(_) => parse(&buf, now, running),
+            Err(_) => Err(Reject::Malformed),
+        }
+    } else {
+        Err(Reject::Malformed)
+    };
+    remove(dir);
+    match result {
+        Ok(s) => Taken::Found(Box::new(s)),
+        Err(r) => Taken::Rejected(r),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const NOW: u64 = 1_800_000_000;
+
+    fn rec(kind: TabKind, t: &str) -> TabRecord {
+        TabRecord::new(kind, t).unwrap()
+    }
+
+    fn sample(version: &str, tabs: Vec<TabRecord>) -> Snapshot {
+        Snapshot::build(version, tabs, NOW)
+    }
+
+    fn tabs3() -> Vec<TabRecord> {
+        vec![
+            rec(TabKind::Local, "shell"),
+            rec(TabKind::Bookmark { id: "b1".into() }, "prod"),
+            rec(
+                TabKind::Quick {
+                    text: "me@host:2222".into(),
+                },
+                "me@host",
+            ),
+        ]
+    }
+
+    #[test]
+    fn a_snapshot_round_trips() {
+        let s = sample("0.1.0-rc.3", tabs3());
+        let back = parse(&s.to_bytes(), NOW + 60, "0.1.0-rc.3").unwrap();
+        assert_eq!(back, s);
+        assert_eq!(back.tabs.len(), 3);
+    }
+
+    #[test]
+    fn no_secret_field_exists_in_the_file() {
+        let text = String::from_utf8(sample("0.1.0", tabs3()).to_bytes()).unwrap();
+        for word in ["password", "passphrase", "secret", "token"] {
+            assert!(!text.to_lowercase().contains(word), "{word} in {text}");
+        }
+    }
+
+    #[test]
+    fn stale_for_age_future_and_version() {
+        let s = sample("0.1.0", tabs3()).to_bytes();
+        assert!(parse(&s, NOW + MAX_AGE_SECS, "0.1.0").is_ok());
+        assert_eq!(
+            parse(&s, NOW + MAX_AGE_SECS + 1, "0.1.0"),
+            Err(Reject::Stale)
+        );
+        // Written "in the future" by more than the allowed skew.
+        assert_eq!(
+            parse(&s, NOW - MAX_FUTURE_SECS - 1, "0.1.0"),
+            Err(Reject::Stale)
+        );
+        assert!(parse(&s, NOW - 10, "0.1.0").is_ok());
+        // The running build is not the version that was installed.
+        assert_eq!(parse(&s, NOW, "0.1.0-rc.2"), Err(Reject::OtherVersion));
+        assert_eq!(parse(&s, NOW, "0.1.1"), Err(Reject::OtherVersion));
+        // A build whose version does not parse never matches.
+        assert_eq!(parse(&s, NOW, "dev"), Err(Reject::Malformed));
+    }
+
+    #[test]
+    fn malformed_files_are_refused() {
+        for bad in [
+            &b""[..],
+            b"not json",
+            b"{}",
+            b"[1,2]",
+            br#"{"format":2,"created":1800000000,"version":"0.1.0","title":"","notes":"","tabs":[]}"#,
+            br#"{"format":1,"created":"x","version":"0.1.0","title":"","notes":"","tabs":[]}"#,
+            br#"{"format":1,"created":1800000000,"version":"nope","title":"","notes":"","tabs":[]}"#,
+            br#"{"format":1,"created":1800000000,"version":"0.1.0","title":"","notes":"","tabs":[{"kind":{"type":"ssh"},"title":"x"}]}"#,
+        ] {
+            assert_eq!(parse(bad, NOW, "0.1.0"), Err(Reject::Malformed), "{bad:?}");
+        }
+        let big = vec![b' '; MAX_FILE_BYTES as usize + 1];
+        assert_eq!(parse(&big, NOW, "0.1.0"), Err(Reject::Malformed));
+    }
+
+    #[test]
+    fn hostile_content_is_cleaned_and_bounded_on_read() {
+        let mut s = sample("0.1.0", Vec::new());
+        s.tabs = (0..MAX_TABS + 50)
+            .map(|i| TabRecord {
+                kind: TabKind::Bookmark {
+                    id: format!("b{i}"),
+                },
+                title: "x\u{202e}".repeat(100),
+            })
+            .chain([
+                TabRecord {
+                    kind: TabKind::Bookmark { id: String::new() },
+                    title: "empty id".into(),
+                },
+                TabRecord {
+                    kind: TabKind::Quick { text: " ".into() },
+                    title: "blank".into(),
+                },
+            ])
+            .collect();
+        let got = parse(&s.to_bytes(), NOW, "0.1.0").unwrap();
+        assert!(got.tabs.len() <= MAX_TABS);
+        assert!(
+            got.tabs
+                .iter()
+                .all(|t| t.title.chars().count() <= TITLE_MAX + 1 && !t.title.contains('\u{202e}'))
+        );
+    }
+
+    #[test]
+    fn private_and_empty_records_cannot_be_made() {
+        // The type has no "private" kind: a caller that skips private tabs writes nothing about
+        // them, and a record with no usable address cannot exist.
+        assert!(TabRecord::new(TabKind::Bookmark { id: "".into() }, "x").is_none());
+        assert!(TabRecord::new(TabKind::Quick { text: "  ".into() }, "x").is_none());
+        assert!(
+            TabRecord::new(
+                TabKind::Quick {
+                    text: "a".repeat(QUICK_MAX + 1)
+                },
+                "x"
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn build_caps_the_tab_count() {
+        let many: Vec<TabRecord> = (0..MAX_TABS + 10)
+            .map(|_| rec(TabKind::Local, "s"))
+            .collect();
+        assert_eq!(sample("0.1.0", many).tabs.len(), MAX_TABS);
+    }
+
+    #[test]
+    fn decide_gives_tabs_only_when_the_setting_is_on() {
+        let s = sample("0.1.0-rc.3", tabs3());
+        assert_eq!(decide(Ok(s.clone()), true).len(), 3);
+        assert!(decide(Ok(s), false).is_empty());
+        for r in [Reject::Malformed, Reject::Stale, Reject::OtherVersion] {
+            assert!(decide(Err(r), true).is_empty());
+        }
+    }
+
+    #[test]
+    fn the_tab_cap_is_small_enough_to_reopen_by_hand() {
+        let cap = std::hint::black_box(MAX_TABS);
+        assert!(
+            cap <= 30,
+            "{cap} tabs would be 100 Reconnect tabs to close by hand"
+        );
+    }
+
+    fn live<'a>() -> LivePane<'a> {
+        LivePane::default()
+    }
+
+    #[test]
+    fn a_record_carries_the_bookmark_label_or_the_host_never_a_terminal_title() {
+        // The label is what the tab was called when it opened; a program's later title
+        // (`mysql -pXXX`) is not an input at all.
+        let b = record_for(&LivePane {
+            bookmark_id: Some("b1"),
+            label: "prod",
+            ..live()
+        })
+        .unwrap();
+        assert_eq!(b.title, "prod");
+        let q = record_for(&LivePane {
+            quick_text: Some("me@host:2222"),
+            label: "me@host",
+            ..live()
+        })
+        .unwrap();
+        assert_eq!(
+            (q.kind, q.title.as_str()),
+            (
+                TabKind::Quick {
+                    text: "me@host:2222".into()
+                },
+                "me@host"
+            )
+        );
+        let l = record_for(&LivePane {
+            plain_local: true,
+            label: "mysql -pSECRET",
+            ..live()
+        })
+        .unwrap();
+        assert_eq!((l.kind, l.title.as_str()), (TabKind::Local, ""));
+    }
+
+    #[test]
+    fn private_files_and_addressless_panes_leave_no_record() {
+        for p in [
+            LivePane {
+                private: true,
+                quick_text: Some("me@host"),
+                label: "me@host",
+                ..live()
+            },
+            LivePane {
+                private: true,
+                bookmark_id: Some("b1"),
+                label: "x",
+                ..live()
+            },
+            LivePane {
+                private: true,
+                plain_local: true,
+                ..live()
+            },
+            LivePane {
+                files: true,
+                bookmark_id: Some("b1"),
+                label: "x",
+                ..live()
+            },
+            live(),
+        ] {
+            assert_eq!(record_for(&p), None, "{p:?}");
+        }
+    }
+
+    #[test]
+    fn sync_file_removes_an_older_file_when_there_is_nothing_to_write() {
+        let d = tempfile::tempdir().unwrap();
+        write(d.path(), &sample("0.1.0", tabs3())).unwrap();
+        assert!(d.path().join(FILE).is_file());
+        sync_file(d.path(), None).unwrap();
+        assert!(!d.path().join(FILE).exists());
+        // Nothing there: still fine.
+        sync_file(d.path(), None).unwrap();
+        // And with a snapshot it writes.
+        sync_file(d.path(), Some(&sample("0.1.0", tabs3()))).unwrap();
+        assert!(d.path().join(FILE).is_file());
+    }
+
+    #[test]
+    fn write_then_take_uses_the_file_once() {
+        let d = tempfile::tempdir().unwrap();
+        let s = sample("0.1.0", tabs3());
+        write(d.path(), &s).unwrap();
+        assert!(d.path().join(FILE).is_file());
+        // No temporary file is left behind.
+        let names: Vec<_> = std::fs::read_dir(d.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names.len(), 1, "{names:?}");
+        assert_eq!(take(d.path(), NOW, "0.1.0"), Taken::Found(Box::new(s)));
+        assert!(!d.path().join(FILE).exists());
+        assert_eq!(take(d.path(), NOW, "0.1.0"), Taken::NoFile);
+    }
+
+    #[test]
+    fn take_removes_unusable_files_too() {
+        let d = tempfile::tempdir().unwrap();
+        write(d.path(), &sample("0.1.0", tabs3())).unwrap();
+        assert_eq!(
+            take(d.path(), NOW, "0.2.0"),
+            Taken::Rejected(Reject::OtherVersion)
+        );
+        assert!(!d.path().join(FILE).exists());
+        std::fs::write(d.path().join(FILE), b"garbage").unwrap();
+        assert_eq!(
+            take(d.path(), NOW, "0.1.0"),
+            Taken::Rejected(Reject::Malformed)
+        );
+        assert!(!d.path().join(FILE).exists());
+    }
+
+    #[test]
+    fn write_replaces_an_older_file() {
+        let d = tempfile::tempdir().unwrap();
+        write(d.path(), &sample("0.1.0", tabs3())).unwrap();
+        write(d.path(), &sample("0.1.1", Vec::new())).unwrap();
+        match take(d.path(), NOW, "0.1.1") {
+            Taken::Found(s) => assert!(s.tabs.is_empty()),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_file_holds_no_server_text_and_an_old_file_with_it_still_reads() {
+        let v: serde_json::Value =
+            serde_json::from_slice(&sample("0.1.0", tabs3()).to_bytes()).unwrap();
+        for k in ["title", "notes"] {
+            assert!(v.get(k).is_none(), "{k} is written");
+        }
+        let old = br#"{"format":1,"created":1800000000,"version":"0.1.0","title":"Release","notes":"- x","tabs":[]}"#;
+        assert!(parse(old, NOW, "0.1.0").is_ok());
+    }
+}
