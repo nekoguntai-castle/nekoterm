@@ -76,13 +76,17 @@ Forgejo Actions (`.forgejo/workflows/ci.yml`) runs on pushes to `main`, pull req
 `schedule` on `main`, and manual `workflow_dispatch`. A `changes` job runs
 `scripts/ci/classify-changes.sh` on pull requests and pushes to `main` so only the jobs affected
 by the changed paths run (nightly schedules and manual runs always run the full suite): `lint`
-(format check and clippy), `build` (release GUI and test helper binaries for `selftest` and
-`e2e`), `test` (`cargo test`, update-hook checks), `cross-windows`
+(format check and clippy), `build` (release GUI binary and `nekoterm-seed-tests` helper for
+`selftest` and `e2e`), `test` (`cargo test`, update-hook checks in `target-update-hooks` via
+`NEKOTERM_HOOKS_TARGET`), `cross-windows`
 (compile and clippy for both Windows targets from Linux, see [windows-arm64.md](windows-arm64.md)),
 `selftest` (headless GUI under Xvfb + lavapipe, uploads `result.json` and the screenshot),
 `docker` (container runtime check; runs the SSH, telnet and in-band integration tests) and `e2e`
 (every `scripts/e2e*.sh`, below). The toolchain is pinned in `rust-toolchain.toml`; helper scripts
-live in `scripts/ci/`.
+live in `scripts/ci/`, including `scripts/ci/restore-third-party-mtime.sh`, a two-phase helper
+(`restore` before Cargo, `stamp` after Cargo succeeds) that restores fixed past mtimes
+(`2020-01-01T00:00:00Z`) on unchanged `third_party/*` crates when the target cache's tree stamp
+matches so Cargo skips rebuilding patched dependencies after checkout.
 
 ### End-to-end scripts in CI
 
@@ -93,10 +97,10 @@ group is `scripts/ci/e2e-groups.txt`:
 
 | group | needs | scripts |
 |---|---|---|
-| `gui` | nothing (own fake devices and servers) | `e2e.sh`, `e2e-shell-integration.sh`, `e2e-bindings.sh`, `e2e-serial.sh`, `e2e-keychain-wait.sh`, `e2e-update.sh` |
-| `ssh-1` | SSH fixture | `e2e-ssh.sh`, `e2e-app.sh`, `e2e-focus.sh`, `e2e-secrets.sh`, `e2e-x11.sh` |
+| `gui` | nothing (own fake devices and servers) | `e2e-shell-integration.sh`, `e2e-bindings.sh`, `e2e-update.sh`, `e2e-keychain-wait.sh`, `e2e.sh`, `e2e-serial.sh` |
+| `ssh-1` | SSH fixture | `e2e-secrets.sh`, `e2e-x11.sh`, `e2e-focus.sh`, `e2e-app.sh`, `e2e-ssh.sh` |
 | `ssh-2` | SSH fixture | `e2e-paths.sh`, `e2e-panes.sh`, `e2e-sftp-browser.sh` |
-| `mixed` | telnet fixture (`e2e-telnet.sh`, `e2e-logging.sh`), both (`e2e-deep-links.sh`) or SSH (`e2e-batch.sh`, `e2e-quick-commands.sh`) | `e2e-telnet.sh`, `e2e-logging.sh`, `e2e-deep-links.sh`, `e2e-batch.sh`, `e2e-quick-commands.sh` |
+| `mixed` | telnet fixture (`e2e-telnet.sh`, `e2e-logging.sh`), both (`e2e-deep-links.sh`) or SSH (`e2e-batch.sh`, `e2e-quick-commands.sh`) | `e2e-batch.sh`, `e2e-logging.sh`, `e2e-quick-commands.sh`, `e2e-telnet.sh`, `e2e-deep-links.sh` |
 
 **Adding a script**: create `scripts/e2e-<name>.sh` and add one line `<group> e2e-<name>.sh` to
 `scripts/ci/e2e-groups.txt`. A script listed nowhere (or twice, or a group the workflow does not
@@ -111,8 +115,8 @@ line starting with `skip` (a case that did not run must not look like a pass). E
 listed as `allow-skip` lines (none today: the CI image pre-bakes PowerShell 7.7.0, with
 `scripts/ci/install-pwsh.sh` as a fallback in `gui` if `pwsh` is missing, pinned by the sha256 GitHub
 publishes for the release asset, so the pwsh part of `test-shell-snippets.sh` runs; the Windows runs
-stay in `pwsh_snippet.rs`). Every script of a group runs even after one failed; in CI, `E2E_JOBS=2`
-runs up to two scripts concurrently per group (staggered by 2 seconds to reduce Xvfb display-picking
+stay in `pwsh_snippet.rs`). Every script of a group runs even after one failed; in CI, `E2E_JOBS=3`
+runs up to three scripts concurrently per group (staggered by 2 seconds to reduce Xvfb display-picking
 races, with non-interleaved grouped logs printed as each script finishes). `e2e-run.sh` also
 refuses a `target/release/nekoterm` whose `--version` says
 "test hooks", and stops starting scripts after 30 minutes (`E2E_GROUP_BUDGET`): the rest are listed as
@@ -125,8 +129,10 @@ screenshots); the fixtures need a container runtime. The fixture groups run in t
 on the `docker-socket` runner: the runner mounts the host's podman socket into the job container, so
 `docker-cli` from Debian works against it, and the existing wrappers (`docker-publish-all.sh`,
 `forward-ports.sh`) bring published ports to the job's `127.0.0.1`. The `gui` group runs on
-`ubuntu-latest` in the same container image. Each job downloads the release binary and helper test
-binaries built once by the `build` job instead of compiling `nekoterm` again.
+`ubuntu-latest` in the same container image. Every group downloads the release `nekoterm` (and
+`nekoterm-seed-tests`) built once by `build` instead of compiling `nekoterm` again; `e2e (gui)`
+additionally builds the `update-test-hooks` binaries in `target-update-hooks` using its own target
+cache.
 
 **Fixtures**: names carry the id from `scripts/ci/fixture-id.sh` (run, attempt, job and the group
 through `NEKOTERM_CI_MATRIX`), so concurrent runs on one host never share a container. When
