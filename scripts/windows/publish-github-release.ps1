@@ -26,7 +26,10 @@
 .PARAMETER KeyId     Expected key id (tests only).
 .PARAMETER Forgejo   After a successful publish (or, with -DryRun, in the dry run), also run publish-forgejo-release.ps1 for the same
                       folder and version: the mirror on the owner's Forgejo. Without it nothing about this script changes. If the mirror
-                      step fails, the GitHub release stays as published and this script exits non-zero.
+                      step fails, the GitHub release stays as published and this script exits non-zero. Before GitHub is touched (also in
+                      -DryRun) it checks that FORGEJO_TOKEN is set and that the tag is on Forgejo at the expected commit (one read-only
+                      request), so a mirror that cannot work stops the run first. -Remote, -ForgejoHost and -Repo (as the GitHub
+                      repository) are passed on; -RemoteUrl and -HttpInvoker are for tests.
 #>
 #requires -Version 7
 [CmdletBinding()]
@@ -42,6 +45,10 @@ param(
     [string]$KeyId = 'EA8BA53E8E3CAB99',
     [switch]$AllowFinal,
     [switch]$Forgejo,
+    [string]$Remote = 'origin',
+    [string]$RemoteUrl = '',
+    [string]$ForgejoHost = '',
+    [scriptblock]$HttpInvoker = $null,
     [switch]$DryRun
 )
 $ErrorActionPreference = 'Stop'
@@ -67,8 +74,22 @@ if ($ExpectedCommit -notmatch '^[0-9a-f]{40}$') { throw "commit '$ExpectedCommit
 Write-Host "tag $Tag is commit $ExpectedCommit locally"
 Assert-CommitRecord $Dir $ExpectedCommit
 Write-Host "the files were built at that commit (record: $(Get-CommitRecordPath $Dir))"
-$forgejoArgs = @{ UploadDir = $Dir; Version = $Version; Minisign = $Minisign; Arches = $Arches; ExpectedCommit = $ExpectedCommit; PubKeyFile = $pubFile; KeyId = $KeyId; AllowFinal = [bool]$AllowFinal }
+if ($Forgejo) {
+    Write-Host "`n== Forgejo preflight =="
+    $fjInfo = Get-ForgejoRemoteFromGit $RepoRoot $Remote $RemoteUrl $ForgejoHost
+    $fjTokenText = Get-EnvSecret 'FORGEJO_TOKEN'
+    if (-not $HttpInvoker -and -not $fjTokenText) { throw 'with -Forgejo the environment variable FORGEJO_TOKEN must be set (checked now, before GitHub is touched)' }
+    $pre = if ($HttpInvoker) { $HttpInvoker } else { New-HttpInvoker $fjInfo.Base $fjTokenText '' }
+    try { Assert-ForgejoPreflight $fjInfo $pre $Tag $ExpectedCommit }
+    catch { throw (Hide-Secret $_.Exception.Message @($fjTokenText)) }
+    $fjTokenText = $null
+    Write-Host "Forgejo is ready: tag $Tag is there at the same commit"
+}
+$forgejoArgs = @{ UploadDir = $Dir; Version = $Version; Minisign = $Minisign; Arches = $Arches; ExpectedCommit = $ExpectedCommit; PubKeyFile = $pubFile; KeyId = $KeyId; AllowFinal = [bool]$AllowFinal; Remote = $Remote; GitHubRepo = $Repo }
 if ($Notes) { $forgejoArgs.Notes = $Notes }
+if ($RemoteUrl) { $forgejoArgs.RemoteUrl = $RemoteUrl }
+if ($ForgejoHost) { $forgejoArgs.ForgejoHost = $ForgejoHost }
+if ($HttpInvoker) { $forgejoArgs.HttpInvoker = $HttpInvoker }
 $pubLine = Get-Content -LiteralPath $pubFile | Where-Object { $_.Trim() -match '^RW[A-Za-z0-9+/]{54}$' } | Select-Object -First 1
 if (-not $Notes) { $Notes = Get-ReleaseNotesText $Version $pubLine.Trim() }
 $files = @(Get-ChildItem -LiteralPath $Dir -File | Sort-Object Name)
@@ -149,9 +170,6 @@ try {
 }
 if ($Forgejo) {
     Write-Host "`n== Forgejo mirror =="
-    & (Join-Path $PSScriptRoot 'publish-forgejo-release.ps1') @forgejoArgs
-    if ($LASTEXITCODE -ne 0) {
-        Write-Host 'The GitHub release is published and unchanged; only the Forgejo mirror failed. Fix the cause and run publish-forgejo-release.ps1 (-FromGitHub backfills it).' -ForegroundColor Yellow
-        exit 1
-    }
+    if (-not (Invoke-ForgejoMirror (Join-Path $PSScriptRoot 'publish-forgejo-release.ps1') $forgejoArgs @((Get-EnvSecret 'FORGEJO_TOKEN')))) { exit 1 }
 }
+exit 0
