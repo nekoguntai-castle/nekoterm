@@ -100,6 +100,7 @@ Problems and requests from testing 0.1.0-rc.2. One row each; a branch name means
 
 | Item | Session | Branch | State | Notes |
 |---|---|---|---|---|
+| rc.3: Zoom pane and Close pane in the right-click menu | Windows | `feat/context-menu-pane-actions` | in review | Without a selection the terminal menu ends with **Zoom pane** (**Unzoom pane** while zoomed; only with several panes) and **Close pane** (**Close tab** with one pane), each with the user's own shortcut. They run the same actions as the keys (`toggle_zoom`, `close_pane`), so the running-session and transfer questions apply. Entry rules are pure and unit tested (`term_menu.rs`). Not seen on screen yet. |
 | rc.3: settings search is obvious | Windows | `feat/settings-search-obvious` | in review | The Settings search field has a magnifier icon, the placeholder "Search settings" and a "Ctrl+F" hint (while empty); Ctrl+F anywhere in the dialog focuses it and selects its text. Done with padding on the existing field and overlays, so the dialog height and the e2e click positions are unchanged. The chord test is a pure unit test (`is_find_chord`); no gpui test-support test, as the crate has none set up. Not seen on screen yet. |
 
 ## Planned for 0.1.0-rc.4
