@@ -95,3 +95,42 @@ Everything after the choice of release is identical on both channels: the instal
 **Skipping.** There is one skip slot (the version "Skip this version" stored). An automatic check on the release-candidate channel leaves that exact version out of the choice, so a skipped candidate never hides a newer version that is not skipped (for a build on `rc.1` with `rc.2` and `rc.3` out, skipping `rc.3` makes the automatic check offer `rc.2`; a later `rc.4` is offered at once), and a skip made on one channel blocks only that version on the other. A manual check ignores the skip and shows the newest. If every newer version is skipped, the automatic check says nothing.
 
 **Changing the channel** leaves nothing from the old channel behind. A check in flight is dropped and restarted on the new channel (a manual one is restarted as manual, so it still answers); the offer, the notice and a held installer are dropped. A download under way is cancelled, and if it finishes anyway its file is deleted and the offer dropped. While the app is closing for an install the switch is remembered and applied when that ends (the installer failed to start, or the 70 second guard ran out); an installer that has already been started cannot be recalled. In each case a new check follows on the new channel, under the same rules as the daily check (the setting is on, not the temporary profile, not a test run). The test server (`scripts/update_server.py`, and `Fixture::publish_list` in the flow tests) serves the release list as well as `releases/latest`; the flow tests cover an rc build seeing the next rc, a stable build not seeing `0.1.1-rc.1` and one opted in seeing it, a skipped draft, a skipped malformed tag, the highest version winning, a list over the size bound, a 404 on the list, an asset on a foreign host, and a skipped version passed over.
+
+## After an update: What's new and reopened tabs
+
+Two separate things happen after an update. They share nothing but the moment.
+
+### The What's new tab (every update, however it was installed)
+
+The notes are part of the program. `CHANGES.md` at the repository root has one section per version (`## 0.1.0-rc.3`, newest first, plain lines and `- ` bullets); it is compiled in with `include_str!`, and the tab shows the section of the version that is running. The release notes published with a release come from the same section. A test fails if the newest section is older than the version in `Cargo.toml`, so a release cannot go out without notes.
+
+NekoTerm keeps one setting row, `last_run_version` (machine-local, no control in Settings, not exported), and writes the running version into it at every start that changes it. At a start:
+
+- It is **missing and the profile already existed** (settings or bookmarks were there before this start): the update came from a build that did not store it. The tab opens.
+- It is **older than the running version** (compared as versions: `rc.2` is older than `rc.3`, and every `rc` is older than the final release): the tab opens.
+- It is **missing and the profile is new** (a fresh install): nothing opens. A welcome tab is a separate feature.
+- It is the same, or newer (a downgrade): nothing opens.
+- A stored value that does not parse counts as missing. A development build whose version does not parse never opens the tab. A temporary profile and a store that did not open neither read nor write it.
+
+The tab opens in front of the restored tabs, once. Close it with Ctrl+Shift+X (Close pane) or Ctrl+Shift+W (Close tab).
+
+### Reopened tabs (only after an update installed from inside the app)
+
+When an update is installed from inside the app (Install, then Install and close), the next start also brings the tabs back (setting **After an update, reopen my tabs**, Settings, General, on by default). One tab per session, in order:
+
+- a saved connection (SSH, telnet or serial bookmark) and a quick connect become a **Reconnect tab**: it says it is not connected, shows the address of a quick connect (written out, one line, cut), and has a Reconnect button and Enter (a held key does not repeat it; a second press while the connect is still preparing does nothing, and Reconnect never closes a quick-connect bar you are typing in). Nothing connects by itself and no password or passphrase is stored. Reconnect goes through the usual connect flow (host key, unlock, password questions) and opens the session as a new tab at the end of the strip. **The placeholder is closed only after the new tab exists**: a cancelled unlock, a deleted bookmark, a refused address or a failed start keeps it, and when it is the last tab the window never empties.
+- a plain local shell is started **fresh** (default shell and directory). It is not a connection, holds no secret and asks nothing, so a placeholder would only add a click. A local-shell bookmark is a Reconnect tab like any other bookmark.
+- **never written down**: Private quick connects, Files (SFTP) panes, and sessions that have no address to open again (opened from a link). A Private tab is never recorded; `update::restore::record_for` is the one place that decides, and its tests cover it.
+- **titles**: a record keeps the bookmark's title or the quick connect's host as it was when the tab opened, never the live terminal title (a program can put a command line in it).
+- **split layouts are dropped**: each pane becomes its own tab. A quick connect that was a split pane comes back as its own tab. Panes opened from the command line as a local shell come back as plain local shells, and sessions opened from the command line with an address are not recorded.
+- a Reconnect tab not used before the next update is carried over. At most 30 tabs are kept.
+
+With the setting off, no tabs are saved (and an older snapshot file is removed); the What's new tab still opens by the rule above.
+
+**Restore works only from rc.3 onward.** The file is written by the version that is doing the update, so rc.2 to rc.3 reopens no tabs (rc.2 does not write it). The What's new tab still opens, by the stored-version rule. Tabs come back from rc.3 to rc.4.
+
+**Why this is allowed next to D3.** `docs/ui-design.md` D3 made restore on start opt-in (default off) so that launching never reconnects anything by surprise. This is a narrow exception: it applies only to the start that follows an update the person installed from inside the app, only once (the file is deleted when read), it never connects, and the person can turn it off with one setting. It is not "restore on start": a normal start restores nothing, and the general feature (item 15) is still opt-in and default off.
+
+**The file.** Right before the installer starts, after the quit questions, NekoTerm writes `update-restore.json` in the profile data folder, or removes an older one when there is nothing to write (no verified installer for an offer, or the setting is off). It holds the format, the time, the installed version and the tab records (no release title or notes; an older file that has them is still read) (kind `local`, `bookmark` with its id, or `quick` with its text; title). It is written to a temporary file, flushed and renamed, so it is whole or absent. If the installer cannot be started it is removed again. The next start reads it (at most 256 KB, at most 30 tabs), **deletes it whatever it held**, and uses it only if it is not older than 24 hours, is for exactly the version now running and parses; everything in it is cleaned again as untrusted text. A temporary profile writes and reads nothing, and a store that failed to open leaves the file alone.
+
+Tests: `whats_new.rs` (the stored-version rule, rc ordering, fresh install, downgrade, section parsing, notes not behind the build), `update/restore.rs` (round trip, staleness, malformed files, hostile text, the tab cap, the decision, records from live panes: bookmark label or host never a terminal title, Private and Files leave nothing, `sync_file` removes an old file, write and take once), `notice_view.rs` (address shown written out and cut, a held Enter), `root.rs` (the placeholder closes only when the new pane was placed, opening before closing, a pending replace goes with its placeholder), the settings registry and store tests (`last_run_version`, `profile_exists`), and `scripts/e2e-update.sh` (sections F, S, I; **written but not run** on this machine).
