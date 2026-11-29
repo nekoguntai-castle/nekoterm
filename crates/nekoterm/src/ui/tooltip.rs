@@ -3,22 +3,60 @@
 use crate::ui::palette::{Palette, hsla};
 use gpui::AppContext as _;
 use gpui::{
-    AnyView, App, Context, Div, IntoElement, ParentElement, Render, SharedString, Stateful,
+    AnyView, App, Context, Div, Global, IntoElement, ParentElement, Render, SharedString, Stateful,
     StatefulInteractiveElement, Styled, Window, div, px,
 };
+
+/// Widest a tooltip grows before it wraps.
+pub const MAX_WIDTH: f32 = 320.0;
+
+/// Counts the modal dialogs opened so far. A tooltip remembers the count it was made at and
+/// draws nothing once a dialog has opened since: the element that asked for it is covered by
+/// the dialog and gpui never takes the tooltip down while the pointer stays where it was.
+#[derive(Default)]
+pub struct ModalEpoch(pub u64);
+
+impl Global for ModalEpoch {}
+
+/// A modal dialog was opened: tooltips that are showing now go away.
+pub fn modal_opened(cx: &mut App) {
+    let next = cx.try_global::<ModalEpoch>().map_or(0, |e| e.0) + 1;
+    cx.set_global(ModalEpoch(next));
+}
+
+fn epoch(cx: &App) -> u64 {
+    cx.try_global::<ModalEpoch>().map_or(0, |e| e.0)
+}
+
+/// Did a layer that covers the window (a dialog, the palette, a menu) open between two frames?
+/// `before` and `now` count the layers open. A close and an open inside one frame cancel out; a
+/// tooltip over a menu is dropped by the menu closing anyway.
+pub fn layer_opened(before: usize, now: usize) -> bool {
+    now > before
+}
+
+/// Is a tooltip made at epoch `made` out of date at epoch `now`?
+pub fn is_stale(made: u64, now: u64) -> bool {
+    made != now
+}
 
 pub struct TooltipView {
     text: SharedString,
     palette: Palette,
+    max_width: f32,
+    made_at: u64,
 }
 
 impl Render for TooltipView {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if is_stale(self.made_at, epoch(cx)) {
+            return div();
+        }
         let p = self.palette;
         // Offset so the box does not sit under the pointer.
         div().pl(px(10.0)).pt(px(14.0)).child(
             div()
-                .max_w(px(320.0))
+                .max_w(px(self.max_width))
                 .px_2()
                 .py_1()
                 .bg(hsla(p.raised))
@@ -38,10 +76,26 @@ pub fn tooltip(
     text: impl Into<SharedString>,
     palette: Palette,
 ) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+    tooltip_max(text, palette, MAX_WIDTH)
+}
+
+/// [`tooltip`] that wraps at `max_width` instead of [`MAX_WIDTH`].
+pub fn tooltip_max(
+    text: impl Into<SharedString>,
+    palette: Palette,
+    max_width: f32,
+) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
     let text: SharedString = text.into();
     move |_window, cx| {
         let text = text.clone();
-        cx.new(|_| TooltipView { text, palette }).into()
+        let made_at = epoch(cx);
+        cx.new(|_| TooltipView {
+            text,
+            palette,
+            max_width,
+            made_at,
+        })
+        .into()
     }
 }
 
@@ -51,4 +105,40 @@ pub fn with_tooltip(
     palette: Palette,
 ) -> Stateful<Div> {
     el.tooltip(tooltip(text, palette))
+}
+
+/// [`with_tooltip`] with a narrower box, for tooltips on a row of neighbours the box would cover.
+pub fn with_tooltip_max(
+    el: Stateful<Div>,
+    text: impl Into<SharedString>,
+    palette: Palette,
+    max_width: f32,
+) -> Stateful<Div> {
+    el.tooltip(tooltip_max(text, palette, max_width))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_layer_opening_is_noticed_and_closing_or_no_change_is_not() {
+        assert!(layer_opened(0, 1), "a dialog opened");
+        assert!(layer_opened(1, 2), "a second one stacked");
+        assert!(!layer_opened(1, 1));
+        assert!(!layer_opened(2, 1), "closing is not opening");
+        assert!(!layer_opened(0, 0));
+    }
+
+    #[test]
+    fn a_tooltip_made_before_a_dialog_opened_is_stale() {
+        assert!(!is_stale(3, 3), "same epoch: still shown");
+        assert!(is_stale(3, 4), "a dialog opened since");
+    }
+
+    #[test]
+    fn a_tooltip_made_over_the_dialog_is_not_stale() {
+        // Epoch 4 = after the dialog opened; hovering its own controls makes tooltips at 4.
+        assert!(!is_stale(4, 4));
+    }
 }
