@@ -16,6 +16,7 @@ fn fail(msg: String) -> ! {
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=setup.manifest");
     println!("cargo:rerun-if-changed=../nekoterm/windows/version_res.rs");
     println!("cargo:rerun-if-changed=../../LICENSE");
     let os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
@@ -30,13 +31,22 @@ fn main() {
         .unwrap_or_else(|e| fail(format!("LICENSE: {e}")));
     let comments = version_res::comments(&notice);
     let version = std::env::var("CARGO_PKG_VERSION").unwrap_or_default();
-    let res = version_res::version_only_res(&version_res::Info {
+    let mut res = version_res::version_only_res(&version_res::Info {
         file_description: "NekoTerm Setup",
         version: &version,
         original_filename: "nekoterm-setup.exe",
         legal_copyright: &copyright,
         comments: &comments,
     });
+    let manifest = std::fs::read(dir.join("setup.manifest"))
+        .unwrap_or_else(|e| fail(format!("cannot read setup.manifest: {e}")));
+    manifest_res::push_record(
+        &mut res,
+        manifest_res::RT_MANIFEST,
+        manifest_res::CREATEPROCESS_MANIFEST_RESOURCE_ID,
+        0x0030,
+        &manifest,
+    );
     let out =
         PathBuf::from(std::env::var_os("OUT_DIR").unwrap_or_default()).join("setup-version.res");
     if let Err(e) = std::fs::write(&out, res) {
