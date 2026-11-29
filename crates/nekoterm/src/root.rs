@@ -1673,6 +1673,16 @@ impl Root {
                 this.paste_in(id, text.clone(), *hidden, window, cx)
             }
             SshEvent::Close => this.close_pane(id, window, cx),
+            SshEvent::HistoryEntry(w) => {
+                let w = w.clone();
+                app::with_store(
+                    cx,
+                    move |s| {
+                        w.run(s.store());
+                    },
+                    |root: &mut Root, _, cx| root.sidebar.update(cx, |s, cx| s.reload(cx)),
+                );
+            }
             SshEvent::Established => {
                 if let Some(b) = v.read(cx).bookmark_id().map(str::to_string) {
                     let (t, tgt) = (title_for_history.clone(), target.clone());
@@ -4572,9 +4582,18 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<(), quick_form::Refusal> {
-        let prepared = quick_form::prepare(text, private)?;
-        // The history entry comes from the prepared connection: a private one has none.
-        if let Some(w) = prepared.history_write(text) {
+        let mut prepared = quick_form::prepare(text, private)?;
+        // The history entry comes from the prepared connection: a private one has none. One that will ask
+        // for its user name waits for it (the entry then names the user).
+        let write = prepared.history_write(text);
+        let write = match (&mut prepared, write) {
+            (quick_form::Prepared::Ssh(start), Some(w)) if start.opts.target.ask_user => {
+                start.pending_history = Some(w);
+                None
+            }
+            (_, w) => w,
+        };
+        if let Some(w) = write {
             app::with_store(
                 cx,
                 move |s| {
@@ -4817,6 +4836,7 @@ impl Root {
                     x11: plan.x11,
                     files: matches!(dest, Dest::Files(_)),
                     private: false,
+                    pending_history: None,
                 };
                 // The secrets move into the one connection attempt; nothing here keeps them.
                 let existing = match dest {

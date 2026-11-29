@@ -225,7 +225,7 @@ check "the other tab is untouched" 'pid_alive "$OUT/pid6" && alive'
 key ctrl+shift+e 0.5; key Down 0.3; key Return 2.5
 shot p17-unlock-for-alpha
 $XI type "$MASTER"; key Return 3.0
-$XI type "yes"; sleep 0.3; key Return 4.0
+key y 4.0
 run "echo FIRST-\$((6*7)); hostname" 1.5
 shot p18-ssh-pane
 A1=$(accepted)
