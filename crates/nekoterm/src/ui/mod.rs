@@ -14,6 +14,7 @@ pub mod palette;
 pub mod panes;
 pub mod scroll;
 pub mod select;
+pub mod slider;
 pub mod split;
 pub mod tab_drag;
 pub mod tab_number;
