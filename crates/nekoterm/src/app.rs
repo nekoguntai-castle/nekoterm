@@ -279,6 +279,8 @@ pub enum DialogKind {
     Prompt(PromptSpec),
     /// The lines that turn on shell integration, with a Copy button.
     ShellSetup,
+    /// The redacted problem report with a Copy button.
+    ReportProblem,
     /// Any other dialog entity (it must emit `AppRequest` and provide its focus handle).
     Custom {
         view: gpui::AnyView,
