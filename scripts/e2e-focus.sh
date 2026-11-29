@@ -61,7 +61,7 @@ W=""; for _ in $(seq 150); do W=$(xwininfo -root -tree | grep -E '1000x640' | gr
 [ -z "$W" ] && { echo "no window"; cat "$OUT/app.log"; exit 1; }
 ( while kill -0 $APP 2>/dev/null; do xprop -id "$W" -set WM_NAME poke 2>/dev/null; sleep 0.1; done ) & POKER=$!
 WX=$(xwininfo -id "$W" | awk '/Absolute upper-left X/{print $4}'); WY=$(xwininfo -id "$W" | awk '/Absolute upper-left Y/{print $4}')
-sleep 2.5
+sleep 1.2
 $XI move $((WX+600)) $((WY+300))
 
 # Tab 1: a shell that echoes what it receives, line by line, into a file.
@@ -171,13 +171,13 @@ key ctrl+d 1.0
 
 # --- 7: rapid tab switching with a prompt arriving in a background tab, then stacked modals and a tab that
 # ends underneath (the guarantees of true modals under the changed model). A fresh app, so the tab count is known.
-kill $APP 2>/dev/null; wait $APP 2>/dev/null; kill $POKER 2>/dev/null; sleep 0.8
+kill $APP 2>/dev/null; wait $APP 2>/dev/null; kill $POKER 2>/dev/null; sleep 0.15
 "$BIN" >>"$OUT/app.log" 2>&1 & APP=$!
 W=""; for _ in $(seq 150); do W=$(xwininfo -root -tree | grep -E '1000x640' | grep -oE '0x[0-9a-f]+' | head -1); [ -n "$W" ] && break; sleep 0.1; done
 [ -z "$W" ] && { echo "no window"; exit 1; }
 ( while kill -0 $APP 2>/dev/null; do xprop -id "$W" -set WM_NAME poke 2>/dev/null; sleep 0.1; done ) & POKER=$!
 WX=$(xwininfo -id "$W" | awk '/Absolute upper-left X/{print $4}'); WY=$(xwininfo -id "$W" | awk '/Absolute upper-left Y/{print $4}')
-sleep 2.5
+sleep 1.2
 $XI move $((WX+600)) $((WY+300))
 $XI type "tee \$O/t1.txt"; key Return 0.8
 key ctrl+shift+t 1.5

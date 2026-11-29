@@ -87,6 +87,20 @@ pub struct MenuState {
     pub url: Option<String>,
     /// The pane is an SSH shell (so "Open files" has a host to open).
     pub ssh: bool,
+    /// How many panes the tab has.
+    pub panes: usize,
+    /// The tab shows one pane zoomed.
+    pub zoomed: bool,
+    /// The chords shown next to the pane entries (the user's own bindings).
+    pub keys: PaneKeys,
+}
+
+/// The shortcut text for the entries that close or zoom a pane; `None` when unbound.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PaneKeys {
+    pub zoom: Option<String>,
+    pub close_pane: Option<String>,
+    pub close_tab: Option<String>,
 }
 
 /// What a menu entry does.
@@ -100,6 +114,8 @@ pub enum Cmd {
     SearchWeb,
     SplitRight,
     SplitDown,
+    ZoomPane,
+    ClosePane,
     OpenFiles,
 }
 
@@ -112,6 +128,8 @@ const IDS: &[(&str, Cmd)] = &[
     ("search_web", Cmd::SearchWeb),
     ("split_right", Cmd::SplitRight),
     ("split_down", Cmd::SplitDown),
+    ("zoom_pane", Cmd::ZoomPane),
+    ("close_pane", Cmd::ClosePane),
     ("open_files", Cmd::OpenFiles),
 ];
 
@@ -126,7 +144,8 @@ const LABEL_CHARS: usize = 24;
 ///
 /// With a selection: Copy, Paste, Select all, Copy as one line, Open link (only for a link) and
 /// Search the web. Without: Paste, Select all, Split right, Split down and, on an SSH pane, Open
-/// files. (A link under the cursor with no selection also gets Open link, on top.)
+/// files, then Zoom pane (several panes only) and Close pane (Close tab with one pane) last.
+/// (A link under the cursor with no selection also gets Open link, on top.)
 pub fn items(st: &MenuState) -> Vec<MenuItem> {
     let mut v = Vec::new();
     let has_sel = st.selection.is_some();
@@ -151,11 +170,41 @@ pub fn items(st: &MenuState) -> Vec<MenuItem> {
     } else {
         v.push(MenuItem::new("split_right", "Split right").separator());
         v.push(MenuItem::new("split_down", "Split down"));
+        let several = st.panes > 1;
+        if several {
+            let label = if st.zoomed {
+                "Unzoom pane"
+            } else {
+                "Zoom pane"
+            };
+            let mut z = MenuItem::new("zoom_pane", label);
+            if let Some(k) = &st.keys.zoom {
+                z = z.shortcut(k.clone());
+            }
+            v.push(z);
+        }
         if st.ssh {
             v.push(MenuItem::new("open_files", "Open files for this host"));
         }
+        let (label, key) = if several {
+            ("Close pane", &st.keys.close_pane)
+        } else {
+            ("Close tab", &st.keys.close_tab)
+        };
+        let mut c = MenuItem::new("close_pane", label).separator();
+        if let Some(k) = key {
+            c = c.shortcut(k.clone());
+        }
+        v.push(c);
     }
     v
+}
+
+/// Did the tab change under an open menu in a way that changes what Zoom pane / Close pane mean
+/// (the tab went from several panes to one, or the other way, or its zoom was switched)? The
+/// choice is then dropped: it was made for a different menu.
+pub fn pane_entries_stale(st: &MenuState, panes_now: usize, zoomed_now: bool) -> bool {
+    (st.panes > 1) != (panes_now > 1) || st.zoomed != zoomed_now
 }
 
 /// The selection as it reads in a menu label: one line, short, quoted.
@@ -371,6 +420,9 @@ mod tests {
             selection: selection.map(str::to_string),
             url: url.map(str::to_string),
             ssh,
+            panes: 1,
+            zoomed: false,
+            keys: PaneKeys::default(),
         }
     }
 
@@ -410,7 +462,13 @@ mod tests {
     fn without_a_selection_it_has_paste_select_all_and_the_pane_actions() {
         assert_eq!(
             ids(&st(None, None, false)),
-            ["paste", "select_all", "split_right", "split_down"]
+            [
+                "paste",
+                "select_all",
+                "split_right",
+                "split_down",
+                "close_pane"
+            ]
         );
         assert_eq!(
             ids(&st(None, None, true)),
@@ -419,9 +477,82 @@ mod tests {
                 "select_all",
                 "split_right",
                 "split_down",
-                "open_files"
+                "open_files",
+                "close_pane"
             ]
         );
+    }
+
+    fn multi(panes: usize, zoomed: bool) -> MenuState {
+        MenuState {
+            panes,
+            zoomed,
+            keys: PaneKeys {
+                zoom: Some("Ctrl+Shift+Z".into()),
+                close_pane: Some("Ctrl+Shift+X".into()),
+                close_tab: Some("Ctrl+Shift+W".into()),
+            },
+            ..st(None, None, false)
+        }
+    }
+
+    fn entry(st: &MenuState, id: &str) -> Option<MenuItem> {
+        items(st).into_iter().find(|i| i.id == id)
+    }
+
+    #[test]
+    fn zoom_is_offered_only_with_several_panes_and_toggles_its_label() {
+        assert!(entry(&multi(1, false), "zoom_pane").is_none());
+        let z = entry(&multi(2, false), "zoom_pane").expect("zoom");
+        assert_eq!(z.label, "Zoom pane");
+        assert_eq!(z.shortcut.as_deref(), Some("Ctrl+Shift+Z"));
+        let u = entry(&multi(3, true), "zoom_pane").expect("unzoom");
+        assert_eq!(u.label, "Unzoom pane");
+    }
+
+    #[test]
+    fn close_is_the_pane_with_several_panes_and_the_tab_with_one() {
+        let one = entry(&multi(1, false), "close_pane").expect("close");
+        assert_eq!(one.label, "Close tab");
+        assert_eq!(one.shortcut.as_deref(), Some("Ctrl+Shift+W"));
+        let many = entry(&multi(2, false), "close_pane").expect("close");
+        assert_eq!(many.label, "Close pane");
+        assert_eq!(many.shortcut.as_deref(), Some("Ctrl+Shift+X"));
+        // Last in the menu, whatever else is there.
+        let mut s = multi(2, false);
+        s.ssh = true;
+        assert_eq!(ids(&s).last().map(String::as_str), Some("close_pane"));
+        assert!(ids(&s).contains(&"zoom_pane".to_string()));
+    }
+
+    #[test]
+    fn a_choice_is_dropped_when_the_pane_count_or_zoom_changed_under_the_menu() {
+        let open = multi(2, false);
+        assert!(!pane_entries_stale(&open, 2, false));
+        // The other pane exited: Close pane would now close the tab.
+        assert!(pane_entries_stale(&open, 1, false));
+        // Zoom was switched by a key or the chip.
+        assert!(pane_entries_stale(&open, 2, true));
+        // A third pane closing leaves the wording true.
+        assert!(!pane_entries_stale(&multi(3, false), 2, false));
+        // A second pane appeared: the menu said Close tab.
+        assert!(pane_entries_stale(&multi(1, false), 2, false));
+    }
+
+    #[test]
+    fn unbound_pane_actions_show_no_shortcut() {
+        let mut s = multi(2, false);
+        s.keys = PaneKeys::default();
+        assert_eq!(entry(&s, "zoom_pane").expect("zoom").shortcut, None);
+        assert_eq!(entry(&s, "close_pane").expect("close").shortcut, None);
+    }
+
+    #[test]
+    fn a_selection_menu_has_no_pane_actions() {
+        let mut s = multi(2, false);
+        s.selection = Some("x".into());
+        let v = ids(&s);
+        assert!(!v.contains(&"zoom_pane".to_string()) && !v.contains(&"close_pane".to_string()));
     }
 
     #[test]
@@ -438,6 +569,10 @@ mod tests {
             st(Some("x"), Some("https://a.b"), true),
             st(None, Some("https://a.b"), true),
             st(None, None, false),
+            MenuState {
+                panes: 2,
+                ..st(None, None, false)
+            },
         ];
         let mut seen = std::collections::BTreeSet::new();
         for s in &all {
