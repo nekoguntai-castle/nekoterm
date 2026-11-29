@@ -431,6 +431,7 @@ impl SettingsDialog {
         let info = with_tooltip(
             div()
                 .id("bg-opacity-info")
+                .flex_none()
                 .flex()
                 .items_center()
                 .justify_center()
@@ -465,6 +466,7 @@ impl SettingsDialog {
             .child(
                 div()
                     .w(px(40.0))
+                    .flex_none()
                     .text_size(px(13.0))
                     .text_color(hsla(p.text))
                     .child(format!("{opacity}%")),
@@ -660,6 +662,7 @@ impl SettingsDialog {
             .child(
                 div()
                     .w(px(40.0))
+                    .flex_none()
                     .text_size(px(13.0))
                     .text_color(hsla(p.text))
                     .child(format!("{dim}%")),

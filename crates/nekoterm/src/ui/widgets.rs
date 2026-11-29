@@ -157,6 +157,7 @@ pub fn checkbox(
 ) -> Stateful<Div> {
     let boxed = div()
         .size(px(16.0))
+        .flex_none()
         .flex()
         .items_center()
         .justify_center()
@@ -199,6 +200,7 @@ pub fn radio(
 ) -> Stateful<Div> {
     let dot = div()
         .size(px(16.0))
+        .flex_none()
         .flex()
         .items_center()
         .justify_center()
