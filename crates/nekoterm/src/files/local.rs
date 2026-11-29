@@ -261,6 +261,8 @@ pub struct LocalView {
     find: TypeFind,
     path_field: Entity<TextField>,
     _path_sub: Subscription,
+    filter_field: Entity<TextField>,
+    _filter_sub: Subscription,
     focus: FocusHandle,
     scroll: UniformListScrollHandle,
     width: Rc<std::cell::Cell<f32>>,
@@ -280,6 +282,27 @@ impl Focusable for LocalView {
 
 impl LocalView {
     pub fn new(cx: &mut Context<Self>) -> LocalView {
+        let filter_field = cx.new(|cx| {
+            TextField::new("local-filter", cx)
+                .placeholder("Filter this folder (or just type a name to jump)")
+        });
+        let filter_sub = cx.subscribe(&filter_field, |this, f, ev: &FieldEvent, cx| match ev {
+            FieldEvent::Changed => {
+                let t = f.read(cx).text().to_string();
+                this.listing.set_filter(&t);
+                this.sel.prune(&this.listing);
+                cx.notify();
+            }
+            FieldEvent::Submit => {
+                this.refocus = true;
+                cx.notify();
+            }
+            FieldEvent::Cancel => {
+                this.clear_filter(cx);
+                this.refocus = true;
+                cx.notify();
+            }
+        });
         let path_field = cx.new(|cx| TextField::new("local-path", cx));
         let sub = cx.subscribe(&path_field, |this, _f, ev: &FieldEvent, cx| match ev {
             FieldEvent::Submit => this.path_submitted(cx),
@@ -298,6 +321,8 @@ impl LocalView {
             find: TypeFind::default(),
             path_field,
             _path_sub: sub,
+            filter_field,
+            _filter_sub: filter_sub,
             focus: cx.focus_handle(),
             scroll: UniformListScrollHandle::new(),
             width: Rc::new(std::cell::Cell::new(0.0)),
@@ -320,6 +345,13 @@ impl LocalView {
     /// The folder shown, as a place a drop lands in (None at the list of drives).
     pub fn here(&self) -> Option<Place> {
         self.cwd.dir().map(|d| Place::Local(d.to_path_buf()))
+    }
+
+    fn clear_filter(&mut self, cx: &mut Context<Self>) {
+        if !self.filter_field.read(cx).text().is_empty() {
+            self.filter_field.update(cx, |f, cx| f.set_text("", cx));
+        }
+        self.listing.set_filter("");
     }
 
     fn reset_path_text(&mut self, cx: &mut Context<Self>) {
@@ -399,6 +431,7 @@ impl LocalView {
         self.find.reset();
         self.status = None;
         self.want_select = from_name;
+        self.clear_filter(cx);
         self.reset_path_text(cx);
         self.list(false, cx);
     }
@@ -525,6 +558,14 @@ impl LocalView {
             "a" if m.control && !m.alt && !m.shift => {
                 self.sel.select_all(&self.listing);
                 cx.notify();
+                true
+            }
+            "f" if m.control && !m.alt && !m.shift => {
+                let f = self.filter_field.clone();
+                f.update(cx, |f, cx| {
+                    f.select_all(cx);
+                    f.focus(window);
+                });
                 true
             }
             "l" if m.control && !m.alt && !m.shift => {
@@ -724,6 +765,7 @@ impl Render for LocalView {
             window.focus(&self.focus);
         }
         self.path_field.update(cx, |f, _| f.set_palette(p));
+        self.filter_field.update(cx, |f, _| f.set_palette(p));
         let focused = self.focus.is_focused(window);
         let layout = super::model::Layout::for_width(self.width.get());
         let rows_n = self.listing.len();
@@ -876,6 +918,9 @@ impl Render for LocalView {
 
         let l = &self.listing;
         let mut count = format!("{} item{}", l.len(), plural(l.len() as u64));
+        if !l.filter().is_empty() {
+            count.push_str(" matching the filter");
+        }
         if l.hidden_count() > 0 {
             count.push_str(&format!(" ({} hidden)", l.hidden_count()));
         }
@@ -941,6 +986,13 @@ impl Render for LocalView {
             .child(measure)
             .child(nav)
             .child(opts)
+            .child(
+                div()
+                    .px(px(6.0))
+                    .pb(px(3.0))
+                    .flex_none()
+                    .child(self.filter_field.clone()),
+            )
             .child(header)
             .child(body)
             .child(status)

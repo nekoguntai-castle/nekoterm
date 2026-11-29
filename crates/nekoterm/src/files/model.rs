@@ -288,6 +288,10 @@ pub struct Listing {
     order: Vec<usize>,
     sort: SortSpec,
     show_hidden: bool,
+    /// Only names containing this text (lower-cased) are shown; empty shows all.
+    filter: String,
+    /// How many entries are hidden ones (counted at the last rebuild).
+    hidden_total: usize,
     pub state: LoadState,
     pub rejected: usize,
     /// The listing hit [`MAX_LISTED`].
@@ -307,6 +311,8 @@ impl Default for Listing {
             order: Vec::new(),
             sort: SortSpec::default(),
             show_hidden: false,
+            filter: String::new(),
+            hidden_total: 0,
             state: LoadState::Idle,
             rejected: 0,
             capped: false,
@@ -435,6 +441,19 @@ impl Listing {
         self.show_hidden = show;
         self.rebuild();
     }
+    /// Show only the names that contain `text` (case does not matter). Empty shows all.
+    pub fn set_filter(&mut self, text: &str) {
+        let f = text.trim().to_lowercase();
+        if f != self.filter {
+            self.filter = f;
+            self.rebuild();
+        }
+    }
+
+    pub fn filter(&self) -> &str {
+        &self.filter
+    }
+
 
     pub fn show_hidden(&self) -> bool {
         self.show_hidden
@@ -442,8 +461,11 @@ impl Listing {
 
     fn rebuild(&mut self) {
         let hidden = self.show_hidden;
+        let filter = self.filter.as_str();
+        self.hidden_total = self.entries.iter().filter(|e| e.hidden).count();
         let mut o: Vec<usize> = (0..self.entries.len())
             .filter(|i| hidden || !self.entries[*i].hidden)
+            .filter(|i| filter.is_empty() || self.entries[*i].fold.contains(filter))
             .collect();
         let (es, sort) = (&self.entries, self.sort);
         o.sort_by(|a, b| compare(&es[*a], &es[*b], sort));
@@ -459,7 +481,7 @@ impl Listing {
         if self.show_hidden {
             0
         } else {
-            self.entries.len() - self.order.len()
+            self.hidden_total
         }
     }
 
@@ -934,6 +956,54 @@ pub fn breadcrumbs(path: &[u8]) -> Vec<(String, Vec<u8>)> {
 
 #[cfg(test)]
 mod tests {
+    fn entry(name: &str) -> FileEntry {
+        FileEntry::new(name.as_bytes().to_vec(), FileType::File, Some(1), None, None)
+    }
+
+    fn listing_of(names: &[&str]) -> Listing {
+        let mut l = Listing::default();
+        let gn = l.begin(false);
+        l.batch(gn, names.iter().map(|n| entry(n)).collect());
+        l.finish(gn, 0);
+        l
+    }
+
+    #[test]
+    fn a_filter_shows_only_names_containing_the_text_ignoring_case() {
+        let mut l = listing_of(&["Report.txt", "notes.md", "REPORT-2.csv", "a.rs"]);
+        assert_eq!(l.len(), 4);
+        l.set_filter("report");
+        assert_eq!(l.len(), 2);
+        assert_eq!(l.at(0).map(|e| e.shown.as_str()), Some("Report.txt"));
+        l.set_filter("  Re  ");
+        assert_eq!(l.len(), 3, "surrounding spaces are not part of the filter");
+        l.set_filter("zzz");
+        assert_eq!(l.len(), 0);
+        l.set_filter("");
+        assert_eq!(l.len(), 4);
+    }
+
+    #[test]
+    fn the_filter_is_not_counted_as_hidden_items() {
+        let mut l = listing_of(&[".dot", "a", "b"]);
+        assert_eq!(l.hidden_count(), 1);
+        l.set_filter("a");
+        assert_eq!(l.hidden_count(), 1, "only dot files count as hidden");
+        l.set_show_hidden(true);
+        assert_eq!(l.hidden_count(), 0);
+    }
+
+    #[test]
+    fn the_filter_applies_to_entries_that_arrive_later() {
+        let mut l = Listing::default();
+        l.set_filter("x");
+        let gn = l.begin(false);
+        l.batch(gn, vec![entry("ax"), entry("b")]);
+        assert_eq!(l.len(), 1);
+        l.finish(gn, 0);
+        assert_eq!(l.len(), 1);
+    }
+
     #[test]
     fn a_typed_prefix_counts_as_active_only_inside_its_window() {
         let mut tf = TypeFind::default();
