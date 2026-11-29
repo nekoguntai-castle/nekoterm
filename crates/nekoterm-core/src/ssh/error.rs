@@ -11,6 +11,8 @@ pub enum SshError {
         host: String,
         port: u16,
         reason: String,
+        /// What kind of failure it was, from the I/O error (never from its text).
+        fault: crate::stream::Fault,
     },
     /// A connection stage took longer than the connect timeout.
     Timeout {
@@ -76,7 +78,9 @@ pub enum SshError {
 impl fmt::Display for SshError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            SshError::HostUnreachable { host, port, reason } => {
+            SshError::HostUnreachable {
+                host, port, reason, ..
+            } => {
                 write!(f, "cannot reach {host}:{port}: {reason}")
             }
             SshError::Timeout { stage } => write!(f, "timed out ({stage})"),

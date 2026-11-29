@@ -110,9 +110,9 @@ The order is always: host key, then user name (only if none is known), then auth
 * **A changed host key** (possible interception) stays a strong question: it is red, and you must type `yes` and press Enter (or press Refuse). Esc and an empty Enter do nothing. `StrictHostKeyChecking`, revoked keys and what is written to `known_hosts` are unchanged.
 * **User name.** When the address has no `user@`, the User field is empty, and `~/.ssh/config` has no `User` for the host, the tab asks "User name for host:" after the host key is accepted and before any login. The box shows your local account name as a hint: Enter with an empty box uses it, or type another name. Esc cancels the connection. The name is used for this connection (and for a reconnect of the tab); a connection that is not Private also records `user` in the quick-connect history. A bookmark always has a user name, so it never asks. A `ProxyCommand` that uses `%r` still sees the local account name, because it runs before the question.
 
-While connecting the tab shows progress, and a failure shows the reason ("Connection failed: ...") with Enter to retry. When the
+While connecting the tab shows progress, and a failure shows the reason in plain words (see [the disconnect banner](features/disconnect-banner.md)) with R to retry, E to edit and retry, C to close (Enter still retries). When the
 session ends the tab behaves as follows: exit status 0 closes the tab; a non-zero exit, a signal death or a lost connection keeps the
-tab with its scrollback and a status line ("Disconnected: connection lost ... Press Enter to reconnect"). Reconnecting starts a fresh
+tab with its scrollback and the same banner ("The connection was lost", R, E, C). Reconnecting starts a fresh
 terminal in the same tab (the previous scrollback is dropped at that point). The PTY request carries the window size the tab will
 have (estimated from the window and font before the first paint; a window-change is sent if the real grid differs).
 

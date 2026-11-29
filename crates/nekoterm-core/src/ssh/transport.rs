@@ -25,13 +25,30 @@ fn unreachable_err(host: &str, port: u16, e: &std::io::Error) -> SshError {
         host: host.into(),
         port,
         reason: e.to_string(),
+        fault: crate::stream::Fault::of(e),
     }
 }
 
 pub(crate) async fn tcp_connect(host: &str, port: u16) -> Result<TcpStream, SshError> {
-    let s = TcpStream::connect((host, port))
+    // Resolve first, so a name that does not resolve is told apart from a host that refused.
+    let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host, port))
         .await
-        .map_err(|e| unreachable_err(host, port, &e))?;
+        .map_err(|e| unreachable_err(host, port, &crate::stream::name_not_resolved(e)))?
+        .collect();
+    let mut last = crate::stream::name_not_resolved(std::io::Error::other(
+        "the name did not resolve to an address",
+    ));
+    let mut connected = None;
+    for a in addrs {
+        match TcpStream::connect(a).await {
+            Ok(s) => {
+                connected = Some(s);
+                break;
+            }
+            Err(e) => last = e,
+        }
+    }
+    let s = connected.ok_or_else(|| unreachable_err(host, port, &last))?;
     let _ = s.set_nodelay(true);
     Ok(s)
 }
@@ -522,6 +539,27 @@ impl AsyncWrite for CommandStream {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_refused_port_and_an_unknown_name_are_told_apart_by_kind() {
+        use crate::stream::Fault;
+        // A port nobody listens on: bind, note the number, close.
+        let port = {
+            let l = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+            l.local_addr().expect("addr").port()
+        };
+        match tcp_connect("127.0.0.1", port).await {
+            Err(SshError::HostUnreachable { fault, .. }) => assert_eq!(fault, Fault::Refused),
+            other => panic!("expected a refusal, got {:?}", other.err()),
+        }
+        // The .invalid top level never resolves (RFC 6761).
+        match tcp_connect("no-such-host.invalid", 22).await {
+            Err(SshError::HostUnreachable { fault, .. }) => {
+                assert_eq!(fault, Fault::NameNotResolved)
+            }
+            other => panic!("expected a lookup failure, got {:?}", other.err()),
+        }
+    }
 
     #[test]
     fn proxy_command_tokens() {

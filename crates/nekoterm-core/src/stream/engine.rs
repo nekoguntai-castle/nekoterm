@@ -56,8 +56,9 @@ pub(crate) enum Life {
     Running,
     /// Closing was requested; the reader has not finished yet.
     Closing,
-    /// The writer (or the protocol layer) failed; the reader reports it as `Failed`.
-    Broken(String),
+    /// The writer (or the protocol layer) failed; the reader reports this end (`Failed`, or `Faulted`
+    /// when the I/O error is known).
+    Broken(SessionEnd),
     Ended(SessionEnd),
 }
 
@@ -119,7 +120,7 @@ impl Lifecycle {
         }
     }
     /// `Connecting`, `Opened` or `Running` becomes `Broken`. A session that is already closing or over keeps its state.
-    pub(crate) fn break_with(&self, why: String) -> bool {
+    pub(crate) fn break_with(&self, why: SessionEnd) -> bool {
         let mut st = lock(&self.0);
         if matches!(*st, Life::Connecting | Life::Opened | Life::Running) {
             *st = Life::Broken(why);
@@ -136,7 +137,7 @@ impl Lifecycle {
         let end = match &*st {
             Life::Connecting | Life::Opened | Life::Running => natural,
             Life::Closing => SessionEnd::ClosedLocally,
-            Life::Broken(m) => SessionEnd::Failed(m.clone()),
+            Life::Broken(m) => m.clone(),
             Life::Ended(e) => e.clone(),
         };
         *st = Life::Ended(end.clone());
@@ -299,8 +300,8 @@ impl Shared {
         self.stop_io();
     }
 
-    /// The protocol or the writer failed: the reader will report `Failed(why)`.
-    pub(crate) fn fail(&self, why: String) {
+    /// The protocol or the writer failed: the reader will report `why` as the end.
+    pub(crate) fn fail(&self, why: SessionEnd) {
         self.life.break_with(why);
         self.stop_io();
     }
@@ -498,7 +499,7 @@ where
                 };
                 if let Err(e) = r {
                     if shared.life.is_live() {
-                        shared.fail(format!("write failed: {e}"));
+                        shared.fail(SessionEnd::faulted("write failed", &e));
                     }
                     break;
                 }
@@ -691,7 +692,7 @@ pub(crate) fn run_reader(
             }
             Ok(Read::Timeout) => r = out.on_timer(now),
             Ok(Read::Eof) => stop = Some(SessionEnd::ClosedByRemote),
-            Err(e) => stop = Some(SessionEnd::Failed(format!("read failed: {e}"))),
+            Err(e) => stop = Some(SessionEnd::faulted("read failed", &e)),
         }
         if r.is_ok() && !side.is_empty() {
             r = emit_side(&mut out, &mut side);
@@ -716,7 +717,12 @@ pub(crate) fn run_reader(
     source.release();
     // Output still pending is delivered only when the stream ended on its own (EOF, error):
     // a close we asked for discards it, like the PTY.
-    if !gone && matches!(end, SessionEnd::ClosedByRemote | SessionEnd::Failed(_)) {
+    if !gone
+        && matches!(
+            end,
+            SessionEnd::ClosedByRemote | SessionEnd::Failed(_) | SessionEnd::Faulted { .. }
+        )
+    {
         let _ = out.flush(false);
     }
     // Writer and pump are no longer needed; do not leave them blocked in I/O.
@@ -838,6 +844,56 @@ mod tests {
             }
             Ok(Read::Timeout)
         }
+    }
+
+    /// Output then a read error (a reset, an unplugged device): the bytes read just before the
+    /// error still reach the consumer, ahead of the end.
+    struct ErrAfterOutput(u8);
+    impl Source for ErrAfterOutput {
+        fn read_into(
+            &mut self,
+            pending: &mut BytesMut,
+            _side: &mut Vec<Side>,
+            _timeout: Option<Duration>,
+        ) -> io::Result<Read> {
+            self.0 += 1;
+            if self.0 <= 2 {
+                // Two reads back to back: the second waits in the coalescing window.
+                pending.extend_from_slice(if self.0 == 1 { b"last " } else { b"words" });
+                Ok(Read::Progress)
+            } else {
+                Err(io::Error::new(io::ErrorKind::ConnectionReset, "reset"))
+            }
+        }
+    }
+
+    #[test]
+    fn output_read_just_before_a_read_error_is_delivered_before_the_end() {
+        let (_session, parts, mut rx) = new_session(|_| Box::new(NullBackend));
+        assert!(parts.shared.life.opened());
+        let (shared, tx) = (parts.shared.clone(), parts.out_tx.clone());
+        run_reader(shared, tx, ErrAfterOutput(0));
+        drop(parts);
+        let mut data = Vec::new();
+        let mut end = None;
+        while let Ok(e) = rx.try_recv() {
+            match e {
+                SessionEvent::Data(b) => data.extend_from_slice(&b),
+                SessionEvent::End(e) => end = Some(e),
+                _ => {}
+            }
+        }
+        assert_eq!(data, b"last words", "{end:?}");
+        assert!(
+            matches!(
+                end,
+                Some(SessionEnd::Faulted {
+                    fault: crate::stream::Fault::Dropped,
+                    ..
+                })
+            ),
+            "{end:?}"
+        );
     }
 
     #[test]
