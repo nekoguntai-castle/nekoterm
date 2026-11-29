@@ -22,6 +22,7 @@ use crate::connect::PlanDefaults;
 use crate::connect::SavedSecrets;
 use crate::connect::flow::{self, Prepared};
 use crate::files::board;
+use crate::files_toggle;
 use crate::palette_view::CommandPalette;
 use crate::quick_connect::{QuickConnect, QuickEvent};
 use crate::quick_form;
@@ -3934,7 +3935,9 @@ impl Root {
     /// next to the active SSH pane, or in a tab of its own when the active pane is not SSH. Without
     /// one (the action) it is for the active SSH pane's own host and needs that pane; any other
     /// pane is told to use a bookmark. The browser makes its own connection through the ordinary
-    /// flow (trust, unlock and password prompts).
+    /// flow (trust, unlock and password prompts). A toggle per tab and host
+    /// (`files_toggle::decide`): an existing Files pane for the host is focused, or closed when
+    /// the keyboard is in it (the bookmark menu never closes).
     fn open_files(
         &mut self,
         bookmark: Option<String>,
@@ -3965,6 +3968,69 @@ impl Root {
             );
             self.set_sidebar_visible(true, window, cx);
             return;
+        }
+        // Toggle: a Files pane for this host in this tab is focused, or closed when the keyboard
+        // is already in it. The host is the bookmark's (the sidebar menu: it never closes, the
+        // keyboard did not come through the pane) or the active SSH pane's own.
+        let host = match (&bookmark, &view) {
+            (Some(b), _) => Some(files_toggle::HostKey::Bookmark(b.clone())),
+            (None, Some(v)) => Some(v.read(cx).host_key()),
+            (None, None) => None,
+        };
+        if let Some(host) = host {
+            let facts: Vec<files_toggle::PaneFacts> = self
+                .ws
+                .tab_index_of(target)
+                .map(|tab| {
+                    self.ws
+                        .panes_of(tab)
+                        .into_iter()
+                        .map(|(id, ps)| match &ps.view {
+                            Pane::Ssh(v) => {
+                                let v = v.read(cx);
+                                files_toggle::PaneFacts {
+                                    id,
+                                    files: v.is_files(),
+                                    host: Some(v.host_key()),
+                                }
+                            }
+                            _ => files_toggle::PaneFacts {
+                                id,
+                                files: false,
+                                host: None,
+                            },
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            match files_toggle::decide(&facts, &host, Some(target), bookmark.is_none()) {
+                files_toggle::FilesToggle::Open => {}
+                files_toggle::FilesToggle::Focus(f) => {
+                    if let Some(tab) = self.ws.tab_index_of(f)
+                        && self.ws.end_zoom(tab)
+                    {
+                        self.apply_sizes(window, cx);
+                    }
+                    if self.ws.activate_pane(f).is_some() {
+                        self.intent = Some(Intent::ActivePane);
+                        self.refresh_titles(window, cx);
+                    }
+                    cx.notify();
+                    return;
+                }
+                files_toggle::FilesToggle::Close { files, back_to } => {
+                    // The keyboard goes back first, so the close (which may ask, and may be
+                    // answered later) does not decide where it lands.
+                    if let Some(t) = back_to
+                        && self.ws.activate_pane(t).is_some()
+                    {
+                        self.intent = Some(Intent::ActivePane);
+                        self.refresh_titles(window, cx);
+                    }
+                    self.request_close_pane(files, window, cx);
+                    return;
+                }
+            }
         }
         // Beside the active SSH pane when it fits; else in a tab.
         let mut at = Placement::NewTab;
