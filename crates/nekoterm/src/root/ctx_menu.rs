@@ -39,10 +39,18 @@ impl Root {
         let Some(ps) = self.ws.pane(pane) else { return };
         // The same predicate as the Files button (a running shell, in a pane that has one).
         let ssh = matches!(&ps.view, Pane::Ssh(v) if v.read(cx).files_available());
+        let tab = self.ws.tabs.get(self.ws.active);
         let state = MenuState {
             selection: req.selection,
             url: req.url,
             ssh,
+            panes: tab.map_or(1, |t| t.layout.leaves().len()),
+            zoomed: tab.is_some_and(|t| t.zoomed.is_some()),
+            keys: term_menu::PaneKeys {
+                zoom: self.keymap.label(&Action::ToggleZoom),
+                close_pane: self.keymap.label(&Action::ClosePane),
+                close_tab: self.keymap.label(&Action::CloseTab),
+            },
         };
         let items = term_menu::items(&state);
         let menu = cx.new(|cx| ContextMenu::new(items, req.at, self.palette, cx));
@@ -113,6 +121,16 @@ impl Root {
         let Some(cmd) = term_menu::cmd_of(id) else {
             return;
         };
+        // Zoom and Close mean what the menu said when it opened: if the tab's pane count or zoom
+        // changed meanwhile (the other pane exited), the choice is dropped.
+        if matches!(cmd, Cmd::ZoomPane | Cmd::ClosePane) {
+            let tab = self.ws.tabs.get(self.ws.active);
+            let panes = tab.map_or(1, |t| t.layout.leaves().len());
+            let zoomed = tab.is_some_and(|t| t.zoomed.is_some());
+            if term_menu::pane_entries_stale(&state, panes, zoomed) {
+                return;
+            }
+        }
         let terminal = self.ws.pane(pane).and_then(|p| p.view.terminal(cx));
         match cmd {
             Cmd::Copy => {
@@ -160,6 +178,10 @@ impl Root {
                 window,
                 cx,
             ),
+            // The keys' own actions: Close pane asks about a running session or transfers, and
+            // with one pane it is the tab's own close question.
+            Cmd::ClosePane => self.run_action(Action::ClosePane, window, cx),
+            Cmd::ZoomPane => self.run_action(Action::ToggleZoom, window, cx),
             Cmd::OpenFiles => self.open_files(None, window, cx),
         }
     }

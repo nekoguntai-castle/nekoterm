@@ -87,10 +87,10 @@ start_app() {
   [ -z "$W" ] && { echo "no window"; cat "$OUT/app.log"; exit 1; }
   ( while kill -0 $APP 2>/dev/null; do xprop -id "$W" -set WM_NAME poke 2>/dev/null; sleep 0.1; done ) & POKER=$!
   WX=$(xwininfo -id "$W" | awk '/Absolute upper-left X/{print $4}'); WY=$(xwininfo -id "$W" | awk '/Absolute upper-left Y/{print $4}')
-  sleep 2.5
+  sleep 1.2
   $XI move $((WX+600)) $((WY+300))
 }
-stop_app() { kill "$APP" 2>/dev/null; wait "$APP" 2>/dev/null; kill "$POKER" 2>/dev/null; sleep 0.8; }
+stop_app() { kill "$APP" 2>/dev/null; wait "$APP" 2>/dev/null; kill "$POKER" 2>/dev/null; sleep 0.15; }
 # Open a bookmark from the sidebar by name.
 pick() { key ctrl+shift+f 0.4; $XI type "$1"; sleep 0.6; key Down 0.4; key Return "${2:-3.0}"; }
 # In the remote shell: write the X facts of this session to /tmp/<tag>.* on the remote side.
@@ -104,7 +104,7 @@ start_app
 pick Xrestricted 3.0
 shot x01-unlock
 $XI type "$MASTER"; key Return 3.0
-$XI type "yes"; sleep 0.3; key Return 4.0
+sleep 1.5; key y 4.0
 shot x02-restricted-connected
 facts r1
 check "restricted: xdpyinfo on the remote side works through the forward (rc=$(remote r1.rc))" '[ "$(remote r1.rc)" = 0 ]'
@@ -212,7 +212,7 @@ start_app
 S3=$(shown)
 pick Xtrusted 3.0
 $XI type "$MASTER"; key Return 3.0
-$XI type "yes"; sleep 0.3; key Return 4.0
+sleep 1.5; key y 4.0
 shot x14-new-known-hosts-still-same-key
 # Same host key (we only forgot the known_hosts line): the remembered answer applies.
 check "same host key after a restart: no dialog (shown $S3 -> $(shown))" '[ "$(shown)" = "$S3" ]'

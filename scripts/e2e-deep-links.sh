@@ -96,7 +96,7 @@ shot b03-connect-focused
 key Return 3.0
 shot b04-host-key-question
 check "B: confirming connected through the ordinary path (the host key question is on screen, a connection exists)" '[ "$(conns "$PORT_MODERN")" = 1 ]'
-$XI type "yes"; sleep 0.3; key Return 3.0
+key y 3.0
 shot b05-password-prompt
 $XI type "$PASSWORD"; sleep 0.3; key Return 3.5
 $XI type 'echo LINK_$((6*7))_OK'; key Return 1.5
@@ -125,7 +125,7 @@ for _ in $(seq 40); do [ "$(conns "$PORT_MODERN")" = $((C0 + 1)) ] && break; sle
 check "D: using the bookmark made exactly one more connection than before" '[ "$(conns "$PORT_MODERN")" = $((C0 + 1)) ]'
 check "D: the link's own Connect path was not taken (no quick-connect history row was written)" '[ "$(histall)" = "$H0" ]'
 shot d04-bookmark-prompts
-$XI type "yes"; sleep 0.3; key Return 3.0
+key y 3.0
 shot d05-bookmark-password-prompt
 $XI type "$PASSWORD"; sleep 0.3; key Return 4.0
 shot d06-bookmark-session
@@ -142,7 +142,7 @@ APP_ARGS="--bookmark SshFixture" start_app
 sleep 2.5
 shot e01-bookmark-from-command-line
 check "E: --bookmark connected once, without a link question and without the link's history row" '[ "$(conns "$PORT_MODERN")" = 1 ] && [ "$(histall)" = "$H0" ]'
-$XI type "yes"; sleep 0.3; key Return 3.0
+key y 3.0
 shot e02-bookmark-password-prompt
 $XI type "$PASSWORD"; sleep 0.3; key Return 3.5
 $XI type 'echo BM_$((6*7))_OK'; key Return 1.5

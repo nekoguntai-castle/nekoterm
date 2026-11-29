@@ -86,7 +86,7 @@ start_app() {
   [ -z "$W" ] && { echo "no window"; cat "$OUT/app.log"; exit 1; }
   ( while kill -0 $APP 2>/dev/null; do xprop -id "$W" -set WM_NAME poke 2>/dev/null; sleep 0.1; done ) & POKER=$!
   WX=$(xwininfo -id "$W" | awk '/Absolute upper-left X/{print $4}'); WY=$(xwininfo -id "$W" | awk '/Absolute upper-left Y/{print $4}')
-  sleep 2.5
+  sleep 1.2
   $XI move $((WX+600)) $((WY+300))
 }
 
@@ -172,7 +172,7 @@ palette "stop broadcast typing"
 # --- 5. a logged-in SSH pane in a tab of its own (with a local pane)
 key ctrl+shift+e 0.5; key Down 0.3; key Return 2.5
 $XI type "$MASTER"; key Return 3.0
-$XI type "yes"; sleep 0.3; key Return 4.0
+key y 4.0
 run "echo SSH-READY-\$((6*7)); hostname" 1.5
 key ctrl+shift+d 1.5
 ident 4

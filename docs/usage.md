@@ -57,7 +57,7 @@ everything.
 
 Host keys in a private tab: `known_hosts` is read and checked exactly as always, and a private tab never changes it. A key that
 matches the file passes without a question; a revoked key is refused; `StrictHostKeyChecking yes` still refuses an unknown key.
-A new or changed key is asked about as usual, with the note "Trusted for this tab only. Nothing is written to known_hosts", and
+A new or changed key is asked about as usual (see "Questions in the tab" below), with the note "Trusted for this tab only. Nothing is written to known_hosts", and
 when you accept it, it is kept in memory for that tab together with what the file said at that moment (new, or changed from
 these recorded keys). A reconnect of the tab, or its Files pane, does not ask again while the file still says the same; if the
 file later holds a different key for that host, you are asked again. A key you refuse is not remembered.
@@ -74,7 +74,7 @@ lately are in the separate "Recent" group at the top of the bookmark list.
 Right click in a terminal opens a menu (arrow keys, Enter and Esc work; it closes when the window loses focus):
 
 * **With a selection**: Copy, Paste, Select all, Copy as one line (line breaks become single spaces), Open link (only when the selection is a web link) and Search the web for the selection.
-* **Without a selection**: Paste, Select all, Split right, Split down and, on an SSH pane, Open files for this host. A web link under the cursor adds Open link on top.
+* **Without a selection**: Paste, Select all, Split right, Split down, Zoom pane (Unzoom pane while zoomed; only when the tab has several panes), on an SSH pane Open files for this host, and last Close pane (Close tab when the tab has one pane). A web link under the cursor adds Open link on top. Zoom and Close show your own shortcut and do what the key does, including the question before closing a pane with a running session or a transfer.
 * Open link and Search the web always ask first (the question answers only after a second without key presses, so the Enter that chose the entry cannot accept it) and show the whole address; Open link also shows the host on its own line (an internationalised name in its `xn--` form). Only `http` and `https` links open, exactly as parsed; a link with a user name or password (`https://a@b/`) is not offered. A search goes to duckduckgo.com in your browser and the dialog shows the text sent. Do not search for passwords.
 * Paste follows the same rules as Ctrl+Shift+V (bracketed paste when the program asked for it, and the question before a multi-line paste into several panes).
 * When a full-screen program has turned the mouse on (vim, htop, tmux with mouse), a plain right click goes to the program; Shift+right-click opens the menu, as Shift+drag selects.
@@ -93,11 +93,18 @@ nekoterm ssh <alias-from-~/.ssh/config>
 
 opens an SSH tab (the quick-connect bar, Ctrl+Shift+N, takes the same; see "Quick connect" above). `~/.ssh/config` is honoured (HostName, User, Port, IdentityFile, IdentitiesOnly, ProxyJump, ProxyCommand,
 ServerAliveInterval, Include, Match, ... see the [core README](../crates/nekoterm-core/README.md) for the exact list). Auth is tried in OpenSSH's order: ssh-agent,
-key files, keyboard-interactive, password. Everything the server asks appears inside the tab: unknown / changed host key
-confirmation (type `yes`), password and passphrase (masked), keyboard-interactive prompts. Text the *server* writes (keyboard-interactive prompts, banners) is shown as the server's, in a separate yellow style that names the host
+key files, keyboard-interactive, password. Everything the server asks appears inside the tab: a host key seen for the first time (a simple Yes / No, see "Questions in the tab" below), a changed host key (type `yes`), a user name when none is known, password and passphrase (masked), keyboard-interactive prompts. Text the *server* writes (keyboard-interactive prompts, banners) is shown as the server's, in a separate yellow style that names the host
 and hop, with control and bidi characters stripped; NekoTerm's own dialogs (password, passphrase, host keys) are blue, say which hop is
 asking, and never reuse server text as a title. Nothing secret is logged or stored; new
 host keys go to `~/.ssh/known_hosts` (override with `NEKOTERM_KNOWN_HOSTS`; `NEKOTERM_SSH_CONFIG` overrides the config path).
+
+### Questions in the tab
+
+The order is always: host key, then user name (only if none is known), then authentication (agent, keys, keyboard-interactive, password; the password prompt appears when that step is reached).
+
+* **A host seen for the first time** is a simple question with two buttons, Yes and No. It shows the host, the key type and the fingerprint, and says whether the key is remembered (written to `known_hosts`) or, in a Private tab, trusted for this tab only. Y or Enter answers Yes; N or Esc answers No. Yes does not answer for a moment after the question appears or while keys are still being pressed, so the Enter that started the connection cannot accept a key (No answers at once). Nothing is sent to the host before you answer.
+* **A changed host key** (possible interception) stays a strong question: it is red, and you must type `yes` and press Enter (or press Refuse). Esc and an empty Enter do nothing. `StrictHostKeyChecking`, revoked keys and what is written to `known_hosts` are unchanged.
+* **User name.** When the address has no `user@`, the User field is empty, and `~/.ssh/config` has no `User` for the host, the tab asks "User name for host:" after the host key is accepted and before any login. The box shows your local account name as a hint: Enter with an empty box uses it, or type another name. Esc cancels the connection. The name is used for this connection (and for a reconnect of the tab); a connection that is not Private also records `user` in the quick-connect history. A bookmark always has a user name, so it never asks. A `ProxyCommand` that uses `%r` still sees the local account name, because it runs before the question.
 
 While connecting the tab shows progress, and a failure shows the reason in plain words (see [the disconnect banner](features/disconnect-banner.md)) with R to retry, E to edit and retry, C to close (Enter still retries). When the
 session ends the tab behaves as follows: exit status 0 closes the tab; a non-zero exit, a signal death or a lost connection keeps the
@@ -113,6 +120,14 @@ exits with status 0 or when you close it; any other end (non-zero status, killed
 the tab with its output and a line such as `[process exited with status 127]` or `[killed by signal TERM]`; Enter starts the
 shell again in that tab, Ctrl+Shift+W closes it. The font is the first installed of JetBrains Mono, DejaVu Sans Mono, Menlo,
 Consolas, Liberation Mono, Noto Sans Mono, Cascadia Mono, Courier New; CJK glyphs fall back to whatever CJK font is installed. Colours live in `crates/nekoterm/src/theme.rs`.
+
+## Report a problem
+
+Command palette, "Report a problem" (or Settings, General, "Report a problem", "Show report") opens a dialog with a report you can paste into an issue, and a **Copy to clipboard** button. It shows exactly the text that will be copied. Three check boxes, System, Settings and Log (all on at first), choose which parts are included; the text changes as you tick them, long lines wrap so every character that is copied is on screen. NekoTerm never sends it anywhere. If the saved bookmarks cannot be read, their names cannot be removed from the log, so the log is left out and a warning is shown.
+
+The report holds: the NekoTerm version, the commit when the build recorded one, release candidate or final, the CPU architecture, installed or portable (Windows), the operating system and build, the graphics adapter when the window system reports it, a short list of settings that matter for bugs (window backdrop, right-click mode, update channel, font and cursor basics; never paths, shells, key bindings or anything about passwords), and the last 200 lines of NekoTerm's own diagnostic messages (the `nekoterm: ...` lines it prints to stderr; they are kept in memory only, since the program started).
+
+It never holds terminal contents, session logs or anything from the secrets vault. Before the text is shown, these are removed or replaced: host names and IP addresses (IPv4 and IPv6, also inside URLs and `user@host:port`), user names, bookmark titles (also of connections opened since NekoTerm started, even if the bookmark was renamed or never saved), any dotted name that looks like a host (not file names such as `main.rs`), paths under your profile (`C:\Users\<name>` becomes `%USERPROFILE%`, `/home/<name>` becomes `~`), server and share names of `\server\share` paths, the folders of every other full path (`D:\clients\x\app.db` becomes `<path>\app.db`), URL paths and queries, and anything that looks like a secret (the value after `password`, `token`, `secret` and similar words, `Bearer` credentials, long base64 or hex strings, private key lines). An SSH host key fingerprint in the `SHA256:` form is kept: it is a public hash a bug report may need. The removal is automatic and cannot know every private word, so read the text before you share it.
 
 ## Appearance
 
