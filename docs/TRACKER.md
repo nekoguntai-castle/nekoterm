@@ -77,6 +77,15 @@ Problems the owner found testing 0.1.0-rc.1 as a new user. One row each; a branc
 | rc.2 #2: segmented controls: empty space after the last option, labels cut off | Windows | `fix/segmented-fit` | in progress | "Window backdrop" showed empty space inside its border after the last option, and "Update channel" cut "Release candidates" to "Release candic". The control filled its form column and clipped; now the bordered box hugs its segments (`ui::widgets::segmented`, flex item, `flex_none` + `whitespace_nowrap` segments) and wraps them onto a second line when the column is too narrow. Layout tests with gpui `test-support` (dev-dependency): `ui::widgets::tests` (box edge equals the last segment's edge; nothing past the box when narrow). All 15 call sites checked; none needs the old full width |
 | rc.2 #3: bookmark colour tag has no visible explanation | Windows | `fix/segmented-fit` | in progress | One-line hint under the colour field of the bookmark editor: "Colours this bookmark's dot in the sidebar." (true today: tabs are not tinted on main). When the rc.3 tab marks land, the hint should become "Colours this bookmark's tab and its dot in the sidebar." |
 
+## Planned for 0.1.0-rc.4
+
+Confirmed by the owner on 2026-11-29. Not started; a branch name here means it is taken.
+
+| Item | Session | Branch | State | Notes |
+|---|---|---|---|---|
+| rc.4 #1: file browser in the left panel | Windows | — | not started | The Files browser docks in the left panel, with a Bookmarks / Files switch and an option to show both at once (stacked). Adds a local file browser next to the remote one, and drag and drop between local and remote on the existing transfer queue. Builds on the Files pane and the Ctrl+Shift+Y toggle. See `docs/ui-design.md` section 9, items 3 and 4 |
+| rc.4 #2: drag a tab onto another tab to split | Windows | — | not started | Dropping a dragged tab onto another tab docks it into that tab as a split pane (drop zones left, right, top, bottom). Builds on tab reorder by drag (`feat/tab-reorder`) and the split-pane tree. Estimated two to three days |
+
 ## Build order (not started)
 
 The owner set this order on 2026-11-26. Take items top to bottom; items in one group can run in parallel where they do not touch the same files.
