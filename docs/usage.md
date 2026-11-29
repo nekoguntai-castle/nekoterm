@@ -112,6 +112,14 @@ the tab with its output and a line such as `[process exited with status 127]` or
 shell again in that tab, Ctrl+Shift+W closes it. The font is the first installed of JetBrains Mono, DejaVu Sans Mono, Menlo,
 Consolas, Liberation Mono, Noto Sans Mono, Cascadia Mono, Courier New; CJK glyphs fall back to whatever CJK font is installed. Colours live in `crates/nekoterm/src/theme.rs`.
 
+## Report a problem
+
+Command palette, "Report a problem" (or Settings, General, "Report a problem", "Show report") opens a dialog with a report you can paste into an issue, and a **Copy to clipboard** button. It shows exactly the text that will be copied. NekoTerm never sends it anywhere.
+
+The report holds: the NekoTerm version, the commit when the build recorded one, release candidate or final, the CPU architecture, installed or portable (Windows), the operating system and build, the graphics adapter when the window system reports it, a short list of settings that matter for bugs (window backdrop, right-click mode, update channel, font and cursor basics; never paths, shells, key bindings or anything about passwords), and the last 200 lines of NekoTerm's own diagnostic messages (the `nekoterm: ...` lines it prints to stderr; they are kept in memory only, since the program started).
+
+It never holds terminal contents, session logs or anything from the secrets vault. Before the text is shown, these are removed or replaced: host names and IP addresses (IPv4 and IPv6, also inside URLs and `user@host:port`), user names, bookmark titles, paths under your profile (`C:\Users\<name>` becomes `%USERPROFILE%`, `/home/<name>` becomes `~`), server and share names of `\server\share` paths, URL paths and queries, and anything that looks like a secret (the value after `password`, `token`, `secret` and similar words, `Bearer` credentials, long base64 or hex strings, private key lines). An SSH host key fingerprint in the `SHA256:` form is kept: it is a public hash a bug report may need. The removal is automatic and cannot know every private word, so read the text before you share it.
+
 ## Profiles
 
 A profile is a named set of terminal settings: theme, font family and size, cursor style and blinking, scrollback lines, copy on select. A profile sets only the values you give it; every other value follows Settings. A bookmark's own theme, font family and font size (in its editor, under "Appearance for this bookmark") still win over the profile.

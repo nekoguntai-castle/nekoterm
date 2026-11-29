@@ -62,6 +62,12 @@ pub fn supported(b: Backdrop) -> Result<(), Unsupported> {
     check(b, os::os_build(), cfg!(windows))
 }
 
+/// The Windows build number (`None` elsewhere, or when it cannot be read). The problem report
+/// prints it; it is the same number the backdrop rules use.
+pub fn os_build() -> Option<u32> {
+    os::os_build()
+}
+
 /// What [`apply`] managed to do.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Outcome {

@@ -1359,6 +1359,21 @@ impl SettingsDialog {
                 p,
                 cx,
             ))
+            .child(form_row(
+                "Report a problem",
+                Some("shows a report with your version, system and recent log lines, with names, addresses and secrets removed; nothing is sent".into()),
+                button(
+                    "report-problem-open",
+                    "Show report",
+                    ButtonKind::Secondary,
+                    true,
+                    p,
+                    cx.listener(|_this, _e, _w, cx| {
+                        cx.emit(AppRequest::Open(DialogKind::ReportProblem))
+                    }),
+                ),
+                p,
+            ))
             .child(section_title("History", p))
             .child(self.setting_row(
                 "history_enabled",
