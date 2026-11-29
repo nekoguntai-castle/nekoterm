@@ -133,15 +133,21 @@ pub fn modal_frame(
     frame
 }
 
+/// How dark the scrim behind a dialog is. `depth` counts the dialogs already open below it: a
+/// dialog stacked over another gets a darker one, so the dialog under it stops competing.
+pub fn scrim_alpha(depth: usize) -> f32 {
+    (0.5 + 0.2 * depth.min(2) as f32).min(0.85)
+}
+
 /// Full-window dimmed backdrop that centres its child and swallows mouse input.
-pub fn backdrop(child: impl IntoElement) -> gpui::Stateful<gpui::Div> {
+pub fn backdrop(child: impl IntoElement, depth: usize) -> gpui::Stateful<gpui::Div> {
     div()
         .id("modal-backdrop")
         .absolute()
         .top_0()
         .left_0()
         .size_full()
-        .bg(gpui::hsla(0.0, 0.0, 0.0, 0.5))
+        .bg(gpui::hsla(0.0, 0.0, 0.0, scrim_alpha(depth)))
         .flex()
         .items_center()
         .justify_center()
@@ -155,6 +161,13 @@ pub fn backdrop(child: impl IntoElement) -> gpui::Stateful<gpui::Div> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stacked_dialog_gets_a_darker_scrim() {
+        assert!(scrim_alpha(1) > scrim_alpha(0));
+        assert!(scrim_alpha(2) >= scrim_alpha(1));
+        assert!(scrim_alpha(50) <= 0.9, "never fully black");
+    }
 
     #[test]
     fn dialog_keys() {

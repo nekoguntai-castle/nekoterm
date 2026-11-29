@@ -474,6 +474,19 @@ impl Terminal {
             .is_hidden(&self.shared.facts(&*self.session))
     }
 
+    /// Paste `text` the way this terminal's program asked for it: wrapped in `ESC [ 200 ~` ...
+    /// `ESC [ 201 ~` when it turned bracketed paste on, bare otherwise. The whole paste is ONE
+    /// write, so the start marker, the text and the end marker can never be split from each other
+    /// on the way to a session (a lone ESC in front of a shell's read can be taken as the Escape key).
+    pub fn paste(&self, text: &str) {
+        let bracketed = self
+            .term
+            .lock()
+            .mode()
+            .contains(alacritty_terminal::term::TermMode::BRACKETED_PASTE);
+        self.type_input(&crate::view::paste_bytes(text, bracketed));
+    }
+
     /// What the user typed (keys, committed text, paste): written to the session, and to the session
     /// log when it logs typed input (off unless the user asked, see `LogConfig::log_input`). Replies
     /// the emulator generates itself and mouse reports go through `session.write` and are not "typed".
@@ -780,12 +793,15 @@ mod tests {
     /// A session whose output the test scripts, and which records what the app wrote to it.
     struct FakeSession {
         written: Mutex<Vec<u8>>,
+        /// Every call to `write`, in order (one entry per call).
+        writes: Mutex<Vec<Vec<u8>>>,
         closed: AtomicBool,
     }
 
     impl Session for FakeSession {
         fn write(&self, data: &[u8]) {
             lock(&self.written).extend_from_slice(data);
+            lock(&self.writes).push(data.to_vec());
         }
         fn resize(&self, _cols: u16, _rows: u16) {}
         fn close(&self) {
@@ -814,6 +830,7 @@ mod tests {
     fn rig() -> Rig {
         let session = Arc::new(FakeSession {
             written: Mutex::new(Vec::new()),
+            writes: Mutex::new(Vec::new()),
             closed: AtomicBool::new(false),
         });
         let (out, rx) = channel();
@@ -848,6 +865,77 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Wait until the parser has applied everything sent so far (a DECSET is in the mode flags).
+    fn settle(r: &mut Rig) {
+        // The UI "looks" first, or a wake-up already queued would end the wait early.
+        r.term.shared.notify.clear();
+        while r.wake.try_recv().is_ok() {}
+        r.send("\x1b[0m");
+        r.next_wake();
+    }
+
+    /// Multi-line paste report (rc.3, SSH to bash 5.2: the lines ran at once and the first one
+    /// arrived as `[200~line`). The wire bytes were checked against a real bash 5.2 on a pty: they
+    /// are only misread when a stray ESC comes right before the paste. This pins what the app
+    /// itself writes: nothing before the start marker, the whole paste in ONE write, end marker last.
+    #[test]
+    fn a_bracketed_multi_line_paste_is_one_write_with_nothing_before_the_marker() {
+        let mut r = rig();
+        r.send("\x1b[?2004h");
+        settle(&mut r);
+        // Four lines copied from the screen: the last one partial, no trailing line break.
+        r.term
+            .paste("line-273-needle\nline-274-needle\r\nline-275-needle\nline-276-needl");
+        let writes = lock(&r.session.writes).clone();
+        assert_eq!(
+            writes,
+            vec![
+                b"\x1b[200~line-273-needle\rline-274-needle\rline-275-needle\rline-276-needl\x1b[201~"
+                    .to_vec()
+            ],
+            "exactly one write, ESC [ 200 ~ first, ESC [ 201 ~ last"
+        );
+    }
+
+    #[test]
+    fn a_paste_is_bare_without_bracketing_and_again_after_the_program_turns_it_off() {
+        let mut r = rig();
+        r.term.paste("a\nb");
+        r.send("\x1b[?2004h");
+        settle(&mut r);
+        r.term.paste("c\nd");
+        r.send("\x1b[?2004l");
+        settle(&mut r);
+        r.term.paste("e\nf");
+        let writes = lock(&r.session.writes).clone();
+        assert_eq!(
+            writes,
+            vec![
+                b"a\rb".to_vec(),
+                b"\x1b[200~c\rd\x1b[201~".to_vec(),
+                b"e\rf".to_vec()
+            ]
+        );
+    }
+
+    #[test]
+    fn pasted_text_never_adds_an_escape_of_its_own() {
+        let mut r = rig();
+        r.send("\x1b[?2004h");
+        settle(&mut r);
+        // Text that held an OSC remnant, an end marker or a lone ESC.
+        r.term.paste("\x1b]0;title\x07x\x1b[201~rm -rf y\x1b");
+        let writes = lock(&r.session.writes).clone();
+        assert_eq!(writes.len(), 1);
+        let w = &writes[0];
+        assert_eq!(
+            w.iter().filter(|b| **b == 0x1b).count(),
+            2,
+            "only the two markers carry an ESC: {w:?}"
+        );
+        assert!(w.starts_with(b"\x1b[200~") && w.ends_with(b"\x1b[201~"));
     }
 
     #[test]

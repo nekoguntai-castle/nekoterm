@@ -48,7 +48,8 @@ scripts/e2e.sh
 scripts/e2e-ssh.sh
 scripts/e2e-app.sh                         # application shell; needs the SSH fixture, uses a throwaway NEKOTERM_DATA_DIR
 scripts/e2e-focus.sh                       # keyboard ownership (dialogs over a live shell, background prompts); needs the SSH fixture
-scripts/e2e-secrets.sh                     # secrets lifecycle (lock, unlock queue, save offer, quick-connect password); needs the SSH fixture
+scripts/e2e-secrets.sh                     # secrets lifecycle (lock, unlock queue, save offer, quick-connect password, alias binding); needs the SSH fixture
+scripts/e2e-secrets-offers.sh              # secrets save offers and lock races (host-key lock, retarget, locked/cancelled save, busy-db lock race); needs the SSH fixture
 scripts/e2e-panes.sh                       # split panes (split, focus, divider drag, keyboard resize, zoom, close, exit, close tab, split with the same bookmark); needs the SSH fixture
 scripts/e2e-batch.sh                       # broadcast typing (bar, borders, per-pane key encoding, paste question, prompt panes excluded, scope all tabs); needs the SSH fixture
 scripts/e2e-shell-integration.sh           # working directory title, new tab / split in it, prompt marks and jumps, copy last output, hostile OSC 7; no fixture needed
@@ -57,7 +58,8 @@ scripts/e2e-quick-commands.sh              # quick commands (made in Settings, r
 scripts/e2e-bindings.sh                    # imported keyboard shortcuts that open a bookmark ask before their first run; no SSH fixture needed
 scripts/e2e-sftp-browser.sh                 # Files pane (SFTP): transfers, conflicts, resume, cancel, reconnect; needs the SSH fixture
 scripts/e2e-update.sh                      # update check, notice, details, skip, bad signature refused, installer start after the quit question, setting off; builds its own binary with update-test-hooks (target/update-hooks); no fixture needed
-scripts/e2e-paths.sh                       # settings, keybindings, manager, auto-lock, temporary profile (about 6 minutes); needs the SSH fixture
+scripts/e2e-paths.sh                       # settings, keybindings, manager, temporary profile; needs the SSH fixture
+scripts/e2e-autolock.sh                    # auto-lock after one idle minute (one toast, no repeat, connect asks for master password); no fixture needed
 scripts/e2e-telnet.sh                      # telnet tabs: quick connect, saved-password login automation, lock/unlock variants, resize, remote close, reconnect; needs the telnet fixture
 scripts/e2e-serial.sh                      # serial tabs on a pty pair: open, type, echo, unplug/replug notices, bar controls, close
 scripts/e2e-logging.sh                     # session logs: text/raw, no escapes in text, typed secrets absent (telnet and a local shell), start-up tabs log, one file per tab, rotation, folder modes, stop/start; needs the telnet fixture
