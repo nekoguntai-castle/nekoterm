@@ -28,7 +28,7 @@ Files
 Settings and help
 - Option rows in Settings now fit their labels.
 - Searching Settings is easier to find: a search box with an icon at the top.
-- Report a problem, in the menu, helps you write up what went wrong.
+- Report a problem (command palette, or Settings, General) shows a report for you to read and copy into a bug report: your version, system, graphics card, a few settings and the end of NekoTerm's log, with host names, user names and anything that looks like a password removed. Nothing is sent anywhere.
 - This What's new tab, shown once after each update.
 
 After an update

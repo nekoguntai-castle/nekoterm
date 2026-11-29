@@ -1,10 +1,10 @@
 //! What survives an update restart, and the rules for using it once.
 //!
 //! Right before the installer starts, the window writes one small file in the profile data
-//! folder: the tabs that were open (kind, bookmark id or quick-connect text, title) and the
-//! release notes of the version being installed. The next start reads it, deletes it, and, only
-//! if it is fresh and for exactly the version now running, reopens the tabs as Reconnect tabs and
-//! opens a "What's new" tab. Nothing here connects to anything and nothing secret is stored: a
+//! folder: the version being installed and the tabs that were open (kind, bookmark id or
+//! quick-connect text, title). The next start reads it, deletes it, and, only if it is fresh and
+//! for exactly the version now running, reopens the tabs as Reconnect tabs. Nothing here
+//! connects to anything and nothing secret is stored: a
 //! bookmark is its id, a quick connect is the text the Recent list already keeps (a password in an
 //! address is refused before it gets that far), and a Private quick connect is never recorded.
 //!
@@ -30,7 +30,6 @@ pub const MAX_TABS: usize = 30;
 const TITLE_MAX: usize = 120;
 const ID_MAX: usize = 200;
 const QUICK_MAX: usize = 512;
-const CUT_MARKER: &str = "\n[The rest of the notes is not shown.]";
 
 /// What a tab was.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -82,41 +81,17 @@ pub struct Snapshot {
     created: u64,
     /// The version the installer was started for.
     version: String,
-    title: String,
-    notes: String,
     tabs: Vec<TabRecord>,
 }
 
-/// Notes as shown: server text, written out and bounded again, without doubling a cut marker.
-pub fn clean_notes(s: &str) -> String {
-    match s.strip_suffix(CUT_MARKER) {
-        Some(body) => {
-            let mut out = text::notes(body);
-            if !out.ends_with(CUT_MARKER) {
-                out.push_str(CUT_MARKER);
-            }
-            out
-        }
-        None => text::notes(s),
-    }
-}
-
 impl Snapshot {
-    /// The snapshot to write. `tabs` is empty when the person turned reopening off (the notes
-    /// are still kept). Titles and notes are cleaned here and again when read.
-    pub fn build(
-        version: &str,
-        title: &str,
-        notes: &str,
-        tabs: Vec<TabRecord>,
-        now: u64,
-    ) -> Snapshot {
+    /// The snapshot to write: the version being installed and the tabs. Record titles are cleaned
+    /// here and again when read. No release title or notes (server text) is kept.
+    pub fn build(version: &str, tabs: Vec<TabRecord>, now: u64) -> Snapshot {
         Snapshot {
             format: FORMAT,
             created: now,
             version: version.to_string(),
-            title: text::title(title, text::TITLE_MAX),
-            notes: clean_notes(notes),
             tabs: tabs.into_iter().take(MAX_TABS).collect(),
         }
     }
@@ -161,8 +136,6 @@ pub fn parse(bytes: &[u8], now: u64, running: &str) -> Result<Snapshot, Reject> 
         _ => return Err(Reject::Malformed),
     }
     // Defence in depth: what was written is cleaned again, and re-checked tab by tab.
-    s.title = text::title(&s.title, text::TITLE_MAX);
-    s.notes = clean_notes(&s.notes);
     s.tabs = s
         .tabs
         .into_iter()
@@ -305,7 +278,7 @@ mod tests {
     }
 
     fn sample(version: &str, tabs: Vec<TabRecord>) -> Snapshot {
-        Snapshot::build(version, "Release", "- fixes", tabs, NOW)
+        Snapshot::build(version, tabs, NOW)
     }
 
     fn tabs3() -> Vec<TabRecord> {
@@ -379,8 +352,6 @@ mod tests {
     #[test]
     fn hostile_content_is_cleaned_and_bounded_on_read() {
         let mut s = sample("0.1.0", Vec::new());
-        s.notes = "ok\u{1b}[31m red \u{202e}rtl\n".into();
-        s.title = "t\u{7}".into();
         s.tabs = (0..MAX_TABS + 50)
             .map(|i| TabRecord {
                 kind: TabKind::Bookmark {
@@ -400,31 +371,12 @@ mod tests {
             ])
             .collect();
         let got = parse(&s.to_bytes(), NOW, "0.1.0").unwrap();
-        assert!(!got.notes.contains('\u{1b}') && !got.notes.contains('\u{202e}'));
-        assert!(got.notes.contains("\\u{1b}") && got.notes.contains("\\u{202e}"));
-        assert!(!got.title.contains('\u{7}'));
         assert!(got.tabs.len() <= MAX_TABS);
         assert!(
             got.tabs
                 .iter()
                 .all(|t| t.title.chars().count() <= TITLE_MAX + 1 && !t.title.contains('\u{202e}'))
         );
-    }
-
-    #[test]
-    fn whats_new_content_is_server_text_written_out() {
-        let n = clean_notes("a\u{1b}[31mb\u{202e}c\u{200b}d\0e");
-        assert!(n.chars().all(|c| !c.is_control() || c == '\n'));
-        assert!(!n.contains('\u{202e}') && !n.contains('\u{200b}'));
-        // Cleaning is stable: a second pass changes nothing, including a cut marker.
-        assert_eq!(clean_notes(&n), n);
-        let long = "line\n".repeat(500);
-        let cut = clean_notes(&long);
-        assert!(cut.ends_with(CUT_MARKER));
-        assert_eq!(cut.matches("not shown").count(), 1);
-        assert_eq!(clean_notes(&cut), cut);
-        let huge = clean_notes(&"x".repeat(100_000));
-        assert_eq!(clean_notes(&huge).matches("not shown").count(), 1);
     }
 
     #[test]
@@ -599,5 +551,16 @@ mod tests {
             Taken::Found(s) => assert!(s.tabs.is_empty()),
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn the_file_holds_no_server_text_and_an_old_file_with_it_still_reads() {
+        let v: serde_json::Value =
+            serde_json::from_slice(&sample("0.1.0", tabs3()).to_bytes()).unwrap();
+        for k in ["title", "notes"] {
+            assert!(v.get(k).is_none(), "{k} is written");
+        }
+        let old = br#"{"format":1,"created":1800000000,"version":"0.1.0","title":"Release","notes":"- x","tabs":[]}"#;
+        assert!(parse(old, NOW, "0.1.0").is_ok());
     }
 }

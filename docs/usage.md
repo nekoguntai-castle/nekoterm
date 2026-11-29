@@ -125,7 +125,7 @@ A profile is a named set of terminal settings: theme, font family and size, curs
 
 ## After an update
 
-The first time you start a newer version than the one that ran before, NekoTerm opens a **What's new** tab with the notes for that version (close it with Ctrl+Shift+X). A fresh install shows nothing.
+The first time you start a newer version than the one that ran before, NekoTerm opens a **What's new** tab with the notes for that version (close it with Ctrl+Shift+X or Ctrl+Shift+W). A fresh install shows nothing.
 
 If you installed the update from inside NekoTerm (Install in the update details), your tabs also come back as **Reconnect** tabs: each shows its title and, for a quick connect, its address, with a Reconnect button (or press Enter). Nothing connects until you do that, and no password is kept. A plain local shell simply starts again. Private quick connects are not brought back, and a split comes back as separate tabs. To turn the tabs off: Settings, General, **After an update, reopen my tabs** (the What's new tab still opens).
 
