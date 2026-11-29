@@ -70,7 +70,7 @@ SIZES=$(grep -aoE '^[0-9]+ [0-9]+' "$LOGA" 2>/dev/null | sort -u | wc -l)
 check "A: after the resize the server reports a different window size (NAWS)" '[ "$SIZES" -ge 1 ]'
 drop_remote
 shot a05-remote-closed-banner
-key Escape 0.3
+sleep 1.0; key Escape 1.5
 key Return 3.0
 shot a06-reconnected-quick
 check "A: Enter reconnected (a connection is open again)" '[ "$(conns "$TELNET_PORT")" = 1 ]'

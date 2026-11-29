@@ -39,7 +39,7 @@ Each letter is also a button in the banner. The rules:
 * The letters work only while the session is down. A live session never loses a key.
 * After R (or Enter, or the button) the banner says "Reconnecting..." and the letters are inert until the attempt starts, which
   replaces the banner. A reconnect goes through the application, which loads saved secrets and may ask for an unlock; if nothing
-  starts within 10 seconds (the unlock was cancelled) the banner comes back. An open edit form is never dropped by a late restart,
+  starts within 10 seconds (the unlock was cancelled) the banner comes back. When the application asks first because the bookmark changed since the tab opened, the wait ends at once, so Cancel gives the banner back. An open edit form is never dropped by a late restart,
   because the letters, and so the form, cannot be opened in that window.
 * Only the focused pane's banner takes the letters; a banner in another pane is not touched by typing.
 * A letter counts only when the banner has been up for a second and no key arrived in the last second (the quiet rule of the host
