@@ -142,6 +142,17 @@ on the `docker-socket` runner: the runner mounts the host's podman socket into t
 additionally builds the `update-test-hooks` binaries in `target-update-hooks` using its own target
 cache.
 
+**Seeded profiles and the What's new tab.** The app opens a What's new tab by itself when the profile
+already existed (a settings row or a bookmark) and no version is stored (`docs/features/updates.md`).
+A seeded throwaway profile is such a profile, and `CHANGES.md` has a section for the version being
+built from the release commit on, so an unstamped seed would open an extra tab at the first start and
+shift tab positions and focus in every script. Every `nekoterm-seed` helper therefore stamps
+`last_run_version` with the version of `crates/nekoterm/Cargo.toml` when it opens the profile (a
+seeded profile stands for one that was used before). A script that writes a profile by other means
+before its first start must stamp it too. `scripts/e2e-update.sh` section W starts without the stamp
+on purpose and checks the fresh install (nothing), a profile from rc.2 (the tab once, then never) and
+an older stored version (again).
+
 **Fixtures**: names carry the id from `scripts/ci/fixture-id.sh` (run, attempt, job and the group
 through `NEKOTERM_CI_MATRIX`), so concurrent runs on one host never share a container. When
 `E2E_JOBS > 1`, the wrapper pre-builds the fixture images once before starting workers and assigns
