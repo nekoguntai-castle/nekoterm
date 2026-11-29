@@ -1718,7 +1718,13 @@ impl BookmarkEditor {
             .flex_col()
             .gap(px(4.0))
             .child(self.swatches(cx))
-            .child(div().w(px(160.0)).child(self.field("color")));
+            .child(div().w(px(160.0)).child(self.field("color")))
+            .child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(hsla(p.text_dim))
+                    .child("Colours this bookmark's dot in the sidebar."),
+            );
         c = c.child(form_row("Colour tag", None, colour, &p));
         c = c.child(self.row("Description", "description", None));
         c = c.child(self.row("Tags", "tags", None));
