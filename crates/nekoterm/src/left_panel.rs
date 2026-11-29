@@ -258,6 +258,38 @@ pub fn files_key(
     }
 }
 
+/// Below this window width (logical px) the left panel collapses by itself.
+pub const AUTO_COLLAPSE_WIDTH: f32 = 900.0;
+
+/// Is the left panel shown? `pref` is the user's own choice (remembered); `forced_open` says the
+/// user opened it while the window was narrow. A narrow window hides the panel unless the user
+/// opened it there; a wide one follows the user's choice.
+pub fn sidebar_shown(pref: bool, forced_open: bool, window_width: f32) -> bool {
+    if window_width < AUTO_COLLAPSE_WIDTH {
+        pref && forced_open
+    } else {
+        pref
+    }
+}
+
+/// The user's toggle: the new `(pref, forced_open)`.
+/// * Hiding it in a wide window is the user's choice and is remembered.
+/// * Hiding what they opened in a narrow window only ends that opening: wide again, their
+///   remembered choice shows it.
+/// * Showing it remembers the choice, and in a narrow window marks it as opened there.
+pub fn sidebar_toggled(pref: bool, forced_open: bool, window_width: f32) -> (bool, bool) {
+    let narrow = window_width < AUTO_COLLAPSE_WIDTH;
+    if sidebar_shown(pref, forced_open, window_width) {
+        if narrow {
+            (pref, false)
+        } else {
+            (false, forced_open)
+        }
+    } else {
+        (true, narrow)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -430,5 +462,41 @@ mod tests {
         // Not an SSH pane: the pane path tells the user what to do.
         assert_eq!(files_key(false, false, true, false), FilesKey::Pane);
         assert_eq!(files_key(false, false, false, false), FilesKey::Pane);
+    }
+}
+
+#[cfg(test)]
+mod sidebar_tests {
+    use super::*;
+
+    #[test]
+    fn a_narrow_window_hides_the_panel_unless_the_user_opened_it_there() {
+        assert!(!sidebar_shown(true, false, 899.0));
+        assert!(sidebar_shown(true, true, 899.0));
+        assert!(sidebar_shown(true, false, 900.0));
+        assert!(!sidebar_shown(false, false, 1400.0));
+        // An opening made in a narrow window does nothing for a user who turned the panel off.
+        assert!(!sidebar_shown(false, true, 700.0));
+    }
+
+    #[test]
+    fn opening_in_a_narrow_window_is_remembered_as_the_users_choice() {
+        let (pref, forced) = sidebar_toggled(true, false, 700.0);
+        assert!(sidebar_shown(pref, forced, 700.0));
+        assert!(pref);
+        // Closing it again ends the opening only: a wide window shows it as the user had it.
+        let (pref, forced) = sidebar_toggled(pref, forced, 700.0);
+        assert!(!sidebar_shown(pref, forced, 700.0));
+        assert!(sidebar_shown(pref, forced, 1200.0));
+    }
+
+    #[test]
+    fn hiding_in_a_wide_window_is_remembered_and_survives_a_narrow_trip() {
+        let (pref, forced) = sidebar_toggled(true, false, 1200.0);
+        assert!(!pref);
+        assert!(!sidebar_shown(pref, forced, 1200.0));
+        assert!(!sidebar_shown(pref, forced, 700.0));
+        let (pref, forced) = sidebar_toggled(pref, forced, 1200.0);
+        assert!(pref && sidebar_shown(pref, forced, 1200.0));
     }
 }

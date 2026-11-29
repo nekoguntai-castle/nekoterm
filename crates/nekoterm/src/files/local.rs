@@ -730,6 +730,7 @@ impl Render for LocalView {
 
         let nav = div()
             .flex()
+            .flex_wrap()
             .flex_row()
             .items_center()
             .gap(px(4.0))
@@ -760,24 +761,10 @@ impl Render for LocalView {
             .child(
                 div()
                     .flex_1()
-                    .min_w(px(80.0))
+                    .min_w(px(140.0))
                     .child(self.path_field.clone()),
             )
-            .child(self.small_button(
-                "local-hidden",
-                if self.listing.show_hidden() {
-                    "Hidden: shown"
-                } else {
-                    "Hidden: off"
-                },
-                true,
-                &p,
-                cx.listener(|this, _e: &ClickEvent, _w, cx| {
-                    let s = !this.listing.show_hidden();
-                    this.listing.set_show_hidden(s);
-                    cx.notify();
-                }),
-            ));
+            ;
         let nav = if cfg!(windows) {
             nav.child(self.small_button(
                 "local-drives",
@@ -789,6 +776,22 @@ impl Render for LocalView {
         } else {
             nav
         };
+        let opts = div()
+            .flex()
+            .flex_row()
+            .px(px(6.0))
+            .pb(px(2.0))
+            .flex_none()
+            .child(rows::hidden_toggle(
+                "local-hidden",
+                self.listing.show_hidden(),
+                &p,
+                cx.listener(|this, _e: &ClickEvent, _w, cx| {
+                    let s = !this.listing.show_hidden();
+                    this.listing.set_show_hidden(s);
+                    cx.notify();
+                }),
+            ));
 
         let header = div()
             .flex()
@@ -937,6 +940,7 @@ impl Render for LocalView {
             })
             .child(measure)
             .child(nav)
+            .child(opts)
             .child(header)
             .child(body)
             .child(status)
