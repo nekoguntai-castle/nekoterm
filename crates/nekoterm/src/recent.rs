@@ -260,6 +260,8 @@ mod tests {
             sort_order: 0,
             last_used_at: used,
             use_count: 1,
+            env_label: None,
+            profile_id: None,
         }
     }
 

@@ -447,6 +447,14 @@ pub struct Root {
     /// The named profiles as last read (raw data, refreshed after every profile event and
     /// settings change; resolved values are never kept).
     profiles: Arc<Vec<Profile>>,
+    /// Counts changes of the settings, the profiles and the palette: what a tab mark is worked
+    /// out from (`look::pane_marking`).
+    look_gen: u64,
+    /// The tree generation the root last drew with (a tree that loads redraws the tab marks).
+    seen_tree_gen: u64,
+    mark_cache: look::MarkCacheCell,
+    last_env: std::cell::RefCell<crate::mark_cache::LastEnvMap<PaneId>>,
+    label_cache: std::cell::RefCell<Option<(u64, Arc<Vec<nekoterm_store::env_label::EnvLabel>>)>>,
     /// The generation of the newest settings read started, and of the newest one applied
     /// (`reload_all`).
     read_gen: u64,
@@ -791,6 +799,11 @@ impl Root {
             themes,
             theme_cache: HashMap::new(),
             profiles: Arc::new(Vec::new()),
+            look_gen: 0,
+            seen_tree_gen: 0,
+            mark_cache: Default::default(),
+            last_env: Default::default(),
+            label_cache: Default::default(),
             read_gen: 0,
             applied_gen: 0,
             preview: None,
@@ -834,6 +847,14 @@ impl Root {
             _sidebar_sub: None,
             cleanups: Vec::new(),
         };
+        // A tree that loads or changes redraws the marks that depend on it.
+        root._subs.push(cx.observe(&sidebar, |this, sb, cx| {
+            let g = sb.read(cx).tree_gen();
+            if g != this.seen_tree_gen {
+                this.seen_tree_gen = g;
+                cx.notify();
+            }
+        }));
         root._sidebar_sub = Some(cx.subscribe_in(
             &sidebar,
             window,
@@ -1528,7 +1549,11 @@ impl Root {
                 if full || *settings != *root.settings || *themes != *root.themes {
                     root.apply_settings(settings, themes, profiles, window, cx);
                 } else {
-                    root.profiles = profiles.clone();
+                    crate::mark_cache::assign_profiles(
+                        &mut root.profiles,
+                        &mut root.look_gen,
+                        profiles.clone(),
+                    );
                     cx.set_global(app::ProfilesGlobal(profiles));
                     root.apply_to_pane_ids(&ids, window, cx);
                     cx.notify();
@@ -1572,6 +1597,7 @@ impl Root {
             self.preview = None;
         }
         self.settings = settings.clone();
+        self.look_gen += 1;
         // The Recent connections section follows the history settings (on/off, how many are kept).
         if old.history_enabled != settings.history_enabled
             || old.history_max_quick_connect != settings.history_max_quick_connect
@@ -1581,7 +1607,11 @@ impl Root {
         self.update
             .update(cx, |u, cx| u.apply_settings(&settings, cx));
         self.themes = themes.clone();
-        self.profiles = profiles.clone();
+        crate::mark_cache::assign_profiles(
+            &mut self.profiles,
+            &mut self.look_gen,
+            profiles.clone(),
+        );
         cx.set_global(app::ProfilesGlobal(profiles));
         self.theme_cache.clear();
         cx.set_global(SettingsGlobal(settings.clone()));
@@ -1627,6 +1657,7 @@ impl Root {
         .to_string();
         let t = appearance::find_theme(&self.themes, &id);
         self.palette = Palette::from_theme(t);
+        self.look_gen += 1;
         cx.set_global(self.palette);
     }
 
@@ -5817,6 +5848,13 @@ impl Root {
                 PaneMark::Waiting => Some(p.warn),
                 PaneMark::None => None,
             };
+            // In a split every pane says what kind of session it holds (the tab's own mark
+            // follows the active pane): its mark in the top-left corner.
+            if several
+                && let Some(chip) = crate::ui::mark_bar::chip(&self.pane_marking(id, cx).0, &p)
+            {
+                cell = cell.child(div().absolute().top(px(4.0)).left(px(4.0)).child(chip));
+            }
             let receiving =
                 broadcast::shows_receiving(&self.broadcast, id, Some(active), &eligible);
             if let Some(color) = mark {
@@ -5998,35 +6036,36 @@ impl Render for Root {
             t.set_palette(p);
             t.set_anchor(crate::ui::toast::anchor_for(modal_open));
         });
+        self.prune_marks();
         let specs: Vec<TabSpec> = self
             .ws
             .tabs
             .iter()
             .enumerate()
             // A prompt in a tab that is not shown cannot take the keyboard: the tab gets a marker.
-            .map(|(i, t)| TabSpec {
-                id: t.id,
-                title: t.title.clone(),
-                modified: false,
-                // The active pane's badge, else any pane's: a tab with a pane being logged shows it.
-                kind_icon: std::iter::once(t.active)
-                    .chain(t.layout.leaves())
-                    .filter_map(|id| self.ws.pane(id))
-                    .filter_map(|p| p.view.terminal(cx))
-                    .find_map(|v| v.read(cx).log_status().badge()),
-                zoomed: t.zoom_indicator().is_some(),
-                tint: self.tab_tint(t.active),
-                // Any pane of the tab, so the look does not depend on which pane is active.
-                private: t
-                    .layout
-                    .leaves()
-                    .into_iter()
-                    .any(|id| self.ws.pane(id).is_some_and(|p| p.private)),
-                attention: panes::tab_attention(
-                    i == self.ws.active,
-                    t.active,
-                    &self.attention_panes(i, cx),
-                ),
+            .map(|(i, t)| {
+                let marking = self.pane_marking(t.active, cx);
+                TabSpec {
+                    id: t.id,
+                    title: t.title.clone(),
+                    modified: false,
+                    // The active pane's badge, else any pane's: a tab with a pane being logged shows it.
+                    kind_icon: std::iter::once(t.active)
+                        .chain(t.layout.leaves())
+                        .filter_map(|id| self.ws.pane(id))
+                        .filter_map(|p| p.view.terminal(cx))
+                        .find_map(|v| v.read(cx).log_status().badge()),
+                    zoomed: t.zoom_indicator().is_some(),
+                    tint: marking.1,
+                    mark: marking.0,
+                    // Any pane of the tab, so the look does not depend on which pane is active.
+                    private: self.tab_is_private(t),
+                    attention: panes::tab_attention(
+                        i == self.ws.active,
+                        t.active,
+                        &self.attention_panes(i, cx),
+                    ),
+                }
             })
             .collect();
         let this = cx.entity();

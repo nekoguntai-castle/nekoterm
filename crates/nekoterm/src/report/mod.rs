@@ -379,6 +379,8 @@ mod tests {
             sort_order: 0,
             last_used_at: None,
             use_count: 0,
+            env_label: None,
+            profile_id: None,
         }
     }
 
