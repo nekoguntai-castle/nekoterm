@@ -4,7 +4,7 @@
 //! text) and never the vault.
 
 use crate::app::{AppRequest, with_store};
-use crate::report::{self, Facts, InstallKind};
+use crate::report::{self, Facts};
 use crate::ui::modal::{ModalKey, dialog_key, modal_frame};
 use crate::ui::palette::{self, hsla};
 use crate::ui::scroll::scroll_container;
@@ -219,6 +219,7 @@ impl Render for ReportDialog {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::report::InstallKind;
 
     #[test]
     fn gpu_text_forms() {

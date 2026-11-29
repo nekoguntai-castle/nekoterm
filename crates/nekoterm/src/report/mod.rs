@@ -15,7 +15,7 @@
 pub mod redact;
 
 use nekoterm_store::settings::AppSettings;
-use nekoterm_store::settings_registry::{self, Kind};
+use nekoterm_store::settings_registry;
 use redact::{Context, Redactor};
 
 /// How many log lines the report holds.
@@ -212,10 +212,16 @@ pub fn render(
     o
 }
 
-/// Used by tests and by the dialog's size hint.
+/// Used by the tests: a listed setting cannot hold a secret, a list or a map.
+#[cfg(test)]
 pub fn is_listed_setting_safe(key: &str) -> bool {
-    settings_registry::find(key)
-        .is_some_and(|i| !i.secret_adjacent && !matches!(i.kind, Kind::TextList | Kind::ChordMap))
+    settings_registry::find(key).is_some_and(|i| {
+        !i.secret_adjacent
+            && !matches!(
+                i.kind,
+                settings_registry::Kind::TextList | settings_registry::Kind::ChordMap
+            )
+    })
 }
 
 #[cfg(test)]

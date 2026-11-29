@@ -303,16 +303,15 @@ fn match_profile(ch: &[char], i: usize) -> Option<(usize, &'static str)> {
     if ch[i].is_ascii_alphabetic()
         && !prev.is_some_and(|p| p.is_alphanumeric())
         && ch.get(i + 1) == Some(&':')
+        && let Some(j) = skip_sep(ch, i + 2)
     {
-        if let Some(j) = skip_sep(ch, i + 2) {
-            for dir in ["users", "documents and settings"] {
-                if starts_with_ci(ch, j, dir) {
-                    let k = j + dir.chars().count();
-                    if let Some(k2) = skip_sep(ch, k) {
-                        if let Some(e) = name_end(ch, k2) {
-                            return Some((e, "%USERPROFILE%"));
-                        }
-                    }
+        for dir in ["users", "documents and settings"] {
+            if starts_with_ci(ch, j, dir) {
+                let k = j + dir.chars().count();
+                if let Some(k2) = skip_sep(ch, k)
+                    && let Some(e) = name_end(ch, k2)
+                {
+                    return Some((e, "%USERPROFILE%"));
                 }
             }
         }
@@ -344,10 +343,9 @@ fn match_profile(ch: &[char], i: usize) -> Option<(usize, &'static str)> {
             && ch.get(i + 5).is_some_and(|c| c.is_ascii_alphabetic())
             && ch.get(i + 6) == Some(&'/')
             && starts_with_ci(ch, i + 7, "users/")
+            && let Some(e) = name_end(ch, i + 13)
         {
-            if let Some(e) = name_end(ch, i + 13) {
-                return Some((e, "~"));
-            }
+            return Some((e, "~"));
         }
         if rest("root", false) {
             let e = i + 5;
@@ -548,22 +546,20 @@ fn tokens(s: &str) -> String {
                 while idx < segs.len() {
                     let (sp, t) = segs[idx];
                     idx += 1;
-                    if sp {
-                        if let Some(p) = t.find(q) {
-                            out.push_str(&t[p..]);
-                            break;
-                        }
+                    if sp && let Some(p) = t.find(q) {
+                        out.push_str(&t[p..]);
+                        break;
                     }
                 }
             }
             continue;
         }
-        if let Some(kind) = key_seen.take() {
-            if text == "=" || text == ":" {
-                out.push_str(text);
-                armed = Some(kind);
-                continue;
-            }
+        if let Some(kind) = key_seen.take()
+            && (text == "=" || text == ":")
+        {
+            out.push_str(text);
+            armed = Some(kind);
+            continue;
         }
         let (rendered, next) = token(text);
         out.push_str(&rendered);
@@ -642,10 +638,11 @@ fn word(w: &str) -> String {
         return r;
     }
     let core = w.trim_end_matches(['.', ',', ':', '!', '?', '…', '*']);
-    if core.len() != w.len() && !core.is_empty() {
-        if let Some(r) = classify(core) {
-            return format!("{r}{}", &w[core.len()..]);
-        }
+    if core.len() != w.len()
+        && !core.is_empty()
+        && let Some(r) = classify(core)
+    {
+        return format!("{r}{}", &w[core.len()..]);
     }
     w.to_string()
 }
@@ -656,10 +653,10 @@ fn url_token(t: &str, p: usize) -> String {
         .rfind(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')))
         .map_or(0, |i| i + 1);
     let (prefix, scheme) = (&t[..start], &t[start..p]);
-    if let Some(pe) = prefix.strip_suffix('=') {
-        if secret_kind(pe).is_some() {
-            return format!("{pe}={REDACTED}");
-        }
+    if let Some(pe) = prefix.strip_suffix('=')
+        && secret_kind(pe).is_some()
+    {
+        return format!("{pe}={REDACTED}");
     }
     let prefix = if prefix.is_empty() {
         String::new()
@@ -696,16 +693,16 @@ fn url_token(t: &str, p: usize) -> String {
 
 /// `host`, `host:port`, `[v6]`, `[v6]:port` -> (host, ":port" or "").
 fn split_host_port(hp: &str) -> (&str, &str) {
-    if hp.starts_with('[') {
-        if let Some(e) = hp.find(']') {
-            let rest = &hp[e + 1..];
-            let port = if is_port(rest.strip_prefix(':').unwrap_or("x")) {
-                rest
-            } else {
-                ""
-            };
-            return (&hp[..e + 1], port);
-        }
+    if hp.starts_with('[')
+        && let Some(e) = hp.find(']')
+    {
+        let rest = &hp[e + 1..];
+        let port = if is_port(rest.strip_prefix(':').unwrap_or("x")) {
+            rest
+        } else {
+            ""
+        };
+        return (&hp[..e + 1], port);
     }
     match hp.rfind(':') {
         Some(c) if is_port(&hp[c + 1..]) => (&hp[..c], &hp[c..]),
@@ -761,15 +758,12 @@ fn ipv4(w: &str) -> Option<String> {
         None => (w, ""),
     };
     addr.parse::<Ipv4Addr>().ok()?;
-    let tail = if tail.starts_with(':') && is_port(&tail[1..]) {
-        tail
-    } else if tail.starts_with('/') && tail[1..].bytes().all(|b| b.is_ascii_digit()) {
-        tail
-    } else if tail.is_empty() {
-        ""
-    } else {
+    let tail_ok = tail.is_empty()
+        || (tail.starts_with(':') && is_port(&tail[1..]))
+        || (tail.starts_with('/') && tail[1..].bytes().all(|b| b.is_ascii_digit()));
+    if !tail_ok {
         return None;
-    };
+    }
     Some(format!("<ip>{tail}"))
 }
 

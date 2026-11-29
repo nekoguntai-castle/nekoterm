@@ -57,6 +57,7 @@ impl Ring {
         self.lines.iter().skip(skip).cloned().collect()
     }
 
+    #[cfg(test)]
     pub fn len(&self) -> usize {
         self.lines.len()
     }
