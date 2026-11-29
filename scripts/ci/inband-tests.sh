@@ -59,11 +59,12 @@ unset NEKOTERM_INBAND_TESTS
 
 # Use --all-features so cargo reuses the single nekoterm-core build shared with ssh-tests.sh
 # and telnet-tests.sh. Compile all targets up front (no-op when already pre-built by the job),
-# then run four disjoint groups concurrently:
+# then run five disjoint groups concurrently:
 #   1. unit tests + trzsz reference tests (serialized on /tmp/* inside the container) + driver/sink/fuzz/random
-#   2. inband_interop::xmodem_variants_download_and_upload (sx/rx only, ~3 min)
-#   3. inband_interop::ymodem_batch_download_and_upload (sb/rb only, ~50 s)
-#   4. remaining inband_interop tests serialized (keeps zmodem pkill cancel tests isolated)
+#   2. inband_interop::xmodem_variants_download_and_upload_pty (sx/rx over PTY)
+#   3. inband_interop::xmodem_variants_download_and_upload_ssh (sx/rx over SSH)
+#   4. inband_interop::ymodem_batch_download_and_upload (sb/rb only, ~50 s)
+#   5. remaining inband_interop tests serialized (keeps zmodem pkill cancel tests isolated)
 cargo test --release -p nekoterm-core --all-features \
   --lib \
   --test inband_suite --test inband_regress --test inband_interop \
@@ -88,26 +89,31 @@ set +e
 pid1=$!
 
 cargo test --release -p nekoterm-core --all-features --test inband_interop \
-  --no-fail-fast -- xmodem_variants_download_and_upload --exact --nocapture >"$WORK/2-xmodem.log" 2>&1 &
+  --no-fail-fast -- xmodem_variants_download_and_upload_pty --exact --nocapture >"$WORK/2-xmodem-pty.log" 2>&1 &
 pid2=$!
 
 cargo test --release -p nekoterm-core --all-features --test inband_interop \
-  --no-fail-fast -- ymodem_batch_download_and_upload --exact --nocapture >"$WORK/3-ymodem.log" 2>&1 &
+  --no-fail-fast -- xmodem_variants_download_and_upload_ssh --exact --nocapture >"$WORK/3-xmodem-ssh.log" 2>&1 &
 pid3=$!
 
 cargo test --release -p nekoterm-core --all-features --test inband_interop \
-  --no-fail-fast -- --skip xmodem_variants_download_and_upload --skip ymodem_batch_download_and_upload --nocapture --test-threads 1 >"$WORK/4-interop.log" 2>&1 &
+  --no-fail-fast -- ymodem_batch_download_and_upload --exact --nocapture >"$WORK/4-ymodem.log" 2>&1 &
 pid4=$!
+
+cargo test --release -p nekoterm-core --all-features --test inband_interop \
+  --no-fail-fast -- --skip xmodem_variants_download_and_upload_pty --skip xmodem_variants_download_and_upload_ssh --skip ymodem_batch_download_and_upload --nocapture --test-threads 1 >"$WORK/5-interop.log" 2>&1 &
+pid5=$!
 
 wait "$pid1"; st1=$?
 wait "$pid2"; st2=$?
 wait "$pid3"; st3=$?
 wait "$pid4"; st4=$?
+wait "$pid5"; st5=$?
 set -e
 
-cat "$WORK/1-core.log" "$WORK/2-xmodem.log" "$WORK/3-ymodem.log" "$WORK/4-interop.log" | tee "$LOG"
+cat "$WORK/1-core.log" "$WORK/2-xmodem-pty.log" "$WORK/3-xmodem-ssh.log" "$WORK/4-ymodem.log" "$WORK/5-interop.log" | tee "$LOG"
 status=0
-for st in "$st1" "$st2" "$st3" "$st4"; do
+for st in "$st1" "$st2" "$st3" "$st4" "$st5"; do
   [ "$st" -eq 0 ] || status="$st"
 done
 [ "$status" -eq 0 ] || exit "$status"
