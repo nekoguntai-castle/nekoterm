@@ -150,9 +150,10 @@ impl Draft {
         self.edited = self.saved.clone();
     }
 
-    /// The edits were written: they are the saved theme now.
-    pub fn mark_saved(&mut self) {
-        self.saved = self.edited.clone();
+    /// `written` (the snapshot that went to the store) is the saved theme now. Edits made after
+    /// the snapshot was taken stay unsaved.
+    pub fn mark_saved(&mut self, written: &Theme) {
+        self.saved = written.clone();
     }
 }
 
@@ -185,7 +186,8 @@ mod tests {
         let mut d = Draft::open(&copy).expect("a copy is editable");
         d.set_hex(Slot::Background, "#102030").unwrap();
         store.update_theme(d.theme()).expect("custom themes save");
-        d.mark_saved();
+        let written = d.theme().clone();
+        d.mark_saved(&written);
         assert!(!d.is_dirty());
         let back = store.get_theme(&copy.id).unwrap();
         assert_eq!(back.background, Color::new(0x10, 0x20, 0x30));
@@ -195,6 +197,24 @@ mod tests {
         let mut forged = orig.clone();
         forged.background = Color::new(1, 2, 3);
         assert!(store.update_theme(&forged).is_err());
+    }
+
+    #[test]
+    fn an_edit_typed_while_the_write_runs_stays_unsaved() {
+        let mut d = Draft::open(&custom()).unwrap();
+        d.set_hex(Slot::Background, "#102030").unwrap();
+        // The snapshot handed to the background write.
+        let written = d.theme().clone();
+        // Typed while the write runs.
+        d.set_hex(Slot::Cursor, "#0a0b0c").unwrap();
+        d.mark_saved(&written);
+        assert!(d.is_dirty(), "the newer edit is still unsaved");
+        assert!(d.slot_changed(Slot::Cursor));
+        assert!(
+            !d.slot_changed(Slot::Background),
+            "the written edit is saved"
+        );
+        assert_eq!(d.color(Slot::Cursor), Color::new(0x0a, 0x0b, 0x0c));
     }
 
     #[test]

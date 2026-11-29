@@ -838,6 +838,15 @@ static REGISTRY: &[SettingInfo] = &[
     .local_path()
     .keywords(&["wallpaper", "picture", "photo", "background", "image"]),
     row(
+        "ui.bg_image_kept",
+        Kind::Text,
+        DefaultValue::Absent(&DefaultValue::Text("")),
+        None,
+        "Kept background image",
+        "The picture the person chose before switching to a look without one; brought back by the Image look. The path stays on this PC",
+    )
+    .local_path(),
+    row(
         "ui.bg_image_fit",
         Kind::Choice(IMAGE_FITS),
         DefaultValue::Absent(&DefaultValue::Text("fill")),

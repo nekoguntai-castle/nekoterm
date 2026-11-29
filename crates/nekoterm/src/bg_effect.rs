@@ -137,6 +137,32 @@ pub fn migrate_legacy(s: &mut AppSettings) -> bool {
     s.extra.insert(MIGRATED_KEY.into(), serde_json::json!(true));
     true
 }
+/// The same migration for an import. A file written by an earlier build can bring a material
+/// without an opacity; the marker is already set here, so `migrate_legacy` would do nothing and
+/// the window would turn solid. `before` is what the settings were before the import. Only a
+/// material the import itself changed is touched. Returns true when it changed something.
+pub fn migrate_imported(before: &AppSettings, after: &mut AppSettings) -> bool {
+    let material = |s: &AppSettings| {
+        s.extra
+            .get(EFFECT_KEY)
+            .and_then(|v| v.as_str())
+            .filter(|v| matches!(*v, "mica" | "mica_alt" | "acrylic"))
+            .map(str::to_owned)
+    };
+    let brought = material(after);
+    if brought.is_none() || brought == material(before) || after.extra.contains_key(OPACITY_KEY) {
+        return false;
+    }
+    after
+        .extra
+        .insert(OPACITY_KEY.into(), serde_json::json!(LEGACY_OPACITY));
+    after
+        .extra
+        .entry(crate::readable::KEY.to_string())
+        .or_insert_with(|| serde_json::json!("off"));
+    true
+}
+
 /// How the window looks to the system.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
@@ -424,6 +450,34 @@ mod tests {
         assert_eq!(a[0], (Effect::Frosted, None));
         assert_eq!(a[1], (Effect::Tinted, Some("needs Windows 11".to_string())));
         assert_eq!(a[2], (Effect::Clear, None));
+    }
+
+    #[test]
+    fn importing_an_older_file_with_a_material_and_no_opacity_keeps_it_see_through() {
+        // The marker is set (the start-up migration ran long ago).
+        let mut before = AppSettings::default();
+        before.extra.insert(MIGRATED_KEY.into(), json!(true));
+        let mut after = before.clone();
+        after.extra.insert(EFFECT_KEY.into(), json!("mica"));
+        assert!(
+            !migrate_legacy(&mut after.clone()),
+            "the start-up one does nothing now"
+        );
+        assert!(migrate_imported(&before, &mut after));
+        assert_eq!(opacity(&after), LEGACY_OPACITY);
+        assert_eq!(after.extra[crate::readable::KEY], json!("off"));
+        // A file that brings its own opacity, a material that was already there, or no material.
+        let mut a = before.clone();
+        a.extra.insert(EFFECT_KEY.into(), json!("acrylic"));
+        a.extra.insert(OPACITY_KEY.into(), json!(100));
+        assert!(!migrate_imported(&before, &mut a));
+        let mut had = before.clone();
+        had.extra.insert(EFFECT_KEY.into(), json!("mica"));
+        let mut a = had.clone();
+        assert!(!migrate_imported(&had, &mut a), "not changed by the import");
+        let mut a = before.clone();
+        a.extra.insert(EFFECT_KEY.into(), json!("clear"));
+        assert!(!migrate_imported(&before, &mut a));
     }
 
     #[test]
