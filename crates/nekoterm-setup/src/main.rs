@@ -4,6 +4,7 @@
 
 mod cli;
 mod payload;
+mod running;
 
 #[cfg(windows)]
 mod install;
