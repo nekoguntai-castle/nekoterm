@@ -122,9 +122,11 @@ pub fn render_rows(
                 p.text_dim
             };
             let mut name = div()
+                .id(("fname", ix))
                 .flex_1()
                 .min_w(px(0.0))
                 .truncate()
+                .tooltip(crate::ui::tooltip::tooltip(e.shown.clone(), p))
                 .child(e.shown.clone());
             if e.is_dir() {
                 name = name.font_weight(gpui::FontWeight::SEMIBOLD);
@@ -227,4 +229,38 @@ pub fn render_rows(
             )
         })
         .collect()
+}
+
+/// The "Show hidden files" check box of both browsers: a fixed-size box and a label that never
+/// changes (the state is the box, so the control keeps its width and cannot push its neighbours).
+pub fn hidden_toggle(
+    id: &'static str,
+    on: bool,
+    p: &Palette,
+    click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> gpui::Stateful<gpui::Div> {
+    let hover = p.hover;
+    div()
+        .id(id)
+        .flex_none()
+        .h(px(22.0))
+        .px(px(4.0))
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(5.0))
+        .rounded(px(3.0))
+        .text_size(px(12.0))
+        .text_color(hsla(p.text))
+        .cursor_pointer()
+        .hover(move |s| s.bg(hsla(hover)))
+        .child(
+            div()
+                .w(px(14.0))
+                .flex_none()
+                .text_size(px(14.0))
+                .child(if on { "\u{2611}" } else { "\u{2610}" }),
+        )
+        .child("Show hidden files")
+        .on_click(click)
 }

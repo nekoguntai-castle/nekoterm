@@ -481,6 +481,10 @@ pub struct Root {
     keymap: Keymap,
     sidebar: Entity<Sidebar>,
     sidebar_visible: bool,
+    /// The user's own choice for the panel (saved); `sidebar_visible` is what is drawn.
+    sidebar_pref: bool,
+    /// The user opened the panel while the window was narrow.
+    sidebar_forced: bool,
     sidebar_width: f32,
     /// What the left panel shows and how it is split (remembered in the settings).
     panel: crate::left_panel::PanelState,
@@ -846,6 +850,8 @@ impl Root {
             keymap,
             sidebar: sidebar.clone(),
             sidebar_visible: true,
+            sidebar_pref: true,
+            sidebar_forced: false,
             sidebar_width: DEFAULT_SIDEBAR_WIDTH,
             panel: Default::default(),
             docks: Vec::new(),
@@ -1669,7 +1675,8 @@ impl Root {
         }
         self.load_panel(&settings, window, cx);
         if let Some(v) = app::extra_bool(&settings, app::ui_keys::SIDEBAR_VISIBLE) {
-            self.sidebar_visible = v;
+            self.sidebar_pref = v;
+            self.apply_sidebar_shown(window, cx);
         }
         self.refresh_palette(cx);
         self.apply_to_panes(window, cx);
@@ -2150,12 +2157,6 @@ impl Root {
             SshEvent::TitleChanged => this.pane_title_changed(id, window, cx),
             SshEvent::Typed(t) => this.typed_in(id, t, cx),
             SshEvent::ContextMenu(r) => this.open_term_menu(id, r.clone(), window, cx),
-            SshEvent::OpenFiles => {
-                this.pane_clicked(id, window, cx);
-                if this.ws.is_active(id) && !this.focus_state(window, cx).blocks_content() {
-                    this.open_files(None, window, cx);
-                }
-            }
             SshEvent::PasteRequested { text, hidden } => {
                 this.paste_in(id, text.clone(), *hidden, window, cx)
             }
@@ -5093,17 +5094,39 @@ impl Root {
         );
     }
 
+    /// The user (or a shortcut that needs the panel) shows or hides the left panel. The user's
+    /// choice is remembered; a narrow window hides the panel by itself (`left_panel::sidebar_shown`).
     fn set_sidebar_visible(&mut self, v: bool, window: &mut Window, cx: &mut Context<Self>) {
         crate::stats::trace(if v { "sidebar-show" } else { "sidebar-hide" });
-        if self.sidebar_visible != v {
-            self.sidebar_visible = v;
-            self.save_extra(app::ui_keys::SIDEBAR_VISIBLE, serde_json::json!(v), cx);
+        let width = f32::from(window.viewport_size().width);
+        if crate::left_panel::sidebar_shown(self.sidebar_pref, self.sidebar_forced, width) != v {
+            let (pref, forced) =
+                crate::left_panel::sidebar_toggled(self.sidebar_pref, self.sidebar_forced, width);
+            if pref != self.sidebar_pref {
+                self.save_extra(app::ui_keys::SIDEBAR_VISIBLE, serde_json::json!(pref), cx);
+            }
+            self.sidebar_pref = pref;
+            self.sidebar_forced = forced;
+        }
+        self.apply_sidebar_shown(window, cx);
+        self.sync_focus(window, cx);
+    }
+
+    /// Bring `sidebar_visible` in line with the user's choice and the window's width.
+    fn apply_sidebar_shown(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let width = f32::from(window.viewport_size().width);
+        // A wide window ends an opening made while it was narrow.
+        if width >= crate::left_panel::AUTO_COLLAPSE_WIDTH {
+            self.sidebar_forced = false;
+        }
+        let shown = crate::left_panel::sidebar_shown(self.sidebar_pref, self.sidebar_forced, width);
+        if shown != self.sidebar_visible {
+            self.sidebar_visible = shown;
             self.resize_all(window, cx);
         }
-        if !v && self.left_has_focus(window, cx) {
+        if !shown && self.left_has_focus(window, cx) {
             self.intent = Some(Intent::ActivePane);
         }
-        self.sync_focus(window, cx);
         cx.notify();
     }
 
@@ -6377,6 +6400,18 @@ impl Render for Root {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.check_term_menu(window, cx);
         self.check_tab_menu(window, cx);
+        // A window resized across the narrow limit shows or hides the left panel (once, after this
+        // frame: the layout of the panes follows).
+        let width = f32::from(window.viewport_size().width);
+        if crate::left_panel::sidebar_shown(self.sidebar_pref, self.sidebar_forced, width)
+            != self.sidebar_visible
+            || (self.sidebar_forced && width >= crate::left_panel::AUTO_COLLAPSE_WIDTH)
+        {
+            let this = cx.entity();
+            window.defer(cx, move |window, cx| {
+                this.update(cx, |r, cx| r.apply_sidebar_shown(window, cx))
+            });
+        }
         let p = self.palette;
         // Safety net of the focus model (ui/focus.rs): if, after the last frame, focus sits
         // somewhere the owner does not accept, fix it once this frame has been drawn.
@@ -6439,6 +6474,28 @@ impl Render for Root {
             this.clone(),
             this.clone(),
         );
+        let files_chrome = self.files_button_in_chrome(cx).then(|| {
+            let t_files = this.clone();
+            let hover = p.hover;
+            div()
+                .id("open-files")
+                .px(px(8.0))
+                .mx(px(2.0))
+                .h(px(22.0))
+                .flex()
+                .items_center()
+                .rounded(px(4.0))
+                .border_1()
+                .border_color(hsla(p.border))
+                .text_size(px(12.0))
+                .text_color(hsla(p.text))
+                .cursor_pointer()
+                .hover(move |s| s.bg(hsla(hover)))
+                .child("Files")
+                .on_click(move |_e, window, cx| {
+                    t_files.update(cx, |r, cx| r.run_action(Action::OpenFiles, window, cx))
+                })
+        });
         let tab_bar = div()
             .flex()
             .flex_row()
@@ -6491,6 +6548,7 @@ impl Render for Root {
                 &tab_hooks,
                 &self.tab_scroll,
             )))
+            .children(files_chrome)
             .child(
                 div()
                     .id("open-settings")

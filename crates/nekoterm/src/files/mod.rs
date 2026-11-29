@@ -2623,6 +2623,7 @@ impl Render for FilesView {
 
         let nav = div()
             .flex()
+            .flex_wrap()
             .flex_row()
             .items_center()
             .gap(px(4.0))
@@ -2653,24 +2654,9 @@ impl Render for FilesView {
             .child(
                 div()
                     .flex_1()
-                    .min_w(px(80.0))
+                    .min_w(px(140.0))
                     .child(self.path_field.clone()),
-            )
-            .child(self.small_button(
-                "files-hidden",
-                if self.listing.show_hidden() {
-                    "Hidden: shown"
-                } else {
-                    "Hidden: off"
-                },
-                true,
-                &p,
-                cx.listener(|this, _e: &ClickEvent, _w, cx| {
-                    let s = !this.listing.show_hidden();
-                    this.listing.set_show_hidden(s);
-                    cx.notify();
-                }),
-            ));
+            );
 
         let actions = div()
             .flex()
@@ -2729,6 +2715,16 @@ impl Render for FilesView {
                 true,
                 &p,
                 cx.listener(|this, _e: &ClickEvent, _w, cx| this.copy_path(cx)),
+            ))
+            .child(rows::hidden_toggle(
+                "files-hidden",
+                self.listing.show_hidden(),
+                &p,
+                cx.listener(|this, _e: &ClickEvent, _w, cx| {
+                    let s = !this.listing.show_hidden();
+                    this.listing.set_show_hidden(s);
+                    cx.notify();
+                }),
             ));
 
         // Breadcrumbs: each part goes to its folder (the real bytes, not the drawn text).
