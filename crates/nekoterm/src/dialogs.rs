@@ -73,6 +73,11 @@ pub fn open(root: &mut Root, kind: DialogKind, window: &mut Window, cx: &mut Con
             let d = cx.new(crate::shell_ui::ShellSetupDialog::new);
             root.push_modal(d, window, cx);
         }
+        DialogKind::ReportProblem => {
+            let gpu = window.gpu_specs().map(|g| crate::report_ui::gpu_text(&g));
+            let d = cx.new(|cx| crate::report_ui::ReportDialog::new(gpu, cx));
+            root.push_modal(d, window, cx);
+        }
         DialogKind::Custom { view, focus } => root.push_custom_modal(view, focus),
     }
 }
