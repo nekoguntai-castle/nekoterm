@@ -66,6 +66,12 @@ pub fn set_max_height(px_height: f32) {
     MAX_HEIGHT_BITS.store(px_height.to_bits(), std::sync::atomic::Ordering::Relaxed);
 }
 
+/// The value `set_max_height` last stored, 0 when none (the sweep test puts it back).
+#[cfg(test)]
+pub(crate) fn raw_max_height() -> f32 {
+    f32::from_bits(MAX_HEIGHT_BITS.load(std::sync::atomic::Ordering::Relaxed))
+}
+
 fn max_height() -> f32 {
     let v = f32::from_bits(MAX_HEIGHT_BITS.load(std::sync::atomic::Ordering::Relaxed));
     if v >= 100.0 { v } else { 560.0 }

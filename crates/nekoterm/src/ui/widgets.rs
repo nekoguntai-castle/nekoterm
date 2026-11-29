@@ -17,6 +17,9 @@ thread_local! {
     static PROBE_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static PROBE_SEGMENTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static PROBE_EPOCH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// What the test needs to name a row or control in a message: (kind, number, text).
+    #[cfg(test)]
+    static PROBE_TEXT: std::cell::RefCell<Vec<(&'static str, usize, String)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// The number of the item being built: taken from `counter` by the first part that asks.
@@ -47,6 +50,25 @@ pub(crate) fn reset_probe_numbers() {
     PROBE_ROWS.with(|c| c.set(0));
     PROBE_SEGMENTED.with(|c| c.set(0));
     PROBE_EPOCH.with(|c| c.set(c.get() + 1));
+    PROBE_TEXT.with(|t| t.borrow_mut().clear());
+}
+
+/// Remember the text (label or id) of probe `n` of `kind`.
+#[cfg(test)]
+fn note_probe_text(kind: &'static str, n: usize, text: String) {
+    PROBE_TEXT.with(|t| t.borrow_mut().push((kind, n, text)));
+}
+
+/// The label of form row `n` or the id of segmented control `n` of the last draw.
+#[cfg(test)]
+pub(crate) fn probe_text(kind: &'static str, n: usize) -> Option<String> {
+    PROBE_TEXT.with(|t| {
+        t.borrow()
+            .iter()
+            .rev()
+            .find(|(k, i, _)| *k == kind && *i == n)
+            .map(|(_, _, s)| s.clone())
+    })
 }
 
 /// How many form rows and segmented controls were built since the last reset.
@@ -233,16 +255,18 @@ pub fn segmented(
         boxed = boxed.child(s);
     }
     let mine = std::cell::Cell::new(None);
+    let id: ElementId = id.into();
+    let probe_id = id.clone();
     div()
         .id(id)
         .flex()
         .flex_row()
         .debug_selector(|| {
-            format!(
-                "segmented-wrap-{}-{}",
-                probe_epoch(),
-                probe_number(&PROBE_SEGMENTED, &mine)
-            )
+            let n = probe_number(&PROBE_SEGMENTED, &mine);
+            let _ = &probe_id;
+            #[cfg(test)]
+            note_probe_text("segmented", n, probe_id.to_string());
+            format!("segmented-wrap-{}-{n}", probe_epoch())
         })
         .child(boxed)
 }
@@ -334,7 +358,12 @@ fn build_form_row(
         div()
             .text_size(px(13.0))
             .text_color(hsla(p.text))
-            .debug_selector(|| probe("label"))
+            .debug_selector(|| {
+                let name = probe("label");
+                #[cfg(test)]
+                note_probe_text("row", probe_number(&PROBE_ROWS, &mine), label.to_string());
+                name
+            })
             .child(label),
     );
     if let Some(h) = hint {
