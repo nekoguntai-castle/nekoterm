@@ -39,14 +39,14 @@ check off (the server must see no request). The unit and integration tests that 
 `scripts/test-update-hooks.sh` (own target directory; no dev-dependency turns the feature on), and `scripts/ci/check-no-test-hooks.sh`
 fails if a normal `--workspace --all-targets` build says "test hooks" in `--version`.
 
-`scripts/e2e-focus.sh`, `scripts/e2e-secrets.sh` and `scripts/e2e-paths.sh` are regression scripts of the same kind (they need the
-SSH fixture and use a throwaway data directory seeded by `cargo test -p nekoterm-seed seed_vault_bookmarks -- --ignored`):
+`scripts/e2e-focus.sh`, `scripts/e2e-secrets.sh`, `scripts/e2e-secrets-offers.sh`, `scripts/e2e-paths.sh` and `scripts/e2e-autolock.sh` are regression scripts of the same kind (the first four need the
+SSH fixture and all use a throwaway data directory seeded by `cargo test -p nekoterm-seed seed_vault_bookmarks -- --ignored`):
 keyboard ownership (see [shell and focus notes](features/application-shell.md)); the secrets lifecycle (a password in the quick-connect address is refused, a cancelled unlock does
 not start a connection later, a locked vault makes a dropped tab ask for the master password, the save offer does not take the
-keyboard; locking the vault during a connection attempt, the save offer after a retarget, with a locked vault and with a cancelled
-unlock); and the paths the first script does not reach (every Settings section, keybinding capture with conflict, terminal-key
+keyboard; and in `e2e-secrets-offers.sh`, locking the vault during a connection attempt, the save offer after a retarget, with a locked vault, with a cancelled
+unlock, and locking while a save is busy); and the paths the first script does not reach (every Settings section, keybinding capture with conflict, terminal-key
 warning and refusal to unbind Settings or the palette, quick-connect suggestions and "Save as bookmark", saved-passwords manager
-unlock / reveal / change master password / delete, a failed startup forward, auto-lock after an idle minute, the temporary profile).
+unlock / reveal / change master password / delete, a failed startup forward, the temporary profile, and in `e2e-autolock.sh`, auto-lock after an idle minute without the SSH fixture).
 `scripts/perf-blink.sh` measures the idle cost of the blinking cursor.
 
 `scripts/e2e-ssh.sh [dir]` does the same for SSH against the docker fixture in
@@ -116,10 +116,10 @@ group is `scripts/ci/e2e-groups.txt`:
 
 | group | needs | scripts |
 |---|---|---|
-| `gui` | nothing (own fake devices and servers) | `e2e-shell-integration.sh`, `e2e-bindings.sh`, `e2e-update.sh`, `e2e-keychain-wait.sh`, `e2e.sh`, `e2e-serial.sh` |
-| `ssh-1` | SSH fixture | `e2e-secrets.sh`, `e2e-x11.sh`, `e2e-focus.sh`, `e2e-app.sh`, `e2e-ssh.sh` |
-| `ssh-2` | SSH fixture | `e2e-paths.sh`, `e2e-panes.sh`, `e2e-sftp-browser.sh` |
-| `mixed` | telnet fixture (`e2e-telnet.sh`, `e2e-logging.sh`), both (`e2e-deep-links.sh`) or SSH (`e2e-batch.sh`, `e2e-quick-commands.sh`) | `e2e-batch.sh`, `e2e-logging.sh`, `e2e-quick-commands.sh`, `e2e-telnet.sh`, `e2e-deep-links.sh` |
+| `gui` | nothing (own fake devices and servers) | `e2e-autolock.sh`, `e2e-shell-integration.sh`, `e2e-update.sh`, `e2e-keychain-wait.sh`, `e2e-bindings.sh`, `e2e.sh`, `e2e-serial.sh` |
+| `ssh-1` | SSH fixture | `e2e-batch.sh`, `e2e-x11.sh`, `e2e-focus.sh`, `e2e-secrets.sh` |
+| `ssh-2` | SSH fixture | `e2e-sftp-browser.sh`, `e2e-app.sh`, `e2e-panes.sh`, `e2e-paths.sh`, `e2e-ssh.sh` |
+| `mixed` | telnet fixture (`e2e-telnet.sh`, `e2e-logging.sh`), both (`e2e-deep-links.sh`) or SSH (`e2e-quick-commands.sh`, `e2e-secrets-offers.sh`) | `e2e-quick-commands.sh`, `e2e-logging.sh`, `e2e-telnet.sh`, `e2e-deep-links.sh`, `e2e-secrets-offers.sh` |
 
 **Adding a script**: create `scripts/e2e-<name>.sh` and add one line `<group> e2e-<name>.sh` to
 `scripts/ci/e2e-groups.txt`. A script listed nowhere (or twice, or a group the workflow does not
