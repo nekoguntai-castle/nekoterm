@@ -73,6 +73,7 @@ check_case "mixed doc + UI" "$UI_SET" $'docs/testing.md\ncrates/nekoterm/src/vie
 check_case "leading ./ and trailing CR normalization" "need_gui_bin,e2e_ssh2" $'./docs/testing.md\r\n./scripts/e2e-paths.sh\r\n'
 check_case "unknown file fail-safe" "ALL" $'docs/testing.md\nsome/unrecognized/file.txt\n'
 check_case "ci.yml -> all true" "ALL" $'.forgejo/workflows/ci.yml\n'
+check_case "restore-third-party-mtime.sh -> all true" "ALL" $'scripts/ci/restore-third-party-mtime.sh\n'
 check_case "core crate -> all true" "ALL" $'crates/nekoterm-core/src/lib.rs\n'
 
 exit $fail

@@ -13,26 +13,26 @@
 #   mixed    telnet fixture (e2e-telnet, e2e-logging), both (e2e-deep-links) or SSH (e2e-batch, e2e-quick-commands); docker-socket runner
 # Balance: keep every group under about 25 minutes (the job timeout is 40).
 #
-# group   script
-gui       e2e.sh
+# group   script (ordered longest-first within each group for E2E_JOBS scheduling)
 gui       e2e-shell-integration.sh
 gui       e2e-bindings.sh
-gui       e2e-serial.sh
-gui       e2e-keychain-wait.sh
 gui       e2e-update.sh
-ssh-1     e2e-ssh.sh
-ssh-1     e2e-app.sh
-ssh-1     e2e-focus.sh
+gui       e2e-keychain-wait.sh
+gui       e2e.sh
+gui       e2e-serial.sh
 ssh-1     e2e-secrets.sh
 ssh-1     e2e-x11.sh
+ssh-1     e2e-focus.sh
+ssh-1     e2e-app.sh
+ssh-1     e2e-ssh.sh
 ssh-2     e2e-paths.sh
 ssh-2     e2e-panes.sh
 ssh-2     e2e-sftp-browser.sh
-mixed     e2e-telnet.sh
-mixed     e2e-logging.sh
-mixed     e2e-deep-links.sh
 mixed     e2e-batch.sh
+mixed     e2e-logging.sh
 mixed     e2e-quick-commands.sh
+mixed     e2e-telnet.sh
+mixed     e2e-deep-links.sh
 
 # Skips that are expected in CI (the script prints "skip: ..." when a tool is missing): none today. Anything
 # starting with "skip" fails the script. (An "allow-skip <script> <text>" line would list one.) The job installs

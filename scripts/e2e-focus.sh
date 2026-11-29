@@ -38,7 +38,7 @@ Host *
   IdentityAgent none
   IdentitiesOnly yes
 CFG
-export NEKOTERM_SSH_CONFIG="$OUT/ssh_config" NEKOTERM_KNOWN_HOSTS="$OUT/known_hosts" NEKOTERM_DATA_DIR="$OUT/data" SHELL=/bin/bash
+export NEKOTERM_SSH_CONFIG="$OUT/ssh_config" NEKOTERM_KNOWN_HOSTS="$OUT/known_hosts" NEKOTERM_DATA_DIR="$OUT/data" SHELL=/bin/bash O="$OUT"
 unset SSH_AUTH_SOCK
 export VK_ICD_FILENAMES=${VK_ICD_FILENAMES:-/usr/share/vulkan/icd.d/lvp_icd.json}
 N=$((90 + RANDOM % 500)); while [ -e "/tmp/.X11-unix/X$N" ]; do N=$((N + 1)); done
@@ -65,7 +65,7 @@ sleep 2.5
 $XI move $((WX+600)) $((WY+300))
 
 # Tab 1: a shell that echoes what it receives, line by line, into a file.
-$XI type "tee $OUT/leak1.txt"; key Return 0.5
+$XI type "tee \$O/leak1.txt"; key Return 0.5
 
 # --- 1 + 5: a second tab ends while Settings is open over it
 key ctrl+shift+t 1.5
@@ -98,7 +98,7 @@ check "the shell receives keys again once the dialogs are closed" 'grep -q "kjhg
 key ctrl+d 0.8
 
 # --- 3: an SSH prompt arriving in a background tab
-$XI type "tee $OUT/bg.txt"; key Return 0.3
+$XI type "tee \$O/bg.txt"; key Return 0.3
 key ctrl+shift+n 1.0
 $XI type "tester@127.0.0.1:$PORT_MODERN"; sleep 0.3
 key Return 0.0
@@ -179,9 +179,9 @@ W=""; for _ in $(seq 150); do W=$(xwininfo -root -tree | grep -E '1000x640' | gr
 WX=$(xwininfo -id "$W" | awk '/Absolute upper-left X/{print $4}'); WY=$(xwininfo -id "$W" | awk '/Absolute upper-left Y/{print $4}')
 sleep 2.5
 $XI move $((WX+600)) $((WY+300))
-$XI type "tee $OUT/t1.txt"; key Return 0.8
+$XI type "tee \$O/t1.txt"; key Return 0.8
 key ctrl+shift+t 1.5
-$XI type "tee $OUT/t2.txt"; key Return 0.8
+$XI type "tee \$O/t2.txt"; key Return 0.8
 key ctrl+shift+n 1.0
 $XI type "tester@127.0.0.1:$PORT_MODERN"; sleep 0.3
 key Return 0.0
@@ -221,7 +221,7 @@ check "7: no key typed under the stacked dialogs reached a shell" '! grep -q "st
 # --- 8: after the keyboard was used in the sidebar, the first click on the terminal gives it the keyboard
 # (the terminal's mouse gate is not left at "sidebar" by keyboard use).
 key ctrl+shift+t 1.5
-$XI type "tee $OUT/t8.txt"; key Return 0.8
+$XI type "tee \$O/t8.txt"; key Return 0.8
 key ctrl+shift+f 0.8
 $XI type "abc"; sleep 0.6
 $XI click $((WX+650)) $((WY+300)); sleep 0.8
@@ -242,7 +242,7 @@ connections() { ss -Htnp state established "( dport = :$PORT_MODERN )" 2>/dev/nu
 known() { grep -q "^\[127.0.0.1\]:$PORT_MODERN ssh-" "$OUT/known_hosts" 2>/dev/null; }
 rm -f "$OUT/known_hosts"
 key ctrl+shift+t 1.5
-$XI type "tee $OUT/t9.txt"; key Return 0.6
+$XI type "tee \$O/t9.txt"; key Return 0.6
 key ctrl+shift+n 1.0; $XI type "tester@127.0.0.1:$PORT_MODERN"; sleep 0.3; key Return 3.0
 shot 23-host-key-prompt
 # Ctrl+Shift+N over a prompt opens the quick-connect bar like it does over the sidebar; what is typed goes into the

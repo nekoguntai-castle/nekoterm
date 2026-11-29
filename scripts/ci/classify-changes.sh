@@ -220,6 +220,8 @@ while IFS= read -r f || [ -n "$f" ]; do
     | Cargo.toml | Cargo.lock | rust-toolchain.toml \
     | .forgejo/workflows/ci.yml \
     | scripts/ci/setup-rust.sh \
+    | scripts/ci/restore-third-party-mtime.sh \
+    | scripts/ci/test-restore-third-party-mtime.sh \
     | scripts/ci/classify-changes.sh \
     | scripts/ci/test-classify-changes.sh \
     | *)
