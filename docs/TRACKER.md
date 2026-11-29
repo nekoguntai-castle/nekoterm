@@ -76,6 +76,15 @@ Problems the owner found testing 0.1.0-rc.1 as a new user. One row each; a branc
 | rc.1 #2: quick connect for every protocol, Private, Recent | Windows | `feat/quick-connect-dialog` | in progress | Quick-connect bar extended (protocol SSH / Telnet / Serial, host, port, user, baud, Private box); `>_` button in the sidebar header, in the empty state, palette entry; Private = no history, no bookmark, no password offer, no auto session log, host keys trusted for the tab only (`ConnectOptions::session_trust`, never written to `known_hosts`), "Private" tab marker; "Recent connections" sidebar section (Connect, Save as bookmark, Remove, Clear). Pure parts in `quick_form.rs`. Not seen on screen yet; end-to-end checks (CI only): `scripts/e2e-paths.sh` section 3 (Private writes nothing, the same address without Private is recorded) |
 | rc.2 #4: Ctrl+Shift+Y opens another Files pane each time | Windows | `fix/files-toggle` | in progress | `open_files` is a toggle per tab and host (`crates/nekoterm/src/files_toggle.rs`, a pure decision over the active tab's panes by id, no stored link): no Files pane for the host in the tab opens one; one exists and the keyboard is elsewhere focuses it; the keyboard is in it (or the action comes from it) closes it (asking if transfers run) and returns the keyboard to a terminal pane of the same host. Same host = same bookmark, else same user, host name and port. The sidebar bookmark entry opens or focuses, never closes. Review fixes: nothing changes until the transfers question is answered, close only from the panes, private is part of the host, ended Files panes are not focused. Not seen on screen yet. |
 
+## Planned for 0.1.0-rc.4
+
+Confirmed by the owner on 2026-11-29. Not started; a branch name here means it is taken.
+
+| Item | Session | Branch | State | Notes |
+|---|---|---|---|---|
+| rc.4 #1: file browser in the left panel | Windows | — | not started | The Files browser docks in the left panel, with a Bookmarks / Files switch and an option to show both at once (stacked). Adds a local file browser next to the remote one, and drag and drop between local and remote on the existing transfer queue. Builds on the Files pane and the Ctrl+Shift+Y toggle. See `docs/ui-design.md` section 9, items 3 and 4 |
+| rc.4 #2: drag a tab onto another tab to split | Windows | — | not started | Dropping a dragged tab onto another tab docks it into that tab as a split pane (drop zones left, right, top, bottom). Builds on tab reorder by drag (`feat/tab-reorder`) and the split-pane tree. Estimated two to three days |
+
 ## Build order (not started)
 
 The owner set this order on 2026-11-26. Take items top to bottom; items in one group can run in parallel where they do not touch the same files.
