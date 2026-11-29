@@ -16,7 +16,7 @@ use crate::ui::slider::slider;
 use crate::ui::text_field::{FieldEvent, TextField};
 use crate::ui::tooltip::with_tooltip;
 use crate::ui::widgets::{
-    ButtonKind, button, focus_ring, form_row, message, section_title, segmented,
+    ButtonKind, button, focus_ring, form_row, form_row_stacked, message, section_title, segmented,
 };
 use gpui::{
     AnyElement, App, AppContext, ClickEvent, Context, Div, ElementId, Entity, InteractiveElement,
@@ -744,7 +744,7 @@ impl SettingsDialog {
             ))
             .child(self.setting_row(
                 bg_effect::EFFECT_KEY,
-                form_row("Window effect", None, effect, p),
+                form_row_stacked("Window effect", None, effect, p),
                 p,
                 cx,
             ))
@@ -761,7 +761,7 @@ impl SettingsDialog {
             ))
             .child(self.setting_row(
                 bg_image::FIT_KEY,
-                form_row("Image fit", None, fit, p),
+                form_row_stacked("Image fit", None, fit, p),
                 p,
                 cx,
             ))
@@ -779,7 +779,7 @@ impl SettingsDialog {
             ))
             .child(self.setting_row(
                 crate::readable::KEY,
-                form_row(
+                form_row_stacked(
                     "Minimum contrast",
                     Some("adjusts hard-to-read text colours".into()),
                     contrast,
