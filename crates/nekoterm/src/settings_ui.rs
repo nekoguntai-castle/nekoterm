@@ -57,6 +57,12 @@ pub const SECTIONS: &[(SettingsSection, &str)] = &[
     (SettingsSection::Profiles, "Profiles"),
 ];
 
+/// Does going from page `cur` to page `new` start at the top? A page change does; picking the
+/// page that is already shown keeps the place the user has scrolled to.
+pub fn scroll_resets(cur: SettingsSection, new: SettingsSection) -> bool {
+    cur != new
+}
+
 /// Move the section selection (clamped, no wrap).
 pub fn step_section(cur: SettingsSection, delta: isize) -> SettingsSection {
     let i = SECTIONS.iter().position(|(s, _)| *s == cur).unwrap_or(0) as isize;
@@ -1025,6 +1031,16 @@ impl SettingsDialog {
                 cx.notify();
             },
         );
+    }
+
+    /// Show another page. A different page starts at the top instead of keeping the previous
+    /// page's scroll offset.
+    fn switch_section(&mut self, sec: SettingsSection, cx: &mut Context<Self>) {
+        if scroll_resets(self.section, sec) {
+            self.scroll.set_offset(gpui::point(px(0.0), px(0.0)));
+        }
+        self.section = sec;
+        self.clear_search(cx);
     }
 
     fn duplicate_selected(&mut self, cx: &mut Context<Self>) {
@@ -2471,8 +2487,7 @@ impl Render for SettingsDialog {
                 .tab_index(0)
                 .cursor_pointer()
                 .on_click(cx.listener(move |this, _e, _w, cx| {
-                    this.section = sec;
-                    this.clear_search(cx);
+                    this.switch_section(sec, cx);
                     cx.notify();
                 }))
                 .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, window, cx| {
@@ -2481,8 +2496,7 @@ impl Render for SettingsDialog {
                         "down" => 1,
                         _ => return,
                     };
-                    this.section = step_section(this.section, d);
-                    this.clear_search(cx);
+                    this.switch_section(step_section(this.section, d), cx);
                     cx.stop_propagation();
                     cx.notify();
                     let _ = window;
@@ -2566,6 +2580,22 @@ mod tests {
 
     fn s(v: &[&str]) -> Vec<String> {
         v.iter().map(|x| x.to_string()).collect()
+    }
+
+    #[test]
+    fn a_page_change_resets_the_scroll_but_the_same_page_does_not() {
+        assert!(scroll_resets(
+            SettingsSection::General,
+            SettingsSection::Terminal
+        ));
+        assert!(scroll_resets(
+            SettingsSection::Profiles,
+            SettingsSection::General
+        ));
+        assert!(!scroll_resets(
+            SettingsSection::Terminal,
+            SettingsSection::Terminal
+        ));
     }
 
     #[test]
