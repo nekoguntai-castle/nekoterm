@@ -1,12 +1,14 @@
 #!/usr/bin/env bash
-# Two-phase helper to avoid rebuilding unchanged third_party/<crate> trees after
-# actions/checkout resets file mtimes to `now` on CI cache hits:
-#   restore [target_dir ...]   run BEFORE Cargo; backdates third_party/<crate> to
-#                              2020-01-01T00:00:00Z only when every target dir has a
-#                              matching stamp, otherwise clears mismatched stamps and
-#                              leaves source mtimes untouched.
+# Two-phase helper to avoid rebuilding unchanged third_party/<crate> trees and
+# self-contained internal crates (crates/nekoterm-store, crates/nekoterm-core,
+# which have no external include_str!/include_bytes! outside their own directories)
+# after actions/checkout resets file mtimes to `now` on CI cache hits:
+#   restore [target_dir ...]   run BEFORE Cargo; backdates matching tracked crate
+#                              trees to 2020-01-01T00:00:00Z only when every target
+#                              dir has a matching stamp, otherwise clears mismatched
+#                              stamps and leaves source mtimes untouched.
 #   stamp   [target_dir ...]   run AFTER Cargo succeeds; writes HEAD:<dir> tree hash
-#                              stamps for clean tracked third_party/<crate> dirs.
+#                              stamps for clean tracked crate dirs.
 #
 # Usage: scripts/ci/restore-third-party-mtime.sh <restore|stamp> [target_dir ...]
 set -euo pipefail
@@ -70,18 +72,30 @@ if [ -n "$repo_root" ]; then
   cd "$repo_root"
 fi
 
-if [ ! -d third_party ]; then
-  echo "restore-third-party-mtime: no third_party directory; skipping"
-  exit 0
-fi
-
 export LC_ALL=C
 shopt -s nullglob
 
-for raw_d in third_party/*/; do
-  [ -d "$raw_d" ] || continue
-  d=${raw_d%/}
-  name=${d#third_party/}
+entries=()
+if [ -d third_party ]; then
+  for raw_d in third_party/*/; do
+    [ -d "$raw_d" ] || continue
+    d=${raw_d%/}
+    entries+=("$d:.ci-tree-stamp-${d#third_party/}")
+  done
+fi
+for c in crates/nekoterm-store crates/nekoterm-core; do
+  [ -d "$c" ] || continue
+  entries+=("$c:.ci-tree-stamp-crate-${c#crates/}")
+done
+
+if [ "${#entries[@]}" -eq 0 ]; then
+  echo "restore-third-party-mtime: no matching crate directories; skipping"
+  exit 0
+fi
+
+for entry in "${entries[@]}"; do
+  d=${entry%%:*}
+  stamp_name=${entry#*:}
 
   if ! cur_tree=$(git rev-parse --verify "HEAD:$d" 2>/dev/null); then
     continue
@@ -89,7 +103,7 @@ for raw_d in third_party/*/; do
 
   if [ -n "$(git status --porcelain -- "$d")" ]; then
     for t in "${targets[@]}"; do
-      rm -f "$t/.ci-tree-stamp-$name"
+      rm -f "$t/$stamp_name"
     done
     echo "restore-third-party-mtime: dirty $d (stamps cleared)"
     continue
@@ -104,7 +118,7 @@ for raw_d in third_party/*/; do
     checked=0
     for t in "${targets[@]}"; do
       checked=$((checked + 1))
-      stamp="$t/.ci-tree-stamp-$name"
+      stamp="$t/$stamp_name"
       if [ ! -f "$stamp" ] || [ "$(tr -d '\r\n' < "$stamp" 2>/dev/null || true)" != "$cur_tree" ]; then
         all_match=0
         rm -f "$stamp"
@@ -120,7 +134,7 @@ for raw_d in third_party/*/; do
   else
     for t in "${targets[@]}"; do
       mkdir -p "$t"
-      printf '%s\n' "$cur_tree" > "$t/.ci-tree-stamp-$name"
+      printf '%s\n' "$cur_tree" > "$t/$stamp_name"
     done
     echo "restore-third-party-mtime: stamped $d (tree ${cur_tree:0:12})"
   fi
