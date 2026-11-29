@@ -75,6 +75,12 @@ Problems the owner found testing 0.1.0-rc.1 as a new user. One row each; a branc
 | rc.1 #8: paste breaks on Linux: CR LF from a Windows clipboard was sent unchanged inside a bracketed paste, so every line ran an extra empty line and `^M` reached the shell | Windows | `feat/context-menu-files-button` | in review (PR 76) | `paste_bytes` turns every line ending (CR LF, LF, lone CR) into one CR in both paste modes. Regression test `windows_line_endings_are_one_enter_each_in_both_paste_modes`, shown failing before the fix and passing after. Also: paste was hard to find (only Ctrl+Shift+V / Shift+Insert); the right-click menu now offers it |
 | rc.1 #2: quick connect for every protocol, Private, Recent | Windows | `feat/quick-connect-dialog` | in progress | Quick-connect bar extended (protocol SSH / Telnet / Serial, host, port, user, baud, Private box); `>_` button in the sidebar header, in the empty state, palette entry; Private = no history, no bookmark, no password offer, no auto session log, host keys trusted for the tab only (`ConnectOptions::session_trust`, never written to `known_hosts`), "Private" tab marker; "Recent connections" sidebar section (Connect, Save as bookmark, Remove, Clear). Pure parts in `quick_form.rs`. Not seen on screen yet; end-to-end checks (CI only): `scripts/e2e-paths.sh` section 3 (Private writes nothing, the same address without Private is recorded) |
 
+## rc.3 items
+
+| Item | Session | Branch | State | Notes |
+|---|---|---|---|---|
+| rc.3: Zoom pane and Close pane in the right-click menu | Windows | `feat/context-menu-pane-actions` | in review | Without a selection the terminal menu ends with **Zoom pane** (**Unzoom pane** while zoomed; only with several panes) and **Close pane** (**Close tab** with one pane), each with the user's own shortcut. They run the same actions as the keys (`toggle_zoom`, `close_pane`), so the running-session and transfer questions apply. Entry rules are pure and unit tested (`term_menu.rs`). Not seen on screen yet. |
+
 ## Planned for 0.1.0-rc.4
 
 Confirmed by the owner on 2026-11-29. Not started; a branch name here means it is taken.
