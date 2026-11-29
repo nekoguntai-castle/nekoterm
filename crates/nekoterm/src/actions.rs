@@ -1643,6 +1643,18 @@ fn stored_chord(v: &str) -> Result<Vec<Chord>, String> {
 /// `Keymap::drop_new_defaults_taken_by_user_bindings`).
 const NEW_DEFAULTS: &[(Action, &str)] = &[
     (Action::OpenFiles, "ctrl-shift-y"),
+    (
+        Action::MoveTab {
+            direction: TabMove::Left,
+        },
+        "ctrl-alt-pageup",
+    ),
+    (
+        Action::MoveTab {
+            direction: TabMove::Right,
+        },
+        "ctrl-alt-pagedown",
+    ),
     (Action::SwitchToTab { index: 1 }, "ctrl-alt-1"),
     (Action::SwitchToTab { index: 2 }, "ctrl-alt-2"),
     (Action::SwitchToTab { index: 3 }, "ctrl-alt-3"),
@@ -2500,6 +2512,40 @@ mod tests {
         assert_eq!(k.lookup(&y()), Some(Action::OpenFiles));
         let k = Keymap::from_overrides(&map(&[("new_tab", "ctrl-alt-y")]));
         assert_eq!(k.lookup(&y()), Some(Action::OpenFiles));
+    }
+
+    #[test]
+    fn a_user_binding_wins_over_the_new_tab_chord_defaults() {
+        let chord = |s: &str| Chord::parse(s).expect("chord");
+        let left = Action::MoveTab {
+            direction: TabMove::Left,
+        };
+        let right = Action::MoveTab {
+            direction: TabMove::Right,
+        };
+        // Nothing stored: both defaults are there.
+        let k = Keymap::from_overrides(&BTreeMap::new());
+        assert_eq!(k.lookup(&chord("ctrl-alt-pageup")), Some(left.clone()));
+        assert_eq!(k.lookup(&chord("ctrl-alt-pagedown")), Some(right.clone()));
+        // The user bound those chords to other actions: theirs stay, the new defaults are
+        // dropped, and there is no conflict that would run neither action.
+        let k = Keymap::from_overrides(&map(&[
+            ("new_tab", "ctrl-alt-pageup"),
+            ("close_tab", "ctrl-alt-pagedown"),
+        ]));
+        assert_eq!(k.lookup(&chord("ctrl-alt-pageup")), Some(Action::NewTab));
+        assert_eq!(
+            k.lookup(&chord("ctrl-alt-pagedown")),
+            Some(Action::CloseTab)
+        );
+        assert!(k.chords(&left).is_empty());
+        assert!(k.chords(&right).is_empty());
+        assert!(k.conflicts().is_empty());
+        // The switch_to_tab defaults are handled the same way.
+        let k = Keymap::from_overrides(&map(&[("new_tab", "ctrl-alt-3")]));
+        assert_eq!(k.lookup(&chord("ctrl-alt-3")), Some(Action::NewTab));
+        assert!(k.chords(&Action::SwitchToTab { index: 3 }).is_empty());
+        assert!(k.conflicts().is_empty());
     }
 
     #[test]
