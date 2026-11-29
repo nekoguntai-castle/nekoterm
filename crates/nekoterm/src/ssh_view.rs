@@ -436,6 +436,9 @@ pub struct SshView {
     last_method: Option<&'static str>,
     /// "Save this password?" notice, shown inside the tab after a login with a typed password.
     offer: Option<SaveOffer>,
+    /// The password that logged in a quick-connect tab (no bookmark yet), leased like an offer and
+    /// dropped after the offer lifetime or when the vault locks. Only `adopt_bookmark` uses it.
+    quick_secret: Option<(Arc<Leased<Secret>>, Task<()>)>,
     /// What this connection does about X11 and how it stands; reset by every connect attempt
     /// (a reconnect decides again and its counts start at zero).
     x11: crate::x11::PaneX11,
@@ -716,6 +719,7 @@ impl SshView {
             first_saved: Some(saved),
             last_method: None,
             offer: None,
+            quick_secret: None,
             files_mode,
             files: None,
             _files_sub: None,
@@ -805,6 +809,7 @@ impl SshView {
     /// (called when the vault is locked).
     pub fn clear_secrets(&mut self, cx: &mut Context<Self>) {
         self.drop_offer(cx);
+        self.quick_secret = None;
         if let Ok(mut c) = self.capture.lock() {
             drop(c.take());
         }
@@ -817,6 +822,41 @@ impl SshView {
             cx.emit(SshEvent::OfferGone);
             cx.notify();
         }
+    }
+
+    /// Hold the password of a quick-connect login (a lease: gone when the vault locks) until the
+    /// offer lifetime has passed.
+    fn keep_quick_secret(&mut self, secret: Secret, cx: &mut Context<Self>) {
+        let Some(svc) = crate::app::services(cx) else {
+            return;
+        };
+        let lease = svc.store().lease(svc.store().lock_token(), secret);
+        let timer = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(offer_lifetime()).await;
+            let _ = this.update(cx, |v, _| v.quick_secret = None);
+        });
+        self.quick_secret = Some((lease, timer));
+    }
+
+    /// The user saved a bookmark for the place this quick-connect tab went to: the tab belongs to
+    /// it from now on (reconnects count as its uses), and a password typed for this login is offered
+    /// for the vault through the ordinary "Save password" bar, for exactly this host, port and user.
+    pub fn adopt_bookmark(&mut self, id: String, cx: &mut Context<Self>) {
+        if self.start.bookmark_id.is_some() || self.start.private {
+            return;
+        }
+        let t = &self.start.opts.target;
+        let dest = Destination::new(&t.host, t.port, &t.user);
+        self.start.bookmark_id = Some(id);
+        self.start.destination = Some(dest.clone());
+        let secret = self
+            .quick_secret
+            .take()
+            .and_then(|(lease, _)| lease.with(|s| s.clone()));
+        if let Some(secret) = secret {
+            self.set_offer(secret, dest, cx);
+        }
+        cx.notify();
     }
 
     /// Is there an offer at all (alive or not)?
@@ -1393,6 +1433,13 @@ impl SshView {
                         cx.emit(SshEvent::Notice(n));
                     }
                 }
+                // A quick connect has no bookmark yet: keep the password that logged in for a short while,
+                // in case the user saves one from the "Save as bookmark" bar (then it is offered for the vault).
+                let quick_pw = (self.start.bookmark_id.is_none()
+                    && !self.start.private
+                    && self.last_method == Some("password"))
+                .then(|| typed.password.clone())
+                .flatten();
                 // Offer to save only the password of the attempt that logged in: the latest method
                 // the core announced must be "password" (a wrong password followed by a key or agent
                 // login is never offered), and the capture holds the last answer typed.
@@ -1404,6 +1451,9 @@ impl SshView {
                     && let Some(dest) = self.start.destination.clone()
                 {
                     self.set_offer(pw, dest, cx);
+                }
+                if let Some(pw) = quick_pw {
+                    self.keep_quick_secret(pw, cx);
                 }
                 cx.emit(SshEvent::WantsFocus);
                 cx.emit(SshEvent::Established);
