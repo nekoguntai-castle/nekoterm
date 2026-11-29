@@ -75,6 +75,14 @@ Problems the owner found testing 0.1.0-rc.1 as a new user. One row each; a branc
 | rc.1 #8: paste breaks on Linux: CR LF from a Windows clipboard was sent unchanged inside a bracketed paste, so every line ran an extra empty line and `^M` reached the shell | Windows | `feat/context-menu-files-button` | in review (PR 76) | `paste_bytes` turns every line ending (CR LF, LF, lone CR) into one CR in both paste modes. Regression test `windows_line_endings_are_one_enter_each_in_both_paste_modes`, shown failing before the fix and passing after. Also: paste was hard to find (only Ctrl+Shift+V / Shift+Insert); the right-click menu now offers it |
 | rc.1 #2: quick connect for every protocol, Private, Recent | Windows | `feat/quick-connect-dialog` | in progress | Quick-connect bar extended (protocol SSH / Telnet / Serial, host, port, user, baud, Private box); `>_` button in the sidebar header, in the empty state, palette entry; Private = no history, no bookmark, no password offer, no auto session log, host keys trusted for the tab only (`ConnectOptions::session_trust`, never written to `known_hosts`), "Private" tab marker; "Recent connections" sidebar section (Connect, Save as bookmark, Remove, Clear). Pure parts in `quick_form.rs`. Not seen on screen yet; end-to-end checks (CI only): `scripts/e2e-paths.sh` section 3 (Private writes nothing, the same address without Private is recorded) |
 
+## rc.3
+
+Work the owner approved for 0.1.0-rc.3. One row each; a branch name means it is taken.
+
+| Item | Session | Branch | State | Notes |
+|---|---|---|---|---|
+| rc.3: report a problem | Windows | `feat/report-problem` | in progress | Command palette "Report a problem" and Settings, General, Updates, "Show report": a dialog with the redacted report (version, commit when the build recorded one, release type, architecture, installed or portable, OS, graphics adapter, a short list of bug-relevant settings, the last 200 lines of the app's own diagnostic log) and a Copy button. Nothing is sent. `crates/nekoterm/src/diag_log.rs` (bounded in-memory ring, 500 lines, fed by a crate-wide `eprintln!` that still prints to stderr; one seam), `report/redact.rs` (pure redaction), `report/mod.rs` (assembly), `report_ui.rs` (dialog). Fingerprints `SHA256:<43>` are kept on purpose. Not covered: lines printed by `nekoterm-store`/`nekoterm-core` themselves (one line in the store), nothing run on screen yet. |
+
 ## Build order (not started)
 
 The owner set this order on 2026-11-26. Take items top to bottom; items in one group can run in parallel where they do not touch the same files.

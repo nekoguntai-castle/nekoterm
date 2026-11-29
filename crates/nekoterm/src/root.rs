@@ -3742,6 +3742,7 @@ impl Root {
             // `run_bound_quick_command` instead (`run_bound_external`).
             Action::RunQuickCommand { id } => self.run_quick_command(id, None, false, window, cx),
             Action::CheckForUpdates => self.update.update(cx, |u, cx| u.manual_check(cx)),
+            Action::ReportProblem => self.open_dialog(DialogKind::ReportProblem, window, cx),
             Action::QuickConnect => self.open_quick_connect(None, window, cx),
             Action::ToggleSidebar => self.set_sidebar_visible(!self.sidebar_visible, window, cx),
             Action::FocusSidebar => {
