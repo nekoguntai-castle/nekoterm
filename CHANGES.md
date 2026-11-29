@@ -13,7 +13,7 @@ Appearance
 
 Tabs
 - Tab marks: give a tab a colour and a mark so the production server is easy to spot.
-- Drag a tab to move it. Right-click a tab for Move tab left and Move tab right, or press Ctrl+Alt+1 to Ctrl+Alt+9 to move the active tab to that place.
+- Drag a tab to move it, or right-click a tab for Move tab left and Move tab right (Ctrl+Alt+PageUp and Ctrl+Alt+PageDown). The first tabs show a small number; Ctrl+Alt+1 to Ctrl+Alt+9 switches to that tab.
 - Close pane and Zoom are in the right-click menu.
 
 Connecting
@@ -26,7 +26,7 @@ Files
 - Press Ctrl+Shift+Y to open the Files pane for the connection you are in, and again to go back.
 
 Settings and help
-- Option rows in Settings now fit their labels.
+- Option rows in Settings now fit their labels, and Settings fits a small window.
 - Searching Settings is easier to find: a search box with an icon at the top.
 - Report a problem (command palette, or Settings, General) shows a report for you to read and copy into a bug report: your version, system, graphics card, a few settings and the end of NekoTerm's log, with host names, user names and anything that looks like a password removed. Nothing is sent anywhere.
 - This What's new tab, shown once after each update.
