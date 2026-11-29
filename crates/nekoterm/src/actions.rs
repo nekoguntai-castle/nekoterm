@@ -156,10 +156,19 @@ pub enum Action {
     OpenBookmark {
         id: String,
     },
-    /// Split the active pane; the new pane is a local shell with the default profile.
+    /// Split the active pane. On an SSH, telnet or serial pane the new pane is another session to
+    /// the same host (its bookmark, or its quick-connect address); a Private pane, a local pane
+    /// and a Files pane get a local shell with the default profile (`tab_label::split_target`).
     SplitPane {
         direction: SplitDirection,
     },
+    /// Split the active pane and open a local shell with the default profile in the new pane,
+    /// whatever kind the active pane is.
+    SplitPaneLocal {
+        direction: SplitDirection,
+    },
+    /// Name the shown tab (an empty name gives it back its automatic label).
+    RenameTab,
     /// Split the active pane and open the bookmark it came from in the new pane, through the
     /// same flow as opening the bookmark (trust prompts, secrets, unlock).
     SplitPaneSameBookmark {
@@ -359,7 +368,7 @@ pub const KINDS: &[KindInfo] = &[
     ),
     plain("focus_search", "Search bookmarks", &["ctrl-shift-f"]),
     plain("new_bookmark", "New bookmark", &["ctrl-shift-o"]),
-    plain("new_group", "New group", &[]),
+    plain("new_group", "New group", &["ctrl-shift-g"]),
     plain("settings", "Settings", &["ctrl-,"]),
     plain("command_palette", "Command palette", &["ctrl-shift-p"]),
     KindInfo {
@@ -402,7 +411,8 @@ pub const KINDS: &[KindInfo] = &[
         &[],
     ),
     plain("themes", "Themes", &[]),
-    plain("reconnect", "Reconnect this tab", &[]),
+    plain("reconnect", "Reconnect this tab", &["ctrl-shift-r"]),
+    plain("rename_tab", "Rename tab", &[]),
     plain("toggle_logging", "Start / stop logging this tab", &[]),
     plain("open_log_folder", "Open the log folder", &[]),
     plain("serial_toggle_dtr", "Serial: toggle DTR", &[]),
@@ -469,6 +479,39 @@ pub const KINDS: &[KindInfo] = &[
             },
         ],
     },
+    // The explicit local-shell split: a plain split of an SSH or telnet pane opens another session
+    // to the same host, so this is the way to get a local shell next to it.
+    KindInfo {
+        id: "split_pane_local",
+        title: "Split pane {direction} with a local shell",
+        args: &[ArgSpec {
+            name: "direction",
+            ty: ArgType::Choice(&["right", "down", "auto"]),
+            default: None,
+        }],
+        defaults: &[],
+        external: false,
+        presets: &[
+            Preset {
+                id: "split_right_local",
+                title: "Split pane right with a local shell",
+                args: &[("direction", "right")],
+                defaults: &[],
+            },
+            Preset {
+                id: "split_down_local",
+                title: "Split pane down with a local shell",
+                args: &[("direction", "down")],
+                defaults: &[],
+            },
+            Preset {
+                id: "split_auto_local",
+                title: "Split pane along its longer edge with a local shell",
+                args: &[("direction", "auto")],
+                defaults: &[],
+            },
+        ],
+    },
     // Opens only what the pane already runs (its bookmark), and asks first when that bookmark has
     // changed since the pane opened, exactly as a reconnect does; it names no bookmark of its
     // own, so there is nothing for a binding to smuggle in: not `external`.
@@ -487,13 +530,13 @@ pub const KINDS: &[KindInfo] = &[
                 id: "split_right_same_bookmark",
                 title: "Split pane right with the same bookmark",
                 args: &[("direction", "right")],
-                defaults: &[],
+                defaults: &["ctrl-alt-shift-d"],
             },
             Preset {
                 id: "split_down_same_bookmark",
                 title: "Split pane down with the same bookmark",
                 args: &[("direction", "down")],
-                defaults: &[],
+                defaults: &["ctrl-alt-shift-s"],
             },
             Preset {
                 id: "split_auto_same_bookmark",
@@ -605,10 +648,10 @@ pub const KINDS: &[KindInfo] = &[
         "Zoom pane / show all panes",
         &["ctrl-shift-z"],
     ),
-    // No default chord: broadcast sends every key to several sessions, so turning it on is
-    // something to do on purpose (palette, or a chord the user binds), never by a slip. It is
-    // `external`: a binding for it that did not come from the Settings dialog asks before its
-    // first run (what it does is shown), and it cannot take a clipboard chord. Stopping is free.
+    // Default chords (rc.4): Ctrl+Alt+Shift+B (this tab) and +A (all tabs), a three-modifier chord
+    // so it is never pressed by a slip. The first run of such a chord asks (see `external` below:
+    // a chord that was not confirmed in the Settings dialog asks before its first run, showing what
+    // it does), and it cannot take a clipboard chord. Stopping is free (Ctrl+Alt+Shift+X).
     KindInfo {
         id: "toggle_broadcast",
         title: "Broadcast typing to {scope}",
@@ -624,17 +667,21 @@ pub const KINDS: &[KindInfo] = &[
                 id: "toggle_broadcast_tab",
                 title: "Broadcast typing to this tab's panes (on / off)",
                 args: &[("scope", "tab")],
-                defaults: &[],
+                defaults: &["ctrl-alt-shift-b"],
             },
             Preset {
                 id: "toggle_broadcast_all",
                 title: "Broadcast typing to all tabs (on / off)",
                 args: &[("scope", "all")],
-                defaults: &[],
+                defaults: &["ctrl-alt-shift-a"],
             },
         ],
     },
-    plain("stop_broadcast", "Stop broadcast typing", &[]),
+    plain(
+        "stop_broadcast",
+        "Stop broadcast typing",
+        &["ctrl-alt-shift-x"],
+    ),
     // Alt+Shift+Page Up / Down: the page keys say "back / forward", and Alt+Shift is the family
     // the pane commands use. Checked free: no other default uses them, `terminal_use` does not
     // flag them (only Alt+letter and Ctrl+navigation are), desktop environments do not take them,
@@ -954,6 +1001,11 @@ impl Action {
                 "split_pane",
                 vec![("direction", word_of(SPLIT_DIRECTIONS, *direction))],
             ),
+            Action::SplitPaneLocal { direction } => (
+                "split_pane_local",
+                vec![("direction", word_of(SPLIT_DIRECTIONS, *direction))],
+            ),
+            Action::RenameTab => ("rename_tab", vec![]),
             Action::SplitPaneSameBookmark { direction } => (
                 "split_pane_same_bookmark",
                 vec![("direction", word_of(SPLIT_DIRECTIONS, *direction))],
@@ -1287,6 +1339,10 @@ fn build(kind: &'static KindInfo, given: Vec<(String, String)>) -> Result<Action
         "split_pane" => Action::SplitPane {
             direction: value_of(SPLIT_DIRECTIONS, "direction", get("direction")?)?,
         },
+        "split_pane_local" => Action::SplitPaneLocal {
+            direction: value_of(SPLIT_DIRECTIONS, "direction", get("direction")?)?,
+        },
+        "rename_tab" => Action::RenameTab,
         "split_pane_same_bookmark" => Action::SplitPaneSameBookmark {
             direction: value_of(SPLIT_DIRECTIONS, "direction", get("direction")?)?,
         },
@@ -1669,6 +1725,34 @@ const NEW_DEFAULTS: &[(Action, &str)] = &[
     (Action::SwitchToTab { index: 7 }, "ctrl-alt-7"),
     (Action::SwitchToTab { index: 8 }, "ctrl-alt-8"),
     (Action::SwitchToTab { index: 9 }, "ctrl-alt-9"),
+    // rc.4: keys for actions that had none.
+    (Action::Reconnect, "ctrl-shift-r"),
+    (Action::NewGroup, "ctrl-shift-g"),
+    (
+        Action::SplitPaneSameBookmark {
+            direction: SplitDirection::Right,
+        },
+        "ctrl-alt-shift-d",
+    ),
+    (
+        Action::SplitPaneSameBookmark {
+            direction: SplitDirection::Down,
+        },
+        "ctrl-alt-shift-s",
+    ),
+    (
+        Action::ToggleBroadcast {
+            scope: BroadcastScope::Tab,
+        },
+        "ctrl-alt-shift-b",
+    ),
+    (
+        Action::ToggleBroadcast {
+            scope: BroadcastScope::All,
+        },
+        "ctrl-alt-shift-a",
+    ),
+    (Action::StopBroadcast, "ctrl-alt-shift-x"),
 ];
 
 fn default_chords(a: &Action) -> Vec<Chord> {
@@ -3109,9 +3193,11 @@ mod tests {
                 Action::CheckForUpdates => 45,
                 Action::OpenProfiles => 46,
                 Action::ReportProblem => 48,
+                Action::SplitPaneLocal { .. } => 49,
+                Action::RenameTab => 50,
             }
         }
-        const VARIANTS: usize = 49;
+        const VARIANTS: usize = 51;
         assert_eq!(KINDS.len(), VARIANTS, "one KINDS row per Action variant");
         // Each row builds an action (so `build` has an arm), whose `parts` names the same row
         // and which is a different variant from every other row's.
@@ -3422,6 +3508,8 @@ mod tests {
                 | Action::Quit
                 | Action::SplitPane { .. }
                 | Action::SplitPaneSameBookmark { .. }
+                | Action::SplitPaneLocal { .. }
+                | Action::RenameTab
                 | Action::OpenFiles
                 | Action::ClosePane
                 | Action::FocusPane { .. }
@@ -3796,5 +3884,85 @@ mod tests {
         ));
         let shadow = Keymap::from_overrides(&map(&[("run_quick_command:id=q1", "ctrl-shift-v")]));
         assert_eq!(shadow.label(&q1), None, "refused, not applied");
+    }
+
+    /// The actions that had no default key in rc.3 and got one in rc.4.
+    fn rc4_defaults() -> Vec<(Action, &'static str)> {
+        let split = |d| Action::SplitPaneSameBookmark { direction: d };
+        let cast = |s| Action::ToggleBroadcast { scope: s };
+        vec![
+            (Action::Reconnect, "ctrl-shift-r"),
+            (Action::NewGroup, "ctrl-shift-g"),
+            (split(SplitDirection::Right), "ctrl-alt-shift-d"),
+            (split(SplitDirection::Down), "ctrl-alt-shift-s"),
+            (cast(BroadcastScope::Tab), "ctrl-alt-shift-b"),
+            (cast(BroadcastScope::All), "ctrl-alt-shift-a"),
+            (Action::StopBroadcast, "ctrl-alt-shift-x"),
+        ]
+    }
+
+    #[test]
+    fn the_rc4_actions_have_default_keys_that_clash_with_nothing() {
+        let k = Keymap::from_overrides(&BTreeMap::new());
+        for (a, c) in rc4_defaults() {
+            assert_eq!(
+                k.lookup(&chord(c)),
+                Some(a.clone()),
+                "{c} runs {}",
+                a.text()
+            );
+            assert!(
+                NEW_DEFAULTS.iter().any(|(x, y)| *x == a && *y == c),
+                "{} is added through NEW_DEFAULTS",
+                a.text()
+            );
+        }
+        assert!(k.conflicts().is_empty(), "{:?}", k.conflicts());
+    }
+
+    #[test]
+    fn a_users_own_binding_beats_a_new_default_key() {
+        // A user who already put "new_tab" on a chord the update would give to another action.
+        for (a, c) in rc4_defaults() {
+            let k = Keymap::from_overrides(&map(&[("new_tab", c)]));
+            assert_eq!(
+                k.lookup(&chord(c)),
+                Some(Action::NewTab),
+                "{c} stays the user's"
+            );
+            assert!(
+                k.chords(&a).is_empty(),
+                "{} goes without its default",
+                a.text()
+            );
+            assert!(k.conflicts().is_empty(), "{c}");
+        }
+        // A user who bound the action itself keeps that, and the default is not added.
+        let k = Keymap::from_overrides(&map(&[("reconnect", "alt-r")]));
+        assert_eq!(k.chords(&Action::Reconnect), &[chord("alt-r")]);
+        assert_eq!(k.lookup(&chord("ctrl-shift-r")), None);
+        // Unbinding it on purpose also stays unbound.
+        let k = Keymap::from_overrides(&map(&[("new_group", "")]));
+        assert!(k.chords(&Action::NewGroup).is_empty());
+    }
+
+    #[test]
+    fn rename_tab_and_the_local_split_exist_as_actions() {
+        let k = Keymap::from_overrides(&BTreeMap::new());
+        assert!(listed().contains(&Action::RenameTab));
+        assert_eq!(parse("rename_tab").ok(), Some(Action::RenameTab));
+        assert_eq!(Action::RenameTab.title(), "Rename tab");
+        for (id, d) in [
+            ("split_pane_local:direction=right", SplitDirection::Right),
+            ("split_pane_local:direction=down", SplitDirection::Down),
+        ] {
+            let a = Action::SplitPaneLocal { direction: d };
+            assert_eq!(parse(id).ok(), Some(a.clone()));
+            assert!(listed().contains(&a));
+            assert!(
+                k.chords(&a).is_empty(),
+                "no default: the plain split is the key"
+            );
+        }
     }
 }

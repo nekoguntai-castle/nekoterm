@@ -87,6 +87,9 @@ pub struct MenuState {
     pub url: Option<String>,
     /// The pane is an SSH shell (so "Open files" has a host to open).
     pub ssh: bool,
+    /// A plain split of this pane opens another session to the same host (`tab_label::split_target`):
+    /// the entries say so.
+    pub same_host: bool,
     /// How many panes the tab has.
     pub panes: usize,
     /// The tab shows one pane zoomed.
@@ -168,8 +171,13 @@ pub fn items(st: &MenuState) -> Vec<MenuItem> {
         item.separator_before = st.url.is_none();
         v.push(item);
     } else {
-        v.push(MenuItem::new("split_right", "Split right").separator());
-        v.push(MenuItem::new("split_down", "Split down"));
+        let (right, down) = if st.same_host {
+            ("Split right (same host)", "Split down (same host)")
+        } else {
+            ("Split right", "Split down")
+        };
+        v.push(MenuItem::new("split_right", right).separator());
+        v.push(MenuItem::new("split_down", down));
         let several = st.panes > 1;
         if several {
             let label = if st.zoomed {
@@ -420,6 +428,7 @@ mod tests {
             selection: selection.map(str::to_string),
             url: url.map(str::to_string),
             ssh,
+            same_host: false,
             panes: 1,
             zoomed: false,
             keys: PaneKeys::default(),
@@ -440,6 +449,24 @@ mod tests {
         assert_eq!(
             ids(&st(Some("ls -l"), None, true)),
             ["copy", "paste", "select_all", "copy_one_line", "search_web"]
+        );
+    }
+
+    #[test]
+    fn a_pane_that_splits_to_the_same_host_says_so() {
+        let mut s = st(None, None, true);
+        assert_eq!(
+            entry(&s, "split_right").map(|i| i.label),
+            Some("Split right".into())
+        );
+        s.same_host = true;
+        assert_eq!(
+            entry(&s, "split_right").map(|i| i.label),
+            Some("Split right (same host)".into())
+        );
+        assert_eq!(
+            entry(&s, "split_down").map(|i| i.label),
+            Some("Split down (same host)".into())
         );
     }
 

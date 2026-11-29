@@ -58,10 +58,12 @@ behaviour of the window itself.
   split of its own axis, every pane once) and names its active pane; every pane's session state is in one map keyed by pane id,
   and the tree, the map, the active pane and the zoom are only changed together by `Workspace`
   (`Workspace::check` states the rules; a debug build asserts them after every change). Actions: split right / down / along the
-  longer edge (a local shell with the default profile), the same three with the pane's bookmark (through the ordinary bookmark
+  longer edge (on an SSH, telnet or serial pane: another session to the same host, its bookmark or its quick-connect address; on a
+  local pane or a Files pane: a local shell with the default profile; on a Private pane: a local shell and a toast saying why, because
+  nothing about a Private connection was saved to open again), the same three always with a local shell ("with a local shell"), the same three with the pane's bookmark (through the ordinary bookmark
   flow; a bookmark that changed since the pane opened asks first, as a reconnect does), close pane, focus pane (left, right, up,
   down, next, previous), resize pane (a percentage of the split) and zoom. Default chords (none taken by the terminal-use rules in
-  `actions.rs`): Ctrl+Shift+D split right, Ctrl+Shift+S split down, Ctrl+Shift+X close pane, Ctrl+Shift+Z zoom, Alt+Shift+arrows
+  `actions.rs`): Ctrl+Shift+D split right, Ctrl+Shift+S split down, Ctrl+Alt+Shift+D / S split right / down with the same bookmark, Ctrl+Shift+X close pane, Ctrl+Shift+Z zoom, Alt+Shift+arrows
   focus, Ctrl+Alt+Shift+arrows resize; the others are in the palette. A pane is never smaller than 200 x 100 px: a split that
   would make one is refused with a message, and a resize, a divider drag or a shrinking window keeps every pane at that minimum
   while the space allows it. When the active pane closes (or ends) the next pane in layout order takes the keyboard, else the
@@ -82,7 +84,7 @@ behaviour of the window itself.
 
 * **Broadcast typing** (`ui/broadcast.rs` the state and the pure functions, `Root::typed_in` / `paste_in` the delivery,
   `Root::broadcast_bar`): what you type in the active pane also goes to other panes, from the command palette ("Broadcast
-  typing to this tab's panes", "Broadcast typing to all tabs", "Stop broadcast typing"). There is no default chord, so it is
+  typing to this tab's panes", "Broadcast typing to all tabs", "Stop broadcast typing"), or Ctrl+Alt+Shift+B (this tab), Ctrl+Alt+Shift+A (all tabs) and Ctrl+Alt+Shift+X (stop). The start chords have three modifiers and the first press asks (and remembers), so it is
   never turned on by a slip; a chord bound to a start action in an imported file asks before its first run, like a binding
   that opens a bookmark, and none of these actions can take the copy and paste chords. Scope "tab" takes the eligible panes of the
   tab it was started in and **belongs to that tab: showing another tab ends it** (with a toast). Scope "all tabs" takes
@@ -174,3 +176,31 @@ The widget kit (`crates/nekoterm/src/ui/`) is in-house because gpui 0.2.2 ships 
 masked), multi-line text area, buttons, checkbox, radio, segmented control, select, number field, virtual list and tree, scroll
 container, modal, context menu, tooltip, toast, tab strip and the splitter (sidebar and panes). One focus model (`ui/focus.rs`) derives the
 single keyboard owner from state.
+
+## Tab labels, rename and splitting a remote pane (rc.4)
+
+* **A tab's label is stable** (`tab_label.rs`, pure functions with tests; `Workspace::refresh_titles` in `ui/panes.rs`). It is the
+  name the user gave the tab, else the label of the tab's first (origin) pane: the shell's short name for a local tab
+  ("PowerShell", "Command Prompt", "Git Bash", "bash"; for a local shell that reported its directory, the directory's last name),
+  and for SSH, telnet and serial the bookmark's title or the quick-connect address. It does not follow the focused pane and the
+  program's own terminal title (OSC 0 and 2, often an install path or a command line) never replaces it. That title, sanitised
+  with `display_text`, is shown under the label in the tab's tooltip. A label is one clean line, cut with an ellipsis at 60
+  characters; the strip also ellipsises it to fit, and a tooltip shows the full text. Tabs share the free width (160 px to start,
+  110 px at least, 280 px at most), then the strip scrolls. The questions about a running session ("still has a running session")
+  use the same label (a pane's own label for a pane question).
+* **Rename tab**: palette action "Rename tab", the tab's right-click menu and a double click on the tab. It opens a small
+  dialog with the current name selected (an inline edit would need a new keyboard layer in the focus model, and could not be
+  tried without a window). An empty name gives the automatic label back. The name belongs to the tab for its life, survives
+  moving the tab and closing the origin pane, and is written to the update-restore snapshot (`update/restore.rs`, field `name`
+  of the record of the tab's origin pane) and put back on the reconnected tab.
+* **Split a remote pane**: plain Split right / down on an SSH, telnet or serial pane opens another session to the same host:
+  the bookmark it came from, else the quick-connect address (both through the ordinary connect flow, so host-key, unlock and
+  password questions are asked as for any new connection). The pane's right-click menu says "Split right (same host)". A
+  **Private** pane saved nothing, so there is no address to open again, and a second private connection is the person's to ask
+  for: its split opens a local shell and a toast says so. Local panes and Files panes keep opening a local shell. The palette
+  keeps explicit variants: "Split pane ... with a local shell" (any pane) and "... with the same bookmark" (any pane that
+  came from a bookmark, local profiles included).
+* **Default keys added in rc.4** (through `NEW_DEFAULTS`, so a chord the user already bound to something else stays theirs
+  and the action goes without its default): Reconnect this tab Ctrl+Shift+R, New group Ctrl+Shift+G, split with the same
+  bookmark Ctrl+Alt+Shift+D (right) and Ctrl+Alt+Shift+S (down), broadcast to this tab Ctrl+Alt+Shift+B, to all tabs
+  Ctrl+Alt+Shift+A, stop broadcast Ctrl+Alt+Shift+X.

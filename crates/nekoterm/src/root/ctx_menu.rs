@@ -39,11 +39,13 @@ impl Root {
         let Some(ps) = self.ws.pane(pane) else { return };
         // The same predicate as the Files button (a running shell, in a pane that has one).
         let ssh = matches!(&ps.view, Pane::Ssh(v) if v.read(cx).files_available());
+        let same_host = crate::tab_label::splits_to_same_host(&ps.split_source(cx));
         let tab = self.ws.tabs.get(self.ws.active);
         let state = MenuState {
             selection: req.selection,
             url: req.url,
             ssh,
+            same_host,
             panes: tab.map_or(1, |t| t.layout.leaves().len()),
             zoomed: tab.is_some_and(|t| t.zoomed.is_some()),
             keys: term_menu::PaneKeys {

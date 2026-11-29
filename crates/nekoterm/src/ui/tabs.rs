@@ -9,11 +9,19 @@ use gpui::{
 };
 
 pub const TAB_BAR_HEIGHT: f32 = 30.0;
+/// The width a tab starts from, the least it shrinks to (then the strip scrolls) and the most it
+/// grows to when there is room.
+pub const TAB_BASIS: f32 = 160.0;
+pub const TAB_MIN: f32 = 110.0;
+pub const TAB_MAX: f32 = 280.0;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TabSpec {
     pub id: u64,
     pub title: String,
+    /// The full label, and the shell's own title under it when that says something else
+    /// (`tab_label::tooltip`). Shown when the pointer rests on the tab.
+    pub tooltip: String,
     pub modified: bool,
     pub kind_icon: Option<&'static str>,
     /// A background tab is waiting for the user (a password prompt): drawn as a marker.
@@ -117,6 +125,7 @@ pub fn tab_strip(
     for (i, t) in tabs.iter().enumerate() {
         let is_active = i == active;
         let (sel, close, mid) = (on_select.clone(), on_close.clone(), on_close.clone());
+        let rename = hooks.on_rename.clone();
         let tid = t.id;
         let title = if t.modified {
             format!("{} \u{2022}", t.title)
@@ -137,11 +146,15 @@ pub fn tab_strip(
             .flex_row()
             .items_center()
             .gap_2()
-            .flex_none()
+            // Tabs share the free width (up to a maximum) instead of staying narrow, and shrink to a
+            // minimum before the strip scrolls.
+            .flex_grow()
+            .flex_shrink()
+            .flex_basis(px(TAB_BASIS))
             .h(px(TAB_BAR_HEIGHT - 2.0))
             .px_3()
-            .min_w(px(90.0))
-            .max_w(px(220.0))
+            .min_w(px(TAB_MIN))
+            .max_w(px(TAB_MAX))
             .text_size(px(13.0))
             .cursor_pointer()
             .border_b_2()
@@ -149,11 +162,18 @@ pub fn tab_strip(
             .text_color(hsla(tab_fg))
             .border_color(hsla(if is_active { p.accent } else { p.panel }))
             .hover(move |s| s.bg(hsla(if is_active { tab_bg } else { p.hover })))
-            .on_click(move |_: &ClickEvent, w, cx| sel(tid, w, cx))
+            .on_click(move |e: &ClickEvent, w, cx| {
+                sel(tid, w, cx);
+                // A double click names the tab.
+                if e.click_count() >= 2 {
+                    rename(tid, w, cx);
+                }
+            })
             .on_mouse_down(MouseButton::Middle, move |_, w, cx| {
                 mid(tid, w, cx);
                 cx.stop_propagation();
             });
+        tab = tab.tooltip(crate::ui::tooltip::tooltip(t.tooltip.clone(), p));
         if t.mark.is_shown() {
             // The mark on the left edge: its style says what kind of session, its colour which.
             tab = tab.relative().child(
@@ -342,6 +362,7 @@ mod tint_precedence_tests {
         TabSpec {
             id: 1,
             title: "t".into(),
+            tooltip: "t".into(),
             modified: false,
             kind_icon: None,
             attention: false,
