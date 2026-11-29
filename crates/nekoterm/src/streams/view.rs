@@ -781,6 +781,14 @@ impl StreamView {
         .detach();
     }
 
+    /// The root put a question to the user before it would reconnect (the bookmark changed since the tab
+    /// opened): the dialog is modal, so the wait ends here and a cancelled question gives the banner back
+    /// at once instead of after [`disconnect::RECONNECT_WAIT`].
+    pub fn reconnect_question_open(&mut self, cx: &mut Context<Self>) {
+        self.asked = None;
+        cx.notify();
+    }
+
     /// The banner letters are inert while a reconnect asked of the root has not started.
     fn reconnecting(&self) -> bool {
         disconnect::reconnect_pending(self.asked, Instant::now())

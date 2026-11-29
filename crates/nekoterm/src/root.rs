@@ -4979,6 +4979,17 @@ impl Root {
                         })
                     }),
                 };
+                // The dialog is modal: the banner's wait for the root ends now, so Cancel gives the
+                // banner back at once.
+                if let Dest::Pane(id) = &dest
+                    && let Some(ps) = self.ws.pane(*id)
+                {
+                    match &ps.view {
+                        Pane::Ssh(v) => v.update(cx, |v, cx| v.reconnect_question_open(cx)),
+                        Pane::Stream(v) => v.update(cx, |v, cx| v.reconnect_question_open(cx)),
+                        _ => {}
+                    }
+                }
                 self.open_dialog(DialogKind::Confirm(spec), window, cx);
                 return;
             }
