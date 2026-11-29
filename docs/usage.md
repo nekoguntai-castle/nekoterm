@@ -155,3 +155,11 @@ A profile is a named set of terminal settings: theme, font family and size, curs
 - **Live**: open tabs follow a profile change as soon as it is made (values edited, profile created, deleted or imported, default changed). A rename or a reorder changes nothing in a tab. A tab opened from a bookmark keeps the profile the bookmark named when it opened; deleting that profile makes the tab fall back to what its bookmark names now (the default profile when it names none), while tabs on other profiles are unaffected. Changing a bookmark's profile applies to the next tab.
 - The search field at the top of Settings has a magnifier, the placeholder "Search settings" and a "Ctrl+F" hint (shown while the field is empty). Ctrl+F in Settings moves the keyboard to the field from anywhere in the dialog and selects what is in it; typing with no text field focused goes there too. Ctrl+F follows the key the system names "f", so on a keyboard layout with no Latin F it may not work; typing still goes to the field. The field's text, placeholder included, is clipped before the hint, so it never runs under it.
 - Search in Settings finds the Profiles page and its rows ("profile", "default profile", "inherited").
+
+## After an update
+
+The first time you start a newer version than the one that ran before, NekoTerm opens a **What's new** tab with the notes for that version (close it with Ctrl+Shift+X or Ctrl+Shift+W). A fresh install shows nothing.
+
+If you installed the update from inside NekoTerm (Install in the update details), your tabs also come back as **Reconnect** tabs: each shows its title and, for a quick connect, its address, with a Reconnect button (or press Enter). Nothing connects until you do that, and no password is kept. A plain local shell simply starts again. Private quick connects are not brought back, and a split comes back as separate tabs. To turn the tabs off: Settings, General, **After an update, reopen my tabs** (the What's new tab still opens).
+
+Bringing tabs back works only from 0.1.0-rc.3 onward: the version you update **from** writes down what to bring back. Updating from rc.2 to rc.3 shows What's new but reopens no tabs.

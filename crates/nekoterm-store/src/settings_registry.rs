@@ -725,6 +725,15 @@ static REGISTRY: &[SettingInfo] = &[
     )
     .keywords(&["update", "channel", "release candidate", "rc", "pre-release", "prerelease", "beta"]),
     row(
+        "reopen_tabs_after_update",
+        Kind::Bool,
+        DefaultValue::Bool(true),
+        Some(Page::General),
+        "After an update, reopen my tabs",
+        "Only after an update you installed from inside NekoTerm, once: the tabs that were open come back as Reconnect tabs (nothing connects by itself, no password is kept) and a What's new tab opens. Quick connects made as Private are never reopened. This is not a general restore-on-start.",
+    )
+    .keywords(&["update", "restore", "reopen", "tabs", "session", "restart", "reconnect", "whats new"]),
+    row(
         "history_enabled",
         Kind::Bool,
         DefaultValue::Bool(true),
@@ -1171,6 +1180,14 @@ static REGISTRY: &[SettingInfo] = &[
         "records of host keys the user allowed to get trusted X11 forwarding (full access to the local X session)",
     )
     .secret(),
+    row(
+        "last_run_version",
+        Kind::Text,
+        DefaultValue::Unset,
+        None,
+        "Last version run",
+        "The version of NekoTerm that ran last; decides whether the What's new tab opens by itself",
+    ),
     row(
         "default_profile_id",
         Kind::Text,
