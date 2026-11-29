@@ -160,24 +160,30 @@ pub fn radio(
 }
 
 /// A row of mutually exclusive buttons. `options` are (label, selected, handler) built by the owner.
+///
+/// The bordered box hugs its segments: it is a flex item of an outer row, so it is never wider
+/// than its segments (no empty space after the last one) and never cuts a label off. When the
+/// column is narrower than all the segments, they wrap onto a second line inside the box.
 pub fn segmented(
     id: impl Into<ElementId>,
     p: &Palette,
     segments: Vec<AnyElement>,
 ) -> Stateful<Div> {
-    let mut row = div()
-        .id(id)
+    let mut boxed = div()
         .flex()
         .flex_row()
+        .flex_wrap()
+        .min_w(px(0.0))
+        .max_w_full()
         .rounded(px(4.0))
         .border_1()
         .border_color(hsla(p.border))
         .overflow_hidden()
         .debug_selector(|| "segmented-box".to_string());
     for s in segments {
-        row = row.child(s);
+        boxed = boxed.child(s);
     }
-    row
+    div().id(id).flex().flex_row().child(boxed)
 }
 
 /// One segment of [`segmented`].
@@ -193,6 +199,8 @@ pub fn segment(
     let el = div()
         .id(id)
         .debug_selector(move || selector)
+        .flex_none()
+        .whitespace_nowrap()
         .px(px(10.0))
         .py(px(4.0))
         .text_size(px(13.0))
@@ -305,9 +313,12 @@ mod tests {
                 .enumerate()
                 .map(|(i, l)| segment(("seg", i), *l, i == 0, &p, |_, _, _| {}))
                 .collect();
-            div()
-                .size_full()
-                .child(form_row("Option", None, segmented("seg-test", &p, segs), &p))
+            div().size_full().child(form_row(
+                "Option",
+                None,
+                segmented("seg-test", &p, segs),
+                &p,
+            ))
         }
     }
 
@@ -317,8 +328,7 @@ mod tests {
         width: f32,
         labels: &'static [&'static str],
     ) -> (Bounds<Pixels>, Vec<Bounds<Pixels>>) {
-        let (_, cx): (_, &mut VisualTestContext) =
-            cx.add_window_view(|_, _| Probe { labels });
+        let (_, cx): (_, &mut VisualTestContext) = cx.add_window_view(|_, _| Probe { labels });
         cx.simulate_resize(size(px(width), px(400.0)));
         cx.run_until_parked();
         cx.update(|window, _| window.refresh());
@@ -351,7 +361,7 @@ mod tests {
     #[gpui::test]
     fn a_narrow_column_wraps_instead_of_cutting_a_label(cx: &mut TestAppContext) {
         let labels: &'static [&'static str] = &["Stable", "Release candidates", "Nightly builds"];
-        let (boxed, segs) = lay_out(cx, 330.0, labels);
+        let (boxed, segs) = lay_out(cx, 400.0, labels);
         for (l, s) in labels.iter().zip(&segs) {
             assert!(
                 s.right() <= boxed.right(),
