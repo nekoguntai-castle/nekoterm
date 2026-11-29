@@ -15,9 +15,12 @@
 use super::adapter::{self, Flavour};
 use super::plan::{self, StreamKind, StreamPlan};
 use super::status::{StreamStatus, login_text, status_text};
+use crate::banner::{Click, DownBanner, EditForm};
+use crate::disconnect::{self, Action, FormKind, KeyOutcome, Mods, Reason, Transport};
 use crate::session::SessionEnd;
 use crate::theme::Theme;
 use crate::ui::palette::{self, Palette, hsla};
+use crate::ui::text_field::FieldEvent;
 use crate::view::{TermSettings, TerminalView, Typed, ViewEvent, estimate_grid_for};
 use gpui::AppContext as _;
 use gpui::{
@@ -139,6 +142,14 @@ pub struct StreamView {
     resends_password: bool,
     /// Which requests may restart a live session (shared rule, see `streams::restart`).
     restart_guard: super::restart::RestartGuard,
+    /// The "edit and retry" form of the disconnect banner; only meaningful while down.
+    edit: Option<EditForm>,
+    /// The quiet rule for the banner's letters; made when the banner first shows, dropped by a new attempt.
+    gate: Option<disconnect::LetterGate>,
+    /// A reconnect was asked of the root at this time and has not started yet: the letters are inert.
+    asked: Option<Instant>,
+    /// This tab was retargeted by "Edit and retry": R retries the edited target, not the bookmark.
+    edited: bool,
 }
 
 impl EventEmitter<StreamEvent> for StreamView {}
@@ -147,6 +158,14 @@ impl Focusable for StreamView {
     /// The terminal inside owns the keyboard once there is one (like an SSH tab); the tab's own handle
     /// only before that, so a dead tab still has somewhere for Enter to land.
     fn focus_handle(&self, cx: &App) -> FocusHandle {
+        if self.edit_open()
+            && let Some(h) = self
+                .edit
+                .as_ref()
+                .and_then(|e| e.handles(cx).into_iter().next())
+        {
+            return h;
+        }
         match &self.term {
             Some(t) => t.read(cx).focus_handle(cx),
             None => self.focus.clone(),
@@ -175,6 +194,10 @@ impl StreamView {
             failures: 0,
             resends_password: false,
             restart_guard: Default::default(),
+            edit: None,
+            gate: None,
+            asked: None,
+            edited: false,
             plan,
             settings,
             theme,
@@ -241,6 +264,9 @@ impl StreamView {
         let mut v = vec![self.focus.clone()];
         if let Some(t) = &self.term {
             v.push(t.read(cx).focus_handle(cx));
+        }
+        if let Some(e) = &self.edit {
+            v.extend(e.handles(cx));
         }
         v
     }
@@ -309,6 +335,7 @@ impl StreamView {
         }
         self.plan.release_password();
         self.plan = plan;
+        self.edited = false;
         let fresh: Vec<String> = self.plan.notices.clone();
         for n in fresh {
             self.note(n, false, cx);
@@ -393,6 +420,9 @@ impl StreamView {
         self._sub = None;
         self._obs = None;
         self.ended = None;
+        self.edit = None;
+        self.gate = None;
+        self.asked = None;
         self.status = StreamStatus::default();
         self.established = false;
         self.popover = None;
@@ -548,22 +578,46 @@ impl StreamView {
         .detach();
     }
 
-    /// Enter on a dead tab reconnects. (Keys while connected belong to the terminal.)
-    fn on_key(&mut self, ev: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+    /// The banner's letters and Enter on a dead tab. (Keys while connected belong to the terminal.)
+    fn on_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        // The edit form's fields take every key while it is open.
+        if self.edit_open() {
+            return;
+        }
         let ks = &ev.keystroke;
         let m = ks.modifiers;
-        if self.ended.is_some()
-            && ks.key == "enter"
-            && !m.control
-            && !m.alt
-            && !m.shift
-            && crate::ui::focus::terminal_accepts_input(cx)
-        {
+        if !self.down() || !crate::ui::focus::terminal_accepts_input(cx) {
+            return;
+        }
+        let mods = Mods {
+            control: m.control,
+            alt: m.alt,
+            platform: m.platform,
+        };
+        let counts = self.press_gate(cx);
+        if !disconnect::letters_active(self.down(), self.edit_open(), self.reconnecting()) {
+            return;
+        }
+        match disconnect::key_outcome(&ks.key, mods, ev.is_held) {
+            KeyOutcome::Run(a) => {
+                cx.stop_propagation();
+                if counts {
+                    self.run_action(a, ks.key.chars().next(), window, cx);
+                }
+                return;
+            }
+            KeyOutcome::Swallow => {
+                cx.stop_propagation();
+                return;
+            }
+            KeyOutcome::Pass => {}
+        }
+        if disconnect::enter_reconnects(&ks.key, m.shift, mods, ev.is_held) {
             cx.stop_propagation();
             // A held key, a key the user was still typing when the session died, and a retry that
             // is backing off are all ignored; the banner says when Enter works.
-            if !ev.is_held && self.may_retry() {
-                cx.emit(StreamEvent::ReconnectRequested);
+            if counts {
+                self.ask_reconnect(window, cx);
             }
         }
     }
@@ -657,43 +711,270 @@ impl StreamView {
 
     // ------------------------------------------------------------ drawing
 
-    fn banner(&self) -> Option<AnyElement> {
-        let t = &self.theme;
+    /// The session is down (ended, or never started): the disconnect banner is showing and its
+    /// letters are live. Derived from `ended`, never a flag of its own.
+    fn down(&self) -> bool {
+        self.ended.is_some()
+    }
+
+    /// The edit form is open: only while down, so a new attempt can never leave a form behind.
+    fn edit_open(&self) -> bool {
+        self.down() && self.edit.is_some()
+    }
+
+    /// An open form holds the keyboard like a prompt does.
+    pub fn has_prompt(&self) -> bool {
+        self.edit_open()
+    }
+
+    fn transport(&self) -> Transport {
+        match self.plan.kind {
+            StreamKind::Telnet => Transport::Telnet,
+            StreamKind::Serial => Transport::Serial,
+        }
+    }
+
+    fn reason(&self) -> Option<Reason> {
         let end = self.ended.as_ref()?;
+        Some(Reason::from_end(
+            self.transport(),
+            end,
+            self.status.connected,
+        ))
+    }
+
+    fn form_kind(&self) -> FormKind {
+        match self.plan.kind {
+            StreamKind::Serial => FormKind::Serial,
+            StreamKind::Telnet => FormKind::Telnet {
+                has_user: self.plan.telnet.as_ref().is_some_and(|t| t.login.is_some()),
+            },
+        }
+    }
+
+    /// Feed a key to the quiet rule (every key while down, held ones too). True when it counts as a
+    /// deliberate press; a too-soon one raises the note.
+    fn press_gate(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.down() {
+            return false;
+        }
+        let now = Instant::now();
+        let gate = self
+            .gate
+            .get_or_insert_with(|| disconnect::LetterGate::new(now));
+        let ok = gate.press(now);
+        if !ok {
+            self.repaint_after(Duration::from_millis(1500), cx);
+            cx.notify();
+        }
+        ok
+    }
+
+    /// Repaint once after `d` (a note or a wait that runs out).
+    fn repaint_after(&self, d: Duration, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(d + Duration::from_millis(20))
+                .await;
+            let _ = this.update(cx, |_, cx| cx.notify());
+        })
+        .detach();
+    }
+
+    /// The root put a question to the user before it would reconnect (the bookmark changed since the tab
+    /// opened): the dialog is modal, so the wait ends here and a cancelled question gives the banner back
+    /// at once instead of after [`disconnect::RECONNECT_WAIT`].
+    pub fn reconnect_question_open(&mut self, cx: &mut Context<Self>) {
+        self.asked = None;
+        cx.notify();
+    }
+
+    /// The banner letters are inert while a reconnect asked of the root has not started.
+    fn reconnecting(&self) -> bool {
+        disconnect::reconnect_pending(self.asked, Instant::now())
+    }
+
+    /// Reconnect (R, Enter, the button): an edited tab retries what was edited; any other asks the
+    /// root, which reloads the bookmark. Both wait out the retry back-off.
+    fn ask_reconnect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.may_retry() {
+            return;
+        }
+        if self.edited {
+            self.start(window, cx);
+            return;
+        }
+        self.asked = Some(Instant::now());
+        cx.emit(StreamEvent::ReconnectRequested);
+        self.repaint_after(disconnect::RECONNECT_WAIT, cx);
+        cx.notify();
+    }
+
+    /// `key`: the letter that asked for it (the form takes its echo back out), `None` for a click.
+    fn run_action(
+        &mut self,
+        a: Action,
+        key: Option<char>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !disconnect::letters_active(self.down(), self.edit_open(), self.reconnecting()) {
+            return;
+        }
+        match a {
+            Action::Reconnect => self.ask_reconnect(window, cx),
+            Action::Edit => self.open_edit(key.unwrap_or('e'), window, cx),
+            Action::Close => cx.emit(StreamEvent::Close),
+        }
+    }
+
+    fn open_edit(&mut self, opener: char, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.down() {
+            return;
+        }
+        let kind = self.form_kind();
+        let initial: Vec<String> = match (&self.plan.telnet, &self.plan.serial) {
+            (Some(t), _) => vec![
+                t.host.clone(),
+                t.port.to_string(),
+                t.login_user().to_string(),
+            ],
+            (_, Some(s)) => vec![s.port.clone()],
+            _ => Vec::new(),
+        };
+        self.edit = Some(EditForm::open(
+            kind,
+            &initial,
+            opener,
+            |this: &mut StreamView, ev, window, cx| this.on_edit_event(ev, window, cx),
+            window,
+            cx,
+        ));
+        cx.emit(StreamEvent::WantsFocus);
+        cx.notify();
+    }
+
+    fn on_edit_event(&mut self, ev: &FieldEvent, window: &mut Window, cx: &mut Context<Self>) {
+        match ev {
+            FieldEvent::Submit => self.submit_edit(window, cx),
+            FieldEvent::Cancel => self.close_edit(cx),
+            FieldEvent::Changed => {
+                if let Some(e) = self.edit.as_mut() {
+                    e.undo_opening_echo(cx);
+                    e.mark_error(None, cx);
+                }
+            }
+        }
+    }
+
+    fn close_edit(&mut self, cx: &mut Context<Self>) {
+        if self.edit.take().is_some() {
+            cx.emit(StreamEvent::WantsFocus);
+            cx.notify();
+        }
+    }
+
+    fn submit_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.edit_open() {
+            return;
+        }
+        let Some((kind, values)) = self.edit.as_ref().map(|e| (e.kind(), e.values(cx))) else {
+            return;
+        };
+        match disconnect::validate(kind, &values) {
+            Ok(t) => self.retry_edited(t, window, cx),
+            Err(e) => {
+                if let Some(f) = self.edit.as_mut() {
+                    f.mark_error(Some(e), cx);
+                }
+                cx.notify();
+            }
+        }
+    }
+
+    /// Connect again to an edited target, in this same tab. A one-off: the bookmark is not changed,
+    /// and the saved login password (bound to the old destination) is dropped, not sent to the new one.
+    fn retry_edited(&mut self, t: disconnect::Target, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.down() {
+            return;
+        }
+        self.plan.release_password();
+        self.plan.password = None;
+        if let Some(tel) = self.plan.telnet.as_mut() {
+            tel.host = t.host;
+            tel.port = t.port;
+            if let Some(l) = tel.login.as_mut() {
+                l.username = t.user;
+            }
+        } else if let Some(s) = self.plan.serial.as_mut() {
+            s.port = t.host;
+        }
+        self.edited = true;
+        // The log of this attempt describes the edited target.
+        let host = self.plan.host();
+        if let Some(l) = self.settings.log.as_mut() {
+            l.host = host;
+        }
+        self.start(window, cx);
+    }
+
+    fn on_banner_click(&mut self, c: Click, window: &mut Window, cx: &mut Context<Self>) {
+        match c {
+            Click::Act(a) => self.run_action(a, None, window, cx),
+            Click::Submit => self.submit_edit(window, cx),
+            Click::Back => self.close_edit(cx),
+        }
+    }
+
+    fn banner(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.down() && self.gate.is_none() {
+            // The banner comes up now: the quiet rule counts from here.
+            self.gate = Some(disconnect::LetterGate::new(Instant::now()));
+        }
+        let reason = self.reason()?;
+        let shown = reason.shown();
         let wait = self
             .retry_at
             .map(|r| r.saturating_duration_since(Instant::now()))
-            .filter(|d| !d.is_zero());
-        let action = |verb: &str| match wait {
-            Some(d) => format!(
-                "Enter will {verb} in {} s, Ctrl+Shift+X closes this pane.",
-                d.as_secs() + 1
-            ),
-            None => format!("Press Enter to {verb}, Ctrl+Shift+X to close this pane."),
-        };
-        let (mut msg, color) = if self.status.connected {
-            (
-                format!("Disconnected: {}. {}", end.reason(), action("reconnect")),
-                t.ansi[11],
-            )
-        } else {
-            (
-                format!("Connection failed: {}. {}", end.reason(), action("retry")),
-                t.ansi[9],
-            )
-        };
+            .filter(|d| !d.is_zero())
+            .map(|d| d.as_secs() + 1);
+        let mut notes = Vec::new();
         if self.failures >= 2 {
-            msg.push_str(&format!(" ({} attempts in a row failed.)", self.failures));
+            notes.push(format!("{} attempts in a row failed.", self.failures));
         }
         if self.resends_password {
-            msg.push_str(" Reconnecting sends the saved password again.");
+            notes.push("Reconnecting sends the saved password again.".into());
         }
-        Some(crate::banner::end_banner_sized(
-            t,
+        if self
+            .gate
+            .as_ref()
+            .is_some_and(|g| g.note_visible(Instant::now()))
+        {
+            notes.push(disconnect::TOO_SOON.to_string());
+        }
+        let reconnect_to = match (&self.plan.telnet, &self.plan.serial) {
+            (Some(t), _) => disconnect::target_label(&t.host, t.port),
+            (_, Some(s)) => disconnect::target_label(&s.port, 0),
+            _ => String::new(),
+        };
+        let form = self.edit.as_ref().filter(|_| self.edit_open());
+        let hint = disconnect::form_hint(self.plan.bookmark_id.is_some(), self.plan.private);
+        let theme = self.theme.clone();
+        Some(crate::banner::down_banner(
+            &theme,
             self.settings.font.family.clone(),
             self.settings.font_size,
-            crate::ui::display::message_text(&msg),
-            color,
+            DownBanner {
+                shown: &shown,
+                notes,
+                reconnect_to,
+                pending: self.reconnecting(),
+                wait,
+                form,
+                hint,
+            },
+            cx,
+            |this: &mut StreamView, c, window, cx| this.on_banner_click(c, window, cx),
         ))
     }
 
@@ -1059,7 +1340,7 @@ impl Render for StreamView {
         if let Some(term) = &self.term {
             root = root.child(div().flex_1().min_h_0().w_full().child(term.clone()));
         }
-        if let Some(b) = self.banner() {
+        if let Some(b) = self.banner(cx) {
             root = root.child(b);
         }
         if let Some(n) = self.notice_bar(&pal, cx) {

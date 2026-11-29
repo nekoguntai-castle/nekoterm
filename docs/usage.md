@@ -73,6 +73,15 @@ bookmark. A bookmark you delete drops out of the list. Settings, History has "Cl
 how many entries are kept; the list follows those settings at once, and the ages are refreshed every minute. Nothing becomes
 a bookmark automatically.
 
+**Save as bookmark after a quick connect.** When a quick connect (SSH, Telnet or Serial) has logged in, a small bar under the
+tab strip asks once "Save <address> as a bookmark?" with two buttons. It never takes the keyboard and is not a dialog.
+"Save as bookmark" opens the bookmark editor filled in from what you typed (host, port, user, protocol, baud rate); "Not now"
+ends the offer for that tab, and a reconnect of the same tab does not ask again. If you close the editor without saving, the bar comes back. There is no offer in a Private tab, and none
+when the place already is a bookmark (same protocol, host, port and, for SSH, user). If you typed a password for the SSH login
+and then save the bookmark, the tab offers to remember that password in the vault through the usual "Save password" bar (it
+asks only then, goes to the vault or system keychain, and follows the vault's lock rules); the password is kept in the tab for
+two minutes at most and is dropped when the vault locks. It is kept only for a direct login (not through a jump host), and offered only if the bookmark you saved goes to the same host, port and user it was typed for. Only the bookmark made by that editor counts. Telnet and Serial tabs do not offer to keep a password.
+
 ## Right-click menu and the Files button
 
 Right click in a terminal opens a menu (arrow keys, Enter and Esc work; it closes when the window loses focus):
@@ -110,9 +119,9 @@ The order is always: host key, then user name (only if none is known), then auth
 * **A changed host key** (possible interception) stays a strong question: it is red, and you must type `yes` and press Enter (or press Refuse). Esc and an empty Enter do nothing. `StrictHostKeyChecking`, revoked keys and what is written to `known_hosts` are unchanged.
 * **User name.** When the address has no `user@`, the User field is empty, and `~/.ssh/config` has no `User` for the host, the tab asks "User name for host:" after the host key is accepted and before any login. The box shows your local account name as a hint: Enter with an empty box uses it, or type another name. Esc cancels the connection. The name is used for this connection (and for a reconnect of the tab); a connection that is not Private also records `user` in the quick-connect history. A bookmark always has a user name, so it never asks. A `ProxyCommand` that uses `%r` still sees the local account name, because it runs before the question.
 
-While connecting the tab shows progress, and a failure shows the reason ("Connection failed: ...") with Enter to retry. When the
+While connecting the tab shows progress, and a failure shows the reason in plain words (see [the disconnect banner](features/disconnect-banner.md)) with R to retry, E to edit and retry, C to close (Enter still retries). When the
 session ends the tab behaves as follows: exit status 0 closes the tab; a non-zero exit, a signal death or a lost connection keeps the
-tab with its scrollback and a status line ("Disconnected: connection lost ... Press Enter to reconnect"). Reconnecting starts a fresh
+tab with its scrollback and the same banner ("The connection was lost", R, E, C). Reconnecting starts a fresh
 terminal in the same tab (the previous scrollback is dropped at that point). The PTY request carries the window size the tab will
 have (estimated from the window and font before the first paint; a window-change is sent if the real grid differs).
 
