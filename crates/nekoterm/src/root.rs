@@ -517,6 +517,9 @@ pub struct Root {
     headed: Vec<PaneId>,
     /// While a tab is dragged: its id and the strip slot the pointer is over.
     tab_drop: Option<(u64, usize)>,
+    /// While a tab is dragged over the terminal area: its id and the side of the pane it would dock
+    /// on (`root/tab_menu.rs`, `ui/dock.rs`).
+    dock_drop: Option<(u64, PaneId, tiles::Dir)>,
     quick: Option<(Entity<QuickConnect>, Vec<Subscription>)>,
     toasts: Entity<ToastHost>,
     pending: PendingQueue,
@@ -852,6 +855,7 @@ impl Root {
             tab_reveal: 0,
             headed: Vec::new(),
             tab_drop: None,
+            dock_drop: None,
             quick: None,
             toasts,
             pending: PendingQueue::default(),
@@ -910,6 +914,7 @@ impl Root {
                     // window and the drag would stay, with its ghost and insertion line.
                     cx.stop_active_drag(window);
                     this.tab_drop = None;
+                    this.dock_drop = None;
                     cx.notify();
                 }
             }));
@@ -5981,7 +5986,13 @@ impl Root {
         )
         .absolute()
         .size_full();
-        let mut area = div().relative().flex_1().min_w_0().min_h_0().child(measure);
+        let mut area = div()
+            .id("tile-area")
+            .relative()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .child(measure);
         let boxed = self.tile_box(window);
         let Some(tab) = self.ws.tabs.get(self.ws.active) else {
             return area.into_any_element();
@@ -5995,6 +6006,7 @@ impl Root {
                 tab.layout.leaves().len() > 1,
             ),
         };
+        let dock_rects = panes.clone();
         // Computed from the model at every draw: nothing to keep in step.
         let zoom = tab.zoom_indicator();
         let active = tab.active;
@@ -6199,7 +6211,9 @@ impl Root {
             };
             area = area.child(h);
         }
-        area.into_any_element()
+        let hooks = self.tab_hooks(cx);
+        crate::ui::tab_drag::attach_dock_area(area, tab_id, dock_rects, &hooks, &p)
+            .into_any_element()
     }
 }
 
