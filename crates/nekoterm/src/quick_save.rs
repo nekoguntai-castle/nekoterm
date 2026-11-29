@@ -23,8 +23,9 @@ enum Phase {
     Offered,
     /// "Not now".
     Dismissed,
-    /// "Save as bookmark" was pressed: the editor is open (or was); the new bookmark is waited for.
-    Saving,
+    /// "Save as bookmark" was pressed: the editor (modal `modal`, once known) is open and the
+    /// bookmark it makes is waited for. Only a bookmark created at or after `since_ms` counts.
+    Saving { modal: Option<u64>, since_ms: i64 },
     /// Nothing more to do (already a bookmark, or the bookmark was made).
     Done,
 }
@@ -105,31 +106,62 @@ impl<K: Copy + Eq + Hash> Tracker<K> {
         }
     }
 
-    /// "Save as bookmark": the bar goes, the editor opens on this address (returned).
-    pub fn accept(&mut self, key: K) -> Option<String> {
+    /// "Save as bookmark" at `now_ms`: the bar goes, the editor opens on this address (returned).
+    pub fn accept(&mut self, key: K, now_ms: i64) -> Option<String> {
         let e = self.map.get_mut(&key)?;
         if e.phase != Phase::Offered {
             return None;
         }
-        e.phase = Phase::Saving;
+        e.phase = Phase::Saving {
+            modal: None,
+            since_ms: now_ms,
+        };
         Some(e.text.clone())
     }
 
-    /// Tabs waiting for the bookmark their editor makes (with the address they were opened from).
-    pub fn saving(&self) -> Vec<(K, String)> {
-        self.map
-            .iter()
-            .filter(|(_, e)| e.phase == Phase::Saving)
-            .map(|(k, e)| (*k, e.text.clone()))
-            .collect()
+    /// The editor `accept` asked for is `modal`; `None` when it could not be opened, which puts
+    /// the bar back.
+    pub fn editing(&mut self, key: K, modal: Option<u64>) {
+        if let Some(e) = self.map.get_mut(&key)
+            && let Phase::Saving { since_ms, .. } = e.phase
+        {
+            e.phase = match modal {
+                Some(_) => Phase::Saving { modal, since_ms },
+                None => Phase::Offered,
+            };
+        }
     }
 
-    /// The bookmark was made.
-    pub fn saved(&mut self, key: K) {
+    /// The dialog `modal` was closed (saved or cancelled): the tabs that were waiting on it, with
+    /// their address and the time they pressed the button. Each gets `resolved` once the bookmarks
+    /// were looked at.
+    pub fn editor_closed(&mut self, modal: u64) -> Vec<(K, String, i64)> {
+        let mut out = Vec::new();
+        for (k, e) in &mut self.map {
+            if let Phase::Saving {
+                modal: Some(m),
+                since_ms,
+            } = e.phase
+                && m == modal
+            {
+                // Closed once: not reported again.
+                e.phase = Phase::Saving {
+                    modal: None,
+                    since_ms,
+                };
+                out.push((*k, e.text.clone(), since_ms));
+            }
+        }
+        out
+    }
+
+    /// The look at the bookmarks after the editor closed: the bookmark it saved was found (done), or
+    /// none was (the editor was cancelled: the bar is offered again).
+    pub fn resolved(&mut self, key: K, found: bool) {
         if let Some(e) = self.map.get_mut(&key)
-            && e.phase == Phase::Saving
+            && matches!(e.phase, Phase::Saving { modal: None, .. })
         {
-            e.phase = Phase::Done;
+            e.phase = if found { Phase::Done } else { Phase::Offered };
         }
     }
 
@@ -156,20 +188,34 @@ pub fn could_match(text: &str, b: &BookmarkSummary) -> bool {
 
 /// The bookmark that goes to the place `text` names (same protocol, host, port and, for SSH, user).
 pub fn matching_bookmark<'a>(text: &str, candidates: &'a [Bookmark]) -> Option<&'a Bookmark> {
-    let want = recent::destination_of_text(text)?;
-    candidates
-        .iter()
-        .find(|b| recent::destination_of_bookmark(b).as_deref() == Some(want.as_str()))
+    matching_bookmark_since(text, candidates, i64::MIN)
 }
 
-/// The bookmarks in `tree` that go to the place `text` names, read in full.
+/// Like [`matching_bookmark`], but only a bookmark created at or after `since_ms`: the one the
+/// editor just saved, not one that was there before or that another window made earlier.
+pub fn matching_bookmark_since<'a>(
+    text: &str,
+    candidates: &'a [Bookmark],
+    since_ms: i64,
+) -> Option<&'a Bookmark> {
+    let want = recent::destination_of_text(text)?;
+    candidates.iter().find(|b| {
+        b.created_at >= since_ms
+            && recent::destination_of_bookmark(b).as_deref() == Some(want.as_str())
+    })
+}
+
+/// Every bookmark in `tree` that goes to the place `text` names, read in full.
 pub fn bookmarks_for(
     store: &nekoterm_store::Store,
     tree: &nekoterm_store::model::Tree,
     text: &str,
 ) -> Vec<Bookmark> {
+    let Some(want) = recent::destination_of_text(text) else {
+        return Vec::new();
+    };
     let (_, index) = crate::sidebar::build_nodes(tree);
-    let found: Vec<Bookmark> = index
+    index
         .values()
         .filter_map(|n| match n {
             crate::sidebar::NodeInfo::Bookmark(b) if could_match(text, b) => {
@@ -177,11 +223,8 @@ pub fn bookmarks_for(
             }
             _ => None,
         })
-        .collect();
-    match matching_bookmark(text, &found) {
-        Some(m) => vec![m.clone()],
-        None => Vec::new(),
-    }
+        .filter(|b| recent::destination_of_bookmark(b).as_deref() == Some(want.as_str()))
+        .collect()
 }
 
 #[cfg(test)]
@@ -216,7 +259,7 @@ mod tests {
             assert_eq!(t.established(7), None);
             t.checked(7, false);
             assert_eq!(t.offer(7), None);
-            assert_eq!(t.accept(7), None);
+            assert_eq!(t.accept(7, 100), None);
         }
         // A tab id that was tracked and is now reused by a private connection drops the old entry.
         assert!(t.track(8, "alice@host", false));
@@ -232,8 +275,7 @@ mod tests {
         t.established(1);
         t.checked(1, true);
         assert_eq!(t.offer(1), None);
-        assert_eq!(t.accept(1), None);
-        assert!(t.saving().is_empty());
+        assert_eq!(t.accept(1, 100), None);
     }
 
     #[test]
@@ -259,16 +301,75 @@ mod tests {
     }
 
     #[test]
-    fn saving_waits_for_the_bookmark_and_then_is_done() {
+    fn saving_waits_for_the_editor_and_adopts_what_it_saved() {
         let mut t = T::default();
         offered(&mut t, 1, "alice@host:2222");
-        assert_eq!(t.accept(1).as_deref(), Some("alice@host:2222"));
+        assert_eq!(t.accept(1, 100).as_deref(), Some("alice@host:2222"));
         assert_eq!(t.offer(1), None, "the bar goes");
-        assert_eq!(t.accept(1), None, "not twice");
-        assert_eq!(t.saving(), vec![(1, "alice@host:2222".to_string())]);
-        t.saved(1);
-        assert!(t.saving().is_empty());
+        assert_eq!(t.accept(1, 101), None, "not twice");
+        t.editing(1, Some(9));
+        assert!(t.editor_closed(8).is_empty(), "another dialog closing");
+        assert_eq!(
+            t.editor_closed(9),
+            vec![(1, "alice@host:2222".to_string(), 100)]
+        );
+        assert!(t.editor_closed(9).is_empty(), "reported once");
+        t.resolved(1, true);
         assert_eq!(t.offer(1), None);
+        assert_eq!(t.accept(1, 102), None, "done for good");
+    }
+
+    #[test]
+    fn a_cancelled_editor_puts_the_bar_back() {
+        let mut t = T::default();
+        offered(&mut t, 1, "alice@host");
+        t.accept(1, 100);
+        t.editing(1, Some(4));
+        assert_eq!(t.editor_closed(4).len(), 1);
+        t.resolved(1, false);
+        assert_eq!(t.offer(1), Some("alice@host"), "offered again");
+        // Not now still ends it.
+        t.dismiss(1);
+        assert_eq!(t.offer(1), None);
+        // An editor that could not be opened puts the bar back at once.
+        offered(&mut t, 2, "bob@host");
+        t.accept(2, 100);
+        t.editing(2, None);
+        assert_eq!(t.offer(2), Some("bob@host"));
+        // A late answer for a tab that is not waiting changes nothing.
+        t.resolved(2, true);
+        assert_eq!(t.offer(2), Some("bob@host"));
+    }
+
+    #[test]
+    fn two_tabs_wait_on_their_own_editors() {
+        let mut t = T::default();
+        offered(&mut t, 1, "a@h");
+        offered(&mut t, 2, "b@h");
+        t.accept(1, 10);
+        t.accept(2, 20);
+        t.editing(1, Some(1));
+        t.editing(2, Some(2));
+        assert_eq!(t.editor_closed(2), vec![(2, "b@h".to_string(), 20)]);
+        t.resolved(2, false);
+        assert_eq!(t.offer(2), Some("b@h"));
+        assert_eq!(t.offer(1), None, "tab 1 still waits for its own editor");
+    }
+
+    #[test]
+    fn only_a_bookmark_made_after_the_button_counts() {
+        let mut old = prefill("alice@host").unwrap();
+        old.created_at = 50;
+        let mut new = prefill("alice@host").unwrap();
+        new.created_at = 150;
+        let list = [old.clone(), new.clone()];
+        let id = |b: Option<&Bookmark>| b.map(|b| b.id.clone());
+        assert_eq!(
+            id(matching_bookmark_since("alice@host", &list, 100)),
+            Some(new.id.clone())
+        );
+        assert_eq!(id(matching_bookmark_since("alice@host", &[old], 100)), None);
+        assert_eq!(id(matching_bookmark_since("alice@host", &[new], 100)).is_some(), true);
     }
 
     #[test]

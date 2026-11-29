@@ -841,20 +841,24 @@ impl SshView {
     /// The user saved a bookmark for the place this quick-connect tab went to: the tab belongs to
     /// it from now on (reconnects count as its uses), and a password typed for this login is offered
     /// for the vault through the ordinary "Save password" bar, for exactly this host, port and user.
-    pub fn adopt_bookmark(&mut self, id: String, cx: &mut Context<Self>) {
+    pub fn adopt_bookmark(&mut self, id: String, saved: Destination, cx: &mut Context<Self>) {
         if self.start.bookmark_id.is_some() || self.start.private {
             return;
         }
         let t = &self.start.opts.target;
-        let dest = Destination::new(&t.host, t.port, &t.user);
+        let login = Destination::new(&t.host, t.port, &t.user);
         self.start.bookmark_id = Some(id);
-        self.start.destination = Some(dest.clone());
         let secret = self
             .quick_secret
             .take()
             .and_then(|(lease, _)| lease.with(|s| s.clone()));
-        if let Some(secret) = secret {
-            self.set_offer(secret, dest, cx);
+        // The password was typed for `login`: it is offered only when the saved bookmark goes to
+        // exactly that place, so "Save password" can never meet a bookmark that moved.
+        if offer_matches_login(&saved, &login) {
+            self.start.destination = Some(login.clone());
+            if let Some(secret) = secret {
+                self.set_offer(secret, login, cx);
+            }
         }
         cx.notify();
     }
@@ -1435,9 +1439,12 @@ impl SshView {
                 }
                 // A quick connect has no bookmark yet: keep the password that logged in for a short while,
                 // in case the user saves one from the "Save as bookmark" bar (then it is offered for the vault).
-                let quick_pw = (self.start.bookmark_id.is_none()
-                    && !self.start.private
-                    && self.last_method == Some("password"))
+                let quick_pw = keeps_quick_password(
+                    self.start.bookmark_id.is_some(),
+                    self.start.private,
+                    self.start.opts.jumps.len(),
+                    self.last_method,
+                )
                 .then(|| typed.password.clone())
                 .flatten();
                 // Offer to save only the password of the attempt that logged in: the latest method
@@ -2059,6 +2066,23 @@ impl SshView {
     }
 }
 
+/// Keep the password of a quick-connect login (no bookmark yet, not private) for a bookmark saved
+/// from it: only when the last method was a password and the connection had no jump hops, because
+/// the last answer typed could then be a jump host's password, not this host's.
+pub fn keeps_quick_password(
+    has_bookmark: bool,
+    private: bool,
+    jump_hops: usize,
+    last_method: Option<&str>,
+) -> bool {
+    !has_bookmark && !private && jump_hops == 0 && last_method == Some("password")
+}
+
+/// A saved password may be offered for a bookmark only when it goes to the place the login went to.
+pub fn offer_matches_login(saved: &Destination, login: &Destination) -> bool {
+    saved == login
+}
+
 /// Offer to save a typed password only when it can be the one that logged in: the tab belongs to a
 /// bookmark, the last authentication method the core announced was a password, and the user typed one.
 /// A wrong password followed by a key, agent or keyboard-interactive login is never offered.
@@ -2224,6 +2248,39 @@ mod tests {
             );
         }
         assert!(!should_offer_save(true, None, true));
+    }
+
+    #[test]
+    fn a_quick_password_is_kept_only_for_a_direct_password_login() {
+        assert!(keeps_quick_password(false, false, 0, Some("password")));
+        // Through a jump host the last answer typed may be that host's password.
+        assert!(!keeps_quick_password(false, false, 1, Some("password")));
+        assert!(!keeps_quick_password(false, false, 2, Some("password")));
+        assert!(!keeps_quick_password(false, true, 0, Some("password")), "private");
+        assert!(!keeps_quick_password(true, false, 0, Some("password")), "a bookmark tab");
+        assert!(!keeps_quick_password(false, false, 0, Some("publickey")));
+        assert!(!keeps_quick_password(false, false, 0, None));
+    }
+
+    #[test]
+    fn a_password_is_offered_only_for_the_place_it_was_typed_for() {
+        let login = Destination::new("web.example", 22, "alice");
+        assert!(offer_matches_login(
+            &Destination::new("web.example", 22, "alice"),
+            &login
+        ));
+        assert!(!offer_matches_login(
+            &Destination::new("web.example", 2222, "alice"),
+            &login
+        ));
+        assert!(!offer_matches_login(
+            &Destination::new("web.example", 22, "bob"),
+            &login
+        ));
+        assert!(!offer_matches_login(
+            &Destination::new("other.example", 22, "alice"),
+            &login
+        ));
     }
 
     #[test]

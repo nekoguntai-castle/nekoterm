@@ -2727,8 +2727,8 @@ impl Root {
         self.broadcast_reconcile(false, cx);
         for id in ids {
             self.pending.drop_pane(id);
-            self.quick_saves.retain(|k| self.ws.pane(*k).is_some());
         }
+        self.prune_quick_saves();
         self.sync_unlock_dialog(window, cx);
         self.after_tab_removed(idx, window, cx);
     }
@@ -2770,6 +2770,7 @@ impl Root {
         // `after_tab_removed` fixes it (it reconciles again with the tab rule on).
         self.broadcast_reconcile(false, cx);
         self.pending.drop_pane(id);
+        self.prune_quick_saves();
         self.sync_unlock_dialog(window, cx);
         match fate {
             TabFate::Removed { tab, .. } => self.after_tab_removed(tab, window, cx),
@@ -3147,7 +3148,6 @@ impl Root {
             AppRequest::BookmarksChanged => {
                 self.sidebar.update(cx, |s, cx| s.reload(cx));
                 self.revalidate_offers(cx);
-                self.adopt_saved_quick(cx);
             }
             AppRequest::ThemesChanged => self.reload_settings(Vec::new(), window, cx),
             AppRequest::ThemePreview(id) => self.set_preview(id, window, cx),
@@ -3193,6 +3193,7 @@ impl Root {
         let Some(pos) = self.modals.iter().position(|m| m.id == id) else {
             return;
         };
+        self.quick_editor_closed(id, cx);
         let was_top = pos + 1 == self.modals.len();
         let entry = self.modals.remove(pos);
         self.link_modal_closed(id, window, cx);
@@ -4653,9 +4654,17 @@ impl Root {
     /// "Save as bookmark" on the bar: the editor opens filled in from the address (the same path
     /// as "Save" in the Recent list).
     fn quick_save_accept(&mut self, pane: PaneId, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(text) = self.quick_saves.accept(pane) {
-            self.save_quick_as_bookmark(text, window, cx);
-        }
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as i64);
+        let Some(text) = self.quick_saves.accept(pane, now) else {
+            return;
+        };
+        // The editor is the next dialog: its id says which close to wait for.
+        let next = self.next_modal;
+        self.save_quick_as_bookmark(text, window, cx);
+        let modal = (self.next_modal > next).then_some(next);
+        self.quick_saves.editing(pane, modal);
         cx.notify();
     }
 
@@ -4665,40 +4674,51 @@ impl Root {
         cx.notify();
     }
 
-    /// A bookmark was saved: a tab that was waiting for the one made from its address gets it. An
-    /// SSH tab that kept the password typed for this login then offers to remember it in the vault,
-    /// through the same "Save password" bar every bookmark tab has (the vault rules are those).
-    fn adopt_saved_quick(&mut self, cx: &mut Context<Self>) {
-        let waiting = self.quick_saves.saving();
+    /// Drop the tabs that are gone from the quick-save bookkeeping.
+    fn prune_quick_saves(&mut self) {
+        self.quick_saves.retain(|k| self.ws.pane(*k).is_some());
+    }
+
+    /// A dialog closed. A tab that was waiting on it (its "Save as bookmark" editor) looks for the
+    /// bookmark that editor made: one for the place the tab went to, created since the button was
+    /// pressed. Found: the tab belongs to it, and an SSH tab that kept the typed password offers to
+    /// remember it in the vault through the ordinary "Save password" bar. Not found (the editor was
+    /// cancelled): the bar is offered again.
+    fn quick_editor_closed(&mut self, modal: u64, cx: &mut Context<Self>) {
+        let waiting = self.quick_saves.editor_closed(modal);
         if waiting.is_empty() {
             return;
         }
         app::with_store(
             cx,
-            move |s| -> Vec<(PaneId, String)> {
-                let Ok(tree) = s.store().tree() else {
-                    return Vec::new();
-                };
+            move |s| -> Vec<(PaneId, Option<nekoterm_store::Bookmark>)> {
+                let tree = s.store().tree().ok();
                 waiting
                     .into_iter()
-                    .filter_map(|(pane, text)| {
-                        let found = quick_save::bookmarks_for(s.store(), &tree, &text);
-                        let b = quick_save::matching_bookmark(&text, &found)?;
-                        Some((pane, b.id.clone()))
+                    .map(|(pane, text, since)| {
+                        let found = tree
+                            .as_ref()
+                            .map(|t| quick_save::bookmarks_for(s.store(), t, &text))
+                            .unwrap_or_default();
+                        let b = quick_save::matching_bookmark_since(&text, &found, since).cloned();
+                        (pane, b)
                     })
                     .collect()
             },
             |root: &mut Root, found, cx| {
-                for (pane, id) in found.unwrap_or_default() {
-                    root.quick_saves.saved(pane);
-                    if let Some(PaneState {
-                        view: Pane::Ssh(v), ..
-                    }) = root.ws.pane(pane)
+                for (pane, b) in found.unwrap_or_default() {
+                    root.quick_saves.resolved(pane, b.is_some());
+                    if let Some(b) = b
+                        && let Some(PaneState {
+                            view: Pane::Ssh(v), ..
+                        }) = root.ws.pane(pane)
                     {
                         let v = v.clone();
-                        v.update(cx, |v, cx| v.adopt_bookmark(id, cx));
+                        let dest = nekoterm_store::Destination::of_session(&b.session);
+                        v.update(cx, |v, cx| v.adopt_bookmark(b.id, dest, cx));
                     }
                 }
+                cx.notify();
             },
         );
     }
