@@ -42,7 +42,7 @@ export PATH="$HOME/.cargo/bin:$PATH"
 eval "$(bash "$ROOT/crates/nekoterm-core/tests/fixture/fixture.sh" start)" || { echo "fixture failed"; exit 1; }
 DATA="$OUT/data"
 NEKOTERM_DATA_DIR="$DATA" NEKOTERM_SEED_PORT="$PORT_MODERN" NEKOTERM_SEED_PASSWORD="$PASSWORD" \
-  cargo test -q --release -p nekoterm seed_vault_bookmarks -- --ignored >"$OUT/seed.log" 2>&1 || { cat "$OUT/seed.log"; exit 1; }
+  cargo test -q --release -p nekoterm-seed seed_vault_bookmarks -- --ignored >"$OUT/seed.log" 2>&1 || { cat "$OUT/seed.log"; exit 1; }
 cat > "$OUT/ssh_config" <<CFG
 Host *
   PreferredAuthentications password
@@ -163,7 +163,7 @@ failed_logins() { docker exec "$BASTION_CONTAINER" sh -c "grep -c 'Failed passwo
 reseed() {
   rm -rf "$DATA"
   NEKOTERM_DATA_DIR="$DATA" NEKOTERM_SEED_PORT="$PORT_MODERN" NEKOTERM_SEED_PASSWORD="$PASSWORD" \
-    cargo test -q --release -p nekoterm seed_vault_bookmarks -- --ignored >"$OUT/seed.log" 2>&1 || { cat "$OUT/seed.log"; exit 1; }
+    cargo test -q --release -p nekoterm-seed seed_vault_bookmarks -- --ignored >"$OUT/seed.log" 2>&1 || { cat "$OUT/seed.log"; exit 1; }
 }
 # Run a query against the app's database (read-only use; the app keeps running).
 dbq() { python3 -I - "$DATA/nekoterm.db" "$1" <<'PY'
@@ -304,7 +304,7 @@ Host *
 CFG
 rm -rf "$DATA"
 NEKOTERM_DATA_DIR="$DATA" NEKOTERM_SEED_PORT="$PORT_MODERN" NEKOTERM_SEED_PASSWORD="$PASSWORD" NEKOTERM_SEED_ALIAS=alias-box \
-  cargo test -q --release -p nekoterm seed_vault_bookmarks -- --ignored >"$OUT/seed.log" 2>&1 || { cat "$OUT/seed.log"; exit 1; }
+  cargo test -q --release -p nekoterm-seed seed_vault_bookmarks -- --ignored >"$OUT/seed.log" 2>&1 || { cat "$OUT/seed.log"; exit 1; }
 rm -f "$OUT/known_hosts"
 K0=$(accepted)
 start_app
@@ -329,7 +329,7 @@ stop_app
 # list marks it instead of promising it will be used.
 rm -rf "$DATA"
 NEKOTERM_DATA_DIR="$DATA" NEKOTERM_SEED_PORT="$PORT_MODERN" NEKOTERM_SEED_PASSWORD="$PASSWORD" NEKOTERM_SEED_LEGACY=1 \
-  cargo test -q --release -p nekoterm seed_vault_bookmarks -- --ignored >"$OUT/seed.log" 2>&1 || { cat "$OUT/seed.log"; exit 1; }
+  cargo test -q --release -p nekoterm-seed seed_vault_bookmarks -- --ignored >"$OUT/seed.log" 2>&1 || { cat "$OUT/seed.log"; exit 1; }
 cat > "$OUT/ssh_config" <<CFG
 Host *
   PreferredAuthentications password
@@ -358,7 +358,7 @@ key ctrl+shift+p 0.8; $XI type "saved pass"; sleep 0.4; key Return 1.5
 key Tab 0.3; key Return 1.2
 $XI type "$MASTER"; key Return 5.0
 shot m90-unlocked-manager
-NEKOTERM_DATA_DIR="$DATA" NEKOTERM_SEED_NEWMASTER="another long passphrase 42" cargo test -q --release -p nekoterm rekey_vault -- --ignored >"$OUT/rekey.log" 2>&1 || { cat "$OUT/rekey.log"; FAIL=1; }
+NEKOTERM_DATA_DIR="$DATA" NEKOTERM_SEED_NEWMASTER="another long passphrase 42" cargo test -q --release -p nekoterm-seed rekey_vault -- --ignored >"$OUT/rekey.log" 2>&1 || { cat "$OUT/rekey.log"; FAIL=1; }
 M0=$(accepted)
 key Escape 1.0
 key ctrl+shift+f 0.5; $XI type "Alpha"; sleep 0.8; key Down 0.4; key Return 3.0

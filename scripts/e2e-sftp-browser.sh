@@ -321,7 +321,7 @@ stop_app
 # ---- 11. a bookmark: "Open files" from the sidebar menu uses the ordinary bookmark flow (vault unlock,
 #          saved password), next to the SSH pane of the same bookmark
 NEKOTERM_DATA_DIR="$OUT/data2" NEKOTERM_SEED_PORT="$PORT_MODERN" NEKOTERM_SEED_PASSWORD="$PASSWORD" \
-  cargo test -q --release -p nekoterm seed_vault_bookmarks -- --ignored >"$OUT/seed.log" 2>&1 || { cat "$OUT/seed.log"; FAIL=1; }
+  cargo test -q --release -p nekoterm-seed seed_vault_bookmarks -- --ignored >"$OUT/seed.log" 2>&1 || { cat "$OUT/seed.log"; FAIL=1; }
 export NEKOTERM_DATA_DIR="$OUT/data2"
 APP_ARGS=""
 unset NEKOTERM_FILES_RATE_LIMIT

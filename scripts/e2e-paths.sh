@@ -36,7 +36,7 @@ import socket, time, sys
 s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
 s.bind(('127.0.0.1', $FWD_PORT)); s.listen(1); time.sleep(900)" & BUSY=$!
 NEKOTERM_DATA_DIR="$DATA" NEKOTERM_SEED_PORT="$PORT_MODERN" NEKOTERM_SEED_PASSWORD="$PASSWORD" NEKOTERM_SEED_FWD_PORT="$FWD_PORT" \
-  cargo test -q --release -p nekoterm seed_vault_bookmarks -- --ignored >"$OUT/seed.log" 2>&1 || { cat "$OUT/seed.log"; exit 1; }
+  cargo test -q --release -p nekoterm-seed seed_vault_bookmarks -- --ignored >"$OUT/seed.log" 2>&1 || { cat "$OUT/seed.log"; exit 1; }
 cat > "$OUT/ssh_config" <<CFG
 Host *
   PreferredAuthentications password
@@ -196,7 +196,7 @@ shot 34-failed-forward-notice
 stop_app
 
 # --- 6. auto-lock: one lock after one idle minute, one toast, no repeat
-NEKOTERM_SEED_JSON='{"ui.auto_lock_minutes":1}' NEKOTERM_DATA_DIR="$DATA" cargo test -q --release -p nekoterm seed_settings_json -- --ignored >/dev/null 2>&1
+NEKOTERM_SEED_JSON='{"ui.auto_lock_minutes":1}' NEKOTERM_DATA_DIR="$DATA" cargo test -q --release -p nekoterm-seed seed_settings_json -- --ignored >/dev/null 2>&1
 start_app
 key ctrl+shift+p 0.8; $XI type "saved pass"; sleep 0.4; key Return 1.5
 key Tab 0.3; key Return 1.2
@@ -223,7 +223,7 @@ exec /bin/bash
 SH
 chmod +x "$OUT/marker-shell.sh"
 rm -f "$OUT/marker-shell-ran"
-NEKOTERM_SEED_JSON="{\"default_shell\":\"$OUT/marker-shell.sh\",\"ui.auto_lock_minutes\":0}" NEKOTERM_DATA_DIR="$DATA" cargo test -q --release -p nekoterm seed_settings_json -- --ignored >/dev/null 2>&1
+NEKOTERM_SEED_JSON="{\"default_shell\":\"$OUT/marker-shell.sh\",\"ui.auto_lock_minutes\":0}" NEKOTERM_DATA_DIR="$DATA" cargo test -q --release -p nekoterm-seed seed_settings_json -- --ignored >/dev/null 2>&1
 start_app
 shot 38c-first-tab-with-stored-default-shell
 for _ in $(seq 25); do [ -e "$OUT/marker-shell-ran" ] && break; sleep 0.2; done
@@ -245,7 +245,7 @@ Host *
 CFG
 rm -rf "$DATA"; rm -f "$OUT/known_hosts"
 NEKOTERM_DATA_DIR="$DATA" NEKOTERM_SEED_PORT="$PORT_MODERN" NEKOTERM_SEED_PASSWORD="$PASSWORD" NEKOTERM_SEED_ALIAS=alias-box \
-  cargo test -q --release -p nekoterm seed_vault_bookmarks -- --ignored >"$OUT/seed.log" 2>&1 || { cat "$OUT/seed.log"; exit 1; }
+  cargo test -q --release -p nekoterm-seed seed_vault_bookmarks -- --ignored >"$OUT/seed.log" 2>&1 || { cat "$OUT/seed.log"; exit 1; }
 P0=$(accepted)
 start_app
 key ctrl+shift+f 0.5; $XI type "Aliased"; sleep 0.8; key Down 0.4

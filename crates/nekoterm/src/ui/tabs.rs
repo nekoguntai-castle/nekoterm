@@ -101,6 +101,7 @@ pub fn tab_strip(
     on_close: impl Fn(u64, &mut Window, &mut App) + Clone + 'static,
     on_new: impl Fn(&mut Window, &mut App) + 'static,
     hooks: &TabHooks,
+    scroll: &gpui::ScrollHandle,
 ) -> impl IntoElement {
     let p = *p;
     let mut row = div()
@@ -111,7 +112,8 @@ pub fn tab_strip(
         .flex_1()
         .min_w_0()
         .h_full()
-        .overflow_x_scroll();
+        .overflow_x_scroll()
+        .track_scroll(scroll);
     for (i, t) in tabs.iter().enumerate() {
         let is_active = i == active;
         let (sel, close, mid) = (on_select.clone(), on_close.clone(), on_close.clone());
@@ -356,5 +358,85 @@ mod tint_precedence_tests {
         assert_eq!(effective_tint(&spec(false, Some(c))), Some(c));
         assert_eq!(effective_tint(&spec(true, Some(c))), None);
         assert_eq!(effective_tint(&spec(true, None)), None);
+    }
+}
+
+/// The horizontal scroll offset (0 or negative, as gpui keeps it) that brings the item spanning
+/// `item_left..item_right` fully into the view `view_left..view_right` with the least movement.
+/// Positions are unscrolled layout positions, as gpui reports child bounds. An item wider than the
+/// view is lined up with the left edge. The result stays within `-max_offset..=0`; `current` is
+/// returned unchanged when the item is already fully visible.
+pub fn reveal_offset(
+    view_left: f32,
+    view_right: f32,
+    item_left: f32,
+    item_right: f32,
+    current: f32,
+    max_offset: f32,
+) -> f32 {
+    let wanted = if item_left + current < view_left {
+        view_left - item_left
+    } else if item_right + current > view_right {
+        if item_right - item_left >= view_right - view_left {
+            view_left - item_left
+        } else {
+            view_right - item_right
+        }
+    } else {
+        current
+    };
+    wanted.clamp(-max_offset.max(0.0), 0.0)
+}
+
+#[cfg(test)]
+mod reveal_tests {
+    use super::reveal_offset;
+
+    // A view 100..400 (300 wide); tabs 100 wide laid out from 100: 100..200, 200..300, ...
+    fn reveal(item: usize, current: f32) -> f32 {
+        let left = 100.0 + item as f32 * 100.0;
+        reveal_offset(100.0, 400.0, left, left + 100.0, current, 400.0)
+    }
+
+    #[test]
+    fn a_tab_in_view_does_not_move_the_strip() {
+        assert_eq!(reveal(0, 0.0), 0.0);
+        assert_eq!(reveal(2, 0.0), 0.0);
+        assert_eq!(reveal(2, -50.0), -50.0);
+    }
+
+    #[test]
+    fn a_tab_past_the_right_edge_scrolls_just_far_enough() {
+        // The fourth tab (400..500) needs 100 more; the sixth (600..700) needs 300.
+        assert_eq!(reveal(3, 0.0), -100.0);
+        assert_eq!(reveal(5, 0.0), -300.0);
+        // Partly hidden on the right: only the hidden part.
+        assert_eq!(reveal(2, -50.0), -50.0);
+        assert_eq!(reveal_offset(100.0, 400.0, 350.0, 450.0, 0.0, 400.0), -50.0);
+    }
+
+    #[test]
+    fn a_tab_before_the_left_edge_scrolls_back_to_it() {
+        assert_eq!(reveal(0, -300.0), 0.0);
+        assert_eq!(reveal(4, -300.0), -300.0);
+        assert_eq!(reveal(3, -350.0), -300.0);
+    }
+
+    #[test]
+    fn the_offset_stays_within_what_the_strip_can_scroll() {
+        assert_eq!(
+            reveal_offset(100.0, 400.0, 900.0, 1000.0, 0.0, 400.0),
+            -400.0
+        );
+        assert_eq!(reveal_offset(100.0, 400.0, 0.0, 100.0, 80.0, 400.0), 0.0);
+        assert_eq!(reveal_offset(100.0, 400.0, 900.0, 1000.0, 0.0, -5.0), 0.0);
+    }
+
+    #[test]
+    fn a_tab_wider_than_the_view_is_lined_up_on_the_left() {
+        assert_eq!(
+            reveal_offset(100.0, 200.0, 300.0, 450.0, 0.0, 1000.0),
+            -200.0
+        );
     }
 }

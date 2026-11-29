@@ -1,0 +1,337 @@
+name: cache-warm
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'Cargo.lock'
+      - 'rust-toolchain.toml'
+      - 'third_party/*/Cargo.toml'
+      - 'third_party/*/build.rs'
+      - 'third_party/*/src/**'
+      - 'scripts/ci/setup-xwin.sh'
+      - 'scripts/ci/xwin-sysroot.sha256'
+      - '.forgejo/workflows/cache-warm.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: cache-warm-${{ github.ref_name }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+  CARGO_NET_RETRY: "5"
+  CARGO_PROFILE_RELEASE_LTO: "off"
+  CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+  CARGO_PROFILE_RELEASE_OPT_LEVEL: "2"
+  CARGO_PROFILE_RELEASE_STRIP: "false"
+  CARGO_PROFILE_RELEASE_PANIC: "unwind"
+  CARGO_PROFILE_BENCH_LTO: "off"
+  CARGO_PROFILE_BENCH_CODEGEN_UNITS: "16"
+  CARGO_PROFILE_BENCH_OPT_LEVEL: "2"
+  CARGO_PROFILE_BENCH_PANIC: "unwind"
+
+jobs:
+  warm-lint:
+    name: warm-lint
+    runs-on: ubuntu-latest
+    container:
+      image: ${{ vars.CI_REGISTRY }}/nekoguntai-castle/nekoterm-ci-linux@sha256:4a08a55df87c1d627642c46606da188a4e16c39ff4ee789fbf5ac93ae01c42a2
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: https://data.forgejo.org/actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+
+      - name: Trust checkout directory
+        run: |
+          mkdir -p "$HOME"
+          printf '[safe]\n\tdirectory = %s\n' "$PWD" >> "$HOME/.gitconfig"
+
+      - name: Check Rust toolchain
+        run: scripts/ci/setup-rust.sh
+
+      - name: Restore cargo and target cache
+        uses: https://data.forgejo.org/actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            /usr/local/cargo/registry/index
+            /usr/local/cargo/registry/cache
+            /usr/local/cargo/git
+            target
+          key: ${{ runner.os }}-trixie-lint-v4-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'third_party/*/Cargo.toml', 'third_party/*/build.rs', 'third_party/*/src/**') }}
+          restore-keys: |
+            ${{ runner.os }}-trixie-lint-v4-
+            ${{ runner.os }}-trixie-lint-v3-
+
+      - name: Restore third_party mtimes
+        run: bash scripts/ci/restore-third-party-mtime.sh restore target
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Stamp third_party trees
+        run: bash scripts/ci/restore-third-party-mtime.sh stamp target
+
+  warm-build:
+    name: warm-build
+    runs-on: ubuntu-latest
+    container:
+      image: ${{ vars.CI_REGISTRY }}/nekoguntai-castle/nekoterm-ci-linux@sha256:4a08a55df87c1d627642c46606da188a4e16c39ff4ee789fbf5ac93ae01c42a2
+    timeout-minutes: 30
+    env:
+      RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
+    steps:
+      - name: Checkout
+        uses: https://data.forgejo.org/actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+
+      - name: Trust checkout directory
+        run: |
+          mkdir -p "$HOME"
+          printf '[safe]\n\tdirectory = %s\n' "$PWD" >> "$HOME/.gitconfig"
+
+      - name: Restore cargo and target cache
+        uses: https://data.forgejo.org/actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            /usr/local/cargo/registry/index
+            /usr/local/cargo/registry/cache
+            /usr/local/cargo/git
+            target
+          key: ${{ runner.os }}-trixie-build-v5-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'third_party/*/Cargo.toml', 'third_party/*/build.rs', 'third_party/*/src/**') }}
+          restore-keys: |
+            ${{ runner.os }}-trixie-build-v5-
+
+      - name: Check Rust toolchain
+        run: scripts/ci/setup-rust.sh
+
+      - name: Restore third_party mtimes
+        run: bash scripts/ci/restore-third-party-mtime.sh restore target
+
+      - name: Build GUI and seed binaries
+        run: |
+          cargo build --release -p nekoterm
+          cargo test --release -p nekoterm-seed --lib --no-run
+
+      - name: Stamp third_party trees
+        run: bash scripts/ci/restore-third-party-mtime.sh stamp target
+
+  warm-test:
+    name: warm-test
+    runs-on: ubuntu-latest
+    container:
+      image: ${{ vars.CI_REGISTRY }}/nekoguntai-castle/nekoterm-ci-linux@sha256:4a08a55df87c1d627642c46606da188a4e16c39ff4ee789fbf5ac93ae01c42a2
+    timeout-minutes: 45
+    env:
+      RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
+      NEKOTERM_HOOKS_TARGET: target-update-hooks
+    steps:
+      - name: Checkout
+        uses: https://data.forgejo.org/actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+
+      - name: Trust checkout directory
+        run: |
+          mkdir -p "$HOME"
+          printf '[safe]\n\tdirectory = %s\n' "$PWD" >> "$HOME/.gitconfig"
+
+      - name: Restore cargo and target cache
+        uses: https://data.forgejo.org/actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            /usr/local/cargo/registry/index
+            /usr/local/cargo/registry/cache
+            /usr/local/cargo/git
+            target
+          key: ${{ runner.os }}-trixie-release-v4-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'third_party/*/Cargo.toml', 'third_party/*/build.rs', 'third_party/*/src/**') }}
+          restore-keys: |
+            ${{ runner.os }}-trixie-release-v4-
+
+      - name: Restore update-hooks target cache
+        uses: https://data.forgejo.org/actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: target-update-hooks
+          key: ${{ runner.os }}-trixie-update-hooks-v4-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'third_party/*/Cargo.toml', 'third_party/*/build.rs', 'third_party/*/src/**') }}
+          restore-keys: |
+            ${{ runner.os }}-trixie-update-hooks-v4-
+
+      - name: Check Rust toolchain
+        run: scripts/ci/setup-rust.sh
+
+      - name: Restore third_party mtimes
+        run: bash scripts/ci/restore-third-party-mtime.sh restore target target-update-hooks
+
+      - name: Compile workspace and update-hooks targets
+        shell: bash
+        run: |
+          cargo test --release --workspace --no-run
+          cargo build --release --workspace --all-targets
+          CARGO_TARGET_DIR="$PWD/target-update-hooks" cargo test --release -p nekoterm-core --features update-test-hooks --test update_flow --test update_fixture --no-run
+          CARGO_TARGET_DIR="$PWD/target-update-hooks" cargo test --release -p nekoterm --features update-test-hooks --no-run
+          CARGO_TARGET_DIR="$PWD/target-update-hooks" cargo build --release -p nekoterm --features update-test-hooks
+
+      - name: Stamp third_party trees
+        run: bash scripts/ci/restore-third-party-mtime.sh stamp target target-update-hooks
+
+  warm-e2e-hooks:
+    name: warm-e2e-hooks
+    runs-on: ubuntu-latest
+    container:
+      image: ${{ vars.CI_REGISTRY }}/nekoguntai-castle/nekoterm-ci-linux@sha256:4a08a55df87c1d627642c46606da188a4e16c39ff4ee789fbf5ac93ae01c42a2
+    timeout-minutes: 30
+    env:
+      RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
+    steps:
+      - name: Checkout
+        uses: https://data.forgejo.org/actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+
+      - name: Trust checkout directory
+        run: |
+          mkdir -p "$HOME"
+          printf '[safe]\n\tdirectory = %s\n' "$PWD" >> "$HOME/.gitconfig"
+
+      - name: Restore update-hooks cache
+        uses: https://data.forgejo.org/actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            /usr/local/cargo/registry/index
+            /usr/local/cargo/registry/cache
+            /usr/local/cargo/git
+            target-update-hooks
+          key: ${{ runner.os }}-trixie-e2e-hooks-v4-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'third_party/*/Cargo.toml', 'third_party/*/build.rs', 'third_party/*/src/**') }}
+          restore-keys: |
+            ${{ runner.os }}-trixie-e2e-hooks-v4-
+
+      - name: Check Rust toolchain
+        run: scripts/ci/setup-rust.sh
+
+      - name: Restore third_party mtimes
+        run: bash scripts/ci/restore-third-party-mtime.sh restore target-update-hooks
+
+      - name: Build update-hooks binaries
+        shell: bash
+        run: |
+          CARGO_TARGET_DIR="$PWD/target-update-hooks" cargo build --release -p nekoterm --features update-test-hooks
+          CARGO_TARGET_DIR="$PWD/target-update-hooks" cargo test --release -p nekoterm-core --features update-test-hooks --test update_fixture --no-run
+
+      - name: Stamp third_party trees
+        run: bash scripts/ci/restore-third-party-mtime.sh stamp target-update-hooks
+
+  warm-docker:
+    name: warm-docker
+    runs-on: ubuntu-latest
+    container:
+      image: ${{ vars.CI_REGISTRY }}/nekoguntai-castle/nekoterm-ci-linux@sha256:4a08a55df87c1d627642c46606da188a4e16c39ff4ee789fbf5ac93ae01c42a2
+    timeout-minutes: 30
+    env:
+      RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
+    steps:
+      - name: Checkout
+        uses: https://data.forgejo.org/actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+
+      - name: Trust checkout directory
+        run: |
+          mkdir -p "$HOME"
+          printf '[safe]\n\tdirectory = %s\n' "$PWD" >> "$HOME/.gitconfig"
+
+      - name: Restore cargo and target cache
+        uses: https://data.forgejo.org/actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            /usr/local/cargo/registry/index
+            /usr/local/cargo/registry/cache
+            /usr/local/cargo/git
+            target
+          key: ${{ runner.os }}-trixie-ssh-v4-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'third_party/*/Cargo.toml', 'third_party/*/build.rs', 'third_party/*/src/**') }}
+          restore-keys: |
+            ${{ runner.os }}-trixie-ssh-v4-
+            ${{ runner.os }}-trixie-ssh-v3-
+
+      - name: Check Rust toolchain
+        run: scripts/ci/setup-rust.sh
+
+      - name: Restore third_party mtimes
+        run: bash scripts/ci/restore-third-party-mtime.sh restore target
+
+      - name: Build container test binaries
+        shell: bash
+        run: |
+          test_args=(--lib)
+          while IFS= read -r name; do
+            case "$name" in
+              common | inband_* | perf_benches | *_bench | *_bench_*) continue ;;
+            esac
+            test_args+=(--test "$name")
+          done < <(
+            grep -rl 'fx!(' crates/nekoterm-core/tests/ \
+              | sed -En 's|.*crates/nekoterm-core/tests/([^/.]+)(/.*\|\.rs)$|\1|p' \
+              | LC_ALL=C sort -u
+          )
+          [ -f crates/nekoterm-core/tests/fixture/telnet-fixture.sh ] && test_args+=(--test telnet_docker)
+          if [ -f crates/nekoterm-core/tests/fixture/inband-fixture.sh ]; then
+            test_args+=(--test inband_suite --test inband_regress --test inband_interop)
+          fi
+          cargo test --release -p nekoterm-core --all-features "${test_args[@]}" --no-run
+
+      - name: Stamp third_party trees
+        run: bash scripts/ci/restore-third-party-mtime.sh stamp target
+
+  warm-cross-windows:
+    name: warm-cross-windows
+    runs-on: ubuntu-latest
+    container:
+      image: ${{ vars.CI_REGISTRY }}/nekoguntai-castle/nekoterm-ci-cross@sha256:3d6a2e74d83bf4a616ef935803eef9a224cc95b12e41412f69d1138ac64dc0ac
+    timeout-minutes: 60
+    env:
+      NEKOTERM_ACCEPT_MS_SDK_LICENSE: "1"
+      LLVM_BIN: /usr/lib/llvm-19/bin
+    steps:
+      - name: Checkout
+        uses: https://data.forgejo.org/actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+
+      - name: Trust checkout directory
+        run: |
+          mkdir -p "$HOME"
+          printf '[safe]\n\tdirectory = %s\n' "$PWD" >> "$HOME/.gitconfig"
+
+      - name: Restore cargo registry cache
+        uses: https://data.forgejo.org/actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            /usr/local/cargo/registry/index
+            /usr/local/cargo/registry/cache
+            /usr/local/cargo/git
+          key: ${{ runner.os }}-trixie-cross-registry-v3-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-trixie-cross-registry-v3-
+
+      - name: Restore Windows SDK cache
+        uses: https://data.forgejo.org/actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ~/.cache/cargo-xwin
+          key: ${{ runner.os }}-xwin-sdk-${{ hashFiles('scripts/ci/setup-xwin.sh', 'scripts/ci/xwin-sysroot.sha256') }}
+
+      - name: Restore target cache
+        uses: https://data.forgejo.org/actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: target
+          key: ${{ runner.os }}-trixie-cross-target-v4-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'third_party/*/Cargo.toml', 'third_party/*/build.rs', 'third_party/*/src/**') }}
+          restore-keys: |
+            ${{ runner.os }}-trixie-cross-target-v4-
+            ${{ runner.os }}-trixie-cross-target-v3-
+
+      - name: Check Rust toolchain
+        run: scripts/ci/setup-rust.sh
+
+      - name: Restore third_party mtimes
+        run: bash scripts/ci/restore-third-party-mtime.sh restore target
+
+      - name: Check cargo-xwin
+        run: scripts/ci/setup-xwin.sh
+
+      - name: Cross-check for Windows
+        run: |
+          export PATH="$LLVM_BIN:$CARGO_HOME/bin:$PATH"
+          scripts/ci/cross-windows.sh aarch64-pc-windows-msvc x86_64-pc-windows-msvc
+
+      - name: Stamp third_party trees
+        run: bash scripts/ci/restore-third-party-mtime.sh stamp target

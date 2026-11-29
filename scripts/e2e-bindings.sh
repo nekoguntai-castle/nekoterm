@@ -119,7 +119,7 @@ stop_app
 check "the preview changed nothing" '[ "$(dbq "SELECT count(*) FROM bookmarks")" = 0 ]'
 
 # --- 2. the import itself (the store's import, as the dialog runs it), then a restart
-NEKOTERM_IMPORT_FILE="$OUT/export.json" cargo test -q --release -p nekoterm seed_import_file -- --ignored >"$OUT/seed.log" 2>&1 || { cat "$OUT/seed.log"; exit 1; }
+NEKOTERM_IMPORT_FILE="$OUT/export.json" cargo test -q --release -p nekoterm-seed seed_import_file -- --ignored >"$OUT/seed.log" 2>&1 || { cat "$OUT/seed.log"; exit 1; }
 check "the import stored the shortcut as it was written" '[ "$(dbq "SELECT count(*) FROM settings WHERE key = '"'"'keybindings'"'"' AND value LIKE '"'"'%ctrl-alt-j%'"'"'")" = 1 ]'
 start_app
 shot 03-start-after-import-toast
