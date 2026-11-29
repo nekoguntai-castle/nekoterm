@@ -172,7 +172,7 @@ palette "stop broadcast typing"
 # --- 5. a logged-in SSH pane in a tab of its own (with a local pane)
 key ctrl+shift+e 0.5; key Down 0.3; key Return 2.5
 $XI type "$MASTER"; key Return 3.0
-$XI type "yes"; sleep 0.3; key Return 4.0
+key y 4.0
 run "echo SSH-READY-\$((6*7)); hostname" 1.5
 key ctrl+shift+d 1.5
 ident 4

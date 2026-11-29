@@ -8,7 +8,7 @@ use super::mapping::ConnectPlan;
 use futures::future::BoxFuture;
 use nekoterm_core::ssh::{
     ChangedHostKey, KbdIntRequest, PassphraseRequest, PasswordRequest, Progress, Prompter, Proxy,
-    ProxyPasswordRequest, Secret, UnknownHost,
+    ProxyPasswordRequest, Secret, UnknownHost, UserRequest,
 };
 use nekoterm_store::lease::{Leased, LockToken};
 use nekoterm_store::secrets::slots;
@@ -307,6 +307,10 @@ impl Prompter for SavedSecretsPrompter {
         self.inner.keyboard_interactive(req)
     }
 
+    fn user_name(&self, req: UserRequest) -> BoxFuture<'_, Option<String>> {
+        self.inner.user_name(req)
+    }
+
     fn confirm_unknown_host(&self, info: UnknownHost) -> BoxFuture<'_, bool> {
         self.inner.confirm_unknown_host(info)
     }
@@ -358,6 +362,9 @@ mod tests {
         fn keyboard_interactive(&self, _: KbdIntRequest) -> BoxFuture<'_, Option<Vec<Secret>>> {
             self.asked.fetch_add(1, Ordering::SeqCst);
             Box::pin(async { Some(vec![Secret::new("kbd")]) })
+        }
+        fn user_name(&self, _: nekoterm_core::ssh::UserRequest) -> BoxFuture<'_, Option<String>> {
+            Box::pin(async { Some("typed-user".to_string()) })
         }
         fn confirm_unknown_host(&self, _: UnknownHost) -> BoxFuture<'_, bool> {
             Box::pin(async { true })
@@ -547,6 +554,17 @@ mod tests {
             text(&lock(&cap).take().passphrase).as_deref(),
             Some("typed-phrase")
         );
+    }
+
+    #[test]
+    fn the_user_name_question_goes_to_the_real_prompter() {
+        let inner = Typed::new(None);
+        let (p, _) = make(inner.clone(), SavedSecrets::default());
+        let req = nekoterm_core::ssh::UserRequest {
+            hop: hop(0, 1),
+            suggestion: "me".into(),
+        };
+        assert_eq!(block_on(p.user_name(req)).as_deref(), Some("typed-user"));
     }
 
     #[test]
