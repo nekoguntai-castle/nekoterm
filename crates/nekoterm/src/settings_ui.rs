@@ -391,6 +391,8 @@ pub struct SettingsDialog {
     highlight_task: Option<Task<()>>,
     /// The row key still waiting to be scrolled into view (read when the row is painted).
     scroll_to: Rc<Cell<Option<&'static str>>>,
+    /// The update controller (for the update mark and "Check now" on the Updates rows).
+    update: Option<Entity<crate::update::UpdateController>>,
     _subs: Vec<Subscription>,
 }
 
@@ -410,6 +412,17 @@ fn theme_options(cx: &App) -> Vec<SelectOption> {
 }
 
 impl SettingsDialog {
+    /// Show the update mark and "Check now" on the Updates rows, and follow the controller.
+    pub fn attach_update(
+        &mut self,
+        ctl: Entity<crate::update::UpdateController>,
+        cx: &mut Context<Self>,
+    ) {
+        self._subs
+            .push(cx.observe(&ctl, |_this, _c, cx| cx.notify()));
+        self.update = Some(ctl);
+    }
+
     pub fn new(
         section: SettingsSection,
         window: &mut Window,
@@ -709,6 +722,7 @@ impl SettingsDialog {
             highlight: None,
             highlight_task: None,
             scroll_to: Rc::new(Cell::new(None)),
+            update: None,
             _subs: subs,
         };
         dialog.load_bookmark_info(cx);
@@ -1322,6 +1336,61 @@ impl SettingsDialog {
         });
     }
 
+    /// The Updates row with the update mark, the time of the last check and "Check now".
+    fn update_status_row(&mut self, p: &Palette, cx: &mut Context<Self>) -> Div {
+        let Some(ctl) = self.update.clone() else {
+            return div();
+        };
+        let (mark, checking, last, enabled) = {
+            let c = ctl.read(cx);
+            (c.mark(), c.checking(), c.last_check(), c.enabled())
+        };
+        if !enabled {
+            // A build whose version does not parse never checks: say so, offer no button.
+            return form_row(
+                "Updates",
+                Some("Updating is off in this build.".into()),
+                div(),
+                p,
+            );
+        }
+        let hint = format!(
+            "Last checked: {}.",
+            crate::update::mark::last_check_text(crate::update::now_secs(), last)
+        );
+        let mut control = div().flex().flex_row().items_center().gap_2();
+        if let Some(v) = mark {
+            let ctl2 = ctl.clone();
+            control = control.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .child(crate::update::mark::mark_button(
+                        "settings-update-mark",
+                        v,
+                        *p,
+                        ctl2,
+                    ))
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(hsla(p.text))
+                            .child(crate::update::mark::mark_tooltip(v)),
+                    ),
+            );
+        }
+        control = control.child(button(
+            "update-check-now",
+            if checking { "Checking..." } else { "Check now" },
+            ButtonKind::Secondary,
+            !checking,
+            p,
+            move |_e, _w, cx| ctl.update(cx, |c, cx| c.manual_check(cx)),
+        ));
+        form_row("Updates", Some(hint.into()), control, p)
+    }
+
     fn render_general(&mut self, p: &Palette, cx: &mut Context<Self>) -> Div {
         let s = &self.s;
         let confirm = s.confirm_on_close;
@@ -1446,6 +1515,7 @@ impl SettingsDialog {
                 p,
                 cx,
             ))
+            .child(self.update_status_row(p, cx))
             .child(form_row(
                 "Report a problem",
                 Some("shows a report you can copy: your version, system and recent log lines, with names, addresses and secrets removed. Nothing is sent".into()),
