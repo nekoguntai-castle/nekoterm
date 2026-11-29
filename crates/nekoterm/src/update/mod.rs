@@ -302,6 +302,12 @@ impl UpdateController {
         self.m.enabled() && self.m.auto() && self.env_eligible && !app::is_temporary(cx)
     }
 
+    /// Does the automatic check run now? (Updating on in this build, the setting on, not a test
+    /// profile run, not the temporary profile.)
+    pub fn auto_checks_on(&self, cx: &gpui::App) -> bool {
+        self.auto_eligible(cx)
+    }
+
     /// A channel switch that happened while a download or an install was under way left a check
     /// owed: make it now, if an automatic check may run.
     fn recheck_if_owed(&mut self, cx: &mut Context<Self>) {
