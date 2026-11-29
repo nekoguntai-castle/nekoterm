@@ -1447,6 +1447,19 @@ impl SettingsDialog {
                 cx,
             ))
             .child(form_row(
+                "About NekoTerm",
+                Some("the version, the build, the update channel and the time of the last update check".into()),
+                button(
+                    "about-open",
+                    "Show About",
+                    ButtonKind::Secondary,
+                    true,
+                    p,
+                    cx.listener(|_this, _e, _w, cx| cx.emit(AppRequest::Open(DialogKind::About))),
+                ),
+                p,
+            ))
+            .child(form_row(
                 "Report a problem",
                 Some("shows a report you can copy: your version, system and recent log lines, with names, addresses and secrets removed. Nothing is sent".into()),
                 button(

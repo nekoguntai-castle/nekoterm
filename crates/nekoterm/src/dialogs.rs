@@ -78,6 +78,15 @@ pub fn open(root: &mut Root, kind: DialogKind, window: &mut Window, cx: &mut Con
             let d = cx.new(|cx| crate::report_ui::ReportDialog::new(gpu, cx));
             root.push_modal(d, window, cx);
         }
+        DialogKind::Shortcuts => {
+            let d = cx.new(|cx| crate::discover_ui::ShortcutsDialog::new(window, cx));
+            root.push_modal(d, window, cx);
+        }
+        DialogKind::About => {
+            let info = root.about_info(cx);
+            let d = cx.new(|cx| crate::discover_ui::AboutDialog::new(info, window, cx));
+            root.push_modal(d, window, cx);
+        }
         DialogKind::Custom { view, focus } => root.push_custom_modal(view, focus),
     }
 }

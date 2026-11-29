@@ -70,6 +70,8 @@ impl Root {
             on_menu: Rc::new(move |id, at, window, cx| {
                 c.update(cx, |r, cx| r.open_tab_menu(id, at, window, cx))
             }),
+            new_tip: crate::discover::action_tip(&self.keymap, "New tab", &Action::NewTab),
+            close_tip: crate::discover::action_tip(&self.keymap, "Close tab", &Action::CloseTab),
         }
     }
 
