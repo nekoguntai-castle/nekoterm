@@ -43,7 +43,7 @@ Host *
   IdentityAgent none
   IdentitiesOnly yes
 CFG
-export NEKOTERM_SSH_CONFIG="$OUT/ssh_config" NEKOTERM_KNOWN_HOSTS="$OUT/known_hosts" NEKOTERM_DATA_DIR="$DATA" SHELL=/bin/bash
+export NEKOTERM_SSH_CONFIG="$OUT/ssh_config" NEKOTERM_KNOWN_HOSTS="$OUT/known_hosts" NEKOTERM_DATA_DIR="$DATA" SHELL=/bin/bash O="$OUT"
 unset SSH_AUTH_SOCK
 MASTER="correct horse battery staple"
 export VK_ICD_FILENAMES=${VK_ICD_FILENAMES:-/usr/share/vulkan/icd.d/lvp_icd.json}
@@ -71,8 +71,8 @@ cols() { awk '{print $2}' "$1" 2>/dev/null; }
 rows() { awk '{print $1}' "$1" 2>/dev/null; }
 pid_alive() { [ -s "$1" ] && kill -0 "$(cat "$1")" 2>/dev/null; }
 # A pane's own identity: pty name and shell pid, written by the shell itself.
-ident() { run "tty > \"$OUT/t$1\"; echo \$\$ > \"$OUT/pid$1\"; stty size > \"$OUT/size$1\"" 0.6; wait_for "$OUT/size$1" " "; }
-hit() { run "echo $1 >> \"$OUT/hit.\$(tty | tr / _)\"" 0.5; }
+ident() { run "tty > \"\$O/t$1\"; echo \$\$ > \"\$O/pid$1\"; stty size > \"\$O/size$1\"" 0.6; wait_for "$OUT/size$1" " "; }
+hit() { run "echo $1 >> \"\$O/hit.\$(tty | tr / _)\"" 0.5; }
 start_app() {
   "$BIN" >>"$OUT/app.log" 2>&1 & APP=$!
   W=""; for _ in $(seq 150); do W=$(xwininfo -root -tree | grep -E '1000x640' | grep -oE '0x[0-9a-f]+' | head -1); [ -n "$W" ] && break; sleep 0.1; done
@@ -101,7 +101,7 @@ ident 1
 check "one pane: the shell reports a tty" 'grep -q "^/dev/" "$OUT/t1"'
 
 # --- 1. SIGWINCH is delivered once per layout change. A program in pane 1 counts them.
-run "python3 -c \"import signal,time;f=open('$OUT/winch','a',1);signal.signal(28,lambda s,fr:(f.write('W'),f.flush()));time.sleep(40)\"" 1.0
+run "python3 -c \"import os,signal,time;f=open(os.environ['O']+'/winch','a',1);signal.signal(28,lambda s,fr:(f.write('W'),f.flush()));time.sleep(40)\"" 1.0
 key ctrl+shift+d 1.5
 shot p02-split-right
 W1=$(wc -c < "$OUT/winch" 2>/dev/null || echo 0)
@@ -140,34 +140,34 @@ check "a click on pane 1 gave it the keyboard (pane 1: $(hitsof 1))" '[ "$(hitso
 shot p04-clicked-pane-one
 
 # --- 3. a divider drag resizes both neighbours
-run "stty size > \"$OUT/d1_before\"" 0.6
+run "stty size > \"\$O/d1_before\"" 0.6
 # the vertical divider sits at about x = 265 + 365 in the window, the middle of the content area
 $XI drag $((WX+632)) $((WY+300)) $((WX+520)) $((WY+300)); sleep 0.8
-run "stty size > \"$OUT/d1_after\"" 0.6
+run "stty size > \"\$O/d1_after\"" 0.6
 check "dragging the divider left made pane 1 narrower ($(cols "$OUT/d1_before") -> $(cols "$OUT/d1_after"))" '[ -n "$(cols "$OUT/d1_after")" ] && [ "$(cols "$OUT/d1_after")" -lt "$(cols "$OUT/d1_before")" ]'
 key alt+shift+Right 0.5
-run "stty size > \"$OUT/d2_after\"" 0.6
+run "stty size > \"\$O/d2_after\"" 0.6
 check "...and pane 2 wider ($(cols "$OUT/size2") -> $(cols "$OUT/d2_after"))" '[ "$(cols "$OUT/d2_after")" -gt "$(cols "$OUT/size2")" ]'
 shot p05-after-drag
 
 # --- 4. resize by keyboard: pane 2 grows to the left, pane 1 shrinks
-run "stty size > \"$OUT/k2_before\"" 0.6
+run "stty size > \"\$O/k2_before\"" 0.6
 key ctrl+alt+shift+Left 0.4; key ctrl+alt+shift+Left 0.4
-run "stty size > \"$OUT/k2_after\"" 0.6
+run "stty size > \"\$O/k2_after\"" 0.6
 check "resize left grew pane 2 ($(cols "$OUT/k2_before") -> $(cols "$OUT/k2_after"))" '[ "$(cols "$OUT/k2_after")" -gt "$(cols "$OUT/k2_before")" ]'
 key alt+shift+Left 0.5
-run "stty size > \"$OUT/k1_after\"" 0.6
+run "stty size > \"\$O/k1_after\"" 0.6
 check "...and shrank pane 1 ($(cols "$OUT/d1_after") -> $(cols "$OUT/k1_after"))" '[ "$(cols "$OUT/k1_after")" -lt "$(cols "$OUT/d1_after")" ]'
 shot p06-after-keyboard-resize
 
 # --- 5. zoom
-run "stty size > \"$OUT/z_before\"" 0.6
+run "stty size > \"\$O/z_before\"" 0.6
 key ctrl+shift+z 1.0
 shot p07-zoomed
-run "stty size > \"$OUT/z_zoomed\"" 0.6
+run "stty size > \"\$O/z_zoomed\"" 0.6
 check "zoom: the pane fills the tab ($(cols "$OUT/z_before") -> $(cols "$OUT/z_zoomed") columns)" '[ "$(cols "$OUT/z_zoomed")" -gt "$(( $(cols "$OUT/z_before") + 20 ))" ]'
 key ctrl+shift+z 1.0
-run "stty size > \"$OUT/z_after\"" 0.6
+run "stty size > \"\$O/z_after\"" 0.6
 check "zoom again: the size is back ($(cols "$OUT/z_after"))" '[ "$(cols "$OUT/z_after")" = "$(cols "$OUT/z_before")" ]'
 shot p08-unzoomed
 check "zoomed: the chip is drawn in the pane ($(chippx p07-zoomed) accent pixels) and the tab says zoom ($(tabpx p07-zoomed))" '[ "$(chippx p07-zoomed)" -gt 150 ] && [ "$(tabpx p07-zoomed)" -gt 20 ]'
@@ -177,12 +177,12 @@ shot p08b-zoomed-again
 check "zoomed again: the chip is back ($(chippx p08b-zoomed-again))" '[ "$(chippx p08b-zoomed-again)" -gt 150 ]'
 $XI click $((WX+950)) $((WY+625)); sleep 0.8
 shot p08c-chip-clicked
-run "stty size > \"$OUT/z_chip\"" 0.6
+run "stty size > \"\$O/z_chip\"" 0.6
 check "a click on the chip ended the zoom (columns $(cols "$OUT/z_chip") = $(cols "$OUT/z_before"), chip and marker gone)" '[ "$(cols "$OUT/z_chip")" = "$(cols "$OUT/z_before")" ] && [ "$(chippx p08c-chip-clicked)" = 0 ] && [ "$(tabpx p08c-chip-clicked)" = 0 ]'
 key ctrl+shift+z 0.8
 key alt+shift+Right 0.8
 shot p09-focus-move-ended-the-zoom
-run "stty size > \"$OUT/z_moved\"" 0.6
+run "stty size > \"\$O/z_moved\"" 0.6
 check "a focus move while zoomed ended the zoom and went to pane 2 ($(cols "$OUT/z_moved") columns)" '[ "$(cols "$OUT/z_moved")" -lt "$(( $(cols "$OUT/z_zoomed") - 20 ))" ]'
 hit f
 check "...and the keyboard is in pane 2 (hits $(hitsof 2))" '[ "$(hitsof 2)" = 2 ]'
@@ -254,7 +254,7 @@ key ctrl+shift+f 0.4; $XI type "Typed"; sleep 0.6; key Down 0.4; key Return 2.5 
 $XI type "$PASSWORD"; key Return 4.0
 run "echo TYPED-\$((6*7))" 1.0
 key ctrl+shift+s 1.5                       # a local shell below, active
-run "stty size > \"$OUT/h_before\"" 0.6
+run "stty size > \"\$O/h_before\"" 0.6
 key alt+shift+Up 0.6                       # back to the SSH pane
 docker exec "$BASTION_CONTAINER" sh -c "pkill -9 -f 'sshd-session.*tester'" >/dev/null 2>&1
 sleep 3
@@ -264,7 +264,7 @@ key alt+shift+Down 0.0                     # to the local shell...
 key ctrl+shift+z 0.0                       # ...and zoom it, racing the prompt
 sleep 4
 shot p25-prompt-not-hidden
-run "stty size > \"$OUT/h_after\"" 0.8
+run "stty size > \"\$O/h_after\"" 0.8
 check "the zoom ended or was refused: the local pane is not full height ($(rows "$OUT/h_before") -> $(rows "$OUT/h_after") rows)" '[ -n "$(rows "$OUT/h_after")" ] && [ "$(rows "$OUT/h_after")" = "$(rows "$OUT/h_before")" ]'
 $XI click $((WX+600)) $((WY+120)); sleep 0.6   # a click on the waiting pane makes it the active one
 $XI type "$PASSWORD"; key Return 4.0
