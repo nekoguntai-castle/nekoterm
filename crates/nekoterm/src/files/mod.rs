@@ -223,6 +223,9 @@ pub struct FilesView {
     _events: Task<()>,
     path_field: Entity<TextField>,
     _path_sub: Subscription,
+    /// The filter box above the list.
+    filter_field: Entity<TextField>,
+    _filter_sub: Subscription,
     focus: FocusHandle,
     scroll: UniformListScrollHandle,
     panel_scroll: ScrollHandle,
@@ -298,6 +301,23 @@ impl FilesView {
                 }
             }
         });
+        let filter_field = cx.new(|cx| {
+            TextField::new("files-filter", cx)
+                .placeholder("Filter this folder (or just type a name to jump)")
+        });
+        let filter_sub = cx.subscribe(&filter_field, |this, f, ev: &FieldEvent, cx| match ev {
+            FieldEvent::Changed => {
+                let t = f.read(cx).text().to_string();
+                this.listing.set_filter(&t);
+                this.sel.prune(&this.listing);
+                cx.notify();
+            }
+            FieldEvent::Submit => this.focus_list_soon(cx),
+            FieldEvent::Cancel => {
+                this.clear_filter(cx);
+                this.focus_list_soon(cx);
+            }
+        });
         let path_field = cx.new(|cx| TextField::new("files-path", cx));
         let sub = cx.subscribe(&path_field, |this, _f, ev: &FieldEvent, cx| match ev {
             FieldEvent::Submit => this.path_submitted(cx),
@@ -325,6 +345,8 @@ impl FilesView {
             _events: events_task,
             path_field,
             _path_sub: sub,
+            filter_field,
+            _filter_sub: filter_sub,
             focus: cx.focus_handle(),
             scroll: UniformListScrollHandle::new(),
             panel_scroll: ScrollHandle::new(),
@@ -402,6 +424,7 @@ impl FilesView {
         vec![
             self.focus.clone(),
             self.path_field.read(cx).focus_handle(cx),
+            self.filter_field.read(cx).focus_handle(cx),
         ]
     }
 
@@ -699,11 +722,23 @@ impl FilesView {
     }
 
     /// The pending folder became the current one.
+    /// Empty the filter box (a new folder shows all of its names).
+    fn clear_filter(&mut self, cx: &mut Context<Self>) {
+        if !self.filter_field.read(cx).text().is_empty() {
+            self.filter_field.update(cx, |f, cx| f.set_text("", cx));
+        }
+        self.listing.set_filter("");
+    }
+
     fn enter_pending(&mut self, cx: &mut Context<Self>) {
+        let moved = self.pending_cwd.as_ref().is_some_and(|p| *p != self.cwd);
         if let Some(p) = self.pending_cwd.clone() {
             self.cwd = p;
         }
         self.nav_epoch += 1;
+        if moved {
+            self.clear_filter(cx);
+        }
         self.sel.clear();
         self.find.reset();
         self.status = None;
@@ -929,6 +964,14 @@ impl FilesView {
             "a" if m.control && !m.alt && !m.shift => {
                 self.sel.select_all(&self.listing);
                 cx.notify();
+                true
+            }
+            "f" if m.control && !m.alt && !m.shift => {
+                let f = self.filter_field.clone();
+                f.update(cx, |f, cx| {
+                    f.select_all(cx);
+                    f.focus(window);
+                });
                 true
             }
             "l" if m.control && !m.alt && !m.shift => {
@@ -2196,6 +2239,9 @@ impl FilesView {
             LoadState::Loading => format!("Reading the folder... {} entries so far", l.received),
             _ => {
                 let mut s = format!("{} item{}", l.len(), plural(l.len() as u64));
+                if !l.filter().is_empty() {
+                    s.push_str(" matching the filter");
+                }
                 if l.hidden_count() > 0 {
                     s.push_str(&format!(" ({} hidden)", l.hidden_count()));
                 }
@@ -2613,6 +2659,7 @@ impl Render for FilesView {
             self.attention = false;
         }
         self.path_field.update(cx, |f, _| f.set_palette(p));
+        self.filter_field.update(cx, |f, _| f.set_palette(p));
         let focused = self.focus.is_focused(window);
         let picked = self.sel.visible_count(&self.listing);
         let has_sel = picked > 0;
@@ -2875,6 +2922,13 @@ impl Render for FilesView {
             .child(nav)
             .child(actions)
             .child(crumbs)
+            .child(
+                div()
+                    .px(px(6.0))
+                    .pb(px(3.0))
+                    .flex_none()
+                    .child(self.filter_field.clone()),
+            )
             .child(header)
             .child(body)
             .child(self.status_line(&p, cx))
