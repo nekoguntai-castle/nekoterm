@@ -22,6 +22,7 @@ use crate::ui::text_field::{FieldEvent, TextField};
 use crate::ui::toast::ToastLevel;
 use crate::ui::widgets::{
     ButtonKind, badge, button, checkbox, form_row, message, section_title, segment, segmented,
+    segmented_fit,
 };
 use form::{
     AuthEntry, FieldError, FormModel, FwdForm, FwdKind, HopForm, Kind, ProxyChoice, Severity,
@@ -2288,7 +2289,7 @@ impl BookmarkEditor {
                     .flex()
                     .items_center()
                     .gap(px(6.0))
-                    .child(segmented(
+                    .child(segmented_fit(
                         eid(format!("fwd-kind-{i}")),
                         &p,
                         vec![
