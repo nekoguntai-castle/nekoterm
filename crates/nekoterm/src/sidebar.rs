@@ -1930,15 +1930,14 @@ impl Sidebar {
                         .child(label)
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 };
-                let detail = if r.detail.is_empty() {
-                    r.when.clone()
+                // The age is kept whole at the right; the rest of the line is what gets cut.
+                let detail = crate::ui::display::display_text(&r.detail, 60);
+                let what = if detail.is_empty() {
+                    format!("{} {}", r.mark.icon(), r.mark.text())
                 } else {
-                    format!(
-                        "{} \u{b7} {}",
-                        crate::ui::display::display_text(&r.detail, 60),
-                        r.when
-                    )
+                    format!("{} {} \u{b7} {}", r.mark.icon(), r.mark.text(), detail)
                 };
+                let when = r.when.clone();
                 let mut row = div()
                     .id(("sb-recent-row", i))
                     .flex()
@@ -1967,15 +1966,13 @@ impl Sidebar {
                             )
                             .child(
                                 div()
-                                    .truncate()
+                                    .flex()
+                                    .flex_row()
+                                    .gap(px(4.0))
                                     .text_size(px(10.5))
                                     .text_color(hsla(p.text_dim))
-                                    .child(format!(
-                                        "{} {} \u{b7} {}",
-                                        r.mark.icon(),
-                                        r.mark.text(),
-                                        detail
-                                    )),
+                                    .child(div().flex_1().min_w(px(0.0)).truncate().child(what))
+                                    .child(div().flex_none().child(format!("\u{b7} {when}"))),
                             ),
                     );
                 if let Some(text) = save {
