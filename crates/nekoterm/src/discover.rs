@@ -175,22 +175,6 @@ pub fn action_tip(km: &Keymap, label: &str, a: &Action) -> String {
     tip(label, km.label(a).as_deref())
 }
 
-/// A time in words ("never", "just now", "N minutes ago", "N hours ago", "N days ago"). A time in
-/// the future counts as "just now".
-pub fn ago(now: u64, then: Option<u64>) -> String {
-    let Some(t) = then else {
-        return "never".into();
-    };
-    let d = now.saturating_sub(t);
-    let plural = |n: u64, unit: &str| format!("{n} {unit}{} ago", if n == 1 { "" } else { "s" });
-    match d {
-        0..=59 => "just now".into(),
-        60..=3599 => plural(d / 60, "minute"),
-        3600..=86_399 => plural(d / 3600, "hour"),
-        _ => plural(d / 86_400, "day"),
-    }
-}
-
 /// What the About dialog needs.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AboutInfo {
@@ -239,7 +223,7 @@ pub fn about_rows(i: &AboutInfo) -> Vec<(&'static str, String)> {
 /// The last-check line: when automatic checks are off it says so (a time that never changes would
 /// suggest they run).
 fn last_check_line(i: &AboutInfo) -> String {
-    let when = ago(i.now, i.last_check);
+    let when = crate::update::mark::last_check_text(i.now, i.last_check);
     match (i.auto_checks, i.last_check) {
         (true, _) => when,
         (false, None) => "Automatic checks are off".into(),
@@ -386,16 +370,6 @@ mod tests {
             "Check",
             "no key, no parentheses"
         );
-    }
-
-    #[test]
-    fn times_are_told_in_words() {
-        assert_eq!(ago(1_000, None), "never");
-        assert_eq!(ago(1_030, Some(1_000)), "just now");
-        assert_eq!(ago(500, Some(1_000)), "just now");
-        assert_eq!(ago(1_060, Some(1_000)), "1 minute ago");
-        assert_eq!(ago(1_000 + 7_200, Some(1_000)), "2 hours ago");
-        assert_eq!(ago(1_000 + 86_400, Some(1_000)), "1 day ago");
     }
 
     fn info() -> AboutInfo {

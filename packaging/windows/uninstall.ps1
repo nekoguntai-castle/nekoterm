@@ -51,6 +51,20 @@ function Test-Reparse($Item) {
 }
 function Resolve-Full([string]$p) { [System.IO.Path]::GetFullPath($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($p)).TrimEnd('\') }
 
+# A process that has just exited (or a virus scanner) can hold a file for a moment, more so under emulation:
+# a locked file is tried again for a few seconds before the uninstall gives up.
+function Remove-WithRetry([string]$Path, [int]$Seconds = 10) {
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    while ($true) {
+        try { Remove-Item -LiteralPath $Path -Force -ErrorAction Stop; return }
+        catch {
+            if (-not (Test-Path -LiteralPath $Path)) { return }
+            if ($sw.Elapsed.TotalSeconds -ge $Seconds) { throw }
+            Start-Sleep -Milliseconds 250
+        }
+    }
+}
+
 function Get-BlockingProcess([string]$Dir) {
     $prefix = $Dir.TrimEnd('\') + '\'
     $hits = @()
@@ -164,9 +178,12 @@ try {
         }
     }
 
+    # An app that was just closed still has helper processes (OpenConsole.exe) that exit a moment later.
     $running = @(Get-BlockingProcess $InstallDir)
+    $waitSw = [System.Diagnostics.Stopwatch]::StartNew()
+    while ($running.Count -gt 0 -and $waitSw.Elapsed.TotalSeconds -lt 5) { Start-Sleep -Milliseconds 250; $running = @(Get-BlockingProcess $InstallDir) }
     if ($running.Count -gt 0) {
-        Fail ("NekoTerm is running from $InstallDir or its path cannot be read (PID " + (($running | ForEach-Object Id) -join ', ') + "). Close it and run this again.")
+        Fail 'NekoTerm is still running. Close it and run this again.'
     }
 
     $userPlan = $null
@@ -183,13 +200,13 @@ try {
     foreach ($p in $plan) {
         if ($p -ieq $selfFull -or $p -ieq $mfFull) { continue }
         Say "  remove $p"
-        if (-not $DryRun) { Remove-Item -LiteralPath $p -Force }
+        if (-not $DryRun) { Remove-WithRetry $p }
     }
     # Folders that held listed files (licenses\), removed only when empty.
     $dirs = @($plan | ForEach-Object { [System.IO.Path]::GetDirectoryName($_) } | Where-Object { $_ -ine $InstallDir } | Sort-Object -Unique | Sort-Object Length -Descending)
     foreach ($d in $dirs) {
         if (-not $DryRun -and (Test-Path -LiteralPath $d -PathType Container) -and @(Get-ChildItem -LiteralPath $d -Force).Count -eq 0) {
-            Remove-Item -LiteralPath $d -Force
+            Remove-WithRetry $d
         }
     }
 
@@ -227,7 +244,7 @@ try {
     }
 
     if ($userPlan) {
-        foreach ($f in $userPlan.Files) { Say "  remove user data $f"; if (-not $DryRun) { Remove-Item -LiteralPath $f -Force } }
+        foreach ($f in $userPlan.Files) { Say "  remove user data $f"; if (-not $DryRun) { Remove-WithRetry $f } }
         if (-not $DryRun -and (Test-Path -LiteralPath $userPlan.Dir -PathType Container)) {
             if (@(Get-ChildItem -LiteralPath $userPlan.Dir -Force).Count -eq 0) { Remove-Item -LiteralPath $userPlan.Dir -Force }
             else { Write-Host "Left $($userPlan.Dir) because it holds other files." }
@@ -238,10 +255,10 @@ try {
 
     # The running script file is not locked on Windows; remove it and the manifest last, then the folder if empty.
     foreach ($p in $selfFull, $mfFull) {
-        if (Test-Path -LiteralPath $p) { Say "  remove $p"; if (-not $DryRun) { Remove-Item -LiteralPath $p -Force } }
+        if (Test-Path -LiteralPath $p) { Say "  remove $p"; if (-not $DryRun) { Remove-WithRetry $p } }
     }
     if (-not $DryRun -and (Test-Path -LiteralPath $InstallDir)) {
-        if (@(Get-ChildItem -LiteralPath $InstallDir -Force).Count -eq 0) { Remove-Item -LiteralPath $InstallDir -Force }
+        if (@(Get-ChildItem -LiteralPath $InstallDir -Force).Count -eq 0) { Remove-WithRetry $InstallDir }
         else { Write-Host "Left $InstallDir because it holds other files." }
     }
     Say 'NekoTerm removed.'

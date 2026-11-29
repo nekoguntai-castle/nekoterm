@@ -27,7 +27,8 @@
 .PARAMETER ScratchDir      Everything is written here (default: %TEMP%\nekoterm-install-smoke).
 .PARAMETER InstallerShell  powershell (Windows PowerShell 5.1, default) or pwsh, for install.ps1 and uninstall.ps1.
 .PARAMETER SmokeScript     Default: smoke.ps1 next to this script.
-.PARAMETER Upgrade        Add the upgrade-in-place scenario before the uninstall (step 5b).
+.PARAMETER UninstallScript  uninstall.ps1 to run in step 6 instead of the copy the zip installed (to test a newer script against an older zip).
+.PARAMETER Upgrade       Add the upgrade-in-place scenario before the uninstall (step 5b).
 .PARAMETER KeepWork        Keep the throwaway install, package and data folders (default: removed; results and logs stay).
 .PARAMETER SkipSmoke       Skip step 4 (one app launch instead of three); for a second pass with the other installer shell.
 #>
@@ -38,6 +39,7 @@ param(
     [string]$ScratchDir = (Join-Path ([IO.Path]::GetTempPath()) 'nekoterm-install-smoke'),
     [ValidateSet('powershell', 'pwsh')][string]$InstallerShell = 'powershell',
     [string]$SmokeScript = (Join-Path $PSScriptRoot 'smoke.ps1'),
+    [string]$UninstallScript = '',
     [switch]$SkipSmoke,
     [switch]$Upgrade,
     [switch]$KeepWork
@@ -50,6 +52,10 @@ if (-not (Test-Path -LiteralPath $Zip)) { Write-Host "zip not found: $Zip"; exit
 if (-not (Test-Path -LiteralPath $SmokeScript)) { Write-Host "smoke script not found: $SmokeScript"; exit 2 }
 $Zip = (Resolve-Path -LiteralPath $Zip).Path
 $SmokeScript = (Resolve-Path -LiteralPath $SmokeScript).Path
+if ($UninstallScript) {
+    if (-not (Test-Path -LiteralPath $UninstallScript)) { Write-Host "uninstall script not found: $UninstallScript"; exit 2 }
+    $UninstallScript = (Resolve-Path -LiteralPath $UninstallScript).Path
+}
 New-Item -ItemType Directory -Force $ScratchDir | Out-Null
 $ScratchDir = (Resolve-Path -LiteralPath $ScratchDir).Path
 $ResultsDir = Join-Path $ScratchDir 'results'
@@ -359,9 +365,27 @@ try {
     }
 
     if (Test-Path -LiteralPath $installDir) {
+        # Every app this script started, and the OpenConsole.exe it started, must have exited before the uninstall
+        # runs. An emulated (x64 on ARM64) process image is held for a moment after the process ends; an uninstall
+        # that starts too early gets "access denied" on nekoterm.exe (uninstall.ps1 also retries a locked file).
+        $null = Check 'everything started from the install folder has exited' {
+            $sw = [Diagnostics.Stopwatch]::StartNew()
+            $prefix = $installDir.TrimEnd('\') + '\'
+            do {
+                $left = @(Get-Process -Name nekoterm, OpenConsole -ErrorAction SilentlyContinue | Where-Object {
+                    $path = $null; try { $path = $_.Path } catch { }
+                    $path -and $path.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase) })
+                $alive = @($started | Where-Object { -not $_.HasExited })
+                if ($left.Count -eq 0 -and $alive.Count -eq 0) { break }
+                Start-Sleep -Milliseconds 250
+            } while ($sw.Elapsed.TotalSeconds -lt 30)
+            if ($left.Count -gt 0 -or $alive.Count -gt 0) { throw "still running after 30 s: $((@($left) + @($alive) | ForEach-Object ProcessName | Sort-Object -Unique) -join ', ')" }
+            "$([math]::Round($sw.Elapsed.TotalSeconds, 1)) s"
+        }
         $dataBefore = Get-TreeHashes $dataDir
+        $uninstaller = if ($UninstallScript) { $UninstallScript } else { Join-Path $installDir 'uninstall.ps1' }
         $null = Check 'uninstall.ps1 exits 0' {
-            $r = Invoke-Shell (Join-Path $installDir 'uninstall.ps1') @('-InstallDir', $installDir, '-StartMenuDir', $startMenu, '-NoRegistry', '-Quiet') 'uninstall.log'
+            $r = Invoke-Shell $uninstaller @('-InstallDir', $installDir, '-StartMenuDir', $startMenu, '-NoRegistry', '-Quiet') 'uninstall.log'
             if ($r.Code -ne 0) { throw "exit $($r.Code): $($r.Out)" }
             'exit 0'
         }
