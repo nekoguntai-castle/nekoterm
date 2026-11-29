@@ -1544,14 +1544,20 @@ impl Sidebar {
         el
     }
 
-    /// Take one row out of the Recent list: a quick connect's history entry, or a bookmark's
-    /// "last used" mark. The bookmark itself stays.
-    fn remove_recent(&mut self, source: recent::Source, cx: &mut Context<Self>) {
+    /// Take one row out of the Recent list: its own entry and every entry folded into it (a quick
+    /// connect's history entry, a bookmark's "last used" mark), so none comes back as a row of its
+    /// own. The bookmark itself stays.
+    fn remove_recent(&mut self, sources: Vec<recent::Source>, cx: &mut Context<Self>) {
         with_store(
             cx,
-            move |svc| match &source {
-                recent::Source::Quick(text) => svc.store().remove_quick_connect(text),
-                recent::Source::Bookmark(id) => svc.store().forget_bookmark_use(id),
+            move |svc| {
+                for source in &sources {
+                    match source {
+                        recent::Source::Quick(text) => svc.store().remove_quick_connect(text)?,
+                        recent::Source::Bookmark(id) => svc.store().forget_bookmark_use(id)?,
+                    }
+                }
+                Ok::<(), StoreError>(())
             },
             |this, r, cx| {
                 if let Some(Err(e)) = r {
@@ -1569,10 +1575,7 @@ impl Sidebar {
     fn clear_recents(&mut self, cx: &mut Context<Self>) {
         with_store(
             cx,
-            |svc| {
-                svc.store().clear_quick_connect_history()?;
-                svc.store().clear_bookmark_use()
-            },
+            |svc| svc.store().clear_recent_lists(),
             |this, r, cx| {
                 if let Some(Err(e)) = r {
                     cx.emit(AppRequest::Toast(
@@ -1684,7 +1687,7 @@ impl Sidebar {
                 );
             }
             for (i, r) in rows.into_iter().enumerate() {
-                let (connect, remove) = (r.source.clone(), r.source.clone());
+                let (connect, remove) = (r.source.clone(), r.sources());
                 let save = match &r.source {
                     recent::Source::Quick(text) => Some(text.clone()),
                     recent::Source::Bookmark(_) => None,
