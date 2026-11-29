@@ -320,6 +320,12 @@ fn placeholder_to_close(dest: &Dest, placed: Option<PaneId>) -> Option<PaneId> {
     }
 }
 
+/// A connect for a Reconnect tab whose placeholder is gone (closed while the prepare ran, or
+/// already replaced by an earlier press): it opens nothing.
+fn stale_replace(dest: &Dest, placeholder_exists: bool) -> bool {
+    matches!(dest, Dest::Replace(_)) && !placeholder_exists
+}
+
 impl Dest {
     fn placement(&self) -> Placement {
         match self {
@@ -1204,21 +1210,50 @@ impl Root {
             _ => None,
         });
         let Some(rec) = rec else { return };
+        // One connect at a time: it is asynchronous, and a second press before it answers would
+        // open a second session.
+        let allowed = match self.ws.pane(id).map(|p| &p.view) {
+            Some(Pane::Notice(v)) => v.update(cx, |v, _| v.begin_reconnect()),
+            _ => false,
+        };
+        if !allowed {
+            return;
+        }
         match rec.kind {
             TabKind::Local => {
                 let before = self.ws.tabs.len();
                 self.new_local_tab(window, cx);
                 if self.ws.tabs.len() > before {
                     self.close_pane(id, window, cx);
+                } else {
+                    self.end_reconnect(id, cx);
                 }
             }
             TabKind::Bookmark { id: bookmark } => {
                 self.connect_bookmark(bookmark, Dest::Replace(id), window, cx);
             }
-            TabKind::Quick { text } => match self.connect_quick_text(&text, false, window, cx) {
-                Ok(new) => self.close_replaced(&Dest::Replace(id), Some(new), window, cx),
-                Err(r) => self.toast(ToastLevel::Warning, r.message, cx),
-            },
+            TabKind::Quick { text } => {
+                match self.connect_quick_text(&text, false, false, window, cx) {
+                    Ok(new) => {
+                        self.close_replaced(&Dest::Replace(id), Some(new), window, cx);
+                    }
+                    Err(r) => {
+                        self.end_reconnect(id, cx);
+                        self.toast(ToastLevel::Warning, r.message, cx)
+                    }
+                }
+            }
+        }
+    }
+
+    /// A Reconnect tab's connect ended without opening anything: its next press may retry.
+    fn end_reconnect(&mut self, id: PaneId, cx: &mut Context<Self>) {
+        let view = self.ws.pane(id).and_then(|p| match &p.view {
+            Pane::Notice(v) => Some(v.clone()),
+            _ => None,
+        });
+        if let Some(v) = view {
+            v.update(cx, |v, _| v.end_reconnect());
         }
     }
 
@@ -1289,13 +1324,12 @@ impl Root {
                 return;
             }
         };
-        let notes = self.update.read(cx).install_notes();
-        let snap = match notes {
-            Some((version, title, notes)) if self.settings.reopen_tabs_after_update => {
+        let snap = match self.update.read(cx).install_version() {
+            Some(version) if self.settings.reopen_tabs_after_update => {
                 let tabs = self.restore_records(cx);
                 Some((
                     version.clone(),
-                    Snapshot::build(&version, &title, &notes, tabs, crate::update::now_secs()),
+                    Snapshot::build(&version, tabs, crate::update::now_secs()),
                 ))
             }
             _ => None,
@@ -4818,7 +4852,7 @@ impl Root {
             |this, q, ev: &QuickEvent, window, cx| match ev {
                 QuickEvent::Cancel => this.close_quick_connect(window, cx),
                 QuickEvent::Connect { text, private } => {
-                    if let Err(r) = this.connect_quick_text(text, *private, window, cx) {
+                    if let Err(r) = this.connect_quick_text(text, *private, true, window, cx) {
                         if this.quick.is_none() {
                             // The bar closed before the tab failed to open: say it where it can be seen.
                             this.toast(ToastLevel::Warning, r.message.clone(), cx);
@@ -4854,6 +4888,7 @@ impl Root {
         &mut self,
         text: &str,
         private: bool,
+        close_bar: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<PaneId, quick_form::Refusal> {
@@ -4869,7 +4904,10 @@ impl Root {
                 |root: &mut Root, _, cx| root.sidebar.update(cx, |s, cx| s.reload(cx)),
             );
         }
-        self.close_quick_connect(window, cx);
+        // Not when a Reconnect tab calls: the bar may hold something the person is typing.
+        if close_bar {
+            self.close_quick_connect(window, cx);
+        }
         let placed = match prepared {
             quick_form::Prepared::Stream(plan) => {
                 self.open_stream_at(*plan, Placement::NewTab, window, cx)
@@ -4902,7 +4940,7 @@ impl Root {
 
     /// A Recent entry (or any text) connected from outside the bar: a refusal is a toast.
     fn connect_recent(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
-        if let Err(r) = self.connect_quick_text(&text, false, window, cx) {
+        if let Err(r) = self.connect_quick_text(&text, false, true, window, cx) {
             self.toast(ToastLevel::Warning, r.message, cx);
         }
     }
@@ -5003,6 +5041,24 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // A Reconnect tab's connect answered: its next press may retry. If the placeholder is
+        // gone (closed meanwhile, or already replaced by an earlier press) nothing is opened.
+        if let Dest::Replace(old) = &dest {
+            let old = *old;
+            let notice = self.ws.pane(old).and_then(|p| match &p.view {
+                Pane::Notice(v) => Some(v.clone()),
+                _ => None,
+            });
+            if let Some(v) = &notice {
+                v.update(cx, |v, _| v.end_reconnect());
+            }
+            if stale_replace(&dest, notice.is_some()) {
+                if let Prepared::Stream(plan) = r {
+                    plan.release_password();
+                }
+                return;
+            }
+        }
         // A split whose target pane closed while this waited (a slow prepare, a dialog) goes nowhere:
         // say so now, before an unlock dialog or a "bookmark changed" question is put up for it.
         if let Some(target) = split_target(&dest)
@@ -6370,5 +6426,15 @@ mod tests {
         assert_eq!(q.take_all(), vec![pend("b", Dest::Replace(pid(16)))]);
         // It places like a new tab.
         assert_eq!(Dest::Replace(pid(1)).placement(), Placement::NewTab);
+    }
+
+    #[test]
+    fn a_connect_for_a_vanished_placeholder_opens_nothing() {
+        let old = pid(17);
+        assert!(stale_replace(&Dest::Replace(old), false));
+        assert!(!stale_replace(&Dest::Replace(old), true));
+        // Only a replace can be stale this way.
+        assert!(!stale_replace(&Dest::NewTab, false));
+        assert!(!stale_replace(&Dest::Pane(old), false));
     }
 }

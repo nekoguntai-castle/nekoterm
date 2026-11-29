@@ -30,6 +30,7 @@ pub enum NoticeEvent {
 
 pub struct NoticeView {
     kind: NoticeKind,
+    gate: ReconnectGate,
     focus: FocusHandle,
     scroll: ScrollHandle,
 }
@@ -85,10 +86,30 @@ pub fn enter_reconnects(key: &str, ctrl: bool, alt: bool, shift: bool, held: boo
     key == "enter" && !ctrl && !alt && !shift && !held
 }
 
+/// Whether a Reconnect press may start a connect. The connect is asynchronous (it prepares the
+/// bookmark off the UI thread), so a second press before it answers must not start another one.
+#[derive(Debug, Default)]
+pub struct ReconnectGate {
+    busy: bool,
+}
+
+impl ReconnectGate {
+    /// True when this press starts the connect; false while one is already in flight.
+    pub fn begin(&mut self) -> bool {
+        !std::mem::replace(&mut self.busy, true)
+    }
+
+    /// The connect answered (it opened, asked a question, or failed): the next press may retry.
+    pub fn end(&mut self) {
+        self.busy = false;
+    }
+}
+
 impl NoticeView {
     pub fn new(kind: NoticeKind, cx: &mut Context<Self>) -> NoticeView {
         NoticeView {
             kind,
+            gate: ReconnectGate::default(),
             focus: cx.focus_handle(),
             scroll: ScrollHandle::new(),
         }
@@ -96,6 +117,16 @@ impl NoticeView {
 
     pub fn title(&self) -> String {
         title_of(&self.kind)
+    }
+
+    /// A Reconnect press: true when it may start a connect (none is in flight).
+    pub fn begin_reconnect(&mut self) -> bool {
+        self.gate.begin()
+    }
+
+    /// The connect answered; the next press may retry.
+    pub fn end_reconnect(&mut self) {
+        self.gate.end();
     }
 
     /// The record of a Reconnect tab (what the next update writes down again), or None.
@@ -248,5 +279,17 @@ mod tests {
         assert!(!enter_reconnects("enter", false, true, false, false));
         assert!(!enter_reconnects("enter", false, false, true, false));
         assert!(!enter_reconnects("a", false, false, false, false));
+    }
+
+    #[test]
+    fn a_second_reconnect_press_waits_for_the_first_to_answer() {
+        let mut g = ReconnectGate::default();
+        assert!(g.begin());
+        assert!(!g.begin(), "in flight: a second press starts nothing");
+        g.end();
+        assert!(
+            g.begin(),
+            "after a failed or finished connect the user can retry"
+        );
     }
 }

@@ -690,14 +690,11 @@ impl UpdateController {
         }
     }
 
-    /// Version, title and notes of the offer being installed (already written out as plain text by
-    /// the core): what the "What's new" tab shows after the restart. Only while the verified
-    /// installer is the one for that offer.
-    pub fn install_notes(&self) -> Option<(String, String, String)> {
+    /// The version being installed: the offer, while the verified installer is the one for it.
+    pub fn install_version(&self) -> Option<String> {
         let o = self.m.offer()?;
         let v = self.m.verified()?;
-        (v.version().to_string() == o.version.to_string())
-            .then(|| (o.version.to_string(), o.title.clone(), o.notes.clone()))
+        (v.version().to_string() == o.version.to_string()).then(|| o.version.to_string())
     }
 
     /// The fixed address to send people to where there is no installer.
