@@ -682,11 +682,65 @@ impl SettingsDialog {
     }
 
     /// One setting's row: `content` plus, when the value differs from its default, a dot and
-    /// "Reset to default". The row is also what search highlights and scrolls to.
+    /// "Reset to default" in a column on the right. The row is also what search highlights and
+    /// scrolls to. For a control that needs the whole width use [`Self::setting_row_stacked`].
     pub(super) fn setting_row(
         &self,
         key: &'static str,
         content: impl IntoElement,
+        p: &Palette,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        self.setting_row_in(key, content, false, p, cx)
+    }
+
+    /// [`Self::setting_row`] for content laid out as wide as the row (`form_row_stacked`, a
+    /// control row with buttons): the "Reset to default" link goes on its own line under the
+    /// content instead of in a column beside it, so it takes no width from the control and is not
+    /// left far from it.
+    pub(super) fn setting_row_stacked(
+        &self,
+        key: &'static str,
+        content: impl IntoElement,
+        p: &Palette,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        self.setting_row_in(key, content, true, p, cx)
+    }
+
+    fn reset_link(&self, key: &'static str, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        let hover = hsla(p.hover);
+        focus_ring(
+            div()
+                .id(ElementId::Name(format!("reset-{key}").into()))
+                .flex()
+                .flex_none()
+                .flex_row()
+                .items_center()
+                .gap(px(5.0))
+                .px(px(4.0))
+                .py(px(1.0))
+                .rounded(px(3.0))
+                .border_1()
+                .border_color(gpui::transparent_black())
+                .text_size(px(11.0))
+                .text_color(hsla(p.accent))
+                .cursor_pointer()
+                .tab_index(0)
+                .hover(move |s| s.bg(hover))
+                .on_click(cx.listener(move |this, _e, _w, cx| this.reset_setting(key, cx)))
+                .child(dot(p))
+                .child("Reset to default"),
+            p,
+        )
+        .into_any_element()
+    }
+
+    fn setting_row_in(
+        &self,
+        key: &'static str,
+        content: impl IntoElement,
+        stacked: bool,
         p: &Palette,
         cx: &mut Context<Self>,
     ) -> Div {
@@ -705,36 +759,32 @@ impl SettingsDialog {
                 hsla(p.accent)
             } else {
                 gpui::transparent_black()
-            })
-            .child(div().flex_1().min_w(px(0.0)).child(content));
-        let mut side = div().w(px(122.0)).flex_none().pt(px(6.0)).pl(px(6.0));
-        if changed {
-            let hover = hsla(p.hover);
-            let ring = focus_ring(
-                div()
-                    .id(ElementId::Name(format!("reset-{key}").into()))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(5.0))
-                    .px(px(4.0))
-                    .py(px(1.0))
-                    .rounded(px(3.0))
-                    .border_1()
-                    .border_color(gpui::transparent_black())
-                    .text_size(px(11.0))
-                    .text_color(hsla(p.accent))
-                    .cursor_pointer()
-                    .tab_index(0)
-                    .hover(move |s| s.bg(hover))
-                    .on_click(cx.listener(move |this, _e, _w, cx| this.reset_setting(key, cx)))
-                    .child(dot(p))
-                    .child("Reset to default"),
-                p,
-            );
-            side = side.child(ring);
+            });
+        if stacked {
+            let mut col = div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_w(px(0.0))
+                .child(content);
+            if changed {
+                col = col.child(
+                    div()
+                        .flex()
+                        .pl(px(2.0))
+                        .pb(px(4.0))
+                        .child(self.reset_link(key, p, cx)),
+                );
+            }
+            row = row.child(col);
+        } else {
+            row = row.child(div().flex_1().min_w(px(0.0)).child(content));
+            let mut side = div().w(px(122.0)).flex_none().pt(px(6.0)).pl(px(6.0));
+            if changed {
+                side = side.child(self.reset_link(key, p, cx));
+            }
+            row = row.child(side);
         }
-        row = row.child(side);
         if hl && self.scroll_to.get() == Some(key) {
             let pending = self.scroll_to.clone();
             let handle = self.scroll.clone();

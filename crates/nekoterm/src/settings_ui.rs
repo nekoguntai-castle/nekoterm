@@ -1436,7 +1436,7 @@ impl SettingsDialog {
                 p,
                 cx,
             ))
-            .child(self.setting_row(
+            .child(self.setting_row_stacked(
                 "update_channel",
                 form_row_stacked(
                     "Update channel",
@@ -1683,7 +1683,7 @@ impl SettingsDialog {
                 }),
             )))
             .child(self.render_background(p, cx))
-            .child(self.setting_row(
+            .child(self.setting_row_stacked(
                 "cursor_style",
                 form_row_stacked("Cursor", None, segmented("cursor-style", p, segs), p),
                 p,
@@ -1731,7 +1731,7 @@ impl SettingsDialog {
                 p,
                 cx,
             ))
-            .child(self.setting_row(
+            .child(self.setting_row_stacked(
                 "ui.right_click",
                 form_row_stacked(
                     "Right-click",
@@ -2333,7 +2333,7 @@ impl SettingsDialog {
             .child(message("Hosts you allowed to forward X11 in trusted mode (full access to your X session). Each is tied to the host key it was allowed for. Revoking asks again at the next trusted connection; connections that are open now keep their mode until you reconnect.", p.text_dim))
             .child(hosts)
             .child(section_title("Saved passwords", p))
-            .child(self.setting_row("secret_backend", form_row_stacked("Storage", Some("Automatic prefers the system keychain and falls back to the vault".into()), segmented("secret-backend", p, segs), p), p, cx))
+            .child(self.setting_row_stacked("secret_backend", form_row_stacked("Storage", Some("Automatic prefers the system keychain and falls back to the vault".into()), segmented("secret-backend", p, segs), p), p, cx))
             .child(message("Changing the storage does not move existing saved passwords; open the saved-passwords manager to review them.", p.warn))
             .child(self.setting_row("auto_lock_minutes", form_row("Auto-lock the vault after", Some("minutes idle; 0 = never".into()), self.auto_lock.clone(), p), p, cx))
             .child(div().py(px(8.0)).child(button("open-secrets", "Open saved passwords...", ButtonKind::Secondary, true, p, cx.listener(|_this, _e, _w, cx| cx.emit(AppRequest::Open(DialogKind::SecretsManager))))))
