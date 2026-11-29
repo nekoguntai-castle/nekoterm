@@ -69,6 +69,8 @@ pub struct FormModel {
     pub title: String,
     pub group_id: Option<String>,
     pub color: String,
+    /// The environment label id (Production, Staging, Development or a custom one).
+    pub env_label: Option<String>,
     pub description: String,
     pub tags: String,
     // SSH
@@ -222,6 +224,7 @@ impl FormModel {
             title: b.title.clone(),
             group_id: b.group_id.clone(),
             color: b.color.clone().unwrap_or_default(),
+            env_label: b.env_label().map(str::to_string),
             description: b.description.clone(),
             tags: b.tags.join(", "),
             host: String::new(),
@@ -452,6 +455,7 @@ impl FormModel {
         b.group_id = self.group_id.clone();
         let c = self.color.trim();
         b.color = (!c.is_empty()).then(|| normalize_hex(c).unwrap_or_else(|| c.to_string()));
+        b.set_env_label(self.env_label.as_deref());
         b.description = self.description.clone();
         b.tags = self
             .tags
