@@ -22,6 +22,7 @@ use crate::connect::PlanDefaults;
 use crate::connect::SavedSecrets;
 use crate::connect::flow::{self, Prepared};
 use crate::files::board;
+use crate::files_toggle;
 use crate::palette_view::CommandPalette;
 use crate::quick_connect::{QuickConnect, QuickEvent};
 use crate::quick_form;
@@ -58,6 +59,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 mod ctx_menu;
+mod look;
+pub use look::WindowStatus;
 mod quick;
 mod tab_menu;
 
@@ -392,10 +395,14 @@ pub struct Root {
     initial: Option<Vec<Initial>>,
     fonts: Vec<String>,
     settings: Arc<AppSettings>,
-    /// The window backdrop in effect (the window starts opaque, so `None`).
-    backdrop: nekoterm_core::platform::backdrop::Backdrop,
+    /// The window look in force (the window starts opaque): see `root/look.rs`.
+    window: look::WindowLook,
+    /// The decoded background pictures.
+    bg_cache: crate::bg_image::Cache,
     /// Why the chosen backdrop is not in force, when it is not.
     backdrop_failure: Option<String>,
+    /// The mode that was tried and failed (so it is not tried again on every call).
+    backdrop_failed_for: Option<crate::bg_effect::Mode>,
     themes: Arc<Vec<StoreTheme>>,
     /// The named profiles as last read (raw data, refreshed after every profile event and
     /// settings change; resolved values are never kept).
@@ -663,6 +670,25 @@ fn load_opened(store: Store, path: &std::path::Path) -> Result<Opened, OpenFailu
             .map_err(fail)?;
         settings = store.settings().map_err(fail)?;
     }
+    // One-time: a window effect stored by an earlier build keeps its see-through look.
+    // A failed write is not worth refusing to open for: the migrated values are used for this run
+    // and the write is tried again at the next start.
+    let mut migrated = settings.clone();
+    if crate::bg_effect::migrate_legacy(&mut migrated) {
+        let written = store.update_settings(|st| {
+            crate::bg_effect::migrate_legacy(st);
+        });
+        match written.and_then(|_| store.settings()) {
+            Ok(s) => settings = s,
+            Err(e) => {
+                eprintln!(
+                    "nekoterm: could not store the appearance migration: {}",
+                    app::describe_store_error(&e)
+                );
+                settings = migrated;
+            }
+        }
+    }
     let themes = store.list_themes().map_err(fail)?;
     let profiles = store.list_profiles().map_err(fail)?;
     Ok(Opened {
@@ -713,8 +739,10 @@ impl Root {
             initial: None,
             fonts,
             settings,
-            backdrop: nekoterm_core::platform::backdrop::Backdrop::None,
+            window: look::WindowLook::SOLID,
+            bg_cache: Default::default(),
             backdrop_failure: None,
+            backdrop_failed_for: None,
             themes,
             theme_cache: HashMap::new(),
             profiles: Arc::new(Vec::new()),
@@ -799,6 +827,7 @@ impl Root {
         // window shows the tab bar and the sidebar over an empty pane.
         root.initial = Some(initial);
         root.watch_keychain(cx);
+        root.watch_images(window, cx);
         root.start_store_open(window, cx);
         root
     }
@@ -1079,6 +1108,45 @@ impl Root {
         self.reload_all(false, ids, reads, window, cx);
     }
 
+    /// A bookmark was edited or imported: open tabs opened from bookmarks take the colour the
+    /// bookmark has now (a tab keeps only the layers it opened with, and the colour was one).
+    fn refresh_tints(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let reads: Vec<(PaneId, String)> = self
+            .ws
+            .panes()
+            .filter_map(|(id, ps)| ps.bookmark_id.clone().map(|b| (id, b)))
+            .collect();
+        if reads.is_empty() {
+            return;
+        }
+        let svc = app::services(cx);
+        app::bg_in(
+            window,
+            cx,
+            move || {
+                let st = svc.as_ref()?.store().clone();
+                Some(
+                    reads
+                        .into_iter()
+                        .filter_map(|(id, b)| st.get_bookmark(&b).ok().map(|bm| (id, bm.color)))
+                        .collect::<Vec<_>>(),
+                )
+            },
+            move |root: &mut Root, r, window, cx| {
+                let mut changed = false;
+                for (id, colour) in r.unwrap_or_default() {
+                    if let Some(ps) = root.ws.pane_mut(id) {
+                        changed |= ps.layers.set_tint(colour);
+                    }
+                }
+                if changed {
+                    root.apply_to_panes(window, cx);
+                    cx.notify();
+                }
+            },
+        );
+    }
+
     fn reload_settings(&mut self, _keys: Vec<String>, window: &mut Window, cx: &mut Context<Self>) {
         self.reload_all(true, Vec::new(), Vec::new(), window, cx);
     }
@@ -1118,13 +1186,15 @@ impl Root {
                         None
                     }
                 };
-                let rebound: Vec<(PaneId, Option<String>)> = reads
+                // The bookmark as it is now: its profile (after a delete) and its colour, which a
+                // tab opened earlier may not have seen change (None: not readable, keep what the
+                // tab has).
+                let rebound: Vec<(PaneId, Option<String>, Option<Option<String>>)> = reads
                     .into_iter()
                     .map(|(pane, b)| {
-                        let now = b
-                            .and_then(|b| st.get_bookmark(&b).ok())
-                            .and_then(|bm| bm.profile_id);
-                        (pane, now)
+                        let bm = b.and_then(|b| st.get_bookmark(&b).ok());
+                        let tint = bm.as_ref().map(|bm| bm.color.clone());
+                        (pane, bm.and_then(|bm| bm.profile_id), tint)
                     })
                     .collect();
                 Some((settings, themes, profiles, rebound))
@@ -1133,9 +1203,12 @@ impl Root {
                 let Some((settings, themes, profiles, rebound)) = r else {
                     return;
                 };
-                for (pane, now) in rebound {
+                for (pane, now, tint) in rebound {
                     if let Some(ps) = root.ws.pane_mut(pane) {
                         ps.layers.profile_id = now;
+                        if let Some(tint) = tint {
+                            ps.layers.set_tint(tint);
+                        }
                     }
                 }
                 if !crate::profile_events::accept_read(&mut root.applied_gen, generation) {
@@ -1201,26 +1274,13 @@ impl Root {
         }
         self.update
             .update(cx, |u, cx| u.apply_settings(&settings, cx));
-        // Apply the chosen backdrop; also retry one that failed earlier. What is in force (not what was
-        // asked for) drives the root fill and the terminal opacity.
-        let want = crate::backdrop_setting::effective(&settings);
-        if want != self.backdrop || self.backdrop_failure.is_some() {
-            let done = crate::backdrop_setting::apply_to_window(window, want);
-            self.backdrop = done.in_force;
-            if done.failure != self.backdrop_failure {
-                self.backdrop_failure = done.failure;
-                cx.set_global(crate::backdrop_setting::Failure(
-                    self.backdrop_failure.clone(),
-                ));
-                cx.refresh_windows();
-            }
-        }
         self.themes = themes.clone();
         self.profiles = profiles.clone();
         cx.set_global(app::ProfilesGlobal(profiles));
         self.theme_cache.clear();
         cx.set_global(SettingsGlobal(settings.clone()));
         cx.set_global(ThemesGlobal(themes));
+        self.recheck_images(window, cx);
         if let Some(w) = app::extra_f64(&settings, app::ui_keys::SIDEBAR_WIDTH) {
             self.sidebar_width = w as f32;
         }
@@ -1233,11 +1293,12 @@ impl Root {
         cx.notify();
     }
 
-    /// Terminal settings for a tab; the background opacity follows the backdrop in force.
+    /// Terminal settings for a tab; the fill opacity follows the window in force and the picture
+    /// and minimum contrast follow the tab's resolved settings.
     fn term_settings(&self, ov: &Layers) -> TermSettings {
         let profile = self.profile_for(ov);
         let mut s = appearance::term_settings(&self.settings, profile, &ov.overrides, &self.fonts);
-        s.bg_alpha = crate::backdrop_setting::terminal_bg_alpha(self.backdrop);
+        self.pane_background(ov, &mut s);
         s
     }
 
@@ -1263,12 +1324,17 @@ impl Root {
         cx.set_global(self.palette);
     }
 
-    fn renderer_theme(&mut self, id: &str) -> Arc<Theme> {
-        if let Some(t) = self.theme_cache.get(id) {
+    /// The renderer's theme for a theme id, with the tab's minimum contrast (0 = off). Cached per
+    /// (theme, contrast): the theme changes when either does, which restyles the rows.
+    fn renderer_theme(&mut self, id: &str, min_contrast: f32) -> Arc<Theme> {
+        let key = format!("{id}\u{0}{min_contrast}");
+        if let Some(t) = self.theme_cache.get(&key) {
             return t.clone();
         }
-        let t = Arc::new(Theme::from_store(appearance::find_theme(&self.themes, id)));
-        self.theme_cache.insert(id.to_string(), t.clone());
+        let mut t = Theme::from_store(appearance::find_theme(&self.themes, id));
+        t.min_contrast = min_contrast;
+        let t = Arc::new(t);
+        self.theme_cache.insert(key, t.clone());
         t
     }
 
@@ -1282,7 +1348,8 @@ impl Root {
         let mut s = self.term_settings(&ov);
         s.log = log;
         let id = self.theme_id_of(&ov, self.preview.as_deref(), in_active_tab);
-        Some((s, self.renderer_theme(&id)))
+        let theme = self.renderer_theme(&id, s.min_contrast);
+        Some((s, theme))
     }
 
     /// The profile a pane's layers resolve to: the one its bookmark named when it opened if it
@@ -1312,7 +1379,12 @@ impl Root {
 
     /// Resolve again and push the look to these panes only.
     fn apply_to_pane_ids(&mut self, ids: &[PaneId], window: &mut Window, cx: &mut Context<Self>) {
-        for &id in ids {
+        // The window effect and the pictures follow the settings of the tab now shown. When the
+        // window's look changed, every pane of the tab is refilled, not only the ones asked for.
+        let changed = self.sync_window_effect(window, cx);
+        self.ensure_images(window, cx);
+        let all: Vec<PaneId> = self.ws.panes().map(|(id, _)| id).collect();
+        for id in look::panes_to_refresh(changed, ids, &all) {
             let Some((s, t)) = self.pane_look(id) else {
                 continue;
             };
@@ -1561,7 +1633,7 @@ impl Root {
         let mut settings = self.term_settings(&ov);
         settings.log = meta.spec(&self.settings.session_log);
         let tid = self.theme_id_of(&ov, None, true).to_string();
-        let theme = self.renderer_theme(&tid);
+        let theme = self.renderer_theme(&tid, settings.min_contrast);
         let (cols, rows) = estimate_grid_for(window, &settings.font, settings.font_size, size);
         let app_settings = self.settings.clone();
         let ls = local.as_ref().map(|(l, _)| l.clone());
@@ -1668,7 +1740,7 @@ impl Root {
         let mut settings = self.term_settings(&ov);
         settings.log = meta.spec(&self.settings.session_log);
         let tid = self.theme_id_of(&ov, None, true).to_string();
-        let theme = self.renderer_theme(&tid);
+        let theme = self.renderer_theme(&tid, settings.min_contrast);
         let label = start.label.clone();
         let bookmark_id = start.bookmark_id.clone();
         let private = start.private;
@@ -1792,7 +1864,7 @@ impl Root {
         let mut settings = self.term_settings(&ov);
         settings.log = meta.spec(&self.settings.session_log);
         let tid = self.theme_id_of(&ov, None, true).to_string();
-        let theme = self.renderer_theme(&tid);
+        let theme = self.renderer_theme(&tid, settings.min_contrast);
         let private = plan.private;
         let (label, bookmark_id, target, kind) = (
             plan.label.clone(),
@@ -2456,6 +2528,19 @@ impl Root {
     /// Close one pane, asking first when its session is running (with "confirm on close" on).
     /// The last pane of a tab is the tab: that goes through the tab's own question.
     fn request_close_pane(&mut self, id: PaneId, window: &mut Window, cx: &mut Context<Self>) {
+        self.request_close_pane_back_to(id, None, window, cx);
+    }
+
+    /// `request_close_pane`, and once the pane is really going to close (after the answer, when
+    /// there is a question) the keyboard goes to `back_to` first and the zoom ends with a resize.
+    /// Nothing changes before the answer, so Cancel leaves everything as it was.
+    fn request_close_pane_back_to(
+        &mut self,
+        id: PaneId,
+        back_to: Option<PaneId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(tab) = self.ws.tab_index_of(id) else {
             return;
         };
@@ -2483,13 +2568,33 @@ impl Root {
                 alt: None,
                 details: Vec::new(),
                 then: std::rc::Rc::new(move |window, cx| {
-                    this.update(cx, |r, cx| r.close_pane(id, window, cx))
+                    this.update(cx, |r, cx| r.close_pane_back_to(id, back_to, window, cx))
                 }),
             };
             self.open_dialog(DialogKind::Confirm(spec), window, cx);
         } else {
-            self.close_pane(id, window, cx);
+            self.close_pane_back_to(id, back_to, window, cx);
         }
+    }
+
+    /// Close a pane after handing the keyboard to `back_to` (when both still exist). Moving the
+    /// keyboard ends a zoom, so the sizes are applied too.
+    fn close_pane_back_to(
+        &mut self,
+        id: PaneId,
+        back_to: Option<PaneId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.ws.pane(id).is_some()
+            && let Some(t) = back_to
+            && self.ws.activate_pane(t).is_some()
+        {
+            self.apply_sizes(window, cx);
+            self.intent = Some(Intent::ActivePane);
+            self.refresh_titles(window, cx);
+        }
+        self.close_pane(id, window, cx);
     }
 
     /// Quit the application. With sessions still running and "confirm on close" on, ask first,
@@ -2794,6 +2899,11 @@ impl Root {
                 // The survivors take the freed space.
                 self.apply_sizes(window, cx);
                 self.refresh_titles(window, cx);
+                // The panes left decide the window's look and which pictures are still wanted.
+                match look::follow(self.sync_window_effect(window, cx)) {
+                    look::Follow::AllPanes => self.apply_to_panes(window, cx),
+                    look::Follow::ImagesOnly => self.ensure_images(window, cx),
+                }
             }
         }
     }
@@ -3161,6 +3271,7 @@ impl Root {
             AppRequest::BookmarksChanged => {
                 self.sidebar.update(cx, |s, cx| s.reload(cx));
                 self.revalidate_offers(cx);
+                self.refresh_tints(window, cx);
             }
             AppRequest::ThemesChanged => self.reload_settings(Vec::new(), window, cx),
             AppRequest::ThemePreview(id) => self.set_preview(id, window, cx),
@@ -3962,7 +4073,9 @@ impl Root {
     /// next to the active SSH pane, or in a tab of its own when the active pane is not SSH. Without
     /// one (the action) it is for the active SSH pane's own host and needs that pane; any other
     /// pane is told to use a bookmark. The browser makes its own connection through the ordinary
-    /// flow (trust, unlock and password prompts).
+    /// flow (trust, unlock and password prompts). A toggle per tab and host
+    /// (`files_toggle::decide`): an existing Files pane for the host is focused, or closed when
+    /// the keyboard is in it (the bookmark menu never closes).
     fn open_files(
         &mut self,
         bookmark: Option<String>,
@@ -3993,6 +4106,70 @@ impl Root {
             );
             self.set_sidebar_visible(true, window, cx);
             return;
+        }
+        // Toggle: a Files pane for this host in this tab is focused, or closed when the keyboard
+        // is already in it. The host is the bookmark's (the sidebar menu: it never closes, the
+        // keyboard did not come through the pane) or the active SSH pane's own.
+        let host = match (&bookmark, &view) {
+            (Some(b), _) => Some(files_toggle::HostKey::Bookmark(b.clone())),
+            (None, Some(v)) => Some(v.read(cx).host_key()),
+            (None, None) => None,
+        };
+        if let Some(host) = host {
+            let facts: Vec<files_toggle::PaneFacts> = self
+                .ws
+                .tab_index_of(target)
+                .map(|tab| {
+                    self.ws
+                        .panes_of(tab)
+                        .into_iter()
+                        .map(|(id, ps)| match &ps.view {
+                            Pane::Ssh(v) => {
+                                let v = v.read(cx);
+                                files_toggle::PaneFacts {
+                                    id,
+                                    files: v.is_files(),
+                                    host: Some(v.host_key()),
+                                    ended: v.is_failed_or_ended(),
+                                }
+                            }
+                            _ => files_toggle::PaneFacts {
+                                id,
+                                files: false,
+                                host: None,
+                                ended: false,
+                            },
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            // Closing needs the keyboard to have come through the panes (not the sidebar, the
+            // quick-connect bar, the palette or a dialog) and not the bookmark menu.
+            let owner = self.focus_state(window, cx).owner();
+            let allow_close = files_toggle::may_close(owner, bookmark.is_some());
+            match files_toggle::decide(&facts, &host, Some(target), allow_close) {
+                files_toggle::FilesToggle::Open => {}
+                files_toggle::FilesToggle::Focus(f) => {
+                    if files_toggle::focus_ends_zoom(f, target)
+                        && let Some(tab) = self.ws.tab_index_of(f)
+                        && self.ws.end_zoom(tab)
+                    {
+                        self.apply_sizes(window, cx);
+                    }
+                    if self.ws.activate_pane(f).is_some() {
+                        self.intent = Some(Intent::ActivePane);
+                        self.refresh_titles(window, cx);
+                    }
+                    cx.notify();
+                    return;
+                }
+                files_toggle::FilesToggle::Close { files, back_to } => {
+                    // Nothing changes until the question (if any) is answered: the keyboard moves
+                    // to `back_to` inside the close.
+                    self.request_close_pane_back_to(files, back_to, window, cx);
+                    return;
+                }
+            }
         }
         // Beside the active SSH pane when it fits; else in a tab.
         let mut at = Placement::NewTab;
@@ -4059,6 +4236,9 @@ impl Root {
         {
             self.intent = Some(Intent::ActivePane);
             self.refresh_titles(window, cx);
+            if self.sync_window_effect(window, cx) {
+                self.apply_to_panes(window, cx);
+            }
         }
     }
 
@@ -4449,6 +4629,9 @@ impl Root {
         if self.ws.activate_pane(id).is_some() && changed {
             self.intent = Some(Intent::ActivePane);
             self.refresh_titles(window, cx);
+            if self.sync_window_effect(window, cx) {
+                self.apply_to_panes(window, cx);
+            }
         }
     }
 
@@ -5444,6 +5627,7 @@ impl Render for Root {
                     .filter_map(|p| p.view.terminal(cx))
                     .find_map(|v| v.read(cx).log_status().badge()),
                 zoomed: t.zoom_indicator().is_some(),
+                tint: self.tab_tint(t.active),
                 // Any pane of the tab, so the look does not depend on which pane is active.
                 private: t
                     .layout
@@ -5602,13 +5786,11 @@ impl Render for Root {
             .flex()
             .flex_col()
             // With a window backdrop the material shows through where the terminal fill is translucent.
-            .bg(
-                if self.backdrop == nekoterm_core::platform::backdrop::Backdrop::None {
-                    hsla(p.bg)
-                } else {
-                    gpui::transparent_black()
-                },
-            )
+            .bg(if !self.window.see_through() {
+                hsla(p.bg)
+            } else {
+                gpui::transparent_black()
+            })
             .on_mouse_down(
                 gpui::MouseButton::Left,
                 cx.listener(|this, _e, _w, cx| this.touch(cx)),
@@ -5711,6 +5893,55 @@ fn preview_survives_close(closed_tab: usize, active_tab: usize) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn start_up_writes_the_migration_once() {
+        let store = Store::open_in_memory().unwrap();
+        store
+            .set_setting_raw("ui.window_backdrop", serde_json::json!("mica"))
+            .unwrap();
+        let o = load_opened(store.clone(), std::path::Path::new("x"))
+            .ok()
+            .unwrap();
+        assert_eq!(crate::bg_effect::opacity(&o.settings), 85);
+        assert_eq!(
+            store.settings().unwrap().extra.get("ui.window_opacity"),
+            Some(&serde_json::json!(85))
+        );
+        store.reset_setting("ui.window_opacity").unwrap();
+        let o = load_opened(store, std::path::Path::new("x")).ok().unwrap();
+        assert_eq!(
+            crate::bg_effect::opacity(&o.settings),
+            100,
+            "a reset stays reset"
+        );
+    }
+
+    #[test]
+    fn a_failed_migration_write_does_not_stop_the_store_opening() {
+        let store = Store::open_in_memory().unwrap();
+        store
+            .set_setting_raw("ui.window_backdrop", serde_json::json!("mica"))
+            .unwrap();
+        // Writing the marker fails (a read-only or locked database, in effect).
+        store
+            .with_raw_for_tests(|c| {
+                c.execute_batch(
+                    "CREATE TRIGGER no_marker BEFORE INSERT ON settings
+                     WHEN NEW.key = 'appearance.migrated'
+                     BEGIN SELECT RAISE(ABORT, 'read only'); END;",
+                )
+            })
+            .unwrap();
+        let Ok(o) = load_opened(store, std::path::Path::new("x")) else {
+            panic!("opens anyway");
+        };
+        assert_eq!(
+            crate::bg_effect::opacity(&o.settings),
+            85,
+            "the migrated values are used for this run"
+        );
+    }
+
     #[test]
     fn altgr_digit_on_an_unrecognised_layout_is_text() {
         // German AltGr+7 = `{`, AltGr+Q = `@`; reported as ctrl+alt.

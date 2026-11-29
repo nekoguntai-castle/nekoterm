@@ -26,6 +26,7 @@ pub const LOG_LINES: usize = 200;
 /// path: switches, numbers and choices (plus the font family, a font name). A test checks each
 /// one exists in the registry, is not marked secret-adjacent and is not a list or a map.
 pub const SETTINGS: &[&str] = &[
+    "ui.window_opacity",
     "ui.window_backdrop",
     "ui.right_click",
     "ui.shell_new_in_cwd",
@@ -460,7 +461,8 @@ mod tests {
             "Install: portable",
             "OS: Windows 11 (build 28000)",
             "Graphics: Qualcomm",
-            "ui.window_backdrop = none (default)",
+            "ui.window_opacity = 100 (default)",
+            "ui.window_backdrop = acrylic (default)",
             "(nothing logged yet)",
         ] {
             assert!(t.contains(needle), "{needle:?} missing from\n{t}");

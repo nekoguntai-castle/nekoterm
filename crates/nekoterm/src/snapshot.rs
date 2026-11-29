@@ -94,6 +94,11 @@ pub fn cell_view(
     if flags.contains(Flags::DIM) && !flags.contains(Flags::BOLD) {
         fg = dim(fg);
     }
+    // Minimum contrast (a setting): text that would be hard to read on its own cell background
+    // is moved toward black or white. A hidden cell is left alone (it is meant to vanish).
+    if theme.min_contrast > 1.0 && !flags.contains(Flags::HIDDEN) {
+        fg = crate::readable::ensure(fg, bg, theme.min_contrast);
+    }
     if flags.contains(Flags::HIDDEN) {
         fg = bg;
     }

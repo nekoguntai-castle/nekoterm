@@ -361,8 +361,13 @@ object of registry keys to values. Values resolve in this order, later wins: reg
 bookmark's profile (or the default profile), the bookmark's own `overrides`. A profile has no parent.
 
 * **Scopes.** `Scope::Profile` is on `theme_id`, `font_family`, `font_size`, `cursor_style`, `cursor_blink`,
-  `scrollback_lines`, `copy_on_select`; `Scope::Connection` (what `Bookmark.overrides` accepts) on the first three. Every
-  profile key is portable, so an import can never reach a machine-local value (shell, log folder, secret backend, auto-lock).
+  `scrollback_lines`, `copy_on_select`, and the appearance keys held in `extra` (`ui.window_opacity`, `ui.window_backdrop`,
+  `ui.bg_image`, `ui.bg_image_fit`, `ui.bg_image_position`, `ui.bg_image_dim`, `ui.min_contrast`, `ui.tab_tint`);
+  `Scope::Connection` (what `Bookmark.overrides` accepts) on the first three. The typed keys are portable, so an import can
+  never reach a machine-local value (shell, log folder, secret backend, auto-lock). The appearance keys are not in
+  `PORTABLE_SETTINGS` (global `extra` keys never are) but do travel with an exported profile, except `ui.bg_image`: it is
+  `SettingInfo::local_path`, a path on this PC, so `strip_local_paths` removes it from a profile on export and
+  `sanitize_layer` drops it on import (a write through the store API from this machine still takes it). No migration.
   `AppSettings.default_profile_id` (machine-local) is the profile for local tabs and for bookmarks that name none.
 * **Store API.** `create_profile`, `rename_profile`, `reorder_profiles`, `update_profile_values` (a closure over the stored
   values, so keys this build does not know survive), `set_profile_value`, `delete_profile`, `list_profiles`, `get_profile`,

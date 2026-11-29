@@ -95,6 +95,13 @@ pub fn apply(hwnd: isize, b: Backdrop) -> io::Result<Outcome> {
     os::apply(hwnd, b)
 }
 
+/// Give the window frame back to the system (margins 0) after a material had extended it into
+/// the client area. Call it when the window goes solid or clear after a material; a no-op
+/// without a frame to give back (and off Windows).
+pub fn reset_frame(hwnd: isize) -> io::Result<()> {
+    os::reset_frame(hwnd)
+}
+
 /// The version rule over an explicit OS and build. Pure.
 pub(crate) fn check(b: Backdrop, build: Option<u32>, windows: bool) -> Result<(), Unsupported> {
     let no = |r: &str| {
