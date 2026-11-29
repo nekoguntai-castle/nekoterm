@@ -59,6 +59,7 @@ check_case "single e2e-update.sh (gui)" "need_gui_bin,e2e_gui" $'scripts/e2e-upd
 check_case "single e2e-paths.sh (ssh-2)" "need_gui_bin,e2e_ssh2" $'scripts/e2e-paths.sh\n'
 check_case "single e2e-app.sh (ssh-1)" "need_gui_bin,e2e_ssh1" $'scripts/e2e-app.sh\n'
 check_case "single e2e-batch.sh (mixed)" "need_gui_bin,e2e_mixed" $'scripts/e2e-batch.sh\n'
+check_case "single e2e-quick-commands.sh (mixed)" "need_gui_bin,e2e_mixed" $'scripts/e2e-quick-commands.sh\n'
 check_case "unlisted e2e-new.sh -> e2e_gui" "need_gui_bin,e2e_gui" $'scripts/e2e-new.sh\n'
 
 # Unrecognized non-empty group in e2e-groups.txt must fail safe to ALL.
@@ -66,7 +67,7 @@ tmp_groups=$(mktemp)
 trap 'rm -f "$tmp_groups"' EXIT
 printf 'ssh-3 e2e-future.sh\n' > "$tmp_groups"
 E2E_GROUPS_FILE="$tmp_groups" check_case "unknown non-empty e2e group -> all true" "ALL" $'scripts/e2e-future.sh\n'
-check_case "xwd2png.py and shared e2e harness" "need_gui_bin,selftest,e2e_gui,e2e_ssh1,e2e_ssh2,e2e_mixed" $'scripts/xwd2png.py\nscripts/ci/test-xwd2png.py\nscripts/ci/e2e-run.sh\n'
+check_case "xwd2png.py and shared e2e harness" "need_gui_bin,selftest,e2e_gui,e2e_ssh1,e2e_ssh2,e2e_mixed" $'scripts/xwd2png.py\nscripts/ci/test-xwd2png.py\nscripts/ci/e2e-run.sh\nscripts/ci/test-e2e-run.sh\n'
 check_case "docker fixture ci helpers" "need_gui_bin,docker,e2e_ssh1,e2e_ssh2,e2e_mixed" $'scripts/ci/fixture-id.sh\nscripts/ci/docker-publish-all.sh\n'
 check_case "mixed doc + UI" "$UI_SET" $'docs/testing.md\ncrates/nekoterm/src/view.rs\n'
 check_case "leading ./ and trailing CR normalization" "need_gui_bin,e2e_ssh2" $'./docs/testing.md\r\n./scripts/e2e-paths.sh\r\n'
