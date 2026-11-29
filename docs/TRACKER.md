@@ -1,4 +1,3 @@
-| rc.3: disconnect banner (replaces "login failures in plain words", which has no row on main) | Windows | `feat/disconnect-banner` | in review | When an SSH, telnet or serial session ends or fails, the pane shows a banner with the reason in plain words (mapped from the error types: `disconnect::Reason`, core `stream::Fault`, `SshError`), coloured error or calm, and the letters R (reconnect), E (edit host/port/user and retry in the same tab, one-off, no saved secret sent) and C (close), also as buttons; active only while the session is down, only in the focused pane, not on key repeat. Pure logic and tests in `disconnect.rs`; page `docs/features/disconnect-banner.md`. Local shells unchanged. Not seen on screen yet. |
 # NekoTerm task tracker
 
 Where the project stands, what is being worked on and by whom, and what comes next. The repository is the source of truth: if two sessions did the same work, it is resolved here.
@@ -85,6 +84,14 @@ Problems and requests from testing 0.1.0-rc.2. One row each; a branch name means
 | rc.2 #5: reorder tabs by dragging | Windows | `feat/tab-reorder` | verifying | Drag a tab along the strip: an insertion line shows where it lands; release over the strip drops, release elsewhere or Esc cancels; a click without movement still selects (gpui drag and drop, `ui/tab_drag.rs`). `Workspace::move_tab` keeps the shown tab by identity. The strip does not scroll by itself while dragging (see `docs/features/application-shell.md`) |
 | rc.2 #6: move-tab actions and tab menu; dock a tab as a split | Windows | `feat/tab-reorder` | verifying (menu and actions); docking planned for rc.4 | Actions "Move tab left / right" (Ctrl+Alt+PageUp / PageDown) and a right-click menu on a tab (Move left / right, Close tab), `root/tab_menu.rs`. Docking a tab as a split is only designed (`docs/ui-design.md` section 9) |
 | rc.2 #7: numbered tabs, switch by number | Windows | `feat/tab-reorder` | verifying | The first eight tabs show a small dim number (worked out from the tab's place at draw time; 9 on the last tab once there are nine or more), setting "Show tab numbers" (`ui.tab_numbers`, General, default on). `switch_to_tab` gets default chords Ctrl+Alt+1 to 9 (9 = the last tab; a user's own binding of a chord wins, `NEW_DEFAULTS`). `ui/tab_number.rs` |
+
+## rc.3
+
+Items for 0.1.0-rc.3; a branch name means it is taken.
+
+| Item | Session | Branch | State | Notes |
+|---|---|---|---|---|
+| rc.3: disconnect banner (replaces "login failures in plain words", which has no row on main) | Windows | `feat/disconnect-banner` | in review | When an SSH, telnet or serial session ends or fails, the pane shows a banner with the reason in plain words (mapped from the error types: `disconnect::Reason`, core `stream::Fault`, `SshError`), coloured error or calm, and the letters R (reconnect), E (edit host/port/user and retry in the same tab, one-off, no saved secret sent) and C (close), also as buttons; active only while the session is down, only in the focused pane, not on key repeat. Pure logic and tests in `disconnect.rs`; page `docs/features/disconnect-banner.md`. Local shells unchanged. Not seen on screen yet. |
 
 ## Planned for 0.1.0-rc.4
 

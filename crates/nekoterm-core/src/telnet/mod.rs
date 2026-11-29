@@ -230,9 +230,9 @@ impl TcpSource {
         let replies = std::mem::take(&mut m.core.replies);
         if m.core.overflow || !self.shared.queue.push_ctl(&replies) {
             if self.shared.life.is_live() {
-                self.shared.fail(
+                self.shared.fail(SessionEnd::Failed(
                     "the server sent more negotiation than the connection could carry".into(),
-                );
+                ));
             }
             return;
         }
@@ -330,7 +330,7 @@ impl Launch {
                 .with_interval((t / 3).max(Duration::from_secs(1)));
             let _ = socket2::SockRef::from(&sock).set_tcp_keepalive(&ka);
         }
-        let fail = |what: &str, e: io::Error| SessionEnd::Failed(format!("{what}: {e}"));
+        let fail = |what: &str, e: io::Error| SessionEnd::faulted(what, &e);
         let read_half = sock
             .try_clone()
             .map_err(|e| fail("socket setup failed", e))?;
@@ -437,7 +437,7 @@ impl TelnetSession {
                     return stream::finish_early(
                         &shared,
                         launch.out_tx,
-                        SessionEnd::Failed(format!("could not start the connection: {e}")),
+                        SessionEnd::faulted("could not start the connection", &e),
                     );
                 }
                 let deadline = Instant::now() + timeout;

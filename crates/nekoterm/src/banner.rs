@@ -45,6 +45,11 @@ pub struct EditForm {
     kind: FormKind,
     fields: Vec<Entity<TextField>>,
     pub error: Option<FormError>,
+    /// What the first field held when the form opened, and when: the character event of the key that
+    /// opened it must not stay in the field.
+    initial0: String,
+    opened: std::time::Instant,
+    opener: char,
     _subs: Vec<Subscription>,
 }
 
@@ -54,6 +59,7 @@ impl EditForm {
     pub fn open<V: 'static>(
         kind: FormKind,
         initial: &[String],
+        opener: char,
         on_event: impl Fn(&mut V, &FieldEvent, &mut Window, &mut Context<V>) + Clone + 'static,
         window: &mut Window,
         cx: &mut Context<V>,
@@ -88,7 +94,25 @@ impl EditForm {
             kind,
             fields,
             error: None,
+            initial0: initial.first().cloned().unwrap_or_default(),
+            opened: std::time::Instant::now(),
+            opener,
             _subs: subs,
+        }
+    }
+
+    /// Right after opening, take the opening key's own character back out of the first field.
+    pub fn undo_opening_echo(&mut self, cx: &mut gpui::App) {
+        if self.opened.elapsed() > std::time::Duration::from_millis(250) {
+            return;
+        }
+        let Some(f) = self.fields.first() else {
+            return;
+        };
+        let now = f.read(cx).text().to_string();
+        if crate::disconnect::opening_key_echo(&self.initial0, &now, self.opener) {
+            let back = self.initial0.clone();
+            f.update(cx, |f, cx| f.set_text(&back, cx));
         }
     }
 
@@ -134,6 +158,10 @@ pub struct DownBanner<'a> {
     pub shown: &'a Shown,
     /// Extra lines made by NekoTerm (attempt counts, a warning about a saved password).
     pub notes: Vec<String>,
+    /// What Reconnect will connect to (`host:port`, or the device).
+    pub reconnect_to: String,
+    /// A reconnect was asked for and has not started: the letters are inert.
+    pub pending: bool,
     /// Seconds until Reconnect works again (retry back-off), if any.
     pub wait: Option<u64>,
     pub form: Option<&'a EditForm>,
@@ -228,6 +256,8 @@ pub fn down_banner<V: 'static>(
                     cx,
                 )),
         );
+    } else if m.pending {
+        col = col.child("Reconnecting...");
     } else {
         let mut row = div().flex().flex_row().gap(px(8.0));
         for a in Action::ALL {
@@ -237,6 +267,9 @@ pub fn down_banner<V: 'static>(
                 Action::Close => "disconnect-c",
             };
             let mut text = format!("{}  {}", a.letter(), a.label());
+            if a == Action::Reconnect {
+                text = format!("{text} to {}", m.reconnect_to);
+            }
             if a == Action::Reconnect
                 && let Some(s) = m.wait
             {
