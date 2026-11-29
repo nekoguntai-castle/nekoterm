@@ -11,18 +11,21 @@ function Assert-VersionAllowed([string]$Version, [bool]$AllowFinal) {
 
 # $Releases: the releases of the repository (objects with tag_name and draft). A published one for the tag stops us; a
 # draft for the tag also does (resuming a half-uploaded draft is not done automatically: delete it on GitHub first).
-function Assert-NoExistingRelease([object[]]$Releases, [string]$Tag) {
+function Assert-NoExistingRelease([object[]]$Releases, [string]$Tag, [string]$Where = 'GitHub') {
     foreach ($r in @($Releases)) {
         if ($r.tag_name -ceq $Tag) {
-            if ($r.draft) { throw "a draft release for $Tag already exists. Check it on GitHub and delete it, then run this again." }
+            if ($r.draft) { throw "a draft release for $Tag already exists. Check it on $Where and delete it, then run this again." }
             throw "a release for $Tag is already published. A published release is never replaced (clients may already have its files); release the next version."
         }
     }
 }
 
-function Assert-TagMatches([string]$Tag, [string]$LocalCommit, [string]$RemoteCommit) {
-    if (-not $RemoteCommit) { throw "tag $Tag does not exist on GitHub yet (the Forgejo mirror has to copy it first)" }
-    if ($RemoteCommit -cne $LocalCommit) { throw "tag $Tag points at $RemoteCommit on GitHub but at $LocalCommit locally" }
+function Assert-TagMatches([string]$Tag, [string]$LocalCommit, [string]$RemoteCommit, [string]$Where = 'GitHub') {
+    if (-not $RemoteCommit) {
+        if ($Where -eq 'GitHub') { throw "tag $Tag does not exist on GitHub yet (the Forgejo mirror has to copy it first)" }
+        throw "tag $Tag does not exist on $Where yet (push it there first)"
+    }
+    if ($RemoteCommit -cne $LocalCommit) { throw "tag $Tag points at $RemoteCommit on $Where but at $LocalCommit locally" }
 }
 
 # The release notes text. Edit this template to change what every release says.
@@ -61,11 +64,23 @@ function Test-HttpNotFound([Exception]$E) {
 
 # $Get: a script block taking a URL and returning the parsed JSON. The first 100 releases are listed (this also finds a draft,
 # which the tag lookup does not return), and the tag is looked up by name too, so more than 100 releases cannot hide one.
-function Assert-NoReleaseForTag([scriptblock]$Get, [string]$Api, [string]$Tag) {
-    Assert-NoExistingRelease @(& $Get "$Api/releases?per_page=100") $Tag
-    try { $one = & $Get "$Api/releases/tags/$Tag" }
-    catch { if (Test-HttpNotFound $_.Exception) { return }; throw }
-    if ($one -and $one.tag_name -ceq $Tag) { Assert-NoExistingRelease @($one) $Tag }
+function Assert-NoReleaseForTag([scriptblock]$Get, [string]$Api, [string]$Tag, [string]$Where = 'GitHub') {
+    $found = Find-ReleaseForTag $Get $Api $Tag
+    if ($found) { Assert-NoExistingRelease @($found) $Tag $Where }
+}
+
+# The release (published or draft) for the tag, or $null: the whole list, then a lookup of the tag by name.
+function Find-ReleaseForTag([scriptblock]$Get, [string]$Api, [string]$Tag) {
+    # Page through the list (50 a page, which is the usual server cap) until a page comes back empty; at most 40 pages.
+    for ($page = 1; $page -le 40; $page++) {
+        $items = @(& $Get "$Api/releases?per_page=50&page=$page")
+        if ($items.Count -eq 0) { break }
+        foreach ($r in $items) { if ($r.tag_name -ceq $Tag) { return $r } }
+    }
+    try { $one = & $Get "$Api/releases/tags/$([uri]::EscapeDataString($Tag))" }
+    catch { if (Test-HttpNotFound $_.Exception) { return $null }; throw }
+    if ($one -and $one.tag_name -ceq $Tag) { return $one }
+    $null
 }
 
 # The built files must come from the tagged commit: no uncommitted changes (untracked files under -ExcludePath, such as the
@@ -93,4 +108,156 @@ function Assert-CommitRecord([string]$Dir, [string]$TagCommit) {
     $c = (Get-Content -LiteralPath $p -Raw).Trim()
     if ($c -notmatch '^[0-9a-f]{40}$') { throw "the commit record $p does not hold a 40-digit commit hash" }
     if ($c -cne $TagCommit) { throw "the files in $Dir were built at $c but the tag points at $TagCommit; build again from the tagged commit" }
+}
+
+# ---------------------------------------------------------------- Forgejo mirror (publish-forgejo-release.ps1)
+
+# API root, owner and repository of a git remote URL, with any credentials dropped. The result is always https on the same
+# host name (an ssh remote maps to https on that name; an ssh port does not carry over). Handles
+# https://[user[:pw]@]host[:port][/prefix]/owner/repo[.git], ssh://[user@]host[:port]/[prefix/]owner/repo[.git] and
+# user@host:owner/repo[.git]. The host is lower-cased and must be a plain DNS name, IPv4 address or bracketed IPv6 literal (with an
+# optional port); GitHub's own hosts (github.com, githubusercontent.com and their sub-domains) are refused, because this is the
+# place the Forgejo token goes. $PinHost (the FORGEJO_URL variable or -ForgejoHost: a host or an https URL) must match the remote's
+# host when given. The URL itself is never put in a message.
+function Get-ForgejoRemote([string]$RemoteUrl, [string]$PinHost = '') {
+    $u = $RemoteUrl.Trim()
+    $hostPort = ''; $path = ''
+    if ($u -match '^(?<s>[A-Za-z][A-Za-z0-9+.-]*)://(?<rest>.+)$') {
+        $sch = $Matches.s.ToLowerInvariant(); $rest = $Matches.rest
+        $slash = $rest.IndexOf('/')
+        if ($slash -lt 0) { throw 'the git remote URL has no repository path' }
+        $auth = $rest.Substring(0, $slash); $path = $rest.Substring($slash)
+        $hostPort = $auth.Substring($auth.LastIndexOf('@') + 1)
+        if ($sch -in @('ssh', 'git+ssh', 'ssh+git')) { $hostPort = $hostPort -replace ':[0-9]*$', '' }
+        elseif ($sch -ne 'https') { throw "the git remote must be an https or ssh URL (not $sch): the token is only sent over https" }
+    } elseif ($u -match '^(?:[^@/:]+@)?(?<h>[^/:@]+):(?<p>[^/].*)$') {
+        $hostPort = $Matches.h; $path = '/' + $Matches.p
+    } else { throw 'the git remote URL has a form this script does not know (https://<host>/owner/repo, ssh://<host>/owner/repo or git@<host>:owner/repo)' }
+    $hostPort = $hostPort.ToLowerInvariant()
+    if ($hostPort -notmatch '^([a-z0-9.-]+|\[[0-9a-f:]+\])(:[0-9]{1,5})?$') { throw 'the git remote URL has no usable host (letters, digits, dots and dashes, or an IPv6 literal, with an optional port)' }
+    $hostOnly = $hostPort -replace ':[0-9]+$', ''
+    foreach ($d in 'github.com', 'githubusercontent.com') {
+        if ($hostOnly -eq $d -or $hostOnly.EndsWith(".$d")) { throw "the git remote points at GitHub ($d): the Forgejo mirror needs the remote of the Forgejo repository" }
+    }
+    if ($PinHost) {
+        $pin = (($PinHost.Trim().ToLowerInvariant() -replace '^https://', '') -replace '/.*$', '')
+        if ($pin -ne $hostPort) { throw 'the git remote host does not match the pinned Forgejo host (FORGEJO_URL or -ForgejoHost)' }
+    }
+    $segs = @($path.Trim('/') -split '/' | Where-Object { $_ })
+    if ($segs.Count -lt 2) { throw 'the git remote URL does not name an owner and a repository' }
+    $repo = $segs[-1] -replace '\.git$', ''
+    $owner = $segs[-2]
+    if (-not $repo -or -not $owner) { throw 'the git remote URL does not name an owner and a repository' }
+    $prefix = if ($segs.Count -gt 2) { '/' + (($segs[0..($segs.Count - 3)]) -join '/') } else { '' }
+    $base = "https://$hostPort$prefix"
+    [pscustomobject]@{ Base = $base; Owner = $owner; Repo = $repo; Api = "$base/api/v1/repos/$owner/$repo" }
+}
+
+# The value of an environment variable: this process first, then the User scope (the way the GitHub token is stored).
+function Get-EnvSecret([string]$Name) {
+    $v = [Environment]::GetEnvironmentVariable($Name)
+    if (-not $v) { $v = [Environment]::GetEnvironmentVariable($Name, 'User') }
+    $v
+}
+
+# Get-ForgejoRemote for the URL of a git remote of the repository ($RemoteUrl, when given, is used instead: tests). The pin
+# defaults to the FORGEJO_URL environment variable.
+function Get-ForgejoRemoteFromGit([string]$RepoRoot, [string]$Remote, [string]$RemoteUrl = '', [string]$PinHost = '') {
+    if (-not $RemoteUrl) {
+        $RemoteUrl = @(& git -C $RepoRoot remote get-url $Remote 2>$null)[0]
+        if ($LASTEXITCODE -ne 0 -or -not $RemoteUrl) { throw "cannot read the git remote '$Remote' (git remote get-url $Remote)" }
+    }
+    if (-not $PinHost) { $PinHost = Get-EnvSecret 'FORGEJO_URL' }
+    Get-ForgejoRemote $RemoteUrl $PinHost
+}
+
+# $Text with every given secret replaced by ***, and with ANSI sequences and control characters removed (the text may come from a
+# server): nothing printed through this can move the cursor, recolour the terminal or fake a line.
+function Hide-Secret([string]$Text, [string[]]$Secrets) {
+    foreach ($s in @($Secrets)) { if ($s -and $s.Length -ge 4) { $Text = $Text.Replace($s, '***') } }
+    $Text = $Text -replace '\x1b\[[0-9;?]*[ -/]*[@-~]', ''
+    $Text = $Text -replace '[\r\n\t]+', ' '
+    $Text -replace '[\x00-\x1f\x7f-\x9f]', ''
+}
+
+function Get-FileSha256([string]$Path) { (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant() }
+
+# Where to download a Forgejo asset: the path of the address the server gives, on this script's own base (the server's ROOT_URL may
+# differ from the remote in case or port). The token is never sent anywhere else.
+function Get-RebasedUrl([string]$Base, [string]$AssetUrl) {
+    $a = $null
+    if (-not [uri]::TryCreate($AssetUrl, [UriKind]::Absolute, [ref]$a) -or $a.Scheme -notin @('http', 'https')) { throw 'Forgejo gave an asset address that is not a web address' }
+    $b = [uri]$Base
+    $pq = $a.PathAndQuery
+    $bp = $b.AbsolutePath.TrimEnd('/')
+    if ($bp -and $pq.StartsWith($bp + '/', [StringComparison]::Ordinal)) { return $b.GetLeftPart([UriPartial]::Authority) + $pq }
+    $Base.TrimEnd('/') + $pq
+}
+
+# The commit of tag $Tag on Forgejo, or $null when there is no such tag.
+function Get-ForgejoTagCommit([scriptblock]$Http, [string]$Api, [string]$Tag) {
+    try { (& $Http -Method GET -Url "$Api/tags/$([uri]::EscapeDataString($Tag))").commit.sha }
+    catch { if (Test-HttpNotFound $_.Exception) { $null } else { throw } }
+}
+
+# Before GitHub is touched: the tag is on Forgejo at the expected commit.
+function Assert-ForgejoPreflight([object]$Fj, [scriptblock]$Http, [string]$Tag, [string]$ExpectedCommit) {
+    Assert-TagMatches $Tag $ExpectedCommit (Get-ForgejoTagCommit $Http $Fj.Api $Tag) 'Forgejo'
+}
+
+# Run the mirror script after a successful GitHub publish. Returns $true when it succeeded; on any failure (exit code or exception)
+# prints that only the mirror failed and returns $false. Never throws.
+function Invoke-ForgejoMirror([string]$Script, [hashtable]$Params, [string[]]$Secrets = @()) {
+    $global:LASTEXITCODE = 0
+    $ok = $false
+    try { $null = & $Script @Params; $ok = ($LASTEXITCODE -eq 0) }
+    catch { Write-Host "FAILED: $(Hide-Secret $_.Exception.Message $Secrets)" -ForegroundColor Red }
+    if (-not $ok) { Write-Host 'The GitHub release is published and unchanged; only the Forgejo mirror failed. Fix the cause and run publish-forgejo-release.ps1 (-FromGitHub backfills it).' -ForegroundColor Yellow }
+    $ok
+}
+
+# The real HTTP function of publish-forgejo-release.ps1: a script block (Method, Url, Body, InFile, OutFile, Accept) that
+# returns the parsed JSON. The first request must go to the Forgejo host (https) or api.github.com; redirects are followed by hand
+# (a download only, at most 5 hops, https only), and a header with a token is added per request, only when that request's host is
+# the Forgejo host (Forgejo token) or api.github.com (GitHub token, when given). No token goes anywhere else, never in a URL or on
+# a command line. HTTP errors surface as an HttpRequestException with the status code (Test-HttpNotFound reads it). Tests pass
+# their own function instead.
+function New-HttpInvoker([string]$ForgejoBase, [string]$ForgejoToken, [string]$GitHubToken = '') {
+    {
+        param([string]$Method, [string]$Url, $Body = $null, [string]$InFile = '', [string]$OutFile = '', [string]$Accept = 'application/json')
+        $fjAuthority = ([uri]$ForgejoBase).Authority
+        $first = [uri]$Url
+        if ($first.Scheme -ne 'https' -or -not ($first.Authority -ieq $fjAuthority -or $first.Host -ieq 'api.github.com')) { throw 'refusing a request to an unexpected host' }
+        $cur = $Url
+        for ($hop = 0; $hop -le 5; $hop++) {
+            $x = [uri]$cur
+            $h = @{ Accept = $Accept; 'User-Agent' = 'nekoterm-release-script' }
+            if ($x.Authority -ieq $fjAuthority) { $h.Authorization = "token $ForgejoToken" }
+            elseif ($x.Host -ieq 'api.github.com') {
+                $h['X-GitHub-Api-Version'] = '2022-11-28'
+                if ($GitHubToken) { $h.Authorization = "Bearer $GitHubToken" }
+            }
+            $p = @{ Method = $(if ($hop -eq 0) { $Method } else { 'GET' }); Uri = $cur; Headers = $h; TimeoutSec = 1800; MaximumRedirection = 0; SkipHttpErrorCheck = $true; StatusCodeVariable = 'fjStatus'; ResponseHeadersVariable = 'fjHeaders' }
+            if ($hop -eq 0) {
+                if ($null -ne $Body) { $p.Body = ($Body | ConvertTo-Json -Depth 5); $p.ContentType = 'application/json' }
+                if ($InFile) { $p.Form = @{ attachment = (Get-Item -LiteralPath $InFile) } }
+            }
+            if ($OutFile) { $p.OutFile = $OutFile }
+            Remove-Variable -Name fjStatus, fjHeaders -Scope Local -ErrorAction Ignore
+            $res = Invoke-RestMethod @p
+            $code = [int]$fjStatus
+            if ($code -in 301, 302, 303, 307, 308) {
+                if (-not $OutFile -or $Method -ne 'GET') { throw "unexpected redirect (HTTP $code) from the server" }
+                $loc = if ($fjHeaders) { @($fjHeaders['Location'])[0] } else { $null }
+                if (-not $loc) { throw 'a redirect without a Location' }
+                $next = [uri]::new([uri]$cur, [string]$loc)
+                if ($next.Scheme -ne 'https') { throw 'refusing a redirect to a non-https address' }
+                $cur = $next.AbsoluteUri
+                continue
+            }
+            if ($code -ge 400) { throw [System.Net.Http.HttpRequestException]::new("HTTP $code", $null, [System.Net.HttpStatusCode]$code) }
+            return $res
+        }
+        throw 'too many redirects'
+    }.GetNewClosure()
 }
