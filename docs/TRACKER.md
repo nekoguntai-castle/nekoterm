@@ -75,6 +75,12 @@ Problems the owner found testing 0.1.0-rc.1 as a new user. One row each; a branc
 | rc.1 #8: paste breaks on Linux: CR LF from a Windows clipboard was sent unchanged inside a bracketed paste, so every line ran an extra empty line and `^M` reached the shell | Windows | `feat/context-menu-files-button` | in review (PR 76) | `paste_bytes` turns every line ending (CR LF, LF, lone CR) into one CR in both paste modes. Regression test `windows_line_endings_are_one_enter_each_in_both_paste_modes`, shown failing before the fix and passing after. Also: paste was hard to find (only Ctrl+Shift+V / Shift+Insert); the right-click menu now offers it |
 | rc.1 #2: quick connect for every protocol, Private, Recent | Windows | `feat/quick-connect-dialog` | in progress | Quick-connect bar extended (protocol SSH / Telnet / Serial, host, port, user, baud, Private box); `>_` button in the sidebar header, in the empty state, palette entry; Private = no history, no bookmark, no password offer, no auto session log, host keys trusted for the tab only (`ConnectOptions::session_trust`, never written to `known_hosts`), "Private" tab marker; "Recent connections" sidebar section (Connect, Save as bookmark, Remove, Clear). Pure parts in `quick_form.rs`. Not seen on screen yet; end-to-end checks (CI only): `scripts/e2e-paths.sh` section 3 (Private writes nothing, the same address without Private is recorded) |
 
+## 0.1.0-rc.3
+
+| Item | Session | Branch | State | Notes |
+|---|---|---|---|---|
+| rc.3: one Recent list in the sidebar | Windows | `feat/one-recent-list` | in progress; not yet seen on screen | The "Recent" bookmarks group and "Recent connections" are one "Recent" section, newest first, written as history: smaller rows, a relative time ("5 min ago", "yesterday") and a mark with icon and words ("Bookmark" / "Quick connect"). Private connections are never recorded, so never listed. One row per destination (a quick connect to a bookmarked place shows as the bookmark). Actions kept: click to connect, Save (quick connects), x to remove (a bookmark only leaves the list), Clear. A deleted bookmark drops out; the section follows the history setting. Pure list-building in `recent.rs` (merge, order, de-duplicate, time words) with unit tests; store: `forget_bookmark_use`, `clear_bookmark_use`. Builds on rc.1 #2 |
+
 ## Planned for 0.1.0-rc.4
 
 Confirmed by the owner on 2026-11-29. Not started; a branch name here means it is taken.

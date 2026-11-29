@@ -37,6 +37,7 @@ mod quick_connect;
 mod quick_form;
 mod quick_review;
 mod quick_run;
+mod recent;
 mod root;
 mod runs;
 mod secrets_ui;
