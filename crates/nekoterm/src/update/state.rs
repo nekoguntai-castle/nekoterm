@@ -258,6 +258,22 @@ impl<F: Held> Machine<F> {
     pub fn record(&self) -> &Record {
         &self.record
     }
+    /// The version the update mark announces, or `None`. See [`super::mark::mark_version`].
+    ///
+    /// While a channel switch waits for a download or an install to end (`channel_dirty`) the offer
+    /// is the old channel's: no mark. Any phase but `Idle` counts as a held installer, so a version
+    /// the person skipped and then chose to install keeps its mark while it downloads.
+    pub fn mark(&self) -> Option<Version> {
+        if self.channel_dirty {
+            return None;
+        }
+        super::mark::mark_version(
+            self.running,
+            self.offer.as_ref().map(|o| o.version),
+            self.record.skipped,
+            self.verified.is_some() || self.phase != Phase::Idle,
+        )
+    }
     pub fn verified(&self) -> Option<&F> {
         self.verified.as_ref()
     }
@@ -883,6 +899,34 @@ mod tests {
         // Choosing what "follow" already leads to changes nothing.
         let mut g = machine();
         assert!(!changed(&mut g, Some(Channel::Stable)));
+    }
+
+    #[test]
+    fn no_mark_for_an_offer_of_the_old_channel_while_a_switch_waits_for_a_download() {
+        let mut m = offered();
+        assert_eq!(m.mark(), Some(v(0, 2, 0)));
+        assert_eq!(
+            m.install_click(true, 0),
+            InstallStep::Download { lost: None }
+        );
+        assert!(m.mark().is_some(), "a download of the offer shows it");
+        // The channel changes during the download: the offer is the old channel's until it ends.
+        assert!(changed(&mut m, Some(Channel::ReleaseCandidates)));
+        assert!(m.offer().is_some());
+        assert_eq!(m.mark(), None);
+    }
+
+    #[test]
+    fn a_skipped_version_keeps_its_mark_while_its_installer_downloads() {
+        let mut m = offered();
+        m.skip_offered();
+        assert_eq!(m.mark(), None, "skipped and idle: hidden");
+        // The person then installs it anyway (from the manual check's Details).
+        assert_eq!(
+            m.install_click(true, 0),
+            InstallStep::Download { lost: None }
+        );
+        assert_eq!(m.mark(), Some(v(0, 2, 0)), "not while it downloads");
     }
 
     #[test]

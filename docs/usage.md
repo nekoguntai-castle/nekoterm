@@ -178,7 +178,7 @@ A profile is a named set of terminal settings: theme, font family and size, curs
 
 ## Updates
 
-If a newer version is known, a small arrow icon appears in the tab bar next to the gear (tooltip "NekoTerm X is available"); click it for the details and Install. Settings, General, Updates shows the same icon, when the last check ran, and a **Check now** button. Release-candidate builds check about every 4 hours, final builds once a day.
+If a newer version is known, a small arrow icon appears in the tab bar next to the gear (tooltip "NekoTerm X is available"); click it for the details and Install. Settings, General, Updates shows the same icon, when the last check ran, and a **Check now** button. The update channel decides how often NekoTerm checks: about every 4 hours on the release-candidate channel (the default in a release-candidate build), once a day on Stable.
 
 ## After an update
 
