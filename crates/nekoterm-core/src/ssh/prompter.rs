@@ -188,6 +188,11 @@ pub fn user_answer(typed: &str, suggestion: &str) -> Result<String, &'static str
     if name.is_empty() {
         return Err("Enter a user name.");
     }
+    if name.contains(':') {
+        return Err(
+            "A user name cannot contain a colon. A password is not typed here: NekoTerm asks for it next.",
+        );
+    }
     if !super::names::valid_user(name) {
         return Err(
             "That is not a valid user name: no spaces, control or shell characters, and it cannot start with a dash.",
@@ -343,7 +348,14 @@ mod tests {
         assert_eq!(user_answer("", "me").as_deref(), Ok("me"));
         assert_eq!(user_answer("   ", "me").as_deref(), Ok("me"));
         assert!(user_answer("", "").is_err(), "nothing to fall back on");
-        for bad in ["-oProxyCommand=x", "a b", "a;b", "a\nb"] {
+        for bad in [
+            "-oProxyCommand=x",
+            "a b",
+            "a;b",
+            "a\nb",
+            "alice:hunter2",
+            ":x",
+        ] {
             assert!(user_answer(bad, "me").is_err(), "{bad:?}");
         }
     }

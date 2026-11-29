@@ -107,6 +107,19 @@ impl QuietGate {
         self.last_key = now.max(self.last_key);
     }
 
+    /// Has no key been pressed for [`QUIET_PERIOD`] before `now`? Unlike [`QuietGate::allows`] this
+    /// forgets any earlier pause (the `armed` flag): a caller that must never let typed text answer
+    /// asks this BEFORE recording the key.
+    pub fn quiet_now(&self, now: std::time::Instant) -> bool {
+        self.quiet_at(now)
+    }
+
+    /// Start the wait again at `now`: the dialog has just become visible to the user.
+    pub fn restart(&mut self, now: std::time::Instant) {
+        self.last_key = now;
+        self.armed = false;
+    }
+
     /// Does `button` answer a key or a click at `now`?
     pub fn allows(&self, button: GateButton, now: std::time::Instant) -> bool {
         !self.enabled || button == GateButton::Cancel || self.armed || self.quiet_at(now)

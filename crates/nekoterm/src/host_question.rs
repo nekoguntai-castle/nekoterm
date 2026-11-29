@@ -3,7 +3,7 @@
 //! [`crate::confirm::QuietGate`], so the Enter that started the connection cannot answer it), and
 //! how a user name typed in the tab becomes part of a quick-connect address.
 
-use crate::confirm::{GateButton, QuietGate};
+use crate::confirm::QuietGate;
 use std::time::Instant;
 
 /// How a host-key question is answered.
@@ -60,21 +60,30 @@ impl YesNoKeys {
 
     /// A key press (every key restarts the wait, whether or not it means anything here).
     pub fn key(&mut self, key: &str, plain: bool, now: Instant) -> Verdict {
-        // Every key restarts the wait, so a key still being typed never gets through.
+        // The pause is judged BEFORE this key is recorded, and by this key alone: a word typed
+        // earlier ("ls", then Enter) must not have armed the question for the Enter after it.
+        let quiet_before = self.gate.quiet_now(now);
         self.gate.key(now);
         if !plain {
             return Verdict::Ignored;
         }
         match key {
             "n" | "N" | "escape" => Verdict::No,
-            "y" | "Y" | "enter" => self.click_yes(now),
+            "y" | "Y" | "enter" if quiet_before => Verdict::Yes,
+            "y" | "Y" | "enter" => Verdict::TooSoon,
             _ => Verdict::Ignored,
         }
     }
 
-    /// A click on the Yes button.
+    /// The question has just become visible to the user (its tab came to the front, or the
+    /// keyboard came to it): the quiet period counts from now.
+    pub fn restart(&mut self, now: Instant) {
+        self.gate.restart(now);
+    }
+
+    /// A click on the Yes button: needs a pause since the last key, nothing else.
     pub fn click_yes(&self, now: Instant) -> Verdict {
-        if self.gate.allows(GateButton::Confirm, now) {
+        if self.gate.quiet_now(now) {
             Verdict::Yes
         } else {
             Verdict::TooSoon
@@ -151,6 +160,7 @@ mod tests {
         );
         let mut k = YesNoKeys::new(t0);
         assert_eq!(k.key("y", true, t0 + Duration::from_secs(2)), Verdict::Yes);
+        let mut k = YesNoKeys::new(t0);
         assert_eq!(k.key("Y", true, t0 + Duration::from_secs(2)), Verdict::Yes);
         // Keys arriving every 400 ms for ten seconds: never a yes.
         let mut k = YesNoKeys::new(t0);
@@ -161,6 +171,55 @@ mod tests {
         // A click after a pause works.
         let k = YesNoKeys::new(t0);
         assert_eq!(k.click_yes(t0 + Duration::from_secs(2)), Verdict::Yes);
+    }
+
+    #[test]
+    fn a_word_typed_before_enter_does_not_answer_yes() {
+        let t0 = Instant::now();
+        let mut k = YesNoKeys::new(t0);
+        assert_eq!(
+            k.key("a", true, t0 + Duration::from_secs(2)),
+            Verdict::Ignored
+        );
+        assert_eq!(
+            k.key("enter", true, t0 + Duration::from_millis(2100)),
+            Verdict::TooSoon
+        );
+        // The same for a click right after typing.
+        let mut k = YesNoKeys::new(t0);
+        k.key("l", true, t0 + Duration::from_secs(2));
+        assert_eq!(
+            k.click_yes(t0 + Duration::from_millis(2100)),
+            Verdict::TooSoon
+        );
+        // y alone after a pause is yes, n is no.
+        let mut k = YesNoKeys::new(t0);
+        assert_eq!(k.key("y", true, t0 + Duration::from_secs(2)), Verdict::Yes);
+        let mut k = YesNoKeys::new(t0);
+        assert_eq!(k.key("n", true, t0 + Duration::from_secs(2)), Verdict::No);
+    }
+
+    #[test]
+    fn the_wait_restarts_when_the_question_becomes_visible() {
+        let t0 = Instant::now();
+        // Created in a background tab, shown 30 s later: y at once is not an answer.
+        let shown = t0 + Duration::from_secs(30);
+        let mut k = YesNoKeys::new(t0);
+        k.restart(shown);
+        assert_eq!(
+            k.key("y", true, shown + Duration::from_millis(300)),
+            Verdict::TooSoon
+        );
+        let mut k = YesNoKeys::new(t0);
+        k.restart(shown);
+        assert_eq!(
+            k.click_yes(shown + Duration::from_millis(900)),
+            Verdict::TooSoon
+        );
+        assert_eq!(
+            k.key("y", true, shown + Duration::from_millis(1500)),
+            Verdict::Yes
+        );
     }
 
     #[test]

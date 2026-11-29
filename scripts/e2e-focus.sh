@@ -108,7 +108,7 @@ shot 06-prompt-in-background-tab
 $XI type "background-ok"; key Return 0.5
 key ctrl+d 0.8
 check "a prompt in a background tab did not take the keyboard from the shell in front" 'grep -q "background-ok" "$OUT/bg.txt" 2>/dev/null'
-key ctrl+Tab 1.0
+key ctrl+Tab 1.6   # the quiet period of the question restarts when its tab comes to the front
 shot 07-prompt-after-switching-to-its-tab
 key y 2.5
 $XI type "$PASSWORD"; key Return 3.0
