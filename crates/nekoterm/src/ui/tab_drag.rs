@@ -53,9 +53,12 @@ pub struct TabHooks {
     /// Where the insertion line is drawn (the window sets it only for a drop that would move the
     /// tab), or None.
     pub indicator: Option<usize>,
-    /// The side of a pane the tab would dock on (the window sets it only for a drop that would
-    /// dock), or None.
-    pub dock: Option<(PaneId, Dir)>,
+    /// The side of a pane the tab would dock on and whether that is allowed (a refused side is
+    /// shown as not allowed), or None.
+    pub dock: Option<(PaneId, Dir, bool)>,
+    /// The tiled area in window coordinates (as last painted): a pointer inside it is not "left the
+    /// strip" for the strip's row, whatever the order the listeners run in.
+    pub content: Option<Rect>,
     /// Show the number at the start of each tab (`ui/tab_number.rs`).
     pub numbers: bool,
     /// The pointer is over a place a drag could land, or None when it is over none (also called
@@ -203,11 +206,19 @@ pub fn trailing_space(len: usize, hooks: &TabHooks) -> Stateful<Div> {
         .on_drop::<TabDrag>(move |d, window, cx| dropped(d.tab_id, window, cx))
 }
 
+/// Is (`x`, `y`) inside `r` (its near edges in, its far edges out)?
+pub fn in_rect(r: Rect, x: f32, y: f32) -> bool {
+    x >= r.x && x < r.right() && y >= r.y && y < r.bottom()
+}
+
 /// The pointer left the strip altogether: no place to land (set on the strip's row).
 pub fn attach_row(row: Stateful<Div>, hooks: &TabHooks) -> Stateful<Div> {
     let hover = hooks.on_hover.clone();
+    let content = hooks.content;
     row.on_drag_move::<TabDrag>(move |ev: &DragMoveEvent<TabDrag>, window, cx| {
-        if !ev.bounds.contains(&ev.event.position) {
+        let at = ev.event.position;
+        let over_content = content.is_some_and(|r| in_rect(r, f32::from(at.x), f32::from(at.y)));
+        if !ev.bounds.contains(&at) && !over_content {
             hover(ev.drag(cx).tab_id, None, window, cx);
         }
     })
@@ -226,9 +237,9 @@ pub fn attach_dock_area(
 ) -> Stateful<Div> {
     let hover = hooks.on_hover.clone();
     let dropped = hooks.on_drop.clone();
-    let shown = (hooks.dock).and_then(|(pane, dir)| {
+    let shown = hooks.dock.and_then(|(pane, dir, ok)| {
         let r = panes.iter().find(|(id, _)| *id == pane)?.1;
-        Some(dock::zone_rect(r, dir))
+        Some((dock::zone_rect(r, dir), ok))
     });
     let mut area = area.on_drag_move::<TabDrag>(move |ev: &DragMoveEvent<TabDrag>, window, cx| {
         let at = ev.event.position;
@@ -250,7 +261,8 @@ pub fn attach_dock_area(
             hover(id, None, window, cx);
         }
     });
-    if let Some(z) = shown {
+    if let Some((z, allowed)) = shown {
+        let tone = if allowed { p.accent } else { p.warn };
         area = area.child(
             div()
                 .id("dock-catcher")
@@ -267,9 +279,15 @@ pub fn attach_dock_area(
                         .top(px(z.y))
                         .w(px(z.w))
                         .h(px(z.h))
-                        .bg(hsla_a(p.accent, 0.25))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .bg(hsla_a(tone, 0.25))
                         .border_2()
-                        .border_color(hsla(p.accent)),
+                        .border_color(hsla(tone))
+                        .text_size(px(13.0))
+                        .text_color(hsla(p.text))
+                        .children((!allowed).then_some("Not enough room")),
                 ),
         );
     }
@@ -289,6 +307,16 @@ fn indicator_line(p: &Palette, left: bool) -> impl IntoElement {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pointer_over_the_tile_area_is_not_outside_the_strips_reach() {
+        let r = Rect::new(100.0, 50.0, 400.0, 200.0);
+        assert!(in_rect(r, 100.0, 50.0));
+        assert!(in_rect(r, 499.0, 249.0));
+        assert!(!in_rect(r, 500.0, 100.0));
+        assert!(!in_rect(r, 300.0, 49.0));
+        assert!(!in_rect(r, 99.0, 100.0));
+    }
 
     #[test]
     fn the_slot_is_before_a_tab_in_its_left_half_and_after_it_in_its_right_half() {
