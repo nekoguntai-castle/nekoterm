@@ -631,8 +631,11 @@ impl SettingsDialog {
             }),
         );
 
-        let search =
-            cx.new(|cx| TextField::new("settings-search", cx).placeholder("Search settings"));
+        let search = cx.new(|cx| {
+            TextField::new("settings-search", cx)
+                .placeholder("Search settings")
+                .with_padding(search::ICON_ROOM, search::HINT_ROOM)
+        });
         subs.push(
             cx.subscribe(&search, |this, _f, ev: &FieldEvent, cx| match ev {
                 FieldEvent::Changed => this.search_changed(cx),
@@ -1337,6 +1340,33 @@ impl SettingsDialog {
                         this.queue(
                             "confirm_on_close",
                             move |s| s.confirm_on_close = !confirm,
+                            cx,
+                        )
+                    }),
+                ),
+                p,
+                cx,
+            ))
+            .child(self.setting_row(
+                crate::ui::tab_number::KEY,
+                checkbox(
+                    "tab-numbers",
+                    "Show tab numbers (Ctrl+Alt+1 to 9 switch to a tab)",
+                    crate::ui::tab_number::enabled(&self.s),
+                    true,
+                    p,
+                    cx.listener(move |this, _e, _w, cx| {
+                        let on = !crate::ui::tab_number::enabled(&this.s);
+                        this.queue(
+                            crate::ui::tab_number::KEY,
+                            move |s| {
+                                if on {
+                                    s.extra.remove(crate::ui::tab_number::KEY);
+                                } else {
+                                    s.extra
+                                        .insert(crate::ui::tab_number::KEY.to_string(), false.into());
+                                }
+                            },
                             cx,
                         )
                     }),

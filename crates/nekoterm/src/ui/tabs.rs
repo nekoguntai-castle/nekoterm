@@ -1,6 +1,8 @@
 //! The tab strip above the terminal.
 
 use crate::ui::palette::{Palette, hsla};
+use crate::ui::tab_drag::{self, TabDrag, TabHooks};
+use crate::ui::tab_number;
 use gpui::{
     App, ClickEvent, InteractiveElement, IntoElement, MouseButton, ParentElement,
     StatefulInteractiveElement, Styled, Window, div, px,
@@ -98,6 +100,7 @@ pub fn tab_strip(
     on_select: impl Fn(u64, &mut Window, &mut App) + Clone + 'static,
     on_close: impl Fn(u64, &mut Window, &mut App) + Clone + 'static,
     on_new: impl Fn(&mut Window, &mut App) + 'static,
+    hooks: &TabHooks,
 ) -> impl IntoElement {
     let p = *p;
     let mut row = div()
@@ -175,6 +178,11 @@ pub fn tab_strip(
         if is_active && focused {
             tab = tab.border_1().border_color(hsla(p.focus_ring));
         }
+        if hooks.numbers
+            && let Some(n) = tab_number::label(i, tabs.len())
+        {
+            tab = tab.child(tab_number::view(n, &p));
+        }
         if t.attention {
             tab = tab.child(div().flex_none().text_color(hsla(p.warn)).child("\u{25cf}"));
         }
@@ -232,8 +240,16 @@ pub fn tab_strip(
                     cx.stop_propagation();
                 }),
         );
-        row = row.child(tab);
+        let drag = TabDrag {
+            tab_id: tid,
+            title: t.title.clone(),
+        };
+        row = row.child(tab_drag::attach_tab(tab, i, tabs.len(), drag, hooks, &p));
     }
+    let row = tab_drag::attach_row(
+        row.child(tab_drag::trailing_space(tabs.len(), hooks)),
+        hooks,
+    );
     div()
         .flex()
         .flex_row()

@@ -29,6 +29,7 @@ mod deep_link;
 mod dialogs;
 mod editor;
 mod files;
+mod files_toggle;
 mod import_export;
 mod keys;
 mod mark_cache;
