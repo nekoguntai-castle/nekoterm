@@ -356,6 +356,8 @@ pub struct SettingsDialog {
     export_path: Entity<TextField>,
     themes_msg: Option<(bool, String)>,
     selected_theme: String,
+    /// A theme copy, rename or delete is running in the store: a repeated Enter must not start it again.
+    theme_op: crate::ui::in_flight::InFlight,
     log_ui: logging::LogUi,
     json: json_view::JsonView,
     quick: quick_commands::QuickUi,
@@ -686,6 +688,7 @@ impl SettingsDialog {
             export_path,
             themes_msg: None,
             selected_theme,
+            theme_op: Default::default(),
             log_ui,
             quick,
             pf,
@@ -994,6 +997,9 @@ impl SettingsDialog {
     }
 
     fn duplicate_selected(&mut self, cx: &mut Context<Self>) {
+        if self.theme_op.is_running() {
+            return;
+        }
         let Some(t) = self.theme_by_id(&self.selected_theme.clone(), cx) else {
             return;
         };
@@ -1007,6 +1013,9 @@ impl SettingsDialog {
             then: std::rc::Rc::new(move |name, _w, cx| {
                 let id = id.clone();
                 me.update(cx, |d, cx| {
+                    if !d.theme_op.begin() {
+                        return;
+                    }
                     with_store(
                         cx,
                         move |svc| {
@@ -1018,13 +1027,15 @@ impl SettingsDialog {
                             this.theme_op_done(r.map(|r| r.map(|t| t.id)), "Theme duplicated.", cx)
                         },
                     );
-                    let _ = d;
                 });
             }),
         })));
     }
 
     fn rename_selected(&mut self, cx: &mut Context<Self>) {
+        if self.theme_op.is_running() {
+            return;
+        }
         let Some(t) = self.theme_by_id(&self.selected_theme.clone(), cx) else {
             return;
         };
@@ -1039,7 +1050,10 @@ impl SettingsDialog {
             confirm_label: "Rename".into(),
             then: std::rc::Rc::new(move |name, _w, cx| {
                 let mut t = t.clone();
-                me.update(cx, |_d, cx| {
+                me.update(cx, |d, cx| {
+                    if !d.theme_op.begin() {
+                        return;
+                    }
                     with_store(
                         cx,
                         move |svc| {
@@ -1057,6 +1071,9 @@ impl SettingsDialog {
     }
 
     fn delete_selected(&mut self, cx: &mut Context<Self>) {
+        if self.theme_op.is_running() {
+            return;
+        }
         let Some(t) = self.theme_by_id(&self.selected_theme.clone(), cx) else {
             return;
         };
@@ -1079,7 +1096,10 @@ impl SettingsDialog {
             details: Vec::new(),
             then: std::rc::Rc::new(move |_w, cx| {
                 let id = id.clone();
-                me.update(cx, |_d, cx| {
+                me.update(cx, |d, cx| {
+                    if !d.theme_op.begin() {
+                        return;
+                    }
                     with_store(
                         cx,
                         move |svc| {
@@ -1105,6 +1125,7 @@ impl SettingsDialog {
         ok: &str,
         cx: &mut Context<Self>,
     ) {
+        self.theme_op.finish();
         match r {
             Some(Ok(id)) => {
                 if !id.is_empty() {
