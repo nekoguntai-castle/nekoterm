@@ -322,8 +322,10 @@ pub struct StreamSession {
 }
 
 impl StreamSession {
-    /// Queue input without waiting. False when the queue is full, the session is still
-    /// connecting, or it is closing or over.
+    /// Queue input without waiting. False when the queue is full, the transport is not open yet,
+    /// or the session is closing or over. Input is accepted from the moment the transport is open,
+    /// which can be a moment before `Connected` is sent (the public state still says connecting);
+    /// the app refuses typing on the public state.
     pub fn try_write(&self, data: Bytes) -> bool {
         self.shared.life.is_running() && self.input_tx.try_send(Chunk { data, tag: 0 }).is_ok()
     }
@@ -652,8 +654,11 @@ pub(crate) fn run_reader(
     let mut side: Vec<Side> = Vec::new();
     let mut gone = false;
     // Tell the consumer it is connected before the session shows `Running` and before anything
-    // else is read or sent. A close before this ends the session without `Connected`; the
-    // consumer never saw `Running` either.
+    // else is read or sent. A close that comes first usually still lets `Connected` through
+    // (the send only checks for a close when the channel is full), and the session then ends
+    // with `ClosedLocally` without ever showing `Running`; if the send is refused, there is no
+    // `Connected` and no `Running`. A consumer can read `Connecting` for a moment after it got
+    // `Connected` (the event goes out before the state changes), never `Running` before it.
     let announced = out
         .sink
         .send(SessionEvent::StateChanged(StateChange::Connected), false);
