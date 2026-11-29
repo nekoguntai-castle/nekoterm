@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use crate::cli::{self, Options};
 use crate::payload::{self, Entry};
+use crate::running;
 use crate::sys::{self, Icon};
 
 const MANIFEST: &str = "install-manifest.txt";
@@ -235,15 +236,12 @@ fn read_manifest(dir: &Path) -> Result<Option<Manifest>, String> {
     Ok(Some(m))
 }
 
-fn running_error(dir: &Path, pids: &[u32]) -> Fail {
-    let ids: Vec<String> = pids.iter().map(|p| p.to_string()).collect();
+/// The refusal when NekoTerm runs from the install folder and nobody can be asked (silent mode): plain words,
+/// no process ids (the caller logs those).
+fn running_error() -> Fail {
     Fail {
         code: 3,
-        msg: format!(
-            "NekoTerm is running from {} (process id {}). Close NekoTerm and run Setup again.",
-            dir.display(),
-            ids.join(", ")
-        ),
+        msg: running::refusal(),
     }
 }
 
@@ -285,17 +283,58 @@ fn wait_phase(o: &Options) -> R<Option<Instant>> {
     Ok(Some(Instant::now() + Duration::from_secs(EXIT_GRACE_SECS)))
 }
 
-/// Exit 3 while NekoTerm still runs from `dir`; with a `/waitpid` deadline, polls until it ends.
-fn ensure_not_running(dir: &Path, deadline: Option<Instant>) -> R<()> {
-    loop {
-        let pids = sys::processes_running_from(dir);
-        if pids.is_empty() {
-            return Ok(());
+/// While NekoTerm still runs from `dir`: with a `/waitpid` deadline, polls until it ends. Then, interactively,
+/// asks to close it (WM_CLOSE, the way the window's close button does) and waits up to 15 s, asking again if
+/// it stays; in silent mode refuses with exit 3. Never ends a process. `Ok(false)`: the user chose Cancel.
+fn ensure_not_running(
+    dir: &Path,
+    deadline: Option<Instant>,
+    o: &Options,
+    task: running::Task,
+) -> R<bool> {
+    while deadline.is_some_and(|d| Instant::now() < d)
+        && !sys::processes_running_from(dir).is_empty()
+    {
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    let mut logged = false;
+    let outcome = running::resolve(
+        o.silent,
+        task,
+        &mut || {
+            let pids = sys::processes_running_from(dir);
+            if !pids.is_empty() && !logged {
+                // The details stay in the log (setup-smoke reads this line); nothing shows them on screen.
+                logged = true;
+                let ids: Vec<String> = pids.iter().map(|p| p.to_string()).collect();
+                log(&format!(
+                    "NekoTerm is running from {} (process id {})",
+                    dir.display(),
+                    ids.join(", ")
+                ));
+            }
+            !pids.is_empty()
+        },
+        &mut |d| {
+            log("asking whether to close NekoTerm");
+            sys::ask_running(d)
+        },
+        &mut || {
+            let pids = sys::processes_running_from(dir);
+            let n = sys::request_close(&pids);
+            log(&format!(
+                "asked NekoTerm to close ({n} windows, pids {pids:?})"
+            ));
+        },
+        &mut |d| std::thread::sleep(d),
+    );
+    match outcome {
+        running::Outcome::Clear => Ok(true),
+        running::Outcome::Cancelled => {
+            log("cancelled at the NekoTerm-is-running question");
+            Ok(false)
         }
-        match deadline {
-            Some(d) if Instant::now() < d => std::thread::sleep(Duration::from_millis(200)),
-            _ => return Err(running_error(dir, &pids)),
-        }
+        running::Outcome::Refused => Err(running_error()),
     }
 }
 
@@ -568,7 +607,9 @@ fn install(o: &Options, deadline: Option<Instant>) -> R<()> {
             }
         },
     };
-    ensure_not_running(&dir, deadline)?;
+    if !ensure_not_running(&dir, deadline, o, running::Task::Install)? {
+        return Ok(());
+    }
 
     let downgrade = old
         .as_ref()
@@ -601,7 +642,9 @@ fn install(o: &Options, deadline: Option<Instant>) -> R<()> {
         }
     }
     // Closed between the first check and the prompts?
-    ensure_not_running(&dir, deadline)?;
+    if !ensure_not_running(&dir, deadline, o, running::Task::Install)? {
+        return Ok(());
+    }
 
     // Shortcut and registry names (test hooks may redirect them).
     let regkey = o.regkey.clone().unwrap_or_else(|| DEFAULT_REGKEY.into());
@@ -879,10 +922,6 @@ fn uninstall(o: &Options) -> R<()> {
         Some(m) => m,
         None => return fail(format!("{} is not a NekoTerm installation made by NekoTerm Setup (no {MANIFEST}). Nothing was removed.", dir.display())),
     };
-    let pids = sys::processes_running_from(&dir);
-    if !pids.is_empty() {
-        return Err(running_error(&dir, &pids));
-    }
     let inside = sys::canon(&exe).starts_with(&format!("{}\\", sys::canon(&dir)));
     if !o.silent && !o.relocated {
         let v = if m.version.is_empty() {
@@ -902,6 +941,9 @@ fn uninstall(o: &Options) -> R<()> {
             log("uninstall cancelled by the user");
             return Ok(());
         }
+    }
+    if !ensure_not_running(&dir, None, o, running::Task::Uninstall)? {
+        return Ok(());
     }
     if inside && !o.relocated {
         // A running exe cannot delete itself or its folder: continue from a copy in %TEMP%, and wait for it.
@@ -1105,20 +1147,20 @@ fn uninstall(o: &Options) -> R<()> {
 /// Removes a file, retrying for a few seconds: a process that just exited (or a virus scanner) can still hold
 /// the file for a moment, and a freshly killed process under emulation holds it longer.
 fn remove_file_retry(p: &Path) -> std::io::Result<()> {
-    let mut last = None;
-    for i in 0..24 {
+    remove_file_retry_for(p, Duration::from_secs(6))
+}
+
+/// Removes a file, trying every 250 ms for up to `total`. A missing file counts as removed.
+fn remove_file_retry_for(p: &Path, total: Duration) -> std::io::Result<()> {
+    let start = Instant::now();
+    loop {
         match fs::remove_file(p) {
             Ok(()) => return Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(e) => {
-                last = Some(e);
-                if i < 23 {
-                    std::thread::sleep(std::time::Duration::from_millis(250));
-                }
-            }
+            Err(e) if start.elapsed() >= total => return Err(e),
+            Err(_) => std::thread::sleep(Duration::from_millis(250)),
         }
     }
-    Err(last.unwrap_or_else(|| std::io::Error::other("remove failed")))
 }
 
 fn rename_retry(from: &Path, to: &Path) -> std::io::Result<()> {
@@ -1150,5 +1192,58 @@ mod tests {
         for bad in ["", "-rc.1", "0.1.0 rc", "0.1.0/rc.1"] {
             assert!(!valid_version(bad), "{bad}");
         }
+    }
+}
+
+#[cfg(test)]
+mod running_tests {
+    use super::*;
+    use std::os::windows::fs::OpenOptionsExt;
+
+    /// Opens `p` with read and write sharing only, so it cannot be deleted while held (std also shares delete).
+    fn hold(p: &Path) -> fs::File {
+        fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1 | 2)
+            .open(p)
+            .unwrap()
+    }
+
+    #[test]
+    fn the_running_refusal_shows_no_process_ids() {
+        let f = running_error();
+        assert_eq!(f.code, 3);
+        for bad in ["4242", "17", "process id", "process"] {
+            assert!(!f.msg.contains(bad), "{bad:?} in {:?}", f.msg);
+        }
+    }
+
+    /// A file another program holds open (no delete sharing, as a just-exited app's image is held) cannot be
+    /// removed; the retry helper keeps trying and succeeds once the holder lets go.
+    #[test]
+    fn remove_file_retry_waits_for_a_held_file() {
+        let dir = std::env::temp_dir().join(format!("nt-setup-retry-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("held.exe");
+        fs::write(&p, b"x").unwrap();
+        let held = hold(&p);
+        assert!(fs::remove_file(&p).is_err(), "the file is not held");
+        let t = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(1200));
+            drop(held);
+        });
+        let start = Instant::now();
+        assert!(remove_file_retry_for(&p, Duration::from_secs(10)).is_ok());
+        assert!(start.elapsed() >= Duration::from_millis(1000));
+        t.join().unwrap();
+        assert!(!p.exists());
+        // Held for longer than the allowance: fails, without hanging.
+        fs::write(&p, b"x").unwrap();
+        let held = hold(&p);
+        let start = Instant::now();
+        assert!(remove_file_retry_for(&p, Duration::from_millis(600)).is_err());
+        assert!(start.elapsed() < Duration::from_secs(5));
+        drop(held);
+        let _ = fs::remove_dir_all(&dir);
     }
 }
