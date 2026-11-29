@@ -75,6 +75,16 @@ Problems the owner found testing 0.1.0-rc.1 as a new user. One row each; a branc
 | rc.1 #8: paste breaks on Linux: CR LF from a Windows clipboard was sent unchanged inside a bracketed paste, so every line ran an extra empty line and `^M` reached the shell | Windows | `feat/context-menu-files-button` | in review (PR 76) | `paste_bytes` turns every line ending (CR LF, LF, lone CR) into one CR in both paste modes. Regression test `windows_line_endings_are_one_enter_each_in_both_paste_modes`, shown failing before the fix and passing after. Also: paste was hard to find (only Ctrl+Shift+V / Shift+Insert); the right-click menu now offers it |
 | rc.1 #2: quick connect for every protocol, Private, Recent | Windows | `feat/quick-connect-dialog` | in progress | Quick-connect bar extended (protocol SSH / Telnet / Serial, host, port, user, baud, Private box); `>_` button in the sidebar header, in the empty state, palette entry; Private = no history, no bookmark, no password offer, no auto session log, host keys trusted for the tab only (`ConnectOptions::session_trust`, never written to `known_hosts`), "Private" tab marker; "Recent connections" sidebar section (Connect, Save as bookmark, Remove, Clear). Pure parts in `quick_form.rs`. Not seen on screen yet; end-to-end checks (CI only): `scripts/e2e-paths.sh` section 3 (Private writes nothing, the same address without Private is recorded) |
 
+## rc.2 testing
+
+Problems and requests from testing 0.1.0-rc.2. One row each; a branch name means it is taken.
+
+| Item | Session | Branch | State | Notes |
+|---|---|---|---|---|
+| rc.2 #5: reorder tabs by dragging | Windows | `feat/tab-reorder` | verifying | Drag a tab along the strip: an insertion line shows where it lands; release over the strip drops, release elsewhere or Esc cancels; a click without movement still selects (gpui drag and drop, `ui/tab_drag.rs`). `Workspace::move_tab` keeps the shown tab by identity. The strip does not scroll by itself while dragging (see `docs/features/application-shell.md`) |
+| rc.2 #6: move-tab actions and tab menu; dock a tab as a split | Windows | `feat/tab-reorder` | verifying (menu and actions); docking planned for rc.4 | Actions "Move tab left / right" (Ctrl+Alt+PageUp / PageDown) and a right-click menu on a tab (Move left / right, Close tab), `root/tab_menu.rs`. Docking a tab as a split is only designed (`docs/ui-design.md` section 9) |
+| rc.2 #7: numbered tabs, switch by number | Windows | `feat/tab-reorder` | verifying | The first eight tabs show a small dim number (worked out from the tab's place at draw time; 9 on the last tab once there are nine or more), setting "Show tab numbers" (`ui.tab_numbers`, General, default on). `switch_to_tab` gets default chords Ctrl+Alt+1 to 9 (9 = the last tab; a user's own binding of a chord wins, `NEW_DEFAULTS`). `ui/tab_number.rs` |
+
 ## rc.3 items
 
 | Item | Session | Branch | State | Notes |
