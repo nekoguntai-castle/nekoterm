@@ -62,6 +62,8 @@ pub struct StreamPlan {
     pub terminal: crate::appearance::Layers,
     /// Said in the tab when it opens (a saved password that was not used, ...).
     pub notices: Vec<String>,
+    /// A private quick connect (see `SshStart::private`).
+    pub private: bool,
 }
 
 impl std::fmt::Debug for StreamPlan {
@@ -132,6 +134,7 @@ impl StreamPlan {
             log,
             terminal: Default::default(),
             notices: Vec::new(),
+            private: false,
         }
     }
 
@@ -152,6 +155,7 @@ impl StreamPlan {
             log,
             terminal: Default::default(),
             notices: Vec::new(),
+            private: false,
         }
     }
 }
