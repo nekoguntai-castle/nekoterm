@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use crate::cli::{self, Options};
 use crate::payload::{self, Entry};
+use crate::plain;
 use crate::running;
 use crate::sys::{self, Icon};
 
@@ -319,12 +320,31 @@ fn ensure_not_running(
             log("asking whether to close NekoTerm");
             sys::ask_running(d)
         },
-        &mut || {
-            let pids = sys::processes_running_from(dir);
-            let n = sys::request_close(&pids);
-            log(&format!(
-                "asked NekoTerm to close ({n} windows, pids {pids:?})"
-            ));
+        &mut |req| {
+            let found = sys::scan_running_from(dir);
+            let (closable, other): (Vec<_>, Vec<_>) = found
+                .iter()
+                .partition(|(_, r)| *r == running::Role::Closable);
+            let closable: Vec<u32> = closable.iter().map(|(p, _)| *p).collect();
+            if !other.is_empty() {
+                // Shells' helpers and processes whose path cannot be read are never sent anything.
+                log(&format!(
+                    "{} process(es) of this install were not asked to close (helpers or unreadable): {:?}",
+                    other.len(),
+                    other.iter().map(|(p, _)| *p).collect::<Vec<_>>()
+                ));
+            }
+            match req {
+                running::CloseRequest::Post => {
+                    let n = sys::request_close(&closable);
+                    log(&format!(
+                        "asked NekoTerm to close ({n} windows, pids {closable:?})"
+                    ));
+                }
+                running::CloseRequest::RecheckOnly => log(
+                    "not asking again (the app may be waiting for an answer in its own window); checking again",
+                ),
+            }
         },
         &mut |d| std::thread::sleep(d),
     );
@@ -607,10 +627,6 @@ fn install(o: &Options, deadline: Option<Instant>) -> R<()> {
             }
         },
     };
-    if !ensure_not_running(&dir, deadline, o, running::Task::Install)? {
-        return Ok(());
-    }
-
     let downgrade = old
         .as_ref()
         .is_some_and(|m| payload::is_downgrade(&version, &m.version));
@@ -641,7 +657,7 @@ fn install(o: &Options, deadline: Option<Instant>) -> R<()> {
             desktop = sys::ask("Also create a desktop shortcut?", true);
         }
     }
-    // Closed between the first check and the prompts?
+    // After the "Install?" question, so the user is not asked to close the app for an install they then decline.
     if !ensure_not_running(&dir, deadline, o, running::Task::Install)? {
         return Ok(());
     }
@@ -1003,7 +1019,11 @@ fn uninstall(o: &Options) -> R<()> {
         match fs::symlink_metadata(&from) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             Err(e) => {
-                problems.push(format!("{rel}: {e}"));
+                log(&format!("cannot examine {}: {e}", from.display()));
+                problems.push(format!(
+                    "{rel}: {}",
+                    plain::file_problem(e.kind(), e.raw_os_error())
+                ));
                 continue;
             }
             Ok(_) => {}
@@ -1011,7 +1031,13 @@ fn uninstall(o: &Options) -> R<()> {
         let to = with_ext(&from, ".nt-del");
         match rename_retry(&from, &to) {
             Ok(()) => moved.push((from, to)),
-            Err(e) => problems.push(format!("{rel}: {e} (in use?)")),
+            Err(e) => {
+                log(&format!("cannot move {} aside: {e}", from.display()));
+                problems.push(format!(
+                    "{rel}: {}",
+                    plain::file_problem(e.kind(), e.raw_os_error())
+                ));
+            }
         }
     }
     if !problems.is_empty() {

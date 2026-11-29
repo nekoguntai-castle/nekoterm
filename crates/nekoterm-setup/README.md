@@ -33,7 +33,9 @@ install folder, 4 timed out waiting for `/waitpid`.
 NekoTerm running from the install folder (`running.rs` decides, `install.rs` and `sys.rs` act): interactive install or
 uninstall asks "NekoTerm is still running" with "Close NekoTerm and continue" or "Cancel" (a task dialog from
 Comctl32 v6, which `setup.manifest` asks for; a plain Yes/No box if it is not available). Close sends WM_CLOSE to
-the top-level windows of the install's processes, the same request as the window's close button, so the app asks
-its own questions, and waits up to 15 s; if the app is still there the user is asked again ("Try again" or "Cancel").
+the top-level windows of the install's nekoterm.exe (never its OpenConsole.exe helpers, which hold the user's shells, nor a
+process whose path cannot be read), the same request as the window's close button, so the app asks its own questions, and
+waits up to 15 s; if the app is still there the user is asked again ("Try again" or "Cancel"), and Try again only looks
+again: it does not post a second close, which would cancel a question open in the app.
 Setup never ends the process. With `/S` it exits 3 with a plain message; process ids are only in the log.
 A locked file is retried for about 6 s when the uninstall deletes it (`remove_file_retry_for`).
