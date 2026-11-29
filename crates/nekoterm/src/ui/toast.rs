@@ -107,18 +107,18 @@ impl ToastQueue {
     }
 }
 
-/// Where the stack of toasts is drawn.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Anchor {
-    /// Top centre, over the tab bar: clear of the Files transfers row, of a dialog's footer
-    /// buttons and of the sidebar, the same with or without a dialog open.
-    TopCentre,
-}
+/// Height reserved for the keychain-wait banner (it sits under the tab bar and may wrap).
+pub const KEYCHAIN_BANNER_HEIGHT: f32 = 64.0;
 
-/// The anchor for the toasts. One place whatever is open (a corner covers controls: the Files
-/// transfers row, a dialog's footer).
-pub fn anchor_for(_modal_open: bool) -> Anchor {
-    Anchor::TopCentre
+/// Distance of the toast stack from the top of the window: under the tab strip (so its tabs
+/// stay clickable), and under the keychain-wait banner while that is up.
+pub fn toast_top(keychain_waiting: bool) -> f32 {
+    let banner = if keychain_waiting {
+        8.0 + KEYCHAIN_BANNER_HEIGHT
+    } else {
+        0.0
+    };
+    crate::ui::tabs::TAB_BAR_HEIGHT + banner + 6.0
 }
 
 pub enum ToastEvent {
@@ -129,7 +129,7 @@ pub struct ToastHost {
     queue: ToastQueue,
     palette: Palette,
     timer: Option<Task<()>>,
-    anchor: Anchor,
+    top: f32,
 }
 
 impl EventEmitter<ToastEvent> for ToastHost {}
@@ -140,7 +140,7 @@ impl ToastHost {
             queue: ToastQueue::default(),
             palette,
             timer: None,
-            anchor: Anchor::TopCentre,
+            top: toast_top(false),
         }
     }
 
@@ -149,9 +149,9 @@ impl ToastHost {
         self.palette = p;
     }
 
-    /// The owner says where to draw on each render (no notify needed).
-    pub fn set_anchor(&mut self, a: Anchor) {
-        self.anchor = a;
+    /// The owner says how far from the top to draw on each render (no notify needed).
+    pub fn set_top(&mut self, top: f32) {
+        self.top = top;
     }
 
     pub fn push(&mut self, level: ToastLevel, text: String, cx: &mut Context<Self>) -> u64 {
@@ -219,17 +219,16 @@ impl ToastHost {
 impl Render for ToastHost {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.palette;
-        let mut col = match self.anchor {
-            Anchor::TopCentre => div()
-                .absolute()
-                .top(px(6.0))
-                .left_0()
-                .right_0()
-                .flex()
-                .flex_col()
-                .gap_2()
-                .items_center(),
-        };
+        // Full width and centred; the rows are the only things that take the mouse.
+        let mut col = div()
+            .absolute()
+            .top(px(self.top))
+            .left_0()
+            .right_0()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .items_center();
         for t in self.queue.visible() {
             let bar = match t.level {
                 ToastLevel::Info => p.accent,
@@ -297,11 +296,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn toasts_always_sit_at_the_top_centre_clear_of_the_controls() {
-        // The bottom corner covers the Files transfers row and a dialog's footer buttons; the
-        // top centre is the one place that is the same with or without a dialog.
-        assert_eq!(anchor_for(false), Anchor::TopCentre);
-        assert_eq!(anchor_for(true), Anchor::TopCentre);
+    fn toasts_sit_under_the_tab_strip_and_the_keychain_banner() {
+        use crate::ui::tabs::TAB_BAR_HEIGHT;
+        assert!(
+            toast_top(false) >= TAB_BAR_HEIGHT,
+            "a toast over the tab strip makes its tabs unclickable"
+        );
+        // The keychain banner starts at TAB_BAR_HEIGHT + 8 and is KEYCHAIN_BANNER_HEIGHT tall.
+        assert!(toast_top(true) >= TAB_BAR_HEIGHT + 8.0 + KEYCHAIN_BANNER_HEIGHT);
+        assert!(toast_top(true) > toast_top(false));
     }
 
     #[test]
