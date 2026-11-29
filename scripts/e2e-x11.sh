@@ -104,7 +104,7 @@ start_app
 pick Xrestricted 3.0
 shot x01-unlock
 $XI type "$MASTER"; key Return 3.0
-key y 4.0
+sleep 1.5; key y 4.0
 shot x02-restricted-connected
 facts r1
 check "restricted: xdpyinfo on the remote side works through the forward (rc=$(remote r1.rc))" '[ "$(remote r1.rc)" = 0 ]'
@@ -212,7 +212,7 @@ start_app
 S3=$(shown)
 pick Xtrusted 3.0
 $XI type "$MASTER"; key Return 3.0
-key y 4.0
+sleep 1.5; key y 4.0
 shot x14-new-known-hosts-still-same-key
 # Same host key (we only forgot the known_hosts line): the remembered answer applies.
 check "same host key after a restart: no dialog (shown $S3 -> $(shown))" '[ "$(shown)" = "$S3" ]'

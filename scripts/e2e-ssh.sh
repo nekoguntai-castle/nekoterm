@@ -66,7 +66,7 @@ check() { if eval "$2"; then echo "ok:   $1"; else echo "FAIL: $1"; FAIL=1; fi; 
 sleep 2.5
 $XI move $((WX+500)) $((WY+300))
 shot 1-unknown-host-key
-$XI key y; sleep 1.5
+sleep 1.5; $XI key y; sleep 1.5
 shot 2-password-prompt
 $XI type 'secret-pw'; sleep 0.4
 shot 2b-password-typed-masked
@@ -113,7 +113,7 @@ $XI type 'exit'; $XI key Return; sleep 1.5
 sshd_log() { docker exec "$1" sh -c "grep -c 'Accepted keyboard-interactive' /tmp/sshd_2204.conf.log 2>/dev/null || true" | tr -d '\r\n'; }
 KBD0=$(sshd_log "$BASTION_CONTAINER"); MP0=$(sshd_log "$MP_CONTAINER")
 $XI key ctrl+shift+n; sleep 0.7; $XI type "kbd"; $XI key Return; sleep 2.5
-$XI key y; sleep 2.5
+sleep 1.5; $XI key y; sleep 2.5
 shot 9-kbd-server-prompt
 $XI type 'secret-pw'; sleep 0.3; shot 9b-kbd-typed-masked; $XI key Return; sleep 3
 $XI type 'echo KBD-TAB-$((5*5))'; $XI key Return; sleep 1
@@ -123,7 +123,7 @@ $XI key ctrl+shift+w; sleep 0.8
 $XI key Tab; sleep 0.3; $XI key Return; sleep 0.8   # a live session asks before its tab closes
 # Two rounds (password, then a verification code).
 $XI key ctrl+shift+n; sleep 0.7; $XI type "kbdmulti"; $XI key Return; sleep 2.5
-$XI key y; sleep 2.5
+sleep 1.5; $XI key y; sleep 2.5
 $XI type 'secret-pw'; $XI key Return; sleep 2.5
 shot 11-kbd-second-round
 $XI type '424242'; $XI key Return; sleep 3
