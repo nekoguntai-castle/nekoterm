@@ -67,6 +67,10 @@ pub struct AppSettings {
     /// open (as Reconnect tabs; nothing connects by itself). One time, and only after an in-app
     /// update: this is not "restore on start". Machine-local, not portable.
     pub reopen_tabs_after_update: bool,
+    /// The version of the NekoTerm that ran last (written at every start). The app compares it
+    /// with its own version to decide whether to open the What's new tab by itself.
+    /// Machine-local, not portable, no control in Settings.
+    pub last_run_version: Option<String>,
     pub default_shell: Option<String>,
     pub default_shell_args: Vec<String>,
     /// action name -> key chord (e.g. `"new_tab": "ctrl-shift-t"`).
@@ -106,6 +110,7 @@ impl Default for AppSettings {
             check_updates: true,
             update_channel: UpdateChannel::Follow,
             reopen_tabs_after_update: true,
+            last_run_version: None,
             default_shell: None,
             default_shell_args: Vec::new(),
             keybindings: BTreeMap::new(),
@@ -224,6 +229,13 @@ impl SettingsChange {
 pub struct SubscriptionId(pub(crate) u64);
 
 impl Store {
+    /// Whether this profile was used before: any settings row, or any bookmark. A profile made
+    /// by the very start asking has neither yet.
+    pub fn profile_exists(&self) -> Result<bool> {
+        let settings = !self.settings_map()?.is_empty();
+        Ok(settings || self.count_bookmarks()? > 0)
+    }
+
     pub(crate) fn settings_map(&self) -> Result<Map<String, Value>> {
         self.with_conn(settings_map_on)
     }
@@ -499,5 +511,41 @@ mod tests {
             .unwrap()
             .extra
             .contains_key("auto_lock_minutes"));
+    }
+}
+
+#[cfg(test)]
+mod profile_tests {
+    use super::*;
+
+    #[test]
+    fn a_new_profile_does_not_exist_yet_and_a_used_one_does() {
+        let s = Store::open_in_memory().unwrap();
+        assert!(!s.profile_exists().unwrap(), "fresh store");
+        assert_eq!(s.settings().unwrap().last_run_version, None);
+        s.update_settings(|c| c.last_run_version = Some("0.1.0-rc.3".into()))
+            .unwrap();
+        assert!(s.profile_exists().unwrap(), "a settings row");
+        assert_eq!(
+            s.settings().unwrap().last_run_version.as_deref(),
+            Some("0.1.0-rc.3")
+        );
+    }
+
+    #[test]
+    fn a_bookmark_alone_makes_the_profile_exist() {
+        let s = Store::open_in_memory().unwrap();
+        let b: crate::model::Bookmark = serde_json::from_value(serde_json::json!({
+            "id": "x1", "title": "t",
+            "session": {"type": "ssh", "host": "h"}
+        }))
+        .unwrap();
+        s.create_bookmark(b).unwrap();
+        assert!(s.profile_exists().unwrap());
+    }
+
+    #[test]
+    fn the_last_run_version_stays_on_this_machine() {
+        assert!(!PORTABLE_SETTINGS.contains(&"last_run_version"));
     }
 }

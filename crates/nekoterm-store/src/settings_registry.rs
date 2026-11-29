@@ -987,6 +987,14 @@ static REGISTRY: &[SettingInfo] = &[
     )
     .secret(),
     row(
+        "last_run_version",
+        Kind::Text,
+        DefaultValue::Unset,
+        None,
+        "Last version run",
+        "The version of NekoTerm that ran last; decides whether the What's new tab opens by itself",
+    ),
+    row(
         "default_profile_id",
         Kind::Text,
         DefaultValue::Unset,

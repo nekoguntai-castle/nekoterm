@@ -11,7 +11,8 @@
 use crate::ui::palette::{self, hsla};
 use crate::ui::scroll::scroll_container;
 use crate::ui::widgets::{ButtonKind, button};
-use crate::update::restore::{TabKind, TabRecord, WhatsNew};
+use crate::update::restore::{TabKind, TabRecord};
+use crate::whats_new::WhatsNew;
 use gpui::{
     Context, EventEmitter, FocusHandle, Focusable, InteractiveElement, IntoElement, KeyDownEvent,
     ParentElement, Render, ScrollHandle, Styled, Window, div, px,
@@ -65,6 +66,25 @@ pub fn describe(r: &TabRecord) -> &'static str {
     }
 }
 
+/// The address a Reconnect tab shows, so the tab's title (which a planted file could set to
+/// anything) is never the only thing saying where Reconnect goes: written out and cut to one
+/// line. Only a quick connect has one; a bookmark is opened by its id, and the tab says so.
+pub fn address_of(r: &TabRecord) -> Option<String> {
+    match &r.kind {
+        TabKind::Quick { text } => Some(nekoterm_core::update::text::title(text, ADDRESS_MAX)),
+        TabKind::Local | TabKind::Bookmark { .. } => None,
+    }
+}
+
+/// Most characters of an address shown.
+const ADDRESS_MAX: usize = 80;
+
+/// Enter on a Reconnect tab: a plain Enter pressed once. A held key repeats, and the repeat must
+/// not reconnect (or reconnect again) behind the person's back.
+pub fn enter_reconnects(key: &str, ctrl: bool, alt: bool, shift: bool, held: bool) -> bool {
+    key == "enter" && !ctrl && !alt && !shift && !held
+}
+
 impl NoticeView {
     pub fn new(kind: NoticeKind, cx: &mut Context<Self>) -> NoticeView {
         NoticeView {
@@ -93,10 +113,7 @@ impl NoticeView {
     fn on_key(&mut self, ev: &KeyDownEvent, _w: &mut Window, cx: &mut Context<Self>) {
         let m = ev.keystroke.modifiers;
         if matches!(self.kind, NoticeKind::Reconnect(_))
-            && ev.keystroke.key == "enter"
-            && !m.control
-            && !m.alt
-            && !m.shift
+            && enter_reconnects(&ev.keystroke.key, m.control, m.alt, m.shift, ev.is_held)
         {
             cx.stop_propagation();
             cx.emit(NoticeEvent::Reconnect);
@@ -121,12 +138,11 @@ impl Render for NoticeView {
                         .text_size(px(20.0))
                         .child(format!("What's new in {}", w.version)),
                 );
-                col = col.child(div().text_color(hsla(p.text_dim)).child(
-                    "NekoTerm was updated. These are the release notes, as published with this version.",
-                ));
-                if !w.title.is_empty() {
-                    col = col.child(div().child(w.title.clone()));
-                }
+                col = col.child(
+                    div()
+                        .text_color(hsla(p.text_dim))
+                        .child("NekoTerm was updated. This is what changed in this version."),
+                );
                 if w.notes.is_empty() {
                     col = col.child(
                         div()
@@ -157,6 +173,9 @@ impl Render for NoticeView {
                     "{} that was open before NekoTerm updated. It is not connected: nothing reconnects by itself, and no password was kept.",
                     describe(r)
                 )));
+                if let Some(a) = address_of(r) {
+                    col = col.child(div().child(format!("Address: {a}")));
+                }
                 col = col.child(
                     div()
                         .flex()
@@ -186,5 +205,48 @@ impl Render for NoticeView {
             .size_full()
             .bg(hsla(p.bg))
             .child(col)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn quick(text: &str) -> TabRecord {
+        TabRecord::new(TabKind::Quick { text: text.into() }, "prod").unwrap()
+    }
+
+    #[test]
+    fn a_quick_connect_tab_shows_its_address_written_out_and_cut() {
+        assert_eq!(
+            address_of(&quick("me@host:2222")).as_deref(),
+            Some("me@host:2222")
+        );
+        let hostile = address_of(&quick("a\u{202e}b\nc")).unwrap();
+        assert!(
+            !hostile.contains('\u{202e}') && !hostile.contains('\n'),
+            "{hostile}"
+        );
+        let long = address_of(&quick(&"h".repeat(400))).unwrap();
+        assert!(long.chars().count() <= 81, "{}", long.chars().count());
+        let b = TabRecord::new(TabKind::Bookmark { id: "b1".into() }, "prod").unwrap();
+        assert_eq!(address_of(&b), None);
+        assert_eq!(
+            address_of(&TabRecord::new(TabKind::Local, "").unwrap()),
+            None
+        );
+    }
+
+    #[test]
+    fn enter_reconnects_once_and_a_held_key_does_not() {
+        assert!(enter_reconnects("enter", false, false, false, false));
+        assert!(
+            !enter_reconnects("enter", false, false, false, true),
+            "key repeat"
+        );
+        assert!(!enter_reconnects("enter", true, false, false, false));
+        assert!(!enter_reconnects("enter", false, true, false, false));
+        assert!(!enter_reconnects("enter", false, false, true, false));
+        assert!(!enter_reconnects("a", false, false, false, false));
     }
 }

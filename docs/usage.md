@@ -125,4 +125,8 @@ A profile is a named set of terminal settings: theme, font family and size, curs
 
 ## After an update
 
-If you install an update from inside NekoTerm (Install in the update details), the next start opens a **What's new in <version>** tab with the release notes, and brings your tabs back as **Reconnect** tabs: each one shows its title and a Reconnect button (or press Enter). Nothing connects until you do that, and no password is kept. A plain local shell simply starts again. Private quick connects are not brought back. This happens once, only after an in-app update. To turn it off: Settings, General, **After an update, reopen my tabs** (the What's new tab still opens).
+The first time you start a newer version than the one that ran before, NekoTerm opens a **What's new** tab with the notes for that version (close it with Ctrl+Shift+X). A fresh install shows nothing.
+
+If you installed the update from inside NekoTerm (Install in the update details), your tabs also come back as **Reconnect** tabs: each shows its title and, for a quick connect, its address, with a Reconnect button (or press Enter). Nothing connects until you do that, and no password is kept. A plain local shell simply starts again. Private quick connects are not brought back, and a split comes back as separate tabs. To turn the tabs off: Settings, General, **After an update, reopen my tabs** (the What's new tab still opens).
+
+Bringing tabs back works only from 0.1.0-rc.3 onward: the version you update **from** writes down what to bring back. Updating from rc.2 to rc.3 shows What's new but reopens no tabs.
