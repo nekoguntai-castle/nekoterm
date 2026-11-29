@@ -78,9 +78,6 @@ pub fn open(root: &mut Root, kind: DialogKind, window: &mut Window, cx: &mut Con
             let d = cx.new(|cx| crate::report_ui::ReportDialog::new(gpu, cx));
             root.push_modal(d, window, cx);
         }
-        DialogKind::Custom { view, focus } => {
-            crate::ui::tooltip::modal_opened(cx);
-            root.push_custom_modal(view, focus)
-        }
+        DialogKind::Custom { view, focus } => root.push_custom_modal(view, focus),
     }
 }

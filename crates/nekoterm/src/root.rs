@@ -526,6 +526,8 @@ pub struct Root {
     /// area's own prepaint, which also asks for the panes to be resized when it changed.
     measured: Rc<Cell<Option<Rect>>>,
     modals: Vec<ModalEntry>,
+    /// How many covering layers (dialogs, palette, menus) the last frame had.
+    layers_seen: usize,
     next_modal: u64,
     /// What had focus when the next dialog was opened (taken by `push_modal`).
     prev_for_next_modal: Option<FocusHandle>,
@@ -878,6 +880,7 @@ impl Root {
             split_focus: cx.focus_handle(),
             measured: Rc::new(Cell::new(None)),
             modals: Vec::new(),
+            layers_seen: 0,
             next_modal: 1,
             prev_for_next_modal: None,
             shortcut_pending: None,
@@ -6367,10 +6370,20 @@ impl Render for Root {
         }
         crate::ui::modal::set_max_height(f32::from(window.viewport_size().height) * 0.92);
         let modal_open = !self.modals.is_empty();
+        // A dialog, the palette or a menu that opened since the last frame drops the tooltips
+        // that were showing (their element is now covered, and gpui keeps such a tooltip).
+        let layers = self.modals.len()
+            + usize::from(self.palette_view.is_some())
+            + usize::from(self.tab_menu.is_some())
+            + usize::from(self.term_menu.is_some());
+        if crate::ui::tooltip::layer_opened(self.layers_seen, layers) {
+            crate::ui::tooltip::modal_opened(cx);
+        }
+        self.layers_seen = layers;
         cx.set_global(crate::files::ModalsOpen(modal_open));
         self.toasts.update(cx, |t, _| {
             t.set_palette(p);
-            t.set_anchor(crate::ui::toast::anchor_for(modal_open));
+            t.set_top(crate::ui::toast::toast_top(self.keychain_waiting));
         });
         self.prune_marks();
         let specs: Vec<TabSpec> = self
