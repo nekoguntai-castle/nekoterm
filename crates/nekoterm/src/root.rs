@@ -3959,6 +3959,7 @@ impl Root {
             channel: u.channel(),
             choice: self.settings.update_channel,
             last_check: u.last_check(),
+            auto_checks: u.auto_checks_on(cx),
             now: crate::update::now_secs(),
         }
     }
@@ -6468,7 +6469,10 @@ impl Render for Root {
                     .items_center()
                     .cursor_pointer()
                     .text_color(hsla(p.text_dim))
-                    .child("\u{2328}")
+                    .child(crate::ui::icons::icon(
+                        crate::ui::icons::KEYBOARD,
+                        hsla(p.text_dim),
+                    ))
                     .tooltip(crate::ui::tooltip::tooltip(keys_tip, p))
                     .on_click(move |_e, window, cx| {
                         t_keys.update(cx, |r, cx| r.run_action(Action::ShowShortcuts, window, cx))
@@ -6483,8 +6487,10 @@ impl Render for Root {
                     .items_center()
                     .cursor_pointer()
                     .text_color(hsla(p.text_dim))
-                    // Not ">_": that is the sidebar's quick-connect button.
-                    .child("\u{2318}")
+                    .child(crate::ui::icons::icon(
+                        crate::ui::icons::PALETTE,
+                        hsla(p.text_dim),
+                    ))
                     .tooltip(crate::ui::tooltip::tooltip(pal_tip, p))
                     .on_click(move |_e, window, cx| {
                         t_pal.update(cx, |r, cx| r.run_action(Action::CommandPalette, window, cx))

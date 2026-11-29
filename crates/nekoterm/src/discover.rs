@@ -5,6 +5,7 @@
 use crate::actions::{Action, Keymap};
 use nekoterm_core::update::Channel;
 use nekoterm_store::settings::UpdateChannel;
+use std::collections::HashSet;
 
 /// The areas of the shortcuts sheet, in the order shown.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -105,7 +106,12 @@ pub struct Row {
     pub title: String,
     /// All chords bound to the action, as shown ("Ctrl+Shift+T"), in binding order.
     pub keys: Vec<String>,
+    /// A key of this action is also bound to another action: neither runs.
+    pub conflict: bool,
 }
+
+/// The text added to a row that is in a conflict.
+pub const CONFLICT_NOTE: &str = "(conflict: does nothing)";
 
 /// An area with its rows.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -127,6 +133,11 @@ pub fn sections(km: &Keymap, query: &str) -> Vec<Section> {
             rows: Vec::new(),
         })
         .collect();
+    let conflicted: HashSet<Action> = km
+        .conflicts()
+        .into_iter()
+        .flat_map(|(a, b, _)| [a, b])
+        .collect();
     for a in km.rows() {
         let keys: Vec<String> = km.chords(&a).iter().map(|c| c.pretty()).collect();
         if keys.is_empty() {
@@ -140,9 +151,10 @@ pub fn sections(km: &Keymap, query: &str) -> Vec<Section> {
         }
         if let Some(s) = out.iter_mut().find(|s| s.group == group) {
             s.rows.push(Row {
-                action: a,
+                conflict: conflicted.contains(&a),
                 title,
                 keys,
+                action: a,
             });
         }
     }
@@ -190,6 +202,9 @@ pub struct AboutInfo {
     pub choice: UpdateChannel,
     /// Seconds since the epoch of the last completed check.
     pub last_check: Option<u64>,
+    /// Does the automatic check run (updating on in this build, the setting on, not a temporary or
+    /// test profile)?
+    pub auto_checks: bool,
     pub now: u64,
 }
 
@@ -217,8 +232,19 @@ pub fn about_rows(i: &AboutInfo) -> Vec<(&'static str, String)> {
                 .unwrap_or_else(|| "commit not recorded in this build".into()),
         ),
         ("Update channel", channel),
-        ("Last update check", ago(i.now, i.last_check)),
+        ("Last update check", last_check_line(i)),
     ]
+}
+
+/// The last-check line: when automatic checks are off it says so (a time that never changes would
+/// suggest they run).
+fn last_check_line(i: &AboutInfo) -> String {
+    let when = ago(i.now, i.last_check);
+    match (i.auto_checks, i.last_check) {
+        (true, _) => when,
+        (false, None) => "Automatic checks are off".into(),
+        (false, Some(_)) => format!("Automatic checks are off (last check {when})"),
+    }
 }
 
 /// The About rows as plain text (what Copy puts on the clipboard).
@@ -310,6 +336,28 @@ mod tests {
     }
 
     #[test]
+    fn two_actions_on_one_key_are_marked_as_a_conflict() {
+        let mut o = BTreeMap::new();
+        o.insert("new_tab".to_string(), "ctrl-alt-n".to_string());
+        o.insert("close_tab".to_string(), "ctrl-alt-n".to_string());
+        let km = Keymap::from_overrides(&o);
+        let s = sections(&km, "");
+        if let (Some(a), Some(b)) = (find(&s, &Action::NewTab), find(&s, &Action::CloseTab)) {
+            assert!(a.conflict && b.conflict);
+        } else {
+            panic!("both rows are listed");
+        }
+        let other = find(&s, &Action::Settings).unwrap();
+        assert!(!other.conflict);
+        assert!(
+            sections(&default_map(), "")
+                .iter()
+                .flat_map(|s| &s.rows)
+                .all(|r| !r.conflict)
+        );
+    }
+
+    #[test]
     fn the_sheet_has_its_own_key_and_f1_stays_free() {
         let s = sections(&default_map(), "");
         let r = find(&s, &Action::ShowShortcuts).expect("the sheet is bound");
@@ -357,6 +405,7 @@ mod tests {
             channel: Channel::ReleaseCandidates,
             choice: UpdateChannel::Follow,
             last_check: Some(1_000),
+            auto_checks: true,
             now: 1_000 + 3 * 3600,
         }
     }
@@ -380,12 +429,18 @@ mod tests {
         i.choice = UpdateChannel::Stable;
         i.channel = Channel::Stable;
         i.last_check = None;
+        i.auto_checks = false;
         assert_eq!(
             about_text(&i),
             "Version: 0.2.0 (final release)\n\
              Build: commit not recorded in this build\n\
              Update channel: Stable\n\
-             Last update check: never"
+             Last update check: Automatic checks are off"
         );
+        i.last_check = Some(1_000);
+        assert!(about_text(&i).ends_with("Automatic checks are off (last check 3 hours ago)"));
+        i.auto_checks = true;
+        i.last_check = None;
+        assert!(about_text(&i).ends_with("Last update check: never"));
     }
 }

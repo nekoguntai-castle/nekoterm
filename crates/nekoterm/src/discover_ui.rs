@@ -98,7 +98,11 @@ impl Render for ShortcutsDialog {
                         .justify_between()
                         .gap(px(12.0))
                         .py(px(3.0))
-                        .child(div().min_w_0().truncate().child(r.title))
+                        .child(div().min_w_0().truncate().child(if r.conflict {
+                            format!("{} {}", r.title, discover::CONFLICT_NOTE)
+                        } else {
+                            r.title
+                        }))
                         .child(
                             div()
                                 .flex_none()

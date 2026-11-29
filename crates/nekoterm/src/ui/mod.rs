@@ -6,6 +6,7 @@
 pub mod broadcast;
 pub mod display;
 pub mod focus;
+pub mod icons;
 pub mod in_flight;
 pub mod list;
 pub mod mark_bar;
