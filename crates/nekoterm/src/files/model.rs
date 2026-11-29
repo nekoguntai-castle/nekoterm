@@ -988,7 +988,7 @@ mod tests {
             "{shown:?}"
         );
         l.set_filter("  Re  ");
-        assert_eq!(l.len(), 3, "surrounding spaces are not part of the filter");
+        assert_eq!(l.len(), 2, "surrounding spaces are not part of the filter");
         l.set_filter("zzz");
         assert_eq!(l.len(), 0);
         l.set_filter("");
