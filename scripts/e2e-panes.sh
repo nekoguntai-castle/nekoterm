@@ -179,6 +179,26 @@ $XI click $((WX+950)) $((WY+625)); sleep 0.8
 shot p08c-chip-clicked
 run "stty size > \"\$O/z_chip\"" 0.6
 check "a click on the chip ended the zoom (columns $(cols "$OUT/z_chip") = $(cols "$OUT/z_before"), chip and marker gone)" '[ "$(cols "$OUT/z_chip")" = "$(cols "$OUT/z_before")" ] && [ "$(chippx p08c-chip-clicked)" = 0 ] && [ "$(tabpx p08c-chip-clicked)" = 0 ]'
+# Right-click menu on the active pane (pane 1; no selection, three panes, no SSH). The entries are
+# picked by their first letter (the menu jumps to the next entry that starts with it), not by a count
+# of Downs, so the order of the entries does not matter: Zoom pane (z), Unzoom pane (u), Close pane (c).
+# The menu closes by itself while the window is not active, and under Xvfb there is no window manager
+# to make it so: give the window the X input focus first.
+$XI focus "$W"; sleep 0.5
+$XI click $((WX+400)) $((WY+300)) 3; sleep 0.6
+shot p08d-context-menu
+key z 0.2; key Return 1.0
+run "stty size > \"$OUT/z_menu\"" 0.6
+check "right-click menu, Zoom pane: the pane fills the tab ($(cols "$OUT/z_menu") columns)" '[ "$(cols "$OUT/z_menu")" -gt "$(( $(cols "$OUT/z_before") + 20 ))" ]'
+$XI click $((WX+400)) $((WY+300)) 3; sleep 0.6
+key u 0.2; key Return 1.0
+run "stty size > \"$OUT/z_menu2\"" 0.6
+check "right-click menu, Unzoom pane: the size is back ($(cols "$OUT/z_menu2"))" '[ "$(cols "$OUT/z_menu2")" = "$(cols "$OUT/z_before")" ]'
+$XI click $((WX+400)) $((WY+300)) 3; sleep 0.6
+key c 0.2; key Return 1.0
+shot p08e-menu-close-pane-asks
+key Escape 0.8
+check "right-click menu, Close pane asked and Escape kept all three shells" 'pid_alive "$OUT/pid1" && pid_alive "$OUT/pid2" && pid_alive "$OUT/pid3"'
 key ctrl+shift+z 0.8
 key alt+shift+Right 0.8
 shot p09-focus-move-ended-the-zoom
