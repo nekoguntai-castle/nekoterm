@@ -20,6 +20,12 @@ impl TabMenu {
     }
 }
 
+/// The place the strip last showed, if it is for the tab that was released: a drop that reports
+/// another tab than the one hovered over is ignored (nothing moves).
+fn dropped_place(place: Option<(u64, usize)>, id: u64) -> Option<(u64, usize)> {
+    place.filter(|(d, _)| *d == id)
+}
+
 /// The menu's entries for the tab at `idx` of `len`: a move that has nowhere to go is disabled.
 fn menu_items(idx: usize, len: usize) -> Vec<MenuItem> {
     vec![
@@ -69,8 +75,7 @@ impl Root {
 
     /// A dragged tab was released over the strip: move it to where the line was.
     fn drop_tab(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
-        let place = self.tab_drop.take();
-        let Some((dragged, slot)) = place.filter(|(d, _)| *d == id) else {
+        let Some((dragged, slot)) = dropped_place(self.tab_drop.take(), id) else {
             return;
         };
         if let Some(from) = self.ws.tab_index_by_id(dragged)
@@ -203,5 +208,12 @@ mod tests {
         assert_eq!(on(&menu_items(1, 3)), [true, true, true]);
         assert_eq!(on(&menu_items(2, 3)), [true, false, true]);
         assert_eq!(on(&menu_items(0, 1)), [false, false, true]);
+    }
+
+    #[test]
+    fn a_drop_for_another_tab_than_the_one_shown_is_ignored() {
+        assert_eq!(dropped_place(Some((7, 2)), 7), Some((7, 2)));
+        assert_eq!(dropped_place(Some((7, 2)), 8), None);
+        assert_eq!(dropped_place(None, 7), None);
     }
 }

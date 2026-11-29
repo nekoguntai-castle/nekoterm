@@ -786,6 +786,12 @@ impl Root {
             .push(cx.observe_window_activation(window, |this, window, cx| {
                 if window.is_window_active() {
                     this.touch(cx);
+                } else if cx.has_active_drag() {
+                    // Alt-Tab in the middle of a tab drag: the release would go to another
+                    // window and the drag would stay, with its ghost and insertion line.
+                    cx.stop_active_drag(window);
+                    this.tab_drop = None;
+                    cx.notify();
                 }
             }));
         // The first tab(s) are created when the store-open result arrives (`open_initial`), so they
@@ -5035,6 +5041,10 @@ impl Root {
         if state.blocks_content() || (!m.control && !m.alt) && !is_function_key(&ks.key) {
             return;
         }
+        // AltGr+digit on a layout gpui does not recognise: text, not a shortcut (see the function).
+        if ctrl_alt_is_text(&ks.key, ks.key_char.as_deref(), m.control, m.alt, m.shift) {
+            return;
+        }
         let chord = Chord::from_key(&ks.key, m.control, m.alt, m.shift);
         let Some(action) = self.keymap.lookup(&chord) else {
             return;
@@ -5106,6 +5116,22 @@ impl Root {
             )
             .into_any_element()
     }
+}
+
+/// AltGr on a layout gpui does not recognise arrives as Ctrl+Alt, so AltGr+digit (a character on
+/// many layouts: `{`, `[`, `@`) would run `switch_to_tab` and the character would be lost. A
+/// Ctrl+Alt key (no Shift) whose text is a printable character other than the key itself is that
+/// character, not a shortcut: let it through to the terminal as text.
+fn ctrl_alt_is_text(key: &str, key_char: Option<&str>, ctrl: bool, alt: bool, shift: bool) -> bool {
+    if !(ctrl && alt) || shift {
+        return false;
+    }
+    let Some(text) = key_char else { return false };
+    let mut chars = text.chars();
+    let (Some(c), None) = (chars.next(), chars.next()) else {
+        return false;
+    };
+    !c.is_control() && !c.is_whitespace() && text != key
 }
 
 fn is_function_key(k: &str) -> bool {
@@ -5677,6 +5703,29 @@ fn preview_survives_close(closed_tab: usize, active_tab: usize) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn altgr_digit_on_an_unrecognised_layout_is_text() {
+        // German AltGr+7 = `{`, AltGr+Q = `@`; reported as ctrl+alt.
+        assert!(super::ctrl_alt_is_text("7", Some("{"), true, true, false));
+        assert!(super::ctrl_alt_is_text("q", Some("@"), true, true, false));
+        // The digit itself (US layout) stays a shortcut, and so does a key with no text.
+        assert!(!super::ctrl_alt_is_text("3", Some("3"), true, true, false));
+        assert!(!super::ctrl_alt_is_text("pageup", None, true, true, false));
+        // Only Ctrl+Alt without Shift; a control or empty text is not a character.
+        assert!(!super::ctrl_alt_is_text("7", Some("{"), true, false, false));
+        assert!(!super::ctrl_alt_is_text("7", Some("{"), false, true, false));
+        assert!(!super::ctrl_alt_is_text("7", Some("{"), true, true, true));
+        assert!(!super::ctrl_alt_is_text(
+            "7",
+            Some("\u{1b}"),
+            true,
+            true,
+            false
+        ));
+        assert!(!super::ctrl_alt_is_text("7", Some(""), true, true, false));
+        assert!(!super::ctrl_alt_is_text("7", Some("ab"), true, true, false));
+    }
+
     #[test]
     fn plain_esc_is_never_bound_so_it_reaches_the_terminal_while_the_keychain_bar_shows() {
         // The key handler only consumes a key that the keymap binds (or a dialog/sidebar owner
