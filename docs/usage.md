@@ -176,6 +176,10 @@ A profile is a named set of terminal settings: theme, font family and size, curs
 - The search field at the top of Settings has a magnifier, the placeholder "Search settings" and a "Ctrl+F" hint (shown while the field is empty). Ctrl+F in Settings moves the keyboard to the field from anywhere in the dialog and selects what is in it; typing with no text field focused goes there too. Ctrl+F follows the key the system names "f", so on a keyboard layout with no Latin F it may not work; typing still goes to the field. The field's text, placeholder included, is clipped before the hint, so it never runs under it.
 - Search in Settings finds the Profiles page and its rows ("profile", "default profile", "inherited").
 
+## Updates
+
+If a newer version is known, a small arrow icon appears in the tab bar next to the gear (tooltip "NekoTerm X is available"); click it for the details and Install. Settings, General, Updates shows the same icon, when the last check ran, and a **Check now** button. Release-candidate builds check about every 4 hours, final builds once a day.
+
 ## After an update
 
 The first time you start a newer version than the one that ran before, NekoTerm opens a **What's new** tab with the notes for that version (close it with Ctrl+Shift+X or Ctrl+Shift+W). A fresh install shows nothing.
