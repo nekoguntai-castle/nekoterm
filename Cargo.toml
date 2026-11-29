@@ -9,6 +9,22 @@ codegen-units = 1
 panic = "abort"
 strip = true
 
+# Fast CI test profile: keep dependencies optimized (-O2, so crypto/Argon2id/SQLite/gpui
+# run at release speed) while compiling workspace crates at opt-level = 0 with no debuginfo
+# so test binaries compile much faster. Shipped releases still use [profile.release].
+[profile.ci-test]
+inherits = "release"
+opt-level = 0
+lto = "off"
+codegen-units = 16
+panic = "unwind"
+strip = false
+debug = false
+incremental = false
+
+[profile.ci-test.package."*"]
+opt-level = 2
+
 # xattr 0.2.3 (pulled in by gpui) does not compile against current libc on
 # Linux: it references `libc::ENOATTR`, which libc only defines for the BSDs
 # and macOS. The patched copy in third_party/xattr maps it to ENODATA, which is

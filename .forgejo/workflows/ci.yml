@@ -77,6 +77,7 @@ jobs:
           bash scripts/ci/test-cache-keys-match.sh
           bash scripts/ci/test-fixture-id.sh
           bash scripts/ci/test-e2e-run.sh
+          bash scripts/ci/test-run-test-bins-parallel.sh
           bash scripts/ci/e2e-run.sh check
           python3 scripts/ci/test-xwd2png.py
 
@@ -166,7 +167,8 @@ jobs:
         run: cargo fmt --all --check
 
       - name: Restore cargo and target cache
-        uses: https://data.forgejo.org/actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        id: cache
+        uses: https://data.forgejo.org/actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: |
             /usr/local/cargo/registry/index
@@ -186,6 +188,17 @@ jobs:
 
       - name: Stamp third_party trees
         run: bash scripts/ci/restore-third-party-mtime.sh stamp target
+
+      - name: Save cargo and target cache
+        if: "!startsWith(github.ref, 'refs/heads/forgejo-mq/') && steps.cache.outputs.cache-hit != 'true'"
+        uses: https://data.forgejo.org/actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            /usr/local/cargo/registry/index
+            /usr/local/cargo/registry/cache
+            /usr/local/cargo/git
+            target
+          key: ${{ steps.cache.outputs.cache-primary-key }}
 
   build:
     name: build
@@ -207,7 +220,8 @@ jobs:
           printf '[safe]\n\tdirectory = %s\n' "$PWD" >> "$HOME/.gitconfig"
 
       - name: Restore cargo and target cache
-        uses: https://data.forgejo.org/actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        id: cache
+        uses: https://data.forgejo.org/actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: |
             /usr/local/cargo/registry/index
@@ -257,6 +271,17 @@ jobs:
           path: ${{ runner.temp }}/ci-bin
           retention-days: 1
 
+      - name: Save cargo and target cache
+        if: "!startsWith(github.ref, 'refs/heads/forgejo-mq/') && steps.cache.outputs.cache-hit != 'true'"
+        uses: https://data.forgejo.org/actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            /usr/local/cargo/registry/index
+            /usr/local/cargo/registry/cache
+            /usr/local/cargo/git
+            target
+          key: ${{ steps.cache.outputs.cache-primary-key }}
+
   test:
     name: test
     needs: changes
@@ -268,6 +293,7 @@ jobs:
     env:
       RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
       NEKOTERM_HOOKS_TARGET: target-update-hooks
+      NEKOTERM_TEST_PROFILE: ci-test
     steps:
       - name: Checkout
         uses: https://data.forgejo.org/actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
@@ -278,24 +304,26 @@ jobs:
           printf '[safe]\n\tdirectory = %s\n' "$PWD" >> "$HOME/.gitconfig"
 
       - name: Restore cargo and target cache
-        uses: https://data.forgejo.org/actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        id: cache
+        uses: https://data.forgejo.org/actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: |
             /usr/local/cargo/registry/index
             /usr/local/cargo/registry/cache
             /usr/local/cargo/git
             target
-          key: ${{ runner.os }}-trixie-release-v4-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'third_party/*/Cargo.toml', 'third_party/*/build.rs', 'third_party/*/src/**') }}
+          key: ${{ runner.os }}-trixie-test-v5-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'third_party/*/Cargo.toml', 'third_party/*/build.rs', 'third_party/*/src/**') }}
           restore-keys: |
-            ${{ runner.os }}-trixie-release-v4-
+            ${{ runner.os }}-trixie-test-v5-
 
       - name: Restore update-hooks target cache
-        uses: https://data.forgejo.org/actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        id: cache-hooks
+        uses: https://data.forgejo.org/actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: target-update-hooks
-          key: ${{ runner.os }}-trixie-update-hooks-v4-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'third_party/*/Cargo.toml', 'third_party/*/build.rs', 'third_party/*/src/**') }}
+          key: ${{ runner.os }}-trixie-update-hooks-v5-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'third_party/*/Cargo.toml', 'third_party/*/build.rs', 'third_party/*/src/**') }}
           restore-keys: |
-            ${{ runner.os }}-trixie-update-hooks-v4-
+            ${{ runner.os }}-trixie-update-hooks-v5-
 
       - name: Check Rust toolchain
         run: scripts/ci/setup-rust.sh
@@ -307,7 +335,26 @@ jobs:
       # (`target/`) and update-hooks (`target-update-hooks/`) lanes concurrently.
       - name: Compile workspace tests
         shell: bash
-        run: cargo test --release --workspace --no-run
+        env:
+          ARTIFACTS_JSON: ${{ runner.temp }}/test-artifacts.json
+        run: |
+          if ! cargo test --profile ci-test --workspace --no-run --message-format=json > "$ARTIFACTS_JSON"; then
+            python3 - "$ARTIFACTS_JSON" <<'PY' || true
+          import json, sys
+          with open(sys.argv[1], encoding="utf-8", errors="replace") as f:
+            for l in f:
+              if l.startswith("{"):
+                try:
+                  d = json.loads(l)
+                except ValueError:
+                  continue
+                if d.get("reason") == "compiler-message":
+                  m = d.get("message", {}).get("rendered")
+                  if m:
+                    sys.stderr.write(m)
+          PY
+            exit 1
+          fi
 
       # The SSH integration tests need containers and run for real in the
       # `docker` job, which fails if any is skipped. Skip them here on purpose.
@@ -324,8 +371,9 @@ jobs:
 
           (
             set -euo pipefail
-            cargo test --release --workspace
-            NEKOTERM_SKIP_HOOKS_CONTROL=1 scripts/ci/check-no-test-hooks.sh
+            TEST_JOBS=4 bash scripts/ci/run-test-bins-parallel.sh "$RUNNER_TEMP/test-artifacts.json"
+            cargo test --profile ci-test --workspace --doc
+            NEKOTERM_SKIP_HOOKS_CONTROL=1 scripts/ci/check-no-test-hooks.sh --profile ci-test
           ) >"$WORK/workspace.out" 2>&1 &
           pid_ws=$!
 
@@ -337,8 +385,8 @@ jobs:
               /*) HT="$NEKOTERM_HOOKS_TARGET" ;;
               *)  HT="$PWD/$NEKOTERM_HOOKS_TARGET" ;;
             esac
-            CARGO_TARGET_DIR="$HT" cargo build --release -p nekoterm --features update-test-hooks
-            V=$("$HT/release/nekoterm" --version 2>&1)
+            CARGO_TARGET_DIR="$HT" cargo build --profile ci-test -p nekoterm --features update-test-hooks
+            V=$("$HT/ci-test/nekoterm" --version 2>&1)
             echo "feature build:    $V"
             case "$V" in
               *"test hooks"*) ;;
@@ -362,8 +410,53 @@ jobs:
           echo "summary: workspace=$st_ws hooks=$st_hooks"
           [ "$st_ws" -eq 0 ] && [ "$st_hooks" -eq 0 ]
 
+      - name: Stage update-hooks binaries
+        if: (github.event_name != 'push' || startsWith(github.ref, 'refs/heads/forgejo-mq/')) && needs.changes.outputs.e2e_gui == 'true'
+        shell: bash
+        env:
+          STAGE_DIR: ${{ runner.temp }}/ci-hooks-bin
+        run: |
+          case "$NEKOTERM_HOOKS_TARGET" in
+            /*) HT="$NEKOTERM_HOOKS_TARGET" ;;
+            *)  HT="$PWD/$NEKOTERM_HOOKS_TARGET" ;;
+          esac
+          rm -rf "$STAGE_DIR"
+          mkdir -p "$STAGE_DIR"
+          cp "$HT/ci-test/nekoterm" "$STAGE_DIR/nekoterm"
+          fix_bin=$(CARGO_TARGET_DIR="$HT" cargo test --profile ci-test -p nekoterm-core --features update-test-hooks --test update_fixture --no-run --message-format=json \
+            | python3 -c 'import json,sys; bins=[d["executable"] for l in sys.stdin if l.startswith("{") for d in [json.loads(l)] if d.get("reason")=="compiler-artifact" and d.get("profile",{}).get("test") and d.get("executable")]; print(bins[-1] if bins else "")')
+          [ -n "$fix_bin" ] && [ -x "$fix_bin" ] || { echo "could not locate update_fixture test binary" >&2; exit 1; }
+          cp "$fix_bin" "$STAGE_DIR/nekoterm-update-fixture"
+          chmod +x "$STAGE_DIR/nekoterm" "$STAGE_DIR/nekoterm-update-fixture"
+
       - name: Stamp third_party trees
         run: bash scripts/ci/restore-third-party-mtime.sh stamp target target-update-hooks
+
+      - name: Upload update-hooks binaries
+        if: (github.event_name != 'push' || startsWith(github.ref, 'refs/heads/forgejo-mq/')) && needs.changes.outputs.e2e_gui == 'true'
+        uses: https://data.forgejo.org/actions/upload-artifact@c6a3b2bd78b3985e4b2f15397fec357f0fd808de # v3.2.2-node20
+        with:
+          name: nekoterm-update-hooks-bin
+          path: ${{ runner.temp }}/ci-hooks-bin
+          retention-days: 1
+
+      - name: Save cargo and target cache
+        if: "!startsWith(github.ref, 'refs/heads/forgejo-mq/') && steps.cache.outputs.cache-hit != 'true'"
+        uses: https://data.forgejo.org/actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            /usr/local/cargo/registry/index
+            /usr/local/cargo/registry/cache
+            /usr/local/cargo/git
+            target
+          key: ${{ steps.cache.outputs.cache-primary-key }}
+
+      - name: Save update-hooks target cache
+        if: "!startsWith(github.ref, 'refs/heads/forgejo-mq/') && steps.cache-hooks.outputs.cache-hit != 'true'"
+        uses: https://data.forgejo.org/actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: target-update-hooks
+          key: ${{ steps.cache-hooks.outputs.cache-primary-key }}
   # Compile-checks and lints the whole workspace for Windows on ARM64 and x64
   # from Linux (scripts/ci/cross-windows.sh: cargo-xwin, clang, lld-link).
   # Nothing here runs a Windows binary. Uses the pre-baked Debian 13 + LLVM 19 +
@@ -399,7 +492,8 @@ jobs:
 
       # Registry cache only; rustup, Windows targets and cargo-xwin are baked into the image.
       - name: Restore cargo registry cache
-        uses: https://data.forgejo.org/actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        id: cache-registry
+        uses: https://data.forgejo.org/actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: |
             /usr/local/cargo/registry/index
@@ -415,14 +509,16 @@ jobs:
       # again. cross-windows.sh verifies the restored or downloaded tree against the
       # checksum, so a stale or different cache fails instead of being used.
       - name: Restore Windows SDK cache
-        uses: https://data.forgejo.org/actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        id: cache-xwin
+        uses: https://data.forgejo.org/actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ~/.cache/cargo-xwin
           key: ${{ runner.os }}-xwin-sdk-${{ hashFiles('scripts/ci/setup-xwin.sh', 'scripts/ci/xwin-sysroot.sha256') }}
 
       # Compiled output for both targets; keyed on the dependency set.
       - name: Restore target cache
-        uses: https://data.forgejo.org/actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        id: cache-target
+        uses: https://data.forgejo.org/actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: target
           key: ${{ runner.os }}-trixie-cross-target-v4-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'third_party/*/Cargo.toml', 'third_party/*/build.rs', 'third_party/*/src/**') }}
@@ -449,6 +545,30 @@ jobs:
 
       - name: Stamp third_party trees
         run: bash scripts/ci/restore-third-party-mtime.sh stamp target
+
+      - name: Save cargo registry cache
+        if: "!startsWith(github.ref, 'refs/heads/forgejo-mq/') && steps.cache-registry.outputs.cache-hit != 'true'"
+        uses: https://data.forgejo.org/actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            /usr/local/cargo/registry/index
+            /usr/local/cargo/registry/cache
+            /usr/local/cargo/git
+          key: ${{ steps.cache-registry.outputs.cache-primary-key }}
+
+      - name: Save Windows SDK cache
+        if: "!startsWith(github.ref, 'refs/heads/forgejo-mq/') && steps.cache-xwin.outputs.cache-hit != 'true'"
+        uses: https://data.forgejo.org/actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ~/.cache/cargo-xwin
+          key: ${{ steps.cache-xwin.outputs.cache-primary-key }}
+
+      - name: Save target cache
+        if: "!startsWith(github.ref, 'refs/heads/forgejo-mq/') && steps.cache-target.outputs.cache-hit != 'true'"
+        uses: https://data.forgejo.org/actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: target
+          key: ${{ steps.cache-target.outputs.cache-primary-key }}
 
   # Runs in the pre-baked Debian 13 image using the GUI binary built by `build`:
   # no apt-get, no Rust cache restore, and no duplicate compilation.
@@ -534,8 +654,9 @@ jobs:
       # runs the SSH, telnet and in-band integration tests for real and fails if any
       # prints SKIPPED. Elsewhere the steps below are skipped.
       - name: Restore cargo and target cache
+        id: cache
         if: hashFiles('crates/nekoterm-core/tests/fixture/fixture.sh') != ''
-        uses: https://data.forgejo.org/actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        uses: https://data.forgejo.org/actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: |
             /usr/local/cargo/registry/index
@@ -640,6 +761,17 @@ jobs:
         if: failure() || github.event_name == 'workflow_dispatch'
         run: scripts/ci/docker-check.sh
 
+      - name: Save cargo and target cache
+        if: "hashFiles('crates/nekoterm-core/tests/fixture/fixture.sh') != '' && !startsWith(github.ref, 'refs/heads/forgejo-mq/') && steps.cache.outputs.cache-hit != 'true'"
+        uses: https://data.forgejo.org/actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            /usr/local/cargo/registry/index
+            /usr/local/cargo/registry/cache
+            /usr/local/cargo/git
+            target
+          key: ${{ steps.cache.outputs.cache-primary-key }}
+
   # Every scripts/e2e*.sh: the real app under Xvfb + software Vulkan, driven by synthetic input.
   # Which script runs in which group: scripts/ci/e2e-groups.txt (a new script is one line there; the
   # job fails if a script is listed nowhere). scripts/ci/e2e-run.sh fails a script that exits
@@ -653,7 +785,7 @@ jobs:
   e2e:
     name: e2e (${{ matrix.group }})
     needs: [changes, build]
-    if: (github.event_name != 'push' || startsWith(github.ref, 'refs/heads/forgejo-mq/')) && needs.changes.outputs.run_e2e == 'true'
+    if: (github.event_name != 'push' || startsWith(github.ref, 'refs/heads/forgejo-mq/')) && (needs.changes.outputs.e2e_ssh1 == 'true' || needs.changes.outputs.e2e_ssh2 == 'true' || needs.changes.outputs.e2e_mixed == 'true')
     runs-on: ${{ matrix.runner }}
     container:
       image: ${{ vars.CI_REGISTRY }}/nekoguntai-castle/nekoterm-ci-linux@sha256:4a08a55df87c1d627642c46606da188a4e16c39ff4ee789fbf5ac93ae01c42a2
@@ -662,7 +794,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {group: gui, runner: ubuntu-latest, fixtures: "0"}
           - {group: ssh-1, runner: docker-socket, fixtures: "1"}
           - {group: ssh-2, runner: docker-socket, fixtures: "1"}
           - {group: mixed, runner: docker-socket, fixtures: "1"}
@@ -677,13 +808,11 @@ jobs:
         shell: bash
         env:
           GROUP: ${{ matrix.group }}
-          E2E_GUI: ${{ needs.changes.outputs.e2e_gui }}
           E2E_SSH1: ${{ needs.changes.outputs.e2e_ssh1 }}
           E2E_SSH2: ${{ needs.changes.outputs.e2e_ssh2 }}
           E2E_MIXED: ${{ needs.changes.outputs.e2e_mixed }}
         run: |
           case "$GROUP" in
-            gui)   run=$E2E_GUI ;;
             ssh-1) run=$E2E_SSH1 ;;
             ssh-2) run=$E2E_SSH2 ;;
             mixed) run=$E2E_MIXED ;;
@@ -713,63 +842,9 @@ jobs:
           name: nekoterm-linux-bin
           path: target/release
 
-      - name: Restore update-hooks cache
-        if: steps.gate.outputs.run == 'true' && matrix.group == 'gui'
-        uses: https://data.forgejo.org/actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
-        with:
-          path: |
-            /usr/local/cargo/registry/index
-            /usr/local/cargo/registry/cache
-            /usr/local/cargo/git
-            target-update-hooks
-          key: ${{ runner.os }}-trixie-e2e-hooks-v4-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'third_party/*/Cargo.toml', 'third_party/*/build.rs', 'third_party/*/src/**') }}
-          restore-keys: |
-            ${{ runner.os }}-trixie-e2e-hooks-v4-
-
-      - name: Check Rust toolchain
-        if: steps.gate.outputs.run == 'true' && matrix.group == 'gui'
-        run: scripts/ci/setup-rust.sh
-
-      - name: Restore third_party mtimes
-        if: steps.gate.outputs.run == 'true' && matrix.group == 'gui'
-        run: bash scripts/ci/restore-third-party-mtime.sh restore target-update-hooks
-
-      - name: Build update-hooks binaries
-        if: steps.gate.outputs.run == 'true' && matrix.group == 'gui'
-        shell: bash
-        run: |
-          export CARGO_TARGET_DIR="$PWD/target-update-hooks"
-          cargo build --release -p nekoterm --features update-test-hooks
-          fix_bin=$(cargo test --release -p nekoterm-core --features update-test-hooks --test update_fixture --no-run --message-format=json \
-            | python3 -c 'import json,sys; bins=[d["executable"] for l in sys.stdin if l.startswith("{") for d in [json.loads(l)] if d.get("reason")=="compiler-artifact" and d.get("profile",{}).get("test") and d.get("executable")]; print(bins[-1] if bins else "")')
-          [ -n "$fix_bin" ] && [ -x "$fix_bin" ] || { echo "could not locate update_fixture test binary" >&2; exit 1; }
-          mkdir -p target/update-hooks/release
-          cp target-update-hooks/release/nekoterm target/update-hooks/release/nekoterm
-          cp "$fix_bin" target/update-hooks/release/nekoterm-update-fixture
-          chmod +x target/update-hooks/release/nekoterm target/update-hooks/release/nekoterm-update-fixture
-
-      - name: Stamp third_party trees
-        if: steps.gate.outputs.run == 'true' && matrix.group == 'gui'
-        run: bash scripts/ci/restore-third-party-mtime.sh stamp target-update-hooks
-
       - name: Mark binaries executable
         if: steps.gate.outputs.run == 'true'
-        run: |
-          chmod +x target/release/nekoterm target/release/nekoterm-seed-tests
-          [ -f target/update-hooks/release/nekoterm ] && chmod +x target/update-hooks/release/nekoterm target/update-hooks/release/nekoterm-update-fixture || true
-
-      # Only the gui group runs test-shell-snippets.sh (through e2e-shell-integration.sh).
-      # Fallback install if the CI image does not already have pwsh pre-baked.
-      - name: Install PowerShell
-        if: steps.gate.outputs.run == 'true' && matrix.group == 'gui'
-        run: |
-          if command -v pwsh >/dev/null 2>&1; then
-            pwsh -NoProfile -Command '$PSVersionTable.PSVersion.ToString()'
-            exit 0
-          fi
-          apt-get update -qq
-          apt-get install -y -qq --no-install-recommends libicu76
-          bash scripts/ci/install-pwsh.sh
+        run: chmod +x target/release/nekoterm target/release/nekoterm-seed-tests
 
       - name: Run the end-to-end scripts
         if: steps.gate.outputs.run == 'true'
@@ -801,5 +876,130 @@ jobs:
         uses: https://data.forgejo.org/actions/upload-artifact@c6a3b2bd78b3985e4b2f15397fec357f0fd808de # v3.2.2-node20
         with:
           name: e2e-${{ matrix.group }}
+          path: target/e2e-out
+          if-no-files-found: warn
+
+  e2e-gui:
+    name: e2e (gui)
+    needs: [changes, build, test]
+    if: always() && !cancelled() && (github.event_name != 'push' || startsWith(github.ref, 'refs/heads/forgejo-mq/')) && needs.changes.outputs.e2e_gui == 'true' && needs.changes.result == 'success' && needs.build.result == 'success' && (needs.test.result == 'success' || needs.test.result == 'skipped')
+    runs-on: ubuntu-latest
+    container:
+      image: ${{ vars.CI_REGISTRY }}/nekoguntai-castle/nekoterm-ci-linux@sha256:4a08a55df87c1d627642c46606da188a4e16c39ff4ee789fbf5ac93ae01c42a2
+    timeout-minutes: 40
+    env:
+      E2E_FIXTURES: "0"
+      NEKOTERM_CI_MATRIX: "gui"
+      E2E_JOBS: "4"
+      RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
+    steps:
+      - name: Checkout
+        uses: https://data.forgejo.org/actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+
+      - name: Trust checkout directory
+        run: |
+          mkdir -p "$HOME"
+          printf '[safe]\n\tdirectory = %s\n' "$PWD" >> "$HOME/.gitconfig"
+
+      - name: Check the script list
+        run: scripts/ci/e2e-run.sh check
+
+      - name: Download GUI and seed binaries
+        uses: https://data.forgejo.org/actions/download-artifact@ad191675b41f6a5b46da9a048cb6893812da158b # v3.1.0-node20
+        with:
+          name: nekoterm-linux-bin
+          path: target/release
+
+      - name: Download update-hooks binaries
+        if: needs.test.result == 'success'
+        uses: https://data.forgejo.org/actions/download-artifact@ad191675b41f6a5b46da9a048cb6893812da158b # v3.1.0-node20
+        with:
+          name: nekoterm-update-hooks-bin
+          path: target/update-hooks/release
+
+      - name: Restore update-hooks target cache
+        if: needs.test.result == 'skipped'
+        uses: https://data.forgejo.org/actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: target-update-hooks
+          key: ${{ runner.os }}-trixie-update-hooks-v5-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'third_party/*/Cargo.toml', 'third_party/*/build.rs', 'third_party/*/src/**') }}
+          restore-keys: |
+            ${{ runner.os }}-trixie-update-hooks-v5-
+
+      - name: Check Rust toolchain
+        if: needs.test.result == 'skipped'
+        run: scripts/ci/setup-rust.sh
+
+      - name: Restore third_party mtimes
+        if: needs.test.result == 'skipped'
+        run: bash scripts/ci/restore-third-party-mtime.sh restore target-update-hooks
+
+      - name: Build update-hooks binaries
+        if: needs.test.result == 'skipped'
+        shell: bash
+        run: |
+          set -euo pipefail
+          export CARGO_TARGET_DIR="$PWD/target-update-hooks"
+          cargo build --profile ci-test -p nekoterm --features update-test-hooks
+          fix_json=$(mktemp)
+          trap 'rm -f "$fix_json"' EXIT
+          if ! cargo test --profile ci-test -p nekoterm-core --features update-test-hooks --test update_fixture --no-run --message-format=json > "$fix_json"; then
+            python3 - "$fix_json" <<'PY' || true
+          import json, sys
+          with open(sys.argv[1], encoding="utf-8", errors="replace") as f:
+            for l in f:
+              if l.startswith("{"):
+                try:
+                  d = json.loads(l)
+                except ValueError:
+                  continue
+                if d.get("reason") == "compiler-message":
+                  m = d.get("message", {}).get("rendered")
+                  if m:
+                    sys.stderr.write(m)
+          PY
+            exit 1
+          fi
+          fix_bin=$(python3 -c 'import json,sys; bins=[d["executable"] for l in open(sys.argv[1], encoding="utf-8", errors="replace") if l.startswith("{") for d in [json.loads(l)] if d.get("reason")=="compiler-artifact" and d.get("profile",{}).get("test") and d.get("executable")]; print(bins[-1] if bins else "")' "$fix_json")
+          [ -n "$fix_bin" ] && [ -x "$fix_bin" ] || { echo "could not locate update_fixture test binary" >&2; exit 1; }
+          mkdir -p target/update-hooks/release
+          cp target-update-hooks/ci-test/nekoterm target/update-hooks/release/nekoterm
+          cp "$fix_bin" target/update-hooks/release/nekoterm-update-fixture
+          chmod +x target/update-hooks/release/nekoterm target/update-hooks/release/nekoterm-update-fixture
+
+      - name: Mark binaries executable
+        run: |
+          chmod +x target/release/nekoterm target/release/nekoterm-seed-tests
+          chmod +x target/update-hooks/release/nekoterm target/update-hooks/release/nekoterm-update-fixture
+
+      # Only the gui group runs test-shell-snippets.sh (through e2e-shell-integration.sh).
+      # Fallback install if the CI image does not already have pwsh pre-baked.
+      - name: Install PowerShell
+        run: |
+          if command -v pwsh >/dev/null 2>&1; then
+            pwsh -NoProfile -Command '$PSVersionTable.PSVersion.ToString()'
+            exit 0
+          fi
+          apt-get update -qq
+          apt-get install -y -qq --no-install-recommends libicu76
+          bash scripts/ci/install-pwsh.sh
+
+      - name: Run the end-to-end scripts
+        run: scripts/ci/e2e-run.sh gui
+
+      # Only screenshots and logs are uploaded: the scripts leave databases, vault files, keys and sockets
+      # in their output directories.
+      - name: Keep only screenshots and logs in the output
+        if: failure()
+        run: |
+          [ -d target/e2e-out ] || exit 0
+          find target/e2e-out -type f ! -name '*.png' ! -name '*.log' -delete
+          find target/e2e-out -mindepth 1 -type d -empty -delete
+
+      - name: Upload screenshots and logs
+        if: failure()
+        uses: https://data.forgejo.org/actions/upload-artifact@c6a3b2bd78b3985e4b2f15397fec357f0fd808de # v3.2.2-node20
+        with:
+          name: e2e-gui
           path: target/e2e-out
           if-no-files-found: warn
