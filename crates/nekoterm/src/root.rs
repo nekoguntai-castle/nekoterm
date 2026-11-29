@@ -4828,7 +4828,8 @@ impl Root {
 
     /// The pane `src` asked to paste `text`. Without broadcast it goes to `src`; under broadcast
     /// to every receiver (each applies its own bracketed-paste mode), after one question when it
-    /// has a line break and several panes get it. A secret goes only where the receiver's own gate
+    /// has a line break and several panes get it, and before a paste of two or more lines into one
+    /// pane unless the setting is off (`paste_confirm::plan`). A secret goes only where the receiver's own gate
     /// says hidden, as typed input does.
     fn paste_in(
         &mut self,
@@ -4844,32 +4845,55 @@ impl Root {
         } else {
             Vec::new()
         };
-        if targets.len() < 2 || !targets.contains(&src) {
-            self.paste_into(&[src], &text, cx);
-            return;
-        }
         let mut go = vec![src];
-        go.extend(self.broadcast_receivers(src, hidden, &targets, cx));
-        if go.len() < 2 || !broadcast::paste_needs_question(&text, go.len()) {
+        if targets.len() >= 2 && targets.contains(&src) {
+            go.extend(self.broadcast_receivers(src, hidden, &targets, cx));
+        }
+        let setting_on = crate::paste_confirm::enabled(&self.settings);
+        let crate::paste_confirm::Plan::Ask { preview } =
+            crate::paste_confirm::plan(&text, hidden, setting_on, go.len())
+        else {
             self.paste_into(&go, &text, cx);
             return;
-        }
+        };
+        let pv = crate::paste_confirm::preview(&text);
+        let panes = go.len();
         let this = cx.entity();
-        let spec = app::ConfirmSpec {
-            title: "Paste into several panes?".into(),
-            message: broadcast::paste_question(broadcast::paste_lines(&text), go.len()),
-            confirm_label: "Paste".into(),
-            danger: true,
-            unattended: false,
-            quiet_period: false,
-            alt: None,
-            details: Vec::new(),
-            then: std::rc::Rc::new(move |_window, cx| {
+        let spec = crate::paste_dialog::PasteSpec {
+            title: crate::paste_confirm::title(pv.lines, panes),
+            question: crate::paste_confirm::question(pv.lines, pv.bytes, panes),
+            preview: preview.then_some(pv),
+            offer_dont_ask: panes == 1,
+            then: std::rc::Rc::new(move |dont_ask, _window, cx| {
                 let (text, planned) = (text.clone(), go.clone());
-                this.update(cx, |r, cx| r.finish_broadcast_paste(&text, &planned, cx))
+                this.update(cx, |r, cx| {
+                    if dont_ask {
+                        r.turn_off_paste_question(cx);
+                    }
+                    if planned.len() > 1 {
+                        r.finish_broadcast_paste(&text, &planned, cx)
+                    } else {
+                        r.paste_into(&planned, &text, cx)
+                    }
+                })
             }),
         };
-        self.open_dialog(DialogKind::Confirm(spec), window, cx);
+        self.open_dialog(DialogKind::Paste(spec), window, cx);
+    }
+
+    /// "Don't ask again" was ticked: the setting is off in this root's copy at once, on disk next.
+    fn turn_off_paste_question(&mut self, cx: &mut Context<Self>) {
+        crate::paste_confirm::set_enabled(std::sync::Arc::make_mut(&mut self.settings), false);
+        cx.set_global(SettingsGlobal(self.settings.clone()));
+        app::with_store(
+            cx,
+            move |s| {
+                s.store()
+                    .update_settings(|st| crate::paste_confirm::set_enabled(st, false))
+                    .ok()
+            },
+            |_, _, _| {},
+        );
     }
 
     /// The question was answered "Paste". Broadcast may have changed while it was open: the paste

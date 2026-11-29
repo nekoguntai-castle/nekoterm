@@ -375,26 +375,10 @@ pub fn bar_text(scope: Scope, s: &Summary) -> String {
 /// attention colour of a waiting one).
 pub const COLOUR: (u8, u8, u8) = (0xd9, 0x46, 0xef);
 
-/// The paste question's text: said once for all receivers.
-pub fn paste_question(lines: usize, panes: usize) -> String {
-    format!(
-        "Paste {lines} line{} into {panes} panes? Each is sent to every one of them, and a line break runs it.",
-        if lines == 1 { "" } else { "s" }
-    )
-}
-
 /// Is this paste worth asking about: any line break in it (a trailing one runs the line on a
 /// console without bracketed paste) going to several panes.
 pub fn paste_needs_question(text: &str, receivers: usize) -> bool {
     receivers > 1 && text.contains(['\r', '\n'])
-}
-
-/// Number of lines a paste has (at least one).
-pub fn paste_lines(text: &str) -> usize {
-    text.trim_end_matches(['\r', '\n'])
-        .split(['\r', '\n'])
-        .count()
-        .max(1)
 }
 
 #[cfg(test)]
@@ -666,10 +650,6 @@ mod tests {
         assert!(paste_needs_question("one line\r", 2));
         assert!(!paste_needs_question("a\nb", 1));
         assert!(!paste_needs_question("one line", 3));
-        assert_eq!(paste_lines("a\nb\nc\n"), 3);
-        assert_eq!(paste_lines("a"), 1);
-        assert!(paste_question(3, 4).contains("3 lines into 4 panes"));
-        assert!(paste_question(1, 4).contains("1 line into 4 panes"));
     }
 
     // ---- the workspace-level sequences (ported from the review's probe, Root's order of calls)

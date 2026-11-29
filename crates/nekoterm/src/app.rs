@@ -276,6 +276,8 @@ pub enum DialogKind {
     Confirm(ConfirmSpec),
     /// Trusted X11 forwarding for a host key: cancel / restricted this time / allow.
     X11Trust(X11TrustSpec),
+    /// The question before a multi-line paste (`paste_confirm.rs`, `paste_dialog.rs`).
+    Paste(crate::paste_dialog::PasteSpec),
     Prompt(PromptSpec),
     /// The lines that turn on shell integration, with a Copy button.
     ShellSetup,

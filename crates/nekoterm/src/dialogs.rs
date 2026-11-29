@@ -65,6 +65,10 @@ pub fn open(root: &mut Root, kind: DialogKind, window: &mut Window, cx: &mut Con
             let d = cx.new(|cx| crate::x11_dialog::X11TrustDialog::new(spec, window, cx));
             root.push_modal(d, window, cx);
         }
+        DialogKind::Paste(spec) => {
+            let d = cx.new(|cx| crate::paste_dialog::PasteDialog::new(spec, window, cx));
+            root.push_modal(d, window, cx);
+        }
         DialogKind::Prompt(spec) => {
             let d = cx.new(|cx| PromptDialog::new(spec, window, cx));
             root.push_modal(d, window, cx);

@@ -41,6 +41,8 @@ mod mouse;
 mod notice_view;
 mod pacer;
 mod palette_view;
+mod paste_confirm;
+mod paste_dialog;
 mod profile_events;
 mod quick_connect;
 mod quick_form;
