@@ -630,7 +630,7 @@ impl Root {
             Some((_, h)) => {
                 px(PanelState::halves(h, crate::ui::split::GRIP_WIDTH, fraction, MIN_HALF).0).into()
             }
-            None => relative(left_panel::clamp_split(f64::from(fraction))).into(),
+            None => relative(left_panel::clamp_split(f64::from(fraction))),
         };
         let handle = crate::ui::split::splitter_handle(
             id,

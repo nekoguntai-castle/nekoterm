@@ -8,12 +8,15 @@ use crate::ui::menu::MenuItem;
 use nekoterm_core::ssh::sftp::FileType;
 use std::rc::Rc;
 
+/// What a menu answer is handed to.
+pub type Choose = Rc<dyn Fn(&str, &mut gpui::App)>;
+
 /// A browser asks the window to open its row menu at `at`; `choose` carries the answer back.
 #[derive(Clone)]
 pub struct MenuRequest {
     pub items: Vec<MenuItem>,
     pub at: gpui::Point<gpui::Pixels>,
-    pub choose: Rc<dyn Fn(&str, &mut gpui::App)>,
+    pub choose: Choose,
 }
 
 /// What a menu entry does.
