@@ -46,7 +46,7 @@ pub use parser::{MAX_SB, SB_ABORT};
 
 use crate::stream::{
     self, Backend, BoxFuture, ByteSession, Chunk, Encoder, Parts, Read, SessionEnd, SessionEvent,
-    SessionKind, SessionState, Shared, Side, Source, StateChange, StreamSession, WriteQueue,
+    SessionKind, SessionState, Shared, Side, Source, StreamSession, WriteQueue,
 };
 use bytes::{Bytes, BytesMut};
 use login::Login;
@@ -252,7 +252,7 @@ impl Source for TcpSource {
         timeout: Option<Duration>,
     ) -> io::Result<Read> {
         if !self.initial.is_empty() {
-            // Tell the consumer it is connected before waiting for anything to read.
+            // State changes the machine made on start (after `Connected`, which the engine sends).
             side.append(&mut self.initial);
             return Ok(Read::Timeout);
         }
@@ -337,16 +337,14 @@ impl Launch {
         let mut m = lock(&self.machine);
         m.core.start();
         let initial_bytes = std::mem::take(&mut m.core.replies);
-        let initial_state: Vec<Side> = std::iter::once(Side::State(StateChange::Connected))
-            .chain(m.changes().into_iter().map(Side::State))
-            .collect();
+        let initial_state: Vec<Side> = m.changes().into_iter().map(Side::State).collect();
         // The offers go first, before any resize or reply can be queued (both need the machine lock).
         self.shared.queue.push_ctl(&initial_bytes);
         drop(m);
         // The socket goes where `wake` finds it before the session is `Running`, so a close
         // that follows shuts it down.
         *lock(&self.sock_slot) = Some(sock);
-        if !self.shared.life.connected() {
+        if !self.shared.life.opened() {
             return Err(SessionEnd::ClosedLocally);
         }
         let (dummy_tx, dummy_rx) = mpsc::channel(1);

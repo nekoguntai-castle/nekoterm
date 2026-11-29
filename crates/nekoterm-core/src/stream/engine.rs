@@ -10,7 +10,10 @@
 //!   behind user input. Machine-generated input (login answers) goes through the same input
 //!   queue as typing, so it keeps its place in line.
 //! * Lifecycle: one [`Life`] behind one lock ([`Lifecycle`]), changed only through its
-//!   transition methods. `Connecting` becomes `Running`; `Running` becomes `Closing` (close /
+//!   transition methods. `Connecting` becomes `Opened` (transport up, input accepted); the reader
+//!   sends `StateChanged(Connected)` and only then makes it `Running`, so `state()` never shows
+//!   `Running` (nor does an `End` follow one) without the consumer having been told `Connected`.
+//!   `Running` becomes `Closing` (close /
 //!   drop / receiver gone) or `Broken` (the writer failed); `Closing` can also be entered while
 //!   still connecting. The reader thread, the only sender of the final event, turns that into
 //!   exactly one [`SessionEnd`] after all output.
@@ -46,6 +49,10 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 pub(crate) enum Life {
     /// Resolving, connecting, opening: no transport yet.
     Connecting,
+    /// The transport is up and input is accepted, but `StateChanged(Connected)` has not been
+    /// sent yet. Reported as `Connecting`, so nobody sees `Running` (or an `End` after it)
+    /// without having been told `Connected` first.
+    Opened,
     Running,
     /// Closing was requested; the reader has not finished yet.
     Closing,
@@ -63,7 +70,7 @@ impl Lifecycle {
     }
     pub(crate) fn public_state(&self) -> SessionState {
         match &*lock(&self.0) {
-            Life::Connecting => SessionState::Connecting,
+            Life::Connecting | Life::Opened => SessionState::Connecting,
             Life::Running => SessionState::Running,
             Life::Closing | Life::Broken(_) => SessionState::Closing,
             Life::Ended(e) => SessionState::Ended(e.clone()),
@@ -71,36 +78,50 @@ impl Lifecycle {
     }
     /// Carrying traffic (connected, not closing, broken or over).
     pub(crate) fn is_running(&self) -> bool {
-        matches!(*lock(&self.0), Life::Running)
+        matches!(*lock(&self.0), Life::Opened | Life::Running)
     }
     /// Not closing, broken or over: connecting or running.
     pub(crate) fn is_live(&self) -> bool {
-        matches!(*lock(&self.0), Life::Connecting | Life::Running)
+        matches!(
+            *lock(&self.0),
+            Life::Connecting | Life::Opened | Life::Running
+        )
     }
-    /// `Connecting` becomes `Running`. False when a close (or failure) got there first.
-    pub(crate) fn connected(&self) -> bool {
+    /// `Connecting` becomes `Opened` (transport up, input accepted, `Connected` not yet sent).
+    /// False when a close (or failure) got there first.
+    pub(crate) fn opened(&self) -> bool {
         let mut st = lock(&self.0);
         if matches!(*st, Life::Connecting) {
+            *st = Life::Opened;
+            true
+        } else {
+            false
+        }
+    }
+    /// `Opened` becomes `Running`. Only the reader calls it, right after it sent `Connected`.
+    fn announced(&self) -> bool {
+        let mut st = lock(&self.0);
+        if matches!(*st, Life::Opened) {
             *st = Life::Running;
             true
         } else {
             false
         }
     }
-    /// `Connecting` or `Running` becomes `Closing`. Returns true when this call made the change.
+    /// `Connecting`, `Opened` or `Running` becomes `Closing`. Returns true when this call made the change.
     pub(crate) fn begin_close(&self) -> bool {
         let mut st = lock(&self.0);
-        if matches!(*st, Life::Connecting | Life::Running) {
+        if matches!(*st, Life::Connecting | Life::Opened | Life::Running) {
             *st = Life::Closing;
             true
         } else {
             false
         }
     }
-    /// `Connecting` or `Running` becomes `Broken`. A session that is already closing or over keeps its state.
+    /// `Connecting`, `Opened` or `Running` becomes `Broken`. A session that is already closing or over keeps its state.
     pub(crate) fn break_with(&self, why: String) -> bool {
         let mut st = lock(&self.0);
-        if matches!(*st, Life::Connecting | Life::Running) {
+        if matches!(*st, Life::Connecting | Life::Opened | Life::Running) {
             *st = Life::Broken(why);
             true
         } else {
@@ -113,7 +134,7 @@ impl Lifecycle {
     pub(crate) fn finish(&self, natural: SessionEnd) -> SessionEnd {
         let mut st = lock(&self.0);
         let end = match &*st {
-            Life::Connecting | Life::Running => natural,
+            Life::Connecting | Life::Opened | Life::Running => natural,
             Life::Closing => SessionEnd::ClosedLocally,
             Life::Broken(m) => SessionEnd::Failed(m.clone()),
             Life::Ended(e) => e.clone(),
@@ -620,7 +641,8 @@ fn emit_side(out: &mut Out<EventSink>, side: &mut Vec<Side>) -> Result<(), Stop>
 }
 
 /// Run the reader loop on the current thread until the stream ends, then deliver the one final
-/// event. The body of a transport's reader thread. The session must be `Running`.
+/// event. The body of a transport's reader thread. The session must be `Opened`; this sends
+/// `Connected` first and then makes it `Running`.
 pub(crate) fn run_reader(
     shared: Arc<Shared>,
     tx: mpsc::Sender<SessionEvent>,
@@ -629,8 +651,19 @@ pub(crate) fn run_reader(
     let mut out = Out::new(EventSink::new(&shared, tx));
     let mut side: Vec<Side> = Vec::new();
     let mut gone = false;
+    // Tell the consumer it is connected before the session shows `Running` and before anything
+    // else is read or sent. A close before this ends the session without `Connected`; the
+    // consumer never saw `Running` either.
+    let announced = out
+        .sink
+        .send(SessionEvent::StateChanged(StateChange::Connected), false);
+    if announced.is_err() {
+        gone = matches!(announced, Err(Stop::Gone));
+    } else {
+        shared.life.announced();
+    }
     let natural = loop {
-        if !shared.life.is_running() {
+        if announced.is_err() || !shared.life.is_running() {
             break SessionEnd::ClosedLocally;
         }
         let now = Instant::now();
@@ -728,7 +761,7 @@ mod tests {
             !session.try_write(Bytes::from_static(b"too early")),
             "not connected yet"
         );
-        assert!(parts.shared.life.connected());
+        assert!(parts.shared.life.opened());
         let sent = Arc::new(Mutex::new(Vec::new()));
         let done = Arc::new(Mutex::new(Vec::new()));
         // Queue everything before the writer exists, so it all waits in order.
@@ -760,7 +793,7 @@ mod tests {
         assert_eq!(session.state(), SessionState::Connecting);
         session.close();
         assert!(
-            !parts.shared.life.connected(),
+            !parts.shared.life.opened(),
             "a closed session cannot become connected"
         );
         assert!(!session.try_write(Bytes::from_static(b"x")));
@@ -769,5 +802,67 @@ mod tests {
             SessionEnd::ClosedLocally
         );
         assert!(session.resize(1, 1).is_err());
+    }
+
+    /// A transport whose first read blocks until it is woken (by `close`).
+    struct GateBackend(Arc<(Mutex<bool>, Condvar)>);
+    impl Backend for GateBackend {
+        fn resize(&self, _c: u16, _r: u16) -> io::Result<()> {
+            Ok(())
+        }
+        fn wake(&self) {
+            *lock(&self.0.0) = true;
+            self.0.1.notify_all();
+        }
+    }
+    struct GateSource(Arc<(Mutex<bool>, Condvar)>);
+    impl Source for GateSource {
+        fn read_into(
+            &mut self,
+            _pending: &mut BytesMut,
+            _side: &mut Vec<Side>,
+            _timeout: Option<Duration>,
+        ) -> io::Result<Read> {
+            let mut open = lock(&self.0.0);
+            while !*open {
+                open = self
+                    .0
+                    .1
+                    .wait(open)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+            }
+            Ok(Read::Timeout)
+        }
+    }
+
+    #[test]
+    fn a_session_seen_running_has_already_announced_connected_even_if_closed_at_once() {
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let g = gate.clone();
+        let (session, parts, mut rx) = new_session(move |_| Box::new(GateBackend(g)));
+        assert!(parts.shared.life.opened());
+        let reader = {
+            let (shared, tx) = (parts.shared.clone(), parts.out_tx.clone());
+            std::thread::spawn(move || run_reader(shared, tx, GateSource(gate)))
+        };
+        // The reader is parked in its first read. A consumer that polls `state()` sees Running
+        // and closes straight away.
+        let t0 = Instant::now();
+        while session.state() != SessionState::Running {
+            assert!(t0.elapsed() < Duration::from_secs(5), "never Running");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        session.close();
+        reader.join().unwrap();
+        drop(parts);
+        let mut evs = Vec::new();
+        while let Ok(e) = rx.try_recv() {
+            evs.push(e);
+        }
+        let pos = |want: &SessionEvent| evs.iter().position(|e| e == want);
+        let connected = pos(&SessionEvent::StateChanged(StateChange::Connected));
+        let end = pos(&SessionEvent::End(SessionEnd::ClosedLocally));
+        assert!(connected.is_some(), "Running without Connected: {evs:?}");
+        assert!(connected < end, "Connected must precede End: {evs:?}");
     }
 }
