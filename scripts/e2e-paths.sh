@@ -69,10 +69,10 @@ start_app() {
   [ -z "$W" ] && { echo "no window"; cat "$OUT/app.log"; exit 1; }
   ( while kill -0 $APP 2>/dev/null; do xprop -id "$W" -set WM_NAME poke 2>/dev/null; sleep 0.1; done ) & POKER=$!
   WX=$(xwininfo -id "$W" | awk '/Absolute upper-left X/{print $4}'); WY=$(xwininfo -id "$W" | awk '/Absolute upper-left Y/{print $4}')
-  sleep 2.5
+  sleep 1.2
   $XI move $((WX+600)) $((WY+300))
 }
-stop_app() { kill $APP 2>/dev/null; wait $APP 2>/dev/null; kill $POKER 2>/dev/null; sleep 0.8; }
+stop_app() { kill $APP 2>/dev/null; wait $APP 2>/dev/null; kill $POKER 2>/dev/null; sleep 0.15; }
 
 # --- 1. every Settings section (the search field and its row add 40 px above the section list and pane, so every click position inside Settings is 40 px lower than before)
 start_app
@@ -133,7 +133,7 @@ key space 0.4
 shot 21b-private-ticked
 key Tab 0.3; key Return 2.5
 shot 21c-private-host-key-question
-$XI type "yes"; key Return 2.5
+key y 2.5
 $XI type "$PASSWORD"; key Return 3.0
 shot 21d-private-tab-marker
 check "3: the private quick connect really logged in (the server saw a new login)" '[ "$(sshd_logins)" -gt "$L0" ]'
@@ -150,7 +150,7 @@ $XI type "$PRIV_TEXT"; key Return 2.5
 shot 21e-recent-connections-listed
 check "3: the same address, not private, is in the quick-connect history" '[ "$(dbq "SELECT count(*) FROM history_quick_connect WHERE text='"'"'$PRIV_TEXT'"'"'")" = 1 ]'
 # Not private, so the host key question is a normal one: trust it, log in, and leave the same way.
-$XI type "yes"; key Return 2.5
+key y 2.5
 $XI type "$PASSWORD"; key Return 3.0
 $XI type "exit"; key Return 2.0
 
@@ -187,7 +187,7 @@ key ctrl+shift+f 0.5; $XI type "Forward"; sleep 0.6; key Down 0.4; key Return 2.
 shot 32-forward-bookmark-unlock
 $XI type "$NEWMASTER"; key Return 3.0
 shot 33-forward-host-key
-$XI type "yes"; sleep 0.3; key Return 4.0
+key y 4.0
 shot 34-failed-forward-notice
 stop_app
 
@@ -222,6 +222,7 @@ rm -f "$OUT/marker-shell-ran"
 NEKOTERM_SEED_JSON="{\"default_shell\":\"$OUT/marker-shell.sh\",\"ui.auto_lock_minutes\":0}" NEKOTERM_DATA_DIR="$DATA" cargo test -q --release -p nekoterm seed_settings_json -- --ignored >/dev/null 2>&1
 start_app
 shot 38c-first-tab-with-stored-default-shell
+for _ in $(seq 25); do [ -e "$OUT/marker-shell-ran" ] && break; sleep 0.2; done
 check "first tab started the stored default_shell" '[ -e "$OUT/marker-shell-ran" ]'
 stop_app
 
@@ -250,7 +251,7 @@ key Escape 1.2
 key Return 2.5
 $XI type "$MASTER"; key Return 4.0
 shot 44-alias-bookmark-host-key-prompt
-$XI type "yes"; key Return 5.0
+key y 5.0
 shot 45-alias-bookmark-connected
 check "8: the alias bookmark logged in (HostName, Port and User came from ssh_config; the saved password was used)" '[ "$(accepted)" -gt "$P0" ]'
 stop_app

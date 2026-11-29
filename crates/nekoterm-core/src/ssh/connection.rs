@@ -10,7 +10,7 @@ use super::handler::{ClientHandler, Deadline, HandlerError, LossSignal};
 use super::known_hosts;
 use super::names;
 use super::options::{ConnectOptions, Endpoint, ForwardSpec};
-use super::prompter::{Hop, Progress, Prompter};
+use super::prompter::{Hop, Progress, Prompter, UserRequest, user_answer};
 use super::shell::{self, ShellEvent, ShellOptions, ShellSession};
 use super::transport::{self, BoxStream};
 use super::util::expand_tilde;
@@ -208,6 +208,31 @@ impl SshConnection {
                         (e, _) => e,
                     }));
                 }
+            };
+            // The host key is verified; before any credential is offered, a user name nobody supplied
+            // is asked for (never guessed).
+            let asked_ep;
+            let mut hop = hop;
+            let ep: &Endpoint = if ep.ask_user {
+                let typed = prompter
+                    .user_name(UserRequest {
+                        hop: hop.clone(),
+                        suggestion: ep.user.clone(),
+                    })
+                    .await
+                    .ok_or(SshError::Cancelled)
+                    .map_err(wrap)?;
+                let name = user_answer(&typed, &ep.user)
+                    .map_err(|m| wrap(SshError::Config(m.to_string())))?;
+                hop.user = name.clone();
+                asked_ep = Endpoint {
+                    user: name,
+                    ask_user: false,
+                    ..(*ep).clone()
+                };
+                &asked_ep
+            } else {
+                ep
             };
             let ctx = AuthCtx {
                 ep,
