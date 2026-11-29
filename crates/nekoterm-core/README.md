@@ -176,6 +176,12 @@ jump host can have its own known_hosts file, policy and `HostKeyAlias` (`Endpoin
 block for `ProxyJump` aliases); every hop is verified *before* any credential is offered to it. `StrictHostKeyChecking` policies `yes`, `ask`, `accept-new`, `no` behave as in OpenSSH, except that a changed
 key is never accepted silently. Key types already known for the host are offered first, so a server cannot silently switch type.
 
+**Session-only trust (private connections).** `ConnectOptions::session_trust` (`Some(Arc<SessionHostKeys>)`, not serialised) keeps the
+checks and the questions exactly as above but changes what an accepted key does: a new or changed key that the prompter accepts is
+remembered in that in-memory set and `known_hosts` is neither appended to nor replaced; the same key is not asked about again while
+the set lives (a reconnect of the tab). A key recorded in the file is verified as usual, a revoked one is refused, and a refused one
+is not remembered.
+
 ### Jump hosts and proxies
 
 * `jumps`: any number of hops, each with its own auth, tunnelled with direct-tcpip (tested: 1 and 3 hops; the final host was only

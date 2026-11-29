@@ -8,6 +8,7 @@ use super::options::StrictHostKeyChecking;
 use super::prompter::{
     ChangedHostKey, Hop, MAX_INSTRUCTION_LINES, Progress, Prompter, UnknownHost, Untrusted,
 };
+use super::session_trust::SessionBasis;
 use super::x11::X11Forwarder;
 use russh::client::{self, DisconnectReason, Msg, Session};
 use russh::keys::PublicKeyOrCertificate;
@@ -134,6 +135,8 @@ pub(crate) struct ClientHandler {
     /// The fingerprint of the host key this hop's server presented (set before the key is
     /// judged; the connection only goes on when the key was accepted).
     pub seen_key: Arc<Mutex<Option<String>>>,
+    /// Private connection: accepted keys stay in memory (see `session_trust`).
+    pub session_trust: Option<Arc<super::SessionHostKeys>>,
 }
 
 impl ClientHandler {
@@ -142,6 +145,28 @@ impl ClientHandler {
         let r = fut.await;
         self.deadline.extend(t0.elapsed());
         r
+    }
+
+    /// This key was accepted earlier by this private connection under the same circumstances
+    /// (`basis`): never true without `session_trust`. A key accepted as new does not pass as a
+    /// changed one, and a changed-key acceptance holds only while the recorded keys are the
+    /// same ones that were on record then.
+    fn trusted_for_session(&self, fingerprint: &str, basis: &SessionBasis) -> bool {
+        self.session_trust
+            .as_ref()
+            .is_some_and(|t| t.is_trusted(&self.key_host, self.key_port, fingerprint, basis))
+    }
+
+    /// Private connection: remember an accepted key in memory instead of writing `known_hosts`.
+    /// False when this connection is not private (the caller records the key in the file).
+    fn trust_for_session(&self, fingerprint: &str, basis: SessionBasis) -> bool {
+        match &self.session_trust {
+            Some(t) => {
+                t.trust(&self.key_host, self.key_port, fingerprint, basis);
+                true
+            }
+            None => false,
+        }
     }
 
     async fn verify(&self, key: &russh::keys::ssh_key::PublicKey) -> Result<bool, SshError> {
@@ -160,6 +185,7 @@ impl ClientHandler {
         for w in checked.warnings {
             self.prompter.progress(Progress::Warning(w));
         }
+        let session_only = self.session_trust.is_some();
         match checked.status {
             HostKeyStatus::Known => Ok(true),
             HostKeyStatus::Revoked => Err(SshError::HostKeyRevoked { host, port }),
@@ -169,6 +195,14 @@ impl ClientHandler {
                     port,
                     fingerprint: fingerprint.clone(),
                 };
+                // The policy comes first: a session-trusted key never overrides `yes`.
+                if self.policy == StrictHostKeyChecking::Yes {
+                    return Err(rejected());
+                }
+                // A private connection that already trusted this key as new does not ask again.
+                if self.trusted_for_session(&fingerprint, &SessionBasis::Unknown) {
+                    return Ok(true);
+                }
                 let accept = match self.policy {
                     StrictHostKeyChecking::Yes => return Err(rejected()),
                     StrictHostKeyChecking::AcceptNew | StrictHostKeyChecking::No => true,
@@ -181,12 +215,16 @@ impl ClientHandler {
                                 .iter()
                                 .map(|k| format!("{} {}", k.key_type, k.fingerprint))
                                 .collect(),
+                            session_only,
                         };
                         self.prompt(self.prompter.confirm_unknown_host(info)).await
                     }
                 };
                 if !accept {
                     return Err(rejected());
+                }
+                if self.trust_for_session(&fingerprint, SessionBasis::Unknown) {
+                    return Ok(true);
                 }
                 // A failure to record the key (read-only file, ...) must not
                 // block a connection the user just approved; it will be asked again next time.
@@ -217,6 +255,11 @@ impl ClientHandler {
                 if !may_ask {
                     return Err(refused());
                 }
+                // Accepted earlier in this session only for the very same recorded keys.
+                let basis = SessionBasis::changed(known.iter().map(|k| k.fingerprint.as_str()));
+                if self.trusted_for_session(&fingerprint, &basis) {
+                    return Ok(true);
+                }
                 let info = ChangedHostKey {
                     hop: self.hop.clone(),
                     key_type,
@@ -231,12 +274,16 @@ impl ClientHandler {
                         .map(|k| (k.line, k.key_type, k.fingerprint))
                         .collect(),
                     known_hosts_path: self.known_hosts.clone(),
+                    session_only,
                 };
                 if !self
                     .prompt(self.prompter.confirm_changed_host_key(info))
                     .await
                 {
                     return Err(refused());
+                }
+                if self.trust_for_session(&fingerprint, basis) {
+                    return Ok(true);
                 }
                 if let Err(e) = known_hosts::replace(
                     &self.known_hosts,
