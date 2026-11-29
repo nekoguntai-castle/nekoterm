@@ -160,23 +160,41 @@ pub fn radio(
 }
 
 /// A row of mutually exclusive buttons. `options` are (label, selected, handler) built by the owner.
+///
+/// The bordered box hugs its segments: it is a flex item of an outer row, so it is never wider
+/// than its segments (no empty space after the last one) and never cuts a label off. When the
+/// column is narrower than all the segments, they wrap onto a second line inside the box.
 pub fn segmented(
     id: impl Into<ElementId>,
     p: &Palette,
     segments: Vec<AnyElement>,
 ) -> Stateful<Div> {
-    let mut row = div()
-        .id(id)
+    let mut boxed = div()
         .flex()
         .flex_row()
+        .flex_wrap()
+        .min_w(px(0.0))
+        .max_w_full()
         .rounded(px(4.0))
         .border_1()
         .border_color(hsla(p.border))
-        .overflow_hidden();
+        .overflow_hidden()
+        .debug_selector(|| "segmented-box".to_string());
     for s in segments {
-        row = row.child(s);
+        boxed = boxed.child(s);
     }
-    row
+    div().id(id).flex().flex_row().child(boxed)
+}
+
+/// [`segmented`] for a flex row: it keeps the width of its segments and never shrinks or wraps
+/// (the row is the caller's to size). Use [`segmented`] itself in a form row, where the column's
+/// width is the limit and the control wraps inside it.
+pub fn segmented_fit(
+    id: impl Into<ElementId>,
+    p: &Palette,
+    segments: Vec<AnyElement>,
+) -> Stateful<Div> {
+    segmented(id, p, segments).flex_none()
 }
 
 /// One segment of [`segmented`].
@@ -187,8 +205,13 @@ pub fn segment(
     p: &Palette,
     on_pick: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
+    let label: SharedString = label.into();
+    let selector_label = label.clone();
     let el = div()
         .id(id)
+        .debug_selector(move || format!("segment-{selector_label}"))
+        .flex_none()
+        .whitespace_nowrap()
         .px(px(10.0))
         .py(px(4.0))
         .text_size(px(13.0))
@@ -199,7 +222,7 @@ pub fn segment(
         .tab_index(0)
         .cursor_pointer()
         .on_click(on_pick)
-        .child(label.into());
+        .child(label);
     focus_ring(el, p).into_any_element()
 }
 
@@ -280,4 +303,136 @@ pub fn badge(
         .text_color(hsla(fg))
         .text_size(px(12.0))
         .child(text.into())
+}
+
+#[cfg(all(test, not(windows)))]
+mod tests {
+    use super::*;
+    use gpui::{Bounds, Context, Pixels, Render, TestAppContext, VisualTestContext, size};
+
+    /// A window holding `form_row("Option", None, segmented(..))`, as Settings lays it out.
+    struct Probe {
+        labels: &'static [&'static str],
+    }
+
+    impl Render for Probe {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let p = Palette::from_theme(&nekoterm_store::theme::builtin_themes()[0]);
+            let segs = self
+                .labels
+                .iter()
+                .enumerate()
+                .map(|(i, l)| segment(("seg", i), *l, i == 0, &p, |_, _, _| {}))
+                .collect();
+            div().size_full().child(form_row(
+                "Option",
+                None,
+                segmented("seg-test", &p, segs),
+                &p,
+            ))
+        }
+    }
+
+    /// Open a window `width` wide and return the bounds of the bordered box and of each segment.
+    fn lay_out(
+        cx: &mut TestAppContext,
+        width: f32,
+        labels: &'static [&'static str],
+    ) -> (Bounds<Pixels>, Vec<Bounds<Pixels>>) {
+        let (_, cx): (_, &mut VisualTestContext) = cx.add_window_view(|_, _| Probe { labels });
+        cx.simulate_resize(size(px(width), px(400.0)));
+        cx.run_until_parked();
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        let boxed = cx.debug_bounds("segmented-box").expect("box laid out");
+        let segs = labels
+            .iter()
+            .map(|l| {
+                let name: &'static str = Box::leak(format!("segment-{l}").into_boxed_str());
+                cx.debug_bounds(name).expect("segment laid out")
+            })
+            .collect();
+        (boxed, segs)
+    }
+
+    #[gpui::test]
+    fn the_box_hugs_its_segments_when_there_is_room(cx: &mut TestAppContext) {
+        let (boxed, segs) = lay_out(cx, 900.0, &["None", "Mica", "Mica Alt", "Acrylic"]);
+        let last = segs.last().expect("segments");
+        // The box ends one border width after the last segment: no empty space.
+        let gap = boxed.right() - last.right();
+        assert!(
+            gap >= px(0.0) && gap <= px(2.0),
+            "empty space after the last segment: box right {:?}, last segment right {:?}",
+            boxed.right(),
+            last.right()
+        );
+    }
+
+    #[gpui::test]
+    fn a_narrow_column_wraps_instead_of_cutting_a_label(cx: &mut TestAppContext) {
+        let labels: &'static [&'static str] = &["Stable", "Release candidates", "Nightly builds"];
+        let (boxed, segs) = lay_out(cx, 400.0, labels);
+        for (l, s) in labels.iter().zip(&segs) {
+            assert!(
+                s.right() <= boxed.right(),
+                "segment {l:?} is clipped: segment {s:?}, box {boxed:?}"
+            );
+        }
+        assert!(
+            segs.last().map(|s| s.origin.y) > segs.first().map(|s| s.origin.y),
+            "segments did not wrap: {segs:?}"
+        );
+    }
+
+    /// A flex row (as the quick-connect bar and the forwarding card lay out): a fixed label, then
+    /// the control. The row is narrower than label + segments.
+    struct RowProbe;
+
+    impl Render for RowProbe {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let p = Palette::from_theme(&nekoterm_store::theme::builtin_themes()[0]);
+            let segs = ["Local", "Remote", "Dynamic"]
+                .iter()
+                .enumerate()
+                .map(|(i, l)| segment(("row-seg", i), *l, i == 0, &p, |_, _, _| {}))
+                .collect();
+            div().size_full().child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(div().flex_none().w(px(120.0)).child("When it exists"))
+                    .child(segmented_fit("row-test", &p, segs)),
+            )
+        }
+    }
+
+    #[gpui::test]
+    fn a_control_in_a_narrow_flex_row_keeps_its_width_and_does_not_wrap(cx: &mut TestAppContext) {
+        let (_, cx): (_, &mut VisualTestContext) = cx.add_window_view(|_, _| RowProbe);
+        // Wide enough for the label and about half of the segments.
+        cx.simulate_resize(size(px(200.0), px(400.0)));
+        cx.run_until_parked();
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        let boxed = cx.debug_bounds("segmented-box").expect("box laid out");
+        let segs: Vec<_> = ["Local", "Remote", "Dynamic"]
+            .iter()
+            .map(|l| {
+                let name: &'static str = Box::leak(format!("segment-{l}").into_boxed_str());
+                cx.debug_bounds(name).expect("segment laid out")
+            })
+            .collect();
+        assert!(
+            segs.iter().all(|s| s.origin.y == segs[0].origin.y),
+            "the segments wrapped: {segs:?}"
+        );
+        let sum = segs.iter().fold(px(0.0), |a, s| a + s.size.width);
+        assert!(
+            boxed.size.width >= sum,
+            "the box shrank below its segments: box {boxed:?}, segments {segs:?}"
+        );
+    }
 }
