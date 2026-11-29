@@ -32,6 +32,9 @@ XVFB=$!
 cleanup() { kill "${POKER:-0}" 2>/dev/null; kill "$XVFB" 2>/dev/null; }
 trap cleanup EXIT
 for _ in $(seq 50); do [ -e "/tmp/.X11-unix/X$N" ] && break; sleep 0.1; done
+# The socket file can exist before Xvfb accepts connections; the app panics ("Failed to initialize X11
+# client") if it starts too early. Wait until the server answers (scripts/lib-xvfb.sh).
+. "$ROOT/scripts/lib-xvfb.sh"; ensure_xvfb || exit 1
 
 "$BIN" ${NEKOTERM_SELFTEST_ARGS:-} --selftest "$OUT" >"$OUT/app.log" 2>&1 &
 APP=$!
