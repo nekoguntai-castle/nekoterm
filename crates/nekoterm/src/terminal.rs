@@ -334,6 +334,9 @@ impl Dimensions for Dims {
     }
 }
 
+/// The emulator of a session that ended, handed to its successor (see `history`).
+pub type Carried = Arc<FairMutex<Term<Listener>>>;
+
 /// One emulated terminal plus the session behind it.
 pub struct Terminal {
     pub term: Arc<FairMutex<Term<Listener>>>,
@@ -390,6 +393,7 @@ impl Terminal {
     /// Start the emulator on a connected session with scrollback and cursor shape from `opts`, and a
     /// session log that is attached before the first byte is read (so the log holds everything the
     /// tab shows).
+    #[cfg(test)]
     pub fn start_logged(
         connected: Connected,
         cols: u16,
@@ -397,6 +401,20 @@ impl Terminal {
         theme: Arc<Theme>,
         opts: EmuOptions,
         log: Option<nekoterm_core::log::SessionLog>,
+    ) -> Result<(Terminal, UnboundedReceiver<()>), String> {
+        Terminal::start_carrying(connected, cols, rows, theme, opts, log, None)
+    }
+
+    /// [`Terminal::start_logged`], taking over the text of `carry` (the emulator of the session
+    /// this one replaces: a reconnect) with a marker line under it, see `history`.
+    pub fn start_carrying(
+        connected: Connected,
+        cols: u16,
+        rows: u16,
+        theme: Arc<Theme>,
+        opts: EmuOptions,
+        log: Option<nekoterm_core::log::SessionLog>,
+        carry: Option<Carried>,
     ) -> Result<(Terminal, UnboundedReceiver<()>), String> {
         let theme = Arc::new(Mutex::new(theme));
         let (wake, wake_rx) = unbounded();
@@ -414,7 +432,19 @@ impl Terminal {
             cols: usize::from(cols),
             lines: usize::from(rows),
         };
-        let term = Arc::new(FairMutex::new(Term::new(config, &dims, listener.clone())));
+        let mut fresh = Term::new(config, &dims, listener.clone());
+        if let Some(old) = carry {
+            let (h, m) = crate::clock::local_hour_minute();
+            // The old emulator no longer parses (its session was closed first); a lock held by
+            // its last batch is waited for.
+            crate::history::carry_over(
+                &mut old.lock(),
+                &mut fresh,
+                &crate::history::marker_text(h, m),
+                opts.config(),
+            );
+        }
+        let term = Arc::new(FairMutex::new(fresh));
 
         let events = connected.events;
         let thread_term = term.clone();
