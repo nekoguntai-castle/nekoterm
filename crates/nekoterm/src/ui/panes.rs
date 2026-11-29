@@ -451,6 +451,25 @@ impl<S> Workspace<S> {
             .is_some_and(|t| t.zoomed.take().is_some())
     }
 
+    /// Move the tab at `from` so it sits at index `to` (the others shift to make room). The
+    /// active tab stays the same tab (the index follows it); panes, layouts, zoom and each tab's
+    /// active pane are untouched, since only the order of `tabs` changes. False, and nothing
+    /// moves, for a position that is not a tab or when `from == to`.
+    pub fn move_tab(&mut self, from: usize, to: usize) -> bool {
+        let n = self.tabs.len();
+        if from >= n || to >= n || from == to {
+            return false;
+        }
+        let shown = self.tabs.get(self.active).map(|t| t.id);
+        let t = self.tabs.remove(from);
+        self.tabs.insert(to, t);
+        if let Some(id) = shown {
+            self.active = self.tab_index_by_id(id).unwrap_or(0);
+        }
+        self.debug_check();
+        true
+    }
+
     /// The rules between the tree, the map, the active pane and the zoom, as a result.
     pub fn check(&self) -> Result<(), String> {
         let mut all = std::collections::HashSet::new();
@@ -1587,5 +1606,112 @@ mod tests {
         assert_eq!(ws.tabs[0].active, n, "it is its own tab's active pane");
         assert_eq!(ws.tabs[0].zoomed, None);
         ws.check().expect("consistent");
+    }
+
+    /// Tabs with ids 1..=n (the first pane of each is a new id); the shown tab is `active`.
+    fn strip(n: usize, active: usize) -> Workspace<Fake> {
+        let mut ws: Workspace<Fake> = Workspace::default();
+        for i in 0..n {
+            ws.push_tab(i as u64 + 1, format!("t{i}"), PaneId::alloc(), fake("p"));
+        }
+        ws.active = active;
+        ws
+    }
+
+    fn order(ws: &Workspace<Fake>) -> Vec<u64> {
+        ws.tabs.iter().map(|t| t.id).collect()
+    }
+
+    #[test]
+    fn moving_a_tab_reorders_and_the_shown_tab_stays_the_same_tab() {
+        // The shown tab is moved: the index follows it, both ways.
+        let mut ws = strip(4, 1);
+        assert!(ws.move_tab(1, 3));
+        assert_eq!((order(&ws), ws.active), (vec![1, 3, 4, 2], 3));
+        assert!(ws.move_tab(3, 0));
+        assert_eq!((order(&ws), ws.active), (vec![2, 1, 3, 4], 0));
+        // Another tab moves across the shown one, from the left and from the right.
+        let mut ws = strip(4, 2);
+        assert!(ws.move_tab(0, 3));
+        assert_eq!((order(&ws), ws.active), (vec![2, 3, 4, 1], 1));
+        assert_eq!(ws.tabs[ws.active].id, 3);
+        assert!(ws.move_tab(3, 0));
+        assert_eq!((order(&ws), ws.active), (vec![1, 2, 3, 4], 2));
+        // Another tab moves without crossing the shown one: its index does not change.
+        let mut ws = strip(4, 0);
+        assert!(ws.move_tab(2, 3));
+        assert_eq!((order(&ws), ws.active), (vec![1, 2, 4, 3], 0));
+        ws.check().expect("consistent");
+    }
+
+    #[test]
+    fn moving_a_tab_to_the_ends_and_to_nowhere() {
+        let mut ws = strip(3, 2);
+        assert!(ws.move_tab(0, 2), "first to last");
+        assert_eq!((order(&ws), ws.active), (vec![2, 3, 1], 1));
+        assert!(ws.move_tab(2, 0), "last to first");
+        assert_eq!((order(&ws), ws.active), (vec![1, 2, 3], 2));
+        // Same place, and places that are not tabs: nothing happens.
+        assert!(!ws.move_tab(1, 1));
+        assert!(!ws.move_tab(0, 3));
+        assert!(!ws.move_tab(3, 0));
+        assert_eq!((order(&ws), ws.active), (vec![1, 2, 3], 2));
+        let mut one = strip(1, 0);
+        assert!(!one.move_tab(0, 0));
+        let mut none: Workspace<Fake> = Workspace::default();
+        assert!(!none.move_tab(0, 1));
+        assert_eq!(none.active, 0);
+    }
+
+    #[test]
+    fn moving_a_tab_keeps_panes_zoom_and_each_tabs_active_pane() {
+        let mut ws = strip(3, 0);
+        let first = ws.tabs[0].active;
+        let second = PaneId::alloc();
+        assert!(add(&mut ws, 0, Axis::Horizontal, second, fake("b")));
+        ws.tabs[0].active = second;
+        assert_eq!(ws.toggle_zoom(0), Some(true));
+        let before: Vec<_> = {
+            let mut v: Vec<PaneId> = ws.panes().map(|(i, _)| i).collect();
+            v.sort();
+            v
+        };
+        assert!(ws.move_tab(0, 2));
+        assert_eq!(ws.active, 2, "the shown tab is the moved one");
+        assert_eq!(ws.tabs[2].zoomed, Some(second));
+        assert_eq!(ws.tabs[2].active, second);
+        assert_eq!(ws.tabs[2].layout.leaves(), vec![first, second]);
+        assert_eq!(ws.active_pane_id(), Some(second), "the keyboard's pane");
+        let mut after: Vec<PaneId> = ws.panes().map(|(i, _)| i).collect();
+        after.sort();
+        assert_eq!(before, after);
+        ws.check().expect("consistent");
+        // Every tab is still found by the pane that lives in it.
+        for (i, t) in ws.tabs.iter().enumerate() {
+            for l in t.layout.leaves() {
+                assert_eq!(ws.tab_index_of(l), Some(i));
+            }
+        }
+    }
+
+    #[test]
+    fn random_moves_keep_every_rule_and_the_shown_tab() {
+        for seed in 0..30u64 {
+            let mut rng = Lcg(seed);
+            let n = 2 + rng.next(6);
+            let mut ws = strip(n, rng.next(n));
+            for step in 0..100 {
+                let shown = ws.tabs[ws.active].id;
+                let (from, to) = (rng.next(n), rng.next(n));
+                let mut want = order(&ws);
+                let moved = ws.move_tab(from, to);
+                assert_eq!(moved, from != to, "seed {seed} step {step}");
+                let t = want.remove(from);
+                want.insert(to, t);
+                assert_eq!(order(&ws), want, "seed {seed} step {step}");
+                assert_eq!(ws.tabs[ws.active].id, shown, "seed {seed} step {step}");
+                ws.check().expect("consistent");
+            }
+        }
     }
 }

@@ -16,6 +16,8 @@ pub mod scroll;
 pub mod select;
 pub mod slider;
 pub mod split;
+pub mod tab_drag;
+pub mod tab_number;
 pub mod tabs;
 pub mod text_buffer;
 pub mod text_field;
