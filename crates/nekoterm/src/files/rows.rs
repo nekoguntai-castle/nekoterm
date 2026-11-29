@@ -49,6 +49,7 @@ impl Render for DragLabel {
 
 type ClickFn = Rc<dyn Fn(&[u8], Mods, usize, &mut Window, &mut App)>;
 type DragFn = Rc<dyn Fn(&super::model::FileEntry) -> DragData>;
+type MenuFn = Rc<dyn Fn(&[u8], gpui::Point<gpui::Pixels>, &mut Window, &mut App)>;
 type DropFn = Rc<dyn Fn(&super::model::FileEntry, &DragData, &mut Window, &mut App)>;
 
 /// What a list's owner supplies.
@@ -61,6 +62,8 @@ pub struct Hooks {
     pub drag: Option<DragFn>,
     /// A drop onto a folder row.
     pub drop_on_folder: Option<DropFn>,
+    /// A right click on a row (the entry's name and where the pointer is).
+    pub menu: Option<MenuFn>,
 }
 
 pub fn kind_glyph(kind: FileType) -> &'static str {
@@ -214,6 +217,13 @@ pub fn render_rows(
                         cx.stop_propagation();
                         drop(&entry, d, w, cx)
                     });
+            }
+            if let Some(menu) = hooks.menu.clone() {
+                let entry = e.raw.clone();
+                row = row.on_mouse_down(gpui::MouseButton::Right, move |ev, w, cx| {
+                    cx.stop_propagation();
+                    menu(&entry, ev.position, w, cx)
+                });
             }
             let focus = hooks.focus.clone();
             let click = hooks.click.clone();

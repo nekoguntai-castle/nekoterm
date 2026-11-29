@@ -122,7 +122,10 @@ mod tests {
     #[test]
     fn the_tab_bar_button_shows_for_a_running_ssh_shell_and_hides_while_its_files_are_open() {
         assert!(chrome_button(true, false));
-        assert!(!chrome_button(true, true), "files already open for the host");
+        assert!(
+            !chrome_button(true, true),
+            "files already open for the host"
+        );
         assert!(!chrome_button(false, false), "not an SSH shell");
         assert!(!chrome_button(false, true));
     }

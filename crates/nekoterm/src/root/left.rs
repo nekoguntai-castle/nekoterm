@@ -138,6 +138,7 @@ impl Root {
         let sub = cx.subscribe_in(&view, window, |this, _v, ev, window, cx| match ev {
             LocalEvent::App(r) => this.handle_request(r.clone(), None, window, cx),
             LocalEvent::Leave => this.leave_dock(window, cx),
+            LocalEvent::Menu(m) => this.open_files_menu(m.clone(), window, cx),
         });
         self.local = Some((view, sub));
     }
@@ -345,6 +346,7 @@ impl Root {
                 self.sync_unlock_dialog(window, cx);
             }
             SshEvent::LeaveFiles => self.leave_dock(window, cx),
+            SshEvent::FilesMenu(m) => self.open_files_menu(m.clone(), window, cx),
             // A prompt or a failed transfer in a browser nobody is looking at: the switch says so.
             SshEvent::TitleChanged | SshEvent::WantsFocus | SshEvent::Established => cx.notify(),
             _ => {}
@@ -862,21 +864,75 @@ impl Root {
             .ws
             .tab_index_of(pane)
             .map(|tab| {
-                self.ws.panes_of(tab).into_iter().any(|(_, p)| match &p.view {
-                    Pane::Ssh(f) => {
-                        let f = f.read(cx);
-                        f.is_files() && !f.is_failed_or_ended() && f.host_key() == host
-                    }
-                    _ => false,
-                })
+                self.ws
+                    .panes_of(tab)
+                    .into_iter()
+                    .any(|(_, p)| match &p.view {
+                        Pane::Ssh(f) => {
+                            let f = f.read(cx);
+                            f.is_files() && !f.is_failed_or_ended() && f.host_key() == host
+                        }
+                        _ => false,
+                    })
             })
             .unwrap_or(false);
         let docked = self.dock_visible()
             && self.panel.side.shows_remote()
-            && self.dock_at(&host).is_some_and(|i| match &self.docks[i].state.view {
-                Pane::Ssh(d) => !d.read(cx).is_failed_or_ended(),
-                _ => false,
-            });
+            && self
+                .dock_at(&host)
+                .is_some_and(|i| match &self.docks[i].state.view {
+                    Pane::Ssh(d) => !d.read(cx).is_failed_or_ended(),
+                    _ => false,
+                });
         files_toggle::chrome_button(v.files_available(), in_tab || docked)
+    }
+}
+
+impl Root {
+    /// A file row's right-click menu. The browser gave the entries and takes the answer.
+    pub(super) fn open_files_menu(
+        &mut self,
+        req: crate::files::menu::MenuRequest,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::ui::menu::{ContextMenu, MenuEvent};
+        if self.focus_state(window, cx).blocks_content() {
+            return;
+        }
+        let choose = req.choose.clone();
+        let menu = cx.new(|cx| ContextMenu::new(req.items, req.at, self.palette, cx));
+        let sub = cx.subscribe_in(
+            &menu,
+            window,
+            move |this, _m, ev: &MenuEvent, window, cx| {
+                this.files_menu = None;
+                if let MenuEvent::Chosen(id) = ev {
+                    choose(id, cx);
+                }
+                this.sync_focus(window, cx);
+                cx.notify();
+            },
+        );
+        self.files_menu = Some((menu, sub));
+        cx.notify();
+    }
+
+    /// Close the menu when what it was for is gone: the window lost focus, a dialog or the
+    /// palette opened.
+    pub(super) fn check_files_menu(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if self.files_menu.is_none() {
+            return;
+        }
+        if !window.is_window_active() || self.palette_view.is_some() || !self.modals.is_empty() {
+            self.files_menu = None;
+            let this = cx.entity();
+            window.defer(cx, move |window, cx| {
+                this.update(cx, |r, cx| {
+                    r.sync_focus(window, cx);
+                    cx.notify();
+                })
+            });
+        }
     }
 }

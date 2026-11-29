@@ -14,6 +14,7 @@ pub mod dest;
 pub mod dialogs;
 pub mod drag;
 pub mod local;
+pub mod menu;
 pub mod model;
 pub mod ops;
 pub mod rows;
@@ -81,6 +82,8 @@ pub enum FilesEvent {
     Attention,
     /// Esc with nothing left to cancel or clear: the keyboard goes back to the terminal.
     Leave,
+    /// A right click on a row: the window draws the menu.
+    Menu(menu::MenuRequest),
 }
 
 /// The state of the connection under the pane, as the SSH view reports it.
@@ -1342,6 +1345,77 @@ impl FilesView {
         );
     }
 
+    // ------------------------------------------------------------ row menu
+
+    /// A right click on the entry named `name`: a row outside the selection becomes the
+    /// selection, then the window opens the menu.
+    fn row_menu(&mut self, name: &[u8], at: gpui::Point<gpui::Pixels>, cx: &mut Context<Self>) {
+        let Some(row) = self.listing.row_of(name) else {
+            return;
+        };
+        if !self.sel.is_selected(name) {
+            self.sel.click(row, Mods::None, &self.listing);
+        }
+        let kind = self.listing.at(row).map_or(FileType::Unknown, |e| e.kind);
+        let picked = self.sel.visible_count(&self.listing);
+        let items = menu::remote_items(kind, picked, self.link == Link::Up);
+        let me = cx.weak_entity();
+        cx.emit(FilesEvent::Menu(menu::MenuRequest {
+            items,
+            at,
+            choose: Rc::new(move |id, cx| {
+                let id = id.to_string();
+                let _ = me.update(cx, |v, cx| v.menu_chosen(&id, cx));
+            }),
+        }));
+        cx.notify();
+    }
+
+    fn menu_chosen(&mut self, id: &str, cx: &mut Context<Self>) {
+        use menu::Choice;
+        match Choice::parse(id) {
+            Some(Choice::Open) => {
+                if let Some(row) = self.sel.cursor_row(&self.listing) {
+                    self.open_row(row, cx);
+                }
+            }
+            Some(Choice::Download) => self.download_selected(cx),
+            Some(Choice::Rename) => self.rename_prompt(cx),
+            Some(Choice::Delete) => self.delete_prompt(cx),
+            Some(Choice::CopyPath) => self.copy_path(cx),
+            Some(Choice::Properties) => self.show_properties(cx),
+            None => {}
+        }
+        // Back to the list: the keyboard goes on from there.
+        self.focus_list_soon(cx);
+    }
+
+    fn show_properties(&mut self, cx: &mut Context<Self>) {
+        let Some(e) = self
+            .sel
+            .cursor_row(&self.listing)
+            .and_then(|r| self.listing.at(r))
+            .cloned()
+        else {
+            return;
+        };
+        let (path, _) = copyable_path(self.cwd.join(&e.raw).as_bytes());
+        let details = menu::properties(&e, &path);
+        cx.emit(FilesEvent::App(AppRequest::Open(DialogKind::Confirm(
+            ConfirmSpec {
+                title: "Properties".into(),
+                message: String::new(),
+                confirm_label: "OK".into(),
+                danger: false,
+                unattended: false,
+                quiet_period: false,
+                alt: None,
+                details: menu::detail_lines(details),
+                then: Rc::new(|_w, _cx| {}),
+            },
+        ))));
+    }
+
     // ------------------------------------------------------------ transfers
 
     fn new_batch(&mut self) -> u64 {
@@ -2119,6 +2193,13 @@ impl FilesView {
             .collect();
         let hooks = rows::Hooks {
             key: "frow",
+            menu: Some(Rc::new({
+                let m = me.clone();
+                move |name, at, _w, cx| {
+                    let name = name.to_vec();
+                    m.update(cx, |v, cx| v.row_menu(&name, at, cx));
+                }
+            })),
             focus: self.focus.clone(),
             click: Rc::new(move |name, mods, count, _w, cx| {
                 let name = name.to_vec();

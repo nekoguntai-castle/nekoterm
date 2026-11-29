@@ -418,6 +418,8 @@ pub enum SshEvent {
     ContextMenu(crate::term_menu::MenuRequest),
     /// Esc in a file browser with nothing left to cancel (the docked browser gives the keyboard back).
     LeaveFiles,
+    /// A right click on a row of the file browser inside: the window draws the menu.
+    FilesMenu(crate::files::menu::MenuRequest),
     TitleChanged,
     /// The terminal inside sent what the user typed (broadcast typing may pass it on).
     Typed(Typed),
@@ -1803,6 +1805,7 @@ impl SshView {
                     self._files_sub = Some(cx.subscribe(&view, |_this, _v, ev, cx| match ev {
                         FilesEvent::App(r) => cx.emit(SshEvent::App(r.clone())),
                         FilesEvent::Leave => cx.emit(SshEvent::LeaveFiles),
+                        FilesEvent::Menu(m) => cx.emit(SshEvent::FilesMenu(m.clone())),
                         FilesEvent::TitleChanged | FilesEvent::Attention => {
                             cx.emit(SshEvent::TitleChanged)
                         }

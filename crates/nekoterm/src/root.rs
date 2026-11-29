@@ -525,6 +525,8 @@ pub struct Root {
     term_menu: Option<ctx_menu::TermMenu>,
     /// A tab's right-click menu, while it is open (`root/tab_menu.rs`).
     tab_menu: Option<tab_menu::TabMenu>,
+    /// The right-click menu of a file row, while it is open (`root/left.rs`).
+    files_menu: Option<(Entity<crate::ui::menu::ContextMenu>, Subscription)>,
     /// The tab strip's scroll, so the active tab can be brought into view (`reveal_active_tab`).
     tab_scroll: gpui::ScrollHandle,
     /// The tab strip last drawn for: (active tab id, tab count). A change means: reveal the active tab.
@@ -873,6 +875,7 @@ impl Root {
             palette_view: None,
             term_menu: None,
             tab_menu: None,
+            files_menu: None,
             tab_scroll: gpui::ScrollHandle::new(),
             tab_seen: (0, 0),
             tab_reveal: 0,
@@ -2154,6 +2157,7 @@ impl Root {
         let sub = cx.subscribe_in(&view, window, move |this, v, ev, window, cx| match ev {
             _ if this.dock_by_id(id).is_some() => this.dock_event(id, ev, window, cx),
             SshEvent::LeaveFiles => {}
+            SshEvent::FilesMenu(m) => this.open_files_menu(m.clone(), window, cx),
             SshEvent::TitleChanged => this.pane_title_changed(id, window, cx),
             SshEvent::Typed(t) => this.typed_in(id, t, cx),
             SshEvent::ContextMenu(r) => this.open_term_menu(id, r.clone(), window, cx),
@@ -3349,7 +3353,8 @@ impl Root {
         FocusState {
             menu_open: self.sidebar.read(cx).menu_open()
                 || self.term_menu.is_some()
-                || self.tab_menu.is_some(),
+                || self.tab_menu.is_some()
+                || self.files_menu.is_some(),
             palette_open: self.palette_view.is_some(),
             modals: self.modals.iter().map(|m| m.id).collect(),
             ssh_prompt_in_active_tab: self
@@ -6400,6 +6405,7 @@ impl Render for Root {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.check_term_menu(window, cx);
         self.check_tab_menu(window, cx);
+        self.check_files_menu(window, cx);
         // A window resized across the narrow limit shows or hides the left panel (once, after this
         // frame: the layout of the panes follows).
         let width = f32::from(window.viewport_size().width);
@@ -6673,6 +6679,9 @@ impl Render for Root {
         root = root.child(body);
         if let Some(m) = &self.tab_menu {
             root = root.child(m.element());
+        }
+        if let Some((m, _)) = &self.files_menu {
+            root = root.child(m.clone());
         }
         if let Some(m) = &self.term_menu {
             root = root.child(m.element());
