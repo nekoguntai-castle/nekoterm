@@ -6589,8 +6589,8 @@ impl Render for Root {
         if let Some(m) = &self.term_menu {
             root = root.child(m.element());
         }
-        for m in &self.modals {
-            root = root.child(crate::ui::modal::backdrop(m.view.clone()));
+        for (depth, m) in self.modals.iter().enumerate() {
+            root = root.child(crate::ui::modal::backdrop(m.view.clone(), depth));
         }
         let wait_text = "Waiting for the system keychain. If it shows an unlock dialog, unlock it there. Press Cancel, or use the command palette (\"Cancel waiting for the system keychain\").";
         if self.keychain_waiting {
