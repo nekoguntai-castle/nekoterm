@@ -50,7 +50,7 @@ impl BgUi {
             bg_image::spec_of(s).map_or(String::new(), |sp| sp.path.display().to_string());
         let path = cx.new(|cx| {
             TextField::new("settings-bg-image", cx)
-                .placeholder("or type the path of a picture")
+                .placeholder("Path to a picture")
                 .with_text(&current)
         });
         let sub = cx.subscribe(&path, |this, _f, ev: &FieldEvent, cx| match ev {
@@ -431,6 +431,7 @@ impl SettingsDialog {
         let info = with_tooltip(
             div()
                 .id("bg-opacity-info")
+                .flex_none()
                 .flex()
                 .items_center()
                 .justify_center()
@@ -465,6 +466,7 @@ impl SettingsDialog {
             .child(
                 div()
                     .w(px(40.0))
+                    .flex_none()
                     .text_size(px(13.0))
                     .text_color(hsla(p.text))
                     .child(format!("{opacity}%")),
@@ -660,6 +662,7 @@ impl SettingsDialog {
             .child(
                 div()
                     .w(px(40.0))
+                    .flex_none()
                     .text_size(px(13.0))
                     .text_color(hsla(p.text))
                     .child(format!("{dim}%")),
@@ -742,15 +745,15 @@ impl SettingsDialog {
                 p,
                 cx,
             ))
-            .child(self.setting_row(
+            .child(self.setting_row_stacked(
                 bg_effect::EFFECT_KEY,
                 form_row_stacked("Window effect", None, effect, p),
                 p,
                 cx,
             ))
-            .child(self.setting_row(
+            .child(self.setting_row_stacked(
                 bg_image::KEY,
-                form_row(
+                form_row_stacked(
                     "Background image",
                     Some("PNG, JPEG, WebP, GIF or BMP, up to 20 MB".into()),
                     image,
@@ -759,7 +762,7 @@ impl SettingsDialog {
                 p,
                 cx,
             ))
-            .child(self.setting_row(
+            .child(self.setting_row_stacked(
                 bg_image::FIT_KEY,
                 form_row_stacked("Image fit", None, fit, p),
                 p,
@@ -777,7 +780,7 @@ impl SettingsDialog {
                 p,
                 cx,
             ))
-            .child(self.setting_row(
+            .child(self.setting_row_stacked(
                 crate::readable::KEY,
                 form_row_stacked(
                     "Minimum contrast",
