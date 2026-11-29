@@ -39,10 +39,18 @@ impl Root {
         let Some(ps) = self.ws.pane(pane) else { return };
         // The same predicate as the Files button (a running shell, in a pane that has one).
         let ssh = matches!(&ps.view, Pane::Ssh(v) if v.read(cx).files_available());
+        let tab = self.ws.tabs.get(self.ws.active);
         let state = MenuState {
             selection: req.selection,
             url: req.url,
             ssh,
+            panes: tab.map_or(1, |t| t.layout.leaves().len()),
+            zoomed: tab.is_some_and(|t| t.zoomed.is_some()),
+            keys: term_menu::PaneKeys {
+                zoom: self.keymap.label(&Action::ToggleZoom),
+                close_pane: self.keymap.label(&Action::ClosePane),
+                close_tab: self.keymap.label(&Action::CloseTab),
+            },
         };
         let items = term_menu::items(&state);
         let menu = cx.new(|cx| ContextMenu::new(items, req.at, self.palette, cx));
@@ -160,6 +168,10 @@ impl Root {
                 window,
                 cx,
             ),
+            // The keys' own actions: Close pane asks about a running session or transfers, and
+            // with one pane it is the tab's own close question.
+            Cmd::ClosePane => self.run_action(Action::ClosePane, window, cx),
+            Cmd::ZoomPane => self.run_action(Action::ToggleZoom, window, cx),
             Cmd::OpenFiles => self.open_files(None, window, cx),
         }
     }
