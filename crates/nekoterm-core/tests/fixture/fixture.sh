@@ -118,6 +118,10 @@ start() {
       p=$(port_of "$1" "$2" 2>/dev/null || true)
       [ -n "$p" ] && (exec 3<>/dev/tcp/127.0.0.1/$p && head -c4 <&3 | grep -q SSH-) 2>/dev/null || ok=0
     done
+    # The inner host is started after the bastion and is only reachable from it, so the checks above say nothing
+    # about it. Wait until the bastion itself can reach inner:22 and sees an SSH banner; otherwise the first
+    # ProxyJump test can race the inner sshd and fail with "server refused to open channel: ConnectFailed".
+    $RT exec $BASTION bash -c 'exec 3<>/dev/tcp/inner/22 && head -c4 <&3 | grep -q SSH-' >/dev/null 2>&1 || ok=0
     [ $ok = 1 ] && break
     sleep 0.2
   done
