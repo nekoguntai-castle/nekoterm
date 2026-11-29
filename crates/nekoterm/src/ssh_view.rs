@@ -1012,6 +1012,25 @@ impl SshView {
         }
     }
 
+    /// This view is a Files pane (it keeps that kind through reconnects).
+    pub fn is_files(&self) -> bool {
+        self.files_mode
+    }
+
+    /// Which host this pane is for, as the Files toggle compares hosts: its bookmark, or else
+    /// its connection target (user, host, port).
+    pub fn host_key(&self) -> crate::files_toggle::HostKey {
+        match &self.start.bookmark_id {
+            Some(b) => crate::files_toggle::HostKey::Bookmark(b.clone()),
+            None => crate::files_toggle::HostKey::Target {
+                user: self.start.opts.target.user.clone(),
+                host: self.start.opts.target.host.clone(),
+                port: self.start.opts.target.port,
+                private: self.start.private,
+            },
+        }
+    }
+
     pub fn files_view(&self) -> Option<Entity<crate::files::FilesView>> {
         self.files.clone()
     }

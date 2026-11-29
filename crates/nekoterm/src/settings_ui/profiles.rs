@@ -42,6 +42,14 @@ pub const PROFILE_KEYS: &[&str] = &[
     "cursor_blink",
     "scrollback_lines",
     "copy_on_select",
+    "ui.window_opacity",
+    "ui.window_backdrop",
+    "ui.bg_image",
+    "ui.bg_image_fit",
+    "ui.bg_image_position",
+    "ui.bg_image_dim",
+    "ui.min_contrast",
+    "ui.tab_tint",
 ];
 
 /// The value of the "no default profile" entry of the default selector.
@@ -80,8 +88,30 @@ fn is_blank(key: &str, v: &Value) -> bool {
     matches!(key, "font_family" | "theme_id") && v.as_str().is_some_and(|s| s.trim().is_empty())
 }
 
+/// What a profile that sets nothing for `info` gets from Settings: the stored value, or the
+/// setting's default when nothing is stored (an absent `ui.*` key). The opacity also counts a
+/// see-through material stored by an earlier build.
+fn inherited_value(info: &SettingInfo, global: &AppSettings) -> Value {
+    if info.key == crate::bg_effect::OPACITY_KEY {
+        return json!(crate::bg_effect::opacity(global));
+    }
+    let v = info.stored_value(global);
+    if v.is_null() {
+        info.default.effective_json()
+    } else {
+        v
+    }
+}
+
+/// Whether a tab with this profile is solid (opacity 100%), which turns the effect choice off.
+pub fn profile_is_solid(profile: &Profile, global: &AppSettings) -> bool {
+    crate::bg_effect::opacity(
+        &nekoterm_store::profiles::resolve(global, Some(profile), &Default::default()).values,
+    ) >= crate::bg_effect::SOLID
+}
+
 pub fn row_state(info: &SettingInfo, profile: &Profile, global: &AppSettings) -> RowState {
-    let inherited = info.stored_value(global);
+    let inherited = inherited_value(info, global);
     match profile.values.get(info.key) {
         None | Some(Value::Null) => RowState::Inherited(inherited),
         Some(v) if is_blank(info.key, v) => RowState::Inherited(inherited),
@@ -115,6 +145,7 @@ pub fn describe_value(
             match info.key {
                 "font_size" => format!("{t} pt"),
                 "scrollback_lines" => format!("{t} lines"),
+                "ui.window_opacity" | "ui.bg_image_dim" => format!("{t}%"),
                 _ => t,
             }
         }
@@ -123,6 +154,7 @@ pub fn describe_value(
                 Ok(n) => n,
                 Err(fallback) => format!("Theme not found (uses {fallback})"),
             },
+            "ui.bg_image" | "ui.tab_tint" if s.trim().is_empty() => "none".to_string(),
             "font_family" if s.trim().is_empty() || s == "monospace" => {
                 "automatic (best installed monospace)".to_string()
             }
@@ -624,6 +656,22 @@ impl SettingsDialog {
     fn pf_error(&mut self, text: String, cx: &mut Context<Self>) {
         self.pf.msg = Some((false, text));
         cx.notify();
+    }
+
+    /// A value for the selected profile from a background control: sliders wait a moment (a drag
+    /// is many values), everything else is written now.
+    pub(super) fn pf_set_value(
+        &mut self,
+        key: &'static str,
+        v: Option<Value>,
+        cx: &mut Context<Self>,
+    ) {
+        let slider = matches!(key, "ui.window_opacity" | "ui.bg_image_dim");
+        self.pf_queue(key, v, !slider, cx);
+    }
+
+    pub(super) fn pf_show_error(&mut self, text: String, cx: &mut Context<Self>) {
+        self.pf_error(text, cx);
     }
 
     // ---------------------------------------------------------------- selection
@@ -1321,6 +1369,9 @@ impl SettingsDialog {
         let state = row_state(info, profile, global);
         let key = info.key;
         let control: AnyElement = match (key, info.kind) {
+            (k, _) if super::background::is_profile_bg_key(k) => self
+                .pf_bg_control(info, &state, profile_is_solid(profile, global), p, cx)
+                .unwrap_or_else(|| div().into_any_element()),
             ("font_family", _) => self.pf.font.clone().into_any_element(),
             ("theme_id", _) => self.pf.theme.clone().into_any_element(),
             ("font_size", _) => self.pf.size.clone().into_any_element(),
@@ -1709,6 +1760,32 @@ mod tests {
         assert!(error_text(&clash).contains("already exists"));
         let invalid = StoreError::Invalid("a profile needs a name".into());
         assert_eq!(error_text(&invalid), "A profile needs a name");
+    }
+
+    #[test]
+    fn a_profile_at_full_opacity_is_solid_for_the_effect_pills() {
+        let g = AppSettings::default();
+        assert!(profile_is_solid(&profile(json!({})), &g));
+        assert!(profile_is_solid(
+            &profile(json!({"ui.window_opacity": 100})),
+            &g
+        ));
+        assert!(!profile_is_solid(
+            &profile(json!({"ui.window_opacity": 70})),
+            &g
+        ));
+        // A profile that only picks an effect is still solid.
+        assert!(profile_is_solid(
+            &profile(json!({"ui.window_backdrop": "acrylic"})),
+            &g
+        ));
+        let mut seen = AppSettings::default();
+        seen.extra.insert("ui.window_opacity".into(), json!(60));
+        assert!(!profile_is_solid(&profile(json!({})), &seen));
+        assert!(profile_is_solid(
+            &profile(json!({"ui.window_opacity": 100})),
+            &seen
+        ));
     }
 
     #[test]

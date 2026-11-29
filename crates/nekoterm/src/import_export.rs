@@ -1108,7 +1108,14 @@ impl ImportExportDialog {
             window,
             cx,
             move || {
+                let before = svc.store().settings().ok();
                 let r = run_import(&svc, &input, false, Some(&expected))?;
+                // An older file can bring a material without an opacity: keep it see-through.
+                if let Some(before) = before {
+                    let _ = svc.store().update_settings(|st| {
+                        crate::bg_effect::migrate_imported(&before, st);
+                    });
+                }
                 // Shortcut confirmations whose binding the import removed or changed go now.
                 let _ = svc.store().update_settings(|st| {
                     crate::binding_trust::apply(st, &[]);
