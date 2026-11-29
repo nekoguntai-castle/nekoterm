@@ -24,6 +24,9 @@ use nekoterm_core::update::{
 
 /// The automatic check runs about once in this time (seconds).
 pub const INTERVAL_SECS: u64 = 24 * 60 * 60;
+/// On the release-candidate channel (the default of a release-candidate build) the check runs about
+/// every 4 hours: those builds change fast, and a person testing one wants the next one soon.
+pub const RC_INTERVAL_SECS: u64 = 4 * 60 * 60;
 /// After a failed automatic check, the next one waits this long (seconds).
 pub const RETRY_SECS: u64 = 60 * 60;
 /// How long after start-up the first automatic check waits.
@@ -33,10 +36,18 @@ pub const TICK: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 
 /// Is an automatic check due? `last` is the stored time of the last completed check (seconds
 /// since the epoch). A time in the future (the clock was set back) counts as due.
-pub fn due(now: u64, last: Option<u64>) -> bool {
+pub fn due(now: u64, last: Option<u64>, interval: u64) -> bool {
     match last {
         None => true,
-        Some(l) => l > now || now - l >= INTERVAL_SECS,
+        Some(l) => l > now || now - l >= interval,
+    }
+}
+
+/// How often the automatic check runs on a channel (seconds).
+pub fn interval_for(channel: Channel) -> u64 {
+    match channel {
+        Channel::Stable => INTERVAL_SECS,
+        Channel::ReleaseCandidates => RC_INTERVAL_SECS,
     }
 }
 
@@ -177,7 +188,6 @@ impl Record {
     pub fn last_check(&self) -> Option<u64> {
         self.last_check
     }
-    #[cfg_attr(not(test), allow(dead_code))] // the machine reads its own copy; the tests read this one
     pub fn skipped(&self) -> Option<Version> {
         self.skipped
     }
@@ -676,8 +686,13 @@ pub fn auto_check_now(
     now: u64,
     last: Option<u64>,
     retry_after: u64,
+    channel: Channel,
 ) -> bool {
-    enabled && eligible && phase == Phase::Idle && now >= retry_after && due(now, last)
+    enabled
+        && eligible
+        && phase == Phase::Idle
+        && now >= retry_after
+        && due(now, last, interval_for(channel))
 }
 
 #[cfg(test)]
@@ -764,15 +779,40 @@ mod tests {
 
     #[test]
     fn due_after_a_day_or_when_never_checked_or_the_clock_went_back() {
-        assert!(due(1_000, None));
-        assert!(!due(1_000 + INTERVAL_SECS - 1, Some(1_000)));
-        assert!(due(1_000 + INTERVAL_SECS, Some(1_000)));
-        assert!(due(10, Some(1_000)), "a stored time in the future");
+        let i = INTERVAL_SECS;
+        assert!(due(1_000, None, i));
+        assert!(!due(1_000 + i - 1, Some(1_000), i));
+        assert!(due(1_000 + i, Some(1_000), i));
+        assert!(due(10, Some(1_000), i), "a stored time in the future");
+    }
+
+    #[test]
+    fn release_candidates_are_checked_every_four_hours_and_final_builds_once_a_day() {
+        assert_eq!(interval_for(Channel::ReleaseCandidates), 4 * 60 * 60);
+        assert_eq!(interval_for(Channel::Stable), 24 * 60 * 60);
+        // Through the schedule: 5 hours after the last check is due on the rc channel, not on stable.
+        let at = |h: u64, ch| {
+            auto_check_now(
+                true,
+                true,
+                Phase::Idle,
+                1_000 + h * 3600,
+                Some(1_000),
+                0,
+                ch,
+            )
+        };
+        assert!(at(5, Channel::ReleaseCandidates));
+        assert!(!at(5, Channel::Stable));
+        assert!(!at(3, Channel::ReleaseCandidates), "not before four hours");
+        assert!(at(24, Channel::Stable));
     }
 
     #[test]
     fn the_schedule_needs_the_setting_eligibility_idleness_and_the_retry_wait() {
-        let ok = |e, el, ph, now, last, retry| auto_check_now(e, el, ph, now, last, retry);
+        let ok = |e, el, ph, now, last, retry| {
+            auto_check_now(e, el, ph, now, last, retry, Channel::Stable)
+        };
         assert!(ok(true, true, Phase::Idle, 100_000, None, 0));
         assert!(
             !ok(false, true, Phase::Idle, 100_000, None, 0),
@@ -1330,7 +1370,15 @@ mod tests {
         assert!(m.ready());
         assert!(!*discarded.borrow());
         // Automatic checks continue, and a newer release replaces the held file.
-        assert!(auto_check_now(true, true, m.phase(), 10_000_000, None, 0));
+        assert!(auto_check_now(
+            true,
+            true,
+            m.phase(),
+            10_000_000,
+            None,
+            0,
+            m.channel()
+        ));
         let Start::Started(id) = m.start_check(false, 0) else {
             panic!("a check must be possible after a cancelled question")
         };
