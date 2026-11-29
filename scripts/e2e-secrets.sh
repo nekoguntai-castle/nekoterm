@@ -75,10 +75,10 @@ start_app() {
   [ -z "$W" ] && { echo "no window"; cat "$OUT/app.log"; exit 1; }
   ( while kill -0 $APP 2>/dev/null; do xprop -id "$W" -set WM_NAME poke 2>/dev/null; sleep 0.1; done ) & POKER=$!
   WX=$(xwininfo -id "$W" | awk '/Absolute upper-left X/{print $4}'); WY=$(xwininfo -id "$W" | awk '/Absolute upper-left Y/{print $4}')
-  sleep 2.5
+  sleep 1.2
   $XI move $((WX+600)) $((WY+300))
 }
-stop_app() { kill $APP 2>/dev/null; wait $APP 2>/dev/null; kill $POKER 2>/dev/null; sleep 0.8; }
+stop_app() { kill $APP 2>/dev/null; wait $APP 2>/dev/null; kill $POKER 2>/dev/null; sleep 0.15; }
 
 # --- A: a password in the quick-connect address
 start_app
@@ -98,6 +98,7 @@ stop_app
 
 # --- B: cancel an unlock that a connect waited for, then unlock for another purpose
 start_app
+sleep 1.0
 key ctrl+shift+e 0.5
 key Down 0.3
 shot b02-sidebar-selection
@@ -119,6 +120,7 @@ stop_app
 
 # --- C: lock the vault; a dropped tab must ask for the master password to reconnect
 start_app
+sleep 1.0
 key ctrl+shift+e 0.5; key Down 0.3; key Return 2.5
 shot c09-unlock-to-connect
 $XI type "$MASTER"; key Return 3.0

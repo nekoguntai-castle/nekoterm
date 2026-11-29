@@ -15,16 +15,16 @@
 #   3. Download it back (Ctrl+D, typed folder): the SHA-256 equals.
 #   4. A name conflict: the same download again asks; Enter (Skip is the default) keeps the old file
 #      byte for byte, and no "keep both" copy appears.
-#   5. A 30 MB download, rate limited so it can be paused: paused (the partial file stops growing),
+#   5. A 15 MB download, rate limited so it can be paused: paused (the partial file stops growing),
 #      resumed, completed with a matching SHA-256.
-#   6. Cancel in the middle of a 30 MB download and of a 30 MB upload: no temporary file is left on
+#   6. Cancel in the middle of a 15 MB download and of a 15 MB upload: no temporary file is left on
 #      either side; both rows reach plain "Cancelled" (not stuck on "removing partial files") and
 #      Clear finished takes them away.
 #   7. Delete a folder with files: the confirmation (Tab, Return), then the folder is gone.
 #   8. A file whose name holds an escape sequence and a right-to-left override is listed as harmless
 #      text: the text the row is drawn with (a PERF trace line) is exactly the spelled-out form.
 #   9. A 5,000-entry folder lists and scrolls (screenshots, time from the PERF trace).
-#  10. The connection is killed in the middle of a 30 MB download: the partial file stays, Enter
+#  10. The connection is killed in the middle of a 15 MB download: the partial file stays, Enter
 #      reconnects the pane (password prompt), the transfer finishes from the partial file by itself (the
 #      transfer waits for the connection; there is no click on Retry).
 #  10b. A download and an upload that FAIL (the destination folder turns read-only while data flows, so the
@@ -55,8 +55,8 @@ Host *
 CFG
 export NEKOTERM_SSH_CONFIG="$OUT/ssh_config" NEKOTERM_KNOWN_HOSTS="$OUT/known_hosts"
 unset SSH_AUTH_SOCK
-# The engine's own limiter makes a 30 MB transfer last about ten seconds, long enough to pause.
-export NEKOTERM_FILES_RATE_LIMIT=${NEKOTERM_FILES_RATE_LIMIT:-3000000}
+# The engine's own limiter makes a 15 MB transfer last about eight seconds, long enough to pause.
+export NEKOTERM_FILES_RATE_LIMIT=${NEKOTERM_FILES_RATE_LIMIT:-2000000}
 export NEKOTERM_PERF=1
 APP_ARGS="ssh fixture"
 . "$ROOT/scripts/lib-e2e.sh"
@@ -75,14 +75,15 @@ click() { $XI click $((WX+$1)) $((WY+$2)) "${3:-1}"; sleep "${4:-0.6}"; }
 
 # ---- local and server fixtures
 head -c 1048576 /dev/urandom > "$OUT/local/up.bin"
-head -c 31457280 /dev/urandom > "$OUT/local/big-up.bin"
-srv 'rm -rf ~/e2e ~/made-here; mkdir -p ~/e2e/many ~/e2e/doomed/sub ~/e2e/evil; head -c 31457280 /dev/urandom > ~/e2e/big30.bin'
+head -c 15728640 /dev/urandom > "$OUT/local/big-up.bin"
+srv 'rm -rf ~/e2e ~/made-here; mkdir -p ~/e2e/many ~/e2e/doomed/sub ~/e2e/evil; head -c 15728640 /dev/urandom > ~/e2e/big30.bin'
 srv 'cd ~/e2e/doomed && echo a > a.txt && echo b > sub/b.txt && echo c > sub/c.txt'
 srv "cd ~/e2e/many && awk 'BEGIN{for(i=1;i<=5000;i++) printf \"file-%05d.txt\\n\", i}' | xargs -n 500 touch"
 srv "cd ~/e2e/evil && touch \"\$(printf 'esc\\033[31mred\\342\\200\\256gpj.exe')\" plain.txt"
 check "the fixture has 5000 entries in the big folder" '[ "$(srv "ls ~/e2e/many | wc -l")" = 5000 ]'
 
 start_app
+sleep 1.3
 shot s00-first-window
 $XI type 'yes'; $XI key Return; sleep 1.5
 $XI type "$PASSWORD"; $XI key Return; sleep 3
@@ -132,16 +133,16 @@ check "conflict: Skip left the old file as it was" '[ "$(stat -c %Y-%s "$OUT/dl/
 check "conflict: no copy was made beside it" '[ "$(ls "$OUT/dl" | wc -l)" = 1 ]'
 shot s12-after-skip
 
-# ---- 5. a 30 MB download, paused and resumed
+# ---- 5. a 15 MB download, paused and resumed
 k ctrl+l 0.5
 $XI type '/home/tester/e2e'; $XI key Return; sleep 1.5
 $XI type 'big30'; sleep 0.5
 k ctrl+d 1.0
-$XI type "$OUT/dl"; $XI key Return; sleep 3
+$XI type "$OUT/dl"; $XI key Return; sleep 1.5
 shot s13-big-download-running
 click "${BTN_PAUSE_X:-912}" "${BTN_PAUSE_Y:-485}" 1 1.5
 PART=$(ls "$OUT"/dl/.big30.bin.*.nekopart 2>/dev/null | head -1)
-S1=$(size_of "$PART"); sleep 2.5; S2=$(size_of "$PART")
+S1=$(size_of "$PART"); sleep 1.5; S2=$(size_of "$PART")
 shot s14-paused
 check "pause: a partial file exists and it stopped growing ($S1 -> $S2)" '[ -n "$PART" ] && [ "$S1" -gt 0 ] && [ "$S1" = "$S2" ] && [ ! -e "$OUT/dl/big30.bin" ]'
 click "${BTN_PAUSE_X:-912}" "${BTN_PAUSE_Y:-485}" 1 1.0
@@ -152,12 +153,12 @@ check "no temporary file is left in the download folder" '[ -z "$(ls -a "$OUT/dl
 
 # ---- 6. cancel in the middle, both directions
 k ctrl+d 1.0
-$XI type "$OUT/dl2"; $XI key Return; sleep 3
+$XI type "$OUT/dl2"; $XI key Return; sleep 1.5
 click "${BTN_CANCEL_X:-967}" "${BTN_CANCEL_Y:-485}" 1 2.5
 shot s16-download-cancelled
 check "cancel (download): no temporary file and no result file" '[ -z "$(ls -a "$OUT/dl2" | grep -v "^\.\.\?$")" ]'
 k ctrl+u 1.0
-$XI type "$OUT/local/big-up.bin"; $XI key Return; sleep 3
+$XI type "$OUT/local/big-up.bin"; $XI key Return; sleep 1.5
 click "${BTN_CANCEL_X:-967}" "${BTN_CANCEL_Y:-485}" 1 3
 shot s17-upload-cancelled
 check "cancel (upload): no temporary file and no result file on the server" '[ -z "$(srv "ls -a /home/tester/e2e | grep -E \"big-up|nekopart\"")" ]'
@@ -212,7 +213,7 @@ k ctrl+l 0.5
 $XI type '/home/tester/e2e'; $XI key Return; sleep 1.5
 $XI type 'big30'; sleep 0.5
 k ctrl+d 1.0
-$XI type "$OUT/dl3"; $XI key Return; sleep 4
+$XI type "$OUT/dl3"; $XI key Return; sleep 1.8
 docker exec "$BASTION_CONTAINER" sh -c "pkill -9 -f 'sshd-session.*tester'" >/dev/null 2>&1
 sleep 4
 shot s24-connection-lost
@@ -239,7 +240,7 @@ $XI type '/home/tester/e2e'; $XI key Return; sleep 1.5
 $XI type 'big30'; sleep 0.5
 FA0=$(grep -ac "PERF files-transfer-failed" "$OUT/app.log")
 k ctrl+d 1.0
-$XI type "$OUT/dl5"; $XI key Return; sleep 3
+$XI type "$OUT/dl5"; $XI key Return; sleep 1.5
 chmod 555 "$OUT/dl5"
 until_ok '[ "$(grep -ac "PERF files-transfer-failed" "$OUT/app.log")" -gt "$FA0" ]' 40
 chmod 755 "$OUT/dl5"
@@ -254,7 +255,7 @@ k ctrl+l 0.5
 $XI type '/home/tester/e2e/ro'; $XI key Return; sleep 1.5
 FA1=$(grep -ac "PERF files-transfer-failed" "$OUT/app.log")
 k ctrl+u 1.0
-$XI type "$OUT/local/big-up.bin"; $XI key Return; sleep 3
+$XI type "$OUT/local/big-up.bin"; $XI key Return; sleep 1.5
 srv 'chmod 555 ~/e2e/ro'
 until_ok '[ "$(grep -ac "PERF files-transfer-failed" "$OUT/app.log")" -gt "$FA1" ]' 40
 srv 'chmod 755 ~/e2e/ro'
@@ -268,7 +269,7 @@ check "failed upload: Clear removed the partial file on the server" '[ "$(grep -
 # ---- 12. closing the pane with a transfer running asks first; yes cancels it and the engine removes the
 #          partial file (the app waits for that, at most 5 seconds)
 k ctrl+u 1.0
-$XI type "$OUT/local/big-up.bin"; $XI key Return; sleep 3
+$XI type "$OUT/local/big-up.bin"; $XI key Return; sleep 1.5
 k ctrl+shift+x 1.0
 shot s29-close-pane-asks
 k Tab 0.4
@@ -283,7 +284,7 @@ $XI type 'Open files for this host'; sleep 0.6
 $XI key Return; sleep 2.5
 $XI type "$PASSWORD"; $XI key Return; sleep 3.5
 k ctrl+u 1.0
-$XI type "$OUT/local/big-up.bin"; $XI key Return; sleep 3
+$XI type "$OUT/local/big-up.bin"; $XI key Return; sleep 1.5
 k ctrl+shift+q 1.0
 shot s29c-quit-asks
 k Tab 0.4
@@ -298,14 +299,15 @@ stop_app
 #           clean-up (an X11 WM_DELETE_WINDOW client message, which is what a window manager sends)
 echo "=== phase 13b" >> "$OUT/app.log"
 start_app
+sleep 1.3
 $XI type "$PASSWORD"; $XI key Return; sleep 3
 k ctrl+shift+p 0.6
 $XI type 'Open files for this host'; sleep 0.6
 $XI key Return; sleep 2.5
 $XI type "$PASSWORD"; $XI key Return; sleep 3.5
 k ctrl+u 1.0
-$XI type "$OUT/local/big-up.bin"; $XI key Return; sleep 3
-$XI close "$W"; sleep 1.5
+$XI type "$OUT/local/big-up.bin"; $XI key Return; sleep 1.5
+$XI close "$W"; sleep 1.0
 shot s29d-window-close-asks
 check "window close with a running transfer: the app is still there (the question is open)" 'alive'
 k Tab 0.4
