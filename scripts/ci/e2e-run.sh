@@ -32,8 +32,8 @@
 set -uo pipefail
 
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
-GROUPS_FILE=$ROOT/scripts/ci/e2e-groups.txt
-WORKFLOW=$ROOT/.forgejo/workflows/ci.yml
+GROUPS_FILE=${E2E_GROUPS_FILE:-$ROOT/scripts/ci/e2e-groups.txt}
+WORKFLOW=${E2E_WORKFLOW:-$ROOT/.forgejo/workflows/ci.yml}
 OUTROOT=$ROOT/target/e2e-out
 SSH_FIXTURE=$ROOT/crates/nekoterm-core/tests/fixture/fixture.sh
 TELNET_FIXTURE=$ROOT/crates/nekoterm-core/tests/fixture/telnet-fixture.sh
@@ -60,11 +60,19 @@ check_list() {
   done
   while read -r g s _; do
     [ -f "$ROOT/scripts/$s" ] || { echo "e2e-run: $s is listed but scripts/$s does not exist" >&2; bad=1; }
-    if [ "$g" = excluded ]; then
-      [ -n "$(entries | awk -v s="$s" '$2 == s && $1 == "excluded" && NF > 2')" ] || { echo "e2e-run: excluded $s needs a reason" >&2; bad=1; }
-    elif ! grep -qE "^[[:space:]]*-[[:space:]]*\{[^}]*group:[[:space:]]*$g[,[:space:]}]" "$WORKFLOW"; then
-      echo "e2e-run: group '$g' (for $s) is not in the e2e matrix of $WORKFLOW" >&2
+    if [ "$g" = "check" ] || [ "$g" = "cleanup" ]; then
+      echo "e2e-run: group '$g' (for $s) is a reserved subcommand" >&2
       bad=1
+    elif [ "$g" = excluded ]; then
+      [ -n "$(entries | awk -v s="$s" '$2 == s && $1 == "excluded" && NF > 2')" ] || { echo "e2e-run: excluded $s needs a reason" >&2; bad=1; }
+    else
+      local g_ere
+      g_ere=$(escape_ere "$g")
+      if ! grep -qE "^[[:space:]]*-[[:space:]]*\{[^}]*group:[[:space:]]*${g_ere}[,[:space:]}]" "$WORKFLOW" \
+        && ! grep -qE "^[[:space:]]*run:[[:space:]]*(bash[[:space:]]+)?scripts/ci/e2e-run\.sh[[:space:]]+${g_ere}([[:space:]]*(#.*)?)$" "$WORKFLOW"; then
+        echo "e2e-run: group '$g' (for $s) is not in the e2e matrix or a dedicated e2e job of $WORKFLOW" >&2
+        bad=1
+      fi
     fi
   done < <(entries)
   return $bad
