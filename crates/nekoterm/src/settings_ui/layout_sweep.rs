@@ -27,17 +27,10 @@ const NORMAL: (f32, f32) = (1000.0, 640.0);
 /// The smallest window we support. The app does not enforce a minimum yet; this is the size the
 /// layout is held to (the dialog is 780 wide and shrinks to the window).
 const SMALLEST: (f32, f32) = (640.0, 480.0);
-/// Segmented controls that still wrap at the smallest size, by page and control id. At that width
-/// the row is only about 330 px wide once the "Reset to default" column is taken out, and these
-/// have more option text than fits next to it. They are not cut off (the box wraps its
-/// segments); a fix needs the reset link to move under the row at narrow widths. Listed in
-/// `docs/TRACKER.md`. The test fails when one of them stops wrapping (remove it here) and when any
-/// other control starts to.
-const KNOWN_WRAPS_AT_SMALLEST: &[(SettingsSection, &str)] = &[
-    (SettingsSection::General, "update-channel"),
-    (SettingsSection::Terminal, "bg-contrast"),
-    (SettingsSection::Secrets, "secret-backend"),
-];
+/// Segmented controls that still wrap at the smallest size, by page and control id. None now: the
+/// "Reset to default" link of a stacked row sits under the control, so these rows have the whole
+/// width. The test fails when a control starts to wrap, and when one listed here stops.
+const KNOWN_WRAPS_AT_SMALLEST: &[(SettingsSection, &str)] = &[];
 
 /// Fewest form rows and segmented controls the sweep must have measured on a page: a probe whose
 /// numbers stopped matching would otherwise make every check pass on nothing.
