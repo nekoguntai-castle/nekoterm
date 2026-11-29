@@ -115,6 +115,26 @@ pub(super) fn apply(hwnd: isize, b: Backdrop) -> io::Result<Outcome> {
     })
 }
 
+/// Margins back to 0: the frame belongs to the system again.
+pub(super) fn reset_frame(hwnd: isize) -> io::Result<()> {
+    if hwnd == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "null window handle",
+        ));
+    }
+    let m = MARGINS {
+        cxLeftWidth: 0,
+        cxRightWidth: 0,
+        cyTopHeight: 0,
+        cyBottomHeight: 0,
+    };
+    // SAFETY: `m` is a valid MARGINS.
+    hresult("DwmExtendFrameIntoClientArea", unsafe {
+        DwmExtendFrameIntoClientArea(hwnd as HWND, &m)
+    })
+}
+
 /// gpui's `Transparent` leaves an accent policy on the window that hides the DWM material.
 /// The function is undocumented. Returns whether it was found and reported success.
 fn disable_accent(hwnd: HWND) -> bool {

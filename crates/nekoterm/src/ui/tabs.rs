@@ -20,6 +20,8 @@ pub struct TabSpec {
     pub attention: bool,
     /// The tab shows one pane of several (`Tab::zoom_indicator`): a short marker by the title.
     pub zoomed: bool,
+    /// A colour for the tab (a bar on top and a faint wash): marks a host, e.g. production. Ignored when `private` is set: the private look wins.
+    pub tint: Option<nekoterm_store::Color>,
     /// Some pane of the tab is a private quick connect (`SshStart::private`): the tab is tinted, has the mask icon and a small "Private" marker.
     pub private: bool,
 }
@@ -115,6 +117,14 @@ pub fn tab_strip(
         } else {
             t.title.clone()
         };
+        let tint = effective_tint(t).map(|c| crate::tab_tint::look(c, &p, is_active));
+        let (tab_bg, tab_fg) = match &tint {
+            Some(l) => (l.wash, l.text),
+            None => (
+                if is_active { p.raised } else { p.panel },
+                if is_active { p.text } else { p.text_dim },
+            ),
+        };
         let mut tab = div()
             .id(("tab", tid))
             .flex()
@@ -129,15 +139,27 @@ pub fn tab_strip(
             .text_size(px(13.0))
             .cursor_pointer()
             .border_b_2()
-            .bg(hsla(if is_active { p.raised } else { p.panel }))
-            .text_color(hsla(if is_active { p.text } else { p.text_dim }))
+            .bg(hsla(tab_bg))
+            .text_color(hsla(tab_fg))
             .border_color(hsla(if is_active { p.accent } else { p.panel }))
-            .hover(move |s| s.bg(hsla(if is_active { p.raised } else { p.hover })))
+            .hover(move |s| s.bg(hsla(if is_active { tab_bg } else { p.hover })))
             .on_click(move |_: &ClickEvent, w, cx| sel(tid, w, cx))
             .on_mouse_down(MouseButton::Middle, move |_, w, cx| {
                 mid(tid, w, cx);
                 cx.stop_propagation();
             });
+        if let Some(l) = &tint {
+            // The colour bar along the top of the tab, drawn over its border.
+            tab = tab.relative().child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .right_0()
+                    .h(px(3.0))
+                    .bg(hsla(l.bar)),
+            );
+        }
         let look = private_look(t.private, is_active);
         if let Some(l) = look {
             let base = if is_active { p.raised } else { p.panel };
@@ -295,5 +317,38 @@ mod private_look_tests {
             a.tint <= 0.3,
             "never so strong that the title is hard to read"
         );
+    }
+}
+
+/// The bookmark or profile colour a tab shows. A private tab shows none: the private look (purple
+/// tint, mask, "Private" marker) is a safety signal and must not be mixed with, or hidden by, a
+/// host colour.
+pub fn effective_tint(t: &TabSpec) -> Option<nekoterm_store::Color> {
+    t.tint.filter(|_| !t.private)
+}
+
+#[cfg(test)]
+mod tint_precedence_tests {
+    use super::*;
+
+    fn spec(private: bool, tint: Option<nekoterm_store::Color>) -> TabSpec {
+        TabSpec {
+            id: 1,
+            title: "t".into(),
+            modified: false,
+            kind_icon: None,
+            attention: false,
+            zoomed: false,
+            tint,
+            private,
+        }
+    }
+
+    #[test]
+    fn private_look_wins_over_a_host_colour() {
+        let c = nekoterm_store::Color::new(200, 0, 0);
+        assert_eq!(effective_tint(&spec(false, Some(c))), Some(c));
+        assert_eq!(effective_tint(&spec(true, Some(c))), None);
+        assert_eq!(effective_tint(&spec(true, None)), None);
     }
 }
