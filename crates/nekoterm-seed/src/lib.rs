@@ -8,6 +8,47 @@ mod tests {
     use nekoterm_store::model::{LogKind, LogSettings, SerialSession, TelnetLogin, TelnetSession};
     use nekoterm_store::{Bookmark, SecretKey, SecretString, Session, Store};
 
+    /// The version the app under test reports (`nekoterm --version`): the `version` of
+    /// `crates/nekoterm/Cargo.toml`, read when this crate is compiled, so there is no second number
+    /// to keep in step at a release.
+    fn app_version() -> &'static str {
+        const APP_MANIFEST: &str = include_str!("../../nekoterm/Cargo.toml");
+        APP_MANIFEST
+            .lines()
+            .find_map(|l| l.strip_prefix("version = \""))
+            .and_then(|v| v.trim_end().strip_suffix('"'))
+            .expect("version in crates/nekoterm/Cargo.toml")
+    }
+
+    /// Open the throwaway profile in `dir` the way every seed does. A seeded profile stands for one
+    /// that has been used before, so it is stamped as last run by the app under test: the app then
+    /// opens no "What's new" tab at its first start, which would shift the tabs and the focus the
+    /// scripts count on. (`scripts/e2e-update.sh` starts without the stamp on purpose and checks
+    /// that the tab opens.)
+    fn open_store(dir: &std::path::Path) -> Store {
+        let store = Store::open_in_dir(dir).expect("open");
+        if store
+            .settings()
+            .expect("settings")
+            .last_run_version
+            .is_none()
+        {
+            store
+                .update_settings(|s| s.last_run_version = Some(app_version().to_string()))
+                .expect("stamp last_run_version");
+        }
+        store
+    }
+
+    #[test]
+    fn the_stamp_is_the_version_of_the_app() {
+        let v = app_version();
+        assert!(
+            nekoterm_core::update::Version::parse(v).is_some(),
+            "not a version: {v}"
+        );
+    }
+
     fn env(k: &str) -> Option<String> {
         std::env::var(k).ok().filter(|v| !v.is_empty())
     }
@@ -46,7 +87,7 @@ mod tests {
         let json = std::env::var("NEKOTERM_SEED_JSON").expect("set NEKOTERM_SEED_JSON");
         let map: serde_json::Map<String, serde_json::Value> =
             serde_json::from_str(&json).expect("json object");
-        let store = Store::open_in_dir(&dir).expect("open");
+        let store = open_store(&dir);
         for (k, v) in map {
             store.set_setting_raw(&k, v).expect("set");
         }
@@ -67,7 +108,7 @@ mod tests {
             .parse()
             .expect("port number");
         let password = std::env::var("NEKOTERM_SEED_PASSWORD").expect("password");
-        let store = Store::open_in_dir(&dir).expect("open");
+        let store = open_store(&dir);
         store
             .update_settings(|s| {
                 s.secret_backend = nekoterm_store::settings::SecretBackendChoice::Vault
@@ -200,7 +241,7 @@ mod tests {
             .map(std::path::PathBuf::from)
             .expect("set NEKOTERM_DATA_DIR");
         let new = std::env::var("NEKOTERM_SEED_NEWMASTER").expect("new master password");
-        let store = Store::open_in_dir(&dir).expect("open");
+        let store = open_store(&dir);
         store
             .vault()
             .change_master_password("correct horse battery staple", &new)
@@ -221,7 +262,7 @@ mod tests {
         let file = std::env::var_os("NEKOTERM_IMPORT_FILE")
             .map(std::path::PathBuf::from)
             .expect("set NEKOTERM_IMPORT_FILE");
-        let store = Store::open_in_dir(&dir).expect("open");
+        let store = open_store(&dir);
         let json = std::fs::read_to_string(file).expect("read");
         let report = store
             .import_json(
@@ -253,7 +294,7 @@ mod tests {
             .map(std::path::PathBuf::from)
             .expect("set NEKOTERM_IMPORT_FILE");
         let password = std::env::var("NEKOTERM_SEED_PASSWORD").expect("password");
-        let store = Store::open_in_dir(&dir).expect("open");
+        let store = open_store(&dir);
         store
             .update_settings(|s| {
                 s.secret_backend = nekoterm_store::settings::SecretBackendChoice::Vault
@@ -297,7 +338,7 @@ mod tests {
         let file = std::env::var_os("NEKOTERM_IMPORT_FILE")
             .map(std::path::PathBuf::from)
             .expect("set NEKOTERM_IMPORT_FILE");
-        let store = Store::open_in_dir(&dir).expect("open");
+        let store = open_store(&dir);
         for (t, h) in [
             ("Web", "web.example.com"),
             ("Database", "db.example.com"),
@@ -342,7 +383,7 @@ mod tests {
             !dir.join(nekoterm_store::store::DB_FILE_NAME).exists(),
             "refusing to seed an existing database"
         );
-        let store = Store::open_in_dir(&dir).expect("open");
+        let store = open_store(&dir);
         let mut items = Vec::new();
         for g in 0..200 {
             let group = store
@@ -383,7 +424,7 @@ mod tests {
             .map(|p| p.parse().expect("port"))
             .unwrap_or(23);
         let password = env("NEKOTERM_SEED_TELNET_PASSWORD").unwrap_or_default();
-        let store = Store::open_in_dir(&dir).expect("open");
+        let store = open_store(&dir);
         store
             .update_settings(|s| {
                 s.secret_backend = nekoterm_store::settings::SecretBackendChoice::Vault

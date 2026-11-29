@@ -271,6 +271,43 @@ check "I: the app closed by itself after telling the person" '! alive'
 APP=""
 unset NEKOTERM_UPDATE_TEST_INSTALLER_FAIL
 
+
+# --- W: the What's new tab (once per update; a seeded profile is stamped as already run, see nekoterm-seed)
+# A separate profile folder for each case (the log is the same file; wn_opened counts the new lines).
+WN_LINE="whats-new: opening the notes for $APP_VERSION"
+wn_start() { # wn_start NAME: start the app on the profile folder $OUT/NAME
+  DATA="$OUT/$1"; export NEKOTERM_DATA_DIR="$DATA"; WN0=$(count_log "$WN_LINE")
+  start_app; sleep 3
+}
+wn_stop() { stop_app; DATA="$OUT/data"; export NEKOTERM_DATA_DIR="$DATA"; }
+wn_opened() { echo $(( $(count_log "$WN_LINE") - WN0 )); } # What's new tabs opened since wn_start
+# 1. a fresh install (no settings, no bookmarks): nothing opens, the version is remembered
+mkdir -p "$OUT/wn-fresh"
+wn_start wn-fresh
+shot w1-fresh-install
+check "W: a fresh install opens no What's new tab" '[ "$(wn_opened)" = 0 ]'
+check "W: and remembers the running version" '[ "$(dbq "SELECT value FROM settings WHERE key=\"last_run_version\"")" = "\"$APP_VERSION\"" ]'
+wn_stop
+# 2. a profile from a build that did not store the version (rc.2): a settings row, no last_run_version
+( cd "$ROOT" && NEKOTERM_SEED_JSON='{"check_updates":false}' NEKOTERM_DATA_DIR="$OUT/wn-old" cargo test -q --release -p nekoterm-seed seed_settings_json -- --ignored >"$OUT/seed-wn.log" 2>&1 ) || { cat "$OUT/seed-wn.log"; exit 1; }
+DATA="$OUT/wn-old"
+check "W: a seeded profile is stamped as already run" '[ "$(dbq "SELECT value FROM settings WHERE key=\"last_run_version\"")" = "\"$APP_VERSION\"" ]'
+dbw "DELETE FROM settings WHERE key='last_run_version'"
+wn_start wn-old
+shot w2-update-from-rc2
+check "W: an existing profile with no stored version opens the tab, once" '[ "$(wn_opened)" = 1 ]'
+check "W: and remembers the running version" '[ "$(dbq "SELECT value FROM settings WHERE key=\"last_run_version\"")" = "\"$APP_VERSION\"" ]'
+wn_stop
+wn_start wn-old
+check "W: the next start opens nothing" '[ "$(wn_opened)" = 0 ]'
+wn_stop
+# 3. an older stored version opens it again
+DATA="$OUT/wn-old"; dbw "UPDATE settings SET value='\"0.0.1\"' WHERE key='last_run_version'"
+wn_start wn-old
+shot w3-older-stored-version
+check "W: an older stored version opens the tab" '[ "$(wn_opened)" = 1 ]'
+wn_stop
+
 echo
 [ "$FAIL" = 0 ] && echo "ALL OK" || echo "SOME CHECKS FAILED (see $OUT)"
 exit "$FAIL"
