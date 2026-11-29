@@ -147,6 +147,17 @@ pub const PORTABLE_SETTINGS: &[&str] = &[
     "history_max_quick_connect",
 ];
 
+/// Settings an export and an import carry although they are not in [`PORTABLE_SETTINGS`] (which
+/// is also the JSON settings file's list): generic `ui.*` values whose meaning travels with the
+/// bookmarks. Each one is checked by its own module on import (the user's environment labels:
+/// `env_label::clean_list`).
+pub const EXCHANGE_ONLY_SETTINGS: &[&str] = &[crate::env_label::SETTING_KEY];
+
+/// Whether an export carries, and an import may change, this setting.
+pub fn is_exchanged(key: &str) -> bool {
+    PORTABLE_SETTINGS.contains(&key) || EXCHANGE_ONLY_SETTINGS.contains(&key)
+}
+
 impl AppSettings {
     /// Sanity limits for values that arrive from files.
     pub fn validate(&self) -> std::result::Result<(), String> {

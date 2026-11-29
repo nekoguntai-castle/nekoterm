@@ -14,8 +14,12 @@ use crate::store::Store;
 use crate::theme::optional;
 use crate::util::{fold, new_id, now_ms};
 
+/// The label is read out of the document (`json_extract`) rather than kept in a column of its
+/// own, so labels need no schema change; a document that is not valid JSON has none.
 const SUMMARY_COLS: &str =
-    "id, title, group_id, kind, host, username, tags, color, sort_order, last_used_at, use_count";
+    "id, title, group_id, kind, host, username, tags, color, sort_order, last_used_at, use_count, \
+     CASE WHEN json_valid(data) THEN json_extract(data, '$.env_label') END, \
+     CASE WHEN json_valid(data) THEN json_extract(data, '$.profile_id') END";
 
 fn split_tags(s: &str) -> Vec<String> {
     s.split('\n')
@@ -37,6 +41,14 @@ fn row_summary(r: &Row<'_>) -> rusqlite::Result<BookmarkSummary> {
         sort_order: r.get(8)?,
         last_used_at: r.get(9)?,
         use_count: r.get::<_, i64>(10)? as u64,
+        env_label: r
+            .get::<_, Option<String>>(11)
+            .unwrap_or(None)
+            .filter(|s| crate::env_label::valid_ref(s)),
+        profile_id: r
+            .get::<_, Option<String>>(12)
+            .unwrap_or(None)
+            .filter(|s| crate::util::valid_id(s)),
     })
 }
 
@@ -740,6 +752,25 @@ impl Store {
         Ok(())
     }
 
+    /// Set (`Some`) or clear (`None`) the environment label of a folder (see [`crate::env_label`]).
+    /// An id that is not a well-formed label id is refused.
+    pub fn set_group_env_label(&self, id: &str, label: Option<&str>) -> Result<()> {
+        if label.is_some_and(|l| !crate::env_label::valid_ref(l)) {
+            return Err(Error::Invalid("the environment label is not valid".into()));
+        }
+        self.with_tx(|tx| {
+            let mut g = optional(tx.query_row(
+                &format!("SELECT {GROUP_COLS} FROM groups WHERE id = ?1"),
+                [id],
+                row_group,
+            ))?
+            .ok_or_else(|| Error::not_found("group", id))?;
+            crate::env_label::set_extra(&mut g.extra, label);
+            g.updated_at = now_ms();
+            update_group_raw(tx, &g)
+        })
+    }
+
     /// Move a group under `new_parent` (`None` = top level) at `position`
     /// among its new siblings (`None` = last). Moving into itself or one of its
     /// descendants is [`Error::Cycle`].
@@ -903,6 +934,41 @@ impl Store {
             }
             Ok(report)
         })
+    }
+
+    /// How many bookmarks, folders and profiles name the environment label `id` (the question
+    /// before a custom label is deleted).
+    pub fn env_label_uses(&self, id: &str) -> Result<usize> {
+        let bookmarks = self
+            .list_summaries()?
+            .iter()
+            .filter(|b| b.env_label.as_deref() == Some(id))
+            .count();
+        let folders = self
+            .list_groups()?
+            .iter()
+            .filter(|g| g.env_label() == Some(id))
+            .count();
+        let profiles = self
+            .list_profiles()?
+            .iter()
+            .filter(|p| {
+                p.values
+                    .get(crate::env_label::PROFILE_KEY)
+                    .and_then(|v| v.as_str())
+                    == Some(id)
+            })
+            .count();
+        // A global value of the profile-level key resolves for every tab, so it counts as one use.
+        let global = usize::from(
+            self.settings_map()?
+                .get(crate::env_label::PROFILE_KEY)
+                .and_then(|v| v.as_str())
+                == Some(id),
+        );
+        // Not counted: a bookmark's own `overrides`. `ui.env_label` is a profile-level key, so
+        // the editor cannot set it on a bookmark and an import drops it from the connection layer.
+        Ok(bookmarks + folders + profiles + global)
     }
 
     /// The whole hierarchy: nested groups, each with its bookmarks (summaries),

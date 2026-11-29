@@ -50,8 +50,154 @@ pub enum NodeInfo {
         name: String,
         parent: Option<String>,
         color: Option<String>,
+        /// The folder's own environment label.
+        env_label: Option<String>,
     },
     Bookmark(BookmarkSummary),
+}
+
+/// What the sidebar knows about a bookmark's environment: its own label, its colour tag and the
+/// labels of its folders (nearest first). Read again at every draw, so an edit shows at once.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct BookmarkEnv {
+    pub label: Option<String>,
+    pub color: Option<String>,
+    pub folders: Vec<Option<String>>,
+    /// The label of the profile the bookmark uses (the tab's third level). The root works it out
+    /// from the tab's resolved settings; the sidebar's dot uses `profile_label_for`.
+    pub profile_label: Option<String>,
+    /// The tab colour the profile (else the global setting `ui.tab_tint`) gives, as typed. The
+    /// root reads it from the tab's resolved settings; the sidebar's dot uses `profile_tint_for`.
+    /// The dot and the tab pick their colour with the same function (`tab_tint::pick`).
+    pub profile_tint: Option<String>,
+}
+
+/// The labels of a folder and its ancestors, nearest first.
+pub fn folder_labels(
+    index: &HashMap<String, NodeInfo>,
+    group: Option<&str>,
+) -> Vec<Option<String>> {
+    nekoterm_store::env_label::folder_chain(group, |id| match index.get(id) {
+        Some(NodeInfo::Group {
+            parent, env_label, ..
+        }) => Some((parent.clone(), env_label.clone())),
+        _ => None,
+    })
+}
+
+/// The environment of a bookmark in the loaded tree; `None` when it is not there.
+pub fn bookmark_env(index: &HashMap<String, NodeInfo>, id: &str) -> Option<BookmarkEnv> {
+    match index.get(id)? {
+        NodeInfo::Bookmark(b) => Some(BookmarkEnv {
+            label: b.env_label.clone(),
+            color: b.color.clone(),
+            folders: folder_labels(index, b.group_id.as_deref()),
+            profile_label: None,
+            profile_tint: None,
+        }),
+        NodeInfo::Group { .. } => None,
+    }
+}
+
+/// The colour of the small dot beside a bookmark: the colour of its tab's bar (the label that
+/// applies, else the user's colour for it, else the colour derived from its id). None for a local
+/// shell without a label, which has no bar either. `labels` is every known label.
+pub fn dot_color(
+    labels: &[nekoterm_store::env_label::EnvLabel],
+    env: &BookmarkEnv,
+    id: &str,
+    kind: &str,
+    p: &Palette,
+) -> Option<nekoterm_store::Color> {
+    use crate::tab_mark::{Source, labelled_for, tab_mark_labelled};
+    let labelled = labelled_for(
+        labels,
+        env.label.as_deref(),
+        &env.folders,
+        env.profile_label.as_deref(),
+    );
+    // The same pick the tab makes (`tab_tint::for_resolved`): the bookmark's colour, else the
+    // profile's or the global `ui.tab_tint`.
+    let own = crate::tab_tint::pick(env.color.as_deref(), env.profile_tint.as_deref());
+    let source = if kind == "local" {
+        Source::Local
+    } else {
+        Source::Bookmark(id)
+    };
+    let m = tab_mark_labelled(source, labelled, own, false, p);
+    m.is_shown().then_some(m.color)
+}
+
+/// The environment label a profile gives: the profile the bookmark names, else the default
+/// profile, with the global value under it; a value that is not a well-formed id is skipped, as
+/// the settings resolver skips it. (Whether the id is defined is the label list's business.)
+pub fn profile_label_for(
+    s: &nekoterm_store::settings::AppSettings,
+    profiles: &[nekoterm_store::profiles::Profile],
+    bookmark_profile: Option<&str>,
+) -> Option<String> {
+    use nekoterm_store::env_label::{PROFILE_KEY, valid_ref};
+    let ok = |v: Option<&serde_json::Value>| {
+        v.and_then(|v| v.as_str())
+            .filter(|t| valid_ref(t))
+            .map(str::to_string)
+    };
+    let profile = crate::appearance::pick_profile(
+        profiles,
+        bookmark_profile,
+        s.default_profile_id.as_deref(),
+    );
+    profile
+        .and_then(|p| ok(p.values.get(PROFILE_KEY)))
+        .or_else(|| ok(s.extra.get(PROFILE_KEY)))
+}
+
+/// The tab colour a profile gives (the profile the bookmark names, else the default profile),
+/// else the global setting `ui.tab_tint`: the same two levels the tab resolves, as typed (the
+/// colour is read by `tab_tint::pick`, as for the tab).
+pub fn profile_tint_for(
+    s: &nekoterm_store::settings::AppSettings,
+    profiles: &[nekoterm_store::profiles::Profile],
+    bookmark_profile: Option<&str>,
+) -> Option<String> {
+    let profile = crate::appearance::pick_profile(
+        profiles,
+        bookmark_profile,
+        s.default_profile_id.as_deref(),
+    );
+    let text = |v: Option<&serde_json::Value>| v.and_then(|v| v.as_str()).map(str::to_string);
+    // A profile that sets the key (even to "none") decides; otherwise the global value.
+    match profile.and_then(|p| p.values.get(crate::tab_tint::KEY)) {
+        Some(v) => text(Some(v)),
+        None => text(s.extra.get(crate::tab_tint::KEY)),
+    }
+}
+
+/// The dot of a row: a bookmark's (`dot_color`), or a folder's own colour, else the colour of its
+/// label.
+pub fn row_dot(
+    info: Option<&NodeInfo>,
+    index: &HashMap<String, NodeInfo>,
+    labels: &[nekoterm_store::env_label::EnvLabel],
+    profile_env: &dyn Fn(Option<&str>) -> (Option<String>, Option<String>),
+    p: &Palette,
+) -> Option<nekoterm_store::Color> {
+    match info? {
+        NodeInfo::Bookmark(b) => {
+            let mut env = bookmark_env(index, &b.id)?;
+            (env.profile_label, env.profile_tint) = profile_env(b.profile_id.as_deref());
+            dot_color(labels, &env, &b.id, &b.kind, p)
+        }
+        NodeInfo::Group {
+            color, env_label, ..
+        } => color
+            .as_deref()
+            .and_then(|c| nekoterm_store::Color::parse(c).ok())
+            .or_else(|| {
+                nekoterm_store::env_label::resolve(labels, [env_label.as_deref()])
+                    .map(|l| crate::tab_mark::visible(l.color, p))
+            }),
+    }
 }
 
 /// Kinds the app can open. Any other kind is an `Unknown` session: listed, read-only, never opened.
@@ -80,6 +226,7 @@ pub fn build_nodes(tree: &Tree) -> (Vec<TreeNode>, HashMap<String, NodeInfo>) {
                 name: g.group.name.clone(),
                 parent: g.group.parent_id.clone(),
                 color: g.group.color.clone(),
+                env_label: g.group.env_label().map(str::to_string),
             },
         );
         let mut children: Vec<TreeNode> = g.groups.iter().map(|c| group(c, index)).collect();
@@ -384,6 +531,8 @@ pub struct Sidebar {
     search: Entity<TextField>,
     _search_sub: Subscription,
     loaded: Option<Loaded>,
+    /// Counts the trees applied, so what is worked out from the tree can tell it changed.
+    tree_gen: u64,
     load_gen: u64,
     expanded: HashSet<String>,
     expanded_initialised: bool,
@@ -431,6 +580,7 @@ impl Sidebar {
             search,
             _search_sub: sub,
             loaded: None,
+            tree_gen: 0,
             load_gen: 0,
             expanded: HashSet::new(),
             expanded_initialised: false,
@@ -552,6 +702,7 @@ impl Sidebar {
                                     .collect();
                             }
                         }
+                        this.tree_gen += 1;
                         this.loaded = Some(Loaded {
                             tree: Arc::new(tree),
                             nodes: Arc::new(nodes),
@@ -656,6 +807,22 @@ impl Sidebar {
     }
 
     // ------------------------------------------------------------- helpers
+
+    /// Which tree is loaded (0: none yet); it changes whenever a tree is applied.
+    pub fn tree_gen(&self) -> u64 {
+        self.tree_gen
+    }
+
+    /// The environment of a bookmark from the loaded tree (`None` before the tree is loaded or
+    /// when the bookmark is gone).
+    pub fn env_of(&self, bookmark_id: &str) -> Option<BookmarkEnv> {
+        bookmark_env(&self.loaded.as_ref()?.index, bookmark_id)
+    }
+
+    /// The labels of a folder and its ancestors, nearest first; `None` before the tree is loaded.
+    pub fn folder_labels_of(&self, group: Option<&str>) -> Option<Vec<Option<String>>> {
+        Some(folder_labels(&self.loaded.as_ref()?.index, group))
+    }
 
     fn info(&self, key: &str) -> Option<&NodeInfo> {
         self.loaded.as_ref()?.index.get(key)
@@ -875,7 +1042,8 @@ impl Sidebar {
                 vec![
                     MenuItem::new("new_bookmark", "New bookmark here..."),
                     MenuItem::new("new_group", "New subgroup..."),
-                    MenuItem::new("rename", "Rename...").separator(),
+                    MenuItem::new("rename", "Rename..."),
+                    MenuItem::new("env_label", "Environment label...").separator(),
                     MenuItem::new("move_to", "Move to group..."),
                     MenuItem::new("up", "Move up"),
                     MenuItem::new("down", "Move down"),
@@ -935,6 +1103,7 @@ impl Sidebar {
             }
             ("new_group", MenuTarget::Group(g)) => self.new_group_prompt(Some(g), cx),
             ("rename", MenuTarget::Group(g)) => self.rename_group_prompt(g, cx),
+            ("env_label", MenuTarget::Group(g)) => self.env_label_dialog(g, cx),
             ("move_to", t) => self.move_to_dialog(t, cx),
             ("up", t) => self.move_step(t, -1, cx),
             ("down", t) => self.move_step(t, 1, cx),
@@ -1185,6 +1354,66 @@ impl Sidebar {
         }
     }
 
+    /// "Environment label..." on a folder: the label every bookmark in it (and in its subfolders)
+    /// gets unless it or a nearer folder sets its own.
+    fn env_label_dialog(&mut self, group: String, cx: &mut Context<Self>) {
+        let Some(l) = &self.loaded else { return };
+        let Some(NodeInfo::Group {
+            name, env_label, ..
+        }) = l.index.get(&group)
+        else {
+            return;
+        };
+        let title = format!("Label of group \"{name}\"");
+        let all = nekoterm_store::env_label::labels(
+            crate::app::settings(cx)
+                .extra
+                .get(nekoterm_store::env_label::SETTING_KEY),
+        );
+        let mut options = vec![SelectOption::new("", "None")];
+        options.extend(
+            all.iter()
+                .map(|l| SelectOption::new(l.id.clone(), l.name.clone())),
+        );
+        let current = env_label
+            .clone()
+            .filter(|id| all.iter().any(|l| &l.id == id))
+            .unwrap_or_default();
+        let me = cx.entity();
+        let on_pick: Rc<dyn Fn(Option<String>, &mut Window, &mut gpui::App)> =
+            Rc::new(move |label, _w, cx| {
+                let group = group.clone();
+                me.update(cx, |s, cx| {
+                    s.store_op(
+                        cx,
+                        move |svc| svc.store().set_group_env_label(&group, label.as_deref()),
+                        |s, _, cx| s.changed(cx),
+                    );
+                });
+            });
+        let p = palette::current(cx);
+        let owner = cx.entity().downgrade();
+        let dlg = cx.new(|cx| {
+            let select = cx.new(|cx| Select::new(options, Some(current), p, cx));
+            MoveDialog {
+                title,
+                heading: "Environment label (a bookmark's own label and a nearer folder's win)"
+                    .into(),
+                ok_label: "Save".into(),
+                select,
+                on_pick,
+                focus: cx.focus_handle(),
+                palette: p,
+                owner,
+            }
+        });
+        let focus = dlg.read(cx).focus.clone();
+        cx.emit(AppRequest::Open(DialogKind::Custom {
+            view: dlg.into(),
+            focus,
+        }));
+    }
+
     fn move_to_dialog(&mut self, t: MenuTarget, cx: &mut Context<Self>) {
         let Some(l) = &self.loaded else { return };
         let (exclude, current, title) = match &t {
@@ -1237,6 +1466,8 @@ impl Sidebar {
             let select = cx.new(|cx| Select::new(options, Some(sel), p, cx));
             MoveDialog {
                 title,
+                heading: "Move to group".into(),
+                ok_label: "Move".into(),
                 select,
                 on_pick,
                 focus: cx.focus_handle(),
@@ -1357,11 +1588,12 @@ impl Sidebar {
         list_focused: bool,
         hint: Option<&DropHint>,
         dragging: bool,
+        dot: Option<nekoterm_store::Color>,
         p: Palette,
         me: &Entity<Sidebar>,
     ) -> AnyElement {
         let key = row.key.clone();
-        let (label, sub, glyph, color, available, kind) = match (row.key.as_str(), info) {
+        let (label, sub, glyph, _color, available, kind) = match (row.key.as_str(), info) {
             (_, Some(NodeInfo::Group { name, color, .. })) => (
                 name.clone(),
                 String::new(),
@@ -1451,10 +1683,7 @@ impl Sidebar {
                     "\u{25b8}"
                 };
                 el = el.child(div().w(px(12.0)).text_color(hsla(p.text_dim)).child(chev));
-                if let Some(c) = color
-                    .as_deref()
-                    .and_then(|c| nekoterm_store::Color::parse(c).ok())
-                {
+                if let Some(c) = dot {
                     el = el.child(div().size(px(8.0)).rounded(px(4.0)).bg(hsla(c)));
                 }
                 el = el.child(div().flex_1().truncate().child(label.clone()));
@@ -1474,10 +1703,7 @@ impl Sidebar {
                         .text_color(hsla(if available { p.accent } else { p.text_dim }))
                         .child(glyph),
                 );
-                if let Some(c) = color
-                    .as_deref()
-                    .and_then(|c| nekoterm_store::Color::parse(c).ok())
-                {
+                if let Some(c) = dot {
                     el = el.child(div().size(px(8.0)).rounded(px(4.0)).bg(hsla(c)));
                 }
                 el = el.child(
@@ -1927,7 +2153,20 @@ impl Render for Sidebar {
                     rows.len(),
                     &self.scroll,
                     &p,
-                    move |range, _w, _cx| {
+                    move |range, _w, cx| {
+                        let labels = nekoterm_store::env_label::labels(
+                            crate::app::settings(cx)
+                                .extra
+                                .get(nekoterm_store::env_label::SETTING_KEY),
+                        );
+                        let app_settings = crate::app::settings(cx);
+                        let app_profiles = crate::app::profiles(cx);
+                        let profile_env = |pid: Option<&str>| {
+                            (
+                                profile_label_for(&app_settings, &app_profiles, pid),
+                                profile_tint_for(&app_settings, &app_profiles, pid),
+                            )
+                        };
                         range
                             .filter_map(|ix| {
                                 let r = rows.get(ix)?;
@@ -1941,6 +2180,7 @@ impl Render for Sidebar {
                                     focused,
                                     hint.as_ref(),
                                     dragging,
+                                    row_dot(info, &index, &labels, &profile_env, &p),
                                     p,
                                     &me2,
                                 ))
@@ -2107,6 +2347,9 @@ impl Render for GroupDeleteDialog {
 
 struct MoveDialog {
     title: String,
+    /// The line above the choice and the label of the accept button.
+    heading: String,
+    ok_label: String,
     select: Entity<Select>,
     on_pick: Rc<dyn Fn(Option<String>, &mut Window, &mut gpui::App)>,
     focus: FocusHandle,
@@ -2143,7 +2386,7 @@ impl Render for MoveDialog {
             .flex()
             .flex_col()
             .gap(px(6.0))
-            .child("Move to group")
+            .child(self.heading.clone())
             .child(self.select.clone())
             .into_any_element();
         let footer = div()
@@ -2159,7 +2402,7 @@ impl Render for MoveDialog {
             ))
             .child(button(
                 "mv-ok",
-                "Move",
+                self.ok_label.clone(),
                 ButtonKind::Primary,
                 true,
                 &p,
@@ -2214,6 +2457,15 @@ mod tests {
         }
     }
 
+    trait EnvForTest {
+        fn set_env_label_for_test(&mut self, id: &str);
+    }
+    impl EnvForTest for Group {
+        fn set_env_label_for_test(&mut self, id: &str) {
+            nekoterm_store::env_label::set_extra(&mut self.extra, Some(id));
+        }
+    }
+
     fn bm(id: &str, group: Option<&str>, order: i64, used: Option<i64>) -> BookmarkSummary {
         BookmarkSummary {
             id: id.into(),
@@ -2224,6 +2476,8 @@ mod tests {
             username: "u".into(),
             tags: vec![],
             color: None,
+            env_label: None,
+            profile_id: None,
             sort_order: order,
             last_used_at: used,
             use_count: 0,
@@ -2594,6 +2848,240 @@ mod tests {
             t4 - t3,
             t5 - t4
         );
+    }
+
+    fn env_index() -> HashMap<String, NodeInfo> {
+        let mut top = grp("top", None, 0);
+        top.set_env_label_for_test("production");
+        let mut mid = grp("mid", Some("top"), 0);
+        mid.set_env_label_for_test("staging");
+        let leaf = grp("leaf", Some("mid"), 0);
+        let mut own = bm("own", Some("leaf"), 0, None);
+        own.env_label = Some("development".into());
+        let tree = build_tree(
+            vec![top, mid, leaf],
+            vec![own, bm("plain", Some("leaf"), 1, None), {
+                let mut l = bm("shell", None, 2, None);
+                l.kind = "local".into();
+                l
+            }],
+        );
+        build_nodes(&tree).1
+    }
+
+    #[test]
+    fn a_bookmarks_environment_reads_its_own_label_and_its_folders() {
+        let idx = env_index();
+        let own = bookmark_env(&idx, "own").unwrap();
+        assert_eq!(own.label.as_deref(), Some("development"));
+        assert_eq!(
+            own.folders,
+            [None, Some("staging".into()), Some("production".into())],
+            "nearest folder first"
+        );
+        assert_eq!(bookmark_env(&idx, "plain").unwrap().label, None);
+        assert_eq!(bookmark_env(&idx, "missing"), None);
+        assert_eq!(
+            bookmark_env(&idx, "leaf"),
+            None,
+            "a folder is not a bookmark"
+        );
+        assert_eq!(folder_labels(&idx, None), Vec::<Option<String>>::new());
+    }
+
+    #[test]
+    fn the_dot_is_the_colour_of_the_tabs_bar() {
+        use crate::tab_mark::{Source, label_for, tab_mark};
+        use nekoterm_store::env_label::labels;
+        let p = Palette::from_theme(&nekoterm_store::theme::builtin_themes()[0]);
+        let all = labels(None);
+        let idx = env_index();
+        for id in ["own", "plain"] {
+            let env = bookmark_env(&idx, id).unwrap();
+            let label = label_for(&all, env.label.as_deref(), &env.folders, None);
+            let bar = tab_mark(Source::Bookmark(id), label, None, false, &p);
+            assert_eq!(
+                dot_color(&all, &env, id, "ssh", &p),
+                Some(bar.color),
+                "{id}"
+            );
+        }
+        // The inherited label colours a bookmark that has none of its own.
+        let inherited = BookmarkEnv {
+            label: None,
+            color: None,
+            folders: vec![None, Some("staging".into())],
+            profile_label: None,
+            profile_tint: None,
+        };
+        assert_eq!(
+            dot_color(&all, &inherited, "x", "ssh", &p),
+            Some(crate::tab_mark::visible(all[1].color, &p))
+        );
+        // A user colour replaces the derived one; a label beats it.
+        let mine = BookmarkEnv {
+            color: Some("#2090f0".into()),
+            ..BookmarkEnv::default()
+        };
+        assert_eq!(
+            dot_color(&all, &mine, "x", "ssh", &p),
+            Some(crate::tab_mark::visible(
+                nekoterm_store::Color::new(0x20, 0x90, 0xf0),
+                &p
+            ))
+        );
+        // A local shell without a label has no bar and so no dot.
+        assert_eq!(
+            dot_color(&all, &BookmarkEnv::default(), "x", "local", &p),
+            None
+        );
+        // The same bookmark gets the same dot every time.
+        let e = BookmarkEnv::default();
+        assert_eq!(
+            dot_color(&all, &e, "stable", "ssh", &p),
+            dot_color(&all, &e, "stable", "ssh", &p)
+        );
+    }
+
+    #[test]
+    fn the_dot_follows_the_profiles_label_below_the_bookmark_and_folder() {
+        use nekoterm_store::env_label::{PROFILE_KEY, labels};
+        use nekoterm_store::profiles::Profile;
+        let p = Palette::from_theme(&nekoterm_store::theme::builtin_themes()[0]);
+        let all = labels(None);
+        let prof = |id: &str, label: &str| Profile {
+            id: id.into(),
+            name: id.into(),
+            sort_order: 0,
+            values: serde_json::json!({ PROFILE_KEY: label })
+                .as_object()
+                .cloned()
+                .unwrap_or_default(),
+            created_at: 0,
+            updated_at: 0,
+        };
+        let profiles = vec![prof("pp", "production"), prof("bad", "not valid")];
+        let s = nekoterm_store::settings::AppSettings::default();
+        assert_eq!(
+            profile_label_for(&s, &profiles, Some("pp")).as_deref(),
+            Some("production")
+        );
+        assert_eq!(profile_label_for(&s, &profiles, Some("bad")), None);
+        assert_eq!(profile_label_for(&s, &profiles, Some("gone")), None);
+        let mut d = s.clone();
+        d.default_profile_id = Some("pp".into());
+        assert_eq!(
+            profile_label_for(&d, &profiles, None).as_deref(),
+            Some("production")
+        ); /* a bookmark with only a profile label is drawn in the label's colour */
+        let env = BookmarkEnv {
+            profile_label: Some("production".into()),
+            ..BookmarkEnv::default()
+        };
+        assert_eq!(
+            dot_color(&all, &env, "x", "ssh", &p),
+            Some(crate::tab_mark::visible(all[0].color, &p))
+        ); /* a bookmark's own label still beats the profile's */
+        let env = BookmarkEnv {
+            label: Some("development".into()),
+            ..env
+        };
+        assert_eq!(
+            dot_color(&all, &env, "x", "ssh", &p),
+            Some(crate::tab_mark::visible(all[2].color, &p))
+        );
+    }
+    #[test]
+    fn the_dot_and_the_tab_agree_on_the_profile_or_global_tab_colour() {
+        use crate::tab_mark::{Source, tab_mark};
+        use nekoterm_store::env_label::labels;
+        use nekoterm_store::profiles::Profile;
+        let p = Palette::from_theme(&nekoterm_store::theme::builtin_themes()[0]);
+        let all = labels(None);
+        let prof = |id: &str, tint: &str| Profile {
+            id: id.into(),
+            name: id.into(),
+            sort_order: 0,
+            values: serde_json::json!({ crate::tab_tint::KEY: tint })
+                .as_object()
+                .cloned()
+                .unwrap_or_default(),
+            created_at: 0,
+            updated_at: 0,
+        };
+        let profiles = vec![prof("blue", "#2090f0"), prof("none", "")];
+        let mut s = nekoterm_store::settings::AppSettings::default();
+        s.extra
+            .insert(crate::tab_tint::KEY.into(), serde_json::json!("#10c040"));
+        for (pid, bookmark_colour) in [
+            (Some("blue"), None),
+            (Some("none"), None),
+            (None, None),
+            (Some("blue"), Some("#aa00aa")),
+        ] {
+            let env = BookmarkEnv {
+                color: bookmark_colour.map(str::to_string),
+                profile_tint: profile_tint_for(&s, &profiles, pid),
+                ..BookmarkEnv::default()
+            };
+            // What the tab works out: the same resolution over the same settings.
+            let mut resolved = s.clone();
+            if let Some(pr) = profiles.iter().find(|x| Some(x.id.as_str()) == pid) {
+                for (k, v) in &pr.values {
+                    resolved.extra.insert(k.clone(), v.clone());
+                }
+            }
+            let own = crate::tab_tint::for_resolved(bookmark_colour, &resolved);
+            let bar = tab_mark(Source::Bookmark("x"), None, own, false, &p);
+            assert_eq!(
+                dot_color(&all, &env, "x", "ssh", &p),
+                Some(bar.color),
+                "{pid:?} {bookmark_colour:?}"
+            );
+        }
+        // And the colour really is the profile's, not the id-derived one.
+        let env = BookmarkEnv {
+            profile_tint: Some("#2090f0".into()),
+            ..BookmarkEnv::default()
+        };
+        assert_eq!(
+            dot_color(&all, &env, "x", "ssh", &p),
+            Some(crate::tab_mark::visible(
+                nekoterm_store::Color::new(0x20, 0x90, 0xf0),
+                &p
+            ))
+        );
+    }
+
+    #[test]
+    fn a_dangling_label_still_gets_a_dot_in_the_unknown_colour() {
+        use crate::tab_mark::{Labelled, Source, tab_mark_labelled};
+        let p = Palette::from_theme(&nekoterm_store::theme::builtin_themes()[0]);
+        let all = nekoterm_store::env_label::labels(None);
+        let env = BookmarkEnv {
+            label: Some("c-gone".into()),
+            ..BookmarkEnv::default()
+        };
+        let unknown = tab_mark_labelled(Source::Local, Labelled::Unknown, None, false, &p);
+        // Even a local shell: a labelled host that lost its label is not unmarked.
+        assert_eq!(dot_color(&all, &env, "x", "local", &p), Some(unknown.color));
+        assert_eq!(dot_color(&all, &env, "x", "ssh", &p), Some(unknown.color));
+    }
+
+    #[test]
+    fn a_rows_dot_follows_the_kind_of_row() {
+        use nekoterm_store::env_label::labels;
+        let p = Palette::from_theme(&nekoterm_store::theme::builtin_themes()[0]);
+        let all = labels(None);
+        let idx = env_index();
+        assert!(row_dot(idx.get("plain"), &idx, &all, &|_| (None, None), &p).is_some());
+        assert!(row_dot(idx.get("shell"), &idx, &all, &|_| (None, None), &p).is_none());
+        assert!(
+            row_dot(idx.get("top"), &idx, &all, &|_| (None, None), &p).is_some(),
+            "a labelled folder shows its label"
+        );
+        assert!(row_dot(idx.get("leaf"), &idx, &all, &|_| (None, None), &p).is_none());
+        assert!(row_dot(None, &idx, &all, &|_| (None, None), &p).is_none());
     }
 }
 
