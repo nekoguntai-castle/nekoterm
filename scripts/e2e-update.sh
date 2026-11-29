@@ -55,7 +55,15 @@ for _ in $(seq 50); do python3 -c "import socket; socket.create_connection(('127
 export NEKOTERM_UPDATE_TEST_BASE="http://127.0.0.1:$PORT" NEKOTERM_UPDATE_TEST_KEY="$(cat "$SRV/pub.txt")"
 export NEKOTERM_UPDATE_TEST_TARGET=windows-x64 NEKOTERM_UPDATE_TEST_DELAY_MS=1500
 export NEKOTERM_UPDATE_TEST_INSTALLER_LOG="$OUT/installer.log"
-API=/repos/nekoguntai-castle/nekoterm/releases/latest
+APP_VERSION=$(sed -n 's/^version *= *"\(.*\)"/\1/p' "$ROOT/crates/nekoterm/Cargo.toml" | head -1)
+APP_VERSION_RE=$(printf '%s' "$APP_VERSION" | sed 's/\./\\./g')
+# The update channel follows the build by default: a release candidate reads the release list,
+# a final build reads releases/latest.
+case "$APP_VERSION" in
+  *-*) API='/repos/nekoguntai-castle/nekoterm/releases?per_page=30' ;;
+  *) API=/repos/nekoguntai-castle/nekoterm/releases/latest ;;
+esac
+echo "app version $APP_VERSION, release lookup $API"
 DL=/nekoguntai-castle/nekoterm/releases/download/v0.2.0/
 LOG="$OUT/app.log"
 
@@ -74,8 +82,6 @@ wait_for "$LOG" "update: found 0.2.0" 15
 shot a1-notice
 check "A: exactly one request to the release lookup" '[ "$(api_requests)" = 1 ]'
 check "A: nothing was downloaded (no click yet)" '[ "$(downloads)" = 0 ]'
-APP_VERSION=$(sed -n 's/^version *= *"\(.*\)"/\1/p' "$ROOT/crates/nekoterm/Cargo.toml" | head -1)
-APP_VERSION_RE=$(printf '%s' "$APP_VERSION" | sed 's/\./\\./g')
 check "A: the request carries User-Agent NekoTerm/$APP_VERSION and only Host, Accept and User-Agent" 'grep "^$API " "$SRV/requests.log" | grep -q "UA=NekoTerm/$APP_VERSION_RE HEADERS=accept,host,user-agent$"'
 check "A: the newer version was announced" 'grep -aq "update: found 0.2.0 (announced: true" "$LOG"'
 check "A: no details dialog yet" '[ "$(count_log "details opened")" = 0 ]'
@@ -110,9 +116,15 @@ stop_app
 # --- D: restart; the automatic check does not announce the skipped version, the manual one shows it
 dbw "DELETE FROM settings WHERE key='update.last_check'"
 start_app
-wait_for "$LOG" "announced: false" 15
+# The stable channel finds the one release and does not announce it; the release-candidate channel
+# leaves the skipped version out of the choice, so it finds nothing newer.
+case "$APP_VERSION" in
+  *-*) D_LINE="update: no newer version (only the skipped one)" ;;
+  *) D_LINE="update: found 0.2.0 (announced: false" ;;
+esac
+wait_for "$LOG" "$D_LINE" 15
 check "D: the automatic check ran again" '[ "$(api_requests)" = 3 ]'
-check "D: the skipped version was found and not announced" 'grep -aq "update: found 0.2.0 (announced: false" "$LOG"'
+check "D: the skipped version was not announced ($D_LINE)" 'grep -aqF "$D_LINE" "$LOG"'
 check "D: no Details dialog opened by it" '[ "$(count_log "details opened")" = 2 ]'
 shot d1-no-notice
 palette_check
@@ -173,7 +185,7 @@ start_app
 palette_check
 shot h1-no-release
 check "H: the manual check made a request" '[ "$(api_requests)" -gt "$BEFORE_H" ]'
-check "H: a 404 on the lookup is 'no newer version'" '[ "$(count_log "update: no newer version")" -gt "$NOREL" ]'
+check "H: no published release (a 404 on releases/latest, an empty release list) is 'no newer version'" '[ "$(count_log "update: no newer version")" -gt "$NOREL" ]'
 check "H: it is not logged as a failed check" '[ "$(count_log "update check failed")" = "$FAILS_H" ]'
 stop_app
 echo good > "$SRV/scenario"

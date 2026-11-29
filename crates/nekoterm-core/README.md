@@ -1171,7 +1171,8 @@ GitHub answers `releases/latest` with 404 when the repository has no published r
 check then says NekoTerm is up to date and that no release has been published. Every other status (403, 429, 5xx) stays an error. A 404
 on the signature or the installer is an error of the download, not "no update".
 
-* **Version**: the tag must be exactly `vX.Y.Z` (three parts of one to five digits, no leading zeros, no sign) or `vX.Y.Z-rc.N` (a release candidate, `N` a positive integer of the same form; never offered: it is "no update" like a prerelease; a candidate build can be offered the next final release); anything else
+* **Channels**: the stable channel asks `releases/latest` (above); the release-candidate channel (the default of a candidate build, or the setting "Update channel") asks `GET https://api.github.com/repos/nekoguntai-castle/nekoterm/releases?per_page=30` with the same host, https, redirect, 1 MB and 30 s limits, skips drafts and tags that are not strictly `vX.Y.Z` or `vX.Y.Z-rc.N`, and offers the highest version above the running one. Selection is the only difference; names, signature and trusted comment are checked the same way. Details: `docs/features/updates.md`, "Update channels".
+* **Version**: the tag must be exactly `vX.Y.Z` (three parts of one to five digits, no leading zeros, no sign) or `vX.Y.Z-rc.N` (a release candidate, `N` a positive integer of the same form; never offered on the stable channel, where it is "no update" like a prerelease; offered on the release-candidate channel, which a candidate build follows by default); anything else
   is "no update". Only a version strictly greater than the running one is offered: never the same, never a downgrade.
 * **Text from the server** (release name, notes) is untrusted: cut to 80 characters (name) and 8,000 characters / 200 lines (notes; only
   the first 24,000 characters of the input are looked at), with control, bidi and invisible characters *written out* (`\u{202e}`), shown
