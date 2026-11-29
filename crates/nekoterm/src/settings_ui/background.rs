@@ -33,6 +33,8 @@ pub struct BgUi {
     /// The last answer about a picture the person picked or typed: (ok, text).
     pub msg: Option<(bool, String)>,
     last_flush: Option<Instant>,
+    /// Numbers the picture checks, so a stale answer is dropped.
+    pub checks: bg_image::Latest,
     pub _subs: Vec<Subscription>,
 }
 
@@ -64,6 +66,7 @@ impl BgUi {
             path,
             msg: None,
             last_flush: None,
+            checks: Default::default(),
             _subs: vec![sub],
         }
     }
@@ -210,29 +213,61 @@ impl SettingsDialog {
     }
 
     fn bg_pick_preset(&mut self, p: Preset, cx: &mut Context<Self>) {
+        // Whatever picture check is still running belongs to an older choice.
+        self.bg.checks.next();
         let c = bg_effect::preset_change(p, &look_of(&self.s));
+        if c.needs_image {
+            // Image without a picture: nothing is written until one is accepted, so cancelling
+            // the picker keeps the previous look.
+            let kept = self
+                .s
+                .extra
+                .get(bg_image::KEPT_KEY)
+                .and_then(|v| v.as_str())
+                .map(str::to_owned);
+            if let Some(text) = kept {
+                self.bg.path.update(cx, |f, cx| f.set_text(&text, cx));
+                self.queue(
+                    bg_image::KEY,
+                    |s| {
+                        bg_image::show_kept(s);
+                    },
+                    cx,
+                );
+                self.bg_set(bg_effect::OPACITY_KEY, Some(json!(c.opacity)), cx);
+                self.flush(cx);
+            } else {
+                self.bg_browse(Some(c.opacity), cx);
+            }
+            return;
+        }
         self.bg_set(bg_effect::OPACITY_KEY, Some(json!(c.opacity)), cx);
         if let Some(e) = c.effect {
             self.bg_set(bg_effect::EFFECT_KEY, Some(json!(e.stored())), cx);
         }
         if c.clear_image {
-            self.bg_remove_image(cx);
+            // The picture stops showing; the person's choice stays stored.
+            self.queue(bg_image::KEY, bg_image::hide_picture, cx);
+            self.bg.msg = None;
+            self.bg.path.update(cx, |f, cx| f.set_text("", cx));
         }
         self.flush(cx);
-        if c.needs_image {
-            self.bg_browse(cx);
-        }
     }
 
+    /// The Remove button: forget the picture (shown and kept).
     fn bg_remove_image(&mut self, cx: &mut Context<Self>) {
-        self.bg_set(bg_image::KEY, None, cx);
+        self.bg.checks.next();
+        self.queue(bg_image::KEY, bg_image::forget_picture, cx);
         self.bg.msg = None;
         self.bg.path.update(cx, |f, cx| f.set_text("", cx));
         self.flush(cx);
     }
 
-    /// Check a picture off the UI thread and use it when it is fine.
-    fn bg_try_path(&mut self, text: String, cx: &mut Context<Self>) {
+    /// Check a picture off the UI thread and use it when it is fine. `opacity_on_accept` is
+    /// written together with the picture and only then. An answer that arrives after a newer
+    /// choice (another path, a preset, Remove) is ignored.
+    fn bg_try_path(&mut self, text: String, opacity_on_accept: Option<u8>, cx: &mut Context<Self>) {
+        let id = self.bg.checks.next();
         if let Err(e) = bg_image::check_path_text(&text) {
             self.bg.msg = Some((false, e));
             cx.notify();
@@ -243,18 +278,26 @@ impl SettingsDialog {
         crate::app::bg(
             cx,
             move || bg_image::check_file(&p2).map(|dims| (p2, dims)),
-            move |this, r, cx| match r {
-                Ok((p, (w, h))) => {
-                    let shown = p.display().to_string();
-                    this.bg_set(bg_image::KEY, Some(json!(shown.clone())), cx);
-                    this.bg.path.update(cx, |f, cx| f.set_text(&shown, cx));
-                    this.bg.msg = Some((true, format!("Using this picture ({w} x {h}).")));
-                    this.flush(cx);
-                    cx.notify();
+            move |this, r, cx| {
+                if !this.bg.checks.is_current(id) {
+                    return;
                 }
-                Err(e) => {
-                    this.bg.msg = Some((false, e));
-                    cx.notify();
+                match r {
+                    Ok((p, (w, h))) => {
+                        let shown = p.display().to_string();
+                        this.bg_set(bg_image::KEY, Some(json!(shown.clone())), cx);
+                        if let Some(o) = opacity_on_accept {
+                            this.bg_set(bg_effect::OPACITY_KEY, Some(json!(o)), cx);
+                        }
+                        this.bg.path.update(cx, |f, cx| f.set_text(&shown, cx));
+                        this.bg.msg = Some((true, format!("Using this picture ({w} x {h}).")));
+                        this.flush(cx);
+                        cx.notify();
+                    }
+                    Err(e) => {
+                        this.bg.msg = Some((false, e));
+                        cx.notify();
+                    }
                 }
             },
         );
@@ -262,10 +305,10 @@ impl SettingsDialog {
 
     fn bg_use_typed_path(&mut self, cx: &mut Context<Self>) {
         let text = self.bg.path.read(cx).text().to_string();
-        self.bg_try_path(text, cx);
+        self.bg_try_path(text, None, cx);
     }
 
-    fn bg_browse(&mut self, cx: &mut Context<Self>) {
+    fn bg_browse(&mut self, opacity_on_accept: Option<u8>, cx: &mut Context<Self>) {
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
@@ -279,7 +322,7 @@ impl SettingsDialog {
                         let _ = this.update(cx, |d, cx| {
                             let s = p.to_string_lossy().to_string();
                             d.bg.path.update(cx, |f, cx| f.set_text(&s, cx));
-                            d.bg_try_path(s, cx);
+                            d.bg_try_path(s, opacity_on_accept, cx);
                         });
                     }
                     return;
@@ -508,7 +551,7 @@ impl SettingsDialog {
                     ButtonKind::Secondary,
                     true,
                     p,
-                    cx.listener(|this, _e, _w, cx| this.bg_browse(cx)),
+                    cx.listener(|this, _e, _w, cx| this.bg_browse(None, cx)),
                 ))
                 .child(button(
                     "bg-image-use",

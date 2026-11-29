@@ -93,6 +93,17 @@ pub(super) struct FrameStep {
     pub reset: bool,
 }
 
+/// Whether the window must be told about `plan`: the plan differs from what is in force, or a
+/// failure from another mode is still shown and applying the plan clears it. A mode that was
+/// tried and failed is not tried again until the plan changes (a failure repeated on every tab
+/// switch would redo the system call and flicker).
+pub(super) fn needs_apply(plan: Mode, in_force: Mode, failed_for: Option<Mode>) -> bool {
+    if failed_for == Some(plan) {
+        return false;
+    }
+    plan != in_force || failed_for.is_some()
+}
+
 pub(super) fn frame_step(extended: bool, mode: Mode) -> FrameStep {
     match mode {
         Mode::Material(_) => FrameStep {
@@ -159,8 +170,10 @@ impl Root {
         {
             cx.set_global(WindowStatus { plan });
         }
-        if plan.mode == self.window.mode && self.backdrop_failure.is_none() {
-            self.window.alpha = plan.alpha();
+        if !needs_apply(plan.mode, self.window.mode, self.backdrop_failed_for) {
+            if plan.mode == self.window.mode {
+                self.window.alpha = plan.alpha();
+            }
             return before != (self.window.mode, self.window.alpha);
         }
         let step = frame_step(self.window.frame_extended, plan.mode);
@@ -176,6 +189,7 @@ impl Root {
             crate::backdrop_setting::reset_frame(window);
         }
         let failed = done.failure.is_some();
+        self.backdrop_failed_for = failed.then_some(plan.mode);
         // A material that failed may still have extended the frame: stay on the safe side.
         let frame_extended = step.extended || (failed && matches!(plan.mode, Mode::Material(_)));
         self.window = if failed {
@@ -405,6 +419,10 @@ impl Root {
     /// Look, off this thread, at whether a loaded picture's file changed on disk, and read it
     /// again if so. Runs when settings change and on a slow timer (`watch_images`).
     pub(super) fn recheck_images(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // A picture that failed gets another try each time (settings changed, or the slow timer).
+        if self.bg_cache.retry_failed() {
+            self.apply_to_panes(window, cx);
+        }
         let paths = self.bg_cache.to_check();
         if paths.is_empty() {
             return;
@@ -627,6 +645,21 @@ mod tests {
         assert!((pane_alpha(&b, &window) - 0.7).abs() < 1e-6);
         // A window that is not see-through (the effect failed) fills everything solid.
         assert_eq!(pane_alpha(&b, &WindowLook::SOLID), 1.0);
+    }
+
+    #[test]
+    fn a_failed_mode_is_not_applied_again_until_the_plan_changes() {
+        let mica = Mode::Material(Backdrop::Mica);
+        // Nothing changed: no call.
+        assert!(!needs_apply(Mode::Solid, Mode::Solid, None));
+        assert!(!needs_apply(mica, mica, None));
+        // A new mode: apply.
+        assert!(needs_apply(mica, Mode::Solid, None));
+        // Mica failed (the window is solid): switching tabs with the same plan does not retry.
+        assert!(!needs_apply(mica, Mode::Solid, Some(mica)));
+        // The plan moved to something else: apply it (this also clears the shown failure).
+        assert!(needs_apply(Mode::Clear, Mode::Solid, Some(mica)));
+        assert!(needs_apply(Mode::Solid, Mode::Solid, Some(mica)));
     }
 
     #[test]

@@ -106,6 +106,7 @@ impl SettingsDialog {
             return;
         }
         let draft = d.clone();
+        let snapshot = draft.theme().clone();
         with_store(
             cx,
             move |svc| {
@@ -118,10 +119,10 @@ impl SettingsDialog {
                     .update_theme(&draft.merged_onto(&fresh))
                     .map_err(|e| crate::app::describe_store_error(&e))
             },
-            |this, r, cx| match r {
+            move |this, r, cx| match r {
                 Some(Ok(())) => {
                     if let Some(d) = this.te.draft.as_mut() {
-                        d.mark_saved();
+                        d.mark_saved(&snapshot);
                     }
                     this.te.msg = Some((true, "Colours saved.".into()));
                     cx.emit(AppRequest::ThemesChanged);
