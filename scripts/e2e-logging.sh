@@ -264,7 +264,7 @@ start_app
 key ctrl+comma 1.0
 $XI click $((WX+160)) $((WY+222)); sleep 0.8
 shot g06-settings-logging-section
-$XI click $((WX+560)) $((WY+400)); sleep 0.5
+$XI click $((WX+560)) $((WY+222)); sleep 0.5   # the "Session logs" title row: blank, only gives the pane the keyboard
 $XI wheel down 6; sleep 0.5
 shot g07-settings-logging-section-scrolled
 key Escape 1.0

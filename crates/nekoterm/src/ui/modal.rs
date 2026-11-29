@@ -66,6 +66,12 @@ pub fn set_max_height(px_height: f32) {
     MAX_HEIGHT_BITS.store(px_height.to_bits(), std::sync::atomic::Ordering::Relaxed);
 }
 
+/// The value `set_max_height` last stored, 0 when none (the sweep test puts it back).
+#[cfg(test)]
+pub(crate) fn raw_max_height() -> f32 {
+    f32::from_bits(MAX_HEIGHT_BITS.load(std::sync::atomic::Ordering::Relaxed))
+}
+
 fn max_height() -> f32 {
     let v = f32::from_bits(MAX_HEIGHT_BITS.load(std::sync::atomic::Ordering::Relaxed));
     if v >= 100.0 { v } else { 560.0 }
@@ -140,7 +146,10 @@ pub fn backdrop(child: impl IntoElement) -> gpui::Stateful<gpui::Div> {
         .items_center()
         .justify_center()
         .occlude()
-        .child(child)
+        // A wrapper that may not be wider than the window: the dialog frame's own `max_w_full`
+        // resolves against it (the dialog views have no width of their own), so a dialog wider than
+        // the window shrinks to it instead of running off both sides.
+        .child(div().max_w_full().child(child))
 }
 
 #[cfg(test)]
