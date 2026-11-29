@@ -117,8 +117,16 @@ run() {
   return "${PIPESTATUS[0]}"
 }
 
+installed_targets=$(rustup target list --installed 2>/dev/null || true)
 for target in "${TARGETS[@]}"; do
-  rustup target add "$target" >/dev/null 2>&1 || die "cannot add rustup target $target"
+  case "
+$installed_targets
+" in
+    *"
+$target
+"*) ;;
+    *) rustup target add "$target" >/dev/null 2>&1 || die "cannot add rustup target $target" ;;
+  esac
   echo "=== $target ==="
   : > "$LOG"
   # If the sysroot is not populated yet, run a small crate with no C deps first so cargo-xwin

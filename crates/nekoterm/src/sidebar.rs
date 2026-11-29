@@ -1734,6 +1734,9 @@ impl Sidebar {
     }
 
     fn render_empty(&self, p: Palette, cx: &mut Context<Self>) -> AnyElement {
+        let files_key = cx
+            .try_global::<crate::app::KeymapGlobal>()
+            .and_then(|k| k.0.label(&crate::actions::Action::OpenFiles));
         div()
             .flex()
             .flex_col()
@@ -1768,6 +1771,12 @@ impl Sidebar {
                     .text_size(px(12.0))
                     .text_color(hsla(p.text_dim))
                     .child("Tip: Ctrl+Shift+N connects to any host without saving it."),
+            )
+            .child(
+                div()
+                    .text_size(px(12.0))
+                    .text_color(hsla(p.text_dim))
+                    .child(files_tip(files_key.as_deref())),
             )
             .into_any_element()
     }
@@ -2651,5 +2660,24 @@ mod tests {
         );
         assert!(row_dot(idx.get("leaf"), &idx, &all, &|_| None, &p).is_none());
         assert!(row_dot(None, &idx, &all, &|_| None, &p).is_none());
+    }
+}
+
+/// The empty-sidebar tip about the Files button; the key is the one bound now (none: not named).
+fn files_tip(key: Option<&str>) -> String {
+    match key {
+        Some(k) => format!("Tip: on an SSH tab, the Files button ({k}) opens the file browser."),
+        None => "Tip: on an SSH tab, the Files button opens the file browser.".to_string(),
+    }
+}
+
+#[cfg(test)]
+mod files_tip_tests {
+    use super::files_tip;
+
+    #[test]
+    fn the_tip_names_the_key_that_is_bound() {
+        assert!(files_tip(Some("Ctrl+Alt+Y")).contains("(Ctrl+Alt+Y)"));
+        assert!(!files_tip(None).contains('('));
     }
 }

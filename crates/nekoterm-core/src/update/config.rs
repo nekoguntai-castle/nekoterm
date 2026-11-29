@@ -6,6 +6,9 @@ use super::{PUBLIC_KEY, REPO};
 use minisign_verify::PublicKey;
 use ureq::http::Uri;
 
+/// How many releases the list lookup asks for.
+pub(crate) const RELEASES_PER_PAGE: u32 = 30;
+
 /// Where a request goes next: the release lookup or a file download.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Hop {
@@ -111,6 +114,15 @@ impl Config {
 
     pub(crate) fn api_url(&self) -> String {
         format!("{}/repos/{REPO}/releases/latest", self.api.base())
+    }
+
+    /// The list of recent releases (the release-candidate channel): at most
+    /// [`RELEASES_PER_PAGE`] of them. The choice does not rely on their order.
+    pub(crate) fn api_list_url(&self) -> String {
+        format!(
+            "{}/repos/{REPO}/releases?per_page={RELEASES_PER_PAGE}",
+            self.api.base()
+        )
     }
 
     /// The only address an asset named `name` of release `tag` may have: the browser download

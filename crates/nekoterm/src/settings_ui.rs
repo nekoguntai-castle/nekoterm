@@ -33,7 +33,7 @@ use gpui::{
     InteractiveElement, IntoElement, KeyDownEvent, ParentElement, PathPromptOptions, Render,
     ScrollHandle, StatefulInteractiveElement, Styled, Subscription, Task, Window, div, px,
 };
-use nekoterm_store::settings::{AppSettings, CursorStyle, SecretBackendChoice};
+use nekoterm_store::settings::{AppSettings, CursorStyle, SecretBackendChoice, UpdateChannel};
 use nekoterm_store::{Color, Theme};
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap};
@@ -1303,6 +1303,24 @@ impl SettingsDialog {
         let confirm = s.confirm_on_close;
         let check_updates = s.check_updates;
         let hist = s.history_enabled;
+        let uc = self.s.update_channel;
+        let uc_seg =
+            |id: &'static str, label: &'static str, v: UpdateChannel, cx: &mut Context<Self>| {
+                segment(
+                    id,
+                    label,
+                    uc == v,
+                    p,
+                    cx.listener(move |this, _e, _w, cx| {
+                        this.queue("update_channel", move |s| s.update_channel = v, cx)
+                    }),
+                )
+            };
+        let uc_segs: Vec<AnyElement> = vec![
+            uc_seg("uc-follow", "Follow this build", UpdateChannel::Follow, cx),
+            uc_seg("uc-stable", "Stable", UpdateChannel::Stable, cx),
+            uc_seg("uc-rc", "Release candidates", UpdateChannel::Rc, cx),
+        ];
         div()
             .flex()
             .flex_col()
@@ -1342,6 +1360,17 @@ impl SettingsDialog {
                             cx,
                         )
                     }),
+                ),
+                p,
+                cx,
+            ))
+            .child(self.setting_row(
+                "update_channel",
+                form_row(
+                    "Update channel",
+                    Some("Stable offers final releases only; Release candidates also offers newer release candidates. Follow this build uses release candidates in a release-candidate build.".into()),
+                    segmented("update-channel", p, uc_segs),
+                    p,
                 ),
                 p,
                 cx,
@@ -1452,6 +1481,43 @@ impl SettingsDialog {
             seg("cur-block", "Block", CursorStyle::Block, cx),
             seg("cur-beam", "Beam", CursorStyle::Beam, cx),
             seg("cur-underline", "Underline", CursorStyle::Underline, cx),
+        ];
+        let rc_chosen = crate::term_menu::chosen(&self.s);
+        let rc_seg = |id: &'static str,
+                      label: &'static str,
+                      v: crate::term_menu::RightClick,
+                      cx: &mut Context<Self>| {
+            segment(
+                id,
+                label,
+                rc_chosen == v,
+                p,
+                cx.listener(move |this, _e, _w, cx| {
+                    this.queue(
+                        crate::term_menu::KEY,
+                        move |s| {
+                            if v == crate::term_menu::RightClick::Menu {
+                                s.extra.remove(crate::term_menu::KEY);
+                            } else {
+                                s.extra.insert(
+                                    crate::term_menu::KEY.to_string(),
+                                    crate::term_menu::serialize(v).into(),
+                                );
+                            }
+                        },
+                        cx,
+                    )
+                }),
+            )
+        };
+        let rc_segs: Vec<AnyElement> = vec![
+            rc_seg("rc-menu", "Menu", crate::term_menu::RightClick::Menu, cx),
+            rc_seg(
+                "rc-copy",
+                "Copy / paste",
+                crate::term_menu::RightClick::Copy,
+                cx,
+            ),
         ];
         // The family list is 220 px wide: the field under it is the same width, not the rest of the row.
         let mut font_col = div()
@@ -1568,6 +1634,17 @@ impl SettingsDialog {
                     cx.listener(move |this, _e, _w, cx| {
                         this.queue("copy_on_select", move |s| s.copy_on_select = !cos, cx)
                     }),
+                ),
+                p,
+                cx,
+            ))
+            .child(self.setting_row(
+                "ui.right_click",
+                form_row(
+                    "Right-click",
+                    Some("Menu: right click opens a menu with Copy, Paste, Search the web and more (Shift+right-click while a full-screen program uses the mouse). Copy / paste: with a selection, right click copies it and clears the selection; with none, it pastes".into()),
+                    segmented("right-click", p, rc_segs),
+                    p,
                 ),
                 p,
                 cx,
