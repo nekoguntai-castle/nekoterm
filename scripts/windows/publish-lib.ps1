@@ -222,12 +222,13 @@ function Invoke-ForgejoMirror([string]$Script, [hashtable]$Params, [string[]]$Se
 # the Forgejo host (Forgejo token) or api.github.com (GitHub token, when given). No token goes anywhere else, never in a URL or on
 # a command line. HTTP errors surface as an HttpRequestException with the status code (Test-HttpNotFound reads it). Tests pass
 # their own function instead.
-function New-HttpInvoker([string]$ForgejoBase, [string]$ForgejoToken, [string]$GitHubToken = '') {
+function New-HttpInvoker([string]$ForgejoBase, [string]$ForgejoToken, [string]$GitHubToken = '', [switch]$AllowLoopbackHttp) {
     {
         param([string]$Method, [string]$Url, $Body = $null, [string]$InFile = '', [string]$OutFile = '', [string]$Accept = 'application/json')
         $fjAuthority = ([uri]$ForgejoBase).Authority
         $first = [uri]$Url
-        if ($first.Scheme -ne 'https' -or -not ($first.Authority -ieq $fjAuthority -or $first.Host -ieq 'api.github.com')) { throw 'refusing a request to an unexpected host' }
+        $okScheme = { param([uri]$u) $u.Scheme -eq 'https' -or ($AllowLoopbackHttp -and $u.Scheme -eq 'http' -and $u.Host -eq '127.0.0.1') }
+        if (-not (& $okScheme $first) -or -not ($first.Authority -ieq $fjAuthority -or $first.Host -ieq 'api.github.com')) { throw 'refusing a request to an unexpected host' }
         $cur = $Url
         for ($hop = 0; $hop -le 5; $hop++) {
             $x = [uri]$cur
@@ -237,23 +238,43 @@ function New-HttpInvoker([string]$ForgejoBase, [string]$ForgejoToken, [string]$G
                 $h['X-GitHub-Api-Version'] = '2022-11-28'
                 if ($GitHubToken) { $h.Authorization = "Bearer $GitHubToken" }
             }
+            if ($OutFile -and $Method -eq 'GET') {
+                # A download goes through HttpClient, which hands back the 3xx answer and its Location without following it.
+                # Invoke-RestMethod / Invoke-WebRequest with -MaximumRedirection 0 and -OutFile fail on the 302 itself (an
+                # InvalidOperationException, "Operation is not valid due to the current state of the object").
+                $hc = [System.Net.Http.HttpClient]::new([System.Net.Http.HttpClientHandler]@{ AllowAutoRedirect = $false })
+                try {
+                    $hc.Timeout = [TimeSpan]::FromSeconds(1800)
+                    $rq = [System.Net.Http.HttpRequestMessage]::new([System.Net.Http.HttpMethod]::Get, $cur)
+                    foreach ($k in $h.Keys) { [void]$rq.Headers.TryAddWithoutValidation($k, [string]$h[$k]) }
+                    $rs = $hc.SendAsync($rq, [System.Net.Http.HttpCompletionOption]::ResponseHeadersRead).GetAwaiter().GetResult()
+                    try {
+                        $code = [int]$rs.StatusCode
+                        if ($code -in 301, 302, 303, 307, 308) {
+                            $loc = if ($rs.Headers.Location) { $rs.Headers.Location.OriginalString } else { $null }
+                            if (-not $loc) { throw 'a redirect without a Location' }
+                            $next = [uri]::new([uri]$cur, $loc)
+                            if (-not (& $okScheme $next)) { throw 'refusing a redirect to a non-https address' }
+                            $cur = $next.AbsoluteUri
+                            continue
+                        }
+                        if ($code -ge 400) { throw [System.Net.Http.HttpRequestException]::new("HTTP $code", $null, [System.Net.HttpStatusCode]$code) }
+                        $fs = [System.IO.File]::Create($OutFile)
+                        try { $rs.Content.CopyToAsync($fs).GetAwaiter().GetResult() } finally { $fs.Dispose() }
+                        return $null
+                    } finally { $rs.Dispose() }
+                } finally { $hc.Dispose() }
+            }
             $p = @{ Method = $(if ($hop -eq 0) { $Method } else { 'GET' }); Uri = $cur; Headers = $h; TimeoutSec = 1800; MaximumRedirection = 0; SkipHttpErrorCheck = $true; StatusCodeVariable = 'fjStatus'; ResponseHeadersVariable = 'fjHeaders' }
             if ($hop -eq 0) {
                 if ($null -ne $Body) { $p.Body = ($Body | ConvertTo-Json -Depth 5); $p.ContentType = 'application/json' }
                 if ($InFile) { $p.Form = @{ attachment = (Get-Item -LiteralPath $InFile) } }
             }
-            if ($OutFile) { $p.OutFile = $OutFile }
             Remove-Variable -Name fjStatus, fjHeaders -Scope Local -ErrorAction Ignore
             $res = Invoke-RestMethod @p
             $code = [int]$fjStatus
             if ($code -in 301, 302, 303, 307, 308) {
-                if (-not $OutFile -or $Method -ne 'GET') { throw "unexpected redirect (HTTP $code) from the server" }
-                $loc = if ($fjHeaders) { @($fjHeaders['Location'])[0] } else { $null }
-                if (-not $loc) { throw 'a redirect without a Location' }
-                $next = [uri]::new([uri]$cur, [string]$loc)
-                if ($next.Scheme -ne 'https') { throw 'refusing a redirect to a non-https address' }
-                $cur = $next.AbsoluteUri
-                continue
+                throw "unexpected redirect (HTTP $code) from the server"
             }
             if ($code -ge 400) { throw [System.Net.Http.HttpRequestException]::new("HTTP $code", $null, [System.Net.HttpStatusCode]$code) }
             return $res
