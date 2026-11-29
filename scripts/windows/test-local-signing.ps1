@@ -621,6 +621,13 @@ try {
         $getRec = { param($url) [void]$seenUrls.Add($url); if ($url -like '*/releases/tags/*') { throw [System.Net.Http.HttpRequestException]::new('Not Found', $null, [System.Net.HttpStatusCode]::NotFound) }; @() }.GetNewClosure()
         [void](Find-ReleaseForTag $getRec 'https://x/api' 'v1+rc.1')
         Check 'the tag is escaped in the lookup URL' ($seenUrls -contains 'https://x/api/releases/tags/v1%2Brc.1')
+        # Invoke-RestMethod hands a JSON array back as ONE object (an Object[]), so @(& $Get ...) is a list holding a list.
+        # With two or more releases that inner list reached $r.tag_name and StrictMode stopped the publish.
+        $nested = { param($url) if ($url -like '*page=1') { , @([pscustomobject]@{ tag_name = 'v0.0.1'; draft = $false }, [pscustomobject]@{ tag_name = 'v0.0.2'; draft = $false }) } elseif ($url -like '*page=*') { , @() } else { throw [System.Net.Http.HttpRequestException]::new('Not Found', $null, [System.Net.HttpStatusCode]::NotFound) } }
+        $err = $null; $hit = $null; try { $hit = Find-ReleaseForTag $nested 'https://x/api' 'v0.0.2' } catch { $err = $_ }
+        Check "a release list handed back as one array object is searched, not refused (error: $err)" ($null -eq $err -and $hit -and $hit.tag_name -eq 'v0.0.2')
+        $err = $null; $hit = 'x'; try { $hit = Find-ReleaseForTag $nested 'https://x/api' 'v9.9.9' } catch { $err = $_ }
+        Check "a tag missing from a list handed back as one array object is reported as no release (error: $err)" ($null -eq $err -and $null -eq $hit)
 
         # -FromGitHub: signatures, GitHub tag commit, notes, odd names
         $fgP = { @{ Version = $ver; FromGitHub = $true; RemoteUrl = $remoteCreds; ForgejoHost = 'forge.example.test'; Minisign = $Minisign; Arches = @('arm64'); PubKeyFile = $u.Pub; KeyId = $u.Id } }
