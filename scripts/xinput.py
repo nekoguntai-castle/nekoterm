@@ -2,7 +2,7 @@
 """Tiny XTest driver (libX11 + libXtst via ctypes) for end-to-end tests under Xvfb.
 
   xinput.py move X Y            warp the pointer
-  xinput.py type TEXT           type printable ASCII
+  xinput.py type TEXT           type printable ASCII (delay per key: NEKOTERM_XINPUT_TYPE_DELAY, default 0.02 s)
   xinput.py key [ctrl+][shift+][alt+]KEYSYM   press one key combination (e.g. ctrl+shift+t, Return)
   xinput.py wheel up|down N     mouse wheel clicks
   xinput.py click X Y [BUTTON] [shift]  move, press and release a button (1 left, 2 middle, 3 right)
@@ -15,8 +15,26 @@
                                 (a WM_DELETE_WINDOW client message)
 """
 import ctypes
+import math
+import os
 import sys
 import time
+
+
+def _parse_type_delay():
+    raw = os.environ.get("NEKOTERM_XINPUT_TYPE_DELAY")
+    if raw is None or raw == "":
+        return 0.02
+    try:
+        delay = float(raw)
+    except ValueError:
+        sys.exit(f"invalid NEKOTERM_XINPUT_TYPE_DELAY={raw!r}: expected a number")
+    if not math.isfinite(delay) or delay < 0:
+        sys.exit(f"invalid NEKOTERM_XINPUT_TYPE_DELAY={raw!r}: expected a non-negative finite number")
+    return delay
+
+
+TYPE_DELAY = _parse_type_delay()
 
 x11 = ctypes.CDLL("libX11.so.6")
 xt = ctypes.CDLL("libXtst.so.6")
@@ -58,7 +76,7 @@ def press(kc, down):
     x11.XFlush(dpy)
 
 
-def tap(name, mods=()):
+def tap(name, mods=(), delay=0.05):
     for m in mods:
         press(keycode(m), True)
     kc = keycode(name)
@@ -67,19 +85,20 @@ def tap(name, mods=()):
     for m in reversed(mods):
         press(keycode(m), False)
     x11.XSync(dpy, 0)
-    time.sleep(0.05)
+    if delay > 0:
+        time.sleep(delay)
 
 
 def type_text(text):
     for ch in text:
         if ch.isupper():
-            tap(ch.lower(), ["Shift_L"])
+            tap(ch.lower(), ["Shift_L"], delay=TYPE_DELAY)
         elif ch.isalnum():
-            tap(ch)
+            tap(ch, delay=TYPE_DELAY)
         elif ch in NAMES:
             # shifted symbols
             shifted = ch in '_:"$()+|~*@#!%&<>{}^?'
-            tap(NAMES[ch], ["Shift_L"] if shifted else [])
+            tap(NAMES[ch], ["Shift_L"] if shifted else [], delay=TYPE_DELAY)
         else:
             sys.exit(f"cannot type {ch!r}")
 

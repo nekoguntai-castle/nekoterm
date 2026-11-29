@@ -69,10 +69,10 @@ start_app() {
   [ -z "$W" ] && { echo "no window"; cat "$OUT/app.log"; exit 1; }
   ( while kill -0 $APP 2>/dev/null; do xprop -id "$W" -set WM_NAME poke 2>/dev/null; sleep 0.1; done ) & POKER=$!
   WX=$(xwininfo -id "$W" | awk '/Absolute upper-left X/{print $4}'); WY=$(xwininfo -id "$W" | awk '/Absolute upper-left Y/{print $4}')
-  sleep 2.5
+  sleep 1.2
   $XI move $((WX+600)) $((WY+300))
 }
-stop_app() { kill $APP 2>/dev/null; wait $APP 2>/dev/null; kill $POKER 2>/dev/null; sleep 0.8; }
+stop_app() { kill $APP 2>/dev/null; wait $APP 2>/dev/null; kill $POKER 2>/dev/null; sleep 0.15; }
 
 # --- 1. every Settings section (the search field and its row add 40 px above the section list and pane, so every click position inside Settings is 40 px lower than before)
 start_app
@@ -222,6 +222,7 @@ rm -f "$OUT/marker-shell-ran"
 NEKOTERM_SEED_JSON="{\"default_shell\":\"$OUT/marker-shell.sh\",\"ui.auto_lock_minutes\":0}" NEKOTERM_DATA_DIR="$DATA" cargo test -q --release -p nekoterm seed_settings_json -- --ignored >/dev/null 2>&1
 start_app
 shot 38c-first-tab-with-stored-default-shell
+for _ in $(seq 25); do [ -e "$OUT/marker-shell-ran" ] && break; sleep 0.2; done
 check "first tab started the stored default_shell" '[ -e "$OUT/marker-shell-ran" ]'
 stop_app
 

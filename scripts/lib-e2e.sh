@@ -35,12 +35,12 @@ start_app() {
   [ -z "$W" ] && { echo "no window"; cat "$OUT/app.log"; exit 1; }
   ( while kill -0 $APP 2>/dev/null; do xprop -id "$W" -set WM_NAME poke 2>/dev/null; sleep 0.1; done ) & POKER=$!
   WX=$(xwininfo -id "$W" | awk '/Absolute upper-left X/{print $4}'); WY=$(xwininfo -id "$W" | awk '/Absolute upper-left Y/{print $4}')
-  sleep 2.5
+  sleep 1.2
   $XI move $((WX+600)) $((WY+300))
 }
 stop_app() {
   [ -n "${APP:-}" ] || return 0
-  kill "$APP" 2>/dev/null; wait "$APP" 2>/dev/null; kill "${POKER:-}" 2>/dev/null; APP=""; sleep 0.8
+  kill "$APP" 2>/dev/null; wait "$APP" 2>/dev/null; kill "${POKER:-}" 2>/dev/null; APP=""; sleep 0.15
 }
 # Open a bookmark from the sidebar by (part of its) name: search, move into the list, Enter.
 pick() {
