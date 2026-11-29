@@ -83,6 +83,16 @@ Work the owner approved for 0.1.0-rc.3. One row each; a branch name means it is 
 |---|---|---|---|---|
 | rc.3: report a problem | Windows | `feat/report-problem` | in progress | Command palette "Report a problem" and Settings, General, Updates, "Show report": a dialog with the redacted report (version, commit when the build recorded one, release type, architecture, installed or portable, OS, graphics adapter, a short list of bug-relevant settings, the last 200 lines of the app's own diagnostic log) and a Copy button. Nothing is sent. `crates/nekoterm/src/diag_log.rs` (bounded in-memory ring, 500 lines, fed by a crate-wide `eprintln!` that still prints to stderr; one seam), `report/redact.rs` (pure redaction), `report/mod.rs` (assembly), `report_ui.rs` (dialog). Fingerprints `SHA256:<43>` are kept on purpose. Review fixes: lines wrap so all copied text is visible; System, Settings and Log check boxes; the log is left out when the bookmark list cannot be read; `report/seen.rs` keeps hosts, users and titles of every connection attempt since start-up (memory only) for the redactor; any dotted name with an alphabetic last label is a host (file extensions excepted); other absolute paths keep only the file name; one and two character names redacted next to a separator; settings guard bans path-like keys (`ui.bg_image`; the registry has no `local_path` kind yet, so the key name decides). Not covered: lines printed by `nekoterm-store`/`nekoterm-core` themselves (one line in the store), nothing run on screen yet. |
 
+## rc.2 testing
+
+Problems and requests from testing 0.1.0-rc.2. One row each; a branch name means it is taken.
+
+| Item | Session | Branch | State | Notes |
+|---|---|---|---|---|
+| rc.2 #5: reorder tabs by dragging | Windows | `feat/tab-reorder` | verifying | Drag a tab along the strip: an insertion line shows where it lands; release over the strip drops, release elsewhere or Esc cancels; a click without movement still selects (gpui drag and drop, `ui/tab_drag.rs`). `Workspace::move_tab` keeps the shown tab by identity. The strip does not scroll by itself while dragging (see `docs/features/application-shell.md`) |
+| rc.2 #6: move-tab actions and tab menu; dock a tab as a split | Windows | `feat/tab-reorder` | verifying (menu and actions); docking planned for rc.4 | Actions "Move tab left / right" (Ctrl+Alt+PageUp / PageDown) and a right-click menu on a tab (Move left / right, Close tab), `root/tab_menu.rs`. Docking a tab as a split is only designed (`docs/ui-design.md` section 9) |
+| rc.2 #7: numbered tabs, switch by number | Windows | `feat/tab-reorder` | verifying | The first eight tabs show a small dim number (worked out from the tab's place at draw time; 9 on the last tab once there are nine or more), setting "Show tab numbers" (`ui.tab_numbers`, General, default on). `switch_to_tab` gets default chords Ctrl+Alt+1 to 9 (9 = the last tab; a user's own binding of a chord wins, `NEW_DEFAULTS`). `ui/tab_number.rs` |
+
 ## Planned for 0.1.0-rc.4
 
 Confirmed by the owner on 2026-11-29. Not started; a branch name here means it is taken.
