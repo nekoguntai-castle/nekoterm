@@ -98,11 +98,6 @@ impl Root {
             })
     }
 
-    /// Some docked browser has a prompt (password, host key) the user has not answered.
-    fn dock_needs_input(&self, cx: &gpui::App) -> bool {
-        self.docks.iter().any(|d| d.state.view.has_prompt(cx))
-    }
-
     // ------------------------------------------------------------ state
 
     pub(super) fn load_panel(
@@ -120,11 +115,16 @@ impl Root {
         };
         let f = |k: &str| settings.extra.get(k).and_then(|v| v.as_f64());
         self.panel = PanelState::from_settings(s, f);
+        self.panel_saved_mode = self.panel.mode;
         self.ensure_local(window, cx);
     }
 
+    /// Write the panel state. The view mode is the one the user chose (`panel_saved_mode`): a
+    /// shortcut that shows the bookmark list for now never becomes the saved choice.
     fn save_panel(&self, cx: &mut Context<Self>) {
-        for (k, v) in self.panel.to_settings() {
+        let mut kept = self.panel;
+        kept.mode = self.panel_saved_mode;
+        for (k, v) in kept.to_settings() {
             self.save_extra(k, v, cx);
         }
     }
@@ -150,8 +150,9 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let changed = self.panel.mode != mode;
+        let changed = self.panel_saved_mode != mode;
         self.panel.mode = mode;
+        self.panel_saved_mode = mode;
         if changed {
             self.save_panel(cx);
         }
@@ -192,7 +193,13 @@ impl Root {
     /// Bookmark shortcuts need the list on screen: add it to the panel when it is hidden.
     pub(super) fn ensure_bookmarks_visible(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.panel.mode.shows_bookmarks() {
-            self.set_panel_mode(PanelMode::Both, window, cx);
+            // For now only: the user's saved choice (`panel_saved_mode`) is not touched.
+            self.panel.mode = PanelMode::Both;
+            if !self.sidebar_visible {
+                self.set_sidebar_visible(true, window, cx);
+            }
+            self.ensure_local(window, cx);
+            cx.notify();
         }
     }
 
@@ -207,9 +214,12 @@ impl Root {
             return;
         };
         let host = v.read(cx).host_key();
-        if self.dock_at(&host).is_some() {
+        let opening_for = self.dock_opening.get(&host).map(|t| t.elapsed());
+        if !left_panel::may_open_dock(self.dock_at(&host).is_some(), opening_for) {
             return;
         }
+        self.dock_opening
+            .insert(host.clone(), std::time::Instant::now());
         let (bookmark, overrides, view) = (ps.bookmark_id.clone(), ps.layers.clone(), v.clone());
         match bookmark {
             Some(b) => self.connect_bookmark(b, Dest::Files(Placement::Dock), window, cx),
@@ -241,13 +251,20 @@ impl Root {
         layers: Layers,
         log: LogMeta,
         sub: Subscription,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
         let Pane::Ssh(v) = &view else {
             return false;
         };
         let host = v.read(cx).host_key();
+        self.dock_opening.remove(&host);
+        // A second opening that finished after the first one is dropped, not put in its place:
+        // the first may be showing a prompt the user is answering.
+        if self.dock_at(&host).is_some() {
+            return false;
+        }
+        let private = host_is_private(&host);
         let state = PaneState {
             view,
             title: title.clone(),
@@ -255,15 +272,11 @@ impl Root {
             fingerprint: None,
             layers,
             log,
-            private: false,
+            private,
             quick_text: None,
             open_label: title,
             _sub: sub,
         };
-        if let Some(i) = self.dock_at(&host) {
-            let old = self.docks.remove(i);
-            self.retire_dock(old, window, cx);
-        }
         self.docks.push(Dock { id, host, state });
         cx.notify();
         true
@@ -431,7 +444,11 @@ impl Root {
                 true
             }
             FilesKey::FocusDock => {
-                self.open_dock_for_active(window, cx);
+                // With Browse set to Local the key only moves the keyboard to the local browser: it
+                // never opens a connection by itself.
+                if self.panel.side.shows_remote() {
+                    self.open_dock_for_active(window, cx);
+                }
                 self.focus_dock(window, cx);
                 true
             }
@@ -529,7 +546,15 @@ impl Root {
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         let p = self.palette;
-        let attention = !self.panel.mode.shows_files() && self.dock_needs_input(cx);
+        let displayed = if self.dock_visible() && self.panel.side.shows_remote() {
+            self.active_host(cx).map(|a| a.0)
+        } else {
+            None
+        };
+        let attention = self
+            .docks_wanting_attention(cx)
+            .iter()
+            .any(|h| Some(h) != displayed.as_ref());
         let items = [
             (PanelMode::Bookmarks, PanelMode::Bookmarks.label()),
             (
@@ -760,7 +785,8 @@ impl Root {
                 .child(text.to_string())
         };
         let frame = || div().size_full().flex().flex_col().gap(px(8.0)).p(px(12.0));
-        match left_panel::remote_for(active.as_ref().map(|a| &a.0), &open) {
+        let row = self.browsers_row(active.as_ref().map(|a| &a.0), cx);
+        let inner = match left_panel::remote_for(active.as_ref().map(|a| &a.0), &open) {
             Remote::NotSsh => frame()
                 .child(note(
                     "The active tab is not an SSH session, so there is no server to browse here.",
@@ -822,7 +848,11 @@ impl Root {
                             .truncate()
                             .text_size(px(12.0))
                             .text_color(hsla(p.text_dim))
-                            .child(format!("Server: {title}")),
+                            .child(if host_is_private(&host) {
+                                format!("Server: {title} (private)")
+                            } else {
+                                format!("Server: {title}")
+                            }),
                     )
                     .child(self.note_button(
                         "files-close-remote",
@@ -838,6 +868,16 @@ impl Root {
                     .child(div().flex_1().min_h(px(0.0)).child(v.clone()))
                     .into_any_element()
             }
+        };
+        match row {
+            Some(row) => div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .child(row)
+                .child(div().flex_1().min_h(px(0.0)).child(inner))
+                .into_any_element(),
+            None => inner,
         }
     }
 
@@ -934,5 +974,182 @@ impl Root {
                 })
             });
         }
+    }
+}
+
+/// A private quick connect is a private host (its browser is private too).
+pub(super) fn host_is_private(h: &files_toggle::HostKey) -> bool {
+    matches!(h, files_toggle::HostKey::Target { private: true, .. })
+}
+
+impl Root {
+    /// After a tab or pane closed: a docked browser whose host has no pane left goes too
+    /// (`left_panel::dock_fate`): at once, or after a question while transfers run. A private
+    /// browser always goes with its private tab.
+    pub(super) fn reap_docks(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let present: Vec<files_toggle::HostKey> = self
+            .ws
+            .panes()
+            .filter_map(|(_, p)| match &p.view {
+                Pane::Ssh(v) => Some(v.read(cx).host_key()),
+                _ => None,
+            })
+            .collect();
+        let verdicts: Vec<(files_toggle::HostKey, left_panel::DockFate)> = self
+            .docks
+            .iter()
+            .map(|d| {
+                let fate = left_panel::dock_fate(
+                    host_is_private(&d.host),
+                    present.contains(&d.host),
+                    self.transfers_note(&[d.id], cx).is_some(),
+                );
+                (d.host.clone(), fate)
+            })
+            .collect();
+        for (host, fate) in verdicts {
+            match fate {
+                left_panel::DockFate::Keep => {}
+                left_panel::DockFate::Close => self.close_dock(host, window, cx),
+                left_panel::DockFate::Ask => self.request_close_dock(host, window, cx),
+            }
+        }
+    }
+
+    /// Is `h` a focus handle of the docked Files view (either browser, a prompt or dialog field
+    /// of it)? A dialog opened from there gives the keyboard back to it.
+    pub(super) fn dock_owns_handle(&self, h: &FocusHandle, cx: &gpui::App) -> bool {
+        if !self.dock_visible() {
+            return false;
+        }
+        self.local
+            .as_ref()
+            .is_some_and(|(l, _)| l.read(cx).handles(cx).contains(h))
+            || self.docks.iter().any(|d| match &d.state.view {
+                Pane::Ssh(v) => v.read(cx).handles(cx).contains(h),
+                _ => false,
+            })
+    }
+
+    /// Docked browsers that want a look (a prompt to answer, a failed transfer): their hosts.
+    pub(super) fn docks_wanting_attention(&self, cx: &gpui::App) -> Vec<files_toggle::HostKey> {
+        self.docks
+            .iter()
+            .filter(|d| d.state.view.has_prompt(cx) || d.state.view.files_attention(cx))
+            .map(|d| d.host.clone())
+            .collect()
+    }
+}
+
+impl Root {
+    /// The row of open browsers above the remote side: one chip per host, marked when it wants a
+    /// look (a prompt, a failed transfer) and when it is private. A chip goes to a tab of that
+    /// host; for a host with no tab left it asks to close the browser. None when there is
+    /// nothing to say: one browser, shown, with nothing wanted.
+    fn browsers_row(
+        &mut self,
+        shown: Option<&files_toggle::HostKey>,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::AnyElement> {
+        let p = self.palette;
+        let wanting = self.docks_wanting_attention(cx);
+        let present: Vec<files_toggle::HostKey> = self
+            .ws
+            .panes()
+            .filter_map(|(_, ps)| match &ps.view {
+                Pane::Ssh(v) => Some(v.read(cx).host_key()),
+                _ => None,
+            })
+            .collect();
+        let orphan = |h: &files_toggle::HostKey| !present.contains(h);
+        let any_orphan = self.docks.iter().any(|d| orphan(&d.host));
+        let other_wants = wanting.iter().any(|h| Some(h) != shown);
+        if self.docks.len() < 2 && !any_orphan && !other_wants {
+            return None;
+        }
+        let mut row = div()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap(px(4.0))
+            .px(px(6.0))
+            .py(px(3.0))
+            .flex_none()
+            .border_b_1()
+            .border_color(hsla(p.border))
+            .child(
+                div()
+                    .text_size(px(12.0))
+                    .text_color(hsla(p.text_dim))
+                    .child("Open browsers"),
+            );
+        let chips: Vec<(files_toggle::HostKey, String)> = self
+            .docks
+            .iter()
+            .map(|d| {
+                let mut t = crate::ui::display::title_text(&d.state.title, "host");
+                if host_is_private(&d.host) {
+                    t.push_str(" (private)");
+                }
+                if wanting.contains(&d.host) {
+                    t.push_str(" !");
+                }
+                if orphan(&d.host) {
+                    t.push_str(" - no tab, click to close");
+                }
+                (d.host.clone(), t)
+            })
+            .collect();
+        for (ix, (host, text)) in chips.into_iter().enumerate() {
+            let is_shown = Some(&host) == shown;
+            let gone = orphan(&host);
+            let hover = p.hover;
+            row = row.child(
+                div()
+                    .id(("dock-chip", ix))
+                    .px(px(6.0))
+                    .h(px(20.0))
+                    .flex()
+                    .items_center()
+                    .rounded(px(3.0))
+                    .border_1()
+                    .border_color(hsla(p.border))
+                    .bg(hsla(if is_shown { p.selected } else { p.raised }))
+                    .text_color(hsla(if is_shown { p.selected_text } else { p.text }))
+                    .text_size(px(12.0))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(hsla(hover)))
+                    .child(text)
+                    .on_click(cx.listener(move |this, _e: &ClickEvent, window, cx| {
+                        if gone {
+                            this.request_close_dock(host.clone(), window, cx);
+                        } else {
+                            this.activate_host(&host, window, cx);
+                        }
+                    })),
+            );
+        }
+        Some(row.into_any_element())
+    }
+
+    /// Show a tab of `host` (the browser follows it).
+    fn activate_host(
+        &mut self,
+        host: &files_toggle::HostKey,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let target = self.ws.panes().find_map(|(id, ps)| match &ps.view {
+            Pane::Ssh(v) if &v.read(cx).host_key() == host => Some(id),
+            _ => None,
+        });
+        if let Some(id) = target
+            && self.ws.activate_pane(id).is_some()
+        {
+            self.intent = Some(Intent::ActivePane);
+            self.refresh_titles(window, cx);
+        }
+        cx.notify();
     }
 }

@@ -12,6 +12,7 @@ use super::model::{FileEntry, Listing, LoadState, Mods, Selection, SortKey, Type
 use super::plural;
 use super::rows::{self, DragData, Hooks};
 use crate::app::AppRequest;
+use crate::left_panel::Nav;
 use crate::ui::list::{scroll_to, virtual_list};
 use crate::ui::palette::{self, Palette, hsla};
 use crate::ui::text_field::{FieldEvent, TextField};
@@ -174,6 +175,32 @@ pub fn drive_entries() -> Vec<FileEntry> {
 /// Read one folder: its entries (links are not followed: a link is a link) and how many could
 /// not be read. At most [`MAX_LOCAL`] entries; the third value says the bound was hit.
 pub fn read_folder(dir: &Path) -> Result<(Vec<FileEntry>, usize, bool), String> {
+    without_disk_box(|| read_folder_now(dir))
+}
+
+/// Run `f` with Windows told not to show its "no disk in the drive" box (and its kin) for what
+/// `f` touches: an empty card reader or a dropped network drive becomes an error we word
+/// ourselves. The mode is the thread's own and is put back afterwards.
+#[cfg(windows)]
+fn without_disk_box<T>(f: impl FnOnce() -> T) -> T {
+    use windows_sys::Win32::System::Diagnostics::Debug::SetThreadErrorMode;
+    const SEM_FAILCRITICALERRORS: u32 = 1;
+    let mut old = 0u32;
+    // SAFETY: both calls take plain integers and, for the first, a pointer to a local u32.
+    let set = unsafe { SetThreadErrorMode(SEM_FAILCRITICALERRORS, &mut old) } != 0;
+    let r = f();
+    if set {
+        unsafe { SetThreadErrorMode(old, std::ptr::null_mut()) };
+    }
+    r
+}
+
+#[cfg(not(windows))]
+fn without_disk_box<T>(f: impl FnOnce() -> T) -> T {
+    f()
+}
+
+fn read_folder_now(dir: &Path) -> Result<(Vec<FileEntry>, usize, bool), String> {
     let rd = std::fs::read_dir(dir).map_err(|e| plain_io(&e))?;
     let mut out = Vec::new();
     let mut rejected = 0;
@@ -256,7 +283,8 @@ enum Msg {
 }
 
 pub struct LocalView {
-    cwd: Loc,
+    /// The folder shown, and the one a running listing is taking the browser to.
+    nav: Nav<Loc>,
     home: Option<PathBuf>,
     listing: Listing,
     sel: Selection,
@@ -316,7 +344,7 @@ impl LocalView {
             FieldEvent::Changed => {}
         });
         let mut v = LocalView {
-            cwd: start_loc(),
+            nav: Nav::new(start_loc()),
             home: nekoterm_core::platform::home_dir(),
             listing: Listing::default(),
             sel: Selection::default(),
@@ -332,9 +360,14 @@ impl LocalView {
             refocus: false,
             want_select: None,
         };
-        v.list(false, cx);
+        v.list(cx);
         v.reset_path_text(cx);
         v
+    }
+
+    /// The folder shown (a folder is shown only once it has been read).
+    fn cwd(&self) -> &Loc {
+        self.nav.shown()
     }
 
     pub fn handles(&self, cx: &App) -> Vec<FocusHandle> {
@@ -346,7 +379,7 @@ impl LocalView {
 
     /// The folder shown, as a place a drop lands in (None at the list of drives).
     pub fn here(&self) -> Option<Place> {
-        self.cwd.dir().map(|d| Place::Local(d.to_path_buf()))
+        self.cwd().dir().map(|d| Place::Local(d.to_path_buf()))
     }
 
     fn clear_filter(&mut self, cx: &mut Context<Self>) {
@@ -357,7 +390,7 @@ impl LocalView {
     }
 
     fn reset_path_text(&mut self, cx: &mut Context<Self>) {
-        let t = self.cwd.text();
+        let t = self.cwd().text();
         self.path_field.update(cx, |f, cx| f.set_text(&t, cx));
     }
 
@@ -367,11 +400,11 @@ impl LocalView {
 
     // ------------------------------------------------------------ listing
 
-    /// Read the folder shown, on a background thread. `keep`: a refresh keeps the old rows
-    /// until the new ones are in.
-    fn list(&mut self, keep: bool, cx: &mut Context<Self>) {
-        let gn = self.listing.begin(keep);
-        let loc = self.cwd.clone();
+    /// Read the folder the browser is going to (the one shown, for a refresh), on a background
+    /// thread. The old rows stay until the new ones are in.
+    fn list(&mut self, cx: &mut Context<Self>) {
+        let gn = self.listing.begin(true);
+        let loc = self.nav.target().clone();
         let task_loc = loc.clone();
         cx.spawn(async move |this, cx| {
             let result = cx
@@ -392,7 +425,7 @@ impl LocalView {
     fn on_msg(&mut self, m: Msg, cx: &mut Context<Self>) {
         let Msg::Listed(gn, loc, result) = m;
         // A listing of a folder the user already left is dropped (the generation moved on).
-        if gn != self.listing.generation() || loc != self.cwd {
+        if gn != self.listing.generation() || loc != *self.nav.target() {
             return;
         }
         match result {
@@ -403,6 +436,14 @@ impl LocalView {
                         self.listing.capped = true;
                     }
                     self.listing.finish(gn, rejected);
+                    // The browser moves only now that the folder was read.
+                    if self.nav.arrived(&loc) {
+                        self.sel.clear();
+                        self.find.reset();
+                        self.status = None;
+                        self.clear_filter(cx);
+                        self.reset_path_text(cx);
+                    }
                     self.sel.prune(&self.listing);
                     if let Some(n) = self.want_select.take()
                         && let Some(row) = self.listing.row_of(&n)
@@ -413,9 +454,12 @@ impl LocalView {
                 }
             }
             Err(why) => {
+                // The folder cannot be read: the browser stays where it was, with its rows.
                 self.listing.fail(gn, why.clone());
+                self.nav.failed(&loc);
+                self.want_select = None;
                 self.status = Some((why, true));
-                // A folder that cannot be read leaves the user where they were able to read.
+                self.reset_path_text(cx);
             }
         }
         cx.notify();
@@ -423,27 +467,24 @@ impl LocalView {
 
     pub fn go(&mut self, to: Loc, cx: &mut Context<Self>) {
         let from_name = self
-            .cwd
+            .cwd()
             .dir()
             .and_then(|d| d.file_name())
             .map(raw_of)
-            .filter(|_| self.cwd.parent().as_ref() == Some(&to));
-        self.cwd = to;
-        self.sel.clear();
-        self.find.reset();
-        self.status = None;
+            .filter(|_| self.cwd().parent().as_ref() == Some(&to));
+        self.nav.go(to);
         self.want_select = from_name;
-        self.clear_filter(cx);
-        self.reset_path_text(cx);
-        self.list(false, cx);
+        self.list(cx);
     }
 
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
-        self.list(true, cx);
+        let at = self.cwd().clone();
+        self.nav.go(at);
+        self.list(cx);
     }
 
     fn go_up(&mut self, cx: &mut Context<Self>) {
-        if let Some(p) = self.cwd.parent() {
+        if let Some(p) = self.cwd().parent() {
             self.go(p, cx);
         }
     }
@@ -461,8 +502,8 @@ impl LocalView {
     fn path_submitted(&mut self, cx: &mut Context<Self>) {
         let text = self.path_field.read(cx).text().to_string();
         self.refocus = true;
-        match resolve_typed(&text, &self.cwd, self.home.as_deref()) {
-            Some(to) if to == self.cwd => self.refresh(cx),
+        match resolve_typed(&text, self.cwd(), self.home.as_deref()) {
+            Some(to) if to == *self.cwd() => self.refresh(cx),
             Some(to) => self.go(to, cx),
             None => self.reset_path_text(cx),
         }
@@ -487,7 +528,7 @@ impl LocalView {
         let Some(e) = self.listing.at(row).cloned() else {
             return;
         };
-        let path = match &self.cwd {
+        let path = match &self.cwd() {
             Loc::Drives => PathBuf::from(String::from_utf8_lossy(&e.raw).as_ref()),
             Loc::Dir(d) => path_from_raw(d, &e.raw),
         };
@@ -638,7 +679,7 @@ impl LocalView {
     }
 
     fn path_of(&self, e: &FileEntry) -> PathBuf {
-        match &self.cwd {
+        match &self.cwd() {
             Loc::Drives => PathBuf::from(String::from_utf8_lossy(&e.raw).as_ref()),
             Loc::Dir(d) => path_from_raw(d, &e.raw),
         }
@@ -655,16 +696,28 @@ impl LocalView {
             }
             Some(Choice::CopyPath) => {
                 let names = self.sel.names_in_order(&self.listing);
-                let text: Vec<String> = names
+                // Control and bidi characters in a name are copied as visible marks, never raw.
+                let text: Vec<(String, bool)> = names
                     .iter()
                     .filter_map(|n| self.listing.find(n))
-                    .map(|e| self.path_of(e).display().to_string())
+                    .map(|e| {
+                        super::model::copyable_path(
+                            self.path_of(e).display().to_string().as_bytes(),
+                        )
+                    })
                     .collect();
-                cx.write_to_clipboard(gpui::ClipboardItem::new_string(text.join(
-                    "
-",
-                )));
-                self.toast(ToastLevel::Info, "Path copied.".into(), cx);
+                let exact = text.iter().all(|(_, ok)| *ok);
+                let joined: Vec<String> = text.into_iter().map(|(t, _)| t).collect();
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string(joined.join("\n")));
+                if exact {
+                    self.toast(ToastLevel::Info, "Path copied.".into(), cx);
+                } else {
+                    self.toast(
+                        ToastLevel::Warning,
+                        "Copied, but a name has unusual characters: they are copied as visible marks, not as the real bytes.".into(),
+                        cx,
+                    );
+                }
             }
             Some(Choice::Properties) => {
                 if let Some(e) = cursor.and_then(|r| self.listing.at(r)).cloned() {
@@ -778,7 +831,7 @@ impl LocalView {
 
     fn hooks(&self, me: &Entity<LocalView>) -> Hooks {
         let (m1, m3) = (me.clone(), me.clone());
-        let at_drives = self.cwd.dir().is_none();
+        let at_drives = self.cwd().dir().is_none();
         // What a drag from a row carries is worked out when the row is drawn, from this view's
         // own state, so the closure only needs the pieces it uses.
         let from = self.here().unwrap_or(Place::Local(PathBuf::new()));
@@ -866,7 +919,7 @@ impl Render for LocalView {
             .child(self.small_button(
                 "local-up",
                 "Up",
-                self.cwd.parent().is_some(),
+                self.cwd().parent().is_some(),
                 &p,
                 cx.listener(|this, _e: &ClickEvent, _w, cx| this.go_up(cx)),
             ))
@@ -894,7 +947,7 @@ impl Render for LocalView {
             nav.child(self.small_button(
                 "local-drives",
                 "Drives",
-                self.cwd != Loc::Drives,
+                *self.cwd() != Loc::Drives,
                 &p,
                 cx.listener(|this, _e: &ClickEvent, _w, cx| this.go(Loc::Drives, cx)),
             ))
@@ -1184,5 +1237,27 @@ mod tests {
         let (es, _, _) = read_folder(t.path()).expect("read");
         let ln = es.iter().find(|e| e.shown == "ln").expect("ln");
         assert_eq!(ln.kind, FileType::Symlink);
+    }
+}
+
+#[cfg(all(test, not(windows)))]
+mod focus_tests {
+    use super::*;
+    use gpui::TestAppContext;
+
+    /// Every field the browser can hold the keyboard in is listed in `handles`, so the window
+    /// knows the keyboard is inside the docked view (a field missing from the list loses the
+    /// keyboard to the terminal at the next focus check). Add a field: add it here and there.
+    #[gpui::test]
+    fn the_local_browser_lists_every_focusable_child(cx: &mut TestAppContext) {
+        let (view, cx) = cx.add_window_view(|_, cx| LocalView::new(cx));
+        cx.update(|_, cx| {
+            let v = view.read(cx);
+            let listed = v.handles(cx);
+            assert_eq!(listed.len(), 3, "list, path bar, filter box");
+            assert!(listed.contains(&v.focus));
+            assert!(listed.contains(&v.path_field.read(cx).focus_handle(cx)));
+            assert!(listed.contains(&v.filter_field.read(cx).focus_handle(cx)));
+        });
     }
 }
