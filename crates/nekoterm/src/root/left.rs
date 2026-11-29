@@ -1,0 +1,848 @@
+//! The left panel's window side: the Bookmarks / Files switch, the docked Files view (a remote
+//! browser for the host of the active SSH tab and a local browser for this computer), and the
+//! keyboard rules around them. The decisions are plain data in `left_panel.rs`.
+//!
+//! The remote browser is the Files pane's own view: a Files-mode `SshView` made through the
+//! ordinary connect flow (`Placement::Dock`), so trust questions, the unlock queue, passwords,
+//! reconnect, the transfer queue and its conflict dialog are the ones the pane has. It simply
+//! lives here instead of in a tab's split tree. One exists per host and stays (with its listing
+//! and transfers) while the user looks at other tabs.
+
+use super::*;
+use crate::files::local::{LocalEvent, LocalView};
+use crate::left_panel::{self, FilesKey, FilesSide, PanelMode, PanelState, Remote};
+use gpui::{ClickEvent, relative};
+
+/// A remote browser docked in the left panel.
+pub(super) struct Dock {
+    pub id: PaneId,
+    pub host: files_toggle::HostKey,
+    pub state: PaneState,
+}
+
+const DRAG_LEFT: u64 = 7001;
+const DRAG_FILES: u64 = 7002;
+/// Least height a half of a stack keeps while it is dragged or resized.
+const MIN_HALF: f32 = 90.0;
+
+impl Root {
+    // ------------------------------------------------------------ facts
+
+    fn dock_at(&self, host: &files_toggle::HostKey) -> Option<usize> {
+        self.docks.iter().position(|d| &d.host == host)
+    }
+
+    pub(super) fn dock_by_id(&self, id: PaneId) -> Option<usize> {
+        self.docks.iter().position(|d| d.id == id)
+    }
+
+    /// The SSH view of the docked browser with this pane id.
+    pub(super) fn dock_view(&self, id: PaneId) -> Option<Entity<SshView>> {
+        self.dock_by_id(id)
+            .and_then(|i| match &self.docks[i].state.view {
+                Pane::Ssh(v) => Some(v.clone()),
+                _ => None,
+            })
+    }
+
+    /// The file browser of pane `id`, in the tabs or docked.
+    pub(super) fn files_of_id(
+        &self,
+        id: PaneId,
+        cx: &gpui::App,
+    ) -> Option<Entity<crate::files::FilesView>> {
+        self.ws.pane(id).and_then(|p| p.view.files(cx)).or_else(|| {
+            self.dock_by_id(id)
+                .and_then(|i| self.docks[i].state.view.files(cx))
+        })
+    }
+
+    /// The host of the active pane when it is an SSH session (a Files pane counts as its host's),
+    /// with the name to show for it.
+    fn active_host(&self, cx: &gpui::App) -> Option<(files_toggle::HostKey, String)> {
+        let (_, ps) = self.ws.active_pane()?;
+        match &ps.view {
+            Pane::Ssh(v) => Some((
+                v.read(cx).host_key(),
+                crate::ui::display::title_text(&ps.open_label, "this host"),
+            )),
+            _ => None,
+        }
+    }
+
+    /// Is the docked Files view on screen?
+    pub(super) fn dock_visible(&self) -> bool {
+        self.sidebar_visible && self.panel.mode.shows_files()
+    }
+
+    /// The keyboard is inside the docked Files view (either browser, a prompt in it, a dialog
+    /// field of it).
+    pub(super) fn dock_has_focus(&self, window: &Window, cx: &gpui::App) -> bool {
+        if !self.dock_visible() {
+            return false;
+        }
+        let in_local = self.local.as_ref().is_some_and(|(l, _)| {
+            l.read(cx)
+                .handles(cx)
+                .iter()
+                .any(|h| h.contains_focused(window, cx))
+        });
+        in_local
+            || self.docks.iter().any(|d| match &d.state.view {
+                Pane::Ssh(v) => v
+                    .read(cx)
+                    .handles(cx)
+                    .iter()
+                    .any(|h| h.contains_focused(window, cx)),
+                _ => false,
+            })
+    }
+
+    /// Some docked browser has a prompt (password, host key) the user has not answered.
+    fn dock_needs_input(&self, cx: &gpui::App) -> bool {
+        self.docks.iter().any(|d| d.state.view.has_prompt(cx))
+    }
+
+    // ------------------------------------------------------------ state
+
+    pub(super) fn load_panel(
+        &mut self,
+        settings: &AppSettings,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let s = |k: &str| {
+            settings
+                .extra
+                .get(k)
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+        };
+        let f = |k: &str| settings.extra.get(k).and_then(|v| v.as_f64());
+        self.panel = PanelState::from_settings(s, f);
+        self.ensure_local(window, cx);
+    }
+
+    fn save_panel(&self, cx: &mut Context<Self>) {
+        for (k, v) in self.panel.to_settings() {
+            self.save_extra(k, v, cx);
+        }
+    }
+
+    pub(super) fn ensure_local(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.local.is_some() || !(self.panel.mode.shows_files() && self.panel.side.shows_local())
+        {
+            return;
+        }
+        let view = cx.new(LocalView::new);
+        let sub = cx.subscribe_in(&view, window, |this, _v, ev, window, cx| match ev {
+            LocalEvent::App(r) => this.handle_request(r.clone(), None, window, cx),
+            LocalEvent::Leave => this.leave_dock(window, cx),
+        });
+        self.local = Some((view, sub));
+    }
+
+    /// The switch at the top of the panel.
+    pub(super) fn set_panel_mode(
+        &mut self,
+        mode: PanelMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let changed = self.panel.mode != mode;
+        self.panel.mode = mode;
+        if changed {
+            self.save_panel(cx);
+        }
+        if !self.sidebar_visible {
+            self.set_sidebar_visible(true, window, cx);
+        }
+        self.ensure_local(window, cx);
+        // Choosing Files for an SSH tab is a request for its files: connect now (the one place
+        // that opens a connection by itself; following tab switches never does).
+        if mode.shows_files() && self.panel.side.shows_remote() {
+            self.open_dock_for_active(window, cx);
+        }
+        // The keyboard cannot stay in a view that is no longer drawn.
+        if !mode.shows_files() || !mode.shows_bookmarks() {
+            self.intent = Some(Intent::ActivePane);
+        }
+        self.sync_focus(window, cx);
+        cx.notify();
+    }
+
+    pub(super) fn set_files_side(
+        &mut self,
+        side: FilesSide,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.panel.side != side {
+            self.panel.side = side;
+            self.save_panel(cx);
+        }
+        self.ensure_local(window, cx);
+        if side.shows_remote() {
+            self.open_dock_for_active(window, cx);
+        }
+        cx.notify();
+    }
+
+    /// Bookmark shortcuts need the list on screen: add it to the panel when it is hidden.
+    pub(super) fn ensure_bookmarks_visible(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.panel.mode.shows_bookmarks() {
+            self.set_panel_mode(PanelMode::Both, window, cx);
+        }
+    }
+
+    // ------------------------------------------------------------ the remote browser
+
+    /// Open the docked browser for the active SSH pane's host, unless there is one already.
+    pub(super) fn open_dock_for_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((_, ps)) = self.ws.active_pane() else {
+            return;
+        };
+        let Pane::Ssh(v) = &ps.view else {
+            return;
+        };
+        let host = v.read(cx).host_key();
+        if self.dock_at(&host).is_some() {
+            return;
+        }
+        let (bookmark, overrides, view) = (ps.bookmark_id.clone(), ps.layers.clone(), v.clone());
+        match bookmark {
+            Some(b) => self.connect_bookmark(b, Dest::Files(Placement::Dock), window, cx),
+            None => {
+                // A quick-connect pane has no bookmark: its own options (no saved secrets) again.
+                let start = view.read(cx).start_for_files();
+                self.open_ssh_at(
+                    start,
+                    SavedSecrets::default(),
+                    overrides,
+                    None,
+                    Placement::Dock,
+                    window,
+                    cx,
+                );
+            }
+        }
+    }
+
+    /// A Files-mode view was made for the dock (`push_tab` with `Placement::Dock`). A browser for
+    /// the same host that is already there is closed (its transfers are cancelled).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn install_dock(
+        &mut self,
+        id: PaneId,
+        view: Pane,
+        title: String,
+        bookmark_id: Option<String>,
+        layers: Layers,
+        log: LogMeta,
+        sub: Subscription,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Pane::Ssh(v) = &view else {
+            return false;
+        };
+        let host = v.read(cx).host_key();
+        let state = PaneState {
+            view,
+            title: title.clone(),
+            bookmark_id,
+            fingerprint: None,
+            layers,
+            log,
+            private: false,
+            quick_text: None,
+            open_label: title,
+            _sub: sub,
+        };
+        if let Some(i) = self.dock_at(&host) {
+            let old = self.docks.remove(i);
+            self.retire_dock(old, window, cx);
+        }
+        self.docks.push(Dock { id, host, state });
+        cx.notify();
+        true
+    }
+
+    /// A browser leaves the panel: its transfers are cancelled and the clean-up of partial files
+    /// is waited for when the app quits.
+    fn retire_dock(&mut self, old: Dock, window: &mut Window, cx: &mut Context<Self>) {
+        self.track_cleanup(&old.state.view, window, cx);
+        self.pending.drop_pane(old.id);
+        self.sync_unlock_dialog(window, cx);
+    }
+
+    /// Close the docked browser of `host`, asking first while transfers run.
+    pub(super) fn request_close_dock(
+        &mut self,
+        host: files_toggle::HostKey,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(i) = self.dock_at(&host) else {
+            return;
+        };
+        let (id, title) = (self.docks[i].id, self.docks[i].state.title.clone());
+        match self.transfers_note(&[id], cx) {
+            Some(note) => {
+                let this = cx.entity();
+                let spec = app::ConfirmSpec {
+                    title: "Close these files?".into(),
+                    message: format!("\"{title}\": {note}"),
+                    confirm_label: "Close files".into(),
+                    danger: true,
+                    unattended: false,
+                    quiet_period: false,
+                    alt: None,
+                    details: Vec::new(),
+                    then: std::rc::Rc::new(move |window, cx| {
+                        this.update(cx, |r, cx| r.close_dock(host.clone(), window, cx))
+                    }),
+                };
+                self.open_dialog(DialogKind::Confirm(spec), window, cx);
+            }
+            None => self.close_dock(host, window, cx),
+        }
+    }
+
+    fn close_dock(
+        &mut self,
+        host: files_toggle::HostKey,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(i) = self.dock_at(&host) {
+            let d = self.docks.remove(i);
+            let had_focus = self.dock_has_focus(window, cx);
+            self.retire_dock(d, window, cx);
+            if had_focus {
+                self.intent = Some(Intent::ActivePane);
+            }
+            self.sync_focus(window, cx);
+            cx.notify();
+        }
+    }
+
+    /// What a docked browser's view says to the root (the pane handlers look panes up in the
+    /// tabs, and a docked one is in none).
+    pub(super) fn dock_event(
+        &mut self,
+        id: PaneId,
+        ev: &SshEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match ev {
+            SshEvent::App(r) => self.handle_request(r.clone(), None, window, cx),
+            SshEvent::Notice(n) => self.toast(ToastLevel::Warning, n.clone(), cx),
+            SshEvent::ReconnectRequested => self.reconnect_dock(id, window, cx),
+            SshEvent::OfferGone => {
+                self.pending.drop_offer(id);
+                self.sync_unlock_dialog(window, cx);
+            }
+            SshEvent::LeaveFiles => self.leave_dock(window, cx),
+            // A prompt or a failed transfer in a browser nobody is looking at: the switch says so.
+            SshEvent::TitleChanged | SshEvent::WantsFocus | SshEvent::Established => cx.notify(),
+            _ => {}
+        }
+    }
+
+    pub(super) fn reconnect_dock(
+        &mut self,
+        id: PaneId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(i) = self.dock_by_id(id) else {
+            return;
+        };
+        let Pane::Ssh(v) = &self.docks[i].state.view else {
+            return;
+        };
+        let v = v.clone();
+        let bookmark = self.docks[i].state.bookmark_id.clone();
+        // Only a request made now may restart this view if it is still alive when the answer comes.
+        v.update(cx, |v, _| v.mark_reconnect());
+        match bookmark {
+            Some(b) => self.connect_bookmark(b, Dest::Pane(id), window, cx),
+            None => v.update(cx, |v, cx| {
+                v.restart_same(SavedSecrets::default(), window, cx)
+            }),
+        }
+    }
+
+    // ------------------------------------------------------------ keyboard
+
+    /// Put the keyboard in the docked Files view: the remote browser when it is shown, else the
+    /// local one.
+    pub(super) fn focus_dock(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.dock_visible() {
+            return;
+        }
+        let open: Vec<_> = self.docks.iter().map(|d| d.host.clone()).collect();
+        let active = self.active_host(cx).map(|a| a.0);
+        let remote = match left_panel::remote_for(active.as_ref(), &open) {
+            Remote::Shown(i) if self.panel.side.shows_remote() => match &self.docks[i].state.view {
+                Pane::Ssh(v) => v.read(cx).files_view().map(|f| f.focus_handle(cx)),
+                _ => None,
+            },
+            _ => None,
+        };
+        let local = self
+            .local
+            .as_ref()
+            .filter(|_| self.panel.side.shows_local())
+            .map(|(l, _)| l.focus_handle(cx));
+        if let Some(h) = remote.or(local) {
+            window.focus(&h);
+            self.sync_focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    /// Give the keyboard back to the active tab.
+    pub(super) fn leave_dock(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.dock_has_focus(window, cx) {
+            self.intent = Some(Intent::ActivePane);
+            self.sync_focus(window, cx);
+        }
+    }
+
+    /// The action "Open files for this host" when the panel decides it (see
+    /// [`left_panel::files_key`]). True when it was handled here.
+    pub(super) fn files_key_in_panel(
+        &mut self,
+        pane_for_host: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let active_is_ssh = self.active_host(cx).is_some();
+        let in_dock = self.dock_has_focus(window, cx);
+        match left_panel::files_key(in_dock, pane_for_host, self.dock_visible(), active_is_ssh) {
+            FilesKey::Pane => false,
+            FilesKey::LeaveDock => {
+                self.leave_dock(window, cx);
+                true
+            }
+            FilesKey::FocusDock => {
+                self.open_dock_for_active(window, cx);
+                self.focus_dock(window, cx);
+                true
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ drawing
+
+    fn segment_bar<T: Copy + PartialEq + 'static>(
+        &self,
+        id: &'static str,
+        items: &[(T, &'static str)],
+        current: T,
+        on: impl Fn(&mut Root, T, &mut Window, &mut Context<Root>) + Clone + 'static,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let p = self.palette;
+        let mut bar = div().flex().flex_row().items_center();
+        let last = items.len().saturating_sub(1);
+        for (ix, (value, label)) in items.iter().copied().enumerate() {
+            let on = on.clone();
+            let active = value == current;
+            // The active segment is marked by a check, weight and fill: never colour alone.
+            let text = if active {
+                format!("\u{2713} {label}")
+            } else {
+                label.to_string()
+            };
+            let mut seg = div()
+                .id((id, ix))
+                .px(px(8.0))
+                .h(px(22.0))
+                .flex()
+                .items_center()
+                .border_1()
+                .border_color(hsla(p.border))
+                .text_size(px(12.0))
+                .cursor_pointer()
+                .child(text)
+                .on_click(cx.listener(move |this, _e: &ClickEvent, window, cx| {
+                    on(this, value, window, cx)
+                }));
+            seg = if ix == 0 { seg.rounded_l(px(4.0)) } else { seg };
+            seg = if ix == last {
+                seg.rounded_r(px(4.0))
+            } else {
+                seg
+            };
+            seg = if active {
+                seg.bg(hsla(p.accent))
+                    .text_color(hsla(p.accent_text))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+            } else {
+                let hover = p.hover;
+                seg.bg(hsla(p.raised))
+                    .text_color(hsla(p.text))
+                    .hover(move |s| s.bg(hsla(hover)))
+            };
+            bar = bar.child(seg);
+        }
+        bar
+    }
+
+    fn note_button(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        cx: &mut Context<Self>,
+        on: impl Fn(&mut Root, &mut Window, &mut Context<Root>) + 'static,
+    ) -> gpui::Stateful<gpui::Div> {
+        let p = self.palette;
+        let hover = p.hover;
+        div()
+            .id(id)
+            .px(px(8.0))
+            .h(px(24.0))
+            .flex()
+            .items_center()
+            .rounded(px(3.0))
+            .border_1()
+            .border_color(hsla(p.border))
+            .bg(hsla(p.raised))
+            .text_size(px(12.0))
+            .text_color(hsla(p.text))
+            .cursor_pointer()
+            .hover(move |s| s.bg(hsla(hover)))
+            .child(label)
+            .on_click(cx.listener(move |this, _e: &ClickEvent, window, cx| on(this, window, cx)))
+    }
+
+    /// The whole content of the left panel: the switch, then what it selects.
+    pub(super) fn left_column(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let p = self.palette;
+        let attention = !self.panel.mode.shows_files() && self.dock_needs_input(cx);
+        let items = [
+            (PanelMode::Bookmarks, PanelMode::Bookmarks.label()),
+            (
+                PanelMode::Files,
+                if attention {
+                    "Files !"
+                } else {
+                    PanelMode::Files.label()
+                },
+            ),
+            (PanelMode::Both, PanelMode::Both.label()),
+        ];
+        let switch = self
+            .segment_bar(
+                "left-switch",
+                &items,
+                self.panel.mode,
+                |this, m, window, cx| this.set_panel_mode(m, window, cx),
+                cx,
+            )
+            .gap(px(0.0));
+        let bar = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(8.0))
+            .px(px(6.0))
+            .h(px(32.0))
+            .flex_none()
+            .border_b_1()
+            .border_color(hsla(p.border))
+            .child(
+                div()
+                    .text_size(px(12.0))
+                    .text_color(hsla(p.text_dim))
+                    .child("Show"),
+            )
+            .child(switch);
+
+        let bookmarks = div()
+            .size_full()
+            .child(self.sidebar.clone())
+            .into_any_element();
+        let body = match self.panel.mode {
+            PanelMode::Bookmarks => bookmarks,
+            PanelMode::Files => self.files_view(window, cx),
+            PanelMode::Both => {
+                let files = self.files_view(window, cx);
+                self.stack(
+                    "left-stack",
+                    DRAG_LEFT,
+                    self.panel.split,
+                    self.left_stack.clone(),
+                    bookmarks,
+                    files,
+                    |r, f| r.panel.split = f,
+                    cx,
+                )
+            }
+        };
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(bar)
+            .child(div().flex_1().min_h(px(0.0)).child(body))
+            .into_any_element()
+    }
+
+    /// Two views stacked with a draggable divider: `first` gets `fraction` of the height. The
+    /// stack measures itself while it paints, so a drag turns the pointer into a fraction.
+    #[allow(clippy::too_many_arguments)]
+    fn stack(
+        &self,
+        id: &'static str,
+        drag_id: u64,
+        fraction: f32,
+        measured: Rc<Cell<Option<(f32, f32)>>>,
+        first: gpui::AnyElement,
+        second: gpui::AnyElement,
+        set: fn(&mut Root, f32),
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let p = self.palette;
+        let (d1, d2, d3) = (cx.entity(), cx.entity(), cx.entity());
+        let (m1, m2) = (measured.clone(), measured.clone());
+        let measure = gpui::canvas(
+            move |b, _w, _cx| {
+                m1.set(Some((f32::from(b.origin.y), f32::from(b.size.height))));
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .size_full();
+        // The first half's height: from the measured stack when there is one (each half keeps a
+        // minimum), else the fraction of the parent until the first paint has measured it.
+        let first_h: gpui::DefiniteLength = match measured.get() {
+            Some((_, h)) => {
+                px(PanelState::halves(h, crate::ui::split::GRIP_WIDTH, fraction, MIN_HALF).0).into()
+            }
+            None => relative(left_panel::clamp_split(f64::from(fraction))).into(),
+        };
+        let handle = crate::ui::split::splitter_handle(
+            id,
+            Axis::Vertical,
+            drag_id,
+            &p,
+            None,
+            move |y, _w, cx| {
+                let (top, h) = m2.get().unwrap_or((0.0, 0.0));
+                let f = left_panel::split_from_pointer(y, top, h);
+                d1.update(cx, |r, cx| {
+                    set(r, f);
+                    cx.notify();
+                })
+            },
+            move |_w, cx| d2.update(cx, |r, cx| r.save_panel(cx)),
+            move |dy, _w, cx| {
+                d3.update(cx, |r, cx| {
+                    let h = measured.get().map_or(400.0, |m| m.1).max(1.0);
+                    let f = left_panel::clamp_split(f64::from(fraction + dy / h));
+                    set(r, f);
+                    r.save_panel(cx);
+                    cx.notify();
+                })
+            },
+        );
+        div()
+            .relative()
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(measure)
+            .child(
+                div()
+                    .h(first_h)
+                    .min_h(px(MIN_HALF.min(60.0)))
+                    .flex_none()
+                    .overflow_hidden()
+                    .child(first),
+            )
+            .child(handle)
+            .child(
+                div()
+                    .flex_1()
+                    .min_h(px(MIN_HALF.min(60.0)))
+                    .overflow_hidden()
+                    .child(second),
+            )
+            .into_any_element()
+    }
+
+    /// The Files view: Local | Remote | Both, and the browsers.
+    fn files_view(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let p = self.palette;
+        let items = [
+            (FilesSide::Local, FilesSide::Local.label()),
+            (FilesSide::Remote, FilesSide::Remote.label()),
+            (FilesSide::Both, FilesSide::Both.label()),
+        ];
+        let switch = self.segment_bar(
+            "files-side",
+            &items,
+            self.panel.side,
+            |this, s, window, cx| this.set_files_side(s, window, cx),
+            cx,
+        );
+        let bar = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(8.0))
+            .px(px(6.0))
+            .h(px(30.0))
+            .flex_none()
+            .border_b_1()
+            .border_color(hsla(p.border))
+            .child(
+                div()
+                    .text_size(px(12.0))
+                    .text_color(hsla(p.text_dim))
+                    .child("Browse"),
+            )
+            .child(switch);
+        let local = self.local_body();
+        let side = self.panel.side;
+        let content = match side {
+            FilesSide::Local => local,
+            FilesSide::Remote => self.remote_body(cx),
+            FilesSide::Both => {
+                let remote = self.remote_body(cx);
+                self.stack(
+                    "files-stack",
+                    DRAG_FILES,
+                    self.panel.files_split,
+                    self.files_stack.clone(),
+                    local,
+                    remote,
+                    |r, f| r.panel.files_split = f,
+                    cx,
+                )
+            }
+        };
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(bar)
+            .child(div().flex_1().min_h(px(0.0)).child(content))
+            .into_any_element()
+    }
+
+    fn local_body(&self) -> gpui::AnyElement {
+        match &self.local {
+            Some((l, _)) => div().size_full().child(l.clone()).into_any_element(),
+            None => div().into_any_element(),
+        }
+    }
+
+    fn remote_body(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let p = self.palette;
+        let active = self.active_host(cx);
+        let open: Vec<_> = self.docks.iter().map(|d| d.host.clone()).collect();
+        let note = |text: &str| {
+            div()
+                .text_size(px(13.0))
+                .text_color(hsla(p.text_dim))
+                .child(text.to_string())
+        };
+        let frame = || div().size_full().flex().flex_col().gap(px(8.0)).p(px(12.0));
+        match left_panel::remote_for(active.as_ref().map(|a| &a.0), &open) {
+            Remote::NotSsh => frame()
+                .child(note(
+                    "The active tab is not an SSH session, so there is no server to browse here.",
+                ))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .gap(px(6.0))
+                        .child(self.note_button(
+                            "files-connect",
+                            "Connect...",
+                            cx,
+                            |this, window, cx| this.run_action(Action::QuickConnect, window, cx),
+                        ))
+                        .child(self.note_button(
+                            "files-show-local",
+                            "Show local files",
+                            cx,
+                            |this, window, cx| this.set_files_side(FilesSide::Local, window, cx),
+                        )),
+                )
+                .into_any_element(),
+            Remote::Closed(_) => {
+                let label = active
+                    .as_ref()
+                    .map_or_else(|| "this host".to_string(), |a| a.1.clone());
+                frame()
+                    .child(note(&format!("No file browser is open for {label} yet.")))
+                    .child(self.note_button(
+                        "files-open-remote",
+                        "Open files for this host",
+                        cx,
+                        |this, window, cx| this.open_dock_for_active(window, cx),
+                    ))
+                    .into_any_element()
+            }
+            Remote::Shown(i) => {
+                let Pane::Ssh(v) = &self.docks[i].state.view else {
+                    return div().into_any_element();
+                };
+                let host = self.docks[i].host.clone();
+                let title = crate::ui::display::title_text(&self.docks[i].state.title, "this host");
+                let head = div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .px(px(6.0))
+                    .h(px(26.0))
+                    .flex_none()
+                    .border_b_1()
+                    .border_color(hsla(p.border))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .truncate()
+                            .text_size(px(12.0))
+                            .text_color(hsla(p.text_dim))
+                            .child(format!("Server: {title}")),
+                    )
+                    .child(self.note_button(
+                        "files-close-remote",
+                        "Close",
+                        cx,
+                        move |this, window, cx| this.request_close_dock(host.clone(), window, cx),
+                    ));
+                div()
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .child(head)
+                    .child(div().flex_1().min_h(px(0.0)).child(v.clone()))
+                    .into_any_element()
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ the pure facts, for tests
+
+    /// Is the keyboard's current place the docked view? (For the focus rules in `root.rs`.)
+    pub(super) fn left_has_focus(&self, window: &Window, cx: &gpui::App) -> bool {
+        self.sidebar.read(cx).has_focus(window, cx) || self.dock_has_focus(window, cx)
+    }
+}

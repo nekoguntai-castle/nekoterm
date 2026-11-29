@@ -671,6 +671,14 @@ pub struct TypeFind {
 }
 
 impl TypeFind {
+    /// A prefix typed within the last window is still being looked for.
+    pub fn is_active(&self, now: Instant) -> bool {
+        !self.buf.is_empty()
+            && self
+                .last
+                .is_some_and(|t| now.saturating_duration_since(t) <= TYPE_FIND_WINDOW)
+    }
+
     /// A printable character was typed at `now`. Returns the prefix now being looked for.
     pub fn push(&mut self, c: char, now: Instant) -> &str {
         if self
@@ -926,6 +934,18 @@ pub fn breadcrumbs(path: &[u8]) -> Vec<(String, Vec<u8>)> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_typed_prefix_counts_as_active_only_inside_its_window() {
+        let mut tf = TypeFind::default();
+        let t0 = Instant::now();
+        assert!(!tf.is_active(t0));
+        tf.push('a', t0);
+        assert!(tf.is_active(t0 + Duration::from_millis(500)));
+        assert!(!tf.is_active(t0 + TYPE_FIND_WINDOW + Duration::from_millis(1)));
+        tf.reset();
+        assert!(!tf.is_active(t0));
+    }
+
     use super::*;
 
     fn e(name: &str, kind: FileType, size: u64, mtime: u32) -> FileEntry {

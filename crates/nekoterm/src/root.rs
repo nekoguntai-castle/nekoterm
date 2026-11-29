@@ -61,6 +61,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 mod ctx_menu;
+mod left;
 mod look;
 pub use look::WindowStatus;
 mod quick;
@@ -310,7 +311,12 @@ enum Dest {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Placement {
     NewTab,
-    Split { target: PaneId, axis: Axis },
+    Split {
+        target: PaneId,
+        axis: Axis,
+    },
+    /// Not in a tab: the remote browser docked in the left panel (`root/left.rs`).
+    Dock,
 }
 
 /// The pane a split goes next to, for either kind of split.
@@ -476,6 +482,15 @@ pub struct Root {
     sidebar: Entity<Sidebar>,
     sidebar_visible: bool,
     sidebar_width: f32,
+    /// What the left panel shows and how it is split (remembered in the settings).
+    panel: crate::left_panel::PanelState,
+    /// Remote browsers docked in the left panel, one per host (`root/left.rs`).
+    docks: Vec<left::Dock>,
+    /// The local browser of the docked Files view.
+    local: Option<(Entity<crate::files::local::LocalView>, Subscription)>,
+    /// Where the stacked halves last painted: (top, height), for the divider drags.
+    left_stack: Rc<Cell<Option<(f32, f32)>>>,
+    files_stack: Rc<Cell<Option<(f32, f32)>>>,
     split_focus: FocusHandle,
     /// Where the tiled area (the space right of the sidebar and below the tab bar) was last
     /// painted, in window coordinates. None until the first paint and after the window or the
@@ -832,6 +847,11 @@ impl Root {
             sidebar: sidebar.clone(),
             sidebar_visible: true,
             sidebar_width: DEFAULT_SIDEBAR_WIDTH,
+            panel: Default::default(),
+            docks: Vec::new(),
+            local: None,
+            left_stack: Rc::new(Cell::new(None)),
+            files_stack: Rc::new(Cell::new(None)),
             split_focus: cx.focus_handle(),
             measured: Rc::new(Cell::new(None)),
             modals: Vec::new(),
@@ -1647,6 +1667,7 @@ impl Root {
         if let Some(w) = app::extra_f64(&settings, app::ui_keys::SIDEBAR_WIDTH) {
             self.sidebar_width = w as f32;
         }
+        self.load_panel(&settings, window, cx);
         if let Some(v) = app::extra_bool(&settings, app::ui_keys::SIDEBAR_VISIBLE) {
             self.sidebar_visible = v;
         }
@@ -1747,7 +1768,8 @@ impl Root {
         // window's look changed, every pane of the tab is refilled, not only the ones asked for.
         let changed = self.sync_window_effect(window, cx);
         self.ensure_images(window, cx);
-        let all: Vec<PaneId> = self.ws.panes().map(|(id, _)| id).collect();
+        let mut all: Vec<PaneId> = self.ws.panes().map(|(id, _)| id).collect();
+        all.extend(self.docks.iter().map(|d| d.id));
         for id in look::panes_to_refresh(changed, ids, &all) {
             let Some((s, t)) = self.pane_look(id) else {
                 continue;
@@ -1870,6 +1892,9 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if at == Placement::Dock {
+            return self.install_dock(id, view, title, bookmark_id, layers, log, sub, window, cx);
+        }
         let state = PaneState {
             view,
             title: title.clone(),
@@ -1894,9 +1919,11 @@ impl Root {
                     None => return false,
                 }
             }
+            Placement::Dock => return false,
         };
         match at {
             Placement::NewTab => self.select(idx, window, cx),
+            Placement::Dock => {}
             Placement::Split { .. } => {
                 if panes::split_shows_tab(self.ws.active, idx) {
                     self.select(idx, window, cx);
@@ -2118,6 +2145,8 @@ impl Root {
         let title_for_history = label.clone();
         let view = cx.new(|cx| SshView::new(start, saved, settings, theme, Some(size), window, cx));
         let sub = cx.subscribe_in(&view, window, move |this, v, ev, window, cx| match ev {
+            _ if this.dock_by_id(id).is_some() => this.dock_event(id, ev, window, cx),
+            SshEvent::LeaveFiles => {}
             SshEvent::TitleChanged => this.pane_title_changed(id, window, cx),
             SshEvent::Typed(t) => this.typed_in(id, t, cx),
             SshEvent::ContextMenu(r) => this.open_term_menu(id, r.clone(), window, cx),
@@ -2616,6 +2645,10 @@ impl Root {
     /// Connect a pane's session again. A bookmark pane loads its secrets afresh (and asks for an
     /// unlock if the vault is locked); a quick-connect pane has none.
     fn connect_pane_again(&mut self, pane: PaneId, window: &mut Window, cx: &mut Context<Self>) {
+        if self.dock_by_id(pane).is_some() {
+            self.reconnect_dock(pane, window, cx);
+            return;
+        }
         self.broadcast_reconcile(true, cx);
         let Some(ps) = self.ws.pane(pane) else {
             return;
@@ -3044,7 +3077,8 @@ impl Root {
 
     fn request_quit_with(&mut self, install: bool, window: &mut Window, cx: &mut Context<Self>) {
         let live = self.ws.panes().filter(|(_, p)| p.view.is_live(cx)).count();
-        let all: Vec<PaneId> = self.ws.panes().map(|(id, _)| id).collect();
+        let mut all: Vec<PaneId> = self.ws.panes().map(|(id, _)| id).collect();
+        all.extend(self.docks.iter().map(|d| d.id));
         let transfers = self.transfers_note(&all, cx);
         // An install-quit is caused by a download that finished, not by the person at that moment:
         // it asks whenever a session is live, whatever "confirm on close" says.
@@ -3091,9 +3125,7 @@ impl Root {
     /// copied files of failed ones, as sentences (None when there is nothing to say).
     fn transfers_note(&self, panes: &[PaneId], cx: &gpui::App) -> Option<String> {
         let all = panes.iter().filter_map(|id| {
-            self.ws
-                .pane(*id)
-                .and_then(|p| p.view.files(cx))
+            self.files_of_id(*id, cx)
                 .map(|f| f.read(cx).close_decision())
         });
         match board::CloseDecision::merge(all) {
@@ -3156,10 +3188,11 @@ impl Root {
             }
         }
         self.quitting = true;
-        let ids: Vec<PaneId> = self.ws.panes().map(|(id, _)| id).collect();
+        let mut ids: Vec<PaneId> = self.ws.panes().map(|(id, _)| id).collect();
+        ids.extend(self.docks.iter().map(|d| d.id));
         let mut waits = std::mem::take(&mut self.cleanups);
         for id in ids {
-            if let Some(f) = self.ws.pane(id).and_then(|p| p.view.files(cx)) {
+            if let Some(f) = self.files_of_id(id, cx) {
                 waits.push(f.update(cx, |f, _| f.shutdown(crate::files::SHUTDOWN_BOUND)));
             }
         }
@@ -3323,7 +3356,7 @@ impl Root {
                 .active_pane()
                 .is_some_and(|(_, p)| p.view.has_prompt(cx)),
             quick_connect_open: self.quick.is_some(),
-            sidebar_active: self.sidebar.read(cx).has_focus(window, cx),
+            sidebar_active: self.left_has_focus(window, cx),
             sidebar_visible: self.sidebar_visible,
         }
     }
@@ -3363,7 +3396,7 @@ impl Root {
             .active_pane()
             .map(|(_, p)| p.view.handles(cx))
             .unwrap_or_default();
-        let sidebar_has = self.sidebar.read(cx).has_focus(window, cx);
+        let sidebar_has = self.left_has_focus(window, cx);
         // The pane that holds gpui's focus, when it is one (any of its handles).
         let holder = self
             .ws
@@ -3516,6 +3549,11 @@ impl Root {
     fn on_vault_locked(&mut self, cx: &mut Context<Self>) {
         for (_, p) in self.ws.panes() {
             if let Pane::Ssh(v) = &p.view {
+                v.update(cx, |v, cx| v.clear_secrets(cx));
+            }
+        }
+        for d in &self.docks {
+            if let Pane::Ssh(v) = &d.state.view {
                 v.update(cx, |v, cx| v.clear_secrets(cx));
             }
         }
@@ -4275,11 +4313,13 @@ impl Root {
             Action::QuickConnect => self.open_quick_connect(None, window, cx),
             Action::ToggleSidebar => self.set_sidebar_visible(!self.sidebar_visible, window, cx),
             Action::FocusSidebar => {
+                self.ensure_bookmarks_visible(window, cx);
                 self.set_sidebar_visible(true, window, cx);
                 self.intent = Some(Intent::Sidebar);
                 self.sync_focus(window, cx);
             }
             Action::FocusSearch => {
+                self.ensure_bookmarks_visible(window, cx);
                 self.set_sidebar_visible(true, window, cx);
                 self.sidebar.update(cx, |s, cx| s.focus_search(window, cx));
             }
@@ -4473,6 +4513,11 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // The key pressed with the keyboard in the docked Files view leaves it, whatever the tab is.
+        if bookmark.is_none() && self.dock_has_focus(window, cx) {
+            self.leave_dock(window, cx);
+            return;
+        }
         let active = self.ws.active_pane().map(|(id, ps)| {
             (
                 id,
@@ -4534,6 +4579,15 @@ impl Root {
                         .collect()
                 })
                 .unwrap_or_default();
+            // With the Files view in the left panel on screen the key may belong to it (see
+            // `left_panel::files_key`); a Files pane of this host in the tab keeps it.
+            let pane_for_host = !matches!(
+                files_toggle::decide(&facts, &host, Some(target), false),
+                files_toggle::FilesToggle::Open
+            );
+            if bookmark.is_none() && self.files_key_in_panel(pane_for_host, window, cx) {
+                return;
+            }
             // Closing needs the keyboard to have come through the panes (not the sidebar, the
             // quick-connect bar, the palette or a dialog) and not the bookmark menu.
             let owner = self.focus_state(window, cx).owner();
@@ -5046,7 +5100,7 @@ impl Root {
             self.save_extra(app::ui_keys::SIDEBAR_VISIBLE, serde_json::json!(v), cx);
             self.resize_all(window, cx);
         }
-        if !v && self.sidebar.read(cx).has_focus(window, cx) {
+        if !v && self.left_has_focus(window, cx) {
             self.intent = Some(Intent::ActivePane);
         }
         self.sync_focus(window, cx);
@@ -5631,10 +5685,14 @@ impl Root {
                 };
                 // The secrets move into the one connection attempt; nothing here keeps them.
                 let existing = match dest {
-                    Dest::Pane(id) => self.ws.pane(id).and_then(|p| match &p.view {
-                        Pane::Ssh(v) => Some((id, v.clone())),
-                        Pane::Local(_) | Pane::Stream(_) | Pane::Notice(_) => None,
-                    }),
+                    Dest::Pane(id) => self
+                        .ws
+                        .pane(id)
+                        .and_then(|p| match &p.view {
+                            Pane::Ssh(v) => Some((id, v.clone())),
+                            Pane::Local(_) | Pane::Stream(_) | Pane::Notice(_) => None,
+                        })
+                        .or_else(|| self.dock_view(id).map(|v| (id, v))),
                     Dest::ActiveIfDead => match self.ws.active_pane() {
                         Some((
                             id,
@@ -5831,7 +5889,13 @@ impl Root {
             return;
         }
         // Esc in the sidebar hands the keyboard back to the terminal.
-        if owner == Layer::Sidebar && ks.key == "escape" && !m.control && !m.alt && !m.shift {
+        if owner == Layer::Sidebar
+            && ks.key == "escape"
+            && !m.control
+            && !m.alt
+            && !m.shift
+            && !self.dock_has_focus(window, cx)
+        {
             self.intent = Some(Intent::ActivePane);
             self.sync_focus(window, cx);
             cx.stop_propagation();
@@ -6457,7 +6521,7 @@ impl Render for Root {
                                 .h_full()
                                 .bg(hsla(p.panel))
                                 .text_color(hsla(p.text))
-                                .child(self.sidebar.clone()),
+                                .child(self.left_column(window, cx)),
                         )
                         .child(splitter_handle(
                             "sidebar-split",
