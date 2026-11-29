@@ -41,7 +41,6 @@ jobs:
     outputs:
       lint: ${{ steps.filter.outputs.lint }}
       rust_test: ${{ steps.filter.outputs.rust_test }}
-      run_test: ${{ steps.filter.outputs.run_test }}
       need_gui_artifact: ${{ steps.filter.outputs.need_gui_artifact }}
       run_e2e: ${{ steps.filter.outputs.run_e2e }}
       cross_windows: ${{ steps.filter.outputs.cross_windows }}
@@ -64,6 +63,7 @@ jobs:
         run: |
           bash scripts/ci/test-classify-changes.sh
           bash scripts/ci/test-fixture-id.sh
+          bash scripts/ci/test-e2e-run.sh
           bash scripts/ci/e2e-run.sh check
           python3 scripts/ci/test-xwd2png.py
 
@@ -125,7 +125,6 @@ jobs:
 
           while IFS='=' read -r k v; do
             case "$k" in
-              rust_test) rust_test=$v ;;
               selftest)  selftest=$v ;;
               e2e_gui)   e2e_gui=$v ;;
               e2e_ssh1)  e2e_ssh1=$v ;;
@@ -144,19 +143,12 @@ jobs:
             need_gui_artifact=true
           fi
 
-          run_test=false
-          if [ "$rust_test" = "true" ] || [ "$need_gui_artifact" = "true" ]; then
-            run_test=true
-          fi
-
           {
             echo "run_e2e=$run_e2e"
             echo "need_gui_artifact=$need_gui_artifact"
-            echo "run_test=$run_test"
           } >> "$GITHUB_OUTPUT"
           echo "  run_e2e=$run_e2e"
           echo "  need_gui_artifact=$need_gui_artifact"
-          echo "  run_test=$run_test"
 
   lint:
     name: lint
@@ -199,10 +191,101 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
 
+  build:
+    name: build
+    needs: changes
+    if: needs.changes.outputs.need_gui_artifact == 'true'
+    runs-on: ubuntu-latest
+    container:
+      image: ${{ vars.CI_REGISTRY }}/nekoguntai-castle/nekoterm-ci-linux@sha256:4a08a55df87c1d627642c46606da188a4e16c39ff4ee789fbf5ac93ae01c42a2
+    timeout-minutes: 30
+    env:
+      RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
+    steps:
+      - name: Checkout
+        uses: https://data.forgejo.org/actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+
+      - name: Trust checkout directory
+        run: |
+          mkdir -p "$HOME"
+          printf '[safe]\n\tdirectory = %s\n' "$PWD" >> "$HOME/.gitconfig"
+
+      - name: Restore cargo and target cache
+        uses: https://data.forgejo.org/actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            /usr/local/cargo/registry/index
+            /usr/local/cargo/registry/cache
+            /usr/local/cargo/git
+            target
+          key: ${{ runner.os }}-trixie-build-v3-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-trixie-build-v3-
+            ${{ runner.os }}-trixie-release-v3-
+
+      - name: Check Rust toolchain
+        run: scripts/ci/setup-rust.sh
+
+      - name: Build GUI binaries
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          E2E_GUI: ${{ needs.changes.outputs.e2e_gui }}
+        run: |
+          cargo build --release -p nekoterm
+          if { [ "$EVENT_NAME" != "push" ] || [[ "$REF" == refs/heads/gitea-mq/* ]]; } && [ "$E2E_GUI" = "true" ]; then
+            CARGO_TARGET_DIR="$PWD/target/update-hooks" cargo build --release -p nekoterm --features update-test-hooks
+          fi
+
+      # Share the Debian 13 GUI binary and seed test binary with `selftest` and `e2e` so the
+      # workspace is compiled once instead of rebuilding `nekoterm` in every GUI job.
+      - name: Stage test helper binaries
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          RUN_E2E: ${{ needs.changes.outputs.run_e2e }}
+          E2E_GUI: ${{ needs.changes.outputs.e2e_gui }}
+          STAGE_DIR: ${{ runner.temp }}/ci-bin
+        run: |
+          rm -rf "$STAGE_DIR"
+          mkdir -p "$STAGE_DIR"
+          cp target/release/nekoterm "$STAGE_DIR/nekoterm"
+          if { [ "$EVENT_NAME" != "push" ] || [[ "$REF" == refs/heads/gitea-mq/* ]]; } && [ "$RUN_E2E" = "true" ]; then
+            seed_bin=$(cargo test --release -p nekoterm --bin nekoterm --no-run --message-format=json \
+              | python3 -c 'import json,sys; bins=[d["executable"] for l in sys.stdin if l.startswith("{") for d in [json.loads(l)] if d.get("reason")=="compiler-artifact" and d.get("profile",{}).get("test") and d.get("executable")]; print(bins[-1] if bins else "")')
+            [ -n "$seed_bin" ] && [ -x "$seed_bin" ] || { echo "could not locate nekoterm test binary" >&2; exit 1; }
+            cp "$seed_bin" "$STAGE_DIR/nekoterm-seed-tests"
+          fi
+          if { [ "$EVENT_NAME" != "push" ] || [[ "$REF" == refs/heads/gitea-mq/* ]]; } && [ "$E2E_GUI" = "true" ]; then
+            fix_bin=$(CARGO_TARGET_DIR="$PWD/target/update-hooks" cargo test --release -p nekoterm-core --features update-test-hooks --test update_fixture --no-run --message-format=json \
+              | python3 -c 'import json,sys; bins=[d["executable"] for l in sys.stdin if l.startswith("{") for d in [json.loads(l)] if d.get("reason")=="compiler-artifact" and d.get("profile",{}).get("test") and d.get("executable")]; print(bins[-1] if bins else "")')
+            [ -n "$fix_bin" ] && [ -x "$fix_bin" ] || { echo "could not locate update_fixture test binary" >&2; exit 1; }
+            cp "$fix_bin" target/update-hooks/release/nekoterm-update-fixture
+          fi
+
+      - name: Upload GUI binary
+        uses: https://data.forgejo.org/actions/upload-artifact@c6a3b2bd78b3985e4b2f15397fec357f0fd808de # v3.2.2-node20
+        with:
+          name: nekoterm-linux-bin
+          path: ${{ runner.temp }}/ci-bin
+          retention-days: 1
+
+      - name: Upload update-hooks binaries for e2e
+        if: (github.event_name != 'push' || startsWith(github.ref, 'refs/heads/gitea-mq/')) && needs.changes.outputs.e2e_gui == 'true'
+        uses: https://data.forgejo.org/actions/upload-artifact@c6a3b2bd78b3985e4b2f15397fec357f0fd808de # v3.2.2-node20
+        with:
+          name: nekoterm-update-hooks-bin
+          path: |
+            target/update-hooks/release/nekoterm
+            target/update-hooks/release/nekoterm-update-fixture
+          retention-days: 1
+
   test:
     name: test
     needs: changes
-    if: needs.changes.outputs.run_test == 'true'
+    if: needs.changes.outputs.rust_test == 'true'
     runs-on: ubuntu-latest
     container:
       image: ${{ vars.CI_REGISTRY }}/nekoguntai-castle/nekoterm-ci-linux@sha256:4a08a55df87c1d627642c46606da188a4e16c39ff4ee789fbf5ac93ae01c42a2
@@ -233,27 +316,9 @@ jobs:
       - name: Check Rust toolchain
         run: scripts/ci/setup-rust.sh
 
-      - name: Build
-        if: needs.changes.outputs.rust_test == 'true'
-        run: cargo build --release --workspace
-
-      - name: Build GUI binary
-        if: needs.changes.outputs.rust_test != 'true'
-        shell: bash
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          REF: ${{ github.ref }}
-          E2E_GUI: ${{ needs.changes.outputs.e2e_gui }}
-        run: |
-          cargo build --release -p nekoterm
-          if { [ "$EVENT_NAME" != "push" ] || [[ "$REF" == refs/heads/gitea-mq/* ]]; } && [ "$E2E_GUI" = "true" ]; then
-            CARGO_TARGET_DIR="$PWD/target/update-hooks" cargo build --release -p nekoterm --features update-test-hooks
-          fi
-
       # The SSH integration tests need containers and run for real in the
       # `docker` job, which fails if any is skipped. Skip them here on purpose.
       - name: Test
-        if: needs.changes.outputs.rust_test == 'true'
         env:
           NEKOTERM_SSH_TESTS: skip
           NEKOTERM_TELNET_TESTS: skip
@@ -263,61 +328,12 @@ jobs:
       # The update tests that need the test hooks run with the cargo feature, in their own target
       # directory (target/update-hooks): nothing in the workspace turns the feature on by itself.
       - name: Update tests with their hooks
-        if: needs.changes.outputs.rust_test == 'true'
         run: scripts/test-update-hooks.sh
 
       # Builds the workspace the way a person or an IDE does (--all-targets) and fails if `nekoterm
       # --version` says "test hooks". It also builds the hook binary once to prove it could fail.
       - name: A normal build has no test hooks
-        if: needs.changes.outputs.rust_test == 'true'
         run: scripts/ci/check-no-test-hooks.sh
-
-      # Share the Debian 13 GUI binary and seed test binary with `selftest` and `e2e` so the
-      # workspace is compiled once instead of rebuilding `nekoterm` in every GUI job.
-      - name: Stage test helper binaries
-        if: needs.changes.outputs.need_gui_artifact == 'true'
-        shell: bash
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          REF: ${{ github.ref }}
-          RUN_E2E: ${{ needs.changes.outputs.run_e2e }}
-          E2E_GUI: ${{ needs.changes.outputs.e2e_gui }}
-          STAGE_DIR: ${{ runner.temp }}/ci-bin
-        run: |
-          rm -rf "$STAGE_DIR"
-          mkdir -p "$STAGE_DIR"
-          cp target/release/nekoterm "$STAGE_DIR/nekoterm"
-          if { [ "$EVENT_NAME" != "push" ] || [[ "$REF" == refs/heads/gitea-mq/* ]]; } && [ "$RUN_E2E" = "true" ]; then
-            seed_bin=$(cargo test --release -p nekoterm --bin nekoterm --no-run --message-format=json \
-              | python3 -c 'import json,sys; bins=[d["executable"] for l in sys.stdin if l.startswith("{") for d in [json.loads(l)] if d.get("reason")=="compiler-artifact" and d.get("profile",{}).get("test") and d.get("executable")]; print(bins[-1] if bins else "")')
-            [ -n "$seed_bin" ] && [ -x "$seed_bin" ] || { echo "could not locate nekoterm test binary" >&2; exit 1; }
-            cp "$seed_bin" "$STAGE_DIR/nekoterm-seed-tests"
-          fi
-          if { [ "$EVENT_NAME" != "push" ] || [[ "$REF" == refs/heads/gitea-mq/* ]]; } && [ "$E2E_GUI" = "true" ]; then
-            fix_bin=$(CARGO_TARGET_DIR="$PWD/target/update-hooks" cargo test --release -p nekoterm-core --features update-test-hooks --test update_fixture --no-run --message-format=json \
-              | python3 -c 'import json,sys; bins=[d["executable"] for l in sys.stdin if l.startswith("{") for d in [json.loads(l)] if d.get("reason")=="compiler-artifact" and d.get("profile",{}).get("test") and d.get("executable")]; print(bins[-1] if bins else "")')
-            [ -n "$fix_bin" ] && [ -x "$fix_bin" ] || { echo "could not locate update_fixture test binary" >&2; exit 1; }
-            cp "$fix_bin" target/update-hooks/release/nekoterm-update-fixture
-          fi
-
-      - name: Upload GUI binary
-        if: needs.changes.outputs.need_gui_artifact == 'true'
-        uses: https://data.forgejo.org/actions/upload-artifact@c6a3b2bd78b3985e4b2f15397fec357f0fd808de # v3.2.2-node20
-        with:
-          name: nekoterm-linux-bin
-          path: ${{ runner.temp }}/ci-bin
-          retention-days: 1
-
-      - name: Upload update-hooks binaries for e2e
-        if: (github.event_name != 'push' || startsWith(github.ref, 'refs/heads/gitea-mq/')) && needs.changes.outputs.e2e_gui == 'true'
-        uses: https://data.forgejo.org/actions/upload-artifact@c6a3b2bd78b3985e4b2f15397fec357f0fd808de # v3.2.2-node20
-        with:
-          name: nekoterm-update-hooks-bin
-          path: |
-            target/update-hooks/release/nekoterm
-            target/update-hooks/release/nekoterm-update-fixture
-          retention-days: 1
-
   # Compile-checks and lints the whole workspace for Windows on ARM64 and x64
   # from Linux (scripts/ci/cross-windows.sh: cargo-xwin, clang, lld-link).
   # Nothing here runs a Windows binary. Uses the pre-baked Debian 13 + LLVM 19 +
@@ -397,11 +413,11 @@ jobs:
           export PATH="$LLVM_BIN:$CARGO_HOME/bin:$PATH"
           scripts/ci/cross-windows.sh aarch64-pc-windows-msvc x86_64-pc-windows-msvc
 
-  # Runs in the pre-baked Debian 13 image using the GUI binary built by `test`:
+  # Runs in the pre-baked Debian 13 image using the GUI binary built by `build`:
   # no apt-get, no Rust cache restore, and no duplicate compilation.
   selftest:
     name: selftest
-    needs: [changes, test]
+    needs: [changes, build]
     if: needs.changes.outputs.selftest == 'true'
     runs-on: ubuntu-latest
     container:
@@ -586,11 +602,11 @@ jobs:
   # Runs on pull requests, merge-queue test branches (`gitea-mq/*`), manual dispatches, and the
   # nightly main schedule (not duplicated on every push to main, where the fast core suite still
   # verifies merges and warms caches). Uses the pre-baked Debian 13 image (nekoterm-ci-linux) and
-  # downloads the binaries built once by `test` — no apt-get, no target cache restore, and no
+  # downloads the binaries built once by `build` — no apt-get, no target cache restore, and no
   # duplicate builds. On failure the screenshots and logs are uploaded.
   e2e:
     name: e2e (${{ matrix.group }})
-    needs: [changes, test]
+    needs: [changes, build]
     if: (github.event_name != 'push' || startsWith(github.ref, 'refs/heads/gitea-mq/')) && needs.changes.outputs.run_e2e == 'true'
     runs-on: ${{ matrix.runner }}
     container:
@@ -607,6 +623,7 @@ jobs:
     env:
       E2E_FIXTURES: ${{ matrix.fixtures }}
       NEKOTERM_CI_MATRIX: ${{ matrix.group }}
+      E2E_JOBS: "2"
     steps:
       - name: Check if group is affected
         id: gate
@@ -662,11 +679,15 @@ jobs:
           chmod +x target/release/nekoterm target/release/nekoterm-seed-tests
           [ -f target/update-hooks/release/nekoterm ] && chmod +x target/update-hooks/release/nekoterm target/update-hooks/release/nekoterm-update-fixture || true
 
-      # Only the gui group runs test-shell-snippets.sh (through e2e-shell-integration.sh). pwsh is not in the
-      # image: the pinned official tarball (version and sha256 in the script) needs libicu.
+      # Only the gui group runs test-shell-snippets.sh (through e2e-shell-integration.sh).
+      # Fallback install if the CI image does not already have pwsh pre-baked.
       - name: Install PowerShell
         if: steps.gate.outputs.run == 'true' && matrix.group == 'gui'
         run: |
+          if command -v pwsh >/dev/null 2>&1; then
+            pwsh -NoProfile -Command '$PSVersionTable.PSVersion.ToString()'
+            exit 0
+          fi
           apt-get update -qq
           apt-get install -y -qq --no-install-recommends libicu76
           bash scripts/ci/install-pwsh.sh
@@ -692,6 +713,7 @@ jobs:
       - name: Keep only screenshots and logs in the output
         if: failure() && steps.gate.outputs.run == 'true'
         run: |
+          [ -d target/e2e-out ] || exit 0
           find target/e2e-out -type f ! -name '*.png' ! -name '*.log' -delete
           find target/e2e-out -mindepth 1 -type d -empty -delete
 
