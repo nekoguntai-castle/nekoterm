@@ -313,6 +313,39 @@ enum Placement {
     Split { target: PaneId, axis: Axis },
 }
 
+/// Why a split of a pane is refused, and the words for it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SplitRefusal {
+    /// The pane is a Files pane (the SFTP browser): a split opens a shell beside the pane that
+    /// was asked, and a browser is not split.
+    FilesPane,
+    /// The two halves would be smaller than the least pane size.
+    NoRoom,
+}
+
+impl SplitRefusal {
+    fn message(self) -> &'static str {
+        match self {
+            SplitRefusal::FilesPane => {
+                "A Files pane cannot be split. Click the shell pane next to it and split that."
+            }
+            SplitRefusal::NoRoom => "There is not enough room to split this pane.",
+        }
+    }
+}
+
+/// The reason a split is refused, None when it may go ahead. The kind of pane comes before the
+/// room: a Files pane would never be split however much room it has.
+fn split_refusal(target_is_files: bool, fits: bool) -> Option<SplitRefusal> {
+    if target_is_files {
+        Some(SplitRefusal::FilesPane)
+    } else if !fits {
+        Some(SplitRefusal::NoRoom)
+    } else {
+        None
+    }
+}
+
 /// The pane a split goes next to, for either kind of split.
 fn split_target(dest: &Dest) -> Option<PaneId> {
     match dest {
@@ -3893,6 +3926,7 @@ impl Root {
     {
         let id = self.next_modal;
         self.next_modal += 1;
+        crate::ui::tooltip::modal_opened(cx);
         let focus = dialog.read(cx).focus_handle(cx);
         let sub = cx.subscribe_in(
             &dialog,
@@ -4400,12 +4434,12 @@ impl Root {
             return;
         };
         let axis = direction.axis(rect);
-        if !tiles::can_split(rect, axis) {
-            self.toast(
-                ToastLevel::Info,
-                "There is not enough room to split this pane.".into(),
-                cx,
-            );
+        let is_files = matches!(
+            self.ws.pane(target).map(|p| &p.view),
+            Some(Pane::Ssh(v)) if v.read(cx).is_files_pane()
+        );
+        if let Some(why) = split_refusal(is_files, tiles::can_split(rect, axis)) {
+            self.toast(ToastLevel::Info, why.message().into(), cx);
             return;
         }
         match bookmark.filter(|_| same_bookmark) {
@@ -6812,6 +6846,18 @@ mod tests {
             "an identical request is not queued twice"
         );
         assert_eq!(q.len(), 2);
+    }
+
+    #[test]
+    fn a_refused_split_names_its_real_reason() {
+        assert_eq!(split_refusal(false, true), None);
+        assert_eq!(split_refusal(false, false), Some(SplitRefusal::NoRoom));
+        // A Files pane is refused for being a Files pane, with room or without.
+        assert_eq!(split_refusal(true, true), Some(SplitRefusal::FilesPane));
+        assert_eq!(split_refusal(true, false), Some(SplitRefusal::FilesPane));
+        assert!(SplitRefusal::FilesPane.message().contains("Files pane"));
+        assert!(!SplitRefusal::FilesPane.message().contains("room"));
+        assert!(SplitRefusal::NoRoom.message().contains("room"));
     }
 
     #[test]

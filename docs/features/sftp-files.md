@@ -2,7 +2,7 @@
 
 Back to the [README](../../README.md).
 
-A **Files pane** is a pane like any other (it splits, zooms, closes and takes focus through the same actions) that browses one folder of
+A **Files pane** is a pane like any other (it zooms, closes and takes focus through the same actions; it is not itself split, the toast says so, and the shell pane next to it can be) that browses one folder of
 a server over SFTP. Open it with the **Files** button on an SSH pane (top right), the action **Open files for this host** (Ctrl+Shift+Y, or the command palette; also in the terminal's right-click menu without a selection), which
 splits the active SSH pane along its longer edge, or with **Open files** in an SSH bookmark's menu in the sidebar (next to the active SSH
 pane, else in a tab of its own). From a pane that is not SSH the action says so and shows the sidebar. The pane makes **its own SSH
