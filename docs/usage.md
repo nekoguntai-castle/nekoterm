@@ -22,7 +22,8 @@ Back to the [README](../README.md). Links and command-line forms are in
 | Ctrl+Shift+E / Ctrl+Shift+F | focus the bookmark list / the search box |
 | Ctrl+Shift+O | new bookmark |
 | Ctrl+, | settings (fonts, theme, cursor, scrollback, keybindings, secrets) |
-| Ctrl+Shift+P | command palette: every action with its shortcut |
+| Ctrl+Shift+P | command palette: every action with its shortcut (also the command button in the tab bar) |
+| F1 | keyboard shortcuts sheet (also the keyboard button in the tab bar and the palette entry "Keyboard shortcuts"); F1 is the terminal's help key in some programs, so rebind it in Settings, Keybindings if you need it there |
 | Ctrl+= / Ctrl+- / Ctrl+0 | font size larger / smaller / default |
 | Ctrl+Shift+Q (Cmd+Q on macOS) | quit; asks first while sessions are running ("confirm on close"). Plain Ctrl+Q is left to the shell (XON, quoted insert); the shortcut can be rebound or unbound in Settings |
 

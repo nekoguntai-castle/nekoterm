@@ -177,6 +177,14 @@ impl UpdateController {
     pub fn problem(&self) -> Option<&str> {
         self.problem.as_deref()
     }
+    /// The channel a check goes to now (the choice, or the one that follows this build).
+    pub fn channel(&self) -> update::Channel {
+        self.m.channel()
+    }
+    /// Seconds since the epoch of the last completed check, if any.
+    pub fn last_check(&self) -> Option<u64> {
+        self.m.record().last_check()
+    }
     pub fn strip_visible(&self) -> bool {
         self.strip && self.m.offer().is_some()
     }

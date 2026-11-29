@@ -3948,6 +3948,21 @@ impl Root {
         });
     }
 
+    /// What the About dialog shows, read now.
+    pub(crate) fn about_info(&self, cx: &gpui::App) -> crate::discover::AboutInfo {
+        let u = self.update.read(cx);
+        crate::discover::AboutInfo {
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            commit: option_env!("NEKOTERM_GIT_COMMIT")
+                .filter(|c| !c.is_empty())
+                .map(str::to_string),
+            channel: u.channel(),
+            choice: self.settings.update_channel,
+            last_check: u.last_check(),
+            now: crate::update::now_secs(),
+        }
+    }
+
     pub(crate) fn services_ready(&self) -> bool {
         matches!(self.phase, Phase::Ready)
     }
@@ -4272,6 +4287,8 @@ impl Root {
             Action::RunQuickCommand { id } => self.run_quick_command(id, None, false, window, cx),
             Action::CheckForUpdates => self.update.update(cx, |u, cx| u.manual_check(cx)),
             Action::ReportProblem => self.open_dialog(DialogKind::ReportProblem, window, cx),
+            Action::ShowShortcuts => self.open_dialog(DialogKind::Shortcuts, window, cx),
+            Action::ShowAbout => self.open_dialog(DialogKind::About, window, cx),
             Action::QuickConnect => self.open_quick_connect(None, window, cx),
             Action::ToggleSidebar => self.set_sidebar_visible(!self.sidebar_visible, window, cx),
             Action::FocusSidebar => {
@@ -6375,6 +6392,20 @@ impl Render for Root {
             this.clone(),
             this.clone(),
         );
+        let (t_keys, t_pal) = (this.clone(), this.clone());
+        // Tooltips of the icon-only buttons, each with its shortcut from the live keymap.
+        let tip = |label: &str, a: &Action| crate::discover::action_tip(&self.keymap, label, a);
+        let side_tip = tip(
+            if self.sidebar_visible {
+                "Hide sidebar"
+            } else {
+                "Show sidebar"
+            },
+            &Action::ToggleSidebar,
+        );
+        let set_tip = tip("Settings", &Action::Settings);
+        let keys_tip = tip("Keyboard shortcuts", &Action::ShowShortcuts);
+        let pal_tip = tip("Command palette", &Action::CommandPalette);
         let tab_bar = div()
             .flex()
             .flex_row()
@@ -6397,6 +6428,7 @@ impl Render for Root {
                         p.text_dim
                     }))
                     .child("\u{2630}")
+                    .tooltip(crate::ui::tooltip::tooltip(side_tip, p))
                     .on_click(move |_e, window, cx| {
                         t_side.update(cx, |r, cx| r.run_action(Action::ToggleSidebar, window, cx))
                     }),
@@ -6429,6 +6461,37 @@ impl Render for Root {
             )))
             .child(
                 div()
+                    .id("open-keyboard")
+                    .px(px(8.0))
+                    .h_full()
+                    .flex()
+                    .items_center()
+                    .cursor_pointer()
+                    .text_color(hsla(p.text_dim))
+                    .child("\u{2328}")
+                    .tooltip(crate::ui::tooltip::tooltip(keys_tip, p))
+                    .on_click(move |_e, window, cx| {
+                        t_keys.update(cx, |r, cx| r.run_action(Action::ShowShortcuts, window, cx))
+                    }),
+            )
+            .child(
+                div()
+                    .id("open-palette")
+                    .px(px(8.0))
+                    .h_full()
+                    .flex()
+                    .items_center()
+                    .cursor_pointer()
+                    .text_color(hsla(p.text_dim))
+                    // Not ">_": that is the sidebar's quick-connect button.
+                    .child("\u{2318}")
+                    .tooltip(crate::ui::tooltip::tooltip(pal_tip, p))
+                    .on_click(move |_e, window, cx| {
+                        t_pal.update(cx, |r, cx| r.run_action(Action::CommandPalette, window, cx))
+                    }),
+            )
+            .child(
+                div()
                     .id("open-settings")
                     .px(px(10.0))
                     .h_full()
@@ -6437,6 +6500,7 @@ impl Render for Root {
                     .cursor_pointer()
                     .text_color(hsla(p.text_dim))
                     .child("\u{2699}")
+                    .tooltip(crate::ui::tooltip::tooltip(set_tip, p))
                     .on_click(move |_e, window, cx| {
                         t_set.update(cx, |r, cx| r.run_action(Action::Settings, window, cx))
                     }),

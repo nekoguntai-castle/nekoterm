@@ -56,6 +56,9 @@ pub struct TabHooks {
     pub on_drop: DropFn,
     /// Right click on the tab with this id, at this window position.
     pub on_menu: MenuFn,
+    /// Tooltip of the new-tab button and of a tab's close button (with their shortcuts).
+    pub new_tip: String,
+    pub close_tip: String,
 }
 
 /// The insertion slot for a pointer at `x` over tab `index` that spans `left..left + width`:
