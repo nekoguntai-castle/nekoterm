@@ -956,6 +956,15 @@ static REGISTRY: &[SettingInfo] = &[
         "mouse",
     ]),
     row(
+        "ui.paste_confirm",
+        Kind::Bool,
+        DefaultValue::Absent(&DefaultValue::Bool(true)),
+        Some(Page::Terminal),
+        "Ask before pasting several lines",
+        "A paste of two or more lines into one pane first shows the text and asks, so a copied block cannot run commands unseen. A paste to several panes under broadcast always asks. Absent means on",
+    )
+    .keywords(&["paste", "confirm", "multi-line", "lines", "clipboard", "ask", "warning"]),
+    row(
         "ui.shell_new_in_cwd",
         Kind::Bool,
         DefaultValue::Absent(&DefaultValue::Bool(true)),
@@ -1237,6 +1246,16 @@ mod tests {
 
     fn is_typed_row(info: &SettingInfo) -> bool {
         !is_extra_key(info.row)
+    }
+
+    #[test]
+    fn the_paste_question_setting_is_registered_on_the_terminal_page() {
+        let s = find("ui.paste_confirm").expect("registered");
+        assert!(matches!(s.kind, Kind::Bool));
+        // Absent means on: the question is asked until the owner turns it off.
+        assert_eq!(s.default.effective_json(), Value::Bool(true));
+        assert_eq!(s.page, Some(Page::Terminal));
+        assert!(!s.title.is_empty() && s.description.contains("line"));
     }
 
     #[test]

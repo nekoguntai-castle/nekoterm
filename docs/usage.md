@@ -13,7 +13,7 @@ Back to the [README](../README.md). Links and command-line forms are in
 | Ctrl+Tab / Ctrl+Shift+Tab | next / previous tab |
 | Ctrl+Alt+1 to Ctrl+Alt+8, Ctrl+Alt+9 | switch to the tab with that number (shown at the start of the tab; setting "Show tab numbers"); 9 is always the last tab. Rebindable in Settings, Keybindings |
 | Ctrl+Alt+PageUp / Ctrl+Alt+PageDown | move the tab left / right (also in the tab's right-click menu and the palette); drag a tab along the strip to move it, Esc cancels the drag |
-| Ctrl+Shift+C / Ctrl+Shift+V (also Shift+Insert) | copy selection / paste (bracketed when the app asked for it) |
+| Ctrl+Shift+C / Ctrl+Shift+V (also Shift+Insert) | copy selection / paste (bracketed when the app asked for it; a paste of two or more lines asks first, see "Pasting several lines") |
 | Shift+PageUp / Shift+PageDown, mouse wheel | scroll back 10,000 lines |
 | mouse drag, double click, triple click | select text, word, line |
 | Ctrl+Shift+Y | open the Files pane (SFTP) for the active SSH pane's host (the same as the **Files** button on the pane's top right corner) |
@@ -82,6 +82,17 @@ and then save the bookmark, the tab offers to remember that password in the vaul
 asks only then, goes to the vault or system keychain, and follows the vault's lock rules); the password is kept in the tab for
 two minutes at most and is dropped when the vault locks. It is kept only for a direct login (not through a jump host), and offered only if the bookmark you saved goes to the same host, port and user it was typed for. Only the bookmark made by that editor counts. Telnet and Serial tabs do not offer to keep a password.
 
+## Pasting several lines
+
+A paste of two or more lines into one pane asks first, so a block copied from a web page cannot run commands unseen. This covers Ctrl+Shift+V, Shift+Insert and Paste in the right-click menu (and any chord bound to paste). A one-line paste, with or without its line break, goes straight through.
+
+* The dialog is titled "Paste 12 lines?" and shows the whole text in a read-only, scrollable, monospace preview. Nothing is cut: long text scrolls. Characters that would be invisible are shown as marks in a dimmer colour: Esc as the Esc symbol, Tab as an arrow, every line break as a return mark, other control characters as their control pictures, and hidden or direction-changing Unicode characters by code point (`<U+202E>`). The text is drawn as plain text, never interpreted.
+* Buttons: **Paste** and **Cancel**. Focus starts on Cancel, so Enter cancels; Tab moves to the "Don't ask again" box and to Paste. Esc cancels.
+* **Don't ask again for multi-line paste**: tick it and press Paste to stop the question. The same switch is in Settings, Terminal, **Ask before pasting several lines**, with its description, so it can be turned back on (stored as `ui.paste_confirm`; absent means on).
+* Under broadcast typing the question is asked once for all panes, with the same preview and the pane count ("Paste 12 lines into 3 panes?"), and, as before, also for one line that ends in a line break. That question does not depend on the setting.
+* A paste into a pane that is asking for a password (input hidden) is never previewed: a single pane gets it without a question, and a broadcast question shows only the counts.
+* Paste goes through the same path as before, so bracketed paste is unchanged. Quick commands and other sends that NekoTerm makes itself have their own questions and do not use this one.
+
 ## Right-click menu and the Files button
 
 Right click in a terminal opens a menu (arrow keys, Enter and Esc work; it closes when the window loses focus):
@@ -89,7 +100,7 @@ Right click in a terminal opens a menu (arrow keys, Enter and Esc work; it close
 * **With a selection**: Copy, Paste, Select all, Copy as one line (line breaks become single spaces), Open link (only when the selection is a web link) and Search the web for the selection.
 * **Without a selection**: Paste, Select all, Split right, Split down, Zoom pane (Unzoom pane while zoomed; only when the tab has several panes), on an SSH pane Open files for this host, and last Close pane (Close tab when the tab has one pane). A web link under the cursor adds Open link on top. Zoom and Close show your own shortcut and do what the key does, including the question before closing a pane with a running session or a transfer.
 * Open link and Search the web always ask first (the question answers only after a second without key presses, so the Enter that chose the entry cannot accept it) and show the whole address; Open link also shows the host on its own line (an internationalised name in its `xn--` form). Only `http` and `https` links open, exactly as parsed; a link with a user name or password (`https://a@b/`) is not offered. A search goes to duckduckgo.com in your browser and the dialog shows the text sent. Do not search for passwords.
-* Paste follows the same rules as Ctrl+Shift+V (bracketed paste when the program asked for it, and the question before a multi-line paste into several panes).
+* Paste follows the same rules as Ctrl+Shift+V (bracketed paste when the program asked for it, and the question before a multi-line paste, see "Pasting several lines").
 * When a full-screen program has turned the mouse on (vim, htop, tmux with mouse), a plain right click goes to the program; Shift+right-click opens the menu, as Shift+drag selects.
 * Settings, Terminal, **Right-click**: *Menu* (default): right click opens the menu above. *Copy / paste* (like Windows Terminal and the console's QuickEdit mode): with a selection, right click copies it and clears the selection; with none, it pastes. Either way, a full-screen program that uses the mouse gets the plain right click, and Shift+right-click is for NekoTerm.
 

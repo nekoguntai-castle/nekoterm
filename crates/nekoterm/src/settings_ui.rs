@@ -1730,6 +1730,26 @@ impl SettingsDialog {
                 p,
                 cx,
             ))
+            .child(self.setting_row(
+                crate::paste_confirm::KEY,
+                checkbox(
+                    "paste-confirm",
+                    "Ask before pasting several lines",
+                    crate::paste_confirm::enabled(&self.s),
+                    true,
+                    p,
+                    cx.listener(move |this, _e, _w, cx| {
+                        let on = !crate::paste_confirm::enabled(&this.s);
+                        this.queue(
+                            crate::paste_confirm::KEY,
+                            move |s| crate::paste_confirm::set_enabled(s, on),
+                            cx,
+                        )
+                    }),
+                ),
+                p,
+                cx,
+            ))
             .child(self.setting_row_stacked(
                 "ui.right_click",
                 form_row_stacked(
