@@ -110,20 +110,15 @@ impl ToastQueue {
 /// Where the stack of toasts is drawn.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Anchor {
-    /// The corner, over the content (no dialog is open).
-    BottomRight,
-    /// Top centre, over the tab bar and clear of the dialog title: while a dialog is open its footer buttons are at the bottom
-    /// of the dialog, usually right of centre, where a bottom-right toast would cover them.
+    /// Top centre, over the tab bar: clear of the Files transfers row, of a dialog's footer
+    /// buttons and of the sidebar, the same with or without a dialog open.
     TopCentre,
 }
 
-/// The anchor for the toasts: out of the way of a dialog's footer while one is open.
-pub fn anchor_for(modal_open: bool) -> Anchor {
-    if modal_open {
-        Anchor::TopCentre
-    } else {
-        Anchor::BottomRight
-    }
+/// The anchor for the toasts. One place whatever is open (a corner covers controls: the Files
+/// transfers row, a dialog's footer).
+pub fn anchor_for(_modal_open: bool) -> Anchor {
+    Anchor::TopCentre
 }
 
 pub enum ToastEvent {
@@ -145,7 +140,7 @@ impl ToastHost {
             queue: ToastQueue::default(),
             palette,
             timer: None,
-            anchor: Anchor::BottomRight,
+            anchor: Anchor::TopCentre,
         }
     }
 
@@ -225,16 +220,6 @@ impl Render for ToastHost {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.palette;
         let mut col = match self.anchor {
-            Anchor::BottomRight => div()
-                .absolute()
-                .right(px(16.0))
-                .bottom(px(16.0))
-                .max_w(px(TOAST_WIDTH))
-                .flex()
-                .flex_col()
-                .gap_2()
-                .items_end(),
-            // Full width and centred; the rows are the only things that take the mouse.
             Anchor::TopCentre => div()
                 .absolute()
                 .top(px(6.0))
@@ -312,13 +297,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn toasts_leave_the_corner_while_a_dialog_is_open() {
-        assert_eq!(anchor_for(false), Anchor::BottomRight);
-        assert_eq!(
-            anchor_for(true),
-            Anchor::TopCentre,
-            "a bottom-right toast covers a dialog's footer buttons"
-        );
+    fn toasts_always_sit_at_the_top_centre_clear_of_the_controls() {
+        // The bottom corner covers the Files transfers row and a dialog's footer buttons; the
+        // top centre is the one place that is the same with or without a dialog.
+        assert_eq!(anchor_for(false), Anchor::TopCentre);
+        assert_eq!(anchor_for(true), Anchor::TopCentre);
     }
 
     #[test]
