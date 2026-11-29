@@ -215,12 +215,20 @@ async fn holder() -> (u16, Arc<AtomicUsize>) {
     (port, n)
 }
 
+/// Tests that count connections to an ephemeral loopback port, or that assert a just-closed
+/// ephemeral port refuses connections, take this lock. Without it a port freed by one test's
+/// forward listener can be handed to another test's `holder()` (the kernel reuses ports at once),
+/// and the closed-port probe then connects to that holder: the holder counts one connection too
+/// many and the "listener must be closed" check fails.
+static EPHEMERAL_PORTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 async fn settle() {
     tokio::time::sleep(Duration::from_millis(300)).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn remote_forwards_are_routed_by_address_and_port() {
+    let _ports = EPHEMERAL_PORTS.lock().await;
     let h = Hostile::start(Behavior::default()).await;
     let conn = connect_hostile(&h, &Arc::new(Script::new()))
         .await
@@ -271,6 +279,7 @@ async fn remote_forwards_are_routed_by_address_and_port() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn channels_opened_by_the_server_are_capped() {
+    let _ports = EPHEMERAL_PORTS.lock().await;
     let h = Hostile::start(Behavior::default()).await;
     let conn = connect_hostile(&h, &Arc::new(Script::new()))
         .await
@@ -420,6 +429,7 @@ async fn forward_bind_defaults_to_loopback_and_empty_is_refused() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn forwards_stop_when_the_connection_is_lost() {
+    let _ports = EPHEMERAL_PORTS.lock().await;
     let h = Hostile::start(Behavior::default()).await;
     let conn = connect_hostile(&h, &Arc::new(Script::new()))
         .await
