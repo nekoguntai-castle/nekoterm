@@ -50,7 +50,7 @@ the fields, for any protocol. A password is never part of an address: `user:pass
 typed into the User field (the field is cleared).
 
 **Private.** A private connection writes nothing to the profile: no history entry, no bookmark, no offer to save a password,
-and it is not listed under Recent connections. The connection itself works as usual. A private tab looks private: a purple
+and it is not listed under Recent. The connection itself works as usual. A private tab looks private: a purple
 tint, a small mask icon and a "Private" marker, also when it is not the active tab or when only one pane of the tab is private.
 Session logging does not start by itself in a private tab (start it from the palette if you want a log). Closing the tab forgets
 everything.
@@ -62,19 +62,23 @@ when you accept it, it is kept in memory for that tab together with what the fil
 these recorded keys). A reconnect of the tab, or its Files pane, does not ask again while the file still says the same; if the
 file later holds a different key for that host, you are asked again. A key you refuse is not remembered.
 
-**Recent connections.** Under the bookmarks, the sidebar lists what you connected to with quick connect without Private
-(history must be on in Settings, History): the protocol, the address, and when. Click an entry to connect again; "Save" opens the
-bookmark editor filled in from it; "x" removes it; "Clear" in the section header removes all of them. Settings, History has
-"Clear quick-connect history" (the same effect) and the limits for how many entries are kept; the list follows those settings at
-once, and the ages ("5 min ago") are refreshed every minute. Nothing becomes a bookmark automatically. Bookmarks you used
-lately are in the separate "Recent" group at the top of the bookmark list.
+**Recent.** Under the bookmarks, one "Recent" section lists what you connected to lately, newest first (history must be on in
+Settings, History; with history off nothing new is recorded as recent and the section is hidden). It reads as history, not as a second bookmark list: the rows are
+smaller, each says how long ago ("5 min ago", "yesterday") and carries a mark, an icon and words, that tells a "Bookmark" you
+opened from a "Quick connect" entry. The same destination is listed once; a quick connect to a place you have bookmarked shows
+as the bookmark. Private connections are never recorded, so they are never listed. Click a row to connect again. A quick
+connect has "Save", which opens the bookmark editor filled in from it. "x" takes a row out of the list (a bookmark stays a
+bookmark; it comes back the next time you open it). "Clear" in the section header empties the list; it never deletes a
+bookmark. A bookmark you delete drops out of the list. Settings, History has "Clear quick-connect history" and the limits for
+how many entries are kept; the list follows those settings at once, and the ages are refreshed every minute. Nothing becomes
+a bookmark automatically.
 
 ## Right-click menu and the Files button
 
 Right click in a terminal opens a menu (arrow keys, Enter and Esc work; it closes when the window loses focus):
 
 * **With a selection**: Copy, Paste, Select all, Copy as one line (line breaks become single spaces), Open link (only when the selection is a web link) and Search the web for the selection.
-* **Without a selection**: Paste, Select all, Split right, Split down and, on an SSH pane, Open files for this host. A web link under the cursor adds Open link on top.
+* **Without a selection**: Paste, Select all, Split right, Split down, Zoom pane (Unzoom pane while zoomed; only when the tab has several panes), on an SSH pane Open files for this host, and last Close pane (Close tab when the tab has one pane). A web link under the cursor adds Open link on top. Zoom and Close show your own shortcut and do what the key does, including the question before closing a pane with a running session or a transfer.
 * Open link and Search the web always ask first (the question answers only after a second without key presses, so the Enter that chose the entry cannot accept it) and show the whole address; Open link also shows the host on its own line (an internationalised name in its `xn--` form). Only `http` and `https` links open, exactly as parsed; a link with a user name or password (`https://a@b/`) is not offered. A search goes to duckduckgo.com in your browser and the dialog shows the text sent. Do not search for passwords.
 * Paste follows the same rules as Ctrl+Shift+V (bracketed paste when the program asked for it, and the question before a multi-line paste into several panes).
 * When a full-screen program has turned the mouse on (vim, htop, tmux with mouse), a plain right click goes to the program; Shift+right-click opens the menu, as Shift+drag selects.
@@ -155,3 +159,11 @@ A profile is a named set of terminal settings: theme, font family and size, curs
 - **Live**: open tabs follow a profile change as soon as it is made (values edited, profile created, deleted or imported, default changed). A rename or a reorder changes nothing in a tab. A tab opened from a bookmark keeps the profile the bookmark named when it opened; deleting that profile makes the tab fall back to what its bookmark names now (the default profile when it names none), while tabs on other profiles are unaffected. Changing a bookmark's profile applies to the next tab.
 - The search field at the top of Settings has a magnifier, the placeholder "Search settings" and a "Ctrl+F" hint (shown while the field is empty). Ctrl+F in Settings moves the keyboard to the field from anywhere in the dialog and selects what is in it; typing with no text field focused goes there too. Ctrl+F follows the key the system names "f", so on a keyboard layout with no Latin F it may not work; typing still goes to the field. The field's text, placeholder included, is clipped before the hint, so it never runs under it.
 - Search in Settings finds the Profiles page and its rows ("profile", "default profile", "inherited").
+
+## After an update
+
+The first time you start a newer version than the one that ran before, NekoTerm opens a **What's new** tab with the notes for that version (close it with Ctrl+Shift+X or Ctrl+Shift+W). A fresh install shows nothing.
+
+If you installed the update from inside NekoTerm (Install in the update details), your tabs also come back as **Reconnect** tabs: each shows its title and, for a quick connect, its address, with a Reconnect button (or press Enter). Nothing connects until you do that, and no password is kept. A plain local shell simply starts again. Private quick connects are not brought back, and a split comes back as separate tabs. To turn the tabs off: Settings, General, **After an update, reopen my tabs** (the What's new tab still opens).
+
+Bringing tabs back works only from 0.1.0-rc.3 onward: the version you update **from** writes down what to bring back. Updating from rc.2 to rc.3 shows What's new but reopens no tabs.

@@ -783,6 +783,11 @@ impl SshView {
         self.start.bookmark_id.as_deref()
     }
 
+    /// This view is a Files (SFTP) pane, not a shell.
+    pub fn is_files_pane(&self) -> bool {
+        self.files_mode
+    }
+
     pub fn is_failed_or_ended(&self) -> bool {
         matches!(self.state, State::Failed(_) | State::Ended(_))
     }

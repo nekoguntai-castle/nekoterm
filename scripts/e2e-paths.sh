@@ -146,7 +146,7 @@ check "3: known_hosts is byte for byte what it was (the key was trusted for the 
 # End the session from the shell: exit status 0 closes the tab. (Ctrl+Shift+W on a live session asks
 # "Close this tab?" first, and that question would take the keys meant for the next quick connect.)
 $XI type "exit"; key Return 1.2
-# The same address without Private is recorded (and so listed under Recent connections in the sidebar).
+# The same address without Private is recorded (and so listed under Recent in the sidebar).
 key ctrl+shift+n 1.0
 $XI type "$PRIV_TEXT"; key Return 2.5
 shot 21e-recent-connections-listed
