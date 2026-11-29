@@ -243,8 +243,26 @@ impl SettingsDialog {
             self.pf.default_sel.read(cx).focus_handle(cx),
             self.pf.size.read(cx).focus_handle(cx),
             self.pf.scrollback.read(cx).focus_handle(cx),
+            self.bg.path.read(cx).focus_handle(cx),
         ];
-        handles.contains(&f)
+        if handles.contains(&f) {
+            return true;
+        }
+        // Fields made per row: your own environment labels and the theme colours.
+        for r in &self.env.rows {
+            let own = [
+                r.name.read(cx).focus_handle(cx),
+                r.short.read(cx).focus_handle(cx),
+                r.color.read(cx).focus_handle(cx),
+            ];
+            if own.contains(&f) {
+                return true;
+            }
+        }
+        self.te
+            .fields
+            .iter()
+            .any(|(_, e)| e.read(cx).focus_handle(cx) == f)
     }
 
     /// Key handling for search; `true` when the key was used.
@@ -751,6 +769,69 @@ fn dot(p: &Palette) -> Div {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every text, number or drop-down field the dialog declares, as `(name, count)`.
+    fn declared_inputs(sources: &[&str]) -> Vec<(String, usize)> {
+        let mut out: Vec<(String, usize)> = Vec::new();
+        for src in sources {
+            for line in src.lines() {
+                let t = line.trim().trim_start_matches("pub ");
+                let Some((name, ty)) = t.split_once(": Entity<") else {
+                    continue;
+                };
+                let kind = ty.trim_end_matches(',').trim_end_matches('>');
+                let plain = name.chars().all(|c| c.is_alphanumeric() || c == '_');
+                if plain && ["TextField", "NumberField", "Select"].contains(&kind) {
+                    match out.iter_mut().find(|(n, _)| n == name) {
+                        Some(e) => e.1 += 1,
+                        None => out.push((name.to_string(), 1)),
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// The names of inputs the handle list in `body` does not cover (each declared field must be
+    /// read at least as often as it is declared).
+    fn uncovered_inputs(declared: &[(String, usize)], body: &str) -> Vec<String> {
+        declared
+            .iter()
+            .filter(|(n, c)| body.matches(&format!(".{n}.read(cx)")).count() < *c)
+            .map(|(n, _)| n.clone())
+            .collect()
+    }
+
+    #[test]
+    fn the_input_list_covers_every_field_the_dialog_declares() {
+        let sources = [
+            include_str!("../settings_ui.rs"),
+            include_str!("background.rs"),
+            include_str!("env_labels.rs"),
+            include_str!("logging.rs"),
+            include_str!("profiles.rs"),
+            include_str!("quick_commands.rs"),
+            include_str!("theme_editor.rs"),
+        ];
+        let me = include_str!("search.rs");
+        let from = me.find("fn text_input_focused").unwrap();
+        let to = me.find("/// Key handling for search").unwrap();
+        let body = &me[from..to];
+        let declared = declared_inputs(&sources);
+        assert!(declared.len() > 15, "the scan found {declared:?}");
+        assert_eq!(
+            uncovered_inputs(&declared, body),
+            Vec::<String>::new(),
+            "typing into these fields would be redirected to the search box"
+        );
+    }
+
+    #[test]
+    fn a_missing_field_is_reported() {
+        let declared = vec![("path".to_string(), 1), ("name".to_string(), 2)];
+        let body = "self.search.read(cx); a.name.read(cx); b.name.read(cx)";
+        assert_eq!(uncovered_inputs(&declared, body), vec!["path".to_string()]);
+    }
 
     #[test]
     fn only_plain_ctrl_f_is_the_find_chord() {
