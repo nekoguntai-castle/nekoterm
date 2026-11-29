@@ -17,12 +17,18 @@
 #     except the ones listed as "allow-skip" in e2e-groups.txt.
 # Every script of the group runs even after one failed; the exit status is non-zero if any did.
 #
+# Set E2E_JOBS (default 1) to run up to that many scripts concurrently within the group. When > 1,
+# each script gets its own worker slot fixture id (worker_fixture_id), fixture images are pre-built
+# once before launching workers, launches are staggered by 2s to reduce Xvfb display-picking races,
+# and each script's grouped output is printed once it finishes.
+#
 # With E2E_FIXTURES=1 (docker-socket runners) the fixtures use scripts/ci/docker-publish-all.sh as
 # their container runtime (ports on the host, forwarded to the job's 127.0.0.1) and carry the run's
 # id (scripts/ci/fixture-id.sh; the workflow sets NEKOTERM_CI_MATRIX to the group so concurrent
-# groups of one run differ). Before and after every script this run's fixtures are removed, also when
-# the job fails or is interrupted. Output goes to target/e2e-out/<script>/ (screenshots, app.log)
-# and target/e2e-out/<script>.log; files over 5 MB are deleted afterwards so the artifact stays small.
+# groups of one run differ). Before and after every script the script's fixtures are removed, also
+# when the job fails or is interrupted. Output goes to target/e2e-out/<script>/ (screenshots,
+# app.log) and target/e2e-out/<script>.log; files over 5 MB are deleted afterwards so the artifact
+# stays small.
 set -uo pipefail
 
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
@@ -43,7 +49,7 @@ wants_drop_dac() { all_lines | awk -v n="$1" '$1 == "drop-dac" && $2 == n' | gre
 allowed_skips() { all_lines | awk -v n="$1" '$1 == "allow-skip" && $2 == n { $1 = ""; $2 = ""; sub(/^ +/, ""); print }'; }
 
 check_list() {
-  local bad=0 f n g s
+  local bad=0 f n g s c
   for f in "$ROOT"/scripts/e2e*.sh; do
     n=$(basename "$f")
     c=$(entries | awk -v n="$n" '$2 == n' | wc -l)
@@ -64,12 +70,72 @@ check_list() {
   return $bad
 }
 
+# Derive a per-worker fixture id that stays <= 39 chars while preserving the trailing 8-hex hash.
+worker_fixture_id() {
+  local base_fid=${1:-} slot=${2:-1}
+  local _head _hash
+  if [ -z "$base_fid" ]; then
+    printf 'e2e-s%s' "$slot"
+  elif [[ "$base_fid" == *-* ]]; then
+    _hash=${base_fid##*-}
+    _head=${base_fid%-*}
+    printf '%s' "${_head:0:26}-s${slot}-${_hash}"
+  else
+    printf '%s' "${base_fid:0:35}-s${slot}"
+  fi
+}
+
+escape_ere() {
+  printf '%s' "$1" | sed -e 's/[.[\\*^$()+?{|]/\\&/g'
+}
+
 fixtures_stop() {
   [ "${E2E_FIXTURES:-0}" = 1 ] || return 0
   bash "$SSH_FIXTURE" stop >/dev/null 2>&1 || true
   bash "$TELNET_FIXTURE" stop >/dev/null 2>&1 || true
   remove_fixture_volumes
 }
+
+fixtures_stop_all() {
+  fixtures_stop
+  [ "${E2E_FIXTURES:-0}" = 1 ] || return 0
+  local _head _hash _pat c n v
+  if [ -z "${BASE_FID:-}" ]; then
+    _pat='e2e-s[0-9]+'
+  elif [[ "$BASE_FID" == *-* ]]; then
+    _hash=$(escape_ere "${BASE_FID##*-}")
+    _head=${BASE_FID%-*}
+    _pat="$(escape_ere "${_head:0:26}")-s[0-9]+-${_hash}"
+  else
+    _pat="$(escape_ere "${BASE_FID:0:35}")-s[0-9]+"
+  fi
+  while IFS= read -r c; do
+    [ -n "$c" ] && docker rm -f "$c" >/dev/null 2>&1 || true
+  done < <(docker ps -a --format '{{.Names}}' 2>/dev/null | grep -E "^nekoterm-(telnet-)?fixture-${_pat}(-|$)" || true)
+  while IFS= read -r n; do
+    [ -n "$n" ] && docker network rm "$n" >/dev/null 2>&1 || true
+  done < <(docker network ls --format '{{.Name}}' 2>/dev/null | grep -E "^nekoterm-fixture-${_pat}-int$" || true)
+  while IFS= read -r v; do
+    [ -n "$v" ] && docker volume rm -f "$v" >/dev/null 2>&1 || true
+  done < <(docker volume ls --filter label=nekoterm-ci=1 --format '{{.Name}}' 2>/dev/null | grep -E "^nekoterm-ci-${_pat}-" || true)
+}
+
+# Allow unit tests to source helper functions without executing the CLI entrypoint.
+if [ "${BASH_SOURCE[0]}" != "$0" ]; then
+  return 0
+fi
+
+E2E_JOBS=${E2E_JOBS:-1}
+case "$E2E_JOBS" in
+  '' | *[!0-9]*)
+    echo "e2e-run: E2E_JOBS must be a positive integer (got '$E2E_JOBS')" >&2
+    exit 2
+    ;;
+esac
+if [ "$E2E_JOBS" -lt 1 ]; then
+  echo "e2e-run: E2E_JOBS must be a positive integer (got '$E2E_JOBS')" >&2
+  exit 2
+fi
 
 if [ "${E2E_FIXTURES:-0}" = 1 ]; then
   # shellcheck source=scripts/ci/fixture-id.sh
@@ -82,12 +148,13 @@ if [ "${E2E_FIXTURES:-0}" = 1 ]; then
   # Only reuse the built image when tagged with a unique per-run id (removed by cleanup).
   [ -z "${NEKOTERM_FIXTURE_ID:-}" ] || export NEKOTERM_FIXTURE_REUSE_IMAGE=1
 fi
+BASE_FID=${NEKOTERM_FIXTURE_ID:-}
 
 case "${1:-}" in
   "") echo "usage: $0 GROUP|check|cleanup" >&2; exit 2 ;;
   check) check_list && echo "e2e-run: scripts/e2e*.sh and e2e-groups.txt agree"; exit $? ;;
   cleanup)
-    fixtures_stop
+    fixtures_stop_all
     if [ "${E2E_FIXTURES:-0}" = 1 ]; then
       docker rmi -f "$NEKOTERM_FIXTURE_IMAGE" "$NEKOTERM_TELNET_IMAGE" >/dev/null 2>&1 || true
     fi
@@ -105,7 +172,7 @@ export VK_ICD_FILENAMES=${VK_ICD_FILENAMES:-$(ls /usr/share/vulkan/icd.d/lvp_icd
 # As root, real sudo never asks for a password, so e2e-logging.sh would skip its sudo-prompt case;
 # the stand-in asks like sudo does. Non-root runs (a developer's machine) use the real one.
 [ "$(id -u)" != 0 ] || export PATH="$ROOT/scripts/ci/shims:$PATH"
-# When pre-built seed/fixture test binaries are present (uploaded by the `test` job in CI), route
+# When pre-built seed/fixture test binaries are present (uploaded by the `build` job in CI), route
 # `cargo test ... -- --ignored` directly to them with no Cargo build/cache.
 if [ -z "${NEKOTERM_SEED_BIN:-}" ] && [ -x "$ROOT/target/release/nekoterm-seed-tests" ]; then
   export NEKOTERM_SEED_BIN="$ROOT/target/release/nekoterm-seed-tests"
@@ -124,39 +191,19 @@ case "$("$ROOT/target/release/nekoterm" --version 2>&1)" in
   *"test hooks"*) echo "e2e-run: target/release/nekoterm says it has the update test hooks; refusing to run" >&2; exit 1 ;;
 esac
 
-trap fixtures_stop EXIT
-mkdir -p "$OUTROOT"
-# Group time budget: no script is started after this many seconds (the job limit is 40 minutes). Scripts left
-# over are listed as "NOT RUN" and count as a failure.
-BUDGET=${E2E_GROUP_BUDGET:-1800}
-T_START=$(date +%s)
-summary=()
-failed=0
-for s in $scripts; do
-  if [ $(($(date +%s) - T_START)) -ge "$BUDGET" ]; then
-    failed=1
-    summary+=("NOT RUN $s: the group's ${BUDGET}s budget was used up")
-    continue
-  fi
-  name=${s%.sh}
-  out=$OUTROOT/$name
-  log=$OUTROOT/$name.log
-  rm -rf "$out"
-  fixtures_stop
-  echo "::group::$s"
-  echo "e2e-run: $s starts at $(date -u +%H:%M:%S)"
-  t0=$(date +%s)
-  prefix=()
+run_script_cmd() {
+  local s=$1 out=$2
+  local prefix=() env_prefix=()
   if [ "$(id -u)" = 0 ] && wants_drop_dac "$s"; then prefix=(setpriv --bounding-set=-dac_override); fi
-  env_prefix=()
   if [ "$s" = "e2e-update.sh" ] && [ -x "$ROOT/target/update-hooks/release/nekoterm" ]; then
     env_prefix=(env "NEKOTERM_BIN=$ROOT/target/update-hooks/release/nekoterm")
   fi
-  timeout -k 30 "${E2E_SCRIPT_TIMEOUT:-1500}" "${env_prefix[@]}" "${prefix[@]}" bash "$ROOT/scripts/$s" "$out" 2>&1 | tee "$log"
-  status=${PIPESTATUS[0]}
-  secs=$(($(date +%s) - t0))
-  echo "::endgroup::"
-  fixtures_stop
+  timeout -k 30 "${E2E_SCRIPT_TIMEOUT:-1500}" "${env_prefix[@]}" "${prefix[@]}" bash "$ROOT/scripts/$s" "$out"
+}
+
+evaluate_script() {
+  local s=$1 out=$2 log=$3 status=$4 secs=$5 res_out=${6:-}
+  local checks nfail nskip allowed why="" script_failed=0 summary_line
   checks=$(grep -cE '^(ok:|PASS)' "$log")
   nfail=$(grep -cE '^FAIL' "$log")
   grep -E '^skip' "$log" >"$log.skips" || true
@@ -164,25 +211,234 @@ for s in $scripts; do
     [ -n "$allowed" ] && { grep -vF -- "$allowed" "$log.skips" >"$log.skips2"; mv "$log.skips2" "$log.skips"; }
   done < <(allowed_skips "$s")
   nskip=$(wc -l <"$log.skips")
-  why=""
+  rm -f "$log.skips"
   [ "$status" -eq 0 ] || why="exit status $status"
   [ "$checks" -gt 0 ] || why="${why:+$why, }reported no checks"
   [ "$nfail" -eq 0 ] || why="${why:+$why, }$nfail FAIL line(s)"
   [ "$nskip" -eq 0 ] || why="${why:+$why, }$nskip skipped check(s)"
   if [ -n "$why" ]; then
-    failed=1
-    summary+=("FAILED  $s: $why ($checks ok, ${secs}s)")
-    echo "e2e-run: FAILED $s: $why"
-    grep -E '^(FAIL|skip)' "$log" | head -20
+    script_failed=1
+    summary_line="FAILED  $s: $why ($checks ok, ${secs}s)"
   else
-    summary+=("passed  $s: $checks checks, ${secs}s")
+    summary_line="passed  $s: $checks checks, ${secs}s"
   fi
   # The 300 MB download of e2e-sftp-browser and the like are not worth uploading.
   find "$out" -type f -size +5M -delete 2>/dev/null
   # Sockets, pipes and links (the app's control socket, the fake serial device) make the artifact
   # upload fail.
   find "$out" ! -type f ! -type d -delete 2>/dev/null
-done
+  if [ -n "$res_out" ]; then
+    printf '%s\n%s\n%s\n' "$script_failed" "$why" "$summary_line" >"$res_out"
+  else
+    summary+=("$summary_line")
+    if [ "$script_failed" -ne 0 ]; then
+      failed=1
+      echo "e2e-run: FAILED $s: $why"
+      grep -E '^(FAIL|skip)' "$log" | head -20
+    fi
+  fi
+}
+
+remove_active_at() {
+  local pos=$1 i
+  local new_pids=() new_idxs=() new_scripts=() new_logs=()
+  for ((i = 0; i < ${#active_pids[@]}; i++)); do
+    [ "$i" -eq "$pos" ] && continue
+    new_pids+=("${active_pids[$i]}")
+    new_idxs+=("${active_idxs[$i]}")
+    new_scripts+=("${active_scripts[$i]}")
+    new_logs+=("${active_logs[$i]}")
+  done
+  active_pids=("${new_pids[@]+"${new_pids[@]}"}")
+  active_idxs=("${new_idxs[@]+"${new_idxs[@]}"}")
+  active_scripts=("${new_scripts[@]+"${new_scripts[@]}"}")
+  active_logs=("${new_logs[@]+"${new_logs[@]}"}")
+}
+
+reap_one_worker() {
+  [ "${#active_pids[@]}" -gt 0 ] || return 0
+  local done_pid="" pos=-1 i idx s log res_file res_failed res_why res_summary
+  if [ "${BASH_VERSINFO[0]}" -gt 5 ] || { [ "${BASH_VERSINFO[0]}" -eq 5 ] && [ "${BASH_VERSINFO[1]}" -ge 1 ]; }; then
+    wait -n -p done_pid "${active_pids[@]}" || true
+    for ((i = 0; i < ${#active_pids[@]}; i++)); do
+      if [ "${active_pids[$i]}" = "$done_pid" ]; then
+        pos=$i
+        break
+      fi
+    done
+  fi
+  if [ "$pos" -lt 0 ]; then
+    while [ "$pos" -lt 0 ]; do
+      for ((i = 0; i < ${#active_idxs[@]}; i++)); do
+        if [ -f "$OUTROOT/.result.${active_idxs[$i]}" ] || ! kill -0 "${active_pids[$i]}" 2>/dev/null; then
+          pos=$i
+          break
+        fi
+      done
+      [ "$pos" -ge 0 ] || sleep 0.2
+    done
+    wait "${active_pids[$pos]}" 2>/dev/null || true
+  fi
+
+  idx=${active_idxs[$pos]}
+  s=${active_scripts[$pos]}
+  log=${active_logs[$pos]}
+  res_file="$OUTROOT/.result.$idx"
+
+  echo "::group::$s"
+  [ -f "$log" ] && cat "$log"
+  echo "::endgroup::"
+
+  if [ -f "$res_file" ]; then
+    {
+      IFS= read -r res_failed || res_failed=1
+      IFS= read -r res_why || res_why=""
+      IFS= read -r res_summary || res_summary="FAILED  $s: missing summary"
+    } <"$res_file"
+    rm -f "$res_file"
+  else
+    res_failed=1
+    res_why="worker exited without writing result"
+    res_summary="FAILED  $s: $res_why"
+  fi
+
+  summary+=("$res_summary")
+  if [ "$res_failed" != 0 ]; then
+    failed=1
+    echo "e2e-run: FAILED $s: $res_why"
+    [ -f "$log" ] && grep -E '^(FAIL|skip)' "$log" | head -20 || true
+  fi
+  remove_active_at "$pos"
+}
+
+active_pids=()
+cleanup_run() {
+  local p
+  for p in "${active_pids[@]+"${active_pids[@]}"}"; do
+    kill "$p" 2>/dev/null || true
+  done
+  for p in "${active_pids[@]+"${active_pids[@]}"}"; do
+    wait "$p" 2>/dev/null || true
+  done
+  rm -f "$OUTROOT"/.result.*
+  fixtures_stop_all
+}
+trap cleanup_run EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+mkdir -p "$OUTROOT"
+# Group time budget: no script is started after this many seconds (the job limit is 40 minutes). Scripts left
+# over are listed as "NOT RUN" and count as a failure.
+BUDGET=${E2E_GROUP_BUDGET:-1800}
+T_START=$(date +%s)
+summary=()
+failed=0
+
+if [ "$E2E_JOBS" -eq 1 ]; then
+  for s in $scripts; do
+    if [ $(($(date +%s) - T_START)) -ge "$BUDGET" ]; then
+      failed=1
+      summary+=("NOT RUN $s: the group's ${BUDGET}s budget was used up")
+      continue
+    fi
+    name=${s%.sh}
+    out=$OUTROOT/$name
+    log=$OUTROOT/$name.log
+    rm -rf "$out"
+    fixtures_stop
+    echo "::group::$s"
+    echo "e2e-run: $s starts at $(date -u +%H:%M:%S)"
+    t0=$(date +%s)
+    run_script_cmd "$s" "$out" 2>&1 | tee "$log"
+    status=${PIPESTATUS[0]}
+    secs=$(($(date +%s) - t0))
+    echo "::endgroup::"
+    fixtures_stop
+    evaluate_script "$s" "$out" "$log" "$status" "$secs"
+  done
+else
+  # Pre-build fixture images once before parallel workers start so workers never race on `docker build`.
+  # Only skip building when BASE_FID is non-empty (unique per-run image tag); local runs without an id
+  # rebuild once per invocation so Dockerfile edits take effect.
+  if [ "${E2E_FIXTURES:-0}" = 1 ]; then
+    need_ssh_img=0
+    need_telnet_img=0
+    for s in $scripts; do
+      grep -q 'fixture/fixture\.sh' "$ROOT/scripts/$s" && need_ssh_img=1
+      grep -q 'telnet-fixture\.sh' "$ROOT/scripts/$s" && need_telnet_img=1
+    done
+    if [ "$need_ssh_img" = 1 ]; then
+      if [ -z "${BASE_FID:-}" ] || ! "$NEKOTERM_FIXTURE_RUNTIME" image inspect "$NEKOTERM_FIXTURE_IMAGE" >/dev/null 2>&1; then
+        echo "e2e-run: pre-building $NEKOTERM_FIXTURE_IMAGE"
+        "$NEKOTERM_FIXTURE_RUNTIME" build -q -t "$NEKOTERM_FIXTURE_IMAGE" "$ROOT/crates/nekoterm-core/tests/fixture" >/dev/null \
+          || { echo "e2e-run: failed to build $NEKOTERM_FIXTURE_IMAGE" >&2; exit 1; }
+      fi
+    fi
+    if [ "$need_telnet_img" = 1 ]; then
+      if [ -z "${BASE_FID:-}" ] || ! "$NEKOTERM_FIXTURE_RUNTIME" image inspect "$NEKOTERM_TELNET_IMAGE" >/dev/null 2>&1; then
+        echo "e2e-run: pre-building $NEKOTERM_TELNET_IMAGE"
+        "$NEKOTERM_FIXTURE_RUNTIME" build -q -t "$NEKOTERM_TELNET_IMAGE" "$ROOT/crates/nekoterm-core/tests/fixture/telnet" >/dev/null \
+          || { echo "e2e-run: failed to build $NEKOTERM_TELNET_IMAGE" >&2; exit 1; }
+      fi
+    fi
+    export NEKOTERM_FIXTURE_REUSE_IMAGE=1
+  fi
+
+  rm -f "$OUTROOT"/.result.*
+  active_pids=()
+  active_idxs=()
+  active_scripts=()
+  active_logs=()
+  idx=0
+
+  for s in $scripts; do
+    while [ "${#active_pids[@]}" -ge "$E2E_JOBS" ]; do
+      reap_one_worker
+    done
+    if [ $(($(date +%s) - T_START)) -ge "$BUDGET" ]; then
+      failed=1
+      summary+=("NOT RUN $s: the group's ${BUDGET}s budget was used up")
+      continue
+    fi
+    # Stagger concurrent launches to reduce Xvfb's $RANDOM display-picking races.
+    [ "${#active_pids[@]}" -eq 0 ] || sleep 2
+
+    idx=$((idx + 1))
+    name=${s%.sh}
+    out=$OUTROOT/$name
+    log=$OUTROOT/$name.log
+    rm -rf "$out" "$OUTROOT/.result.$idx" "$OUTROOT/.result.$idx.tmp"
+
+    (
+      if [ "${E2E_FIXTURES:-0}" = 1 ]; then
+        export NEKOTERM_FIXTURE_ID
+        NEKOTERM_FIXTURE_ID=$(worker_fixture_id "$BASE_FID" "$idx")
+        export NEKOTERM_FIXTURE_DIR="$out/ssh-fixture"
+      fi
+      trap fixtures_stop EXIT
+      fixtures_stop
+      {
+        echo "e2e-run: $s starts at $(date -u +%H:%M:%S) (slot $idx${NEKOTERM_FIXTURE_ID:+, fid=$NEKOTERM_FIXTURE_ID})"
+        t0=$(date +%s)
+        run_script_cmd "$s" "$out"
+        status=$?
+        secs=$(($(date +%s) - t0))
+      } >"$log" 2>&1
+      fixtures_stop
+      evaluate_script "$s" "$out" "$log" "$status" "$secs" "$OUTROOT/.result.$idx.tmp"
+      mv -f "$OUTROOT/.result.$idx.tmp" "$OUTROOT/.result.$idx"
+    ) &
+    active_pids+=($!)
+    active_idxs+=("$idx")
+    active_scripts+=("$s")
+    active_logs+=("$log")
+  done
+
+  while [ "${#active_pids[@]}" -gt 0 ]; do
+    reap_one_worker
+  done
+  rm -f "$OUTROOT"/.result.*
+fi
 
 echo
 echo "e2e-run: group $GROUP"

@@ -363,7 +363,8 @@ impl Root {
             move |s| {
                 let _ = s.store().record_quick_connect(&history);
             },
-            |_, _, _| {},
+            // The Recent connections list shows it now.
+            |root: &mut Root, _, cx| root.sidebar.update(cx, |s, cx| s.reload(cx)),
         );
         match r {
             Resolved::Ssh(start) => self.open_ssh(

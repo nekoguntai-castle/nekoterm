@@ -26,6 +26,7 @@ mod names;
 mod options;
 pub(crate) mod prompter;
 pub mod runtime;
+mod session_trust;
 pub mod sftp;
 mod shell;
 mod transport;
@@ -49,6 +50,7 @@ pub use prompter::{
     ChangedHostKey, DenyPrompter, Hop, KbdIntRequest, KbdPrompt, PassphraseRequest,
     PasswordRequest, Progress, Prompter, ProxyPasswordRequest, Secret, UnknownHost, Untrusted,
 };
+pub use session_trust::{SessionBasis, SessionHostKeys};
 pub use shell::{ShellEnd, ShellEvent, ShellOptions, ShellSession};
 pub use transport::{AsyncStream, BoxStream};
 pub use x11::{MAX_X11_CHANNELS, X11_SETUP_TIMEOUT, X11Event, X11Refusal, X11State, X11Status};

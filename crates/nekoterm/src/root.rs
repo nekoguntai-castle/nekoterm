@@ -24,6 +24,7 @@ use crate::connect::flow::{self, Prepared};
 use crate::files::board;
 use crate::palette_view::CommandPalette;
 use crate::quick_connect::{QuickConnect, QuickEvent};
+use crate::quick_form;
 use crate::session::Connected;
 use crate::sidebar::Sidebar;
 use crate::ssh_view::{OfferResult, SshArgs, SshEvent, SshStart, SshView};
@@ -192,6 +193,8 @@ struct PaneState {
     /// Where this session's logging settings come from (`streams::logging`), including the
     /// "stop logging" choice. A reconnect keeps it.
     log: LogMeta,
+    /// A private quick connect: the tab says so, and nothing about it was saved (`SshStart::private`).
+    private: bool,
     /// The subscription to the view's events. Its closure captures the pane id, never a tab.
     _sub: Subscription,
 }
@@ -1246,6 +1249,12 @@ impl Root {
             self.preview = None;
         }
         self.settings = settings.clone();
+        // The Recent connections section follows the history settings (on/off, how many are kept).
+        if old.history_enabled != settings.history_enabled
+            || old.history_max_quick_connect != settings.history_max_quick_connect
+        {
+            self.sidebar.update(cx, |s, cx| s.reload(cx));
+        }
         self.update
             .update(cx, |u, cx| u.apply_settings(&settings, cx));
         self.themes = themes.clone();
@@ -1486,6 +1495,7 @@ impl Root {
             fingerprint: None,
             layers,
             log,
+            private: false,
             _sub: sub,
         };
         let idx = match at {
@@ -1701,7 +1711,8 @@ impl Root {
             host: start.opts.target.host.clone(),
             kind: "ssh",
             title: start.label.clone(),
-            stopped: false,
+            // A private tab writes no session log unless the user starts one from the tab.
+            stopped: start.private,
         };
         let mut settings = self.term_settings(&ov);
         settings.log = meta.spec(&self.settings.session_log);
@@ -1709,6 +1720,7 @@ impl Root {
         let theme = self.renderer_theme(&tid, settings.min_contrast);
         let label = start.label.clone();
         let bookmark_id = start.bookmark_id.clone();
+        let private = start.private;
         let target = format!(
             "{}@{}:{}",
             start.opts.target.user, start.opts.target.host, start.opts.target.port
@@ -1770,19 +1782,31 @@ impl Root {
             // The file browser inside asks for a dialog or a toast.
             SshEvent::App(r) => this.handle_request(r.clone(), None, window, cx),
         });
-        self.push_tab(
-            id,
-            Pane::Ssh(view),
-            label,
-            bookmark_id,
-            ov,
-            meta,
-            sub,
-            at,
-            window,
-            cx,
-        )
-        .then_some(id)
+        let placed = self
+            .push_tab(
+                id,
+                Pane::Ssh(view),
+                label,
+                bookmark_id,
+                ov,
+                meta,
+                sub,
+                at,
+                window,
+                cx,
+            )
+            .then_some(id);
+        self.mark_private(placed, private)
+    }
+
+    /// Record on a pane that was just placed that it is a private quick connect (the tab marker).
+    fn mark_private(&mut self, pane: Option<PaneId>, private: bool) -> Option<PaneId> {
+        if let (Some(id), true) = (pane, private)
+            && let Some(p) = self.ws.pane_mut(id)
+        {
+            p.private = true;
+        }
+        pane
     }
 
     /// A telnet or serial tab for `plan` (a bookmark, or quick-connect text).
@@ -1811,12 +1835,13 @@ impl Root {
             host: plan.host(),
             kind: plan.kind.label(),
             title: plan.label.clone(),
-            stopped: false,
+            stopped: plan.private,
         };
         let mut settings = self.term_settings(&ov);
         settings.log = meta.spec(&self.settings.session_log);
         let tid = self.theme_id_of(&ov, None, true).to_string();
         let theme = self.renderer_theme(&tid, settings.min_contrast);
+        let private = plan.private;
         let (label, bookmark_id, target, kind) = (
             plan.label.clone(),
             plan.bookmark_id.clone(),
@@ -1850,19 +1875,21 @@ impl Root {
             StreamEvent::ReconnectRequested => this.connect_pane_again(id, window, cx),
         });
         let title = view.read(cx).title(cx);
-        self.push_tab(
-            id,
-            Pane::Stream(view),
-            title,
-            bookmark_id,
-            ov,
-            meta,
-            sub,
-            at,
-            window,
-            cx,
-        )
-        .then_some(id)
+        let placed = self
+            .push_tab(
+                id,
+                Pane::Stream(view),
+                title,
+                bookmark_id,
+                ov,
+                meta,
+                sub,
+                at,
+                window,
+                cx,
+            )
+            .then_some(id);
+        self.mark_private(placed, private)
     }
 
     /// Run `f` on the active pane when it is a telnet or serial session (the palette's bar actions).
@@ -2958,7 +2985,7 @@ impl Root {
         let owner = self.focus_state(window, cx).owner();
         KeyboardGate::set(cx, owner);
         let container = match owner {
-            Layer::Palette | Layer::Modal(_) => self.focus_target(owner, cx),
+            Layer::Palette | Layer::Modal(_) | Layer::QuickConnect => self.focus_target(owner, cx),
             _ => None,
         };
         cx.set_global(ActiveContainer(container));
@@ -3208,6 +3235,7 @@ impl Root {
             }
             AppRequest::VaultLocked => self.on_vault_locked(cx),
             AppRequest::SaveQuickAsBookmark(text) => self.save_quick_as_bookmark(text, window, cx),
+            AppRequest::ConnectQuick(text) => self.connect_recent(text, window, cx),
         }
         self.sync_focus(window, cx);
         cx.notify();
@@ -4588,69 +4616,14 @@ impl Root {
             window,
             |this, q, ev: &QuickEvent, window, cx| match ev {
                 QuickEvent::Cancel => this.close_quick_connect(window, cx),
-                QuickEvent::Connect(text) => {
-                    // `telnet://host[:port]` and `serial:<port>[?baud=...]` are not SSH addresses.
-                    if let Some(r) = crate::streams::quick::parse(text) {
-                        match r {
-                            Ok(plan) => {
-                                let t = text.clone();
-                                app::with_store(
-                                    cx,
-                                    move |s| {
-                                        let _ = s.store().record_quick_connect(&t);
-                                    },
-                                    |_, _, _| {},
-                                );
-                                this.close_quick_connect(window, cx);
-                                this.open_stream(plan, window, cx);
-                            }
-                            Err(e) => q.update(cx, |q, cx| {
-                                // A refused address does not stay on screen with its credentials.
-                                if let Some(shown) = crate::streams::quick::redacted(text) {
-                                    q.set_text(&shown, cx);
-                                }
-                                q.set_error(Some(e), cx)
-                            }),
-                        }
-                        return;
-                    }
-                    // A password in the address is refused before anything (history, title, log) sees it.
-                    if text
-                        .rsplit_once('@')
-                        .is_some_and(|(u, _)| crate::ssh_view::user_has_password(u))
-                    {
-                        let shown = crate::ssh_view::strip_target_password(text);
+                QuickEvent::Connect { text, private } => {
+                    if let Err(r) = this.connect_quick_text(text, *private, window, cx) {
                         q.update(cx, |q, cx| {
-                            q.set_text(&shown, cx);
-                            q.set_error(Some(crate::ssh_view::PASSWORD_IN_TARGET.to_string()), cx);
+                            if let Some(shown) = r.replace_text {
+                                q.set_text(&shown, cx);
+                            }
+                            q.set_error(Some(r.message), cx)
                         });
-                        return;
-                    }
-                    let args = SshArgs {
-                        target: text.clone(),
-                        ..SshArgs::default()
-                    };
-                    match SshStart::from_args(&args) {
-                        Ok(start) => {
-                            let t = text.clone();
-                            app::with_store(
-                                cx,
-                                move |s| {
-                                    let _ = s.store().record_quick_connect(&t);
-                                },
-                                |_, _, _| {},
-                            );
-                            this.close_quick_connect(window, cx);
-                            this.open_ssh(
-                                start,
-                                SavedSecrets::default(),
-                                Layers::default(),
-                                None,
-                                window,
-                                cx,
-                            );
-                        }
-                        Err(e) => q.update(cx, |q, cx| q.set_error(Some(e), cx)),
                     }
                 }
             },
@@ -4669,37 +4642,82 @@ impl Root {
         cx.notify();
     }
 
+    /// Connect to quick-connect text (typed, picked from the suggestions, or a Recent entry).
+    /// Unless `private`, the text goes to the history; a private connection writes nothing to the
+    /// store (`Prepared::history_write`). On success the bar is closed.
+    fn connect_quick_text(
+        &mut self,
+        text: &str,
+        private: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), quick_form::Refusal> {
+        let prepared = quick_form::prepare(text, private)?;
+        // The history entry comes from the prepared connection: a private one has none.
+        if let Some(w) = prepared.history_write(text) {
+            app::with_store(
+                cx,
+                move |s| {
+                    w.run(s.store());
+                },
+                // The Recent list shows it now, not at the next reload.
+                |root: &mut Root, _, cx| root.sidebar.update(cx, |s, cx| s.reload(cx)),
+            );
+        }
+        self.close_quick_connect(window, cx);
+        match prepared {
+            quick_form::Prepared::Stream(plan) => self.open_stream(*plan, window, cx),
+            quick_form::Prepared::Ssh(start) => self.open_ssh(
+                *start,
+                SavedSecrets::default(),
+                Layers::default(),
+                None,
+                window,
+                cx,
+            ),
+        }
+        Ok(())
+    }
+
+    /// A Recent entry (or any text) connected from outside the bar: a refusal is a toast.
+    fn connect_recent(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
+        if let Err(r) = self.connect_quick_text(&text, false, window, cx) {
+            self.toast(ToastLevel::Warning, r.message, cx);
+        }
+    }
+
     fn close_quick_connect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.quick = None;
         self.sync_focus(window, cx);
         cx.notify();
     }
 
+    /// "Save as bookmark" from the bar or a Recent entry: the bookmark editor, prefilled.
     fn save_quick_as_bookmark(
         &mut self,
         text: String,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let (u, host, p) = nekoterm_core::ssh::parse_target(text.trim());
-        if host.is_empty() {
-            return;
-        }
-        if u.as_deref().is_some_and(crate::ssh_view::user_has_password) {
-            // Never store `user:password` as a user name.
-            if let Some((q, _)) = &self.quick {
-                let shown = crate::ssh_view::strip_target_password(&text);
-                q.update(cx, |q, cx| {
-                    q.set_text(&shown, cx);
-                    q.set_error(Some(crate::ssh_view::PASSWORD_IN_TARGET.to_string()), cx);
-                });
+        let b = match quick_form::bookmark_for(&text) {
+            Ok(b) => b,
+            Err(e) => {
+                match &self.quick {
+                    Some((q, _)) => {
+                        // Never leave `user:password` on screen.
+                        let shown = crate::ssh_view::strip_target_password(&text);
+                        q.update(cx, |q, cx| {
+                            if shown != text {
+                                q.set_text(&shown, cx);
+                            }
+                            q.set_error(Some(e), cx);
+                        });
+                    }
+                    None => self.toast(ToastLevel::Warning, e, cx),
+                }
+                return;
             }
-            return;
-        }
-        let mut b = nekoterm_store::Bookmark::ssh(host.clone(), host, u.unwrap_or_default());
-        if let (Some(port), nekoterm_store::Session::Ssh(s)) = (p, &mut b.session) {
-            s.port = port;
-        }
+        };
         self.close_quick_connect(window, cx);
         self.open_dialog(
             DialogKind::Editor(EditTarget::New {
@@ -4878,6 +4896,7 @@ impl Root {
                     notices,
                     x11: plan.x11,
                     files: matches!(dest, Dest::Files(_)),
+                    private: false,
                 };
                 // The secrets move into the one connection attempt; nothing here keeps them.
                 let existing = match dest {
@@ -5457,6 +5476,12 @@ impl Render for Root {
                     .find_map(|v| v.read(cx).log_status().badge()),
                 zoomed: t.zoom_indicator().is_some(),
                 tint: self.tab_tint(t.active),
+                // Any pane of the tab, so the look does not depend on which pane is active.
+                private: t
+                    .layout
+                    .leaves()
+                    .into_iter()
+                    .any(|id| self.ws.pane(id).is_some_and(|p| p.private)),
                 attention: panes::tab_attention(
                     i == self.ws.active,
                     t.active,

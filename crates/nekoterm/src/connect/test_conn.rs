@@ -304,6 +304,7 @@ mod tests {
             key_type: "ssh-ed25519".into(),
             fingerprint: "SHA256:abc".into(),
             other_known_types: vec![],
+            session_only: false,
         };
         assert!(!futures::executor::block_on(
             p.confirm_unknown_host(unknown)
