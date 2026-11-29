@@ -87,10 +87,10 @@ start_app() {
   [ -z "$W" ] && { echo "no window"; cat "$OUT/app.log"; exit 1; }
   ( while kill -0 $APP 2>/dev/null; do xprop -id "$W" -set WM_NAME poke 2>/dev/null; sleep 0.1; done ) & POKER=$!
   WX=$(xwininfo -id "$W" | awk '/Absolute upper-left X/{print $4}'); WY=$(xwininfo -id "$W" | awk '/Absolute upper-left Y/{print $4}')
-  sleep 2.5
+  sleep 1.2
   $XI move $((WX+600)) $((WY+300))
 }
-stop_app() { kill "$APP" 2>/dev/null; wait "$APP" 2>/dev/null; kill "$POKER" 2>/dev/null; sleep 0.8; }
+stop_app() { kill "$APP" 2>/dev/null; wait "$APP" 2>/dev/null; kill "$POKER" 2>/dev/null; sleep 0.15; }
 # Open a bookmark from the sidebar by name.
 pick() { key ctrl+shift+f 0.4; $XI type "$1"; sleep 0.6; key Down 0.4; key Return "${2:-3.0}"; }
 # In the remote shell: write the X facts of this session to /tmp/<tag>.* on the remote side.
