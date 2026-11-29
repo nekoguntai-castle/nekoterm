@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 # Classify newline-separated repo-relative paths from stdin into CI job flags.
 # Prints key=true|false lines for:
-#   lint rust_test need_gui_bin cross_windows docker selftest e2e_gui e2e_ssh1 e2e_ssh2 e2e_mixed
-# Fail-safe: empty input or any unrecognized path sets all 10 flags to true.
+#   lint rust_test need_gui_bin cross_windows docker selftest e2e_gui e2e_ssh1 e2e_ssh2 e2e_mixed e2e_direct
+# When CI_APPLY_EVENT_POLICY=1, also applies event/label policy (CI_EVENT_NAME, CI_REF,
+# CI_PR_LABELS_JSON) and adds: e2e_deferred run_e2e need_gui_artifact.
+# Fail-safe: empty input or any unrecognized path sets all job flags and e2e_direct to true.
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
@@ -17,9 +19,10 @@ e2e_gui=false
 e2e_ssh1=false
 e2e_ssh2=false
 e2e_mixed=false
+e2e_direct=false
 
 all_true=0
-set_all_true() {
+set_all_jobs_true() {
   lint=true
   rust_test=true
   cross_windows=true
@@ -32,11 +35,72 @@ set_all_true() {
   all_true=1
 }
 
+set_all_true() {
+  set_all_jobs_true
+  e2e_direct=true
+}
+
 lookup_e2e_group() {
   local base=$1
   [ -f "$GROUPS_FILE" ] || return 0
   sed -e 's/\r$//' -e 's/#.*//' -e '/^[[:space:]]*$/d' "$GROUPS_FILE" \
     | awk -v n="$base" '$1 != "allow-skip" && $1 != "drop-dac" && $1 != "excluded" && $2 == n { print $1; exit }'
+}
+
+# Check whether a JSON array of label objects contains {"name": "<target>"}.
+# Returns 0 if present, 1 if confirmed absent, 2 on invalid JSON / non-array / missing parser.
+pr_has_label() {
+  local raw=${1:-} target=${2:-run-e2e}
+  if [[ "$raw" =~ ^[[:space:]]*(null|\[[[:space:]]*\])?[[:space:]]*$ ]]; then
+    return 1
+  fi
+  if command -v python3 >/dev/null 2>&1 && python3 -c 'import json' >/dev/null 2>&1; then
+    local rc=0
+    CI_LABEL_JSON="$raw" CI_LABEL_TARGET="$target" python3 - <<'PY' || rc=$?
+import json, os, sys
+try:
+    data = json.loads(os.environ["CI_LABEL_JSON"])
+except Exception:
+    sys.exit(2)
+if not isinstance(data, list):
+    sys.exit(2)
+target = os.environ["CI_LABEL_TARGET"]
+found = False
+for item in data:
+    if not isinstance(item, dict):
+        sys.exit(2)
+    if item.get("name") == target:
+        found = True
+sys.exit(0 if found else 1)
+PY
+    return "$rc"
+  elif command -v node >/dev/null 2>&1 && node -e 'process.exit(0)' >/dev/null 2>&1; then
+    local rc=0
+    CI_LABEL_JSON="$raw" CI_LABEL_TARGET="$target" node -e '
+let data;
+try {
+  data = JSON.parse(process.env.CI_LABEL_JSON);
+} catch {
+  process.exit(2);
+}
+if (!Array.isArray(data)) {
+  process.exit(2);
+}
+const target = process.env.CI_LABEL_TARGET;
+let found = false;
+for (const item of data) {
+  if (!item || typeof item !== "object" || Array.isArray(item)) {
+    process.exit(2);
+  }
+  if (Object.prototype.hasOwnProperty.call(item, "name") && item.name === target) {
+    found = true;
+  }
+}
+process.exit(found ? 0 : 1);
+' || rc=$?
+    return "$rc"
+  fi
+  return 2
 }
 
 count=0
@@ -48,7 +112,7 @@ while IFS= read -r f || [ -n "$f" ]; do
   [ -n "${f//[[:space:]]/}" ] || continue
   count=$((count + 1))
 
-  if [ "$all_true" = 1 ]; then
+  if [ "$all_true" = 1 ] && [ "$e2e_direct" = true ]; then
     continue
   fi
 
@@ -67,6 +131,7 @@ while IFS= read -r f || [ -n "$f" ]; do
 
   # scripts/e2e*.sh mapped via scripts/ci/e2e-groups.txt.
   if [[ "$f" =~ ^scripts/e2e[^/]*\.sh$ ]]; then
+    e2e_direct=true
     grp=$(lookup_e2e_group "${f##*/}")
     case "$grp" in
       gui)   e2e_gui=true ;;
@@ -118,6 +183,7 @@ while IFS= read -r f || [ -n "$f" ]; do
       e2e_ssh1=true
       e2e_ssh2=true
       e2e_mixed=true
+      e2e_direct=true
       ;;
 
     # Telnet core module (docker telnet integration + mixed e2e telnet/logging/deep-links).
@@ -176,6 +242,7 @@ while IFS= read -r f || [ -n "$f" ]; do
     | crates/nekoterm-core/tests/fixture/telnet-fixture.sh)
       docker=true
       e2e_mixed=true
+      e2e_direct=true
       ;;
 
     # Other SSH fixture files (docker + ssh-1, ssh-2, mixed e2e groups).
@@ -184,6 +251,16 @@ while IFS= read -r f || [ -n "$f" ]; do
       e2e_ssh1=true
       e2e_ssh2=true
       e2e_mixed=true
+      e2e_direct=true
+      ;;
+
+    # Store keychain test helper (used by e2e-keychain-wait.sh in gui e2e).
+    crates/nekoterm-store/tests/support/*)
+      lint=true
+      rust_test=true
+      cross_windows=true
+      e2e_gui=true
+      e2e_direct=true
       ;;
 
     # UI, store, terminal emulator, and embedded licence/changelog texts.
@@ -217,6 +294,7 @@ while IFS= read -r f || [ -n "$f" ]; do
 
     scripts/test-shell-snippets.sh | scripts/ci/install-pwsh.sh)
       e2e_gui=true
+      e2e_direct=true
       ;;
 
     scripts/test-update-hooks.sh | scripts/ci/check-no-test-hooks.sh)
@@ -238,6 +316,7 @@ while IFS= read -r f || [ -n "$f" ]; do
       e2e_ssh1=true
       e2e_ssh2=true
       e2e_mixed=true
+      e2e_direct=true
       ;;
 
     # CI Docker fixture helpers.
@@ -248,15 +327,30 @@ while IFS= read -r f || [ -n "$f" ]; do
       e2e_ssh1=true
       e2e_ssh2=true
       e2e_mixed=true
+      e2e_direct=true
       ;;
 
-    # Core crate, SSH/xattr patches, workspace manifests, CI core, or any unknown path: fail-safe all true.
+    # Update test fixture binary (used by e2e-update.sh in gui e2e).
+    crates/nekoterm-core/tests/update_fixture.rs)
+      lint=true
+      rust_test=true
+      cross_windows=true
+      e2e_gui=true
+      e2e_direct=true
+      ;;
+
+    # Core crate, SSH/xattr patches, workspace manifests, and release signing key:
+    # enable all 9 jobs without marking E2E as directly touched.
     crates/nekoterm-core/* \
     | third_party/russh/* \
     | third_party/xattr/* \
     | packaging/minisign.pub \
-    | Cargo.toml | Cargo.lock | rust-toolchain.toml \
-    | .forgejo/workflows/ci.yml \
+    | Cargo.toml | Cargo.lock | rust-toolchain.toml)
+      set_all_jobs_true
+      ;;
+
+    # CI core workflow/scripts or any unknown path: fail-safe all true (including e2e_direct).
+    .forgejo/workflows/ci.yml \
     | .forgejo/workflows/cache-warm.yml \
     | scripts/ci/setup-rust.sh \
     | scripts/ci/restore-third-party-mtime.sh \
@@ -272,6 +366,75 @@ done
 
 if [ "$count" -eq 0 ]; then
   set_all_true
+fi
+
+if [ "${CI_APPLY_EVENT_POLICY:-0}" = "1" ]; then
+  event_name=${CI_EVENT_NAME:-}
+  ref=${CI_REF:-}
+  e2e_deferred=false
+  is_mq_push=false
+  is_main_push=false
+
+  if [ "$event_name" != "pull_request" ] && [ "$event_name" != "push" ]; then
+    set_all_true
+  else
+    if [ "$event_name" = "push" ]; then
+      if [[ "$ref" == refs/heads/forgejo-mq/* ]]; then
+        is_mq_push=true
+      else
+        is_main_push=true
+        e2e_gui=false
+        e2e_ssh1=false
+        e2e_ssh2=false
+        e2e_mixed=false
+      fi
+    elif [ "$event_name" = "pull_request" ]; then
+      if [ "$e2e_direct" != true ] && { [ "$e2e_gui" = true ] || [ "$e2e_ssh1" = true ] || [ "$e2e_ssh2" = true ] || [ "$e2e_mixed" = true ]; }; then
+        label_rc=0
+        pr_has_label "${CI_PR_LABELS_JSON:-}" "run-e2e" || label_rc=$?
+        if [ "$label_rc" -eq 1 ]; then
+          e2e_gui=false
+          e2e_ssh1=false
+          e2e_ssh2=false
+          e2e_mixed=false
+          e2e_deferred=true
+        fi
+      fi
+    fi
+  fi
+
+  run_e2e=false
+  if [ "$e2e_gui" = true ] || [ "$e2e_ssh1" = true ] || [ "$e2e_ssh2" = true ] || [ "$e2e_mixed" = true ]; then
+    run_e2e=true
+  fi
+
+  need_gui_bin=false
+  if [ "$selftest" = true ] || [ "$run_e2e" = true ]; then
+    need_gui_bin=true
+  fi
+
+  need_gui_artifact=false
+  if [ "$selftest" = true ] || { [ "$is_main_push" != true ] && [ "$run_e2e" = true ]; }; then
+    need_gui_artifact=true
+  fi
+
+  cat <<EOF
+lint=$lint
+rust_test=$rust_test
+need_gui_bin=$need_gui_bin
+cross_windows=$cross_windows
+docker=$docker
+selftest=$selftest
+e2e_gui=$e2e_gui
+e2e_ssh1=$e2e_ssh1
+e2e_ssh2=$e2e_ssh2
+e2e_mixed=$e2e_mixed
+e2e_direct=$e2e_direct
+e2e_deferred=$e2e_deferred
+run_e2e=$run_e2e
+need_gui_artifact=$need_gui_artifact
+EOF
+  exit 0
 fi
 
 need_gui_bin=false
@@ -290,4 +453,5 @@ e2e_gui=$e2e_gui
 e2e_ssh1=$e2e_ssh1
 e2e_ssh2=$e2e_ssh2
 e2e_mixed=$e2e_mixed
+e2e_direct=$e2e_direct
 EOF
