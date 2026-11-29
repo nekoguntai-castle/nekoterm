@@ -682,7 +682,12 @@ pub const KINDS: &[KindInfo] = &[
     plain("check_for_updates", "Check for updates", &[]),
     plain("open_profiles", "Open profiles", &[]),
     plain("report_problem", "Report a problem", &[]),
-    plain("show_shortcuts", "Keyboard shortcuts", &["f1"]),
+    // Ctrl+Shift+/ (the shifted key reads as Ctrl+?). Not F1: full-screen programs use it for help.
+    plain(
+        "show_shortcuts",
+        "Keyboard shortcuts",
+        &["ctrl-shift-/", "ctrl-?"],
+    ),
     plain("show_about", "About NekoTerm", &[]),
 ];
 
@@ -2758,8 +2763,7 @@ mod tests {
             "alt-enter",
             "ctrl-space",
             "ctrl-left",
-            // F1 is the default of the shortcuts sheet, so another plain function key stands here.
-            "f2",
+            "f1",
             "alt-tab",
         ] {
             match k.validate(&g, c) {

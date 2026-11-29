@@ -310,10 +310,14 @@ mod tests {
     }
 
     #[test]
-    fn the_sheet_has_its_own_key_f1() {
+    fn the_sheet_has_its_own_key_and_f1_stays_free() {
         let s = sections(&default_map(), "");
         let r = find(&s, &Action::ShowShortcuts).expect("the sheet is bound");
-        assert_eq!(r.keys, vec!["F1".to_string()]);
+        assert_eq!(
+            r.keys,
+            vec!["Ctrl+Shift+/".to_string(), "Ctrl+?".to_string()]
+        );
+        assert!(sections(&default_map(), "f1").is_empty(), "F1 is not bound");
     }
 
     #[test]
