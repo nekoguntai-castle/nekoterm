@@ -27,7 +27,7 @@ RUN set -eux; \
       xvfb x11-utils x11-apps python3-pil mesa-vulkan-drivers vulkan-tools \
       fontconfig fonts-dejavu-core fonts-noto-cjk libxkbcommon-x11-0 \
       docker-cli socat openssh-client netcat-openbsd \
-      iproute2 procps bc tmux xauth; \
+      iproute2 procps bc tmux xauth libicu76; \
     rm -rf /var/lib/apt/lists/*
 
 RUN set -eux; \
@@ -44,6 +44,22 @@ RUN set -eux; \
     chmod -R a+rX "${RUSTUP_HOME}" "${CARGO_HOME}"
 
 RUN ln -sf "${CARGO_HOME}"/bin/* /usr/local/bin/
+
+ARG PWSH_VERSION=7.7.0
+ARG PWSH_SHA256=c89d9c682d2c403dfe726f3df948e359675235a5bd6fab535776de69729ca0cb
+RUN set -eux; \
+    [ "$(uname -m)" = x86_64 ]; \
+    curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL --retry 3 \
+      -o /tmp/pwsh.tar.gz \
+      "https://github.com/PowerShell/PowerShell/releases/download/v${PWSH_VERSION}/powershell-${PWSH_VERSION}-linux-x64.tar.gz"; \
+    echo "${PWSH_SHA256}  /tmp/pwsh.tar.gz" | sha256sum -c -; \
+    mkdir -p "/opt/microsoft/powershell/${PWSH_VERSION}"; \
+    tar --no-same-owner -xzf /tmp/pwsh.tar.gz -C "/opt/microsoft/powershell/${PWSH_VERSION}"; \
+    chmod -R a+rX "/opt/microsoft/powershell/${PWSH_VERSION}"; \
+    chmod a+rx "/opt/microsoft/powershell/${PWSH_VERSION}/pwsh"; \
+    ln -sf "/opt/microsoft/powershell/${PWSH_VERSION}/pwsh" /usr/local/bin/pwsh; \
+    rm -f /tmp/pwsh.tar.gz; \
+    pwsh -NoProfile -Command '$PSVersionTable.PSVersion.ToString()'
 
 LABEL org.opencontainers.image.title="nekoterm-ci-linux" \
       org.opencontainers.image.description="Debian 13 CI image for NekoTerm (Rust ${RUST_VERSION}, lld, GUI/Vulkan/D-Bus/Docker test deps)" \

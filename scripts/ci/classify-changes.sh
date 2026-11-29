@@ -192,6 +192,7 @@ while IFS= read -r f || [ -n "$f" ]; do
     | scripts/telnet_flood_server.py | scripts/telnet_plain_server.py \
     | scripts/update_server.py \
     | scripts/ci/e2e-groups.txt | scripts/ci/e2e-run.sh \
+    | scripts/ci/test-e2e-run.sh \
     | scripts/ci/shims/* | scripts/ci/shims-seed/* \
     | scripts/ci/test-xwd2png.py)
       selftest=true
