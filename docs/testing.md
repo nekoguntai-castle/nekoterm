@@ -76,7 +76,8 @@ Forgejo Actions (`.forgejo/workflows/ci.yml`) runs on pushes to `main`, pull req
 `schedule` on `main`, and manual `workflow_dispatch`. A `changes` job runs
 `scripts/ci/classify-changes.sh` on pull requests and pushes to `main` so only the jobs affected
 by the changed paths run (nightly schedules and manual runs always run the full suite): `lint`
-(format check and clippy), `test` (build, `cargo test`, update-hook checks), `cross-windows`
+(format check and clippy), `build` (release GUI and test helper binaries for `selftest` and
+`e2e`), `test` (`cargo test`, update-hook checks), `cross-windows`
 (compile and clippy for both Windows targets from Linux, see [windows-arm64.md](windows-arm64.md)),
 `selftest` (headless GUI under Xvfb + lavapipe, uploads `result.json` and the screenshot),
 `docker` (container runtime check; runs the SSH, telnet and in-band integration tests) and `e2e`
@@ -94,8 +95,8 @@ group is `scripts/ci/e2e-groups.txt`:
 |---|---|---|
 | `gui` | nothing (own fake devices and servers) | `e2e.sh`, `e2e-shell-integration.sh`, `e2e-bindings.sh`, `e2e-serial.sh`, `e2e-keychain-wait.sh`, `e2e-update.sh` |
 | `ssh-1` | SSH fixture | `e2e-ssh.sh`, `e2e-app.sh`, `e2e-focus.sh`, `e2e-secrets.sh`, `e2e-x11.sh` |
-| `ssh-2` | SSH fixture | `e2e-paths.sh`, `e2e-panes.sh`, `e2e-sftp-browser.sh`, `e2e-quick-commands.sh` |
-| `mixed` | telnet fixture (`e2e-telnet.sh`, `e2e-logging.sh`), both (`e2e-deep-links.sh`) or SSH (`e2e-batch.sh`) | `e2e-telnet.sh`, `e2e-logging.sh`, `e2e-deep-links.sh`, `e2e-batch.sh` |
+| `ssh-2` | SSH fixture | `e2e-paths.sh`, `e2e-panes.sh`, `e2e-sftp-browser.sh` |
+| `mixed` | telnet fixture (`e2e-telnet.sh`, `e2e-logging.sh`), both (`e2e-deep-links.sh`) or SSH (`e2e-batch.sh`, `e2e-quick-commands.sh`) | `e2e-telnet.sh`, `e2e-logging.sh`, `e2e-deep-links.sh`, `e2e-batch.sh`, `e2e-quick-commands.sh` |
 
 **Adding a script**: create `scripts/e2e-<name>.sh` and add one line `<group> e2e-<name>.sh` to
 `scripts/ci/e2e-groups.txt`. A script listed nowhere (or twice, or a group the workflow does not
@@ -107,10 +108,13 @@ excluded today.
 **How a script counts as passed** (`scripts/ci/e2e-run.sh`): it exits 0, prints at least one passing
 check (`ok:` or `PASS`: a script that prints nothing fails), prints no line starting with `FAIL` and no
 line starting with `skip` (a case that did not run must not look like a pass). Expected skips are
-listed as `allow-skip` lines (none today: the `gui` job installs PowerShell with `scripts/ci/install-pwsh.sh`,
-the official 7.7.0 tarball pinned by the sha256 GitHub publishes for the release asset, so the pwsh part of
-`test-shell-snippets.sh` runs; the Windows runs stay in `pwsh_snippet.rs`). Every script of a group
-runs even after one failed. `e2e-run.sh` also refuses a `target/release/nekoterm` whose `--version` says
+listed as `allow-skip` lines (none today: the CI image pre-bakes PowerShell 7.7.0, with
+`scripts/ci/install-pwsh.sh` as a fallback in `gui` if `pwsh` is missing, pinned by the sha256 GitHub
+publishes for the release asset, so the pwsh part of `test-shell-snippets.sh` runs; the Windows runs
+stay in `pwsh_snippet.rs`). Every script of a group runs even after one failed; in CI, `E2E_JOBS=2`
+runs up to two scripts concurrently per group (staggered by 2 seconds to reduce Xvfb display-picking
+races, with non-interleaved grouped logs printed as each script finishes). `e2e-run.sh` also
+refuses a `target/release/nekoterm` whose `--version` says
 "test hooks", and stops starting scripts after 30 minutes (`E2E_GROUP_BUDGET`): the rest are listed as
 "NOT RUN" and fail the group. On failure the job uploads the numbered screenshots and the logs
 (`*.png`, `*.log`) of `target/e2e-out/` as an artifact named `e2e-<group>`; data directories, databases,
@@ -122,13 +126,15 @@ on the `docker-socket` runner: the runner mounts the host's podman socket into t
 `docker-cli` from Debian works against it, and the existing wrappers (`docker-publish-all.sh`,
 `forward-ports.sh`) bring published ports to the job's `127.0.0.1`. The `gui` group runs on
 `ubuntu-latest` in the same container image. Each job downloads the release binary and helper test
-binaries built once by the `test` job instead of compiling `nekoterm` again.
+binaries built once by the `build` job instead of compiling `nekoterm` again.
 
 **Fixtures**: names carry the id from `scripts/ci/fixture-id.sh` (run, attempt, job and the group
-through `NEKOTERM_CI_MATRIX`), so concurrent runs on one host never share a container. The wrapper
-builds the fixture images under a tag of its own per run (`NEKOTERM_FIXTURE_IMAGE`, `NEKOTERM_TELNET_IMAGE`; groups on one host build at the same time) and removes them in the final step. It
-removes this run's containers, networks and volumes before and after every script and in a final step
-that runs even when the job failed. A job that is cancelled hard can still leave containers on the
+through `NEKOTERM_CI_MATRIX`), so concurrent runs on one host never share a container. When
+`E2E_JOBS > 1`, the wrapper pre-builds the fixture images once before starting workers and assigns
+each concurrent script slot its own derived fixture id (`-s<slot>-<hash>`), while keeping the
+per-run image tags (`NEKOTERM_FIXTURE_IMAGE`, `NEKOTERM_TELNET_IMAGE`). It removes both the base and
+all worker-slot containers, networks and volumes before and after each script's slot and in a final
+step that runs even when the job failed. A job that is cancelled hard can still leave containers on the
 runner host (as the `docker` job can).
 
 **Differences from a desktop that mattered** (fixed in the scripts, no check weakened): CI runs as
