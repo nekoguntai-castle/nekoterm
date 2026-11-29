@@ -200,6 +200,13 @@ pub fn items(st: &MenuState) -> Vec<MenuItem> {
     v
 }
 
+/// Did the tab change under an open menu in a way that changes what Zoom pane / Close pane mean
+/// (the tab went from several panes to one, or the other way, or its zoom was switched)? The
+/// choice is then dropped: it was made for a different menu.
+pub fn pane_entries_stale(st: &MenuState, panes_now: usize, zoomed_now: bool) -> bool {
+    (st.panes > 1) != (panes_now > 1) || st.zoomed != zoomed_now
+}
+
 /// The selection as it reads in a menu label: one line, short, quoted.
 fn short_label(sel: &str) -> String {
     // Control characters become spaces; bidi controls, zero-width and other invisible format
@@ -516,6 +523,20 @@ mod tests {
         s.ssh = true;
         assert_eq!(ids(&s).last().map(String::as_str), Some("close_pane"));
         assert!(ids(&s).contains(&"zoom_pane".to_string()));
+    }
+
+    #[test]
+    fn a_choice_is_dropped_when_the_pane_count_or_zoom_changed_under_the_menu() {
+        let open = multi(2, false);
+        assert!(!pane_entries_stale(&open, 2, false));
+        // The other pane exited: Close pane would now close the tab.
+        assert!(pane_entries_stale(&open, 1, false));
+        // Zoom was switched by a key or the chip.
+        assert!(pane_entries_stale(&open, 2, true));
+        // A third pane closing leaves the wording true.
+        assert!(!pane_entries_stale(&multi(3, false), 2, false));
+        // A second pane appeared: the menu said Close tab.
+        assert!(pane_entries_stale(&multi(1, false), 2, false));
     }
 
     #[test]

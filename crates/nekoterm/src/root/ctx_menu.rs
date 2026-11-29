@@ -121,6 +121,16 @@ impl Root {
         let Some(cmd) = term_menu::cmd_of(id) else {
             return;
         };
+        // Zoom and Close mean what the menu said when it opened: if the tab's pane count or zoom
+        // changed meanwhile (the other pane exited), the choice is dropped.
+        if matches!(cmd, Cmd::ZoomPane | Cmd::ClosePane) {
+            let tab = self.ws.tabs.get(self.ws.active);
+            let panes = tab.map_or(1, |t| t.layout.leaves().len());
+            let zoomed = tab.is_some_and(|t| t.zoomed.is_some());
+            if term_menu::pane_entries_stale(&state, panes, zoomed) {
+                return;
+            }
+        }
         let terminal = self.ws.pane(pane).and_then(|p| p.view.terminal(cx));
         match cmd {
             Cmd::Copy => {
