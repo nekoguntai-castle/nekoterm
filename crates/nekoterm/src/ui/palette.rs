@@ -30,11 +30,9 @@ pub fn ensure_contrast(fg: Color, bg: Color, min: f32) -> Color {
     if contrast(fg, bg) >= min {
         return fg;
     }
-    let target = if luminance(bg) > 0.4 {
-        Color::new(0, 0, 0)
-    } else {
-        Color::new(255, 255, 255)
-    };
+    // Whichever of black and white reads better on g (the crossover is a luminance of about
+    // 0.18, not the middle of the scale).
+    let target = text_on(bg);
     for step in 1..=20 {
         let c = fg.mix(target, step as f32 / 20.0);
         if contrast(c, bg) >= min {
@@ -205,6 +203,17 @@ mod tests {
         // Already fine: unchanged.
         let ok = Color::hex(0xffffff);
         assert_eq!(ensure_contrast(ok, dark_bg, 4.5), ok);
+    }
+
+    #[test]
+    fn mid_grey_backgrounds_are_reached_with_black() {
+        // White on #8a8a8a is only about 3.4 : 1; black is about 6.1 : 1.
+        let bg = Color::new(0x8a, 0x8a, 0x8a);
+        let fg = Color::new(0x7a, 0x7a, 0x7a);
+        assert!(contrast(fg, bg) < 4.5);
+        let c = ensure_contrast(fg, bg, 4.5);
+        assert!(contrast(c, bg) >= 4.5, "{c:?} {}", contrast(c, bg));
+        assert!(luminance(c) < luminance(bg), "moved toward black");
     }
 
     #[test]

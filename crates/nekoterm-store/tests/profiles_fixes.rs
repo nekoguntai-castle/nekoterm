@@ -285,3 +285,66 @@ fn deleting_the_default_profile_tells_settings_subscribers() {
             .all(|i| i.key != "default_profile_id")
     );
 }
+
+/// The picture path of a profile is machine-local: it is not exported, and an import that updates
+/// the profile must not delete the one on this machine.
+#[test]
+fn updating_a_profile_by_import_keeps_its_local_picture_path() {
+    let s = Store::open_in_memory().unwrap();
+    let p = s
+        .create_profile(
+            "Work",
+            vals(json!({"font_size": 12, "ui.bg_image": "/pics/a.png"})),
+        )
+        .unwrap();
+    let json = s.export_json(&Default::default()).unwrap();
+    let mut doc: Value = serde_json::from_str(&json).unwrap();
+    assert!(doc["profiles"][0]["values"].get("ui.bg_image").is_none());
+    doc["profiles"][0]["values"]["font_size"] = json!(20);
+    let opts = ImportOptions {
+        strategy: MergeStrategy::Overwrite,
+        profile_name_clash: ProfileNameClash::Replace,
+        ..Default::default()
+    };
+    let r = s.import_json(&doc.to_string(), &opts).unwrap();
+    assert_eq!(r.profiles.updated, 1, "{r:?}");
+    let got = s.get_profile(&p.id).unwrap();
+    assert_eq!(got.values.get("font_size"), Some(&json!(20)));
+    assert_eq!(got.values.get("ui.bg_image"), Some(&json!("/pics/a.png")));
+}
+
+/// "No picture" (an empty value) is a choice that says "not the Settings picture"; it travels
+/// with the profile, and it is not a path, so it is not machine-local.
+#[test]
+fn an_explicit_no_picture_survives_export_and_import() {
+    let a = Store::open_in_memory().unwrap();
+    let p = a
+        .create_profile("Plain", vals(json!({"ui.bg_image": ""})))
+        .unwrap();
+    let json = a.export_json(&Default::default()).unwrap();
+    let doc: Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(doc["profiles"][0]["values"]["ui.bg_image"], json!(""));
+    let b = Store::open_in_memory().unwrap();
+    let r = b.import_json(&json, &ImportOptions::default()).unwrap();
+    assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+    assert_eq!(
+        b.get_profile(&p.id).unwrap().values.get("ui.bg_image"),
+        Some(&json!(""))
+    );
+    // Updating by import: the explicit "no picture" replaces a local path.
+    let c = Store::open_in_memory().unwrap();
+    let q = c
+        .create_profile("Plain", vals(json!({"ui.bg_image": "/pics/a.png"})))
+        .unwrap();
+    let mut doc = doc;
+    doc["profiles"][0]["id"] = json!(q.id);
+    let opts = ImportOptions {
+        strategy: MergeStrategy::Overwrite,
+        ..Default::default()
+    };
+    c.import_json(&doc.to_string(), &opts).unwrap();
+    assert_eq!(
+        c.get_profile(&q.id).unwrap().values.get("ui.bg_image"),
+        Some(&json!(""))
+    );
+}
