@@ -174,7 +174,7 @@ impl PanelState {
     }
 
     /// The four values as the settings store them.
-    pub fn to_settings(&self) -> [(&'static str, serde_json::Value); 4] {
+    pub fn to_settings(self) -> [(&'static str, serde_json::Value); 4] {
         [
             (keys::MODE, self.mode.as_str().into()),
             (keys::SPLIT, f64::from(self.split).into()),
