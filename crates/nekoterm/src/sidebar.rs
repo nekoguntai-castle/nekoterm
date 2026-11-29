@@ -70,6 +70,10 @@ pub struct BookmarkEnv {
     /// The label of the profile the bookmark uses (the tab's third level). The root works it out
     /// from the tab's resolved settings; the sidebar's dot uses `profile_label_for`.
     pub profile_label: Option<String>,
+    /// The tab colour the profile (else the global setting `ui.tab_tint`) gives, as typed. The
+    /// root reads it from the tab's resolved settings; the sidebar's dot uses `profile_tint_for`.
+    /// The dot and the tab pick their colour with the same function (`tab_tint::pick`).
+    pub profile_tint: Option<String>,
 }
 
 /// The labels of a folder and its ancestors, nearest first.
@@ -93,6 +97,7 @@ pub fn bookmark_env(index: &HashMap<String, NodeInfo>, id: &str) -> Option<Bookm
             color: b.color.clone(),
             folders: folder_labels(index, b.group_id.as_deref()),
             profile_label: None,
+            profile_tint: None,
         }),
         NodeInfo::Group { .. } => None,
     }
@@ -108,20 +113,22 @@ pub fn dot_color(
     kind: &str,
     p: &Palette,
 ) -> Option<nekoterm_store::Color> {
-    use crate::tab_mark::{Source, label_for, tab_mark};
-    let label = label_for(
+    use crate::tab_mark::{Source, labelled_for, tab_mark_labelled};
+    let labelled = labelled_for(
         labels,
         env.label.as_deref(),
         &env.folders,
         env.profile_label.as_deref(),
     );
-    let own = env.color.as_deref().and_then(crate::tab_tint::parse);
+    // The same pick the tab makes (`tab_tint::for_resolved`): the bookmark's colour, else the
+    // profile's or the global `ui.tab_tint`.
+    let own = crate::tab_tint::pick(env.color.as_deref(), env.profile_tint.as_deref());
     let source = if kind == "local" {
         Source::Local
     } else {
         Source::Bookmark(id)
     };
-    let m = tab_mark(source, label, own, false, p);
+    let m = tab_mark_labelled(source, labelled, own, false, p);
     m.is_shown().then_some(m.color)
 }
 
@@ -149,19 +156,40 @@ pub fn profile_label_for(
         .or_else(|| ok(s.extra.get(PROFILE_KEY)))
 }
 
+/// The tab colour a profile gives (the profile the bookmark names, else the default profile),
+/// else the global setting `ui.tab_tint`: the same two levels the tab resolves, as typed (the
+/// colour is read by `tab_tint::pick`, as for the tab).
+pub fn profile_tint_for(
+    s: &nekoterm_store::settings::AppSettings,
+    profiles: &[nekoterm_store::profiles::Profile],
+    bookmark_profile: Option<&str>,
+) -> Option<String> {
+    let profile = crate::appearance::pick_profile(
+        profiles,
+        bookmark_profile,
+        s.default_profile_id.as_deref(),
+    );
+    let text = |v: Option<&serde_json::Value>| v.and_then(|v| v.as_str()).map(str::to_string);
+    // A profile that sets the key (even to "none") decides; otherwise the global value.
+    match profile.and_then(|p| p.values.get(crate::tab_tint::KEY)) {
+        Some(v) => text(Some(v)),
+        None => text(s.extra.get(crate::tab_tint::KEY)),
+    }
+}
+
 /// The dot of a row: a bookmark's (`dot_color`), or a folder's own colour, else the colour of its
 /// label.
 pub fn row_dot(
     info: Option<&NodeInfo>,
     index: &HashMap<String, NodeInfo>,
     labels: &[nekoterm_store::env_label::EnvLabel],
-    profile_label: &dyn Fn(Option<&str>) -> Option<String>,
+    profile_env: &dyn Fn(Option<&str>) -> (Option<String>, Option<String>),
     p: &Palette,
 ) -> Option<nekoterm_store::Color> {
     match info? {
         NodeInfo::Bookmark(b) => {
             let mut env = bookmark_env(index, &b.id)?;
-            env.profile_label = profile_label(b.profile_id.as_deref());
+            (env.profile_label, env.profile_tint) = profile_env(b.profile_id.as_deref());
             dot_color(labels, &env, &b.id, &b.kind, p)
         }
         NodeInfo::Group {
@@ -2150,8 +2178,11 @@ impl Render for Sidebar {
                         );
                         let app_settings = crate::app::settings(cx);
                         let app_profiles = crate::app::profiles(cx);
-                        let profile_label = |pid: Option<&str>| {
-                            profile_label_for(&app_settings, &app_profiles, pid)
+                        let profile_env = |pid: Option<&str>| {
+                            (
+                                profile_label_for(&app_settings, &app_profiles, pid),
+                                profile_tint_for(&app_settings, &app_profiles, pid),
+                            )
                         };
                         range
                             .filter_map(|ix| {
@@ -2170,7 +2201,7 @@ impl Render for Sidebar {
                                     focused,
                                     hint.as_ref(),
                                     dragging,
-                                    row_dot(info, &index, &labels, &profile_label, &p),
+                                    row_dot(info, &index, &labels, &profile_env, &p),
                                     p,
                                     &me2,
                                 ))
@@ -2918,6 +2949,7 @@ mod tests {
             color: None,
             folders: vec![None, Some("staging".into())],
             profile_label: None,
+            profile_tint: None,
         };
         assert_eq!(
             dot_color(&all, &inherited, "x", "ssh", &p),
@@ -2997,19 +3029,96 @@ mod tests {
         );
     }
     #[test]
+    fn the_dot_and_the_tab_agree_on_the_profile_or_global_tab_colour() {
+        use crate::tab_mark::{Source, tab_mark};
+        use nekoterm_store::env_label::labels;
+        use nekoterm_store::profiles::Profile;
+        let p = Palette::from_theme(&nekoterm_store::theme::builtin_themes()[0]);
+        let all = labels(None);
+        let prof = |id: &str, tint: &str| Profile {
+            id: id.into(),
+            name: id.into(),
+            sort_order: 0,
+            values: serde_json::json!({ crate::tab_tint::KEY: tint })
+                .as_object()
+                .cloned()
+                .unwrap_or_default(),
+            created_at: 0,
+            updated_at: 0,
+        };
+        let profiles = vec![prof("blue", "#2090f0"), prof("none", "")];
+        let mut s = nekoterm_store::settings::AppSettings::default();
+        s.extra
+            .insert(crate::tab_tint::KEY.into(), serde_json::json!("#10c040"));
+        for (pid, bookmark_colour) in [
+            (Some("blue"), None),
+            (Some("none"), None),
+            (None, None),
+            (Some("blue"), Some("#aa00aa")),
+        ] {
+            let env = BookmarkEnv {
+                color: bookmark_colour.map(str::to_string),
+                profile_tint: profile_tint_for(&s, &profiles, pid),
+                ..BookmarkEnv::default()
+            };
+            // What the tab works out: the same resolution over the same settings.
+            let mut resolved = s.clone();
+            if let Some(pr) = profiles.iter().find(|x| Some(x.id.as_str()) == pid) {
+                for (k, v) in &pr.values {
+                    resolved.extra.insert(k.clone(), v.clone());
+                }
+            }
+            let own = crate::tab_tint::for_resolved(bookmark_colour, &resolved);
+            let bar = tab_mark(Source::Bookmark("x"), None, own, false, &p);
+            assert_eq!(
+                dot_color(&all, &env, "x", "ssh", &p),
+                Some(bar.color),
+                "{pid:?} {bookmark_colour:?}"
+            );
+        }
+        // And the colour really is the profile's, not the id-derived one.
+        let env = BookmarkEnv {
+            profile_tint: Some("#2090f0".into()),
+            ..BookmarkEnv::default()
+        };
+        assert_eq!(
+            dot_color(&all, &env, "x", "ssh", &p),
+            Some(crate::tab_mark::visible(
+                nekoterm_store::Color::new(0x20, 0x90, 0xf0),
+                &p
+            ))
+        );
+    }
+
+    #[test]
+    fn a_dangling_label_still_gets_a_dot_in_the_unknown_colour() {
+        use crate::tab_mark::{Labelled, Source, tab_mark_labelled};
+        let p = Palette::from_theme(&nekoterm_store::theme::builtin_themes()[0]);
+        let all = nekoterm_store::env_label::labels(None);
+        let env = BookmarkEnv {
+            label: Some("c-gone".into()),
+            ..BookmarkEnv::default()
+        };
+        let unknown = tab_mark_labelled(Source::Local, Labelled::Unknown, None, false, &p);
+        // Even a local shell: a labelled host that lost its label is not unmarked.
+        assert_eq!(dot_color(&all, &env, "x", "local", &p), Some(unknown.color));
+        assert_eq!(dot_color(&all, &env, "x", "ssh", &p), Some(unknown.color));
+    }
+
+    #[test]
     fn a_rows_dot_follows_the_kind_of_row() {
         use nekoterm_store::env_label::labels;
         let p = Palette::from_theme(&nekoterm_store::theme::builtin_themes()[0]);
         let all = labels(None);
         let idx = env_index();
-        assert!(row_dot(idx.get("plain"), &idx, &all, &|_| None, &p).is_some());
-        assert!(row_dot(idx.get("shell"), &idx, &all, &|_| None, &p).is_none());
+        assert!(row_dot(idx.get("plain"), &idx, &all, &|_| (None, None), &p).is_some());
+        assert!(row_dot(idx.get("shell"), &idx, &all, &|_| (None, None), &p).is_none());
         assert!(
-            row_dot(idx.get("top"), &idx, &all, &|_| None, &p).is_some(),
+            row_dot(idx.get("top"), &idx, &all, &|_| (None, None), &p).is_some(),
             "a labelled folder shows its label"
         );
-        assert!(row_dot(idx.get("leaf"), &idx, &all, &|_| None, &p).is_none());
-        assert!(row_dot(None, &idx, &all, &|_| None, &p).is_none());
+        assert!(row_dot(idx.get("leaf"), &idx, &all, &|_| (None, None), &p).is_none());
+        assert!(row_dot(None, &idx, &all, &|_| (None, None), &p).is_none());
     }
 }
 

@@ -33,6 +33,10 @@ pub enum Style {
     Short,
     /// Dashed, neutral: a session that is not from a bookmark.
     Dashed,
+    /// Solid, the whole height, neutral, with a "?" badge: the session names an environment
+    /// label that does not exist (deleted, or from an imported file). Not "no label": a host
+    /// that was marked Production must never look unmarked.
+    Unknown,
     /// Dotted, in the private purple: a private tab. It comes with quick connect's mask icon and the "Private" chip, so one tab shows one coherent private look.
     Private,
     /// No bar: a local shell.
@@ -87,6 +91,59 @@ pub fn tab_mark(
     private: bool,
     theme: &Palette,
 ) -> Mark {
+    let labelled = match label {
+        Some(l) => Labelled::Known(l),
+        None => Labelled::None,
+    };
+    tab_mark_labelled(source, labelled, override_colour, private, theme)
+}
+
+/// What the label ids of a session come to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Labelled<'a> {
+    /// No level names a label.
+    None,
+    /// A label that exists.
+    Known(&'a EnvLabel),
+    /// A level names a label, but none that names exists.
+    Unknown,
+}
+
+/// The label state of a session: the first known label among the bookmark's own, its folders'
+/// (nearest first) and the profile's; when none is known but some level names one, `Unknown`.
+pub fn labelled_for<'a>(
+    all: &'a [EnvLabel],
+    own: Option<&str>,
+    folders: &[Option<String>],
+    profile: Option<&str>,
+) -> Labelled<'a> {
+    if let Some(l) = label_for(all, own, folders, profile) {
+        return Labelled::Known(l);
+    }
+    let named = std::iter::once(own)
+        .chain(folders.iter().map(|f| f.as_deref()))
+        .chain(std::iter::once(profile))
+        .flatten()
+        .any(|id| !id.trim().is_empty());
+    if named {
+        Labelled::Unknown
+    } else {
+        Labelled::None
+    }
+}
+
+/// `tab_mark` with the label state (see [`Labelled`]).
+pub fn tab_mark_labelled(
+    source: Source<'_>,
+    labelled: Labelled<'_>,
+    override_colour: Option<Color>,
+    private: bool,
+    theme: &Palette,
+) -> Mark {
+    let label = match labelled {
+        Labelled::Known(l) => Some(l),
+        _ => None,
+    };
     if private {
         return Mark {
             style: Style::Private,
@@ -99,6 +156,13 @@ pub fn tab_mark(
             style: Style::Full,
             color: visible(l.color, theme),
             badge: (l.badge && !l.short.is_empty()).then(|| l.short.clone()),
+        };
+    }
+    if labelled == Labelled::Unknown {
+        return Mark {
+            style: Style::Unknown,
+            color: visible(NEUTRAL, theme),
+            badge: Some("?".into()),
         };
     }
     match source {
@@ -121,9 +185,17 @@ pub fn tab_mark(
 
 /// The colour that washes a tab: the label's colour, else the user's own colour for the
 /// bookmark. The derived colour of a bookmark is for the bar only (a wash on every bookmarked tab
-/// would be noise). The bar and the wash are the same colour, so they agree.
-pub fn wash(label: Option<&EnvLabel>, override_colour: Option<Color>) -> Option<Color> {
-    label.map(|l| l.color).or(override_colour)
+/// would be noise). The bar and the wash are the same colour (the contrast-adjusted one the bar
+/// is drawn in, `visible`), so they agree.
+pub fn wash(
+    label: Option<&EnvLabel>,
+    override_colour: Option<Color>,
+    theme: &Palette,
+) -> Option<Color> {
+    label
+        .map(|l| l.color)
+        .or(override_colour)
+        .map(|c| visible(c, theme))
 }
 
 /// The label that applies: the first known one among the bookmark's own, its folders' (nearest
@@ -497,9 +569,80 @@ mod tests {
         assert_eq!(label_for(&all, None, &[], Some("")), None);
         assert_eq!(label_for(&all, Some("c-gone"), &[], None), None);
         let own = Color::new(1, 2, 3);
-        assert_eq!(wash(Some(&prod()), Some(own)), Some(prod().color));
-        assert_eq!(wash(None, Some(own)), Some(own));
-        assert_eq!(wash(None, None), None);
+        let p = dark();
+        assert_eq!(
+            wash(Some(&prod()), Some(own), &p),
+            Some(visible(prod().color, &p))
+        );
+        assert_eq!(wash(None, Some(own), &p), Some(visible(own, &p)));
+        assert_eq!(wash(None, None, &p), None);
+    }
+
+    #[test]
+    fn the_wash_is_the_colour_the_bar_is_drawn_in() {
+        // A colour too close to the tab strip is moved by `visible`; the wash must use that too.
+        for p in [dark(), light()] {
+            let bad = if p.dark {
+                Color::new(0x10, 0x10, 0x10)
+            } else {
+                Color::new(0xf0, 0xf0, 0xf0)
+            };
+            let bar = tab_mark(Source::Bookmark("b"), None, Some(bad), false, &p);
+            assert_ne!(bar.color, bad, "the bar had to be moved");
+            assert_eq!(wash(None, Some(bad), &p), Some(bar.color));
+            let l = EnvLabel {
+                color: bad,
+                ..prod()
+            };
+            let bar = tab_mark(Source::Local, Some(&l), None, false, &p);
+            assert_eq!(wash(Some(&l), None, &p), Some(bar.color));
+        }
+    }
+
+    #[test]
+    fn a_label_that_does_not_exist_is_marked_not_dropped() {
+        let all = nekoterm_store::env_label::labels(None);
+        let p = dark();
+        // Nothing named: no label. A known label anywhere wins (as before).
+        assert_eq!(labelled_for(&all, None, &[None], None), Labelled::None);
+        assert_eq!(labelled_for(&all, Some(""), &[], Some("")), Labelled::None);
+        assert!(matches!(
+            labelled_for(&all, Some("c-gone"), &[Some("production".into())], None),
+            Labelled::Known(l) if l.id == "production"
+        ));
+        // Named but unknown, at any level: Unknown.
+        for (own, folders, profile) in [
+            (Some("c-gone"), vec![], None),
+            (None, vec![None, Some("c-gone".to_string())], None),
+            (None, vec![], Some("c-gone")),
+        ] {
+            assert_eq!(
+                labelled_for(&all, own, &folders, profile),
+                Labelled::Unknown,
+                "{own:?} {folders:?} {profile:?}"
+            );
+        }
+        // Drawn as a full-height neutral bar with a "?" badge, for a bookmark, a quick session
+        // or a local shell alike; never the short bar or none.
+        for source in [Source::Bookmark("b"), Source::Quick, Source::Local] {
+            let m = tab_mark_labelled(
+                source,
+                Labelled::Unknown,
+                Some(Color::new(9, 9, 9)),
+                false,
+                &p,
+            );
+            assert_eq!(m.style, Style::Unknown);
+            assert_eq!(m.badge.as_deref(), Some("?"));
+            assert!(m.is_shown());
+            assert!(m.color.r.abs_diff(m.color.g) < 4 && m.color.g.abs_diff(m.color.b) < 4);
+            assert!(palette::contrast(m.color, p.panel) >= MIN_CONTRAST);
+        }
+        // Private still wins; a known label is unchanged.
+        let m = tab_mark_labelled(Source::Quick, Labelled::Unknown, None, true, &p);
+        assert_eq!(m.style, Style::Private);
+        let m = tab_mark_labelled(Source::Quick, Labelled::Known(&prod()), None, false, &p);
+        assert_eq!(m.style, Style::Full);
     }
 
     #[test]

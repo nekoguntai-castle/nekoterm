@@ -314,6 +314,7 @@ impl Root {
                 .folder_labels_of(ps.layers.group_id.as_deref())
                 .unwrap_or_default(),
             profile_label: None,
+            profile_tint: None,
         };
         let env = crate::mark_cache::env_for(
             live,
@@ -331,19 +332,25 @@ impl Root {
             .get(nekoterm_store::env_label::PROFILE_KEY)
             .and_then(|v| v.as_str());
         let all = self.env_labels_cached();
-        let label = tab_mark::label_for(&all, env.label.as_deref(), &env.folders, profile_label);
+        let labelled =
+            tab_mark::labelled_for(&all, env.label.as_deref(), &env.folders, profile_label);
+        let label = match labelled {
+            tab_mark::Labelled::Known(l) => Some(l),
+            _ => None,
+        };
         let own_colour = crate::tab_tint::for_resolved(env.color.as_deref(), &resolved.values);
         let source = match (&ps.view, ps.bookmark_id.as_deref()) {
             (Pane::Local(_), _) => Source::Local,
             (_, Some(id)) => Source::Bookmark(id),
             (_, None) => Source::Quick,
         };
-        let mark = tab_mark::tab_mark(source, label, own_colour, private, &self.palette);
+        let mark =
+            tab_mark::tab_mark_labelled(source, labelled, own_colour, private, &self.palette);
         // A private tab takes no label or bookmark colour, in the bar or the wash.
         let wash = if private {
             None
         } else {
-            tab_mark::wash(label, own_colour)
+            tab_mark::wash(label, own_colour, &self.palette)
         };
         let answer = (mark, wash);
         let key = MarkKey {

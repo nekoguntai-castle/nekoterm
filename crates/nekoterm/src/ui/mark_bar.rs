@@ -22,7 +22,7 @@ pub fn bar(mark: &Mark, height: f32) -> gpui::Div {
     let color = hsla(mark.color);
     match mark.style {
         Style::None => div().w(px(0.0)).h(px(height)),
-        Style::Full => col.child(div().w(px(BAR_WIDTH)).h(px(height)).bg(color)),
+        Style::Full | Style::Unknown => col.child(div().w(px(BAR_WIDTH)).h(px(height)).bg(color)),
         Style::Short => col.child(div().w(px(BAR_WIDTH)).h(px(height / 2.0)).bg(color)),
         Style::Dashed => {
             let (dash, gap) = (5.0, 3.0);
