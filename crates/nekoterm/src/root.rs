@@ -207,6 +207,9 @@ struct PaneState {
     /// The text a (non-private) quick connect was opened from; what a Reconnect tab after an update
     /// uses to open it again. Never holds a password (an address with one is refused before a tab exists).
     quick_text: Option<String>,
+    /// What the tab was called when it opened: the bookmark's title or the quick connect's host.
+    /// Fixed; a program's later terminal title never replaces it. What an update restart writes down.
+    open_label: String,
     /// The subscription to the view's events. Its closure captures the pane id, never a tab.
     _sub: Subscription,
 }
@@ -249,6 +252,8 @@ struct Opened {
     themes: Vec<StoreTheme>,
     profiles: Vec<Profile>,
     trust_key: Arc<binding_trust::TrustKey>,
+    /// The profile had settings or bookmarks before this start (not a fresh install).
+    profile_existed: bool,
 }
 
 struct ModalEntry {
@@ -270,6 +275,10 @@ enum Dest {
     NewTab,
     /// The active tab when it is a dead connection to the same bookmark, else a new tab.
     ActiveIfDead,
+    /// A new tab that takes the place of a Reconnect tab: the placeholder is closed only after the
+    /// new tab was really opened (the connect may wait for an unlock or a question, fail, or be
+    /// cancelled, and the placeholder must stay until then).
+    Replace(PaneId),
     /// Reconnect this pane (by id; it may have been closed meanwhile).
     Pane(PaneId),
     /// Not a connection: the "Save password" offer of this pane waits for the unlock (its own purpose
@@ -297,6 +306,16 @@ enum Placement {
 fn split_target(dest: &Dest) -> Option<PaneId> {
     match dest {
         Dest::Split { target, .. } | Dest::Files(Placement::Split { target, .. }) => Some(*target),
+        _ => None,
+    }
+}
+
+/// The Reconnect tab to close once a connect for `dest` produced `placed` (the new pane, None when it
+/// could not be opened). Closing it any earlier, or when nothing opened, would lose the record (and
+/// closing the last tab empties the window, which quits the app).
+fn placeholder_to_close(dest: &Dest, placed: Option<PaneId>) -> Option<PaneId> {
+    match (dest, placed) {
+        (Dest::Replace(old), Some(new)) if *old != new => Some(*old),
         _ => None,
     }
 }
@@ -355,6 +374,7 @@ impl PendingQueue {
     fn drop_pane(&mut self, id: PaneId) {
         self.items.retain(|q| {
             q.dest != Dest::Pane(id)
+                && q.dest != Dest::Replace(id)
                 && q.dest != Dest::SaveOffer(id)
                 && !matches!(q.dest, Dest::Split { target, .. } if target == id)
                 && !matches!(q.dest, Dest::Files(Placement::Split { target, .. }) if target == id)
@@ -461,6 +481,9 @@ pub struct Root {
     unlock_dialog: Option<Entity<crate::secrets_ui::UnlockDialog>>,
     /// The in-memory profile is in use: nothing is saved (a banner says so).
     temporary: bool,
+    /// The profile was used before this start (settings or bookmarks existed): with an older
+    /// stored version, or none, this decides whether the What's new tab opens (`whats_new`).
+    profile_existed: bool,
     /// Update check, notice and downloads (`update/`).
     update: Entity<crate::update::UpdateController>,
     /// The details dialog while it is open (gone from here once it is closed).
@@ -661,6 +684,7 @@ fn load_opened(store: Store, path: &std::path::Path) -> Result<Opened, OpenFailu
         message: app::describe_store_error(&e),
         newer_version: false,
     };
+    let profile_existed = store.profile_exists().map_err(fail)?;
     let mut settings = store.settings().map_err(fail)?;
     // Confirmation records of shortcuts that are gone (or made under the old fingerprint) go now,
     // not only when Settings next writes the list.
@@ -680,6 +704,7 @@ fn load_opened(store: Store, path: &std::path::Path) -> Result<Opened, OpenFailu
         themes,
         profiles,
         trust_key: Arc::new(binding_trust::TrustKey::ephemeral()),
+        profile_existed,
     })
 }
 
@@ -755,6 +780,7 @@ impl Root {
             unlock_modal: None,
             unlock_dialog: None,
             temporary: false,
+            profile_existed: false,
             update: update.clone(),
             update_dialog: None,
             quitting: false,
@@ -1011,6 +1037,7 @@ impl Root {
                         }
                     }
                 }));
+                self.profile_existed = o.profile_existed;
                 self.phase = Phase::Ready;
                 self.apply_settings(
                     Arc::new(o.settings),
@@ -1038,7 +1065,8 @@ impl Root {
         let asked = !initial.is_empty();
         self.open_requests(initial, window, cx);
         // After an update installed from inside the app: the tabs that were open, as Reconnect tabs.
-        let whats_new = self.reopen_after_update(window, cx);
+        self.reopen_after_update(window, cx);
+        let whats_new = self.whats_new_for_start(cx);
         // Always taken, so a prefetched shell the settings do not allow is killed right away.
         let prefetched = take_prefetched_shell();
         if self.ws.is_empty() && !asked {
@@ -1062,45 +1090,37 @@ impl Root {
 
     /// The one-time exception to "restore on start is opt-in" (docs/ui-design.md, D3): when the
     /// previous run quit to install an update from inside the app, it left a file
-    /// (`update::restore`). If it is fresh and for exactly this version, the tabs that were open
-    /// come back (when the setting is on) and the notes are returned for the "What's new" tab.
-    /// The file is deleted whatever it held, so it applies once. Nothing connects: a saved or quick
-    /// connection becomes a Reconnect tab; a plain local shell starts fresh (it is no connection,
-    /// holds no secret and asks nothing). The one small file is read here on the UI thread, once,
-    /// bounded to 256 KB (not the store).
-    fn reopen_after_update(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Option<crate::update::restore::WhatsNew> {
+    /// (`update::restore`). If it is fresh and for exactly this version, and the setting is on, the
+    /// tabs that were open come back. The file is deleted whatever it held, so it applies once.
+    /// Nothing connects: a saved or quick connection becomes a Reconnect tab; a plain local shell
+    /// starts fresh (it is no connection, holds no secret and asks nothing). The one small file is
+    /// read here on the UI thread, once, bounded to 256 KB (not the store).
+    fn reopen_after_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         use crate::update::restore::{self, TabKind, Taken};
         // A temporary profile writes nothing and reads nothing; a store that did not open leaves
         // the file for the next start.
         if self.temporary || app::is_temporary(cx) || !matches!(self.phase, Phase::Ready) {
-            return None;
+            return;
         }
-        let dir = nekoterm_store::default_data_dir().ok()?;
+        let Ok(dir) = nekoterm_store::default_data_dir() else {
+            return;
+        };
         let read = match restore::take(&dir, crate::update::now_secs(), env!("CARGO_PKG_VERSION")) {
-            Taken::NoFile => return None,
+            Taken::NoFile => return,
             Taken::Rejected(why) => {
                 eprintln!(
                     "nekoterm: update: the saved tabs from before a restart were ignored ({why:?})"
                 );
-                return None;
+                return;
             }
             Taken::Found(s) => Ok(*s),
         };
-        let plan = restore::decide(read, self.settings.reopen_tabs_after_update);
+        let tabs = restore::decide(read, self.settings.reopen_tabs_after_update);
         eprintln!(
-            "nekoterm: update: reopening {} tab(s) after the update{}",
-            plan.tabs.len(),
-            if plan.whats_new.is_some() {
-                " and showing what's new"
-            } else {
-                ""
-            }
+            "nekoterm: update: reopening {} tab(s) after the update",
+            tabs.len()
         );
-        for rec in plan.tabs {
+        for rec in tabs {
             match rec.kind {
                 TabKind::Local => {
                     self.new_local_with(None, None, Layers::default(), None, None, None, window, cx)
@@ -1110,7 +1130,33 @@ impl Root {
                 }
             }
         }
-        plan.whats_new
+    }
+
+    /// The What's new tab to open at this start, if any (`whats_new::should_show`); the version
+    /// now running is remembered either way. Nothing for a temporary profile or a store that did
+    /// not open.
+    fn whats_new_for_start(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> Option<crate::whats_new::WhatsNew> {
+        if self.temporary || app::is_temporary(cx) || !matches!(self.phase, Phase::Ready) {
+            return None;
+        }
+        let running = env!("CARGO_PKG_VERSION");
+        let last = self.settings.last_run_version.as_deref();
+        let w = crate::whats_new::for_start(last, running, self.profile_existed);
+        if let Some(v) = crate::whats_new::version_to_store(last, running) {
+            app::with_store(
+                cx,
+                move |s| {
+                    let _ = s
+                        .store()
+                        .update_settings(|st| st.last_run_version = Some(v));
+                },
+                |_, _, _| {},
+            );
+        }
+        w
     }
 
     /// A tab that holds no session (`notice_view`).
@@ -1146,8 +1192,11 @@ impl Root {
     }
 
     /// Enter (or the button) on a Reconnect tab: open that session the usual way (its questions
-    /// about host keys, unlocking and passwords are asked as always) and drop the placeholder.
-    /// The new tab opens at the end of the strip. A refused address keeps the placeholder.
+    /// about host keys, unlocking and passwords are asked as always). The new session opens first
+    /// and the placeholder is closed only once the new tab exists: a cancelled unlock, a deleted
+    /// bookmark, a refused address or a failed start keeps the placeholder, and closing it first
+    /// would empty the window (and quit) when it is the last tab. The new tab opens at the end of
+    /// the strip.
     fn reconnect_restored(&mut self, id: PaneId, window: &mut Window, cx: &mut Context<Self>) {
         use crate::update::restore::TabKind;
         let rec = self.ws.pane(id).and_then(|p| match &p.view {
@@ -1157,25 +1206,42 @@ impl Root {
         let Some(rec) = rec else { return };
         match rec.kind {
             TabKind::Local => {
-                self.close_pane(id, window, cx);
+                let before = self.ws.tabs.len();
                 self.new_local_tab(window, cx);
+                if self.ws.tabs.len() > before {
+                    self.close_pane(id, window, cx);
+                }
             }
             TabKind::Bookmark { id: bookmark } => {
-                self.close_pane(id, window, cx);
-                self.connect_bookmark(bookmark, Dest::NewTab, window, cx);
+                self.connect_bookmark(bookmark, Dest::Replace(id), window, cx);
             }
             TabKind::Quick { text } => match self.connect_quick_text(&text, false, window, cx) {
-                Ok(()) => self.close_pane(id, window, cx),
+                Ok(new) => self.close_replaced(&Dest::Replace(id), Some(new), window, cx),
                 Err(r) => self.toast(ToastLevel::Warning, r.message, cx),
             },
+        }
+    }
+
+    /// Close the Reconnect tab a finished connect replaces (`placeholder_to_close`).
+    fn close_replaced(
+        &mut self,
+        dest: &Dest,
+        placed: Option<PaneId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(old) = placeholder_to_close(dest, placed) {
+            self.close_pane(old, window, cx);
         }
     }
 
     /// The tabs to write down before an update restart: one record per session. Private quick
     /// connects, Files panes and sessions with no address to open again (command line, deep link)
     /// leave nothing; a Reconnect tab not yet used is carried over; the What's new tab is not.
+    /// Split layouts are not kept (each pane is its own tab afterwards), and a pane opened from
+    /// the command line as a local shell comes back as a plain local shell.
     fn restore_records(&self, cx: &gpui::App) -> Vec<crate::update::restore::TabRecord> {
-        use crate::update::restore::{TabKind, TabRecord};
+        use crate::update::restore::{LivePane, record_for};
         let mut out = Vec::new();
         for tab in &self.ws.tabs {
             for id in tab.layout.leaves() {
@@ -1183,56 +1249,64 @@ impl Root {
                 if ps.private {
                     continue;
                 }
-                let kind = match &ps.view {
+                let files = match &ps.view {
                     Pane::Notice(v) => {
                         if let Some(r) = v.read(cx).record() {
                             out.push(r.clone());
                         }
                         continue;
                     }
-                    Pane::Ssh(v) if v.read(cx).is_files_pane() => continue,
-                    Pane::Local(_) if ps.bookmark_id.is_none() => TabKind::Local,
-                    _ => match (&ps.bookmark_id, &ps.quick_text) {
-                        (Some(b), _) => TabKind::Bookmark { id: b.clone() },
-                        (None, Some(t)) => TabKind::Quick { text: t.clone() },
-                        _ => continue,
-                    },
+                    Pane::Ssh(v) => v.read(cx).is_files_pane(),
+                    _ => false,
                 };
-                let title = match kind {
-                    TabKind::Local => String::new(),
-                    _ => ps.view.label(cx),
-                };
-                out.extend(TabRecord::new(kind, &title));
+                out.extend(record_for(&LivePane {
+                    private: ps.private,
+                    files,
+                    plain_local: matches!(ps.view, Pane::Local(_)) && ps.bookmark_id.is_none(),
+                    bookmark_id: ps.bookmark_id.as_deref(),
+                    quick_text: ps.quick_text.as_deref(),
+                    // Never the live terminal title: a program sets that, and it can hold a
+                    // command line with a password in it.
+                    label: &ps.open_label,
+                }));
             }
         }
         out
     }
 
-    /// Right before the installer starts: write the snapshot (`update::restore`). A failure is
-    /// logged and the update goes on without it.
+    /// Right before the installer starts: write the snapshot (`update::restore`), or remove an
+    /// older one when there is nothing to write (no verified installer for an offer, or the
+    /// setting is off). A failure is logged and the update goes on without it.
     fn write_restore_snapshot(&self, cx: &gpui::App) {
         use crate::update::restore::{self, Snapshot};
         if self.temporary || app::is_temporary(cx) {
             return;
         }
-        let Some((version, title, notes)) = self.update.read(cx).install_notes() else {
-            return;
+        let dir = match nekoterm_store::default_data_dir() {
+            Ok(d) => d,
+            Err(e) => {
+                eprintln!("nekoterm: update: could not save the tabs for the restart: {e}");
+                return;
+            }
         };
-        let tabs = if self.settings.reopen_tabs_after_update {
-            self.restore_records(cx)
-        } else {
-            Vec::new()
+        let notes = self.update.read(cx).install_notes();
+        let snap = match notes {
+            Some((version, title, notes)) if self.settings.reopen_tabs_after_update => {
+                let tabs = self.restore_records(cx);
+                Some((
+                    version.clone(),
+                    Snapshot::build(&version, &title, &notes, tabs, crate::update::now_secs()),
+                ))
+            }
+            _ => None,
         };
-        let n = tabs.len();
-        let snap = Snapshot::build(&version, &title, &notes, tabs, crate::update::now_secs());
-        match nekoterm_store::default_data_dir() {
-            Ok(dir) => match restore::write(&dir, &snap) {
-                Ok(()) => eprintln!(
-                    "nekoterm: update: saved {n} tab(s) and the notes of {version} for the restart"
+        match restore::sync_file(&dir, snap.as_ref().map(|(_, s)| s)) {
+            Ok(()) => match &snap {
+                Some((version, s)) => eprintln!(
+                    "nekoterm: update: saved {} tab(s) for the restart into {version}",
+                    s.tab_count()
                 ),
-                Err(e) => {
-                    eprintln!("nekoterm: update: could not save the tabs for the restart: {e}")
-                }
+                None => eprintln!("nekoterm: update: no tabs are saved for the restart"),
             },
             Err(e) => eprintln!("nekoterm: update: could not save the tabs for the restart: {e}"),
         }
@@ -1628,6 +1702,7 @@ impl Root {
             log,
             private: false,
             quick_text: None,
+            open_label: title.clone(),
             _sub: sub,
         };
         let idx = match at {
@@ -4744,6 +4819,10 @@ impl Root {
                 QuickEvent::Cancel => this.close_quick_connect(window, cx),
                 QuickEvent::Connect { text, private } => {
                     if let Err(r) = this.connect_quick_text(text, *private, window, cx) {
+                        if this.quick.is_none() {
+                            // The bar closed before the tab failed to open: say it where it can be seen.
+                            this.toast(ToastLevel::Warning, r.message.clone(), cx);
+                        }
                         q.update(cx, |q, cx| {
                             if let Some(shown) = r.replace_text {
                                 q.set_text(&shown, cx);
@@ -4777,7 +4856,7 @@ impl Root {
         private: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Result<(), quick_form::Refusal> {
+    ) -> Result<PaneId, quick_form::Refusal> {
         let prepared = quick_form::prepare(text, private)?;
         // The history entry comes from the prepared connection: a private one has none.
         if let Some(w) = prepared.history_write(text) {
@@ -4805,14 +4884,20 @@ impl Root {
                 cx,
             ),
         };
+        let Some(new) = placed else {
+            return Err(quick_form::Refusal {
+                replace_text: None,
+                message: "The tab could not be opened.".into(),
+            });
+        };
         // Kept so that an update restart can offer to open it again (never for a Private one).
         if !private
-            && let Some(p) = placed.and_then(|id| self.ws.pane_mut(id))
+            && let Some(p) = self.ws.pane_mut(new)
             && p.bookmark_id.is_none()
         {
             p.quick_text = Some(text.trim().to_string());
         }
-        Ok(())
+        Ok(new)
     }
 
     /// A Recent entry (or any text) connected from outside the bar: a refusal is a toast.
@@ -5053,7 +5138,11 @@ impl Root {
                         }
                         _ => None,
                     },
-                    Dest::NewTab | Dest::SaveOffer(_) | Dest::Split { .. } | Dest::Files(_) => None,
+                    Dest::NewTab
+                    | Dest::Replace(_)
+                    | Dest::SaveOffer(_)
+                    | Dest::Split { .. }
+                    | Dest::Files(_) => None,
                 };
                 match existing {
                     Some((pane, v)) => {
@@ -5089,6 +5178,7 @@ impl Root {
                             cx,
                         ) {
                             self.note_opened_fingerprint(id, fingerprint);
+                            self.close_replaced(&dest, Some(id), window, cx);
                         }
                     }
                 }
@@ -5114,7 +5204,11 @@ impl Root {
                         }
                         _ => None,
                     },
-                    Dest::NewTab | Dest::SaveOffer(_) | Dest::Split { .. } | Dest::Files(_) => None,
+                    Dest::NewTab
+                    | Dest::Replace(_)
+                    | Dest::SaveOffer(_)
+                    | Dest::Split { .. }
+                    | Dest::Files(_) => None,
                 };
                 match existing {
                     Some((pane, v)) => {
@@ -5141,6 +5235,7 @@ impl Root {
                     None => {
                         if let Some(id) = self.open_stream_at(*plan, dest.placement(), window, cx) {
                             self.note_opened_fingerprint(id, fingerprint);
+                            self.close_replaced(&dest, Some(id), window, cx);
                         }
                     }
                 }
@@ -5160,6 +5255,7 @@ impl Root {
                     )
                 {
                     self.note_opened_fingerprint(pane, fingerprint);
+                    self.close_replaced(&dest, Some(pane), window, cx);
                     // Used, and so recorded, only when the pane really opened (a split that
                     // had no room or no target opened nothing).
                     let id = bookmark.id.clone();
@@ -6208,5 +6304,71 @@ mod tests {
             q.purposes(),
             vec![P::Use("alpha".into()), P::Save("beta".into())]
         );
+    }
+
+    // ---- Reconnect tabs after an update
+
+    struct Stub(String);
+    impl PaneEntry for Stub {
+        fn pane_title(&self) -> &str {
+            &self.0
+        }
+        fn set_pane_title(&mut self, t: String) {
+            self.0 = t;
+        }
+    }
+
+    #[test]
+    fn the_placeholder_closes_only_when_the_new_pane_was_placed() {
+        let (old, new) = (pid(11), pid(12));
+        let dest = Dest::Replace(old);
+        assert_eq!(placeholder_to_close(&dest, Some(new)), Some(old));
+        // A cancelled unlock, a deleted bookmark, a failed prepare or a placement that failed:
+        // nothing was opened, so the placeholder stays.
+        assert_eq!(placeholder_to_close(&dest, None), None);
+        // Other destinations never close anything; a pane never closes itself.
+        for d in [
+            Dest::NewTab,
+            Dest::ActiveIfDead,
+            Dest::Pane(old),
+            Dest::SaveOffer(old),
+        ] {
+            assert_eq!(placeholder_to_close(&d, Some(new)), None, "{d:?}");
+        }
+        assert_eq!(placeholder_to_close(&dest, Some(old)), None);
+    }
+
+    #[test]
+    fn opening_before_closing_keeps_the_window_when_the_placeholder_is_the_last_tab() {
+        let (old, new) = (pid(13), pid(14));
+        let dest = Dest::Replace(old);
+        // The fixed order: the new tab first, then the placeholder.
+        let mut ws: Workspace<Stub> = Workspace::default();
+        ws.push_tab(1, "Reconnect".into(), old, Stub("Reconnect".into()));
+        ws.push_tab(2, "prod".into(), new, Stub("prod".into()));
+        if let Some(gone) = placeholder_to_close(&dest, Some(new)) {
+            ws.close_pane(gone);
+        }
+        assert!(
+            !ws.is_empty(),
+            "the window must stay (an empty one quits the app)"
+        );
+        assert_eq!(ws.tabs.len(), 1);
+        // The old order left nothing: closing first empties the workspace.
+        let mut ws: Workspace<Stub> = Workspace::default();
+        ws.push_tab(1, "Reconnect".into(), old, Stub("Reconnect".into()));
+        ws.close_pane(old);
+        assert!(ws.is_empty());
+    }
+
+    #[test]
+    fn a_pending_replace_goes_with_its_placeholder_and_only_with_it() {
+        let mut q = PendingQueue::default();
+        q.push(pend("a", Dest::Replace(pid(15))));
+        q.push(pend("b", Dest::Replace(pid(16))));
+        q.drop_pane(pid(15));
+        assert_eq!(q.take_all(), vec![pend("b", Dest::Replace(pid(16)))]);
+        // It places like a new tab.
+        assert_eq!(Dest::Replace(pid(1)).placement(), Placement::NewTab);
     }
 }

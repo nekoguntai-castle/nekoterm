@@ -157,9 +157,9 @@ impl Render for UpdateDialog {
         }
         if installable && version.is_some() {
             let line = if reopen_tabs {
-                "After the update NekoTerm reopens your tabs as Reconnect tabs (nothing connects by itself) and shows these notes in a What's new tab. Change this in Settings, General."
+                "After the update NekoTerm reopens your tabs as Reconnect tabs (nothing connects by itself) and opens a What's new tab. Change this in Settings, General."
             } else {
-                "After the update NekoTerm shows these notes in a What's new tab. Your tabs are not reopened (Settings, General)."
+                "After the update NekoTerm opens a What's new tab. Your tabs are not reopened (Settings, General)."
             };
             body = body.child(div().text_color(hsla(p.text_dim)).child(line));
         }

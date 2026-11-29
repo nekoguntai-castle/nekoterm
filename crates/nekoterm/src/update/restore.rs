@@ -26,7 +26,7 @@ const FORMAT: u32 = 1;
 /// The file is never read past this many bytes.
 pub const MAX_FILE_BYTES: u64 = 256 * 1024;
 /// Most tabs kept.
-pub const MAX_TABS: usize = 100;
+pub const MAX_TABS: usize = 30;
 const TITLE_MAX: usize = 120;
 const ID_MAX: usize = 200;
 const QUICK_MAX: usize = 512;
@@ -72,14 +72,6 @@ impl TabRecord {
             title: text::title(title, TITLE_MAX),
         })
     }
-}
-
-/// The notes of the version that was installed, shown in the "What's new" tab.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct WhatsNew {
-    pub version: String,
-    pub title: String,
-    pub notes: String,
 }
 
 /// The file's content.
@@ -129,6 +121,10 @@ impl Snapshot {
         }
     }
 
+    pub fn tab_count(&self) -> usize {
+        self.tabs.len()
+    }
+
     pub fn to_bytes(&self) -> Vec<u8> {
         serde_json::to_vec(self).unwrap_or_default()
     }
@@ -176,26 +172,63 @@ pub fn parse(bytes: &[u8], now: u64, running: &str) -> Result<Snapshot, Reject> 
     Ok(s)
 }
 
-/// What the start opens.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct Plan {
-    pub tabs: Vec<TabRecord>,
-    pub whats_new: Option<WhatsNew>,
+/// The tabs to reopen: those of a usable snapshot, and only when the setting "After an update,
+/// reopen my tabs" is on. Anything else opens nothing. (The What's new tab does not depend on the
+/// snapshot: see `whats_new`.)
+pub fn decide(read: Result<Snapshot, Reject>, reopen_tabs: bool) -> Vec<TabRecord> {
+    match read {
+        Ok(s) if reopen_tabs => s.tabs,
+        _ => Vec::new(),
+    }
 }
 
-/// The decision: a usable snapshot gives a "What's new" tab always, and the tabs only when the
-/// setting "After an update, reopen my tabs" is on. Anything else opens nothing extra.
-pub fn decide(read: Result<Snapshot, Reject>, reopen_tabs: bool) -> Plan {
-    match read {
-        Ok(s) => Plan {
-            whats_new: Some(WhatsNew {
-                version: s.version,
-                title: s.title,
-                notes: s.notes,
-            }),
-            tabs: if reopen_tabs { s.tabs } else { Vec::new() },
+/// What the live pane of a tab shows about itself, for [`record_for`]. Only things the person or
+/// the program chose at the start: never a title a program set afterwards (a terminal title can
+/// hold a command line, with a password in it).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct LivePane<'a> {
+    pub private: bool,
+    /// A Files (SFTP) pane.
+    pub files: bool,
+    /// A local shell that was not opened from a bookmark.
+    pub plain_local: bool,
+    pub bookmark_id: Option<&'a str>,
+    /// The text a (non-private) quick connect was opened from.
+    pub quick_text: Option<&'a str>,
+    /// The bookmark's title, or the quick connect's host: what the tab was called when it opened.
+    pub label: &'a str,
+}
+
+/// The record one live pane leaves, or None (a Private tab, a Files pane, a session with no
+/// address to open again).
+pub fn record_for(p: &LivePane) -> Option<TabRecord> {
+    if p.private || p.files {
+        return None;
+    }
+    if p.plain_local {
+        return TabRecord::new(TabKind::Local, "");
+    }
+    match (p.bookmark_id, p.quick_text) {
+        (Some(id), _) => TabRecord::new(TabKind::Bookmark { id: id.to_string() }, p.label),
+        (None, Some(t)) => TabRecord::new(
+            TabKind::Quick {
+                text: t.to_string(),
+            },
+            p.label,
+        ),
+        _ => None,
+    }
+}
+
+/// Make the file match what the next start should find: write `snap`, or with None remove an
+/// older one (a leftover from an update that did not happen must not apply to a later one).
+pub fn sync_file(dir: &Path, snap: Option<&Snapshot>) -> std::io::Result<()> {
+    match snap {
+        Some(s) => write(dir, s),
+        None => match std::fs::remove_file(dir.join(FILE)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
         },
-        Err(_) => Plan::default(),
     }
 }
 
@@ -420,21 +453,107 @@ mod tests {
     }
 
     #[test]
-    fn decide_opens_notes_always_and_tabs_by_setting() {
+    fn decide_gives_tabs_only_when_the_setting_is_on() {
         let s = sample("0.1.0-rc.3", tabs3());
-        let on = decide(Ok(s.clone()), true);
-        assert_eq!(on.tabs.len(), 3);
-        let w = on.whats_new.unwrap();
-        assert_eq!(
-            (w.version.as_str(), w.notes.as_str()),
-            ("0.1.0-rc.3", "- fixes")
-        );
-        let off = decide(Ok(s), false);
-        assert!(off.tabs.is_empty());
-        assert!(off.whats_new.is_some());
+        assert_eq!(decide(Ok(s.clone()), true).len(), 3);
+        assert!(decide(Ok(s), false).is_empty());
         for r in [Reject::Malformed, Reject::Stale, Reject::OtherVersion] {
-            assert_eq!(decide(Err(r), true), Plan::default());
+            assert!(decide(Err(r), true).is_empty());
         }
+    }
+
+    #[test]
+    fn the_tab_cap_is_small_enough_to_reopen_by_hand() {
+        let cap = std::hint::black_box(MAX_TABS);
+        assert!(
+            cap <= 30,
+            "{cap} tabs would be 100 Reconnect tabs to close by hand"
+        );
+    }
+
+    fn live<'a>() -> LivePane<'a> {
+        LivePane::default()
+    }
+
+    #[test]
+    fn a_record_carries_the_bookmark_label_or_the_host_never_a_terminal_title() {
+        // The label is what the tab was called when it opened; a program's later title
+        // (`mysql -pXXX`) is not an input at all.
+        let b = record_for(&LivePane {
+            bookmark_id: Some("b1"),
+            label: "prod",
+            ..live()
+        })
+        .unwrap();
+        assert_eq!(b.title, "prod");
+        let q = record_for(&LivePane {
+            quick_text: Some("me@host:2222"),
+            label: "me@host",
+            ..live()
+        })
+        .unwrap();
+        assert_eq!(
+            (q.kind, q.title.as_str()),
+            (
+                TabKind::Quick {
+                    text: "me@host:2222".into()
+                },
+                "me@host"
+            )
+        );
+        let l = record_for(&LivePane {
+            plain_local: true,
+            label: "mysql -pSECRET",
+            ..live()
+        })
+        .unwrap();
+        assert_eq!((l.kind, l.title.as_str()), (TabKind::Local, ""));
+    }
+
+    #[test]
+    fn private_files_and_addressless_panes_leave_no_record() {
+        for p in [
+            LivePane {
+                private: true,
+                quick_text: Some("me@host"),
+                label: "me@host",
+                ..live()
+            },
+            LivePane {
+                private: true,
+                bookmark_id: Some("b1"),
+                label: "x",
+                ..live()
+            },
+            LivePane {
+                private: true,
+                plain_local: true,
+                ..live()
+            },
+            LivePane {
+                files: true,
+                bookmark_id: Some("b1"),
+                label: "x",
+                ..live()
+            },
+            live(),
+        ] {
+            assert_eq!(record_for(&p), None, "{p:?}");
+        }
+    }
+
+    #[test]
+    fn sync_file_removes_an_older_file_when_there_is_nothing_to_write() {
+        let d = tempfile::tempdir().unwrap();
+        write(d.path(), &sample("0.1.0", tabs3())).unwrap();
+        assert!(d.path().join(FILE).is_file());
+        sync_file(d.path(), None).unwrap();
+        assert!(!d.path().join(FILE).exists());
+        // Nothing there: still fine.
+        sync_file(d.path(), None).unwrap();
+        // And with a snapshot it writes.
+        sync_file(d.path(), Some(&sample("0.1.0", tabs3()))).unwrap();
+        assert!(d.path().join(FILE).is_file());
     }
 
     #[test]

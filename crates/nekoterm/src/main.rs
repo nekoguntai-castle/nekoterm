@@ -59,6 +59,7 @@ mod theme;
 mod ui;
 mod update;
 mod view;
+mod whats_new;
 mod x11;
 mod x11_dialog;
 
