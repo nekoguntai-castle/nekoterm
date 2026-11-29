@@ -14,6 +14,7 @@
 //! * The dragged tab disappears, the tab that was shown stays shown (by id), and the moved tree's
 //!   own active pane becomes the active pane of the tab, so the keyboard follows what was dropped.
 //!   The target tab's zoom ends. The tab strip numbers itself from the order, so they follow.
+//!   A zoomed dragged tab loses its zoom (it belongs to the tab that goes), without notice.
 //! * Nothing happens (and nothing changes, the zoom included) when the tab is dropped on itself,
 //!   when the tab or the pane is gone, or when the result would not fit the area with every pane at
 //!   least its minimum size ([`fits`]).
@@ -133,10 +134,33 @@ pub fn pane_zone_at(panes: &[(PaneId, Rect)], x: f32, y: f32) -> Option<(PaneId,
 
 const EPS: f32 = 0.5;
 
-/// Can `layout` be laid out in `area` with every pane at least its minimum size?
-pub fn fits(layout: &Layout, area: Rect) -> bool {
-    tiles::min_extent(layout, Axis::Horizontal) <= area.w + EPS
-        && tiles::min_extent(layout, Axis::Vertical) <= area.h + EPS
+/// The least extent of a subtree along `axis` with every pane at least its minimum size and, along
+/// a column, the strip `header(pane)` a marked pane in a split gets above it (`mark_bar`). The
+/// same as `tiles::min_extent` when every header is 0.
+pub fn min_extent_headed(l: &Layout, axis: Axis, header: &dyn Fn(PaneId) -> f32) -> f32 {
+    match l {
+        Layout::Leaf(id) => match axis {
+            Axis::Horizontal => tiles::MIN_PANE_W,
+            Axis::Vertical => tiles::MIN_PANE_H + header(*id).max(0.0),
+        },
+        Layout::Split { axis: a, children } => {
+            let mins = children
+                .iter()
+                .map(|(c, _)| min_extent_headed(c, axis, header));
+            if *a == axis {
+                mins.sum::<f32>() + tiles::DIVIDER * children.len().saturating_sub(1) as f32
+            } else {
+                mins.fold(0.0, f32::max)
+            }
+        }
+    }
+}
+
+/// Can `layout` be laid out in `area` with every pane at least its minimum size, a pane that has a
+/// header strip (`header`) having the minimum below it?
+pub fn fits(layout: &Layout, area: Rect, header: &dyn Fn(PaneId) -> f32) -> bool {
+    min_extent_headed(layout, Axis::Horizontal, header) <= area.w + EPS
+        && min_extent_headed(layout, Axis::Vertical, header) <= area.h + EPS
 }
 
 /// What [`Workspace::dock_tab`] did.
@@ -160,21 +184,18 @@ pub enum Docked {
 impl<S> Workspace<S> {
     /// Move every pane of the tab `from_id` into the tab that holds `target`, as a split on the
     /// `dir` side of `target`, in `area` (the tiles' area). See the module docs for the rules.
-    pub fn dock_tab(&mut self, from_id: u64, target: PaneId, dir: Dir, area: Rect) -> Docked {
-        let (Some(from), Some(to)) = (self.tab_index_by_id(from_id), self.tab_index_of(target))
-        else {
-            return Docked::Gone;
+    pub fn dock_tab(
+        &mut self,
+        from_id: u64,
+        target: PaneId,
+        dir: Dir,
+        area: Rect,
+        header: &dyn Fn(PaneId) -> f32,
+    ) -> Docked {
+        let (from, to, layout) = match self.plan_dock(from_id, target, dir, area, header) {
+            Ok(plan) => plan,
+            Err(refused) => return refused,
         };
-        if from == to {
-            return Docked::SameTab;
-        }
-        let mut layout = self.tabs[to].layout.clone();
-        if !layout.insert_beside(target, dir, self.tabs[from].layout.clone()) {
-            return Docked::Gone;
-        }
-        if !fits(&layout, area) {
-            return Docked::NoRoom;
-        }
         let shown = self.tabs.get(self.active).map(|t| t.id);
         let target_id = self.tabs[to].id;
         let gone = self.tabs.remove(from);
@@ -196,6 +217,45 @@ impl<S> Workspace<S> {
             active: gone.active,
             moved,
         }
+    }
+
+    /// Would [`Workspace::dock_tab`] with these arguments move the tab? None when it would, else
+    /// why not. Changes nothing (the overlay asks this to show a side as not allowed).
+    pub fn dock_refusal(
+        &self,
+        from_id: u64,
+        target: PaneId,
+        dir: Dir,
+        area: Rect,
+        header: &dyn Fn(PaneId) -> f32,
+    ) -> Option<Docked> {
+        self.plan_dock(from_id, target, dir, area, header).err()
+    }
+
+    /// The tab indexes and the new layout of the target tab, or the refusal.
+    fn plan_dock(
+        &self,
+        from_id: u64,
+        target: PaneId,
+        dir: Dir,
+        area: Rect,
+        header: &dyn Fn(PaneId) -> f32,
+    ) -> Result<(usize, usize, Layout), Docked> {
+        let (Some(from), Some(to)) = (self.tab_index_by_id(from_id), self.tab_index_of(target))
+        else {
+            return Err(Docked::Gone);
+        };
+        if from == to {
+            return Err(Docked::SameTab);
+        }
+        let mut layout = self.tabs[to].layout.clone();
+        if !layout.insert_beside(target, dir, self.tabs[from].layout.clone()) {
+            return Err(Docked::Gone);
+        }
+        if !fits(&layout, area, header) {
+            return Err(Docked::NoRoom);
+        }
+        Ok((from, to, layout))
     }
 }
 
@@ -415,20 +475,26 @@ mod tests {
         let two = split(Axis::Horizontal, vec![(leaf(p[0]), 0.5), (leaf(p[1]), 0.5)]);
         let need = 2.0 * tiles::MIN_PANE_W + tiles::DIVIDER;
         let area = |w: f32, h: f32| Rect::new(0.0, 0.0, w, h);
-        assert!(fits(&two, area(need, 500.0)));
-        assert!(!fits(&two, area(need - 2.0, 500.0)));
-        assert!(!fits(&two, area(need, tiles::MIN_PANE_H - 1.0)));
+        assert!(fits(&two, area(need, 500.0), &none));
+        assert!(!fits(&two, area(need - 2.0, 500.0), &none));
+        assert!(!fits(&two, area(need, tiles::MIN_PANE_H - 1.0), &none));
         let mut three = two.clone();
         assert!(three.insert_beside(p[1], Dir::Down, leaf(p[2])));
         assert!(fits(
             &three,
-            area(need, 2.0 * tiles::MIN_PANE_H + tiles::DIVIDER)
+            area(need, 2.0 * tiles::MIN_PANE_H + tiles::DIVIDER),
+            &none
         ));
-        assert!(!fits(&three, area(need, 2.0 * tiles::MIN_PANE_H)));
+        assert!(!fits(&three, area(need, 2.0 * tiles::MIN_PANE_H), &none));
         assert!(fits(
             &leaf(p[0]),
-            area(tiles::MIN_PANE_W, tiles::MIN_PANE_H)
+            area(tiles::MIN_PANE_W, tiles::MIN_PANE_H),
+            &none
         ));
+    }
+
+    fn none(_: PaneId) -> f32 {
+        0.0
     }
 
     // ---------------------------------------------------------------- the workspace
@@ -461,7 +527,7 @@ mod tests {
         // c2 is the active pane of tab 3, which is zoomed.
         assert_eq!(ws.toggle_zoom(2), Some(true));
         ws.active = 0;
-        let r = ws.dock_tab(3, a, Dir::Right, AREA);
+        let r = ws.dock_tab(3, a, Dir::Right, AREA, &none);
         assert_eq!(
             r,
             Docked::Done {
@@ -492,7 +558,7 @@ mod tests {
             ws.active = shown;
             let shown_id = ws.tabs[shown].id;
             let target = panes[shown];
-            let r = ws.dock_tab(from, target, Dir::Left, AREA);
+            let r = ws.dock_tab(from, target, Dir::Left, AREA, &none);
             assert!(matches!(r, Docked::Done { .. }), "{r:?}");
             assert_eq!(ws.tabs[ws.active].id, shown_id, "shown {shown} from {from}");
             assert_eq!(ws.tabs.len(), 3);
@@ -507,7 +573,7 @@ mod tests {
         let p: Vec<PaneId> = (1..=4).map(|i| tab(&mut ws, i)).collect();
         ws.active = 3;
         assert!(matches!(
-            ws.dock_tab(2, p[3], Dir::Down, AREA),
+            ws.dock_tab(2, p[3], Dir::Down, AREA, &none),
             Docked::Done { tab: 2, .. }
         ));
         // The strip numbers tabs by position: 1, 2, 3 for what were 1, 3, 4.
@@ -524,7 +590,7 @@ mod tests {
         ws.split_pane(a, Axis::Horizontal, a2, 5).unwrap();
         ws.toggle_zoom(0);
         let before = ws.tabs[0].layout.clone();
-        assert_eq!(ws.dock_tab(1, a, Dir::Left, AREA), Docked::SameTab);
+        assert_eq!(ws.dock_tab(1, a, Dir::Left, AREA, &none), Docked::SameTab);
         assert_eq!(ws.tabs[0].layout, before);
         assert!(ws.tabs[0].zoomed.is_some(), "the zoom is left alone");
     }
@@ -534,9 +600,9 @@ mod tests {
         let mut ws = Workspace::<u8>::default();
         let a = tab(&mut ws, 1);
         tab(&mut ws, 2);
-        assert_eq!(ws.dock_tab(9, a, Dir::Left, AREA), Docked::Gone);
+        assert_eq!(ws.dock_tab(9, a, Dir::Left, AREA, &none), Docked::Gone);
         assert_eq!(
-            ws.dock_tab(2, PaneId::alloc(), Dir::Left, AREA),
+            ws.dock_tab(2, PaneId::alloc(), Dir::Left, AREA, &none),
             Docked::Gone
         );
         assert_eq!(order(&ws), vec![1, 2]);
@@ -553,14 +619,14 @@ mod tests {
         assert_eq!(ws.toggle_zoom(0), Some(true));
         // Too narrow for three panes side by side: refused, zoom stays, nothing moved.
         let tight = Rect::new(0.0, 0.0, 3.0 * tiles::MIN_PANE_W, 600.0);
-        assert_eq!(ws.dock_tab(2, a2, Dir::Right, tight), Docked::NoRoom);
+        assert_eq!(ws.dock_tab(2, a2, Dir::Right, tight, &none), Docked::NoRoom);
         assert_eq!(ws.tabs[0].zoomed, Some(a2));
         assert_eq!(order(&ws), vec![1, 2]);
         assert_eq!(ws.tabs[0].layout.leaves(), vec![a, a2]);
         assert_eq!(ws.tabs[1].layout.leaves(), vec![b]);
         // With room it docks and the zoom ends.
         assert!(matches!(
-            ws.dock_tab(2, a2, Dir::Right, AREA),
+            ws.dock_tab(2, a2, Dir::Right, AREA, &none),
             Docked::Done { .. }
         ));
         assert_eq!(ws.tabs[0].zoomed, None);
@@ -583,7 +649,7 @@ mod tests {
                 ws.split_pane(b, Axis::Vertical, b2, 7).unwrap();
                 ws.active = 0;
                 let target = [a, a2, a3][pick];
-                let r = ws.dock_tab(2, target, dir, AREA);
+                let r = ws.dock_tab(2, target, dir, AREA, &none);
                 assert!(matches!(r, Docked::Done { moved: 2, .. }), "{dir:?} {pick}");
                 assert_eq!(ws.check(), Ok(()), "{dir:?} {pick}");
                 let mut got = ws.tabs[0].layout.leaves();
@@ -594,5 +660,83 @@ mod tests {
                 assert_eq!(ws.tabs.len(), 1);
             }
         }
+    }
+    #[test]
+    fn a_header_strip_counts_against_the_room_below_the_pane() {
+        let p = ids(2);
+        let col = split(Axis::Vertical, vec![(leaf(p[0]), 0.5), (leaf(p[1]), 0.5)]);
+        let area = Rect::new(0.0, 0.0, 800.0, 2.0 * tiles::MIN_PANE_H + tiles::DIVIDER);
+        let marked = |id: PaneId| if id == p[1] { 24.0 } else { 0.0 };
+        assert!(fits(&col, area, &none));
+        assert!(!fits(&col, area, &marked), "the strip takes 24 px");
+        let roomy = Rect::new(0.0, 0.0, 800.0, area.h + 24.0);
+        assert!(fits(&col, roomy, &marked));
+        // Side by side, a strip costs no width and the tallest column decides the height.
+        let row = split(Axis::Horizontal, vec![(leaf(p[0]), 0.5), (leaf(p[1]), 0.5)]);
+        let one = Rect::new(
+            0.0,
+            0.0,
+            2.0 * tiles::MIN_PANE_W + tiles::DIVIDER,
+            tiles::MIN_PANE_H + 24.0,
+        );
+        assert!(fits(&row, one, &marked));
+        assert!(!fits(
+            &row,
+            Rect::new(0.0, 0.0, one.w, tiles::MIN_PANE_H + 23.0),
+            &marked
+        ));
+    }
+
+    #[test]
+    fn the_refusal_query_agrees_with_the_move_and_changes_nothing() {
+        let mut ws = Workspace::<u8>::default();
+        let a = tab(&mut ws, 1);
+        tab(&mut ws, 2);
+        ws.active = 0;
+        let tight = Rect::new(0.0, 0.0, tiles::MIN_PANE_W, 600.0);
+        let marked = |_: PaneId| 30.0;
+        let short = Rect::new(0.0, 0.0, 800.0, tiles::MIN_PANE_H + 10.0);
+        assert_eq!(ws.dock_refusal(2, a, Dir::Right, AREA, &none), None);
+        assert_eq!(
+            ws.dock_refusal(2, a, Dir::Right, tight, &none),
+            Some(Docked::NoRoom)
+        );
+        assert_eq!(
+            ws.dock_refusal(2, a, Dir::Down, short, &marked),
+            Some(Docked::NoRoom)
+        );
+        assert_eq!(
+            ws.dock_refusal(1, a, Dir::Right, AREA, &none),
+            Some(Docked::SameTab)
+        );
+        assert_eq!(
+            ws.dock_refusal(7, a, Dir::Right, AREA, &none),
+            Some(Docked::Gone)
+        );
+        assert_eq!(order(&ws), vec![1, 2], "asking moved nothing");
+        assert_eq!(ws.dock_tab(2, a, Dir::Down, short, &marked), Docked::NoRoom);
+        assert_eq!(order(&ws), vec![1, 2]);
+    }
+
+    #[test]
+    fn a_zoomed_tab_that_is_docked_keeps_its_panes_and_loses_only_its_zoom() {
+        let mut ws = Workspace::<u8>::default();
+        let a = tab(&mut ws, 1);
+        let b = tab(&mut ws, 2);
+        let b2 = PaneId::alloc();
+        ws.split_pane(b, Axis::Horizontal, b2, 4).unwrap();
+        assert_eq!(ws.toggle_zoom(1), Some(true));
+        ws.active = 0;
+        assert!(matches!(
+            ws.dock_tab(2, a, Dir::Left, AREA, &none),
+            Docked::Done { .. }
+        ));
+        assert_eq!(ws.tabs.len(), 1);
+        assert_eq!(
+            ws.tabs[0].zoomed, None,
+            "the zoom was the dragged tab's, and goes with it"
+        );
+        assert_eq!(ws.tabs[0].layout.leaves(), vec![b, b2, a]);
+        assert_eq!(ws.check(), Ok(()));
     }
 }

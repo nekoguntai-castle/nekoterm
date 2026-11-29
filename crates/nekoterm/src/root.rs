@@ -519,7 +519,7 @@ pub struct Root {
     tab_drop: Option<(u64, usize)>,
     /// While a tab is dragged over the terminal area: its id and the side of the pane it would dock
     /// on (`root/tab_menu.rs`, `ui/dock.rs`).
-    dock_drop: Option<(u64, PaneId, tiles::Dir)>,
+    dock_drop: Option<(u64, PaneId, tiles::Dir, bool)>,
     quick: Option<(Entity<QuickConnect>, Vec<Subscription>)>,
     toasts: Entity<ToastHost>,
     pending: PendingQueue,

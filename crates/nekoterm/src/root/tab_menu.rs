@@ -54,20 +54,25 @@ impl Root {
             let from = self.ws.tab_index_by_id(id)?;
             tab_drag::drop_move(from, slot, self.ws.tabs.len()).map(|_| slot)
         });
-        let dock = self.dock_drop.map(|(_, pane, dir)| (pane, dir));
+        let dock = self.dock_drop.map(|(_, pane, dir, ok)| (pane, dir, ok));
+        let content = self.measured.get();
         let (a, b, c) = (cx.entity(), cx.entity(), cx.entity());
         TabHooks {
             indicator,
             dock,
+            content,
             numbers: tab_number::enabled(&self.settings),
-            on_hover: Rc::new(move |id, target, _w, cx| {
+            on_hover: Rc::new(move |id, target, window, cx| {
                 a.update(cx, |r, cx| {
                     let now = match target {
                         Some(DropTarget::Slot(s)) => Some((id, s)),
                         _ => None,
                     };
                     let dock = match target {
-                        Some(DropTarget::Dock { pane, dir }) => Some((id, pane, dir)),
+                        Some(DropTarget::Dock { pane, dir }) => {
+                            let ok = r.dock_allowed(id, pane, dir, window, cx);
+                            Some((id, pane, dir, ok))
+                        }
                         _ => None,
                     };
                     if r.tab_drop != now || r.dock_drop != dock {
@@ -89,7 +94,7 @@ impl Root {
     /// A dragged tab was released over the strip (move it to where the line was) or over the
     /// terminal area (dock it beside the pane the overlay showed).
     fn drop_tab(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some((dragged, pane, dir)) = self.dock_drop.take() {
+        if let Some((dragged, pane, dir, _)) = self.dock_drop.take() {
             self.tab_drop = None;
             if dragged == id {
                 self.dock_tab_onto(id, pane, dir, window, cx);
@@ -108,6 +113,35 @@ impl Root {
         cx.notify();
     }
 
+    /// The strip a marked pane gets above it once its tab is split, for every pane: what a dock
+    /// must leave room for (`ui/mark_bar.rs`).
+    fn dock_headers(&self, cx: &gpui::App) -> std::collections::HashMap<PaneId, f32> {
+        self.ws
+            .panes()
+            .map(|(id, _)| {
+                let shown = self.pane_marking(id, cx).0.is_shown();
+                (id, crate::ui::mark_bar::header_height(true, shown))
+            })
+            .collect()
+    }
+
+    /// Would docking the tab `id` on that side of `pane` be accepted (the overlay shows a refused
+    /// side as not allowed)?
+    fn dock_allowed(
+        &self,
+        id: u64,
+        pane: PaneId,
+        dir: Dir,
+        window: &Window,
+        cx: &gpui::App,
+    ) -> bool {
+        let heads = self.dock_headers(cx);
+        let header = |p: PaneId| heads.get(&p).copied().unwrap_or(0.0);
+        self.ws
+            .dock_refusal(id, pane, dir, self.tile_box(window), &header)
+            .is_none()
+    }
+
     /// Move all panes of the tab `id` into the shown tab as a split on the `dir` side of `pane`.
     /// A zoomed target is unzoomed (by the move); with no room nothing changes and a toast says
     /// so. Sessions are not touched: only the layout moves, then every pane gets its new size.
@@ -120,11 +154,16 @@ impl Root {
         cx: &mut Context<Self>,
     ) {
         let area = self.tile_box(window);
-        match self.ws.dock_tab(id, pane, dir, area) {
+        let heads = self.dock_headers(cx);
+        let header = |p: PaneId| heads.get(&p).copied().unwrap_or(0.0);
+        match self.ws.dock_tab(id, pane, dir, area, &header) {
             Docked::Done { .. } => {
                 self.intent = Some(Intent::ActivePane);
                 self.broadcast_reconcile(true, cx);
                 self.apply_sizes(window, cx);
+                // The moved panes may come from a tab with another look (profile picture, effect,
+                // theme): the window and every pane follow the panes it has now, as on a tab switch.
+                self.apply_to_panes(window, cx);
                 self.refresh_titles(window, cx);
             }
             Docked::NoRoom => self.toast(
