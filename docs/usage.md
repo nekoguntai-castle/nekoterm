@@ -16,7 +16,7 @@ Back to the [README](../README.md). Links and command-line forms are in
 | Ctrl+Shift+C / Ctrl+Shift+V (also Shift+Insert) | copy selection / paste (bracketed when the app asked for it) |
 | Shift+PageUp / Shift+PageDown, mouse wheel | scroll back 10,000 lines |
 | mouse drag, double click, triple click | select text, word, line |
-| Ctrl+Shift+Y | open the Files pane (SFTP) for the active SSH pane's host (the same as the **Files** button on the pane's top right corner) |
+| Ctrl+Shift+Y | files for the active SSH pane's host: with the Files view showing in the left panel it opens and focuses that view (again inside it: back to the terminal); otherwise it opens the Files pane (SFTP), the same as the **Files** button on the pane's top right corner. See "The left panel" below |
 | right click | in the terminal: the menu (see below); with a full-screen program that uses the mouse the click goes to the program, hold Shift to get the menu |
 | Ctrl+Shift+B | toggle the sidebar (width is draggable and remembered) |
 | Ctrl+Shift+E / Ctrl+Shift+F | focus the bookmark list / the search box |
@@ -81,6 +81,16 @@ when the place already is a bookmark (same protocol, host, port and, for SSH, us
 and then save the bookmark, the tab offers to remember that password in the vault through the usual "Save password" bar (it
 asks only then, goes to the vault or system keychain, and follows the vault's lock rules); the password is kept in the tab for
 two minutes at most and is dropped when the vault locks. It is kept only for a direct login (not through a jump host), and offered only if the bookmark you saved goes to the same host, port and user it was typed for. Only the bookmark made by that editor counts. Telnet and Serial tabs do not offer to keep a password.
+
+## The left panel: bookmarks and files
+
+The panel at the left of the window has a **Show** switch at its top with three words: **Bookmarks**, **Files** and **Both** (the chosen one is marked with a check and bold type, not by colour alone). Bookmarks is the list as before. Files shows the file browsers. Both stacks the two, bookmarks above and files below, with a divider you can drag (or focus and move with the arrow keys). The choice and the divider's place are remembered. Choosing Files while an SSH tab is active opens its file browser right away; the shortcuts that need the bookmark list (focus the list, search bookmarks) bring it back by switching to Both.
+
+The Files view has its own switch, **Browse: Local | Remote | Both**. Remote is the server of the active SSH tab: the same browser as the Files pane (listing, path bar, keys, transfer strip, conflict questions), with its own connection. Each host keeps its own browser while you work in other tabs, so coming back shows the same folder and the same transfers; switching tabs never connects by itself, a host without a browser shows an "Open files for this host" button. When the active tab is not an SSH session the view says so and offers **Connect...** (quick connect) and **Show local files**. **Close** (next to the server's name) ends that browser, asking first while transfers run. Local is this computer: the drives on Windows (a **Drives** button goes back to them) and the home folder elsewhere, with the same list, type-to-find (type a name), arrows, Enter to go in, Backspace to go up, F5, Ctrl+A, Ctrl+L for the path bar, and Esc to clear the selection (Esc again returns the keyboard to the terminal).
+
+**Drag and drop**: with Browse set to Both, drag files or folders from the local list onto the remote list to upload them, or from the remote list onto the local list to download them. A drop on a folder row goes into that folder, a drop elsewhere in the list into the folder shown. The transfers run on the remote browser's queue, so existing files are asked about (Skip is the default) exactly as with the buttons. Files dropped from the desktop onto the remote list still upload. Dropping onto a terminal is not available yet.
+
+**Ctrl+Shift+Y** (the action "Open files for this host"): with the keyboard in the docked Files view it gives the keyboard back to the terminal; with a Files pane for this host in the tab it works that pane as before; with the Files view showing in the left panel and an SSH pane active it opens (if needed) and focuses the docked view; in every other case it opens the Files pane in a split as before. So the key behaves as it always did until you put the Files view on screen. The **Files** button on a pane and **Open files** in a bookmark's menu always use the pane.
 
 ## Right-click menu and the Files button
 

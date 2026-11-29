@@ -12,8 +12,11 @@
 pub mod board;
 pub mod dest;
 pub mod dialogs;
+pub mod drag;
+pub mod local;
 pub mod model;
 pub mod ops;
+pub mod rows;
 
 use crate::app::{AppRequest, ConfirmSpec, DialogKind, PromptSpec};
 use crate::ui::list::{scroll_to, virtual_list};
@@ -54,7 +57,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-const ROW_H: f32 = 24.0;
 /// The UI repaints for progress at most this often (the engine reports about as often per transfer).
 const REPAINT_EVERY: Duration = Duration::from_millis(100);
 /// How long clearing a failed row waits for its partial files to be removed.
@@ -77,6 +79,8 @@ pub enum FilesEvent {
     TitleChanged,
     /// A transfer failed: a pane nobody is looking at asks for attention.
     Attention,
+    /// Esc with nothing left to cancel or clear: the keyboard goes back to the terminal.
+    Leave,
 }
 
 /// The state of the connection under the pane, as the SSH view reports it.
@@ -940,10 +944,14 @@ impl FilesView {
                     self.stop_listing(cx);
                 } else if self.delete.is_some() {
                     self.cancel_delete(cx);
-                } else {
+                } else if self.sel.visible_count(&self.listing) > 0
+                    || self.find.is_active(Instant::now())
+                {
                     self.sel.clear();
                     self.find.reset();
                     cx.notify();
+                } else {
+                    cx.emit(FilesEvent::Leave);
                 }
                 true
             }
@@ -2051,16 +2059,6 @@ impl FilesView {
         b
     }
 
-    fn kind_glyph(kind: FileType) -> &'static str {
-        match kind {
-            FileType::Dir => "\u{25B8}",
-            FileType::Symlink => "\u{21AA}",
-            FileType::File => "\u{00B7}",
-            FileType::Other => "\u{25C7}",
-            FileType::Unknown => "?",
-        }
-    }
-
     fn row_elements(
         &self,
         range: std::ops::Range<usize>,
@@ -2068,128 +2066,76 @@ impl FilesView {
         focused: bool,
         p: Palette,
     ) -> Vec<AnyElement> {
-        let cursor = self.sel.cursor_name().map(<[u8]>::to_vec);
-        let layout = Layout::for_width(self.width.get());
-        range
-            .filter_map(|ix| {
-                let e = self.listing.at(ix)?;
-                let selected = self.sel.is_selected(&e.raw);
-                let is_cursor = cursor.as_deref() == Some(e.raw.as_slice());
-                let bg = if selected {
-                    if focused {
-                        hsla(p.selected)
-                    } else {
-                        hsla(p.hover)
-                    }
-                } else {
-                    gpui::transparent_black()
-                };
-                let fg = if selected && focused {
-                    p.selected_text
-                } else {
-                    p.text
-                };
-                let dim = if selected && focused {
-                    p.selected_text
-                } else {
-                    p.text_dim
-                };
-                let me = me.clone();
-                let mut name = div()
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .truncate()
-                    .child(e.shown.clone());
-                if e.is_dir() {
-                    name = name.font_weight(gpui::FontWeight::SEMIBOLD);
-                }
-                let mut row = div()
-                    .id(("frow", ix))
-                    .h(px(ROW_H))
-                    .w_full()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(6.0))
-                    .px(px(6.0))
-                    .bg(bg)
-                    .text_size(px(13.0))
-                    .text_color(hsla(fg))
-                    .cursor_pointer()
-                    .child(
-                        div()
-                            .w(px(12.0))
-                            .flex_none()
-                            .text_color(hsla(if e.is_dir() { p.accent } else { dim }))
-                            .child(Self::kind_glyph(e.kind)),
-                    )
-                    .child(name);
-                if e.altered {
-                    // The drawn text is not the name: say so (the marks in it are the evidence).
-                    row = row.child(
-                        div()
-                            .flex_none()
-                            .text_size(px(12.0))
-                            .text_color(hsla(p.warn))
-                            .child("\u{26A0}"),
-                    );
-                }
-                row = row
-                    .child(
-                        div()
-                            .w(px(layout.size_w()))
-                            .flex_none()
-                            .text_size(px(12.0))
-                            .text_color(hsla(dim))
-                            .flex()
-                            .justify_end()
-                            .child(if e.is_dir() {
-                                String::new()
-                            } else {
-                                e.size.map_or("-".into(), format_size)
-                            }),
-                    )
-                    .child(
-                        div()
-                            .w(px(layout.time_w()))
-                            .flex_none()
-                            .text_size(px(12.0))
-                            .text_color(hsla(dim))
-                            .child(layout.time_text(e.mtime)),
-                    )
-                    .child(
-                        div()
-                            .w(px(layout.mode_w()))
-                            .flex_none()
-                            .text_size(px(11.0))
-                            .text_color(hsla(dim))
-                            .child(layout.mode_text(e.kind, e.mode)),
-                    );
-                if is_cursor && focused {
-                    row = row.border_1().border_color(hsla(p.focus_ring));
-                }
-                let focus = self.focus.clone();
-                // The entry that is drawn here, not its place in the list: a re-sort between the
-                // draw and the click must not turn the click into another entry's.
-                let entry = e.raw.clone();
-                Some(
-                    row.on_click(move |ev: &ClickEvent, window, cx| {
-                        window.focus(&focus);
-                        let m = ev.modifiers();
-                        let mods = if m.shift {
-                            Mods::Shift
-                        } else if m.control || m.platform {
-                            Mods::Ctrl
+        let (m1, m3) = (me.clone(), me.clone());
+        let weak = me.downgrade();
+        let from = self.cwd.clone();
+        let selected = self.sel.names_in_order(&self.listing);
+        let kinds: HashMap<Vec<u8>, FileType> = selected
+            .iter()
+            .filter_map(|n| self.listing.find(n).map(|e| (n.clone(), e.kind)))
+            .collect();
+        let hooks = rows::Hooks {
+            key: "frow",
+            focus: self.focus.clone(),
+            click: Rc::new(move |name, mods, count, _w, cx| {
+                let name = name.to_vec();
+                m1.update(cx, |v, cx| v.row_clicked(&name, mods, count, cx));
+            }),
+            drag: Some(Rc::new(move |e: &FileEntry| {
+                let names = drag::dragged_names(&selected, &e.raw);
+                let items: Vec<drag::Item> = names
+                    .into_iter()
+                    .map(|n| {
+                        let kind = if n == e.raw {
+                            e.kind
                         } else {
-                            Mods::None
+                            kinds.get(&n).copied().unwrap_or(FileType::Unknown)
                         };
-                        let count = ev.click_count();
-                        me.update(cx, |v, cx| v.row_clicked(&entry, mods, count, cx));
+                        drag::Item { raw: n, kind }
                     })
-                    .into_any_element(),
-                )
-            })
-            .collect()
+                    .collect();
+                let first = items
+                    .first()
+                    .map_or_else(String::new, |i| safe_text(&i.raw));
+                rows::DragData {
+                    from: drag::Place::Remote(from.clone()),
+                    label: drag::label(&first, items.len()),
+                    items,
+                    origin: Some(weak.clone()),
+                }
+            })),
+            drop_on_folder: Some(Rc::new(move |e, d, _w, cx| {
+                let (e, d) = (e.clone(), d.clone());
+                m3.update(cx, |v, cx| {
+                    let onto =
+                        drag::drop_folder(&drag::Place::Remote(v.cwd.clone()), &e.raw, e.kind);
+                    v.dropped(&d, onto, cx);
+                });
+            })),
+        };
+        rows::render_rows(
+            range,
+            &self.listing,
+            &self.sel,
+            self.width.get(),
+            focused,
+            p,
+            &hooks,
+        )
+    }
+
+    /// Something dragged out of the other browser was dropped on the folder `onto` of this one.
+    /// The plan runs on this pane's transfer queue, so conflicts, merging into a folder and the
+    /// names are asked about exactly as for the buttons.
+    fn dropped(&mut self, d: &rows::DragData, onto: drag::Place, cx: &mut Context<Self>) {
+        match drag::plan(&d.from, &d.items, &onto) {
+            drag::Plan::Upload { into, paths } => self.upload_checked(into, paths, cx),
+            drag::Plan::Nothing(t) if !t.is_empty() => {
+                self.toast(ToastLevel::Info, t.to_string(), cx)
+            }
+            // A download dropped on a remote folder is a drag within the remote side.
+            _ => {}
+        }
     }
 
     fn header_cell(
@@ -2921,6 +2867,10 @@ impl Render for FilesView {
             .text_color(hsla(p.text))
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::on_key))
+            .on_drop::<rows::DragData>(cx.listener(|this, d: &rows::DragData, _w, cx| {
+                let onto = drag::Place::Remote(this.cwd.clone());
+                this.dropped(d, onto, cx)
+            }))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _w, cx| {
                 let into = this.cwd.clone();
                 this.upload_paths(into, paths.paths().to_vec(), cx)

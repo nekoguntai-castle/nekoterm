@@ -36,6 +36,7 @@ mod files_toggle;
 mod host_question;
 mod import_export;
 mod keys;
+mod left_panel;
 mod mark_cache;
 mod mouse;
 mod notice_view;
