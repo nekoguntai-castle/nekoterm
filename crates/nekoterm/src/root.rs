@@ -1238,6 +1238,9 @@ impl Root {
         let running = env!("CARGO_PKG_VERSION");
         let last = self.settings.last_run_version.as_deref();
         let w = crate::whats_new::for_start(last, running, self.profile_existed);
+        if w.is_some() {
+            eprintln!("nekoterm: whats-new: opening the notes for {running}");
+        }
         if let Some(v) = crate::whats_new::version_to_store(last, running) {
             app::with_store(
                 cx,

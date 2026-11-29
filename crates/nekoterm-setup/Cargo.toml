@@ -1,6 +1,6 @@
 [package]
 name = "nekoterm-setup"
-version = "0.1.0-rc.2"
+version = "0.1.0-rc.3"
 edition = "2021"
 description = "NekoTerm per-user Windows installer and uninstaller (one small exe; the payload zip is appended to it by scripts/windows/build-setup.ps1)"
 license = "PolyForm-Noncommercial-1.0.0"
