@@ -91,6 +91,13 @@ pub enum TabDirection {
     Prev,
 }
 
+/// Which way `move_tab` moves the active tab in the strip.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum TabMove {
+    Left,
+    Right,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum FontChange {
     Increase,
@@ -104,6 +111,11 @@ pub enum Action {
     CloseTab,
     CycleTab {
         direction: TabDirection,
+    },
+    /// Move the active tab one place along the strip (it stays the active tab; the first and
+    /// last place stop, nothing wraps).
+    MoveTab {
+        direction: TabMove,
     },
     QuickConnect,
     ToggleSidebar,
@@ -261,6 +273,20 @@ const fn plain(
     }
 }
 
+/// Ctrl+Alt+1 to 9 for `switch_to_tab` (index 9 goes to the last tab, see `ui/tab_number.rs`).
+/// Not Alt+digit: readline and terminal programs use it. Ctrl+Alt is not flagged by `terminal_use`.
+const SWITCH_DEFAULTS: [&[&str]; 9] = [
+    &["ctrl-alt-1"],
+    &["ctrl-alt-2"],
+    &["ctrl-alt-3"],
+    &["ctrl-alt-4"],
+    &["ctrl-alt-5"],
+    &["ctrl-alt-6"],
+    &["ctrl-alt-7"],
+    &["ctrl-alt-8"],
+    &["ctrl-alt-9"],
+];
+
 /// Registry order is the order of the palette and the keybindings list.
 pub const KINDS: &[KindInfo] = &[
     plain("new_tab", "New local tab", &["ctrl-shift-t"]),
@@ -287,6 +313,34 @@ pub const KINDS: &[KindInfo] = &[
                 title: "Previous tab",
                 args: &[("direction", "prev")],
                 defaults: &["ctrl-shift-tab"],
+            },
+        ],
+    },
+    // Ctrl+Alt+Page Up / Down: Ctrl+Shift+Page Up / Down (the usual choice in other terminals)
+    // would be flagged by `terminal_use` (Ctrl with Page keys), and Alt+Shift+Page Up / Down are the
+    // prompt jumps below. Ctrl+Alt is not flagged and no other default uses these.
+    KindInfo {
+        id: "move_tab",
+        title: "Move tab {direction}",
+        args: &[ArgSpec {
+            name: "direction",
+            ty: ArgType::Choice(&["left", "right"]),
+            default: None,
+        }],
+        defaults: &[],
+        external: false,
+        presets: &[
+            Preset {
+                id: "move_tab_left",
+                title: "Move tab left",
+                args: &[("direction", "left")],
+                defaults: &["ctrl-alt-pageup"],
+            },
+            Preset {
+                id: "move_tab_right",
+                title: "Move tab right",
+                args: &[("direction", "right")],
+                defaults: &["ctrl-alt-pagedown"],
             },
         ],
     },
@@ -770,6 +824,7 @@ fn check_value(spec: &ArgSpec, v: &str) -> Result<(), String> {
 /// (`Action::parts` and `build`) read. The schema in [`KINDS`] lists the same words (tested).
 const DIRECTIONS: &[(&str, TabDirection)] =
     &[("next", TabDirection::Next), ("prev", TabDirection::Prev)];
+const TAB_MOVES: &[(&str, TabMove)] = &[("left", TabMove::Left), ("right", TabMove::Right)];
 const SPLIT_DIRECTIONS: &[(&str, SplitDirection)] = &[
     ("right", SplitDirection::Right),
     ("down", SplitDirection::Down),
@@ -856,6 +911,10 @@ impl Action {
             Action::CycleTab { direction } => (
                 "cycle_tab",
                 vec![("direction", word_of(DIRECTIONS, *direction))],
+            ),
+            Action::MoveTab { direction } => (
+                "move_tab",
+                vec![("direction", word_of(TAB_MOVES, *direction))],
             ),
             Action::QuickConnect => ("quick_connect", vec![]),
             Action::ToggleSidebar => ("toggle_sidebar", vec![]),
@@ -1011,6 +1070,12 @@ impl Action {
 
     /// Default chords (only argument-free kinds and presets have any).
     pub fn defaults(&self) -> &'static [&'static str] {
+        if let Action::SwitchToTab { index } = self {
+            return SWITCH_DEFAULTS
+                .get(usize::from(*index).wrapping_sub(1))
+                .copied()
+                .unwrap_or(&[]);
+        }
         if let Some(p) = self.preset() {
             return p.defaults;
         }
@@ -1174,6 +1239,9 @@ fn build(kind: &'static KindInfo, given: Vec<(String, String)>) -> Result<Action
         "close_tab" => Action::CloseTab,
         "cycle_tab" => Action::CycleTab {
             direction: value_of(DIRECTIONS, "direction", get("direction")?)?,
+        },
+        "move_tab" => Action::MoveTab {
+            direction: value_of(TAB_MOVES, "direction", get("direction")?)?,
         },
         "quick_connect" => Action::QuickConnect,
         "toggle_sidebar" => Action::ToggleSidebar,
@@ -1573,7 +1641,30 @@ fn stored_chord(v: &str) -> Result<Vec<Chord>, String> {
 /// Default chords that a later version added to an action that existed without one. A stored
 /// binding of the user's on the same chord keeps it (see
 /// `Keymap::drop_new_defaults_taken_by_user_bindings`).
-const NEW_DEFAULTS: &[(Action, &str)] = &[(Action::OpenFiles, "ctrl-shift-y")];
+const NEW_DEFAULTS: &[(Action, &str)] = &[
+    (Action::OpenFiles, "ctrl-shift-y"),
+    (
+        Action::MoveTab {
+            direction: TabMove::Left,
+        },
+        "ctrl-alt-pageup",
+    ),
+    (
+        Action::MoveTab {
+            direction: TabMove::Right,
+        },
+        "ctrl-alt-pagedown",
+    ),
+    (Action::SwitchToTab { index: 1 }, "ctrl-alt-1"),
+    (Action::SwitchToTab { index: 2 }, "ctrl-alt-2"),
+    (Action::SwitchToTab { index: 3 }, "ctrl-alt-3"),
+    (Action::SwitchToTab { index: 4 }, "ctrl-alt-4"),
+    (Action::SwitchToTab { index: 5 }, "ctrl-alt-5"),
+    (Action::SwitchToTab { index: 6 }, "ctrl-alt-6"),
+    (Action::SwitchToTab { index: 7 }, "ctrl-alt-7"),
+    (Action::SwitchToTab { index: 8 }, "ctrl-alt-8"),
+    (Action::SwitchToTab { index: 9 }, "ctrl-alt-9"),
+];
 
 fn default_chords(a: &Action) -> Vec<Chord> {
     a.defaults()
@@ -2422,6 +2513,76 @@ mod tests {
         let k = Keymap::from_overrides(&map(&[("new_tab", "ctrl-alt-y")]));
         assert_eq!(k.lookup(&y()), Some(Action::OpenFiles));
     }
+
+    #[test]
+    fn a_user_binding_wins_over_the_new_tab_chord_defaults() {
+        let chord = |s: &str| Chord::parse(s).expect("chord");
+        let left = Action::MoveTab {
+            direction: TabMove::Left,
+        };
+        let right = Action::MoveTab {
+            direction: TabMove::Right,
+        };
+        // Nothing stored: both defaults are there.
+        let k = Keymap::from_overrides(&BTreeMap::new());
+        assert_eq!(k.lookup(&chord("ctrl-alt-pageup")), Some(left.clone()));
+        assert_eq!(k.lookup(&chord("ctrl-alt-pagedown")), Some(right.clone()));
+        // The user bound those chords to other actions: theirs stay, the new defaults are
+        // dropped, and there is no conflict that would run neither action.
+        let k = Keymap::from_overrides(&map(&[
+            ("new_tab", "ctrl-alt-pageup"),
+            ("close_tab", "ctrl-alt-pagedown"),
+        ]));
+        assert_eq!(k.lookup(&chord("ctrl-alt-pageup")), Some(Action::NewTab));
+        assert_eq!(
+            k.lookup(&chord("ctrl-alt-pagedown")),
+            Some(Action::CloseTab)
+        );
+        assert!(k.chords(&left).is_empty());
+        assert!(k.chords(&right).is_empty());
+        assert!(k.conflicts().is_empty());
+        // The switch_to_tab defaults are handled the same way.
+        let k = Keymap::from_overrides(&map(&[("new_tab", "ctrl-alt-3")]));
+        assert_eq!(k.lookup(&chord("ctrl-alt-3")), Some(Action::NewTab));
+        assert!(k.chords(&Action::SwitchToTab { index: 3 }).is_empty());
+        assert!(k.conflicts().is_empty());
+    }
+
+    #[test]
+    fn ctrl_alt_digits_switch_tabs_and_stay_rebindable() {
+        let k = Keymap::from_overrides(&BTreeMap::new());
+        for n in 1..=9u8 {
+            let c = Chord::parse(&format!("ctrl-alt-{n}")).expect("chord");
+            assert_eq!(k.lookup(&c), Some(Action::SwitchToTab { index: n }), "{n}");
+            // Not a chord the terminal needs (and not Alt+digit, which readline uses).
+            assert_eq!(terminal_use(&c), None, "{n}");
+            assert!(chord_rules(&c).is_ok());
+        }
+        assert_eq!(
+            k.label(&Action::SwitchToTab { index: 3 }).as_deref(),
+            Some("Ctrl+Alt+3")
+        );
+        assert!(k.conflicts().is_empty());
+        assert!(k.problems().is_empty());
+        // A user's own binding of the chord wins over the new default, with no conflict.
+        let c = || Chord::parse("ctrl-alt-2").expect("chord");
+        let k = Keymap::from_overrides(&map(&[("new_tab", "ctrl-alt-2")]));
+        assert_eq!(k.lookup(&c()), Some(Action::NewTab));
+        assert!(k.chords(&Action::SwitchToTab { index: 2 }).is_empty());
+        assert!(k.conflicts().is_empty());
+        // Moving one to another chord frees the default.
+        let k = Keymap::from_overrides(&map(&[("switch_to_tab:index=2", "alt-shift-2")]));
+        assert_eq!(k.lookup(&c()), None);
+        assert_eq!(
+            k.lookup(&Chord::parse("alt-shift-2").expect("chord")),
+            Some(Action::SwitchToTab { index: 2 })
+        );
+        // Its text form did not change (a stored binding keeps its key).
+        assert_eq!(
+            Action::SwitchToTab { index: 4 }.text(),
+            "switch_to_tab:index=4"
+        );
+    }
     #[test]
     fn default_keymap_has_no_conflicts_and_resolves_keys() {
         let k = Keymap::from_overrides(&BTreeMap::new());
@@ -2897,6 +3058,7 @@ mod tests {
                 Action::NewTab => 0,
                 Action::CloseTab => 1,
                 Action::CycleTab { .. } => 2,
+                Action::MoveTab { .. } => 47,
                 Action::QuickConnect => 3,
                 Action::ToggleSidebar => 4,
                 Action::FocusSidebar => 5,
@@ -2943,7 +3105,7 @@ mod tests {
                 Action::OpenProfiles => 46,
             }
         }
-        const VARIANTS: usize = 47;
+        const VARIANTS: usize = 48;
         assert_eq!(KINDS.len(), VARIANTS, "one KINDS row per Action variant");
         // Each row builds an action (so `build` has an arm), whose `parts` names the same row
         // and which is a different variant from every other row's.
@@ -2985,6 +3147,8 @@ mod tests {
         let names: Vec<&str> = SPLIT_DIRECTIONS.iter().map(|(w, _)| *w).collect();
         assert_eq!(names, words("split_pane", "direction"));
         assert_eq!(names, words("split_pane_same_bookmark", "direction"));
+        let names: Vec<&str> = TAB_MOVES.iter().map(|(w, _)| *w).collect();
+        assert_eq!(names, words("move_tab", "direction"));
         let names: Vec<&str> = FOCUS_TARGETS.iter().map(|(w, _)| *w).collect();
         assert_eq!(names, words("focus_pane", "target"));
         let names: Vec<&str> = RESIZE_DIRECTIONS.iter().map(|(w, _)| *w).collect();
@@ -3223,6 +3387,7 @@ mod tests {
                 Action::NewTab
                 | Action::CloseTab
                 | Action::CycleTab { .. }
+                | Action::MoveTab { .. }
                 | Action::QuickConnect
                 | Action::ToggleSidebar
                 | Action::FocusSidebar
