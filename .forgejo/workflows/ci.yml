@@ -322,25 +322,64 @@ jobs:
       - name: Restore third_party mtimes
         run: bash scripts/ci/restore-third-party-mtime.sh restore target target-update-hooks
 
+      # Pre-compile workspace tests with full CPU, then run the disjoint workspace
+      # (`target/`) and update-hooks (`target-update-hooks/`) lanes concurrently.
+      - name: Compile workspace tests
+        shell: bash
+        run: cargo test --release --workspace --no-run
+
       # The SSH integration tests need containers and run for real in the
       # `docker` job, which fails if any is skipped. Skip them here on purpose.
-      - name: Test
+      - name: Run workspace tests and update-hooks checks in parallel
+        shell: bash
         env:
           NEKOTERM_SSH_TESTS: skip
           NEKOTERM_TELNET_TESTS: skip
           NEKOTERM_INBAND_TESTS: skip
-        run: cargo test --release --workspace
+        run: |
+          set +e
+          WORK=$(mktemp -d)
+          trap 'rm -rf "$WORK"' EXIT
 
-      # The update tests that need the test hooks run with the cargo feature, in their own target
-      # directory (target-update-hooks, via NEKOTERM_HOOKS_TARGET): nothing in the workspace turns
-      # the feature on by itself.
-      - name: Update tests with their hooks
-        run: scripts/test-update-hooks.sh
+          (
+            set -euo pipefail
+            cargo test --release --workspace
+            NEKOTERM_SKIP_HOOKS_CONTROL=1 scripts/ci/check-no-test-hooks.sh
+          ) >"$WORK/workspace.out" 2>&1 &
+          pid_ws=$!
 
-      # Builds the workspace the way a person or an IDE does (--all-targets) and fails if `nekoterm
-      # --version` says "test hooks". It also builds the hook binary once to prove it could fail.
-      - name: A normal build has no test hooks
-        run: scripts/ci/check-no-test-hooks.sh
+          (
+            set -euo pipefail
+            export CARGO_BUILD_JOBS=2
+            scripts/test-update-hooks.sh
+            case "$NEKOTERM_HOOKS_TARGET" in
+              /*) HT="$NEKOTERM_HOOKS_TARGET" ;;
+              *)  HT="$PWD/$NEKOTERM_HOOKS_TARGET" ;;
+            esac
+            CARGO_TARGET_DIR="$HT" cargo build --release -p nekoterm --features update-test-hooks
+            V=$("$HT/release/nekoterm" --version 2>&1)
+            echo "feature build:    $V"
+            case "$V" in
+              *"test hooks"*) ;;
+              *) echo "FAIL: the control build does not say 'test hooks': this check could not fail"; exit 1 ;;
+            esac
+            echo "OK: control build reports test hooks"
+          ) >"$WORK/hooks.out" 2>&1 &
+          pid_hooks=$!
+
+          wait "$pid_ws"; st_ws=$?
+          wait "$pid_hooks"; st_hooks=$?
+
+          echo "::group::Workspace tests and no-test-hooks check (exit $st_ws)"
+          cat "$WORK/workspace.out"
+          echo "::endgroup::"
+
+          echo "::group::Update-hooks tests and control build (exit $st_hooks)"
+          cat "$WORK/hooks.out"
+          echo "::endgroup::"
+
+          echo "summary: workspace=$st_ws hooks=$st_hooks"
+          [ "$st_ws" -eq 0 ] && [ "$st_hooks" -eq 0 ]
 
       - name: Stamp third_party trees
         run: bash scripts/ci/restore-third-party-mtime.sh stamp target target-update-hooks
@@ -648,7 +687,7 @@ jobs:
     env:
       E2E_FIXTURES: ${{ matrix.fixtures }}
       NEKOTERM_CI_MATRIX: ${{ matrix.group }}
-      E2E_JOBS: "3"
+      E2E_JOBS: "4"
     steps:
       - name: Check if group is affected
         id: gate
