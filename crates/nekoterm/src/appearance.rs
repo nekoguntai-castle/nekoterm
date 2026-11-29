@@ -47,6 +47,8 @@ pub fn step_font_size(current: f32, delta: f32) -> f32 {
 pub struct Layers {
     pub overrides: Values,
     pub profile_id: Option<String>,
+    /// The bookmark's own colour, which tints the tab (`tab_tint`).
+    pub tint: Option<String>,
 }
 
 impl Layers {
@@ -54,7 +56,18 @@ impl Layers {
         Layers {
             overrides: b.overrides.clone(),
             profile_id: b.profile_id.clone(),
+            tint: b.color.clone(),
         }
+    }
+}
+
+impl Layers {
+    /// The bookmark's colour as it is now (the bookmark was edited, or read again). Returns whether
+    /// the tab's tint changes.
+    pub fn set_tint(&mut self, colour: Option<String>) -> bool {
+        let changed = self.tint != colour;
+        self.tint = colour;
+        changed
     }
 }
 
@@ -89,7 +102,9 @@ pub fn term_settings(
         copy_on_select: r.copy_on_select,
         right_click: crate::term_menu::chosen(s),
         log: None,
-        bg_alpha: 1.0, // the root sets it from the window backdrop actually in force
+        bg_alpha: 1.0, // the root sets these from the window actually in force (`root/look.rs`)
+        bg_image: None,
+        min_contrast: 0.0,
     }
 }
 
@@ -305,6 +320,26 @@ mod tests {
             term_settings(&s, Some(&bad), &none, &fonts()).font_size,
             14.0
         );
+    }
+
+    #[test]
+    fn a_tab_follows_its_bookmarks_colour_when_it_changes() {
+        let s = AppSettings::default();
+        let mut b = nekoterm_store::Bookmark::ssh("t", "h", "u");
+        b.color = Some("#ff0000".into());
+        let mut l = Layers::of(&b);
+        let tint = |l: &Layers| crate::tab_tint::for_layers(&s, None, l);
+        assert_eq!(tint(&l), crate::tab_tint::parse("#ff0000"));
+        // The bookmark is recoloured while its tab is open.
+        assert!(l.set_tint(Some("#00ff00".into())));
+        assert_eq!(tint(&l), crate::tab_tint::parse("#00ff00"));
+        assert!(
+            !l.set_tint(Some("#00ff00".into())),
+            "same colour: no change"
+        );
+        // The colour is removed.
+        assert!(l.set_tint(None));
+        assert_eq!(tint(&l), None);
     }
 
     #[test]
