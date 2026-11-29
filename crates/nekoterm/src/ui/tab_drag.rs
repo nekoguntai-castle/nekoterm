@@ -1,0 +1,293 @@
+//! Dragging a tab in the strip to reorder it.
+//!
+//! The mechanism is gpui's drag and drop. Every tab starts a drag with [`TabDrag`] as the drag
+//! value (gpui starts it once the pointer has moved a couple of pixels with the button down; a
+//! click that does not move is still an ordinary click). While the drag is active each tab (and
+//! the empty space after the last one) reports which insertion slot the pointer is over, and the
+//! window shows an insertion line there. Releasing over the strip drops; releasing anywhere else
+//! ends the drag without effect, and so does Escape ([`TabGhost`] watches for it).
+//!
+//! What is dropped where is the caller's: [`TabDrag`] carries only the tab's id, a
+//! [`DropTarget`] says where the pointer is, and [`TabHooks`] hands both to the window. A later
+//! drop zone (docking the tab beside a pane) adds a variant to [`DropTarget`] and a drop handler
+//! of its own on the pane area; the drag value, the ghost and the Escape handling stay as they are.
+//!
+//! The geometry is pure functions ([`slot_in_tab`], [`drop_move`]) and unit tested; the gpui part
+//! is a thin layer that cannot be driven headlessly.
+
+use crate::ui::palette::{Palette, hsla};
+use gpui::{
+    App, AppContext, Context, Div, DragMoveEvent, InteractiveElement, IntoElement, MouseButton,
+    ParentElement, Pixels, Point, Render, Stateful, StatefulInteractiveElement, Styled,
+    Subscription, Window, div, px,
+};
+use std::rc::Rc;
+
+/// The drag value: which tab is being dragged (by id, never by index) and its title for the ghost.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TabDrag {
+    pub tab_id: u64,
+    pub title: String,
+}
+
+/// Where a dragged tab would land.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DropTarget {
+    /// Between tabs: slot `i` is the gap before tab `i`; slot `len` is after the last tab.
+    Slot(usize),
+}
+
+type HoverFn = Rc<dyn Fn(u64, Option<DropTarget>, &mut Window, &mut App)>;
+type DropFn = Rc<dyn Fn(u64, &mut Window, &mut App)>;
+type MenuFn = Rc<dyn Fn(u64, Point<Pixels>, &mut Window, &mut App)>;
+
+/// What the strip needs from the window, bundled so the strip's own code stays small.
+#[derive(Clone)]
+pub struct TabHooks {
+    /// Where the insertion line is drawn (the window sets it only for a drop that would move the
+    /// tab), or None.
+    pub indicator: Option<usize>,
+    /// Show the number at the start of each tab (`ui/tab_number.rs`).
+    pub numbers: bool,
+    /// The pointer is over a place a drag could land, or None when it is over none (also called
+    /// with None when a drag starts, to forget the last drag's place).
+    pub on_hover: HoverFn,
+    /// The tab with this id was dropped on the strip.
+    pub on_drop: DropFn,
+    /// Right click on the tab with this id, at this window position.
+    pub on_menu: MenuFn,
+}
+
+/// The insertion slot for a pointer at `x` over tab `index` that spans `left..left + width`:
+/// before it in its left half, after it in its right half.
+pub fn slot_in_tab(index: usize, x: f32, left: f32, width: f32) -> usize {
+    if x < left + width / 2.0 {
+        index
+    } else {
+        index + 1
+    }
+}
+
+/// Where the dragged tab at `from` ends up when dropped in `slot` of a strip of `len` tabs: the
+/// index it has after the move, or None when the drop changes nothing (the gap before or after the
+/// tab itself, or a slot that does not exist).
+pub fn drop_move(from: usize, slot: usize, len: usize) -> Option<usize> {
+    if from >= len || slot > len {
+        return None;
+    }
+    let to = if slot > from { slot - 1 } else { slot };
+    (to != from).then_some(to)
+}
+
+/// The tab one place left or right of `from` in a strip of `len` tabs; None at the ends.
+pub fn step(from: usize, right: bool, len: usize) -> Option<usize> {
+    if from >= len {
+        return None;
+    }
+    if right {
+        (from + 1 < len).then_some(from + 1)
+    } else {
+        from.checked_sub(1)
+    }
+}
+
+/// What follows the pointer while dragging, and the owner of the Escape handler (the handler goes
+/// when the drag ends, because gpui drops this view then).
+pub struct TabGhost {
+    title: String,
+    palette: Palette,
+    _esc: Subscription,
+}
+
+impl Render for TabGhost {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let p = self.palette;
+        div()
+            .px_3()
+            .py_1()
+            .rounded_sm()
+            .border_1()
+            .border_color(hsla(p.accent))
+            .bg(hsla(p.raised))
+            .text_color(hsla(p.text))
+            .text_size(px(13.0))
+            .max_w(px(220.0))
+            .truncate()
+            .child(self.title.clone())
+    }
+}
+
+/// Make a tab draggable and a drop target, and show the insertion line. `index` is its place
+/// among `len` tabs (the insertion line is positioned inside the tab).
+pub fn attach_tab(
+    tab: Stateful<Div>,
+    index: usize,
+    len: usize,
+    drag: TabDrag,
+    hooks: &TabHooks,
+    p: &Palette,
+) -> Stateful<Div> {
+    let p = *p;
+    let id = drag.tab_id;
+    let (hover, hover_start, dropped, menu) = (
+        hooks.on_hover.clone(),
+        hooks.on_hover.clone(),
+        hooks.on_drop.clone(),
+        hooks.on_menu.clone(),
+    );
+    let mut tab = tab
+        .relative()
+        .on_drag(drag, move |d, _at, window, cx| {
+            hover_start(d.tab_id, None, window, cx);
+            let title = d.title.clone();
+            cx.new(|cx| TabGhost {
+                title,
+                palette: p,
+                // Escape ends the drag (and is not typed into the terminal behind it).
+                _esc: cx.intercept_keystrokes(|ev, window, cx| {
+                    if ev.keystroke.key == "escape" && cx.has_active_drag() {
+                        cx.stop_active_drag(window);
+                        cx.stop_propagation();
+                    }
+                }),
+            })
+        })
+        .on_drag_move::<TabDrag>(move |ev: &DragMoveEvent<TabDrag>, window, cx| {
+            if ev.bounds.contains(&ev.event.position) {
+                let slot = slot_in_tab(
+                    index,
+                    f32::from(ev.event.position.x),
+                    f32::from(ev.bounds.left()),
+                    f32::from(ev.bounds.size.width),
+                );
+                hover(ev.drag(cx).tab_id, Some(DropTarget::Slot(slot)), window, cx);
+            }
+        })
+        .on_drop::<TabDrag>(move |d, window, cx| dropped(d.tab_id, window, cx))
+        .on_mouse_down(MouseButton::Right, move |ev, window, cx| {
+            menu(id, ev.position, window, cx);
+            cx.stop_propagation();
+        });
+    if hooks.indicator == Some(index) {
+        tab = tab.child(indicator_line(&p, true));
+    } else if hooks.indicator == Some(index + 1) && index + 1 == len {
+        tab = tab.child(indicator_line(&p, false));
+    }
+    tab
+}
+
+/// The empty space after the last tab: a drop there lands after it.
+pub fn trailing_space(len: usize, hooks: &TabHooks) -> Stateful<Div> {
+    let (hover, dropped) = (hooks.on_hover.clone(), hooks.on_drop.clone());
+    div()
+        .id("tab-drop-end")
+        .relative()
+        .flex_1()
+        .h_full()
+        .min_w(px(24.0))
+        .on_drag_move::<TabDrag>(move |ev: &DragMoveEvent<TabDrag>, window, cx| {
+            if ev.bounds.contains(&ev.event.position) {
+                hover(ev.drag(cx).tab_id, Some(DropTarget::Slot(len)), window, cx);
+            }
+        })
+        // The insertion line for this slot is drawn by the last tab, at its right edge.
+        .on_drop::<TabDrag>(move |d, window, cx| dropped(d.tab_id, window, cx))
+}
+
+/// The pointer left the strip altogether: no place to land (set on the strip's row).
+pub fn attach_row(row: Stateful<Div>, hooks: &TabHooks) -> Stateful<Div> {
+    let hover = hooks.on_hover.clone();
+    row.on_drag_move::<TabDrag>(move |ev: &DragMoveEvent<TabDrag>, window, cx| {
+        if !ev.bounds.contains(&ev.event.position) {
+            hover(ev.drag(cx).tab_id, None, window, cx);
+        }
+    })
+}
+
+fn indicator_line(p: &Palette, left: bool) -> impl IntoElement {
+    let l = div()
+        .absolute()
+        .top_0()
+        .bottom_0()
+        .w(px(2.0))
+        .bg(hsla(p.accent));
+    if left { l.left_0() } else { l.right_0() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_slot_is_before_a_tab_in_its_left_half_and_after_it_in_its_right_half() {
+        // A tab at index 2 spanning 100..200.
+        assert_eq!(slot_in_tab(2, 100.0, 100.0, 100.0), 2, "its left edge");
+        assert_eq!(slot_in_tab(2, 149.9, 100.0, 100.0), 2);
+        assert_eq!(
+            slot_in_tab(2, 150.0, 100.0, 100.0),
+            3,
+            "the middle goes right"
+        );
+        assert_eq!(slot_in_tab(2, 199.9, 100.0, 100.0), 3);
+        // Neighbouring tabs agree on the gap between them (slot 3 is the right of tab 2 and
+        // the left of tab 3).
+        assert_eq!(slot_in_tab(3, 200.0, 200.0, 90.0), 3);
+        // A zero-width tab (not laid out yet) falls on the right.
+        assert_eq!(slot_in_tab(0, 5.0, 5.0, 0.0), 1);
+    }
+
+    #[test]
+    fn a_drop_moves_the_tab_to_the_index_it_has_afterwards() {
+        // Four tabs, dragging tab 1.
+        assert_eq!(drop_move(1, 0, 4), Some(0), "before the first");
+        assert_eq!(drop_move(1, 1, 4), None, "the gap before itself");
+        assert_eq!(drop_move(1, 2, 4), None, "the gap after itself");
+        assert_eq!(drop_move(1, 3, 4), Some(2));
+        assert_eq!(drop_move(1, 4, 4), Some(3), "after the last");
+        // Dragging the last and the first.
+        assert_eq!(drop_move(3, 0, 4), Some(0));
+        assert_eq!(drop_move(3, 4, 4), None);
+        assert_eq!(drop_move(0, 4, 4), Some(3));
+        assert_eq!(drop_move(0, 1, 4), None);
+        // Nothing that is not a tab or a slot.
+        assert_eq!(drop_move(4, 0, 4), None);
+        assert_eq!(drop_move(0, 5, 4), None);
+        assert_eq!(drop_move(0, 0, 0), None);
+    }
+
+    #[test]
+    fn every_drop_slot_gives_the_order_a_person_would_expect() {
+        // Apply the move to a list and compare with "take it out, put it in the gap".
+        for len in 1..6usize {
+            for from in 0..len {
+                for slot in 0..=len {
+                    let mut v: Vec<usize> = (0..len).collect();
+                    let want = {
+                        let mut w = v.clone();
+                        // Put the tab in the gap, then remove its old copy.
+                        w.insert(slot, from);
+                        let old = if slot <= from { from + 1 } else { from };
+                        w.remove(old);
+                        w
+                    };
+                    if let Some(to) = drop_move(from, slot, len) {
+                        let t = v.remove(from);
+                        v.insert(to, t);
+                    }
+                    assert_eq!(v, want, "len {len} from {from} slot {slot}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn stepping_stops_at_the_ends() {
+        assert_eq!(step(1, false, 3), Some(0));
+        assert_eq!(step(1, true, 3), Some(2));
+        assert_eq!(step(0, false, 3), None);
+        assert_eq!(step(2, true, 3), None);
+        assert_eq!(step(0, true, 1), None);
+        assert_eq!(step(5, true, 3), None);
+        assert_eq!(step(0, false, 0), None);
+    }
+}
