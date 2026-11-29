@@ -1449,7 +1449,7 @@ impl SettingsDialog {
             ))
             .child(form_row(
                 "Report a problem",
-                Some("shows a report with your version, system and recent log lines, with names, addresses and secrets removed; nothing is sent".into()),
+                Some("shows a report you can copy: your version, system and recent log lines, with names, addresses and secrets removed. Nothing is sent".into()),
                 button(
                     "report-problem-open",
                     "Show report",
