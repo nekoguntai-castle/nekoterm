@@ -27,6 +27,7 @@ use crate::notice_view::{NoticeEvent, NoticeKind, NoticeView};
 use crate::palette_view::CommandPalette;
 use crate::quick_connect::{QuickConnect, QuickEvent};
 use crate::quick_form;
+use crate::quick_save;
 use crate::session::Connected;
 use crate::sidebar::Sidebar;
 use crate::ssh_view::{OfferResult, SshArgs, SshEvent, SshStart, SshView};
@@ -428,6 +429,9 @@ pub struct Root {
     /// Broadcast typing for this window (`ui/broadcast.rs`): which panes receive what is typed in
     /// the active one. Kept in step with `ws` by `broadcast_reconcile`.
     broadcast: Broadcast,
+    /// Tabs opened by quick connect and where each one stands on the "Save as bookmark" bar
+    /// (`quick_save`). A private tab is never in it.
+    quick_saves: crate::quick_save::Tracker<PaneId>,
     /// Requests from outside (links, `--bookmark`, `--connect`) waiting their turn.
     external: external::ExternalQueue,
     /// The modal id of the question about a link, while it is open.
@@ -789,6 +793,7 @@ impl Root {
         let mut root = Root {
             ws: Workspace::default(),
             broadcast: Broadcast::default(),
+            quick_saves: crate::quick_save::Tracker::default(),
             external: external::ExternalQueue::default(),
             link_modal: None,
             next_id: 1,
@@ -2119,6 +2124,7 @@ impl Root {
                 );
             }
             SshEvent::Established => {
+                this.quick_established(id, cx);
                 if let Some(b) = v.read(cx).bookmark_id().map(str::to_string) {
                     let (t, tgt) = (title_for_history.clone(), target.clone());
                     app::with_store(
@@ -2236,6 +2242,7 @@ impl Root {
             }
             StreamEvent::Close => this.close_pane(id, window, cx),
             StreamEvent::Established => {
+                this.quick_established(id, cx);
                 if let Some(b) = v.read(cx).bookmark_id().map(str::to_string) {
                     let (t, tgt) = (label.clone(), target.clone());
                     app::with_store(
@@ -3206,6 +3213,7 @@ impl Root {
         for id in ids {
             self.pending.drop_pane(id);
         }
+        self.prune_quick_saves();
         self.sync_unlock_dialog(window, cx);
         self.after_tab_removed(idx, window, cx);
     }
@@ -3247,6 +3255,7 @@ impl Root {
         // `after_tab_removed` fixes it (it reconciles again with the tab rule on).
         self.broadcast_reconcile(false, cx);
         self.pending.drop_pane(id);
+        self.prune_quick_saves();
         self.sync_unlock_dialog(window, cx);
         match fate {
             TabFate::Removed { tab, .. } => self.after_tab_removed(tab, window, cx),
@@ -3677,6 +3686,7 @@ impl Root {
         let Some(pos) = self.modals.iter().position(|m| m.id == id) else {
             return;
         };
+        self.quick_editor_closed(id, cx);
         let was_top = pos + 1 == self.modals.len();
         let entry = self.modals.remove(pos);
         self.link_modal_closed(id, window, cx);
@@ -5200,6 +5210,8 @@ impl Root {
         {
             p.quick_text = Some(text.trim().to_string());
         }
+        // The tab may offer "Save as bookmark" once it has logged in: never when private.
+        self.quick_saves.track(new, text, private);
         Ok(new)
     }
 
@@ -5214,6 +5226,150 @@ impl Root {
         self.quick = None;
         self.sync_focus(window, cx);
         cx.notify();
+    }
+
+    /// A tab opened by quick connect logged in: once per tab, find out whether the place is a
+    /// bookmark already (the bar is offered only when it is not). A private tab is not tracked.
+    fn quick_established(&mut self, pane: PaneId, cx: &mut Context<Self>) {
+        let Some(text) = self.quick_saves.established(pane) else {
+            return;
+        };
+        app::with_store(
+            cx,
+            move |s| -> bool {
+                let Ok(tree) = s.store().tree() else {
+                    // Cannot tell: better no offer than a duplicate.
+                    return true;
+                };
+                !quick_save::bookmarks_for(s.store(), &tree, &text).is_empty()
+            },
+            move |root: &mut Root, already, cx| {
+                root.quick_saves.checked(pane, already.unwrap_or(true));
+                cx.notify();
+            },
+        );
+    }
+
+    /// "Save as bookmark" on the bar: the editor opens filled in from the address (the same path
+    /// as "Save" in the Recent list).
+    fn quick_save_accept(&mut self, pane: PaneId, window: &mut Window, cx: &mut Context<Self>) {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as i64);
+        let Some(text) = self.quick_saves.accept(pane, now) else {
+            return;
+        };
+        // The editor is the next dialog: its id says which close to wait for.
+        let next = self.next_modal;
+        self.save_quick_as_bookmark(text, window, cx);
+        let modal = (self.next_modal > next).then_some(next);
+        self.quick_saves.editing(pane, modal);
+        cx.notify();
+    }
+
+    /// "Not now": this tab does not offer again.
+    fn quick_save_dismiss(&mut self, pane: PaneId, cx: &mut Context<Self>) {
+        self.quick_saves.dismiss(pane);
+        cx.notify();
+    }
+
+    /// Drop the tabs that are gone from the quick-save bookkeeping.
+    fn prune_quick_saves(&mut self) {
+        self.quick_saves.retain(|k| self.ws.pane(*k).is_some());
+    }
+
+    /// A dialog closed. A tab that was waiting on it (its "Save as bookmark" editor) looks for the
+    /// bookmark that editor made: one for the place the tab went to, created since the button was
+    /// pressed. Found: the tab belongs to it, and an SSH tab that kept the typed password offers to
+    /// remember it in the vault through the ordinary "Save password" bar. Not found (the editor was
+    /// cancelled): the bar is offered again.
+    fn quick_editor_closed(&mut self, modal: u64, cx: &mut Context<Self>) {
+        let waiting = self.quick_saves.editor_closed(modal);
+        if waiting.is_empty() {
+            return;
+        }
+        app::with_store(
+            cx,
+            move |s| -> Vec<(PaneId, Option<nekoterm_store::Bookmark>)> {
+                let tree = s.store().tree().ok();
+                waiting
+                    .into_iter()
+                    .map(|(pane, text, since)| {
+                        let found = tree
+                            .as_ref()
+                            .map(|t| quick_save::bookmarks_for(s.store(), t, &text))
+                            .unwrap_or_default();
+                        let b = quick_save::matching_bookmark_since(&text, &found, since).cloned();
+                        (pane, b)
+                    })
+                    .collect()
+            },
+            |root: &mut Root, found, cx| {
+                for (pane, b) in found.unwrap_or_default() {
+                    root.quick_saves.resolved(pane, b.is_some());
+                    if let Some(b) = b
+                        && let Some(PaneState {
+                            view: Pane::Ssh(v), ..
+                        }) = root.ws.pane(pane)
+                    {
+                        let v = v.clone();
+                        let dest = nekoterm_store::Destination::of_session(&b.session);
+                        v.update(cx, |v, cx| v.adopt_bookmark(b.id, dest, cx));
+                    }
+                }
+                cx.notify();
+            },
+        );
+    }
+
+    /// The small bar under the tab strip for the active pane's quick connect: save what was typed
+    /// as a bookmark, or not now. It never takes the keyboard.
+    fn quick_save_bar(&mut self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        let pane = self.ws.active_pane_id()?;
+        let text = self.quick_saves.offer(pane)?.to_string();
+        let p = self.palette;
+        let (_, target) = quick_form::describe(&text);
+        let label = format!(
+            "Save {} as a bookmark?",
+            crate::ui::display::display_text(&target, 80)
+        );
+        Some(
+            div()
+                .id("quick-save-bar")
+                .w_full()
+                .flex_none()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .px_3()
+                .py_1()
+                .bg(hsla(p.raised))
+                .border_b_1()
+                .border_color(hsla(p.accent))
+                .text_color(hsla(p.text))
+                .text_size(px(12.0))
+                .child(div().flex_1().min_w_0().truncate().child(label))
+                .child(crate::ui::widgets::button(
+                    "quick-save-yes",
+                    "Save as bookmark",
+                    crate::ui::widgets::ButtonKind::Primary,
+                    true,
+                    &p,
+                    cx.listener(move |this, _e, window, cx| {
+                        this.quick_save_accept(pane, window, cx)
+                    }),
+                ))
+                .child(crate::ui::widgets::button(
+                    "quick-save-no",
+                    "Not now",
+                    crate::ui::widgets::ButtonKind::Secondary,
+                    true,
+                    &p,
+                    cx.listener(move |this, _e, _w, cx| this.quick_save_dismiss(pane, cx)),
+                ))
+                .into_any_element(),
+        )
     }
 
     /// "Save as bookmark" from the bar or a Recent entry: the bookmark editor, prefilled.
@@ -6257,6 +6413,9 @@ impl Render for Root {
             root = root.child(q.clone());
         }
         if let Some(bar) = self.broadcast_bar(cx) {
+            root = root.child(bar);
+        }
+        if let Some(bar) = self.quick_save_bar(cx) {
             root = root.child(bar);
         }
         root = root.child(body);
