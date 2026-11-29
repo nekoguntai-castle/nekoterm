@@ -411,3 +411,4 @@ The owner tested 0.1.0-rc.1 as a new user and decided this direction ("let's run
 6. **Colour by host** (rc.1 #7): a profile or a bookmark can tint its tab, so a production server is unmistakable.
 7. **Mouse presets** (follow-up to rc.1 #3): one choice of "Windows Terminal style" (right-click menu, the default), "PuTTY style" (select copies, right-click pastes) or custom, instead of separate switches.
 8. **Focus shows in one place only** (rc.1 #4): exactly one area shows the focus colour; the active terminal pane uses a quieter border while the keyboard is in the sidebar, the Files pane or a dialog.
+9. **Files in the left panel and tabs dropped onto tabs** (planned for rc.4): the left panel gets a Bookmarks / Files switch, with both open at once as an option, and the Files view gains a local side with drag and drop to and from the remote side. A tab dragged onto another tab docks there as a split. Rows "rc.4 #1" and "rc.4 #2" in `docs/TRACKER.md`.

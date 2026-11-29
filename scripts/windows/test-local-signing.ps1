@@ -537,30 +537,72 @@ try {
         }
         try {
             $inv = New-HttpInvoker $fjBase 'fjtoken-SENT' 'ghtoken-SENT'; $global:rmMod = $inv.Module
-            $tmp = Join-Path $work 'redir.bin'
-            $global:rmCalls = @(); $global:rmPlan = @(@{ Code = 302; Location = 'https://objects.example.test/blob?x=1' }, @{ Code = 200 })
-            [void](& $inv -Method GET -Url "$fjBase/own/repo/releases/download/v/a" -OutFile $tmp -Accept 'application/octet-stream')
-            Check 'a download redirect is followed by hand (no automatic redirects) and the token stays with the Forgejo host' ($global:rmCalls.Count -eq 2 -and $global:rmCalls[0].MaxRedir -eq 0 -and $global:rmCalls[0].Skip -and $global:rmCalls[0].Headers.Authorization -ceq 'token fjtoken-SENT' -and $global:rmCalls[1].Uri -like 'https://objects.example.test/*' -and -not $global:rmCalls[1].Headers.ContainsKey('Authorization'))
-            $global:rmCalls = @(); $global:rmPlan = @(@{ Code = 302; Location = 'https://objects.example.test/blob' }, @{ Code = 200 })
-            [void](& $inv -Method GET -Url 'https://api.github.com/repos/o/r/releases/assets/5' -OutFile $tmp -Accept 'application/octet-stream')
-            Check 'the GitHub token goes to api.github.com only, not to the redirect target' ($global:rmCalls[0].Headers.Authorization -ceq 'Bearer ghtoken-SENT' -and -not $global:rmCalls[1].Headers.ContainsKey('Authorization'))
+            $global:rmCalls = @(); $global:rmPlan = @(@{ Code = 200 })
+            [void](& $inv -Method GET -Url 'https://api.github.com/repos/o/r/releases/tags/v1')
+            Check 'the GitHub token goes to api.github.com only (downloads are tested against real sockets below)' ($global:rmCalls[0].Headers.Authorization -ceq 'Bearer ghtoken-SENT')
             $global:rmCalls = @(); $global:rmPlan = @(@{ Code = 200 })
             [void](& $inv -Method GET -Url "$fjApi/releases/1")
             Check 'the GitHub token is never sent to the Forgejo host' ($global:rmCalls[0].Headers.Authorization -ceq 'token fjtoken-SENT' -and -not (($global:rmCalls[0].Headers | Out-String).Contains('ghtoken')))
-            $global:rmCalls = @(); $global:rmPlan = @(@{ Code = 302; Location = '/own/repo/attachments/x' }, @{ Code = 200 })
-            [void](& $inv -Method GET -Url "$fjBase/own/repo/releases/download/v/a" -OutFile $tmp)
-            Check 'a relative Location on the same host keeps the token' ($global:rmCalls.Count -eq 2 -and $global:rmCalls[1].Uri -ceq "$fjBase/own/repo/attachments/x" -and $global:rmCalls[1].Headers.Authorization -ceq 'token fjtoken-SENT')
-            $global:rmCalls = @(); $global:rmPlan = @(@{ Code = 302; Location = 'http://objects.example.test/blob' })
-            Check 'a redirect to plain http is refused' (ThrewMatch { & $inv -Method GET -Url "$fjBase/own/repo/releases/download/v/a" -OutFile $tmp } 'redirect')
-            $global:rmCalls = @(); $global:rmPlan = @(@{ Code = 302; Location = 'https://objects.example.test/loop' })
-            Check 'more than 5 redirects are refused' (ThrewMatch { & $inv -Method GET -Url "$fjBase/own/repo/releases/download/v/a" -OutFile $tmp } 'redirect')
-            Check '... after exactly 6 requests' ($global:rmCalls.Count -eq 6)
-            $global:rmCalls = @(); $global:rmPlan = @(@{ Code = 404 })
-            Check 'a 404 on a download is an HTTP 404 exception' (Ok { try { & $inv -Method GET -Url "$fjBase/own/repo/releases/download/v/a" -OutFile $tmp; $false } catch { Test-HttpNotFound $_.Exception } })
             $global:rmCalls = @(); $global:rmPlan = @(@{ Code = 302; Location = 'https://objects.example.test/x' })
             Check 'an API call (no file) that is redirected is refused' (ThrewMatch { & $inv -Method GET -Url "$fjApi/releases/1" } 'redirect')
         } finally { Remove-Item Function:\Invoke-RestMethod -ErrorAction SilentlyContinue }
 
+        # the real HTTP function against real sockets: two local listeners (the second one stands for the signed storage host that
+        # GitHub and Forgejo redirect to). The cmdlet mocks above cannot show how the real cmdlets treat a 302 with a file download.
+        $srvScript = {
+            param([int]$Port, [int]$Other, [byte[]]$Blob, $Log)
+            $l = [System.Net.HttpListener]::new(); $l.Prefixes.Add("http://127.0.0.1:$Port/"); $l.Start()
+            try {
+                while ($true) {
+                    $c = $l.GetContext(); $rq = $c.Request; $rs = $c.Response
+                    $path = $rq.Url.AbsolutePath
+                    [void]$Log.Add([pscustomobject]@{ Port = $Port; Path = $path; Auth = [string]$rq.Headers['Authorization'] })
+                    if ($path -eq '/stop') { $rs.StatusCode = 200; $rs.Close(); break }
+                    switch ($path) {
+                        '/dl'      { $rs.StatusCode = 302; $rs.RedirectLocation = "http://127.0.0.1:$Other/blob?sig=1" }
+                        '/rel'     { $rs.StatusCode = 302; $rs.RedirectLocation = '/blob' }
+                        '/plain'   { $rs.StatusCode = 302; $rs.RedirectLocation = 'http://objects.example.test/blob' }
+                        '/loop'    { $rs.StatusCode = 302; $rs.RedirectLocation = "http://127.0.0.1:$Port/loop" }
+                        '/blob'    { $rs.StatusCode = 200; $rs.ContentLength64 = $Blob.Length; $rs.OutputStream.Write($Blob, 0, $Blob.Length) }
+                        default    { $rs.StatusCode = 404 }
+                    }
+                    $rs.Close()
+                }
+            } finally { $l.Stop(); $l.Close() }
+        }
+        $freePort = { $t = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0); $t.Start(); $p = $t.LocalEndpoint.Port; $t.Stop(); $p }
+        $pA = & $freePort; $pB = & $freePort
+        $lbBlob = [byte[]]::new(300000); [System.Random]::new(7).NextBytes($lbBlob)
+        $lbLog = [System.Collections.ArrayList]::Synchronized([System.Collections.ArrayList]::new())
+        $srvs = foreach ($pp in @(@($pA, $pB), @($pB, $pA))) {
+            $ps = [powershell]::Create(); [void]$ps.AddScript($srvScript).AddArgument($pp[0]).AddArgument($pp[1]).AddArgument($lbBlob).AddArgument($lbLog)
+            [pscustomobject]@{ Ps = $ps; Handle = $ps.BeginInvoke(); Port = $pp[0] }
+        }
+        try {
+            Start-Sleep -Milliseconds 500
+            $lbBase = "http://127.0.0.1:$pA"
+            $inv = New-HttpInvoker $lbBase 'fjtoken-LOOP' 'ghtoken-LOOP' -AllowLoopbackHttp
+            $lbOut = Join-Path $work 'loop-dl.bin'
+            $lbLog.Clear()
+            $e = $null; try { [void](& $inv -Method GET -Url "$lbBase/dl" -OutFile $lbOut -Accept 'application/octet-stream') } catch { $e = $_.Exception.Message }
+            $script:last = "error: $e"
+            Check 'a real download that is answered with a 302 reaches the second host and writes the bytes' ($null -eq $e -and (Test-Path -LiteralPath $lbOut) -and (Get-FileSha256 $lbOut) -ceq ([BitConverter]::ToString([Security.Cryptography.SHA256]::HashData($lbBlob)).Replace('-', '').ToLowerInvariant()))
+            $hopA = @($lbLog | Where-Object { $_.Port -eq $pA -and $_.Path -eq '/dl' }); $hopB = @($lbLog | Where-Object { $_.Port -eq $pB -and $_.Path -eq '/blob' })
+            Check 'the Forgejo token went to the first hop only, and no Authorization header reached the second host' ($hopA.Count -eq 1 -and $hopA[0].Auth -ceq 'token fjtoken-LOOP' -and $hopB.Count -eq 1 -and -not $hopB[0].Auth)
+            $lbLog.Clear(); Remove-Item -LiteralPath $lbOut -ErrorAction SilentlyContinue
+            $e = $null; try { [void](& $inv -Method GET -Url "$lbBase/rel" -OutFile $lbOut) } catch { $e = $_.Exception.Message }
+            $script:last = "error: $e"
+            Check 'a relative Location on the same host is followed with the token' ($null -eq $e -and (Get-Item -LiteralPath $lbOut).Length -eq $lbBlob.Length -and @($lbLog | Where-Object { $_.Path -eq '/blob' })[0].Auth -ceq 'token fjtoken-LOOP')
+            Check 'a redirect to a plain http address that is not loopback is refused' (ThrewMatch { & $inv -Method GET -Url "$lbBase/plain" -OutFile $lbOut } 'non-https')
+            $lbLog.Clear()
+            Check 'a redirect loop is refused after 6 requests' ((ThrewMatch { & $inv -Method GET -Url "$lbBase/loop" -OutFile $lbOut } 'too many redirects') -and $lbLog.Count -eq 6)
+            Check 'a 404 on a real download is an HTTP 404 exception' (Ok { try { & $inv -Method GET -Url "$lbBase/nothing" -OutFile $lbOut; $false } catch { Test-HttpNotFound $_.Exception } })
+            $inv2 = New-HttpInvoker $lbBase 'fjtoken-LOOP' ''
+            Check 'plain http to loopback is refused unless the test switch is given' (ThrewMatch { & $inv2 -Method GET -Url "$lbBase/dl" -OutFile $lbOut } 'unexpected host')
+        } finally {
+            foreach ($s in $srvs) { try { [void][System.Net.Http.HttpClient]::new().GetAsync("http://127.0.0.1:$($s.Port)/stop").GetAwaiter().GetResult() } catch { } }
+            foreach ($s in $srvs) { [void]$s.Handle.AsyncWaitHandle.WaitOne(5000); try { $s.Ps.Stop() } catch { }; $s.Ps.Dispose() }
+        }
         # rebased download URL, and the fallback to the asset endpoint
         $S = New-FakeState $c1; $S.Root = 'https://FORGE.example.test:3000'
         $r = RunFj (& $fjP) $S
