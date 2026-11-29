@@ -36,6 +36,7 @@ mod host_question;
 mod import_export;
 mod keys;
 mod mouse;
+mod notice_view;
 mod pacer;
 mod palette_view;
 mod profile_events;
@@ -69,6 +70,7 @@ mod theme_edit;
 mod ui;
 mod update;
 mod view;
+mod whats_new;
 mod x11;
 mod x11_dialog;
 
