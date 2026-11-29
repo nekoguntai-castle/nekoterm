@@ -512,6 +512,9 @@ pub struct Root {
     tab_seen: (u64, usize),
     /// Frames left to try bringing the active tab into view (its bounds may be a frame away).
     tab_reveal: u8,
+    /// The panes of the shown tab that had a header strip when last drawn; a change means their
+    /// sizes must be applied again (`layout_view`).
+    headed: Vec<PaneId>,
     /// While a tab is dragged: its id and the strip slot the pointer is over.
     tab_drop: Option<(u64, usize)>,
     quick: Option<(Entity<QuickConnect>, Vec<Subscription>)>,
@@ -847,6 +850,7 @@ impl Root {
             tab_scroll: gpui::ScrollHandle::new(),
             tab_seen: (0, 0),
             tab_reveal: 0,
+            headed: Vec::new(),
             tab_drop: None,
             quick: None,
             toasts,
@@ -2744,12 +2748,15 @@ impl Root {
     /// per real change however often it runs.
     fn apply_sizes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let area = self.tile_box(window);
-        // Each pane's size is its own (`Workspace::pane_rects`), whichever pane is active.
-        let jobs: Vec<(PaneId, gpui::Size<gpui::Pixels>)> = self
-            .ws
-            .pane_rects(area)
+        // Each pane's size is its own (`Workspace::pane_rects`), whichever pane is active, less the
+        // header strip a marked pane in a split has for its chip (`pane_header`).
+        let rects = self.ws.pane_rects(area);
+        let jobs: Vec<(PaneId, gpui::Size<gpui::Pixels>)> = rects
             .into_iter()
-            .map(|(id, r)| (id, gpui::size(px(r.w.max(1.0)), px(r.h.max(1.0)))))
+            .map(|(id, r)| {
+                let h = r.h - self.pane_header(id, cx);
+                (id, gpui::size(px(r.w.max(1.0)), px(h.max(1.0))))
+            })
             .collect();
         // The global is only the fallback for a view that has no rectangle yet.
         let active = self.ws.active_pane_id();
@@ -6000,8 +6007,31 @@ impl Root {
             broadcast::COLOUR.1,
             broadcast::COLOUR.2,
         );
+        let mut headed: Vec<PaneId> = Vec::new();
         for (id, r) in panes {
             let Some(ps) = self.ws.pane(id) else { continue };
+            let chip = if several {
+                crate::ui::mark_bar::chip(&self.pane_marking(id, cx).0, &p)
+            } else {
+                None
+            };
+            let header = crate::ui::mark_bar::header_height(several, chip.is_some());
+            if header > 0.0 {
+                headed.push(id);
+            }
+            let view = ps.view.element();
+            let body = if header > 0.0 {
+                div()
+                    .absolute()
+                    .top(px(header))
+                    .left_0()
+                    .right_0()
+                    .bottom_0()
+                    .child(view)
+                    .into_any_element()
+            } else {
+                view
+            };
             // A press anywhere on the pane (capture phase: a pane's own prompt may swallow it)
             // makes it the active one.
             let mut cell = div()
@@ -6014,7 +6044,7 @@ impl Root {
                 .capture_any_mouse_down(
                     cx.listener(move |this, _e, window, cx| this.pane_clicked(id, window, cx)),
                 )
-                .child(ps.view.element());
+                .child(body);
             // The active pane has the accent border while the keyboard is in the panes, and the
             // same border, quieter, while it is in the sidebar or a layer above (exactly one area
             // shows the focus colour); a pane that is waiting for an answer and is not the active
@@ -6031,11 +6061,24 @@ impl Root {
                 PaneMark::None => None,
             };
             // In a split every pane says what kind of session it holds (the tab's own mark
-            // follows the active pane): its mark in the top-left corner.
-            if several
-                && let Some(chip) = crate::ui::mark_bar::chip(&self.pane_marking(id, cx).0, &p)
+            // follows the active pane): its mark in a strip above the pane, which the pane's
+            // view and size (`pane_header`) leave free, so the chip covers nothing.
+            if header > 0.0
+                && let Some(chip) = chip
             {
-                cell = cell.child(div().absolute().top(px(4.0)).left(px(4.0)).child(chip));
+                cell = cell.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .right_0()
+                        .h(px(header))
+                        .flex()
+                        .items_center()
+                        .px(px(4.0))
+                        .bg(hsla(p.panel))
+                        .child(chip),
+                );
             }
             let receiving =
                 broadcast::shows_receiving(&self.broadcast, id, Some(active), &eligible);
@@ -6109,6 +6152,18 @@ impl Root {
                 );
             }
             area = area.child(cell);
+        }
+        if headed != self.headed {
+            // A pane gained or lost its header strip (a label changed, a split opened or closed):
+            // its terminal is a strip taller or shorter now.
+            self.headed = headed;
+            let again = this.clone();
+            window.defer(cx, move |window, cx| {
+                again.update(cx, |r, cx| {
+                    r.apply_sizes(window, cx);
+                    cx.notify();
+                })
+            });
         }
         for d in dividers {
             // A divider is the pair of panes beside it: a drag that outlives one of them is ignored.
@@ -6234,6 +6289,20 @@ impl Root {
             h.set_offset(gpui::point(px(x), cur.y));
         }
         self.tab_reveal = 0;
+    }
+}
+
+impl Root {
+    /// The height of the strip above `pane` that holds its mark chip: only a marked pane of a
+    /// tab with several panes (and not the zoomed one) has it. Both the drawing in `layout_view`
+    /// and the size given to the pane in `apply_sizes` use this, so they agree.
+    fn pane_header(&self, pane: PaneId, cx: &gpui::App) -> f32 {
+        let several = self
+            .ws
+            .tab_index_of(pane)
+            .and_then(|i| self.ws.tabs.get(i))
+            .is_some_and(|t| t.layout.leaves().len() > 1 && t.zoomed != Some(pane));
+        crate::ui::mark_bar::header_height(several, self.pane_marking(pane, cx).0.is_shown())
     }
 }
 
