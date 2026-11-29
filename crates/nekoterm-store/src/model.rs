@@ -633,6 +633,25 @@ impl TryFrom<BookmarkWire> for Bookmark {
 }
 
 impl Bookmark {
+    /// The bookmark's own environment label id (see [`crate::env_label`]).
+    pub fn env_label(&self) -> Option<&str> {
+        crate::env_label::of_extra(&self.extra)
+    }
+
+    /// Set (`Some`) or clear (`None`) the bookmark's own environment label.
+    pub fn set_env_label(&mut self, id: Option<&str>) {
+        crate::env_label::set_extra(&mut self.extra, id);
+    }
+}
+
+impl Group {
+    /// The folder's own environment label id.
+    pub fn env_label(&self) -> Option<&str> {
+        crate::env_label::of_extra(&self.extra)
+    }
+}
+
+impl Bookmark {
     /// The text override `key`, when set and a string.
     pub fn override_str(&self, key: &str) -> Option<&str> {
         self.overrides.get(key).and_then(Value::as_str)
@@ -756,6 +775,13 @@ pub struct BookmarkSummary {
     pub username: String,
     pub tags: Vec<String>,
     pub color: Option<String>,
+    /// The environment label set on the bookmark itself (`env_label`), read from its document.
+    #[serde(default)]
+    pub env_label: Option<String>,
+    /// The profile the bookmark uses (`profile_id`), read from its document the same way, so the
+    /// sidebar can resolve the profile's environment label.
+    #[serde(default)]
+    pub profile_id: Option<String>,
     pub sort_order: i64,
     pub last_used_at: Option<i64>,
     pub use_count: u64,
