@@ -3,14 +3,18 @@
 //! The report is meant to be pasted into a public issue, so every line that did not come from
 //! this code's own fixed text goes through [`Redactor::line`]. What it removes:
 //!
-//! * host names and addresses: IPv4, IPv6 (also in brackets, with a port or prefix), names with a
-//!   well-known top-level domain, the host of any URL (except the app's own update host, GitHub),
-//!   the host part of `user@host[:port]`, the machine's own name, saved bookmarks' hosts;
+//! * host names and addresses: IPv4, IPv6 (also in brackets, with a port or prefix), any dotted
+//!   name whose last label is alphabetic (2 to 24 letters, not a file extension such as `rs`),
+//!   the host of any URL (except the app's own update host, GitHub), the host part of
+//!   `user@host[:port]`, the machine's own name, saved bookmarks' hosts and every host the app
+//!   was asked to connect to since start-up (`seen`, memory only);
 //! * user names: the operating-system user, the user part of `user@host` and of URL user info,
-//!   saved bookmarks' user names;
+//!   saved bookmarks' user names; names of one or two characters only next to `\`, `/` or `@`;
 //! * bookmark titles;
 //! * paths under the user's profile (`C:\Users\<name>`, `/home/<name>`, `/Users/<name>`, `/root`,
 //!   the real home folder), which become `%USERPROFILE%` or `~`; UNC server and share names;
+//!   any other absolute path (`D:\clients\acme\data\app.db`) keeps only its file name
+//!   (`<path>\app.db`);
 //! * secrets: the value after `password`, `token`, `secret` and the like (`=`, `:` or a space
 //!   after a bare keyword), `Bearer` / `Basic` credentials, long runs of base64 or hex (32 or
 //!   more characters containing a letter and a digit), private key lines;
@@ -40,67 +44,21 @@ const PUBLIC_HOSTS: &[&str] = &[
     "release-assets.githubusercontent.com",
 ];
 
-/// Top-level domains that make a dotted word a host name. A short list on purpose: words such as
-/// `main.rs`, `nekoterm.exe` or `lib.so` must stay readable.
-const TLDS: &[&str] = &[
-    "com",
-    "net",
-    "org",
-    "io",
-    "dev",
-    "edu",
-    "gov",
-    "mil",
-    "int",
-    "info",
-    "biz",
-    "co",
-    "us",
-    "uk",
-    "de",
-    "jp",
-    "fr",
-    "ru",
-    "cn",
-    "nl",
-    "se",
-    "no",
-    "fi",
-    "ch",
-    "it",
-    "es",
-    "ca",
-    "au",
-    "in",
-    "br",
-    "pl",
-    "cz",
-    "at",
-    "be",
-    "dk",
-    "ie",
-    "nz",
-    "za",
-    "kr",
-    "tw",
-    "hk",
-    "sg",
-    "local",
-    "lan",
-    "home",
-    "internal",
-    "corp",
-    "intranet",
-    "localdomain",
-    "example",
-    "test",
-    "invalid",
-    "cloud",
-    "online",
-    "site",
-    "xyz",
-    "me",
-    "tv",
+/// File name endings that are not host names. A dotted word is a host when its last label is
+/// alphabetic, 2 to 24 characters long and not one of these; words such as `main.rs`,
+/// `nekoterm.exe` or `lib.so` stay readable. The cost: a real host whose last label is one of
+/// these (`nas.sh`, `box.md`) is not caught. Version strings never match (their last label has
+/// digits).
+const FILE_EXTENSIONS: &[&str] = &[
+    "rs", "log", "txt", "md", "toml", "json", "yaml", "yml", "xml", "ini", "cfg", "conf", "csv",
+    "tsv", "html", "htm", "css", "js", "mjs", "ts", "tsx", "jsx", "py", "rb", "go", "java", "kt",
+    "cs", "cc", "cpp", "hpp", "sh", "bash", "zsh", "ps1", "bat", "cmd", "exe", "dll", "sys", "msi",
+    "lnk", "pdb", "obj", "lib", "so", "dylib", "rlib", "wasm", "lock", "db", "sqlite", "sqlite3",
+    "png", "jpg", "jpeg", "gif", "bmp", "ico", "svg", "webp", "pdf", "doc", "docx", "xls", "xlsx",
+    "ppt", "pem", "pub", "key", "crt", "cer", "pfx", "der", "ttf", "otf", "woff", "woff2", "mp3",
+    "mp4", "wav", "zip", "gz", "tgz", "bz2", "xz", "zst", "tar", "rar", "tmp", "bak", "old",
+    "orig", "swp", "dat", "bin", "img", "iso", "app", "deb", "rpm", "pkg", "dmg", "apk", "jar",
+    "class", "pyc",
 ];
 
 /// Words the placeholders are made of: a name equal to one of these is never replaced as a
@@ -129,15 +87,22 @@ pub struct Context {
 }
 
 pub struct Redactor {
+    /// One or two characters long: replaced only next to a path separator or an at sign.
+    short_users: Vec<String>,
+    short_hosts: Vec<String>,
     users: Vec<String>,
     homes: Vec<(String, &'static str)>,
     hosts: Vec<String>,
     titles: Vec<String>,
 }
 
-fn usable_literal(s: &str) -> bool {
+fn is_placeholder(s: &str) -> bool {
     let t = s.trim();
-    t.chars().count() >= 3 && !PLACEHOLDER_WORDS.iter().any(|w| w.eq_ignore_ascii_case(t))
+    PLACEHOLDER_WORDS.iter().any(|w| w.eq_ignore_ascii_case(t))
+}
+
+fn usable_literal(s: &str) -> bool {
+    s.trim().chars().count() >= 3 && !is_placeholder(s)
 }
 
 fn dedup(mut v: Vec<String>) -> Vec<String> {
@@ -149,6 +114,18 @@ fn dedup(mut v: Vec<String>) -> Vec<String> {
 
 impl Redactor {
     pub fn new(c: Context) -> Redactor {
+        let short = |v: &[String]| -> Vec<String> {
+            let mut o: Vec<String> = v
+                .iter()
+                .map(|s| s.trim().to_string())
+                .filter(|s| (1..=2).contains(&s.chars().count()) && !is_placeholder(s))
+                .collect();
+            o.sort();
+            o.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+            o
+        };
+        let short_users = short(&c.user_names);
+        let short_hosts = short(&c.hosts);
         let clean = |v: Vec<String>| {
             dedup(
                 v.into_iter()
@@ -177,6 +154,8 @@ impl Redactor {
         homes.sort_by_key(|(s, _)| std::cmp::Reverse(s.len()));
         homes.dedup();
         Redactor {
+            short_users,
+            short_hosts,
             users: clean(c.user_names),
             homes,
             hosts: clean(c.hosts),
@@ -192,7 +171,8 @@ impl Redactor {
             s = replace_word_ci(&s, home, repl);
         }
         let s = scrub_profile_paths(&s);
-        let mut s = scrub_unc(&s);
+        let s = scrub_unc(&s);
+        let mut s = scrub_absolute_paths(&s);
         for t in &self.titles {
             s = replace_word_ci(&s, t, "<bookmark>");
         }
@@ -201,6 +181,12 @@ impl Redactor {
         }
         for u in &self.users {
             s = replace_word_ci(&s, u, "<user>");
+        }
+        for u in &self.short_users {
+            s = replace_word_next_to_separator(&s, u, "<user>");
+        }
+        for h in &self.short_hosts {
+            s = replace_word_next_to_separator(&s, h, "<host>");
         }
         tokens(&s)
     }
@@ -422,6 +408,197 @@ fn scrub_unc(s: &str) -> String {
         }
         out.push(ch[i]);
         i += 1;
+    }
+    out
+}
+
+/// Like [`replace_word_ci`], but only where the word touches `\`, `/` or `@` (a path part or the
+/// two sides of `user@host`). Names of one or two characters are too common as plain words to
+/// replace everywhere.
+fn replace_word_next_to_separator(s: &str, needle: &str, repl: &str) -> String {
+    if needle.is_empty() {
+        return s.to_string();
+    }
+    let is_sep = |c: char| matches!(c, '\\' | '/' | '@');
+    let sb = s.as_bytes();
+    let nb = needle.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let (mut i, mut last) = (0, 0);
+    while i + nb.len() <= sb.len() {
+        if sb[i..i + nb.len()].eq_ignore_ascii_case(nb)
+            && s.is_char_boundary(i)
+            && s.is_char_boundary(i + nb.len())
+        {
+            let before = s[..i].chars().next_back();
+            let after = s[i + nb.len()..].chars().next();
+            let touches = before.is_some_and(is_sep) || after.is_some_and(is_sep);
+            if touches && !before.is_some_and(is_word_char) && !after.is_some_and(is_word_char) {
+                out.push_str(&s[last..i]);
+                out.push_str(repl);
+                i += nb.len();
+                last = i;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out.push_str(&s[last..]);
+    out
+}
+
+// ------------------------------------------------------------------ other absolute paths
+
+fn is_path_sep(c: char) -> bool {
+    c == '/' || c == '\\'
+}
+
+/// The position after the root of an absolute path starting at `i`: `X:` and a separator, or a
+/// lone `/` (not `//`, which is a URL or a UNC path).
+fn path_root(ch: &[char], i: usize) -> Option<usize> {
+    let prev = if i > 0 { Some(ch[i - 1]) } else { None };
+    let c = *ch.get(i)?;
+    if c.is_ascii_alphabetic()
+        && !prev.is_some_and(|p| p.is_alphanumeric() || matches!(p, '%' | '_' | '-' | '.'))
+        && ch.get(i + 1) == Some(&':')
+        && ch.get(i + 2).is_some_and(|c| is_path_sep(*c))
+    {
+        return Some(i + 3);
+    }
+    if c == '/'
+        && prev.is_none_or(|p| {
+            p.is_whitespace() || matches!(p, '"' | '\'' | '`' | '(' | '[' | '{' | '=' | ',' | ';')
+        })
+        && ch
+            .get(i + 1)
+            .is_some_and(|n| !n.is_whitespace() && *n != '/')
+    {
+        return Some(i + 1);
+    }
+    None
+}
+
+/// Does a whole word (up to the next space) look like the start of another path or contain no
+/// separator at all? Used to decide whether a path continues after a space.
+fn continues_after_space(ch: &[char], mut j: usize) -> Option<usize> {
+    while ch.get(j).is_some_and(|c| c.is_whitespace()) {
+        j += 1;
+    }
+    let mut e = j;
+    while e < ch.len() && !ch[e].is_whitespace() {
+        e += 1;
+    }
+    let word = &ch[j..e];
+    let has_sep = word.iter().any(|c| is_path_sep(*c));
+    let starts_path = word.first().is_some_and(|c| is_path_sep(*c))
+        || path_root(ch, j).is_some()
+        || word.first().is_some_and(|c| matches!(c, '"' | '\'' | '`'));
+    let stops = word.iter().any(|c| {
+        matches!(
+            c,
+            '"' | '\'' | '`' | '<' | '>' | '|' | '*' | '?' | ',' | ';' | ':'
+        )
+    });
+    (has_sep && !starts_path && !stops).then_some(e)
+}
+
+/// Absolute paths that no other rule rewrote (`D:\clients\acme\data\app.db`, `/srv/acme/x`):
+/// the directory goes, the file name stays (`<path>\app.db`). A path with a single part
+/// (`/tmp`, `C:\temp`) names nothing private and stays. A path holding spaces is cut at the
+/// closing quote when quoted, else continues over words that hold a separator.
+fn scrub_absolute_paths(s: &str) -> String {
+    let ch: Vec<char> = s.chars().collect();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0;
+    while i < ch.len() {
+        let Some(root_end) = path_root(&ch, i) else {
+            out.push(ch[i]);
+            i += 1;
+            continue;
+        };
+        let quote = (i > 0)
+            .then(|| ch[i - 1])
+            .filter(|c| matches!(c, '"' | '\'' | '`'));
+        let mut e = root_end;
+        let mut closed = false;
+        while e < ch.len() {
+            let c = ch[e];
+            if let Some(q) = quote {
+                if c == q {
+                    closed = true;
+                    break;
+                }
+                e += 1;
+                continue;
+            }
+            if c.is_whitespace() {
+                match continues_after_space(&ch, e) {
+                    Some(next) => {
+                        e = next;
+                        continue;
+                    }
+                    None => break,
+                }
+            }
+            if matches!(
+                c,
+                '"' | '\'' | '`' | '<' | '>' | '|' | '*' | '?' | ',' | ';' | ':'
+            ) {
+                break;
+            }
+            e += 1;
+        }
+        if quote.is_some() && !closed {
+            // No closing quote: treat it like an unquoted path ending at the first space.
+            e = root_end;
+            while e < ch.len() && !ch[e].is_whitespace() && !matches!(ch[e], '"' | '\'' | '`') {
+                e += 1;
+            }
+        }
+        // Trailing punctuation belongs to the sentence, not to the path.
+        if quote.is_none() {
+            while e > root_end && matches!(ch[e - 1], '.' | ')' | ']' | '}' | '!') {
+                e -= 1;
+            }
+        }
+        let path = &ch[i..e];
+        let rest = &ch[root_end..e];
+        // Parts after the root, split on runs of separators; the last run is kept as it was.
+        let mut parts = 0;
+        let mut last_start = 0;
+        let mut k = 0;
+        let mut in_part = false;
+        while k < rest.len() {
+            if is_path_sep(rest[k]) {
+                in_part = false;
+            } else if !in_part {
+                in_part = true;
+                parts += 1;
+                last_start = k;
+            }
+            k += 1;
+        }
+        if parts < 2 {
+            out.extend(path.iter());
+            i = e;
+            continue;
+        }
+        // The separator run before the last part (or the trailing run when the path ends in one).
+        let ends_in_sep = rest.last().is_some_and(|c| is_path_sep(*c));
+        out.push_str("<path>");
+        if ends_in_sep {
+            let mut b = rest.len();
+            while b > 0 && is_path_sep(rest[b - 1]) {
+                b -= 1;
+            }
+            out.extend(rest[b..].iter());
+        } else {
+            let mut b = last_start;
+            while b > 0 && is_path_sep(rest[b - 1]) {
+                b -= 1;
+            }
+            out.extend(rest[b..].iter());
+        }
+        i = e;
     }
     out
 }
@@ -813,9 +990,10 @@ fn fqdn(w: &str) -> Option<String> {
         return None;
     }
     let tld = labels.last()?;
-    TLDS.iter()
-        .any(|t| t.eq_ignore_ascii_case(tld))
-        .then(|| format!("<host>{port}"))
+    let is_host_tld = (2..=24).contains(&tld.len())
+        && tld.bytes().all(|b| b.is_ascii_alphabetic())
+        && !FILE_EXTENSIONS.iter().any(|e| e.eq_ignore_ascii_case(tld));
+    is_host_tld.then(|| format!("<host>{port}"))
 }
 
 fn looks_secret(s: &str) -> bool {
@@ -997,10 +1175,16 @@ mod tests {
         absent(&o, &["frank", "gina", "hank", "ivy"]);
         assert!(o.contains("~/.ssh/id_ed25519"));
         assert!(o.contains("~/x"));
-        // Not a profile: other system paths stay.
+        // Not a profile: other paths keep only the file name.
         let o = clean("see /usr/share/nekoterm and /etc/hosts and /rootfs/x");
-        assert!(o.contains("/usr/share/nekoterm") && o.contains("/etc/hosts"));
-        assert!(o.contains("/rootfs/x"));
+        assert!(
+            o.contains("<path>/nekoterm") && o.contains("<path>/hosts"),
+            "{o}"
+        );
+        assert!(
+            o.contains("<path>/x") && !o.contains("/usr") && !o.contains("rootfs"),
+            "{o}"
+        );
     }
 
     #[test]
@@ -1060,7 +1244,7 @@ mod tests {
         // A long segment inside a path.
         let o = clean(&format!("/var/cache/{hex}/file"));
         absent(&o, &[hex]);
-        assert!(o.contains("/var/cache/"));
+        assert!(o.contains("<path>/file"), "{o}");
     }
 
     #[test]
@@ -1192,5 +1376,104 @@ mod tests {
     fn non_ascii_user_path_names_go() {
         let o = clean("/home/ユーザー/x and C:\\Users\\Zoë\\y");
         absent(&o, &["ユーザー", "Zoë"]);
+    }
+
+    #[test]
+    fn any_dotted_name_with_an_alphabetic_last_label_is_a_host() {
+        for h in [
+            "db01.prod.acme",
+            "x.eu",
+            "x.ai",
+            "files.corp.example",
+            "nas.fritz.box",
+            "git.company",
+            "a.b.museum",
+            "mail.example.technology",
+        ] {
+            let o = clean(&format!("connecting to {h} now"));
+            assert!(!o.contains(h), "{h} survived in {o:?}");
+            assert!(o.contains("<host>"), "{o:?}");
+            let o = clean(&format!("connecting to {h}:2222."));
+            assert!(!o.contains(h) && o.contains("<host>:2222"), "{o:?}");
+        }
+    }
+
+    #[test]
+    fn file_names_and_versions_are_not_hosts() {
+        for s in [
+            "main.rs:145",
+            "nekoterm.exe",
+            "nekoterm.log",
+            "settings.json and Cargo.toml",
+            "icon.png, shell32.dll, libfoo.so, nekoterm.db, notes.txt, README.md",
+            "NekoTerm.app 0.1.0 v1.2.3 0.1.0-rc.3 1.2.3-beta.4 10:42:17",
+            "e.g. this, i.e. that, etc.",
+            "a.b",
+        ] {
+            assert_eq!(clean(s), s);
+        }
+    }
+
+    #[test]
+    fn absolute_paths_outside_the_profile_keep_only_the_file_name() {
+        let o = clean(r"storage unavailable: D:\clients\acme\data\nekoterm.db (locked)");
+        absent(&o, &["clients", "acme", r"D:\"]);
+        assert!(o.contains(r"<path>\nekoterm.db"), "{o:?}");
+        let o = clean("open /srv/customers/acme/data/app.sqlite failed; see /var/log/x.log.");
+        absent(&o, &["customers", "acme", "/srv", "/var/log"]);
+        assert!(o.contains("<path>/app.sqlite") && o.contains("<path>/x.log."));
+        // Forward slashes on a drive, doubled backslashes (Debug), quotes with spaces.
+        let o = clean(r#"a E:/work/secret client/f.txt b "F:\\big co\\sub\\g.bin" c"#);
+        absent(&o, &["work", "secret", "client", "big co", "sub"]);
+        assert!(
+            o.contains("<path>/f.txt") && o.contains(r"<path>\\g.bin"),
+            "{o:?}"
+        );
+        // A path with spaces and no quotes: the directory words do not leak.
+        let o = clean(r"read D:\clients\acme corp\data\f.db now");
+        absent(&o, &["clients", "acme", "corp", "data"]);
+        // Already rewritten paths stay as they are, and so do single names and switches.
+        let o =
+            clean(r"C:\Users\Bob\AppData\x.db and /home/u1/y and dir /s /b and /tmp and C:\temp");
+        assert!(
+            o.contains(r"%USERPROFILE%\AppData\x.db") && o.contains("~/y"),
+            "{o:?}"
+        );
+        assert!(
+            o.contains("/s /b") && o.contains("/tmp") && o.contains(r"C:\temp"),
+            "{o:?}"
+        );
+        // URLs keep their shape and a second pass changes nothing.
+        let o = clean("see https://api.github.com/repos/o/r/releases/latest");
+        assert!(o.contains("/repos/o/r/releases/latest"), "{o:?}");
+        assert_eq!(clean(&clean(r"D:\a\b\c.txt")), clean(r"D:\a\b\c.txt"));
+    }
+
+    #[test]
+    fn short_machine_names_go_in_user_host_and_path_forms() {
+        let red = Redactor::new(Context {
+            user_names: vec!["al".into(), "x".into()],
+            hosts: vec!["pc".into()],
+            ..Default::default()
+        });
+        for (input, bad) in [
+            (r"read proj\al\notes.txt", r"\al\"),
+            ("see ../pc/share/y", "/pc/"),
+            ("copy ~/pc/share/y", "/pc/"),
+            ("login al@build failed", "al@"),
+            ("login bob@pc failed", "@pc"),
+            (r"share \\pc\data", "pc"),
+        ] {
+            let o = red.line(input);
+            assert!(
+                !o.contains(bad),
+                "{bad:?} survived in {o:?} (from {input:?})"
+            );
+        }
+        // A short name inside ordinary words and text stays.
+        assert_eq!(red.line("alpha pc-less al x ax"), "alpha pc-less al x ax");
+        // Placeholders are not mangled by a second pass.
+        let once = red.line("al@pc and /pc/al/z");
+        assert_eq!(red.line(&once), once);
     }
 }
