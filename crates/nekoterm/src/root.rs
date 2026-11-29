@@ -130,7 +130,7 @@ impl Pane {
         match self {
             Pane::Ssh(v) => v.read(cx).has_prompt(),
             Pane::Stream(v) => v.read(cx).has_prompt(),
-            Pane::Local(_) => false,
+            Pane::Local(_) | Pane::Notice(_) => false,
         }
     }
     fn is_live(&self, cx: &gpui::App) -> bool {
