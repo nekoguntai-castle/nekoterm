@@ -28,6 +28,13 @@ fn epoch(cx: &App) -> u64 {
     cx.try_global::<ModalEpoch>().map_or(0, |e| e.0)
 }
 
+/// Did a layer that covers the window (a dialog, the palette, a menu) open between two frames?
+/// `before` and `now` count the layers open. A close and an open inside one frame cancel out; a
+/// tooltip over a menu is dropped by the menu closing anyway.
+pub fn layer_opened(before: usize, now: usize) -> bool {
+    now > before
+}
+
 /// Is a tooltip made at epoch `made` out of date at epoch `now`?
 pub fn is_stale(made: u64, now: u64) -> bool {
     made != now
@@ -113,6 +120,15 @@ pub fn with_tooltip_max(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_layer_opening_is_noticed_and_closing_or_no_change_is_not() {
+        assert!(layer_opened(0, 1), "a dialog opened");
+        assert!(layer_opened(1, 2), "a second one stacked");
+        assert!(!layer_opened(1, 1));
+        assert!(!layer_opened(2, 1), "closing is not opening");
+        assert!(!layer_opened(0, 0));
+    }
 
     #[test]
     fn a_tooltip_made_before_a_dialog_opened_is_stale() {
