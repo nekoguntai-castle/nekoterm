@@ -7,7 +7,7 @@
 //! * a bookmarked session without a label: a solid, shorter bar (half height, centred) in a
 //!   colour derived from the bookmark's id, or the user's own colour for it;
 //! * a session that is not from a bookmark (quick connect, a link): a dashed neutral grey bar, or
-//!   the private style for a private tab;
+//!   the private style for a private tab (which wins over every label and colour);
 //! * a local shell: no bar.
 //!
 //! Colour alone never carries the meaning: the style differs (full, short, dashed, dotted) and
@@ -33,7 +33,7 @@ pub enum Style {
     Short,
     /// Dashed, neutral: a session that is not from a bookmark.
     Dashed,
-    /// Dotted: a private tab (the mask icon and tint come from the quick-connect branch).
+    /// Dotted, in the private purple: a private tab. It comes with quick connect's mask icon and the "Private" chip, so one tab shows one coherent private look.
     Private,
     /// No bar: a local shell.
     None,
@@ -77,7 +77,9 @@ pub enum Source<'a> {
 ///   profile), if any. A label wins over everything, so a labelled local shell is marked too.
 /// * `override_colour`: the user's own colour for a bookmarked session (the bookmark's colour
 ///   tag, else the profile's tab colour).
-/// * `private`: the tab is a private one; it shows the private style instead of the dashed bar.
+/// * `private`: the tab is a private one (some pane of it is a private quick connect). It shows the
+///   dotted private bar in the private purple and nothing from a bookmark, folder, profile or label:
+///   the private look is a safety signal and wins over every other colour or name.
 pub fn tab_mark(
     source: Source<'_>,
     label: Option<&EnvLabel>,
@@ -85,6 +87,13 @@ pub fn tab_mark(
     private: bool,
     theme: &Palette,
 ) -> Mark {
+    if private {
+        return Mark {
+            style: Style::Private,
+            color: visible(crate::ui::tabs::private_purple(), theme),
+            badge: None,
+        };
+    }
     if let Some(l) = label {
         return Mark {
             style: Style::Full,
@@ -100,11 +109,6 @@ pub fn tab_mark(
                 override_colour.unwrap_or_else(|| derived_color(id, theme.dark)),
                 theme,
             ),
-            badge: None,
-        },
-        Source::Quick if private => Mark {
-            style: Style::Private,
-            color: visible(theme.accent, theme),
             badge: None,
         },
         Source::Quick => Mark {
@@ -352,15 +356,20 @@ mod tests {
         let m = tab_mark(Source::Bookmark("b"), Some(&prod()), None, false, &dark());
         assert_eq!(m.style, Style::Full);
         assert_eq!(m.badge.as_deref(), Some("PROD"));
-        // The label beats the user's own colour, a private flag and the source.
+        // The label beats the user's own colour and the source.
         let m = tab_mark(
             Source::Quick,
             Some(&prod()),
             Some(Color::new(1, 2, 3)),
-            true,
+            false,
             &dark(),
         );
         assert_eq!(m.style, Style::Full);
+        // A private tab wins over the label: no label colour, no badge.
+        let m = tab_mark(Source::Bookmark("b"), Some(&prod()), None, true, &dark());
+        assert_eq!(m.style, Style::Private);
+        assert_eq!(m.badge, None);
+        assert_ne!(m.color, prod().color);
         let m = tab_mark(Source::Local, Some(&prod()), None, false, &dark());
         assert_eq!(m.style, Style::Full, "a label set on a local session shows");
     }
@@ -425,15 +434,13 @@ mod tests {
         assert!(q.color.r.abs_diff(q.color.g) < 4 && q.color.g.abs_diff(q.color.b) < 4);
         let pr = tab_mark(Source::Quick, None, None, true, &p);
         assert_eq!(pr.style, Style::Private);
-        // A private flag on a local shell or a bookmark changes nothing.
-        assert_eq!(
-            tab_mark(Source::Local, None, None, true, &p).style,
-            Style::None
-        );
-        assert_eq!(
-            tab_mark(Source::Bookmark("b"), None, None, true, &p).style,
-            Style::Short
-        );
+        // The private flag is the tab's: it wins over a bookmark's or a local shell's own mark
+        // (a tab with a private pane and a bookmarked one beside it), in the private purple.
+        for source in [Source::Local, Source::Bookmark("b")] {
+            let m = tab_mark(source, None, Some(Color::new(9, 9, 9)), true, &p);
+            assert_eq!(m.style, Style::Private);
+            assert_eq!(m.color, visible(crate::ui::tabs::private_purple(), &p));
+        }
     }
 
     #[test]

@@ -404,8 +404,8 @@ impl TextField {
                 self.changed(cx);
             }
             Escape => cx.emit(FieldEvent::Cancel),
-            FocusNext => window.focus_next(),
-            FocusPrev => window.focus_prev(),
+            FocusNext => crate::ui::focus::move_focus(window, cx, true),
+            FocusPrev => crate::ui::focus::move_focus(window, cx, false),
         }
         cx.notify();
     }

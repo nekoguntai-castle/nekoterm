@@ -24,6 +24,12 @@
 .PARAMETER ExpectedCommit  Commit the tag must point at; default: git rev-parse v<version>^{commit} in this repository.
 .PARAMETER PubKeyFile  Public key to verify with (default packaging/minisign.pub; tests only).
 .PARAMETER KeyId     Expected key id (tests only).
+.PARAMETER Forgejo   After a successful publish (or, with -DryRun, in the dry run), also run publish-forgejo-release.ps1 for the same
+                      folder and version: the mirror on the owner's Forgejo. Without it nothing about this script changes. If the mirror
+                      step fails, the GitHub release stays as published and this script exits non-zero. Before GitHub is touched (also in
+                      -DryRun) it checks that FORGEJO_TOKEN is set and that the tag is on Forgejo at the expected commit (one read-only
+                      request), so a mirror that cannot work stops the run first. -Remote, -ForgejoHost and -Repo (as the GitHub
+                      repository) are passed on; -RemoteUrl and -HttpInvoker are for tests.
 #>
 #requires -Version 7
 [CmdletBinding()]
@@ -38,6 +44,11 @@ param(
     [string]$PubKeyFile = '',
     [string]$KeyId = 'EA8BA53E8E3CAB99',
     [switch]$AllowFinal,
+    [switch]$Forgejo,
+    [string]$Remote = 'origin',
+    [string]$RemoteUrl = '',
+    [string]$ForgejoHost = '',
+    [scriptblock]$HttpInvoker = $null,
     [switch]$DryRun
 )
 $ErrorActionPreference = 'Stop'
@@ -63,6 +74,22 @@ if ($ExpectedCommit -notmatch '^[0-9a-f]{40}$') { throw "commit '$ExpectedCommit
 Write-Host "tag $Tag is commit $ExpectedCommit locally"
 Assert-CommitRecord $Dir $ExpectedCommit
 Write-Host "the files were built at that commit (record: $(Get-CommitRecordPath $Dir))"
+if ($Forgejo) {
+    Write-Host "`n== Forgejo preflight =="
+    $fjInfo = Get-ForgejoRemoteFromGit $RepoRoot $Remote $RemoteUrl $ForgejoHost
+    $fjTokenText = Get-EnvSecret 'FORGEJO_TOKEN'
+    if (-not $HttpInvoker -and -not $fjTokenText) { throw 'with -Forgejo the environment variable FORGEJO_TOKEN must be set (checked now, before GitHub is touched)' }
+    $pre = if ($HttpInvoker) { $HttpInvoker } else { New-HttpInvoker $fjInfo.Base $fjTokenText '' }
+    try { Assert-ForgejoPreflight $fjInfo $pre $Tag $ExpectedCommit }
+    catch { throw (Hide-Secret $_.Exception.Message @($fjTokenText)) }
+    $fjTokenText = $null
+    Write-Host "Forgejo is ready: tag $Tag is there at the same commit"
+}
+$forgejoArgs = @{ UploadDir = $Dir; Version = $Version; Minisign = $Minisign; Arches = $Arches; ExpectedCommit = $ExpectedCommit; PubKeyFile = $pubFile; KeyId = $KeyId; AllowFinal = [bool]$AllowFinal; Remote = $Remote; GitHubRepo = $Repo }
+if ($Notes) { $forgejoArgs.Notes = $Notes }
+if ($RemoteUrl) { $forgejoArgs.RemoteUrl = $RemoteUrl }
+if ($ForgejoHost) { $forgejoArgs.ForgejoHost = $ForgejoHost }
+if ($HttpInvoker) { $forgejoArgs.HttpInvoker = $HttpInvoker }
 $pubLine = Get-Content -LiteralPath $pubFile | Where-Object { $_.Trim() -match '^RW[A-Za-z0-9+/]{54}$' } | Select-Object -First 1
 if (-not $Notes) { $Notes = Get-ReleaseNotesText $Version $pubLine.Trim() }
 $files = @(Get-ChildItem -LiteralPath $Dir -File | Sort-Object Name)
@@ -74,6 +101,11 @@ if ($DryRun) {
     foreach ($f in $files) { Write-Host "would upload $($f.Name) ($($f.Length) bytes)" }
     Write-Host 'would download every asset back, compare it with the local file, verify all signatures, then publish'
     Write-Host "`nrelease notes:`n$Notes"
+    if ($Forgejo) {
+        Write-Host "`n== Forgejo mirror (dry run) =="
+        & (Join-Path $PSScriptRoot 'publish-forgejo-release.ps1') @forgejoArgs -DryRun
+        exit $LASTEXITCODE
+    }
     exit 0
 }
 
@@ -136,3 +168,8 @@ try {
     Write-Host "The release $Tag is still a DRAFT (id $($draft.id)) and was not published. Look at it on GitHub, delete it, and run this again." -ForegroundColor Yellow
     exit 1
 }
+if ($Forgejo) {
+    Write-Host "`n== Forgejo mirror =="
+    if (-not (Invoke-ForgejoMirror (Join-Path $PSScriptRoot 'publish-forgejo-release.ps1') $forgejoArgs @((Get-EnvSecret 'FORGEJO_TOKEN')))) { exit 1 }
+}
+exit 0
