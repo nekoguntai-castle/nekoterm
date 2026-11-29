@@ -443,6 +443,8 @@ mod tests {
             sort_order: 0,
             last_used_at: None,
             use_count: 0,
+            env_label: None,
+            profile_id: None,
         };
         assert!(could_match("alice@Host", &s("ssh", "host")));
         assert!(!could_match("alice@host", &s("telnet", "host")));
