@@ -864,80 +864,87 @@ async fn wait_echo(t: &mut Term, cmd: &str) {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn xmodem_variants_download_and_upload() {
+async fn xmodem_variants_download_and_upload_pty() {
+    run_xmodem_variants(Via::Pty).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn xmodem_variants_download_and_upload_ssh() {
+    run_xmodem_variants(Via::Ssh).await;
+}
+
+async fn run_xmodem_variants(via: Via) {
     let fx = ifx!();
-    for via in BOTH {
-        let mut t = Term::open(fx, via, opts()).await;
-        for (flags, kind, len) in [
-            ("", XmodemKind::Checksum, 3000u64),
-            ("-k", XmodemKind::OneK, 5000),
-            ("-k", XmodemKind::OneK, 1),
-            ("", XmodemKind::Checksum, 128),
-        ] {
-            // Remote sends with sx; we receive. (sx sends 128-byte blocks without -k.)
-            let name = format!("x{len}{}", flags.trim());
-            let sha = t.make_remote(&name, len, 0).await;
-            t.events.clear();
-            let dest = tmpdir();
-            let cmd = format!("sx {flags} -- '{name}'");
-            t.send(&format!("{cmd}\r")).await;
-            wait_echo(&mut t, &cmd).await;
-            let proto = Protocol::Xmodem(if kind == XmodemKind::Checksum {
-                XmodemKind::Crc
-            } else {
-                kind
-            });
-            t.id =
-                t.ib.control
-                    .start(
-                        proto,
-                        Role::Receive(Box::new(DirSink::new(dest.path(), Collision::Rename))),
-                    )
-                    .expect("driver gone");
-            let fin = t.wait_final(60).await;
-            finished(&fin, 1);
-            // XMODEM keeps the padding of the last block: the data is a prefix of the file.
-            let got = std::fs::read(dest.path().join("xmodem.bin")).unwrap();
-            let want = len as usize;
-            assert!(
-                got.len() >= want && got.len() < want + 1024,
-                "{} vs {want}",
-                got.len()
-            );
-            assert_eq!(sha256_hex(&got[..want]), sha, "{flags} {len}");
-            t.sane().await;
-        }
-        // (Checksum-mode `rx` is left out: about one run in five it exits without answering the first EOT,
-        // and the sender's retry then reaches the shell as Ctrl-D; see the README.)
-        for (flags, proto, len) in [
-            ("-c", Protocol::Xmodem(XmodemKind::Crc), 3000usize),
-            ("-c", Protocol::Xmodem(XmodemKind::OneK), 10_000),
-            ("-c", Protocol::Xmodem(XmodemKind::Crc), 129),
-        ] {
-            let d = Rng::new(len as u64).bytes(len);
-            let src = tmpdir();
-            let p = src.path().join("xup.bin");
-            std::fs::write(&p, &d).unwrap();
-            t.events.clear();
-            let cmd = format!("rx {flags} xup-{len}{}", flags.trim());
-            t.send(&format!("{cmd}\r")).await;
-            wait_echo(&mut t, &cmd).await;
-            t.id =
-                t.ib.control
-                    .start(proto, Role::Send(vec![DirSource::file(&p).unwrap()]))
-                    .expect("driver gone");
-            finished(&t.wait_final(60).await, 1);
-            t.sane().await;
-            let name = format!("xup-{len}{}", flags.trim());
-            let size = t.remote_size(&name).await;
-            assert!(size >= len as u64 && size < len as u64 + 1024, "{size}");
-            let out = t
-                .run(&format!(
-                    "head -c {len} -- '{name}' | sha256sum | cut -c1-64"
-                ))
-                .await;
-            assert!(out.contains(&sha256_hex(&d)), "{flags}: {out:?}");
-        }
+    let mut t = Term::open(fx, via, opts()).await;
+    for (flags, kind, len) in [
+        ("", XmodemKind::Checksum, 3000u64),
+        ("-k", XmodemKind::OneK, 5000),
+        ("-k", XmodemKind::OneK, 1),
+        ("", XmodemKind::Checksum, 128),
+    ] {
+        // Remote sends with sx; we receive. (sx sends 128-byte blocks without -k.)
+        let name = format!("x{len}{}", flags.trim());
+        let sha = t.make_remote(&name, len, 0).await;
+        t.events.clear();
+        let dest = tmpdir();
+        let cmd = format!("sx {flags} -- '{name}'");
+        t.send(&format!("{cmd}\r")).await;
+        wait_echo(&mut t, &cmd).await;
+        let proto = Protocol::Xmodem(if kind == XmodemKind::Checksum {
+            XmodemKind::Crc
+        } else {
+            kind
+        });
+        t.id =
+            t.ib.control
+                .start(
+                    proto,
+                    Role::Receive(Box::new(DirSink::new(dest.path(), Collision::Rename))),
+                )
+                .expect("driver gone");
+        let fin = t.wait_final(60).await;
+        finished(&fin, 1);
+        // XMODEM keeps the padding of the last block: the data is a prefix of the file.
+        let got = std::fs::read(dest.path().join("xmodem.bin")).unwrap();
+        let want = len as usize;
+        assert!(
+            got.len() >= want && got.len() < want + 1024,
+            "{} vs {want}",
+            got.len()
+        );
+        assert_eq!(sha256_hex(&got[..want]), sha, "{flags} {len}");
+        t.sane().await;
+    }
+    // (Checksum-mode `rx` is left out: about one run in five it exits without answering the first EOT,
+    // and the sender's retry then reaches the shell as Ctrl-D; see the README.)
+    for (flags, proto, len) in [
+        ("-c", Protocol::Xmodem(XmodemKind::Crc), 3000usize),
+        ("-c", Protocol::Xmodem(XmodemKind::OneK), 10_000),
+        ("-c", Protocol::Xmodem(XmodemKind::Crc), 129),
+    ] {
+        let d = Rng::new(len as u64).bytes(len);
+        let src = tmpdir();
+        let p = src.path().join("xup.bin");
+        std::fs::write(&p, &d).unwrap();
+        t.events.clear();
+        let cmd = format!("rx {flags} xup-{len}{}", flags.trim());
+        t.send(&format!("{cmd}\r")).await;
+        wait_echo(&mut t, &cmd).await;
+        t.id =
+            t.ib.control
+                .start(proto, Role::Send(vec![DirSource::file(&p).unwrap()]))
+                .expect("driver gone");
+        finished(&t.wait_final(60).await, 1);
+        t.sane().await;
+        let name = format!("xup-{len}{}", flags.trim());
+        let size = t.remote_size(&name).await;
+        assert!(size >= len as u64 && size < len as u64 + 1024, "{size}");
+        let out = t
+            .run(&format!(
+                "head -c {len} -- '{name}' | sha256sum | cut -c1-64"
+            ))
+            .await;
+        assert!(out.contains(&sha256_hex(&d)), "{flags}: {out:?}");
     }
 }
 
