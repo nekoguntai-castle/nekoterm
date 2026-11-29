@@ -573,6 +573,17 @@ const MIN_CONTRASTS: &[Choice] = &[
     },
 ];
 
+const RIGHT_CLICK: &[Choice] = &[
+    Choice {
+        value: "menu",
+        label: "Show the menu",
+    },
+    Choice {
+        value: "copy",
+        label: "Copy, or paste with no selection",
+    },
+];
+
 /// A top-level setting.
 const fn row(
     key: &'static str,
@@ -852,6 +863,25 @@ static REGISTRY: &[SettingInfo] = &[
     )
     .profile()
     .keywords(&["tint", "colour", "color", "production", "tab"]),
+    row(
+        "ui.right_click",
+        Kind::Choice(RIGHT_CLICK),
+        DefaultValue::Absent(&DefaultValue::Text("menu")),
+        Some(Page::Terminal),
+        // Implementation note: absent means the menu; the app crate parses the same words.
+        "Right-click",
+        "Menu: right click opens a menu with Copy, Paste, Search the web and more (hold Shift to get it while a full-screen program uses the mouse). Copy / paste: with a selection, right click copies it and clears the selection; with none, it pastes",
+    )
+    .keywords(&[
+        "context",
+        "menu",
+        "right click",
+        "copy",
+        "paste",
+        "clipboard",
+        "putty",
+        "mouse",
+    ]),
     row(
         "ui.shell_new_in_cwd",
         Kind::Bool,

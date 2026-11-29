@@ -10,7 +10,7 @@ use crate::snapshot::{Snapshot, grid_point, selection_cols};
 use crate::stats;
 use crate::terminal::{EmuOptions, Terminal};
 use crate::theme::{Theme, hsla};
-use alacritty_terminal::grid::Scroll;
+use alacritty_terminal::grid::{Dimensions, Scroll};
 use alacritty_terminal::index::{Point as GridPoint, Side};
 use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::term::TermMode;
@@ -56,6 +56,8 @@ pub struct TermSettings {
     pub cursor_style: nekoterm_store::settings::CursorStyle,
     pub cursor_blink: bool,
     pub copy_on_select: bool,
+    /// What a right click does (`ui.right_click`).
+    pub right_click: crate::term_menu::RightClick,
     /// Session logging of a tab started with these settings (`None`: not logging).
     pub log: Option<crate::streams::logging::LogSpec>,
     /// Opacity of the default background fill (below 1 only with a window backdrop on).
@@ -75,6 +77,7 @@ impl Default for TermSettings {
             cursor_style: nekoterm_store::settings::CursorStyle::Block,
             cursor_blink: false,
             copy_on_select: false,
+            right_click: crate::term_menu::RightClick::Menu,
             log: None,
             bg_alpha: 1.0,
             bg_image: None,
@@ -247,6 +250,8 @@ pub enum ViewEvent {
         text: String,
         hidden: bool,
     },
+    /// A right click that opens the terminal menu (the host draws it and runs the answer).
+    ContextMenu(crate::term_menu::MenuRequest),
     /// A message from NekoTerm itself about this session (log trouble, link state). It is shown
     /// in chrome by whoever hosts the view, never drawn into the grid, so output cannot forge it.
     Notice(String),
@@ -963,6 +968,11 @@ impl TerminalView {
         }
     }
 
+    /// A program in the terminal has asked for mouse events (a click is for it, not for us).
+    pub fn mouse_reporting(&self) -> bool {
+        self.mode().intersects(TermMode::MOUSE_MODE)
+    }
+
     fn mode(&self) -> TermMode {
         self.terminal
             .as_ref()
@@ -1150,6 +1160,95 @@ impl TerminalView {
         }
     }
 
+    /// The selected text (never empty), if there is a selection.
+    pub fn selection_text(&self) -> Option<String> {
+        let t = self.terminal.as_ref()?;
+        t.term
+            .lock()
+            .selection_to_string()
+            .filter(|s| !s.is_empty())
+    }
+
+    /// Select the whole grid, scrollback included.
+    pub fn select_all(&mut self, cx: &mut Context<Self>) {
+        let Some(t) = &self.terminal else { return };
+        let mut term = t.term.lock();
+        let (top, bottom, last) = {
+            let g = term.grid();
+            (g.topmost_line(), g.bottommost_line(), g.last_column())
+        };
+        let mut sel = Selection::new(
+            SelectionType::Simple,
+            GridPoint::new(top, alacritty_terminal::index::Column(0)),
+            Side::Left,
+        );
+        sel.update(GridPoint::new(bottom, last), Side::Right);
+        term.selection = Some(sel);
+        cx.notify();
+    }
+
+    fn clear_selection(&mut self, cx: &mut Context<Self>) {
+        let Some(t) = &self.terminal else { return };
+        t.term.lock().selection = None;
+        cx.notify();
+    }
+
+    /// Paste the clipboard, the way Ctrl+Shift+V does (bracketed paste, the host's questions).
+    pub fn paste_clipboard(&mut self, cx: &mut Context<Self>) {
+        self.paste(cx);
+    }
+
+    /// The web link in the cell at `pos` (the word there, on that row), if it is one.
+    fn url_at(&self, pos: Point<Pixels>) -> Option<String> {
+        let (l, t) = (self.layout()?, self.terminal.as_ref()?);
+        let (col, row, _) = l.cell_at(pos);
+        let term = t.term.lock();
+        let grid = term.grid();
+        let p = grid_point(0, row, grid.display_offset());
+        if p.line < grid.topmost_line() || p.line > grid.bottommost_line() {
+            return None;
+        }
+        let cells: Vec<char> = (0..grid.columns())
+            .map(|c| {
+                let cell = &grid[p.line][alacritty_terminal::index::Column(c)];
+                if cell
+                    .flags
+                    .contains(alacritty_terminal::term::cell::Flags::WIDE_CHAR_SPACER)
+                {
+                    '\0'
+                } else {
+                    cell.c
+                }
+            })
+            .collect();
+        crate::term_menu::url_in_row(&cells, col)
+    }
+
+    /// A right click that the program does not get: the menu, a copy or a paste (the setting).
+    fn right_click(&mut self, ev: &MouseDownEvent, cx: &mut Context<Self>) {
+        use crate::term_menu::{Decision, MenuRequest, as_http_url, decide};
+        let selection = self.selection_text();
+        match decide(self.settings.right_click, selection.is_some(), false) {
+            Decision::Report => {}
+            Decision::OpenMenu => {
+                let url = selection
+                    .as_deref()
+                    .and_then(as_http_url)
+                    .or_else(|| self.url_at(ev.position).filter(|_| selection.is_none()));
+                cx.emit(ViewEvent::ContextMenu(MenuRequest {
+                    at: ev.position,
+                    selection,
+                    url,
+                }));
+            }
+            Decision::CopyAndClear => {
+                self.copy(cx);
+                self.clear_selection(cx);
+            }
+            Decision::Paste => self.paste(cx),
+        }
+    }
+
     fn paste(&mut self, cx: &mut Context<Self>) {
         if self.terminal.is_none() {
             return;
@@ -1253,6 +1352,11 @@ impl TerminalView {
             }
             return;
         }
+        if ev.button == MouseButton::Right {
+            // With a mouse mode on, the press went to the program above; Shift brings it here.
+            self.right_click(ev, cx);
+            return;
+        }
         if ev.button != MouseButton::Left {
             return;
         }
@@ -1345,14 +1449,22 @@ fn next_session_token() -> u64 {
     NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Every line ending in pasted text (CR LF from Windows, LF, a lone CR) becomes one CR, the key a
+/// terminal's Enter sends, in both modes: inside a bracketed paste a CR LF pair would otherwise
+/// reach the program as two line breaks plus a stray CR (bash runs an empty line and sees `^M`).
+fn normalize_paste_newlines(text: &str) -> String {
+    text.replace("\r\n", "\r").replace('\n', "\r")
+}
+
 pub fn paste_bytes(text: &str, bracketed: bool) -> Vec<u8> {
+    let text = normalize_paste_newlines(text);
     if bracketed {
         let mut v = b"\x1b[200~".to_vec();
         v.extend(text.replace('\x1b', "").as_bytes());
         v.extend(b"\x1b[201~");
         v
     } else {
-        text.replace("\r\n", "\r").replace('\n', "\r").into_bytes()
+        text.into_bytes()
     }
 }
 
@@ -1833,6 +1945,25 @@ mod tests {
             paste_bytes("a\x1b[201~b", true),
             b"\x1b[200~a[201~b\x1b[201~"
         );
+    }
+
+    #[test]
+    fn windows_line_endings_are_one_enter_each_in_both_paste_modes() {
+        // rc.1 testing: text copied on Windows (CR LF) and pasted into a Linux shell with
+        // bracketed paste on arrived as CR LF, so every line ran an extra empty line and `^M`.
+        let text = "ls -l\r\necho one\r\necho two\nlast\rend";
+        assert_eq!(
+            paste_bytes(text, false),
+            b"ls -l\recho one\recho two\rlast\rend".to_vec()
+        );
+        assert_eq!(
+            paste_bytes(text, true),
+            b"\x1b[200~ls -l\recho one\recho two\rlast\rend\x1b[201~".to_vec()
+        );
+        for bracketed in [false, true] {
+            let bytes = paste_bytes("a\r\n\r\nb\r\n", bracketed);
+            assert!(!bytes.contains(&b'\n'), "{bytes:?}");
+        }
     }
 
     #[test]
