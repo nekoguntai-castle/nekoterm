@@ -114,6 +114,6 @@ mod header_tests {
     #[test]
     fn the_header_is_taller_than_the_chip_it_holds() {
         // The chip: a 14 px bar, 2 px of padding above and below, a 1 px border each side.
-        assert!(PANE_HEADER_HEIGHT >= 14.0 + 4.0 + 2.0);
+        const { assert!(PANE_HEADER_HEIGHT >= 14.0 + 4.0 + 2.0) };
     }
 }
