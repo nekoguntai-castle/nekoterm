@@ -120,6 +120,7 @@ check "H: the first (start-up) local tab has a log file" '[ -n "$LH" ]'
 check "H: it holds what the first tab showed" 'wait_for "$LH" "FIRST_TAB_42" 6'
 stop_app
 APP_ARGS="telnet 127.0.0.1:$TELNET_PORT" start_app
+sleep 1.3
 $XI type "tester"; key Return 1.0
 $XI type "secret-pw"; key Return 2.5
 $XI type 'echo TELNET_ARG_$((5*5))'; key Return 1.5
