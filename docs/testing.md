@@ -77,8 +77,9 @@ Forgejo Actions (`.forgejo/workflows/ci.yml`) runs on pushes to `main`, pull req
 `scripts/ci/classify-changes.sh` on pull requests and pushes to `main` so only the jobs affected
 by the changed paths run (nightly schedules and manual runs always run the full suite): `lint`
 (format check and clippy), `build` (release GUI binary and `nekoterm-seed-tests` helper for
-`selftest` and `e2e`), `test` (`cargo test`, update-hook checks in `target-update-hooks` via
-`NEKOTERM_HOOKS_TARGET`), `cross-windows`
+`selftest` and `e2e`), `test` (compiles workspace tests once, then runs workspace tests in
+`target/` and update-hook checks in `target-update-hooks/` via `NEKOTERM_HOOKS_TARGET` concurrently),
+`cross-windows`
 (compile and clippy for both Windows targets from Linux, see [windows-arm64.md](windows-arm64.md)),
 `selftest` (headless GUI under Xvfb + lavapipe, uploads `result.json` and the screenshot),
 `docker` (container runtime check; runs the SSH, telnet and in-band integration tests) and `e2e`
@@ -115,8 +116,8 @@ line starting with `skip` (a case that did not run must not look like a pass). E
 listed as `allow-skip` lines (none today: the CI image pre-bakes PowerShell 7.7.0, with
 `scripts/ci/install-pwsh.sh` as a fallback in `gui` if `pwsh` is missing, pinned by the sha256 GitHub
 publishes for the release asset, so the pwsh part of `test-shell-snippets.sh` runs; the Windows runs
-stay in `pwsh_snippet.rs`). Every script of a group runs even after one failed; in CI, `E2E_JOBS=3`
-runs up to three scripts concurrently per group (staggered by 2 seconds to reduce Xvfb display-picking
+stay in `pwsh_snippet.rs`). Every script of a group runs even after one failed; in CI, `E2E_JOBS=4`
+runs up to four scripts concurrently per group (staggered by 2 seconds to reduce Xvfb display-picking
 races, with non-interleaved grouped logs printed as each script finishes). `e2e-run.sh` also
 refuses a `target/release/nekoterm` whose `--version` says
 "test hooks", and stops starting scripts after 30 minutes (`E2E_GROUP_BUDGET`): the rest are listed as
