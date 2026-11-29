@@ -12,7 +12,7 @@ Back to the [README](../README.md). Links and command-line forms are in
 | Ctrl+Shift+N (also the `>_` button at the top of the sidebar, and the palette) | quick connect: SSH, Telnet or Serial; see "Quick connect" below |
 | Ctrl+Tab / Ctrl+Shift+Tab | next / previous tab |
 | Ctrl+Alt+1 to Ctrl+Alt+8, Ctrl+Alt+9 | switch to the tab with that number (shown at the start of the tab; setting "Show tab numbers"); 9 is always the last tab. Rebindable in Settings, Keybindings |
-| Ctrl+Alt+PageUp / Ctrl+Alt+PageDown | move the tab left / right (also in the tab's right-click menu and the palette); drag a tab along the strip to move it, Esc cancels the drag |
+| Ctrl+Alt+PageUp / Ctrl+Alt+PageDown | move the tab left / right (also in the tab's right-click menu and the palette); drag a tab along the strip to move it, or onto the terminal area to dock it as a split beside the pane under the pointer (left, right, top or bottom half; you drag a tab from the strip onto the content of the tab that is shown, not onto another tab in the strip); Esc cancels the drag |
 | Ctrl+Shift+C / Ctrl+Shift+V (also Shift+Insert) | copy selection / paste (bracketed when the app asked for it) |
 | Shift+PageUp / Shift+PageDown, mouse wheel | scroll back 10,000 lines |
 | mouse drag, double click, triple click | select text, word, line |

@@ -5,6 +5,7 @@
 #![allow(dead_code)]
 pub mod broadcast;
 pub mod display;
+pub mod dock;
 pub mod focus;
 pub mod icons;
 pub mod in_flight;
