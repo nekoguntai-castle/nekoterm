@@ -66,6 +66,7 @@ alive() { kill -0 "$APP" 2>/dev/null; }
 until_ok() { for _ in $(seq $(( ${2:-15} * 5 ))); do eval "$1" >/dev/null 2>&1 && return 0; sleep 0.2; done; return 1; }
 connections() { ss -Htnp state established "( dport = :$PORT_MODERN )" 2>/dev/null | grep -c "pid=$APP,"; }
 start_app() {
+  ensure_xvfb || exit 1   # the server can die between two launches (the app then panics at start)
   "$BIN" >>"$OUT/app.log" 2>&1 & APP=$!
   W=""; for _ in $(seq 150); do W=$(xwininfo -root -tree | grep -E '1000x640' | grep -oE '0x[0-9a-f]+' | head -1); [ -n "$W" ] && break; sleep 0.1; done
   [ -z "$W" ] && { echo "no window"; cat "$OUT/app.log"; exit 1; }
