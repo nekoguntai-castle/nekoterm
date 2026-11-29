@@ -8,12 +8,14 @@
 //!   bounded input, output coalescing, writer and reader threads.
 //! * [`text`]: making text from outside safe to show.
 
+mod fault;
 mod session;
 pub mod text;
 
 #[cfg(any(feature = "telnet", feature = "serial"))]
 mod engine;
 
+pub use fault::{Fault, NameNotResolved, name_not_resolved};
 pub use session::*;
 
 #[cfg(feature = "telnet")]

@@ -1,3 +1,4 @@
+| rc.3: disconnect banner (replaces "login failures in plain words", which has no row on main) | Windows | `feat/disconnect-banner` | in review | When an SSH, telnet or serial session ends or fails, the pane shows a banner with the reason in plain words (mapped from the error types: `disconnect::Reason`, core `stream::Fault`, `SshError`), coloured error or calm, and the letters R (reconnect), E (edit host/port/user and retry in the same tab, one-off, no saved secret sent) and C (close), also as buttons; active only while the session is down, only in the focused pane, not on key repeat. Pure logic and tests in `disconnect.rs`; page `docs/features/disconnect-banner.md`. Local shells unchanged. Not seen on screen yet. |
 # NekoTerm task tracker
 
 Where the project stands, what is being worked on and by whom, and what comes next. The repository is the source of truth: if two sessions did the same work, it is resolved here.

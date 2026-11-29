@@ -180,7 +180,10 @@ fn pty_that_cannot_start_still_gives_a_session_and_one_final_event() {
     let evs = collect(&mut rx);
     let end = end_of(&evs);
     assert!(
-        matches!(end, SessionEnd::Failed(_) | SessionEnd::Exited(_)),
+        matches!(
+            end,
+            SessionEnd::Failed(_) | SessionEnd::Faulted { .. } | SessionEnd::Exited(_)
+        ),
         "{end:?}"
     );
     assert!(s.state().is_final());
@@ -264,7 +267,16 @@ mod telnet {
         // Nobody listens.
         let (s, mut rx) = connect_telnet("127.0.0.1", 1, TelnetOptions::new(80, 24));
         let end = end_of(&collect(&mut rx));
-        assert!(matches!(end, SessionEnd::Failed(_)), "{end:?}");
+        assert!(
+            matches!(
+                end,
+                SessionEnd::Faulted {
+                    fault: nekoterm_core::stream::Fault::Refused,
+                    ..
+                }
+            ),
+            "{end:?}"
+        );
         assert!(s.state().is_final());
     }
 
@@ -363,11 +375,17 @@ mod serial {
             std::thread::sleep(Duration::from_millis(5));
         }
         drop(master);
-        assert!(matches!(end_of(&collect(&mut rx)), SessionEnd::Failed(_)));
+        assert!(matches!(
+            end_of(&collect(&mut rx)),
+            SessionEnd::Failed(_) | SessionEnd::Faulted { .. }
+        ));
 
         // Nothing there.
         let (s, mut rx) = open_serial("/dev/nekoterm-no-such-port", SerialOptions::new(9600));
-        assert!(matches!(end_of(&collect(&mut rx)), SessionEnd::Failed(_)));
+        assert!(matches!(
+            end_of(&collect(&mut rx)),
+            SessionEnd::Failed(_) | SessionEnd::Faulted { .. }
+        ));
         assert!(s.state().is_final());
     }
 }

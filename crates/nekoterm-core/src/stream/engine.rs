@@ -691,7 +691,7 @@ pub(crate) fn run_reader(
             }
             Ok(Read::Timeout) => r = out.on_timer(now),
             Ok(Read::Eof) => stop = Some(SessionEnd::ClosedByRemote),
-            Err(e) => stop = Some(SessionEnd::Failed(format!("read failed: {e}"))),
+            Err(e) => stop = Some(SessionEnd::faulted("read failed", &e)),
         }
         if r.is_ok() && !side.is_empty() {
             r = emit_side(&mut out, &mut side);

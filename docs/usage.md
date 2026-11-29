@@ -97,9 +97,9 @@ and hop, with control and bidi characters stripped; NekoTerm's own dialogs (pass
 asking, and never reuse server text as a title. Nothing secret is logged or stored; new
 host keys go to `~/.ssh/known_hosts` (override with `NEKOTERM_KNOWN_HOSTS`; `NEKOTERM_SSH_CONFIG` overrides the config path).
 
-While connecting the tab shows progress, and a failure shows the reason ("Connection failed: ...") with Enter to retry. When the
+While connecting the tab shows progress, and a failure shows the reason in plain words (see [the disconnect banner](features/disconnect-banner.md)) with R to retry, E to edit and retry, C to close (Enter still retries). When the
 session ends the tab behaves as follows: exit status 0 closes the tab; a non-zero exit, a signal death or a lost connection keeps the
-tab with its scrollback and a status line ("Disconnected: connection lost ... Press Enter to reconnect"). Reconnecting starts a fresh
+tab with its scrollback and the same banner ("The connection was lost", R, E, C). Reconnecting starts a fresh
 terminal in the same tab (the previous scrollback is dropped at that point). The PTY request carries the window size the tab will
 have (estimated from the window and font before the first paint; a window-change is sent if the real grid differs).
 

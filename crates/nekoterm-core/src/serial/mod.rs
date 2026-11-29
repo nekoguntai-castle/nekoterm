@@ -835,7 +835,7 @@ fn start(
     input_rx: mpsc::Receiver<Chunk>,
     opts: SerialOptions,
 ) -> Result<SerialSource, SessionEnd> {
-    let fail = |what: &str, e: io::Error| SessionEnd::Failed(format!("{what}: {e}"));
+    let fail = |what: &str, e: io::Error| SessionEnd::faulted(what, &e);
     let fast = opts.local_echo || opts.reconnect.is_some();
     let tick = if fast { TICK_FAST } else { TICK_IDLE };
     let identity = (env.identify)(&ctl.name);

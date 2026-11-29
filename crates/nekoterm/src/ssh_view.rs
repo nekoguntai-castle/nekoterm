@@ -6,9 +6,11 @@
 //! when taken); nothing secret is logged or written to disk. Saved passwords from a
 //! bookmark are supplied by the [`SavedSecretsPrompter`] so only missing answers are asked.
 
+use crate::banner::{Click, DownBanner, EditForm};
 use crate::connect::{
     SavedSecrets, SavedSecretsPrompter, SharedCapture, TypedCapture, forward_failures,
 };
+use crate::disconnect::{self, Action, FormKind, KeyOutcome, Mods, Reason, Transport};
 use crate::files::{FilesEvent, FilesView};
 use crate::session::SessionEnd;
 use crate::ssh_session;
@@ -340,10 +342,18 @@ pub enum State {
     Running,
     /// The session ended and the tab stays (non-zero exit, signal, lost connection).
     Ended(SessionEnd),
-    /// Could not connect (host unreachable, auth failed, host key refused, ...).
-    Failed(String),
+    /// Could not connect (host unreachable, auth failed, host key refused, ...), and why.
+    Failed(Reason),
     /// Ended cleanly; the tab is about to close.
     Closed,
+}
+
+impl State {
+    /// The session is down (ended, or never came up): the disconnect banner and its letters belong
+    /// to exactly these states and no others.
+    pub fn is_down(&self) -> bool {
+        matches!(self, State::Ended(_) | State::Failed(_))
+    }
 }
 
 pub enum SshEvent {
@@ -458,6 +468,9 @@ pub struct SshView {
     _watch: Option<AbortOnDrop>,
     /// Messages of the current connection attempt (kept to hand the watcher its sender).
     msg_tx: Option<mpsc::UnboundedSender<UiMsg>>,
+    /// The "edit and retry" form of the disconnect banner. Only meaningful while the session is down
+    /// ([`SshView::edit_open`] checks that); a new attempt drops it.
+    edit: Option<EditForm>,
 }
 
 /// How long the "save password?" notice stays (the secret is dropped when it goes).
@@ -524,6 +537,14 @@ impl Focusable for SshView {
             && let Some(f) = p.fields.get(p.cur)
         {
             return f.read(cx).focus_handle(cx);
+        }
+        if self.edit_open()
+            && let Some(h) = self
+                .edit
+                .as_ref()
+                .and_then(|e| e.handles(cx).into_iter().next())
+        {
+            return h;
         }
         match (&self.term, &self.files) {
             (Some(t), _) => t.read(cx).focus_handle(cx),
@@ -721,6 +742,7 @@ impl SshView {
             _files_sub: None,
             _watch: None,
             msg_tx: None,
+            edit: None,
         };
         let first = v.first_saved.take().unwrap_or_default();
         v.start_connect(first, window, cx);
@@ -730,7 +752,7 @@ impl SshView {
     /// A modal prompt (password, passphrase, host key, keyboard-interactive) is showing in this
     /// tab and owns the keyboard.
     pub fn has_prompt(&self) -> bool {
-        self.prompt.is_some()
+        self.prompt.is_some() || self.edit_open()
     }
 
     pub fn bookmark_id(&self) -> Option<&str> {
@@ -797,6 +819,9 @@ impl SshView {
         }
         if let Some(p) = &self.prompt {
             v.extend(p.fields.iter().map(|f| f.read(cx).focus_handle(cx)));
+        }
+        if let Some(e) = &self.edit {
+            v.extend(e.handles(cx));
         }
         v
     }
@@ -996,6 +1021,7 @@ impl SshView {
 
     fn start_connect(&mut self, saved: SavedSecrets, window: &mut Window, cx: &mut Context<Self>) {
         self.restart_guard.new_attempt();
+        self.edit = None;
         // Dropping the previous terminal/connection releases everything it held. A file browser
         // stays (its listing, selection and transfer queue outlive a reconnect) and is told.
         self.term = None;
@@ -1167,7 +1193,7 @@ impl SshView {
         });
         match spawned {
             Ok(h) => self._connect = Some(AbortOnDrop(h)),
-            Err(e) => self.state = State::Failed(e.to_string()),
+            Err(e) => self.state = State::Failed(Reason::Other(e.to_string())),
         }
         self._pump = Some(cx.spawn_in(window, async move |this, cx| {
             while let Some(m) = rx.next().await {
@@ -1465,6 +1491,7 @@ impl SshView {
                 if let Some(mut p) = self.prompt.take() {
                     p.finish(false, cx);
                 }
+                let reason = Reason::from_ssh(&e);
                 let why = match e {
                     SshError::Cancelled => "cancelled".to_string(),
                     other => other.to_string(),
@@ -1472,7 +1499,7 @@ impl SshView {
                 if self.files_mode {
                     self.files_down(&why, cx);
                 }
-                self.state = State::Failed(why);
+                self.state = State::Failed(reason);
                 if let Ok(mut c) = self.capture.lock() {
                     drop(c.take());
                 }
@@ -1529,7 +1556,9 @@ impl SshView {
                     self.files = Some(view);
                 }
                 Err(e) => {
-                    self.state = State::Failed(format!("the file browser could not start: {e}"));
+                    self.state = State::Failed(Reason::Other(format!(
+                        "the file browser could not start: {e}"
+                    )));
                     return false;
                 }
             }
@@ -1558,7 +1587,7 @@ impl SshView {
         if self.files_mode {
             self.files_down("cancelled", cx);
         }
-        self.state = State::Failed("cancelled".into());
+        self.state = State::Failed(Reason::Cancelled);
         cx.emit(SshEvent::WantsFocus);
         cx.emit(SshEvent::TitleChanged);
         cx.notify();
@@ -1566,14 +1595,48 @@ impl SshView {
 
     /// Keys for the reconnect / cancel states, ahead of the terminal. (Prompt keys are handled
     /// by the prompt's own fields.)
-    fn on_key(&mut self, ev: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
-        if self.prompt.is_some() {
+    fn on_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        // The edit form's fields take every key while it is open.
+        if self.prompt.is_some() || self.edit_open() {
             return;
         }
         let ks = &ev.keystroke;
         let m = ks.modifiers;
+        // The banner's letters, only while the session is down and the keyboard is in the panes.
+        if disconnect::letters_active(self.down(), self.edit_open())
+            && crate::ui::focus::terminal_accepts_input(cx)
+        {
+            let mods = Mods {
+                control: m.control,
+                alt: m.alt,
+                platform: m.platform,
+            };
+            match disconnect::key_outcome(&ks.key, mods, ev.is_held) {
+                KeyOutcome::Run(a) => {
+                    cx.stop_propagation();
+                    self.run_action(a, window, cx);
+                    return;
+                }
+                KeyOutcome::Swallow => {
+                    cx.stop_propagation();
+                    return;
+                }
+                KeyOutcome::Pass => {}
+            }
+        }
         match (&self.state, ks.key.as_str()) {
-            (State::Ended(_) | State::Failed(_), "enter") if !m.control && !m.alt && !m.shift => {
+            (State::Ended(_) | State::Failed(_), "enter")
+                if disconnect::enter_reconnects(
+                    "enter",
+                    m.shift,
+                    Mods {
+                        control: m.control,
+                        alt: m.alt,
+                        platform: m.platform,
+                    },
+                    ev.is_held,
+                ) =>
+            {
                 cx.stop_propagation();
                 self.request_reconnect(cx);
             }
@@ -1827,30 +1890,134 @@ impl SshView {
             .into_any_element()
     }
 
-    fn banner(&self) -> Option<AnyElement> {
-        let t = &self.theme;
-        let (msg, color) = match &self.state {
-            State::Ended(end) => (
-                format!(
-                    "Disconnected: {}. Press Enter to reconnect, Ctrl+Shift+X to close this pane.",
-                    end.describe()
-                ),
-                t.ansi[11],
-            ),
-            State::Failed(why) => (
-                format!(
-                    "Connection failed: {why}. Press Enter to retry, Ctrl+Shift+X to close this pane."
-                ),
-                t.ansi[9],
-            ),
-            _ => return None,
+    /// The session is down (ended, or never came up): the disconnect banner is showing and its
+    /// letters are live. Derived from the state, never a flag of its own.
+    fn down(&self) -> bool {
+        self.state.is_down()
+    }
+
+    /// The edit form is open: only while down, so a new attempt can never leave a form behind.
+    fn edit_open(&self) -> bool {
+        self.down() && self.edit.is_some()
+    }
+
+    /// Why the session is down, if it is.
+    fn reason(&self) -> Option<Reason> {
+        match &self.state {
+            State::Ended(end) => Some(Reason::from_end(Transport::Ssh, end, true)),
+            State::Failed(r) => Some(r.clone()),
+            _ => None,
+        }
+    }
+
+    fn run_action(&mut self, a: Action, window: &mut Window, cx: &mut Context<Self>) {
+        if !disconnect::letters_active(self.down(), self.edit_open()) {
+            return;
+        }
+        match a {
+            Action::Reconnect => self.request_reconnect(cx),
+            Action::Edit => self.open_edit(window, cx),
+            Action::Close => cx.emit(SshEvent::Close),
+        }
+    }
+
+    fn open_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.down() {
+            return;
+        }
+        let t = &self.start.opts.target;
+        let initial = [t.host.clone(), t.port.to_string(), t.user.clone()];
+        self.edit = Some(EditForm::open(
+            FormKind::Ssh,
+            &initial,
+            |this: &mut SshView, ev, window, cx| this.on_edit_event(ev, window, cx),
+            window,
+            cx,
+        ));
+        cx.emit(SshEvent::WantsFocus);
+        cx.notify();
+    }
+
+    fn on_edit_event(&mut self, ev: &FieldEvent, window: &mut Window, cx: &mut Context<Self>) {
+        match ev {
+            FieldEvent::Submit => self.submit_edit(window, cx),
+            FieldEvent::Cancel => self.close_edit(cx),
+            FieldEvent::Changed => {
+                if let Some(e) = self.edit.as_mut() {
+                    e.mark_error(None, cx);
+                }
+            }
+        }
+    }
+
+    fn close_edit(&mut self, cx: &mut Context<Self>) {
+        if self.edit.take().is_some() {
+            cx.emit(SshEvent::WantsFocus);
+            cx.notify();
+        }
+    }
+
+    fn submit_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.edit_open() {
+            return;
+        }
+        let Some(values) = self.edit.as_ref().map(|e| e.values(cx)) else {
+            return;
         };
-        Some(crate::banner::end_banner_sized(
-            t,
+        match disconnect::validate(FormKind::Ssh, &values) {
+            Ok(t) => self.retry_edited(t, window, cx),
+            Err(e) => {
+                if let Some(f) = self.edit.as_mut() {
+                    f.mark_error(Some(e), cx);
+                }
+                cx.notify();
+            }
+        }
+    }
+
+    /// Connect again to an edited host, port and user, in this same tab. A one-off: the bookmark is
+    /// not changed, no saved secret is sent to the edited login, and no "save password" is offered
+    /// for it (the destination is cleared).
+    fn retry_edited(&mut self, t: disconnect::Target, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.down() {
+            return;
+        }
+        let target = &mut self.start.opts.target;
+        target.host = t.host;
+        target.port = t.port;
+        target.user = t.user;
+        self.start.label = format!("{}@{}", target.user, target.host);
+        self.start.destination = None;
+        self.restart_same(SavedSecrets::default(), window, cx);
+    }
+
+    fn on_banner_click(&mut self, c: Click, window: &mut Window, cx: &mut Context<Self>) {
+        match c {
+            Click::Act(a) => self.run_action(a, window, cx),
+            Click::Submit => self.submit_edit(window, cx),
+            Click::Back => self.close_edit(cx),
+        }
+    }
+
+    fn banner(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let reason = self.reason()?;
+        let shown = reason.shown();
+        let form = self.edit.as_ref().filter(|_| self.edit_open());
+        let hint = disconnect::form_hint(self.start.bookmark_id.is_some(), self.start.private);
+        let theme = self.theme.clone();
+        Some(crate::banner::down_banner(
+            &theme,
             self.settings.font.family.clone(),
             self.settings.font_size,
-            msg,
-            color,
+            DownBanner {
+                shown: &shown,
+                notes: Vec::new(),
+                wait: None,
+                form,
+                hint,
+            },
+            cx,
+            |this: &mut SshView, c, window, cx| this.on_banner_click(c, window, cx),
         ))
     }
 
@@ -2097,7 +2264,7 @@ impl Render for SshView {
             let b = self.prompt_box(p, &pal, cx);
             root = root.child(b);
         }
-        if let Some(b) = self.banner() {
+        if let Some(b) = self.banner(cx) {
             root = root.child(b);
         }
         if let Some(n) = self.notice_bar(&pal, cx) {
@@ -2139,6 +2306,36 @@ fn x11_plan_for(files_mode: bool, wanted: crate::x11::Plan) -> crate::x11::Plan 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_banner_letters_belong_to_the_down_states_only() {
+        let down = [
+            State::Ended(SessionEnd::ClosedByRemote),
+            State::Failed(Reason::Refused),
+        ];
+        let up = [
+            State::Connecting,
+            State::Authenticating,
+            State::Running,
+            State::Closed,
+        ];
+        for s in &down {
+            assert!(
+                s.is_down() && disconnect::letters_active(s.is_down(), false),
+                "{s:?}"
+            );
+            assert!(
+                !disconnect::letters_active(s.is_down(), true),
+                "form open: {s:?}"
+            );
+        }
+        for s in &up {
+            assert!(
+                !s.is_down() && !disconnect::letters_active(s.is_down(), false),
+                "{s:?}"
+            );
+        }
+    }
 
     #[test]
     fn a_files_pane_never_forwards_x11_whatever_the_bookmark_says() {

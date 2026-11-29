@@ -374,7 +374,7 @@ fn a_second_open_of_a_busy_port_fails() {
     let (_s, _c) = open(&p, SerialOptions::new(9600));
     assert!(matches!(
         open_result(&p.path, SerialOptions::new(9600)),
-        Err(SessionEnd::Failed(_))
+        Err(SessionEnd::Failed(_) | SessionEnd::Faulted { .. })
     ));
 }
 
@@ -387,7 +387,7 @@ fn unplugging_without_reconnect_ends_the_session_as_failed_exactly_once() {
     assert!(c.wait_contains(b"before", T));
     p.unplug();
     match c.wait_end(T) {
-        Some(SessionEnd::Failed(why)) => assert!(
+        Some(SessionEnd::Faulted { why, .. } | SessionEnd::Failed(why)) => assert!(
             why.contains("read failed") || why.contains("closed"),
             "{why}"
         ),
@@ -489,7 +489,7 @@ fn reconnect_gives_up_after_the_limit() {
     let (_s, mut c) = open(&p, o);
     p.unplug();
     match c.wait_end(T) {
-        Some(SessionEnd::Failed(_)) => {}
+        Some(SessionEnd::Failed(_) | SessionEnd::Faulted { .. }) => {}
         other => panic!("{other:?}"),
     }
 }
@@ -552,14 +552,14 @@ fn bad_arguments_are_errors() {
         assert!(
             matches!(
                 open_result(name, SerialOptions::new(baud)),
-                Err(SessionEnd::Failed(_))
+                Err(SessionEnd::Failed(_) | SessionEnd::Faulted { .. })
             ),
             "{name:?}"
         );
     }
     let p = Pty::new();
     assert!(
-        matches!(open_result(&p.path, SerialOptions::new(0)), Err(SessionEnd::Failed(m)) if m.contains("baud"))
+        matches!(open_result(&p.path, SerialOptions::new(0)), Err(SessionEnd::Failed(m) | SessionEnd::Faulted { why: m, .. }) if m.contains("baud"))
     );
 }
 
