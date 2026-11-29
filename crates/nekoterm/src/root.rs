@@ -490,6 +490,10 @@ pub struct Root {
     panel: crate::left_panel::PanelState,
     /// Remote browsers docked in the left panel, one per host (`root/left.rs`).
     docks: Vec<left::Dock>,
+    /// Hosts whose docked browser is being opened (a connect, a question), and since when.
+    dock_opening: HashMap<files_toggle::HostKey, Instant>,
+    /// The view mode the user chose (what is saved); `panel.mode` may show more for now.
+    panel_saved_mode: crate::left_panel::PanelMode,
     /// The local browser of the docked Files view.
     local: Option<(Entity<crate::files::local::LocalView>, Subscription)>,
     /// Where the stacked halves last painted: (top, height), for the divider drags.
@@ -857,6 +861,8 @@ impl Root {
             sidebar_width: DEFAULT_SIDEBAR_WIDTH,
             panel: Default::default(),
             docks: Vec::new(),
+            dock_opening: HashMap::new(),
+            panel_saved_mode: Default::default(),
             local: None,
             left_stack: Rc::new(Cell::new(None)),
             files_stack: Rc::new(Cell::new(None)),
@@ -3274,6 +3280,9 @@ impl Root {
         }
         self.prune_quick_saves();
         self.sync_unlock_dialog(window, cx);
+        if !self.ws.is_empty() {
+            self.reap_docks(window, cx);
+        }
         self.after_tab_removed(idx, window, cx);
     }
 
@@ -3316,6 +3325,9 @@ impl Root {
         self.pending.drop_pane(id);
         self.prune_quick_saves();
         self.sync_unlock_dialog(window, cx);
+        if !self.ws.is_empty() {
+            self.reap_docks(window, cx);
+        }
         match fate {
             TabFate::Removed { tab, .. } => self.after_tab_removed(tab, window, cx),
             TabFate::Kept { tab, .. } => {
@@ -3515,6 +3527,7 @@ impl Root {
                             .active_pane()
                             .is_some_and(|(_, p)| p.view.handles(cx).contains(&h))
                             || h == self.sidebar.read(cx).focus_handle(cx)
+                            || self.dock_owns_handle(&h, cx)
                     }
                     Layer::Modal(_) | Layer::Palette => self
                         .focus_target(owner, cx)

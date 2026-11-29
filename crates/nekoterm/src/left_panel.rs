@@ -262,31 +262,110 @@ pub fn files_key(
 pub const AUTO_COLLAPSE_WIDTH: f32 = 900.0;
 
 /// Is the left panel shown? `pref` is the user's own choice (remembered); `forced_open` says the
-/// user opened it while the window was narrow. A narrow window hides the panel unless the user
-/// opened it there; a wide one follows the user's choice.
+/// user opened it for now while the window was narrow. A wide window follows the user's choice;
+/// a narrow one shows the panel only while it is opened for now.
 pub fn sidebar_shown(pref: bool, forced_open: bool, window_width: f32) -> bool {
     if window_width < AUTO_COLLAPSE_WIDTH {
-        pref && forced_open
+        forced_open
     } else {
         pref
     }
 }
 
 /// The user's toggle: the new `(pref, forced_open)`.
-/// * Hiding it in a wide window is the user's choice and is remembered.
-/// * Hiding what they opened in a narrow window only ends that opening: wide again, their
-///   remembered choice shows it.
-/// * Showing it remembers the choice, and in a narrow window marks it as opened there.
+/// * In a wide window it flips the remembered choice.
+/// * In a narrow window it only opens or closes the panel for now: the remembered choice is
+///   not touched (a peek is not a decision).
 pub fn sidebar_toggled(pref: bool, forced_open: bool, window_width: f32) -> (bool, bool) {
-    let narrow = window_width < AUTO_COLLAPSE_WIDTH;
-    if sidebar_shown(pref, forced_open, window_width) {
-        if narrow {
-            (pref, false)
-        } else {
-            (false, forced_open)
-        }
+    if window_width < AUTO_COLLAPSE_WIDTH {
+        (pref, !forced_open)
     } else {
-        (true, narrow)
+        (!pref, false)
+    }
+}
+
+/// What to do with a docked browser once a tab or pane has closed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DockFate {
+    /// A pane of the host is still open: the browser stays.
+    Keep,
+    /// Close it now.
+    Close,
+    /// Transfers are running: ask before closing.
+    Ask,
+}
+
+/// The fate of the docked browser of a host. A private connection's browser never outlives its
+/// private tab (what it listed and queued belongs to that tab); any other goes with the last
+/// pane of its host, after a question while transfers are running.
+pub fn dock_fate(private: bool, host_has_pane: bool, transfers_running: bool) -> DockFate {
+    if host_has_pane {
+        DockFate::Keep
+    } else if private || !transfers_running {
+        DockFate::Close
+    } else {
+        DockFate::Ask
+    }
+}
+
+/// How long a started opening of a host's browser blocks a second one (an unlock question or a
+/// host key question can be open that long; after it the opening is taken as given up).
+pub const OPENING_WINDOW: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// May a browser for a host be opened now? `exists`: one is docked already; `opening_for`: how
+/// long ago another opening of the same host started (None: none under way).
+pub fn may_open_dock(exists: bool, opening_for: Option<std::time::Duration>) -> bool {
+    !exists && opening_for.is_none_or(|d| d >= OPENING_WINDOW)
+}
+
+/// Where the local browser is and where a running listing is taking it. The place shown only
+/// changes when the listing of the new folder succeeded: a folder that cannot be read leaves the
+/// browser where it was.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Nav<T: Clone + PartialEq> {
+    shown: T,
+    target: T,
+}
+
+impl<T: Clone + PartialEq> Nav<T> {
+    pub fn new(at: T) -> Nav<T> {
+        Nav {
+            shown: at.clone(),
+            target: at,
+        }
+    }
+
+    pub fn shown(&self) -> &T {
+        &self.shown
+    }
+
+    pub fn target(&self) -> &T {
+        &self.target
+    }
+
+    /// Start going to `to` (the place shown does not change yet).
+    pub fn go(&mut self, to: T) {
+        self.target = to;
+    }
+
+    /// The listing of `loc` finished. True when it is the one under way and moved the browser
+    /// to a new place (false for a refresh or a listing of a place already left).
+    pub fn arrived(&mut self, loc: &T) -> bool {
+        if *loc != self.target {
+            return false;
+        }
+        let moved = self.shown != self.target;
+        self.shown = self.target.clone();
+        moved
+    }
+
+    /// The listing of `loc` failed: stay where the browser was. False for a stale listing.
+    pub fn failed(&mut self, loc: &T) -> bool {
+        if *loc != self.target {
+            return false;
+        }
+        self.target = self.shown.clone();
+        true
     }
 }
 
@@ -468,23 +547,30 @@ mod tests {
 #[cfg(test)]
 mod sidebar_tests {
     use super::*;
+    use std::time::Duration;
 
     #[test]
-    fn a_narrow_window_hides_the_panel_unless_the_user_opened_it_there() {
+    fn a_narrow_window_hides_the_panel_unless_it_is_opened_for_now() {
         assert!(!sidebar_shown(true, false, 899.0));
         assert!(sidebar_shown(true, true, 899.0));
+        assert!(
+            sidebar_shown(false, true, 899.0),
+            "a peek works when it was turned off too"
+        );
         assert!(sidebar_shown(true, false, 900.0));
         assert!(!sidebar_shown(false, false, 1400.0));
-        // An opening made in a narrow window does nothing for a user who turned the panel off.
-        assert!(!sidebar_shown(false, true, 700.0));
     }
 
     #[test]
-    fn opening_in_a_narrow_window_is_remembered_as_the_users_choice() {
-        let (pref, forced) = sidebar_toggled(true, false, 700.0);
+    fn a_peek_in_a_narrow_window_keeps_the_remembered_choice() {
+        let (pref, forced) = sidebar_toggled(false, false, 700.0);
+        assert!(!pref, "the choice made in a wide window is not overwritten");
         assert!(sidebar_shown(pref, forced, 700.0));
-        assert!(pref);
-        // Closing it again ends the opening only: a wide window shows it as the user had it.
+        let (pref, forced) = sidebar_toggled(pref, forced, 700.0);
+        assert!(!sidebar_shown(pref, forced, 700.0));
+        assert!(!pref);
+        let (pref, forced) = sidebar_toggled(true, false, 700.0);
+        assert!(pref && forced);
         let (pref, forced) = sidebar_toggled(pref, forced, 700.0);
         assert!(!sidebar_shown(pref, forced, 700.0));
         assert!(sidebar_shown(pref, forced, 1200.0));
@@ -498,5 +584,61 @@ mod sidebar_tests {
         assert!(!sidebar_shown(pref, forced, 700.0));
         let (pref, forced) = sidebar_toggled(pref, forced, 1200.0);
         assert!(pref && sidebar_shown(pref, forced, 1200.0));
+    }
+
+    #[test]
+    fn the_last_pane_of_a_host_takes_its_browser_with_it() {
+        assert_eq!(dock_fate(false, true, false), DockFate::Keep);
+        assert_eq!(dock_fate(false, true, true), DockFate::Keep);
+        assert_eq!(dock_fate(false, false, false), DockFate::Close);
+        assert_eq!(dock_fate(false, false, true), DockFate::Ask);
+    }
+
+    #[test]
+    fn a_private_browser_never_outlives_its_private_tab() {
+        assert_eq!(dock_fate(true, false, false), DockFate::Close);
+        assert_eq!(
+            dock_fate(true, false, true),
+            DockFate::Close,
+            "no question: it goes"
+        );
+        assert_eq!(dock_fate(true, true, true), DockFate::Keep);
+    }
+
+    #[test]
+    fn a_second_opening_of_the_same_host_is_ignored_while_the_first_is_under_way() {
+        assert!(may_open_dock(false, None));
+        assert!(!may_open_dock(true, None), "one is docked already");
+        assert!(!may_open_dock(false, Some(Duration::from_secs(5))));
+        assert!(
+            may_open_dock(false, Some(OPENING_WINDOW)),
+            "a given-up opening does not block"
+        );
+    }
+
+    #[test]
+    fn the_local_browser_moves_only_when_the_new_folder_was_read() {
+        let mut n = Nav::new("a".to_string());
+        n.go("b".to_string());
+        assert_eq!(n.shown(), "a", "not moved before the read");
+        assert!(n.failed(&"b".to_string()));
+        assert_eq!((n.shown().as_str(), n.target().as_str()), ("a", "a"));
+        n.go("c".to_string());
+        assert!(n.arrived(&"c".to_string()), "moved");
+        assert_eq!(n.shown(), "c");
+        // A refresh is not a move.
+        n.go("c".to_string());
+        assert!(!n.arrived(&"c".to_string()));
+    }
+
+    #[test]
+    fn a_listing_of_a_folder_already_left_changes_nothing() {
+        let mut n = Nav::new("a".to_string());
+        n.go("b".to_string());
+        n.go("c".to_string());
+        assert!(!n.arrived(&"b".to_string()));
+        assert!(!n.failed(&"b".to_string()));
+        assert_eq!(n.shown(), "a");
+        assert!(n.arrived(&"c".to_string()));
     }
 }

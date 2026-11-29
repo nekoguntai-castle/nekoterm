@@ -18,7 +18,7 @@
 use crate::ui::panes::PaneId;
 
 /// What makes two SSH panes "the same host" for the Files toggle.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum HostKey {
     /// Opened from this bookmark.
     Bookmark(String),

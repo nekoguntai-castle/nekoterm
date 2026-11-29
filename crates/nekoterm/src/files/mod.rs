@@ -3073,3 +3073,25 @@ mod tests {
         assert!(p.client().await.is_err());
     }
 }
+
+#[cfg(all(test, not(windows)))]
+mod focus_tests {
+    use super::*;
+    use gpui::TestAppContext;
+
+    /// Every field the Files view can hold the keyboard in is listed in `handles` (see the same
+    /// test of the local browser).
+    #[gpui::test]
+    fn the_remote_browser_lists_every_focusable_child(cx: &mut TestAppContext) {
+        let queue = TransferQueue::new(Default::default()).expect("queue");
+        let (view, cx) = cx.add_window_view(|_, cx| FilesView::new("host".into(), queue, cx));
+        cx.update(|_, cx| {
+            let v = view.read(cx);
+            let listed = v.handles(cx);
+            assert_eq!(listed.len(), 3, "list, path bar, filter box");
+            assert!(listed.contains(&v.focus));
+            assert!(listed.contains(&v.path_field.read(cx).focus_handle(cx)));
+            assert!(listed.contains(&v.filter_field.read(cx).focus_handle(cx)));
+        });
+    }
+}
