@@ -56,6 +56,9 @@ Xvfb "$DISPLAY" -screen 0 1280x800x24 >"$OUT/xvfb.log" 2>&1 & XVFB=$!
 cleanup() { kill ${POKER:-0} ${APP:-0} $XVFB 2>/dev/null; bash "$ROOT/crates/nekoterm-core/tests/fixture/fixture.sh" stop >/dev/null 2>&1; }
 trap cleanup EXIT
 for _ in $(seq 50); do [ -e "/tmp/.X11-unix/X$N" ] && break; sleep 0.1; done
+# The socket file can exist before Xvfb accepts connections; the app panics ("Failed to initialize X11
+# client") if it starts too early. Wait until the server answers (scripts/lib-xvfb.sh).
+. "$ROOT/scripts/lib-xvfb.sh"; ensure_xvfb || exit 1
 XI="python3 $ROOT/scripts/xinput.py"
 FAIL=0
 check() { if eval "$2"; then echo "ok:   $1"; else echo "FAIL: $1"; FAIL=1; fi; }

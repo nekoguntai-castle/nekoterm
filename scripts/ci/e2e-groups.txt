@@ -10,7 +10,7 @@
 #   gui      no container needed (own fake devices and servers); ubuntu-latest runner
 #   ssh-1    SSH fixture; docker-socket runner
 #   ssh-2    SSH fixture; docker-socket runner
-#   mixed    telnet fixture (e2e-telnet, e2e-logging), both (e2e-deep-links) or SSH (e2e-batch); docker-socket runner
+#   mixed    telnet fixture (e2e-telnet, e2e-logging), both (e2e-deep-links) or SSH (e2e-batch, e2e-quick-commands); docker-socket runner
 # Balance: keep every group under about 25 minutes (the job timeout is 40).
 #
 # group   script
@@ -28,11 +28,11 @@ ssh-1     e2e-x11.sh
 ssh-2     e2e-paths.sh
 ssh-2     e2e-panes.sh
 ssh-2     e2e-sftp-browser.sh
-ssh-2     e2e-quick-commands.sh
 mixed     e2e-telnet.sh
 mixed     e2e-logging.sh
 mixed     e2e-deep-links.sh
 mixed     e2e-batch.sh
+mixed     e2e-quick-commands.sh
 
 # Skips that are expected in CI (the script prints "skip: ..." when a tool is missing): none today. Anything
 # starting with "skip" fails the script. (An "allow-skip <script> <text>" line would list one.) The job installs
