@@ -2437,6 +2437,19 @@ impl Root {
     /// Close one pane, asking first when its session is running (with "confirm on close" on).
     /// The last pane of a tab is the tab: that goes through the tab's own question.
     fn request_close_pane(&mut self, id: PaneId, window: &mut Window, cx: &mut Context<Self>) {
+        self.request_close_pane_back_to(id, None, window, cx);
+    }
+
+    /// `request_close_pane`, and once the pane is really going to close (after the answer, when
+    /// there is a question) the keyboard goes to `back_to` first and the zoom ends with a resize.
+    /// Nothing changes before the answer, so Cancel leaves everything as it was.
+    fn request_close_pane_back_to(
+        &mut self,
+        id: PaneId,
+        back_to: Option<PaneId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(tab) = self.ws.tab_index_of(id) else {
             return;
         };
@@ -2464,13 +2477,33 @@ impl Root {
                 alt: None,
                 details: Vec::new(),
                 then: std::rc::Rc::new(move |window, cx| {
-                    this.update(cx, |r, cx| r.close_pane(id, window, cx))
+                    this.update(cx, |r, cx| r.close_pane_back_to(id, back_to, window, cx))
                 }),
             };
             self.open_dialog(DialogKind::Confirm(spec), window, cx);
         } else {
-            self.close_pane(id, window, cx);
+            self.close_pane_back_to(id, back_to, window, cx);
         }
+    }
+
+    /// Close a pane after handing the keyboard to `back_to` (when both still exist). Moving the
+    /// keyboard ends a zoom, so the sizes are applied too.
+    fn close_pane_back_to(
+        &mut self,
+        id: PaneId,
+        back_to: Option<PaneId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.ws.pane(id).is_some()
+            && let Some(t) = back_to
+            && self.ws.activate_pane(t).is_some()
+        {
+            self.apply_sizes(window, cx);
+            self.intent = Some(Intent::ActivePane);
+            self.refresh_titles(window, cx);
+        }
+        self.close_pane(id, window, cx);
     }
 
     /// Quit the application. With sessions still running and "confirm on close" on, ask first,
@@ -3992,21 +4025,28 @@ impl Root {
                                     id,
                                     files: v.is_files(),
                                     host: Some(v.host_key()),
+                                    ended: v.is_failed_or_ended(),
                                 }
                             }
                             _ => files_toggle::PaneFacts {
                                 id,
                                 files: false,
                                 host: None,
+                                ended: false,
                             },
                         })
                         .collect()
                 })
                 .unwrap_or_default();
-            match files_toggle::decide(&facts, &host, Some(target), bookmark.is_none()) {
+            // Closing needs the keyboard to have come through the panes (not the sidebar, the
+            // quick-connect bar, the palette or a dialog) and not the bookmark menu.
+            let owner = self.focus_state(window, cx).owner();
+            let allow_close = files_toggle::may_close(owner, bookmark.is_some());
+            match files_toggle::decide(&facts, &host, Some(target), allow_close) {
                 files_toggle::FilesToggle::Open => {}
                 files_toggle::FilesToggle::Focus(f) => {
-                    if let Some(tab) = self.ws.tab_index_of(f)
+                    if files_toggle::focus_ends_zoom(f, target)
+                        && let Some(tab) = self.ws.tab_index_of(f)
                         && self.ws.end_zoom(tab)
                     {
                         self.apply_sizes(window, cx);
@@ -4019,15 +4059,9 @@ impl Root {
                     return;
                 }
                 files_toggle::FilesToggle::Close { files, back_to } => {
-                    // The keyboard goes back first, so the close (which may ask, and may be
-                    // answered later) does not decide where it lands.
-                    if let Some(t) = back_to
-                        && self.ws.activate_pane(t).is_some()
-                    {
-                        self.intent = Some(Intent::ActivePane);
-                        self.refresh_titles(window, cx);
-                    }
-                    self.request_close_pane(files, window, cx);
+                    // Nothing changes until the question (if any) is answered: the keyboard moves
+                    // to `back_to` inside the close.
+                    self.request_close_pane_back_to(files, back_to, window, cx);
                     return;
                 }
             }

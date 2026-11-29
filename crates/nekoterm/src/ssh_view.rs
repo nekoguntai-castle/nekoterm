@@ -980,6 +980,7 @@ impl SshView {
                 user: self.start.opts.target.user.clone(),
                 host: self.start.opts.target.host.clone(),
                 port: self.start.opts.target.port,
+                private: self.start.private,
             },
         }
     }

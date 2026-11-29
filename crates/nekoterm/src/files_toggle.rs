@@ -27,6 +27,9 @@ pub enum HostKey {
         user: String,
         host: String,
         port: u16,
+        /// A private quick connect is never the same host as the same address without Private
+        /// (it has its own trust and its own saved state).
+        private: bool,
     },
 }
 
@@ -38,6 +41,9 @@ pub struct PaneFacts {
     pub files: bool,
     /// The pane's host; `None` for local, telnet and serial panes.
     pub host: Option<HostKey>,
+    /// The pane's session ended or failed. A Files pane in that state is not focused (a new one
+    /// opens), but it can still be closed when the keyboard is in it.
+    pub ended: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -54,6 +60,20 @@ pub enum FilesToggle {
     },
 }
 
+/// May this press close a Files pane? Only when it came from the panes (a terminal or a prompt
+/// holds the keyboard, and the Files pane is the active pane) and not from a bookmark's menu. A
+/// press made from the sidebar, the quick-connect bar, the palette or a dialog opens or focuses.
+pub fn may_close(owner: crate::ui::focus::Layer, from_bookmark_menu: bool) -> bool {
+    use crate::ui::focus::Layer;
+    !from_bookmark_menu && matches!(owner, Layer::Terminal | Layer::SshPrompt)
+}
+
+/// Does moving the keyboard to the Files pane `to` end the tab's zoom? Not when it already has
+/// the keyboard: a zoomed Files pane stays zoomed when "Open files" is chosen for it again.
+pub fn focus_ends_zoom(to: PaneId, active: PaneId) -> bool {
+    to != active
+}
+
 /// Decide for `host` in a tab whose panes (layout order) are `panes`, with the keyboard in
 /// `active`. `allow_close` is false for entries the keyboard did not come through (the sidebar's
 /// bookmark menu): they open or focus, never close.
@@ -64,12 +84,13 @@ pub fn decide(
     allow_close: bool,
 ) -> FilesToggle {
     let is_mine = |p: &&PaneFacts| p.files && p.host.as_ref() == Some(host);
-    // Several (older sessions can have more than one): the one that holds the keyboard wins.
+    // Several (older sessions can have more than one): the one that holds the keyboard wins,
+    // else the first that is still usable (an ended or failed one is not worth focusing).
     let pick = panes
         .iter()
         .filter(is_mine)
         .find(|p| Some(p.id) == active)
-        .or_else(|| panes.iter().find(is_mine));
+        .or_else(|| panes.iter().filter(is_mine).find(|p| !p.ended));
     let Some(files) = pick else {
         return FilesToggle::Open;
     };
@@ -98,6 +119,7 @@ mod tests {
             user: user.into(),
             host: host.into(),
             port,
+            private: false,
         }
     }
     fn term(host: Option<HostKey>) -> PaneFacts {
@@ -105,6 +127,7 @@ mod tests {
             id: PaneId::alloc(),
             files: false,
             host,
+            ended: false,
         }
     }
     fn files(host: HostKey) -> PaneFacts {
@@ -112,7 +135,80 @@ mod tests {
             id: PaneId::alloc(),
             files: true,
             host: Some(host),
+            ended: false,
         }
+    }
+
+    #[test]
+    fn a_private_connection_is_not_the_same_host_as_the_same_address() {
+        let t = term(Some(target("u", "h", 22)));
+        let mut private = target("u", "h", 22);
+        if let HostKey::Target { private: p, .. } = &mut private {
+            *p = true;
+        }
+        let f = files(private.clone());
+        assert_eq!(
+            decide(&[t.clone(), f], &target("u", "h", 22), Some(t.id), true),
+            FilesToggle::Open
+        );
+        let tp = term(Some(private.clone()));
+        let f = files(target("u", "h", 22));
+        assert_eq!(
+            decide(&[tp.clone(), f], &private, Some(tp.id), true),
+            FilesToggle::Open
+        );
+    }
+
+    #[test]
+    fn an_ended_files_pane_is_not_focused_but_can_be_closed_from_inside() {
+        let t = term(Some(bm("a")));
+        let mut f = files(bm("a"));
+        f.ended = true;
+        let panes = [t.clone(), f.clone()];
+        assert_eq!(
+            decide(&panes, &bm("a"), Some(t.id), true),
+            FilesToggle::Open
+        );
+        assert_eq!(
+            decide(&panes, &bm("a"), Some(f.id), true),
+            FilesToggle::Close {
+                files: f.id,
+                back_to: Some(t.id)
+            }
+        );
+        // A live one beside the ended one is the one focused.
+        let live = files(bm("a"));
+        assert_eq!(
+            decide(&[t.clone(), f, live.clone()], &bm("a"), Some(t.id), true),
+            FilesToggle::Focus(live.id)
+        );
+    }
+
+    #[test]
+    fn only_the_panes_may_close_a_files_pane() {
+        use crate::ui::focus::Layer;
+        assert!(may_close(Layer::Terminal, false));
+        assert!(may_close(Layer::SshPrompt, false));
+        for l in [
+            Layer::Sidebar,
+            Layer::QuickConnect,
+            Layer::Palette,
+            Layer::Menu,
+            Layer::Modal(1),
+        ] {
+            assert!(!may_close(l, false), "{l:?} must not close");
+        }
+        assert!(
+            !may_close(Layer::Terminal, true),
+            "the bookmark menu never closes"
+        );
+    }
+
+    #[test]
+    fn focusing_the_pane_that_already_has_the_keyboard_keeps_the_zoom() {
+        let (a, b) = (PaneId::alloc(), PaneId::alloc());
+        assert!(!focus_ends_zoom(a, a));
+        assert!(focus_ends_zoom(a, b));
     }
 
     #[test]
