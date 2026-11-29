@@ -1,0 +1,239 @@
+//! The terminal's right-click menu in the window: opening it for a pane, owning the keyboard
+//! while it is open (it is a `Layer::Menu` of the focus model), closing it, and running the
+//! entry that was chosen. What the menu holds and the words for links and web searches are pure
+//! functions in `term_menu`.
+
+use super::*;
+use crate::term_menu::{self, Cmd, MenuRequest, MenuState};
+use crate::ui::menu::{ContextMenu, MenuEvent};
+use gpui::ClipboardItem;
+
+/// The open menu: which pane it is for and what it was built from (the choices act on this, not
+/// on whatever the pane shows by the time one is picked).
+pub(super) struct TermMenu {
+    pane: PaneId,
+    state: MenuState,
+    menu: Entity<ContextMenu>,
+    _sub: Subscription,
+}
+
+impl TermMenu {
+    pub(super) fn element(&self) -> Entity<ContextMenu> {
+        self.menu.clone()
+    }
+}
+
+impl Root {
+    /// A pane's terminal asked for its menu. Ignored while a dialog, the palette or a menu owns
+    /// the keyboard, and for a pane that is not the active one.
+    pub(super) fn open_term_menu(
+        &mut self,
+        pane: PaneId,
+        req: MenuRequest,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.focus_state(window, cx).blocks_content() || !self.ws.is_active(pane) {
+            return;
+        }
+        let Some(ps) = self.ws.pane(pane) else { return };
+        // The same predicate as the Files button (a running shell, in a pane that has one).
+        let ssh = matches!(&ps.view, Pane::Ssh(v) if v.read(cx).files_available());
+        let state = MenuState {
+            selection: req.selection,
+            url: req.url,
+            ssh,
+        };
+        let items = term_menu::items(&state);
+        let menu = cx.new(|cx| ContextMenu::new(items, req.at, self.palette, cx));
+        let sub = cx.subscribe_in(&menu, window, move |this, m, ev: &MenuEvent, window, cx| {
+            let open = this.term_menu.take();
+            // A choice sends the keyboard back to the pane before its answer runs. A dismissal
+            // does so only when focus is on nothing or on the menu itself: a click that moved
+            // it to the sidebar (or anywhere else) keeps it there.
+            let back = match ev {
+                MenuEvent::Chosen(_) => true,
+                MenuEvent::Dismissed => {
+                    crate::ui::focus::restore_after_dismiss(window.focused(cx), m.focus_handle(cx))
+                }
+            };
+            if back {
+                this.intent = Some(Intent::ActivePane);
+                this.sync_focus(window, cx);
+            }
+            if let (MenuEvent::Chosen(id), Some(open)) = (ev, open) {
+                this.term_menu_chosen(id, open, window, cx);
+            }
+            cx.notify();
+        });
+        self.term_menu = Some(TermMenu {
+            pane,
+            state,
+            menu,
+            _sub: sub,
+        });
+        cx.notify();
+    }
+
+    /// Close the menu without an answer when what it was for is gone: the window lost focus, the
+    /// pane closed, or another pane or tab became the active one.
+    pub(super) fn check_term_menu(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let Some(open) = &self.term_menu else { return };
+        let stale = term_menu::menu_is_stale(
+            window.is_window_active(),
+            self.ws.is_active(open.pane),
+            self.palette_view.is_some(),
+            !self.modals.is_empty(),
+        );
+        if stale {
+            self.term_menu = None;
+            let this = cx.entity();
+            window.defer(cx, move |window, cx| {
+                this.update(cx, |r, cx| {
+                    r.intent = Some(Intent::ActivePane);
+                    r.sync_focus(window, cx);
+                    cx.notify();
+                })
+            });
+        }
+    }
+
+    fn term_menu_chosen(
+        &mut self,
+        id: &str,
+        open: TermMenu,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (pane, state) = (open.pane, open.state);
+        // A pane that went away or lost its place while the menu was open gets nothing.
+        if !self.ws.is_active(pane) {
+            return;
+        }
+        let Some(cmd) = term_menu::cmd_of(id) else {
+            return;
+        };
+        let terminal = self.ws.pane(pane).and_then(|p| p.view.terminal(cx));
+        match cmd {
+            Cmd::Copy => {
+                if let Some(text) = state.selection {
+                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                }
+            }
+            Cmd::CopyOneLine => {
+                if let Some(text) = state.selection {
+                    cx.write_to_clipboard(ClipboardItem::new_string(term_menu::one_line(&text)));
+                }
+            }
+            // The same path as Ctrl+Shift+V: bracketed paste, and the broadcast question.
+            Cmd::Paste => {
+                if let Some(t) = terminal {
+                    t.update(cx, |v, cx| v.paste_clipboard(cx));
+                }
+            }
+            Cmd::SelectAll => {
+                if let Some(t) = terminal {
+                    t.update(cx, |v, cx| v.select_all(cx));
+                }
+            }
+            Cmd::OpenLink => {
+                if let Some(url) = state.url {
+                    self.confirm_open_link(url, window, cx);
+                }
+            }
+            Cmd::SearchWeb => {
+                if let Some(text) = state.selection {
+                    self.confirm_web_search(&text, window, cx);
+                }
+            }
+            Cmd::SplitRight => self.run_action(
+                Action::SplitPane {
+                    direction: SplitDirection::Right,
+                },
+                window,
+                cx,
+            ),
+            Cmd::SplitDown => self.run_action(
+                Action::SplitPane {
+                    direction: SplitDirection::Down,
+                },
+                window,
+                cx,
+            ),
+            Cmd::OpenFiles => self.open_files(None, window, cx),
+        }
+    }
+
+    /// Ask before a link from the terminal opens in the browser. The text came from a program or
+    /// a server, so the dialog shows the whole address, neutralised.
+    fn confirm_open_link(&mut self, url: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(link) = term_menu::parse_link(&url) else {
+            return;
+        };
+        let href = link.href.clone();
+        // The whole address, never cut (the details scroll), and the host on a line of its own.
+        let spec = app::ConfirmSpec {
+            title: "Open this link?".into(),
+            message: "The link opens in your web browser. It was written by a program or a server, so check the host and the address first.".into(),
+            confirm_label: "Open".into(),
+            danger: false,
+            unattended: false,
+            // The Enter that chose the menu entry must not answer this question.
+            quiet_period: true,
+            alt: None,
+            details: vec![
+                binding_trust::DetailLine {
+                    label: "Host".into(),
+                    text: binding_trust::quote(&link.host, link.host.chars().count()),
+                    danger: false,
+                },
+                binding_trust::DetailLine {
+                    label: "Address".into(),
+                    text: binding_trust::quote(&href, href.chars().count()),
+                    danger: false,
+                },
+            ],
+            then: Rc::new(move |_window, cx| cx.open_url(&href)),
+        };
+        self.open_dialog(DialogKind::Confirm(spec), window, cx);
+    }
+
+    /// Ask before text from the terminal is sent to a search engine in the browser. The dialog
+    /// shows the text as it will be sent and the address it opens.
+    fn confirm_web_search(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(url) = term_menu::search_url(text) else {
+            self.toast(
+                ToastLevel::Info,
+                "There is nothing to search for in the selection.".into(),
+                cx,
+            );
+            return;
+        };
+        let sent = term_menu::search_text(text);
+        let details = vec![
+            binding_trust::DetailLine {
+                label: "Text sent".into(),
+                text: binding_trust::quote(&sent, term_menu::SEARCH_MAX_CHARS),
+                danger: false,
+            },
+            binding_trust::DetailLine {
+                label: "Address".into(),
+                text: binding_trust::quote(&url, url.chars().count()),
+                danger: false,
+            },
+        ];
+        let spec = app::ConfirmSpec {
+            title: "Search the web for the selection?".into(),
+            message: "Your web browser opens a search on duckduckgo.com with the text below. The search engine and anyone who can see your web traffic will see it. Do not search for passwords or other secrets.".into(),
+            confirm_label: "Search".into(),
+            danger: false,
+            unattended: false,
+            // The Enter that chose the menu entry must not answer this question.
+            quiet_period: true,
+            alt: None,
+            details,
+            then: Rc::new(move |_window, cx| cx.open_url(&url)),
+        };
+        self.open_dialog(DialogKind::Confirm(spec), window, cx);
+    }
+}

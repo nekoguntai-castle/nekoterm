@@ -72,23 +72,27 @@ and for the end-to-end script `NEKOTERM_UPDATE_TEST_TARGET`, `NEKOTERM_UPDATE_TE
 
 ## CI
 
-Forgejo Actions (`.forgejo/workflows/ci.yml`) runs on every push to `main`,
-every pull request and on manual dispatch: `lint` (clippy, plus a report-only
-`cargo fmt --check`), `test` (build, `cargo test`), `cross-windows` (compile and clippy for both
-Windows targets from Linux, see [windows-arm64.md](windows-arm64.md)), `selftest`
-(headless GUI under Xvfb + lavapipe, uploads `result.json` and the screenshot) and
-`docker` (container runtime check; runs the SSH integration tests once the
-fixture exists) and `e2e` (every `scripts/e2e*.sh`, below). The toolchain is pinned in `rust-toolchain.toml`; helper scripts
+Forgejo Actions (`.forgejo/workflows/ci.yml`) runs on pushes to `main`, pull requests, a nightly
+`schedule` on `main`, and manual `workflow_dispatch`. A `changes` job runs
+`scripts/ci/classify-changes.sh` on pull requests and pushes to `main` so only the jobs affected
+by the changed paths run (nightly schedules and manual runs always run the full suite): `lint`
+(format check and clippy), `test` (build, `cargo test`, update-hook checks), `cross-windows`
+(compile and clippy for both Windows targets from Linux, see [windows-arm64.md](windows-arm64.md)),
+`selftest` (headless GUI under Xvfb + lavapipe, uploads `result.json` and the screenshot),
+`docker` (container runtime check; runs the SSH, telnet and in-band integration tests) and `e2e`
+(every `scripts/e2e*.sh`, below). The toolchain is pinned in `rust-toolchain.toml`; helper scripts
 live in `scripts/ci/`.
 
 ### End-to-end scripts in CI
 
-Every `scripts/e2e*.sh` runs in the `e2e` job on every pull request and push to `main`. The job is a
-matrix of groups; which script belongs to which group is `scripts/ci/e2e-groups.txt`:
+Every `scripts/e2e*.sh` runs in the `e2e` job on pull requests (for the groups enabled by the
+`changes` filter), on the nightly `main` schedule, and on manual `workflow_dispatch` (not
+duplicated on every push to `main`). The job is a matrix of groups; which script belongs to which
+group is `scripts/ci/e2e-groups.txt`:
 
 | group | needs | scripts |
 |---|---|---|
-| `gui` | nothing (own fake devices and servers) | `e2e.sh`, `e2e-shell-integration.sh`, `e2e-bindings.sh`, `e2e-serial.sh`, `e2e-keychain-wait.sh` |
+| `gui` | nothing (own fake devices and servers) | `e2e.sh`, `e2e-shell-integration.sh`, `e2e-bindings.sh`, `e2e-serial.sh`, `e2e-keychain-wait.sh`, `e2e-update.sh` |
 | `ssh-1` | SSH fixture | `e2e-ssh.sh`, `e2e-app.sh`, `e2e-focus.sh`, `e2e-secrets.sh`, `e2e-x11.sh` |
 | `ssh-2` | SSH fixture | `e2e-paths.sh`, `e2e-panes.sh`, `e2e-sftp-browser.sh`, `e2e-quick-commands.sh` |
 | `mixed` | telnet fixture (`e2e-telnet.sh`, `e2e-logging.sh`), both (`e2e-deep-links.sh`) or SSH (`e2e-batch.sh`) | `e2e-telnet.sh`, `e2e-logging.sh`, `e2e-deep-links.sh`, `e2e-batch.sh` |
@@ -117,8 +121,8 @@ screenshots); the fixtures need a container runtime. The fixture groups run in t
 on the `docker-socket` runner: the runner mounts the host's podman socket into the job container, so
 `docker-cli` from Debian works against it, and the existing wrappers (`docker-publish-all.sh`,
 `forward-ports.sh`) bring published ports to the job's `127.0.0.1`. The `gui` group runs on
-`ubuntu-latest` in the same container image. Each job builds the app once (`cargo build --release -p
-nekoterm` and `cargo test --release -p nekoterm --no-run`) before the first script.
+`ubuntu-latest` in the same container image. Each job downloads the release binary and helper test
+binaries built once by the `test` job instead of compiling `nekoterm` again.
 
 **Fixtures**: names carry the id from `scripts/ci/fixture-id.sh` (run, attempt, job and the group
 through `NEKOTERM_CI_MATRIX`), so concurrent runs on one host never share a container. The wrapper
