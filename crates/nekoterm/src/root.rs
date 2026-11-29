@@ -890,6 +890,9 @@ impl Root {
                 this.handle_request(req.clone(), None, window, cx)
             },
         ));
+        // The update mark in the tab bar follows the controller.
+        root._subs
+            .push(cx.observe(&update, |_this, _u, cx| cx.notify()));
         root._subs.push(cx.subscribe_in(
             &update,
             window,
@@ -3953,6 +3956,11 @@ impl Root {
         });
     }
 
+    /// The update controller (the Settings dialog shows the update mark and "Check now" from it).
+    pub(crate) fn update_controller(&self) -> Entity<crate::update::UpdateController> {
+        self.update.clone()
+    }
+
     pub(crate) fn services_ready(&self) -> bool {
         matches!(self.phase, Phase::Ready)
     }
@@ -6441,6 +6449,9 @@ impl Render for Root {
                 &tab_hooks,
                 &self.tab_scroll,
             )))
+            .children(self.update.read(cx).mark().map(|v| {
+                crate::update::mark::mark_button("update-mark", v, p, self.update.clone())
+            }))
             .child(
                 div()
                     .id("open-settings")
