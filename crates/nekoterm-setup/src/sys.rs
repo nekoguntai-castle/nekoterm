@@ -6,6 +6,7 @@ use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 
+use crate::running::{role, Role};
 use windows_sys::core::GUID;
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
@@ -188,6 +189,14 @@ pub fn canon(p: &Path) -> String {
 /// both paths to their long form). A nekoterm.exe whose path cannot be read (access denied, as for another
 /// user's process) counts as possibly running, like install.ps1 does; one that has already exited does not.
 pub fn processes_running_from(dir: &Path) -> Vec<u32> {
+    scan_running_from(dir)
+        .into_iter()
+        .map(|(pid, _)| pid)
+        .collect()
+}
+
+/// The same processes with what each one is for: only `Role::Closable` ones may be sent a close request.
+pub fn scan_running_from(dir: &Path) -> Vec<(u32, Role)> {
     let prefix = format!("{}\\", canon(dir));
     let mut hits = Vec::new();
     // SAFETY: plain ToolHelp enumeration; every handle opened here is closed.
@@ -212,7 +221,7 @@ pub fn processes_running_from(dir: &Path) -> Vec<u32> {
                 if h.is_null() {
                     // 5 = access denied: the process exists but is not ours to inspect.
                     if is_neko && GetLastError() == 5 {
-                        hits.push(e.th32ProcessID);
+                        hits.push((e.th32ProcessID, role(true, false)));
                     }
                 } else {
                     let mut buf = [0u16; 1024];
@@ -220,12 +229,12 @@ pub fn processes_running_from(dir: &Path) -> Vec<u32> {
                     if QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut len) != 0 {
                         let path = String::from_utf16_lossy(&buf[..len as usize]);
                         if canon(Path::new(&path)).starts_with(&prefix) {
-                            hits.push(e.th32ProcessID);
+                            hits.push((e.th32ProcessID, role(is_neko, true)));
                         }
                     } else if is_neko {
                         let mut code = 0u32;
                         if GetExitCodeProcess(h, &mut code) != 0 && code == 259 {
-                            hits.push(e.th32ProcessID);
+                            hits.push((e.th32ProcessID, role(true, false)));
                         }
                     }
                     CloseHandle(h);
@@ -288,6 +297,114 @@ pub fn wait_for_exit(pid: u32, ms: u32) -> Wait {
             _ => Wait::Unwaitable(GetLastError()),
         }
     }
+}
+
+// ---- "NekoTerm is still running" ----
+
+/// The question of `running::dialog`, with its own button labels (TaskDialogIndirect, found at run time: it
+/// exists only with Common Controls v6, which `setup.manifest` asks for). Without it, a Yes/No box that
+/// spells the two answers out. Closing the dialog or Esc is Cancel. In the `/uitest` mode nothing is shown
+/// and the answer is Cancel, so a test can never close a running app.
+pub fn ask_running(d: &crate::running::Dialog) -> crate::running::Answer {
+    use crate::running::Answer;
+    if ui_test(d.title).is_some() {
+        return Answer::Cancel;
+    }
+    if let Some(primary) = task_dialog(d) {
+        return if primary {
+            Answer::Primary
+        } else {
+            Answer::Cancel
+        };
+    }
+    let text = format!("{}\n\nYes: {}\nNo: {}", d.body, d.primary, d.cancel);
+    let r = msgbox(&text, Icon::Question, MB_YESNO | MB_DEFBUTTON2);
+    if r == IDYES {
+        Answer::Primary
+    } else {
+        Answer::Cancel
+    }
+}
+
+/// Some(true) = the first button, Some(false) = Cancel, None = no task dialog available.
+fn task_dialog(d: &crate::running::Dialog) -> Option<bool> {
+    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+    use windows_sys::Win32::UI::Controls::{
+        TASKDIALOGCONFIG, TASKDIALOG_BUTTON, TDF_ALLOW_DIALOG_CANCELLATION,
+    };
+    type TaskDialogIndirectFn =
+        unsafe extern "system" fn(*const TASKDIALOGCONFIG, *mut i32, *mut i32, *mut i32) -> i32;
+    const ID_PRIMARY: i32 = 1001;
+    const ID_CANCEL: i32 = 2; // IDCANCEL: Esc and the close box answer with it
+    const TD_INFORMATION_ICON: usize = 0xFFFD; // MAKEINTRESOURCE(-3)
+    let (title, body, primary, cancel) = (w(d.title), w(&d.body), w(d.primary), w(d.cancel));
+    let buttons = [
+        TASKDIALOG_BUTTON {
+            nButtonID: ID_PRIMARY,
+            pszButtonText: primary.as_ptr(),
+        },
+        TASKDIALOG_BUTTON {
+            nButtonID: ID_CANCEL,
+            pszButtonText: cancel.as_ptr(),
+        },
+    ];
+    // SAFETY: comctl32 is a system DLL; the function is called with the signature documented for it, and the
+    // config and every string and button it points at outlive the call.
+    unsafe {
+        let lib = LoadLibraryW(w("comctl32.dll").as_ptr());
+        if lib.is_null() {
+            return None;
+        }
+        let f = GetProcAddress(lib, c"TaskDialogIndirect".as_ptr().cast())?;
+        let f: TaskDialogIndirectFn = std::mem::transmute(f);
+        let mut cfg: TASKDIALOGCONFIG = std::mem::zeroed();
+        cfg.cbSize = std::mem::size_of::<TASKDIALOGCONFIG>() as u32;
+        cfg.dwFlags = TDF_ALLOW_DIALOG_CANCELLATION;
+        cfg.pszWindowTitle = title.as_ptr();
+        cfg.Anonymous1.pszMainIcon = TD_INFORMATION_ICON as *const u16;
+        cfg.pszContent = body.as_ptr();
+        cfg.cButtons = buttons.len() as u32;
+        cfg.pButtons = buttons.as_ptr();
+        cfg.nDefaultButton = ID_PRIMARY;
+        let mut pressed = 0i32;
+        if f(&cfg, &mut pressed, null_mut(), null_mut()) < 0 {
+            return None;
+        }
+        Some(pressed == ID_PRIMARY)
+    }
+}
+
+/// Posts WM_CLOSE to every top-level window of the given processes: the same request as the window's close
+/// button, so the app asks its own questions (unsaved work, running sessions) and exits cleanly. Returns how
+/// many windows were asked. Nothing is ended by force.
+pub fn request_close(pids: &[u32]) -> usize {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetWindowThreadProcessId, PostMessageW, WM_CLOSE,
+    };
+    struct Ctx<'a> {
+        pids: &'a [u32],
+        posted: usize,
+    }
+    unsafe extern "system" fn each(
+        hwnd: windows_sys::Win32::Foundation::HWND,
+        lparam: isize,
+    ) -> i32 {
+        // SAFETY: lparam is the address of the Ctx that lives for the whole EnumWindows call.
+        let ctx = unsafe { &mut *(lparam as *mut Ctx) };
+        let mut pid = 0u32;
+        // SAFETY: a window handle from EnumWindows and a valid out pointer.
+        unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+        if ctx.pids.contains(&pid) && unsafe { PostMessageW(hwnd, WM_CLOSE, 0, 0) } != 0 {
+            ctx.posted += 1;
+        }
+        1
+    }
+    let mut ctx = Ctx { pids, posted: 0 };
+    // SAFETY: the callback only touches `ctx`, which outlives the call.
+    unsafe {
+        EnumWindows(Some(each), &mut ctx as *mut Ctx as isize);
+    }
+    ctx.posted
 }
 
 fn is_elevated() -> bool {
