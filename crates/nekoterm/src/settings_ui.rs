@@ -2206,7 +2206,7 @@ impl SettingsDialog {
                     .child(
                         div()
                             .w(px(150.0))
-                            .text_color(hsla(if capturing { p.accent } else { p.text }))
+                            .text_color(hsla(if capturing { p.accent_fg } else { p.text }))
                             .child(label),
                     )
                     .child(button(

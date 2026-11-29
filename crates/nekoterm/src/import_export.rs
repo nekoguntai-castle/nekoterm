@@ -1169,7 +1169,7 @@ impl ImportExportDialog {
             .map(|c| {
                 let color = match c.action {
                     Action::Created => p.ok,
-                    Action::Updated | Action::Duplicated => p.accent,
+                    Action::Updated | Action::Duplicated => p.accent_fg,
                     Action::Skipped => p.text_dim,
                     Action::Invalid => p.danger,
                 };
@@ -1256,7 +1256,7 @@ impl ImportExportDialog {
         match &self.export_state {
             ExportState::Idle => {}
             ExportState::Working => {
-                col = col.child(div().text_color(hsla(p.accent)).child("Exporting..."))
+                col = col.child(div().text_color(hsla(p.accent_fg)).child("Exporting..."))
             }
             ExportState::Done(t) => col = col.child(message(t.clone(), p.ok)),
             ExportState::Failed(e) => {
@@ -1386,12 +1386,12 @@ impl ImportExportDialog {
             ImportState::Previewing => {
                 col = col.child(
                     div()
-                        .text_color(hsla(p.accent))
+                        .text_color(hsla(p.accent_fg))
                         .child("Checking the file (nothing is changed)..."),
                 )
             }
             ImportState::Importing => {
-                col = col.child(div().text_color(hsla(p.accent)).child("Importing..."))
+                col = col.child(div().text_color(hsla(p.accent_fg)).child("Importing..."))
             }
             _ => {}
         }
@@ -1422,11 +1422,16 @@ impl ImportExportDialog {
                 .w_full()
                 .h(px(0.0)),
             );
-            col = col.child(div().pt(px(6.0)).text_color(hsla(p.accent)).child(if done {
-                "Imported"
-            } else {
-                "Preview: this is what importing would do"
-            }));
+            col = col.child(
+                div()
+                    .pt(px(6.0))
+                    .text_color(hsla(p.accent_fg))
+                    .child(if done {
+                        "Imported"
+                    } else {
+                        "Preview: this is what importing would do"
+                    }),
+            );
             for line in summarize(&report) {
                 col = col.child(div().text_size(px(12.0)).child(line));
             }

@@ -2120,7 +2120,7 @@ impl FilesView {
                         div()
                             .w(px(12.0))
                             .flex_none()
-                            .text_color(hsla(if e.is_dir() { p.accent } else { dim }))
+                            .text_color(hsla(if e.is_dir() { p.accent_fg } else { dim }))
                             .child(Self::kind_glyph(e.kind)),
                     )
                     .child(name);
@@ -2803,7 +2803,7 @@ impl Render for FilesView {
                         .id(("files-crumb", i))
                         .cursor_pointer()
                         .px(px(2.0))
-                        .text_color(hsla(p.accent))
+                        .text_color(hsla(p.accent_fg))
                         .child(if i == 0 {
                             "/".to_string()
                         } else {

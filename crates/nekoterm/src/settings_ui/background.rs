@@ -405,7 +405,7 @@ impl SettingsDialog {
                 .child(
                     div()
                         .text_size(px(12.0))
-                        .text_color(hsla(if on { p.accent } else { p.text }))
+                        .text_color(hsla(if on { p.accent_fg } else { p.text }))
                         .child(preset.label()),
                 )
                 .on_click(cx.listener(move |this, _e, _w, cx| this.bg_pick_preset(preset, cx)));

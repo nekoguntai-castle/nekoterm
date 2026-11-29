@@ -278,7 +278,7 @@ impl Render for ToastHost {
                         .px_2()
                         .py_1()
                         .cursor_pointer()
-                        .text_color(hsla(p.accent))
+                        .text_color(hsla(p.accent_fg))
                         .hover(|s| s.bg(hsla(p.hover)))
                         .child(label.clone())
                         .on_click(cx.listener(move |this, _, _, cx| {

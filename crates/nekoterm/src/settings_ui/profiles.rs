@@ -1156,7 +1156,7 @@ impl SettingsDialog {
                 row = row.child(
                     div()
                         .text_size(px(11.0))
-                        .text_color(hsla(if on { p.selected_text } else { p.accent }))
+                        .text_color(hsla(if on { p.selected_text } else { p.accent_fg }))
                         .child("default"),
                 );
             }
@@ -1425,7 +1425,7 @@ impl SettingsDialog {
             div()
                 .text_size(px(11.0))
                 .text_color(hsla(match state {
-                    RowState::Set(_) => p.accent,
+                    RowState::Set(_) => p.accent_fg,
                     RowState::Inherited(_) => p.text_dim,
                     RowState::Ignored(_) => p.warn,
                 }))
@@ -1441,7 +1441,7 @@ impl SettingsDialog {
                     .border_1()
                     .border_color(gpui::transparent_black())
                     .text_size(px(11.0))
-                    .text_color(hsla(p.accent))
+                    .text_color(hsla(p.accent_fg))
                     .cursor_pointer()
                     .tab_index(0)
                     .on_click(cx.listener(move |this, _e, _w, cx| this.pf_use_global(key, cx)))

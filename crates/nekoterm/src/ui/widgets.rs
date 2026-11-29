@@ -89,13 +89,26 @@ pub enum ButtonKind {
     Ghost,
 }
 
+/// Width of the keyboard focus ring in pixels.
+pub const RING_WIDTH: f32 = 2.0;
+
 /// Give a stateful element the standard focus ring.
 pub fn focus_ring<E: InteractiveElement + Styled + StatefulInteractiveElement>(
     el: E,
     p: &Palette,
 ) -> E {
     let ring = hsla(p.focus_ring);
-    el.focus(move |s| s.border_color(ring))
+    el.focus(move |mut s| {
+        // Outside the element, so a selected state drawn on its own border or fill stays visible
+        // inside the ring; 2 px, and layout does not move.
+        s.box_shadow = Some(vec![gpui::BoxShadow {
+            color: ring,
+            offset: gpui::point(px(0.0), px(0.0)),
+            blur_radius: px(0.0),
+            spread_radius: px(RING_WIDTH),
+        }]);
+        s
+    })
 }
 
 pub fn button(
@@ -106,11 +119,17 @@ pub fn button(
     p: &Palette,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Stateful<Div> {
-    let (bg, fg, border) = match kind {
-        ButtonKind::Primary => (p.accent, p.accent_text, p.accent),
-        ButtonKind::Danger => (p.danger, crate::ui::palette::text_on(p.danger), p.danger),
-        ButtonKind::Secondary => (p.raised, p.text, p.border),
-        ButtonKind::Ghost => (p.raised, p.text, p.raised),
+    // A disabled button is the same flat neutral for every kind (never a red or blue fill with a
+    // dimmed label): sunken fill, no edge, the disabled label colour.
+    let (bg, fg, border) = if !enabled {
+        (p.disabled_bg, p.disabled_fg, p.disabled_bg)
+    } else {
+        match kind {
+            ButtonKind::Primary => (p.accent, p.accent_text, p.accent),
+            ButtonKind::Danger => (p.danger, crate::ui::palette::text_on(p.danger), p.danger),
+            ButtonKind::Secondary => (p.raised, p.text, p.border),
+            ButtonKind::Ghost => (p.raised, p.text, p.raised),
+        }
     };
     let hover = if kind == ButtonKind::Ghost || kind == ButtonKind::Secondary {
         p.hover
@@ -142,7 +161,11 @@ pub fn button(
     } else {
         // Still focusable: a button that gets disabled while it has the keyboard (Import after
         // it ran) must not leave the dialog with no focused element (Esc would go nowhere).
-        focus_ring(b.tab_index(0).opacity(0.5), p)
+        focus_ring(
+            b.tab_index(0)
+                .cursor(gpui::CursorStyle::OperationNotAllowed),
+            p,
+        )
     }
 }
 
@@ -186,7 +209,12 @@ pub fn checkbox(
         row = row.tab_index(0).cursor_pointer().on_click(on_toggle);
         focus_ring(row, p)
     } else {
-        focus_ring(row.tab_index(0).opacity(0.5), p)
+        focus_ring(
+            row.tab_index(0)
+                .text_color(hsla(p.disabled_fg))
+                .cursor(gpui::CursorStyle::OperationNotAllowed),
+            p,
+        )
     }
 }
 
@@ -299,12 +327,12 @@ pub fn segment(
         .debug_selector(move || format!("segment-{selector_label}"))
         .flex_none()
         .whitespace_nowrap()
-        .px(px(10.0))
-        .py(px(4.0))
+        .px(px(9.0))
+        .py(px(3.0))
         .text_size(px(13.0))
         .bg(hsla(if selected { p.accent } else { p.input_bg }))
         .text_color(hsla(if selected { p.accent_text } else { p.text }))
-        .border_1()
+        .border_2()
         .border_color(hsla(if selected { p.accent } else { p.input_bg }))
         .tab_index(0)
         .cursor_pointer()
@@ -401,7 +429,7 @@ pub fn section_title(text: impl Into<SharedString>, p: &Palette) -> Div {
         .pt(px(10.0))
         .pb(px(4.0))
         .text_size(px(12.0))
-        .text_color(hsla(p.accent))
+        .text_color(hsla(p.accent_fg))
         .child(text.into())
 }
 
