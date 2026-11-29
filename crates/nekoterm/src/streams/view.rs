@@ -144,6 +144,12 @@ pub struct StreamView {
     restart_guard: super::restart::RestartGuard,
     /// The "edit and retry" form of the disconnect banner; only meaningful while down.
     edit: Option<EditForm>,
+    /// The quiet rule for the banner's letters; made when the banner first shows, dropped by a new attempt.
+    gate: Option<disconnect::LetterGate>,
+    /// A reconnect was asked of the root at this time and has not started yet: the letters are inert.
+    asked: Option<Instant>,
+    /// This tab was retargeted by "Edit and retry": R retries the edited target, not the bookmark.
+    edited: bool,
 }
 
 impl EventEmitter<StreamEvent> for StreamView {}
@@ -189,6 +195,9 @@ impl StreamView {
             resends_password: false,
             restart_guard: Default::default(),
             edit: None,
+            gate: None,
+            asked: None,
+            edited: false,
             plan,
             settings,
             theme,
@@ -326,6 +335,7 @@ impl StreamView {
         }
         self.plan.release_password();
         self.plan = plan;
+        self.edited = false;
         let fresh: Vec<String> = self.plan.notices.clone();
         for n in fresh {
             self.note(n, false, cx);
@@ -411,6 +421,8 @@ impl StreamView {
         self._obs = None;
         self.ended = None;
         self.edit = None;
+        self.gate = None;
+        self.asked = None;
         self.status = StreamStatus::default();
         self.established = false;
         self.popover = None;
@@ -582,10 +594,16 @@ impl StreamView {
             alt: m.alt,
             platform: m.platform,
         };
+        let counts = self.press_gate(cx);
+        if !disconnect::letters_active(self.down(), self.edit_open(), self.reconnecting()) {
+            return;
+        }
         match disconnect::key_outcome(&ks.key, mods, ev.is_held) {
             KeyOutcome::Run(a) => {
                 cx.stop_propagation();
-                self.run_action(a, window, cx);
+                if counts {
+                    self.run_action(a, ks.key.chars().next(), window, cx);
+                }
                 return;
             }
             KeyOutcome::Swallow => {
@@ -598,8 +616,8 @@ impl StreamView {
             cx.stop_propagation();
             // A held key, a key the user was still typing when the session died, and a retry that
             // is backing off are all ignored; the banner says when Enter works.
-            if self.may_retry() {
-                cx.emit(StreamEvent::ReconnectRequested);
+            if counts {
+                self.ask_reconnect(window, cx);
             }
         }
     }
@@ -734,23 +752,75 @@ impl StreamView {
         }
     }
 
-    fn run_action(&mut self, a: Action, window: &mut Window, cx: &mut Context<Self>) {
-        if !disconnect::letters_active(self.down(), self.edit_open()) {
+    /// Feed a key to the quiet rule (every key while down, held ones too). True when it counts as a
+    /// deliberate press; a too-soon one raises the note.
+    fn press_gate(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.down() {
+            return false;
+        }
+        let now = Instant::now();
+        let gate = self
+            .gate
+            .get_or_insert_with(|| disconnect::LetterGate::new(now));
+        let ok = gate.press(now);
+        if !ok {
+            self.repaint_after(Duration::from_millis(1500), cx);
+            cx.notify();
+        }
+        ok
+    }
+
+    /// Repaint once after `d` (a note or a wait that runs out).
+    fn repaint_after(&self, d: Duration, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(d + Duration::from_millis(20))
+                .await;
+            let _ = this.update(cx, |_, cx| cx.notify());
+        })
+        .detach();
+    }
+
+    /// The banner letters are inert while a reconnect asked of the root has not started.
+    fn reconnecting(&self) -> bool {
+        disconnect::reconnect_pending(self.asked, Instant::now())
+    }
+
+    /// Reconnect (R, Enter, the button): an edited tab retries what was edited; any other asks the
+    /// root, which reloads the bookmark. Both wait out the retry back-off.
+    fn ask_reconnect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.may_retry() {
+            return;
+        }
+        if self.edited {
+            self.start(window, cx);
+            return;
+        }
+        self.asked = Some(Instant::now());
+        cx.emit(StreamEvent::ReconnectRequested);
+        self.repaint_after(disconnect::RECONNECT_WAIT, cx);
+        cx.notify();
+    }
+
+    /// `key`: the letter that asked for it (the form takes its echo back out), `None` for a click.
+    fn run_action(
+        &mut self,
+        a: Action,
+        key: Option<char>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !disconnect::letters_active(self.down(), self.edit_open(), self.reconnecting()) {
             return;
         }
         match a {
-            // Same back-off as Enter: a click or a letter during the wait does nothing.
-            Action::Reconnect => {
-                if self.may_retry() {
-                    cx.emit(StreamEvent::ReconnectRequested);
-                }
-            }
-            Action::Edit => self.open_edit(window, cx),
+            Action::Reconnect => self.ask_reconnect(window, cx),
+            Action::Edit => self.open_edit(key.unwrap_or('e'), window, cx),
             Action::Close => cx.emit(StreamEvent::Close),
         }
     }
 
-    fn open_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn open_edit(&mut self, opener: char, window: &mut Window, cx: &mut Context<Self>) {
         if !self.down() {
             return;
         }
@@ -767,6 +837,7 @@ impl StreamView {
         self.edit = Some(EditForm::open(
             kind,
             &initial,
+            opener,
             |this: &mut StreamView, ev, window, cx| this.on_edit_event(ev, window, cx),
             window,
             cx,
@@ -781,6 +852,7 @@ impl StreamView {
             FieldEvent::Cancel => self.close_edit(cx),
             FieldEvent::Changed => {
                 if let Some(e) = self.edit.as_mut() {
+                    e.undo_opening_echo(cx);
                     e.mark_error(None, cx);
                 }
             }
@@ -829,18 +901,28 @@ impl StreamView {
         } else if let Some(s) = self.plan.serial.as_mut() {
             s.port = t.host;
         }
+        self.edited = true;
+        // The log of this attempt describes the edited target.
+        let host = self.plan.host();
+        if let Some(l) = self.settings.log.as_mut() {
+            l.host = host;
+        }
         self.start(window, cx);
     }
 
     fn on_banner_click(&mut self, c: Click, window: &mut Window, cx: &mut Context<Self>) {
         match c {
-            Click::Act(a) => self.run_action(a, window, cx),
+            Click::Act(a) => self.run_action(a, None, window, cx),
             Click::Submit => self.submit_edit(window, cx),
             Click::Back => self.close_edit(cx),
         }
     }
 
-    fn banner(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn banner(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.down() && self.gate.is_none() {
+            // The banner comes up now: the quiet rule counts from here.
+            self.gate = Some(disconnect::LetterGate::new(Instant::now()));
+        }
         let reason = self.reason()?;
         let shown = reason.shown();
         let wait = self
@@ -855,6 +937,18 @@ impl StreamView {
         if self.resends_password {
             notes.push("Reconnecting sends the saved password again.".into());
         }
+        if self
+            .gate
+            .as_ref()
+            .is_some_and(|g| g.note_visible(Instant::now()))
+        {
+            notes.push(disconnect::TOO_SOON.to_string());
+        }
+        let reconnect_to = match (&self.plan.telnet, &self.plan.serial) {
+            (Some(t), _) => disconnect::target_label(&t.host, t.port),
+            (_, Some(s)) => disconnect::target_label(&s.port, 0),
+            _ => String::new(),
+        };
         let form = self.edit.as_ref().filter(|_| self.edit_open());
         let hint = disconnect::form_hint(self.plan.bookmark_id.is_some(), self.plan.private);
         let theme = self.theme.clone();
@@ -865,6 +959,8 @@ impl StreamView {
             DownBanner {
                 shown: &shown,
                 notes,
+                reconnect_to,
+                pending: self.reconnecting(),
                 wait,
                 form,
                 hint,

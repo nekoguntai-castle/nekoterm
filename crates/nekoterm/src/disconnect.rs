@@ -6,9 +6,11 @@
 //! session state says "down" ([`letters_active`] and the views' `down()`), and the edit form is
 //! dropped by the same step that starts a new connection attempt.
 
+use crate::confirm::{GateButton, QuietGate};
 use crate::session::SessionEnd;
 use nekoterm_core::ssh::SshError;
 use nekoterm_core::stream::Fault;
+use std::time::{Duration, Instant};
 
 /// Which kind of tab a banner belongs to (the same fault means different things on a serial line).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -113,7 +115,11 @@ impl Reason {
             Reason::SerialUnplugged => "Serial port unplugged".into(),
             Reason::SerialNotFound => "Serial port not found".into(),
             Reason::SerialBusy => "The serial port is in use or access was denied".into(),
-            Reason::ProgramEnded(how) => format!("The remote program ended ({how})"),
+            // The text can carry a signal name the server chose: sanitised, and said to be its word.
+            Reason::ProgramEnded(how) => format!(
+                "The remote program ended ({}, as reported by the server)",
+                crate::ui::display::message_text(how)
+            ),
             Reason::Cancelled => "Cancelled".into(),
             Reason::Other(_) => "The connection failed".into(),
         }
@@ -264,8 +270,89 @@ pub fn enter_reconnects(key: &str, shift: bool, mods: Mods, held: bool) -> bool 
 /// Do the letters work? Only while the session is down and the edit form is not open (the form's
 /// fields take every key then). A session that is connecting, authenticating or live never has
 /// them: no key is taken from a live session, and a reconnect in progress cannot be started twice.
-pub fn letters_active(down: bool, form_open: bool) -> bool {
-    down && !form_open
+pub fn letters_active(down: bool, form_open: bool, reconnecting: bool) -> bool {
+    down && !form_open && !reconnecting
+}
+
+/// How long the letters stay inert after a reconnect was asked for through the root (which loads
+/// secrets and may wait for an unlock) when nothing starts the attempt: a cancelled unlock gives the
+/// banner back after this.
+pub const RECONNECT_WAIT: Duration = Duration::from_secs(10);
+
+/// Is a reconnect asked for at `asked` still being waited for at `now`? The mark is also dropped
+/// by the view when a new attempt starts, so this only has to bound a request that never arrives.
+pub fn reconnect_pending(asked: Option<Instant>, now: Instant) -> bool {
+    asked.is_some_and(|t| now.saturating_duration_since(t) < RECONNECT_WAIT)
+}
+
+/// How long the "too soon" note stays.
+const NOTE_FOR: Duration = Duration::from_millis(1500);
+
+/// The quiet rule for the letters (and Enter): a letter counts only when the banner has been up for
+/// [`crate::confirm::QUIET_PERIOD`] and no key arrived in that time, so "cd" or "clear" typed as
+/// the link dropped cannot close the pane or open the form. The same gate the host-key question
+/// uses ([`crate::confirm::QuietGate`]); a too-soon letter shows a note instead.
+pub struct LetterGate {
+    /// When the banner came up, then when the last key arrived.
+    last: Instant,
+    note_until: Option<Instant>,
+}
+
+impl LetterGate {
+    /// The banner came up at `opened`.
+    pub fn new(opened: Instant) -> LetterGate {
+        LetterGate {
+            last: opened,
+            note_until: None,
+        }
+    }
+
+    /// A key arrived at `now` (any key, key repeat included). Does it count as a deliberate press?
+    pub fn press(&mut self, now: Instant) -> bool {
+        // Each press is judged on its own: a fresh gate whose last key is the one before this.
+        let ok = QuietGate::new(true, self.last).allows(GateButton::Confirm, now);
+        self.last = now.max(self.last);
+        if !ok {
+            self.note_until = Some(now + NOTE_FOR);
+        }
+        ok
+    }
+
+    /// Show the "wait a moment" note at `now`?
+    pub fn note_visible(&self, now: Instant) -> bool {
+        self.note_until.is_some_and(|t| now < t)
+    }
+}
+
+/// The note shown for a too-soon letter.
+pub const TOO_SOON: &str = "Wait a moment: a letter counts only after a second without typing, so a command you were typing does not act on this banner.";
+
+/// The echo of the key that opened the form: the character event that follows a key press can land
+/// in the focused field. True when `current` is `initial` with only `opener` inserted (any case),
+/// shortly after opening; the form then puts `initial` back.
+pub fn opening_key_echo(initial: &str, current: &str, opener: char) -> bool {
+    let n = initial.chars().count();
+    if current.chars().count() != n + 1 {
+        return false;
+    }
+    let chars: Vec<char> = current.chars().collect();
+    (0..=n).any(|i| {
+        chars[i].eq_ignore_ascii_case(&opener)
+            && chars[..i]
+                .iter()
+                .chain(&chars[i + 1..])
+                .copied()
+                .eq(initial.chars())
+    })
+}
+
+/// `host:port`, or the device, as the Reconnect button names it.
+pub fn target_label(host: &str, port: u16) -> String {
+    if port == 0 {
+        crate::ui::display::message_text(host)
+    } else {
+        format!("{}:{port}", crate::ui::display::message_text(host))
+    }
 }
 
 /// Map a key press (the key name as the UI reports it, lower case) to what the banner does with it.
@@ -344,8 +431,11 @@ impl FormError {
 }
 
 fn plain(s: &str) -> bool {
-    !s.chars()
-        .any(|c| c.is_whitespace() || c.is_control() || c == '@')
+    // A leading dash would be read as an option by a ProxyCommand given the host (%h) or user (%r).
+    !s.starts_with('-')
+        && !s
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || c == '@')
 }
 
 /// Check the values typed in the form. `values` are in the order of [`FormKind::labels`]; a missing
@@ -357,7 +447,7 @@ pub fn validate(kind: FormKind, values: &[String]) -> Result<Target, FormError> 
         if dev.is_empty() {
             return Err(FormError::HostEmpty);
         }
-        if dev.len() > 4096 || dev.chars().any(char::is_control) {
+        if dev.len() > 4096 || dev.starts_with('-') || dev.chars().any(char::is_control) {
             return Err(FormError::HostInvalid);
         }
         return Ok(Target {
@@ -394,14 +484,17 @@ pub fn validate(kind: FormKind, values: &[String]) -> Result<Target, FormError> 
 
 /// The hint under the form: what an edit does and does not change.
 pub fn form_hint(has_bookmark: bool, private: bool) -> &'static str {
+    // What an edited retry keeps: the keys and the route. Everything else of the bookmark is dropped.
     match (has_bookmark, private) {
         (true, _) => {
-            "Enter retries once in this tab. The saved bookmark is not changed, and its saved password is not sent to an edited login. Esc goes back."
+            "Enter retries in this tab. Uses the same keys and route; nothing else from the bookmark (no saved password, startup command, forwards or X11). The bookmark is not changed. R retries this edited target. Esc goes back."
         }
         (false, true) => {
-            "Enter retries in this tab. Nothing is saved for a private tab. Esc goes back."
+            "Enter retries in this tab. Uses the same keys and route; nothing else is carried over. Nothing is saved for a private tab. R retries this edited target. Esc goes back."
         }
-        (false, false) => "Enter retries in this tab. Esc goes back.",
+        (false, false) => {
+            "Enter retries in this tab. Uses the same keys and route; nothing else is carried over. R retries this edited target. Esc goes back."
+        }
     }
 }
 
@@ -533,13 +626,13 @@ mod tests {
 
     #[test]
     fn letters_work_only_while_down_and_not_while_editing() {
-        assert!(letters_active(true, false));
+        assert!(letters_active(true, false, false));
         assert!(
-            !letters_active(false, false),
+            !letters_active(false, false, false),
             "a live or connecting session keeps every key"
         );
         assert!(
-            !letters_active(true, true),
+            !letters_active(true, true, false),
             "the form's fields take the keys"
         );
     }
@@ -629,8 +722,84 @@ mod tests {
     }
 
     #[test]
+    fn a_leading_dash_is_refused_everywhere_it_could_become_an_option() {
+        let ssh = |v: &[&str]| validate(FormKind::Ssh, &vals(v));
+        assert_eq!(
+            ssh(&["-oProxyCommand=x", "22", "u"]),
+            Err(FormError::HostInvalid)
+        );
+        assert_eq!(ssh(&["h", "22", "-l"]), Err(FormError::UserInvalid));
+        assert_eq!(
+            validate(
+                FormKind::Telnet { has_user: true },
+                &vals(&["-h", "23", ""])
+            ),
+            Err(FormError::HostInvalid)
+        );
+        assert_eq!(
+            validate(FormKind::Serial, &vals(&["-dev"])),
+            Err(FormError::HostInvalid)
+        );
+        assert!(ssh(&["a-b.example", "22", "u-v"]).is_ok());
+    }
+
+    #[test]
+    fn the_program_ended_text_is_sanitised_and_said_to_be_the_servers() {
+        let hostile = SessionEnd::Signaled("\u{1b}[31mSEGV\nbad".into());
+        let r = Reason::from_end(Transport::Ssh, &hostile, true);
+        let h = r.headline();
+        assert!(!h.contains('\u{1b}') && !h.contains('\n'), "{h:?}");
+        assert!(h.contains("reported by the server"), "{h:?}");
+    }
+
+    #[test]
+    fn a_letter_right_after_typing_or_a_fresh_banner_does_not_count() {
+        let t0 = Instant::now();
+        let ms = |n| t0 + Duration::from_millis(n);
+        // Typing as the link drops: every key is within a second of the last.
+        let mut g = LetterGate::new(t0);
+        assert!(!g.press(ms(100)), "banner just came up");
+        assert!(!g.press(ms(300)));
+        assert!(g.note_visible(ms(400)));
+        assert!(!g.note_visible(ms(3000)));
+        // A pause of a second, then a key: it counts.
+        let mut g = LetterGate::new(t0);
+        assert!(g.press(ms(1500)), "banner up long enough and no key before");
+        // But a second key right after the first typed one does not.
+        let mut g = LetterGate::new(t0);
+        assert!(g.press(ms(2000)));
+        assert!(!g.press(ms(2100)), "typing again at once");
+    }
+
+    #[test]
+    fn a_reconnect_ask_blocks_the_letters_until_it_expires() {
+        let t0 = Instant::now();
+        assert!(!reconnect_pending(None, t0));
+        assert!(reconnect_pending(Some(t0), t0 + Duration::from_secs(1)));
+        assert!(!reconnect_pending(Some(t0), t0 + RECONNECT_WAIT));
+        assert!(!letters_active(true, false, true));
+    }
+
+    #[test]
+    fn the_key_that_opened_the_form_is_not_kept_in_the_field() {
+        assert!(opening_key_echo("example.org", "example.orge", 'e'));
+        assert!(opening_key_echo("example.org", "eexample.org", 'e'));
+        assert!(opening_key_echo("host", "hoEst", 'e'));
+        assert!(!opening_key_echo("host", "hostx", 'e'));
+        assert!(!opening_key_echo("host", "host", 'e'));
+        assert!(!opening_key_echo("host", "hostee", 'e'));
+    }
+
+    #[test]
+    fn the_reconnect_button_names_its_target() {
+        assert_eq!(target_label("example.org", 2222), "example.org:2222");
+        assert_eq!(target_label("COM3", 0), "COM3");
+    }
+
+    #[test]
     fn the_hint_says_the_bookmark_is_not_changed() {
         assert!(form_hint(true, false).contains("bookmark is not changed"));
+        assert!(form_hint(true, false).contains("same keys and route"));
         assert!(form_hint(false, true).contains("Nothing is saved"));
     }
 }

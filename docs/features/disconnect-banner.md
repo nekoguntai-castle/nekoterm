@@ -36,10 +36,16 @@ characters are removed, it is cut to a short length, and it is labelled as comin
 
 Each letter is also a button in the banner. The rules:
 
-* The letters work only while the session is down. A live session never loses a key, and while a connection is being made
-  (including a reconnect) the banner is gone and the letters are not active, so a reconnect cannot be started twice.
+* The letters work only while the session is down. A live session never loses a key.
+* After R (or Enter, or the button) the banner says "Reconnecting..." and the letters are inert until the attempt starts, which
+  replaces the banner. A reconnect goes through the application, which loads saved secrets and may ask for an unlock; if nothing
+  starts within 10 seconds (the unlock was cancelled) the banner comes back. An open edit form is never dropped by a late restart,
+  because the letters, and so the form, cannot be opened in that window.
 * Only the focused pane's banner takes the letters; a banner in another pane is not touched by typing.
-* Key repeat does nothing: hold R and one reconnect happens at most (and none during the back-off wait of telnet and serial tabs).
+* A letter counts only when the banner has been up for a second and no key arrived in the last second (the quiet rule of the host
+  key question). Otherwise it is ignored and the banner says "Wait a moment", so "cd" or "clear" typed as the link dropped cannot
+  close the pane or open the form. Enter, as a reconnect, follows the same rule.
+* Key repeat does nothing: hold R and nothing repeats (and telnet and serial tabs also wait out their back-off).
 * Ctrl, Alt and the platform key are never taken, so shortcuts keep working.
 * The banner is derived from the session state. When a new connection starts, the banner and an open form are gone with it.
 
@@ -49,8 +55,13 @@ E opens a small form in the banner with the host, port and user name (telnet: ho
 a login automation; serial: the device). Enter retries in the same tab, Esc goes back to the banner. The values are checked first
 (no spaces, control characters or `@`, port 1 to 65535).
 
-* It is a one-off. A bookmark tab does not change its bookmark; the banner says so.
-* The saved password is not sent to an edited login (it belongs to the saved destination), and no "save this password" offer is
-  made for it. You are asked for the password as for any new login.
+* It is a one-off: a bookmark is not changed, and the banner says so.
+* An edited SSH retry keeps the keys, the agent and the jump and proxy route, and nothing else of the bookmark: no startup command,
+  no text typed after login, no forwards (remote ones included), no X11, no host key alias, no saved password and no "save this
+  password" offer. The host key policy is never looser than "ask". A telnet retry drops the saved login password.
+* Host, user and device may not start with a dash.
 * Private tabs work the same way; nothing is saved for them.
-* R after an edited attempt reconnects the bookmark as saved.
+* After an edit, R retries the edited target (the button names it: "Reconnect to host:port"), for bookmark and quick-connect tabs
+  alike, and the session log of that attempt names the edited host. The palette's "Reconnect this tab" still reconnects the bookmark
+  as saved.
+* The key that opens the form is not typed into its first field.
