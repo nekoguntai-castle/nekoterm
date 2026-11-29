@@ -325,6 +325,185 @@ try {
     [IO.File]::WriteAllBytes($sz, [byte[]]@())
     $r = Run '..\ci\sign-release-assets.ps1' @('-Dir', $dirT, '-Version', $ver, '-Minisign', $Minisign, '-Arches', 'arm64', '-KeyId', $a.Id, '-KeyFromStore', '-StorePath', $sz)
     Check 'a zero-length DPAPI blob gives the clear error and leaves no temp key file' ($r.Exit -ne 0 -and $r.Out -match 'cannot\s+be\s+decrypted' -and (& $tempKeys) -eq 0)
+    # ---- 14. Forgejo mirror (publish-forgejo-release.ps1): mocked HTTP only, no network
+    $fjBase = 'https://forge.example.test'
+    $fjApi = "$fjBase/api/v1/repos/own/repo"
+    $fjTok = 'tok-SENTINEL-98765'
+    $remoteCreds = 'https://alice:pw-SENTINEL-555@forge.example.test/own/repo.git'
+    Set-Content ($dir3 + '.commit.txt') $c1
+    Set-Content ($dirF + '.commit.txt') $c1
+    $d3files = @(Get-ChildItem -LiteralPath $dir3 -File | Sort-Object Name)
+    $fjScript = Join-Path $here 'publish-forgejo-release.ps1'
+    $fjP = { @{ UploadDir = $dir3; Version = $ver; Minisign = $Minisign; Arches = @('arm64'); ExpectedCommit = $c1; PubKeyFile = $u.Pub; KeyId = $u.Id; RemoteUrl = $remoteCreds } }
+    function New-FakeState([string]$TagSha) { @{ TagSha = $TagSha; Releases = [System.Collections.ArrayList]::new(); Blobs = @{}; Calls = [System.Collections.ArrayList]::new(); Uploaded = [System.Collections.ArrayList]::new(); Created = $null; Patch = $null; Corrupt = ''; Next = 1; GitHub = $null } }
+    function Add-FakeRelease($S, [bool]$Draft, [string[]]$AssetNames, [string]$Differ = '') {
+        $rel = [pscustomobject]@{ id = $S.Next++; tag_name = "v$ver"; draft = $Draft; prerelease = $true; name = 'x'; body = 'y'; html_url = "$fjBase/own/repo/releases/tag/v$ver"; assets = [System.Collections.ArrayList]::new() }
+        foreach ($n in $AssetNames) {
+            $bytes = [IO.File]::ReadAllBytes((Join-Path $dir3 $n)); if ($n -eq $Differ) { $bytes = $bytes + [byte]7 }
+            $url = "$fjBase/attachments/pre-$n"; $S.Blobs[$url] = $bytes
+            [void]$rel.assets.Add([pscustomobject]@{ id = $S.Next++; name = $n; browser_download_url = $url })
+        }
+        [void]$S.Releases.Add($rel); $rel
+    }
+    function New-FakeForgejo($S, [string]$Boom = '') {
+        {
+            param($Method, $Url, $Body = $null, $InFile = '', $OutFile = '', $Accept = '')
+            [void]$S.Calls.Add("$Method $Url")
+            $api = 'https://forge.example.test/api/v1/repos/own/repo'
+            $nf = { throw [System.Net.Http.HttpRequestException]::new('Not Found', $null, [System.Net.HttpStatusCode]::NotFound) }
+            if ($Boom -and $Method -eq 'PATCH') { throw "server said no (token $Boom)" }
+            if ($Url.StartsWith('https://api.github.com/')) {
+                if ($Url -match '/releases/tags/') { if ($S.GitHub) { return $S.GitHub.Release } else { & $nf } }
+                if ($Url -match '/releases/assets/(\d+)$') { [IO.File]::WriteAllBytes($OutFile, $S.GitHub.Bytes[[int]$Matches[1]]); return }
+            }
+            if ($Url -like "$api/tags/*") { if ($S.TagSha) { return [pscustomobject]@{ commit = [pscustomobject]@{ sha = $S.TagSha } } } else { & $nf } }
+            if ($Url -eq "$api/releases?per_page=100") { return @($S.Releases) }
+            if ($Url -like "$api/releases/tags/*") { $m = @($S.Releases | Where-Object { -not $_.draft }); if ($m.Count) { return $m[0] } else { & $nf } }
+            if ($Method -eq 'POST' -and $Url -eq "$api/releases") {
+                $S.Created = $Body
+                $rel = [pscustomobject]@{ id = $S.Next++; tag_name = $Body.tag_name; draft = $Body.draft; prerelease = $Body.prerelease; name = $Body.name; body = $Body.body; html_url = "https://forge.example.test/own/repo/releases/tag/$($Body.tag_name)"; assets = [System.Collections.ArrayList]::new() }
+                [void]$S.Releases.Add($rel); return $rel
+            }
+            if ($Method -eq 'POST' -and $Url -match '/releases/(\d+)/assets\?name=(.+)$') {
+                $rel = $S.Releases | Where-Object { $_.id -eq [int]$Matches[1] }; $n = [uri]::UnescapeDataString($Matches[2])
+                $bytes = [IO.File]::ReadAllBytes($InFile); if ($n -eq $S.Corrupt) { $bytes = $bytes + [byte]1 }
+                $u2 = "https://forge.example.test/attachments/$n"; $S.Blobs[$u2] = $bytes; [void]$S.Uploaded.Add($n)
+                [void]$rel.assets.Add([pscustomobject]@{ id = $S.Next++; name = $n; browser_download_url = $u2 }); return
+            }
+            if ($Method -eq 'PATCH' -and $Url -match '/releases/(\d+)$') {
+                $rel = $S.Releases | Where-Object { $_.id -eq [int]$Matches[1] }; $S.Patch = $Body
+                $rel.draft = $Body.draft; $rel.prerelease = $Body.prerelease; return $rel
+            }
+            if ($Method -eq 'GET' -and $Url -match '/releases/(\d+)$') { return ($S.Releases | Where-Object { $_.id -eq [int]$Matches[1] }) }
+            if ($Method -eq 'GET' -and $S.Blobs.ContainsKey($Url)) { [IO.File]::WriteAllBytes($OutFile, $S.Blobs[$Url]); return }
+            throw "unexpected request $Method $Url"
+        }.GetNewClosure()
+    }
+    # Runs the script in this process with the mock. Exit code, and everything it printed.
+    function RunFj([hashtable]$P, $S, [scriptblock]$Http = $null) {
+        if (-not $Http) { $Http = New-FakeForgejo $S }
+        $global:LASTEXITCODE = 0
+        try { $o = & $fjScript @P -HttpInvoker $Http *>&1 | Out-String; $code = $LASTEXITCODE } catch { $o = $_.Exception.Message; $code = 1 }
+        $o = $o -replace '\s*\r?\n\s*', ' '; $script:last = $o
+        [pscustomobject]@{ Exit = $code; Out = $o }
+    }
+    $oldTok = $env:FORGEJO_TOKEN; $env:FORGEJO_TOKEN = $fjTok
+    try {
+        # base URL from a remote with credentials
+        $g = Get-ForgejoRemote $remoteCreds
+        Check 'the Forgejo base, owner and repo come from the remote' ($g.Base -ceq $fjBase -and $g.Owner -ceq 'own' -and $g.Repo -ceq 'repo' -and $g.Api -ceq $fjApi)
+        Check 'credentials in the remote URL are stripped' (-not ($g | Out-String).Contains('alice') -and -not ($g | Out-String).Contains('SENTINEL'))
+        Check 'an scp-style ssh remote gives the https base' ((Get-ForgejoRemote 'git@forge.example.test:own/repo.git').Api -ceq $fjApi)
+        Check 'an ssh:// remote with a port drops the port' ((Get-ForgejoRemote 'ssh://git@forge.example.test:2222/own/repo').Api -ceq $fjApi)
+        Check 'a sub-path install keeps its prefix' ((Get-ForgejoRemote 'https://forge.example.test:3000/git/own/repo.git').Api -ceq 'https://forge.example.test:3000/git/api/v1/repos/own/repo')
+        Check 'an http remote is refused (the token would travel in clear)' (ThrewMatch { Get-ForgejoRemote 'http://forge.example.test/own/repo.git' } 'https')
+        Check 'a remote with no owner and repo is refused' (ThrewMatch { Get-ForgejoRemote 'https://forge.example.test/repo.git' } 'owner')
+        Check 'no host name is hard-coded in the script or the library' (-not (Select-String -Path $fjScript, (Join-Path $here 'publish-lib.ps1') -Pattern 'forgejo\.[a-z]|\.ts\.net|\.internal' -Quiet))
+
+        # guards
+        $S = New-FakeState $c1
+        $p = & $fjP; $p.Version = '1.2.3'
+        $r = RunFj $p $S
+        Check 'a final version is refused without -AllowFinal and nothing is called' ($r.Exit -ne 0 -and $r.Out -match 'owner' -and $S.Calls.Count -eq 0)
+        $p = & $fjP; $p.DryRun = $true
+        $r = RunFj $p $S { throw 'no network in a dry run' }
+        Check 'dry run: no network call, plan printed, exit 0' ($r.Exit -eq 0 -and $r.Out -match 'DRY RUN' -and $r.Out -match 'would upload' -and $r.Out -match 'prerelease=true' -and -not $r.Out.Contains('SENTINEL'))
+
+        # happy path (rc)
+        $S = New-FakeState $c1
+        $r = RunFj (& $fjP) $S
+        $pubd = @($S.Releases)[0]
+        Check "an rc release is mirrored: draft, all $($d3files.Count) files uploaded, then published (exit $($r.Exit))" ($r.Exit -eq 0 -and $S.Uploaded.Count -eq $d3files.Count -and $S.Created.draft -eq $true -and $pubd.draft -eq $false)
+        Check 'rc: prerelease=true on create and on publish; same name and the template notes; target is the tag commit' ($S.Created.prerelease -eq $true -and $S.Patch.prerelease -eq $true -and $S.Created.name -ceq "NekoTerm $ver" -and $S.Created.body -match 'minisign -Vm' -and $S.Created.target_commitish -ceq $c1)
+        Check 'the publish (PATCH) is the last call, after every download-back' ($S.Calls[$S.Calls.Count - 1] -like 'PATCH *' -and ($S.Calls | Where-Object { $_ -like 'GET https://forge.example.test/attachments/*' }).Count -eq $d3files.Count)
+        Check 'the token and the remote credentials are not in the output, any URL or any call' (-not $r.Out.Contains($fjTok) -and -not $r.Out.Contains('SENTINEL') -and -not ($S.Calls -join ' ').Contains('SENTINEL'))
+
+        # final: prerelease=false
+        $S = New-FakeState $c1
+        $p = & $fjP; $p.UploadDir = $dirF; $p.Version = '1.2.3'; $p.AllowFinal = $true
+        $r = RunFj $p $S
+        Check "a final version with -AllowFinal is mirrored with prerelease=false (exit $($r.Exit))" ($r.Exit -eq 0 -and $S.Created.prerelease -eq $false -and $S.Patch.prerelease -eq $false)
+
+        # tag checks
+        $r = RunFj (& $fjP) (New-FakeState $null)
+        Check 'a tag missing on Forgejo is refused before anything is created' ($r.Exit -ne 0 -and $r.Out -match 'does\s+not\s+exist\s+on\s+Forgejo')
+        $S = New-FakeState $c2; $r = RunFj (& $fjP) $S
+        Check 'a tag on another commit is refused' ($r.Exit -ne 0 -and $r.Out -match 'points\s+at' -and -not ($S.Calls | Where-Object { $_ -like 'POST *' }))
+
+        # existing releases
+        $S = New-FakeState $c1; [void](Add-FakeRelease $S $false @($d3files.Name))
+        $r = RunFj (& $fjP) $S
+        Check 'an existing published release is refused and nothing is posted' ($r.Exit -ne 0 -and $r.Out -match 'already\s+published' -and -not ($S.Calls | Where-Object { $_ -like 'POST *' -or $_ -like 'PATCH *' }))
+        $S = New-FakeState $c1; [void](Add-FakeRelease $S $true @())
+        $r = RunFj (& $fjP) $S
+        Check 'an existing draft is refused without -ReplaceMissingAssets' ($r.Exit -ne 0 -and $r.Out -match 'draft\s+release' -and $S.Uploaded.Count -eq 0)
+
+        $S = New-FakeState $c1; $have = @($d3files.Name)[0..1]; $rel = Add-FakeRelease $S $true $have
+        $p = & $fjP; $p.ReplaceMissingAssets = $true
+        $r = RunFj $p $S
+        Check "-ReplaceMissingAssets uploads only the missing assets and publishes the draft (exit $($r.Exit))" ($r.Exit -eq 0 -and $S.Uploaded.Count -eq ($d3files.Count - 2) -and -not ($S.Uploaded | Where-Object { $_ -in $have }) -and $rel.draft -eq $false -and $S.Created -eq $null)
+        $S = New-FakeState $c1; $rel = Add-FakeRelease $S $true @($d3files.Name)[0..1] @($d3files.Name)[1]
+        $r = RunFj $p $S
+        Check 'a differing existing asset is refused, never overwritten, and nothing is uploaded' ($r.Exit -ne 0 -and $r.Out -match 'differs' -and $S.Uploaded.Count -eq 0 -and $rel.draft -eq $true -and -not ($S.Calls | Where-Object { $_ -like 'PATCH *' }))
+        $S = New-FakeState $c1; $rel = Add-FakeRelease $S $false @($d3files.Name)[0..1]
+        $r = RunFj $p $S
+        Check 'a published release gets its missing assets and stays published (no PATCH)' ($r.Exit -eq 0 -and $S.Uploaded.Count -eq ($d3files.Count - 2) -and -not ($S.Calls | Where-Object { $_ -like 'PATCH *' }))
+
+        # checksum mismatch after the upload
+        $S = New-FakeState $c1; $S.Corrupt = @($d3files.Name)[2]
+        $r = RunFj (& $fjP) $S
+        Check 'a checksum mismatch after the upload fails, leaves the draft, never publishes' ($r.Exit -ne 0 -and $r.Out -match 'mismatch' -and $r.Out -match 'still a DRAFT' -and @($S.Releases)[0].draft -eq $true -and -not ($S.Calls | Where-Object { $_ -like 'PATCH *' }))
+        Check 'the failure output has no token' (-not $r.Out.Contains($fjTok) -and -not $r.Out.Contains('SENTINEL'))
+
+        # a server error that echoes the token is scrubbed
+        $S = New-FakeState $c1
+        $r = RunFj (& $fjP) $S (New-FakeForgejo $S $fjTok)
+        Check 'an error text that contains the token is scrubbed, and the draft is reported' ($r.Exit -ne 0 -and -not $r.Out.Contains($fjTok) -and $r.Out -match '\*\*\*' -and $r.Out -match 'still a DRAFT')
+
+        # -FromGitHub
+        $gbytes = @{}; $gassets = @(); $i = 100
+        foreach ($f in $d3files) {
+            $i++; $gbytes[$i] = [IO.File]::ReadAllBytes($f.FullName)
+            $dg = 'sha256:' + (Get-FileHash -LiteralPath $f.FullName -Algorithm SHA256).Hash.ToLower()
+            $gassets += [pscustomobject]@{ id = $i; name = $f.Name; digest = $dg }
+        }
+        $S = New-FakeState $c2   # the Forgejo tag need not match a local commit record in this mode
+        $S.GitHub = @{ Bytes = $gbytes; Release = [pscustomobject]@{ tag_name = "v$ver"; draft = $false; name = 'GH name'; body = 'GH notes'; assets = $gassets } }
+        $r = RunFj @{ Version = $ver; FromGitHub = $true; RemoteUrl = $remoteCreds } $S
+        Check "-FromGitHub mirrors the GitHub assets with its name and notes (exit $($r.Exit))" ($r.Exit -eq 0 -and $S.Uploaded.Count -eq $d3files.Count -and $S.Created.name -ceq 'GH name' -and $S.Created.body -ceq 'GH notes' -and $S.Created.prerelease -eq $true -and @($S.Releases)[0].draft -eq $false)
+        $S = New-FakeState $c2
+        $badAssets = @($gassets | ForEach-Object { $_.PSObject.Copy() }); $badAssets[0].digest = 'sha256:' + ('0' * 64)
+        $S.GitHub = @{ Bytes = $gbytes; Release = [pscustomobject]@{ tag_name = "v$ver"; draft = $false; name = 'GH name'; body = 'GH notes'; assets = $badAssets } }
+        $r = RunFj @{ Version = $ver; FromGitHub = $true; RemoteUrl = $remoteCreds } $S
+        Check '-FromGitHub refuses a download that does not match the GitHub digest, before creating anything' ($r.Exit -ne 0 -and $r.Out -match 'digest' -and -not ($S.Calls | Where-Object { $_ -like 'POST *' }))
+        $noDigest = @($gassets | ForEach-Object { [pscustomobject]@{ id = $_.id; name = $_.name } })
+        $S = New-FakeState $c2
+        $S.GitHub = @{ Bytes = $gbytes; Release = [pscustomobject]@{ tag_name = "v$ver"; draft = $false; name = 'GH name'; body = 'GH notes'; assets = $noDigest } }
+        $r = RunFj @{ Version = $ver; FromGitHub = $true; RemoteUrl = $remoteCreds } $S
+        Check '-FromGitHub without digests just mirrors the files' ($r.Exit -eq 0 -and $r.Out -match 'no SHA-256 digest' -and $S.Uploaded.Count -eq $d3files.Count)
+    } finally { $env:FORGEJO_TOKEN = $oldTok }
+
+    # the real HTTP function: the token goes in a header, to the Forgejo host only
+    $script:seenRest = @()
+    function global:Invoke-RestMethod { param([string]$Method, [string]$Uri, $Headers, $Body, $ContentType, $Form, $OutFile, $TimeoutSec) $script:seenRest += [pscustomobject]@{ Uri = $Uri; Headers = $Headers; Form = $Form }; $null }
+    try {
+        $inv = New-HttpInvoker $fjBase $fjTok ''
+        [void](& $inv -Method GET -Url "$fjApi/releases?per_page=100")
+        [void](& $inv -Method POST -Url "$fjApi/releases/1/assets?name=a" -InFile (Join-Path $dir3 $d3files[0].Name))
+        [void](& $inv -Method GET -Url 'https://api.github.com/repos/o/r/releases/tags/v1')
+        Check 'the Forgejo token is sent as an Authorization header only' ($script:seenRest[0].Headers.Authorization -ceq "token $fjTok" -and -not $script:seenRest[0].Uri.Contains($fjTok) -and -not $script:seenRest[1].Uri.Contains($fjTok))
+        Check 'an upload is a multipart form with the file' ($script:seenRest[1].Form.attachment.Name -ceq $d3files[0].Name)
+        Check 'the Forgejo token is not sent to GitHub' (-not $script:seenRest[2].Headers.ContainsKey('Authorization'))
+        Check 'a request to any other host is refused' (ThrewMatch { & $inv -Method GET -Url 'https://elsewhere.example.test/x' } 'unexpected host')
+    } finally { Remove-Item Function:\Invoke-RestMethod -ErrorAction SilentlyContinue }
+
+    # the GitHub script: -Forgejo is optional and only chains the mirror
+    $gp = @('-Dir', $dir3, '-Version', $ver, '-Minisign', $Minisign, '-Arches', 'arm64', '-DryRun', '-ExpectedCommit', $c1, '-PubKeyFile', $u.Pub, '-KeyId', $u.Id)
+    $r = Run 'publish-github-release.ps1' $gp
+    Check 'publish-github-release.ps1 without -Forgejo does not mention the mirror' ($r.Exit -eq 0 -and $r.Out -notmatch 'Forgejo')
+    $r = Run 'publish-github-release.ps1' ($gp + '-Forgejo')
+    Check "publish-github-release.ps1 -Forgejo -DryRun also plans the mirror (exit $($r.Exit))" ($r.Exit -eq 0 -and $r.Out -match 'Forgejo mirror \(dry run\)' -and ([regex]::Matches($r.Out, 'would upload')).Count -eq (2 * $d3files.Count))
+
 } finally {
     Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
 }
