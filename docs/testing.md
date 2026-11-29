@@ -74,18 +74,28 @@ and for the end-to-end script `NEKOTERM_UPDATE_TEST_TARGET`, `NEKOTERM_UPDATE_TE
 
 ## CI
 
-Forgejo Actions (`.forgejo/workflows/ci.yml`) runs on pushes to `main`, pull requests, a nightly
-`schedule` on `main`, and manual `workflow_dispatch`. A `changes` job runs
-`scripts/ci/classify-changes.sh` on pull requests and pushes to `main` so only the jobs affected
-by the changed paths run (nightly schedules and manual runs always run the full suite): `lint`
-(format check and clippy), `build` (release GUI binary and UI-free `crates/nekoterm-seed`
-`nekoterm-seed-tests` helper for `selftest` and `e2e`), `test` (compiles workspace tests once, then runs workspace tests in
+Forgejo Actions (`.forgejo/workflows/ci.yml`) runs on pull requests, pushes to merge-queue
+branches (`forgejo-mq/*`), a nightly `schedule` on `main`, and manual `workflow_dispatch`. A
+`changes` job runs `scripts/ci/classify-changes.sh` (with `CI_APPLY_EVENT_POLICY=1`) on pull
+requests and `forgejo-mq/*` pushes so only the jobs affected by the changed paths run (nightly
+schedules and manual runs always run the full suite): `lint`
+(format check and clippy), `build` (release GUI binary and, when `e2e` runs, the UI-free
+`crates/nekoterm-seed` `nekoterm-seed-tests` helper for `selftest` and `e2e`), `test` (compiles
+workspace tests once, then runs workspace tests in
 `target/` and update-hook checks in `target-update-hooks/` via `NEKOTERM_HOOKS_TARGET` concurrently),
 `cross-windows`
 (compile and clippy for both Windows targets from Linux, see [windows-arm64.md](windows-arm64.md)),
 `selftest` (headless GUI under Xvfb + lavapipe, uploads `result.json` and the screenshot),
 `docker` (container runtime check; runs the SSH, telnet and in-band integration tests) and `e2e`
-(every `scripts/e2e*.sh`, below). The toolchain is pinned in `rust-toolchain.toml`; helper scripts
+(every `scripts/e2e*.sh`, below). Routine pull requests run their affected non-E2E jobs (including
+`build` + `selftest` when UI, store, or core changed), deferring the `e2e` matrix jobs to
+`forgejo-mq/*` so merges into `main` remain gated by all affected `e2e` groups (with full
+unfiltered `e2e` on nightly `schedule` and manual `workflow_dispatch`). A pull request still runs
+its affected `e2e` group(s) immediately if it directly touches E2E scripts,
+helpers, `crates/nekoterm-seed`, fixtures, or CI workflow/classifier files, or if it carries the
+`run-e2e` label (adding `run-e2e` takes effect on the next push or reopen because `labeled` events
+are intentionally omitted from `on.pull_request` so `forgejo-mq`'s `mq/*` label updates do not
+re-trigger PR runs). The toolchain is pinned in `rust-toolchain.toml`; helper scripts
 live in `scripts/ci/`, including `scripts/ci/restore-third-party-mtime.sh`, a two-phase helper
 (`restore` before Cargo, `stamp` after Cargo succeeds) that restores fixed past mtimes
 (`2020-01-01T00:00:00Z`) on unchanged `third_party/*` crates as well as `crates/nekoterm-store` and
@@ -98,9 +108,10 @@ so subsequent PRs land on warm caches.
 
 ### End-to-end scripts in CI
 
-Every `scripts/e2e*.sh` runs in the `e2e` job on pull requests (for the groups enabled by the
-`changes` filter), on the nightly `main` schedule, and on manual `workflow_dispatch` (not
-duplicated on every push to `main`). The job is a matrix of groups; which script belongs to which
+Every `scripts/e2e*.sh` runs in the `e2e` job on merge-queue branches (`forgejo-mq/*`), on the
+nightly `main` schedule, on manual `workflow_dispatch`, and on pull requests that directly touch
+E2E scripts/helpers/seed/fixtures/CI workflow or carry the `run-e2e` label (routine pull requests
+defer `e2e` to `forgejo-mq/*`). The job is a matrix of groups; which script belongs to which
 group is `scripts/ci/e2e-groups.txt`:
 
 | group | needs | scripts |
