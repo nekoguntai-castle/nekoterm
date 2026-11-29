@@ -46,6 +46,7 @@ mod quick_form;
 mod quick_review;
 mod quick_run;
 mod readable;
+mod recent;
 mod report;
 mod report_ui;
 mod root;

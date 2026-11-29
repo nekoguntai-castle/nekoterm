@@ -50,7 +50,7 @@ the fields, for any protocol. A password is never part of an address: `user:pass
 typed into the User field (the field is cleared).
 
 **Private.** A private connection writes nothing to the profile: no history entry, no bookmark, no offer to save a password,
-and it is not listed under Recent connections. The connection itself works as usual. A private tab looks private: a purple
+and it is not listed under Recent. The connection itself works as usual. A private tab looks private: a purple
 tint, a small mask icon and a "Private" marker, also when it is not the active tab or when only one pane of the tab is private.
 Session logging does not start by itself in a private tab (start it from the palette if you want a log). Closing the tab forgets
 everything.
@@ -62,12 +62,16 @@ when you accept it, it is kept in memory for that tab together with what the fil
 these recorded keys). A reconnect of the tab, or its Files pane, does not ask again while the file still says the same; if the
 file later holds a different key for that host, you are asked again. A key you refuse is not remembered.
 
-**Recent connections.** Under the bookmarks, the sidebar lists what you connected to with quick connect without Private
-(history must be on in Settings, History): the protocol, the address, and when. Click an entry to connect again; "Save" opens the
-bookmark editor filled in from it; "x" removes it; "Clear" in the section header removes all of them. Settings, History has
-"Clear quick-connect history" (the same effect) and the limits for how many entries are kept; the list follows those settings at
-once, and the ages ("5 min ago") are refreshed every minute. Nothing becomes a bookmark automatically. Bookmarks you used
-lately are in the separate "Recent" group at the top of the bookmark list.
+**Recent.** Under the bookmarks, one "Recent" section lists what you connected to lately, newest first (history must be on in
+Settings, History; with history off nothing new is recorded as recent and the section is hidden). It reads as history, not as a second bookmark list: the rows are
+smaller, each says how long ago ("5 min ago", "yesterday") and carries a mark, an icon and words, that tells a "Bookmark" you
+opened from a "Quick connect" entry. The same destination is listed once; a quick connect to a place you have bookmarked shows
+as the bookmark. Private connections are never recorded, so they are never listed. Click a row to connect again. A quick
+connect has "Save", which opens the bookmark editor filled in from it. "x" takes a row out of the list (a bookmark stays a
+bookmark; it comes back the next time you open it). "Clear" in the section header empties the list; it never deletes a
+bookmark. A bookmark you delete drops out of the list. Settings, History has "Clear quick-connect history" and the limits for
+how many entries are kept; the list follows those settings at once, and the ages are refreshed every minute. Nothing becomes
+a bookmark automatically.
 
 ## Right-click menu and the Files button
 
