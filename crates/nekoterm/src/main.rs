@@ -13,6 +13,8 @@ mod manifest_res;
 #[path = "../windows/version_res.rs"]
 mod version_res;
 
+#[macro_use]
+mod diag_log;
 mod actions;
 mod alloc_tuning;
 mod app;
@@ -30,6 +32,7 @@ mod dialogs;
 mod editor;
 mod files;
 mod files_toggle;
+mod host_question;
 mod import_export;
 mod keys;
 mod mouse;
@@ -42,6 +45,8 @@ mod quick_form;
 mod quick_review;
 mod quick_run;
 mod readable;
+mod report;
+mod report_ui;
 mod root;
 mod runs;
 mod secrets_ui;
