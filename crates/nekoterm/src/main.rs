@@ -28,6 +28,7 @@ mod dialogs;
 mod disconnect;
 mod editor;
 mod files;
+mod files_toggle;
 mod import_export;
 mod keys;
 mod mouse;
