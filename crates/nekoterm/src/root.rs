@@ -127,7 +127,11 @@ impl Pane {
         }
     }
     fn has_prompt(&self, cx: &gpui::App) -> bool {
-        matches!(self, Pane::Ssh(v) if v.read(cx).has_prompt())
+        match self {
+            Pane::Ssh(v) => v.read(cx).has_prompt(),
+            Pane::Stream(v) => v.read(cx).has_prompt(),
+            Pane::Local(_) | Pane::Notice(_) => false,
+        }
     }
     fn is_live(&self, cx: &gpui::App) -> bool {
         match self {
@@ -5390,6 +5394,17 @@ impl Root {
                         })
                     }),
                 };
+                // The dialog is modal: the banner's wait for the root ends now, so Cancel gives the
+                // banner back at once.
+                if let Dest::Pane(id) = &dest
+                    && let Some(ps) = self.ws.pane(*id)
+                {
+                    match &ps.view {
+                        Pane::Ssh(v) => v.update(cx, |v, cx| v.reconnect_question_open(cx)),
+                        Pane::Stream(v) => v.update(cx, |v, cx| v.reconnect_question_open(cx)),
+                        _ => {}
+                    }
+                }
                 self.open_dialog(DialogKind::Confirm(spec), window, cx);
                 return;
             }
