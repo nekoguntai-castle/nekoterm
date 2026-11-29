@@ -629,8 +629,11 @@ impl SettingsDialog {
             }),
         );
 
-        let search =
-            cx.new(|cx| TextField::new("settings-search", cx).placeholder("Search settings"));
+        let search = cx.new(|cx| {
+            TextField::new("settings-search", cx)
+                .placeholder("Search settings")
+                .with_padding(search::ICON_ROOM, search::HINT_ROOM)
+        });
         subs.push(
             cx.subscribe(&search, |this, _f, ev: &FieldEvent, cx| match ev {
                 FieldEvent::Changed => this.search_changed(cx),
