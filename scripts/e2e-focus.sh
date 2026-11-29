@@ -110,7 +110,7 @@ key ctrl+d 0.8
 check "a prompt in a background tab did not take the keyboard from the shell in front" 'grep -q "background-ok" "$OUT/bg.txt" 2>/dev/null'
 key ctrl+Tab 1.6   # the quiet period of the question restarts when its tab comes to the front
 shot 07-prompt-after-switching-to-its-tab
-key y 2.5
+sleep 1.5; key y 2.5
 $XI type "$PASSWORD"; key Return 3.0
 shot 08-connected
 $XI type "echo CONNECTED-$((6*7))"; key Return 1.0
@@ -128,7 +128,7 @@ check "app alive after a key typed over a dialog while a prompt arrived" alive
 key Escape 0.4   # clears the "q" typed into the search field
 key Escape 0.8
 shot 11-prompt-after-settings-closed
-key y 2.0
+sleep 1.5; key y 2.0
 shot 12-after-yes
 key Escape 0.5
 
@@ -253,7 +253,7 @@ $XI type "zzz"; sleep 0.4
 shot 25-typed-into-the-quick-connect-bar-not-the-prompt
 key Escape 0.8
 shot 26-after-closing-the-bar-the-host-key-is-still-being-asked
-key y 3.0
+sleep 1.5; key y 3.0
 shot 27-password-prompt-after-y
 check "9: closing the bar over the prompt did not refuse the host key (it was trusted by the y that followed)" 'known'
 check "9: nothing typed reached the local shell" '! grep -q "tester@\|zzz" "$OUT/t9.txt" 2>/dev/null'
@@ -280,7 +280,7 @@ sleep 3.0
 shot 31-prompt-arrived-while-in-search-dimmed-with-a-hint
 key Escape 0.8
 shot 32-keyboard-back-on-the-prompt
-key y 3.0
+sleep 1.5; key y 3.0
 shot 33-password-prompt
 check "10: the Esc that brought the keyboard back did not refuse the host key" 'known'
 key Escape 1.0
