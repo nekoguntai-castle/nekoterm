@@ -399,6 +399,8 @@ pub struct Root {
     bg_cache: crate::bg_image::Cache,
     /// Why the chosen backdrop is not in force, when it is not.
     backdrop_failure: Option<String>,
+    /// The mode that was tried and failed (so it is not tried again on every call).
+    backdrop_failed_for: Option<crate::bg_effect::Mode>,
     themes: Arc<Vec<StoreTheme>>,
     /// The named profiles as last read (raw data, refreshed after every profile event and
     /// settings change; resolved values are never kept).
@@ -742,6 +744,7 @@ impl Root {
             window: look::WindowLook::SOLID,
             bg_cache: Default::default(),
             backdrop_failure: None,
+            backdrop_failed_for: None,
             themes,
             theme_cache: HashMap::new(),
             profiles: Arc::new(Vec::new()),
