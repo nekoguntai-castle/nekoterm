@@ -461,6 +461,8 @@ pub struct SshView {
     notices: Vec<String>,
     capture: SharedCapture,
     focus: FocusHandle,
+    /// Restarts the quiet period of a Yes / No question when the keyboard comes to this tab.
+    _focus_in: Option<Subscription>,
     _pump: Option<Task<()>>,
     _connect: Option<AbortOnDrop>,
     /// Secrets for the very first attempt only (taken by `start_connect`; never kept).
@@ -746,6 +748,7 @@ impl SshView {
             notices,
             capture: Arc::new(Mutex::new(TypedCapture::default())),
             focus: cx.focus_handle(),
+            _focus_in: None,
             _pump: None,
             _connect: None,
             first_saved: Some(saved),
@@ -757,6 +760,14 @@ impl SshView {
             _watch: None,
             msg_tx: None,
         };
+        // A question raised while the tab was in the background (or under a dialog) has not been
+        // seen yet: its quiet period counts from the moment the keyboard reaches the tab.
+        let focus = v.focus.clone();
+        v._focus_in = Some(cx.on_focus_in(&focus, window, |this, _window, _cx| {
+            if let Some(keys) = this.prompt.as_mut().and_then(|p| p.keys.as_mut()) {
+                keys.restart(std::time::Instant::now());
+            }
+        }));
         let first = v.first_saved.take().unwrap_or_default();
         v.start_connect(first, window, cx);
         v
@@ -1337,7 +1348,8 @@ impl SshView {
     fn user_chosen(&mut self, name: &str, cx: &mut Context<Self>) {
         self.start.opts.target.user = name.to_string();
         self.start.opts.target.ask_user = false;
-        self.start.label = match self.start.label.split_once('@') {
+        // A host name has no '@', so the last one separates the user from the host.
+        self.start.label = match self.start.label.rsplit_once('@') {
             Some((_, rest)) => format!("{name}@{rest}"),
             None => self.start.label.clone(),
         };
@@ -1723,7 +1735,11 @@ impl SshView {
         let mut danger = false;
         match &p.req {
             Some(PromptReq::Password { req, .. }) => {
-                title = format!("Password for {}@{}", req.hop.user, req.hop.describe());
+                title = format!(
+                    "Password for {}@{}",
+                    crate::ui::display::display_text(&req.hop.user, 80),
+                    req.hop.describe()
+                );
                 if req.attempt > 1 {
                     lines.push((
                         format!("Wrong password, try again ({} of 3)", req.attempt),
