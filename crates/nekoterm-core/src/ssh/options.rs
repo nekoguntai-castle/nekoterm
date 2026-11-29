@@ -219,6 +219,11 @@ pub struct ConnectOptions {
     /// `XAuthLocation`, parsed for compatibility and otherwise unused: the authority file is read
     /// directly and no `xauth` program is ever started.
     pub xauth_location: Option<PathBuf>,
+    /// Host keys accepted for this session only (a private connection): when set, an accepted
+    /// new or changed key is kept here and never written to `known_hosts`; the file is still
+    /// read and a key recorded there is verified as usual. Not stored or exported.
+    #[serde(skip)]
+    pub session_trust: Option<std::sync::Arc<super::SessionHostKeys>>,
 }
 
 impl Default for ConnectOptions {
@@ -247,6 +252,7 @@ impl Default for ConnectOptions {
             x11_xauthority: None,
             allow_remote_display: false,
             xauth_location: None,
+            session_trust: None,
         }
     }
 }

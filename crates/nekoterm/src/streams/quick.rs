@@ -7,21 +7,6 @@
 use super::plan::StreamPlan;
 use nekoterm_store::model::{SerialSession, TelnetSession};
 
-/// What the quick-connect bar calls itself for `text`: "Quick connect" when the text is a telnet or
-/// serial address, "SSH quick connect" otherwise.
-pub fn label_for(text: &str) -> &'static str {
-    if is_stream_text(text) {
-        "Quick connect"
-    } else {
-        "SSH quick connect"
-    }
-}
-
-fn is_stream_text(text: &str) -> bool {
-    let lower = text.trim_start().to_ascii_lowercase();
-    lower.starts_with("telnet://") || lower.starts_with("serial:")
-}
-
 /// `None` when the text is not a telnet or serial address (it is SSH quick-connect text then);
 /// `Some(Err(..))` when it is one but cannot be used. The error text never contains the address.
 pub fn parse(text: &str) -> Option<Result<StreamPlan, String>> {
@@ -357,15 +342,6 @@ mod tests {
             let e = parse(bad).expect("recognised").expect_err("error");
             assert!(!e.contains("hunter2") && !e.contains("secret"), "{e}");
         }
-    }
-
-    #[test]
-    fn the_bar_names_itself_after_what_is_typed() {
-        assert_eq!(label_for(""), "SSH quick connect");
-        assert_eq!(label_for("user@host"), "SSH quick connect");
-        assert_eq!(label_for("telnet://h"), "Quick connect");
-        assert_eq!(label_for("  SERIAL:COM3"), "Quick connect");
-        assert_eq!(label_for("telnetx://h"), "SSH quick connect");
     }
 
     #[test]
