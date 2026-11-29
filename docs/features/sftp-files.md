@@ -10,6 +10,8 @@ connection** through the ordinary connect flow (host key question, vault unlock,
 the pane or as the usual unlock dialog); it does not borrow the terminal's connection. Its title is `Files — host:/path`, it is never a
 receiver of broadcast typing and never at a terminal, and a failed transfer or a prompt in a pane nobody is looking at marks its tab.
 
+**One Files pane per tab and host.** `open_files` is a toggle: with no Files pane for the host in the active tab it opens one; with one already there and the keyboard elsewhere it moves the keyboard to it (nothing new opens; a zoom ends); with the keyboard in it, or when the action comes from it, it closes the pane (the usual question while transfers run) and the keyboard returns to a terminal pane of the same host. "Same host" means the same bookmark; a pane without a bookmark (quick connect) matches on user, host name and port, so another user or port on one machine is a different host. "Open files" in the sidebar menu opens or focuses, never closes. Which Files pane belongs to which terminal is worked out from pane ids each time, not remembered. The Files button on a terminal pane focuses an existing Files pane; it does not close it.
+
 * **Listing**: one column, virtualised (`uniform_list`), streamed in batches with a visible count and a Cancel; sorted by name, size or
   time (header click, folders first); hidden files toggle; path bar (Enter goes there, Ctrl+L focuses it, `~` is the home folder) with
   clickable breadcrumbs, Up, Refresh, Home. Keys (list focused): arrows, PageUp/Down, Home/End (Shift extends), Enter opens a folder (a
