@@ -702,6 +702,15 @@ static REGISTRY: &[SettingInfo] = &[
     .portable()
     .keywords(&["quit", "exit", "warn", "confirmation", "close window"]),
     row(
+        "ui.tab_numbers",
+        Kind::Bool,
+        DefaultValue::Absent(&DefaultValue::Bool(true)),
+        Some(Page::General),
+        "Show tab numbers",
+        "a small number at the start of each tab (the first eight, and 9 on the last tab once there are nine or more), the one Ctrl+Alt+1 to 9 switch to. Absent means on",
+    )
+    .keywords(&["tab", "number", "switch", "shortcut"]),
+    row(
         "check_updates",
         Kind::Bool,
         DefaultValue::Bool(true),

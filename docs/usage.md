@@ -11,6 +11,8 @@ Back to the [README](../README.md). Links and command-line forms are in
 | Ctrl+Shift+T / Ctrl+Shift+W | new local tab / close tab |
 | Ctrl+Shift+N (also the `>_` button at the top of the sidebar, and the palette) | quick connect: SSH, Telnet or Serial; see "Quick connect" below |
 | Ctrl+Tab / Ctrl+Shift+Tab | next / previous tab |
+| Ctrl+Alt+1 to Ctrl+Alt+8, Ctrl+Alt+9 | switch to the tab with that number (shown at the start of the tab; setting "Show tab numbers"); 9 is always the last tab. Rebindable in Settings, Keybindings |
+| Ctrl+Alt+PageUp / Ctrl+Alt+PageDown | move the tab left / right (also in the tab's right-click menu and the palette); drag a tab along the strip to move it, Esc cancels the drag |
 | Ctrl+Shift+C / Ctrl+Shift+V (also Shift+Insert) | copy selection / paste (bracketed when the app asked for it) |
 | Shift+PageUp / Shift+PageDown, mouse wheel | scroll back 10,000 lines |
 | mouse drag, double click, triple click | select text, word, line |
@@ -78,7 +80,7 @@ Right click in a terminal opens a menu (arrow keys, Enter and Esc work; it close
 * When a full-screen program has turned the mouse on (vim, htop, tmux with mouse), a plain right click goes to the program; Shift+right-click opens the menu, as Shift+drag selects.
 * Settings, Terminal, **Right-click**: *Menu* (default): right click opens the menu above. *Copy / paste* (like Windows Terminal and the console's QuickEdit mode): with a selection, right click copies it and clears the selection; with none, it pastes. Either way, a full-screen program that uses the mouse gets the plain right click, and Shift+right-click is for NekoTerm.
 
-Running SSH shell panes have a small **Files** button at the top right (hidden while a full-screen program in the pane uses the mouse, so it never covers cells that program is using; the key and the menu entry still work). It opens the Files pane for that host (the action `open_files`, Ctrl+Shift+Y by default, also in the command palette and in a bookmark's menu in the sidebar). Notices that used to sit at the top right appear just below it. Telnet, serial and local panes have no button.
+Running SSH shell panes have a small **Files** button at the top right (hidden while a full-screen program in the pane uses the mouse, so it never covers cells that program is using; the key and the menu entry still work). It opens the Files pane for that host, or moves the keyboard to it when the tab already has one; pressing the key again inside the Files pane closes it and returns the keyboard to the terminal (the action `open_files`, Ctrl+Shift+Y by default, also in the command palette and in a bookmark's menu in the sidebar). Notices that used to sit at the top right appear just below it. Telnet, serial and local panes have no button.
 
 The pane that is active in a tab with several panes has a border; it is drawn in the accent colour only while the keyboard is in the panes, and in a quieter colour while the sidebar, a dialog, the palette or the quick-connect bar has the keyboard.
 
@@ -143,4 +145,5 @@ A profile is a named set of terminal settings: theme, font family and size, curs
 - **Default profile**: used by local tabs and by bookmarks that name no profile. "No default profile" means the Settings values. The choice is kept on this computer only and is not exported.
 - **Use one in a bookmark**: the editor's "Profile" choice (Default profile, or a profile by name). A bookmark that names a profile that no longer exists shows "Profile not found (uses the default)".
 - **Live**: open tabs follow a profile change as soon as it is made (values edited, profile created, deleted or imported, default changed). A rename or a reorder changes nothing in a tab. A tab opened from a bookmark keeps the profile the bookmark named when it opened; deleting that profile makes the tab fall back to what its bookmark names now (the default profile when it names none), while tabs on other profiles are unaffected. Changing a bookmark's profile applies to the next tab.
+- The search field at the top of Settings has a magnifier, the placeholder "Search settings" and a "Ctrl+F" hint (shown while the field is empty). Ctrl+F in Settings moves the keyboard to the field from anywhere in the dialog and selects what is in it; typing with no text field focused goes there too. Ctrl+F follows the key the system names "f", so on a keyboard layout with no Latin F it may not work; typing still goes to the field. The field's text, placeholder included, is clipped before the hint, so it never runs under it.
 - Search in Settings finds the Profiles page and its rows ("profile", "default profile", "inherited").

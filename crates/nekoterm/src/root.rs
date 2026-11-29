@@ -11,7 +11,7 @@
 
 mod external;
 
-use crate::actions::{Action, Chord, FontChange, Keymap, TabDirection};
+use crate::actions::{Action, Chord, FontChange, Keymap, TabDirection, TabMove};
 use crate::app::{
     self, AppRequest, ContentArea, DialogKind, EditTarget, KeymapGlobal, Services, SettingsGlobal,
     SettingsSection, ThemesGlobal,
@@ -22,6 +22,7 @@ use crate::connect::PlanDefaults;
 use crate::connect::SavedSecrets;
 use crate::connect::flow::{self, Prepared};
 use crate::files::board;
+use crate::files_toggle;
 use crate::palette_view::CommandPalette;
 use crate::quick_connect::{QuickConnect, QuickEvent};
 use crate::quick_form;
@@ -61,6 +62,7 @@ mod ctx_menu;
 mod look;
 pub use look::WindowStatus;
 mod quick;
+mod tab_menu;
 
 const DEFAULT_SIDEBAR_WIDTH: f32 = 260.0;
 const MIN_SIDEBAR_WIDTH: f32 = 180.0;
@@ -452,6 +454,10 @@ pub struct Root {
     palette_view: Option<(Entity<CommandPalette>, Subscription)>,
     /// The terminal's right-click menu, while it is open (`root/ctx_menu.rs`).
     term_menu: Option<ctx_menu::TermMenu>,
+    /// A tab's right-click menu, while it is open (`root/tab_menu.rs`).
+    tab_menu: Option<tab_menu::TabMenu>,
+    /// While a tab is dragged: its id and the strip slot the pointer is over.
+    tab_drop: Option<(u64, usize)>,
     quick: Option<(Entity<QuickConnect>, Vec<Subscription>)>,
     toasts: Entity<ToastHost>,
     pending: PendingQueue,
@@ -775,6 +781,8 @@ impl Root {
             palette_prev: None,
             palette_view: None,
             term_menu: None,
+            tab_menu: None,
+            tab_drop: None,
             quick: None,
             toasts,
             pending: PendingQueue::default(),
@@ -827,6 +835,12 @@ impl Root {
             .push(cx.observe_window_activation(window, |this, window, cx| {
                 if window.is_window_active() {
                     this.touch(cx);
+                } else if cx.has_active_drag() {
+                    // Alt-Tab in the middle of a tab drag: the release would go to another
+                    // window and the drag would stay, with its ghost and insertion line.
+                    cx.stop_active_drag(window);
+                    this.tab_drop = None;
+                    cx.notify();
                 }
             }));
         // The first tab(s) are created when the store-open result arrives (`open_initial`), so they
@@ -2538,6 +2552,19 @@ impl Root {
     /// Close one pane, asking first when its session is running (with "confirm on close" on).
     /// The last pane of a tab is the tab: that goes through the tab's own question.
     fn request_close_pane(&mut self, id: PaneId, window: &mut Window, cx: &mut Context<Self>) {
+        self.request_close_pane_back_to(id, None, window, cx);
+    }
+
+    /// `request_close_pane`, and once the pane is really going to close (after the answer, when
+    /// there is a question) the keyboard goes to `back_to` first and the zoom ends with a resize.
+    /// Nothing changes before the answer, so Cancel leaves everything as it was.
+    fn request_close_pane_back_to(
+        &mut self,
+        id: PaneId,
+        back_to: Option<PaneId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(tab) = self.ws.tab_index_of(id) else {
             return;
         };
@@ -2565,13 +2592,33 @@ impl Root {
                 alt: None,
                 details: Vec::new(),
                 then: std::rc::Rc::new(move |window, cx| {
-                    this.update(cx, |r, cx| r.close_pane(id, window, cx))
+                    this.update(cx, |r, cx| r.close_pane_back_to(id, back_to, window, cx))
                 }),
             };
             self.open_dialog(DialogKind::Confirm(spec), window, cx);
         } else {
-            self.close_pane(id, window, cx);
+            self.close_pane_back_to(id, back_to, window, cx);
         }
+    }
+
+    /// Close a pane after handing the keyboard to `back_to` (when both still exist). Moving the
+    /// keyboard ends a zoom, so the sizes are applied too.
+    fn close_pane_back_to(
+        &mut self,
+        id: PaneId,
+        back_to: Option<PaneId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.ws.pane(id).is_some()
+            && let Some(t) = back_to
+            && self.ws.activate_pane(t).is_some()
+        {
+            self.apply_sizes(window, cx);
+            self.intent = Some(Intent::ActivePane);
+            self.refresh_titles(window, cx);
+        }
+        self.close_pane(id, window, cx);
     }
 
     /// Quit the application. With sessions still running and "confirm on close" on, ask first,
@@ -2900,7 +2947,9 @@ impl Root {
 
     fn focus_state(&self, window: &Window, cx: &gpui::App) -> FocusState {
         FocusState {
-            menu_open: self.sidebar.read(cx).menu_open() || self.term_menu.is_some(),
+            menu_open: self.sidebar.read(cx).menu_open()
+                || self.term_menu.is_some()
+                || self.tab_menu.is_some(),
             palette_open: self.palette_view.is_some(),
             modals: self.modals.iter().map(|m| m.id).collect(),
             ssh_prompt_in_active_tab: self
@@ -3809,6 +3858,9 @@ impl Root {
         match a {
             Action::NewTab => self.new_local_tab(window, cx),
             Action::CloseTab => self.request_close_tab(self.ws.active, window, cx),
+            Action::MoveTab { direction } => {
+                self.move_active_tab(direction == TabMove::Right, window, cx)
+            }
             Action::CycleTab { direction } => self.cycle(
                 if direction == TabDirection::Next {
                     1
@@ -3820,7 +3872,9 @@ impl Root {
             ),
             // A position with no tab does nothing (`select` ignores it).
             Action::SwitchToTab { index } => {
-                self.select(usize::from(index).saturating_sub(1), window, cx)
+                if let Some(i) = crate::ui::tab_number::target(index, self.ws.tabs.len()) {
+                    self.select(i, window, cx)
+                }
             }
             Action::OpenBookmark { id } => {
                 self.connect_bookmark(id, Dest::ActiveIfDead, window, cx)
@@ -4042,7 +4096,9 @@ impl Root {
     /// next to the active SSH pane, or in a tab of its own when the active pane is not SSH. Without
     /// one (the action) it is for the active SSH pane's own host and needs that pane; any other
     /// pane is told to use a bookmark. The browser makes its own connection through the ordinary
-    /// flow (trust, unlock and password prompts).
+    /// flow (trust, unlock and password prompts). A toggle per tab and host
+    /// (`files_toggle::decide`): an existing Files pane for the host is focused, or closed when
+    /// the keyboard is in it (the bookmark menu never closes).
     fn open_files(
         &mut self,
         bookmark: Option<String>,
@@ -4073,6 +4129,70 @@ impl Root {
             );
             self.set_sidebar_visible(true, window, cx);
             return;
+        }
+        // Toggle: a Files pane for this host in this tab is focused, or closed when the keyboard
+        // is already in it. The host is the bookmark's (the sidebar menu: it never closes, the
+        // keyboard did not come through the pane) or the active SSH pane's own.
+        let host = match (&bookmark, &view) {
+            (Some(b), _) => Some(files_toggle::HostKey::Bookmark(b.clone())),
+            (None, Some(v)) => Some(v.read(cx).host_key()),
+            (None, None) => None,
+        };
+        if let Some(host) = host {
+            let facts: Vec<files_toggle::PaneFacts> = self
+                .ws
+                .tab_index_of(target)
+                .map(|tab| {
+                    self.ws
+                        .panes_of(tab)
+                        .into_iter()
+                        .map(|(id, ps)| match &ps.view {
+                            Pane::Ssh(v) => {
+                                let v = v.read(cx);
+                                files_toggle::PaneFacts {
+                                    id,
+                                    files: v.is_files(),
+                                    host: Some(v.host_key()),
+                                    ended: v.is_failed_or_ended(),
+                                }
+                            }
+                            _ => files_toggle::PaneFacts {
+                                id,
+                                files: false,
+                                host: None,
+                                ended: false,
+                            },
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            // Closing needs the keyboard to have come through the panes (not the sidebar, the
+            // quick-connect bar, the palette or a dialog) and not the bookmark menu.
+            let owner = self.focus_state(window, cx).owner();
+            let allow_close = files_toggle::may_close(owner, bookmark.is_some());
+            match files_toggle::decide(&facts, &host, Some(target), allow_close) {
+                files_toggle::FilesToggle::Open => {}
+                files_toggle::FilesToggle::Focus(f) => {
+                    if files_toggle::focus_ends_zoom(f, target)
+                        && let Some(tab) = self.ws.tab_index_of(f)
+                        && self.ws.end_zoom(tab)
+                    {
+                        self.apply_sizes(window, cx);
+                    }
+                    if self.ws.activate_pane(f).is_some() {
+                        self.intent = Some(Intent::ActivePane);
+                        self.refresh_titles(window, cx);
+                    }
+                    cx.notify();
+                    return;
+                }
+                files_toggle::FilesToggle::Close { files, back_to } => {
+                    // Nothing changes until the question (if any) is answered: the keyboard moves
+                    // to `back_to` inside the close.
+                    self.request_close_pane_back_to(files, back_to, window, cx);
+                    return;
+                }
+            }
         }
         // Beside the active SSH pane when it fits; else in a tab.
         let mut at = Placement::NewTab;
@@ -5135,6 +5255,10 @@ impl Root {
         if state.blocks_content() || (!m.control && !m.alt) && !is_function_key(&ks.key) {
             return;
         }
+        // AltGr+digit on a layout gpui does not recognise: text, not a shortcut (see the function).
+        if ctrl_alt_is_text(&ks.key, ks.key_char.as_deref(), m.control, m.alt, m.shift) {
+            return;
+        }
         let chord = Chord::from_key(&ks.key, m.control, m.alt, m.shift);
         let Some(action) = self.keymap.lookup(&chord) else {
             return;
@@ -5206,6 +5330,22 @@ impl Root {
             )
             .into_any_element()
     }
+}
+
+/// AltGr on a layout gpui does not recognise arrives as Ctrl+Alt, so AltGr+digit (a character on
+/// many layouts: `{`, `[`, `@`) would run `switch_to_tab` and the character would be lost. A
+/// Ctrl+Alt key (no Shift) whose text is a printable character other than the key itself is that
+/// character, not a shortcut: let it through to the terminal as text.
+fn ctrl_alt_is_text(key: &str, key_char: Option<&str>, ctrl: bool, alt: bool, shift: bool) -> bool {
+    if !(ctrl && alt) || shift {
+        return false;
+    }
+    let Some(text) = key_char else { return false };
+    let mut chars = text.chars();
+    let (Some(c), None) = (chars.next(), chars.next()) else {
+        return false;
+    };
+    !c.is_control() && !c.is_whitespace() && text != key
 }
 
 fn is_function_key(k: &str) -> bool {
@@ -5479,6 +5619,7 @@ impl Root {
 impl Render for Root {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.check_term_menu(window, cx);
+        self.check_tab_menu(window, cx);
         let p = self.palette;
         // Safety net of the focus model (ui/focus.rs): if, after the last frame, focus sits
         // somewhere the owner does not accept, fix it once this frame has been drawn.
@@ -5532,6 +5673,7 @@ impl Render for Root {
             })
             .collect();
         let this = cx.entity();
+        let tab_hooks = self.tab_hooks(cx);
         let (t_sel, t_close, t_new, t_side, t_set) = (
             this.clone(),
             this.clone(),
@@ -5586,6 +5728,7 @@ impl Render for Root {
                     })
                 },
                 move |window, cx| t_new.update(cx, |r, cx| r.new_local_tab(window, cx)),
+                &tab_hooks,
             )))
             .child(
                 div()
@@ -5706,6 +5849,9 @@ impl Render for Root {
             root = root.child(bar);
         }
         root = root.child(body);
+        if let Some(m) = &self.tab_menu {
+            root = root.child(m.element());
+        }
         if let Some(m) = &self.term_menu {
             root = root.child(m.element());
         }
@@ -5825,6 +5971,29 @@ mod tests {
             85,
             "the migrated values are used for this run"
         );
+    }
+
+    #[test]
+    fn altgr_digit_on_an_unrecognised_layout_is_text() {
+        // German AltGr+7 = `{`, AltGr+Q = `@`; reported as ctrl+alt.
+        assert!(super::ctrl_alt_is_text("7", Some("{"), true, true, false));
+        assert!(super::ctrl_alt_is_text("q", Some("@"), true, true, false));
+        // The digit itself (US layout) stays a shortcut, and so does a key with no text.
+        assert!(!super::ctrl_alt_is_text("3", Some("3"), true, true, false));
+        assert!(!super::ctrl_alt_is_text("pageup", None, true, true, false));
+        // Only Ctrl+Alt without Shift; a control or empty text is not a character.
+        assert!(!super::ctrl_alt_is_text("7", Some("{"), true, false, false));
+        assert!(!super::ctrl_alt_is_text("7", Some("{"), false, true, false));
+        assert!(!super::ctrl_alt_is_text("7", Some("{"), true, true, true));
+        assert!(!super::ctrl_alt_is_text(
+            "7",
+            Some("\u{1b}"),
+            true,
+            true,
+            false
+        ));
+        assert!(!super::ctrl_alt_is_text("7", Some(""), true, true, false));
+        assert!(!super::ctrl_alt_is_text("7", Some("ab"), true, true, false));
     }
 
     #[test]

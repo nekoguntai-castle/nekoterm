@@ -76,6 +76,23 @@ Problems the owner found testing 0.1.0-rc.1 as a new user. One row each; a branc
 | rc.1 #4: two panes look focused | Windows | `feat/context-menu-files-button` | in progress | The active pane's border is accent only while the keyboard is in the panes; quieter while the sidebar, a dialog, the palette or the quick-connect bar has it (`ui::focus::pane_mark`). Not seen on screen yet. |
 | rc.1 #8: paste breaks on Linux: CR LF from a Windows clipboard was sent unchanged inside a bracketed paste, so every line ran an extra empty line and `^M` reached the shell | Windows | `feat/context-menu-files-button` | in review (PR 76) | `paste_bytes` turns every line ending (CR LF, LF, lone CR) into one CR in both paste modes. Regression test `windows_line_endings_are_one_enter_each_in_both_paste_modes`, shown failing before the fix and passing after. Also: paste was hard to find (only Ctrl+Shift+V / Shift+Insert); the right-click menu now offers it |
 | rc.1 #2: quick connect for every protocol, Private, Recent | Windows | `feat/quick-connect-dialog` | in progress | Quick-connect bar extended (protocol SSH / Telnet / Serial, host, port, user, baud, Private box); `>_` button in the sidebar header, in the empty state, palette entry; Private = no history, no bookmark, no password offer, no auto session log, host keys trusted for the tab only (`ConnectOptions::session_trust`, never written to `known_hosts`), "Private" tab marker; "Recent connections" sidebar section (Connect, Save as bookmark, Remove, Clear). Pure parts in `quick_form.rs`. Not seen on screen yet; end-to-end checks (CI only): `scripts/e2e-paths.sh` section 3 (Private writes nothing, the same address without Private is recorded) |
+| rc.2 #4: Ctrl+Shift+Y opens another Files pane each time | Windows | `fix/files-toggle` | in progress | `open_files` is a toggle per tab and host (`crates/nekoterm/src/files_toggle.rs`, a pure decision over the active tab's panes by id, no stored link): no Files pane for the host in the tab opens one; one exists and the keyboard is elsewhere focuses it; the keyboard is in it (or the action comes from it) closes it (asking if transfers run) and returns the keyboard to a terminal pane of the same host. Same host = same bookmark, else same user, host name and port. The sidebar bookmark entry opens or focuses, never closes. Review fixes: nothing changes until the transfers question is answered, close only from the panes, private is part of the host, ended Files panes are not focused. Not seen on screen yet. |
+
+## rc.2 testing
+
+Problems and requests from testing 0.1.0-rc.2. One row each; a branch name means it is taken.
+
+| Item | Session | Branch | State | Notes |
+|---|---|---|---|---|
+| rc.2 #5: reorder tabs by dragging | Windows | `feat/tab-reorder` | verifying | Drag a tab along the strip: an insertion line shows where it lands; release over the strip drops, release elsewhere or Esc cancels; a click without movement still selects (gpui drag and drop, `ui/tab_drag.rs`). `Workspace::move_tab` keeps the shown tab by identity. The strip does not scroll by itself while dragging (see `docs/features/application-shell.md`) |
+| rc.2 #6: move-tab actions and tab menu; dock a tab as a split | Windows | `feat/tab-reorder` | verifying (menu and actions); docking planned for rc.4 | Actions "Move tab left / right" (Ctrl+Alt+PageUp / PageDown) and a right-click menu on a tab (Move left / right, Close tab), `root/tab_menu.rs`. Docking a tab as a split is only designed (`docs/ui-design.md` section 9) |
+| rc.2 #7: numbered tabs, switch by number | Windows | `feat/tab-reorder` | verifying | The first eight tabs show a small dim number (worked out from the tab's place at draw time; 9 on the last tab once there are nine or more), setting "Show tab numbers" (`ui.tab_numbers`, General, default on). `switch_to_tab` gets default chords Ctrl+Alt+1 to 9 (9 = the last tab; a user's own binding of a chord wins, `NEW_DEFAULTS`). `ui/tab_number.rs` |
+
+## rc.3 items
+
+| Item | Session | Branch | State | Notes |
+|---|---|---|---|---|
+| rc.3: settings search is obvious | Windows | `feat/settings-search-obvious` | in review | The Settings search field has a magnifier icon, the placeholder "Search settings" and a "Ctrl+F" hint (while empty); Ctrl+F anywhere in the dialog focuses it and selects its text. Done with padding on the existing field and overlays, so the dialog height and the e2e click positions are unchanged. The chord test is a pure unit test (`is_find_chord`); no gpui test-support test, as the crate has none set up. Not seen on screen yet. |
 
 ## Planned for 0.1.0-rc.4
 
