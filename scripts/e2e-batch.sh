@@ -29,6 +29,7 @@
 #      still on and a pane made after it began does not join; showing another tab ends it.
 #   9. A secret typed in a no-echo pane (`read -s`) is not broadcast to panes at a plain prompt: they
 #      leave, and their shell history never saw it.
+#  10. A multi-line paste into a no-echo pane asks (counts and a hint, never the text); Cancel pastes nothing.
 # Needs the SSH fixture. The shots must be looked at by eye.
 set -u
 [ "${NEKOTERM_E2E_REAL_BUS:-0}" = 1 ] || export DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent
@@ -329,6 +330,19 @@ shot b25-after-secret
 check "no password in the app log" '! grep -aq "$PASSWORD" "$OUT/app.log"'
 check "the app did not crash" '! grep -aiq "panicked" "$OUT/app.log"'
 check "the app is running" alive
+
+# --- 10. a multi-line paste into a no-echo pane asks (counts and a hint only), whatever the setting
+# (the setting was turned off in section 4): Cancel pastes nothing, so only what is typed answers.
+python3 "$ROOT/scripts/xclip.py" 60 $'P1\nP2' & CLIP=$!
+sleep 1.0
+run "read -s S; echo got-\$S > \"\$O/hp.out\"" 0.6
+key ctrl+shift+v 1.0
+shot b26-paste-into-password-pane
+key Return 0.8
+check "Cancel on the password-pane question pasted nothing: nothing answered the prompt yet" '[ ! -e "$OUT/hp.out" ]'
+$XI type "ONLY"; key Return 1.0
+check "only what was typed answered the prompt, none of the pasted text ($(cat "$OUT/hp.out" 2>/dev/null))" '[ "$(cat "$OUT/hp.out")" = "got-ONLY" ]'
+kill "$CLIP" 2>/dev/null
 
 kill "$APP" 2>/dev/null; wait "$APP" 2>/dev/null
 bash "$ROOT/crates/nekoterm-core/tests/fixture/fixture.sh" stop >/dev/null 2>&1

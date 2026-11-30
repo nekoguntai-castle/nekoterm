@@ -4929,85 +4929,163 @@ impl Root {
             self.paste_into(&go, &text, cx);
             return;
         };
-        let pv = crate::paste_confirm::preview(&text);
-        let panes = go.len();
+        let (lines, bytes, panes) = (crate::paste_confirm::lines(&text), text.len(), go.len());
+        // Which panes were already asking for a password when the question was shown: only a pane
+        // that starts asking afterwards is skipped on the answer.
+        let was_hidden: Vec<PaneId> = go
+            .iter()
+            .copied()
+            .filter(|id| self.pane_input_hidden(*id, cx))
+            .collect();
+        // The text is shared with the dialog, never copied.
+        let text: std::rc::Rc<str> = text.into();
         let this = cx.entity();
+        let answer = text.clone();
         let spec = crate::paste_dialog::PasteSpec {
-            title: crate::paste_confirm::title(pv.lines, panes),
-            question: crate::paste_confirm::question(pv.lines, pv.bytes, panes),
-            preview: preview.then_some(pv),
-            offer_dont_ask: panes == 1,
+            title: crate::paste_confirm::title(lines, panes),
+            question: crate::paste_confirm::question(lines, bytes, panes),
+            preview_text: preview.then(|| text.clone()),
+            password: !preview,
+            offer_dont_ask: panes == 1 && preview,
             then: std::rc::Rc::new(move |dont_ask, _window, cx| {
-                let (text, planned) = (text.clone(), go.clone());
                 this.update(cx, |r, cx| {
                     if dont_ask {
                         r.turn_off_paste_question(cx);
                     }
-                    if planned.len() > 1 {
-                        r.finish_broadcast_paste(&text, &planned, cx)
-                    } else {
-                        r.paste_into(&planned, &text, cx)
-                    }
+                    r.finish_paste(&answer, &go, &was_hidden, cx)
                 })
             }),
         };
         self.open_dialog(DialogKind::Paste(spec), window, cx);
     }
 
-    /// "Don't ask again" was ticked: the setting is off in this root's copy at once, on disk next.
+    /// Is the pane's input hidden now (a password prompt)?
+    fn pane_input_hidden(&self, id: PaneId, cx: &Context<Self>) -> bool {
+        self.ws
+            .pane(id)
+            .and_then(|p| p.view.terminal(cx))
+            .is_some_and(|t| t.read(cx).input_hidden())
+    }
+
+    /// "Don't ask again" was ticked: write the setting, and only when that worked apply it here;
+    /// when the write fails say so (the question will come back).
     fn turn_off_paste_question(&mut self, cx: &mut Context<Self>) {
-        crate::paste_confirm::set_enabled(std::sync::Arc::make_mut(&mut self.settings), false);
-        cx.set_global(SettingsGlobal(self.settings.clone()));
         app::with_store(
             cx,
             move |s| {
                 s.store()
                     .update_settings(|st| crate::paste_confirm::set_enabled(st, false))
-                    .ok()
+                    .map_err(|e| app::describe_store_error(&e))
             },
-            |_, _, _| {},
+            |r, done, cx| match done {
+                Some(Ok(_)) => {
+                    crate::paste_confirm::set_enabled(
+                        std::sync::Arc::make_mut(&mut r.settings),
+                        false,
+                    );
+                    cx.set_global(SettingsGlobal(r.settings.clone()));
+                }
+                Some(Err(why)) => r.toast(
+                    ToastLevel::Warning,
+                    format!("Could not save \"Don't ask again\": {why} You will be asked again."),
+                    cx,
+                ),
+                None => r.toast(
+                    ToastLevel::Warning,
+                    "Could not save \"Don't ask again\": the settings are not available.".into(),
+                    cx,
+                ),
+            },
         );
     }
 
-    /// The question was answered "Paste". Broadcast may have changed while it was open: the paste
-    /// goes only to panes that were promised it AND still receive now (a pane that left, ended or
-    /// came back meanwhile is not a member any more), and nothing is pasted when broadcast ended.
-    fn finish_broadcast_paste(&mut self, text: &str, planned: &[PaneId], cx: &mut Context<Self>) {
+    /// The question was answered "Paste". Things may have changed while it was open: under
+    /// broadcast the paste goes only to panes that were promised it AND still receive now, a pane
+    /// that started asking for a password meanwhile is skipped, and a pane that closed or ended
+    /// gets nothing. Each case says so.
+    fn finish_paste(
+        &mut self,
+        text: &str,
+        planned: &[PaneId],
+        was_hidden: &[PaneId],
+        cx: &mut Context<Self>,
+    ) {
         self.broadcast_reconcile(true, cx);
-        let now = self.broadcast_targets(cx);
-        let go: Vec<PaneId> = planned
-            .iter()
-            .filter(|p| now.contains(p))
-            .copied()
-            .collect();
-        if go.is_empty() {
-            self.toast(
-                ToastLevel::Info,
-                "Broadcast changed while the question was open: nothing was pasted.".into(),
-                cx,
-            );
-            return;
+        let mut go: Vec<PaneId> = planned.to_vec();
+        if planned.len() > 1 {
+            let now = self.broadcast_targets(cx);
+            go.retain(|p| now.contains(p));
+            if go.is_empty() {
+                self.toast(
+                    ToastLevel::Info,
+                    "Broadcast changed while the question was open: nothing was pasted.".into(),
+                    cx,
+                );
+                return;
+            }
+            if go.len() < planned.len() {
+                self.toast(
+                    ToastLevel::Info,
+                    format!(
+                        "Pasted into {} of {} panes: the others stopped receiving meanwhile.",
+                        go.len(),
+                        planned.len()
+                    ),
+                    cx,
+                );
+            }
         }
-        if go.len() < planned.len() {
+        let now_hidden: Vec<PaneId> = go
+            .iter()
+            .copied()
+            .filter(|id| self.pane_input_hidden(*id, cx))
+            .collect();
+        let (go, skipped) = crate::paste_confirm::recheck(&go, was_hidden, &now_hidden);
+        if !skipped.is_empty() {
+            let many = skipped.len() > 1;
             self.toast(
-                ToastLevel::Info,
+                ToastLevel::Warning,
                 format!(
-                    "Pasted into {} of {} panes: the others stopped receiving meanwhile.",
-                    go.len(),
-                    planned.len()
+                    "{} started asking for a password while the question was open: nothing was pasted into {}.",
+                    if many { "Some panes" } else { "A pane" },
+                    if many { "them" } else { "it" },
                 ),
                 cx,
             );
         }
-        self.paste_into(&go, text, cx);
+        if go.is_empty() {
+            return;
+        }
+        let done = self.paste_into(&go, text, cx);
+        if done == 0 {
+            self.toast(
+                ToastLevel::Info,
+                "The pane closed: nothing was pasted.".into(),
+                cx,
+            );
+        } else if done < go.len() {
+            self.toast(
+                ToastLevel::Info,
+                format!(
+                    "Pasted into {done} of {} panes: the others closed.",
+                    go.len()
+                ),
+                cx,
+            );
+        }
     }
 
-    fn paste_into(&mut self, panes: &[PaneId], text: &str, cx: &mut Context<Self>) {
+    /// Paste into each pane that can take it; how many did.
+    fn paste_into(&mut self, panes: &[PaneId], text: &str, cx: &mut Context<Self>) -> usize {
+        let mut done = 0;
         for id in panes {
-            if let Some(t) = self.ws.pane(*id).and_then(|p| p.view.terminal(cx)) {
-                t.update(cx, |v, cx| v.paste_text(text, cx));
+            if let Some(t) = self.ws.pane(*id).and_then(|p| p.view.terminal(cx))
+                && t.update(cx, |v, cx| v.paste_text(text, cx))
+            {
+                done += 1;
             }
         }
+        done
     }
 
     fn toggle_broadcast(

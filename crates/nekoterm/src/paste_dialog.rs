@@ -3,19 +3,29 @@
 //! Built like `confirm::ConfirmDialog`: focus starts on Cancel, keys typed before the dialog could
 //! be seen are ignored, and only the buttons answer. The text is untrusted: it is drawn as plain
 //! text with its control characters turned into marks, never interpreted.
+//!
+//! The preview is built once, in [`PasteDialog::new`], and drawn as a virtual list: only the rows
+//! in view exist, so a multi-megabyte paste opens at once and still shows every line (a line
+//! wider than a row continues on the next row, marked, never cut).
 
 use crate::app::AppRequest;
 use crate::confirm::{confirm_click_in_grace, in_grace, key_in_grace};
-use crate::paste_confirm::Preview;
+use crate::paste_confirm::{PASSWORD_HINT, Preview, preview};
+use crate::ui::list::virtual_list;
 use crate::ui::modal::{ModalKey, dialog_key, modal_frame};
-use crate::ui::palette::{self, hsla};
-use crate::ui::scroll::scroll_container;
+use crate::ui::palette::{self, Palette, hsla};
 use crate::ui::widgets::{ButtonKind, button, checkbox};
 use gpui::{
-    Context, EventEmitter, FocusHandle, Focusable, HighlightStyle, InteractiveElement, IntoElement,
-    KeyDownEvent, ParentElement, Render, ScrollHandle, Styled, StyledText, Window, div, px,
+    AnyElement, Context, EventEmitter, FocusHandle, Focusable, HighlightStyle, InteractiveElement,
+    IntoElement, KeyDownEvent, ParentElement, Render, Styled, StyledText, UniformListScrollHandle,
+    Window, div, px,
 };
 use std::rc::Rc;
+
+/// Height of one preview row.
+const ROW_H: f32 = 16.0;
+/// Rows shown at once before the list scrolls.
+const VISIBLE_ROWS: usize = 18;
 
 /// Runs when the user presses Paste; the flag is the state of "Don't ask again".
 pub type PasteThen = Rc<dyn Fn(bool, &mut Window, &mut gpui::App)>;
@@ -25,22 +35,26 @@ pub type PasteThen = Rc<dyn Fn(bool, &mut Window, &mut gpui::App)>;
 pub struct PasteSpec {
     pub title: String,
     pub question: String,
-    /// The text to show; `None` for a secret (only the question is shown).
-    pub preview: Option<Preview>,
-    /// Offer "Don't ask again" (only for a paste into one pane: a broadcast always asks).
+    /// The text to preview; `None` shows the counts only (a pane asking for a password). Shared,
+    /// never copied.
+    pub preview_text: Option<Rc<str>>,
+    /// The pane is asking for a password: say that only the first line would answer it.
+    pub password: bool,
+    /// Offer "Don't ask again" (only for a paste into one pane that is not asking for a password).
     pub offer_dont_ask: bool,
     pub then: PasteThen,
 }
 
 pub struct PasteDialog {
     spec: PasteSpec,
+    preview: Option<Rc<Preview>>,
     dont_ask: bool,
     answered: bool,
     focus: FocusHandle,
     cancel_focus: FocusHandle,
     confirm_focus: FocusHandle,
     dont_ask_focus: FocusHandle,
-    scroll: ScrollHandle,
+    list: UniformListScrollHandle,
     opened: std::time::Instant,
 }
 
@@ -52,20 +66,55 @@ impl Focusable for PasteDialog {
     }
 }
 
+/// One row of the preview.
+fn row_element(pv: &Preview, i: usize, p: &Palette) -> AnyElement {
+    let Some(row) = pv.rows.get(i) else {
+        return div().h(px(ROW_H)).into_any_element();
+    };
+    let dim = HighlightStyle {
+        color: Some(hsla(p.text_dim)),
+        ..Default::default()
+    };
+    let mut line = div()
+        .h(px(ROW_H))
+        .flex()
+        .items_center()
+        .whitespace_nowrap()
+        .font_family("monospace")
+        .text_size(px(12.0))
+        .text_color(hsla(p.text))
+        .child(
+            div()
+                .w(px(14.0))
+                .flex_none()
+                .text_color(hsla(p.text_dim))
+                .child(if row.cont { "\u{21B3}" } else { "" }),
+        );
+    if !row.range.is_empty() {
+        let text = pv.text[row.range.clone()].to_string();
+        let dims = pv.row_dims(row);
+        line =
+            line.child(StyledText::new(text).with_highlights(dims.into_iter().map(|r| (r, dim))));
+    }
+    line.into_any_element()
+}
+
 impl PasteDialog {
     pub fn new(spec: PasteSpec, window: &mut Window, cx: &mut Context<Self>) -> PasteDialog {
         let cancel_focus = cx.focus_handle().tab_stop(true);
         // Default focus is Cancel: a stray Enter or Space cannot paste.
         window.focus(&cancel_focus);
+        let preview = spec.preview_text.as_deref().map(|t| Rc::new(preview(t)));
         PasteDialog {
             spec,
+            preview,
             dont_ask: false,
             answered: false,
             focus: cx.focus_handle(),
             cancel_focus,
             confirm_focus: cx.focus_handle().tab_stop(true),
             dont_ask_focus: cx.focus_handle().tab_stop(true),
-            scroll: ScrollHandle::new(),
+            list: UniformListScrollHandle::new(),
             opened: std::time::Instant::now(),
         }
     }
@@ -118,36 +167,37 @@ impl Render for PasteDialog {
             .gap(px(8.0))
             .text_color(hsla(p.text))
             .child(div().child(self.spec.question.clone()));
-        if let Some(pv) = &self.spec.preview {
-            let dim = HighlightStyle {
-                color: Some(hsla(p.text_dim)),
-                ..Default::default()
-            };
-            let text = StyledText::new(pv.text.clone())
-                .with_highlights(pv.dim.iter().map(|r| (r.clone(), dim)));
-            let view = scroll_container("paste-preview", &self.scroll, &p)
-                .flex_1()
-                .min_h_0()
-                .max_h(px(360.0))
-                .min_h(px(80.0))
-                .p(px(8.0))
-                .border_1()
-                .border_color(hsla(p.border))
-                .rounded(px(4.0))
-                .bg(hsla(p.input_bg))
-                .font_family("monospace")
-                .text_size(px(12.0))
-                .text_color(hsla(p.text))
-                .child(text);
-            body = body.child(view);
+        if self.spec.password {
+            body = body.child(div().text_color(hsla(p.danger)).child(PASSWORD_HINT));
+        }
+        if let Some(pv) = &self.preview {
+            let shown = pv.rows.len().clamp(1, VISIBLE_ROWS);
+            let rows = pv.rows.len();
+            let pv = pv.clone();
+            let list = virtual_list(
+                "paste-preview",
+                rows,
+                &self.list,
+                &p,
+                move |range, _w, _cx| range.map(|i| row_element(&pv, i, &p)).collect(),
+            );
+            body = body.child(
+                div()
+                    .h(px(shown as f32 * ROW_H + 18.0))
+                    .p(px(8.0))
+                    .border_1()
+                    .border_color(hsla(p.border))
+                    .rounded(px(4.0))
+                    .bg(hsla(p.input_bg))
+                    .child(div().size_full().child(list)),
+            );
         }
         if self.spec.offer_dont_ask {
-            let on = self.dont_ask;
             body = body.child(
                 checkbox(
                     "paste-dont-ask",
                     "Don't ask again for multi-line paste",
-                    on,
+                    self.dont_ask,
                     true,
                     &p,
                     cx.listener(move |this, _e, _w, cx| {
