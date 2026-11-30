@@ -616,9 +616,31 @@ pub struct Root {
     panel_saved_mode: crate::left_panel::PanelMode,
     /// The local browser of the docked Files view.
     local: Option<(Entity<crate::files::local::LocalView>, Subscription)>,
-    /// Where the stacked halves last painted: (top, height), for the divider drags.
-    left_stack: Rc<Cell<Option<(f32, f32)>>>,
-    files_stack: Rc<Cell<Option<(f32, f32)>>>,
+    /// Where the panel body (under the Show switch) and the browsers' area last painted:
+    /// (x, y, width, height) in window coordinates, for the plan and the divider drags.
+    left_stack: Rc<Cell<Option<(f32, f32, f32, f32)>>>,
+    files_stack: Rc<Cell<Option<(f32, f32, f32, f32)>>>,
+    /// The browser the Files view's toolbar acts on (the one clicked or typed in last).
+    files_active: crate::left_panel::Which,
+    /// In a panel too short for bookmarks and files both: the user asked for the bookmarks.
+    prefer_bookmarks: bool,
+    /// The panel's state has been read from the settings.
+    panel_loaded: bool,
+    /// The newest settings read that had started when the panel's last write landed: reads up to
+    /// it are older than the panel (`left_panel::on_reload`).
+    panel_written_gen: u64,
+    /// The generation of the settings read being applied (None: the start-up read).
+    applying_read: Option<u64>,
+    /// Where the keyboard was in the Files view at the last draw (`left_panel::follow_focus`).
+    focus_seen: Option<crate::left_panel::Which>,
+    /// The panel's last plan and what it was made from (for the divider drags and nudges).
+    last_plan: Rc<Cell<Option<(crate::left_panel::DockInput, crate::left_panel::DockPlan)>>>,
+    /// What the remote side draws besides its path line, header, list and count line, as last
+    /// measured, and the measured height of that side and of its list.
+    remote_extra: f32,
+    remote_side: Rc<Cell<Option<(f32, f32, f32, f32)>>>,
+    /// The bookmark list's content height at the last draw (a change draws the panel again).
+    sidebar_h_seen: f32,
     split_focus: FocusHandle,
     /// Where the tiled area (the space right of the sidebar and below the tab bar) was last
     /// painted, in window coordinates. None until the first paint and after the window or the
@@ -992,6 +1014,16 @@ impl Root {
             local: None,
             left_stack: Rc::new(Cell::new(None)),
             files_stack: Rc::new(Cell::new(None)),
+            files_active: Default::default(),
+            prefer_bookmarks: false,
+            panel_loaded: false,
+            panel_written_gen: 0,
+            applying_read: None,
+            focus_seen: None,
+            last_plan: Rc::new(Cell::new(None)),
+            remote_extra: 0.0,
+            remote_side: Rc::new(Cell::new(None)),
+            sidebar_h_seen: 0.0,
             split_focus: cx.focus_handle(),
             measured: Rc::new(Cell::new(None)),
             modals: Vec::new(),
@@ -1038,8 +1070,12 @@ impl Root {
         // A tree that loads or changes redraws the marks that depend on it.
         root._subs.push(cx.observe(&sidebar, |this, sb, cx| {
             let g = sb.read(cx).tree_gen();
-            if g != this.seen_tree_gen {
+            // The bookmark half of the left panel is sized from the list's content: a list that
+            // grew or shrank (Recent folded, a search) plans the panel again.
+            let h = sb.read(cx).content_height();
+            if g != this.seen_tree_gen || (h - this.sidebar_h_seen).abs() > 0.5 {
                 this.seen_tree_gen = g;
+                this.sidebar_h_seen = h;
                 cx.notify();
             }
         }));
@@ -1065,9 +1101,14 @@ impl Root {
                 crate::update::UpdateEvent::DownloadReady => this.on_download_ready(window, cx),
             },
         ));
-        // Every tab, shown or hidden, follows the window size.
+        // Every tab, shown or hidden, follows the window size. The left panel follows it too, at
+        // once: a window widened past the narrow limit shows the panel again (in an on-screen pass
+        // on Windows the check in `render` alone left it hidden; the cause was not found there).
         root._subs
-            .push(cx.observe_window_bounds(window, |this, window, cx| this.resize_all(window, cx)));
+            .push(cx.observe_window_bounds(window, |this, window, cx| {
+                this.apply_sidebar_shown(window, cx);
+                this.resize_all(window, cx)
+            }));
         root._subs
             .push(cx.observe_window_activation(window, |this, window, cx| {
                 if window.is_window_active() {
@@ -1772,7 +1813,9 @@ impl Root {
                     .unwrap_or_else(|| root.profiles.clone());
                 let (settings, themes) = (Arc::new(settings), Arc::new(themes));
                 if full || *settings != *root.settings || *themes != *root.themes {
+                    root.applying_read = Some(generation);
                     root.apply_settings(settings, themes, profiles, window, cx);
+                    root.applying_read = None;
                 } else {
                     crate::mark_cache::assign_profiles(
                         &mut root.profiles,
@@ -4535,6 +4578,7 @@ impl Root {
             }
             Action::RenameTab => self.rename_tab_prompt(self.ws.active, window, cx),
             Action::OpenFiles => self.open_files(None, window, cx),
+            Action::FilesArrangement => self.toggle_arrangement(window, cx),
             Action::ClosePane => {
                 if let Some(id) = self.ws.active_pane_id() {
                     self.request_close_pane(id, window, cx);

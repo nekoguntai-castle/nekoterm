@@ -175,6 +175,8 @@ pub enum Action {
     /// Open the file browser (SFTP) for the active SSH pane's host, next to it. Where the active
     /// pane is not SSH, it says to pick a bookmark ("Open files" in a bookmark's menu).
     OpenFiles,
+    /// Browse = Both in the docked Files view: local and remote side by side, or stacked.
+    FilesArrangement,
     /// Close the active pane (the last pane of a tab closes the tab).
     ClosePane,
     /// Move the keyboard to another pane of the tab.
@@ -417,6 +419,11 @@ pub const KINDS: &[KindInfo] = &[
     plain("themes", "Themes", &[]),
     plain("reconnect", "Reconnect this tab", &["ctrl-shift-r"]),
     plain("rename_tab", "Rename tab", &[]),
+    plain(
+        "files_arrangement",
+        "Files: local and remote side by side or stacked",
+        &[],
+    ),
     plain("toggle_logging", "Start / stop logging this tab", &[]),
     plain("open_log_folder", "Open the log folder", &[]),
     plain("serial_toggle_dtr", "Serial: toggle DTR", &[]),
@@ -988,6 +995,7 @@ impl Action {
             ),
             Action::RenameTab => ("rename_tab", vec![]),
             Action::OpenFiles => ("open_files", vec![]),
+            Action::FilesArrangement => ("files_arrangement", vec![]),
             Action::ClosePane => ("close_pane", vec![]),
             Action::FocusPane { target } => (
                 "focus_pane",
@@ -1360,6 +1368,7 @@ fn build(kind: &'static KindInfo, given: Vec<(String, String)>) -> Result<Action
         },
         "rename_tab" => Action::RenameTab,
         "open_files" => Action::OpenFiles,
+        "files_arrangement" => Action::FilesArrangement,
         "close_pane" => Action::ClosePane,
         "focus_pane" => Action::FocusPane {
             target: value_of(FOCUS_TARGETS, "target", get("target")?)?,
@@ -3344,9 +3353,10 @@ mod tests {
                 Action::ShowAbout => 50,
                 Action::SplitPaneLocal { .. } => 51,
                 Action::RenameTab => 52,
+                Action::FilesArrangement => 54,
             }
         }
-        const VARIANTS: usize = 53;
+        const VARIANTS: usize = 54;
         assert_eq!(KINDS.len(), VARIANTS, "one KINDS row per Action variant");
         // Each row builds an action (so `build` has an arm), whose `parts` names the same row
         // and which is a different variant from every other row's.
@@ -3659,6 +3669,7 @@ mod tests {
                 | Action::SplitPaneLocal { .. }
                 | Action::RenameTab
                 | Action::OpenFiles
+                | Action::FilesArrangement
                 | Action::ClosePane
                 | Action::FocusPane { .. }
                 | Action::ResizePane { .. }

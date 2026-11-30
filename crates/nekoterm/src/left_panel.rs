@@ -15,6 +15,295 @@ pub mod keys {
     pub const SPLIT: &str = "ui.left_split";
     pub const SIDE: &str = "ui.files_side";
     pub const FILES_SPLIT: &str = "ui.files_split";
+    pub const ARRANGE: &str = "ui.files_arrange";
+}
+
+/// How Browse = Both lays the two browsers out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Arrange {
+    /// Local above remote.
+    #[default]
+    Stacked,
+    /// Local left of remote (needs a panel wide enough for two lists).
+    SideBySide,
+}
+
+impl Arrange {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Arrange::Stacked => "stacked",
+            Arrange::SideBySide => "side_by_side",
+        }
+    }
+
+    pub fn parse(s: &str) -> Arrange {
+        match s {
+            "side_by_side" => Arrange::SideBySide,
+            _ => Arrange::Stacked,
+        }
+    }
+
+    pub fn toggled(self) -> Arrange {
+        match self {
+            Arrange::Stacked => Arrange::SideBySide,
+            Arrange::SideBySide => Arrange::Stacked,
+        }
+    }
+}
+
+/// One of the two browsers of the Files view.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Which {
+    Local,
+    #[default]
+    Remote,
+}
+
+/// Sizes of the docked Files view's parts, in logical pixels. The drawing code uses these same
+/// numbers, so the plan below is what is on screen.
+pub mod metrics {
+    /// The Show switch at the top of the panel (the e2e scripts count on 32).
+    pub const SHOW_BAR: f32 = 32.0;
+    /// The Browse switch.
+    pub const BROWSE_BAR: f32 = 26.0;
+    /// The one toolbar of the Files view.
+    pub const TOOLBAR: f32 = 26.0;
+    /// A browser's one-line path (its breadcrumb, or the path field while it is edited).
+    pub const CRUMB: f32 = 22.0;
+    /// The column header of a list.
+    pub const HEADER: f32 = 18.0;
+    /// A row of a docked list.
+    pub const ROW: f32 = 20.0;
+    /// The count line under a list.
+    pub const STATUS: f32 = 18.0;
+    /// The divider between two halves: a line and a grip, never over a control.
+    pub const GRIP: f32 = 6.0;
+    /// The one-line bar that stands for a half that does not fit.
+    pub const BAR: f32 = 24.0;
+    /// Rows a list always shows when it is shown at all.
+    pub const MIN_ROWS: f32 = 4.0;
+    /// The bookmark half's least height: its search row and two rows.
+    pub const BOOKMARKS_MIN: f32 = 96.0;
+    /// The least width of one list when the two are side by side.
+    pub const MIN_LIST_W: f32 = 170.0;
+
+    /// The least height of one browser: path, header, four rows and the count line.
+    pub fn side_min() -> f32 {
+        CRUMB + HEADER + MIN_ROWS * ROW + STATUS
+    }
+
+    /// How many whole rows a browser of `height` shows.
+    #[cfg(test)]
+    pub fn rows_in(height: f32) -> usize {
+        let room = height - CRUMB - HEADER - STATUS;
+        if room.is_finite() && room > 0.0 {
+            (room / ROW).floor() as usize
+        } else {
+            0
+        }
+    }
+}
+
+/// What one part of the panel gets: nothing, the one-line bar, or a size along its stack.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Part {
+    Hidden,
+    /// Too little room: a one-line bar names it (a click brings it up instead of the other).
+    Bar,
+    Shown(f32),
+}
+
+impl Part {
+    pub fn size(self) -> f32 {
+        match self {
+            Part::Hidden => 0.0,
+            Part::Bar => metrics::BAR,
+            Part::Shown(h) => h,
+        }
+    }
+
+    pub fn is_shown(self) -> bool {
+        matches!(self, Part::Shown(_))
+    }
+}
+
+/// What the plan of the panel is made from.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DockInput {
+    /// The panel below the Show switch.
+    pub width: f32,
+    pub height: f32,
+    pub state: PanelState,
+    /// The height the bookmark half needs for everything it has (it never gets more).
+    pub bookmarks_content: f32,
+    /// In a panel too short for both: show the bookmarks (else the files).
+    pub prefer_bookmarks: bool,
+    /// The browser the toolbar acts on (shown when only one fits).
+    pub active: Which,
+    /// What the remote side draws besides its path line, header, list and count line (the row
+    /// of open browsers, the transfer strip, a banner of its connection), as last measured: its
+    /// least height grows by this, so its list still keeps its rows.
+    pub remote_extra: f32,
+}
+
+/// Where everything in the panel goes. Bookmarks and Files are stacked (sizes are heights);
+/// local and remote are stacked or, side by side, sized by width (both then get `files_body`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DockPlan {
+    pub bookmarks: Part,
+    pub files: Part,
+    pub local: Part,
+    pub remote: Part,
+    pub side_by_side: bool,
+    /// Side by side was chosen but the panel is too narrow for two lists: stacked instead.
+    pub side_by_side_refused: bool,
+    /// The height under the Browse switch and the toolbar.
+    pub files_body: f32,
+}
+
+/// A size that is a number and not below zero.
+fn sane(v: f32) -> f32 {
+    if v.is_finite() { v.max(0.0) } else { 0.0 }
+}
+
+/// The least height of the remote browser: the usual one plus what it draws besides.
+fn remote_min(extra: f32) -> f32 {
+    metrics::side_min() + sane(extra)
+}
+
+/// The least height the Files view needs to show its browsers (each with its minimum).
+fn files_min(side: FilesSide, side_by_side: bool, extra: f32) -> f32 {
+    let browsers = match side {
+        FilesSide::Local => metrics::side_min(),
+        FilesSide::Remote => remote_min(extra),
+        FilesSide::Both if side_by_side => remote_min(extra),
+        FilesSide::Both => metrics::side_min() + remote_min(extra) + metrics::GRIP,
+    };
+    metrics::BROWSE_BAR + metrics::TOOLBAR + browsers
+}
+
+/// Two halves of `room` (the divider already taken off) at `fraction`, each with its minimum.
+fn share(room: f32, fraction: f32, first_min: f32, second_min: f32) -> (f32, f32) {
+    let first = (room * clamp_split(f64::from(fraction)))
+        .min(room - second_min)
+        .max(first_min);
+    (first, room - first)
+}
+
+/// Is side by side shown for this input?
+fn side_by_side_of(i: &DockInput) -> bool {
+    let s = i.state;
+    s.side == FilesSide::Both
+        && s.arrange == Arrange::SideBySide
+        && sane(i.width) - metrics::GRIP >= 2.0 * metrics::MIN_LIST_W
+}
+
+/// The most the bookmark half may get: what it has to show, and what leaves the Files view its
+/// minimum.
+fn bookmarks_cap(i: &DockInput, room: f32) -> f32 {
+    let need = files_min(i.state.side, side_by_side_of(i), i.remote_extra);
+    i.bookmarks_content
+        .max(metrics::BOOKMARKS_MIN)
+        .min(room - need)
+}
+
+/// The split the bookmark divider gives when dragged to `pointer` in a panel body that starts
+/// at `top`: the bookmark half follows the pointer between its minimum and its cap, and the
+/// fraction saved is exactly the one [`plan`] draws (no dead zone past the content height).
+pub fn bookmarks_split_at(pointer: f32, top: f32, i: &DockInput) -> f32 {
+    let room = sane(i.height) - metrics::GRIP;
+    if room <= 1.0 || !pointer.is_finite() || !top.is_finite() {
+        return i.state.split;
+    }
+    let cap = bookmarks_cap(i, room).max(metrics::BOOKMARKS_MIN);
+    let b = (pointer - top).clamp(metrics::BOOKMARKS_MIN, cap);
+    unit(b / room)
+}
+
+/// The plan of the panel. Rules, in order:
+/// * Show = Both: the bookmark half gets its share (at most what it has to show), the Files
+///   view the rest. When both cannot keep their minimum, one is shown and the other is a bar.
+/// * Browse = Both: the same between local and remote; side by side when chosen and the panel
+///   is wide enough for two lists, else stacked (and the refusal is reported).
+/// * A list that is shown always has at least [`metrics::MIN_ROWS`] rows (the remote one with
+///   room for what it draws besides, `remote_extra`).
+pub fn plan(i: &DockInput) -> DockPlan {
+    let h = sane(i.height);
+    let w = sane(i.width);
+    let s = i.state;
+    let both_sides = s.side == FilesSide::Both;
+    let side_by_side = side_by_side_of(i);
+    let refused = both_sides && s.arrange == Arrange::SideBySide && !side_by_side;
+    let extra = sane(i.remote_extra);
+    let (bookmarks, files) = match s.mode {
+        PanelMode::Bookmarks => (Part::Shown(h), Part::Hidden),
+        PanelMode::Files => (Part::Hidden, Part::Shown(h)),
+        PanelMode::Both => {
+            let room = h - metrics::GRIP;
+            let need = files_min(s.side, side_by_side, extra);
+            if room >= metrics::BOOKMARKS_MIN + need {
+                let cap = bookmarks_cap(i, room);
+                // The bookmark half: its share, between its least height and its cap (the
+                // divider saves fractions inside those limits, see `bookmarks_split_at`).
+                let b = (room * unit(s.split)).min(cap).max(metrics::BOOKMARKS_MIN);
+                (Part::Shown(b), Part::Shown(room - b))
+            } else if i.prefer_bookmarks {
+                (Part::Shown((h - metrics::BAR).max(0.0)), Part::Bar)
+            } else {
+                (Part::Bar, Part::Shown((h - metrics::BAR).max(0.0)))
+            }
+        }
+    };
+    let mut out = DockPlan {
+        bookmarks,
+        files,
+        local: Part::Hidden,
+        remote: Part::Hidden,
+        side_by_side,
+        side_by_side_refused: refused,
+        files_body: 0.0,
+    };
+    let Part::Shown(fh) = files else {
+        return out;
+    };
+    let body = (fh - metrics::BROWSE_BAR - metrics::TOOLBAR).max(0.0);
+    out.files_body = body;
+    match s.side {
+        FilesSide::Local => out.local = Part::Shown(body),
+        FilesSide::Remote => out.remote = Part::Shown(body),
+        FilesSide::Both if side_by_side => {
+            let (a, b) = share(
+                w - metrics::GRIP,
+                s.files_split,
+                metrics::MIN_LIST_W,
+                metrics::MIN_LIST_W,
+            );
+            out.local = Part::Shown(a);
+            out.remote = Part::Shown(b);
+        }
+        FilesSide::Both => {
+            let (one, other) = (metrics::side_min(), remote_min(extra));
+            let room = body - metrics::GRIP;
+            if room >= one + other {
+                let (a, b) = share(room, s.files_split, one, other);
+                out.local = Part::Shown(a);
+                out.remote = Part::Shown(b);
+            } else {
+                let shown = Part::Shown((body - metrics::BAR).max(0.0));
+                match i.active {
+                    Which::Local => {
+                        out.local = shown;
+                        out.remote = Part::Bar;
+                    }
+                    Which::Remote => {
+                        out.local = Part::Bar;
+                        out.remote = shown;
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 /// What the left panel shows.
@@ -127,6 +416,16 @@ pub fn clamp_split(f: f64) -> f32 {
     (f as f32).clamp(MIN_SPLIT, MAX_SPLIT)
 }
 
+/// A fraction kept between 0 and 1; anything that is not a number is the middle. The bookmark
+/// split uses it (its limits are heights: the least height and the content, in `plan`).
+pub fn unit(f: f32) -> f32 {
+    if f.is_finite() {
+        f.clamp(0.0, 1.0)
+    } else {
+        0.5
+    }
+}
+
 /// The fraction the first half should get when the divider is dragged to `pointer` (a position
 /// along the stack, in window coordinates) in a stack that starts at `top` and is `height` long.
 pub fn split_from_pointer(pointer: f32, top: f32, height: f32) -> f32 {
@@ -145,15 +444,19 @@ pub struct PanelState {
     pub side: FilesSide,
     /// The local browser's share of the Files view when both browsers are shown.
     pub files_split: f32,
+    /// Browse = Both: stacked or side by side.
+    pub arrange: Arrange,
 }
 
 impl Default for PanelState {
     fn default() -> Self {
         PanelState {
             mode: PanelMode::Bookmarks,
-            split: 0.5,
+            // The bookmarks take at most 40% (and never more than they have to show).
+            split: 0.4,
             side: FilesSide::Remote,
-            files_split: 0.45,
+            files_split: 0.5,
+            arrange: Arrange::Stacked,
         }
     }
 }
@@ -167,33 +470,86 @@ impl PanelState {
         let d = PanelState::default();
         PanelState {
             mode: get_str(keys::MODE).map_or(d.mode, |s| PanelMode::parse(&s)),
-            split: get_f64(keys::SPLIT).map_or(d.split, clamp_split),
+            split: get_f64(keys::SPLIT).map_or(d.split, |f| unit(f as f32)),
             side: get_str(keys::SIDE).map_or(d.side, |s| FilesSide::parse(&s)),
             files_split: get_f64(keys::FILES_SPLIT).map_or(d.files_split, clamp_split),
+            arrange: get_str(keys::ARRANGE).map_or(d.arrange, |s| Arrange::parse(&s)),
         }
     }
 
-    /// The four values as the settings store them.
-    pub fn to_settings(self) -> [(&'static str, serde_json::Value); 4] {
+    /// The values as the settings store them.
+    pub fn to_settings(self) -> [(&'static str, serde_json::Value); 5] {
         [
             (keys::MODE, self.mode.as_str().into()),
             (keys::SPLIT, f64::from(self.split).into()),
             (keys::SIDE, self.side.as_str().into()),
             (keys::FILES_SPLIT, f64::from(self.files_split).into()),
+            (keys::ARRANGE, self.arrange.as_str().into()),
         ]
     }
+}
 
-    /// The heights of the two halves of a stack of `total` px, a divider of `grip` px between
-    /// them, split at `fraction`. Each half keeps at least `min` px when there is room.
-    pub fn halves(total: f32, grip: f32, fraction: f32, min: f32) -> (f32, f32) {
-        let room = (total - grip).max(0.0);
-        if room <= 0.0 {
-            return (0.0, 0.0);
+/// What a settings reload does to the panel.
+/// * The first read takes the stored state.
+/// * A read that started before the panel's last write landed (`read_gen <= written_gen`) is
+///   older than the panel's own state: it changes nothing (it would put an old Show mode back).
+/// * A newer read is a real change (an import, another window): it applies, except that a mode
+///   shown for now (the bookmark list added for a shortcut: `current.mode != saved_mode`) stays
+///   while the stored choice is the same one.
+///
+/// `current`: the panel's state and the mode the user chose, None before the first read.
+/// Returns the new state and chosen mode, or None to keep the panel as it is.
+pub fn on_reload(
+    current: Option<(PanelState, PanelMode)>,
+    stored: PanelState,
+    read_gen: u64,
+    written_gen: u64,
+) -> Option<(PanelState, PanelMode)> {
+    match current {
+        None => Some((stored, stored.mode)),
+        Some(_) if read_gen <= written_gen => None,
+        Some((cur, saved)) => {
+            let mut s = stored;
+            if cur.mode != saved && stored.mode == saved {
+                s.mode = cur.mode;
+            }
+            Some((s, stored.mode))
         }
-        let min = min.min(room / 2.0);
-        let first = (room * clamp_split(f64::from(fraction))).clamp(min, room - min);
-        (first, room - first)
     }
+}
+
+/// Which side the toolbar acts on, after a look at where the keyboard is. A click sets the side
+/// directly; the keyboard only takes over when it moves (`now` differs from `last_seen`) and
+/// into a side that is shown. gpui keeps the keyboard in a view that is no longer drawn, so
+/// "where the keyboard is" alone would undo a click on the other side, or on a part of it that
+/// takes no keyboard (a path part). Returns the side and the new `last_seen`.
+pub fn follow_focus(
+    active: Which,
+    last_seen: Option<Which>,
+    now: Option<Which>,
+    local_shown: bool,
+    remote_shown: bool,
+) -> (Which, Option<Which>) {
+    if now == last_seen {
+        return (active, last_seen);
+    }
+    let shown = |w: Which| match w {
+        Which::Local => local_shown,
+        Which::Remote => remote_shown,
+    };
+    match now {
+        Some(w) if shown(w) => (w, now),
+        _ => (active, now),
+    }
+}
+
+/// May a choice from the toolbar's "..." menu run? Only on the side it was opened for, and for
+/// the remote side only for the same server (the menu does not follow a tab switch).
+pub fn menu_still_applies<H: PartialEq>(
+    opened: &(Which, Option<H>),
+    now: &(Which, Option<H>),
+) -> bool {
+    opened.0 == now.0 && (opened.0 == Which::Local || opened.1 == now.1)
 }
 
 /// What the docked Files view shows for the remote side.
@@ -439,6 +795,7 @@ mod tests {
             split: 0.3,
             side: FilesSide::Both,
             files_split: 0.6,
+            arrange: Arrange::SideBySide,
         };
         let stored: std::collections::HashMap<&str, serde_json::Value> =
             s.to_settings().into_iter().collect();
@@ -450,6 +807,176 @@ mod tests {
         assert_eq!(back.side, s.side);
         assert!((back.split - 0.3).abs() < 1e-6);
         assert!((back.files_split - 0.6).abs() < 1e-6);
+        assert_eq!(back.arrange, Arrange::SideBySide);
+        assert_eq!(Arrange::parse("x"), Arrange::Stacked);
+    }
+
+    /// The panel below the Show switch in a window `h` logical px high (the tab bar is 30).
+    fn panel_h(window_h: f32) -> f32 {
+        window_h - 30.0 - metrics::SHOW_BAR
+    }
+
+    fn input(window: (f32, f32), mode: PanelMode, side: FilesSide) -> DockInput {
+        DockInput {
+            // The panel's default width.
+            width: 260.0,
+            height: panel_h(window.1),
+            state: PanelState {
+                mode,
+                side,
+                ..PanelState::default()
+            },
+            // Four bookmarks and a Recent row: what the owner's screenshots show.
+            bookmarks_content: 40.0 + 4.0 * 26.0 + 70.0,
+            prefer_bookmarks: false,
+            active: Which::Remote,
+            remote_extra: 0.0,
+        }
+    }
+
+    /// The window sizes the panel must work in (logical px): 1280x720 and 1366x768 at 100%,
+    /// 1424x829 at 150% (949x553), and 2000x1280 at 150% (1333x853).
+    const WINDOWS: [(f32, f32); 4] = [
+        (1280.0, 720.0),
+        (1366.0, 768.0),
+        (949.0, 553.0),
+        (1333.0, 853.0),
+    ];
+
+    #[test]
+    fn every_list_that_is_shown_has_at_least_four_rows_at_every_window_size() {
+        for win in WINDOWS {
+            for mode in [PanelMode::Files, PanelMode::Both] {
+                for side in FilesSide::ALL {
+                    let p = plan(&input(win, mode, side));
+                    let mut shown = 0;
+                    for (name, part) in [("local", p.local), ("remote", p.remote)] {
+                        if let Part::Shown(h) = part {
+                            shown += 1;
+                            assert!(
+                                metrics::rows_in(h) >= 4,
+                                "{win:?} {mode:?} {side:?}: {name} shows {} rows ({h} px)",
+                                metrics::rows_in(h)
+                            );
+                        }
+                    }
+                    assert!(shown >= 1, "{win:?} {mode:?} {side:?}: no list at all");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn show_both_and_browse_both_keep_both_lists_in_a_normal_window() {
+        for win in [(1280.0, 720.0), (1366.0, 768.0), (1333.0, 853.0)] {
+            let p = plan(&input(win, PanelMode::Both, FilesSide::Both));
+            assert!(p.bookmarks.is_shown(), "{win:?}: {p:?}");
+            assert!(p.local.is_shown() && p.remote.is_shown(), "{win:?}: {p:?}");
+        }
+    }
+
+    #[test]
+    fn the_parts_never_add_up_to_more_than_the_panel() {
+        for win in WINDOWS {
+            for mode in PanelMode::ALL {
+                for side in FilesSide::ALL {
+                    let i = input(win, mode, side);
+                    let p = plan(&i);
+                    let grip = if p.bookmarks != Part::Hidden && p.files != Part::Hidden {
+                        if p.bookmarks.is_shown() && p.files.is_shown() {
+                            metrics::GRIP
+                        } else {
+                            0.0
+                        }
+                    } else {
+                        0.0
+                    };
+                    let outer = p.bookmarks.size() + p.files.size() + grip;
+                    assert!(outer <= i.height + 0.01, "{win:?} {mode:?} {side:?}: {p:?}");
+                    if p.files.is_shown() && !p.side_by_side {
+                        let inner_grip = if p.local.is_shown() && p.remote.is_shown() {
+                            metrics::GRIP
+                        } else {
+                            0.0
+                        };
+                        let inner = p.local.size() + p.remote.size() + inner_grip;
+                        assert!(
+                            inner <= p.files_body + 0.01,
+                            "{win:?} {mode:?} {side:?}: {p:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_bookmark_half_gets_at_most_what_it_has_to_show() {
+        let mut i = input((1333.0, 853.0), PanelMode::Both, FilesSide::Remote);
+        i.bookmarks_content = 120.0;
+        let p = plan(&i);
+        assert_eq!(p.bookmarks, Part::Shown(120.0));
+        // With much to show it stops at its share (40% by default).
+        i.bookmarks_content = 5000.0;
+        let p = plan(&i);
+        let room = i.height - metrics::GRIP;
+        assert!((p.bookmarks.size() - room * 0.4).abs() < 0.01, "{p:?}");
+    }
+
+    #[test]
+    fn a_panel_too_short_for_both_shows_one_and_a_bar_for_the_other() {
+        // Tiny: bookmarks collapse to a bar, files keep the room.
+        let mut i = input((800.0, 360.0), PanelMode::Both, FilesSide::Both);
+        let p = plan(&i);
+        assert_eq!(p.bookmarks, Part::Bar);
+        assert!(p.files.is_shown());
+        // ... and the two browsers become one plus the Local | Remote bar, the active one shown.
+        assert_eq!(p.local, Part::Bar);
+        assert!(p.remote.is_shown());
+        i.active = Which::Local;
+        let p = plan(&i);
+        assert!(p.local.is_shown());
+        assert_eq!(p.remote, Part::Bar);
+        // The user asked for the bookmarks: they get the room, the files a bar.
+        i.prefer_bookmarks = true;
+        let p = plan(&i);
+        assert!(p.bookmarks.is_shown());
+        assert_eq!(p.files, Part::Bar);
+    }
+
+    #[test]
+    fn side_by_side_needs_room_for_two_lists_and_says_so_when_refused() {
+        let mut i = input((1333.0, 853.0), PanelMode::Files, FilesSide::Both);
+        i.state.arrange = Arrange::SideBySide;
+        let p = plan(&i);
+        assert!(
+            p.side_by_side_refused && !p.side_by_side,
+            "260 px is too narrow: {p:?}"
+        );
+        assert!(p.local.is_shown() && p.remote.is_shown());
+        i.width = 520.0;
+        let p = plan(&i);
+        assert!(p.side_by_side && !p.side_by_side_refused);
+        let (a, b) = (p.local.size(), p.remote.size());
+        assert!(a >= metrics::MIN_LIST_W && b >= metrics::MIN_LIST_W);
+        assert!((a + b + metrics::GRIP - 520.0).abs() < 0.01);
+        // Only one side shown: nothing to arrange, nothing refused.
+        i.state.side = FilesSide::Local;
+        i.width = 200.0;
+        assert!(!plan(&i).side_by_side_refused);
+    }
+
+    #[test]
+    fn a_wild_size_gives_no_negative_part() {
+        for (w, h) in [(f32::NAN, f32::NAN), (-5.0, -5.0), (0.0, 0.0)] {
+            let mut i = input((0.0, 0.0), PanelMode::Both, FilesSide::Both);
+            i.width = w;
+            i.height = h;
+            let p = plan(&i);
+            for part in [p.bookmarks, p.files, p.local, p.remote] {
+                assert!(part.size() >= 0.0, "{part:?}");
+            }
+        }
     }
 
     #[test]
@@ -462,22 +989,153 @@ mod tests {
         assert_eq!(wild.side, FilesSide::Remote);
         assert_eq!(wild.split, 0.5);
         let huge = PanelState::from_settings(|_| None, |_| Some(1e9));
-        assert_eq!(huge.split, MAX_SPLIT);
+        assert_eq!(huge.split, 1.0);
+    }
+
+    /// A possible cause of the Show switch ignoring a click on Files (on-screen pass): every
+    /// settings write reloads the settings and the panel took the stored state each time, so a
+    /// read that started before the click put the old mode back. Only such stale reads are
+    /// dropped: a newer one (an import) still applies.
+    #[test]
+    fn a_settings_read_older_than_the_panels_last_write_changes_nothing() {
+        let stored = PanelState {
+            mode: PanelMode::Both,
+            ..PanelState::default()
+        };
+        let (first, saved) = on_reload(None, stored, 1, 0).expect("the first read applies");
+        assert_eq!((first.mode, saved), (PanelMode::Both, PanelMode::Both));
+        let clicked = PanelState {
+            mode: PanelMode::Files,
+            ..first
+        };
+        // The click was written when read 5 was the latest started: reads up to 5 are stale.
+        assert_eq!(
+            on_reload(Some((clicked, PanelMode::Files)), stored, 5, 5),
+            None
+        );
+        assert_eq!(
+            on_reload(Some((clicked, PanelMode::Files)), stored, 3, 5),
+            None
+        );
+        // A read that started after the write is a real change and applies.
+        let imported = PanelState {
+            side: FilesSide::Local,
+            ..stored
+        };
+        let (s, saved) =
+            on_reload(Some((clicked, PanelMode::Files)), imported, 6, 5).expect("applies");
+        assert_eq!(
+            (s.mode, s.side, saved),
+            (PanelMode::Both, FilesSide::Local, PanelMode::Both)
+        );
     }
 
     #[test]
-    fn the_halves_add_up_and_each_keeps_its_minimum() {
-        let (a, b) = PanelState::halves(500.0, 5.0, 0.5, 80.0);
-        assert!((a + b + 5.0 - 500.0).abs() < 1e-3);
-        let (a, b) = PanelState::halves(500.0, 5.0, 0.15, 120.0);
-        assert!(a >= 120.0 && b >= 120.0, "{a} {b}");
-        // Too little room for two minimums: they share what there is.
-        let (a, b) = PanelState::halves(100.0, 5.0, 0.2, 80.0);
-        assert!(a > 0.0 && b > 0.0 && (a + b - 95.0).abs() < 1e-3, "{a} {b}");
-        assert_eq!(PanelState::halves(0.0, 5.0, 0.5, 80.0), (0.0, 0.0));
-        assert_eq!(PanelState::halves(3.0, 5.0, 0.5, 80.0), (0.0, 0.0));
+    fn a_mode_shown_for_now_survives_a_reload_of_the_same_choice() {
+        let stored = PanelState {
+            mode: PanelMode::Files,
+            ..PanelState::default()
+        };
+        let now = PanelState {
+            mode: PanelMode::Both,
+            ..stored
+        };
+        let (s, saved) = on_reload(Some((now, PanelMode::Files)), stored, 9, 1).expect("applies");
+        assert_eq!((s.mode, saved), (PanelMode::Both, PanelMode::Files));
     }
 
+    /// Review finding: the panel set the acting side from wherever the keyboard was on every
+    /// draw, so a click on "Local" in the short switch (keyboard still in the hidden remote
+    /// list) snapped back to Remote at the next draw.
+    #[test]
+    fn a_click_wins_until_the_keyboard_moves() {
+        use Which::*;
+        // The keyboard is in the remote list; the user clicks Local.
+        let (a, seen) = follow_focus(Local, Some(Remote), Some(Remote), true, false);
+        assert_eq!((a, seen), (Local, Some(Remote)), "the click stays");
+        // The keyboard moves into the local list: Local (already).
+        let (a, seen) = follow_focus(Remote, seen, Some(Local), true, true);
+        assert_eq!((a, seen), (Local, Some(Local)));
+        // The keyboard moves into a side that is not drawn: no change.
+        let (a, seen) = follow_focus(Local, seen, Some(Remote), true, false);
+        assert_eq!((a, seen), (Local, Some(Remote)));
+        // That side is shown again with the keyboard still there: no flip by itself.
+        let (a, _) = follow_focus(Local, seen, Some(Remote), true, true);
+        assert_eq!(a, Local);
+        // The keyboard leaves the Files view: the side stays.
+        assert_eq!(
+            follow_focus(Remote, Some(Local), None, true, true).0,
+            Remote
+        );
+    }
+
+    /// Review finding: the plan capped the bookmark half at its content but the divider saved
+    /// the pointer's fraction, so a drag past the content did nothing visible and a nudge up did
+    /// nothing until the saved value came back under the cap.
+    #[test]
+    fn the_divider_saves_exactly_the_split_that_is_drawn() {
+        let mut i = input((1366.0, 768.0), PanelMode::Both, FilesSide::Remote);
+        i.bookmarks_content = 150.0;
+        let top = 100.0;
+        for pointer in [
+            top + 60.0,
+            top + 120.0,
+            top + 150.0,
+            top + 300.0,
+            top + 2000.0,
+        ] {
+            let f = bookmarks_split_at(pointer, top, &i);
+            i.state.split = f;
+            let drawn = plan(&i).bookmarks.size();
+            let want = (pointer - top).clamp(metrics::BOOKMARKS_MIN, 150.0);
+            assert!(
+                (drawn - want).abs() < 0.5,
+                "pointer {pointer}: drawn {drawn}, want {want}"
+            );
+        }
+        // A nudge from the drawn place moves it at once.
+        i.state.split = bookmarks_split_at(top + 150.0, top, &i);
+        let at = plan(&i).bookmarks.size();
+        i.state.split = bookmarks_split_at(top + at - 16.0, top, &i);
+        assert!((plan(&i).bookmarks.size() - (at - 16.0)).abs() < 0.5);
+    }
+
+    /// Review finding: the plan did not count what the remote side draws besides its list (the
+    /// row of open browsers, the transfer strip, a connection banner).
+    #[test]
+    fn the_remote_list_keeps_four_rows_with_extras_drawn_above_or_below_it() {
+        for win in WINDOWS {
+            for extra in [0.0, 26.0, 60.0, 120.0] {
+                let mut i = input(win, PanelMode::Both, FilesSide::Both);
+                i.remote_extra = extra;
+                let p = plan(&i);
+                if let Part::Shown(h) = p.remote {
+                    assert!(
+                        metrics::rows_in(h - extra) >= 4,
+                        "{win:?} extra {extra}: {} rows",
+                        metrics::rows_in(h - extra)
+                    );
+                }
+                assert!(p.local.is_shown() || p.remote.is_shown());
+            }
+        }
+    }
+
+    /// Review finding: the "..." menu acted on whatever was current when a choice was made, so
+    /// a tab switch while it was open sent "Delete" to another server's browser.
+    #[test]
+    fn a_menu_choice_only_runs_for_the_side_and_server_it_was_opened_for() {
+        let a = (Which::Remote, Some(bm("a")));
+        assert!(menu_still_applies(&a, &(Which::Remote, Some(bm("a")))));
+        assert!(!menu_still_applies(&a, &(Which::Remote, Some(bm("b")))));
+        assert!(!menu_still_applies(&a, &(Which::Remote, None)));
+        assert!(!menu_still_applies(&a, &(Which::Local, Some(bm("a")))));
+        // The local side is this computer whichever tab is active.
+        assert!(menu_still_applies(
+            &(Which::Local, Some(bm("a"))),
+            &(Which::Local, Some(bm("b")))
+        ));
+    }
     #[test]
     fn a_tab_that_is_not_ssh_says_so() {
         assert_eq!(remote_for(None, &[bm("a")]), Remote::NotSsh);
