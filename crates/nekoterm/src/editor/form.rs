@@ -209,9 +209,12 @@ impl FormModel {
     /// A blank form for a new SSH bookmark.
     pub fn new_ssh(group_id: Option<String>) -> FormModel {
         FormModel::from_bookmark(&{
-            // The store's default order: password before keyboard-interactive (with a saved
-            // password the login is automatic; a saved password is never fed into a
-            // keyboard-interactive prompt).
+            // The store's default order: password before keyboard-interactive, kept even when
+            // ssh_config is loaded unless it sets PreferredAuthentications for the host
+            // (`connect::mapping`). With a saved password the login is automatic. A server that
+            // only offers keyboard-interactive (PAM) gets the saved password for one hidden
+            // password prompt on the target host, once per attempt; codes, several prompts and
+            // jump hosts are always asked (`connect::prompter`).
             let mut b = Bookmark::new("", Session::Ssh(SshSession::default()));
             b.group_id = group_id;
             b
