@@ -176,7 +176,7 @@ pub fn tab_strip(
                 mid(tid, w, cx);
                 cx.stop_propagation();
             });
-        tab = tab.tooltip(crate::ui::tooltip::tooltip(t.tooltip.clone(), p));
+        tab = tab.tooltip(crate::ui::tooltip::chrome_tooltip(t.tooltip.clone(), p));
         if t.mark.is_shown() {
             // The mark on the left edge: its style says what kind of session, its colour which.
             tab = tab.relative().child(
@@ -275,7 +275,10 @@ pub fn tab_strip(
                 .text_color(hsla(p.text_dim))
                 .hover(move |s| s.bg(hsla(p.hover)).text_color(hsla(p.text)))
                 .child("\u{00d7}")
-                .tooltip(crate::ui::tooltip::tooltip(hooks.close_tip.clone(), p))
+                .tooltip(crate::ui::tooltip::chrome_tooltip(
+                    hooks.close_tip.clone(),
+                    p,
+                ))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(move |_, w, cx| {
                     close(tid, w, cx);
@@ -315,7 +318,7 @@ pub fn tab_strip(
                 .text_color(hsla(p.text_dim))
                 .hover(move |s| s.bg(hsla(p.hover)).text_color(hsla(p.text)))
                 .child("+")
-                .tooltip(crate::ui::tooltip::tooltip(hooks.new_tip.clone(), p))
+                .tooltip(crate::ui::tooltip::chrome_tooltip(hooks.new_tip.clone(), p))
                 .on_click(move |_, w, cx| on_new(w, cx)),
         )
 }

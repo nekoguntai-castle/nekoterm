@@ -6862,6 +6862,7 @@ impl Render for Root {
             crate::ui::tooltip::modal_opened(cx);
         }
         self.layers_seen = layers;
+        cx.set_global(crate::ui::tooltip::DialogOpen(layers > 0));
         cx.set_global(crate::files::ModalsOpen(modal_open));
         self.toasts.update(cx, |t, _| {
             t.set_palette(p);
@@ -6995,7 +6996,7 @@ impl Render for Root {
                         d.bg(hsla(p.hover)).border_b_2().border_color(hsla(p.text))
                     })
                     .child("\u{2630}")
-                    .tooltip(crate::ui::tooltip::tooltip(side_tip, p))
+                    .tooltip(crate::ui::tooltip::chrome_tooltip(side_tip, p))
                     .on_click(move |_e, window, cx| {
                         t_side.update(cx, |r, cx| r.run_action(Action::ToggleSidebar, window, cx))
                     }),
@@ -7043,7 +7044,7 @@ impl Render for Root {
                         crate::ui::icons::KEYBOARD,
                         hsla(p.text_dim),
                     ))
-                    .tooltip(crate::ui::tooltip::tooltip(keys_tip, p))
+                    .tooltip(crate::ui::tooltip::chrome_tooltip(keys_tip, p))
                     .on_click(move |_e, window, cx| {
                         t_keys.update(cx, |r, cx| r.run_action(Action::ShowShortcuts, window, cx))
                     }),
@@ -7061,7 +7062,7 @@ impl Render for Root {
                         crate::ui::icons::PALETTE,
                         hsla(p.text_dim),
                     ))
-                    .tooltip(crate::ui::tooltip::tooltip(pal_tip, p))
+                    .tooltip(crate::ui::tooltip::chrome_tooltip(pal_tip, p))
                     .on_click(move |_e, window, cx| {
                         t_pal.update(cx, |r, cx| r.run_action(Action::CommandPalette, window, cx))
                     }),

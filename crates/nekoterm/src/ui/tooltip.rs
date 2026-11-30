@@ -40,16 +40,40 @@ pub fn is_stale(made: u64, now: u64) -> bool {
     made != now
 }
 
+/// Is a modal dialog open? Set by the root every frame. A dialog covers the content area only:
+/// the tab bar and its buttons stay uncovered and keep their hover, so their tooltips would be
+/// made again over the dialog (rc.4 on-screen item 15). Those use [`chrome_tooltip`].
+#[derive(Default)]
+pub struct DialogOpen(pub bool);
+
+impl Global for DialogOpen {}
+
+fn dialog_open(cx: &App) -> bool {
+    cx.try_global::<DialogOpen>().is_some_and(|d| d.0)
+}
+
+/// Is a tooltip drawn? `chrome`: it belongs to the window chrome (tab bar), which a dialog does not
+/// cover; such a tooltip is not drawn while a dialog is open. Any tooltip made before the last
+/// layer opened is stale.
+pub fn is_shown(chrome: bool, dialog_open: bool, stale: bool) -> bool {
+    !stale && !(chrome && dialog_open)
+}
 pub struct TooltipView {
     text: SharedString,
     palette: Palette,
     max_width: f32,
     made_at: u64,
+    /// Window chrome: hidden while a dialog is open (see [`DialogOpen`]).
+    chrome: bool,
 }
 
 impl Render for TooltipView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if is_stale(self.made_at, epoch(cx)) {
+        if !is_shown(
+            self.chrome,
+            dialog_open(cx),
+            is_stale(self.made_at, epoch(cx)),
+        ) {
             return div();
         }
         let p = self.palette;
@@ -85,7 +109,24 @@ pub fn tooltip_max(
     palette: Palette,
     max_width: f32,
 ) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
-    let text: SharedString = text.into();
+    make(text.into(), palette, max_width, false)
+}
+
+/// [`tooltip`] for the window chrome (the tab bar and its buttons): not drawn while a dialog is
+/// open.
+pub fn chrome_tooltip(
+    text: impl Into<SharedString>,
+    palette: Palette,
+) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+    make(text.into(), palette, MAX_WIDTH, true)
+}
+
+fn make(
+    text: SharedString,
+    palette: Palette,
+    max_width: f32,
+    chrome: bool,
+) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
     move |_window, cx| {
         let text = text.clone();
         let made_at = epoch(cx);
@@ -94,6 +135,7 @@ pub fn tooltip_max(
             palette,
             max_width,
             made_at,
+            chrome,
         })
         .into()
     }
@@ -140,5 +182,17 @@ mod tests {
     fn a_tooltip_made_over_the_dialog_is_not_stale() {
         // Epoch 4 = after the dialog opened; hovering its own controls makes tooltips at 4.
         assert!(!is_stale(4, 4));
+    }
+
+    #[test]
+    fn a_chrome_tooltip_is_not_drawn_while_a_dialog_is_open() {
+        // rc.4 on-screen item 15: the keyboard button's tooltip stayed over the shortcuts sheet
+        // and a tab's over the Rename dialog. The tab bar is not under the dialog's backdrop, so
+        // the hover goes on and gpui makes the tooltip again after the dialog opened.
+        assert!(!is_shown(true, true, false));
+        assert!(is_shown(true, false, false));
+        // A tooltip inside the dialog (not chrome) is drawn.
+        assert!(is_shown(false, true, false));
+        assert!(!is_shown(false, false, true), "stale");
     }
 }
