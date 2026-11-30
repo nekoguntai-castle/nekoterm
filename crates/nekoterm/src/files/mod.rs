@@ -209,7 +209,7 @@ enum Msg {
     /// The bound of [`model::MAX_LISTED`] was reached.
     Cut(u64),
     ListFailed(u64, SftpError),
-    Home(Result<RemotePath, SftpError>),
+    Home(u64, Result<RemotePath, SftpError>),
     OpDone {
         folder: OpFolder,
         what: &'static str,
@@ -273,6 +273,10 @@ pub struct FilesView {
     sel: Selection,
     find: TypeFind,
     list_task: Option<AbortOnDrop>,
+    /// Monotonic epoch incremented on every `attach` and disconnect so stale `Msg::Home` results
+    /// from an older connection are dropped.
+    attach_epoch: u64,
+    home_task: Option<AbortOnDrop>,
     tx: mpsc::UnboundedSender<Msg>,
     _pump: Task<()>,
     _events: Task<()>,
@@ -410,6 +414,8 @@ impl FilesView {
             sel: Selection::default(),
             find: TypeFind::default(),
             list_task: None,
+            attach_epoch: 0,
+            home_task: None,
             tx,
             _pump: pump,
             _events: events_task,
@@ -453,15 +459,20 @@ impl FilesView {
 
     /// A new SFTP session (the first, or after a reconnect). The listing is read again.
     pub fn attach(&mut self, client: SftpClient, cx: &mut Context<Self>) {
+        self.attach_epoch = self.attach_epoch.wrapping_add(1);
+        let epoch = self.attach_epoch;
+        self.home_task = None;
         self.slot.set(Some(client.clone()));
         self.link = Link::Up;
         self.status = None;
         if self.cwd.is_empty() {
             let tx = self.tx.clone();
-            let _ = runtime::spawn(async move {
+            self.home_task = runtime::spawn(async move {
                 let r = client.home().await;
-                let _ = tx.unbounded_send(Msg::Home(r));
-            });
+                let _ = tx.unbounded_send(Msg::Home(epoch, r));
+            })
+            .ok()
+            .map(AbortOnDrop);
         } else {
             let p = self.cwd.clone();
             self.start_list(p, true, cx);
@@ -471,6 +482,8 @@ impl FilesView {
 
     pub fn set_link(&mut self, link: Link, cx: &mut Context<Self>) {
         if link != Link::Up {
+            self.attach_epoch = self.attach_epoch.wrapping_add(1);
+            self.home_task = None;
             self.slot.set(None);
             // A listing running on the dead session ends with what it has.
             if self.listing.state == LoadState::Loading {
@@ -631,13 +644,16 @@ impl FilesView {
 
     fn on_msg(&mut self, m: Msg, cx: &mut Context<Self>) {
         match m {
-            Msg::Home(Ok(h)) => {
+            Msg::Home(epoch, _) if epoch != self.attach_epoch => {}
+            Msg::Home(_, Ok(h)) => {
+                self.home_task = None;
                 self.home = Some(h.clone());
                 if self.cwd.is_empty() && self.pending_cwd.is_none() {
                     self.start_list(h, false, cx);
                 }
             }
-            Msg::Home(Err(e)) => {
+            Msg::Home(_, Err(e)) => {
+                self.home_task = None;
                 self.say(
                     format!("Could not find the home folder: {}", plain_error(&e)),
                     true,
@@ -949,8 +965,9 @@ impl FilesView {
         }
         let gn = self.listing.generation();
         self.list_task = None;
-        // A navigation that has shown nothing yet is simply given up; a live one keeps its rows.
-        if self.pending_cwd.as_ref().is_some_and(|p| *p != self.cwd) && !self.listing.promote(gn) {
+        // A navigation or refresh that has shown nothing yet is simply given up; a live one keeps
+        // its rows.
+        if self.listing.is_buffered() && !self.listing.promote(gn) {
             self.listing.abandon();
             self.pending_cwd = None;
             self.say("Listing cancelled.".into(), false);
@@ -2075,6 +2092,11 @@ impl FilesView {
                 attempt,
                 request,
             } => {
+                // After `QueueEvent::Lagged`, a buffered Conflict event may drain after the user
+                // already answered or the engine already withdrew it during `resync_from_queue`.
+                if !request.is_open() || !self.queue.is_conflict_open(request.request_id) {
+                    return;
+                }
                 let batch = self.batch_of.get(id).copied();
                 if let Some(d) = batch.and_then(|b| self.answers.get(b, *attempt)) {
                     request.answer(d);
@@ -2094,6 +2116,10 @@ impl FilesView {
                     self.close_conflict_dialog(cx);
                 }
                 self.show_next_conflict(cx);
+                return;
+            }
+            QueueEvent::Lagged { .. } => {
+                self.resync_from_queue(cx);
                 return;
             }
             _ => {}
@@ -2118,46 +2144,48 @@ impl FilesView {
                 self.answers.end_batch(b);
             }
         }
-        if let QueueEvent::State {
-            id,
-            state: TransferState::Cancelled,
-            ..
-        } = &ev
-        {
-            self.ask_cleaned(*id);
-        }
-        // A finished transfer's report (failed files, links skipped, names changed).
-        if let QueueEvent::State { id, state, .. } = &ev
-            && state.is_terminal()
-            && let Some(r) = self.queue.result(*id)
-        {
-            self.board.add_report(*id, &r);
-        }
-        if let QueueEvent::State {
-            id,
-            state: TransferState::Completed,
-            ..
-        } = &ev
-            && self
-                .board
-                .row(*id)
-                .is_some_and(|r| r.direction == Direction::Upload)
-            && self.listing.state != LoadState::Loading
-        {
-            self.refresh(cx);
-        }
-        if let QueueEvent::State {
-            id,
-            state: TransferState::Completed,
-            ..
-        } = &ev
-            && let Some(r) = self.board.row(*id)
-        {
-            crate::stats::trace(&format!(
-                "files-transfer-done bytes={} elapsed_ms={}",
-                r.bytes_done,
-                r.elapsed.as_millis()
-            ));
+        if applied.changed {
+            if let QueueEvent::State {
+                id,
+                state: TransferState::Cancelled,
+                ..
+            } = &ev
+            {
+                self.ask_cleaned(*id);
+            }
+            // A finished transfer's report (failed files, links skipped, names changed).
+            if let QueueEvent::State { id, state, .. } = &ev
+                && state.is_terminal()
+                && let Some(r) = self.queue.result(*id)
+            {
+                self.board.add_report(*id, &r);
+            }
+            if let QueueEvent::State {
+                id,
+                state: TransferState::Completed,
+                ..
+            } = &ev
+                && self
+                    .board
+                    .row(*id)
+                    .is_some_and(|r| r.direction == Direction::Upload)
+                && self.listing.state != LoadState::Loading
+            {
+                self.refresh(cx);
+            }
+            if let QueueEvent::State {
+                id,
+                state: TransferState::Completed,
+                ..
+            } = &ev
+                && let Some(r) = self.board.row(*id)
+            {
+                crate::stats::trace(&format!(
+                    "files-transfer-done bytes={} elapsed_ms={}",
+                    r.bytes_done,
+                    r.elapsed.as_millis()
+                ));
+            }
         }
         if applied.failed_now {
             if let QueueEvent::State { id, .. } = &ev {
@@ -2170,6 +2198,59 @@ impl FilesView {
         if applied.changed {
             self.schedule_repaint(cx);
         }
+    }
+
+    /// Reconcile the transfer board and conflict queue against authoritative `TransferQueue` state
+    /// after broadcast events were dropped (`QueueEvent::Lagged`).
+    fn resync_from_queue(&mut self, cx: &mut Context<Self>) {
+        let infos = self.queue.transfers();
+        let outcome = self.board.resync(&infos, |id| self.queue.is_cleaning(id));
+        for (id, attempt) in outcome.ended_attempts {
+            if let Some(b) = self.batch_of.get(&id).copied() {
+                self.answers.end_attempt(b, attempt);
+                if !self.board.batch_live(b) {
+                    self.answers.end_batch(b);
+                }
+            }
+        }
+        for id in outcome.still_cleaning {
+            self.ask_cleaned(id);
+        }
+        for id in outcome.newly_terminal {
+            if let Some(r) = self.queue.result(id) {
+                self.board.add_report(id, &r);
+            }
+        }
+        if outcome.completed_uploads && self.listing.state != LoadState::Loading {
+            self.refresh(cx);
+        }
+        if outcome.failed_now {
+            self.attention = true;
+            self.panel_open = true;
+            cx.emit(FilesEvent::Attention);
+        }
+        let mut live = Vec::new();
+        for (id, attempt, request) in self.queue.pending_conflicts() {
+            let batch = self.batch_of.get(&id).copied();
+            if let Some(d) = batch.and_then(|b| self.answers.get(b, attempt)) {
+                request.answer(d);
+            } else {
+                live.push(Pending {
+                    transfer: id,
+                    attempt,
+                    request_id: request.request_id,
+                    request,
+                });
+            }
+        }
+        if self.conflicts.resync(live) {
+            self.close_conflict_dialog(cx);
+        }
+        self.show_next_conflict(cx);
+        if outcome.changed {
+            self.schedule_repaint(cx);
+        }
+        cx.notify();
     }
 
     /// Progress arrives as often as the engine sends it; the screen is redrawn at most ten times

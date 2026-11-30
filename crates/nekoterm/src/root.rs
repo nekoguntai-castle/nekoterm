@@ -2595,7 +2595,7 @@ impl Root {
         let meta = LogMeta {
             overrides: plan.log.clone(),
             host: plan.host(),
-            kind: plan.kind.label(),
+            kind: plan.kind().label(),
             title: plan.label.clone(),
             stopped: plan.private,
         };
@@ -2608,7 +2608,7 @@ impl Root {
             plan.label.clone(),
             plan.bookmark_id.clone(),
             plan.target(),
-            plan.kind.label(),
+            plan.kind().label(),
         );
         let view = cx.new(|cx| StreamView::new(plan, settings, theme, Some(size), window, cx));
         let sub = cx.subscribe_in(&view, window, move |this, v, ev, window, cx| match ev {

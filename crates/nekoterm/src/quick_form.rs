@@ -331,8 +331,8 @@ pub fn bookmark_for(text: &str) -> Result<Bookmark, String> {
     if let Some(r) = crate::streams::quick::parse(text) {
         let plan = r?;
         let title = plan.host();
-        return Ok(match (plan.telnet, plan.serial) {
-            (Some(t), _) => {
+        return Ok(match plan.target {
+            crate::streams::plan::StreamTarget::Telnet { session: t, .. } => {
                 let title = if t.port == 23 {
                     t.host.clone()
                 } else {
@@ -340,8 +340,9 @@ pub fn bookmark_for(text: &str) -> Result<Bookmark, String> {
                 };
                 Bookmark::new(title, Session::Telnet(t))
             }
-            (_, Some(s)) => Bookmark::new(title, Session::Serial(s)),
-            _ => return Err("This address cannot be saved.".into()),
+            crate::streams::plan::StreamTarget::Serial(s) => {
+                Bookmark::new(title, Session::Serial(s))
+            }
         });
     }
     let (u, host, p) = parse_target(text.trim());
@@ -582,22 +583,21 @@ mod tests {
         let plan = crate::streams::quick::parse(&compose(&t).unwrap())
             .unwrap()
             .unwrap();
-        let tel = plan.telnet.unwrap();
+        let tel = plan.telnet().unwrap();
         assert_eq!((tel.host.as_str(), tel.port), ("router.example", 2323));
         let mut s = f(Protocol::Serial, "/dev/ttyUSB0");
         s.baud = "115200".into();
         let plan = crate::streams::quick::parse(&compose(&s).unwrap())
             .unwrap()
             .unwrap();
-        let ser = plan.serial.unwrap();
+        let ser = plan.serial().unwrap();
         assert_eq!((ser.port.as_str(), ser.baud), ("/dev/ttyUSB0", 115200));
         // A device name with a % survives the round trip.
         let p = f(Protocol::Serial, "odd%name");
-        let ser = crate::streams::quick::parse(&compose(&p).unwrap())
+        let plan = crate::streams::quick::parse(&compose(&p).unwrap())
             .unwrap()
-            .unwrap()
-            .serial
             .unwrap();
+        let ser = plan.serial().unwrap();
         assert_eq!(ser.port, "odd%name");
     }
 
@@ -799,11 +799,8 @@ mod tests {
         let x = absorb("serial:My%20Port?baud=9600", &Fields::default()).unwrap();
         let text = compose(&x).unwrap();
         assert_eq!(text, "serial:My%20Port?baud=9600");
-        let ser = crate::streams::quick::parse(&text)
-            .unwrap()
-            .unwrap()
-            .serial
-            .unwrap();
+        let parsed = crate::streams::quick::parse(&text).unwrap().unwrap();
+        let ser = parsed.serial().unwrap();
         assert_eq!((ser.port.as_str(), ser.baud), ("My Port", 9600));
         let x = absorb("serial:My%20Port", &Fields::default()).unwrap();
         assert_eq!(compose(&x).unwrap(), "serial:My%20Port");

@@ -5,7 +5,7 @@
 use super::model::{format_size, safe_text};
 use nekoterm_core::ssh::sftp::{
     ConflictDecision, FileEvent, FileOutcome, QueueEvent, SftpError, SkipReason, StatusCode,
-    TransferId, TransferResult, TransferState,
+    TransferId, TransferInfo, TransferResult, TransferState,
 };
 use std::collections::{HashMap, VecDeque};
 use std::time::Duration;
@@ -193,6 +193,21 @@ pub struct Applied {
     pub changed: bool,
     /// A transfer just failed: a hidden pane should ask for attention.
     pub failed_now: bool,
+}
+
+/// What [`Board::resync`] observed after a [`QueueEvent::Lagged`].
+#[derive(Clone, Debug, Default)]
+pub struct ResyncOutcome {
+    pub changed: bool,
+    pub failed_now: bool,
+    /// Transfers that transitioned into `Completed`, `Failed`, or `Cancelled` during this resync.
+    pub newly_terminal: Vec<TransferId>,
+    /// Uploads that transitioned into `Completed` during this resync.
+    pub completed_uploads: bool,
+    /// Cancelled transfers that still have partial-file clean-up running (caller should `ask_cleaned`).
+    pub still_cleaning: Vec<TransferId>,
+    /// Attempts that ended (paused, failed, cancelled, completed) so batch answers can be pruned.
+    pub ended_attempts: Vec<(TransferId, u32)>,
 }
 
 #[derive(Default, Debug)]
@@ -422,6 +437,111 @@ impl Board {
             QueueEvent::Conflict { .. }
             | QueueEvent::ConflictClosed { .. }
             | QueueEvent::Lagged { .. } => {}
+        }
+        out
+    }
+
+    /// Reconcile every tracked row against an authoritative snapshot from `TransferQueue` (called
+    /// on `QueueEvent::Lagged` so dropped broadcast events never permanently desync the board).
+    pub fn resync(
+        &mut self,
+        infos: &[TransferInfo],
+        is_cleaning: impl Fn(TransferId) -> bool,
+    ) -> ResyncOutcome {
+        let mut out = ResyncOutcome::default();
+        let by_id: HashMap<TransferId, &TransferInfo> = infos.iter().map(|i| (i.id, i)).collect();
+        for r in &mut self.rows {
+            let Some(info) = by_id.get(&r.id) else {
+                continue;
+            };
+            let was_finished = r.state.is_finished();
+            let was_cleaning = r.cleaning;
+            let prev_attempt = r.attempt;
+            r.attempt = r.attempt.max(info.attempt);
+            if r.attempt != prev_attempt {
+                if prev_attempt > 0 {
+                    out.ended_attempts.push((r.id, prev_attempt));
+                }
+                out.changed = true;
+            }
+            if !was_finished {
+                match &info.state {
+                    TransferState::Queued => {
+                        if !matches!(r.state, RowState::Queued | RowState::Retrying) {
+                            r.state = RowState::Queued;
+                            out.changed = true;
+                        }
+                    }
+                    TransferState::Running => {
+                        if r.state != RowState::Running {
+                            r.state = RowState::Running;
+                            r.error = None;
+                            out.changed = true;
+                        }
+                    }
+                    TransferState::Paused => {
+                        if r.state != RowState::Paused {
+                            r.state = RowState::Paused;
+                            out.ended_attempts.push((r.id, r.attempt));
+                            out.changed = true;
+                        }
+                    }
+                    TransferState::Completed => {
+                        r.state = RowState::Completed;
+                        r.error = None;
+                        r.rate = 0.0;
+                        r.eta = None;
+                        if let Some(t) = r.bytes_total {
+                            r.bytes_done = t;
+                        }
+                        out.newly_terminal.push(r.id);
+                        out.ended_attempts.push((r.id, r.attempt));
+                        if r.direction == Direction::Upload {
+                            out.completed_uploads = true;
+                        }
+                        out.changed = true;
+                    }
+                    TransferState::Failed { error } => {
+                        r.state = RowState::Failed;
+                        r.error = Some(plain_error(error));
+                        r.rate = 0.0;
+                        r.eta = None;
+                        out.failed_now = true;
+                        out.newly_terminal.push(r.id);
+                        out.ended_attempts.push((r.id, r.attempt));
+                        out.changed = true;
+                    }
+                    TransferState::Cancelled => {
+                        r.state = RowState::Cancelled;
+                        r.rate = 0.0;
+                        r.eta = None;
+                        let cleaning = is_cleaning(r.id);
+                        r.cleaning = cleaning;
+                        if cleaning {
+                            out.still_cleaning.push(r.id);
+                        }
+                        out.newly_terminal.push(r.id);
+                        out.ended_attempts.push((r.id, r.attempt));
+                        out.changed = true;
+                    }
+                }
+                if !r.state.is_finished()
+                    && let Some(p) = &info.progress
+                {
+                    r.bytes_done = p.bytes_done;
+                    r.bytes_total = p.bytes_total;
+                    r.files_done = p.files_done;
+                    r.files_total = p.files_total;
+                    r.rate = p.rate;
+                    r.eta = p.eta;
+                    r.elapsed = p.elapsed;
+                    r.current = p.current.as_ref().map(|c| safe_text(c.as_str().as_bytes()));
+                    out.changed = true;
+                }
+            } else if r.state == RowState::Cancelled && was_cleaning && !is_cleaning(r.id) {
+                r.cleaning = false;
+                out.changed = true;
+            }
         }
         out
     }
@@ -783,6 +903,25 @@ impl<R: Clone> ConflictQueue<R> {
         }
         self.waiting = keep;
         taken
+    }
+
+    /// Reconcile against the queue's live open conflicts after `QueueEvent::Lagged`.
+    /// Drops any closed questions, appends any missed open ones, and returns `true` when the
+    /// currently shown question is no longer open (so its dialog must be closed).
+    pub fn resync(&mut self, live: Vec<Pending<R>>) -> bool {
+        let live_ids: std::collections::HashSet<u64> = live.iter().map(|p| p.request_id).collect();
+        self.waiting.retain(|w| live_ids.contains(&w.request_id));
+        for p in live {
+            self.push(p);
+        }
+        if let Some(id) = self.shown
+            && !live_ids.contains(&id)
+        {
+            self.shown = None;
+            true
+        } else {
+            false
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -1354,5 +1493,70 @@ mod tests {
             plain_error(&e),
             "2 items could not be copied. First problem: The connection to the server was lost."
         );
+    }
+
+    #[test]
+    fn board_resync_reconciles_missed_terminal_and_cleanup_events_after_lag() {
+        let mut b = Board::default();
+        b.add(row(1));
+        b.add(row(2));
+        b.add(row(3));
+        // Row 3 was already Cancelled and waiting for cleanup; its CleanedUp event was dropped.
+        b.apply(&QueueEvent::State {
+            id: TransferId(3),
+            state: TransferState::Cancelled,
+            attempt: 1,
+        });
+        assert!(b.row(TransferId(3)).unwrap().cleaning);
+
+        let info = |id: u64, state: TransferState| TransferInfo {
+            id: TransferId(id),
+            state,
+            attempt: 1,
+            priority: 0,
+            source: nekoterm_core::ssh::Untrusted::line("src", 32),
+            destination: nekoterm_core::ssh::Untrusted::line("dst", 32),
+            progress: None,
+        };
+        let snap = vec![
+            info(1, TransferState::Completed),
+            info(
+                2,
+                TransferState::Failed {
+                    error: SftpError::Timeout { op: "write" },
+                },
+            ),
+            info(3, TransferState::Cancelled),
+        ];
+        let out = b.resync(&snap, |_| false);
+        assert!(out.changed);
+        assert!(out.failed_now);
+        assert_eq!(b.row(TransferId(1)).unwrap().state, RowState::Completed);
+        assert_eq!(b.row(TransferId(2)).unwrap().state, RowState::Failed);
+        assert!(!b.row(TransferId(3)).unwrap().cleaning);
+        assert_eq!(out.newly_terminal, vec![TransferId(1), TransferId(2)]);
+    }
+
+    #[test]
+    fn conflict_queue_resync_closes_stale_shown_and_adds_missed_questions() {
+        let mut q: ConflictQueue<()> = ConflictQueue::default();
+        q.push(Pending {
+            transfer: TransferId(1),
+            attempt: 1,
+            request_id: 10,
+            request: (),
+        });
+        assert_eq!(q.next_to_show().map(|p| p.request_id), Some(10));
+
+        // After lag: 10 was already closed/timed out, while 11 was missed.
+        let closed_shown = q.resync(vec![Pending {
+            transfer: TransferId(2),
+            attempt: 1,
+            request_id: 11,
+            request: (),
+        }]);
+        assert!(closed_shown, "stale shown dialog must close");
+        assert_eq!(q.shown(), None);
+        assert_eq!(q.next_to_show().map(|p| p.request_id), Some(11));
     }
 }

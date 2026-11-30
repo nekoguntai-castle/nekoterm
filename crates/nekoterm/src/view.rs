@@ -394,23 +394,12 @@ pub struct LocalLaunch {
 /// window title is rebuilt each time).
 pub const SHELL_EMIT_GAP: std::time::Duration = std::time::Duration::from_millis(250);
 
-pub struct TerminalView {
-    terminal: Option<Terminal>,
-    /// The find bar, while it is open (`find_ui`).
-    find: Option<find_ui::FindBar>,
-    /// See [`TerminalView::session_token`].
-    session_token: u64,
-    error: Option<String>,
-    focus: FocusHandle,
-    theme: Arc<Theme>,
-    font: Font,
-    font_size: f32,
-    settings: TermSettings,
-    metrics: Option<Metrics>,
-    /// The area the grid is drawn in (window coordinates). Set by paint, and by
-    /// the window for tabs that are not shown.
-    bounds: Option<Bounds<Pixels>>,
-    frame: Frame,
+/// Per-session live interaction, shell-dir throttle, and cursor-blink state. Dropped automatically
+/// when the session ends or restarts so no stale state can leak into the next session.
+struct LiveSession {
+    terminal: Terminal,
+    token: u64,
+    _wake_task: gpui::Task<()>,
     scroll_acc: f32,
     /// The mouse button whose press was reported to the application.
     reported: Option<Button>,
@@ -421,15 +410,6 @@ pub struct TerminalView {
     last_cell: Option<(usize, usize)>,
     /// IME composition (preedit) text, drawn at the cursor.
     marked: Option<String>,
-    default_title: String,
-    pub title: String,
-    ended: Option<SessionEnd>,
-    ended_sent: bool,
-    /// A local shell that Enter can start again after it ended.
-    restartable: bool,
-    /// How to start the local shell (default shell when `None`); used again on restart.
-    local_launch: Option<LocalLaunch>,
-    _wake_task: Option<gpui::Task<()>>,
     /// When a change of the reported working directory last reached the host (see `SHELL_EMIT_GAP`).
     shell_emitted: Option<Instant>,
     /// The timer that delivers a change that arrived too soon after the last one.
@@ -443,6 +423,112 @@ pub struct TerminalView {
     /// The blink timer stopped after `BLINK_TIMEOUT` of inactivity; the cursor stays solid until
     /// the next key press or output.
     blink_expired: bool,
+}
+
+/// An ended session retains its terminal buffer for scrollback/selection/copy while dropping all
+/// live timers, wake tasks, IME composition, and mouse-reporting state.
+struct EndedSession {
+    terminal: Terminal,
+    end: SessionEnd,
+    scroll_acc: f32,
+    selecting: SelectGesture,
+}
+
+/// Explicit lifecycle of a [`TerminalView`] session, replacing split `terminal`/`ended`/
+/// `ended_sent`/`error`/`session_token` fields.
+enum ViewLifecycle {
+    Empty,
+    Running(Box<LiveSession>),
+    Ended(Box<EndedSession>),
+    Failed(String),
+}
+
+impl ViewLifecycle {
+    fn terminal(&self) -> Option<&Terminal> {
+        match self {
+            ViewLifecycle::Running(s) => Some(&s.terminal),
+            ViewLifecycle::Ended(s) => Some(&s.terminal),
+            ViewLifecycle::Empty | ViewLifecycle::Failed(_) => None,
+        }
+    }
+
+    fn terminal_mut(&mut self) -> Option<&mut Terminal> {
+        match self {
+            ViewLifecycle::Running(s) => Some(&mut s.terminal),
+            ViewLifecycle::Ended(s) => Some(&mut s.terminal),
+            ViewLifecycle::Empty | ViewLifecycle::Failed(_) => None,
+        }
+    }
+
+    fn running(&self) -> Option<&LiveSession> {
+        match self {
+            ViewLifecycle::Running(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    fn running_mut(&mut self) -> Option<&mut LiveSession> {
+        match self {
+            ViewLifecycle::Running(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    fn ended(&self) -> Option<&SessionEnd> {
+        match self {
+            ViewLifecycle::Ended(s) => Some(&s.end),
+            _ => None,
+        }
+    }
+
+    fn is_ended(&self) -> bool {
+        matches!(self, ViewLifecycle::Ended(_))
+    }
+
+    fn error(&self) -> Option<&str> {
+        match self {
+            ViewLifecycle::Failed(e) => Some(e.as_str()),
+            _ => None,
+        }
+    }
+
+    fn selecting_mut(&mut self) -> Option<&mut SelectGesture> {
+        match self {
+            ViewLifecycle::Running(s) => Some(&mut s.selecting),
+            ViewLifecycle::Ended(s) => Some(&mut s.selecting),
+            ViewLifecycle::Empty | ViewLifecycle::Failed(_) => None,
+        }
+    }
+
+    fn scroll_acc_mut(&mut self) -> Option<&mut f32> {
+        match self {
+            ViewLifecycle::Running(s) => Some(&mut s.scroll_acc),
+            ViewLifecycle::Ended(s) => Some(&mut s.scroll_acc),
+            ViewLifecycle::Empty | ViewLifecycle::Failed(_) => None,
+        }
+    }
+}
+
+pub struct TerminalView {
+    lifecycle: ViewLifecycle,
+    /// The find bar, while it is open (`find_ui`).
+    find: Option<find_ui::FindBar>,
+    focus: FocusHandle,
+    theme: Arc<Theme>,
+    font: Font,
+    font_size: f32,
+    settings: TermSettings,
+    metrics: Option<Metrics>,
+    /// The area the grid is drawn in (window coordinates). Set by paint, and by
+    /// the window for tabs that are not shown.
+    bounds: Option<Bounds<Pixels>>,
+    frame: Frame,
+    default_title: String,
+    pub title: String,
+    /// A local shell that Enter can start again after it ended.
+    restartable: bool,
+    /// How to start the local shell (default shell when `None`); used again on restart.
+    local_launch: Option<LocalLaunch>,
     _subs: Vec<gpui::Subscription>,
 }
 
@@ -466,33 +552,16 @@ impl TerminalView {
             font: settings.font.clone(),
             font_size: settings.font_size,
             settings,
-            terminal: None,
+            lifecycle: ViewLifecycle::Empty,
             find: None,
-            session_token: 0,
-            error: None,
             focus: cx.focus_handle(),
             theme,
             metrics: None,
             bounds: None,
             frame: Frame::default(),
-            scroll_acc: 0.0,
-            reported: None,
-            selecting: SelectGesture::default(),
-            last_cell: None,
-            marked: None,
             default_title: title.clone(),
             title,
-            ended: None,
-            ended_sent: false,
             restartable,
-            _wake_task: None,
-            shell_emitted: None,
-            shell_flush: None,
-            shell_shown: None,
-            blink: BlinkPhase::default(),
-            blink_task: None,
-            blink_restart: false,
-            blink_expired: false,
             local_launch: None,
             _subs: Vec::new(),
         }
@@ -548,18 +617,20 @@ impl TerminalView {
     /// nothing: there is nothing left to record.
     pub fn log_status(&self) -> crate::streams::logging::LogStatus {
         use crate::streams::logging::LogStatus;
-        match &self.terminal {
-            Some(t) if self.session_live() => LogStatus::of(&t.shared),
+        match &self.lifecycle {
+            ViewLifecycle::Running(s) if self.session_live() => LogStatus::of(&s.terminal.shared),
             _ => LogStatus::Off,
         }
     }
 
-    /// The session is attached and has not ended (the exit flag is set before `ended` is).
+    /// The session is attached and has not ended (the exit flag is set before the lifecycle moves
+    /// to `Ended`).
     pub fn session_live(&self) -> bool {
-        self.terminal
-            .as_ref()
-            .is_some_and(|t| !t.shared.exited.load(std::sync::atomic::Ordering::SeqCst))
-            && self.ended.is_none()
+        matches!(
+            &self.lifecycle,
+            ViewLifecycle::Running(s)
+                if !s.terminal.shared.exited.load(std::sync::atomic::Ordering::SeqCst)
+        )
     }
 
     /// Closing this local pane needs the "still has a running session" question unless every
@@ -569,7 +640,7 @@ impl TerminalView {
     pub fn needs_close_question(&self) -> bool {
         use crate::close_ask::{Foreground, LocalLook, Prompt, Session, needs_question};
         let live = self.session_live();
-        let Some(t) = self.terminal.as_ref() else {
+        let Some(t) = self.lifecycle.terminal() else {
             return needs_question(live, Session::Remote);
         };
         let look = match t.session.local_pid() {
@@ -597,7 +668,7 @@ impl TerminalView {
     /// program that printed it (`shell_state::shown_dir`). Text for display, never a path to
     /// act on.
     pub fn shown_dir(&self) -> Option<(WorkingDir, bool)> {
-        let t = self.terminal.as_ref()?;
+        let t = self.lifecycle.terminal()?;
         let pid = t.session.local_pid();
         let os = pid.and_then(nekoterm_core::platform::foreground);
         let reported = t
@@ -614,12 +685,12 @@ impl TerminalView {
     /// what runs in the foreground here, and nothing a program printed. `None` for a pane that
     /// is not a local shell, and where the OS cannot say (the default directory is used).
     pub fn start_dir(&self) -> Option<nekoterm_core::shell_integration::OsDir> {
-        let pid = self.terminal.as_ref()?.session.local_pid()?;
+        let pid = self.lifecycle.terminal()?.session.local_pid()?;
         nekoterm_core::platform::foreground(pid).map(|f| f.cwd)
     }
     /// Scroll to the previous or next prompt. `false`: nowhere to go.
     pub fn jump_prompt(&mut self, back: bool, cx: &mut Context<Self>) -> bool {
-        let Some(t) = &self.terminal else {
+        let Some(t) = self.lifecycle.terminal() else {
             return false;
         };
         let mut term = t.term.lock();
@@ -639,7 +710,7 @@ impl TerminalView {
     /// The output of the last command that ended, to the clipboard. `Some(truncated)` when
     /// something was copied; `None` when there is no such output.
     pub fn copy_last_output(&mut self, cx: &mut Context<Self>) -> Option<bool> {
-        let t = self.terminal.as_ref()?;
+        let t = self.lifecycle.terminal()?;
         let term = t.term.lock();
         let found = t
             .shared
@@ -658,12 +729,13 @@ impl TerminalView {
         &mut self,
         spec: &crate::streams::logging::LogSpec,
     ) -> Result<std::path::PathBuf, String> {
-        let t = self
-            .terminal
-            .as_ref()
+        let s = self
+            .lifecycle
+            .running()
+            .filter(|_| self.session_live())
             .ok_or_else(|| "The tab has no running session.".to_string())?;
         let path = spec.path();
-        crate::streams::logging::start(&t.shared, &spec.eff, &path);
+        crate::streams::logging::start(&s.terminal.shared, &spec.eff, &path);
         Ok(path)
     }
 
@@ -675,8 +747,8 @@ impl TerminalView {
 
     /// Stop logging; the file is flushed in the background.
     pub fn stop_logging(&mut self) -> bool {
-        self.terminal
-            .as_ref()
+        self.lifecycle
+            .terminal()
             .is_some_and(|t| crate::streams::logging::stop(&t.shared).is_some())
     }
 
@@ -729,11 +801,11 @@ impl TerminalView {
         self.settings = settings.clone();
         if theme_changed {
             self.theme = theme.clone();
-            if let Some(t) = &self.terminal {
+            if let Some(t) = self.lifecycle.terminal() {
                 t.set_theme(theme);
             }
         }
-        if emu_changed && let Some(t) = &self.terminal {
+        if emu_changed && let Some(t) = self.lifecycle.terminal() {
             t.set_options(settings.emu());
         }
         if font_changed {
@@ -745,7 +817,9 @@ impl TerminalView {
             // Colours and glyph shapes are resolved when a row is snapshotted: start over.
             self.frame = Frame::default();
         }
-        self.blink_restart = true;
+        if let Some(s) = self.lifecycle.running_mut() {
+            s.blink_restart = true;
+        }
         self.sync_blink(window, cx);
         cx.notify();
     }
@@ -759,26 +833,29 @@ impl TerminalView {
             self.focus.is_focused(window),
             window.is_window_active(),
             self.frame.snap.cursor.is_some(),
-            self.ended.is_some(),
+            !self.session_live(),
         );
+        let Some(s) = self.lifecycle.running_mut() else {
+            return;
+        };
         if !wanted {
             // Losing focus (or the cursor) re-arms the timeout for the next time.
-            self.blink_expired = false;
-            if self.blink_task.take().is_some() {
-                self.blink.reset();
-                self.blink_restart = false;
+            s.blink_expired = false;
+            if s.blink_task.take().is_some() {
+                s.blink.reset();
+                s.blink_restart = false;
                 cx.notify();
             }
             return;
         }
-        if (self.blink_task.is_some() || self.blink_expired) && !self.blink_restart {
+        if (s.blink_task.is_some() || s.blink_expired) && !s.blink_restart {
             return;
         }
-        self.blink_restart = false;
-        self.blink_expired = false;
-        self.blink.reset();
+        s.blink_restart = false;
+        s.blink_expired = false;
+        s.blink.reset();
         let started = Instant::now();
-        self.blink_task = Some(cx.spawn_in(window, async move |this, cx| {
+        s.blink_task = Some(cx.spawn_in(window, async move |this, cx| {
             loop {
                 cx.background_executor().timer(BLINK_HALF).await;
                 let go = this
@@ -788,22 +865,25 @@ impl TerminalView {
                             v.focus.is_focused(window),
                             window.is_window_active(),
                             v.frame.snap.cursor.is_some(),
-                            v.ended.is_some(),
+                            !v.session_live(),
                         );
+                        let Some(s) = v.lifecycle.running_mut() else {
+                            return false;
+                        };
                         if still && blink_timed_out(started.elapsed()) {
                             // Idle for a while: leave the cursor solid and stop waking up.
-                            v.blink.reset();
-                            v.blink_task = None;
-                            v.blink_expired = true;
+                            s.blink.reset();
+                            s.blink_task = None;
+                            s.blink_expired = true;
                             cx.notify();
                             return false;
                         }
                         if still {
-                            v.blink.toggle();
+                            s.blink.toggle();
                             cx.notify();
                         } else {
-                            v.blink.reset();
-                            v.blink_task = None;
+                            s.blink.reset();
+                            s.blink_task = None;
                         }
                         still
                     })
@@ -823,9 +903,7 @@ impl TerminalView {
         match started {
             Ok((terminal, mut wake_rx)) => {
                 let shared = terminal.shared.clone();
-                self.terminal = Some(terminal);
-                self.session_token = next_session_token();
-                self._wake_task = Some(cx.spawn(async move |this, cx| {
+                let wake_task = cx.spawn(async move |this, cx| {
                     let mut pacer = Pacer::new();
                     while wake_rx.next().await.is_some() {
                         // A wake-up after an idle gap repaints at once; one that follows a
@@ -842,15 +920,32 @@ impl TerminalView {
                             break;
                         }
                     }
+                });
+                self.lifecycle = ViewLifecycle::Running(Box::new(LiveSession {
+                    terminal,
+                    token: next_session_token(),
+                    _wake_task: wake_task,
+                    scroll_acc: 0.0,
+                    reported: None,
+                    selecting: SelectGesture::default(),
+                    last_cell: None,
+                    marked: None,
+                    shell_emitted: None,
+                    shell_flush: None,
+                    shell_shown: None,
+                    blink: BlinkPhase::default(),
+                    blink_task: None,
+                    blink_restart: false,
+                    blink_expired: false,
                 }));
             }
-            Err(e) => self.error = Some(e),
+            Err(e) => self.lifecycle = ViewLifecycle::Failed(e),
         }
     }
 
     /// A live session is attached (not ended, not failed to start).
     pub fn is_running(&self) -> bool {
-        self.terminal.is_some() && self.ended.is_none()
+        self.session_live()
     }
 
     /// Identifies the session running in this view: a number no other session of this process has
@@ -858,24 +953,24 @@ impl TerminalView {
     /// plugged back in), 0 while there is none. A question asked about "this pane" is only
     /// answered into the same session.
     pub fn session_token(&self) -> u64 {
-        self.session_token
+        self.lifecycle.running().map_or(0, |s| s.token)
     }
 
     /// The emulator of this session, for the one that replaces it (a reconnect), once this one has
     /// shown something or started with an earlier one's text (a failed attempt has nothing new).
     pub fn carry(&self) -> Option<crate::terminal::Carried> {
-        let t = self.terminal.as_ref()?;
+        let t = self.lifecycle.terminal()?;
         t.has_text().then(|| t.term.clone())
     }
 
     pub fn terminal(&self) -> Option<&Terminal> {
-        self.terminal.as_ref()
+        self.lifecycle.terminal()
     }
 
     /// Write raw bytes to the session (used by the self-test).
     pub fn send(&self, data: &[u8]) {
-        if let Some(t) = &self.terminal {
-            t.session.write(data);
+        if let Some(s) = self.lifecycle.running() {
+            s.terminal.session.write(data);
         }
     }
 
@@ -910,7 +1005,7 @@ impl TerminalView {
     fn apply_size(&mut self) {
         let Some(l) = self.layout() else { return };
         let mut resized = false;
-        if let Some(t) = self.terminal.as_mut() {
+        if let Some(t) = self.lifecycle.terminal_mut() {
             let before = t.size();
             t.resize(l.cols as u16, l.rows as u16);
             resized = t.size() != before;
@@ -922,77 +1017,133 @@ impl TerminalView {
     }
 
     fn on_wake(&mut self, cx: &mut Context<Self>) {
-        let Some(t) = &self.terminal else { return };
         use std::sync::atomic::Ordering::SeqCst;
-        // Clear before looking so a change racing with this wake-up re-arms it.
-        t.shared.notify.clear();
-        if self.blink_task.is_some() || self.blink_expired {
-            self.blink_restart = true;
-        }
-        if t.shared.title_dirty.swap(false, SeqCst) {
-            self.title = resolve_title(t.shared.title(), &self.default_title);
+        let (title_changed, output, bell, shell_check, fresh_notices, exited) = {
+            let Some(s) = self.lifecycle.running_mut() else {
+                return;
+            };
+            let t = &s.terminal;
+            // Clear before looking so a change racing with this wake-up re-arms it.
+            t.shared.notify.clear();
+            // Load `exited` BEFORE reading `title_dirty`, `activity`, `bell`, `shell_dirty`, and
+            // `notices` so any final writes committed by the reader thread before
+            // `exited.store(true, SeqCst)` are guaranteed to be drained before `Running -> Ended`
+            // drops `_wake_task`.
+            let exited = t.shared.exited.load(SeqCst);
+            if s.blink_task.is_some() || s.blink_expired {
+                s.blink_restart = true;
+            }
+            let title_changed = t
+                .shared
+                .title_dirty
+                .swap(false, SeqCst)
+                .then(|| t.shared.title());
+            let output = t.shared.activity.swap(false, SeqCst);
+            let bell = t.shared.bell.swap(false, SeqCst);
+            let shell_check = t.shared.shell_dirty.load(SeqCst) || t.session.local_pid().is_some();
+            // One place drains the queue, for every kind of tab; the host decides where it shows.
+            let fresh_notices = std::mem::take(
+                &mut *t
+                    .shared
+                    .notices
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            );
+            (
+                title_changed,
+                output,
+                bell,
+                shell_check,
+                fresh_notices,
+                exited,
+            )
+        };
+        if let Some(title) = title_changed {
+            self.title = resolve_title(title, &self.default_title);
             cx.emit(ViewEvent::TitleChanged);
         }
-        let output = t.shared.activity.swap(false, SeqCst);
-        let bell = t.shared.bell.swap(false, SeqCst);
         if output || bell {
             cx.emit(ViewEvent::Activity { bell });
         }
         // A report arrived, or this is a local shell whose directory the OS answers for: `cd` in a
         // shell without the snippet sends nothing, but it prints a prompt, which wakes us here.
-        if t.shared.shell_dirty.load(SeqCst) || t.session.local_pid().is_some() {
+        if shell_check {
             // A program can send its directory as often as it likes (every prompt, or in a loop):
             // the host hears of it at most once per `SHELL_EMIT_GAP`, and always of the last one.
             let now = Instant::now();
             let wait = self
-                .shell_emitted
+                .lifecycle
+                .running()
+                .and_then(|s| s.shell_emitted)
                 .map(|at| SHELL_EMIT_GAP.saturating_sub(now.saturating_duration_since(at)))
                 .filter(|w| !w.is_zero());
             match wait {
                 None => {
-                    let reported = t.shared.shell_dirty.swap(false, SeqCst);
-                    self.shell_emitted = Some(now);
-                    self.shell_flush = None;
                     let shown = self.shown_dir();
-                    if reported || shown != self.shell_shown {
-                        self.shell_shown = shown;
+                    let emit = if let Some(s) = self.lifecycle.running_mut() {
+                        let reported = s.terminal.shared.shell_dirty.swap(false, SeqCst);
+                        s.shell_emitted = Some(now);
+                        s.shell_flush = None;
+                        if reported || shown != s.shell_shown {
+                            s.shell_shown = shown;
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    if emit {
                         cx.emit(ViewEvent::TitleChanged);
                     }
                 }
-                Some(w) if self.shell_flush.is_none() => {
-                    self.shell_flush = Some(cx.spawn(async move |this, cx| {
+                Some(w)
+                    if self
+                        .lifecycle
+                        .running()
+                        .is_some_and(|s| s.shell_flush.is_none()) =>
+                {
+                    let task = cx.spawn(async move |this, cx| {
                         cx.background_executor().timer(w).await;
                         let _ = this.update(cx, |v, cx| {
-                            v.shell_flush = None;
+                            if let Some(s) = v.lifecycle.running_mut() {
+                                s.shell_flush = None;
+                            }
                             v.on_wake(cx);
                         });
-                    }));
+                    });
+                    if let Some(s) = self.lifecycle.running_mut() {
+                        s.shell_flush = Some(task);
+                    }
                 }
                 Some(_) => {}
             }
         }
-        // One place drains the queue, for every kind of tab; the host decides where it shows.
-        let fresh = std::mem::take(
-            &mut *t
-                .shared
-                .notices
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        );
-        for n in fresh {
+        for n in fresh_notices {
             cx.emit(ViewEvent::Notice(n));
         }
-        if t.shared.exited.load(SeqCst) && !self.ended_sent {
-            self.ended_sent = true;
-            let end = t
-                .shared
-                .end
-                .lock()
-                .ok()
-                .and_then(|e| e.clone())
-                .unwrap_or(SessionEnd::ClosedByRemote);
-            self.ended = Some(end.clone());
-            cx.emit(ViewEvent::Ended(end));
+        if exited {
+            // Transition Running -> Ended once: drops live timers, wake task, IME preedit, and
+            // mouse-reporting state automatically while preserving the terminal buffer for copy.
+            if let ViewLifecycle::Running(s) =
+                std::mem::replace(&mut self.lifecycle, ViewLifecycle::Empty)
+            {
+                let end = s
+                    .terminal
+                    .shared
+                    .end
+                    .lock()
+                    .ok()
+                    .and_then(|e| e.clone())
+                    .unwrap_or(SessionEnd::ClosedByRemote);
+                self.lifecycle = ViewLifecycle::Ended(Box::new(EndedSession {
+                    terminal: s.terminal,
+                    end: end.clone(),
+                    scroll_acc: 0.0,
+                    selecting: SelectGesture::default(),
+                }));
+                cx.emit(ViewEvent::Ended(end));
+            }
         }
         self.find_follow_output(cx);
         cx.notify();
@@ -1003,14 +1154,11 @@ impl TerminalView {
         if !self.restartable {
             return;
         }
-        let (cols, rows) = self.terminal.as_ref().map_or((80, 24), Terminal::size);
-        self.terminal = None;
-        self.session_token = 0;
-        self._wake_task = None;
+        let (cols, rows) = self.lifecycle.terminal().map_or((80, 24), Terminal::size);
+        // Dropping the old lifecycle clears every per-session field (wake/blink/shell-flush
+        // tasks, selection/mouse/scroll/IME state) by construction.
+        self.lifecycle = ViewLifecycle::Empty;
         self.frame = Frame::default();
-        self.ended = None;
-        self.ended_sent = false;
-        self.marked = None;
         self.title = self.default_title.clone();
         let theme = self.theme.clone();
         let started = match self.spawn_local(cols, rows) {
@@ -1033,13 +1181,15 @@ impl TerminalView {
     }
 
     fn mode(&self) -> TermMode {
-        self.terminal
-            .as_ref()
+        self.lifecycle
+            .terminal()
             .map_or(TermMode::NONE, |t| *t.term.lock().mode())
     }
 
     fn scroll_to_bottom(&mut self, cx: &mut Context<Self>) {
-        let Some(t) = &self.terminal else { return };
+        let Some(t) = self.lifecycle.terminal() else {
+            return;
+        };
         let mut term = t.term.lock();
         if term.grid().display_offset() != 0 {
             term.scroll_display(Scroll::Bottom);
@@ -1049,7 +1199,7 @@ impl TerminalView {
 
     /// Text the user committed (IME, dead keys): to the shell, like typing it.
     fn commit_text(&mut self, text: &str, cx: &mut Context<Self>) {
-        if text.is_empty() || self.ended.is_some() || !crate::ui::focus::terminal_accepts_input(cx)
+        if text.is_empty() || !self.session_live() || !crate::ui::focus::terminal_accepts_input(cx)
         {
             return;
         }
@@ -1063,24 +1213,26 @@ impl TerminalView {
 
     /// Is what is typed here right now hidden (a no-echo password, a password prompt)?
     pub fn input_hidden(&self) -> bool {
-        self.terminal.as_ref().is_some_and(|t| t.input_hidden_now())
+        self.lifecycle
+            .terminal()
+            .is_some_and(|t| t.input_hidden_now())
     }
 
     /// Does the terminal hide what is typed (echo off)? What broadcast typing goes by: the prompt
     /// text of [`Self::input_hidden`] is only a hint, for the paste question.
     pub fn input_echo_off(&self) -> bool {
-        self.terminal
-            .as_ref()
+        self.lifecycle
+            .terminal()
             .is_some_and(|t| t.input_echo_off_now())
     }
 
     /// Write typed text to the session (no keyboard-owner check: the caller decided).
     fn send_text(&mut self, text: &str, cx: &mut Context<Self>) {
-        if let Some(t) = &self.terminal {
-            t.type_input(text.as_bytes());
+        if let Some(s) = self.lifecycle.running() {
+            s.terminal.type_input(text.as_bytes());
         }
         self.scroll_to_bottom(cx);
-        if let Some(t) = &self.terminal
+        if let Some(t) = self.lifecycle.terminal()
             && t.term.lock().selection.take().is_some()
         {
             cx.notify();
@@ -1096,9 +1248,10 @@ impl TerminalView {
         cx: &mut Context<Self>,
     ) -> bool {
         let mode = self.mode();
-        let Some(t) = &self.terminal else {
+        let Some(s) = self.lifecycle.running() else {
             return false;
         };
+        let t = &s.terminal;
         let Some(bytes) = key_to_bytes(
             key,
             key_char,
@@ -1123,7 +1276,7 @@ impl TerminalView {
     /// Typing another pane received under broadcast. Encoded with this terminal's own modes; a
     /// pane that ended or has no session ignores it. Never re-emitted (no echo between panes).
     pub fn receive_typed(&mut self, typed: &Typed, cx: &mut Context<Self>) {
-        if self.ended.is_some() || self.terminal.is_none() {
+        if !self.session_live() {
             return;
         }
         match typed {
@@ -1142,13 +1295,13 @@ impl TerminalView {
 
     /// Paste `text` into this session with this terminal's bracketed-paste mode.
     pub fn paste_text(&mut self, text: &str, cx: &mut Context<Self>) -> bool {
-        if self.ended.is_some() {
+        if !self.session_live() {
             return false;
         }
-        let Some(t) = &self.terminal else {
+        let Some(s) = self.lifecycle.running() else {
             return false;
         };
-        t.paste(text);
+        s.terminal.paste(text);
         self.scroll_to_bottom(cx);
         true
     }
@@ -1156,7 +1309,7 @@ impl TerminalView {
     /// Send a quick command: the text as a paste (this terminal's bracketed-paste mode), then
     /// Enter when asked. An ended pane ignores it; the host checked the pane was ready.
     pub fn run_text(&mut self, text: &str, enter: bool, cx: &mut Context<Self>) {
-        if self.ended.is_some() || self.terminal.is_none() {
+        if !self.session_live() {
             return;
         }
         self.paste_text(&quick_text_bytes(text), cx);
@@ -1175,17 +1328,19 @@ impl TerminalView {
         if self.find_has_focus(w, cx) {
             return;
         }
-        if self.blink_task.is_some() || self.blink_expired {
+        if let Some(s) = self.lifecycle.running_mut()
+            && (s.blink_task.is_some() || s.blink_expired)
+        {
             // Solid cursor right after a key press; the next paint restarts the period.
-            self.blink.reset();
-            self.blink_restart = true;
+            s.blink.reset();
+            s.blink_restart = true;
         }
         let ks = &ev.keystroke;
         let m = Self::mods(ks);
         if ks.modifiers.platform {
             return;
         }
-        if self.ended.is_some() {
+        if self.lifecycle.is_ended() {
             if self.restartable && ks.key == "enter" && !m.ctrl && !m.alt && !m.shift {
                 self.restart(cx);
                 cx.stop_propagation();
@@ -1206,7 +1361,7 @@ impl TerminalView {
                 "insert" => return self.paste(cx),
                 _ => None,
             };
-            if let (Some(s), Some(t)) = (page, &self.terminal) {
+            if let (Some(s), Some(t)) = (page, self.lifecycle.terminal()) {
                 t.term.lock().scroll_display(s);
                 cx.notify();
                 return;
@@ -1226,7 +1381,9 @@ impl TerminalView {
     }
 
     fn copy(&mut self, cx: &mut Context<Self>) {
-        let Some(t) = &self.terminal else { return };
+        let Some(t) = self.lifecycle.terminal() else {
+            return;
+        };
         let text = t.term.lock().selection_to_string();
         if let Some(text) = text.filter(|s| !s.is_empty()) {
             cx.write_to_clipboard(ClipboardItem::new_string(text));
@@ -1235,7 +1392,7 @@ impl TerminalView {
 
     /// The selected text (never empty), if there is a selection.
     pub fn selection_text(&self) -> Option<String> {
-        let t = self.terminal.as_ref()?;
+        let t = self.lifecycle.terminal()?;
         t.term
             .lock()
             .selection_to_string()
@@ -1244,7 +1401,9 @@ impl TerminalView {
 
     /// Select the whole grid, scrollback included.
     pub fn select_all(&mut self, cx: &mut Context<Self>) {
-        let Some(t) = &self.terminal else { return };
+        let Some(t) = self.lifecycle.terminal() else {
+            return;
+        };
         let mut term = t.term.lock();
         let (top, bottom, last) = {
             let g = term.grid();
@@ -1261,7 +1420,9 @@ impl TerminalView {
     }
 
     fn clear_selection(&mut self, cx: &mut Context<Self>) {
-        let Some(t) = &self.terminal else { return };
+        let Some(t) = self.lifecycle.terminal() else {
+            return;
+        };
         t.term.lock().selection = None;
         cx.notify();
     }
@@ -1273,7 +1434,7 @@ impl TerminalView {
 
     /// The web link in the cell at `pos` (the word there, on that row), if it is one.
     fn url_at(&self, pos: Point<Pixels>) -> Option<String> {
-        let (l, t) = (self.layout()?, self.terminal.as_ref()?);
+        let (l, t) = (self.layout()?, self.lifecycle.terminal()?);
         let (col, row, _) = l.cell_at(pos);
         let term = t.term.lock();
         let grid = term.grid();
@@ -1323,7 +1484,7 @@ impl TerminalView {
     }
 
     fn paste(&mut self, cx: &mut Context<Self>) {
-        if self.terminal.is_none() {
+        if !self.session_live() {
             return;
         }
         let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) else {
@@ -1336,11 +1497,14 @@ impl TerminalView {
 
     /// Send one mouse report to the application. Returns whether anything was sent.
     fn send_report(&mut self, kind: Kind, pos: Point<Pixels>, m: &gpui::Modifiers) -> bool {
-        let (Some(l), Some(t)) = (self.layout(), &self.terminal) else {
+        let Some(l) = self.layout() else {
+            return false;
+        };
+        let Some(s) = self.lifecycle.running_mut() else {
             return false;
         };
         let (col, row, _) = l.cell_at(pos);
-        let mode = *t.term.lock().mode();
+        let mode = *s.terminal.term.lock().mode();
         let r = Report {
             kind,
             col,
@@ -1351,8 +1515,8 @@ impl TerminalView {
         };
         match mouse::encode(mode, r) {
             Some(bytes) => {
-                t.session.write(&bytes);
-                self.last_cell = Some((col, row));
+                s.terminal.session.write(&bytes);
+                s.last_cell = Some((col, row));
                 true
             }
             None => false,
@@ -1361,16 +1525,16 @@ impl TerminalView {
 
     fn on_scroll(&mut self, ev: &ScrollWheelEvent, _w: &mut Window, cx: &mut Context<Self>) {
         let Some(layout) = self.layout() else { return };
-        if self.terminal.is_none() {
-            return;
-        }
         let lines = match ev.delta {
             ScrollDelta::Lines(p) => p.y * 3.0,
             ScrollDelta::Pixels(p) => f32::from(p.y) / f32::from(layout.lh),
         };
-        self.scroll_acc += lines;
-        let n = self.scroll_acc.trunc();
-        self.scroll_acc -= n;
+        let Some(acc) = self.lifecycle.scroll_acc_mut() else {
+            return;
+        };
+        *acc += lines;
+        let n = acc.trunc();
+        *acc -= n;
         if n == 0.0 {
             return;
         }
@@ -1385,15 +1549,15 @@ impl TerminalView {
                 }
             }
             Wheel::Arrows { app_cursor } => {
-                if let Some(t) = &self.terminal {
+                if let Some(s) = self.lifecycle.running() {
                     let seq = mouse::wheel_arrow(up, app_cursor);
                     for _ in 0..count {
-                        t.session.write(seq);
+                        s.terminal.session.write(seq);
                     }
                 }
             }
             Wheel::Scrollback => {
-                if let Some(t) = &self.terminal {
+                if let Some(t) = self.lifecycle.terminal() {
                     t.term.lock().scroll_display(Scroll::Delta(n as i32));
                     cx.notify();
                 }
@@ -1417,11 +1581,12 @@ impl TerminalView {
         // A click on the terminal: the user's own, within-layer focus move (ui/focus.rs rule 2).
         window.focus(&self.focus);
         let mode = self.mode();
-        if mouse::reporting(mode, ev.modifiers.shift) {
+        if self.lifecycle.running().is_some() && mouse::reporting(mode, ev.modifiers.shift) {
             if let Some(b) = Self::report_button(ev.button)
                 && self.send_report(Kind::Press(b), ev.position, &ev.modifiers)
+                && let Some(s) = self.lifecycle.running_mut()
             {
-                self.reported = Some(b);
+                s.reported = Some(b);
             }
             return;
         }
@@ -1433,7 +1598,10 @@ impl TerminalView {
         if ev.button != MouseButton::Left {
             return;
         }
-        let (Some(l), Some(t)) = (self.layout(), &self.terminal) else {
+        let Some(l) = self.layout() else {
+            return;
+        };
+        let Some(t) = self.lifecycle.terminal() else {
             return;
         };
         let ty = match ev.click_count {
@@ -1444,21 +1612,26 @@ impl TerminalView {
         let mut term = t.term.lock();
         let (p, side) = l.selection_point(ev.position, term.grid().display_offset());
         term.selection = Some(Selection::new(ty, p, side));
-        self.selecting.press();
+        drop(term);
+        if let Some(sel) = self.lifecycle.selecting_mut() {
+            sel.press();
+        }
         cx.notify();
     }
 
     fn on_mouse_move(&mut self, ev: &MouseMoveEvent, _w: &mut Window, cx: &mut Context<Self>) {
         let mode = self.mode();
-        if mouse::reporting(mode, ev.modifiers.shift) {
+        if let Some(s) = self.lifecycle.running()
+            && mouse::reporting(mode, ev.modifiers.shift)
+        {
             let Some(l) = self.layout() else { return };
             let (col, row, _) = l.cell_at(ev.position);
-            if self.last_cell == Some((col, row)) {
+            if s.last_cell == Some((col, row)) {
                 return;
             }
             let kind = match ev.pressed_button.and_then(Self::report_button) {
                 // A drag is only reported for a button whose press the application saw.
-                Some(b) if self.reported == Some(b) => Kind::Drag(b),
+                Some(b) if s.reported == Some(b) => Kind::Drag(b),
                 Some(_) => return,
                 None => Kind::Move,
             };
@@ -1466,12 +1639,13 @@ impl TerminalView {
             return;
         }
         if !self
-            .selecting
-            .moved(ev.pressed_button == Some(MouseButton::Left))
+            .lifecycle
+            .selecting_mut()
+            .is_some_and(|sel| sel.moved(ev.pressed_button == Some(MouseButton::Left)))
         {
             return;
         }
-        let (Some(l), Some(t)) = (self.layout(), &self.terminal) else {
+        let (Some(l), Some(t)) = (self.layout(), self.lifecycle.terminal()) else {
             return;
         };
         let mut term = t.term.lock();
@@ -1485,9 +1659,14 @@ impl TerminalView {
     fn on_mouse_up(&mut self, ev: &MouseUpEvent, _w: &mut Window, cx: &mut Context<Self>) {
         // Release goes to the application whenever it saw the press, even if Shift changed since.
         if let Some(b) = Self::report_button(ev.button)
-            && self.reported == Some(b)
+            && self
+                .lifecycle
+                .running_mut()
+                .is_some_and(|s| s.reported == Some(b))
         {
-            self.reported = None;
+            if let Some(s) = self.lifecycle.running_mut() {
+                s.reported = None;
+            }
             self.send_report(Kind::Release(b), ev.position, &ev.modifiers);
             return;
         }
@@ -1495,11 +1674,16 @@ impl TerminalView {
             return;
         }
         // Only the release of a press that started a selection here ends a selection gesture.
-        let started_here = self.selecting.release();
+        let started_here = self
+            .lifecycle
+            .selecting_mut()
+            .is_some_and(SelectGesture::release);
         if !started_here {
             return;
         }
-        let Some(t) = &self.terminal else { return };
+        let Some(t) = self.lifecycle.terminal() else {
+            return;
+        };
         let mut term = t.term.lock();
         if term.selection.as_ref().is_some_and(|s| s.is_empty()) {
             term.selection = None;
@@ -1614,7 +1798,11 @@ impl EntityInputHandler for TerminalView {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<String> {
-        let marked = self.marked.as_deref().unwrap_or("");
+        let marked = self
+            .lifecycle
+            .running()
+            .and_then(|s| s.marked.as_deref())
+            .unwrap_or("");
         let units: Vec<u16> = marked.encode_utf16().collect();
         let end = range.end.min(units.len());
         let start = range.start.min(end);
@@ -1628,7 +1816,11 @@ impl EntityInputHandler for TerminalView {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<UTF16Selection> {
-        let end = self.marked.as_deref().map_or(0, utf16_len);
+        let end = self
+            .lifecycle
+            .running()
+            .and_then(|s| s.marked.as_deref())
+            .map_or(0, utf16_len);
         Some(UTF16Selection {
             range: end..end,
             reversed: false,
@@ -1640,12 +1832,15 @@ impl EntityInputHandler for TerminalView {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<Range<usize>> {
-        self.marked.as_deref().map(|m| 0..utf16_len(m))
+        self.lifecycle
+            .running()
+            .and_then(|s| s.marked.as_deref())
+            .map(|m| 0..utf16_len(m))
     }
 
     fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         // The platform accepts the composition as typed.
-        if let Some(m) = self.marked.take() {
+        if let Some(m) = self.lifecycle.running_mut().and_then(|s| s.marked.take()) {
             self.commit_text(&m, cx);
         }
         cx.notify();
@@ -1658,7 +1853,9 @@ impl EntityInputHandler for TerminalView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.marked = None;
+        if let Some(s) = self.lifecycle.running_mut() {
+            s.marked = None;
+        }
         self.commit_text(text, cx);
         cx.notify();
     }
@@ -1671,8 +1868,11 @@ impl EntityInputHandler for TerminalView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.marked = (!new_text.is_empty() && crate::ui::focus::terminal_accepts_input(cx))
+        let marked = (!new_text.is_empty() && crate::ui::focus::terminal_accepts_input(cx))
             .then(|| new_text.to_string());
+        if let Some(s) = self.lifecycle.running_mut() {
+            s.marked = marked;
+        }
         cx.notify();
     }
 
@@ -1715,7 +1915,9 @@ impl Render for TerminalView {
                 .push(cx.on_focus_out(&focus, window, |v, _e, window, cx| {
                     // A release that never reaches this view (Ctrl+Tab or a dialog mid-drag) must not
                     // leave the gesture open for a later release to copy.
-                    v.selecting.focus_lost();
+                    if let Some(sel) = v.lifecycle.selecting_mut() {
+                        sel.focus_lost();
+                    }
                     v.sync_blink(window, cx)
                 }));
             self._subs.push(
@@ -1723,7 +1925,7 @@ impl Render for TerminalView {
             );
         }
         let bg = with_alpha(hsla(self.theme.background), self.settings.bg_alpha);
-        if let Some(err) = &self.error {
+        if let Some(err) = self.lifecycle.error() {
             return div()
                 .id("terminal-error")
                 .size_full()
@@ -1736,24 +1938,28 @@ impl Render for TerminalView {
         }
         let entity = cx.entity();
         let prepaint_entity = entity.clone();
-        let banner = self.ended.as_ref().filter(|_| self.restartable).map(|end| {
-            let color = if end.is_clean() {
-                self.theme.tab_text_dim
-            } else {
-                self.theme.ansi[11]
-            };
-            let msg = format!(
-                "{}  Press Enter to restart, Ctrl+Shift+X to close this pane.",
-                status_line(end)
-            );
-            crate::banner::end_banner_sized(
-                &self.theme,
-                self.font.family.clone(),
-                self.font_size,
-                msg,
-                color,
-            )
-        });
+        let banner = self
+            .lifecycle
+            .ended()
+            .filter(|_| self.restartable)
+            .map(|end| {
+                let color = if end.is_clean() {
+                    self.theme.tab_text_dim
+                } else {
+                    self.theme.ansi[11]
+                };
+                let msg = format!(
+                    "{}  Press Enter to restart, Ctrl+Shift+X to close this pane.",
+                    status_line(end)
+                );
+                crate::banner::end_banner_sized(
+                    &self.theme,
+                    self.font.family.clone(),
+                    self.font_size,
+                    msg,
+                    color,
+                )
+            });
         let mut root = div()
             .id("terminal")
             .overflow_hidden()
@@ -1879,18 +2085,26 @@ fn paint_grid(
         blinking,
         blink_on,
     ) = view.update(cx, |v, _| {
+        let (marked, blinking, blink_on) = match v.lifecycle.running() {
+            Some(s) => (
+                s.marked.clone(),
+                s.blink_task.is_some(),
+                s.blink.visible(true),
+            ),
+            None => (None, false, true),
+        };
         (
             v.font.clone(),
             v.font_size,
             v.theme.clone(),
             v.focus.clone(),
-            v.terminal.as_ref().map(|t| t.term.clone()),
-            v.terminal.as_ref().map(|t| t.shared.clone()),
+            v.lifecycle.terminal().map(|t| t.term.clone()),
+            v.lifecycle.terminal().map(|t| t.shared.clone()),
             v.layout(),
-            v.marked.clone(),
+            marked,
             std::mem::take(&mut v.frame),
-            v.blink_task.is_some(),
-            v.blink.visible(true),
+            blinking,
+            blink_on,
         )
     });
     window.paint_quad(fill(bounds, with_alpha(hsla(theme.background), bg_alpha)));
