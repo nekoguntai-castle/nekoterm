@@ -416,8 +416,10 @@ impl State {
 pub enum SshEvent {
     /// A right click in the terminal opened its menu (the root draws and runs it).
     ContextMenu(crate::term_menu::MenuRequest),
-    /// The Files button was pressed: open the file browser for this pane's host.
-    OpenFiles,
+    /// Esc in a file browser with nothing left to cancel (the docked browser gives the keyboard back).
+    LeaveFiles,
+    /// A right click on a row of the file browser inside: the window draws the menu.
+    FilesMenu(crate::files::menu::MenuRequest),
     TitleChanged,
     /// The terminal inside sent what the user typed (broadcast typing may pass it on).
     Typed(Typed),
@@ -520,10 +522,6 @@ pub struct SshView {
     /// connection alive.
     x11_conn: Option<std::sync::Weak<SshConnection>>,
     x11_popover: bool,
-    /// The terminal inside has a mouse mode on (kept in step by `_term_obs`): the Files button is
-    /// hidden then, so it never covers cells a program is using the mouse on.
-    term_mouse: bool,
-    _term_obs: Option<Subscription>,
     /// The trusted question of this pane waits behind another dialog (said once in the log).
     x11_waiting: bool,
     /// A Files pane (the view's kind never changes after it is made).
@@ -791,9 +789,7 @@ impl SshView {
             x11,
             x11_conn: None,
             x11_popover: false,
-            term_mouse: false,
             kept: None,
-            _term_obs: None,
             x11_waiting: false,
             pane_size,
             restart_guard: Default::default(),
@@ -1231,8 +1227,6 @@ impl SshView {
         }
         self.term = None;
         self._term_sub = None;
-        self._term_obs = None;
-        self.term_mouse = false;
         self._watch = None;
         if let Some(f) = &self.files {
             f.update(cx, |f, cx| f.set_link(crate::files::Link::Connecting, cx));
@@ -1668,14 +1662,6 @@ impl SshView {
                             ViewEvent::Ended(end) => this.on_end(end.clone(), cx),
                         }),
                     );
-                self.term_mouse = view.read(cx).mouse_reporting();
-                self._term_obs = Some(cx.observe(&view, |this, term, cx| {
-                    let m = term.read(cx).mouse_reporting();
-                    if m != this.term_mouse {
-                        this.term_mouse = m;
-                        cx.notify();
-                    }
-                }));
                 self.term = Some(view);
                 self.state = State::Running;
                 for f in failures {
@@ -1839,6 +1825,8 @@ impl SshView {
                     let view = cx.new(|cx| FilesView::new(host, queue, cx));
                     self._files_sub = Some(cx.subscribe(&view, |_this, _v, ev, cx| match ev {
                         FilesEvent::App(r) => cx.emit(SshEvent::App(r.clone())),
+                        FilesEvent::Leave => cx.emit(SshEvent::LeaveFiles),
+                        FilesEvent::Menu(m) => cx.emit(SshEvent::FilesMenu(m.clone())),
                         FilesEvent::TitleChanged | FilesEvent::Attention => {
                             cx.emit(SshEvent::TitleChanged)
                         }
@@ -2474,47 +2462,6 @@ impl SshView {
         )
     }
 
-    /// The Files button is drawn: the pane has files to open, and no program in it is using the
-    /// mouse (a chip over its cells would swallow clicks meant for it; the menu and the action
-    /// are still there).
-    fn files_button_shown(&self) -> bool {
-        files_button_visible(self.files_available(), self.term_mouse)
-    }
-    /// A small "Files" button at the top right of an SSH shell pane: the same action as "Open
-    /// files for this host" in the palette. It stays out of the terminal's way (small, and the
-    /// notices sit below it); a press on it is not a click in the terminal.
-    fn files_button(&self, pal: &Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if !self.files_button_shown() {
-            return None;
-        }
-        Some(
-            div()
-                .absolute()
-                .top_0()
-                .right_0()
-                .p_1()
-                .child(
-                    div()
-                        .id("files-button")
-                        .cursor_pointer()
-                        .occlude()
-                        .px_2()
-                        .py(px(1.0))
-                        .rounded(px(4.0))
-                        .bg(hsla(pal.raised))
-                        .border_1()
-                        .border_color(hsla(pal.border))
-                        .text_color(hsla(pal.text_dim))
-                        .text_size(px(11.0))
-                        .hover(|s| s.text_color(hsla(pal.text)).border_color(hsla(pal.accent)))
-                        .child("Files")
-                        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(cx.listener(|_this, _e, _w, cx| cx.emit(SshEvent::OpenFiles))),
-                )
-                .into_any_element(),
-        )
-    }
-
     /// Notices (failed forwards, refused saved password) drawn over the top of the tab.
     fn notice_bar(&self, pal: &Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
         if self.notices.is_empty() {
@@ -2522,7 +2469,7 @@ impl SshView {
         }
         let mut col = div()
             .absolute()
-            .top(px(if self.files_button_shown() { 26.0 } else { 0.0 }))
+            .top_0()
             .right_0()
             .max_w(px(520.0))
             .min_w_0()
@@ -2684,9 +2631,6 @@ impl Render for SshView {
         }
         if let Some(o) = self.offer_bar(&pal, cx) {
             root = root.child(o);
-        }
-        if let Some(b) = self.files_button(&pal, cx) {
-            root = root.child(b);
         }
         if let Some(c) = self.x11_chip(&pal, cx) {
             root = root.child(c);
@@ -3088,11 +3032,6 @@ fn files_available(has_terminal: bool, files_mode: bool, running: bool) -> bool 
     has_terminal && !files_mode && running
 }
 
-/// The Files button is drawn when files are available and no program uses the mouse.
-fn files_button_visible(available: bool, mouse_reporting: bool) -> bool {
-    available && !mouse_reporting
-}
-
 #[cfg(test)]
 mod files_button_tests {
     use super::*;
@@ -3108,13 +3047,5 @@ mod files_button_tests {
         assert!(!files_available(true, true, true), "a Files pane");
         assert!(!files_available(true, false, false), "ended or failed");
         assert!(!files_available(false, true, false));
-    }
-
-    #[test]
-    fn the_button_gives_way_to_a_program_using_the_mouse() {
-        assert!(files_button_visible(true, false));
-        assert!(!files_button_visible(true, true));
-        assert!(!files_button_visible(false, false));
-        assert!(!files_button_visible(false, true));
     }
 }

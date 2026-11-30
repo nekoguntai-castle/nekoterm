@@ -471,6 +471,36 @@ const RESOLVED_BACKENDS: &[Choice] = &[
     },
 ];
 
+const LEFT_PANEL_MODES: &[Choice] = &[
+    Choice {
+        value: "bookmarks",
+        label: "Bookmarks",
+    },
+    Choice {
+        value: "files",
+        label: "Files",
+    },
+    Choice {
+        value: "both",
+        label: "Both",
+    },
+];
+
+const FILES_SIDES: &[Choice] = &[
+    Choice {
+        value: "remote",
+        label: "Remote",
+    },
+    Choice {
+        value: "local",
+        label: "Local",
+    },
+    Choice {
+        value: "both",
+        label: "Both",
+    },
+];
+
 const LOG_MODES: &[Choice] = &[
     Choice {
         value: "off",
@@ -1184,6 +1214,38 @@ static REGISTRY: &[SettingInfo] = &[
         None,
         "Sidebar visible",
         "Whether the bookmark sidebar is shown",
+    ),
+    row(
+        "ui.left_panel",
+        Kind::Choice(LEFT_PANEL_MODES),
+        DefaultValue::Absent(&DefaultValue::Text("bookmarks")),
+        None,
+        "Left panel view",
+        "What the left panel shows: bookmarks, files, or both stacked",
+    ),
+    row(
+        "ui.left_split",
+        Kind::Float { min: 0.0, max: 1.0 },
+        DefaultValue::Absent(&DefaultValue::Float(0.5)),
+        None,
+        "Left panel split",
+        "The bookmarks' share of the left panel when both are shown",
+    ),
+    row(
+        "ui.files_side",
+        Kind::Choice(FILES_SIDES),
+        DefaultValue::Absent(&DefaultValue::Text("remote")),
+        None,
+        "Files view browsers",
+        "Which file browsers the left panel's Files view shows",
+    ),
+    row(
+        "ui.files_split",
+        Kind::Float { min: 0.0, max: 1.0 },
+        DefaultValue::Absent(&DefaultValue::Float(0.45)),
+        None,
+        "Files view split",
+        "The local browser's share of the Files view when both browsers are shown",
     ),
     row(
         "ui.expanded_groups",

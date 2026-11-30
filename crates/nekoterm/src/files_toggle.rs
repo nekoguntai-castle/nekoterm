@@ -18,7 +18,7 @@
 use crate::ui::panes::PaneId;
 
 /// What makes two SSH panes "the same host" for the Files toggle.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum HostKey {
     /// Opened from this bookmark.
     Bookmark(String),
@@ -107,9 +107,28 @@ pub fn decide(
     FilesToggle::Focus(files.id)
 }
 
+/// Is the Files button in the window's tab bar drawn? It belongs to the active pane: an SSH shell
+/// that is running (a Files pane, a local or a telnet pane has no host to open files for). It
+/// goes away while the Files view for that host is open, in the tab as a pane or docked in the
+/// left panel: the button's job is done, and the key or the view itself closes it.
+pub fn chrome_button(active_is_running_ssh_shell: bool, files_open_for_host: bool) -> bool {
+    active_is_running_ssh_shell && !files_open_for_host
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_tab_bar_button_shows_for_a_running_ssh_shell_and_hides_while_its_files_are_open() {
+        assert!(chrome_button(true, false));
+        assert!(
+            !chrome_button(true, true),
+            "files already open for the host"
+        );
+        assert!(!chrome_button(false, false), "not an SSH shell");
+        assert!(!chrome_button(false, true));
+    }
 
     fn bm(s: &str) -> HostKey {
         HostKey::Bookmark(s.into())
