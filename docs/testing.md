@@ -93,15 +93,11 @@ when `e2e (gui)` will run), `cross-windows`
 `e2e` (`ssh-1`, `ssh-2`, `mixed`), and `e2e (gui)` (dedicated `e2e-gui` job for `scripts/e2e*.sh`,
 below). Caching jobs restore caches with `actions/cache/restore` and only write on a cache miss
 outside ephemeral merge-queue branches (`!startsWith(github.ref, 'refs/heads/forgejo-mq/')`) via
-`actions/cache/save`. Routine pull requests run their affected non-E2E jobs (including
-`build` + `selftest` when UI, store, or core changed), deferring the `e2e` matrix jobs to
-`forgejo-mq/*` so merges into `main` remain gated by all affected `e2e` groups (with full
-unfiltered `e2e` on nightly `schedule` and manual `workflow_dispatch`). A pull request still runs
-its affected `e2e` group(s) immediately if it directly touches E2E scripts,
-helpers, `crates/nekoterm-seed`, fixtures, or CI workflow/classifier files, or if it carries the
-`run-e2e` label (adding `run-e2e` takes effect on the next push or reopen because `labeled` events
-are intentionally omitted from `on.pull_request` so `forgejo-mq`'s `mq/*` label updates do not
-re-trigger PR runs). The toolchain is pinned in `rust-toolchain.toml`; helper scripts
+`actions/cache/save`. Affected `e2e` groups run on pull requests as well as `forgejo-mq/*` branches
+(because `forgejo-mq` fast-paths up-to-date PRs without creating a `forgejo-mq/*` branch, so
+up-to-date PRs merged via the fast-path remain gated by `e2e`), with full unfiltered `e2e` on
+nightly `schedule` and manual `workflow_dispatch`. (`labeled` events remain omitted from
+`on.pull_request` so `forgejo-mq`'s `mq/*` label updates do not re-trigger PR runs.) The toolchain is pinned in `rust-toolchain.toml`; helper scripts
 live in `scripts/ci/`, including `scripts/ci/restore-third-party-mtime.sh`, a two-phase helper
 (`restore` before Cargo, `stamp` after Cargo succeeds) that restores fixed past mtimes
 (`2020-01-01T00:00:00Z`) on unchanged `third_party/*` crates as well as `crates/nekoterm-store` and
@@ -115,10 +111,10 @@ so subsequent PRs land on warm caches.
 
 ### End-to-end scripts in CI
 
-Every `scripts/e2e*.sh` runs in the `e2e` job on merge-queue branches (`forgejo-mq/*`), on the
-nightly `main` schedule, on manual `workflow_dispatch`, and on pull requests that directly touch
-E2E scripts/helpers/seed/fixtures/CI workflow or carry the `run-e2e` label (routine pull requests
-defer `e2e` to `forgejo-mq/*`). The job is a matrix of groups; which script belongs to which
+Every `scripts/e2e*.sh` runs in the `e2e` / `e2e (gui)` jobs for affected groups on pull requests
+and merge-queue branches (`forgejo-mq/*`) — ensuring up-to-date PRs merged via `forgejo-mq`'s
+fast-path are still gated by `e2e` — and unconditionally (full unfiltered `e2e`) on the nightly
+`main` schedule and manual `workflow_dispatch`. The job is a matrix of groups; which script belongs to which
 group is `scripts/ci/e2e-groups.txt`:
 
 | group | needs | scripts |
