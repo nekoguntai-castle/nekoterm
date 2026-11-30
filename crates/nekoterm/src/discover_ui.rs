@@ -74,7 +74,12 @@ impl Render for ShortcutsDialog {
             .unwrap_or_default();
         let query = self.field.read(cx).text().to_string();
         let sections = discover::sections(&keymap, &query);
-        let mut list = div().flex().flex_col().gap(px(10.0));
+        // Room on the right for the scrollbar thumb, which is drawn over the list.
+        let mut list = div()
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .pr(px(crate::ui::list::SCROLLBAR_GUTTER));
         if sections.is_empty() {
             list = list.child(
                 div()
