@@ -11,18 +11,19 @@ mod profiles;
 mod quick_commands;
 mod search;
 mod theme_editor;
+mod theme_pick;
 
 use crate::actions::{Action, BindError, Chord, Keymap};
 use crate::app::{
     AppRequest, ConfirmSpec, DialogKind, KeymapGlobal, PromptSpec, SettingsSection, with_store,
 };
 use crate::binding_trust::{self, Trust};
+use crate::ui::combo::{Combo, ComboEvent};
 use crate::ui::display::display_text;
 use crate::ui::modal::{ModalKey, dialog_key, modal_frame};
 use crate::ui::number::{NumberEvent, NumberField};
 use crate::ui::palette::{self, Palette, contrast, hsla};
 use crate::ui::scroll::scroll_container;
-use crate::ui::select::{Select, SelectEvent, SelectOption};
 use crate::ui::text_field::{FieldEvent, TextField};
 use crate::ui::toast::ToastLevel;
 use crate::ui::widgets::{
@@ -30,7 +31,7 @@ use crate::ui::widgets::{
     segmented,
 };
 use gpui::{
-    AnyElement, App, AppContext, ClickEvent, Context, Entity, EventEmitter, FocusHandle, Focusable,
+    App, AppContext, ClickEvent, Context, Entity, EventEmitter, FocusHandle, Focusable,
     InteractiveElement, IntoElement, KeyDownEvent, ParentElement, PathPromptOptions, Render,
     ScrollHandle, StatefulInteractiveElement, Styled, Subscription, Task, Window, div, px,
 };
@@ -185,6 +186,17 @@ pub fn join_shell_args(args: &[String]) -> String {
         .join(" ")
 }
 
+/// The hint in the empty Shell field: the shell a new tab really starts, not the name of an
+/// environment variable that only exists on some systems.
+pub fn shell_placeholder(default_exec: &str) -> String {
+    let e = default_exec.trim();
+    if e.is_empty() {
+        "the system default shell".to_string()
+    } else {
+        format!("default: {e}")
+    }
+}
+
 /// `None` when fine; empty means "use the default shell".
 pub fn shell_problem(path: &str) -> Option<String> {
     let p = path.trim();
@@ -276,6 +288,10 @@ pub struct ThemePreviewModel {
     pub contrast: f32,
     pub warning: Option<String>,
 }
+/// Is this a light theme? (The list on the Themes page says so in words and an icon.)
+pub fn is_light(t: &Theme) -> bool {
+    t.appearance == nekoterm_store::theme::Appearance::Light
+}
 
 pub fn theme_preview_model(t: &Theme) -> ThemePreviewModel {
     let c = contrast(t.foreground, t.background);
@@ -339,10 +355,8 @@ pub struct SettingsDialog {
     pending: HashMap<&'static str, Write>,
     flush_task: Option<Task<()>>,
     // widgets
-    font: Entity<Select>,
-    font_text: Entity<TextField>,
+    font: Entity<Combo>,
     font_warn: Option<String>,
-    theme: Entity<Select>,
     size: Entity<NumberField>,
     scrollback: Entity<NumberField>,
     hist_conn: Entity<NumberField>,
@@ -355,7 +369,7 @@ pub struct SettingsDialog {
     import_path: Entity<TextField>,
     export_path: Entity<TextField>,
     themes_msg: Option<(bool, String)>,
-    selected_theme: String,
+    pick: theme_pick::ThemePick,
     /// A theme copy, rename or delete is running in the store: a repeated Enter must not start it again.
     theme_op: crate::ui::in_flight::InFlight,
     log_ui: logging::LogUi,
@@ -402,13 +416,6 @@ impl Focusable for SettingsDialog {
     }
 }
 
-fn theme_options(cx: &App) -> Vec<SelectOption> {
-    crate::app::themes(cx)
-        .iter()
-        .map(|t| SelectOption::new(t.id.clone(), t.name.clone()))
-        .collect()
-}
-
 impl SettingsDialog {
     pub fn new(
         section: SettingsSection,
@@ -421,23 +428,16 @@ impl SettingsDialog {
         let fonts = order_fonts(&window.text_system().all_font_names());
         let mut subs: Vec<Subscription> = Vec::new();
 
-        let font = cx.new(|cx| {
-            Select::new(
-                fonts
-                    .iter()
-                    .map(|f| SelectOption::new(f.clone(), f.clone()))
-                    .collect(),
-                Some(s.font_family.clone()),
-                p,
-                cx,
-            )
-        });
-        let font_text = cx.new(|cx| {
-            TextField::new("settings-font-text", cx)
-                .placeholder("or type a family name")
-                .with_text(&s.font_family)
-        });
-        let theme = cx.new(|cx| Select::new(theme_options(cx), Some(s.theme_id.clone()), p, cx));
+        let mono_count = fonts.iter().take_while(|f| looks_monospace(f)).count();
+        let font = crate::ui::combo::new_combo(
+            "settings-font",
+            &s.font_family,
+            "type a family name or pick one",
+            fonts.clone(),
+            mono_count,
+            p,
+            cx,
+        );
         let size = cx.new(|cx| {
             NumberField::new(
                 "settings-size",
@@ -487,7 +487,9 @@ impl SettingsDialog {
             cx.new(|cx| NumberField::new("settings-autolock", al, 0.0, 1440.0, 1.0, true, cx));
         let shell = cx.new(|cx| {
             TextField::new("settings-shell", cx)
-                .placeholder("default: $SHELL")
+                .placeholder(shell_placeholder(
+                    &nekoterm_core::shell::default_profile().exec,
+                ))
                 .with_text(s.default_shell.as_deref().unwrap_or(""))
         });
         let shell_args = cx.new(|cx| {
@@ -501,32 +503,32 @@ impl SettingsDialog {
         let export_path =
             cx.new(|cx| TextField::new("settings-export-path", cx).placeholder("file to write"));
 
-        // Selects.
-        subs.push(cx.subscribe(&font, |this, _e, ev: &SelectEvent, cx| {
-            let SelectEvent::Changed(name) = ev;
-            this.set_font(name.clone(), cx);
-        }));
-        subs.push(cx.subscribe(&theme, |this, _e, ev: &SelectEvent, cx| {
-            let SelectEvent::Changed(id) = ev;
-            // Choosing only previews; "Apply theme" saves it and closing the dialog reverts it.
-            this.preview_theme(id.clone(), cx);
-        }));
+        // The font family: a combo (installed fonts to pick from, free text accepted).
         subs.push(
-            cx.subscribe(&font_text, |this, f, ev: &FieldEvent, cx| match ev {
-                FieldEvent::Submit => {
-                    let name = f.read(cx).text().trim().to_string();
+            cx.subscribe(&font, |this, c, ev: &ComboEvent, cx| match ev {
+                ComboEvent::Picked(name) => {
+                    this.font_warn = font_warning(name, &this.fonts);
+                    this.set_font(name.clone(), cx);
+                    cx.notify();
+                }
+                ComboEvent::Typed => {
+                    // Written after the usual pause (a name typed in full, not each letter).
+                    let name = c.read(cx).field().read(cx).text().trim().to_string();
+                    this.font_warn = font_warning(&name, &this.fonts);
+                    if !name.is_empty() {
+                        this.queue("font_family", move |s| s.font_family = name.clone(), cx);
+                    }
+                    cx.notify();
+                }
+                ComboEvent::Submit => {
+                    let name = c.read(cx).field().read(cx).text().trim().to_string();
                     this.font_warn = font_warning(&name, &this.fonts);
                     if !name.is_empty() {
                         this.set_font(name, cx);
                     }
                     cx.notify();
                 }
-                FieldEvent::Cancel => this.close(cx),
-                FieldEvent::Changed => {
-                    let name = f.read(cx).text().to_string();
-                    this.font_warn = font_warning(&name, &this.fonts);
-                    cx.notify();
-                }
+                ComboEvent::Cancel => this.close(cx),
             }),
         );
         // Numbers: write when valid.
@@ -658,7 +660,7 @@ impl SettingsDialog {
             .try_global::<KeymapGlobal>()
             .map(|k| k.0.clone())
             .unwrap_or_else(|| Keymap::from_overrides(&s.keybindings));
-        let selected_theme = s.theme_id.clone();
+        let pick = theme_pick::ThemePick::new(&s.theme_id);
         let focus = cx.focus_handle();
         let search_focus = search.read(cx).focus_handle(cx);
         window.focus(&search_focus);
@@ -671,9 +673,7 @@ impl SettingsDialog {
             pending: HashMap::new(),
             flush_task: None,
             font,
-            font_text,
             font_warn: None,
-            theme,
             size,
             scrollback,
             hist_conn,
@@ -686,7 +686,7 @@ impl SettingsDialog {
             import_path,
             export_path,
             themes_msg: None,
-            selected_theme,
+            pick,
             theme_op: Default::default(),
             log_ui,
             quick,
@@ -880,20 +880,40 @@ impl SettingsDialog {
         self.flush(cx);
     }
 
-    /// Show a theme on the active terminal without saving it.
+    /// Choose a theme on the Themes page: the active terminal previews it (the window chrome
+    /// keeps the saved theme), nothing is saved until Apply.
     fn preview_theme(&mut self, id: String, cx: &mut Context<Self>) {
-        self.selected_theme = id.clone();
-        cx.emit(AppRequest::ThemePreview(Some(id)));
+        let target = self.pick.choose(&id, &self.s.theme_id);
+        cx.emit(AppRequest::ThemePreview(target));
         cx.notify();
     }
 
-    /// Save the theme (the preview stays until the saved setting arrives, so nothing flickers).
-    fn apply_theme(&mut self, id: String, cx: &mut Context<Self>) {
+    /// Save the chosen theme (the preview stays until the saved setting arrives, so nothing
+    /// flickers).
+    fn apply_theme(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.pick.apply(&self.s.theme_id) else {
+            return;
+        };
         let id2 = id.clone();
         self.queue("theme_id", move |s| s.theme_id = id2.clone(), cx);
         self.flush(cx);
-        self.selected_theme = id.clone();
         cx.emit(AppRequest::ThemePreview(Some(id)));
+    }
+
+    /// Drop a chosen but unapplied theme and its preview (leaving the page, closing Settings).
+    fn revert_theme_pick(&mut self, cx: &mut Context<Self>) {
+        if self.pick.revert(&self.s.theme_id) {
+            cx.emit(AppRequest::ThemePreview(None));
+            cx.notify();
+        }
+    }
+
+    /// Show another page. A theme that was only previewed does not come along.
+    fn go_to(&mut self, section: SettingsSection, cx: &mut Context<Self>) {
+        if section != self.section {
+            self.revert_theme_pick(cx);
+        }
+        self.section = section;
     }
 
     // --------------------------------------------------------------- themes
@@ -919,7 +939,7 @@ impl SettingsDialog {
             |this, r, cx| match r {
                 Some(Ok(t)) => {
                     this.themes_msg = Some((true, format!("Imported \"{}\".", t.name)));
-                    this.selected_theme = t.id.clone();
+                    this.preview_theme(t.id.clone(), cx);
                     cx.emit(AppRequest::ThemesChanged);
                     this.toast(
                         ToastLevel::Success,
@@ -972,7 +992,7 @@ impl SettingsDialog {
 
     fn export_selected(&mut self, cx: &mut Context<Self>) {
         let path = self.export_path.read(cx).text().trim().to_string();
-        let Some(t) = self.theme_by_id(&self.selected_theme.clone(), cx) else {
+        let Some(t) = self.theme_by_id(self.pick.chosen(), cx) else {
             return;
         };
         if path.is_empty() {
@@ -999,7 +1019,7 @@ impl SettingsDialog {
         if self.theme_op.is_running() {
             return;
         }
-        let Some(t) = self.theme_by_id(&self.selected_theme.clone(), cx) else {
+        let Some(t) = self.theme_by_id(self.pick.chosen(), cx) else {
             return;
         };
         let me = cx.entity();
@@ -1035,7 +1055,7 @@ impl SettingsDialog {
         if self.theme_op.is_running() {
             return;
         }
-        let Some(t) = self.theme_by_id(&self.selected_theme.clone(), cx) else {
+        let Some(t) = self.theme_by_id(self.pick.chosen(), cx) else {
             return;
         };
         if t.is_builtin() {
@@ -1073,7 +1093,7 @@ impl SettingsDialog {
         if self.theme_op.is_running() {
             return;
         }
-        let Some(t) = self.theme_by_id(&self.selected_theme.clone(), cx) else {
+        let Some(t) = self.theme_by_id(self.pick.chosen(), cx) else {
             return;
         };
         if t.is_builtin() {
@@ -1108,8 +1128,10 @@ impl SettingsDialog {
                                 .map_err(|e| crate::app::describe_store_error(&e))
                         },
                         |this, r, cx| {
-                            this.selected_theme =
-                                nekoterm_store::theme::DEFAULT_DARK_ID.to_string();
+                            this.preview_theme(
+                                nekoterm_store::theme::DEFAULT_DARK_ID.to_string(),
+                                cx,
+                            );
                             this.theme_op_done(r, "Theme deleted.", cx)
                         },
                     );
@@ -1128,7 +1150,7 @@ impl SettingsDialog {
         match r {
             Some(Ok(id)) => {
                 if !id.is_empty() {
-                    self.selected_theme = id;
+                    self.preview_theme(id, cx);
                 }
                 self.themes_msg = Some((true, ok.to_string()));
                 cx.emit(AppRequest::ThemesChanged);
@@ -1285,9 +1307,9 @@ impl SettingsDialog {
     // ---------------------------------------------------------------- render
 
     fn push_palettes(&mut self, p: Palette, cx: &mut Context<Self>) {
-        for s in [&self.font, &self.theme] {
-            s.update(cx, |s, _| s.set_palette(p));
-        }
+        let field = self.font.read(cx).field().clone();
+        field.update(cx, |f, _| f.set_palette(p));
+        self.font.update(cx, |c, _| c.set_palette(p));
         for n in [
             &self.size,
             &self.scrollback,
@@ -1298,7 +1320,6 @@ impl SettingsDialog {
             n.update(cx, |n, cx| n.set_palette(p, cx));
         }
         for f in [
-            &self.font_text,
             &self.shell,
             &self.shell_args,
             &self.import_path,
@@ -1312,14 +1333,6 @@ impl SettingsDialog {
         self.quick.push_palette(p, cx);
         self.pf.push_palette(p, cx);
         self.te.push_palette(p, cx);
-        let opts = theme_options(cx);
-        let cur = self.theme.read(cx).selected().map(str::to_string);
-        self.theme.update(cx, |s, cx| {
-            s.set_options(opts, cx);
-            if let Some(c) = cur.as_deref() {
-                s.set_selected(Some(c), cx);
-            }
-        });
     }
 
     fn render_general(&mut self, p: &Palette, cx: &mut Context<Self>) -> Div {
@@ -1341,7 +1354,7 @@ impl SettingsDialog {
                     }),
                 )
             };
-        let uc_segs: Vec<AnyElement> = vec![
+        let uc_segs: Vec<crate::ui::widgets::Seg> = vec![
             uc_seg("uc-follow", "Follow this build", UpdateChannel::Follow, cx),
             uc_seg("uc-stable", "Stable", UpdateChannel::Stable, cx),
             uc_seg("uc-rc", "Release candidates", UpdateChannel::Rc, cx),
@@ -1350,9 +1363,7 @@ impl SettingsDialog {
             .flex()
             .flex_col()
             .child(section_title("General", p))
-            .child(self.setting_row(
-                "confirm_on_close",
-                checkbox(
+            .child(self.check_row("confirm_on_close", checkbox(
                     "confirm-close",
                     "Ask before closing a window with open sessions",
                     confirm,
@@ -1397,9 +1408,7 @@ impl SettingsDialog {
                 cx,
             ))
             .child(section_title("Updates", p))
-            .child(self.setting_row(
-                "check_updates",
-                checkbox(
+            .child(self.check_row("check_updates", checkbox(
                     "check-updates",
                     "Check for updates automatically",
                     check_updates,
@@ -1416,9 +1425,7 @@ impl SettingsDialog {
                 p,
                 cx,
             ))
-            .child(self.setting_row(
-                "reopen_tabs_after_update",
-                checkbox(
+            .child(self.check_row("reopen_tabs_after_update", checkbox(
                     "reopen-tabs-after-update",
                     "After an update, reopen my tabs",
                     reopen_tabs,
@@ -1462,9 +1469,7 @@ impl SettingsDialog {
                 p,
             ))
             .child(section_title("History", p))
-            .child(self.setting_row(
-                "history_enabled",
-                checkbox(
+            .child(self.check_row("history_enabled", checkbox(
                     "history-enabled",
                     "Remember connections and quick-connect entries",
                     hist,
@@ -1569,7 +1574,7 @@ impl SettingsDialog {
                     }),
                 )
             };
-        let segs: Vec<AnyElement> = vec![
+        let segs: Vec<crate::ui::widgets::Seg> = vec![
             seg("cur-block", "Block", CursorStyle::Block, cx),
             seg("cur-beam", "Beam", CursorStyle::Beam, cx),
             seg("cur-underline", "Underline", CursorStyle::Underline, cx),
@@ -1602,7 +1607,7 @@ impl SettingsDialog {
                 }),
             )
         };
-        let rc_segs: Vec<AnyElement> = vec![
+        let rc_segs: Vec<crate::ui::widgets::Seg> = vec![
             rc_seg("rc-menu", "Menu", crate::term_menu::RightClick::Menu, cx),
             rc_seg(
                 "rc-copy",
@@ -1611,16 +1616,22 @@ impl SettingsDialog {
                 cx,
             ),
         ];
-        // The family list is 220 px wide: the field under it is the same width, not the rest of the row.
         let mut font_col = div()
             .flex()
             .flex_col()
             .gap(px(4.0))
-            .child(self.font.clone())
-            .child(div().w(px(220.0)).child(self.font_text.clone()));
+            .child(self.font.clone());
         if let Some(w) = &self.font_warn {
             font_col = font_col.child(message(w.clone(), p.warn));
         }
+        let current_theme = {
+            let themes = crate::app::themes(cx);
+            themes
+                .iter()
+                .find(|t| t.id == self.s.theme_id)
+                .map(|t| format!("{} ({})", t.name, theme_pick::appearance_word(is_light(t))))
+                .unwrap_or_else(|| self.s.theme_id.clone())
+        };
         let mut shell_col = div()
             .flex()
             .flex_col()
@@ -1645,7 +1656,7 @@ impl SettingsDialog {
                 "font_family",
                 form_row(
                     "Font family",
-                    Some("installed fonts; monospace-looking names first".into()),
+                    Some("Pick an installed monospace font, or type any name".into()),
                     font_col,
                     p,
                 ),
@@ -1663,24 +1674,28 @@ impl SettingsDialog {
                 "theme_id",
                 form_row(
                     "Theme",
-                    Some("previewed on the active terminal until you press Apply".into()),
-                    self.theme.clone(),
+                    Some("Pick and preview themes on the Themes page".into()),
+                    div()
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(div().text_size(px(13.0)).child(current_theme))
+                        .child(crate::ui::widgets::link(
+                            "theme-change",
+                            "Change\u{2026}",
+                            p,
+                            cx.listener(|this, _e, _w, cx| {
+                                this.go_to(SettingsSection::Themes, cx);
+                                cx.notify();
+                            }),
+                        )),
                     p,
                 ),
                 p,
                 cx,
             ))
-            .child(div().flex().justify_end().child(button(
-                "theme-apply-general",
-                "Apply theme",
-                ButtonKind::Secondary,
-                self.selected_theme != self.s.theme_id,
-                p,
-                cx.listener(|this, _e, _w, cx| {
-                    let id = this.selected_theme.clone();
-                    this.apply_theme(id, cx);
-                }),
-            )))
             .child(self.render_background(p, cx))
             .child(self.setting_row_stacked(
                 "cursor_style",
@@ -1688,9 +1703,7 @@ impl SettingsDialog {
                 p,
                 cx,
             ))
-            .child(self.setting_row(
-                "cursor_blink",
-                checkbox(
+            .child(self.check_row("cursor_blink", checkbox(
                     "cursor-blink",
                     "Blinking cursor",
                     blink,
@@ -1715,9 +1728,7 @@ impl SettingsDialog {
                 p,
                 cx,
             ))
-            .child(self.setting_row(
-                "copy_on_select",
-                checkbox(
+            .child(self.check_row("copy_on_select", checkbox(
                     "copy-on-select",
                     "Copy selection to the clipboard automatically",
                     cos,
@@ -1742,9 +1753,7 @@ impl SettingsDialog {
                 cx,
             ))
             .child(section_title("Shell integration", p))
-            .child(self.setting_row(
-                "ui.shell_new_in_cwd",
-                checkbox(
+            .child(self.check_row("ui.shell_new_in_cwd", checkbox(
                     "shell-new-in-cwd",
                     "New tab and split open in the pane's working directory",
                     crate::shell_ui::new_in_cwd(&self.s),
@@ -1814,35 +1823,65 @@ impl SettingsDialog {
         let mut list = div()
             .flex()
             .flex_col()
-            .w(px(190.0))
+            .w(px(220.0))
             .flex_none()
             .gap(px(1.0));
         for t in themes.iter() {
             let id = t.id.clone();
-            let sel = id == self.selected_theme;
-            let label = format!(
-                "{}{}",
-                t.name,
-                if t.id == active { "  (active)" } else { "" }
-            );
+            let sel = id == self.pick.chosen();
+            let light = is_light(t);
+            let name = if t.id == active {
+                format!("{} (active)", t.name)
+            } else {
+                t.name.clone()
+            };
+            let dim = if sel { p.selected_text } else { p.text_dim };
             let row = div()
                 .id(gpui::ElementId::Name(format!("theme-{}", t.id).into()))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
                 .px(px(8.0))
                 .py(px(3.0))
                 .rounded(px(3.0))
+                .border_1()
+                .border_color(hsla(if sel { p.selected } else { p.raised }))
                 .text_size(px(13.0))
                 .bg(hsla(if sel { p.selected } else { p.raised }))
                 .text_color(hsla(if sel { p.selected_text } else { p.text }))
                 .tab_index(0)
                 .cursor_pointer()
                 .on_click(cx.listener(move |this, _e, _w, cx| this.preview_theme(id.clone(), cx)))
-                .child(label);
+                .child(div().flex_1().min_w(px(0.0)).truncate().child(name))
+                .child(
+                    div()
+                        .flex_none()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(3.0))
+                        .text_size(px(11.0))
+                        .text_color(hsla(dim))
+                        .child(theme_pick::appearance_icon(light))
+                        .child(theme_pick::appearance_word(light)),
+                );
             list = list.child(crate::ui::widgets::focus_ring(row, p));
         }
-        let shown = themes.iter().find(|t| t.id == self.selected_theme).cloned();
+        let shown = themes.iter().find(|t| t.id == self.pick.chosen()).cloned();
         self.te_sync(shown.as_ref(), cx);
         let cur = shown.map(|t| self.te_shown(t));
         let mut right = div().flex().flex_col().flex_1().min_w(px(0.0)).gap(px(8.0));
+        // A slot of three lines whatever it says, so choosing a theme does not move what is below.
+        right = right.child(crate::ui::widgets::message_slot(Some((
+            (if self.pick.pending(&self.s.theme_id) {
+                "Previewing on the active terminal only. Apply saves this theme; leaving this page or closing Settings puts the saved one back."
+            } else {
+                "Click a theme to preview it on the active terminal. Apply saves it."
+            })
+            .into(),
+            p.text_dim,
+        )), 3));
         if let Some(t) = cur {
             let m = theme_preview_model(&t);
             let builtin = t.is_builtin();
@@ -1916,12 +1955,9 @@ impl SettingsDialog {
                         "theme-apply",
                         "Apply",
                         ButtonKind::Primary,
-                        true,
+                        self.pick.pending(&self.s.theme_id),
                         p,
-                        cx.listener(|this, _e, _w, cx| {
-                            let id = this.selected_theme.clone();
-                            this.apply_theme(id, cx);
-                        }),
+                        cx.listener(|this, _e, _w, cx| this.apply_theme(cx)),
                     ))
                     .child(button(
                         "theme-dup",
@@ -2417,7 +2453,7 @@ impl Render for SettingsDialog {
                 .tab_index(0)
                 .cursor_pointer()
                 .on_click(cx.listener(move |this, _e, _w, cx| {
-                    this.section = sec;
+                    this.go_to(sec, cx);
                     this.clear_search(cx);
                     cx.notify();
                 }))
@@ -2427,7 +2463,8 @@ impl Render for SettingsDialog {
                         "down" => 1,
                         _ => return,
                     };
-                    this.section = step_section(this.section, d);
+                    let to = step_section(this.section, d);
+                    this.go_to(to, cx);
                     this.clear_search(cx);
                     cx.stop_propagation();
                     cx.notify();
@@ -2478,15 +2515,19 @@ impl Render for SettingsDialog {
                     .child(right),
             )
             .into_any_element();
-        let footer = button(
+        let close = button(
             "settings-close",
             "Close",
             ButtonKind::Primary,
             true,
             &p,
             cx.listener(|this, _e: &ClickEvent, _w, cx| this.close(cx)),
-        )
-        .into_any_element();
+        );
+        let mut footer = div().flex().flex_row().gap(px(8.0));
+        if let Some(r) = self.revert_button(&p, cx) {
+            footer = footer.child(r);
+        }
+        let footer = footer.child(close).into_any_element();
         div()
             .id("settings-dialog")
             .track_focus(&self.focus)
@@ -2575,6 +2616,24 @@ mod tests {
         let a = s(&["-l", "it's", "two words", ""]);
         assert_eq!(split_shell_args(&join_shell_args(&a)).expect("ok"), a);
         assert_eq!(join_shell_args(&[]), "");
+    }
+
+    #[test]
+    fn the_empty_shell_field_names_the_real_default_shell() {
+        assert_eq!(
+            shell_placeholder(r"C:\Program Files\PowerShell\7\pwsh.exe"),
+            r"default: C:\Program Files\PowerShell\7\pwsh.exe"
+        );
+        for e in ["", "   ", "/bin/bash"] {
+            assert!(!shell_placeholder(e).contains("$SHELL"), "{e:?}");
+        }
+    }
+
+    #[test]
+    fn built_in_themes_are_marked_light_or_dark_by_their_appearance() {
+        let all = nekoterm_store::theme::builtin_themes();
+        assert!(all.iter().any(is_light), "a light theme exists");
+        assert!(all.iter().any(|t| !is_light(t)), "a dark theme exists");
     }
 
     #[test]

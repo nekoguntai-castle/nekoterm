@@ -1674,14 +1674,8 @@ impl Root {
     }
 
     fn refresh_palette(&mut self, cx: &mut Context<Self>) {
-        let id = appearance::theme_id_for(
-            &self.settings,
-            None,
-            &Default::default(),
-            self.preview.as_deref(),
-            true,
-        )
-        .to_string();
+        // The chrome follows the saved theme; a preview shows on the active terminal only.
+        let id = appearance::chrome_theme_id(&self.settings);
         let t = appearance::find_theme(&self.themes, &id);
         self.palette = Palette::from_theme(t);
         self.look_gen += 1;
@@ -3696,7 +3690,6 @@ impl Root {
             return;
         }
         self.preview = id;
-        self.refresh_palette(cx);
         self.apply_to_panes(window, cx);
     }
 

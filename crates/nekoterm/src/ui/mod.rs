@@ -4,6 +4,7 @@
 //! menu clamping, ...) are offered to screens that do not need them yet.
 #![allow(dead_code)]
 pub mod broadcast;
+pub mod combo;
 pub mod display;
 pub mod focus;
 pub mod in_flight;

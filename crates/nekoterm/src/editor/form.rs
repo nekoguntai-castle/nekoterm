@@ -1215,6 +1215,94 @@ fn validate_ssh(m: &FormModel, alias_known: bool, out: &mut Vec<FieldError>) {
     }
 }
 
+/// The sections of the SSH form that fold away.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Fold {
+    Auth,
+    Passwords,
+    Jumps,
+    Forwards,
+}
+
+impl Fold {
+    pub fn title(self) -> &'static str {
+        match self {
+            Fold::Auth => "Authentication",
+            Fold::Passwords => "Saved passwords",
+            Fold::Jumps => "Jump hosts",
+            Fold::Forwards => "Port forwarding",
+        }
+    }
+}
+
+/// The section a field lives in (`None`: not in a folding section).
+pub fn fold_of_field(id: &str) -> Option<Fold> {
+    match id {
+        "auth" | "key_path" | "cert_path" | "agent_path" => Some(Fold::Auth),
+        _ if id.starts_with("jump.") => Some(Fold::Jumps),
+        _ if id.starts_with("fwd.") => Some(Fold::Forwards),
+        _ => None,
+    }
+}
+
+/// Sections that hold a blocking error: opened when Save or Test is pressed, so the field that
+/// stops the save is on screen.
+pub fn folds_with_errors(errs: &[FieldError]) -> Vec<Fold> {
+    let mut v: Vec<Fold> = Vec::new();
+    for e in errs.iter().filter(|e| e.severity == Severity::Error) {
+        if let Some(f) = fold_of_field(&e.id)
+            && !v.contains(&f)
+        {
+            v.push(f);
+        }
+    }
+    v
+}
+
+/// Which sections start open: Authentication for a new SSH bookmark (the first thing it needs),
+/// and any section of a saved bookmark that has something in it.
+pub fn initial_folds(m: &FormModel, new: bool) -> std::collections::HashSet<Fold> {
+    let mut s = std::collections::HashSet::new();
+    if m.kind != Kind::Ssh {
+        return s;
+    }
+    if new {
+        s.insert(Fold::Auth);
+    }
+    if !m.jumps.is_empty() {
+        s.insert(Fold::Jumps);
+    }
+    if !m.forwards.is_empty() {
+        s.insert(Fold::Forwards);
+    }
+    s
+}
+
+/// A short line for a closed section's header.
+pub fn fold_summary(f: Fold, m: &FormModel) -> Option<String> {
+    match f {
+        Fold::Auth => {
+            let names: Vec<&str> = auth_order(&m.auth).into_iter().map(auth_label).collect();
+            Some(if names.is_empty() {
+                "nothing enabled".to_string()
+            } else {
+                names.join(", ")
+            })
+        }
+        Fold::Passwords => None,
+        Fold::Jumps => Some(match m.jumps.len() {
+            0 => "none".to_string(),
+            1 => "1 host".to_string(),
+            n => format!("{n} hosts"),
+        }),
+        Fold::Forwards => Some(match m.forwards.len() {
+            0 => "none".to_string(),
+            1 => "1 forward".to_string(),
+            n => format!("{n} forwards"),
+        }),
+    }
+}
+
 pub fn has_blocking(errs: &[FieldError]) -> bool {
     errs.iter().any(|e| e.severity == Severity::Error)
 }
@@ -1240,6 +1328,51 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    #[test]
+    fn a_new_ssh_bookmark_opens_authentication_and_nothing_else() {
+        let m = FormModel::new_ssh(None);
+        let open = initial_folds(&m, true);
+        assert!(open.contains(&Fold::Auth));
+        assert_eq!(open.len(), 1);
+        assert!(initial_folds(&m, false).is_empty());
+    }
+
+    #[test]
+    fn a_saved_bookmark_opens_the_sections_that_have_content() {
+        let mut m = FormModel::new_ssh(None);
+        m.jumps.push(HopForm::new_inline());
+        m.forwards.push(FwdForm::new());
+        let open = initial_folds(&m, false);
+        assert!(open.contains(&Fold::Jumps) && open.contains(&Fold::Forwards));
+        assert!(!open.contains(&Fold::Auth));
+    }
+
+    #[test]
+    fn an_error_inside_a_closed_section_names_the_section_to_open() {
+        let errs = vec![
+            err("host", "x"),
+            err("jump.0.host", "x"),
+            err("fwd.1.bind_port", "x"),
+            warn("fwd.1.bind_host", "w"),
+            err("auth", "x"),
+        ];
+        assert_eq!(
+            folds_with_errors(&errs),
+            vec![Fold::Jumps, Fold::Forwards, Fold::Auth]
+        );
+        assert_eq!(fold_of_field("host"), None);
+    }
+
+    #[test]
+    fn a_closed_section_summarises_what_is_inside() {
+        let mut m = FormModel::new_ssh(None);
+        assert_eq!(fold_summary(Fold::Jumps, &m).as_deref(), Some("none"));
+        m.jumps.push(HopForm::new_inline());
+        m.jumps.push(HopForm::new_inline());
+        assert_eq!(fold_summary(Fold::Jumps, &m).as_deref(), Some("2 hosts"));
+        assert!(fold_summary(Fold::Auth, &m).is_some());
+        assert_eq!(fold_summary(Fold::Passwords, &m), None);
+    }
     #[test]
     fn untouched_fields_are_not_judged_until_save_or_test_is_pressed() {
         let errs = vec![err("host", "A host is required."), err("port", "bad port")];
