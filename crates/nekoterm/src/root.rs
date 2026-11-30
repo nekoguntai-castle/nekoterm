@@ -3146,35 +3146,39 @@ impl Root {
         let area = self.tile_box(window);
         // Each pane's size is its own (`Workspace::pane_rects`), whichever pane is active, less the
         // header strip a marked pane in a split has for its chip (`pane_header`).
-        let rects = self.ws.pane_rects(area);
-        let jobs: Vec<(PaneId, gpui::Size<gpui::Pixels>)> = rects
+        // Only the shown tab's terminals are resized now (`Workspace::pane_sizes`); a hidden pane
+        // still learns its size (whether its question fits) and takes it when it is drawn again.
+        let rects = self.ws.pane_sizes(area);
+        let jobs: Vec<(PaneId, gpui::Size<gpui::Pixels>, bool)> = rects
             .into_iter()
-            .map(|(id, r)| {
+            .map(|(id, r, now)| {
                 let h = r.h - self.pane_header(id, cx);
-                (id, gpui::size(px(r.w.max(1.0)), px(h.max(1.0))))
+                (id, gpui::size(px(r.w.max(1.0)), px(h.max(1.0))), now)
             })
             .collect();
         // The global is only the fallback for a view that has no rectangle yet.
         let active = self.ws.active_pane_id();
-        if let Some((_, sz)) = jobs.iter().find(|(id, _)| Some(*id) == active) {
+        if let Some((_, sz, _)) = jobs.iter().find(|(id, _, _)| Some(*id) == active) {
             cx.set_global(ContentArea(*sz));
         }
-        for (id, sz) in jobs {
+        for (id, sz, now) in jobs {
             let Some(ps) = self.ws.pane(id) else { continue };
             match &ps.view {
                 // A session that (re)starts later begins with this pane's size.
                 Pane::Stream(v) => v.update(cx, |v, cx| {
                     v.set_pane_size(sz, cx);
-                    v.set_viewport(sz, window, cx)
+                    if now {
+                        v.set_viewport(sz, window, cx)
+                    }
                 }),
                 Pane::Ssh(v) => {
                     v.update(cx, |v, cx| v.set_pane_size(sz, cx));
-                    if let Some(t) = ps.view.terminal(cx) {
+                    if now && let Some(t) = ps.view.terminal(cx) {
                         t.update(cx, |t, _| t.set_viewport(sz, window));
                     }
                 }
-                Pane::Local(v) => v.update(cx, |v, _| v.set_viewport(sz, window)),
-                Pane::Notice(_) => {}
+                Pane::Local(v) if now => v.update(cx, |v, _| v.set_viewport(sz, window)),
+                Pane::Local(_) | Pane::Notice(_) => {}
             }
         }
     }

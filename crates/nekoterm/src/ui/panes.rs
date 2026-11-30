@@ -686,6 +686,24 @@ impl<S> Workspace<S> {
             })
             .collect()
     }
+
+    /// [`Workspace::pane_rects`], each with whether the pane's terminal takes that size now. Only
+    /// panes of the shown tab do: a pane of a hidden tab is sized when its tab is drawn again (the
+    /// terminal's paint sets its bounds). A change around the panes while a tab is hidden (the
+    /// "Save as bookmark?" bar going away on a tab switch, a window resize) so never resizes its
+    /// session, and never starts the resize quiet time that would swallow the output arriving next
+    /// as activity (rc.5 on-screen check).
+    pub fn pane_sizes(&self, area: Rect) -> Vec<(PaneId, Rect, bool)> {
+        let shown: Vec<PaneId> = self
+            .tabs
+            .get(self.active)
+            .map(|t| t.layout.leaves())
+            .unwrap_or_default();
+        self.pane_rects(area)
+            .into_iter()
+            .map(|(id, r)| (id, r, shown.contains(&id)))
+            .collect()
+    }
 }
 
 /// A zoom hides every pane but the zoomed one. Does it hide a prompt (a pane in `prompts` other
@@ -1629,6 +1647,36 @@ mod tests {
         // ...unless a zoom hides one.
         assert!(tab_attention(true, Some(p[0]), &[p[1]]));
         assert!(!tab_attention(true, Some(p[0]), &[p[0]]));
+    }
+
+    /// rc.5 on-screen check: switching tabs hid the "Save as bookmark?" bar, which resized the
+    /// panes of the tab just left; the remote resize quiet time then swallowed the output that
+    /// came right after. Only the shown tab's panes take a new size at once.
+    #[test]
+    fn only_the_shown_tabs_panes_are_resized_at_once() {
+        let (mut ws, p) = three_panes();
+        let other = PaneId::alloc();
+        ws.push_tab(2, "o".into(), other, fake("o"));
+        let a = tiles_area();
+        for (shown, hidden) in [(0, 1), (1, 0)] {
+            ws.active = shown;
+            let sizes = ws.pane_sizes(a);
+            assert_eq!(sizes.len(), 4);
+            let shown_panes = ws.tabs[shown].layout.leaves();
+            let hidden_panes = ws.tabs[hidden].layout.leaves();
+            for (id, _, now) in &sizes {
+                if shown_panes.contains(id) {
+                    assert!(*now, "{id:?} of the shown tab is resized");
+                } else {
+                    assert!(hidden_panes.contains(id));
+                    assert!(!*now, "{id:?} of a hidden tab is not resized");
+                }
+            }
+            // Same rectangles as `pane_rects`.
+            let rects: Vec<(PaneId, Rect)> = sizes.iter().map(|(i, r, _)| (*i, *r)).collect();
+            assert_eq!(rects, ws.pane_rects(a));
+        }
+        let _ = p;
     }
 
     #[test]
