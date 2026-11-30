@@ -701,11 +701,12 @@ pub fn zooming_would_hide_prompt(active: PaneId, prompts: &[PaneId]) -> bool {
 }
 
 /// Does a tab want the user's attention because of a prompt? In a tab that is not shown, any pane
-/// with a prompt. In the shown tab, a pane with a prompt that is not the active pane (the active
-/// pane's prompt is in front of the user and owns the keyboard).
-pub fn tab_attention(shown: bool, active: PaneId, prompts: &[PaneId]) -> bool {
+/// with a prompt. The shown tab gets no mark: its waiting panes are on screen with their own
+/// "Needs you" mark (rc.5 on-screen check: the dot on the tab in front of the user said nothing
+/// new), unless a zoom (`zoomed`) hides one of them.
+pub fn tab_attention(shown: bool, zoomed: Option<PaneId>, prompts: &[PaneId]) -> bool {
     if shown {
-        prompts.iter().any(|p| *p != active)
+        zoom_hides_prompt(zoomed, prompts)
     } else {
         !prompts.is_empty()
     }
@@ -1615,15 +1616,19 @@ mod tests {
     }
 
     #[test]
-    fn the_tab_marker_covers_a_waiting_pane_of_the_shown_tab_too() {
+    fn the_tab_marker_is_for_background_tabs_and_panes_hidden_by_a_zoom() {
         let p = ids(2);
         // Another tab: any prompt.
-        assert!(tab_attention(false, p[0], &[p[0]]));
-        assert!(!tab_attention(false, p[0], &[]));
-        // The shown tab: only a pane other than the active one (the active one is in front).
-        assert!(!tab_attention(true, p[0], &[p[0]]));
-        assert!(tab_attention(true, p[0], &[p[1]]));
-        assert!(!tab_attention(true, p[0], &[]));
+        assert!(tab_attention(false, None, &[p[0]]));
+        assert!(!tab_attention(false, None, &[]));
+        // The shown tab: its waiting panes are on screen with their own mark (rc.5 on-screen
+        // check: two panes needed an answer with the sidebar focused, and the shown tab had a dot).
+        assert!(!tab_attention(true, None, &[p[0]]));
+        assert!(!tab_attention(true, None, &[p[0], p[1]]));
+        assert!(!tab_attention(true, None, &[]));
+        // ...unless a zoom hides one.
+        assert!(tab_attention(true, Some(p[0]), &[p[1]]));
+        assert!(!tab_attention(true, Some(p[0]), &[p[0]]));
     }
 
     #[test]

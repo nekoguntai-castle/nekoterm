@@ -7318,7 +7318,7 @@ impl Render for Root {
                     private: self.tab_is_private(t),
                     attention: panes::tab_attention(
                         i == self.ws.active,
-                        t.active,
+                        t.zoomed,
                         &self.attention_panes(i, cx),
                     ),
                 }
