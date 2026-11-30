@@ -499,10 +499,121 @@ pub fn chord_from_keystroke(key: &str, ctrl: bool, alt: bool, shift: bool) -> Ca
 
 type Write = Arc<dyn Fn(&mut AppSettings) + Send + Sync>;
 
-struct PendingConflict {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct PendingConflict {
     action: Action,
     chord: String,
     other: Action,
+}
+
+/// The single state machine for editing a keyboard shortcut on the Keybindings page.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) enum KeyEdit {
+    #[default]
+    Idle,
+    Capturing(Action),
+    /// A chord that terminal programs rely on, waiting for "Bind anyway".
+    WarnTerminal {
+        action: Action,
+        chord: String,
+    },
+    /// A chord already bound to another action, waiting for "Replace" or "Keep old".
+    Conflict(PendingConflict),
+}
+
+impl KeyEdit {
+    fn is_capturing(&self, action: &Action) -> bool {
+        matches!(self, KeyEdit::Capturing(a) if a == action)
+    }
+
+    fn toggle_capture(&mut self, action: Action) {
+        *self = if self.is_capturing(&action) {
+            KeyEdit::Idle
+        } else {
+            KeyEdit::Capturing(action)
+        };
+    }
+
+    /// Whether key capture should intercept a keydown for the given section and search state.
+    fn active_capture(&self, section: SettingsSection, search_empty: bool) -> Option<Action> {
+        if section != SettingsSection::Keybindings || !search_empty {
+            return None;
+        }
+        match self {
+            KeyEdit::Capturing(a) => Some(a.clone()),
+            _ => None,
+        }
+    }
+}
+
+/// Outcome of finishing one async store write tracked by [`WriteTracker`].
+#[derive(Debug, PartialEq)]
+enum WriteFinish {
+    /// Other writes are still in flight (or pending edits remain before a deferred reconcile).
+    Busy,
+    /// All in-flight writes succeeded; settle against the highest-sequence persisted snapshot.
+    Settle(Option<AppSettings>),
+    /// At least one write in this burst failed and nothing else is pending; reconcile UI state
+    /// against the highest-sequence persisted snapshot.
+    Reconcile(Option<AppSettings>),
+}
+
+/// Orders overlapping async settings writes so an older completion cannot overwrite a newer
+/// snapshot and a failure earlier in a burst still triggers reconciliation once all writes drain.
+#[derive(Default)]
+pub(super) struct WriteTracker {
+    next_seq: u64,
+    in_flight: u64,
+    needs_reconcile: bool,
+    latest_snapshot: Option<(u64, AppSettings)>,
+}
+
+impl WriteTracker {
+    fn begin(&mut self) -> u64 {
+        self.next_seq = self.next_seq.wrapping_add(1);
+        self.in_flight += 1;
+        self.next_seq
+    }
+
+    pub(super) fn is_busy(&self) -> bool {
+        self.in_flight > 0
+    }
+
+    fn finish(
+        &mut self,
+        seq: u64,
+        failed: bool,
+        snapshot: Option<AppSettings>,
+        has_pending: bool,
+    ) -> WriteFinish {
+        self.in_flight = self.in_flight.saturating_sub(1);
+        if failed {
+            self.needs_reconcile = true;
+        }
+        if let Some(snap) = snapshot
+            && self
+                .latest_snapshot
+                .as_ref()
+                .is_none_or(|(prev, _)| seq >= *prev)
+        {
+            self.latest_snapshot = Some((seq, snap));
+        }
+        if self.in_flight > 0 {
+            return WriteFinish::Busy;
+        }
+        let snap = self.latest_snapshot.take().map(|(_, s)| s);
+        if self.needs_reconcile {
+            if has_pending {
+                // Keep `needs_reconcile` set so the next pending write's completion reconciles
+                // once all queued edits have settled.
+                return WriteFinish::Busy;
+            }
+            self.needs_reconcile = false;
+            WriteFinish::Reconcile(snap)
+        } else {
+            WriteFinish::Settle(snap)
+        }
+    }
 }
 
 pub struct SettingsDialog {
@@ -513,6 +624,10 @@ pub struct SettingsDialog {
     fonts: Vec<String>,
     pending: HashMap<&'static str, Write>,
     flush_task: Option<Task<()>>,
+    /// Tracks overlapping async settings writes and orders their post-write reconciliation.
+    writes: WriteTracker,
+    /// Numbers `apply_theme` writes so an older failed write cannot roll back a newer choice.
+    theme_apply_checks: crate::bg_image::Latest,
     // widgets
     font: Entity<Combo>,
     font_warn: Option<String>,
@@ -546,10 +661,7 @@ pub struct SettingsDialog {
     env: env_labels::EnvUi,
     // keybindings
     keymap: Keymap,
-    capture: Option<Action>,
-    conflict: Option<PendingConflict>,
-    /// A chord that terminal programs rely on, waiting for "Bind anyway".
-    pending_warn: Option<(Action, String)>,
+    key_edit: KeyEdit,
     key_msg: Option<String>,
     /// What the bookmarks named by the keybindings are (title, what they run), once read.
     /// `None` until the read finishes; a bookmark that does not exist maps to `None`.
@@ -869,6 +981,8 @@ impl SettingsDialog {
             fonts,
             pending: HashMap::new(),
             flush_task: None,
+            writes: WriteTracker::default(),
+            theme_apply_checks: Default::default(),
             font,
             font_warn: None,
             size,
@@ -895,9 +1009,7 @@ impl SettingsDialog {
             te: Default::default(),
             env: Default::default(),
             keymap,
-            capture: None,
-            conflict: None,
-            pending_warn: None,
+            key_edit: KeyEdit::Idle,
             key_msg: None,
             bookmarks: None,
             kb_base,
@@ -1032,25 +1144,84 @@ impl SettingsDialog {
 
     /// One store call that applies `writes` in order.
     fn write_all(&mut self, writes: Vec<Write>, cx: &mut Context<Self>) {
+        let seq = self.writes.begin();
         with_store(
             cx,
             move |svc| {
-                svc.store()
-                    .update_settings(|s| writes.iter().for_each(|w| w(s)))
-                    .map(|_| ())
-            },
-            |_this, r, cx| {
-                if let Some(Err(e)) = r {
-                    cx.emit(AppRequest::Toast(
-                        ToastLevel::Error,
-                        format!(
-                            "Could not save settings: {}",
-                            crate::app::describe_store_error(&e)
-                        ),
-                    ));
+                let store = svc.store();
+                match store.update_settings(|s| writes.iter().for_each(|w| w(s))) {
+                    Ok(_) => Ok(store.settings().ok()),
+                    Err(e) => Err(Box::new((e, store.settings().ok()))),
                 }
             },
+            move |this, r, cx| {
+                let (failed, snap) = match r {
+                    Some(Ok(saved)) => (false, saved),
+                    Some(Err(err)) => {
+                        let (e, current) = *err;
+                        cx.emit(AppRequest::Toast(
+                            ToastLevel::Error,
+                            format!(
+                                "Could not save settings: {}",
+                                crate::app::describe_store_error(&e)
+                            ),
+                        ));
+                        (true, current)
+                    }
+                    None => (false, None),
+                };
+                this.finish_tracked_write(seq, failed, snap, cx);
+            },
         );
+    }
+
+    fn finish_tracked_write(
+        &mut self,
+        seq: u64,
+        failed: bool,
+        snap: Option<AppSettings>,
+        cx: &mut Context<Self>,
+    ) {
+        match self
+            .writes
+            .finish(seq, failed, snap, !self.pending.is_empty())
+        {
+            WriteFinish::Busy => {}
+            WriteFinish::Settle(Some(saved)) => {
+                if !self
+                    .pending
+                    .contains_key(nekoterm_store::env_label::SETTING_KEY)
+                {
+                    self.env_settle_after_write(&saved, cx);
+                }
+            }
+            WriteFinish::Settle(None) => {}
+            WriteFinish::Reconcile(current) => {
+                let persisted = current.unwrap_or_else(|| (*crate::app::settings(cx)).clone());
+                self.reconcile_from_persisted(persisted, cx);
+            }
+        }
+    }
+
+    fn reconcile_from_persisted(&mut self, persisted: AppSettings, cx: &mut Context<Self>) {
+        self.theme_apply_checks.next();
+        self.s = persisted;
+        self.keymap = Keymap::from_overrides(&self.s.keybindings);
+        self.kb_base = self.s.keybindings.clone();
+        self.key_edit = KeyEdit::Idle;
+        self.key_msg = None;
+        let all_keys: Vec<&str> = nekoterm_store::settings_registry::all()
+            .iter()
+            .map(|i| i.key)
+            .collect();
+        self.sync_widgets(&all_keys, cx);
+    }
+
+    pub(super) fn clear_key_edit(&mut self) {
+        if self.key_edit != KeyEdit::Idle {
+            self.key_edit = KeyEdit::Idle;
+            self.key_msg = None;
+        }
     }
 
     /// Forget a host key that was allowed trusted X11 forwarding. Written at once (not with the
@@ -1101,6 +1272,7 @@ impl SettingsDialog {
     /// Choose a theme on the Themes page: the active terminal previews it (the window chrome
     /// keeps the saved theme), nothing is saved until Apply.
     fn preview_theme(&mut self, id: String, cx: &mut Context<Self>) {
+        self.theme_apply_checks.next();
         let target = self.pick.choose(&id, &self.s.theme_id);
         cx.emit(AppRequest::ThemePreview(target));
         cx.notify();
@@ -1117,27 +1289,42 @@ impl SettingsDialog {
         // Earlier typed values go first, so the order of the writes is the order of the edits.
         self.flush(cx);
         self.s.theme_id = id.clone();
+        let seq = self.writes.begin();
+        let theme_tok = self.theme_apply_checks.next();
         let id2 = id.clone();
         with_store(
             cx,
             move |svc| {
-                svc.store()
-                    .update_settings(|s| s.theme_id = id2.clone())
-                    .map(|_| ())
-                    .map_err(|e| crate::app::describe_store_error(&e))
+                let store = svc.store();
+                match store.update_settings(|s| s.theme_id = id2.clone()) {
+                    Ok(_) => Ok(store.settings().ok()),
+                    Err(e) => Err(Box::new((
+                        crate::app::describe_store_error(&e),
+                        store.settings().ok(),
+                    ))),
+                }
             },
             move |this, r, cx| {
-                if let Some(Err(e)) = r {
-                    this.s.theme_id = previous.clone();
-                    this.pick.rollback(&previous);
-                    cx.emit(AppRequest::ThemePreview(None));
-                    this.toast(
-                        ToastLevel::Error,
-                        format!("Could not save the theme: {e}"),
-                        cx,
-                    );
-                    cx.notify();
-                }
+                let (failed, snap) = match r {
+                    Some(Ok(saved)) => (false, saved),
+                    Some(Err(err)) => {
+                        let (e, current) = *err;
+                        if this.theme_apply_checks.is_current(theme_tok) {
+                            this.s.theme_id = previous.clone();
+                            this.pick.rollback(&previous);
+                            cx.emit(AppRequest::ThemePreview(None));
+                        }
+                        this.toast(
+                            ToastLevel::Error,
+                            format!("Could not save the theme: {e}"),
+                            cx,
+                        );
+                        cx.notify();
+                        (true, current)
+                    }
+                    None => (false, None),
+                };
+                this.finish_tracked_write(seq, failed, snap, cx);
             },
         );
         cx.emit(AppRequest::ThemePreview(Some(id)));
@@ -1158,6 +1345,7 @@ impl SettingsDialog {
     /// Drop a chosen but unapplied theme and its preview (leaving the page, closing Settings).
     fn revert_theme_pick(&mut self, cx: &mut Context<Self>) {
         if self.pick.revert(&self.s.theme_id) {
+            self.theme_apply_checks.next();
             cx.emit(AppRequest::ThemePreview(None));
             cx.notify();
         }
@@ -1167,6 +1355,7 @@ impl SettingsDialog {
     fn go_to(&mut self, section: SettingsSection, cx: &mut Context<Self>) {
         if section != self.section {
             self.bg.wanted = Default::default();
+            self.clear_key_edit();
             self.revert_theme_pick(cx);
         }
         self.section = section;
@@ -1278,6 +1467,7 @@ impl SettingsDialog {
         self.font.update(cx, |c, cx| c.close(cx));
         if sec != self.section {
             // A theme that was only previewed does not come along.
+            self.clear_key_edit();
             self.revert_theme_pick(cx);
         }
         if scroll_resets(self.section, sec) {
@@ -1490,11 +1680,11 @@ impl SettingsDialog {
         match chord_from_keystroke(&ev.keystroke.key, m.control, m.alt, m.shift) {
             Capture::Ignore => {}
             Capture::Cancel => {
-                self.capture = None;
+                self.key_edit = KeyEdit::Idle;
                 self.key_msg = None;
             }
             Capture::Unbind => {
-                self.capture = None;
+                self.key_edit = KeyEdit::Idle;
                 match self.keymap.unbind(&action) {
                     Ok(()) => {
                         self.key_msg = Some(format!("\"{}\" is now unbound.", action.title()));
@@ -1507,30 +1697,27 @@ impl SettingsDialog {
                 let s = c.to_string_canonical();
                 match self.keymap.rebind(&action, &s) {
                     Ok(_) => {
-                        self.capture = None;
-                        self.conflict = None;
+                        self.key_edit = KeyEdit::Idle;
                         self.key_msg =
                             Some(format!("\"{}\" is now {}.", action.title(), c.pretty()));
                         self.persist_keymap(Some((&action, &s)), cx);
                     }
                     Err(BindError::TerminalNeeds(why)) => {
                         // Valid, but a program in the terminal wants this key: ask first.
-                        self.capture = None;
                         self.key_msg = Some(format!(
                             "{} may break programs in the terminal: {why}.",
                             c.pretty()
                         ));
-                        self.pending_warn = Some((action, s));
+                        self.key_edit = KeyEdit::WarnTerminal { action, chord: s };
                     }
                     Err(BindError::Conflict(other)) => {
-                        self.capture = None;
                         self.key_msg =
                             Some(BindError::Conflict(other.clone()).to_string().replace(
                                 "already used",
                                 &format!("{} is already used", c.pretty()),
                             ));
-                        self.conflict = Some(PendingConflict {
-                            action: action.clone(),
+                        self.key_edit = KeyEdit::Conflict(PendingConflict {
+                            action,
                             chord: s,
                             other,
                         });
@@ -1552,7 +1739,7 @@ impl SettingsDialog {
 
     /// The user accepted the warning about a chord terminal programs use.
     fn bind_anyway(&mut self, cx: &mut Context<Self>) {
-        if let Some((action, chord)) = self.pending_warn.take() {
+        if let KeyEdit::WarnTerminal { action, chord } = std::mem::take(&mut self.key_edit) {
             match self.keymap.rebind_confirmed(&action, &chord) {
                 Ok(_) => {
                     self.key_msg = Some(format!(
@@ -1564,8 +1751,8 @@ impl SettingsDialog {
                 }
                 Err(BindError::Conflict(other)) => {
                     self.key_msg = Some(BindError::Conflict(other.clone()).to_string());
-                    self.conflict = Some(PendingConflict {
-                        action: action.clone(),
+                    self.key_edit = KeyEdit::Conflict(PendingConflict {
+                        action,
                         chord,
                         other,
                     });
@@ -1577,7 +1764,7 @@ impl SettingsDialog {
     }
 
     fn replace_conflict(&mut self, cx: &mut Context<Self>) {
-        if let Some(c) = self.conflict.take() {
+        if let KeyEdit::Conflict(c) = std::mem::take(&mut self.key_edit) {
             if let Err(e) = self.keymap.unbind(&c.other) {
                 // The other action must keep its shortcut (settings, palette): keep the old binding.
                 self.key_msg = Some(e.to_string());
@@ -1628,6 +1815,7 @@ impl SettingsDialog {
         self.quick.push_palette(p, cx);
         self.pf.push_palette(p, cx);
         self.te.push_palette(p, cx);
+        self.env.push_palette(p, cx);
     }
 
     /// The Updates row with the update mark, the time of the last check and "Check now".
@@ -2537,14 +2725,14 @@ impl SettingsDialog {
         if let Some(m) = &self.key_msg {
             col = col.child(message(
                 m.clone(),
-                if self.conflict.is_some() {
+                if matches!(self.key_edit, KeyEdit::Conflict(_)) {
                     p.warn
                 } else {
                     p.text_dim
                 },
             ));
         }
-        if self.pending_warn.is_some() {
+        if matches!(self.key_edit, KeyEdit::WarnTerminal { .. }) {
             col = col.child(
                 div()
                     .flex()
@@ -2565,14 +2753,14 @@ impl SettingsDialog {
                         true,
                         p,
                         cx.listener(|this, _e, _w, cx| {
-                            this.pending_warn = None;
+                            this.key_edit = KeyEdit::Idle;
                             this.key_msg = None;
                             cx.notify();
                         }),
                     )),
             );
         }
-        if let Some(c) = &self.conflict {
+        if let KeyEdit::Conflict(c) = &self.key_edit {
             let other = c.other.title();
             col = col.child(
                 div()
@@ -2594,7 +2782,7 @@ impl SettingsDialog {
                         true,
                         p,
                         cx.listener(|this, _e, _w, cx| {
-                            this.conflict = None;
+                            this.key_edit = KeyEdit::Idle;
                             this.key_msg = None;
                             cx.notify();
                         }),
@@ -2629,6 +2817,7 @@ impl SettingsDialog {
                     p,
                     cx.listener(move |this, _e, _w, cx| {
                         this.keymap.remove_over_limit();
+                        this.key_edit = KeyEdit::Idle;
                         this.key_msg = None;
                         this.persist_keymap(None, cx);
                     }),
@@ -2642,6 +2831,7 @@ impl SettingsDialog {
                     p,
                     cx.listener(move |this, _e, _w, cx| {
                         this.keymap.remove_problem(&key);
+                        this.key_edit = KeyEdit::Idle;
                         this.key_msg = None;
                         this.persist_keymap(None, cx);
                     }),
@@ -2661,7 +2851,7 @@ impl SettingsDialog {
         let overrides = self.keymap.overrides();
         for a in self.keymap.rows() {
             let id = a.text();
-            let capturing = self.capture.as_ref() == Some(&a);
+            let capturing = self.key_edit.is_capturing(&a);
             let label = if capturing {
                 "Press keys...".to_string()
             } else {
@@ -2690,13 +2880,7 @@ impl SettingsDialog {
                         true,
                         p,
                         cx.listener(move |this, _e, _w, cx| {
-                            this.capture = if this.capture.as_ref() == Some(&a_change) {
-                                None
-                            } else {
-                                Some(a_change.clone())
-                            };
-                            this.conflict = None;
-                            this.pending_warn = None;
+                            this.key_edit.toggle_capture(a_change.clone());
                             this.key_msg = None;
                             cx.notify();
                         }),
@@ -2709,6 +2893,7 @@ impl SettingsDialog {
                         p,
                         cx.listener(move |this, _e, _w, cx| {
                             this.keymap.reset(&a_reset);
+                            this.key_edit = KeyEdit::Idle;
                             this.key_msg = None;
                             this.persist_keymap(None, cx);
                         }),
@@ -2813,7 +2998,10 @@ impl SettingsDialog {
     }
 
     fn on_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(a) = self.capture.clone() {
+        if let Some(a) = self
+            .key_edit
+            .active_capture(self.section, self.search.read(cx).text().is_empty())
+        {
             self.capture_key(a, ev, cx);
             cx.stop_propagation();
             return;
@@ -3221,6 +3409,74 @@ mod tests {
         let m = theme_preview_model(&t);
         assert!(m.warning.expect("low contrast").contains("Low contrast"));
         assert_eq!(m.ansi, t.ansi);
+    }
+
+    #[test]
+    fn write_tracker_keeps_newest_snapshot_on_out_of_order_completion_and_reconciles_after_failure()
+    {
+        let mut wt = WriteTracker::default();
+        let s1 = AppSettings {
+            font_size: 16.0,
+            ..AppSettings::default()
+        };
+        let s2 = AppSettings {
+            font_size: 20.0,
+            ..AppSettings::default()
+        };
+
+        // Two overlapping writes: seq 2 finishes before seq 1 -> seq 2's snapshot wins.
+        let a = wt.begin();
+        let b = wt.begin();
+        assert!(wt.is_busy());
+        assert_eq!(
+            wt.finish(b, false, Some(s2.clone()), false),
+            WriteFinish::Busy
+        );
+        assert_eq!(
+            wt.finish(a, false, Some(s1.clone()), false),
+            WriteFinish::Settle(Some(s2.clone()))
+        );
+        assert!(!wt.is_busy());
+
+        // Earlier write fails while later write succeeds -> reconcile still fires when drained,
+        // using the newer snapshot (not the older one).
+        let a = wt.begin();
+        let b = wt.begin();
+        assert_eq!(wt.finish(a, true, Some(s1), false), WriteFinish::Busy);
+        assert_eq!(
+            wt.finish(b, false, Some(s2.clone()), false),
+            WriteFinish::Reconcile(Some(s2.clone()))
+        );
+
+        // Failure while a pending edit is still queued defers reconciliation until that pending
+        // edit finishes writing.
+        let c = wt.begin();
+        assert_eq!(wt.finish(c, true, None, true), WriteFinish::Busy);
+        let d = wt.begin();
+        assert_eq!(
+            wt.finish(d, false, Some(s2.clone()), false),
+            WriteFinish::Reconcile(Some(s2))
+        );
+    }
+
+    #[test]
+    fn key_edit_capture_is_gated_to_keybindings_section_with_empty_search() {
+        let mut ke = KeyEdit::Idle;
+        assert_eq!(ke.active_capture(SettingsSection::Keybindings, true), None);
+        ke.toggle_capture(Action::NewTab);
+        assert!(ke.is_capturing(&Action::NewTab));
+        assert_eq!(
+            ke.active_capture(SettingsSection::Keybindings, true),
+            Some(Action::NewTab)
+        );
+        // On another section or while search results are shown, capture does not swallow keys.
+        assert_eq!(ke.active_capture(SettingsSection::General, true), None);
+        assert_eq!(ke.active_capture(SettingsSection::Keybindings, false), None);
+        // Clicking Change on the same action cancels; on a different action switches cleanly.
+        ke.toggle_capture(Action::CloseTab);
+        assert!(ke.is_capturing(&Action::CloseTab));
+        ke.toggle_capture(Action::CloseTab);
+        assert_eq!(ke, KeyEdit::Idle);
     }
 
     #[test]

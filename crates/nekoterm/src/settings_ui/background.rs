@@ -279,6 +279,16 @@ impl SettingsDialog {
     /// choice (another path, a preset, Remove) is ignored.
     fn bg_try_path(&mut self, text: String, opacity_on_accept: Option<u8>, cx: &mut Context<Self>) {
         let id = self.bg.checks.next();
+        self.bg_try_path_with_token(id, text, opacity_on_accept, cx);
+    }
+
+    fn bg_try_path_with_token(
+        &mut self,
+        id: u64,
+        text: String,
+        opacity_on_accept: Option<u8>,
+        cx: &mut Context<Self>,
+    ) {
         if let Err(e) = bg_image::check_path_text(&text) {
             self.bg.msg = Some((false, e));
             cx.notify();
@@ -320,6 +330,7 @@ impl SettingsDialog {
     }
 
     fn bg_browse(&mut self, opacity_on_accept: Option<u8>, cx: &mut Context<Self>) {
+        let token = self.bg.checks.next();
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
@@ -331,9 +342,12 @@ impl SettingsDialog {
                 Ok(Ok(Some(paths))) => {
                     if let Some(p) = paths.into_iter().next() {
                         let _ = this.update(cx, |d, cx| {
+                            if !d.bg.checks.is_current(token) {
+                                return;
+                            }
                             let s = p.to_string_lossy().to_string();
                             d.bg.path.update(cx, |f, cx| f.set_text(&s, cx));
-                            d.bg_try_path(s, opacity_on_accept, cx);
+                            d.bg_try_path_with_token(token, s, opacity_on_accept, cx);
                         });
                     }
                     return;
@@ -345,6 +359,9 @@ impl SettingsDialog {
                 Err(_) => "The file picker closed unexpectedly. Type the path instead.".to_string(),
             };
             let _ = this.update(cx, |d, cx| {
+                if !d.bg.checks.is_current(token) {
+                    return;
+                }
                 d.bg.msg = Some((false, msg));
                 cx.notify();
             });
@@ -909,7 +926,10 @@ fn pf_percent_slider(
 impl SettingsDialog {
     /// A profile's picture: check it off the UI thread, then store its path in the profile.
     pub(super) fn pf_pick_image(&mut self, cx: &mut Context<Self>) {
-        let target_id = self.pf.selected.clone();
+        let Some(target_id) = self.pf.selected.clone() else {
+            return;
+        };
+        let token = self.pf.image_checks.next();
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
@@ -923,7 +943,12 @@ impl SettingsDialog {
             let Some(path) = paths.into_iter().next() else {
                 return;
             };
-            let _ = this.update(cx, |_d, cx| {
+            let _ = this.update(cx, |d, cx| {
+                if !d.pf.image_checks.is_current(token)
+                    || d.pf.selected.as_deref() != Some(target_id.as_str())
+                {
+                    return;
+                }
                 let target_id = target_id.clone();
                 crate::app::bg(
                     cx,
@@ -933,7 +958,9 @@ impl SettingsDialog {
                         bg_image::check_file(&path).map(|_| s)
                     },
                     move |this: &mut SettingsDialog, r, cx| {
-                        if this.pf.selected != target_id {
+                        if !this.pf.image_checks.is_current(token)
+                            || this.pf.selected.as_deref() != Some(target_id.as_str())
+                        {
                             return;
                         }
                         match r {
@@ -1051,7 +1078,8 @@ impl SettingsDialog {
                         true,
                         p,
                         cx.listener(|this, _e, _w, cx| {
-                            this.pf_set_value(bg_image::KEY, Some(json!("")), cx)
+                            this.pf.image_checks.next();
+                            this.pf_set_value(bg_image::KEY, Some(json!("")), cx);
                         }),
                     ))
                     .child(

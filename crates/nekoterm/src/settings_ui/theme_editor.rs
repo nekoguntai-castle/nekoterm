@@ -17,6 +17,10 @@ pub struct ThemeEditUi {
     pub draft: Option<Draft>,
     pub fields: Vec<(Slot, Entity<TextField>)>,
     pub msg: Option<(bool, String)>,
+    pub saving: crate::ui::in_flight::InFlight,
+    /// Bumped whenever the draft is opened or cleared, so a save completing after switching
+    /// away and back to the same theme (`A -> B -> A`) cannot corrupt the reopened draft.
+    pub draft_gen: crate::bg_image::Latest,
     pub _subs: Vec<Subscription>,
 }
 
@@ -26,6 +30,14 @@ impl ThemeEditUi {
             f.update(cx, |f, _| f.set_palette(p));
         }
     }
+
+    fn clear_draft(&mut self) {
+        self.draft_gen.next();
+        self.draft = None;
+        self.fields.clear();
+        self.msg = None;
+        self._subs.clear();
+    }
 }
 
 impl SettingsDialog {
@@ -34,7 +46,7 @@ impl SettingsDialog {
     pub(super) fn te_sync(&mut self, shown: Option<&Theme>, cx: &mut Context<Self>) {
         let Some(t) = shown.filter(|t| !t.is_builtin()) else {
             if self.te.draft.is_some() {
-                self.te = Default::default();
+                self.te.clear_draft();
             }
             return;
         };
@@ -51,7 +63,7 @@ impl SettingsDialog {
 
     fn te_open(&mut self, t: &Theme, cx: &mut Context<Self>) {
         let Ok(draft) = Draft::open(t) else {
-            self.te = Default::default();
+            self.te.clear_draft();
             return;
         };
         let p = crate::ui::palette::current(cx);
@@ -84,12 +96,11 @@ impl SettingsDialog {
             );
             fields.push((slot, f));
         }
-        self.te = ThemeEditUi {
-            draft: Some(draft),
-            fields,
-            msg: None,
-            _subs: subs,
-        };
+        self.te.draft_gen.next();
+        self.te.draft = Some(draft);
+        self.te.fields = fields;
+        self.te.msg = None;
+        self.te._subs = subs;
     }
 
     /// The theme the page previews: the draft with its edits when there is one for it.
@@ -102,11 +113,13 @@ impl SettingsDialog {
 
     fn te_save(&mut self, cx: &mut Context<Self>) {
         let Some(d) = &self.te.draft else { return };
-        if !d.is_dirty() {
+        if !d.is_dirty() || !self.te.saving.begin() {
             return;
         }
+        cx.notify();
         let draft = d.clone();
         let snapshot = draft.theme().clone();
+        let draft_tok = self.te.draft_gen.current();
         with_store(
             cx,
             move |svc| {
@@ -115,25 +128,61 @@ impl SettingsDialog {
                 let fresh = store
                     .get_theme(draft.id())
                     .map_err(|e| crate::app::describe_store_error(&e))?;
+                let merged = draft.merged_onto(&fresh);
                 store
-                    .update_theme(&draft.merged_onto(&fresh))
+                    .update_theme(&merged)
+                    .map(|_| merged)
                     .map_err(|e| crate::app::describe_store_error(&e))
             },
-            move |this, r, cx| match r {
-                Some(Ok(())) => {
-                    if let Some(d) = this.te.draft.as_mut().filter(|d| d.id() == snapshot.id) {
-                        d.mark_saved(&snapshot);
+            move |this, r, cx| {
+                this.te.saving.finish();
+                let same_draft = this.te.draft_gen.is_current(draft_tok);
+                match r {
+                    Some(Ok(merged)) => {
+                        if same_draft
+                            && let Some(d) = this.te.draft.as_mut()
+                            && d.id() == merged.id
+                        {
+                            let updated = d.mark_saved_merged(&snapshot, &merged);
+                            // Sync only slots whose stored colour changed concurrently so
+                            // in-progress typing in other fields is never overwritten.
+                            let sync: Vec<(usize, String)> = this
+                                .te
+                                .fields
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, (slot, _))| updated.contains(slot))
+                                .map(|(idx, (slot, _))| (idx, d.color(*slot).to_hex()))
+                                .collect();
+                            for (idx, hex) in sync {
+                                let (_, f) = &this.te.fields[idx];
+                                if f.read(cx).text() != hex {
+                                    f.update(cx, |f, cx| {
+                                        f.set_text(&hex, cx);
+                                        f.set_invalid(false, cx);
+                                    });
+                                }
+                            }
+                            this.te.msg = Some((true, "Colours saved.".into()));
+                        }
+                        cx.emit(AppRequest::ThemesChanged);
+                        this.toast(ToastLevel::Success, "Theme colours saved", cx);
+                        cx.notify();
                     }
-                    this.te.msg = Some((true, "Colours saved.".into()));
-                    cx.emit(AppRequest::ThemesChanged);
-                    this.toast(ToastLevel::Success, "Theme colours saved", cx);
-                    cx.notify();
+                    Some(Err(e)) => {
+                        if same_draft && this.te.draft.is_some() {
+                            this.te.msg = Some((false, e));
+                        } else {
+                            this.toast(
+                                ToastLevel::Error,
+                                format!("Could not save theme colours: {e}"),
+                                cx,
+                            );
+                        }
+                        cx.notify();
+                    }
+                    None => cx.notify(),
                 }
-                Some(Err(e)) => {
-                    this.te.msg = Some((false, e));
-                    cx.notify();
-                }
-                None => {}
             },
         );
     }
@@ -221,7 +270,7 @@ impl SettingsDialog {
                         "theme-colors-save",
                         "Save colours",
                         ButtonKind::Primary,
-                        dirty,
+                        dirty && !self.te.saving.is_running(),
                         p,
                         cx.listener(|this, _e, _w, cx| this.te_save(cx)),
                     ))

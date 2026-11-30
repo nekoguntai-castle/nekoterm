@@ -152,8 +152,52 @@ impl Draft {
 
     /// `written` (the snapshot that went to the store) is the saved theme now. Edits made after
     /// the snapshot was taken stay unsaved.
+    #[cfg(test)]
     pub fn mark_saved(&mut self, written: &Theme) {
         self.saved = written.clone();
+    }
+
+    /// `merged` (what was actually written to the store, merged from `snapshot` onto a fresh store
+    /// read) is now the saved theme. Non-colour metadata and any colour slot not modified since
+    /// `snapshot` advance to `merged`; slots edited after `snapshot` remain unsaved in `edited`.
+    /// Returns only the slots that adopted a different colour from `merged` (changed externally
+    /// while the save was in flight) so the UI can sync those fields without disturbing unrelated
+    /// in-progress typing.
+    pub fn mark_saved_merged(&mut self, snapshot: &Theme, merged: &Theme) -> Vec<Slot> {
+        let mut next_edited = merged.clone();
+        let mut externally_updated = Vec::new();
+        for slot in slots() {
+            let cur = theme_color(&self.edited, slot);
+            let snap = theme_color(snapshot, slot);
+            if cur != snap {
+                set_theme_color(&mut next_edited, slot, cur);
+            } else if theme_color(merged, slot) != snap {
+                externally_updated.push(slot);
+            }
+        }
+        self.saved = merged.clone();
+        self.edited = next_edited;
+        externally_updated
+    }
+}
+
+fn theme_color(t: &Theme, slot: Slot) -> Color {
+    match slot {
+        Slot::Foreground => t.foreground,
+        Slot::Background => t.background,
+        Slot::Cursor => t.cursor,
+        Slot::Selection => t.selection_bg,
+        Slot::Ansi(i) => t.ansi[usize::from(i.min(15))],
+    }
+}
+
+fn set_theme_color(t: &mut Theme, slot: Slot, c: Color) {
+    match slot {
+        Slot::Foreground => t.foreground = c,
+        Slot::Background => t.background = c,
+        Slot::Cursor => t.cursor = c,
+        Slot::Selection => t.selection_bg = c,
+        Slot::Ansi(i) => t.ansi[usize::from(i.min(15))] = c,
     }
 }
 
@@ -289,6 +333,40 @@ mod tests {
         let c = d.color(Slot::Foreground);
         d.set(Slot::Foreground, c);
         assert!(!d.is_dirty());
+    }
+
+    #[test]
+    fn mark_saved_merged_adopts_concurrent_rename_and_keeps_post_snapshot_edits() {
+        let mut d = Draft::open(&custom()).unwrap();
+        d.set_hex(Slot::Background, "#102030").unwrap();
+        let snapshot = d.theme().clone();
+        // Store had a concurrent rename and an edit to an unrelated slot (Selection).
+        let mut fresh = custom();
+        fresh.name = "Renamed".into();
+        fresh.selection_bg = Color::new(1, 2, 3);
+        let merged = d.merged_onto(&fresh);
+        // Meanwhile the user edited Cursor after pressing Save.
+        d.set_hex(Slot::Cursor, "#0a0b0c").unwrap();
+        let updated = d.mark_saved_merged(&snapshot, &merged);
+        assert_eq!(
+            updated,
+            vec![Slot::Selection],
+            "only externally changed unedited slots are reported for field sync"
+        );
+        assert_eq!(d.theme().name, "Renamed", "rename adopted");
+        assert_eq!(
+            d.color(Slot::Selection),
+            Color::new(1, 2, 3),
+            "concurrent external slot adopted"
+        );
+        assert!(!d.slot_changed(Slot::Background), "saved edit is clean");
+        assert!(
+            !d.slot_changed(Slot::Selection),
+            "adopted external slot is clean"
+        );
+        assert!(d.is_dirty(), "post-snapshot Cursor edit stays unsaved");
+        assert!(d.slot_changed(Slot::Cursor));
+        assert_eq!(d.color(Slot::Cursor), Color::new(0x0a, 0x0b, 0x0c));
     }
 
     #[test]

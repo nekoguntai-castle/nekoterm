@@ -326,6 +326,9 @@ impl SettingsDialog {
     /// The query changed: look it up again.
     pub(super) fn search_changed(&mut self, cx: &mut Context<Self>) {
         let q = self.search.read(cx).text().to_string();
+        if !q.is_empty() {
+            self.clear_key_edit();
+        }
         self.results = search_hits(&q);
         self.sel = 0;
         self.scroll.set_offset(gpui::point(px(0.0), px(0.0)));
@@ -543,6 +546,7 @@ impl SettingsDialog {
                     let t = self.s.session_log.directory.clone();
                     self.log_ui.directory.update(cx, |f, cx| f.set_text(&t, cx));
                     self.log_ui.dir_err = None;
+                    self.recheck_log_dir_exposure(cx);
                 }
                 "session_log.pattern" => {
                     let t = self.s.session_log.pattern.clone();
@@ -558,12 +562,14 @@ impl SettingsDialog {
                     self.log_ui.keep.update(cx, |n, cx| n.set_value(v, cx));
                 }
                 crate::bg_image::KEY => {
-                    let _ = self.bg.checks.next();
+                    self.bg.checks.next();
+                    let t = crate::bg_image::spec_of(&self.s)
+                        .map_or(String::new(), |sp| sp.path.display().to_string());
+                    self.bg.path.update(cx, |f, cx| f.set_text(&t, cx));
                     self.bg.msg = None;
-                    let text = crate::bg_image::spec_of(&self.s)
-                        .map(|s| s.path.display().to_string())
-                        .unwrap_or_default();
-                    self.bg.path.update(cx, |f, cx| f.set_text(&text, cx));
+                }
+                nekoterm_store::env_label::SETTING_KEY => {
+                    self.env_sync_from_settings(cx);
                 }
                 _ => {}
             }
