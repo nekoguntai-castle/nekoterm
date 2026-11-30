@@ -2725,9 +2725,15 @@ impl Render for SettingsDialog {
             .w(px(130.0))
             .flex_none()
             .gap(px(2.0));
+        let searching = !self.search.read(cx).text().is_empty();
+        let marked = search::nav_marked(
+            searching,
+            self.results.get(self.sel).and_then(|h| h.section()),
+            self.section,
+        );
         for (sec, name) in SECTIONS {
             let sec = *sec;
-            let on = sec == self.section;
+            let on = Some(sec) == marked;
             let item = div()
                 .id(gpui::ElementId::Name(format!("sec-{name}").into()))
                 .px(px(10.0))
@@ -2757,7 +2763,6 @@ impl Render for SettingsDialog {
                 .child(*name);
             nav = nav.child(crate::ui::widgets::focus_ring_edge(item, &p));
         }
-        let searching = !self.search.read(cx).text().is_empty();
         let right = scroll_container("settings-pane", &self.scroll, &p)
             .flex_1()
             .min_w(px(0.0))

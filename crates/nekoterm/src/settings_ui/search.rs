@@ -179,6 +179,27 @@ pub fn section_of(p: Page) -> SettingsSection {
     }
 }
 
+impl Hit {
+    /// The page a hit opens. `None` for a setting with no page of its own.
+    pub fn section(self) -> Option<SettingsSection> {
+        match self {
+            Hit::Setting(info) => info.page.map(section_of),
+            Hit::Page(h) => Some(h.section),
+        }
+    }
+}
+
+/// Which page the navigation marks: while a search shows results, the page of the selected
+/// result (none when nothing matches), so a Terminal setting is never shown under a marked
+/// "General" (rc.4 on-screen follow-up); otherwise the page that is shown.
+pub fn nav_marked(
+    searching: bool,
+    selected: Option<SettingsSection>,
+    shown: SettingsSection,
+) -> Option<SettingsSection> {
+    if searching { selected } else { Some(shown) }
+}
+
 /// The scroll area's child that holds result `sel`: its first child is the scrollbar overlay,
 /// the result rows follow with nothing between them.
 pub fn result_child_index(sel: usize) -> usize {
@@ -335,12 +356,8 @@ impl SettingsDialog {
 
     /// Show the page of a result, scroll to its row and highlight it for a moment.
     pub(super) fn open_hit(&mut self, hit: Hit, cx: &mut Context<Self>) {
-        let section = match hit {
-            Hit::Setting(info) => match info.page {
-                Some(page) => section_of(page),
-                None => return,
-            },
-            Hit::Page(h) => h.section,
+        let Some(section) = hit.section() else {
+            return;
         };
         self.show_row(section, hit.key(), cx);
     }
@@ -868,6 +885,27 @@ fn dot(p: &Palette) -> Div {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_navigation_marks_the_page_of_the_selected_search_result() {
+        // rc.4 on-screen follow-up: searching from General for a Terminal setting left General
+        // marked in the navigation.
+        let hit = Hit::Setting(registry::find("copy_on_select").expect("a Terminal setting"));
+        assert_eq!(hit.section(), Some(SettingsSection::Terminal));
+        assert_eq!(
+            nav_marked(true, hit.section(), SettingsSection::General),
+            Some(SettingsSection::Terminal)
+        );
+        assert_eq!(
+            nav_marked(true, None, SettingsSection::General),
+            None,
+            "no results"
+        );
+        assert_eq!(
+            nav_marked(false, hit.section(), SettingsSection::General),
+            Some(SettingsSection::General)
+        );
+    }
 
     /// Every text, number or drop-down field the dialog declares, as `(name, count)`.
     fn declared_inputs(sources: &[&str]) -> Vec<(String, usize)> {
