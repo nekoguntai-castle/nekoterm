@@ -131,6 +131,82 @@ pub fn order_fonts(names: &[String]) -> Vec<String> {
     mono
 }
 
+/// Is every glyph of `advances` (the advance widths of a few narrow and wide characters, in px)
+/// the same width? `None` when a width could not be measured.
+pub fn same_widths(advances: &[Option<f32>]) -> Option<bool> {
+    let first = (*advances.first()?)?;
+    let mut all = true;
+    for a in advances {
+        let a = (*a)?;
+        if (a - first).abs() > 0.01 || a <= 0.0 {
+            all = false;
+        }
+    }
+    Some(all)
+}
+
+/// The installed families (`names`, in order) that measure as monospace. Falls back to the
+/// families whose names look monospace when nothing could be measured.
+pub fn monospace_families(
+    names: &[String],
+    measure: &mut dyn FnMut(&str) -> Option<bool>,
+) -> Vec<String> {
+    let mut measured_any = false;
+    let mut out = Vec::new();
+    for n in names {
+        match measure(n) {
+            Some(true) => {
+                measured_any = true;
+                out.push(n.clone());
+            }
+            Some(false) => measured_any = true,
+            None => {}
+        }
+    }
+    if measured_any {
+        out
+    } else {
+        names
+            .iter()
+            .filter(|n| looks_monospace(n))
+            .cloned()
+            .collect()
+    }
+}
+
+/// The monospace families of this system, measured once per process (a font installed while the
+/// app runs is listed after a restart; it can still be typed). The font list of Settings offers
+/// only these (rc.4 on-screen follow-up: it offered every installed font).
+struct MonoFonts {
+    from: usize,
+    mono: Vec<String>,
+}
+
+impl gpui::Global for MonoFonts {}
+
+fn installed_monospace(names: &[String], window: &Window, cx: &mut gpui::App) -> Vec<String> {
+    if let Some(m) = cx
+        .try_global::<MonoFonts>()
+        .filter(|m| m.from == names.len())
+    {
+        return m.mono.clone();
+    }
+    let ts = window.text_system().clone();
+    let size = px(16.0);
+    let mono = monospace_families(names, &mut |name| {
+        let id = ts.resolve_font(&gpui::font(gpui::SharedString::from(name.to_string())));
+        let w: Vec<Option<f32>> = ['i', 'W', 'm', '.']
+            .iter()
+            .map(|c| ts.advance(id, size, *c).ok().map(|s| f32::from(s.width)))
+            .collect();
+        same_widths(&w)
+    });
+    cx.set_global(MonoFonts {
+        from: names.len(),
+        mono: mono.clone(),
+    });
+    mono
+}
 /// Warning text for a typed font family that is not installed (it is still accepted).
 pub fn font_warning(name: &str, installed: &[String]) -> Option<String> {
     let n = name.trim();
@@ -499,12 +575,16 @@ impl SettingsDialog {
         let fonts = order_fonts(&window.text_system().all_font_names());
         let mut subs: Vec<Subscription> = Vec::new();
 
-        let mono_count = fonts.iter().take_while(|f| looks_monospace(f)).count();
+        // The list offers only the families that measure as monospace (any name can still be
+        // typed); `fonts` stays the whole installed list, for the "not installed" check.
+        let mut mono = installed_monospace(&fonts, window, cx);
+        mono.sort_by_key(|n| n.to_lowercase());
+        let mono_count = mono.len();
         let font = crate::ui::combo::new_combo(
             "settings-font",
             &s.font_family,
             "type a family name or pick one",
-            fonts.clone(),
+            mono,
             mono_count,
             p,
             cx,
@@ -2897,6 +2977,23 @@ mod tests {
         assert_eq!(f.take_if_shown(["a", "b"]), None, "row not listed yet");
         assert_eq!(f.take_if_shown(["a", "new"]).as_deref(), Some("new"));
         assert_eq!(f.take_if_shown(["a", "new"]), None, "spent");
+    }
+
+    #[test]
+    fn only_fonts_that_measure_monospace_are_listed() {
+        // rc.4 on-screen follow-up: the font list offered every installed font.
+        assert_eq!(same_widths(&[Some(9.6), Some(9.6), Some(9.6)]), Some(true));
+        assert_eq!(same_widths(&[Some(4.0), Some(14.0)]), Some(false));
+        assert_eq!(same_widths(&[Some(9.6), None]), None);
+        assert_eq!(same_widths(&[]), None);
+        let names = s(&["Arial", "Consolas", "Segoe UI", "Cascadia Mono"]);
+        let mono = monospace_families(&names, &mut |n| {
+            Some(matches!(n, "Consolas" | "Cascadia Mono"))
+        });
+        assert_eq!(mono, s(&["Consolas", "Cascadia Mono"]));
+        // Nothing measurable (a system that cannot say): the names decide.
+        let guess = monospace_families(&names, &mut |_| None);
+        assert_eq!(guess, s(&["Consolas", "Cascadia Mono"]));
     }
 
     #[test]
