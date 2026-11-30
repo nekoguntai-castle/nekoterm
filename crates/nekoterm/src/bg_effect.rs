@@ -326,6 +326,30 @@ pub struct PresetChange {
     pub needs_image: bool,
 }
 
+/// Which controls the Look section of Settings shows for a preset. The tiles pick the preset;
+/// everything below them is only what that preset needs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Controls {
+    /// The opacity slider (every preset: below 100% an effect turns on by itself).
+    pub opacity: bool,
+    /// The window effect choice. The tiles already pick Frosted, Tinted and Clear, so it is only
+    /// for a mix they cannot say: see-through with a picture (`Custom`).
+    pub effect: bool,
+    /// The picture path, fit, position and dimming.
+    pub picture: bool,
+}
+
+/// `image_wanted`: the Image tile was clicked and no picture has been accepted yet (the picker
+/// was cancelled, or the path is still being typed), so the picture controls are needed to
+/// finish the choice.
+pub fn controls_for(p: Preset, image_wanted: bool) -> Controls {
+    Controls {
+        opacity: true,
+        effect: p == Preset::Custom,
+        picture: matches!(p, Preset::Image | Preset::Custom) || image_wanted,
+    }
+}
+
 pub fn preset_change(p: Preset, cur: &Look) -> PresetChange {
     let keep_or_default = if cur.opacity < SOLID {
         cur.opacity
@@ -580,6 +604,50 @@ mod tests {
         assert!(Effect::Tinted.tip().contains("Mica"));
     }
 
+    #[test]
+    fn the_look_section_shows_only_what_the_preset_needs() {
+        let c = |p, w| controls_for(p, w);
+        for p in [
+            Preset::Solid,
+            Preset::Frosted,
+            Preset::Tinted,
+            Preset::Clear,
+        ] {
+            assert_eq!(
+                c(p, false),
+                Controls {
+                    opacity: true,
+                    effect: false,
+                    picture: false
+                },
+                "{p:?}: the slider only"
+            );
+        }
+        assert_eq!(
+            c(Preset::Image, false),
+            Controls {
+                opacity: true,
+                effect: false,
+                picture: true
+            }
+        );
+        assert_eq!(
+            c(Preset::Custom, false),
+            Controls {
+                opacity: true,
+                effect: true,
+                picture: true
+            },
+            "see-through with a picture: the tiles cannot say it, so the effect shows"
+        );
+    }
+
+    #[test]
+    fn an_image_tile_without_a_picture_yet_shows_the_picture_controls() {
+        assert!(controls_for(Preset::Solid, true).picture);
+        assert!(!controls_for(Preset::Solid, false).picture);
+        assert!(!controls_for(Preset::Frosted, true).effect);
+    }
     #[test]
     fn the_effect_choices_match_the_registry_values() {
         use nekoterm_store::settings_registry::{Kind, find};

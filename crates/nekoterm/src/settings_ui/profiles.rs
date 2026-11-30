@@ -1385,7 +1385,7 @@ impl SettingsDialog {
             ("scrollback_lines", _) => self.pf.scrollback.clone().into_any_element(),
             (_, Kind::Choice(choices)) => {
                 let cur = state.effective().as_str().unwrap_or_default().to_string();
-                let segs: Vec<AnyElement> = choices
+                let segs: Vec<crate::ui::widgets::Seg> = choices
                     .iter()
                     .map(|c| {
                         let value = c.value;

@@ -13,9 +13,7 @@ use crate::ui::widgets::{
     ButtonKind, button, checkbox, form_row, form_row_stacked, message, section_title, segment,
     segmented,
 };
-use gpui::{
-    AnyElement, AppContext, Context, Div, Entity, ParentElement, Styled, Subscription, div, px,
-};
+use gpui::{AppContext, Context, Div, Entity, ParentElement, Styled, Subscription, div, px};
 use nekoterm_store::model::{LogKind, LogSettings};
 use nekoterm_store::settings::AppSettings;
 use std::path::PathBuf;
@@ -197,7 +195,7 @@ impl SettingsDialog {
                     label: &'static str,
                     v: LogKind,
                     cx: &mut Context<Self>|
-         -> AnyElement {
+         -> crate::ui::widgets::Seg {
             segment(
                 id,
                 label,

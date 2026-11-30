@@ -21,11 +21,11 @@ use crate::ui::text_buffer::Charset;
 use crate::ui::text_field::{FieldEvent, TextField};
 use crate::ui::toast::ToastLevel;
 use crate::ui::widgets::{
-    ButtonKind, badge, button, checkbox, form_row, message, section_title, segment, segmented,
-    segmented_fit,
+    ButtonKind, RowFocusPool, badge, button, checkbox, collapsible_header, form_row, message,
+    scroll_on_focus, section_title, segment, segmented, segmented_fit,
 };
 use form::{
-    AuthEntry, FieldError, FormModel, FwdForm, FwdKind, HopForm, Kind, ProxyChoice, Severity,
+    AuthEntry, FieldError, Fold, FormModel, FwdForm, FwdKind, HopForm, Kind, ProxyChoice, Severity,
     auth_label, first_blocking, has_blocking, validate_form_with, visible_errors,
 };
 use gpui::{
@@ -416,6 +416,10 @@ pub struct BookmarkEditor {
     config_hint: Option<crate::connect::ConfigHint>,
     hint_key: Option<String>,
     test_ran_gen: u64,
+    /// The folding sections that are open.
+    folds: std::collections::HashSet<Fold>,
+    /// Keeps the focused row in view while tabbing.
+    row_focus: RowFocusPool,
     scroll: ScrollHandle,
     palette: Palette,
     /// The serial port combo (telnet, serial and logging sections live in `stream_ui.rs`).
@@ -563,10 +567,13 @@ impl BookmarkEditor {
             config_hint: None,
             hint_key: None,
             test_ran_gen: 0,
+            folds: Default::default(),
+            row_focus: RowFocusPool::default(),
             scroll: ScrollHandle::new(),
             palette: p,
             _subs: subs,
         };
+        ed.folds = form::initial_folds(&ed.m, matches!(ed.target, EditTarget::New { .. }));
         ed.rebuild(window, cx);
         ed.load(window, cx);
         if let Some(t) = ed.fields.get("title") {
@@ -651,6 +658,7 @@ impl BookmarkEditor {
                         if let Some(b) = b {
                             this.m = FormModel::from_bookmark(&b);
                             this.initial = this.m.clone();
+                            this.folds = form::initial_folds(&this.m, false);
                             this.base = Some(b);
                         } else if let EditTarget::New {
                             prefill: Some(p),
@@ -996,6 +1004,7 @@ impl BookmarkEditor {
             }
         }
         self.m.set_kind(k);
+        self.folds = form::initial_folds(&self.m, matches!(self.target, EditTarget::New { .. }));
         self.rebuild(window, cx);
         if cleared {
             cx.emit(AppRequest::Toast(
@@ -1097,6 +1106,7 @@ impl BookmarkEditor {
     fn try_save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.attempted = true;
         self.revalidate(cx);
+        self.folds.extend(form::folds_with_errors(&self.errors));
         if has_blocking(&self.errors)
             || self.saving
             || self.loading
@@ -1196,6 +1206,7 @@ impl BookmarkEditor {
     fn run_test(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.attempted = true;
         self.revalidate(cx);
+        self.folds.extend(form::folds_with_errors(&self.errors));
         if has_blocking(&self.errors)
             || !matches!(self.m.kind, Kind::Ssh)
             || matches!(self.test, TestState::Running)
@@ -1582,41 +1593,53 @@ impl BookmarkEditor {
     fn swatches(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
         let p = &self.palette;
         let cur = form::normalize_hex(&self.m.color).unwrap_or_default();
-        let mut row = div().flex().flex_wrap().gap(px(6.0)).items_center();
         let none_sel = self.m.color.trim().is_empty();
-        row = row.child(
-            div()
-                .id("swatch-none")
-                .size(px(20.0))
-                .rounded(px(10.0))
-                .border_1()
-                .border_color(hsla(if none_sel { p.focus_ring } else { p.border }))
-                .text_size(px(11.0))
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_color(hsla(p.text_dim))
-                .child("\u{00d7}")
+        // The swatches are one radio group: one stop for Tab, arrows move and choose.
+        let values: Vec<&'static str> = std::iter::once("").chain(SWATCHES).collect();
+        let picks: Rc<Vec<crate::ui::widgets::PickFn>> = Rc::new(
+            values
+                .iter()
+                .map(|v| {
+                    let v = v.to_string();
+                    let f =
+                        cx.listener(move |this, _e: &ClickEvent, _w, cx| this.set_color(&v, cx));
+                    Rc::new(f) as crate::ui::widgets::PickFn
+                })
+                .collect(),
+        );
+        let ring = hsla(p.focus_ring);
+        let mut row = div().flex().flex_wrap().gap(px(6.0)).items_center();
+        for (i, v) in values.iter().enumerate() {
+            let sel = if v.is_empty() { none_sel } else { cur == *v };
+            let pick = picks[i].clone();
+            let base = div()
+                .id(eid(if v.is_empty() {
+                    "swatch-none".to_string()
+                } else {
+                    format!("swatch-{}", i - 1)
+                }))
+                .size(px(22.0))
+                .flex_none()
+                .rounded(px(11.0))
+                .border_2()
+                .border_color(hsla(if sel { p.text } else { p.raised }))
                 .tab_index(0)
                 .cursor_pointer()
-                .on_click(cx.listener(|this, _e, _w, cx| this.set_color("", cx))),
-        );
-        for (i, c) in SWATCHES.iter().enumerate() {
-            let col = nekoterm_store::Color::parse(c).unwrap_or_default();
-            let sel = cur == *c;
-            let cs = c.to_string();
-            row = row.child(
-                div()
-                    .id(eid(format!("swatch-{i}")))
-                    .size(px(20.0))
-                    .rounded(px(10.0))
-                    .bg(hsla(col))
-                    .border_2()
-                    .border_color(hsla(if sel { p.text } else { p.raised }))
-                    .tab_index(0)
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |this, _e, _w, cx| this.set_color(&cs, cx))),
-            );
+                .on_click(move |e, w, app| pick(e, w, app))
+                .on_key_down(crate::ui::widgets::radio_keys(i, picks.clone()))
+                .focus(move |s| s.border_color(ring));
+            let el = if v.is_empty() {
+                base.flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(12.0))
+                    .text_color(hsla(p.text_dim))
+                    .child("\u{00d7}")
+            } else {
+                let col = nekoterm_store::Color::parse(v).unwrap_or_default();
+                base.bg(hsla(col))
+            };
+            row = row.child(el);
         }
         row.into_any_element()
     }
@@ -1630,8 +1653,8 @@ impl BookmarkEditor {
                 .get(nekoterm_store::env_label::SETTING_KEY),
         );
         let current = self.m.env_label.as_deref();
-        let mut row = div().flex().flex_wrap().gap(px(6.0)).items_center();
-        row = row.child(segment(
+        let mut segs: Vec<crate::ui::widgets::Seg> = Vec::new();
+        segs.push(segment(
             "env-label-none",
             "None",
             current.is_none(),
@@ -1643,7 +1666,7 @@ impl BookmarkEditor {
         ));
         for l in &all {
             let id = l.id.clone();
-            row = row.child(segment(
+            segs.push(segment(
                 eid(format!("env-label-{}", l.id)),
                 l.name.clone(),
                 current == Some(l.id.as_str()),
@@ -1654,6 +1677,7 @@ impl BookmarkEditor {
                 }),
             ));
         }
+        let row = segmented("env-label", &p, segs);
         // A label that was deleted since: said, so a save does not look like it kept a label.
         if let Some(c) = current.filter(|c| !all.iter().any(|l| l.id == *c)) {
             let _ = c;
@@ -1678,7 +1702,36 @@ impl BookmarkEditor {
         self.on_changed(cx);
     }
 
-    fn general(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+    /// A section that folds: a header bar (arrow, title, and what is inside while it is closed)
+    /// and the content only while it is open.
+    fn fold_section(
+        &self,
+        fold: Fold,
+        inner: gpui::Div,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let open = self.folds.contains(&fold);
+        let header = collapsible_header(
+            eid(format!("fold-{}", fold.title())),
+            fold.title(),
+            form::fold_summary(fold, &self.m).map(Into::into),
+            open,
+            &self.palette,
+            cx.listener(move |this, _e, _w, cx| {
+                if !this.folds.remove(&fold) {
+                    this.folds.insert(fold);
+                }
+                cx.notify();
+            }),
+        );
+        let mut c = div().flex().flex_col().child(scroll_on_focus(header));
+        if open {
+            c = c.child(inner);
+        }
+        c.into_any_element()
+    }
+
+    fn identity(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
         let p = self.palette;
         let new = matches!(self.target, EditTarget::New { .. });
         let mut c = div().flex().flex_col();
@@ -1746,6 +1799,15 @@ impl BookmarkEditor {
             },
             &p,
         ));
+        c.into_any_element()
+    }
+
+    /// Group, profile, colour tag, environment label, description and tags: they describe the
+    /// bookmark and are rarely what a first connection needs, so they sit below the connection.
+    fn details(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let p = self.palette;
+        let mut c = div().flex().flex_col();
+        c = c.child(section_title("Details", &p));
         c = c.child(form_row("Group", None, self.group_select.clone(), &p));
         let mut profile_col = div()
             .flex()
@@ -1790,9 +1852,9 @@ impl BookmarkEditor {
         c.into_any_element()
     }
 
-    fn ssh_section(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
+    /// Host, port and user: what a connection needs first, right under the title and type.
+    fn ssh_connection(&mut self) -> gpui::AnyElement {
         let p = self.palette;
-        let m = self.m.clone();
         let mut c = div().flex().flex_col();
         c = c.child(section_title("Connection", &p));
         c = c.child(self.row("Host", "host", None));
@@ -1811,7 +1873,15 @@ impl BookmarkEditor {
             &p,
         ));
         c = c.child(self.row("User name", "user", None));
-        c = c.child(section_title("Authentication", &p));
+        c.into_any_element()
+    }
+
+    /// The rest of the SSH form, under the shared details.
+    fn ssh_section(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let p = self.palette;
+        let m = self.m.clone();
+        let mut c = div().flex().flex_col();
+        let outer = std::mem::replace(&mut c, div().flex().flex_col());
         c = c.child(form_row(
             "Methods, in order",
             Some("Tried top to bottom.".into()),
@@ -1836,7 +1906,9 @@ impl BookmarkEditor {
             &p,
         ));
         c = c.child(self.row("Agent socket", "agent_path", None));
-        c = c.child(section_title("Saved passwords", &p));
+        let inner = std::mem::replace(&mut c, outer);
+        c = c.child(self.fold_section(Fold::Auth, inner, cx));
+        let outer = std::mem::replace(&mut c, div().flex().flex_col());
         if let Some(pr) = &self.status.problem {
             let mut warn = div()
                 .flex()
@@ -1903,9 +1975,13 @@ impl BookmarkEditor {
             ),
             &p,
         ));
+        let inner = std::mem::replace(&mut c, outer);
+        c = c.child(self.fold_section(Fold::Passwords, inner, cx));
         // Jump hosts
-        c = c.child(section_title("Jump hosts", &p));
+        let outer = std::mem::replace(&mut c, div().flex().flex_col());
         c = c.child(self.jumps_ui(cx));
+        let inner = std::mem::replace(&mut c, outer);
+        c = c.child(self.fold_section(Fold::Jumps, inner, cx));
         // Proxy
         c = c.child(section_title("Proxy", &p));
         let pc = |label: &'static str, v: ProxyChoice, cx: &mut Context<Self>| {
@@ -2060,8 +2136,10 @@ impl BookmarkEditor {
             Some("Typed into the shell after login, then Enter. Plain text, one line."),
         ));
         c = c.child(self.env_ui(cx));
-        c = c.child(section_title("Port forwards", &p));
+        let outer = std::mem::replace(&mut c, div().flex().flex_col());
         c = c.child(self.forwards_ui(cx));
+        let inner = std::mem::replace(&mut c, outer);
+        c = c.child(self.fold_section(Fold::Forwards, inner, cx));
         c.into_any_element()
     }
 
@@ -2543,6 +2621,7 @@ impl Render for BookmarkEditor {
         };
         let height = (f32::from(window.viewport_size().height) * 0.92 - 150.0).max(240.0);
         let other = matches!(self.m.kind, Kind::Other(_));
+        self.row_focus.begin(&self.scroll, cx);
         let mut content = div().flex().flex_col().pr(px(10.0));
         if self.loading {
             content = content.child(div().text_color(hsla(p.text_dim)).child("Loading..."));
@@ -2551,13 +2630,21 @@ impl Render for BookmarkEditor {
         } else if other {
             content = content.child(self.read_only());
         } else {
-            content = content.child(self.general(cx));
-            content = content.child(match self.m.kind {
-                Kind::Ssh => self.ssh_section(cx),
-                Kind::Telnet => self.telnet_section(cx),
-                Kind::Serial => self.serial_section(window, cx),
-                _ => self.local_section(cx),
-            });
+            content = content.child(self.identity(cx));
+            if self.m.kind == Kind::Ssh {
+                // Host, port and user come straight after the title and type; the details and
+                // the folding sections follow.
+                content = content.child(self.ssh_connection());
+                content = content.child(self.details(cx));
+                content = content.child(self.ssh_section(cx));
+            } else {
+                content = content.child(match self.m.kind {
+                    Kind::Telnet => self.telnet_section(cx),
+                    Kind::Serial => self.serial_section(window, cx),
+                    _ => self.local_section(cx),
+                });
+                content = content.child(self.details(cx));
+            }
             content = content.child(self.logging_section(cx));
             content = content.child(self.overrides());
         }
@@ -2566,6 +2653,7 @@ impl Render for BookmarkEditor {
         if let Some(t) = self.test_panel(cx) {
             content = content.child(t);
         }
+        self.row_focus.finish();
         let mut status = div().flex().flex_col().gap(px(4.0)).pt(px(8.0));
         if let Some(e) = &self.save_error {
             let mut r = div()
