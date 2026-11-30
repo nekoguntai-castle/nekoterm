@@ -1614,7 +1614,7 @@ impl SettingsDialog {
                 p,
                 cx,
             ))
-            .child(self.setting_row(
+            .child(self.check_row(
                 crate::ui::tab_number::KEY,
                 checkbox(
                     "tab-numbers",
@@ -1989,7 +1989,7 @@ impl SettingsDialog {
                 p,
                 cx,
             ))
-            .child(self.setting_row(
+            .child(self.check_row(
                 crate::paste_confirm::KEY,
                 checkbox(
                     "paste-confirm",
