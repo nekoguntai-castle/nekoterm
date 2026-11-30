@@ -17,7 +17,8 @@ use crate::ui::palette::{Palette, hsla};
 use crate::ui::select::{Select, SelectEvent, SelectOption};
 use crate::ui::text_field::{FieldEvent, TextField};
 use crate::ui::widgets::{
-    ButtonKind, button, checkbox, focus_ring, form_row, message, section_title, segment, segmented,
+    ButtonKind, button, checkbox, focus_ring, focus_ring_edge, form_row, message, section_title,
+    segment, segmented,
 };
 use gpui::{
     AnyElement, AppContext, Context, Div, ElementId, Entity, Focusable, InteractiveElement,
@@ -1160,7 +1161,7 @@ impl SettingsDialog {
                         .child("default"),
                 );
             }
-            rows = rows.child(focus_ring(row, p));
+            rows = rows.child(focus_ring_edge(row, p));
         }
 
         let buttons = div()

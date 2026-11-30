@@ -111,6 +111,37 @@ pub fn focus_ring<E: InteractiveElement + Styled + StatefulInteractiveElement>(
     })
 }
 
+/// Focus ring for an element whose parent clips what is drawn outside it (a scroll area, a
+/// full-width list row): the element's own edge takes the ring colour (inside, never clipped)
+/// and the outside ring is added where there is room. Do not use it for an element whose
+/// selected state is its border colour.
+pub fn focus_ring_edge<E: InteractiveElement + Styled + StatefulInteractiveElement>(
+    el: E,
+    p: &Palette,
+) -> E {
+    let ring = hsla(p.focus_ring);
+    el.focus(move |mut s| {
+        s.border_color = Some(ring);
+        s.box_shadow = Some(vec![gpui::BoxShadow {
+            color: ring,
+            offset: gpui::point(px(0.0), px(0.0)),
+            blur_radius: px(0.0),
+            spread_radius: px(RING_WIDTH),
+        }]);
+        s
+    })
+}
+
+/// Focus ring drawn only inside the element: its (2 px) border takes the ring colour. For
+/// the segments of [`segmented`], whose box clips everything outside the segments.
+pub fn focus_ring_inside<E: InteractiveElement + Styled + StatefulInteractiveElement>(
+    el: E,
+    p: &Palette,
+) -> E {
+    let ring = hsla(p.focus_ring);
+    el.focus(move |s| s.border_color(ring))
+}
+
 pub fn button(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,
@@ -120,9 +151,9 @@ pub fn button(
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Stateful<Div> {
     // A disabled button is the same flat neutral for every kind (never a red or blue fill with a
-    // dimmed label): sunken fill, no edge, the disabled label colour.
+    // dimmed label): a flat fill offset from the dialog, a plain 1 px edge, the disabled label.
     let (bg, fg, border) = if !enabled {
-        (p.disabled_bg, p.disabled_fg, p.disabled_bg)
+        (p.disabled_bg, p.disabled_fg, p.border)
     } else {
         match kind {
             ButtonKind::Primary => (p.accent, p.accent_text, p.accent),
@@ -186,9 +217,25 @@ pub fn checkbox(
         .justify_center()
         .rounded(px(3.0))
         .border_1()
-        .border_color(hsla(if checked { p.accent } else { p.text_dim }))
-        .bg(hsla(if checked { p.accent } else { p.input_bg }))
-        .text_color(hsla(p.accent_text))
+        .border_color(hsla(if !enabled {
+            p.disabled_fg
+        } else if checked {
+            p.accent
+        } else {
+            p.text_dim
+        }))
+        .bg(hsla(if !enabled {
+            p.disabled_bg
+        } else if checked {
+            p.accent
+        } else {
+            p.input_bg
+        }))
+        .text_color(hsla(if enabled {
+            p.accent_text
+        } else {
+            p.disabled_fg
+        }))
         .text_size(px(12.0))
         .child(if checked { "\u{2713}" } else { "" });
     let mut row = div()
@@ -338,7 +385,7 @@ pub fn segment(
         .cursor_pointer()
         .on_click(on_pick)
         .child(label);
-    focus_ring(el, p).into_any_element()
+    focus_ring_inside(el, p).into_any_element()
 }
 
 /// `label` on the left, the control on the right; `hint` below in the dim colour.
