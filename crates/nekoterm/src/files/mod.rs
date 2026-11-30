@@ -2637,21 +2637,23 @@ impl FilesView {
             .text_size(px(12.0))
             .text_color(hsla(if failed > 0 { p.danger } else { p.text }))
             .child(
-                div()
-                    .id("files-transfers-toggle")
-                    .flex_1()
-                    .cursor_pointer()
-                    .child(format!(
-                        "{} {summary}",
-                        if open { "\u{25BE}" } else { "\u{25B8}" }
-                    ))
-                    .on_click(cx.listener(|this, _e: &ClickEvent, _w, cx| {
-                        this.panel_open = !this.panel_open;
-                        if this.panel_open {
-                            this.attention = false;
-                        }
-                        cx.notify();
-                    })),
+                // The summary gives way to the buttons in a narrow panel: it ends in "…" there,
+                // whole in its tooltip (rc.4 second on-screen check, item 7: "Clear finished"
+                // was cut at the panel's edge at its default width).
+                crate::ui::ellipsis::fitted(
+                    "files-transfers-toggle",
+                    format!("{} {summary}", if open { "\u{25BE}" } else { "\u{25B8}" }),
+                    summary.clone(),
+                    *p,
+                )
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _e: &ClickEvent, _w, cx| {
+                    this.panel_open = !this.panel_open;
+                    if this.panel_open {
+                        this.attention = false;
+                    }
+                    cx.notify();
+                })),
             )
             .child(self.small_button(
                 "files-cancel-all",
@@ -2660,13 +2662,24 @@ impl FilesView {
                 p,
                 cx.listener(|this, _e: &ClickEvent, _w, cx| this.cancel_all(cx)),
             ))
-            .child(self.small_button(
-                "files-clear-finished",
-                "Clear finished",
-                any_finished,
-                p,
-                cx.listener(|this, _e: &ClickEvent, _w, cx| this.clear_finished(cx)),
-            ));
+            .child(
+                self.small_button(
+                    "files-clear-finished",
+                    // The docked view is a narrow panel; a Files pane has the room.
+                    if self.docked.is_some() {
+                        "Clear"
+                    } else {
+                        "Clear finished"
+                    },
+                    any_finished,
+                    p,
+                    cx.listener(|this, _e: &ClickEvent, _w, cx| this.clear_finished(cx)),
+                )
+                .tooltip(crate::ui::tooltip::tooltip(
+                    "Clear finished transfers from the list",
+                    *p,
+                )),
+            );
         let mut panel = div().flex().flex_col().flex_none().child(header);
         if !open || rows.is_empty() {
             if open && rows.is_empty() {
