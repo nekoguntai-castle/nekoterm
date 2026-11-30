@@ -237,6 +237,9 @@ struct PaneState {
     /// What the tab was called when it opened: the bookmark's title or the quick connect's host.
     /// Fixed; a program's later terminal title never replaces it. What an update restart writes down.
     open_label: String,
+    /// Output or a bell since the pane's tab was last on screen (`tab_activity`); the tab's mark is
+    /// the strongest of its panes'. Cleared while the tab is shown (`Root::settle_activity`).
+    activity: crate::tab_activity::Activity,
     /// The subscription to the view's events. Its closure captures the pane id, never a tab.
     _sub: Subscription,
 }
@@ -2123,6 +2126,7 @@ impl Root {
             private: false,
             quick_text: None,
             open_label: title.clone(),
+            activity: Default::default(),
             _sub: sub,
         };
         let idx = match at {
@@ -2284,6 +2288,7 @@ impl Root {
             // keeps it with a status line.
             ViewEvent::Ended(end) if end.is_clean() => this.close_pane(id, window, cx),
             ViewEvent::Ended(_) => this.broadcast_reconcile(true, cx),
+            ViewEvent::Activity { bell } => this.pane_activity(id, *bell, cx),
         });
         self.push_tab(
             id,
@@ -2424,6 +2429,7 @@ impl Root {
             SshEvent::X11Ask(req) => this.x11_ask(req.clone(), v.downgrade(), window, cx),
             // The file browser inside asks for a dialog or a toast.
             SshEvent::App(r) => this.handle_request(r.clone(), None, window, cx),
+            SshEvent::Activity { bell } => this.pane_activity(id, *bell, cx),
         });
         let placed = self
             .push_tab(
@@ -2518,6 +2524,7 @@ impl Root {
             StreamEvent::Notice(n) => this.pane_notice(id, n.clone(), cx),
             StreamEvent::WantsFocus => this.pane_wants_focus(id, window, cx),
             StreamEvent::ReconnectRequested => this.connect_pane_again(id, window, cx),
+            StreamEvent::Activity { bell } => this.pane_activity(id, *bell, cx),
         });
         let title = view.read(cx).title(cx);
         let placed = self
@@ -2837,6 +2844,43 @@ impl Root {
         self.broadcast_reconcile(true, cx);
         if self.ws.pane(pane).is_some() {
             self.toast(ToastLevel::Warning, text, cx);
+        }
+    }
+
+    /// A pane printed output that changed its screen, or rang the bell: mark it when its tab is
+    /// not the one on screen (`tab_activity`). A docked pane is in no tab and gets no mark.
+    fn pane_activity(&mut self, pane: PaneId, bell: bool, cx: &mut Context<Self>) {
+        use crate::tab_activity::Signal;
+        let Some(tab) = self.ws.tab_index_of(pane) else {
+            return;
+        };
+        let shown = tab == self.ws.active;
+        let enabled = crate::tab_activity::enabled(&self.settings);
+        let signal = if bell { Signal::Bell } else { Signal::Output };
+        if let Some(p) = self.ws.pane_mut(pane) {
+            let next = p.activity.note(signal, shown, enabled);
+            if next != p.activity {
+                p.activity = next;
+                cx.notify();
+            }
+        }
+    }
+
+    /// The tab on screen carries no activity mark, and with the setting off no tab does: clear
+    /// what is left (a mark set before the tab was shown or before the setting changed). Run at
+    /// every frame, so every way of showing a tab clears its mark.
+    fn settle_activity(&mut self) {
+        let enabled = crate::tab_activity::enabled(&self.settings);
+        let shown: Vec<PaneId> = self
+            .ws
+            .tabs
+            .get(self.ws.active)
+            .map(|t| t.layout.leaves())
+            .unwrap_or_default();
+        for (id, p) in self.ws.panes_mut() {
+            if !enabled || shown.contains(&id) {
+                p.activity = crate::tab_activity::Activity::None;
+            }
         }
     }
 
@@ -6921,6 +6965,7 @@ impl Render for Root {
             t.set_top(crate::ui::toast::toast_top(self.keychain_waiting));
         });
         self.prune_marks();
+        self.settle_activity();
         let specs: Vec<TabSpec> = self
             .ws
             .tabs
@@ -6962,6 +7007,13 @@ impl Render for Root {
                         .filter_map(|p| p.view.terminal(cx))
                         .find_map(|v| v.read(cx).log_status().badge()),
                     zoomed: t.zoom_indicator().is_some(),
+                    activity: crate::tab_activity::of_tab(
+                        t.layout
+                            .leaves()
+                            .into_iter()
+                            .filter_map(|id| self.ws.pane(id))
+                            .map(|p| p.activity),
+                    ),
                     tint: marking.1,
                     mark: marking.0,
                     // Any pane of the tab, so the look does not depend on which pane is active.

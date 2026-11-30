@@ -71,6 +71,10 @@ pub enum StreamEvent {
     WantsFocus,
     /// Enter on a dead tab: the root reloads the saved password and calls `restart`.
     ReconnectRequested,
+    /// The terminal inside printed output that changed its screen, or rang the bell (`bell`).
+    Activity {
+        bell: bool,
+    },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -518,6 +522,7 @@ impl StreamView {
                 }
                 ViewEvent::Notice(n) => this.note(n.clone(), false, cx),
                 ViewEvent::Ended(end) => this.on_end(end.clone(), cx),
+                ViewEvent::Activity { bell } => cx.emit(StreamEvent::Activity { bell: *bell }),
             }),
         );
         self._obs = Some(cx.observe(&view, |this, term, cx| this.on_term_changed(&term, cx)));

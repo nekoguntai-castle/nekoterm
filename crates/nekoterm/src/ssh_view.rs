@@ -459,6 +459,10 @@ pub enum SshEvent {
     X11Ask(crate::x11::AskRequest),
     /// A request from the file browser inside (a dialog, a toast).
     App(crate::app::AppRequest),
+    /// The terminal inside printed output that changed its screen, or rang the bell (`bell`).
+    Activity {
+        bell: bool,
+    },
 }
 
 /// Where a line of the connection log came from. Server text is never drawn like our own.
@@ -1644,25 +1648,27 @@ impl SshView {
                         settings, theme, title, connected, carry, cols, rows, cx,
                     )
                 });
-                self._term_sub =
-                    Some(
-                        cx.subscribe_in(&view, window, |this, _v, ev, _window, cx| match ev {
-                            ViewEvent::TitleChanged => cx.emit(SshEvent::TitleChanged),
-                            ViewEvent::Typed(t) => cx.emit(SshEvent::Typed(t.clone())),
-                            ViewEvent::ContextMenu(r) => cx.emit(SshEvent::ContextMenu(r.clone())),
-                            ViewEvent::PasteRequested { text, hidden } => {
-                                cx.emit(SshEvent::PasteRequested {
-                                    text: text.clone(),
-                                    hidden: *hidden,
-                                })
-                            }
-                            ViewEvent::Notice(n) => {
-                                crate::ui::display::push_notice(&mut this.notices, n);
-                                cx.notify();
-                            }
-                            ViewEvent::Ended(end) => this.on_end(end.clone(), cx),
-                        }),
-                    );
+                self._term_sub = Some(cx.subscribe_in(
+                    &view,
+                    window,
+                    |this, _v, ev, _window, cx| match ev {
+                        ViewEvent::TitleChanged => cx.emit(SshEvent::TitleChanged),
+                        ViewEvent::Typed(t) => cx.emit(SshEvent::Typed(t.clone())),
+                        ViewEvent::ContextMenu(r) => cx.emit(SshEvent::ContextMenu(r.clone())),
+                        ViewEvent::PasteRequested { text, hidden } => {
+                            cx.emit(SshEvent::PasteRequested {
+                                text: text.clone(),
+                                hidden: *hidden,
+                            })
+                        }
+                        ViewEvent::Notice(n) => {
+                            crate::ui::display::push_notice(&mut this.notices, n);
+                            cx.notify();
+                        }
+                        ViewEvent::Ended(end) => this.on_end(end.clone(), cx),
+                        ViewEvent::Activity { bell } => cx.emit(SshEvent::Activity { bell: *bell }),
+                    },
+                ));
                 self.term = Some(view);
                 self.state = State::Running;
                 for f in failures {

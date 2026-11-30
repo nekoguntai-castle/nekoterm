@@ -104,6 +104,13 @@ pub struct Shared {
     log_told: Mutex<LogTold>,
     cols: AtomicU16,
     rows: AtomicU16,
+    /// Output that changed the screen content arrived since the UI last looked (`tab_activity`;
+    /// output within the quiet time after a resize is not counted).
+    pub activity: AtomicBool,
+    /// The program rang the bell since the UI last looked.
+    pub bell: AtomicBool,
+    /// When the terminal was last resized (`tab_activity::mono_ns`; 0: never).
+    resized_ns: AtomicU64,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -134,6 +141,9 @@ impl Shared {
             log_told: Mutex::new(LogTold::default()),
             cols: AtomicU16::new(cols),
             rows: AtomicU16::new(rows),
+            activity: AtomicBool::new(false),
+            bell: AtomicBool::new(false),
+            resized_ns: AtomicU64::new(0),
         }
     }
 
@@ -301,7 +311,11 @@ impl EventListener for Listener {
                 };
                 self.session.write(format(size).as_bytes());
             }
-            // Clipboard access from the shell (OSC 52), bell, cursor blink and
+            TermEvent::Bell => {
+                self.shared.bell.store(true, Ordering::SeqCst);
+                self.mark_dirty();
+            }
+            // Clipboard access from the shell (OSC 52), cursor blink and
             // mouse-cursor hints are not acted on yet.
             _ => {}
         }
@@ -543,6 +557,10 @@ impl Terminal {
             return;
         }
         self.size = (cols, rows);
+        // The repaint that follows (ConPTY redraws the screen) is not activity.
+        self.shared
+            .resized_ns
+            .store(crate::tab_activity::mono_ns(), Ordering::SeqCst);
         self.shared.cols.store(cols, Ordering::Relaxed);
         self.shared.rows.store(rows, Ordering::Relaxed);
         {
@@ -591,13 +609,16 @@ fn parse_loop(
     let mut marker_due = carried;
     let mut batch: Vec<Bytes> = Vec::new();
     let mut end: Option<SessionEnd> = None;
+    // Whether the output changes the screen (`tab_activity`), kept across reads.
+    let mut scan = crate::tab_activity::ContentScan::default();
+    let mut content = false;
     while end.is_none() {
         let first = events.recv();
         match first {
             Some(SessionEvent::End(e)) => end = Some(e),
             None => break,
             Some(ev) => {
-                take_event(ev, &mut batch, &shared);
+                take_event(ev, &mut batch, &shared, &mut scan, &mut content);
             }
         }
         // Whatever else is already waiting goes into the same lock acquisition.
@@ -605,7 +626,7 @@ fn parse_loop(
         while end.is_none() && total < BATCH_BYTES {
             match events.try_recv() {
                 Some(SessionEvent::End(e)) => end = Some(e),
-                Some(ev) => total += take_event(ev, &mut batch, &shared),
+                Some(ev) => total += take_event(ev, &mut batch, &shared, &mut scan, &mut content),
                 None => break,
             }
         }
@@ -623,6 +644,7 @@ fn parse_loop(
                 .last_parse_ns
                 .store(crate::stats::now_ns(), Ordering::Relaxed);
             batch.clear();
+            note_activity(&shared, std::mem::take(&mut content));
             listener.mark_dirty();
         }
     }
@@ -633,9 +655,26 @@ fn parse_loop(
 
 /// One event off the session: output is logged (when this tab logs) and parsed; echo and NekoTerm's own
 /// notices are parsed but never logged as output; a state change updates the tab's status.
-fn take_event(ev: SessionEvent, batch: &mut Vec<Bytes>, shared: &Shared) -> usize {
+/// The batch just parsed changed the screen (`content`): that is activity for the tab, unless it
+/// came within the quiet time after a resize (the repaint ConPTY sends then).
+fn note_activity(shared: &Shared, content: bool) {
+    use crate::tab_activity::{in_resize_quiet, mono_ns};
+    if content && !in_resize_quiet(mono_ns(), shared.resized_ns.load(Ordering::SeqCst)) {
+        shared.activity.store(true, Ordering::SeqCst);
+    }
+}
+
+fn take_event(
+    ev: SessionEvent,
+    batch: &mut Vec<Bytes>,
+    shared: &Shared,
+    scan: &mut crate::tab_activity::ContentScan,
+    content: &mut bool,
+) -> usize {
     match ev {
         SessionEvent::Output(b) => {
+            // Echo of our own typing (below) is never activity; output that changes the screen is.
+            *content |= scan.feed(&b);
             // The prompt text rule (`streams::gate`) is asked by the paste question and broadcast
             // typing as well as by the log, so the gate sees all output, logging or not.
             shared.gate.output(&b);
@@ -1736,5 +1775,58 @@ mod tests {
             parse < 50_000_000,
             "parsing 1 KB took {parse} ns: the lock wait leaked into it"
         );
+    }
+
+    impl Rig {
+        /// Send `s` and wait until the parser has dealt with it; then take (and clear) the
+        /// activity and bell flags the UI would read.
+        fn activity_after(&mut self, s: &str) -> (bool, bool) {
+            self.term.shared.notify.clear();
+            self.send(s);
+            self.next_wake();
+            (
+                self.term.shared.activity.swap(false, Ordering::SeqCst),
+                self.term.shared.bell.swap(false, Ordering::SeqCst),
+            )
+        }
+    }
+
+    #[test]
+    fn output_that_changes_the_screen_is_activity_and_a_title_is_not() {
+        let mut r = rig();
+        assert_eq!(r.activity_after("hello"), (true, false));
+        assert_eq!(r.activity_after("\x1b]0;a title\x07"), (false, false));
+        assert_eq!(r.activity_after("\x1b]2;other\x1b\\"), (false, false));
+        assert_eq!(
+            r.activity_after("\x1b[?25l\x1b[5;5H\x1b[?25h"),
+            (false, false)
+        );
+        assert_eq!(r.activity_after("\r\n"), (true, false));
+    }
+
+    #[test]
+    fn a_bell_is_its_own_signal_and_a_bell_in_a_title_is_not_one() {
+        let mut r = rig();
+        assert_eq!(r.activity_after("\x07"), (false, true));
+        // BEL ending an OSC is the terminator, not a bell.
+        assert_eq!(r.activity_after("\x1b]0;t\x07"), (false, false));
+        assert_eq!(r.activity_after("done\x07"), (true, true));
+    }
+
+    #[test]
+    fn the_repaint_after_a_resize_is_not_activity() {
+        let mut r = rig();
+        r.term.resize(60, 20);
+        assert_eq!(
+            r.activity_after("\x1b[H\x1b[2Jrepainted screen"),
+            (false, false),
+            "within the quiet time after the resize"
+        );
+        // A bell is still a bell.
+        assert_eq!(r.activity_after("\x07"), (false, true));
+        std::thread::sleep(Duration::from_nanos(
+            crate::tab_activity::RESIZE_QUIET_NS + 50_000_000,
+        ));
+        assert_eq!(r.activity_after("later output"), (true, false));
     }
 }
