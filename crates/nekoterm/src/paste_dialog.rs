@@ -17,8 +17,8 @@ use crate::ui::palette::{self, Palette, hsla};
 use crate::ui::widgets::{ButtonKind, button, checkbox};
 use gpui::{
     AnyElement, Context, EventEmitter, FocusHandle, Focusable, HighlightStyle, InteractiveElement,
-    IntoElement, KeyDownEvent, ParentElement, Render, Styled, StyledText, UniformListScrollHandle,
-    Window, div, px,
+    IntoElement, KeyDownEvent, KeyUpEvent, ParentElement, Render, Styled, StyledText,
+    UniformListScrollHandle, Window, div, px,
 };
 use std::rc::Rc;
 
@@ -29,6 +29,29 @@ const VISIBLE_ROWS: usize = 18;
 
 /// Runs when the user presses Paste; the flag is the state of "Don't ask again".
 pub type PasteThen = Rc<dyn Fn(bool, &mut Window, &mut gpui::App)>;
+
+/// What Enter does in the paste question.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EnterAnswer {
+    /// The focused Paste button takes it (the person moved there on purpose).
+    Button,
+    /// Anything else: Enter is the default answer, Cancel. It never toggles "Don't ask again"
+    /// (rc.4 on-screen item 6: Enter on the box ticked it).
+    Cancel,
+}
+
+fn enter_answer(paste_button_focused: bool) -> EnterAnswer {
+    if paste_button_focused {
+        EnterAnswer::Button
+    } else {
+        EnterAnswer::Cancel
+    }
+}
+
+/// Enter (or the keypad's) with no modifier.
+fn is_enter(k: &gpui::Keystroke) -> bool {
+    matches!(k.key.as_str(), "enter" | "numpadenter") && !k.modifiers.modified()
+}
 
 /// What the dialog shows and does.
 #[derive(Clone)]
@@ -56,6 +79,8 @@ pub struct PasteDialog {
     dont_ask_focus: FocusHandle,
     list: UniformListScrollHandle,
     opened: std::time::Instant,
+    /// A monospace family the system has (the generic "monospace" is not a font on Windows).
+    mono: gpui::SharedString,
 }
 
 impl EventEmitter<AppRequest> for PasteDialog {}
@@ -67,7 +92,7 @@ impl Focusable for PasteDialog {
 }
 
 /// One row of the preview.
-fn row_element(pv: &Preview, i: usize, p: &Palette) -> AnyElement {
+fn row_element(pv: &Preview, i: usize, p: &Palette, mono: &gpui::SharedString) -> AnyElement {
     let Some(row) = pv.rows.get(i) else {
         return div().h(px(ROW_H)).into_any_element();
     };
@@ -80,7 +105,7 @@ fn row_element(pv: &Preview, i: usize, p: &Palette) -> AnyElement {
         .flex()
         .items_center()
         .whitespace_nowrap()
-        .font_family("monospace")
+        .font_family(mono.clone())
         .text_size(px(12.0))
         .text_color(hsla(p.text))
         .child(
@@ -116,6 +141,7 @@ impl PasteDialog {
             dont_ask_focus: cx.focus_handle().tab_stop(true),
             list: UniformListScrollHandle::new(),
             opened: std::time::Instant::now(),
+            mono: crate::view::pick_font(&cx.text_system().all_font_names()).family,
         }
     }
 
@@ -136,7 +162,7 @@ impl PasteDialog {
         e.is_keyboard() && in_grace(self.opened, std::time::Instant::now())
     }
 
-    fn on_key_capture(&mut self, ev: &KeyDownEvent, _w: &mut Window, cx: &mut Context<Self>) {
+    fn on_key_capture(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if key_in_grace(
             true,
             false,
@@ -144,6 +170,27 @@ impl PasteDialog {
             self.opened,
             std::time::Instant::now(),
         ) {
+            cx.stop_propagation();
+            return;
+        }
+        if is_enter(&ev.keystroke) {
+            match enter_answer(self.confirm_focus.is_focused(window)) {
+                EnterAnswer::Button => {}
+                EnterAnswer::Cancel => {
+                    cx.emit(AppRequest::CloseDialog);
+                    cx.stop_propagation();
+                }
+            }
+        }
+    }
+
+    /// The keyboard "click" of a focused element comes with the key's release: Enter must not
+    /// click the "Don't ask again" box (or anything but the Paste button), whatever has focus.
+    fn on_key_up_capture(&mut self, ev: &KeyUpEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if is_enter(&ev.keystroke)
+            && enter_answer(self.confirm_focus.is_focused(window)) == EnterAnswer::Cancel
+        {
+            window.prevent_default();
             cx.stop_propagation();
         }
     }
@@ -174,12 +221,13 @@ impl Render for PasteDialog {
             let shown = pv.rows.len().clamp(1, VISIBLE_ROWS);
             let rows = pv.rows.len();
             let pv = pv.clone();
+            let mono = self.mono.clone();
             let list = virtual_list(
                 "paste-preview",
                 rows,
                 &self.list,
                 &p,
-                move |range, _w, _cx| range.map(|i| row_element(&pv, i, &p)).collect(),
+                move |range, _w, _cx| range.map(|i| row_element(&pv, i, &p, &mono)).collect(),
             );
             body = body.child(
                 div()
@@ -249,6 +297,7 @@ impl Render for PasteDialog {
             .id("paste-dialog")
             .track_focus(&self.focus)
             .capture_key_down(cx.listener(Self::on_key_capture))
+            .capture_key_up(cx.listener(Self::on_key_up_capture))
             .on_key_down(cx.listener(Self::on_key))
             .child(modal_frame(
                 &p,
@@ -257,5 +306,16 @@ impl Render for PasteDialog {
                 body.into_any_element(),
                 Some(footer),
             ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn enter_cancels_unless_the_paste_button_has_the_keyboard() {
+        assert_eq!(enter_answer(false), EnterAnswer::Cancel);
+        assert_eq!(enter_answer(true), EnterAnswer::Button);
     }
 }

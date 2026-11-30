@@ -942,12 +942,7 @@ trait FocusedExt: Styled + Sized {
 impl<T: Styled + Sized> FocusedExt for T {
     fn when_focused(mut self, focused: bool, color: gpui::Hsla) -> Self {
         if focused {
-            self.style().box_shadow = Some(vec![gpui::BoxShadow {
-                color,
-                offset: point(px(0.0), px(0.0)),
-                blur_radius: px(0.0),
-                spread_radius: px(1.0),
-            }]);
+            self.style().box_shadow = Some(vec![crate::ui::widgets::ring_shadow(color, 1.0)]);
         }
         self
     }
