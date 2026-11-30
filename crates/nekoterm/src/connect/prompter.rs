@@ -202,6 +202,10 @@ pub fn load_saved_secrets(
 #[derive(Debug, Default)]
 pub struct TypedCapture {
     pub password: Option<Secret>,
+    /// The method `password` was typed for: "password", or "keyboard-interactive" (one hidden
+    /// password prompt, see [`single_password_prompt`]). The save offer needs it to be the method
+    /// that logged in. Always set together with `password`.
+    pub password_via: Option<&'static str>,
     pub passphrase: Option<Secret>,
     /// A saved password was offered and the server refused it.
     pub saved_password_refused: bool,
@@ -218,8 +222,78 @@ pub type SharedCapture = Arc<Mutex<TypedCapture>>;
 
 #[derive(Default)]
 struct Offered {
+    /// Hops whose saved password went out in this attempt, by either method: never twice.
     passwords: HashSet<usize>,
+    /// Hops whose saved password went out as a keyboard-interactive answer.
+    passwords_by_kbd: HashSet<usize>,
     passphrases: HashSet<(usize, PathBuf)>,
+}
+
+/// The method names the core announces (`Progress::Authenticating`).
+pub const VIA_PASSWORD: &str = "password";
+pub const VIA_KBD: &str = "keyboard-interactive";
+
+/// A keyboard-interactive round that asks for the account password and nothing else: exactly one
+/// prompt, hidden (not echoed), whose text names a password and does not look like a one-time
+/// code, a new password or anything else (see [`looks_like_password_prompt`]). Only such a round
+/// may get the saved password, and only its typed answer is captured as the password.
+fn single_password_prompt(req: &KbdIntRequest) -> bool {
+    match req.prompts.as_slice() {
+        [p] => !p.echo && looks_like_password_prompt(p.text.as_str()),
+        _ => false,
+    }
+}
+
+/// Words that make a prompt something other than the account password: one-time codes and second
+/// factors, a password change, a confirmation. A prompt with any of them goes to the user.
+const NOT_THE_PASSWORD: &[&str] = &[
+    "code",
+    "codes",
+    "otp",
+    "totp",
+    "hotp",
+    "token",
+    "verification",
+    "verify",
+    "pin",
+    "passcode",
+    "2fa",
+    "mfa",
+    "factor",
+    "authenticator",
+    "yubikey",
+    "duo",
+    "sms",
+    "challenge",
+    "response",
+    "one",
+    "onetime",
+    "time",
+    "new",
+    "old",
+    "current",
+    "retype",
+    "re",
+    "reenter",
+    "again",
+    "confirm",
+    "repeat",
+];
+
+/// The (server-controlled) prompt text asks for the account password: `Password:`,
+/// `(user@host) Password:`, `Password for user@host:`, `user@host's password:`. The account
+/// part (any word with an `@`) is left out before the check, so a host name cannot make a prompt
+/// look like a code prompt or the other way round. A false answer only means the user is asked.
+pub fn looks_like_password_prompt(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    let words: Vec<&str> = lower
+        .split_whitespace()
+        .filter(|w| !w.contains('@'))
+        .flat_map(|w| w.split(|c: char| !c.is_alphanumeric()))
+        .filter(|w| !w.is_empty())
+        .collect();
+    words.iter().any(|w| matches!(*w, "password" | "passwd"))
+        && !words.iter().any(|w| NOT_THE_PASSWORD.contains(w))
 }
 
 /// Supplies saved secrets during one connection attempt, and **forgets them when the login is
@@ -262,14 +336,21 @@ impl Prompter for SavedSecretsPrompter {
         {
             return Box::pin(async move { Some(s) });
         }
-        if req.attempt > 1 && is_target && lock(&self.saved).password(idx).is_some() {
-            // The saved password was offered first and refused; never offer it again.
+        let sent_by_kbd = lock(&self.offered).passwords_by_kbd.contains(&idx);
+        if (req.attempt > 1 || sent_by_kbd)
+            && is_target
+            && lock(&self.saved).password(idx).is_some()
+        {
+            // The saved password was offered first (here, or as a keyboard-interactive answer) and
+            // refused; never offer it again.
             lock(&self.capture).saved_password_refused = true;
         }
         Box::pin(async move {
             let ans = self.inner.password(req).await;
             if is_target && let Some(a) = ans.as_ref().filter(|a| !a.is_empty()) {
-                lock(&self.capture).password = Some(a.clone());
+                let mut c = lock(&self.capture);
+                c.password = Some(a.clone());
+                c.password_via = Some(VIA_PASSWORD);
             }
             ans
         })
@@ -303,8 +384,55 @@ impl Prompter for SavedSecretsPrompter {
         Box::pin(async move { pw })
     }
 
+    /// Many servers (PAM) ask for the account password through keyboard-interactive. The saved
+    /// password answers such a round **only** when all of these hold:
+    /// * it is the target host (a jump host's prompt is never answered from the vault here);
+    /// * the round is [`single_password_prompt`]: one hidden prompt that names a password and
+    ///   does not look like a one-time code, a second factor or a password change;
+    /// * a saved password for this hop is in `saved`: it came through `load_saved_secrets`, so it
+    ///   passed the same destination binding as for the password method, and the lease is still
+    ///   current (a lock since then means none);
+    /// * it has not gone out yet in this attempt, by either method (`Offered::passwords`).
+    ///
+    /// Anything else goes to the user. A later password-like round, or the password method after
+    /// it, means the server refused it: the user is asked and the refused notice is set.
     fn keyboard_interactive(&self, req: KbdIntRequest) -> BoxFuture<'_, Option<Vec<Secret>>> {
-        self.inner.keyboard_interactive(req)
+        let idx = req.hop.index;
+        let is_target = req.hop.index + 1 == req.hop.total;
+        let password_round = is_target && single_password_prompt(&req);
+        // One lock at a time (the guard is dropped at the end of this statement).
+        let saved = if password_round {
+            lock(&self.saved).password(idx)
+        } else {
+            None
+        };
+        if let Some(s) = saved {
+            let first = {
+                let mut offered = lock(&self.offered);
+                let first = offered.passwords.insert(idx);
+                if first {
+                    offered.passwords_by_kbd.insert(idx);
+                }
+                first
+            };
+            if first {
+                return Box::pin(async move { Some(vec![s]) });
+            }
+            // It went out already in this attempt and the server asks again: refused.
+            lock(&self.capture).saved_password_refused = true;
+        }
+        Box::pin(async move {
+            let ans = self.inner.keyboard_interactive(req).await;
+            if password_round
+                && let Some([a]) = ans.as_deref()
+                && !a.is_empty()
+            {
+                let mut c = lock(&self.capture);
+                c.password = Some(a.clone());
+                c.password_via = Some(VIA_KBD);
+            }
+            ans
+        })
     }
 
     fn user_name(&self, req: UserRequest) -> BoxFuture<'_, Option<String>> {
@@ -359,9 +487,10 @@ mod tests {
             let a = self.answer.map(Secret::new);
             Box::pin(async move { a })
         }
-        fn keyboard_interactive(&self, _: KbdIntRequest) -> BoxFuture<'_, Option<Vec<Secret>>> {
+        fn keyboard_interactive(&self, r: KbdIntRequest) -> BoxFuture<'_, Option<Vec<Secret>>> {
             self.asked.fetch_add(1, Ordering::SeqCst);
-            Box::pin(async { Some(vec![Secret::new("kbd")]) })
+            let n = r.prompts.len();
+            Box::pin(async move { Some((0..n).map(|_| Secret::new("kbd")).collect()) })
         }
         fn user_name(&self, _: nekoterm_core::ssh::UserRequest) -> BoxFuture<'_, Option<String>> {
             Box::pin(async { Some("typed-user".to_string()) })
@@ -593,6 +722,198 @@ mod tests {
         assert!(block_on(p.confirm_unknown_host(info)));
     }
 
+    /// One keyboard-interactive round on hop `index` of `total`: `(prompt text, echo)` per prompt.
+    fn kbd(index: usize, total: usize, prompts: &[(&str, bool)]) -> KbdIntRequest {
+        KbdIntRequest {
+            hop: hop(index, total),
+            name: Untrusted::line("", 80),
+            instructions: Untrusted::line("", 80),
+            prompts: prompts
+                .iter()
+                .map(|(t, echo)| KbdPrompt {
+                    text: Untrusted::line(t, 200),
+                    echo: *echo,
+                })
+                .collect(),
+        }
+    }
+    fn answers(a: Option<Vec<Secret>>) -> Vec<String> {
+        a.unwrap_or_default()
+            .iter()
+            .map(|s| s.expose().to_string())
+            .collect()
+    }
+
+    /// Owner report (rc.4): a PAM server (the built-in macOS sshd among them) asks for the password
+    /// through keyboard-interactive, one hidden "Password:" or "(user@host) Password:" prompt. The
+    /// saved password answers it once, without asking the user.
+    #[test]
+    fn one_hidden_password_prompt_gets_the_saved_password_once() {
+        for prompt in [
+            "Password:",
+            "Password: ",
+            "(u@h) Password:",
+            "(tester@host.example) Password:",
+            "Password for u@h:",
+            "u@h's password:",
+        ] {
+            let inner = Typed::new(Some("typed"));
+            let (p, cap) = make(inner.clone(), saved(&[(0, "saved")], &[]));
+            let got = answers(block_on(p.keyboard_interactive(kbd(
+                0,
+                1,
+                &[(prompt, false)],
+            ))));
+            assert_eq!(got, vec!["saved"], "{prompt}");
+            assert_eq!(inner.asked.load(Ordering::SeqCst), 0, "{prompt}");
+            assert!(lock(&cap).password.is_none(), "a saved value is not typed");
+            // A second round asking the same: the saved one was refused. The user is asked, and
+            // the notice is set.
+            let got = answers(block_on(p.keyboard_interactive(kbd(
+                0,
+                1,
+                &[(prompt, false)],
+            ))));
+            assert_eq!(got, vec!["kbd"], "{prompt}");
+            assert_eq!(inner.asked.load(Ordering::SeqCst), 1, "{prompt}");
+            let c = lock(&cap).take();
+            assert!(c.saved_password_refused, "{prompt}");
+            assert_eq!(text(&c.password).as_deref(), Some("kbd"), "{prompt}");
+        }
+    }
+
+    /// Once the saved password went out through keyboard-interactive, the password method does not
+    /// send it again in the same attempt: the user is asked, with the refused notice. And the
+    /// other way round.
+    #[test]
+    fn the_saved_password_goes_out_once_across_both_methods() {
+        // Keyboard-interactive first (PreferredAuthentications in ssh_config), refused, then password.
+        let inner = Typed::new(Some("typed"));
+        let (p, cap) = make(inner.clone(), saved(&[(0, "saved")], &[]));
+        let got = answers(block_on(p.keyboard_interactive(kbd(
+            0,
+            1,
+            &[("Password:", false)],
+        ))));
+        assert_eq!(got, vec!["saved"]);
+        assert_eq!(
+            text(&block_on(p.password(pw(0, 1, 1)))).as_deref(),
+            Some("typed")
+        );
+        assert_eq!(inner.asked.load(Ordering::SeqCst), 1);
+        let c = lock(&cap).take();
+        assert!(c.saved_password_refused);
+        assert_eq!(text(&c.password).as_deref(), Some("typed"));
+
+        // Password first (the store's order), refused, then keyboard-interactive.
+        let inner = Typed::new(Some("typed"));
+        let (p, _) = make(inner.clone(), saved(&[(0, "saved")], &[]));
+        assert_eq!(
+            text(&block_on(p.password(pw(0, 1, 1)))).as_deref(),
+            Some("saved")
+        );
+        let got = answers(block_on(p.keyboard_interactive(kbd(
+            0,
+            1,
+            &[("Password:", false)],
+        ))));
+        assert_eq!(got, vec!["kbd"], "not sent a second time");
+        assert_eq!(inner.asked.load(Ordering::SeqCst), 1);
+    }
+
+    /// The saved password never answers more than one prompt, an echoed prompt, a prompt that
+    /// looks like a one-time code, or a jump host's prompt. Those go to the user.
+    #[test]
+    fn the_saved_password_never_answers_other_keyboard_interactive_prompts() {
+        let cases: Vec<(&str, KbdIntRequest)> = vec![
+            (
+                "two prompts",
+                kbd(0, 1, &[("Password:", false), ("Password:", false)]),
+            ),
+            ("echoed", kbd(0, 1, &[("Password:", true)])),
+            ("code", kbd(0, 1, &[("Verification code:", false)])),
+            ("otp", kbd(0, 1, &[("One-time password:", false)])),
+            ("otp2", kbd(0, 1, &[("Password + OTP:", false)])),
+            ("token", kbd(0, 1, &[("Enter your token password:", false)])),
+            ("passcode", kbd(0, 1, &[("Passcode:", false)])),
+            ("2fa", kbd(0, 1, &[("2FA password:", false)])),
+            ("pin", kbd(0, 1, &[("PIN:", false)])),
+            ("new", kbd(0, 1, &[("New password:", false)])),
+            ("retype", kbd(0, 1, &[("Retype new password:", false)])),
+            ("not a password", kbd(0, 1, &[("Response:", false)])),
+            ("empty", kbd(0, 1, &[("", false)])),
+            ("jump hop", kbd(0, 2, &[("Password:", false)])),
+        ];
+        for (what, req) in cases {
+            let inner = Typed::new(Some("typed"));
+            // Both hops have a saved password: the jump hop's must not go out either.
+            let (p, cap) = make(inner.clone(), saved(&[(0, "saved"), (1, "saved1")], &[]));
+            let got = answers(block_on(p.keyboard_interactive(req)));
+            assert!(got.iter().all(|a| a == "kbd"), "{what}: {got:?}");
+            assert_eq!(inner.asked.load(Ordering::SeqCst), 1, "{what}");
+            let c = lock(&cap).take();
+            assert!(!c.saved_password_refused, "{what}");
+            assert!(
+                c.password.is_none(),
+                "{what}: only a password prompt is captured"
+            );
+        }
+    }
+
+    /// Without a saved password the user's answer to one hidden password prompt on the target is
+    /// captured as the password (for the save offer).
+    #[test]
+    fn a_typed_keyboard_interactive_password_is_captured() {
+        let inner = Typed::new(Some("typed"));
+        let (p, cap) = make(inner.clone(), SavedSecrets::none());
+        let got = answers(block_on(p.keyboard_interactive(kbd(
+            0,
+            1,
+            &[("(u@h) Password:", false)],
+        ))));
+        assert_eq!(got, vec!["kbd"]);
+        let c = lock(&cap).take();
+        assert_eq!(text(&c.password).as_deref(), Some("kbd"));
+        assert_eq!(c.password_via, Some(VIA_KBD));
+        assert!(!c.saved_password_refused);
+        // A jump hop's answer is not captured.
+        block_on(p.keyboard_interactive(kbd(0, 2, &[("Password:", false)])));
+        assert!(lock(&cap).take().password.is_none());
+        // The password method marks its own.
+        block_on(p.password(pw(0, 1, 1)));
+        let c = lock(&cap).take();
+        assert_eq!(text(&c.password).as_deref(), Some("typed"));
+        assert_eq!(c.password_via, Some(VIA_PASSWORD));
+    }
+
+    #[test]
+    fn password_prompt_texts() {
+        for t in [
+            "Password:",
+            "password: ",
+            "(alice@code-server.example) Password:",
+            "Password for root@new.example:",
+            "bob@pin-host's password:",
+            "Passwd:",
+        ] {
+            assert!(looks_like_password_prompt(t), "{t}");
+        }
+        for t in [
+            "",
+            "Verification code:",
+            "Enter passphrase for key:",
+            "(current) UNIX password:",
+            "Re-enter password:",
+            "Password (again):",
+            "Confirm password:",
+            "One time password:",
+            "Duo two-factor login",
+            "Response:",
+        ] {
+            assert!(!looks_like_password_prompt(t), "{t}");
+        }
+    }
+
     #[test]
     fn debug_output_never_shows_secrets() {
         let s = saved(&[(0, "hunter2")], &[(0, "correct horse")]);
@@ -603,6 +924,7 @@ mod tests {
         );
         let c = TypedCapture {
             password: Some(Secret::new("hunter2")),
+            password_via: Some(VIA_PASSWORD),
             passphrase: None,
             saved_password_refused: false,
         };
