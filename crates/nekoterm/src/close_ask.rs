@@ -9,11 +9,16 @@
 //! only when all three agree:
 //!
 //! * shell integration says the shell is at its prompt and no command has started (the prompt
-//!   mark is the last mark, no output mark after it);
+//!   mark is the last mark, no output mark after it), and it has sent a command mark (C) at least
+//!   once in this session, so a missing C means something (PowerShell without PSReadLine never
+//!   sends C; a nested PowerShell prompt sends no marks at all);
 //! * the OS says the shell itself is in the terminal's foreground;
-//! * no other live process is in the shell's session (Unix; a background job).
+//! * no other live process is in the shell's session (Unix; a background job), or, on Windows,
+//!   no live process the shell started, on any console (a GUI program, a `Start-Job` worker).
 //!
 //! Without shell integration there is no evidence, and the question is asked, as it always was.
+//! Not seen: work a PowerShell does on other threads of its own process (`Start-ThreadJob`,
+//! runspaces) once its prompt is back, and a program whose parent already ended.
 
 /// What the app knows about the session in a pane.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

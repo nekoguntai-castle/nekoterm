@@ -229,8 +229,8 @@ pub enum SessionProcs {
     Unknown,
 }
 
-/// See [`SessionProcs`]. Linux reads `/proc`; Windows has no sessions and answers `None` (its
-/// descendants of the console are already what [`foreground`] looks at); elsewhere `Unknown`.
+/// See [`SessionProcs`]. Linux reads `/proc`; Windows has no sessions and counts every live
+/// descendant of the shell, on any console (a GUI program, a `Start-Job` worker); elsewhere `Unknown`.
 pub fn session_procs(shell_pid: u32) -> SessionProcs {
     os::session_procs(shell_pid)
 }

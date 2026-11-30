@@ -11,6 +11,7 @@
 #   OSC 7    the current directory, as file://host/path (shown in the window title)
 #   OSC 133  prompt marks: A prompt starts, B command line starts, C output starts, D command ended
 #            with its exit status (so the terminal can jump between prompts and copy an output)
+#            A nested prompt (a breakpoint, Wait-Debugger) sends no marks: the outer command still runs.
 #
 # PowerShell keeps its location apart from the process directory (Set-Location does not change it),
 # so the operating system cannot say where a PowerShell pane is; this is how the title learns it.
@@ -74,6 +75,19 @@ function global:prompt {
     $ntOk = $?
     $ntLast = Get-Variable -Name LASTEXITCODE -Scope Global -ValueOnly -ErrorAction SilentlyContinue
     $e = [char]27; $bel = [char]7
+    if ($NestedPromptLevel -gt 0) {
+        # A nested prompt (a breakpoint, Wait-Debugger, $Host.EnterNestedPrompt()): the outer
+        # command is still running. No marks, so the terminal does not take this for the shell
+        # waiting at its prompt (closing the pane then asks), and no C for what is typed here.
+        $global:__nekoterm_prompted = $false
+        if ($null -ne $ntLast) { $global:LASTEXITCODE = $ntLast }
+        $text = $null
+        if ($null -ne $global:__nekoterm_orig_prompt) { $text = "$(& $global:__nekoterm_orig_prompt)" }
+        if ([string]::IsNullOrEmpty($text)) {
+            $text = "PS $($ExecutionContext.SessionState.Path.CurrentLocation)$('>' * ($NestedPromptLevel + 1)) "
+        }
+        return $text
+    }
     $ntOut = ''
     if ($global:__nekoterm_started) {
         # Success is $?. A failure is the native exit code only when $LASTEXITCODE changed since the

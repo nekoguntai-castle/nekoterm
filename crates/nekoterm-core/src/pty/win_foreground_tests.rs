@@ -278,3 +278,47 @@ fn an_idle_powershell_shell_is_in_its_own_foreground() {
         (crate::platform::shell_in_foreground(shell) == Some(true)).then_some(())
     });
 }
+
+/// Review of the rc.4 polish: Windows answered "nothing else runs" for every shell, so a program
+/// the shell started on no console or another console (a GUI program, `Start-Job`'s worker,
+/// `start`) never made closing the pane ask. Every live descendant of the shell counts now.
+#[test]
+fn a_program_the_shell_started_off_its_console_counts_as_running() {
+    use crate::platform::{SessionProcs, session_procs};
+    let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+    let wscript = PathBuf::from(root).join(r"System32\wscript.exe");
+    if !wscript.is_file() {
+        println!("SKIPPED: wscript.exe is not installed");
+        return;
+    }
+    let _g = lock();
+    let tmp = tempfile::tempdir().unwrap();
+    let js = tmp.path().join("sleep.js");
+    std::fs::write(&js, "WScript.Sleep(600000);\r\n").unwrap();
+    let (s, _rx) = spawn_cmd();
+    let shell = s.pid();
+    let _c = Cleanup(vec![shell]);
+    wait_fg("the shell", shell, |f| f.shell_is_foreground);
+    assert_eq!(session_procs(shell), SessionProcs::None, "an idle shell");
+    type_line(
+        &s,
+        &format!(
+            "start \"\" \"{}\" //B //Nologo \"{}\"",
+            wscript.display(),
+            js.display()
+        ),
+    );
+    let gui = wait_for("wscript", WAIT, || child_named(shell, "wscript.exe"));
+    wait_fg("the shell, back at its prompt", shell, |f| {
+        f.shell_is_foreground
+    });
+    assert_eq!(
+        session_procs(shell),
+        SessionProcs::Some,
+        "wscript {gui} runs"
+    );
+    terminate(gui);
+    wait_for("wscript gone", WAIT, || {
+        (session_procs(shell) == SessionProcs::None).then_some(())
+    });
+}
