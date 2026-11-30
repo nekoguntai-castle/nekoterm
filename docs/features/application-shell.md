@@ -236,7 +236,7 @@ single keyboard owner from state.
   keeps explicit variants: "Split pane ... with a local shell" (any pane) and "... with the same bookmark" (any pane that
   came from a bookmark, local profiles included).
 * **Default keys added in rc.4** (through `NEW_DEFAULTS`, so a chord the user already bound to something else stays theirs
-  and the action goes without its default): Reconnect this tab Ctrl+Shift+R, New group Ctrl+Shift+F6 (not G: scrollback search uses Ctrl+Shift+G), split with the same
+  and the action goes without its default): Reconnect this tab Ctrl+Shift+R, New group Ctrl+Shift+F6 (not G, which stays free; Find in terminal is Ctrl+Shift+H), split with the same
   bookmark Ctrl+Shift+F1 (right) and Ctrl+Shift+F2 (down), broadcast to this tab Ctrl+Shift+F3, to all tabs
   Ctrl+Shift+F4, stop broadcast Ctrl+Shift+F5. They are function keys on purpose: Ctrl+Alt+Shift+letter is what AltGr+Shift+letter produces on some layouts.
 * **Review follow-ups (rc.4).**
