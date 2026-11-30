@@ -44,11 +44,13 @@ pub enum Foreground {
 }
 
 impl Foreground {
-    /// From `platform::foreground`: `None` is "could not say".
-    pub fn from_os(f: Option<&nekoterm_core::platform::Foreground>) -> Foreground {
-        match f {
-            Some(f) if f.shell_is_foreground => Foreground::Shell,
-            Some(_) => Foreground::Child,
+    /// From `platform::shell_in_foreground`: `None` is "could not say". Not from
+    /// `platform::foreground`, which also needs the foreground's directory and so says nothing
+    /// for a PowerShell (rc.4 on-screen item 8: an idle PowerShell tab always asked).
+    pub fn from_os(shell_in_foreground: Option<bool>) -> Foreground {
+        match shell_in_foreground {
+            Some(true) => Foreground::Shell,
+            Some(false) => Foreground::Child,
             None => Foreground::Unknown,
         }
     }
@@ -204,14 +206,8 @@ mod tests {
 
     #[test]
     fn the_os_answer_maps_to_the_foreground() {
-        use nekoterm_core::platform::{Foreground as Os, OsDir};
-        let os = |shell| Os {
-            group: 7,
-            shell_is_foreground: shell,
-            cwd: OsDir::from_os(std::path::PathBuf::from("/")),
-        };
-        assert_eq!(Foreground::from_os(Some(&os(true))), Foreground::Shell);
-        assert_eq!(Foreground::from_os(Some(&os(false))), Foreground::Child);
+        assert_eq!(Foreground::from_os(Some(true)), Foreground::Shell);
+        assert_eq!(Foreground::from_os(Some(false)), Foreground::Child);
         assert_eq!(Foreground::from_os(None), Foreground::Unknown);
     }
 }

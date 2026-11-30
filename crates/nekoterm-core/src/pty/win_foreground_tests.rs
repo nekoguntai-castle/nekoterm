@@ -237,3 +237,44 @@ fn platform_foreground_a_gui_program_is_not_the_foreground() {
 fn platform_foreground_of_a_dead_pid_is_none() {
     assert!(foreground_now(u32::MAX - 1).is_none());
 }
+
+/// rc.4 on-screen item 8: closing an idle local PowerShell tab still asked "still has a running
+/// session". The close question needs the OS to say the shell itself is in the foreground, and it
+/// asked `platform::foreground`, which gives nothing at all for a PowerShell (its process directory
+/// is not trusted). Whether the shell is in the foreground does not depend on a directory.
+#[test]
+fn an_idle_powershell_shell_is_in_its_own_foreground() {
+    let Some(ps) = powershell() else { return };
+    let _g = lock();
+    let spec = crate::spec::SpawnSpec {
+        exec: ps.into(),
+        args: vec!["-NoLogo".into(), "-NoProfile".into()],
+        cwd: None,
+        env: std::env::vars_os().collect(),
+        cols: 100,
+        rows: 30,
+    };
+    let (s, _rx) = Session::spawn("t-ps-idle", spec).expect("spawn powershell.exe");
+    let shell = s.pid();
+    let _c = Cleanup(vec![shell]);
+    wait_for("powershell's console", WAIT, || {
+        group_now(shell).filter(|g| *g == shell)
+    });
+    // No OS directory for a PowerShell, by design: not what the close question may depend on.
+    assert!(crate::platform::foreground(shell).is_none());
+    assert_eq!(
+        crate::platform::shell_in_foreground(shell),
+        Some(true),
+        "an idle PowerShell must count as the shell in the foreground"
+    );
+    // A program it runs is the foreground, and the shell is not.
+    type_line(&s, "ping -t 127.0.0.1");
+    let ping = wait_for("ping", WAIT, || child_named(shell, "ping.exe"));
+    wait_for("ping in the foreground", WAIT, || {
+        (crate::platform::shell_in_foreground(shell) == Some(false)).then_some(())
+    });
+    terminate(ping);
+    wait_for("the shell again", WAIT, || {
+        (crate::platform::shell_in_foreground(shell) == Some(true)).then_some(())
+    });
+}

@@ -562,7 +562,7 @@ impl TerminalView {
         };
         let look = match t.session.local_pid() {
             Some(pid) => LocalLook {
-                foreground: Foreground::from_os(nekoterm_core::platform::foreground(pid).as_ref()),
+                foreground: Foreground::from_os(nekoterm_core::platform::shell_in_foreground(pid)),
                 prompt: t
                     .shared
                     .shell
