@@ -39,7 +39,7 @@ behaviour of the window itself.
 * **Connecting from a bookmark** builds the SSH options in `connect/mapping.rs` (a jump bookmark's own proxy
   or legacy-algorithm setting is honoured where the engine can and refused otherwise, never dropped), fills in saved passwords and passphrases through
   the prompter (you are only asked for what is missing; a saved password also answers one hidden password prompt of
-  keyboard-interactive on the target host, once per attempt, see "Saved password and a keyboard-interactive server" in
+  keyboard-interactive on the target host, once per attempt, while the password method is on for it, see "Saved password and a keyboard-interactive server" in
   `usage.md`), offers "save password?" after a login with a typed password (password method, or that single
   keyboard-interactive prompt), updates
   last-used and history, reports failed startup forwards in the tab, and resolves jump-host references at connect time.
