@@ -199,6 +199,30 @@ pub fn row_dot(
             }),
     }
 }
+/// What the bookmark part of the sidebar shows (the Recent section below it is its own).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BodyKind {
+    /// The first-run welcome: no bookmarks at all.
+    Welcome,
+    /// A search, or a list that is filtered down to nothing.
+    NoRows,
+    List,
+}
+
+/// `nodes_empty`: the store has no bookmarks or groups. Recent entries (a quick connect leaves
+/// one) do not make the bookmark part any less empty. A search that found nothing is not the
+/// welcome either.
+pub fn body_kind(nodes_empty: bool, rows_empty: bool, query_empty: bool) -> BodyKind {
+    if rows_empty {
+        if nodes_empty && query_empty {
+            BodyKind::Welcome
+        } else {
+            BodyKind::NoRows
+        }
+    } else {
+        BodyKind::List
+    }
+}
 
 /// Kinds the app can open. Any other kind is an `Unknown` session: listed, read-only, never opened.
 pub fn kind_available(kind: &str) -> bool {
@@ -2117,12 +2141,14 @@ impl Render for Sidebar {
                     .child(msg)
                     .into_any_element()
             }
-            // The first-run welcome only when there are no bookmarks at all, not when a search found none.
+            // The first-run welcome when there are no bookmarks at all (Recent entries from a quick
+            // connect do not change that), not when a search found none.
             Some(l)
-                if l.nodes.is_empty()
-                    && l.recents.is_empty()
-                    && l.used.is_empty()
-                    && self.query.is_empty() =>
+                if body_kind(
+                    l.nodes.is_empty(),
+                    self.rows.is_empty(),
+                    self.query.is_empty(),
+                ) == BodyKind::Welcome =>
             {
                 self.render_empty(p, cx)
             }
@@ -2440,6 +2466,17 @@ mod tests {
     use super::*;
     use nekoterm_store::bookmarks::build_tree;
     use nekoterm_store::model::Group;
+
+    #[test]
+    fn body_is_the_welcome_with_no_bookmarks_even_when_recents_exist() {
+        // After a quick connect: no bookmarks, no rows, an empty search.
+        assert_eq!(body_kind(true, true, true), BodyKind::Welcome);
+        // A search that finds nothing is not the welcome.
+        assert_eq!(body_kind(true, true, false), BodyKind::NoRows);
+        assert_eq!(body_kind(false, true, false), BodyKind::NoRows);
+        assert_eq!(body_kind(false, true, true), BodyKind::NoRows);
+        assert_eq!(body_kind(false, false, true), BodyKind::List);
+    }
 
     fn grp(id: &str, parent: Option<&str>, order: i64) -> Group {
         Group {
