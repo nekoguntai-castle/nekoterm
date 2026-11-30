@@ -94,6 +94,7 @@ sleep 9
 shot a03-saved-after-the-unlock
 check "A: the keychain was chosen (not the vault)" '[ "$(dbc "SELECT value FROM settings WHERE key = '"'"'secret_backend_resolved'"'"'")" = "\"keychain\"" ]'
 check "A: the password has a binding row, so it will be used" '[ "$(dbc "SELECT count(*) FROM secret_bindings")" -ge 1 ]'
+check "A: the Tab walk put the typed host and user into the right fields" "[ \"\$(dbc \"SELECT host || '|' || username FROM bookmarks WHERE title = 'First'\")\" = '127.0.0.1|tester' ]"
 check "A: no password in the log or the database" '! grep -aq "$PASSWORD" "$OUT/app.log" && ! grep -aq "$PASSWORD" "$DATA/nekoterm.db"'
 
 # --- B: locked again; cancel the wait

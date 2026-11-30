@@ -3,6 +3,9 @@
 # The form is walked with the keyboard, not with pixel positions. The editor keeps the focused field
 # scrolled into view, so nothing here needs to know where on the screen a row is.
 #
+# These counts are checked by the scripts that use them (e2e-app.sh and e2e-keychain-wait.sh read the saved
+# bookmark back from the database: the typed title, host and user, and a saved password).
+#
 # Tab stops of a NEW SSH bookmark, in order (the order is the layout order; a stop added or removed in
 # the editor changes the counts below, and these scripts fail loudly then: the saved host or password
 # would be wrong):

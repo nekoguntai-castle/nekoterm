@@ -1,6 +1,7 @@
-//! The "Background" group of Settings, Terminal page: a look picked by plain name (Solid,
-//! Frosted, Tinted, Clear, Image), the window opacity with the effect behind it, a background
-//! picture with how it is placed and dimmed, and the minimum text contrast.
+//! The "Look" section of Settings, Terminal page: a look picked by plain name (Solid, Frosted,
+//! Tinted, Clear, Image) as the one control; under it the window opacity, then only what the
+//! look needs (the window effect for a see-through look with a picture, the picture with how it is
+//! placed and dimmed for Image), and the minimum text contrast.
 //!
 //! The rules (what turns the effect on, what each name means, what is a preset and what is
 //! Custom) are in `bg_effect`, `bg_image` and `readable`; this file draws them and writes the
@@ -36,8 +37,8 @@ pub struct BgUi {
     /// The last answer about a picture the person picked or typed: (ok, text).
     pub msg: Option<(bool, String)>,
     last_flush: Option<Instant>,
-    /// The Image tile was clicked and no picture is accepted yet: the picture controls show.
-    pub image_wanted: bool,
+    /// Rows shown beyond what the look needs (see `bg_effect::Wanted`).
+    pub wanted: bg_effect::Wanted,
     /// Numbers the picture checks, so a stale answer is dropped.
     pub checks: bg_image::Latest,
     pub _subs: Vec<Subscription>,
@@ -71,7 +72,7 @@ impl BgUi {
             path,
             msg: None,
             last_flush: None,
-            image_wanted: false,
+            wanted: Default::default(),
             checks: Default::default(),
             _subs: vec![sub],
         }
@@ -219,7 +220,10 @@ impl SettingsDialog {
     }
 
     fn bg_pick_preset(&mut self, p: Preset, cx: &mut Context<Self>) {
-        self.bg.image_wanted = p == Preset::Image;
+        self.bg.wanted = bg_effect::Wanted {
+            picture: p == Preset::Image,
+            effect: false,
+        };
         // Whatever picture check is still running belongs to an older choice.
         self.bg.checks.next();
         let c = bg_effect::preset_change(p, &look_of(&self.s));
@@ -717,7 +721,7 @@ impl SettingsDialog {
     /// preset (`bg_effect::controls_for`). The stored settings are the same as before.
     pub(super) fn render_background(&mut self, p: &Palette, cx: &mut Context<Self>) -> Div {
         let look = look_of(&self.s);
-        let show = bg_effect::controls_for(bg_effect::preset_of(&look), self.bg.image_wanted);
+        let show = bg_effect::controls_for(bg_effect::preset_of(&look), self.bg.wanted);
         let presets = self.bg_presets(p, cx);
         let mut col = div()
             .flex()

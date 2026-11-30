@@ -44,6 +44,9 @@ const MIN_MEASURED: &[(SettingsSection, usize, usize)] = &[
     (SettingsSection::Secrets, 2, 1),
     (SettingsSection::Profiles, 1, 0),
 ];
+/// Fewest form rows and segmented controls the Terminal page must measure with every Look control
+/// shown (the window effect and the picture rows included): (rows, segmented controls).
+const MIN_CUSTOM_LOOK: (usize, usize) = (17, 5);
 /// Layout rounding.
 const SLACK: f32 = 0.6;
 
@@ -318,6 +321,12 @@ fn sweep(cx: &mut TestAppContext, win: (f32, f32), problems: &mut Vec<String>) {
             Some(show_every_look_control),
         );
         problems.extend(r.problems);
+        if r.rows < MIN_CUSTOM_LOOK.0 || r.segmented < MIN_CUSTOM_LOOK.1 {
+            problems.push(format!(
+                "{at}: measured {} form rows and {} segmented controls, at least {} and {} expected (MIN_CUSTOM_LOOK)",
+                r.rows, r.segmented, MIN_CUSTOM_LOOK.0, MIN_CUSTOM_LOOK.1
+            ));
+        }
         for id in &r.wrapped {
             problems.push(format!("{at}: segmented control {id:?} wraps"));
         }

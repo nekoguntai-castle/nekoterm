@@ -115,6 +115,9 @@ key Return 3.0
 shot 13-vault-created-back-in-editor
 key ctrl+Return 2.5
 shot 14-bookmark-saved-with-password
+# The editor was walked by Tab counts (lib-editor.sh): the saved bookmark must hold what was typed where.
+check "the Tab walk put the typed title, host and user into the right fields" "[ \"\$(dbc \"SELECT title || '|' || host || '|' || username FROM bookmarks WHERE title = 'Fixture'\")\" = 'Fixture|127.0.0.1|tester' ]"
+check "the Tab walk put the typed password into the Password field (a vault secret exists)" "[ \"\$(dbc \"SELECT count(*) FROM vault_secrets WHERE slot = 'password'\")\" -ge 1 ]"
 check "no password in the app log" "! grep -q '$PASSWORD' '$OUT/app.log'"
 check "no master password in the app log" "! grep -q 'correct horse' '$OUT/app.log'"
 check "the database file does not contain the password" "! grep -aq '$PASSWORD' '$DATA/nekoterm.db'"

@@ -853,7 +853,7 @@ static REGISTRY: &[SettingInfo] = &[
         Kind::Text,
         DefaultValue::Absent(&DefaultValue::Text("")),
         Some(Page::Terminal),
-        "Background image",
+        "Picture",
         "A picture behind the terminal text (PNG, JPEG, WebP, GIF or BMP, up to 20 MB). The path stays on this PC",
     )
     .profile()
@@ -864,7 +864,7 @@ static REGISTRY: &[SettingInfo] = &[
         Kind::Text,
         DefaultValue::Absent(&DefaultValue::Text("")),
         None,
-        "Kept background image",
+        "Kept picture",
         "The picture the person chose before switching to a look without one; brought back by the Image look. The path stays on this PC",
     )
     .local_path(),
@@ -873,7 +873,7 @@ static REGISTRY: &[SettingInfo] = &[
         Kind::Choice(IMAGE_FITS),
         DefaultValue::Absent(&DefaultValue::Text("fill")),
         Some(Page::Terminal),
-        "Image fit",
+        "Picture fit",
         "Fill covers the area (crops), Fit shows all of it, Center keeps its size, Tile repeats it",
     )
     .profile()
@@ -883,7 +883,7 @@ static REGISTRY: &[SettingInfo] = &[
         Kind::Choice(IMAGE_POSITIONS),
         DefaultValue::Absent(&DefaultValue::Text("center")),
         Some(Page::Terminal),
-        "Image position",
+        "Picture position",
         "Where the image sits when it does not fill the area",
     )
     .profile()
@@ -893,7 +893,7 @@ static REGISTRY: &[SettingInfo] = &[
         Kind::Int { min: 0, max: 90 },
         DefaultValue::Absent(&DefaultValue::Int(60)),
         Some(Page::Terminal),
-        "Image dimming",
+        "Picture dimming",
         "How much of the terminal background colour is laid over the image so text stays readable",
     )
     .profile()

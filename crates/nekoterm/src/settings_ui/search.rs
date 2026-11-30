@@ -345,9 +345,15 @@ impl SettingsDialog {
         self.show_row(section, hit.key(), cx);
     }
 
-    fn show_row(&mut self, section: SettingsSection, key: &'static str, cx: &mut Context<Self>) {
+    pub(super) fn show_row(
+        &mut self,
+        section: SettingsSection,
+        key: &'static str,
+        cx: &mut Context<Self>,
+    ) {
         self.go_to(section, cx);
-        // A hit on a picture row needs the picture controls, which show only for a look that uses one.
+        // A hit on a row that the current look does not draw (a picture row, the window effect)
+        // shows it, for as long as the page stays.
         if [
             crate::bg_image::KEY,
             crate::bg_image::FIT_KEY,
@@ -356,7 +362,10 @@ impl SettingsDialog {
         ]
         .contains(&key)
         {
-            self.bg.image_wanted = true;
+            self.bg.wanted.picture = true;
+        }
+        if key == crate::bg_effect::EFFECT_KEY {
+            self.bg.wanted.effect = true;
         }
         self.clear_search(cx);
         self.scroll.set_offset(gpui::point(px(0.0), px(0.0)));
@@ -455,6 +464,20 @@ impl SettingsDialog {
     /// with the settings. (Setting a widget's value does not emit its change event, so nothing
     /// is written twice.)
     pub(super) fn sync_widgets(&mut self, keys: &[&str], cx: &mut Context<Self>) {
+        // A reset or revert of a Look value ends what was asked to be shown for it.
+        if keys.iter().any(|k| {
+            [
+                crate::bg_effect::OPACITY_KEY,
+                crate::bg_effect::EFFECT_KEY,
+                crate::bg_image::KEY,
+                crate::bg_image::FIT_KEY,
+                crate::bg_image::POSITION_KEY,
+                crate::bg_image::DIM_KEY,
+            ]
+            .contains(k)
+        }) {
+            self.bg.wanted = Default::default();
+        }
         for key in keys {
             match *key {
                 "font_family" => {
@@ -470,7 +493,8 @@ impl SettingsDialog {
                 "theme_id" => {
                     let id = self.s.theme_id.clone();
                     self.pick.follow(&id);
-                    cx.emit(AppRequest::ThemePreview(Some(id)));
+                    // The choice is the saved theme now: nothing is previewed.
+                    cx.emit(AppRequest::ThemePreview(self.pick.preview(&id)));
                 }
                 "scrollback_lines" => {
                     let v = f64::from(self.s.scrollback_lines);

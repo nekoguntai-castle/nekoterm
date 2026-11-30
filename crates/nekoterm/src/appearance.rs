@@ -136,6 +136,11 @@ pub fn chrome_theme_id(s: &AppSettings) -> String {
     resolve(s, None, &Default::default()).values.theme_id
 }
 
+/// The theme a tab shows when it is not the saved one (its bookmark or profile sets its own).
+pub fn tab_theme_override(saved: &str, resolved: &str) -> Option<String> {
+    (saved != resolved).then(|| resolved.to_string())
+}
+
 /// Look a theme up, falling back to the first built-in (a deleted theme must not break tabs).
 pub fn find_theme<'a>(themes: &'a [Theme], id: &str) -> &'a Theme {
     themes
@@ -388,5 +393,11 @@ mod tests {
             ),
             "builtin:neko-light"
         );
+    }
+
+    #[test]
+    fn a_tab_with_its_own_theme_is_told_apart_from_the_saved_one() {
+        assert_eq!(tab_theme_override("a", "a"), None);
+        assert_eq!(tab_theme_override("a", "b").as_deref(), Some("b"));
     }
 }

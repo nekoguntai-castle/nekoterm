@@ -339,14 +339,24 @@ pub struct Controls {
     pub picture: bool,
 }
 
-/// `image_wanted`: the Image tile was clicked and no picture has been accepted yet (the picker
-/// was cancelled, or the path is still being typed), so the picture controls are needed to
-/// finish the choice.
-pub fn controls_for(p: Preset, image_wanted: bool) -> Controls {
+/// What the person asked to see beyond what the look itself needs (a search hit on a row that is
+/// not drawn for the current look, the Image tile before a picture is accepted). It is dropped
+/// when the page is left, when a tile is picked and when a Look value is reset or reverted, so
+/// it never outlives the reason it was set.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Wanted {
+    /// The picture controls, to finish choosing Image (the picker was cancelled, a path is being
+    /// typed) or to reach a picture row.
+    pub picture: bool,
+    /// The window effect row (a search hit on it).
+    pub effect: bool,
+}
+
+pub fn controls_for(p: Preset, wanted: Wanted) -> Controls {
     Controls {
         opacity: true,
-        effect: p == Preset::Custom,
-        picture: matches!(p, Preset::Image | Preset::Custom) || image_wanted,
+        effect: p == Preset::Custom || wanted.effect,
+        picture: matches!(p, Preset::Image | Preset::Custom) || wanted.picture,
     }
 }
 
@@ -606,7 +616,15 @@ mod tests {
 
     #[test]
     fn the_look_section_shows_only_what_the_preset_needs() {
-        let c = |p, w| controls_for(p, w);
+        let c = |p, w: bool| {
+            controls_for(
+                p,
+                Wanted {
+                    picture: w,
+                    effect: false,
+                },
+            )
+        };
         for p in [
             Preset::Solid,
             Preset::Frosted,
@@ -643,10 +661,23 @@ mod tests {
     }
 
     #[test]
-    fn an_image_tile_without_a_picture_yet_shows_the_picture_controls() {
-        assert!(controls_for(Preset::Solid, true).picture);
-        assert!(!controls_for(Preset::Solid, false).picture);
-        assert!(!controls_for(Preset::Frosted, true).effect);
+    fn what_was_asked_for_shows_its_controls_and_only_those() {
+        let pic = Wanted {
+            picture: true,
+            effect: false,
+        };
+        let eff = Wanted {
+            picture: false,
+            effect: true,
+        };
+        assert!(controls_for(Preset::Solid, pic).picture);
+        assert!(!controls_for(Preset::Solid, pic).effect);
+        assert!(
+            controls_for(Preset::Frosted, eff).effect,
+            "a search hit on the effect row"
+        );
+        assert!(!controls_for(Preset::Frosted, eff).picture);
+        assert!(!controls_for(Preset::Solid, Wanted::default()).picture);
     }
     #[test]
     fn the_effect_choices_match_the_registry_values() {
