@@ -344,6 +344,8 @@ pub struct Terminal {
     pub shared: Arc<Shared>,
     size: (u16, u16),
     theme: Arc<Mutex<Arc<Theme>>>,
+    /// The grid started with the text of an earlier session (see `history`).
+    carried: bool,
 }
 
 /// Emulator options that can change while the terminal runs.
@@ -433,16 +435,11 @@ impl Terminal {
             lines: usize::from(rows),
         };
         let mut fresh = Term::new(config, &dims, listener.clone());
+        let carried = carry.is_some();
         if let Some(old) = carry {
-            let (h, m) = crate::clock::local_hour_minute();
             // The old emulator no longer parses (its session was closed first); a lock held by
-            // its last batch is waited for.
-            crate::history::carry_over(
-                &mut old.lock(),
-                &mut fresh,
-                &crate::history::marker_text(h, m),
-                opts.config(),
-            );
+            // its last batch is waited for. The marker line comes with the first output.
+            crate::history::carry_grid(&mut old.lock(), &mut fresh, opts.config());
         }
         let term = Arc::new(FairMutex::new(fresh));
 
@@ -451,7 +448,7 @@ impl Terminal {
         let thread_shared = shared.clone();
         std::thread::Builder::new()
             .name("term-parse".into())
-            .spawn(move || parse_loop(events, thread_term, thread_shared, listener))
+            .spawn(move || parse_loop(events, thread_term, thread_shared, listener, carried))
             .map_err(|e| format!("could not start parser thread: {e}"))?;
 
         Ok((
@@ -461,6 +458,7 @@ impl Terminal {
                 shared,
                 size: (cols, rows),
                 theme,
+                carried,
             },
             wake_rx,
         ))
@@ -515,6 +513,12 @@ impl Terminal {
         self.shared.notify.mark();
     }
 
+    /// This terminal holds text worth handing to a successor: it printed something, or it started
+    /// with an earlier session's.
+    pub fn has_text(&self) -> bool {
+        self.carried || self.shared.bytes.load(Ordering::Relaxed) > 0
+    }
+
     /// Current size in columns and rows.
     pub fn size(&self) -> (u16, u16) {
         self.size
@@ -567,8 +571,12 @@ fn parse_loop(
     term: Arc<FairMutex<Term<Listener>>>,
     shared: Arc<Shared>,
     listener: Listener,
+    carried: bool,
 ) {
     let mut parser = Parser::new(listener.session.clone());
+    // A session that replaces an earlier one marks the join when it first prints, not before: one
+    // that fails at once leaves no marker behind.
+    let mut marker_due = carried;
     let mut batch: Vec<Bytes> = Vec::new();
     let mut end: Option<SessionEnd> = None;
     while end.is_none() {
@@ -593,6 +601,10 @@ fn parse_loop(
             tell_log_trouble(&shared);
         }
         if !batch.is_empty() {
+            if std::mem::take(&mut marker_due) {
+                let (h, m) = crate::clock::local_hour_minute();
+                crate::history::write_marker(&mut term.lock(), &crate::history::marker_text(h, m));
+            }
             parse_batch(&mut parser, &term, &shared, &batch);
             shared.bytes.fetch_add(total as u64, Ordering::Relaxed);
             shared
@@ -865,6 +877,90 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Every line of the grid, scrollback included, trailing blanks cut.
+    fn grid_lines(t: &Terminal) -> Vec<String> {
+        use alacritty_terminal::index::{Column, Point};
+        let term = t.term.lock();
+        (term.topmost_line().0..=term.bottommost_line().0)
+            .map(|l| {
+                term.bounds_to_string(
+                    Point::new(alacritty_terminal::index::Line(l), Column(0)),
+                    Point::new(alacritty_terminal::index::Line(l), term.last_column()),
+                )
+                .trim_end()
+                .to_string()
+            })
+            .collect()
+    }
+
+    /// A terminal for a new session that takes over the text of `old`.
+    fn rig_after(old: &Terminal) -> Rig {
+        let session = Arc::new(FakeSession {
+            written: Mutex::new(Vec::new()),
+            writes: Mutex::new(Vec::new()),
+            closed: AtomicBool::new(false),
+        });
+        let (out, rx) = channel();
+        let connected = Connected {
+            session: session.clone(),
+            events: Box::new(FakeEvents(rx)),
+        };
+        let (term, wake) = Terminal::start_carrying(
+            connected,
+            40,
+            10,
+            Arc::new(Theme::default()),
+            EmuOptions::default(),
+            None,
+            Some(old.term.clone()),
+        )
+        .expect("start");
+        Rig {
+            term,
+            wake,
+            out,
+            session,
+        }
+    }
+
+    #[test]
+    fn a_session_that_replaces_another_marks_the_join_with_its_first_output_only() {
+        let mut first = rig();
+        first.send("old line\r\n\x1b[?2004h");
+        settle(&mut first);
+        assert!(first.term.has_text());
+        let mut second = rig_after(&first.term);
+        // Nothing printed yet (a connection that fails at once): the old text, and no marker.
+        let before = grid_lines(&second.term);
+        assert!(before.iter().any(|l| l == "old line"), "{before:?}");
+        assert!(
+            !before.iter().any(|l| l.contains("reconnected")),
+            "{before:?}"
+        );
+        assert!(second.term.has_text(), "it holds text to hand on");
+        // The old emulator gave its text up: it exists once.
+        assert!(!grid_lines(&first.term).iter().any(|l| l == "old line"));
+        // The old session's bracketed paste is not on in the new one.
+        assert!(
+            !second
+                .term
+                .term
+                .lock()
+                .mode()
+                .contains(alacritty_terminal::term::TermMode::BRACKETED_PASTE)
+        );
+        second.send("new banner\r\n");
+        settle(&mut second);
+        let after = grid_lines(&second.term);
+        let marker = after
+            .iter()
+            .position(|l| l.contains("reconnected at"))
+            .unwrap_or_else(|| panic!("no marker: {after:?}"));
+        let old = after.iter().position(|l| l == "old line").expect("old");
+        let new = after.iter().position(|l| l == "new banner").expect("new");
+        assert!(old < marker && marker < new, "{after:?}");
     }
 
     /// Wait until the parser has applied everything sent so far (a DECSET is in the mode flags).

@@ -9,7 +9,7 @@
 //! can leak into the new one.
 
 use alacritty_terminal::event::EventListener;
-use alacritty_terminal::grid::{Dimensions, Scroll};
+use alacritty_terminal::grid::{Dimensions, Grid, Scroll};
 use alacritty_terminal::index::{Column, Line};
 use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::{Config, Term, TermMode};
@@ -54,14 +54,10 @@ fn last_used_row<T>(term: &Term<T>) -> Option<usize> {
 }
 
 /// Move the grid of `old` (its scrollback and its screen) into `new`, a terminal that has not
-/// received anything yet, write `marker` below the last used row, and leave `new` at the size it
-/// had on entry. `config` is applied last (the scrollback limit may have changed since).
-pub fn carry_over<T: EventListener>(
-    old: &mut Term<T>,
-    new: &mut Term<T>,
-    marker: &str,
-    config: Config,
-) {
+/// received anything yet, leaving `old` empty (the text exists once, not twice), and put `new` at
+/// the size it had on entry. `config` is applied last (the scrollback limit may have changed
+/// since). The marker line is [`write_marker`], once the new session has printed something.
+pub fn carry_grid<T: EventListener>(old: &mut Term<T>, new: &mut Term<T>, config: Config) {
     let (target_cols, target_lines) = (new.columns(), new.screen_lines());
     // The primary screen holds the shell's text; a program on the alternate screen is not kept.
     if old.mode().contains(TermMode::ALT_SCREEN) {
@@ -74,19 +70,25 @@ pub fn carry_over<T: EventListener>(
         cols: old.columns(),
         lines: old.screen_lines(),
     });
-    // Copied, not moved: the old emulator is kept by the tab until a session really connects (a
-    // failed attempt hands it on again).
-    *new.grid_mut() = old.grid().clone();
+    *new.grid_mut() = std::mem::replace(old.grid_mut(), Grid::new(1, 1, 0));
     new.set_options(config);
+    new.resize(Size {
+        cols: target_cols,
+        lines: target_lines,
+    });
     new.scroll_display(Scroll::Bottom);
+}
 
-    // Below the last used row (or on the first row of an empty screen); a full screen scrolls.
-    let lines = new.screen_lines();
-    let used = last_used_row(new);
+/// Write the dim `marker` line below the last used row of `term` (on the first row of an empty
+/// screen; a full screen scrolls), with the colours reset, and leave the cursor on the next row.
+pub fn write_marker<T: EventListener>(term: &mut Term<T>, marker: &str) {
+    term.scroll_display(Scroll::Bottom);
+    let lines = term.screen_lines();
+    let used = last_used_row(term);
     if let Some(r) = used {
         // The old last row ends there: the marker must not read as its continuation.
-        let last = new.last_column();
-        new.grid_mut()[Line(r as i32)][last]
+        let last = term.last_column();
+        term.grid_mut()[Line(r as i32)][last]
             .flags
             .remove(Flags::WRAPLINE);
     }
@@ -99,13 +101,20 @@ pub fn carry_over<T: EventListener>(
     // The text of the marker is ours, but a control character in it would run as a command.
     let clean: String = marker.chars().filter(|c| !c.is_control()).collect();
     out.push_str(&format!("\x1b[0m\x1b[2m{clean}\x1b[0m\r\n"));
-    Processor::<alacritty_terminal::vte::ansi::StdSyncHandler>::new().advance(new, out.as_bytes());
+    Processor::<alacritty_terminal::vte::ansi::StdSyncHandler>::new().advance(term, out.as_bytes());
+}
 
-    new.resize(Size {
-        cols: target_cols,
-        lines: target_lines,
-    });
-    new.scroll_display(Scroll::Bottom);
+/// [`carry_grid`] and [`write_marker`] in one (the tests; the app writes the marker when the new
+/// session first prints).
+#[cfg(test)]
+pub fn carry_over<T: EventListener>(
+    old: &mut Term<T>,
+    new: &mut Term<T>,
+    marker: &str,
+    config: Config,
+) {
+    carry_grid(old, new, config);
+    write_marker(new, marker);
 }
 
 #[cfg(test)]
@@ -323,6 +332,23 @@ mod tests {
         let text = all_text(&new);
         assert!(text.iter().any(|l| l == "n199"));
         assert!(!text.iter().any(|l| l == "n0"));
+    }
+
+    #[test]
+    fn the_grid_moves_to_the_new_emulator_and_the_marker_waits() {
+        let mut old = old_session();
+        let mut new = term(40, 5, 100);
+        carry_grid(&mut old, &mut new, cfg(100));
+        let text = all_text(&new);
+        assert!(text.iter().any(|l| l == "line 0"));
+        assert!(
+            !text.iter().any(|l| l.contains("reconnected")),
+            "no marker yet"
+        );
+        // The old emulator holds none of it any more: the text exists once.
+        assert!(all_text(&old).iter().all(|l| l.is_empty()));
+        write_marker(&mut new, &marker());
+        assert!(all_text(&new).iter().any(|l| l == &marker()));
     }
 
     #[test]

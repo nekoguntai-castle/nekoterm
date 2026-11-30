@@ -163,21 +163,30 @@ behaviour of the window itself.
 ## Find in the terminal, reconnect history, close questions
 
 * **Find bar** (`find.rs` the pure model, `view/find_ui.rs` the bar and its keys, `view.rs` the highlight painting). The action
-  `find_in_terminal` (Ctrl+Shift+G, palette, right-click menu "Find in terminal") opens a bar in the pane's terminal view, so it works for
+  `find_in_terminal` (Ctrl+Shift+H, palette, right-click menu "Find in terminal") opens a bar in the pane's terminal view, so it works for
   local, SSH, telnet and serial panes alike. Ctrl+Shift+F is the bookmark search and plain Ctrl+F is never taken. The search runs over the
   whole emulator grid, scrollback included, with `alacritty_terminal`'s `RegexIter`; the query is escaped unless the regex switch is on, and
   the case rule is written into the pattern (the emulator's own default is smart case). Matches are kept in stable rows
   (`Grid::scrolled_lines() + line`), so they stay put while output scrolls, and the current match survives a new search of the same query.
-  A search of a new query picks the match nearest above the bottom of the view. The field is part of the pane's focus handles
+  A search of a new query picks the match nearest above the bottom of the view. The search is a `Scan`: chunks of 400 lines (a wrapped
+  line kept whole), each slice at most 20 ms under the terminal's lock, the rest in later turns of the event loop, so a huge scrollback
+  never holds the window; typing and resizing are debounced (150 ms), output re-searches at most every 250 ms, and `last_search` is stamped
+  before a search starts. Stops: 10,000 matches or 100,000 regex hits ("search stopped at N" in the count); a pattern that yields an
+  empty match is refused; the query is cut at 1,000 characters. The field is part of the pane's focus handles
   (`TerminalView::handles`), so the focus model treats it as the pane's; keys the bar uses (Enter, F3, Esc, Alt+C, Alt+R) are taken in the
-  capture phase, and a key that bubbles up from the field never reaches the shell.
-* **Reconnect keeps the text** (`history.rs`). A reconnecting SSH, telnet or serial tab starts a new emulator and copies the old grid into it
-  (`carry_over`): the new emulator's own modes, title, tab stops and colours stay at their defaults, so nothing the old remote set can
-  leak; a program on the alternate screen is not kept (the shell screen under it is). The marker line is dim and below the last used row.
-  The tab keeps the emulator of the last session that printed anything (`kept`), so a failed attempt does not lose it.
-* **Close questions** (`close_ask.rs`). `needs_question(live, session)`: a live remote session always asks; a local shell asks unless
-  `platform::foreground` says the shell itself is in the foreground; an ended session never asks; "cannot tell" asks. Used by close tab,
-  close pane and quit.
+  capture phase, and a key that bubbles up from the field never reaches the shell. A local shell that restarts searches again.
+* **Reconnect keeps the text** (`history.rs`). A reconnecting SSH, telnet or serial tab starts a new emulator and takes the old grid into
+  it (`carry_grid`, the old emulator is left empty, so the text exists once): the new emulator's own modes, title, tab stops and colours
+  stay at their defaults, so nothing the old remote set can leak; a program on the alternate screen is not kept (the shell screen under it
+  is), and neither are the old prompt marks. The dim marker line is written below the last used row by the parser thread just before the
+  new session's first output (`write_marker`), so a connection that fails at once leaves none. The tab keeps the emulator of the last
+  session that has text (`kept`), so a failed attempt does not lose it. The terminal view is new, so an open find bar closes.
+* **Close questions** (`close_ask.rs`). `needs_question(live, session)`: a live remote session always asks. A local shell is idle, and
+  skips the question, only when shell integration says it waits at its prompt (`ShellState::prompt_state`: the last mark is a prompt with
+  no output mark after it), `platform::foreground` says the shell is in the foreground, and `platform::session_procs` finds no other live
+  process in its session (Linux `/proc`; Windows answers none, since its foreground already looks at the console's descendants). Anything
+  else asks: no marks, an `exec`ed or profile program, in-process work (PowerShell, batch builtins), a background job, "cannot tell". An
+  ended session never asks. Used by close tab, close pane and quit.
 
 ## Reordering tabs
 

@@ -657,9 +657,9 @@ pub const KINDS: &[KindInfo] = &[
         "Copy the output of the last command",
         &[],
     ),
-    // Ctrl+Shift+G: Ctrl+Shift+F is the bookmark search, and plain Ctrl+F belongs to the shell and
-    // its programs (readline, editors), so the terminal never takes it. Ctrl+Shift+G was free.
-    plain("find_in_terminal", "Find in terminal", &["ctrl-shift-g"]),
+    // Ctrl+Shift+H: Ctrl+Shift+F is the bookmark search, and plain Ctrl+F belongs to the shell and
+    // its programs (readline, editors), so the terminal never takes it. Ctrl+Shift+H was free.
+    plain("find_in_terminal", "Find in terminal", &["ctrl-shift-h"]),
     plain(
         "show_shell_integration",
         "Show shell integration setup",

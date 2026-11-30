@@ -15,6 +15,9 @@ use std::time::Duration;
 /// The least time between two searches of the grid while output keeps arriving.
 const REFRESH_GAP: Duration = Duration::from_millis(250);
 
+/// How long typing (or resizing) must pause before the grid is searched.
+const DEBOUNCE: Duration = Duration::from_millis(150);
+
 /// The longest selection that is put into the field when the bar opens.
 const PREFILL_CHARS: usize = 200;
 
@@ -29,6 +32,14 @@ pub struct FindBar {
     seen_bytes: u64,
     last_search: Instant,
     refresh_task: Option<gpui::Task<()>>,
+    /// The wait before a search that typing or a resize asked for.
+    debounce: Option<gpui::Task<()>>,
+    /// The slices of the running search.
+    scan_task: Option<gpui::Task<()>>,
+    /// Show the current match when the running search ends.
+    scroll_after: bool,
+    /// The rows were renumbered (a resize, a new session): search again after a pause.
+    pub(super) needs_search: bool,
 }
 
 impl TerminalView {
@@ -60,7 +71,11 @@ impl TerminalView {
         let prefill = self
             .selection_text()
             .filter(|s| !s.contains(['\n', '\r']) && s.chars().count() <= PREFILL_CHARS);
-        let field = cx.new(|cx| TextField::new("find-field", cx).placeholder("Find in terminal"));
+        let field = cx.new(|cx| {
+            TextField::new("find-field", cx)
+                .placeholder("Find in terminal")
+                .with_max_chars(find::MAX_QUERY_CHARS)
+        });
         if let Some(text) = &prefill {
             field.update(cx, |f, cx| {
                 f.set_text(text, cx);
@@ -84,6 +99,10 @@ impl TerminalView {
             seen_bytes: 0,
             last_search: Instant::now(),
             refresh_task: None,
+            debounce: None,
+            scan_task: None,
+            scroll_after: false,
+            needs_search: false,
         });
         if prefill.is_some() {
             self.find_query_changed(cx);
@@ -103,28 +122,89 @@ impl TerminalView {
         let Some(f) = self.find.as_mut() else { return };
         let text = f.field.read(cx).text().to_string();
         f.finder.set_query(&text);
-        self.find_search_now();
-        self.find_scroll_to_current();
+        // Typing is not a search per key: one starts when the typing pauses.
+        self.find_debounced(true, cx);
         cx.notify();
     }
 
-    /// Search the whole grid again now (a new query, new options, a resize, or output after the
-    /// throttle). Does not move the view.
-    pub(super) fn find_search_now(&mut self) {
+    /// Start a search after the typing (or the resizing) has paused for [`DEBOUNCE`]; a new call
+    /// replaces the one waiting.
+    pub(super) fn find_debounced(&mut self, scroll: bool, cx: &mut Context<Self>) {
+        let Some(f) = self.find.as_mut() else { return };
+        f.needs_search = false;
+        f.debounce = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(DEBOUNCE).await;
+            let _ = this.update(cx, |v, cx| {
+                if let Some(f) = v.find.as_mut() {
+                    f.debounce = None;
+                }
+                v.find_start(scroll, cx);
+            });
+        }));
+    }
+
+    /// Start searching the whole grid (a new query, new options, a resize, or output after the
+    /// throttle): the first slice runs now, the rest in later turns of the event loop, each holding
+    /// the terminal's lock for [`find::SLICE`] at most. The view is not moved, except to the current
+    /// match when `scroll` (once the search ends).
+    pub(super) fn find_start(&mut self, scroll: bool, cx: &mut Context<Self>) {
         let (Some(f), Some(t)) = (self.find.as_mut(), self.terminal.as_ref()) else {
             return;
         };
+        // Stamped first: whatever happens during the search, the next one is a gap away.
+        f.last_search = Instant::now();
+        f.needs_search = false;
+        f.debounce = None;
+        f.refresh_task = None;
+        f.scan_task = None;
+        f.scroll_after = scroll;
+        f.seen_bytes = t.shared.bytes.load(Ordering::Relaxed);
         {
             let term = t.term.lock();
             let anchor = find::viewport_anchor(&term);
-            f.finder.search(&term, anchor);
+            f.finder.begin(anchor);
+            f.finder.advance(&term, find::SLICE);
         }
-        f.seen_bytes = t.shared.bytes.load(Ordering::Relaxed);
-        f.last_search = Instant::now();
+        if f.finder.is_scanning() {
+            f.scan_task = Some(cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(2))
+                        .await;
+                    let more = this.update(cx, |v, cx| v.find_slice(cx)).unwrap_or(false);
+                    if !more {
+                        break;
+                    }
+                }
+            }));
+        } else if scroll {
+            self.find_scroll_to_current();
+        }
+        cx.notify();
+    }
+
+    /// One more slice of the running search. `true` while there is more to do.
+    fn find_slice(&mut self, cx: &mut Context<Self>) -> bool {
+        let (Some(f), Some(t)) = (self.find.as_mut(), self.terminal.as_ref()) else {
+            return false;
+        };
+        let done = {
+            let term = t.term.lock();
+            f.finder.advance(&term, find::SLICE)
+        };
+        if !done {
+            return true;
+        }
+        f.scan_task = None;
+        if f.scroll_after {
+            self.find_scroll_to_current();
+        }
+        cx.notify();
+        false
     }
 
     /// Output arrived: search again, at most every [`REFRESH_GAP`] (one search is scheduled for the
-    /// end of the gap when it falls inside it).
+    /// end of the gap when it falls inside it), and never while one is going.
     pub(super) fn find_follow_output(&mut self, cx: &mut Context<Self>) {
         let Some(bytes) = self
             .terminal
@@ -134,12 +214,17 @@ impl TerminalView {
             return;
         };
         let Some(f) = self.find.as_mut() else { return };
-        if f.finder.query().is_empty() || bytes == f.seen_bytes {
+        if f.finder.query().is_empty()
+            || bytes == f.seen_bytes
+            || f.finder.is_scanning()
+            || f.finder.is_stale()
+            || f.debounce.is_some()
+        {
             return;
         }
         let since = f.last_search.elapsed();
         if since >= REFRESH_GAP {
-            self.find_search_now();
+            self.find_start(false, cx);
         } else if f.refresh_task.is_none() {
             let wait = REFRESH_GAP - since;
             f.refresh_task = Some(cx.spawn(async move |this, cx| {
@@ -148,10 +233,18 @@ impl TerminalView {
                     if let Some(f) = v.find.as_mut() {
                         f.refresh_task = None;
                     }
-                    v.find_search_now();
-                    cx.notify();
+                    v.find_start(false, cx);
                 });
             }));
+        }
+    }
+
+    /// The terminal under the bar changed size, or a new session started in the view: the rows
+    /// were renumbered or replaced, so the list is searched again (after a pause, see
+    /// [`FindBar::needs_search`]).
+    pub(super) fn find_mark_stale(&mut self) {
+        if let Some(f) = self.find.as_mut() {
+            f.needs_search = true;
         }
     }
 
@@ -179,13 +272,9 @@ impl TerminalView {
 
     /// Go to the next or previous match and show it.
     pub(super) fn find_step(&mut self, forward: bool, cx: &mut Context<Self>) {
-        // Output may have moved the matches since the list was made.
-        let stale = match (self.find.as_ref(), self.terminal.as_ref()) {
-            (Some(f), Some(t)) => t.shared.bytes.load(Ordering::Relaxed) != f.seen_bytes,
-            _ => false,
-        };
-        if stale {
-            self.find_search_now();
+        // A query typed a moment ago is searched now, not after the pause.
+        if self.find.as_ref().is_some_and(|f| f.finder.is_stale()) {
+            self.find_start(false, cx);
         }
         let Some(f) = self.find.as_mut() else { return };
         let step = if forward {
@@ -209,9 +298,7 @@ impl TerminalView {
         }
         f.finder.set_options(o);
         f.focus_pending = true;
-        self.find_search_now();
-        self.find_scroll_to_current();
-        cx.notify();
+        self.find_start(true, cx);
     }
 
     /// Keys of the bar, ahead of the field: Enter / F3 next, with Shift previous, Esc close, Alt+C
@@ -267,6 +354,10 @@ impl TerminalView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
+        // A resize or a new session renumbered the rows: search again once things settle.
+        if self.find.as_ref().is_some_and(|f| f.needs_search) {
+            self.find_debounced(false, cx);
+        }
         let p = palette::current(cx);
         let f = self.find.as_mut()?;
         if f.focus_pending {

@@ -18,6 +18,9 @@ use alacritty_terminal::term::search::{RegexIter, RegexSearch};
 /// first ones; it never grows without bound on a pattern like `.`.
 pub const MAX_MATCHES: usize = 10_000;
 
+/// The longest query kept.
+pub const MAX_QUERY_CHARS: usize = 1_000;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FindOptions {
     /// Letters must match in case. Off: `a` finds `A`.
@@ -85,6 +88,13 @@ pub struct Finder {
     /// The query or options changed since the list was made: the next search picks a fresh
     /// current match instead of keeping the old one.
     fresh: bool,
+    /// A search that is still going (see [`Scan`]); the list above is the one before it.
+    scan: Option<Scan>,
+    scan_prev: Option<Span>,
+    scan_fresh: bool,
+    scan_anchor: Option<Pos>,
+    /// The last search gave up after this many steps (or matches).
+    stopped_at: Option<usize>,
 }
 
 impl Finder {
@@ -102,10 +112,10 @@ impl Finder {
 
     /// Set the query. `true` when it changed (the list is stale until the next [`Finder::search`]).
     pub fn set_query(&mut self, q: &str) -> bool {
-        if self.query == q {
+        if self.query.chars().eq(q.chars().take(MAX_QUERY_CHARS)) {
             return false;
         }
-        self.query = q.to_string();
+        self.query = q.chars().take(MAX_QUERY_CHARS).collect();
         self.fresh = true;
         true
     }
@@ -147,25 +157,63 @@ impl Finder {
             .take_while(move |(_, m)| m.start.row <= last)
     }
 
-    /// Search the whole grid again. A new query (or new options) picks the match nearest above
-    /// `anchor` (the bottom of what is shown; the first match when none is above), because what
-    /// people look for is usually recent; a search of the same query (output arrived, a resize)
-    /// keeps the current match, or the next one after it when it is gone.
+    #[cfg(test)]
+    /// Search the whole grid again, all at once (what the tests and a caller with nothing else to
+    /// do use). The bar uses [`Finder::begin`] and [`Finder::advance`] in time slices instead.
     pub fn search<T>(&mut self, term: &Term<T>, anchor: Pos) {
-        let previous = self.current();
-        let fresh = std::mem::take(&mut self.fresh);
-        match find_all(term, &self.query, self.opts) {
-            Ok((spans, truncated)) => {
-                self.matches = spans;
-                self.truncated = truncated;
+        self.begin(anchor);
+        while !self.advance(term, std::time::Duration::MAX) {}
+    }
+
+    /// Start a search. A new query (or new options) picks the match nearest above `anchor` (the
+    /// bottom of what is shown; the first match when none is above), because what people look for
+    /// is usually recent; a search of the same query (output arrived, a resize) keeps the current
+    /// match, or the next one after it when it is gone. The list before stays until the search
+    /// ends ([`Finder::advance`] says when).
+    pub fn begin(&mut self, anchor: Pos) {
+        self.scan_prev = self.current();
+        self.scan_fresh = std::mem::take(&mut self.fresh);
+        self.scan_anchor = Some(anchor);
+        self.stopped_at = None;
+        match Scan::new(&self.query, self.opts) {
+            Ok(s) => {
                 self.error = None;
+                self.scan = Some(s);
             }
             Err(why) => {
+                self.scan = None;
                 self.matches.clear();
+                self.current = None;
                 self.truncated = false;
                 self.error = Some(why);
             }
         }
+    }
+
+    /// Work on the search for at most `budget` (the caller holds the terminal's lock only for the
+    /// call). `true` when no search is going any more: it ended, or there was none.
+    pub fn advance<T>(&mut self, term: &Term<T>, budget: std::time::Duration) -> bool {
+        let Some(scan) = self.scan.as_mut() else {
+            return true;
+        };
+        if !scan.step(term, budget) {
+            return false;
+        }
+        let Some(scan) = self.scan.take() else {
+            return true;
+        };
+        if scan.empty {
+            self.matches.clear();
+            self.current = None;
+            self.truncated = false;
+            self.error = Some("The pattern matches empty text".to_string());
+            return true;
+        }
+        self.matches = scan.spans;
+        self.truncated = scan.truncated;
+        self.stopped_at = scan.stopped_at;
+        let (previous, fresh) = (self.scan_prev.take(), self.scan_fresh);
+        let anchor = self.scan_anchor.take().unwrap_or(Pos { row: 0, col: 0 });
         self.current = match previous {
             _ if self.matches.is_empty() => None,
             Some(prev) if !fresh => self
@@ -181,6 +229,17 @@ impl Finder {
                     .unwrap_or(0),
             ),
         };
+        true
+    }
+
+    /// A search is going (the list shown is the one before it).
+    pub fn is_scanning(&self) -> bool {
+        self.scan.is_some()
+    }
+
+    /// The query or options changed and no search has started for them yet.
+    pub fn is_stale(&self) -> bool {
+        self.fresh
     }
 
     /// Go to the next match; after the last one, the first.
@@ -222,14 +281,21 @@ impl Finder {
         if self.error.is_some() {
             return "Not a valid pattern".to_string();
         }
+        if self.fresh || self.scan.is_some() {
+            return "Searching...".to_string();
+        }
+        let stopped = self
+            .stopped_at
+            .map(|n| format!(" (search stopped at {n})"))
+            .unwrap_or_default();
         match self.current {
             Some(i) => format!(
-                "{} of {}{}",
+                "{} of {}{}{stopped}",
                 i + 1,
                 self.matches.len(),
                 if self.truncated { "+" } else { "" }
             ),
-            None => "No matches".to_string(),
+            None => format!("No matches{stopped}"),
         }
     }
 }
@@ -279,44 +345,141 @@ fn pattern(query: &str, opts: FindOptions) -> String {
     format!("{flag}(?:{body})")
 }
 
+/// How long one slice of a search may hold the terminal for.
+pub const SLICE: std::time::Duration = std::time::Duration::from_millis(20);
+
+/// Lines searched between two looks at the clock.
+const CHUNK_LINES: i64 = 400;
+
+/// The most regex hits (empty ones included) one search looks at before it stops.
+const MAX_STEPS: usize = 100_000;
+
+/// The most rows added to a chunk to keep a wrapped line whole.
+const MAX_WRAP_EXTEND: i64 = 10_000;
+
+/// A search of the whole grid, done in pieces: a chunk of lines at a time, so the caller can stop
+/// between pieces (let go of the terminal's lock, draw a frame, read keys) and so a huge
+/// scrollback or a pattern that matches everywhere cannot hold anything for long. Rows are stable
+/// rows (see the module doc), so output arriving between two pieces does not move the place.
+#[derive(Debug)]
+pub struct Scan {
+    regex: Option<RegexSearch>,
+    next_row: i64,
+    spans: Vec<Span>,
+    steps: usize,
+    truncated: bool,
+    stopped_at: Option<usize>,
+    /// The pattern matched empty text: it is refused (it marks nothing and costs a step a cell).
+    empty: bool,
+    done: bool,
+}
+
+impl Scan {
+    /// An empty query has nothing to find; `Err` is a short reason for a pattern that does not
+    /// compile.
+    pub fn new(query: &str, opts: FindOptions) -> Result<Scan, String> {
+        let regex = if query.is_empty() {
+            None
+        } else {
+            Some(RegexSearch::new(&pattern(query, opts)).map_err(|e| short_reason(&*e))?)
+        };
+        Ok(Scan {
+            done: regex.is_none(),
+            regex,
+            next_row: i64::MIN,
+            spans: Vec::new(),
+            steps: 0,
+            truncated: false,
+            stopped_at: None,
+            empty: false,
+        })
+    }
+
+    /// Search on for at most `budget` (checked between chunks of lines). `true` when finished.
+    pub fn step<T>(&mut self, term: &Term<T>, budget: std::time::Duration) -> bool {
+        let started = std::time::Instant::now();
+        let base = i64::try_from(term.grid().scrolled_lines()).unwrap_or(i64::MAX);
+        let top = base.saturating_add(i64::from(term.topmost_line().0));
+        let bottom = base.saturating_add(i64::from(term.bottommost_line().0));
+        let last_col = term.last_column();
+        while !self.done {
+            let Some(regex) = self.regex.as_mut() else {
+                self.done = true;
+                break;
+            };
+            let from = self.next_row.max(top);
+            if from > bottom {
+                self.done = true;
+                break;
+            }
+            let mut to = (from + CHUNK_LINES - 1).min(bottom);
+            // A match never crosses the end of a line, but a line may wrap over many rows: keep
+            // it whole (up to a limit).
+            let limit = (to + MAX_WRAP_EXTEND).min(bottom);
+            while to < limit
+                && term.grid()[Line((to - base) as i32)][last_col]
+                    .flags
+                    .contains(alacritty_terminal::term::cell::Flags::WRAPLINE)
+            {
+                to += 1;
+            }
+            let start = Point::new(Line((from - base) as i32), Column(0));
+            let end = Point::new(Line((to - base) as i32), last_col);
+            for m in RegexIter::new(start, end, Direction::Right, term, regex) {
+                self.steps += 1;
+                let (a, b) = (*m.start(), *m.end());
+                if (b.line, b.column) < (a.line, a.column) {
+                    self.empty = true;
+                    self.done = true;
+                    break;
+                }
+                if self.spans.len() == MAX_MATCHES {
+                    self.truncated = true;
+                    self.stopped_at = Some(MAX_MATCHES);
+                    self.done = true;
+                    break;
+                }
+                if self.steps >= MAX_STEPS {
+                    self.stopped_at = Some(self.steps);
+                    self.done = true;
+                    break;
+                }
+                self.spans.push(Span {
+                    start: Pos {
+                        row: stable_row(term, a.line),
+                        col: a.column.0,
+                    },
+                    end: Pos {
+                        row: stable_row(term, b.line),
+                        col: b.column.0,
+                    },
+                });
+            }
+            self.next_row = to + 1;
+            if !self.done && started.elapsed() >= budget {
+                break;
+            }
+        }
+        self.done
+    }
+}
+
+#[cfg(test)]
 /// Every match of `query` over the whole grid, scrollback included, top to bottom, and whether
-/// more than [`MAX_MATCHES`] were found. An empty query has none. `Err` carries a short reason
-/// for a pattern that does not compile.
+/// the list was cut at [`MAX_MATCHES`]. An empty query has none. `Err` carries a short reason for
+/// a pattern that does not compile or that matches empty text. All at once: see [`Scan`] for the
+/// pieces.
 pub fn find_all<T>(
     term: &Term<T>,
     query: &str,
     opts: FindOptions,
 ) -> Result<(Vec<Span>, bool), String> {
-    if query.is_empty() {
-        return Ok((Vec::new(), false));
+    let mut scan = Scan::new(query, opts)?;
+    scan.step(term, std::time::Duration::MAX);
+    if scan.empty {
+        return Err("The pattern matches empty text".to_string());
     }
-    let mut regex = RegexSearch::new(&pattern(query, opts)).map_err(|e| short_reason(&*e))?;
-    let start = Point::new(term.topmost_line(), Column(0));
-    let end = Point::new(term.bottommost_line(), term.last_column());
-    let mut out = Vec::new();
-    let mut truncated = false;
-    for m in RegexIter::new(start, end, Direction::Right, term, &mut regex) {
-        if out.len() == MAX_MATCHES {
-            truncated = true;
-            break;
-        }
-        let (a, b) = (*m.start(), *m.end());
-        // A match that starts after it ends is an empty one (a pattern like `x*`): not shown.
-        if (b.line, b.column) < (a.line, a.column) {
-            continue;
-        }
-        out.push(Span {
-            start: Pos {
-                row: stable_row(term, a.line),
-                col: a.column.0,
-            },
-            end: Pos {
-                row: stable_row(term, b.line),
-                col: b.column.0,
-            },
-        });
-    }
-    Ok((out, truncated))
+    Ok((scan.spans, scan.truncated))
 }
 
 fn short_reason(e: &dyn std::fmt::Display) -> String {
@@ -460,12 +623,69 @@ mod tests {
     }
 
     #[test]
-    fn a_pattern_that_can_match_nothing_gives_no_empty_matches_and_ends() {
+    fn a_pattern_that_can_match_nothing_is_refused_or_gives_no_empty_matches() {
         let t = term_with(20, 3, 10, "xxabxx\r\n");
-        let m = found(&t, "q*", opts(false, true));
-        assert!(m.is_empty(), "{m:?}");
-        let m = found(&t, "x*", opts(false, true));
-        assert_eq!(m.len(), 2, "the two runs of x, nothing between");
+        for q in ["q*", "x*", "^", "$"] {
+            match find_all(&t, q, opts(false, true)) {
+                Err(_) => {}
+                Ok((m, _)) => assert!(m.iter().all(|s| s.start <= s.end), "{q:?}: {m:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_search_in_slices_finds_what_a_search_at_once_finds() {
+        // Longer than a chunk, with a line that wraps over a chunk's end.
+        let mut text = lines_of(398, "plain line with needle");
+        text.push_str("0123456789needle0123456789needle\r\n");
+        text.push_str(&lines_of(900, "another needle line"));
+        let t = term_with(10, 5, 5000, &text);
+        let all = find_all(&t, "needle", opts(false, false)).expect("all").0;
+        assert!(all.len() > 900);
+        let mut scan = Scan::new("needle", opts(false, false)).expect("scan");
+        let mut slices = 0;
+        // No time at all: each call does one chunk and no more.
+        while !scan.step(&t, std::time::Duration::ZERO) {
+            slices += 1;
+            assert!(slices < 10_000, "a slice must make progress");
+        }
+        assert!(slices >= 2, "it really was in pieces ({slices})");
+        assert_eq!(scan.spans, all);
+    }
+
+    #[test]
+    fn output_between_slices_does_not_confuse_the_place() {
+        let mut t = term_with(40, 5, 5000, &lines_of(1200, "hit hit"));
+        let mut f = Finder::new();
+        f.set_query("hit");
+        f.begin(viewport_anchor(&t));
+        assert!(
+            !f.advance(&t, std::time::Duration::ZERO),
+            "not done after one chunk"
+        );
+        assert!(f.is_scanning());
+        assert_eq!(f.label(), "Searching...");
+        // Output arrives and scrolls the rows while the search is half done.
+        Processor::<alacritty_terminal::vte::ansi::StdSyncHandler>::new()
+            .advance(&mut t, lines_of(50, "hit hit").as_bytes());
+        while !f.advance(&t, std::time::Duration::ZERO) {}
+        assert_eq!(f.len(), 2 * 1250, "every line once, none twice");
+    }
+
+    #[test]
+    fn a_search_that_hits_the_match_limit_says_where_it_stopped() {
+        let text = lines_of(1000, &"a ".repeat(75));
+        let t = term_with(150, 50, 5000, &text);
+        let mut f = Finder::new();
+        f.set_options(opts(false, true));
+        f.set_query("a");
+        f.search(&t, viewport_anchor(&t));
+        assert_eq!(f.len(), MAX_MATCHES);
+        assert!(
+            f.label().contains("search stopped at 10000"),
+            "{}",
+            f.label()
+        );
     }
 
     #[test]
@@ -597,7 +817,7 @@ mod tests {
         f.set_query("a");
         f.search(&t, viewport_anchor(&t));
         assert_eq!(f.len(), MAX_MATCHES);
-        assert!(f.label().ends_with("of 10000+"), "{}", f.label());
+        assert!(f.label().contains("of 10000+"), "{}", f.label());
     }
 
     #[test]
@@ -608,6 +828,46 @@ mod tests {
         assert_eq!(m[0].start.col, 0);
     }
 
+    /// A big terminal: `lines` lines of 150 characters in a history of that size.
+    fn big(lines: usize) -> Term<VoidListener> {
+        let text = "the quick brown fox jumps over the lazy dog ".repeat(4);
+        term_with(150, 50, lines, &lines_of(lines, &text))
+    }
+
+    fn lines_of(n: usize, text: &str) -> String {
+        let mut s = String::with_capacity(n * (text.len() + 2));
+        for _ in 0..n {
+            s.push_str(text);
+            s.push_str("\r\n");
+        }
+        s
+    }
+
+    #[test]
+    fn patterns_that_match_nothing_cannot_freeze_a_big_search() {
+        let t = big(30_000);
+        for q in ["^", "$", "x*", r"\b", "(?:)", "a?", ".*"] {
+            let started = std::time::Instant::now();
+            let r = find_all(&t, q, opts(false, true));
+            let took = started.elapsed();
+            assert!(
+                took < std::time::Duration::from_secs(3),
+                "{q:?} took {took:?}"
+            );
+            // Either refused as a pattern or cut short: never a million matches.
+            match r {
+                Err(_) => {}
+                Ok((m, _)) => assert!(m.len() <= MAX_MATCHES, "{q:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_query_is_cut_to_a_thousand_characters() {
+        let mut f = Finder::new();
+        f.set_query(&"a".repeat(5000));
+        assert_eq!(f.query().chars().count(), MAX_QUERY_CHARS);
+    }
     #[test]
     fn escaping_covers_every_regex_metacharacter() {
         assert_eq!(
