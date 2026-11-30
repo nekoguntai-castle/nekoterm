@@ -221,27 +221,22 @@ pub fn tab_strip(
             let base = if is_active { p.raised } else { p.panel };
             tab = tab.child(mask_icon(base.mix(private_purple(), l.tint)));
         }
-        let mut label_row = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap_1()
+        // The label, cut with an ellipsis to the room the tab has; the running program after it,
+        // dimmer, in what is left (`ui::ellipsis`: gpui's own `truncate` cuts with no mark here).
+        let secondary = t
+            .secondary
+            .as_ref()
+            .map(|s| crate::ui::ellipsis::Secondary {
+                text: format!("\u{00b7} {s}").into(),
+                size: px(11.0),
+                color: hsla(p.text_dim),
+            });
+        let label_row = div()
             .flex_1()
             .min_w_0()
+            .h_full()
             .overflow_hidden()
-            .child(div().flex_shrink().min_w_0().truncate().child(title));
-        if let Some(s) = &t.secondary {
-            // The running program, after the stable label and dimmer than it.
-            label_row = label_row.child(
-                div()
-                    .flex_shrink()
-                    .min_w_0()
-                    .truncate()
-                    .text_size(px(11.0))
-                    .text_color(hsla(p.text_dim))
-                    .child(format!("\u{00b7} {s}")),
-            );
-        }
+            .child(crate::ui::ellipsis::ellipsis_line(title.into(), secondary));
         tab = tab.child(label_row);
         if t.private {
             tab = tab.child(

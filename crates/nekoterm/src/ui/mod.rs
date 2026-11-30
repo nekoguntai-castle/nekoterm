@@ -7,6 +7,7 @@ pub mod broadcast;
 pub mod combo;
 pub mod display;
 pub mod dock;
+pub mod ellipsis;
 pub mod focus;
 pub mod icons;
 pub mod in_flight;
