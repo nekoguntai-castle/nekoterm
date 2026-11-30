@@ -284,6 +284,10 @@ pub enum DialogKind {
     ShellSetup,
     /// The redacted problem report with a Copy button.
     ReportProblem,
+    /// The keyboard shortcuts sheet (read-only).
+    Shortcuts,
+    /// Version, build, update channel and the last check.
+    About,
     /// Any other dialog entity (it must emit `AppRequest` and provide its focus handle).
     Custom {
         view: gpui::AnyView,

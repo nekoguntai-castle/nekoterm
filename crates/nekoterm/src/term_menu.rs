@@ -104,6 +104,9 @@ pub struct PaneKeys {
     pub zoom: Option<String>,
     pub close_pane: Option<String>,
     pub close_tab: Option<String>,
+    pub last_output: Option<String>,
+    pub previous_prompt: Option<String>,
+    pub next_prompt: Option<String>,
 }
 
 /// What a menu entry does.
@@ -120,6 +123,9 @@ pub enum Cmd {
     ZoomPane,
     ClosePane,
     OpenFiles,
+    CopyLastOutput,
+    PreviousPrompt,
+    NextPrompt,
 }
 
 const IDS: &[(&str, Cmd)] = &[
@@ -134,6 +140,9 @@ const IDS: &[(&str, Cmd)] = &[
     ("zoom_pane", Cmd::ZoomPane),
     ("close_pane", Cmd::ClosePane),
     ("open_files", Cmd::OpenFiles),
+    ("copy_last_output", Cmd::CopyLastOutput),
+    ("previous_prompt", Cmd::PreviousPrompt),
+    ("next_prompt", Cmd::NextPrompt),
 ];
 
 pub fn cmd_of(id: &str) -> Option<Cmd> {
@@ -193,6 +202,30 @@ pub fn items(st: &MenuState) -> Vec<MenuItem> {
         }
         if st.ssh {
             v.push(MenuItem::new("open_files", "Open files for this host"));
+        }
+        // The shell-integration commands: they say so when the shell sends no prompt marks.
+        for (id, label, key) in [
+            (
+                "copy_last_output",
+                "Copy the last command's output",
+                &st.keys.last_output,
+            ),
+            (
+                "previous_prompt",
+                "Scroll to the previous prompt",
+                &st.keys.previous_prompt,
+            ),
+            (
+                "next_prompt",
+                "Scroll to the next prompt",
+                &st.keys.next_prompt,
+            ),
+        ] {
+            let mut item = MenuItem::new(id, label);
+            if let Some(k) = key {
+                item = item.shortcut(k.clone());
+            }
+            v.push(item);
         }
         let (label, key) = if several {
             ("Close pane", &st.keys.close_pane)
@@ -494,6 +527,9 @@ mod tests {
                 "select_all",
                 "split_right",
                 "split_down",
+                "copy_last_output",
+                "previous_prompt",
+                "next_prompt",
                 "close_pane"
             ]
         );
@@ -505,6 +541,9 @@ mod tests {
                 "split_right",
                 "split_down",
                 "open_files",
+                "copy_last_output",
+                "previous_prompt",
+                "next_prompt",
                 "close_pane"
             ]
         );
@@ -518,6 +557,7 @@ mod tests {
                 zoom: Some("Ctrl+Shift+Z".into()),
                 close_pane: Some("Ctrl+Shift+X".into()),
                 close_tab: Some("Ctrl+Shift+W".into()),
+                ..PaneKeys::default()
             },
             ..st(None, None, false)
         }

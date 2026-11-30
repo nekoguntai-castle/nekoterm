@@ -200,6 +200,18 @@ struct DeleteRun {
 
 type FolderCb = Box<dyn FnOnce(&mut FilesView, Vec<PathBuf>, &mut Context<FilesView>)>;
 
+/// The pane's title: the host, and the folder once there is one. The host is text from the
+/// bookmark or an address typed in Quick connect, so it is cleaned like any other chrome text.
+pub fn files_title(host: &str, cwd: &[u8]) -> String {
+    let host = crate::ui::display::display_text(host, 80);
+    let path = path_text(cwd);
+    if path.is_empty() {
+        format!("Files \u{2014} {host}")
+    } else {
+        format!("Files \u{2014} {host}:{path}")
+    }
+}
+
 pub struct FilesView {
     host: String,
     link: Link,
@@ -387,11 +399,7 @@ impl FilesView {
     }
 
     pub fn title(&self) -> String {
-        format!(
-            "Files \u{2014} {}:{}",
-            self.host,
-            path_text(self.cwd.as_bytes())
-        )
+        files_title(&self.host, self.cwd.as_bytes())
     }
 
     pub fn handles(&self, cx: &App) -> Vec<FocusHandle> {
@@ -2966,6 +2974,16 @@ impl Drop for FilesView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_title_has_no_stray_punctuation() {
+        assert_eq!(files_title("h", b"/home/me"), "Files \u{2014} h:/home/me");
+        // No folder yet (the first listing is still coming): no dangling colon.
+        assert_eq!(files_title("h", b""), "Files \u{2014} h");
+        // Control characters and line breaks in the host never reach the tab strip.
+        assert_eq!(files_title("ho\u{1b}st\n", b"/x"), "Files \u{2014} host:/x");
+        assert_eq!(files_title("h", b"/"), "Files \u{2014} h:/");
+    }
 
     #[test]
     fn typed_paths_expand_the_home_folder() {
