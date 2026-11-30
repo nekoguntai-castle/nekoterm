@@ -3333,7 +3333,7 @@ mod tests {
                 Action::ShowAbout => 50,
                 Action::SplitPaneLocal { .. } => 51,
                 Action::RenameTab => 52,
-                Action::FilesArrangement => 53,
+                Action::FilesArrangement => 54,
             }
         }
         const VARIANTS: usize = 54;

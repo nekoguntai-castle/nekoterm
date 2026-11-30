@@ -486,6 +486,17 @@ const LEFT_PANEL_MODES: &[Choice] = &[
     },
 ];
 
+const FILES_ARRANGES: &[Choice] = &[
+    Choice {
+        value: "stacked",
+        label: "Stacked",
+    },
+    Choice {
+        value: "side_by_side",
+        label: "Side by side",
+    },
+];
+
 const FILES_SIDES: &[Choice] = &[
     Choice {
         value: "remote",
@@ -1226,7 +1237,7 @@ static REGISTRY: &[SettingInfo] = &[
     row(
         "ui.left_split",
         Kind::Float { min: 0.0, max: 1.0 },
-        DefaultValue::Absent(&DefaultValue::Float(0.5)),
+        DefaultValue::Absent(&DefaultValue::Float(0.4)),
         None,
         "Left panel split",
         "The bookmarks' share of the left panel when both are shown",
@@ -1242,10 +1253,18 @@ static REGISTRY: &[SettingInfo] = &[
     row(
         "ui.files_split",
         Kind::Float { min: 0.0, max: 1.0 },
-        DefaultValue::Absent(&DefaultValue::Float(0.45)),
+        DefaultValue::Absent(&DefaultValue::Float(0.5)),
         None,
         "Files view split",
         "The local browser's share of the Files view when both browsers are shown",
+    ),
+    row(
+        "ui.files_arrange",
+        Kind::Choice(FILES_ARRANGES),
+        DefaultValue::Absent(&DefaultValue::Text("stacked")),
+        None,
+        "Files view layout",
+        "With both browsers shown: local above remote, or side by side",
     ),
     row(
         "ui.expanded_groups",
