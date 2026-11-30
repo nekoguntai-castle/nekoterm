@@ -13,7 +13,7 @@
 #   4. `true`, `false`, 80 lines of output, `true`: the gutter shows a red mark only for the prompt of
 #      `false`; "previous prompt" twice puts that prompt at the top of the view (red mark at the top
 #      edge), "next prompt" moves it away again, and past the last prompt the view is at the bottom.
-#   5. "Copy the output of the last command" (command palette): the clipboard is pasted into `cat`
+#   5. "Copy the output of the last command" (command palette): the clipboard is pasted into `cat`; the two-line paste asks first and is answered with Paste
 #      and compared with the output.
 #   6. Hostile reports: an OSC 7 with another host and shell syntax in the path is shown as text
 #      (host:path), nothing is run, a split from it does NOT start in that path, a 1 MB report is
@@ -134,7 +134,9 @@ $XI type "output of the last"; sleep 0.6
 shot s10-palette-copy
 key Return 0.8
 run 'cat > "$OUT/copied"' 0.6
-key ctrl+shift+v 0.6
+key ctrl+shift+v 0.8
+shot s10b-paste-asks
+key Tab 0.4; key Return 0.6
 key ctrl+d 0.3; key ctrl+d 0.6
 wait_for "$OUT/copied" "beta" 10
 check "the clipboard holds the output of the last command ($(tr '\n' '|' < "$OUT/copied" 2>/dev/null))" '[ "$(cat "$OUT/copied" 2>/dev/null)" = "$(printf "alpha\nbeta")" ]'

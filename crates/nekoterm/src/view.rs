@@ -1015,11 +1015,6 @@ impl TerminalView {
         }
     }
 
-    /// A program in the terminal has asked for mouse events (a click is for it, not for us).
-    pub fn mouse_reporting(&self) -> bool {
-        self.mode().intersects(TermMode::MOUSE_MODE)
-    }
-
     fn mode(&self) -> TermMode {
         self.terminal
             .as_ref()
@@ -1121,13 +1116,16 @@ impl TerminalView {
     }
 
     /// Paste `text` into this session with this terminal's bracketed-paste mode.
-    pub fn paste_text(&mut self, text: &str, cx: &mut Context<Self>) {
+    pub fn paste_text(&mut self, text: &str, cx: &mut Context<Self>) -> bool {
         if self.ended.is_some() {
-            return;
+            return false;
         }
-        let Some(t) = &self.terminal else { return };
+        let Some(t) = &self.terminal else {
+            return false;
+        };
         t.paste(text);
         self.scroll_to_bottom(cx);
+        true
     }
 
     /// Send a quick command: the text as a paste (this terminal's bracketed-paste mode), then

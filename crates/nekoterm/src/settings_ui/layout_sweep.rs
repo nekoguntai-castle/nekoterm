@@ -33,15 +33,20 @@ const SMALLEST: (f32, f32) = (640.0, 480.0);
 const KNOWN_WRAPS_AT_SMALLEST: &[(SettingsSection, &str)] = &[];
 
 /// Fewest form rows and segmented controls the sweep must have measured on a page: a probe whose
-/// numbers stopped matching would otherwise make every check pass on nothing.
+/// numbers stopped matching would otherwise make every check pass on nothing. (The Terminal page
+/// draws the window effect and picture rows only for a look that uses them: the sweep draws that
+/// look separately.)
 /// (section, rows, segmented controls)
 const MIN_MEASURED: &[(SettingsSection, usize, usize)] = &[
     (SettingsSection::General, 4, 1),
-    (SettingsSection::Terminal, 17, 5),
+    (SettingsSection::Terminal, 12, 3),
     (SettingsSection::Logging, 7, 1),
     (SettingsSection::Secrets, 2, 1),
     (SettingsSection::Profiles, 1, 0),
 ];
+/// Fewest form rows and segmented controls the Terminal page must measure with every Look control
+/// shown (the window effect and the picture rows included): (rows, segmented controls).
+const MIN_CUSTOM_LOOK: (usize, usize) = (17, 5);
 /// Layout rounding.
 const SLACK: f32 = 0.6;
 
@@ -126,6 +131,7 @@ fn sweep_page(
     section: SettingsSection,
     win: (f32, f32),
     line: Pixels,
+    prep: Option<fn(&mut SettingsDialog)>,
 ) -> PageResult {
     let (host, cx): (_, &mut VisualTestContext) = cx.add_window_view(|window, cx| {
         let dialog = cx.new(|cx| SettingsDialog::new(section, window, cx));
@@ -135,6 +141,10 @@ fn sweep_page(
     cx.simulate_resize(size(px(win.0), px(win.1)));
     redraw(cx);
     let dialog = host.read_with(cx, |h, _| h.dialog.clone());
+    if let Some(prep) = prep {
+        dialog.update(cx, |d, _| prep(d));
+        redraw(cx);
+    }
     let at = format!("{section:?} at {}x{}", win.0, win.1);
     let mut res = PageResult::default();
     let keys: Vec<&'static str> = registry::all().iter().map(|i| i.key).collect();
@@ -266,7 +276,7 @@ fn sweep(cx: &mut TestAppContext, win: (f32, f32), problems: &mut Vec<String>) {
     let mut found: BTreeSet<&'static str> = BTreeSet::new();
     for (section, _) in SECTIONS {
         let at = format!("{section:?} at {}x{}", win.0, win.1);
-        let r = sweep_page(cx, *section, win, line);
+        let r = sweep_page(cx, *section, win, line, None);
         eprintln!(
             "layout sweep: {at}: {} form rows, {} segmented controls measured",
             r.rows, r.segmented
@@ -302,6 +312,29 @@ fn sweep(cx: &mut TestAppContext, win: (f32, f32), problems: &mut Vec<String>) {
             ));
         }
     }
+    // The Look section draws the window effect and the picture rows only for a look that needs
+    // them. A see-through window with a picture (Custom) needs all of them: draw that too.
+    {
+        let at = format!("Terminal (Look with a picture) at {}x{}", win.0, win.1);
+        let r = sweep_page(
+            cx,
+            SettingsSection::Terminal,
+            win,
+            line,
+            Some(show_every_look_control),
+        );
+        problems.extend(r.problems);
+        if r.rows < MIN_CUSTOM_LOOK.0 || r.segmented < MIN_CUSTOM_LOOK.1 {
+            problems.push(format!(
+                "{at}: measured {} form rows and {} segmented controls, at least {} and {} expected (MIN_CUSTOM_LOOK)",
+                r.rows, r.segmented, MIN_CUSTOM_LOOK.0, MIN_CUSTOM_LOOK.1
+            ));
+        }
+        for id in &r.wrapped {
+            problems.push(format!("{at}: segmented control {id:?} wraps"));
+        }
+        found.extend(r.found);
+    }
     // Every setting of the registry that has a page is drawn as a row on it.
     for info in registry::all() {
         // The key bindings map is edited as one row per action on its own page, not as a row.
@@ -313,6 +346,16 @@ fn sweep(cx: &mut TestAppContext, win: (f32, f32), problems: &mut Vec<String>) {
             ));
         }
     }
+}
+
+/// Settings for which the Look section shows every control: see-through, with a picture.
+fn show_every_look_control(d: &mut SettingsDialog) {
+    d.s.extra.insert(
+        crate::bg_image::KEY.into(),
+        serde_json::json!("/picture.png"),
+    );
+    d.s.extra
+        .insert(crate::bg_effect::OPACITY_KEY.into(), serde_json::json!(70));
 }
 
 /// Puts the dialog height limit (a process-wide value) back when the test ends, pass or fail.

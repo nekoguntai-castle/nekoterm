@@ -12,7 +12,9 @@
 #   2. Stop (palette): the bar goes; typing reaches the active pane only.
 #   3. An arrow key reaches a pane in application-cursor mode as ESC O A and a pane in normal mode
 #      as ESC [ A (each pane encodes with its own modes); Ctrl+C ends the program in all of them.
-#   4. A multi-line paste: without broadcast only the active pane gets it; with broadcast one
+#   4. A multi-line paste asks first (preview dialog, Cancel focused): Enter cancels, Paste sends it to
+#      the active pane only; "Don't ask again" turns the question off (a later paste goes straight
+#      through); with broadcast one
 #      question names the panes, Cancel pastes nothing, Paste goes to all, each by its own
 #      bracketed-paste mode.
 #   5. A logged-in SSH pane receives broadcast text (checked inside the container).
@@ -27,6 +29,7 @@
 #      still on and a pane made after it began does not join; showing another tab ends it.
 #   9. A secret typed in a no-echo pane (`read -s`) is not broadcast to panes at a plain prompt: they
 #      leave, and their shell history never saw it.
+#  10. A multi-line paste into a no-echo pane asks (counts and a hint, never the text); Cancel pastes nothing.
 # Needs the SSH fixture. The shots must be looked at by eye.
 set -u
 [ "${NEKOTERM_E2E_REAL_BUS:-0}" = 1 ] || export DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent
@@ -142,8 +145,15 @@ key alt+shift+Down 0.5
 run "stty -icanon -echo -icrnl; cat -v > \"\$O/pf.\$(tty | tr / _)\"" 0.5
 python3 "$ROOT/scripts/xclip.py" 120 $'L1\nL2' & CLIP=$!
 sleep 1.0
-key ctrl+shift+v 0.8
-check "without broadcast a multi-line paste asks nothing and goes to the active pane only" '[ -s "$(fileof pf 3)" ] && [ ! -s "$(fileof pf 1)" ] && [ ! -s "$(fileof pf 2)" ]'
+# Without broadcast a paste of two lines into one pane asks first (Cancel is focused).
+key ctrl+shift+v 1.0
+shot b04a-paste-asks-one-pane
+check "a multi-line paste into one pane asks first: nothing has reached any pane" '[ ! -s "$(fileof pf 3)" ] && [ ! -s "$(fileof pf 1)" ] && [ ! -s "$(fileof pf 2)" ]'
+key Return 0.8
+check "Enter on the focused Cancel button cancelled: still nothing pasted" '[ ! -s "$(fileof pf 3)" ] && [ ! -s "$(fileof pf 1)" ] && [ ! -s "$(fileof pf 2)" ]'
+key ctrl+shift+v 1.0
+key Tab 0.4; key Return 1.0
+check "Paste (Tab to it, Enter) sent it to the active pane only" '[ -s "$(fileof pf 3)" ] && [ ! -s "$(fileof pf 1)" ] && [ ! -s "$(fileof pf 2)" ]'
 palette "broadcast typing to this"
 key ctrl+shift+v 1.0
 shot b05-paste-asks
@@ -168,6 +178,22 @@ kill "$CLIP" 2>/dev/null
 key ctrl+c 0.8
 run "stty sane" 0.4
 palette "stop broadcast typing"
+# "Don't ask again" (Shift+Tab to the box, Space, then Tab Tab to Paste): this paste goes through, the next
+# multi-line paste goes straight through with no dialog.
+kill "$CLIP" 2>/dev/null
+python3 "$ROOT/scripts/xclip.py" 120 $'D1\nD2' & CLIP=$!
+sleep 1.0
+run "stty -icanon -echo -icrnl; cat -v > \"\$O/pg.\$(tty | tr / _)\"" 0.5
+key ctrl+shift+v 1.0
+key shift+Tab 0.4; key space 0.4
+shot b06c-dont-ask-ticked
+key Tab 0.4; key Tab 0.4; key Return 1.0
+check "with the box ticked the first paste still went through: $(cat "$(fileof pg 3)" 2>/dev/null)" '[ "$(cat "$(fileof pg 3)")" = "D1^MD2" ]'
+key ctrl+shift+v 1.2
+check "after Don't ask again a multi-line paste goes straight through, no dialog: $(cat "$(fileof pg 3)" 2>/dev/null)" '[ "$(cat "$(fileof pg 3)")" = "D1^MD2D1^MD2" ]'
+kill "$CLIP" 2>/dev/null
+key ctrl+c 0.5
+run "stty sane" 0.4
 
 # --- 5. a logged-in SSH pane in a tab of its own (with a local pane)
 key ctrl+shift+e 0.5; key Down 0.3; key Return 2.5
@@ -304,6 +330,19 @@ shot b25-after-secret
 check "no password in the app log" '! grep -aq "$PASSWORD" "$OUT/app.log"'
 check "the app did not crash" '! grep -aiq "panicked" "$OUT/app.log"'
 check "the app is running" alive
+
+# --- 10. a multi-line paste into a no-echo pane asks (counts and a hint only), whatever the setting
+# (the setting was turned off in section 4): Cancel pastes nothing, so only what is typed answers.
+python3 "$ROOT/scripts/xclip.py" 60 $'P1\nP2' & CLIP=$!
+sleep 1.0
+run "read -s S; echo got-\$S > \"\$O/hp.out\"" 0.6
+key ctrl+shift+v 1.0
+shot b26-paste-into-password-pane
+key Return 0.8
+check "Cancel on the password-pane question pasted nothing: nothing answered the prompt yet" '[ ! -e "$OUT/hp.out" ]'
+$XI type "ONLY"; key Return 1.0
+check "only what was typed answered the prompt, none of the pasted text ($(cat "$OUT/hp.out" 2>/dev/null))" '[ "$(cat "$OUT/hp.out")" = "got-ONLY" ]'
+kill "$CLIP" 2>/dev/null
 
 kill "$APP" 2>/dev/null; wait "$APP" 2>/dev/null
 bash "$ROOT/crates/nekoterm-core/tests/fixture/fixture.sh" stop >/dev/null 2>&1

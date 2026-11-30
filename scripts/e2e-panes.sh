@@ -1,6 +1,6 @@
 #!/bin/bash
 # Split-panes end-to-end test, headless (Xvfb + lavapipe) with synthetic XTest input, a THROWAWAY
-# data directory and the SSH fixture (for "split with the same bookmark").
+# data directory and the SSH fixture (for splits of an SSH pane).
 #
 #   scripts/e2e-panes.sh [output-dir]      (default: target/e2e-panes)
 #
@@ -19,8 +19,8 @@
 #      the neighbour takes the keyboard.
 #   7. `exit` in one pane closes only that pane (the others keep running).
 #   8. Close a tab that has three panes: one dialog, all three shells end, the other tab stays.
-#   9. Split with the same bookmark (SSH fixture): the new pane logs in again with the saved
-#      password through the ordinary bookmark flow; `exit` there ends only that pane.
+#   9. A plain split of a bookmark's SSH pane (SSH fixture): the new pane logs in again with the
+#      saved password through the ordinary bookmark flow; `exit` there ends only that pane.
 #   9b. A plain split of an SSH pane opens the same host again (bookmark, quick-connect address); "with a
 #      local shell" opens a shell; a Private pane's plain split is a local shell.
 #  10. A prompt in a pane hidden by a zoom: the zoom ends (or is refused when the prompt is
@@ -87,14 +87,16 @@ start_app() {
   sleep 1.2
   $XI move $((WX+600)) $((WY+300))
 }
-# Pixels of exactly the accent colour (the zoom chip's border, the tab's "zoom" marker) in a box of
+# Pixels of the accent FILL colour of the default theme (#2976c9, within 12 per channel) (the zoom chip's border, the tab's
+# "zoom" marker border; only borders count: the marker's text and the active pane border use the
+# lighter accent_fg, so the count is the marker's 1 px outline, well over the 20 the checks need) in a box of
 # a shot: the chip is at the zoomed pane's bottom right, the marker beside the tab title. The pane
 # border of an unzoomed tab lies outside both boxes.
 accentpx() { python3 -W ignore -c "
 import sys
 from PIL import Image
 im = Image.open(sys.argv[1]).convert('RGB').crop(tuple(int(v) for v in sys.argv[2:6]))
-print(sum(1 for p in im.getdata() if p == (36, 114, 200)))" "$OUT/$1.png" "$2" "$3" "$4" "$5"; }
+print(sum(1 for p in im.getdata() if all(abs(a - b) <= 12 for a, b in zip(p, (41, 118, 201)))))" "$OUT/$1.png" "$2" "$3" "$4" "$5"; }
 chippx() { accentpx "$1" 900 605 990 636; }
 tabpx() { accentpx "$1" 45 4 330 26; }   # the marker sits at the right of the first tab (tabs grow to 280 px)
 hits() { cat "$OUT"/hit.* 2>/dev/null | wc -l; }
@@ -248,7 +250,7 @@ shot p16-tab-closed
 check "closing the tab ended all three of its shells with one answer" '! pid_alive "$OUT/pid1" && ! pid_alive "$OUT/pid4" && ! pid_alive "$OUT/pid5"'
 check "the other tab is untouched" 'pid_alive "$OUT/pid6" && alive'
 
-# --- 9. split with the same bookmark (SSH fixture)
+# --- 9. a plain split of a bookmark's SSH pane (SSH fixture)
 key ctrl+shift+e 0.5; key Down 0.3; key Return 2.5
 shot p17-unlock-for-alpha
 $XI type "$MASTER"; key Return 3.0
@@ -258,9 +260,7 @@ shot p18-ssh-pane
 A1=$(accepted)
 check "the bookmark logged in once ($A1)" '[ "$A1" -ge 1 ]'
 C1=$(connections)
-key ctrl+shift+p 0.8; $XI type "right with the same"; sleep 0.5
-shot p19-palette-same-bookmark
-key Return 5.0
+key ctrl+shift+d 5.0
 shot p20-ssh-split
 check "the second pane logged in again with the saved password ($A1 -> $(accepted))" '[ "$(accepted)" -gt "$A1" ]'
 check "two connections now ($C1 -> $(connections))" '[ "$(connections)" = $((C1 + 1)) ]'

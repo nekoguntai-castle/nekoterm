@@ -149,7 +149,8 @@ $XI type "tester@127.0.0.1:$PORT_MODERN"; sleep 0.3
 key Return 3.5
 shot 14-password-prompt-in-the-active-tab
 P_FAIL0=$(failed_logins); P_ACC0=$(accepted)
-$XI click $((WX+90)) $((WY+51)); sleep 0.8
+# The left panel has a 32 px Show switch above the search box and the list.
+$XI click $((WX+90)) $((WY+83)); sleep 0.8
 $XI type "searchtext"; sleep 0.5
 shot 15-typed-after-clicking-the-search-box
 key Return 2.0

@@ -39,6 +39,7 @@ pub fn open(root: &mut Root, kind: DialogKind, window: &mut Window, cx: &mut Con
                 d
             });
             root.push_modal(d, window, cx);
+            root.mark_settings_modal();
         }
         DialogKind::SecretsManager => {
             let d = cx.new(|cx| SecretsManagerDialog::new(window, cx));
@@ -68,6 +69,10 @@ pub fn open(root: &mut Root, kind: DialogKind, window: &mut Window, cx: &mut Con
         }
         DialogKind::X11Trust(spec) => {
             let d = cx.new(|cx| crate::x11_dialog::X11TrustDialog::new(spec, window, cx));
+            root.push_modal(d, window, cx);
+        }
+        DialogKind::Paste(spec) => {
+            let d = cx.new(|cx| crate::paste_dialog::PasteDialog::new(spec, window, cx));
             root.push_modal(d, window, cx);
         }
         DialogKind::Prompt(spec) => {

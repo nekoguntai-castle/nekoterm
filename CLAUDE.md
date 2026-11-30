@@ -50,7 +50,7 @@ scripts/e2e-app.sh                         # application shell; needs the SSH fi
 scripts/e2e-focus.sh                       # keyboard ownership (dialogs over a live shell, background prompts); needs the SSH fixture
 scripts/e2e-secrets.sh                     # secrets lifecycle (lock, unlock queue, save offer, quick-connect password, alias binding); needs the SSH fixture
 scripts/e2e-secrets-offers.sh              # secrets save offers and lock races (host-key lock, retarget, locked/cancelled save, busy-db lock race); needs the SSH fixture
-scripts/e2e-panes.sh                       # split panes (split, focus, divider drag, keyboard resize, zoom, close, exit, close tab, split with the same bookmark); needs the SSH fixture
+scripts/e2e-panes.sh                       # split panes (split, focus, divider drag, keyboard resize, zoom, close, exit, close tab, plain split of an SSH pane); needs the SSH fixture
 scripts/e2e-batch.sh                       # broadcast typing (bar, borders, per-pane key encoding, paste question, prompt panes excluded, scope all tabs); needs the SSH fixture
 scripts/e2e-shell-integration.sh           # working directory title, new tab / split in it, prompt marks and jumps, copy last output, hostile OSC 7; no fixture needed
 scripts/e2e-x11.sh                         # X11 forwarding (restricted, the trusted question, remembered hosts, stop, no display); needs the SSH fixture and xdpyinfo

@@ -92,9 +92,13 @@ shot 05-group-created
 key ctrl+shift+o 1.2
 $XI type "Fixture"; sleep 0.4
 shot 06-editor-title-only
-reds() { python3 -W ignore -c "from PIL import Image; im=Image.open('$1').convert('RGB').crop((165, 400, 835, 560)); print(sum(1 for p in im.getdata() if p[0]>190 and p[1]<120 and p[2]<120))"; }
+# "Red" is the theme's danger colour, which the palette lightens until it reads on dark grounds
+# (default theme: about #ea8482), so match by hue (red well above green and blue), not by a fixed
+# dark red. The warning yellow (red - green about 40) stays out.
+REDDISH='p[0] > 150 and p[0] - p[1] >= 70 and p[0] - p[2] >= 70'
+reds() { python3 -W ignore -c "from PIL import Image; im=Image.open('$1').convert('RGB').crop((165, 215, 835, 325)); print(sum(1 for p in im.getdata() if $REDDISH))"; }
 check "9: typing a title does not judge the untouched host and user fields (no red in the Host and User name rows)" '[ "$(reds "$OUT/06-editor-title-only.png")" -lt 50 ]'
-editor_tab_to_host                                                                         # to Host (the four type segments and the swatches are tab stops)
+editor_tab_to_host                                                                         # to Host (Title, then the Type group, then Host: see lib-editor.sh)
 $XI type "127.0.0.1"; sleep 0.2; key Tab 0.2; $XI key ctrl+a; $XI type "$PORT_MODERN"; sleep 0.2; key Tab 0.2
 $XI type "tester"; sleep 0.4
 shot 07-editor-filled
@@ -115,6 +119,9 @@ key Return 3.0
 shot 13-vault-created-back-in-editor
 key ctrl+Return 2.5
 shot 14-bookmark-saved-with-password
+# The editor was walked by Tab counts (lib-editor.sh): the saved bookmark must hold what was typed where.
+check "the Tab walk put the typed title, host and user into the right fields" "[ \"\$(dbc \"SELECT title || '|' || host || '|' || username FROM bookmarks WHERE title = 'Fixture'\")\" = 'Fixture|127.0.0.1|tester' ]"
+check "the Tab walk put the typed password into the Password field (a vault secret exists)" "[ \"\$(dbc \"SELECT count(*) FROM vault_secrets WHERE slot = 'password'\")\" -ge 1 ]"
 check "no password in the app log" "! grep -q '$PASSWORD' '$OUT/app.log'"
 check "no master password in the app log" "! grep -q 'correct horse' '$OUT/app.log'"
 check "the database file does not contain the password" "! grep -aq '$PASSWORD' '$DATA/nekoterm.db'"
@@ -140,15 +147,22 @@ key ctrl+0 0.9
 shot 20-font-reset
 
 # --- settings: Themes section through the command palette, live preview on the open terminal
+# Light of a pixel (0 to 255) in a screenshot.
+lum() { python3 -W ignore -c "from PIL import Image; p=Image.open('$1').convert('RGB').getpixel(($2, $3)); print(int(0.2126*p[0]+0.7152*p[1]+0.0722*p[2]))"; }
 key ctrl+shift+p 0.8; $XI type "themes"; sleep 0.4; key Return 1.2
 shot 21-settings-themes
-$XI click $((WX+320)) $((WY+333)); sleep 1.2
+# Clicking "NekoTerm Light" only previews it: the terminal behind the dialog turns light (right of the dialog, dimmed by the
+# backdrop), the dialog and the window chrome around it stay dark until Apply.
+$XI click $((WX+320)) $((WY+180)); sleep 1.2
 shot 22-light-theme-previewed
-$XI click $((WX+503)) $((WY+306)); sleep 1.2
+check "a clicked theme is previewed on the terminal (light, even dimmed by the backdrop)" '[ "$(lum "$OUT/22-light-theme-previewed.png" 940 300)" -gt 90 ]'
+check "...but the dialog and the sidebar keep the saved dark theme until Apply" '[ "$(lum "$OUT/22-light-theme-previewed.png" 200 500)" -lt 80 ] && [ "$(lum "$OUT/22-light-theme-previewed.png" 50 300)" -lt 80 ]'
+$XI click $((WX+536)) $((WY+365)); sleep 1.2
 shot 23-light-theme-applied
+check "Apply made the whole window light" '[ "$(lum "$OUT/23-light-theme-applied.png" 200 500)" -gt 150 ]'
 # import an .itermcolors file from the store's test fixtures
-$XI click $((WX+590)) $((WY+413)); sleep 0.3; $XI type "$ROOT/crates/nekoterm-store/tests/fixtures/Dracula.itermcolors"; sleep 0.3
-$XI click $((WX+831)) $((WY+413)); sleep 1.8
+$XI click $((WX+600)) $((WY+501)); sleep 0.3; $XI type "$ROOT/crates/nekoterm-store/tests/fixtures/Dracula.itermcolors"; sleep 0.3
+$XI click $((WX+830)) $((WY+502)); sleep 1.8
 shot 24-itermcolors-imported
 key Escape 0.8
 shot 25-settings-closed-light-theme
@@ -173,9 +187,56 @@ check "export has no password" "! grep -aq '$PASSWORD' '$EXPORTED'"
 check "export lists the bookmark" "grep -q 'Fixture' '$EXPORTED'"
 $XI click $((WX+239)) $((WY+197)); sleep 0.8
 shot 31-import-tab
+# The "When it already exists" row (Skip | Overwrite | Duplicate) moves down one line once the file has been
+# looked into ("Detected: ..." appears above it), and that happens 350 ms after typing pauses plus a read on a
+# worker: on a busy runner, later than a fixed sleep. So find the row in a screenshot (the selected
+# segment is the accent-filled one) and wait for it to move before clicking a segment in it.
+seg_y() { # NAME: shot, then the middle row of the selected segment ('' when not found)
+  shot "$1"
+  python3 -W ignore - "$OUT/$1.png" <<'PY' 2>/dev/null
+import sys
+from PIL import Image
+im = Image.open(sys.argv[1]).convert("RGB")
+blue = lambda p: p[2] > 150 and p[2] - p[0] > 90 and p[2] - p[1] > 40
+ys = [y for y in range(190, 360) if sum(1 for x in range(300, 525) if blue(im.getpixel((x, y)))) >= 30]
+if ys:
+    run = [ys[0]]
+    for y in ys[1:]:
+        if y != run[-1] + 1: break
+        run.append(y)
+    print((run[0] + run[-1]) // 2)
+PY
+}
+# import_file PATH SEGMENT_X TAG: clear the path field, type PATH, wait until the file was looked into,
+# then click the segment at SEGMENT_X in the strategy row. Sets SEG_Y.
+import_file() {
+  local y0 y i
+  $XI click $((WX+380)) $((WY+179)); sleep 0.2; $XI key ctrl+a; $XI key BackSpace; sleep 0.8
+  y0=$(seg_y "$3-empty")
+  $XI type "$1"; sleep 0.5
+  y=""
+  for i in $(seq 1 16); do
+    y=$(seg_y "$3-typed")
+    [ -n "$y" ] && [ -n "$y0" ] && [ "$y" -gt "$y0" ] && break
+    sleep 0.5
+  done
+  SEG_Y=${y:-248}
+  echo "info: strategy row at $SEG_Y (empty path: ${y0:-?})"
+  $XI click $((WX+$2)) $((WY+SEG_Y)); sleep 0.6
+}
 # The Import tab has a fixed height; Preview and Import are in the footer (bottom right).
-$XI click $((WX+380)) $((WY+179)); sleep 0.3; $XI type "$EXPORTED"; sleep 0.3
-$XI click $((WX+448)) $((WY+248)); sleep 0.4
+import_file "$EXPORTED" 479 31b-import
+# The clicked segment is now the selected (accent-filled) one.
+seg_selected() { # NAME X: is the segment around X accent-filled (a row below the label, X-30..X+30) in a fresh shot
+  shot "$1"
+  python3 -W ignore -c "
+import sys
+from PIL import Image
+im = Image.open(sys.argv[1]).convert('RGB'); x0, y = int(sys.argv[2]), int(sys.argv[3]) + 10
+n = sum(1 for x in range(x0 - 30, x0 + 31) if (lambda p: p[2] > 150 and p[2] - p[0] > 90 and p[2] - p[1] > 40)(im.getpixel((x, y))))
+sys.exit(0 if n >= 40 else 1)" "$OUT/$1.png" "$2" "$SEG_Y"
+}
+check "Duplicate is the selected strategy" 'seg_selected 31c-duplicate-picked 479'
 $XI click $((WX+676)) $((WY+580)); sleep 2.0
 shot 32-import-dry-run-preview
 $XI click $((WX+752)) $((WY+580)); sleep 2.5
@@ -184,9 +245,10 @@ check "Duplicate titled the copy 'Fixture (copy)'" '[ "$(dbc "select count(*) fr
 key Escape 1.0
 shot 34-sidebar-after-import
 # --- context menu on a bookmark
-$XI click $((WX+60)) $((WY+112)) 3; sleep 0.8
+# The left panel has a 32 px Show switch above the list: its rows and their menus sit 32 px lower.
+$XI click $((WX+60)) $((WY+144)) 3; sleep 0.8
 shot 35-context-menu
-$XI click $((WX+89)) $((WY+216)); sleep 2.0   # "Edit..." (one row lower since "Open files" joined the menu)
+$XI click $((WX+89)) $((WY+248)); sleep 2.0   # "Edit..." (one row lower since "Open files" joined the menu)
 shot 36-edit-existing-bookmark
 # "Test connection" runs the login without opening a tab and shows the structured result
 $XI click $((WX+630)) $((WY+582)); sleep 4.5
@@ -194,8 +256,8 @@ shot 36b-test-connection-result
 key Escape 1.0
 # --- delete the imported duplicate (last row) with a confirmation. (A duplicate has not been used, so it is
 # not in Recent: one row fewer than when copies carried the original's history.)
-$XI click $((WX+60)) $((WY+216)) 3; sleep 0.6
-$XI click $((WX+97)) $((WY+459)); sleep 1.0   # "Delete..."
+$XI click $((WX+60)) $((WY+248)) 3; sleep 0.6
+$XI click $((WX+97)) $((WY+491)); sleep 1.0   # "Delete..."
 shot 37-delete-confirmation
 # A dangerous dialog starts on Cancel: Tab to the button, then Enter.
 key Tab 0.3; key Return 1.8
@@ -217,9 +279,8 @@ DBQ() { python3 -c 'import sqlite3,sys; print(sqlite3.connect(sys.argv[1]).execu
 SECRETS_BEFORE=$(DBQ "SELECT count(*) FROM vault_secrets")
 key ctrl+shift+p 0.8; $XI type "import"; sleep 0.4; key Return 1.5
 $XI click $((WX+239)) $((WY+221)); sleep 0.8
-$XI click $((WX+380)) $((WY+179)); sleep 0.3; $XI key ctrl+a; $XI type "$OUT/hostile.json"; sleep 0.3
-$XI click $((WX+369)) $((WY+248)); sleep 0.4
-shot 40-import-hostile-options
+import_file "$OUT/hostile.json" 394 39-import-hostile
+check "Overwrite is the selected strategy" 'seg_selected 40-import-hostile-options 394'
 $XI click $((WX+676)) $((WY+580)); sleep 2.0
 shot 41-import-hostile-preview-needs-confirmation
 # Import is refused until the extra confirmation is ticked: clicking it changes nothing.
@@ -234,7 +295,7 @@ shot 42-import-hostile-review-and-confirm
 TICK_Y=$(python3 -W ignore -c "
 from PIL import Image
 im = Image.open('$OUT/42-import-hostile-review-and-confirm.png').convert('RGB')
-ys = [y for y in range(100, 560) if (lambda p: p[0] > 150 and p[1] < 120 and p[2] < 120)(im.getpixel((700, y)))]
+ys = [y for y in range(100, 560) if (lambda p: $REDDISH)(im.getpixel((700, y)))]
 print(ys[-1] - 21 if len(ys) >= 2 else '')")
 check "found the tick box of the review box in the screenshot" '[ -n "$TICK_Y" ]'
 $XI click $((WX+167)) $((WY+${TICK_Y:-306})); sleep 0.5

@@ -129,6 +129,16 @@ impl Global for ContentArea {}
 pub struct SettingsGlobal(pub Arc<AppSettings>);
 impl Global for SettingsGlobal {}
 
+/// Bumped whenever the root drops a theme preview on its own (tab change or close), so the
+/// Settings dialog can drop the theme it shows as chosen.
+pub struct PreviewDropped;
+impl Global for PreviewDropped {}
+
+/// The theme name the active tab uses instead of the saved one (a bookmark or profile sets its
+/// own), or `None`. Set by the root; Settings says so beside Apply.
+pub struct TabThemeOverride(pub Option<String>);
+impl Global for TabThemeOverride {}
+
 /// Built-in and user themes.
 pub struct ThemesGlobal(pub Arc<Vec<Theme>>);
 impl Global for ThemesGlobal {}
@@ -279,6 +289,8 @@ pub enum DialogKind {
     Confirm(ConfirmSpec),
     /// Trusted X11 forwarding for a host key: cancel / restricted this time / allow.
     X11Trust(X11TrustSpec),
+    /// The question before a multi-line paste (`paste_confirm.rs`, `paste_dialog.rs`).
+    Paste(crate::paste_dialog::PasteSpec),
     Prompt(PromptSpec),
     /// The lines that turn on shell integration, with a Copy button.
     ShellSetup,
