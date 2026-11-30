@@ -42,6 +42,14 @@ A tab is called by what it was opened as, and the name does not change while you
 
 To name a tab yourself, use **Rename tab** (command palette, the tab's right-click menu, or double click the tab). Leave the name empty to go back to the automatic one. The name stays with the tab until you close it, and comes back after an update if you reopen your tabs.
 
+## Activity on background tabs
+
+A tab that is not on screen gets a small mark next to its badges when one of its panes prints something: a dot ("New output") for output, a small bell ("Bell") when a program rang the terminal bell. The bell wins over the dot. The mark goes away when you show the tab, and the tab on screen never gets one (split panes in it are visible already). Resting the pointer on the mark or the tab says which it is.
+
+Only output that changes what the screen holds counts: text, new lines, clearing or scrolling. A program that only changes the window title (or reports its directory), moves the cursor or changes colours does not set the mark, and neither does the repaint that follows a resize (output within half a second of the pane changing size is not counted). This works the same for local shells, SSH, telnet and serial tabs.
+
+Turn it off with **Show activity on background tabs** in Settings, General (on by default); marks already shown disappear.
+
 ## Quick connect
 
 You do not need a bookmark to connect. Ctrl+Shift+N, the `>_` button at the top of the sidebar (next to `+`), the "Quick connect"

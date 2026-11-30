@@ -1721,6 +1721,33 @@ impl SettingsDialog {
                 p,
                 cx,
             ))
+            .child(self.check_row(
+                crate::tab_activity::KEY,
+                checkbox(
+                    "tab-activity",
+                    "Show activity on background tabs",
+                    crate::tab_activity::enabled(&self.s),
+                    true,
+                    p,
+                    cx.listener(move |this, _e, _w, cx| {
+                        let on = !crate::tab_activity::enabled(&this.s);
+                        this.queue(
+                            crate::tab_activity::KEY,
+                            move |s| {
+                                if on {
+                                    s.extra.remove(crate::tab_activity::KEY);
+                                } else {
+                                    s.extra
+                                        .insert(crate::tab_activity::KEY.to_string(), false.into());
+                                }
+                            },
+                            cx,
+                        )
+                    }),
+                ),
+                p,
+                cx,
+            ))
             .child(section_title("Updates", p))
             .child(self.check_row("check_updates", checkbox(
                     "check-updates",

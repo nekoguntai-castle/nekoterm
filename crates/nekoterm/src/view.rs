@@ -261,6 +261,11 @@ pub enum ViewEvent {
     Notice(String),
     /// The session is over (emitted once), with the reason.
     Ended(SessionEnd),
+    /// Output that changed the screen arrived, or the bell rang (`bell`), since the last look:
+    /// the host marks the tab when it is not on screen (`tab_activity`).
+    Activity {
+        bell: bool,
+    },
 }
 
 /// Size of one cell in the terminal font.
@@ -927,6 +932,11 @@ impl TerminalView {
         if t.shared.title_dirty.swap(false, SeqCst) {
             self.title = resolve_title(t.shared.title(), &self.default_title);
             cx.emit(ViewEvent::TitleChanged);
+        }
+        let output = t.shared.activity.swap(false, SeqCst);
+        let bell = t.shared.bell.swap(false, SeqCst);
+        if output || bell {
+            cx.emit(ViewEvent::Activity { bell });
         }
         // A report arrived, or this is a local shell whose directory the OS answers for: `cd` in a
         // shell without the snippet sends nothing, but it prints a prompt, which wakes us here.
