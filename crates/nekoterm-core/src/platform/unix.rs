@@ -64,6 +64,11 @@ pub(super) fn foreground_group(_shell_pid: u32) -> Option<u32> {
     None
 }
 
+/// See `platform::shell_in_foreground`: the same answer [`foreground`] gives.
+pub(super) fn shell_in_foreground(shell_pid: u32) -> Option<bool> {
+    foreground(shell_pid).map(|f| f.shell_is_foreground)
+}
+
 /// `tpgid` out of the text of `/proc/<pid>/stat`: the fields after the command name (which is in
 /// parentheses and can hold spaces and parentheses itself, so the last `)` is the end of it) are
 /// state, ppid, pgrp, session, tty_nr, tpgid.

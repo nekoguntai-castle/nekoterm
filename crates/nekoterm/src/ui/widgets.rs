@@ -94,6 +94,22 @@ pub enum ButtonKind {
 /// Width of the keyboard focus ring in pixels.
 pub const RING_WIDTH: f32 = 2.0;
 
+/// Blur of the ring's shadow. gpui's shadow shader (DirectX and Vulkan alike) sums samples taken
+/// over plus or minus three blurs, so a blur of 0 sums nothing and the shadow is not drawn at all:
+/// every focus ring was invisible (rc.4 on-screen item 6). A 1 px blur with one more px of spread
+/// keeps a solid core of the ring's width.
+pub const RING_BLUR: f32 = 1.0;
+
+/// A focus ring of `width` px as a box shadow around the element (see [`RING_BLUR`]).
+pub fn ring_shadow(color: gpui::Hsla, width: f32) -> gpui::BoxShadow {
+    gpui::BoxShadow {
+        color,
+        offset: gpui::point(px(0.0), px(0.0)),
+        blur_radius: px(RING_BLUR),
+        spread_radius: px(width + RING_BLUR),
+    }
+}
+
 /// Give a stateful element the standard focus ring.
 pub fn focus_ring<E: InteractiveElement + Styled + StatefulInteractiveElement>(
     el: E,
@@ -103,12 +119,7 @@ pub fn focus_ring<E: InteractiveElement + Styled + StatefulInteractiveElement>(
     el.focus(move |mut s| {
         // Outside the element, so a selected state drawn on its own border or fill stays visible
         // inside the ring; 2 px, and layout does not move.
-        s.box_shadow = Some(vec![gpui::BoxShadow {
-            color: ring,
-            offset: gpui::point(px(0.0), px(0.0)),
-            blur_radius: px(0.0),
-            spread_radius: px(RING_WIDTH),
-        }]);
+        s.box_shadow = Some(vec![ring_shadow(ring, RING_WIDTH)]);
         s
     })
 }
@@ -124,12 +135,7 @@ pub fn focus_ring_edge<E: InteractiveElement + Styled + StatefulInteractiveEleme
     let ring = hsla(p.focus_ring);
     el.focus(move |mut s| {
         s.border_color = Some(ring);
-        s.box_shadow = Some(vec![gpui::BoxShadow {
-            color: ring,
-            offset: gpui::point(px(0.0), px(0.0)),
-            blur_radius: px(0.0),
-            spread_radius: px(RING_WIDTH),
-        }]);
+        s.box_shadow = Some(vec![ring_shadow(ring, RING_WIDTH)]);
         s
     })
 }
@@ -253,7 +259,10 @@ pub fn checkbox(
         .text_color(hsla(p.text))
         .text_size(px(13.0))
         .child(boxed)
-        .child(label.into());
+        // The label wraps in a narrow column instead of running over what is beside it (rc.4
+        // on-screen item 13: it ran under "Reset to default"). A bare text child cannot shrink:
+        // gpui measures its smallest width as its whole width.
+        .child(div().min_w_0().child(label.into()));
     if enabled {
         row = row.tab_index(0).cursor_pointer().on_click(on_toggle);
         focus_ring(row, p)
@@ -472,6 +481,77 @@ pub fn segmented(id: impl Into<ElementId>, p: &Palette, segments: Vec<Seg>) -> S
 /// width is the limit and the control wraps inside it.
 pub fn segmented_fit(id: impl Into<ElementId>, p: &Palette, segments: Vec<Seg>) -> Stateful<Div> {
     segmented(id, p, segments).flex_none()
+}
+
+/// What a click on a segment of [`segment_bar`] does.
+pub type SegPick = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
+
+/// The compact segmented switch of a bar (the left panel's Show and Browse switches). The
+/// selected segment has a check mark, the accent fill and the accent label; the room for the
+/// check is kept on every segment and the weight never changes, so no segment changes width when
+/// the selection moves (the bar does not jump). `items`: label, selected, what a click does.
+pub fn segment_bar(
+    id: &'static str,
+    p: &Palette,
+    items: Vec<(SharedString, bool, SegPick)>,
+) -> Div {
+    segment_bar_tips(id, p, items, |_| None)
+}
+
+/// [`segment_bar`] with a tooltip on the segments `tip` gives one for (by position).
+pub fn segment_bar_tips(
+    id: &'static str,
+    p: &Palette,
+    items: Vec<(SharedString, bool, SegPick)>,
+    tip: impl Fn(usize) -> Option<SharedString>,
+) -> Div {
+    let last = items.len().saturating_sub(1);
+    let mut bar = div().flex().flex_row().items_center().flex_none();
+    for (ix, (label, selected, pick)) in items.into_iter().enumerate() {
+        let hover = p.hover;
+        let mut seg = div()
+            .id((id, ix))
+            .debug_selector(move || format!("{id}-seg-{ix}"))
+            .h(px(22.0))
+            .pl(px(4.0))
+            .pr(px(8.0))
+            .flex()
+            .flex_row()
+            .items_center()
+            .flex_none()
+            .whitespace_nowrap()
+            .border_1()
+            .border_color(hsla(p.border))
+            .text_size(px(12.0))
+            .cursor_pointer()
+            // The check's place: the same width whether it holds the check or not.
+            .child(
+                div()
+                    .w(px(12.0))
+                    .flex_none()
+                    .child(if selected { "\u{2713}" } else { "" }),
+            )
+            .child(label)
+            .on_click(move |e, w, cx| pick(e, w, cx));
+        if let Some(t) = tip(ix) {
+            seg = seg.tooltip(crate::ui::tooltip::tooltip(t, *p));
+        }
+        if ix == 0 {
+            seg = seg.rounded_l(px(4.0));
+        }
+        if ix == last {
+            seg = seg.rounded_r(px(4.0));
+        }
+        seg = if selected {
+            seg.bg(hsla(p.accent)).text_color(hsla(p.accent_text))
+        } else {
+            seg.bg(hsla(p.raised))
+                .text_color(hsla(p.text))
+                .hover(move |s| s.bg(hsla(hover)))
+        };
+        bar = bar.child(seg);
+    }
+    bar
 }
 
 /// One segment of [`segmented`].
@@ -772,7 +852,7 @@ pub fn scroll_on_focus(row: Div) -> Div {
                         if last.get() != Some(i) {
                             last.set(Some(i));
                             crate::ui::scroll::ensure_visible(&scroll, bounds);
-                            window.refresh();
+                            crate::ui::scroll::redraw_after_this_frame(window);
                         }
                     } else if last.get() == Some(i) {
                         last.set(None);
@@ -950,6 +1030,61 @@ mod tests {
         );
     }
 
+    /// The left panel's switch: three segments, the selected one given by the cell.
+    struct BarProbe {
+        sel: Rc<std::cell::Cell<usize>>,
+    }
+
+    impl Render for BarProbe {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let p = Palette::from_theme(&nekoterm_store::theme::builtin_themes()[0]);
+            let items = ["Bookmarks", "Files", "Both"]
+                .iter()
+                .enumerate()
+                .map(|(i, l)| {
+                    let pick: SegPick = Rc::new(|_, _, _| {});
+                    (SharedString::from(*l), i == self.sel.get(), pick)
+                })
+                .collect();
+            div().size_full().child(segment_bar("bar-test", &p, items))
+        }
+    }
+
+    /// Before the fix the selected segment's label gained "✓ " (and a heavier weight): the
+    /// segment grew and the ones after it moved.
+    #[gpui::test]
+    fn a_segment_keeps_its_width_when_the_selection_moves(cx: &mut TestAppContext) {
+        let sel = Rc::new(std::cell::Cell::new(0));
+        let s2 = sel.clone();
+        let (_, cx): (_, &mut VisualTestContext) =
+            cx.add_window_view(move |_, _| BarProbe { sel: s2 });
+        cx.simulate_resize(size(px(400.0), px(100.0)));
+        let measure = |cx: &mut VisualTestContext| -> Vec<Bounds<Pixels>> {
+            cx.run_until_parked();
+            cx.update(|window, _| window.refresh());
+            cx.run_until_parked();
+            (0..3)
+                .map(|i| {
+                    let name: &'static str =
+                        Box::leak(format!("bar-test-seg-{i}").into_boxed_str());
+                    cx.debug_bounds(name).expect("segment laid out")
+                })
+                .collect()
+        };
+        let before = measure(cx);
+        for to in [1, 2, 0] {
+            sel.set(to);
+            let after = measure(cx);
+            for (a, b) in before.iter().zip(&after) {
+                assert_eq!(
+                    a.size.width, b.size.width,
+                    "selection {to}: {before:?} {after:?}"
+                );
+                assert_eq!(a.origin.x, b.origin.x, "selection {to}: a segment moved");
+            }
+        }
+    }
+
     /// Three segments (a radio group) followed by a button; what each one did is recorded.
     struct RadioProbe {
         picked: Rc<std::cell::Cell<Option<usize>>>,
@@ -1104,5 +1239,21 @@ mod tests {
         // The label of the first row: nothing there takes the keyboard, and neither may the row.
         cx.simulate_click(gpui::point(px(40.0), px(20.0)), gpui::Modifiers::none());
         assert!(focused(cx, &a), "the field lost the keyboard to the row");
+    }
+}
+
+#[cfg(test)]
+mod ring_tests {
+    use super::*;
+
+    #[test]
+    fn the_focus_ring_shadow_is_one_the_renderer_draws() {
+        // rc.4 on-screen item 6: no focus ring on the paste dialog's buttons and check box (or
+        // anywhere else). gpui's shadow shader samples over plus or minus 3 x blur: with a blur of
+        // 0 every sample is at one point, the step is 0, and the shadow's alpha is 0.
+        let s = ring_shadow(gpui::black(), RING_WIDTH);
+        assert!(f32::from(s.blur_radius) > 0.0, "a 0 px blur is never drawn");
+        // The solid part (spread less blur) is still the ring's full width.
+        assert!(f32::from(s.spread_radius) - f32::from(s.blur_radius) >= RING_WIDTH);
     }
 }

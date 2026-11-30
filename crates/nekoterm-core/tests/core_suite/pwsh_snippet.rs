@@ -323,3 +323,40 @@ fn the_snippet_has_no_top_level_return() {
         "a top-level return would end a profile early"
     );
 }
+
+#[test]
+fn a_nested_prompt_sends_no_marks() {
+    // Review of the rc.4 polish: a nested prompt (a breakpoint, Wait-Debugger) sent A and B, so the
+    // terminal saw the shell at its prompt while the outer command still ran, and closing the pane
+    // did not ask. A nested prompt now draws its text with no marks: the outer command's C stays
+    // the last mark. ($NestedPromptLevel is set by hand here; the host sets it in a real one.)
+    use MarkKind::*;
+    for exe in shells() {
+        let (_t, d) = dir_with_odd_name();
+        let script = format!(
+            "{START}Set-Location -LiteralPath $env:NT_DIR; \
+             [Console]::Out.Write((prompt)); \
+             $NestedPromptLevel = 1; \
+             [Console]::Out.Write((prompt)); \
+             $NestedPromptLevel = 0; \
+             [Console]::Out.Write((prompt))"
+        );
+        let out = run(exe, Some("NekoTerm"), &d, &script);
+        let text = String::from_utf8_lossy(&out).into_owned();
+        assert!(
+            text.contains(">> "),
+            "{exe}: the nested prompt's text: {text:?}"
+        );
+        assert_eq!(
+            marks(&events(&out)),
+            vec![
+                (PromptStart, None),
+                (CommandStart, None),
+                (CommandEnd, Some(0)),
+                (PromptStart, None),
+                (CommandStart, None),
+            ],
+            "{exe}"
+        );
+    }
+}

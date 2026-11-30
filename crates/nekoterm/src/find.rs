@@ -494,18 +494,22 @@ fn short_reason(e: &dyn std::fmt::Display) -> String {
 
 /// The display offset that shows `line` (a grid line, negative in the scrollback), or `None` when
 /// it is shown already. A line that is not shown is brought to about the middle of the screen.
+/// `covered_top` rows at the top are under the find bar: a match there is not shown either.
 pub fn offset_to_show(
     line: i64,
     display_offset: usize,
     screen_lines: usize,
     history: usize,
+    covered_top: usize,
 ) -> Option<usize> {
     let row_now = line + display_offset as i64;
-    if row_now >= 0 && row_now < screen_lines as i64 {
+    let first_seen = (covered_top as i64).min(screen_lines as i64 / 2);
+    if row_now >= first_seen && row_now < screen_lines as i64 {
         return None;
     }
     let wanted = (screen_lines as i64 / 2) - line;
-    Some(wanted.clamp(0, history as i64) as usize)
+    let wanted = wanted.clamp(0, history as i64) as usize;
+    (wanted != display_offset).then_some(wanted)
 }
 
 #[cfg(test)]
@@ -880,17 +884,28 @@ mod tests {
     #[test]
     fn the_view_scrolls_only_when_the_match_is_out_of_sight() {
         // Screen of 10 rows, 100 lines of history, at the bottom (offset 0).
-        assert_eq!(offset_to_show(3, 0, 10, 100), None);
-        assert_eq!(offset_to_show(0, 0, 10, 100), None);
-        assert_eq!(offset_to_show(9, 0, 10, 100), None);
+        assert_eq!(offset_to_show(3, 0, 10, 100, 0), None);
+        assert_eq!(offset_to_show(0, 0, 10, 100, 0), None);
+        assert_eq!(offset_to_show(9, 0, 10, 100, 0), None);
         // A line 40 up is brought to the middle of the screen.
-        assert_eq!(offset_to_show(-40, 0, 10, 100), Some(45));
+        assert_eq!(offset_to_show(-40, 0, 10, 100, 0), Some(45));
         // Scrolled back by 50: line -40 is at row 10, off the screen.
-        assert_eq!(offset_to_show(-40, 50, 10, 100), Some(45));
-        assert_eq!(offset_to_show(-45, 50, 10, 100), None);
+        assert_eq!(offset_to_show(-40, 50, 10, 100, 0), Some(45));
+        assert_eq!(offset_to_show(-45, 50, 10, 100, 0), None);
         // The oldest line cannot be centred: the offset stops at the history size.
-        assert_eq!(offset_to_show(-100, 0, 10, 100), Some(100));
+        assert_eq!(offset_to_show(-100, 0, 10, 100, 0), Some(100));
         // A line at the bottom while scrolled up comes back down.
-        assert_eq!(offset_to_show(2, 30, 10, 100), Some(3));
+        assert_eq!(offset_to_show(2, 30, 10, 100, 0), Some(3));
+    }
+
+    #[test]
+    fn a_match_under_the_find_bar_is_scrolled_into_sight() {
+        // rc.4 on-screen follow-up: the current match sat on the top row, under the bar.
+        // Two rows are covered: a match on row 0 or 1 is not shown; row 2 is.
+        assert_eq!(offset_to_show(-50, 50, 10, 100, 2), Some(55));
+        assert_eq!(offset_to_show(-49, 50, 10, 100, 2), Some(54));
+        assert_eq!(offset_to_show(-48, 50, 10, 100, 2), None);
+        // With no history to scroll there is nothing to do.
+        assert_eq!(offset_to_show(0, 0, 10, 0, 2), None);
     }
 }

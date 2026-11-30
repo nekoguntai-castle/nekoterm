@@ -572,6 +572,8 @@ pub struct Sidebar {
     hint: Option<DropHint>,
     /// The Recent connections section is expanded.
     recent_open: bool,
+    /// Shown above the Files view (Show = Both): the welcome is one line, not a page.
+    compact: bool,
 }
 
 impl EventEmitter<AppRequest> for Sidebar {}
@@ -619,6 +621,7 @@ impl Sidebar {
             menu: None,
             hint: None,
             recent_open: true,
+            compact: false,
         };
         if services(cx).is_some() {
             s.reload(cx);
@@ -1869,6 +1872,53 @@ impl Sidebar {
     /// as quiet history rows (smaller than bookmark rows, with how long ago and a mark that says
     /// "Bookmark" or "Quick connect"). A quick connect also has Save as bookmark; every row has
     /// Remove. Nothing becomes a bookmark by itself. Not shown while history is off.
+    /// Shown above the Files view (Show = Both): the welcome becomes one line.
+    pub fn set_compact(&mut self, on: bool) {
+        self.compact = on;
+    }
+
+    /// About how high everything the list has to show is (search row, rows or welcome, the
+    /// Recent section): the bookmark half of the panel never gets more than this.
+    pub fn content_height(&self) -> f32 {
+        let head = 40.0;
+        let body = match &self.loaded {
+            None => 40.0,
+            Some(l)
+                if body_kind(
+                    l.nodes.is_empty(),
+                    self.rows.is_empty(),
+                    self.query.is_empty(),
+                ) == BodyKind::Welcome =>
+            {
+                if self.compact {
+                    34.0
+                } else {
+                    340.0
+                }
+            }
+            Some(_) if self.rows.is_empty() => 48.0,
+            Some(_) => self.rows.len() as f32 * ROW_HEIGHT + 4.0,
+        };
+        let recent = match &self.loaded {
+            Some(l) if l.history_on => {
+                let n = recent::merge(&l.used, &l.recents, 0, recent::LIMIT, |id| {
+                    l.index.contains_key(id)
+                })
+                .len();
+                let list = if !self.recent_open {
+                    0.0
+                } else if n == 0 {
+                    44.0
+                } else {
+                    n as f32 * 38.0
+                };
+                (26.0 + list).min(260.0)
+            }
+            _ => 0.0,
+        };
+        head + body + recent
+    }
+
     fn render_recents(&self, p: Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
         let l = self.loaded.as_ref()?;
         if !l.history_on {
@@ -2022,10 +2072,55 @@ impl Sidebar {
     }
 
     fn render_empty(&self, p: Palette, cx: &mut Context<Self>) -> AnyElement {
+        if self.compact {
+            // Above the Files view: one line, so the files keep the room.
+            let link = |id: &'static str, label: &'static str| {
+                let hover = p.hover;
+                div()
+                    .id(id)
+                    .flex_none()
+                    .px(px(3.0))
+                    .rounded(px(3.0))
+                    .cursor_pointer()
+                    .text_color(hsla(p.accent_fg))
+                    .underline()
+                    .hover(move |s| s.bg(hsla(hover)))
+                    .child(label)
+            };
+            return div()
+                .id("sb-empty-line")
+                .h(px(30.0))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(4.0))
+                .px(px(10.0))
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_size(px(12.0))
+                .text_color(hsla(p.text_dim))
+                .child(div().flex_none().child("No bookmarks yet \u{b7}"))
+                .child(
+                    link("sb-empty-new", "New")
+                        .on_click(cx.listener(|s, _e, _w, cx| s.new_bookmark_in_selection(cx))),
+                )
+                .child(div().flex_none().child("\u{b7}"))
+                .child(
+                    link("sb-empty-quick", "Quick connect").on_click(cx.listener(
+                        |_s, _e, _w, cx| {
+                            cx.emit(AppRequest::Run(crate::actions::Action::QuickConnect))
+                        },
+                    )),
+                )
+                .into_any_element();
+        }
         let files_key = cx
             .try_global::<crate::app::KeymapGlobal>()
             .and_then(|k| k.0.label(&crate::actions::Action::OpenFiles));
         div()
+            .id("sb-welcome")
+            .size_full()
+            .overflow_y_scroll()
             .flex()
             .flex_col()
             .gap(px(10.0))
@@ -2263,6 +2358,9 @@ impl Render for Sidebar {
                     .id("sb-body")
                     .flex_1()
                     .min_h(px(0.0))
+                    // What does not fit stays inside (the welcome scrolls): nothing is drawn over
+                    // the Recent section or the Files view below.
+                    .overflow_hidden()
                     .border_1()
                     .border_color(hsla(if focused { p.focus_ring } else { p.panel }))
                     .track_focus(&self.focus)

@@ -1998,7 +1998,8 @@ impl BookmarkEditor {
             )
         };
         c = c.child(form_row(
-            "Proxy",
+            // Under the "Proxy" heading: the row says what it chooses, not the heading again.
+            "Type",
             None,
             segmented(
                 "proxy",

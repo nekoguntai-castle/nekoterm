@@ -44,6 +44,14 @@ pub fn ensure_visible(handle: &ScrollHandle, child: Bounds<Pixels>) {
     handle.set_offset(off);
 }
 
+/// Draw another frame after this one. For a scroll made while the frame is being drawn (a
+/// canvas's prepaint): `Window::refresh` does nothing while drawing, so such a scroll only showed
+/// at the next redraw for some other reason. A row with no blinking cursor (a fold header of the
+/// bookmark editor) stayed out of view until the next key (rc.4 on-screen item 16).
+pub fn redraw_after_this_frame(window: &gpui::Window) {
+    window.on_next_frame(|window, _| window.refresh());
+}
+
 /// Pure version of the scroll arithmetic: the new offset that shows `[top, bottom)`.
 pub fn offset_to_show(
     offset: f32,

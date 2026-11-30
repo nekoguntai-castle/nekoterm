@@ -50,18 +50,12 @@ pub enum PaneKind {
     Other,
 }
 
-/// The label of one pane. `open_label` is what it was opened as (the shell's short name, the
-/// bookmark's title or the quick-connect address). A local pane whose shell has reported its
-/// directory (shell integration) shows the directory's last name instead; `dir_leaf` is that,
-/// already sanitised. A remote pane never takes anything but its open label: neither the server's
-/// title nor its directory.
-pub fn pane_label(kind: PaneKind, open_label: &str, dir_leaf: Option<&str>) -> String {
-    let leaf = dir_leaf.map(str::trim).filter(|l| !l.is_empty());
-    let text = match (kind, leaf) {
-        (PaneKind::Local, Some(l)) => l,
-        _ => open_label,
-    };
-    let t = tab_title_text(text, "tab");
+/// The label of one pane: `open_label`, what it was opened as (the shell's short name, the
+/// bookmark's title or the quick-connect address), sanitised. Nothing the session reports later
+/// changes it: not the program's title, and not the directory a shell reports (OSC 7), which the
+/// window title shows instead (rc.4 on-screen item 10: a tab renamed itself to the folder).
+pub fn pane_label(open_label: &str) -> String {
+    let t = tab_title_text(open_label, "tab");
     display_text(&t, NAME_MAX)
 }
 
@@ -223,22 +217,24 @@ mod tests {
     #[test]
     fn a_local_tab_never_shows_a_path() {
         // The shell's own title (PowerShell sets its install path) is not an input of the label.
-        let l = pane_label(PaneKind::Local, "PowerShell", None);
+        let l = pane_label("PowerShell");
         assert_eq!(l, "PowerShell");
         assert!(!l.contains('\\') && !l.contains(".exe"));
     }
 
     #[test]
-    fn a_local_pane_with_a_known_directory_shows_its_last_name() {
-        assert_eq!(pane_label(PaneKind::Local, "bash", Some("src")), "src");
-        assert_eq!(pane_label(PaneKind::Local, "bash", Some("  ")), "bash");
+    fn a_local_label_stays_the_shell_name_when_the_shell_reports_its_directory() {
+        // rc.4 on-screen item 10: the tab was renamed to the folder once OSC 7 arrived. The
+        // directory belongs in the window title; the tab keeps what it was opened as.
+        assert_eq!(pane_label("bash"), "bash");
+        assert_eq!(pane_label("PowerShell"), "PowerShell");
     }
 
     #[test]
     fn a_remote_label_is_the_bookmark_title_or_the_address_and_nothing_else() {
-        assert_eq!(pane_label(PaneKind::Remote, "prod web", None), "prod web");
+        assert_eq!(pane_label("prod web"), "prod web");
         assert_eq!(
-            pane_label(PaneKind::Remote, "me@host:2222", Some("etc")),
+            pane_label("me@host:2222"),
             "me@host:2222",
             "a directory never replaces a remote label"
         );
@@ -247,12 +243,12 @@ mod tests {
     #[test]
     fn a_label_is_one_clean_line_ending_in_an_ellipsis_when_cut() {
         let long = "x".repeat(200);
-        let l = pane_label(PaneKind::Remote, &long, None);
+        let l = pane_label(&long);
         assert_eq!(l.chars().count(), NAME_MAX);
         assert!(l.ends_with('\u{2026}'));
-        let l = pane_label(PaneKind::Remote, "a\u{202e}b\nc\x1b", None);
+        let l = pane_label("a\u{202e}b\nc\x1b");
         assert_eq!(l, "ab c");
-        assert_eq!(pane_label(PaneKind::Other, "  ", None), "tab");
+        assert_eq!(pane_label("  "), "tab");
     }
 
     #[test]
@@ -420,7 +416,7 @@ mod tests {
         assert_eq!(name_to_store("prod", "prod"), None, "the label itself");
         assert_eq!(name_to_store(" prod ", "prod"), None);
         let long = "z".repeat(100);
-        let auto = pane_label(PaneKind::Remote, &long, None);
+        let auto = pane_label(&long);
         assert!(auto.ends_with('\u{2026}'));
         assert_eq!(
             name_to_store(&auto, &auto),

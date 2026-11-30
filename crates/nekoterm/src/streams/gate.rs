@@ -34,7 +34,7 @@ const TAIL_MAX: usize = 160;
 #[derive(Default)]
 pub struct InputGate {
     /// The unfinished last line of the output (the prompt, when there is one).
-    tail: Mutex<Vec<u8>>,
+    tail: Mutex<Tail>,
     /// A hidden stretch is under way (the marker has been written for it).
     stretch: AtomicBool,
 }
@@ -80,49 +80,68 @@ fn secret_words(line: &[u8]) -> bool {
 }
 
 impl InputGate {
-    /// Forget everything (a log was started).
+    /// A log was started: the next hidden stretch gets its own marker in it. The unfinished output
+    /// line is kept: the gate sees all output, and a prompt on screen still asks for what it asks.
     pub fn reset(&self) {
-        lock(&self.tail).clear();
         self.stretch.store(false, Ordering::SeqCst);
     }
 
-    /// Session output goes by: remember the unfinished last line.
+    /// Session output goes by: remember the unfinished last line, as printed text (escape
+    /// sequences, window titles and directory reports are not text), and where the shell's prompt
+    /// marks say it is.
     pub fn output(&self, bytes: &[u8]) {
+        lock(&self.tail).feed(bytes);
+    }
+
+    /// The user typed `data` (keys, a paste). A line break, Ctrl+C or Ctrl+D answers the prompt:
+    /// the line is forgotten. Anything else: what is printed after it on this line is the echo of
+    /// what was typed, not the program's prompt.
+    pub fn typed(&self, data: &[u8]) {
         let mut t = lock(&self.tail);
-        match bytes.iter().rposition(|b| matches!(b, b'\n' | b'\r')) {
-            Some(i) => {
-                t.clear();
-                t.extend_from_slice(&bytes[i + 1..]);
-            }
-            None => t.extend_from_slice(bytes),
-        }
-        if t.len() > TAIL_MAX {
-            let cut = t.len() - TAIL_MAX;
-            t.drain(..cut);
+        if data
+            .iter()
+            .any(|b| matches!(b, b'\r' | b'\n' | 0x03 | 0x04))
+        {
+            t.line.clear();
+            t.typed_at = None;
+        } else if t.typed_at.is_none() {
+            t.typed_at = Some(t.line.len());
         }
     }
 
-    /// Does the unfinished output line ask for a password?
+    /// Does the unfinished output line ask for a password? Only text a program printed counts:
+    /// with prompt marks, nothing between the start of a prompt (A) and the start of a command's
+    /// output (C), which is the shell's prompt and the command line being edited; never what was
+    /// printed after the user started typing on the line (the echo).
     pub fn awaiting_secret(&self) -> bool {
-        secret_words(&lock(&self.tail))
+        let t = lock(&self.tail);
+        if t.command_seen && t.at_prompt {
+            return false;
+        }
+        let end = t.typed_at.unwrap_or(t.line.len()).min(t.line.len());
+        secret_words(&t.line[..end])
     }
 
     /// Is what is typed now hidden (a password)? No side effects: the rule [`InputGate::decide`]
-    /// uses, also asked by broadcast typing before it passes a keystroke on.
+    /// uses (echo off, or a prompt that asks for a password). The paste question asks it too.
     pub fn is_hidden(&self, f: &Facts) -> bool {
         hidden_by(self.awaiting_secret(), f)
     }
 
-    /// Should this typed chunk be recorded?
+    /// Does the terminal itself hide what is typed (echo off)? The prompt text is not asked: this
+    /// is what broadcast typing goes by, where a wrong "yes" drops keys from other panes.
+    pub fn echo_off(&self, f: &Facts) -> bool {
+        hidden_by(false, f)
+    }
+
+    /// Should this typed chunk be recorded? Also forgets the line as [`InputGate::typed`] does.
     pub fn decide(&self, data: &[u8], f: &Facts) -> Decision {
         let hidden = hidden_by(self.awaiting_secret(), f);
         // The line ends: the next prompt is a new one.
         let ends = data
             .iter()
             .any(|b| matches!(b, b'\r' | b'\n' | 0x03 | 0x04));
-        if ends {
-            lock(&self.tail).clear();
-        }
+        self.typed(data);
         if hidden {
             // A hidden line is one stretch: the next hidden line (a second password attempt)
             // gets its own marker even when nothing was logged in between.
@@ -135,6 +154,134 @@ impl InputGate {
     }
 }
 
+/// Where the reader of the output is inside an escape sequence.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Read {
+    #[default]
+    Ground,
+    Escape,
+    Csi,
+    Osc,
+    OscEscape,
+    /// DCS, SOS, PM, APC: a string up to ST.
+    Str,
+    StrEscape,
+}
+
+/// The unfinished output line and what the reader knows about it.
+#[derive(Debug, Default)]
+struct Tail {
+    /// The printed text of the unfinished line (at most [`TAIL_MAX`] bytes, the end of it).
+    line: Vec<u8>,
+    esc: Read,
+    /// The start of the OSC being read (enough to tell an OSC 133 mark).
+    osc: Vec<u8>,
+    /// A command-output mark (OSC 133 C) arrived: the marks tell prompt from output. A shell that
+    /// sends prompts but never C (PowerShell without PSReadLine) is read as if it sent no marks.
+    command_seen: bool,
+    /// Between a prompt's start (A or B) and a command's output (C): the shell's own prompt and
+    /// the command line being edited.
+    at_prompt: bool,
+    /// The length of `line` when the user started typing on it: the rest is echo.
+    typed_at: Option<usize>,
+}
+
+impl Tail {
+    fn new_line(&mut self) {
+        self.line.clear();
+        self.typed_at = None;
+    }
+
+    fn feed(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.esc = match self.esc {
+                Read::Ground => match b {
+                    0x1b => Read::Escape,
+                    b'\n' | b'\r' => {
+                        self.new_line();
+                        Read::Ground
+                    }
+                    b if b < 0x20 && b != b'\t' || b == 0x7f => Read::Ground,
+                    b => {
+                        self.line.push(b);
+                        if self.line.len() > 2 * TAIL_MAX {
+                            let cut = self.line.len() - TAIL_MAX;
+                            self.line.drain(..cut);
+                            self.typed_at = self.typed_at.map(|t| t.saturating_sub(cut));
+                        }
+                        Read::Ground
+                    }
+                },
+                Read::Escape => match b {
+                    b'[' => Read::Csi,
+                    b']' => {
+                        self.osc.clear();
+                        Read::Osc
+                    }
+                    b'P' | b'X' | b'^' | b'_' => Read::Str,
+                    0x1b => Read::Escape,
+                    _ => Read::Ground,
+                },
+                Read::Csi => match b {
+                    0x40..=0x7e => Read::Ground,
+                    0x1b => Read::Escape,
+                    _ => Read::Csi,
+                },
+                Read::Osc => match b {
+                    0x07 => {
+                        self.end_osc();
+                        Read::Ground
+                    }
+                    0x1b => Read::OscEscape,
+                    b => {
+                        if self.osc.len() < 8 {
+                            self.osc.push(b);
+                        }
+                        Read::Osc
+                    }
+                },
+                Read::OscEscape => {
+                    self.end_osc();
+                    if b == b'\\' {
+                        Read::Ground
+                    } else {
+                        Read::Escape
+                    }
+                }
+                Read::Str => match b {
+                    0x1b => Read::StrEscape,
+                    _ => Read::Str,
+                },
+                Read::StrEscape => match b {
+                    b'\\' => Read::Ground,
+                    _ => Read::Str,
+                },
+            };
+        }
+    }
+
+    /// An OSC ended: a prompt mark moves the reader between the prompt and a command's output.
+    fn end_osc(&mut self) {
+        let Some(kind) = self.osc.strip_prefix(b"133;").and_then(|r| r.first()) else {
+            return;
+        };
+
+        match kind {
+            b'A' | b'B' => {
+                self.at_prompt = true;
+                self.new_line();
+            }
+            b'C' => {
+                self.command_seen = true;
+                self.at_prompt = false;
+                self.new_line();
+            }
+            b'D' => self.at_prompt = false,
+            _ => {}
+        }
+    }
+}
+
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
@@ -142,6 +289,84 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn escape_sequences_and_titles_are_not_prompt_text() {
+        // Review of the rc.4 polish: with all output fed to the gate, "password" in a window
+        // title (OSC 0) or a directory report (OSC 7) made every pane look like a password prompt.
+        let g = InputGate::default();
+        g.output(b"\x1b]0;~/.password-store\x07\x1b]7;file://h/home/u/.password-store\x07$ ");
+        assert!(
+            !g.awaiting_secret(),
+            "title and directory are not printed text"
+        );
+        g.output(b"\r\n\x1b[1mPass\x1b[0mword: ");
+        assert!(g.awaiting_secret(), "a styled prompt is still a prompt");
+    }
+
+    #[test]
+    fn with_prompt_marks_only_a_commands_own_output_counts() {
+        // The shell's prompt (a path, a git branch named "password-reset") and the command line
+        // the user is editing are not a program asking for a password.
+        let g = InputGate::default();
+        // The shell has shown that it marks a command's output (C) once already.
+        g.output(b"\x1b]133;A\x07$ \x1b]133;B\x07true\r\n\x1b]133;C\x07\x1b]133;D;0\x07");
+        g.output(b"\x1b]133;A\x07~/password-reset $ \x1b]133;B\x07");
+        assert!(!g.awaiting_secret(), "the prompt");
+        g.output(b"echo password");
+        assert!(!g.awaiting_secret(), "the command line being typed");
+        g.output(b"\r\n\x1b]133;C\x07[sudo] password for me: ");
+        assert!(g.awaiting_secret(), "sudo, after the command started");
+        g.output(b"\r\n\x1b]133;D;0\x07\x1b]133;A\x07password $ ");
+        assert!(!g.awaiting_secret(), "the next prompt");
+    }
+
+    #[test]
+    fn a_shell_that_never_marks_output_is_read_by_its_text() {
+        // PowerShell without PSReadLine sends A and B but never C: a program it runs prints after
+        // the B of its prompt, so the marks cannot tell prompt from output. The text decides.
+        let g = InputGate::default();
+        g.output(b"\x1b]133;A\x07PS> \x1b]133;B\x07");
+        g.typed(b"Read-Host -AsSecureString Password\r");
+        g.output(b"\r\nPassword: ");
+        assert!(g.awaiting_secret());
+    }
+
+    #[test]
+    fn echo_of_typing_is_not_a_prompt_and_enter_forgets_the_line_without_a_log() {
+        let g = InputGate::default();
+        g.output(b"Name: ");
+        g.typed(b"p");
+        g.output(b"password");
+        assert!(
+            !g.awaiting_secret(),
+            "what the user typed came back as echo"
+        );
+        g.typed(b"\r");
+        g.output(b"\r\nPassword: ");
+        assert!(g.awaiting_secret());
+        // Answered (no session log: only `typed` runs): the prompt is gone at once.
+        g.typed(b"hunter2\r");
+        assert!(!g.awaiting_secret(), "Enter answered the prompt");
+    }
+
+    #[test]
+    fn broadcast_goes_by_echo_off_only() {
+        // A prompt text is only a hint for the paste question; broadcast drops keys from other
+        // panes on a "yes", so it asks the terminal's echo flag alone.
+        use nekoterm_core::stream::SessionKind as K;
+        let g = InputGate::default();
+        g.output(b"Password: ");
+        let mut f = Facts {
+            kind: Some(K::Ssh),
+            ..Default::default()
+        };
+        assert!(g.is_hidden(&f), "the paste question sees the prompt");
+        assert!(!g.echo_off(&f), "broadcast does not");
+        f.kind = Some(K::Pty);
+        f.pty_hidden = Some(true);
+        assert!(g.echo_off(&f));
+    }
     use nekoterm_core::stream::SessionKind as K;
 
     fn facts(kind: K) -> Facts {
@@ -259,7 +484,10 @@ mod tests {
         g.output(b"\nlogin password: ");
         assert!(g.awaiting_secret());
         g.reset();
-        assert!(!g.awaiting_secret());
+        assert!(
+            g.awaiting_secret(),
+            "a new log does not forget the prompt on screen"
+        );
     }
 
     #[test]

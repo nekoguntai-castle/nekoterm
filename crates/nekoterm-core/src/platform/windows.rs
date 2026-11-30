@@ -28,6 +28,11 @@ pub(super) fn foreground_group(shell_pid: u32) -> Option<u32> {
     win_foreground::foreground_group(shell_pid)
 }
 
+/// See `platform::shell_in_foreground`.
+pub(super) fn shell_in_foreground(shell_pid: u32) -> Option<bool> {
+    win_foreground::shell_in_foreground(shell_pid)
+}
+
 /// `%USERPROFILE%` unset or empty: ask the OS for the profile directory.
 pub(super) fn home_fallback() -> Option<std::path::PathBuf> {
     std::env::home_dir().filter(|h| !h.as_os_str().is_empty())
@@ -714,7 +719,8 @@ pub(super) fn x11_unavailable_reason() -> Option<&'static str> {
     None
 }
 
-/// Windows has no process sessions; the descendants of the console are what `foreground` reports.
-pub(super) fn session_procs(_shell_pid: u32) -> super::SessionProcs {
-    super::SessionProcs::None
+/// Windows has no process sessions: every live descendant of the shell counts, on its console or
+/// not (see `win_foreground::other_procs`).
+pub(super) fn session_procs(shell_pid: u32) -> super::SessionProcs {
+    win_foreground::other_procs(shell_pid)
 }

@@ -5,7 +5,7 @@
 
 use super::{UpdateController, UpdateEvent};
 use crate::ui::palette::{Palette, hsla};
-use crate::ui::tooltip::tooltip;
+use crate::ui::tooltip::chrome_tooltip;
 use gpui::{
     App, Entity, InteractiveElement, IntoElement, ParentElement, StatefulInteractiveElement,
     Styled, div, px,
@@ -88,7 +88,7 @@ pub fn mark_button(
         .mx(px(6.0))
         .cursor_pointer()
         .hover(|s| s.bg(hsla(p.hover)))
-        .tooltip(tooltip(mark_tooltip(v), p))
+        .tooltip(chrome_tooltip(mark_tooltip(v), p))
         .on_click(move |_e, _w, cx: &mut App| {
             ctl.update(cx, |_c, cx| cx.emit(UpdateEvent::OpenDetails));
         })

@@ -96,7 +96,7 @@ pub struct Shared {
     pub log: Mutex<Option<nekoterm_core::log::SessionLog>>,
     /// `log` holds a log (a cheap check for the parser thread, so a tab that does not log pays one atomic load).
     pub logging: AtomicBool,
-    /// The log in `log` records typed input (the parser thread feeds the gate only then).
+    /// The log in `log` records typed input.
     log_input: AtomicBool,
     /// When typed input may be recorded (`streams::gate`).
     gate: crate::streams::gate::InputGate,
@@ -472,6 +472,14 @@ impl Terminal {
             .is_hidden(&self.shared.facts(&*self.session))
     }
 
+    /// Does the terminal itself hide what is typed right now (echo off)? Not the prompt text:
+    /// broadcast typing goes by this, where a wrong "yes" drops keys from other panes.
+    pub fn input_echo_off_now(&self) -> bool {
+        self.shared
+            .gate
+            .echo_off(&self.shared.facts(&*self.session))
+    }
+
     /// Paste `text` the way this terminal's program asked for it: wrapped in `ESC [ 200 ~` ...
     /// `ESC [ 201 ~` when it turned bracketed paste on, bare otherwise. The whole paste is ONE
     /// write, so the start marker, the text and the end marker can never be split from each other
@@ -495,6 +503,10 @@ impl Terminal {
             && self.shared.log_input.load(Ordering::Relaxed))
         .then(|| self.shared.decide_typed(&*self.session, data))
         .flatten();
+        if decision.is_none() {
+            // No log decided (and so told the gate): Enter must still answer a password prompt.
+            self.shared.gate.typed(data);
+        }
         if self.session.typed(data)
             && let Some(d) = decision
         {
@@ -624,13 +636,13 @@ fn parse_loop(
 fn take_event(ev: SessionEvent, batch: &mut Vec<Bytes>, shared: &Shared) -> usize {
     match ev {
         SessionEvent::Output(b) => {
+            // The prompt text rule (`streams::gate`) is asked by the paste question and broadcast
+            // typing as well as by the log, so the gate sees all output, logging or not.
+            shared.gate.output(&b);
             if shared.logging.load(Ordering::Relaxed)
                 && let Some(l) = lock(&shared.log).as_ref()
             {
                 l.output(&b);
-                if shared.log_input.load(Ordering::Relaxed) {
-                    shared.gate.output(&b);
-                }
             }
             let n = b.len();
             batch.push(b);
@@ -1394,6 +1406,65 @@ mod tests {
             2,
             "one marker per stretch, not per key: {got}"
         );
+    }
+
+    #[test]
+    fn a_password_prompt_hides_input_without_a_session_log() {
+        // rc.4 on-screen item 7: a multi-line paste at `Password: ` (PowerShell Read-Host
+        // -AsSecureString, `read -s -p` over SSH) showed the whole text. The prompt text was only
+        // looked at while the tab logged typed input, so the paste question never knew.
+        let mut r = rig();
+        r.send("$ ");
+        r.next_wake();
+        assert!(!r.term.input_hidden_now());
+        r.term.shared.notify.clear();
+        r.send("read -s -p 'Password: ' x\r\nPassword: ");
+        r.next_wake();
+        assert!(r.term.input_hidden_now(), "the prompt asks for a password");
+        r.term.shared.notify.clear();
+        r.send("\r\n$ ");
+        r.next_wake();
+        assert!(!r.term.input_hidden_now(), "back at the shell prompt");
+    }
+
+    /// The same on a real ConPTY (rc.4 on-screen item 7): PowerShell's
+    /// `Read-Host -AsSecureString` prompt is recognised by its text. ConPTY has no echo flag to
+    /// read (`pty/windows.rs`: `input_hidden` is always unknown), so the text is the only signal.
+    #[cfg(windows)]
+    #[test]
+    fn powershell_read_host_as_secure_string_counts_as_a_password_prompt() {
+        let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+        let ps =
+            std::path::PathBuf::from(root).join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+        if !ps.is_file() {
+            println!("SKIPPED: powershell.exe is not installed");
+            return;
+        }
+        let spec = nekoterm_core::SpawnSpec {
+            exec: ps.display().to_string(),
+            args: vec![
+                "-NoLogo".into(),
+                "-NoProfile".into(),
+                "-Command".into(),
+                "$p = Read-Host -AsSecureString Password".into(),
+            ],
+            cwd: None,
+            env: std::env::vars_os().collect(),
+            cols: 80,
+            rows: 24,
+        };
+        let connected = crate::session::LocalSession::spawn_spec(spec).expect("spawn");
+        let (term, _wake) =
+            Terminal::start(connected, 80, 24, Arc::new(Theme::default())).expect("start");
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !term.input_hidden_now() {
+            assert!(
+                Instant::now() < deadline,
+                "the Read-Host prompt was not recognised"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        term.session.close();
     }
 
     #[test]
