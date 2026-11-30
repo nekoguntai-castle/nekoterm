@@ -32,6 +32,44 @@ fn find_bar_is_narrow(width: f32) -> bool {
     width < FIND_BAR_ONE_LINE
 }
 
+/// How the bar is laid out in a pane.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct BarLayout {
+    /// The match count sits on the field's line, after it.
+    count_beside_field: bool,
+    /// The space between the field's line and the line under it (narrow only).
+    row_gap: f32,
+    /// The least width of the field's box.
+    field_min: f32,
+}
+
+/// The room a focused field's ring takes outside the field: its spread plus the blur's tail.
+const RING_ROOM: f32 = crate::ui::widgets::RING_WIDTH + 4.0 * crate::ui::widgets::RING_BLUR;
+// At least the solid ring and three blurs (where gpui's shadow shader stops sampling).
+const _: () =
+    assert!(RING_ROOM >= crate::ui::widgets::RING_WIDTH + 3.0 * crate::ui::widgets::RING_BLUR);
+
+/// The bar's layout for a pane `narrow` or not (see [`find_bar_is_narrow`]). Narrow: the field
+/// takes a line of its own across the bar (never narrower than the field's own least width, or
+/// the field runs over what follows it), and the count and the buttons go on the line below,
+/// far enough down that they never paint over the field's focus ring.
+fn bar_layout(narrow: bool) -> BarLayout {
+    let field_min = crate::ui::text_field::MIN_FIELD_WIDTH;
+    if narrow {
+        BarLayout {
+            count_beside_field: false,
+            row_gap: RING_ROOM,
+            field_min,
+        }
+    } else {
+        BarLayout {
+            count_beside_field: true,
+            row_gap: 0.0,
+            field_min,
+        }
+    }
+}
+
 /// Grid rows of line height `lh` that the bar covers: from its laid-out height when known (a narrow
 /// pane wraps it onto two or three lines), else from an estimate.
 fn covered_rows(laid_out: f32, narrow: bool, lh: f32) -> usize {
@@ -447,103 +485,119 @@ impl TerminalView {
 
         let stop = |_e: &MouseDownEvent, _w: &mut Window, cx: &mut App| cx.stop_propagation();
         let narrow = self.find_bar_narrow();
-        // Wide: a fixed field at the top right. Narrow: the bar spans the pane (never past its
-        // edges), the field takes what is left of the first line and the buttons wrap below.
+        let layout = bar_layout(narrow);
+        let count = div()
+            .flex_none()
+            .min_w(px(72.0))
+            .px_1()
+            .text_color(ui_hsla(if no_hit { p.danger } else { p.text_dim }))
+            .child(label);
+        let buttons = [
+            button(
+                "find-prev",
+                "Prev",
+                "Previous match (Shift+Enter, Shift+F3)",
+                false,
+                |v, _w, cx| {
+                    v.find_step(false, cx);
+                    v.find_refocus();
+                },
+            ),
+            button(
+                "find-next",
+                "Next",
+                "Next match (Enter, F3)",
+                false,
+                |v, _w, cx| {
+                    v.find_step(true, cx);
+                    v.find_refocus();
+                },
+            ),
+            button(
+                "find-case",
+                "Aa",
+                "Match case (Alt+C)",
+                o.case_sensitive,
+                |v, _w, cx| v.find_toggle(false, cx),
+            ),
+            button(
+                "find-regex",
+                ".*",
+                "Regular expression (Alt+R)",
+                o.regex,
+                |v, _w, cx| v.find_toggle(true, cx),
+            ),
+            button("find-close", "Close", "Close (Esc)", false, |v, w, cx| {
+                v.close_find(w, cx)
+            }),
+        ];
+        // Wide: one line, a fixed field at the top right. Narrow: the bar spans the pane (never
+        // past its edges); the field has the first line to itself and the count and buttons wrap
+        // below it (`bar_layout`).
         let bar = div().id("find-bar").absolute().top(px(FIND_BAR_TOP));
         let bar = if narrow {
-            bar.left(px(4.0)).right(px(4.0)).flex_wrap()
+            bar.left(px(4.0)).right(px(4.0))
         } else {
             bar.right(px(16.0))
         };
+        let field_box = div()
+            .flex_none()
+            .min_w(px(layout.field_min))
+            .h(px(24.0))
+            .child(field);
         let field_box = if narrow {
-            div().flex_1().min_w(px(80.0)).h(px(24.0)).child(field)
+            field_box.w_full()
         } else {
-            div().w(px(200.0)).h(px(24.0)).child(field)
+            field_box.w(px(200.0))
         };
-        Some(
-            bar.flex()
+        let bar = bar
+            .flex()
+            .px_2()
+            .py(px(4.0))
+            .bg(ui_hsla(p.raised))
+            .border_1()
+            .border_color(ui_hsla(p.border))
+            .rounded(px(6.0))
+            .shadow_md()
+            .text_size(px(12.0))
+            .text_color(ui_hsla(p.text))
+            .capture_key_down(
+                cx.listener(|this, ev: &KeyDownEvent, window, cx| this.find_key(ev, window, cx)),
+            )
+            .on_mouse_down(MouseButton::Left, stop)
+            .on_mouse_down(MouseButton::Right, stop)
+            .on_mouse_down(MouseButton::Middle, stop)
+            .on_scroll_wheel(|_e, _w, cx| cx.stop_propagation())
+            // The height the bar is laid out at (it wraps in a narrow pane), for scrolling the
+            // current match clear of it.
+            .child(
+                gpui::canvas(
+                    move |bounds, _, _| bar_h.set(f32::from(bounds.size.height)),
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .size_full(),
+            )
+            .child(field_box);
+        let bar = if layout.count_beside_field {
+            bar.flex_row()
                 .items_center()
                 .gap_1()
-                .px_2()
-                .py(px(4.0))
-                .bg(ui_hsla(p.raised))
-                .border_1()
-                .border_color(ui_hsla(p.border))
-                .rounded(px(6.0))
-                .shadow_md()
-                .text_size(px(12.0))
-                .text_color(ui_hsla(p.text))
-                .capture_key_down(
-                    cx.listener(|this, ev: &KeyDownEvent, window, cx| {
-                        this.find_key(ev, window, cx)
-                    }),
-                )
-                .on_mouse_down(MouseButton::Left, stop)
-                .on_mouse_down(MouseButton::Right, stop)
-                .on_mouse_down(MouseButton::Middle, stop)
-                .on_scroll_wheel(|_e, _w, cx| cx.stop_propagation())
-                // The height the bar is laid out at (it wraps in a narrow pane), for scrolling the
-                // current match clear of it.
-                .child(
-                    gpui::canvas(
-                        move |bounds, _, _| bar_h.set(f32::from(bounds.size.height)),
-                        |_, _, _, _| {},
-                    )
-                    .absolute()
-                    .size_full(),
-                )
-                .child(field_box)
-                .child(
-                    div()
-                        .flex_none()
-                        .min_w(px(72.0))
-                        .px_1()
-                        .text_color(ui_hsla(if no_hit { p.danger } else { p.text_dim }))
-                        .child(label),
-                )
-                .child(button(
-                    "find-prev",
-                    "Prev",
-                    "Previous match (Shift+Enter, Shift+F3)",
-                    false,
-                    |v, _w, cx| {
-                        v.find_step(false, cx);
-                        v.find_refocus();
-                    },
-                ))
-                .child(button(
-                    "find-next",
-                    "Next",
-                    "Next match (Enter, F3)",
-                    false,
-                    |v, _w, cx| {
-                        v.find_step(true, cx);
-                        v.find_refocus();
-                    },
-                ))
-                .child(button(
-                    "find-case",
-                    "Aa",
-                    "Match case (Alt+C)",
-                    o.case_sensitive,
-                    |v, _w, cx| v.find_toggle(false, cx),
-                ))
-                .child(button(
-                    "find-regex",
-                    ".*",
-                    "Regular expression (Alt+R)",
-                    o.regex,
-                    |v, _w, cx| v.find_toggle(true, cx),
-                ))
-                .child(button(
-                    "find-close",
-                    "Close",
-                    "Close (Esc)",
-                    false,
-                    |v, w, cx| v.close_find(w, cx),
-                ))
-                .into_any_element(),
-        )
+                .child(count)
+                .children(buttons)
+        } else {
+            bar.flex_col().gap(px(layout.row_gap)).child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_1()
+                    .child(count)
+                    .children(buttons),
+            )
+        };
+        Some(bar.into_any_element())
     }
 
     /// After a click on a button of the bar the keyboard returns to the field.
@@ -565,6 +619,25 @@ mod tests {
         assert!(find_bar_is_narrow(FIND_BAR_ONE_LINE - 1.0));
         assert!(!find_bar_is_narrow(FIND_BAR_ONE_LINE));
         assert!(!find_bar_is_narrow(1200.0));
+    }
+
+    #[test]
+    fn a_narrow_bar_keeps_the_count_off_the_field_and_room_for_its_ring() {
+        // rc.4 second on-screen check, item 2: in a narrow pane the field's box (80 px least)
+        // was narrower than the field itself (it never shrinks below MIN_FIELD_WIDTH), so the
+        // match count ran over the field's end, and the buttons wrapped 4 px under the field
+        // and drew over its focus ring (notches).
+        let n = bar_layout(true);
+        assert!(!n.count_beside_field, "the count goes under the field");
+        assert!(n.field_min >= crate::ui::text_field::MIN_FIELD_WIDTH);
+        assert!(
+            n.row_gap >= RING_ROOM,
+            "the next line clears the field's ring"
+        );
+        // One line: the count after a fixed field, as before.
+        let w = bar_layout(false);
+        assert!(w.count_beside_field);
+        assert!(w.field_min >= crate::ui::text_field::MIN_FIELD_WIDTH);
     }
 
     #[test]
