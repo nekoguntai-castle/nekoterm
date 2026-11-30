@@ -8,7 +8,7 @@ use gpui::{Canvas, Hsla, PathBuilder, Styled, canvas, point, px};
 /// Side of the box every icon is drawn in, in pixels.
 pub const SIZE: f32 = 16.0;
 
-type Seg = ((f32, f32), (f32, f32));
+pub type Seg = ((f32, f32), (f32, f32));
 
 /// A keyboard: the outline, two rows of keys and a space bar.
 pub const KEYBOARD: &[Seg] = &[
@@ -45,6 +45,79 @@ pub const PALETTE: &[Seg] = &[
     ((4.0, 11.0), (9.0, 11.0)),
 ];
 
+/// Up one folder: an arrow pointing up.
+pub const UP: &[Seg] = &[
+    ((8.0, 13.0), (8.0, 3.0)),
+    ((8.0, 3.0), (4.0, 7.0)),
+    ((8.0, 3.0), (12.0, 7.0)),
+];
+
+/// Read again: an open circle (eight chords) with an arrow head at its open end.
+pub const REFRESH: &[Seg] = &[
+    ((12.6, 5.5), (13.0, 8.0)),
+    ((13.0, 8.0), (11.5, 11.5)),
+    ((11.5, 11.5), (8.0, 13.0)),
+    ((8.0, 13.0), (4.5, 11.5)),
+    ((4.5, 11.5), (3.0, 8.0)),
+    ((3.0, 8.0), (4.5, 4.5)),
+    ((4.5, 4.5), (8.0, 3.0)),
+    ((8.0, 3.0), (10.5, 3.6)),
+    // the head
+    ((12.6, 5.5), (12.8, 2.2)),
+    ((12.6, 5.5), (9.4, 5.2)),
+];
+
+/// The home folder: a house.
+pub const HOME: &[Seg] = &[
+    ((2.0, 8.0), (8.0, 2.5)),
+    ((8.0, 2.5), (14.0, 8.0)),
+    ((3.5, 7.0), (3.5, 13.5)),
+    ((3.5, 13.5), (12.5, 13.5)),
+    ((12.5, 13.5), (12.5, 7.0)),
+    ((6.5, 13.5), (6.5, 9.5)),
+    ((6.5, 9.5), (9.5, 9.5)),
+    ((9.5, 9.5), (9.5, 13.5)),
+];
+
+/// Upload: an arrow up out of a tray.
+pub const UPLOAD: &[Seg] = &[
+    ((8.0, 10.5), (8.0, 2.0)),
+    ((8.0, 2.0), (4.5, 5.5)),
+    ((8.0, 2.0), (11.5, 5.5)),
+    ((2.5, 10.0), (2.5, 14.0)),
+    ((2.5, 14.0), (13.5, 14.0)),
+    ((13.5, 14.0), (13.5, 10.0)),
+];
+
+/// Download: an arrow down into a tray.
+pub const DOWNLOAD: &[Seg] = &[
+    ((8.0, 2.0), (8.0, 10.5)),
+    ((8.0, 10.5), (4.5, 7.0)),
+    ((8.0, 10.5), (11.5, 7.0)),
+    ((2.5, 10.0), (2.5, 14.0)),
+    ((2.5, 14.0), (13.5, 14.0)),
+    ((13.5, 14.0), (13.5, 10.0)),
+];
+
+/// New folder: a folder with a plus.
+pub const NEW_FOLDER: &[Seg] = &[
+    ((1.5, 3.5), (6.0, 3.5)),
+    ((6.0, 3.5), (7.5, 5.0)),
+    ((7.5, 5.0), (14.5, 5.0)),
+    ((14.5, 5.0), (14.5, 13.5)),
+    ((14.5, 13.5), (1.5, 13.5)),
+    ((1.5, 13.5), (1.5, 3.5)),
+    ((8.0, 7.0), (8.0, 11.5)),
+    ((5.75, 9.25), (10.25, 9.25)),
+];
+
+/// More commands: three dots.
+pub const MORE: &[Seg] = &[
+    ((3.0, 8.0), (4.4, 8.0)),
+    ((7.3, 8.0), (8.7, 8.0)),
+    ((11.6, 8.0), (13.0, 8.0)),
+];
+
 /// An icon of `segs` in `color`, 16 x 16 pixels.
 pub fn icon(segs: &'static [Seg], color: Hsla) -> Canvas<()> {
     canvas(
@@ -71,7 +144,17 @@ mod tests {
 
     #[test]
     fn every_segment_is_inside_the_box_and_not_a_point() {
-        for (name, segs) in [("keyboard", KEYBOARD), ("palette", PALETTE)] {
+        for (name, segs) in [
+            ("keyboard", KEYBOARD),
+            ("palette", PALETTE),
+            ("up", UP),
+            ("refresh", REFRESH),
+            ("home", HOME),
+            ("upload", UPLOAD),
+            ("download", DOWNLOAD),
+            ("new folder", NEW_FOLDER),
+            ("more", MORE),
+        ] {
             assert!(!segs.is_empty());
             for ((x0, y0), (x1, y1)) in segs {
                 for v in [x0, y0, x1, y1] {

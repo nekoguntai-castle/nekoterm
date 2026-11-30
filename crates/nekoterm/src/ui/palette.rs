@@ -130,6 +130,15 @@ pub struct Palette {
     pub server_frame: Color,
     pub server_text: Color,
     pub server_badge_text: Color,
+    /// The two sides of the docked Files view: this computer (a teal) and the server (a violet).
+    /// As text and as a stripe they reach 4.5:1 on every ground they are drawn on, the tints
+    /// included; they are never the only sign of a side (a label always says which).
+    pub side_local: Color,
+    pub side_remote: Color,
+    /// A faint wash of each side's colour over its whole area (header and list), so the split
+    /// between the two reads at a glance. Every text token still reaches its floor on them.
+    pub local_tint: Color,
+    pub remote_tint: Color,
 }
 
 impl Palette {
@@ -177,14 +186,43 @@ impl Palette {
         };
         let hover = panel.mix(ink, 0.10);
         let selected = accent.mix(raised, 0.72);
+        // The sides of the Files view: the theme's cyan and magenta pulled toward a fixed teal and
+        // violet, so an odd theme still gives two hues that are told apart.
+        let (teal, violet) = if dark {
+            (Color::hex(0x3cc8b4), Color::hex(0xb48cf0))
+        } else {
+            (Color::hex(0x00796b), Color::hex(0x7b3fb5))
+        };
+        let local_hue = t.ansi[6].mix(teal, 0.6);
+        let remote_hue = t.ansi[5].mix(violet, 0.6);
+        let local_tint = bg.mix(local_hue, 0.07);
+        let remote_tint = bg.mix(remote_hue, 0.07);
         // Dim text (placeholders, hints, the inactive tab number) is drawn on the panel, a dialog,
-        // an input, the terminal area and the hover row: it must read on all of them.
-        let text_dim =
-            ensure_contrast_all(ui.tab_text_dim, &[panel, raised, input_bg, bg, hover], 4.5);
+        // an input, the terminal area, the hover row and the side tints: it must read on all.
+        let text_dim = ensure_contrast_all(
+            ui.tab_text_dim,
+            &[panel, raised, input_bg, bg, hover, local_tint, remote_tint],
+            4.5,
+        );
         // The accent as text (headings, the host-key fingerprint, links) is a lighter or darker
         // variant of the accent when the fill colour itself is too weak on the grounds.
-        let accent_fg =
-            ensure_contrast_all(accent, &[panel, raised, input_bg, bg, hover, selected], 4.5);
+        let accent_fg = ensure_contrast_all(
+            accent,
+            &[
+                panel,
+                raised,
+                input_bg,
+                bg,
+                hover,
+                selected,
+                local_tint,
+                remote_tint,
+            ],
+            4.5,
+        );
+        let side_grounds = [panel, raised, bg, hover, local_tint, remote_tint];
+        let side_local = ensure_contrast_all(local_hue, &side_grounds, 4.5);
+        let side_remote = ensure_contrast_all(remote_hue, &side_grounds, 4.5);
         let pane_active = accent_fg;
         let pane_active_quiet = ensure_contrast_all(accent.mix(bg, 0.65), &[bg, panel], 3.0);
         // A disabled control: a flat fill clearly offset from the dialog, a plain label.
@@ -238,6 +276,10 @@ impl Palette {
             server_frame,
             server_text: ensure_contrast(server_frame, raised, 4.5),
             server_badge_text: text_on(server_frame),
+            side_local,
+            side_remote,
+            local_tint,
+            remote_tint,
         }
     }
 
@@ -484,6 +526,30 @@ mod tests {
         add("disabled label on raised", p.disabled_fg, p.raised, 4.5);
         add("disabled button edge on raised", p.border, p.raised, 1.3);
         add("disabled fill on raised", p.disabled_bg, p.raised, 1.1);
+        // The two sides of the docked Files view: the text on each tint, and each side's colour
+        // (its label and stripe) on every ground it is drawn on.
+        for (g, bg) in [("local tint", p.local_tint), ("remote tint", p.remote_tint)] {
+            add(&format!("text on {g}"), p.text, bg, 4.5);
+            add(&format!("dim text on {g}"), p.text_dim, bg, 4.5);
+            add(&format!("accent text on {g}"), p.accent_fg, bg, 4.5);
+            add(&format!("focus ring on {g}"), p.focus_ring, bg, 3.0);
+        }
+        for (g, bg) in [
+            ("panel", p.panel),
+            ("raised", p.raised),
+            ("terminal bg", p.bg),
+            ("hover row", p.hover),
+            ("local tint", p.local_tint),
+            ("remote tint", p.remote_tint),
+        ] {
+            add(&format!("local side colour on {g}"), p.side_local, bg, 4.5);
+            add(
+                &format!("remote side colour on {g}"),
+                p.side_remote,
+                bg,
+                4.5,
+            );
+        }
         for (g, bg) in &grounds[..3] {
             add(&format!("danger on {g}"), p.danger, *bg, 4.5);
             add(&format!("warning on {g}"), p.warn, *bg, 4.5);
@@ -508,6 +574,38 @@ mod tests {
             }
         }
         assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn the_two_sides_of_the_files_view_have_colours_that_are_told_apart() {
+        for t in builtin_themes() {
+            let p = Palette::from_theme(&t);
+            let d = |a: Color, b: Color| {
+                let (dr, dg, db) = (
+                    f32::from(a.r) - f32::from(b.r),
+                    f32::from(a.g) - f32::from(b.g),
+                    f32::from(a.b) - f32::from(b.b),
+                );
+                (dr * dr + dg * dg + db * db).sqrt()
+            };
+            assert!(
+                d(p.side_local, p.side_remote) > 60.0,
+                "{}: side colours too close",
+                t.name
+            );
+            // The tints are faint: close to the ground, yet not equal to it or to each other.
+            assert_ne!(p.local_tint, p.remote_tint, "{}", t.name);
+            assert!(
+                d(p.local_tint, p.bg) < 30.0,
+                "{}: local tint too strong",
+                t.name
+            );
+            assert!(
+                d(p.remote_tint, p.bg) < 30.0,
+                "{}: remote tint too strong",
+                t.name
+            );
+        }
     }
 
     #[test]
