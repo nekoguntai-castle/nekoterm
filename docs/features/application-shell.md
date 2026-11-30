@@ -105,7 +105,7 @@ behaviour of the window itself.
   tab strip says "Typing goes to N panes" (with how many are in other tabs, hidden by a zoom, or left) and has a Stop
   button; every receiving pane has a border in a magenta that is neither the active pane's accent nor the attention colour
   (the active pane keeps its accent border with the broadcast ring inside it). A paste with any line break to several panes
-  asks once ("Paste N lines into M panes?", with the same preview as the single-pane question, `paste_confirm.rs`); when the set changes while the question is open the paste goes only to panes
+  asks once ("Paste N lines into M panes?", with the same preview as the single-pane question, `paste_confirm.rs`, `paste_dialog.rs`); when the set changes while the question is open the paste goes only to panes
   that were promised it and still receive, and nothing when broadcast ended. Not built: a picked subset of panes, per-pane
   opt-out toggles, broadcast across windows, sending a saved command ([TRACKER.md](../TRACKER.md)).
 

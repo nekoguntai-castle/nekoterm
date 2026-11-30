@@ -1074,13 +1074,16 @@ impl TerminalView {
     }
 
     /// Paste `text` into this session with this terminal's bracketed-paste mode.
-    pub fn paste_text(&mut self, text: &str, cx: &mut Context<Self>) {
+    pub fn paste_text(&mut self, text: &str, cx: &mut Context<Self>) -> bool {
         if self.ended.is_some() {
-            return;
+            return false;
         }
-        let Some(t) = &self.terminal else { return };
+        let Some(t) = &self.terminal else {
+            return false;
+        };
         t.paste(text);
         self.scroll_to_bottom(cx);
+        true
     }
 
     /// Send a quick command: the text as a paste (this terminal's bracketed-paste mode), then
