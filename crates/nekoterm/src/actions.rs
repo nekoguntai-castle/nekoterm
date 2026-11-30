@@ -208,6 +208,10 @@ pub enum Action {
     OpenProfiles,
     /// Show the problem report (redacted, with a Copy button; nothing is sent).
     ReportProblem,
+    /// Show the keyboard shortcuts sheet (read-only, searchable, from the live keymap).
+    ShowShortcuts,
+    /// Show the About dialog: version, build, update channel and the last check.
+    ShowAbout,
 }
 
 /// What an argument may hold. (Free text is not here: no action takes any yet.)
@@ -678,6 +682,13 @@ pub const KINDS: &[KindInfo] = &[
     plain("check_for_updates", "Check for updates", &[]),
     plain("open_profiles", "Open profiles", &[]),
     plain("report_problem", "Report a problem", &[]),
+    // Ctrl+Shift+/ (the shifted key reads as Ctrl+?). Not F1: full-screen programs use it for help.
+    plain(
+        "show_shortcuts",
+        "Keyboard shortcuts",
+        &["ctrl-shift-/", "ctrl-?"],
+    ),
+    plain("show_about", "About NekoTerm", &[]),
 ];
 
 /// Why a stored or typed action text was not accepted.
@@ -985,6 +996,8 @@ impl Action {
             Action::CheckForUpdates => ("check_for_updates", vec![]),
             Action::OpenProfiles => ("open_profiles", vec![]),
             Action::ReportProblem => ("report_problem", vec![]),
+            Action::ShowShortcuts => ("show_shortcuts", vec![]),
+            Action::ShowAbout => ("show_about", vec![]),
         }
     }
 
@@ -1317,6 +1330,8 @@ fn build(kind: &'static KindInfo, given: Vec<(String, String)>) -> Result<Action
         "check_for_updates" => Action::CheckForUpdates,
         "open_profiles" => Action::OpenProfiles,
         "report_problem" => Action::ReportProblem,
+        "show_shortcuts" => Action::ShowShortcuts,
+        "show_about" => Action::ShowAbout,
         other => return Err(ParseError::UnknownAction(other.into())),
     };
     Ok(action)
@@ -3109,9 +3124,11 @@ mod tests {
                 Action::CheckForUpdates => 45,
                 Action::OpenProfiles => 46,
                 Action::ReportProblem => 48,
+                Action::ShowShortcuts => 49,
+                Action::ShowAbout => 50,
             }
         }
-        const VARIANTS: usize = 49;
+        const VARIANTS: usize = 51;
         assert_eq!(KINDS.len(), VARIANTS, "one KINDS row per Action variant");
         // Each row builds an action (so `build` has an arm), whose `parts` names the same row
         // and which is a different variant from every other row's.
@@ -3435,6 +3452,8 @@ mod tests {
                 | Action::CheckForUpdates
                 | Action::OpenProfiles
                 | Action::ReportProblem
+                | Action::ShowShortcuts
+                | Action::ShowAbout
                 | Action::SwitchToTab { .. } => false,
                 Action::OpenBookmark { .. }
                 | Action::ToggleBroadcast { .. }

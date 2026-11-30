@@ -236,6 +236,7 @@ pub fn tab_strip(
                 .text_color(hsla(p.text_dim))
                 .hover(move |s| s.bg(hsla(p.hover)).text_color(hsla(p.text)))
                 .child("\u{00d7}")
+                .tooltip(crate::ui::tooltip::tooltip(hooks.close_tip.clone(), p))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(move |_, w, cx| {
                     close(tid, w, cx);
@@ -275,6 +276,7 @@ pub fn tab_strip(
                 .text_color(hsla(p.text_dim))
                 .hover(move |s| s.bg(hsla(p.hover)).text_color(hsla(p.text)))
                 .child("+")
+                .tooltip(crate::ui::tooltip::tooltip(hooks.new_tip.clone(), p))
                 .on_click(move |_, w, cx| on_new(w, cx)),
         )
 }
