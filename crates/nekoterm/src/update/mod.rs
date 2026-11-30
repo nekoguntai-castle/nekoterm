@@ -4,8 +4,8 @@
 //! `nekoterm_core::update`; the rules about the notice are in [`state`]. This file runs them: one
 //! [`UpdateController`] entity, owned by the root, that does the work off the UI thread.
 //!
-//! * The automatic check starts after a short delay and then once every 24 hours while the app
-//!   runs ([`state::due`]); the stored time of the last completed check and the skipped version
+//! * The automatic check starts after a short delay and then once every 24 hours (every 4 hours on
+//!   the release-candidate channel) while the app runs ([`state::due`]); the stored time of the last completed check and the skipped version
 //!   live in the settings table (`update.last_check`, `update.skipped_version`).
 //! * It never runs in a temporary profile or under `NEKOTERM_DATA_DIR` (the test and end-to-end
 //!   hook), unless a build with the cargo feature `update-test-hooks` is told where its test
@@ -22,6 +22,7 @@
 
 pub mod dialog;
 mod hooks;
+pub mod mark;
 pub mod restore;
 pub mod state;
 mod strip;
@@ -177,6 +178,18 @@ impl UpdateController {
     pub fn problem(&self) -> Option<&str> {
         self.problem.as_deref()
     }
+    /// The version the update mark announces (`mark::mark_version` over this controller's state).
+    pub fn mark(&self) -> Option<Version> {
+        self.m.mark()
+    }
+    /// Is updating on in this build (its version parses)?
+    pub fn enabled(&self) -> bool {
+        self.m.enabled()
+    }
+    /// Seconds since the epoch of the last completed check, if any.
+    pub fn last_check(&self) -> Option<u64> {
+        self.m.record().last_check()
+    }
     pub fn strip_visible(&self) -> bool {
         self.strip && self.m.offer().is_some()
     }
@@ -218,6 +231,8 @@ impl UpdateController {
             } else if self.auto_eligible(cx) {
                 self.start_check(false, cx);
             }
+            // The mark and the Settings row follow, whether or not a check was started.
+            cx.notify();
         }
         self.m.load_record(
             s.extra.get(KEY_LAST_CHECK).and_then(|v| v.as_u64()),
@@ -312,6 +327,7 @@ impl UpdateController {
             now_secs(),
             self.m.record().last_check(),
             self.retry_after,
+            self.m.channel(),
         ) {
             self.start_check(false, cx);
         }

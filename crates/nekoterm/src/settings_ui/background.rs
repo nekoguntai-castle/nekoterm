@@ -14,7 +14,10 @@ use crate::bg_image::{self, Fit, Position};
 use crate::ui::palette::{Palette, hsla};
 use crate::ui::slider::slider;
 use crate::ui::text_field::{FieldEvent, TextField};
-use crate::ui::tooltip::with_tooltip;
+use crate::ui::tooltip::{with_tooltip, with_tooltip_max};
+
+/// The preset tiles sit side by side: a tooltip this wide stays over its own tile and the next.
+const PRESET_TIP_WIDTH: f32 = 200.0;
 use crate::ui::widgets::{
     ButtonKind, button, focus_ring, form_row, form_row_stacked, message, section_title, segmented,
 };
@@ -409,7 +412,10 @@ impl SettingsDialog {
                         .child(preset.label()),
                 )
                 .on_click(cx.listener(move |this, _e, _w, cx| this.bg_pick_preset(preset, cx)));
-            row = row.child(focus_ring(with_tooltip(tile, preset.tip(), *p), p));
+            row = row.child(focus_ring(
+                with_tooltip_max(tile, preset.tip(), *p, PRESET_TIP_WIDTH),
+                p,
+            ));
         }
         if current == Preset::Custom {
             row = row.child(
@@ -449,8 +455,13 @@ impl SettingsDialog {
         div()
             .flex()
             .flex_row()
+            // Slider, value and info icon are 296 wide: in a narrower column they wrap instead
+            // of running under the row's "Reset to default".
+            .flex_wrap()
+            .min_w(px(0.0))
             .items_center()
-            .gap(px(10.0))
+            .gap_x(px(10.0))
+            .gap_y(px(4.0))
             .child(slider(
                 "bg-opacity",
                 f32::from(opacity),
