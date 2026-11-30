@@ -4096,7 +4096,7 @@ dependencies = [
 
 [[package]]
 name = "nekoterm"
-version = "0.1.0-rc.3"
+version = "0.1.0-rc.4"
 dependencies = [
  "alacritty_terminal",
  "bytes",
@@ -4123,7 +4123,7 @@ dependencies = [
 
 [[package]]
 name = "nekoterm-core"
-version = "0.1.0-rc.3"
+version = "0.1.0-rc.4"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -4161,7 +4161,7 @@ dependencies = [
 
 [[package]]
 name = "nekoterm-setup"
-version = "0.1.0-rc.3"
+version = "0.1.0-rc.4"
 dependencies = [
  "miniz_oxide 0.8.9",
  "sha2 0.11.2",
@@ -4170,7 +4170,7 @@ dependencies = [
 
 [[package]]
 name = "nekoterm-store"
-version = "0.1.0-rc.3"
+version = "0.1.0-rc.4"
 dependencies = [
  "argon2",
  "base64 0.23.1",
