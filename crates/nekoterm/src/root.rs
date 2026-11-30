@@ -392,8 +392,6 @@ enum SplitMode {
     Plain,
     /// A local shell, whatever the pane is.
     Local,
-    /// The bookmark the pane was opened from.
-    SameBookmark,
 }
 
 /// Why a split of a pane is refused, and the words for it.
@@ -4459,9 +4457,6 @@ impl Root {
                 self.split_active(direction, SplitMode::Local, window, cx)
             }
             Action::RenameTab => self.rename_tab_prompt(self.ws.active, window, cx),
-            Action::SplitPaneSameBookmark { direction } => {
-                self.split_active(direction, SplitMode::SameBookmark, window, cx)
-            }
             Action::OpenFiles => self.open_files(None, window, cx),
             Action::ClosePane => {
                 if let Some(id) = self.ws.active_pane_id() {
@@ -4589,9 +4584,7 @@ impl Root {
     /// Split the active pane. A plain split of an SSH, telnet or serial pane opens another session
     /// to the same host (its bookmark, or its quick-connect address, through the ordinary flow:
     /// trust prompts, secrets, unlock); a Private pane, a local pane and a Files pane get a local
-    /// shell with the default profile. `Local` is always a local shell; `SameBookmark` opens the
-    /// pane's bookmark (local profiles too), asking first when the bookmark changed since this pane
-    /// opened. Ends the tab's zoom.
+    /// shell with the default profile. `Local` is always a local shell. Ends the tab's zoom.
     ///
     /// A Private pane saved nothing (no bookmark, no address), so there is nothing to connect to
     /// again, and a second private connection is the person's to ask for: the split is a local
@@ -4610,18 +4603,6 @@ impl Root {
         let choice = match mode {
             SplitMode::Local => SplitTarget::LocalShell,
             SplitMode::Plain => split_target(&ps.split_source(cx), false),
-            SplitMode::SameBookmark => match ps.bookmark_id.clone() {
-                Some(b) => SplitTarget::Bookmark(b),
-                None => {
-                    let text = if ps.private {
-                        "A private connection has no bookmark to open again."
-                    } else {
-                        "This pane was not opened from a bookmark. Use a plain split instead."
-                    };
-                    self.toast(ToastLevel::Info, text.into(), cx);
-                    return;
-                }
-            },
         };
         let Some(tab) = self.ws.tab_index_of(target) else {
             return;
