@@ -288,4 +288,26 @@ else
   echo "ok   dotted id cleanup escapes regex metacharacters"
 fi
 
+# 7. check_list() accepts dedicated run: step, rejects commented-out lines and reserved groups.
+cp "$ROOT/scripts/ci/e2e-groups.txt" "$TMP/groups.txt"
+cp "$ROOT/.forgejo/workflows/ci.yml" "$TMP/ci.yml"
+
+E2E_GROUPS_FILE="$TMP/groups.txt" E2E_WORKFLOW="$TMP/ci.yml" bash "$E2E_RUN" check >/dev/null 2>&1
+check "check_list accepts real ci.yml (dedicated e2e-gui run: step)" 0 $?
+
+sed 's|run: scripts/ci/e2e-run.sh gui|# run: scripts/ci/e2e-run.sh gui|' "$TMP/ci.yml" > "$TMP/ci_commented.yml"
+E2E_GROUPS_FILE="$TMP/groups.txt" E2E_WORKFLOW="$TMP/ci_commented.yml" bash "$E2E_RUN" check >/dev/null 2>&1
+[ $? -ne 0 ]
+check "check_list rejects commented-out e2e-run.sh gui line" 0 $?
+
+awk '!/^gui[[:space:]]/{print; next} {sub(/^gui/, "check"); print}' "$TMP/groups.txt" > "$TMP/groups_check.txt"
+E2E_GROUPS_FILE="$TMP/groups_check.txt" E2E_WORKFLOW="$TMP/ci.yml" bash "$E2E_RUN" check >/dev/null 2>&1
+[ $? -ne 0 ]
+check "check_list rejects reserved group 'check'" 0 $?
+
+awk '!/^gui[[:space:]]/{print; next} {sub(/^gui/, "cleanup"); print}' "$TMP/groups.txt" > "$TMP/groups_cleanup.txt"
+E2E_GROUPS_FILE="$TMP/groups_cleanup.txt" E2E_WORKFLOW="$TMP/ci.yml" bash "$E2E_RUN" check >/dev/null 2>&1
+[ $? -ne 0 ]
+check "check_list rejects reserved group 'cleanup'" 0 $?
+
 exit $fail
