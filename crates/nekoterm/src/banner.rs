@@ -199,21 +199,107 @@ pub struct DownBanner<'a> {
     pub hint: &'static str,
 }
 
-/// The banner of a remote session that is down: the reason in plain words, the letters as buttons,
-/// or the edit form. Colour: the error colour for a failure, a calmer one for a normal close.
+/// The colour of a down banner: the error colour for a failure, a calmer one for a normal close.
+fn banner_color(theme: &Theme, tone: Tone) -> Rgb {
+    match tone {
+        Tone::Failure => theme.ansi[9],
+        Tone::Calm => theme.ansi[12],
+    }
+}
+
+/// The text of the Reconnect button (with its target and any back-off wait).
+fn reconnect_text(m: &DownBanner<'_>) -> String {
+    let a = Action::Reconnect;
+    let mut text = format!("{}  {} to {}", a.letter(), a.label(), m.reconnect_to);
+    if let Some(s) = m.wait {
+        text = format!("{text} (in {s} s)");
+    }
+    text
+}
+
+/// The banner's layout for the fit rule of `pane_question` (the same rows `down_banner_body` draws).
+pub fn down_banner_shape(m: &DownBanner<'_>) -> crate::pane_question::Shape {
+    use crate::pane_question::{BANNER_FRAME, Row, Shape};
+    // A banner button: `px(8)` each side and a 1 px border.
+    const BTN: f32 = 18.0;
+    let mut rows = vec![Row::text(&m.shown.headline)];
+    if let Some(d) = &m.shown.detail {
+        rows.push(Row::text(&format!(
+            "Details (from the system or server, not NekoTerm): {d}"
+        )));
+    }
+    rows.extend(m.notes.iter().map(|n| Row::text(n)));
+    if let Some(form) = m.form {
+        rows.push(Row::Pieces(
+            form.kind()
+                .labels()
+                .iter()
+                .enumerate()
+                .map(|(i, l)| (l.chars().count() + 1, 6.0 + field_width(form.kind(), i)))
+                .collect(),
+        ));
+        if let Some(e) = form.error {
+            rows.push(Row::text(e.message()));
+        }
+        rows.push(Row::text(m.hint));
+        rows.push(Row::Pieces(vec![(12, BTN), (9, BTN)]));
+    } else if m.pending {
+        rows.push(Row::text("Reconnecting..."));
+    } else {
+        rows.push(Row::Pieces(
+            Action::ALL
+                .iter()
+                .map(|a| match a {
+                    Action::Reconnect => (reconnect_text(m).chars().count(), BTN),
+                    a => (a.label().chars().count() + 3, BTN),
+                })
+                .collect(),
+        ));
+    }
+    Shape {
+        frame: BANNER_FRAME,
+        rows,
+    }
+}
+
+/// The banner of a remote session that is down, drawn as a strip at the bottom of its pane.
 pub fn down_banner<V: 'static>(
     theme: &Theme,
     font_family: SharedString,
     font_size: f32,
     m: DownBanner<'_>,
     cx: &mut Context<V>,
-    run: fn(&mut V, Click, &mut Window, &mut Context<V>),
+    run: impl Fn(&mut V, Click, &mut Window, &mut Context<V>) + Clone + 'static,
 ) -> AnyElement {
-    let color = match m.shown.tone {
-        Tone::Failure => theme.ansi[9],
-        Tone::Calm => theme.ansi[12],
-    };
+    let color = banner_color(theme, m.shown.tone);
+    div()
+        .absolute()
+        .left_0()
+        .right_0()
+        .bottom_0()
+        .px_3()
+        .py_1()
+        .bg(hsla(theme.tab_bar_bg))
+        .border_t_1()
+        .border_color(hsla(color))
+        .child(down_banner_body(theme, font_family, font_size, m, cx, run))
+        .into_any_element()
+}
+
+/// The content of the banner: the reason in plain words, the letters as buttons, or the edit form.
+/// Drawn inside the pane by [`down_banner`], or in the window's dialog when the pane is too small
+/// (`pane_question`). `run` receives the clicks.
+pub fn down_banner_body<V: 'static>(
+    theme: &Theme,
+    font_family: SharedString,
+    font_size: f32,
+    m: DownBanner<'_>,
+    cx: &mut Context<V>,
+    run: impl Fn(&mut V, Click, &mut Window, &mut Context<V>) + Clone + 'static,
+) -> gpui::Div {
+    let color = banner_color(theme, m.shown.tone);
     let button = |id: &'static str, text: String, click: Click, cx: &mut Context<V>| {
+        let run = run.clone();
         div()
             .id(id)
             .flex_none()
@@ -278,7 +364,9 @@ pub fn down_banner<V: 'static>(
             div()
                 .flex()
                 .flex_row()
-                .gap(px(8.0))
+                .flex_wrap()
+                .gap_x(px(8.0))
+                .gap_y(px(6.0))
                 .child(button(
                     "disconnect-retry",
                     "Enter  Retry".into(),
@@ -295,38 +383,28 @@ pub fn down_banner<V: 'static>(
     } else if m.pending {
         col = col.child("Reconnecting...");
     } else {
-        let mut row = div().flex().flex_row().gap(px(8.0));
+        // Whole buttons wrap onto a second line in a narrow pane instead of running off its edge.
+        let mut row = div()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .gap_x(px(8.0))
+            .gap_y(px(6.0));
         for a in Action::ALL {
             let id = match a {
                 Action::Reconnect => "disconnect-r",
                 Action::Edit => "disconnect-e",
                 Action::Close => "disconnect-c",
             };
-            let mut text = format!("{}  {}", a.letter(), a.label());
-            if a == Action::Reconnect {
-                text = format!("{text} to {}", m.reconnect_to);
-            }
-            if a == Action::Reconnect
-                && let Some(s) = m.wait
-            {
-                text = format!("{text} (in {s} s)");
-            }
+            let text = match a {
+                Action::Reconnect => reconnect_text(&m),
+                a => format!("{}  {}", a.letter(), a.label()),
+            };
             row = row.child(button(id, text, Click::Act(a), cx));
         }
         col = col.child(row);
     }
-    div()
-        .absolute()
-        .left_0()
-        .right_0()
-        .bottom_0()
-        .px_3()
-        .py_1()
-        .bg(hsla(theme.tab_bar_bg))
-        .border_t_1()
-        .border_color(hsla(color))
-        .child(col)
-        .into_any_element()
+    col
 }
 
 #[cfg(test)]

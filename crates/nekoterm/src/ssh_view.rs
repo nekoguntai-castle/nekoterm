@@ -13,6 +13,7 @@ use crate::connect::{
 use crate::disconnect::{self, Action, FormKind, KeyOutcome, Mods, Reason, Transport};
 use crate::files::{FilesEvent, FilesView};
 use crate::host_question::{AnswerStyle, Verdict, YesNoKeys, host_key_question};
+use crate::pane_question::{Kind, PROMPT_FRAME, Question, QuestionId, Row, Shape};
 use crate::session::SessionEnd;
 use crate::ssh_session;
 use crate::theme::Theme;
@@ -307,8 +308,22 @@ impl Drop for AbortOnDrop {
     }
 }
 
+/// What a question box says (`SshView::prompt_text`).
+struct PromptText {
+    title: String,
+    lines: Vec<(String, nekoterm_store::Color)>,
+    hint: String,
+    /// The label above the answer field.
+    label: String,
+    /// A keyboard-interactive round: the hop whose server asks.
+    server_hop: Option<String>,
+    danger: bool,
+}
+
 /// One question being asked. The answers are `TextField`s (masked for secrets).
 struct Prompt {
+    /// The question's identity: a dialog opened for it answers it and nothing else.
+    id: QuestionId,
     req: Option<PromptReq>,
     fields: Vec<Entity<TextField>>,
     cur: usize,
@@ -326,6 +341,18 @@ impl Prompt {
             self.req,
             Some(PromptReq::Unknown { .. } | PromptReq::Changed { .. })
         )
+    }
+
+    /// What is being asked, for `pane_question`. None once answered.
+    fn kind(&self) -> Option<Kind> {
+        Some(match self.req.as_ref()? {
+            PromptReq::Password { .. } => Kind::Password,
+            PromptReq::Passphrase { .. } => Kind::Passphrase,
+            PromptReq::Kbd { .. } => Kind::ServerQuestion,
+            PromptReq::Unknown { .. } => Kind::HostKeyNew,
+            PromptReq::Changed { .. } => Kind::HostKeyChanged,
+            PromptReq::User { .. } => Kind::UserName,
+        })
     }
 }
 
@@ -546,6 +573,19 @@ pub struct SshView {
     asked: Option<std::time::Instant>,
     /// This tab was retargeted by "Edit and retry": R retries the edited target, not the bookmark.
     edited: bool,
+    /// The handle of the window's dialog when this pane's question is shown there (a Yes / No
+    /// question or the banner, which have no field of their own). The root's dialog tracks it.
+    dialog_focus: FocusHandle,
+    _dialog_focus_in: Option<Subscription>,
+    /// The disconnect banner's question id for the current down period (made when first asked
+    /// for, dropped by a new attempt).
+    down_q: std::cell::Cell<Option<QuestionId>>,
+    /// The user set the banner aside with Esc in the window's dialog: the pane shows its mark until
+    /// it is clicked. Dropped by a new attempt.
+    banner_aside: bool,
+    /// The last question of this pane the user answered or cancelled (in the pane or the dialog):
+    /// a dialog that closes because of it says nothing (`pane_question::closed`).
+    answered: Option<QuestionId>,
 }
 
 /// How long the "save password?" notice stays (the secret is dropped when it goes).
@@ -824,14 +864,28 @@ impl SshView {
             gate: None,
             asked: None,
             edited: false,
+            dialog_focus: cx.focus_handle(),
+            _dialog_focus_in: None,
+            down_q: std::cell::Cell::new(None),
+            banner_aside: false,
+            answered: None,
         };
         // A question raised while the tab was in the background (or under a dialog) has not been
-        // seen yet: its quiet period counts from the moment the keyboard reaches the tab.
+        // seen yet: its quiet period counts from the moment the keyboard reaches the tab, or the
+        // window's dialog that shows it.
+        let restart_quiet =
+            |this: &mut SshView, _window: &mut Window, _cx: &mut Context<SshView>| {
+                if let Some(keys) = this.prompt.as_mut().and_then(|p| p.keys.as_mut()) {
+                    keys.restart(std::time::Instant::now());
+                }
+            };
         let focus = v.focus.clone();
-        v._focus_in = Some(cx.on_focus_in(&focus, window, |this, _window, _cx| {
-            if let Some(keys) = this.prompt.as_mut().and_then(|p| p.keys.as_mut()) {
-                keys.restart(std::time::Instant::now());
-            }
+        v._focus_in = Some(cx.on_focus_in(&focus, window, restart_quiet));
+        // The banner's letters too, when it moves into the window's dialog.
+        let dialog = v.dialog_focus.clone();
+        v._dialog_focus_in = Some(cx.on_focus_in(&dialog, window, move |this, window, cx| {
+            restart_quiet(this, window, cx);
+            this.banner_shown_again();
         }));
         let first = v.first_saved.take().unwrap_or_default();
         v.start_connect(first, window, cx);
@@ -938,7 +992,7 @@ impl SshView {
 
     /// Every focus handle this tab can hold (for the root to tell "focus is in this tab").
     pub fn handles(&self, cx: &App) -> Vec<FocusHandle> {
-        let mut v = vec![self.focus.clone()];
+        let mut v = vec![self.focus.clone(), self.dialog_focus.clone()];
         if let Some(t) = &self.term {
             v.extend(t.read(cx).handles(cx));
         }
@@ -1202,8 +1256,12 @@ impl SshView {
     }
 
     /// The pane's size changed (layout change); a later (re)start begins with it.
-    pub fn set_pane_size(&mut self, size: gpui::Size<gpui::Pixels>) {
-        self.pane_size = Some(size);
+    pub fn set_pane_size(&mut self, size: gpui::Size<gpui::Pixels>, cx: &mut Context<Self>) {
+        if self.pane_size != Some(size) {
+            self.pane_size = Some(size);
+            // Whether a question fits the pane may have changed.
+            cx.notify();
+        }
     }
 
     fn content_size(&self, window: &Window, cx: &App) -> gpui::Size<gpui::Pixels> {
@@ -1223,6 +1281,9 @@ impl SshView {
         self.edit = None;
         self.gate = None;
         self.asked = None;
+        // The banner's question ends with the down period.
+        self.down_q.set(None);
+        self.banner_aside = false;
         // Dropping the previous terminal/connection releases everything it held. A file browser
         // stays (its listing, selection and transfer queue outlive a reconnect) and is told.
         // Its text is kept for the new session (nothing is kept from a session that never printed).
@@ -1462,6 +1523,7 @@ impl SshView {
             fields.push(f);
         }
         self.prompt = Some(Prompt {
+            id: QuestionId::alloc(),
             req: Some(req),
             fields,
             cur: 0,
@@ -1516,6 +1578,7 @@ impl SshView {
             p.cur += 1;
             cx.emit(SshEvent::WantsFocus);
         } else {
+            self.answered = Some(p.id);
             p.finish(true, cx);
             self.prompt = None;
             if let Some(name) = chosen {
@@ -1547,6 +1610,7 @@ impl SshView {
         match v {
             Verdict::Yes | Verdict::No => {
                 if let Some(mut p) = self.prompt.take() {
+                    self.answered = Some(p.id);
                     p.finish(v == Verdict::Yes, cx);
                 }
                 cx.emit(SshEvent::WantsFocus);
@@ -1565,8 +1629,10 @@ impl SshView {
         cx.notify();
     }
 
+    /// The user cancelled the question (Esc, the Refuse button).
     fn cancel_prompt(&mut self, cx: &mut Context<Self>) {
         if let Some(mut p) = self.prompt.take() {
+            self.answered = Some(p.id);
             p.finish(false, cx);
         }
         cx.emit(SshEvent::WantsFocus);
@@ -1897,6 +1963,16 @@ impl SshView {
         if self.edit_open() {
             return;
         }
+        // A banner set aside ("not now") is not on screen: a key acts on nothing and brings it back
+        // (review F2).
+        if self.down()
+            && crate::pane_question::pane_key(self.banner_aside, &ks.key)
+                == crate::pane_question::PaneKey::BringBack
+        {
+            cx.stop_propagation();
+            self.bring_banner_back(cx);
+            return;
+        }
         // The banner's letters, only while the session is down and the keyboard is in the panes.
         let counts = self.press_gate(cx);
         if disconnect::letters_active(self.down(), self.edit_open(), self.reconnecting())
@@ -1958,21 +2034,21 @@ impl SshView {
             .child(s.into())
     }
 
-    /// The modal dialog.
+    /// What a question says, in the order it is drawn (`prompt_card`) and measured
+    /// (`prompt_shape`).
     ///
     /// NekoTerm's own questions (password, key passphrase, host keys) carry a blue "NekoTerm"
     /// badge, a thin border, and name the hop that is asking. A keyboard-interactive round is
     /// the *server* talking: it gets a yellow "SERVER" badge, a thick yellow border and a
     /// warning, every server line is prefixed with `| ` and its prompt with `> `, and the server's
     /// name is never used as the title. Nothing the server writes can look like our own dialogs.
-    fn prompt_box(&self, p: &Prompt, pal: &Palette, cx: &mut Context<Self>) -> AnyElement {
-        let has_keyboard = crate::ui::focus::prompt_has_keyboard(cx);
+    fn prompt_text(req: Option<&PromptReq>, cur: usize, pal: &Palette) -> PromptText {
         let mut lines: Vec<(String, nekoterm_store::Color)> = Vec::new();
         let mut title = String::new();
         let mut hint = String::from("Enter to confirm, Esc to cancel");
         let mut server_hop: Option<String> = None;
         let mut danger = false;
-        match &p.req {
+        match req {
             Some(PromptReq::Password { req, .. }) => {
                 title = format!(
                     "Password for {}@{}",
@@ -2086,21 +2162,47 @@ impl SshView {
             }
             None => {}
         }
-        let label = match &p.req {
+        let label = match req {
             Some(PromptReq::Kbd { req, .. }) => format!(
                 "> {}",
-                req.prompts
-                    .get(p.cur)
-                    .map(|q| q.text.as_str())
-                    .unwrap_or("")
+                req.prompts.get(cur).map(|q| q.text.as_str()).unwrap_or("")
             ),
             Some(PromptReq::Password { .. }) => "Password".into(),
             Some(PromptReq::Passphrase { .. }) => "Passphrase".into(),
             Some(PromptReq::User { .. }) => "User name".into(),
             _ => "Your answer".into(),
         };
-        let server = server_hop.is_some();
-        let border = if danger {
+        PromptText {
+            title,
+            lines,
+            hint,
+            label,
+            server_hop,
+            danger,
+        }
+    }
+
+    /// The layout of a question, for the fit rule (`pane_question`): the rows `prompt_card` draws,
+    /// from the question's own text. Nothing typed into its field is read.
+    fn prompt_shape(&self, p: &Prompt, pal: &Palette) -> Shape {
+        prompt_shape_of(
+            p.req.as_ref(),
+            p.cur,
+            p.fields.get(p.cur).is_some(),
+            p.note.as_deref(),
+            p.keys.is_some(),
+            pal,
+        )
+    }
+
+    /// The question's box: drawn centred in the pane (`prompt_box`) or in the window's dialog when
+    /// the pane is too small for it (`window_body`). Its buttons act only on the question they were
+    /// drawn for (`pane_question::routes`).
+    fn prompt_card(&self, p: &Prompt, pal: &Palette, cx: &mut Context<Self>) -> gpui::Div {
+        let t = Self::prompt_text(p.req.as_ref(), p.cur, pal);
+        let id = p.id;
+        let server = t.server_hop.is_some();
+        let border = if t.danger {
             pal.danger
         } else if server {
             pal.server_frame
@@ -2123,7 +2225,7 @@ impl SshView {
         } else {
             col.border_1()
         };
-        let header = match &server_hop {
+        let header = match &t.server_hop {
             Some(h) => div()
                 .flex()
                 .gap_2()
@@ -2135,7 +2237,7 @@ impl SshView {
                 .gap_2()
                 .items_center()
                 .child(badge("NekoTerm", pal.badge_blue, pal.badge_blue_text))
-                .child(self.text(title, pal.text)),
+                .child(self.text(t.title, pal.text)),
         };
         col = col.child(header);
         if server {
@@ -2144,18 +2246,18 @@ impl SshView {
                 pal.text_dim,
             ));
         }
-        for (l, c) in lines {
+        for (l, c) in t.lines {
             col = col.child(self.text(l, c));
         }
         let field = p.fields.get(p.cur).cloned();
         if let Some(f) = field {
-            col = col.child(self.text(label, if server { pal.server_text } else { pal.text }));
+            col = col.child(self.text(t.label, if server { pal.server_text } else { pal.text }));
             col = col.child(f);
         }
         if let Some(n) = &p.note {
             col = col.child(self.text(n.clone(), pal.warn));
         }
-        col = col.child(self.text(hint, pal.text_dim));
+        col = col.child(self.text(t.hint, pal.text_dim));
         if p.keys.is_some() {
             col = col.child(
                 div()
@@ -2167,10 +2269,11 @@ impl SshView {
                         crate::ui::widgets::ButtonKind::Primary,
                         true,
                         pal,
-                        cx.listener(|this, _e, _w, cx| {
+                        cx.listener(move |this, _e, _w, cx| {
                             let v = this
                                 .prompt
                                 .as_ref()
+                                .filter(|p| p.id == id)
                                 .and_then(|p| p.keys.as_ref())
                                 .map(|k| k.click_yes(std::time::Instant::now()));
                             if let Some(v) = v {
@@ -2184,7 +2287,11 @@ impl SshView {
                         crate::ui::widgets::ButtonKind::Secondary,
                         true,
                         pal,
-                        cx.listener(|this, _e, _w, cx| this.answer_yes_no(Verdict::No, cx)),
+                        cx.listener(move |this, _e, _w, cx| {
+                            if this.prompt_id() == Some(id) {
+                                this.answer_yes_no(Verdict::No, cx)
+                            }
+                        }),
                     )),
             );
         } else if p.is_host_key() {
@@ -2194,9 +2301,20 @@ impl SshView {
                 crate::ui::widgets::ButtonKind::Danger,
                 true,
                 pal,
-                cx.listener(|this, _e, _w, cx| this.cancel_prompt(cx)),
+                cx.listener(move |this, _e, _w, cx| {
+                    if this.prompt_id() == Some(id) {
+                        this.cancel_prompt(cx)
+                    }
+                }),
             )));
         }
+        col
+    }
+
+    /// The question inside the pane, centred over it.
+    fn prompt_box(&self, p: &Prompt, pal: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        let has_keyboard = crate::ui::focus::prompt_has_keyboard(cx);
+        let col = self.prompt_card(p, pal, cx);
         let mut stack = div().flex().flex_col().gap_2().w(px(640.0)).max_w_full();
         if has_keyboard {
             stack = stack.child(col);
@@ -2235,6 +2353,44 @@ impl SshView {
             .justify_center()
             .child(stack)
             .into_any_element()
+    }
+
+    /// The compact mark a pane shows in place of a question it is too small for: what it waits
+    /// for, and that a click brings the question up (in the window's dialog).
+    fn question_mark(&self, kind: Kind, pal: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        let chip = div()
+            .id("question-mark")
+            .max_w_full()
+            .px_2()
+            .py_1()
+            .rounded(px(4.0))
+            .bg(hsla(pal.raised))
+            .border_2()
+            .border_color(hsla(pal.warn))
+            .text_color(hsla(pal.text))
+            .text_size(px(12.0))
+            .cursor_pointer()
+            .child(format!("Needs you: {}. Click to answer.", kind.short()))
+            .on_click(cx.listener(|this, _e, _w, cx| {
+                if this.banner_aside {
+                    this.bring_banner_back(cx);
+                } else {
+                    cx.emit(SshEvent::ClaimKeyboard);
+                }
+            }));
+        let place = div()
+            .absolute()
+            .left_0()
+            .right_0()
+            .flex()
+            .justify_center()
+            .p_1();
+        let place = if kind == Kind::Disconnected {
+            place.bottom_0()
+        } else {
+            place.top_0().bottom_0().items_center()
+        };
+        place.child(chip).into_any_element()
     }
 
     /// The session is down (ended, or never came up): the disconnect banner is showing and its
@@ -2287,9 +2443,15 @@ impl SshView {
             return;
         }
         match a {
-            Action::Reconnect => self.request_reconnect(window, cx),
+            Action::Reconnect => {
+                self.answered = self.banner_id();
+                self.request_reconnect(window, cx)
+            }
             Action::Edit => self.open_edit(key.unwrap_or('e'), window, cx),
-            Action::Close => cx.emit(SshEvent::Close),
+            Action::Close => {
+                self.answered = self.banner_id();
+                cx.emit(SshEvent::Close)
+            }
         }
     }
 
@@ -2297,6 +2459,7 @@ impl SshView {
         if !self.down() {
             return;
         }
+        self.banner_aside = false;
         let t = &self.start.opts.target;
         let initial = [t.host.clone(), t.port.to_string(), t.user.clone()];
         self.edit = Some(EditForm::open(
@@ -2355,6 +2518,7 @@ impl SshView {
         if !self.down() {
             return;
         }
+        self.answered = self.banner_id();
         self.start.retarget(&t);
         self.edited = true;
         cx.emit(SshEvent::TitleChanged);
@@ -2374,12 +2538,44 @@ impl SshView {
         }
     }
 
-    fn banner(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    /// The banner is shown to the user again (it moved into the window's dialog, or came back from
+    /// "not now"): its quiet rule counts from now (review F3).
+    fn banner_shown_again(&mut self) {
+        if !self.down() {
+            return;
+        }
+        let now = std::time::Instant::now();
+        match self.gate.as_mut() {
+            Some(g) => g.restart(now),
+            None => self.gate = Some(disconnect::LetterGate::new(now)),
+        }
+    }
+
+    /// Bring a banner set aside with "not now" back (to the window's dialog when the pane is too
+    /// small and focused).
+    fn bring_banner_back(&mut self, cx: &mut Context<Self>) {
+        self.banner_aside = false;
+        self.banner_shown_again();
+        cx.emit(SshEvent::ClaimKeyboard);
+        cx.notify();
+    }
+
+    /// The banner's question id while the session is down (one per down period).
+    fn banner_id(&self) -> Option<QuestionId> {
+        if !self.down() {
+            return None;
+        }
+        let id = self.down_q.get().unwrap_or_else(QuestionId::alloc);
+        self.down_q.set(Some(id));
+        Some(id)
+    }
+
+    /// What the banner shows, handed to `f` (the drawing or the fit rule).
+    fn with_banner<R>(&self, f: impl FnOnce(DownBanner<'_>) -> R) -> Option<R> {
         let reason = self.reason()?;
         let shown = reason.shown();
         let form = self.edit.as_ref().filter(|_| self.edit_open());
         let hint = disconnect::form_hint(self.start.bookmark_id.is_some(), self.start.private);
-        let theme = self.theme.clone();
         let mut notes = Vec::new();
         if self
             .gate
@@ -2389,22 +2585,232 @@ impl SshView {
             notes.push(disconnect::TOO_SOON.to_string());
         }
         let t = &self.start.opts.target;
-        Some(crate::banner::down_banner(
-            &theme,
-            self.settings.font.family.clone(),
-            self.settings.font_size,
-            DownBanner {
-                shown: &shown,
-                notes,
-                reconnect_to: disconnect::target_label(&t.host, t.port),
-                pending: self.reconnecting(),
-                wait: None,
-                form,
-                hint,
-            },
-            cx,
-            |this: &mut SshView, c, window, cx| this.on_banner_click(c, window, cx),
-        ))
+        Some(f(DownBanner {
+            shown: &shown,
+            notes,
+            reconnect_to: disconnect::target_label(&t.host, t.port),
+            pending: self.reconnecting(),
+            wait: None,
+            form,
+            hint,
+        }))
+    }
+
+    fn banner(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let theme = self.theme.clone();
+        let (family, size) = (self.settings.font.family.clone(), self.settings.font_size);
+        self.with_banner(|m| {
+            crate::banner::down_banner(
+                &theme,
+                family,
+                size,
+                m,
+                cx,
+                |this: &mut SshView, c, window, cx| this.on_banner_click(c, window, cx),
+            )
+        })
+    }
+
+    // ------------------------------------------------- the question in the window (rc.5 #2)
+
+    /// The open prompt's id.
+    fn prompt_id(&self) -> Option<QuestionId> {
+        self.prompt.as_ref().map(|p| p.id)
+    }
+
+    /// The question this pane asks now, and whether the pane is big enough to show it
+    /// (`pane_question`). A prompt comes first; the banner while the session is down.
+    pub fn question(&self, cx: &App) -> Option<Question> {
+        let pal = palette::current(cx);
+        let (id, kind, shape, set_aside) = match &self.prompt {
+            Some(p) => (p.id, p.kind()?, self.prompt_shape(p, &pal), false),
+            None => {
+                let id = self.banner_id()?;
+                let shape = self.with_banner(|m| crate::banner::down_banner_shape(&m))?;
+                (
+                    id,
+                    Kind::Disconnected,
+                    shape,
+                    self.banner_aside && !self.edit_open(),
+                )
+            }
+        };
+        let fits = self.pane_size.is_none_or(|s| {
+            crate::pane_question::fits(
+                &shape,
+                self.settings.font_size,
+                f32::from(s.width),
+                f32::from(s.height),
+            )
+        });
+        Some(Question {
+            id,
+            kind,
+            fits,
+            set_aside,
+        })
+    }
+
+    /// The handle the window's dialog tracks (see `dialog_focus`).
+    pub fn dialog_focus(&self) -> FocusHandle {
+        self.dialog_focus.clone()
+    }
+
+    /// Where the keyboard goes while the question is in the window: the question's field, else the
+    /// dialog itself (a Yes / No question, the banner's letters).
+    pub fn question_focus(&self, cx: &App) -> FocusHandle {
+        if let Some(f) = self.prompt.as_ref().and_then(|p| p.fields.get(p.cur)) {
+            return f.read(cx).focus_handle(cx);
+        }
+        if self.edit_open()
+            && let Some(h) = self
+                .edit
+                .as_ref()
+                .and_then(|e| e.handles(cx).into_iter().next())
+        {
+            return h;
+        }
+        self.dialog_focus.clone()
+    }
+
+    /// Every handle that belongs to the question in the window (its fields and the dialog).
+    pub fn question_handles(&self, cx: &App) -> Vec<FocusHandle> {
+        let mut v = vec![self.dialog_focus.clone()];
+        if let Some(p) = &self.prompt {
+            v.extend(p.fields.iter().map(|f| f.read(cx).focus_handle(cx)));
+        }
+        if self.edit_open()
+            && let Some(e) = &self.edit
+        {
+            v.extend(e.handles(cx));
+        }
+        v
+    }
+
+    /// The last question the user answered or cancelled here.
+    pub fn answered(&self) -> Option<QuestionId> {
+        self.answered
+    }
+
+    /// The body of the window's dialog for question `id`: the same box (or banner) the pane draws,
+    /// with the same fields. None when `id` is not this pane's open question any more.
+    pub fn window_body(&mut self, id: QuestionId, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let pal = palette::current(cx);
+        if let Some(p) = &self.prompt {
+            if p.id != id {
+                return None;
+            }
+            for f in &p.fields {
+                f.update(cx, |f, _| f.set_palette(pal));
+            }
+            return Some(
+                self.prompt_card(p, &pal, cx)
+                    .w_full()
+                    .shadow_none()
+                    .into_any_element(),
+            );
+        }
+        if self.banner_id() != Some(id) {
+            return None;
+        }
+        if self.gate.is_none() {
+            self.gate = Some(disconnect::LetterGate::new(std::time::Instant::now()));
+        }
+        let theme = self.theme.clone();
+        let (family, size) = (self.settings.font.family.clone(), self.settings.font_size);
+        self.with_banner(|m| {
+            crate::banner::down_banner_body(
+                &theme,
+                family,
+                size,
+                m,
+                cx,
+                move |this: &mut SshView, c, window, cx| {
+                    if this.banner_id() == Some(id) {
+                        this.on_banner_click(c, window, cx)
+                    }
+                },
+            )
+            .into_any_element()
+        })
+    }
+
+    /// A key pressed in the window's dialog for question `id` (before the field, if any, sees it).
+    /// Esc is the question's own cancel or No (`pane_question::Kind::esc`); a Yes / No question and
+    /// the banner read their keys here; anything else goes on to the field. A key for a question
+    /// that is not open any more does nothing.
+    pub fn window_key(
+        &mut self,
+        id: QuestionId,
+        ev: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let ks = &ev.keystroke;
+        let m = ks.modifiers;
+        let plain = !m.control && !m.alt && !m.platform;
+        let esc = ks.key == "escape" && plain && !m.shift;
+        if let Some(p) = self.prompt.as_mut() {
+            if !crate::pane_question::routes(id, Some(p.id)) {
+                cx.stop_propagation();
+                return;
+            }
+            if let Some(keys) = p.keys.as_mut() {
+                cx.stop_propagation();
+                let v = keys.key(&ks.key, plain, std::time::Instant::now());
+                self.answer_yes_no(v, cx);
+            } else if esc {
+                // Refuse (a changed host key) or cancel: the same answer the pane's Esc or Refuse
+                // button gives.
+                cx.stop_propagation();
+                if p.kind().map(Kind::esc) != Some(crate::pane_question::Esc::NotNow) {
+                    self.cancel_prompt(cx);
+                }
+            }
+            return;
+        }
+        if !crate::pane_question::routes(id, self.banner_id()) {
+            cx.stop_propagation();
+            return;
+        }
+        if self.edit_open() {
+            if esc {
+                cx.stop_propagation();
+                self.close_edit(cx);
+            }
+            return;
+        }
+        cx.stop_propagation();
+        if esc && Kind::Disconnected.esc() == crate::pane_question::Esc::NotNow {
+            // Not now: the pane keeps its mark; a click on it brings the banner back.
+            self.banner_aside = true;
+            cx.emit(SshEvent::WantsFocus);
+            cx.notify();
+            return;
+        }
+        let counts = self.press_gate(cx);
+        let mods = Mods {
+            control: m.control,
+            alt: m.alt,
+            platform: m.platform,
+        };
+        match disconnect::key_outcome(&ks.key, mods, ev.is_held) {
+            KeyOutcome::Run(a) => {
+                if counts {
+                    self.run_action(a, ks.key.chars().next(), window, cx);
+                }
+            }
+            KeyOutcome::Swallow => {}
+            KeyOutcome::Pass => {
+                if disconnect::enter_reconnects(&ks.key, m.shift, mods, ev.is_held)
+                    && counts
+                    && !self.reconnecting()
+                {
+                    self.answered = self.banner_id();
+                    self.request_reconnect(window, cx);
+                }
+            }
+        }
     }
 
     /// The "save this password?" bar at the bottom of the tab. It is drawn over the terminal but
@@ -2553,6 +2959,52 @@ pub fn should_offer_save(
         && last_method == typed_via
 }
 
+/// The rows of a question's box (`SshView::prompt_card`) for the fit rule: `has_field`, the box
+/// shows an answer field; `note`, the line under it; `yes_no`, the Yes / No buttons.
+fn prompt_shape_of(
+    req: Option<&PromptReq>,
+    cur: usize,
+    has_field: bool,
+    note: Option<&str>,
+    yes_no: bool,
+    pal: &Palette,
+) -> Shape {
+    let t = SshView::prompt_text(req, cur, pal);
+    let mut rows = Vec::new();
+    rows.push(match &t.server_hop {
+        Some(h) => Row::text(&format!("SERVER  {h} asks:")),
+        None => Row::text(&format!("NekoTerm  {}", t.title)),
+    });
+    if t.server_hop.is_some() {
+        rows.push(Row::text(
+            "The text below is written by the server, not by NekoTerm.",
+        ));
+    }
+    rows.extend(t.lines.iter().map(|(l, _)| Row::text(l)));
+    if has_field {
+        rows.push(Row::text(&t.label));
+        rows.push(Row::Field);
+    }
+    if let Some(n) = note {
+        rows.push(Row::text(n));
+    }
+    rows.push(Row::text(&t.hint));
+    // The app's buttons: 12 px each side and a border.
+    let host_key = matches!(
+        req,
+        Some(PromptReq::Unknown { .. } | PromptReq::Changed { .. })
+    );
+    if yes_no {
+        rows.push(Row::Pieces(vec![(3, 26.0), (2, 26.0)]));
+    } else if host_key {
+        rows.push(Row::Pieces(vec![(6, 26.0)]));
+    }
+    Shape {
+        frame: PROMPT_FRAME,
+        rows,
+    }
+}
+
 /// Element ids for prompt fields (static strings per index).
 fn shared_id(i: usize) -> gpui::SharedString {
     format!("ssh-prompt-field-{i}").into()
@@ -2626,15 +3078,22 @@ impl Render for SshView {
                 root = root.child(col);
             }
         }
+        // A question this pane is too small for is shown in the window (when the pane is the focused
+        // one; the root draws it) and the pane keeps a compact mark in its place.
+        let too_small = self.question(cx).filter(|q| !q.fits).map(|q| q.kind);
         if let Some(p) = &self.prompt {
             // Keep the answer field's colours in step with the theme.
             for f in &p.fields {
                 f.update(cx, |f, _| f.set_palette(pal));
             }
-            let b = self.prompt_box(p, &pal, cx);
+            let b = match too_small {
+                Some(k) => self.question_mark(k, &pal, cx),
+                None => self.prompt_box(p, &pal, cx),
+            };
             root = root.child(b);
-        }
-        if let Some(b) = self.banner(cx) {
+        } else if let Some(k) = too_small {
+            root = root.child(self.question_mark(k, &pal, cx));
+        } else if let Some(b) = self.banner(cx) {
             root = root.child(b);
         }
         if let Some(n) = self.notice_bar(&pal, cx) {
@@ -3079,5 +3538,161 @@ mod files_button_tests {
         assert!(!files_available(true, true, true), "a Files pane");
         assert!(!files_available(true, false, false), "ended or failed");
         assert!(!files_available(false, true, false));
+    }
+}
+
+#[cfg(test)]
+mod question_shape_tests {
+    //! The fit rule with the real rows of the questions (`prompt_shape_of`,
+    //! `banner::down_banner_shape`) at the panes of the end-to-end scripts: a 1280 x 800 window with
+    //! a sidebar of about 265 px and a tab bar, so a content area of about 1015 x 770, and its splits.
+    use super::*;
+    use crate::pane_question::{fits, height, metrics, min_width};
+    use nekoterm_core::ssh::Hop;
+
+    const FS: f32 = 14.0;
+    const FULL: (f32, f32) = (1015.0, 770.0);
+    const HALF_W: (f32, f32) = (505.0, 770.0);
+    const HALF_H: (f32, f32) = (1015.0, 383.0);
+    const QUARTER: (f32, f32) = (505.0, 383.0);
+
+    fn pal() -> Palette {
+        Palette::from_theme(&nekoterm_store::theme::builtin_themes()[0])
+    }
+
+    /// A long hop: a jump host chain with a long name.
+    fn hop() -> Hop {
+        Hop {
+            host: "bastion-gateway.internal.example.com".into(),
+            port: 2222,
+            user: "tester".into(),
+            index: 1,
+            total: 3,
+        }
+    }
+
+    fn password() -> Shape {
+        let (reply, _rx) = oneshot::channel();
+        let req = PromptReq::Password {
+            req: PasswordRequest {
+                hop: hop(),
+                attempt: 2,
+            },
+            reply,
+        };
+        prompt_shape_of(Some(&req), 0, true, None, false, &pal())
+    }
+
+    fn new_host_key() -> Shape {
+        let (reply, _rx) = oneshot::channel();
+        let req = PromptReq::Unknown {
+            info: UnknownHost {
+                hop: hop(),
+                key_type: "ssh-ed25519".into(),
+                fingerprint: "SHA256:Cq1n2Wbq6rXxB7Q0m5h8mQfGx3jYt5w9b2b8aH1kZ0c".into(),
+                other_known_types: Vec::new(),
+                session_only: false,
+            },
+            reply,
+        };
+        prompt_shape_of(Some(&req), 0, false, None, true, &pal())
+    }
+
+    fn user_name() -> Shape {
+        let (reply, _rx) = oneshot::channel();
+        let req = PromptReq::User {
+            req: UserRequest {
+                hop: hop(),
+                suggestion: "tester".into(),
+            },
+            reply,
+        };
+        prompt_shape_of(Some(&req), 0, true, None, false, &pal())
+    }
+
+    fn changed_host_key() -> Shape {
+        let (reply, _rx) = oneshot::channel();
+        let req = PromptReq::Changed {
+            info: ChangedHostKey {
+                hop: hop(),
+                key_type: "ssh-ed25519".into(),
+                new_fingerprint: "SHA256:Cq1n2Wbq6rXxB7Q0m5h8mQfGx3jYt5w9b2b8aH1kZ0c".into(),
+                known: vec![(
+                    12,
+                    "ssh-ed25519".into(),
+                    "SHA256:Zz1n2Wbq6rXxB7Q0m5h8mQfGx3jYt5w9b2b8aH1kZ0c".into(),
+                )],
+                pattern_lines: Vec::new(),
+                known_hosts_path: PathBuf::from("known_hosts"),
+                session_only: false,
+            },
+            reply,
+        };
+        prompt_shape_of(Some(&req), 0, true, None, false, &pal())
+    }
+
+    fn banner() -> Shape {
+        let shown = Reason::ConnectionLost("the server closed it".into()).shown();
+        crate::banner::down_banner_shape(&DownBanner {
+            shown: &shown,
+            notes: Vec::new(),
+            // The scripts reconnect to the fixture by address.
+            reconnect_to: disconnect::target_label("127.0.0.1", 2201),
+            pending: false,
+            wait: None,
+            form: None,
+            hint: disconnect::form_hint(true, false),
+        })
+    }
+
+    /// Fits, and with a margin: the estimate needs at most 90 % of the height and width the pane
+    /// gives, so a slightly different font or theme does not move a script's prompt out of the pane.
+    fn fits_with_margin(s: &Shape, (w, h): (f32, f32)) -> bool {
+        let f = &s.frame;
+        let avail_w = (w - 2.0 * f.margin).min(f.max_w);
+        let avail_h = h - 2.0 * f.margin;
+        fits(s, FS, w, h)
+            && min_width(s, FS) <= 0.95 * avail_w
+            && height(s, FS, avail_w) <= 0.9 * avail_h
+    }
+
+    #[test]
+    fn the_real_questions_stay_in_the_panes_of_the_end_to_end_scripts() {
+        for (name, s) in [
+            ("password, second attempt", password()),
+            ("new host key", new_host_key()),
+            ("user name", user_name()),
+            ("banner", banner()),
+        ] {
+            for size in [FULL, HALF_W, HALF_H, QUARTER] {
+                assert!(fits_with_margin(&s, size), "{name} at {size:?}");
+            }
+        }
+        // The changed-key warning is long: a full pane and a side-by-side half keep it.
+        let c = changed_host_key();
+        for size in [FULL, HALF_W] {
+            assert!(fits(&c, FS, size.0, size.1), "changed host key at {size:?}");
+        }
+        // The real rows include the wrong-password line and the long hop.
+        let p = password();
+        assert!(p.rows.len() >= 5, "{:?}", p.rows);
+        let (cw, _) = metrics(FS);
+        assert!(
+            min_width(&new_host_key(), FS) >= 50.0 * cw,
+            "fingerprint on one line"
+        );
+    }
+
+    #[test]
+    fn the_real_questions_go_to_the_window_from_a_strip_of_a_pane() {
+        for (name, s) in [
+            ("password", password()),
+            ("new host key", new_host_key()),
+            ("changed host key", changed_host_key()),
+            ("banner", banner()),
+        ] {
+            assert!(!fits(&s, FS, 200.0, 770.0), "{name}: a narrow strip");
+            assert!(!fits(&s, FS, 1015.0, 48.0), "{name}: a short strip");
+        }
     }
 }
