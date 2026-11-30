@@ -315,8 +315,16 @@ impl Layout {
 pub struct Tab {
     /// Identity for strip operations only (select, reorder, close button); never a session identity.
     pub id: u64,
-    /// Shown on the strip: derived from the active pane (`Workspace::refresh_titles`).
+    /// Shown on the strip: the user's name, else the origin (first) pane's label
+    /// (`Workspace::refresh_titles`).
     pub title: String,
+    /// The pane the tab was created with: its label is the tab's automatic label for as long as it
+    /// exists (then the first pane of the layout takes over and becomes the origin). A tab built from
+    /// another one (`feat/drop-tab-to-split`: dock a tab as a split) keeps the target tab's origin
+    /// and name.
+    pub origin: PaneId,
+    /// The name the user gave the tab ("Rename tab"), kept for the tab's life. `None`: automatic.
+    pub name: Option<String>,
     pub layout: Layout,
     /// The pane that has the tab's keyboard and answers "the session of this tab".
     pub active: PaneId,
@@ -343,6 +351,17 @@ impl ZoomIndicator {
 }
 
 impl Tab {
+    /// The pane whose label the tab shows: its origin while that pane is in the tab, else the first
+    /// pane of the layout.
+    pub fn label_pane(&self) -> PaneId {
+        let leaves = self.layout.leaves();
+        if leaves.contains(&self.origin) {
+            self.origin
+        } else {
+            leaves.first().copied().unwrap_or(self.active)
+        }
+    }
+
     /// None unless the tab is zoomed on a pane that is in its layout among two or more panes.
     pub fn zoom_indicator(&self) -> Option<ZoomIndicator> {
         let z = self.zoomed?;
@@ -400,6 +419,8 @@ impl<S> Workspace<S> {
         self.tabs.push(Tab {
             id: tab_id,
             title,
+            name: None,
+            origin: pane,
             layout: Layout::Leaf(pane),
             active: pane,
             zoomed: None,
@@ -615,6 +636,9 @@ impl<S> Workspace<S> {
             }
             _ => {
                 let t = &mut self.tabs[i];
+                if t.origin == id {
+                    t.origin = t.layout.first_leaf();
+                }
                 if t.active == id {
                     t.active = next.unwrap_or_else(|| t.layout.first_leaf());
                 }
@@ -695,13 +719,38 @@ pub fn split_shows_tab(shown: usize, tab: usize) -> bool {
 }
 
 impl<S: PaneEntry> Workspace<S> {
-    /// Each tab's strip title follows its active pane's title.
+    /// Each tab's strip title is its name, else the label of its origin (first) pane. It does not
+    /// follow the active pane: a tab's label must not change when the keyboard moves.
     pub fn refresh_titles(&mut self) {
         for t in &mut self.tabs {
-            if let Some(s) = self.panes.get(&t.active) {
+            if let Some(n) = t.name.as_deref().filter(|n| !n.is_empty()) {
+                t.title = n.to_string();
+                continue;
+            }
+            let origin = t.label_pane();
+            if let Some(s) = self.panes.get(&origin) {
                 t.title = s.pane_title().to_string();
             }
         }
+    }
+
+    /// The automatic label of a tab (its origin pane's), whatever name it has. None for an unknown tab.
+    pub fn auto_label(&self, tab_id: u64) -> Option<String> {
+        let t = self.tabs.iter().find(|t| t.id == tab_id)?;
+        self.panes
+            .get(&t.label_pane())
+            .map(|s| s.pane_title().to_string())
+    }
+
+    /// Name a tab (by id); an empty name gives it back its automatic label. False when there is
+    /// no such tab.
+    pub fn set_tab_name(&mut self, tab_id: u64, name: Option<String>) -> bool {
+        let Some(t) = self.tabs.iter_mut().find(|t| t.id == tab_id) else {
+            return false;
+        };
+        t.name = name.and_then(|n| crate::tab_label::clean_name(&n));
+        self.refresh_titles();
+        true
     }
 
     /// A pane's title changed: record it on that pane and refresh the strip. No-op for a
@@ -913,13 +962,14 @@ mod tests {
         assert_eq!(ws.pane(p[0]).map(|s| s.notices.len()), Some(0));
         assert_eq!(ws.pane(p[0]).map(|s| s.ended), Some(None));
 
-        // A title event for the second pane changes the strip only while it is the tab's active pane.
+        // A title event for the second pane never changes the strip: the label is the tab's
+        // origin (first) pane's, whichever pane is focused.
         assert!(ws.set_title(p[1], "second!".into()));
         assert_eq!(ws.pane(p[0]).map(|s| s.title.as_str()), Some("first"));
         assert_eq!(ws.tabs[0].title, "first");
         ws.activate_pane(p[1]);
         ws.refresh_titles();
-        assert_eq!(ws.tabs[0].title, "second!");
+        assert_eq!(ws.tabs[0].title, "first", "focus does not change the label");
 
         // The second session ends cleanly: only its pane closes; the tab and the first pane stay.
         let (_, fate) = ws.close_pane(p[1]).expect("exists");
@@ -935,6 +985,61 @@ mod tests {
         assert!(ws.pane(p[0]).is_some_and(|s| s.ended.is_none()));
         ws.refresh_titles();
         assert_eq!(ws.tabs[0].title, "first");
+    }
+
+    #[test]
+    fn the_label_stays_the_origin_pane_whatever_is_focused_and_renamed() {
+        let p = ids(2);
+        let mut ws: Workspace<Fake> = Workspace::default();
+        ws.push_tab(1, "prod".into(), p[0], fake("prod"));
+        add(&mut ws, 0, Axis::Horizontal, p[1], fake("Files - prod"));
+        ws.activate_pane(p[1]);
+        ws.refresh_titles();
+        assert_eq!(ws.tabs[0].title, "prod");
+        // A name wins over every pane's label and survives refreshes and focus changes.
+        assert!(ws.set_tab_name(1, Some("db".into())));
+        ws.activate_pane(p[0]);
+        ws.refresh_titles();
+        assert_eq!(ws.tabs[0].title, "db");
+        assert_eq!(ws.tabs[0].name.as_deref(), Some("db"));
+        // An empty name restores the automatic label at once.
+        assert!(ws.set_tab_name(1, Some("  ".into())));
+        assert_eq!(ws.tabs[0].name, None);
+        assert_eq!(ws.tabs[0].title, "prod");
+        assert!(!ws.set_tab_name(99, Some("x".into())), "unknown tab");
+        // When the origin pane closes, the next first pane gives the label.
+        ws.close_pane(p[0]);
+        ws.refresh_titles();
+        assert_eq!(ws.tabs[0].title, "Files - prod");
+    }
+
+    #[test]
+    fn the_label_is_the_origin_pane_even_when_it_is_not_the_first_leaf() {
+        let p = ids(2);
+        let mut ws: Workspace<Fake> = Workspace::default();
+        ws.push_tab(1, "a".into(), p[0], fake("a"));
+        add(&mut ws, 0, Axis::Horizontal, p[1], fake("b"));
+        // Another pane came to the front of the layout (a tab docked as a split, say).
+        ws.tabs[0].layout = split(
+            Axis::Horizontal,
+            vec![Layout::Leaf(p[1]), Layout::Leaf(p[0])],
+        );
+        ws.refresh_titles();
+        assert_eq!(ws.tabs[0].title, "a", "the origin, not the first leaf");
+        assert_eq!(ws.tabs[0].label_pane(), p[0]);
+        // The origin closes: the first leaf takes over and stays the origin.
+        ws.close_pane(p[0]);
+        ws.refresh_titles();
+        assert_eq!(ws.tabs[0].title, "b");
+        assert_eq!(ws.tabs[0].origin, p[1]);
+        assert_eq!(ws.auto_label(1).as_deref(), Some("b"));
+        assert!(ws.set_tab_name(1, Some("db".into())));
+        assert_eq!(
+            ws.auto_label(1).as_deref(),
+            Some("b"),
+            "the automatic label ignores the name"
+        );
+        assert_eq!(ws.auto_label(9), None);
     }
 
     #[test]
