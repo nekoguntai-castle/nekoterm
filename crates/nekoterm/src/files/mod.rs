@@ -319,6 +319,10 @@ pub struct FilesView {
     editing_path: bool,
     /// The shared toolbar acts on this browser (its path line is marked).
     marked: bool,
+    /// The list's height as last painted (docked only; see `list_height`).
+    list_h: Rc<std::cell::Cell<f32>>,
+    /// Docked: closes this browser (the × on its path line).
+    dock_close: Option<rows::CrumbFn>,
 }
 
 impl EventEmitter<FilesEvent> for FilesView {}
@@ -440,6 +444,8 @@ impl FilesView {
             docked: None,
             editing_path: false,
             marked: false,
+            list_h: Rc::new(std::cell::Cell::new(0.0)),
+            dock_close: None,
         }
     }
 
@@ -485,9 +491,17 @@ impl FilesView {
         files_title(&self.host, self.cwd.as_bytes())
     }
 
-    /// Docked in the left panel (`Some(server name)`): the compact layout; None: a pane.
-    pub fn set_docked(&mut self, label: Option<String>) {
+    /// Docked in the left panel (`Some(server name)`): the compact layout, with `close` behind a
+    /// × on the path line; None: a pane.
+    pub fn set_docked(&mut self, label: Option<String>, close: Option<rows::CrumbFn>) {
         self.docked = label;
+        self.dock_close = close;
+    }
+
+    /// The docked list's height as last painted (None before the first paint or in a pane).
+    pub fn list_height(&self) -> Option<f32> {
+        let h = self.list_h.get();
+        (self.docked.is_some() && h > 0.0).then_some(h)
     }
 
     /// The toolbar marks the browser it acts on.
@@ -2495,6 +2509,7 @@ impl FilesView {
             crumbs,
             field,
             move |w, cx| me_edit.update(cx, |v, cx| v.bar(BarAction::EditPath, w, cx)),
+            self.dock_close.clone(),
             p,
         )
     }
@@ -3185,6 +3200,34 @@ impl Render for FilesView {
                 .into_any_element()
         };
 
+        // Docked: the list's own height, measured when painted; the panel takes what the view
+        // draws besides it (a transfer strip) into its plan, so a change draws it again.
+        let body: AnyElement = if compact {
+            let cell = self.list_h.clone();
+            let measure_list = gpui::canvas(
+                move |b, window, cx| {
+                    let h = f32::from(b.size.height);
+                    if (cell.get() - h).abs() > 0.5 {
+                        cell.set(h);
+                        window.defer(cx, |w, _| w.refresh());
+                    }
+                },
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .size_full();
+            div()
+                .relative()
+                .flex_1()
+                .min_h(px(0.0))
+                .flex()
+                .flex_col()
+                .child(measure_list)
+                .child(body)
+                .into_any_element()
+        } else {
+            body
+        };
         // The pane's own width, measured when painted; a change draws the rows again.
         let (cell, me_w) = (self.width.clone(), me.clone());
         let measure = gpui::canvas(

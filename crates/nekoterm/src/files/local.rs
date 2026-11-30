@@ -1041,6 +1041,7 @@ impl Render for LocalView {
             crumbs,
             field,
             move |w, cx| me_edit.update(cx, |v, cx| v.bar(super::BarAction::EditPath, w, cx)),
+            None,
             &p,
         );
 

@@ -336,7 +336,7 @@ pub fn elide<T: Clone>(parts: Vec<Crumb<T>>, tail: usize) -> Vec<Crumb<T>> {
     out
 }
 
-type CrumbFn = Rc<dyn Fn(&mut Window, &mut App)>;
+pub type CrumbFn = Rc<dyn Fn(&mut Window, &mut App)>;
 
 /// The one-line head of a docked browser: a stripe and a label in the side's colour ("Local" or
 /// the server's name: never the colour alone), then the path as clickable parts. A click on the
@@ -351,6 +351,7 @@ pub fn crumb_line(
     crumbs: Vec<Crumb<CrumbFn>>,
     editing: Option<AnyElement>,
     on_edit: impl Fn(&mut Window, &mut App) + 'static,
+    close: Option<CrumbFn>,
     p: &Palette,
 ) -> AnyElement {
     use crate::left_panel::metrics;
@@ -417,8 +418,27 @@ pub fn crumb_line(
                         }),
                 );
             }
-            line.child(path)
-                .cursor_text()
+            let line = line.child(path);
+            let line = match close {
+                Some(close) => line.child(
+                    div()
+                        .id((id, usize::MAX))
+                        .flex_none()
+                        .px(px(4.0))
+                        .rounded(px(2.0))
+                        .cursor_pointer()
+                        .text_color(hsla(p.text_dim))
+                        .hover(move |s| s.bg(hsla(hover)))
+                        .child("\u{d7}")
+                        .tooltip(crate::ui::tooltip::tooltip("Close this server's files", *p))
+                        .on_click(move |_e: &ClickEvent, w, cx| {
+                            cx.stop_propagation();
+                            close(w, cx)
+                        }),
+                ),
+                None => line,
+            };
+            line.cursor_text()
                 .on_click(move |_e: &ClickEvent, w, cx| on_edit(w, cx))
                 .into_any_element()
         }
