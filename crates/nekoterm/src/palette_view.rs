@@ -8,7 +8,7 @@
 //! the command from the store at that moment, so an entry that is out of date runs the current
 //! command, or says it no longer exists.
 
-use crate::actions::{Action, listed};
+use crate::actions::{Action, Keymap, listed};
 use crate::app::{AppRequest, KeymapGlobal};
 use crate::ui::palette::{self, hsla};
 use crate::ui::text_field::{FieldEvent, TextField};
@@ -164,6 +164,34 @@ pub fn scroll_into_view(first: usize, selected: usize, len: usize, cap: usize) -
     f.min(len.saturating_sub(cap))
 }
 
+/// The dim line at the bottom of the palette: the key that opens it (from the live keymap, shown as
+/// the tooltips and the shortcuts sheet show it) and Esc. Only "Esc closes" when nothing opens it.
+pub fn hint_text(km: &Keymap) -> String {
+    match km.label(&Action::CommandPalette) {
+        Some(k) => format!("{k} opens \u{b7} Esc closes"),
+        None => "Esc closes".into(),
+    }
+}
+
+/// Distance from the window's top to the palette (the root places it there).
+pub const PALETTE_TOP: f32 = 70.0;
+/// Rows the palette keeps on screen before it gives room to the hint line.
+const MIN_ROWS: f32 = 3.0;
+/// Rough heights in logical pixels: a result row, the text field, the hint line, the gap between
+/// the palette's parts and its padding (top and bottom).
+const ROW_H: f32 = 28.0;
+const FIELD_H: f32 = 32.0;
+const HINT_H: f32 = 18.0;
+const GAP: f32 = 6.0;
+const PAD: f32 = 8.0;
+
+/// Is the hint line drawn in a window `viewport_h` logical pixels tall? Only when at least
+/// [`MIN_ROWS`] result rows still fit under the field with it.
+pub fn show_hint(viewport_h: f32) -> bool {
+    let rows_room = viewport_h - PALETTE_TOP - 2.0 * PAD - FIELD_H - GAP - (GAP + HINT_H);
+    rows_room >= MIN_ROWS * ROW_H
+}
+
 pub struct CommandPalette {
     field: Entity<TextField>,
     focus: FocusHandle,
@@ -265,7 +293,7 @@ impl CommandPalette {
 }
 
 impl Render for CommandPalette {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette::current(cx);
         self.field.update(cx, |f, _| f.set_palette(p));
         let keymap = cx
@@ -334,6 +362,13 @@ impl Render for CommandPalette {
                     .child(format!("Rows {}-{} of {total}", first + 1, last)),
             );
         }
+        let hint = show_hint(f32::from(window.viewport_size().height)).then(|| {
+            div()
+                .px(px(10.0))
+                .text_size(px(11.0))
+                .text_color(hsla(p.text_dim))
+                .child(hint_text(&keymap))
+        });
         div()
             .id("command-palette")
             .track_focus(&self.focus)
@@ -352,6 +387,7 @@ impl Render for CommandPalette {
             .text_size(px(13.0))
             .child(self.field.clone())
             .child(list)
+            .children(hint)
     }
 }
 
@@ -394,6 +430,33 @@ mod tests {
         assert_eq!(scroll_into_view(10, 12, 100, VISIBLE_ROWS), 10);
         // A short list never scrolls.
         assert_eq!(scroll_into_view(0, 3, 5, VISIBLE_ROWS), 0);
+    }
+
+    #[test]
+    fn the_hint_names_the_live_open_key_and_esc() {
+        let km = Keymap::from_overrides(&std::collections::BTreeMap::new());
+        assert_eq!(hint_text(&km), "Ctrl+Shift+P opens \u{b7} Esc closes");
+        let mut rebound = km.clone();
+        assert!(
+            rebound
+                .rebind(&Action::CommandPalette, "ctrl-alt-k")
+                .is_ok()
+        );
+        assert_eq!(hint_text(&rebound), "Ctrl+Alt+K opens \u{b7} Esc closes");
+        // No key opens it (a keymap with nothing bound): only Esc is named.
+        assert_eq!(hint_text(&Keymap::default()), "Esc closes");
+    }
+
+    #[test]
+    fn the_hint_is_left_out_of_a_short_window() {
+        assert!(show_hint(800.0));
+        assert!(show_hint(400.0));
+        assert!(!show_hint(200.0));
+        assert!(!show_hint(0.0));
+        // The cut is where three rows would no longer fit with the line.
+        let edge = PALETTE_TOP + 2.0 * PAD + FIELD_H + GAP + GAP + HINT_H + MIN_ROWS * ROW_H;
+        assert!(show_hint(edge));
+        assert!(!show_hint(edge - 1.0));
     }
 
     #[test]
