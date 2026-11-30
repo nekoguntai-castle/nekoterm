@@ -32,6 +32,8 @@ mod connect;
 mod deep_link;
 mod dialogs;
 mod disconnect;
+mod discover;
+mod discover_ui;
 mod editor;
 mod files;
 mod files_toggle;

@@ -51,6 +51,9 @@ impl Root {
                 close_pane: self.keymap.label(&Action::ClosePane),
                 close_tab: self.keymap.label(&Action::CloseTab),
                 find: self.keymap.label(&Action::FindInTerminal),
+                last_output: self.keymap.label(&Action::CopyLastOutput),
+                previous_prompt: self.keymap.label(&Action::PreviousPrompt),
+                next_prompt: self.keymap.label(&Action::NextPrompt),
             },
         };
         let items = term_menu::items(&state);
@@ -189,6 +192,9 @@ impl Root {
             Cmd::ClosePane => self.run_action(Action::ClosePane, window, cx),
             Cmd::ZoomPane => self.run_action(Action::ToggleZoom, window, cx),
             Cmd::OpenFiles => self.open_files(None, window, cx),
+            Cmd::CopyLastOutput => self.run_action(Action::CopyLastOutput, window, cx),
+            Cmd::PreviousPrompt => self.run_action(Action::PreviousPrompt, window, cx),
+            Cmd::NextPrompt => self.run_action(Action::NextPrompt, window, cx),
         }
     }
 
