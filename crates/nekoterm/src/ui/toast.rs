@@ -107,23 +107,18 @@ impl ToastQueue {
     }
 }
 
-/// Where the stack of toasts is drawn.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Anchor {
-    /// The corner, over the content (no dialog is open).
-    BottomRight,
-    /// Top centre, over the tab bar and clear of the dialog title: while a dialog is open its footer buttons are at the bottom
-    /// of the dialog, usually right of centre, where a bottom-right toast would cover them.
-    TopCentre,
-}
+/// Height reserved for the keychain-wait banner (it sits under the tab bar and may wrap).
+pub const KEYCHAIN_BANNER_HEIGHT: f32 = 64.0;
 
-/// The anchor for the toasts: out of the way of a dialog's footer while one is open.
-pub fn anchor_for(modal_open: bool) -> Anchor {
-    if modal_open {
-        Anchor::TopCentre
+/// Distance of the toast stack from the top of the window: under the tab strip (so its tabs
+/// stay clickable), and under the keychain-wait banner while that is up.
+pub fn toast_top(keychain_waiting: bool) -> f32 {
+    let banner = if keychain_waiting {
+        8.0 + KEYCHAIN_BANNER_HEIGHT
     } else {
-        Anchor::BottomRight
-    }
+        0.0
+    };
+    crate::ui::tabs::TAB_BAR_HEIGHT + banner + 6.0
 }
 
 pub enum ToastEvent {
@@ -134,7 +129,7 @@ pub struct ToastHost {
     queue: ToastQueue,
     palette: Palette,
     timer: Option<Task<()>>,
-    anchor: Anchor,
+    top: f32,
 }
 
 impl EventEmitter<ToastEvent> for ToastHost {}
@@ -145,7 +140,7 @@ impl ToastHost {
             queue: ToastQueue::default(),
             palette,
             timer: None,
-            anchor: Anchor::BottomRight,
+            top: toast_top(false),
         }
     }
 
@@ -154,9 +149,9 @@ impl ToastHost {
         self.palette = p;
     }
 
-    /// The owner says where to draw on each render (no notify needed).
-    pub fn set_anchor(&mut self, a: Anchor) {
-        self.anchor = a;
+    /// The owner says how far from the top to draw on each render (no notify needed).
+    pub fn set_top(&mut self, top: f32) {
+        self.top = top;
     }
 
     pub fn push(&mut self, level: ToastLevel, text: String, cx: &mut Context<Self>) -> u64 {
@@ -224,27 +219,16 @@ impl ToastHost {
 impl Render for ToastHost {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.palette;
-        let mut col = match self.anchor {
-            Anchor::BottomRight => div()
-                .absolute()
-                .right(px(16.0))
-                .bottom(px(16.0))
-                .max_w(px(TOAST_WIDTH))
-                .flex()
-                .flex_col()
-                .gap_2()
-                .items_end(),
-            // Full width and centred; the rows are the only things that take the mouse.
-            Anchor::TopCentre => div()
-                .absolute()
-                .top(px(6.0))
-                .left_0()
-                .right_0()
-                .flex()
-                .flex_col()
-                .gap_2()
-                .items_center(),
-        };
+        // Full width and centred; the rows are the only things that take the mouse.
+        let mut col = div()
+            .absolute()
+            .top(px(self.top))
+            .left_0()
+            .right_0()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .items_center();
         for t in self.queue.visible() {
             let bar = match t.level {
                 ToastLevel::Info => p.accent,
@@ -312,13 +296,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn toasts_leave_the_corner_while_a_dialog_is_open() {
-        assert_eq!(anchor_for(false), Anchor::BottomRight);
-        assert_eq!(
-            anchor_for(true),
-            Anchor::TopCentre,
-            "a bottom-right toast covers a dialog's footer buttons"
+    fn toasts_sit_under_the_tab_strip_and_the_keychain_banner() {
+        use crate::ui::tabs::TAB_BAR_HEIGHT;
+        assert!(
+            toast_top(false) >= TAB_BAR_HEIGHT,
+            "a toast over the tab strip makes its tabs unclickable"
         );
+        // The keychain banner starts at TAB_BAR_HEIGHT + 8 and is KEYCHAIN_BANNER_HEIGHT tall.
+        assert!(toast_top(true) >= TAB_BAR_HEIGHT + 8.0 + KEYCHAIN_BANNER_HEIGHT);
+        assert!(toast_top(true) > toast_top(false));
     }
 
     #[test]
