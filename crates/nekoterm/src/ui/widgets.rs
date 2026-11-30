@@ -474,6 +474,77 @@ pub fn segmented_fit(id: impl Into<ElementId>, p: &Palette, segments: Vec<Seg>) 
     segmented(id, p, segments).flex_none()
 }
 
+/// What a click on a segment of [`segment_bar`] does.
+pub type SegPick = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
+
+/// The compact segmented switch of a bar (the left panel's Show and Browse switches). The
+/// selected segment has a check mark, the accent fill and the accent label; the room for the
+/// check is kept on every segment and the weight never changes, so no segment changes width when
+/// the selection moves (the bar does not jump). `items`: label, selected, what a click does.
+pub fn segment_bar(
+    id: &'static str,
+    p: &Palette,
+    items: Vec<(SharedString, bool, SegPick)>,
+) -> Div {
+    segment_bar_tips(id, p, items, |_| None)
+}
+
+/// [`segment_bar`] with a tooltip on the segments `tip` gives one for (by position).
+pub fn segment_bar_tips(
+    id: &'static str,
+    p: &Palette,
+    items: Vec<(SharedString, bool, SegPick)>,
+    tip: impl Fn(usize) -> Option<SharedString>,
+) -> Div {
+    let last = items.len().saturating_sub(1);
+    let mut bar = div().flex().flex_row().items_center().flex_none();
+    for (ix, (label, selected, pick)) in items.into_iter().enumerate() {
+        let hover = p.hover;
+        let mut seg = div()
+            .id((id, ix))
+            .debug_selector(move || format!("{id}-seg-{ix}"))
+            .h(px(22.0))
+            .pl(px(4.0))
+            .pr(px(8.0))
+            .flex()
+            .flex_row()
+            .items_center()
+            .flex_none()
+            .whitespace_nowrap()
+            .border_1()
+            .border_color(hsla(p.border))
+            .text_size(px(12.0))
+            .cursor_pointer()
+            // The check's place: the same width whether it holds the check or not.
+            .child(
+                div()
+                    .w(px(12.0))
+                    .flex_none()
+                    .child(if selected { "\u{2713}" } else { "" }),
+            )
+            .child(label)
+            .on_click(move |e, w, cx| pick(e, w, cx));
+        if let Some(t) = tip(ix) {
+            seg = seg.tooltip(crate::ui::tooltip::tooltip(t, *p));
+        }
+        if ix == 0 {
+            seg = seg.rounded_l(px(4.0));
+        }
+        if ix == last {
+            seg = seg.rounded_r(px(4.0));
+        }
+        seg = if selected {
+            seg.bg(hsla(p.accent)).text_color(hsla(p.accent_text))
+        } else {
+            seg.bg(hsla(p.raised))
+                .text_color(hsla(p.text))
+                .hover(move |s| s.bg(hsla(hover)))
+        };
+        bar = bar.child(seg);
+    }
+    bar
+}
+
 /// One segment of [`segmented`].
 pub fn segment(
     id: impl Into<ElementId>,
@@ -948,6 +1019,61 @@ mod tests {
             boxed.size.width >= sum,
             "the box shrank below its segments: box {boxed:?}, segments {segs:?}"
         );
+    }
+
+    /// The left panel's switch: three segments, the selected one given by the cell.
+    struct BarProbe {
+        sel: Rc<std::cell::Cell<usize>>,
+    }
+
+    impl Render for BarProbe {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let p = Palette::from_theme(&nekoterm_store::theme::builtin_themes()[0]);
+            let items = ["Bookmarks", "Files", "Both"]
+                .iter()
+                .enumerate()
+                .map(|(i, l)| {
+                    let pick: SegPick = Rc::new(|_, _, _| {});
+                    (SharedString::from(*l), i == self.sel.get(), pick)
+                })
+                .collect();
+            div().size_full().child(segment_bar("bar-test", &p, items))
+        }
+    }
+
+    /// Before the fix the selected segment's label gained "✓ " (and a heavier weight): the
+    /// segment grew and the ones after it moved.
+    #[gpui::test]
+    fn a_segment_keeps_its_width_when_the_selection_moves(cx: &mut TestAppContext) {
+        let sel = Rc::new(std::cell::Cell::new(0));
+        let s2 = sel.clone();
+        let (_, cx): (_, &mut VisualTestContext) =
+            cx.add_window_view(move |_, _| BarProbe { sel: s2 });
+        cx.simulate_resize(size(px(400.0), px(100.0)));
+        let measure = |cx: &mut VisualTestContext| -> Vec<Bounds<Pixels>> {
+            cx.run_until_parked();
+            cx.update(|window, _| window.refresh());
+            cx.run_until_parked();
+            (0..3)
+                .map(|i| {
+                    let name: &'static str =
+                        Box::leak(format!("bar-test-seg-{i}").into_boxed_str());
+                    cx.debug_bounds(name).expect("segment laid out")
+                })
+                .collect()
+        };
+        let before = measure(cx);
+        for to in [1, 2, 0] {
+            sel.set(to);
+            let after = measure(cx);
+            for (a, b) in before.iter().zip(&after) {
+                assert_eq!(
+                    a.size.width, b.size.width,
+                    "selection {to}: {before:?} {after:?}"
+                );
+                assert_eq!(a.origin.x, b.origin.x, "selection {to}: a segment moved");
+            }
+        }
     }
 
     /// Three segments (a radio group) followed by a button; what each one did is recorded.
