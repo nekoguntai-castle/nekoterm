@@ -19,7 +19,7 @@ shell**: it is off until you add a few lines to your shell's start-up file, and 
     back to the default directory when it is not a directory, when it does not answer, or when the shell cannot enter it.
   * *What the window title and the tab show* (`NekoTerm — <directory of the active pane>`; a local home is written `~`, a remote
     path as `host:path`; a tab is called by what it was opened as (the shell's short name, the bookmark or the address), not by the
-    title a program sets: a local tab whose shell reported its directory shows the directory's last name instead of the shell name, and
+    title a program sets, nor by the directory a shell reports (since the rc.4 on-screen pass), and
     the running program's own title follows it in dimmer text, for example "PowerShell · vim notes", see application-shell.md). For a local pane on Linux: while the shell is the foreground (it is at its prompt) the OS directory,
     whatever was reported, so `cd` shows even in a shell without the snippet; while another program is in the foreground (`ssh`,
     `tmux`, a container shell) the last report received since that program became the foreground, else that program's OS

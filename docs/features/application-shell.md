@@ -197,7 +197,7 @@ behaviour of the window itself.
   session that has text (`kept`), so a failed attempt does not lose it. The terminal view is new, so an open find bar closes.
 * **Close questions** (`close_ask.rs`). `needs_question(live, session)`: a live remote session always asks. A local shell is idle, and
   skips the question, only when shell integration says it waits at its prompt (`ShellState::prompt_state`: the last mark is a prompt with
-  no output mark after it), `platform::foreground` says the shell is in the foreground, and `platform::session_procs` finds no other live
+  no output mark after it), `platform::shell_in_foreground` says the shell is in the foreground (not `platform::foreground`, which gives nothing for a PowerShell: an idle PowerShell tab always asked until the rc.4 on-screen pass), and `platform::session_procs` finds no other live
   process in its session (Linux `/proc`; Windows answers none, since its foreground already looks at the console's descendants). Anything
   else asks: no marks, an `exec`ed or profile program, in-process work (PowerShell, batch builtins), a background job, "cannot tell". An
   ended session never asks. Used by close tab, close pane and quit.
@@ -227,7 +227,7 @@ single keyboard owner from state.
 
 * **A tab's label is stable** (`tab_label.rs`, pure functions with tests; `Workspace::refresh_titles` in `ui/panes.rs`). It is the
   name the user gave the tab, else the label of the tab's first (origin) pane: the shell's short name for a local tab
-  ("PowerShell", "Command Prompt", "Git Bash", "bash"; for a local shell that reported its directory, the directory's last name),
+  ("PowerShell", "Command Prompt", "Git Bash", "bash"; the directory a shell reports never renames the tab, it shows in the window title),
   and for SSH, telnet and serial the bookmark's title or the quick-connect address. It does not follow the focused pane and the
   program's own terminal title (OSC 0 and 2, often an install path or a command line) never replaces it. That title, sanitised
   with `display_text`, is shown under the label in the tab's tooltip. A label is one clean line, cut with an ellipsis at 60
