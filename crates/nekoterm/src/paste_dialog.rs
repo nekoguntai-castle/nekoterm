@@ -91,6 +91,21 @@ impl Focusable for PasteDialog {
     }
 }
 
+/// The monospace family of the preview, chosen once per run: listing the installed fonts is not
+/// free, and a dialog that opens for every multi-line paste should not do it each time.
+struct PreviewFamily(gpui::SharedString);
+
+impl gpui::Global for PreviewFamily {}
+
+fn preview_family(cx: &mut gpui::App) -> gpui::SharedString {
+    if let Some(f) = cx.try_global::<PreviewFamily>() {
+        return f.0.clone();
+    }
+    let family = crate::view::pick_font(&cx.text_system().all_font_names()).family;
+    cx.set_global(PreviewFamily(family.clone()));
+    family
+}
+
 /// One row of the preview.
 fn row_element(pv: &Preview, i: usize, p: &Palette, mono: &gpui::SharedString) -> AnyElement {
     let Some(row) = pv.rows.get(i) else {
@@ -141,7 +156,7 @@ impl PasteDialog {
             dont_ask_focus: cx.focus_handle().tab_stop(true),
             list: UniformListScrollHandle::new(),
             opened: std::time::Instant::now(),
-            mono: crate::view::pick_font(&cx.text_system().all_font_names()).family,
+            mono: preview_family(cx),
         }
     }
 
