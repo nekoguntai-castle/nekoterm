@@ -65,6 +65,7 @@ pub fn group_of(a: &Action) -> Group {
         | Action::PreviousPrompt
         | Action::NextPrompt
         | Action::CopyLastOutput
+        | Action::FindInTerminal
         | Action::ShowShellIntegration
         | Action::ToggleLogging
         | Action::OpenLogFolder
