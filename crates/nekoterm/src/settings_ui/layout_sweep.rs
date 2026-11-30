@@ -151,9 +151,12 @@ fn sweep_page(
     let mut offset = 0.0f32;
     for _ in 0..200 {
         dialog.update(cx, |d, _| d.scroll.set_offset(point(px(0.0), px(-offset))));
-        // One draw per count: the numbers start from 0 for it.
+        // Drain any pending draw from the scroll update or background notifications before
+        // resetting the probe counters so the refresh below records exactly one draw.
+        cx.run_until_parked();
         reset_probe_numbers();
-        redraw(cx);
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
         let (rows, segs) = probe_counts();
         let epoch = probe_epoch();
         let Some(frame) = bounds(cx, "settings-frame".into()) else {
