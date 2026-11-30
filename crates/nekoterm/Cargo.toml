@@ -1,6 +1,6 @@
 [package]
 name = "nekoterm"
-version = "0.1.0-rc.3"
+version = "0.1.0-rc.4"
 license = "PolyForm-Noncommercial-1.0.0"
 edition = "2024"
 description = "NekoTerm: a native, performance-first terminal and SSH client"
