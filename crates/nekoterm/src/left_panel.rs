@@ -60,6 +60,30 @@ pub enum Which {
     Remote,
 }
 
+/// The short notes the panel shows where it gave something up, each with the tooltip that
+/// explains it: (note, tooltip). A note shares a line with a switch or a title in a panel that
+/// may be 200 px wide, so it is a few words; it still ends in "…" when cut.
+pub mod notes {
+    /// On the bar that stands for a folded half.
+    pub const FOLDED: (&str, &str) = (
+        "click to show",
+        "Too little room for the bookmarks and the files together: click to show this one (the other folds to a bar).",
+    );
+    /// After the Browse switch, when side by side is chosen but does not fit.
+    pub const STACKED: (&str, &str) = (
+        "stacked",
+        "Side by side is chosen, but the panel is too narrow for two lists: drag its right edge wider.",
+    );
+    /// After the Local | Remote switch, when only one list fits.
+    pub const ONE_AT_A_TIME: (&str, &str) = (
+        "one at a time",
+        "Too little room for both lists: one is shown at a time. Use the switch to see the other, or make the window taller.",
+    );
+    pub const ALL: [(&str, &str); 3] = [FOLDED, STACKED, ONE_AT_A_TIME];
+    /// The longest note, in characters: about 90 px at 11-12 px text.
+    pub const MAX_CHARS: usize = 14;
+}
+
 /// Sizes of the docked Files view's parts, in logical pixels. The drawing code uses these same
 /// numbers, so the plan below is what is on screen.
 pub mod metrics {
@@ -974,6 +998,19 @@ mod tests {
         i.state.side = FilesSide::Local;
         i.width = 200.0;
         assert!(!plan(&i).side_by_side_refused);
+    }
+
+    #[test]
+    fn the_panel_notes_are_short_and_their_tooltips_explain_them() {
+        // rc.4 second on-screen check, item 3: "too little room for both: click to" and "one at
+        // a time: too little ro" were cut at the panel's edge in a 260 px panel.
+        for (note, tip) in notes::ALL {
+            assert!(
+                note.chars().count() <= notes::MAX_CHARS,
+                "{note:?} is too long for the line it shares"
+            );
+            assert!(tip.len() > note.len() && tip.ends_with('.'), "{tip:?}");
+        }
     }
 
     #[test]
