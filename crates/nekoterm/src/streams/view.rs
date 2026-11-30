@@ -1114,7 +1114,7 @@ impl StreamView {
             return;
         }
         cx.stop_propagation();
-        if esc {
+        if esc && Kind::Disconnected.esc() == crate::pane_question::Esc::NotNow {
             self.banner_aside = true;
             cx.emit(StreamEvent::WantsFocus);
             cx.notify();
