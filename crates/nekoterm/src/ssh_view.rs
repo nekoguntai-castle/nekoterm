@@ -2199,6 +2199,19 @@ impl SshView {
     /// the pane is too small for it (`window_body`). Its buttons act only on the question they were
     /// drawn for (`pane_question::routes`).
     fn prompt_card(&self, p: &Prompt, pal: &Palette, cx: &mut Context<Self>) -> gpui::Div {
+        let (shell, items, actions) = self.prompt_card_parts(p, pal, cx);
+        shell.children(items).children(actions)
+    }
+
+    /// The question's box in parts: the box itself (no children), what it says (the header, the
+    /// text, the field, the hint) and its buttons. The window's dialog scrolls the text and keeps
+    /// the buttons in view (`modal::fitted_body`).
+    fn prompt_card_parts(
+        &self,
+        p: &Prompt,
+        pal: &Palette,
+        cx: &mut Context<Self>,
+    ) -> (gpui::Div, Vec<AnyElement>, Option<AnyElement>) {
         let t = Self::prompt_text(p.req.as_ref(), p.cur, pal);
         let id = p.id;
         let server = t.server_hop.is_some();
@@ -2239,27 +2252,33 @@ impl SshView {
                 .child(badge("NekoTerm", pal.badge_blue, pal.badge_blue_text))
                 .child(self.text(t.title, pal.text)),
         };
-        col = col.child(header);
+        let mut items: Vec<AnyElement> = vec![header.into_any_element()];
         if server {
-            col = col.child(self.text(
-                "The text below is written by the server, not by NekoTerm.",
-                pal.text_dim,
-            ));
+            items.push(
+                self.text(
+                    "The text below is written by the server, not by NekoTerm.",
+                    pal.text_dim,
+                )
+                .into_any_element(),
+            );
         }
         for (l, c) in t.lines {
-            col = col.child(self.text(l, c));
+            items.push(self.text(l, c).into_any_element());
         }
         let field = p.fields.get(p.cur).cloned();
         if let Some(f) = field {
-            col = col.child(self.text(t.label, if server { pal.server_text } else { pal.text }));
-            col = col.child(f);
+            items.push(
+                self.text(t.label, if server { pal.server_text } else { pal.text })
+                    .into_any_element(),
+            );
+            items.push(f.into_any_element());
         }
         if let Some(n) = &p.note {
-            col = col.child(self.text(n.clone(), pal.warn));
+            items.push(self.text(n.clone(), pal.warn).into_any_element());
         }
-        col = col.child(self.text(t.hint, pal.text_dim));
-        if p.keys.is_some() {
-            col = col.child(
+        items.push(self.text(t.hint, pal.text_dim).into_any_element());
+        let actions = if p.keys.is_some() {
+            Some(
                 div()
                     .flex()
                     .gap_2()
@@ -2292,23 +2311,31 @@ impl SshView {
                                 this.answer_yes_no(Verdict::No, cx)
                             }
                         }),
-                    )),
-            );
+                    ))
+                    .into_any_element(),
+            )
         } else if p.is_host_key() {
-            col = col.child(div().flex().child(crate::ui::widgets::button(
-                "refuse-host",
-                "Refuse",
-                crate::ui::widgets::ButtonKind::Danger,
-                true,
-                pal,
-                cx.listener(move |this, _e, _w, cx| {
-                    if this.prompt_id() == Some(id) {
-                        this.cancel_prompt(cx)
-                    }
-                }),
-            )));
-        }
-        col
+            Some(
+                div()
+                    .flex()
+                    .child(crate::ui::widgets::button(
+                        "refuse-host",
+                        "Refuse",
+                        crate::ui::widgets::ButtonKind::Danger,
+                        true,
+                        pal,
+                        cx.listener(move |this, _e, _w, cx| {
+                            if this.prompt_id() == Some(id) {
+                                this.cancel_prompt(cx)
+                            }
+                        }),
+                    ))
+                    .into_any_element(),
+            )
+        } else {
+            None
+        };
+        (col, items, actions)
     }
 
     /// The question inside the pane, centred over it.
@@ -2703,11 +2730,16 @@ impl SshView {
             for f in &p.fields {
                 f.update(cx, |f, _| f.set_palette(pal));
             }
+            // The text scrolls and the buttons stay in view when the window is short.
+            let (shell, items, actions) = self.prompt_card_parts(p, &pal, cx);
             return Some(
-                self.prompt_card(p, &pal, cx)
-                    .w_full()
-                    .shadow_none()
-                    .into_any_element(),
+                crate::ui::modal::fitted_body(
+                    shell.w_full().shadow_none(),
+                    "pane-question-scroll",
+                    items,
+                    actions,
+                )
+                .into_any_element(),
             );
         }
         if self.banner_id() != Some(id) {
