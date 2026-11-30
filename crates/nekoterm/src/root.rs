@@ -7305,7 +7305,7 @@ impl Render for Root {
                     .flex()
                     .items_start()
                     .justify_center()
-                    .pt(px(70.0))
+                    .pt(px(crate::palette_view::PALETTE_TOP))
                     .bg(gpui::hsla(0.0, 0.0, 0.0, 0.25))
                     .occlude()
                     .child(pv.clone()),

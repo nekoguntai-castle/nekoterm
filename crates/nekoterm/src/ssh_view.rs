@@ -1300,6 +1300,7 @@ impl SshView {
             inner,
             saved,
             self.capture.clone(),
+            crate::connect::prompter::password_hops(&opts),
         ));
         let spawned = runtime::spawn(async move {
             if files_mode {
@@ -1693,12 +1694,12 @@ impl SshView {
                 .then(|| typed.password.clone())
                 .flatten();
                 // Offer to save only the password of the attempt that logged in: the latest method
-                // the core announced must be "password" (a wrong password followed by a key or agent
+                // the core announced must be the one the password was typed for (a wrong password followed by a key or agent
                 // login is never offered), and the capture holds the last answer typed.
                 if should_offer_save(
                     self.start.bookmark_id.is_some(),
                     self.last_method,
-                    typed.password.is_some(),
+                    typed.offer_via(),
                 ) && let Some(pw) = typed.password
                     && let Some(dest) = self.start.destination.clone()
                 {
@@ -1736,7 +1737,7 @@ impl SshView {
                 if should_offer_save(
                     self.start.bookmark_id.is_some(),
                     self.last_method,
-                    typed.password.is_some(),
+                    typed.offer_via(),
                 ) && let Some(pw) = typed.password
                     && let Some(dest) = self.start.destination.clone()
                 {
@@ -2532,14 +2533,18 @@ pub fn offer_matches_login(saved: &Destination, login: &Destination) -> bool {
 }
 
 /// Offer to save a typed password only when it can be the one that logged in: the tab belongs to a
-/// bookmark, the last authentication method the core announced was a password, and the user typed one.
-/// A wrong password followed by a key, agent or keyboard-interactive login is never offered.
+/// bookmark, the user typed a password (`typed_via`: the method it was typed for, "password" or
+/// "keyboard-interactive" for one hidden password prompt), and the last authentication method the
+/// core announced is that same method. A wrong password followed by a login with another method is
+/// never offered.
 pub fn should_offer_save(
     has_bookmark: bool,
     last_method: Option<&str>,
-    typed_password: bool,
+    typed_via: Option<&str>,
 ) -> bool {
-    has_bookmark && typed_password && last_method == Some("password")
+    has_bookmark
+        && matches!(typed_via, Some("password" | "keyboard-interactive"))
+        && last_method == typed_via
 }
 
 /// Element ids for prompt fields (static strings per index).
@@ -2801,22 +2806,43 @@ mod tests {
 
     #[test]
     fn the_save_offer_needs_a_bookmark_a_typed_password_and_a_password_login() {
-        assert!(should_offer_save(true, Some("password"), true));
+        let pw = Some("password");
+        assert!(should_offer_save(true, Some("password"), pw));
         assert!(
-            !should_offer_save(false, Some("password"), true),
+            !should_offer_save(false, Some("password"), pw),
             "quick connect has no bookmark to save into"
         );
         assert!(
-            !should_offer_save(true, Some("password"), false),
+            !should_offer_save(true, Some("password"), None),
             "nothing typed (the saved one worked)"
         );
         for m in ["publickey", "agent", "keyboard-interactive"] {
             assert!(
-                !should_offer_save(true, Some(m), true),
+                !should_offer_save(true, Some(m), pw),
                 "{m}: a wrong password must not be offered after another method succeeded"
             );
         }
-        assert!(!should_offer_save(true, None, true));
+        assert!(!should_offer_save(true, None, pw));
+    }
+
+    /// Owner report (rc.4): a password typed into the one hidden "Password:" prompt of a
+    /// keyboard-interactive login (a PAM server) was never offered for saving.
+    #[test]
+    fn a_password_typed_for_a_keyboard_interactive_login_is_offered() {
+        let kbd = Some("keyboard-interactive");
+        assert!(should_offer_save(true, kbd, kbd));
+        assert!(!should_offer_save(false, kbd, kbd), "no bookmark");
+        assert!(
+            !should_offer_save(true, Some("password"), kbd),
+            "typed for keyboard-interactive, logged in with another password"
+        );
+        assert!(
+            !should_offer_save(true, kbd, Some("password")),
+            "a password typed for the password method, then a keyboard-interactive login (a code)"
+        );
+        for m in ["publickey", "agent"] {
+            assert!(!should_offer_save(true, Some(m), kbd), "{m}");
+        }
     }
 
     #[test]

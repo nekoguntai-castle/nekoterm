@@ -148,7 +148,12 @@ pub async fn test_connection(options: ConnectOptions, saved: SavedSecrets) -> Te
     let inner = Arc::new(TestPrompter {
         notes: notes.clone(),
     });
-    let prompter = Arc::new(SavedSecretsPrompter::new(inner, saved, capture));
+    let prompter = Arc::new(SavedSecretsPrompter::new(
+        inner,
+        saved,
+        capture,
+        super::prompter::password_hops(&options),
+    ));
     let mut report = TestReport::default();
     match SshConnection::connect(&options, prompter).await {
         Ok(conn) => {
