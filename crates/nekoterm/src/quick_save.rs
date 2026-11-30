@@ -67,6 +67,24 @@ impl<K: Copy + Eq + Hash> Tracker<K> {
         true
     }
 
+    /// A tab opened as a split of `source` to the same address: it starts where the source stands
+    /// and never makes an offer of its own. "Not now" and "already a bookmark" carry over; while
+    /// the source still has its own offer coming or showing, the split is `Dismissed` (one place,
+    /// one bar). An untracked source (a private tab, or none) leaves the split untracked.
+    pub fn inherit(&mut self, key: K, source: K) -> bool {
+        let Some(src) = self.map.get(&source) else {
+            self.map.remove(&key);
+            return false;
+        };
+        let phase = match src.phase {
+            Phase::Done => Phase::Done,
+            _ => Phase::Dismissed,
+        };
+        let text = src.text.clone();
+        self.map.insert(key, Entry { text, phase });
+        true
+    }
+
     /// The tab logged in. Returns the address to compare with the bookmarks, once: a reconnect
     /// of the same tab, or a tab that was not tracked, gives `None`.
     pub fn established(&mut self, key: K) -> Option<String> {
@@ -239,6 +257,40 @@ mod tests {
         assert!(t.track(key, text, false));
         assert_eq!(t.established(key).as_deref(), Some(text));
         t.checked(key, false);
+    }
+
+    #[test]
+    fn a_split_of_a_quick_pane_makes_no_offer_of_its_own() {
+        // The source is still connecting, or has the bar up: the split stays quiet.
+        let mut t = T::default();
+        assert!(t.track(1, "me@host", false));
+        assert!(t.inherit(2, 1));
+        assert_eq!(
+            t.established(2),
+            None,
+            "the split never reaches the comparison"
+        );
+        assert_eq!(t.offer(2), None);
+        t.established(1);
+        t.checked(1, false);
+        assert_eq!(t.offer(1), Some("me@host"), "the source keeps its bar");
+        assert!(t.inherit(3, 1));
+        assert_eq!(t.offer(3), None);
+        // "Not now" and "already a bookmark" carry over: no bar later either.
+        t.dismiss(1);
+        assert!(t.inherit(4, 1));
+        assert_eq!(t.accept(4, 0), None);
+        let mut d = T::default();
+        assert!(d.track(1, "a@b", false));
+        d.established(1);
+        d.checked(1, true);
+        assert!(d.inherit(2, 1));
+        assert_eq!(d.offer(2), None);
+        // An untracked source (private) leaves the split untracked.
+        let mut p = T::default();
+        assert!(!p.track(1, "a@b", true));
+        assert!(!p.inherit(2, 1));
+        assert_eq!(p.established(2), None);
     }
 
     #[test]

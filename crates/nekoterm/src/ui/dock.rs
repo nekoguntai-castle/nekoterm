@@ -517,6 +517,22 @@ mod tests {
     }
 
     #[test]
+    fn docking_keeps_the_target_tabs_origin_and_name() {
+        let mut ws = Workspace::<u8>::default();
+        let a = tab(&mut ws, 1);
+        let c = tab(&mut ws, 3);
+        ws.tabs[0].name = Some("db".into());
+        ws.tabs[1].name = Some("dropped".into());
+        let r = ws.dock_tab(3, a, Dir::Left, AREA, &none);
+        assert!(matches!(r, Docked::Done { moved: 1, .. }));
+        // The docked pane comes first in the layout, yet the label is still the target tab's.
+        assert_eq!(ws.tabs[0].layout.leaves(), vec![c, a]);
+        assert_eq!(ws.tabs[0].origin, a, "the target tab's origin stays");
+        assert_eq!(ws.tabs[0].label_pane(), a);
+        assert_eq!(ws.tabs[0].name.as_deref(), Some("db"), "and its name");
+    }
+
+    #[test]
     fn docking_moves_the_whole_tree_and_the_tab_goes() {
         let mut ws = Workspace::<u8>::default();
         let a = tab(&mut ws, 1);
