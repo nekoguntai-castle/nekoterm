@@ -2511,6 +2511,7 @@ impl FilesView {
             move |w, cx| me_edit.update(cx, |v, cx| v.bar(BarAction::EditPath, w, cx)),
             self.dock_close.clone(),
             p,
+            window,
         )
     }
 

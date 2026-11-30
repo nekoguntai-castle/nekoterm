@@ -731,16 +731,14 @@ impl Root {
             .border_b_1()
             .border_color(hsla(p.border))
             .child(div().w(px(3.0)).h_full().flex_none().bg(hsla(colour)))
+            // Cut with "…" at paint time, the full name in the tooltip (rc.4 second on-screen
+            // check, item 4: "Remote: nek" was cut with no mark).
             .child(
-                div()
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .pl(px(6.0))
-                    .truncate()
+                crate::ui::ellipsis::fitted("files-bar-label", label.clone(), label, p)
+                    .ml(px(6.0))
                     .text_size(px(12.0))
                     .font_weight(gpui::FontWeight::BOLD)
-                    .text_color(hsla(colour))
-                    .child(label),
+                    .text_color(hsla(colour)),
             )
             .child(self.bar_button("files-bar-up", icons::UP, ul_tip, s.up, BarAction::Up, cx))
             .child(self.bar_button(

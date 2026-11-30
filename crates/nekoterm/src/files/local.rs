@@ -1043,6 +1043,7 @@ impl Render for LocalView {
             move |w, cx| me_edit.update(cx, |v, cx| v.bar(super::BarAction::EditPath, w, cx)),
             None,
             &p,
+            window,
         );
 
         let header = div()

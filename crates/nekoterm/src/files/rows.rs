@@ -338,6 +338,23 @@ pub fn elide<T: Clone>(parts: Vec<Crumb<T>>, tail: usize) -> Vec<Crumb<T>> {
 
 pub type CrumbFn = Rc<dyn Fn(&mut Window, &mut App)>;
 
+/// The widest the side's label on a path line gets (padding included).
+pub const CRUMB_LABEL_MAX: f32 = 120.0;
+const CRUMB_LABEL_PAD: f32 = 4.0;
+/// Room for the measured width differing a little from the painted one (the font is measured
+/// at render time from the window's style).
+const CRUMB_LABEL_SLACK: f32 = 2.0;
+
+/// The width of a path line's label box for a label `natural` px wide.
+fn crumb_label_width(natural: f32) -> f32 {
+    let n = if natural.is_finite() {
+        natural.max(0.0)
+    } else {
+        CRUMB_LABEL_MAX
+    };
+    (n + CRUMB_LABEL_PAD + CRUMB_LABEL_SLACK).min(CRUMB_LABEL_MAX)
+}
+
 /// The one-line head of a docked browser: a stripe and a label in the side's colour ("Local" or
 /// the server's name: never the colour alone), then the path as clickable parts. A click on the
 /// empty end of the line (or Ctrl+L) turns it into the path field (`editing`). The side the
@@ -353,6 +370,7 @@ pub fn crumb_line(
     on_edit: impl Fn(&mut Window, &mut App) + 'static,
     close: Option<CrumbFn>,
     p: &Palette,
+    window: &mut Window,
 ) -> AnyElement {
     use crate::left_panel::metrics;
     let hover = p.hover;
@@ -376,13 +394,15 @@ pub fn crumb_line(
     } else {
         line.border_b_1()
     };
-    let mut label_el = div()
+    // As wide as the label, at most CRUMB_LABEL_MAX; a longer one ends in "…" (cut at paint
+    // time) with the whole name in the tooltip (rc.4 second on-screen check, item 4: the host
+    // "nekotest@10.14.23.9" was cut with no mark).
+    let natural = crate::ui::ellipsis::text_width(&label, px(12.0), active, window);
+    let mut label_el = crate::ui::ellipsis::fitted((id, usize::MAX - 1), label.clone(), label, *p)
         .flex_none()
-        .max_w(px(120.0))
-        .pl(px(4.0))
-        .truncate()
-        .text_color(hsla(colour))
-        .child(label);
+        .w(px(crumb_label_width(natural)))
+        .pl(px(CRUMB_LABEL_PAD))
+        .text_color(hsla(colour));
     if active {
         label_el = label_el.font_weight(gpui::FontWeight::BOLD);
     }
@@ -456,6 +476,17 @@ mod tests {
                 to: i,
             })
             .collect()
+    }
+
+    #[test]
+    fn a_path_lines_label_box_fits_its_label_up_to_the_limit() {
+        // rc.4 second on-screen check, item 4: a long host was clipped by a 120 px box with no
+        // ellipsis. The box is now as wide as the label (padding and a little slack included),
+        // at most CRUMB_LABEL_MAX, and the label is cut with "…" inside it at paint time.
+        assert_eq!(crumb_label_width(30.0), 30.0 + 4.0 + 2.0);
+        assert_eq!(crumb_label_width(400.0), CRUMB_LABEL_MAX);
+        assert_eq!(crumb_label_width(f32::NAN), CRUMB_LABEL_MAX);
+        assert_eq!(crumb_label_width(-3.0), 6.0);
     }
 
     #[test]
