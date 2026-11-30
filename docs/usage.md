@@ -19,7 +19,7 @@ Back to the [README](../README.md). Links and command-line forms are in
 | mouse drag, double click, triple click | select text, word, line |
 | Ctrl+Shift+Y | open the Files pane (SFTP) for the active SSH pane's host (the same as the **Files** button on the pane's top right corner) |
 | Ctrl+Shift+R | reconnect this tab (SSH, telnet, serial) |
-| Ctrl+Shift+F6 | new bookmark group (Ctrl+Shift+G is left to Find in terminal) |
+| Ctrl+Shift+F6 | new bookmark group (Find in terminal is Ctrl+Shift+H) |
 | Ctrl+Shift+D / Ctrl+Shift+S | split the pane right / down: on an SSH, telnet or serial pane this opens another session to the same host (a Private pane, a local pane and a Files pane get a local shell); "Split pane ... with a local shell" in the palette always opens a shell |
 | Ctrl+Shift+F1 / Ctrl+Shift+F2 | split right / down with the same bookmark |
 | Ctrl+Shift+F3 / Ctrl+Shift+F4 / Ctrl+Shift+F5 | broadcast typing to this tab's panes / to all tabs (on and off) / stop broadcast. Starting asks the first time |
