@@ -213,8 +213,9 @@ impl FormModel {
             // ssh_config is loaded unless it sets PreferredAuthentications for the host
             // (`connect::mapping`). With a saved password the login is automatic. A server that
             // only offers keyboard-interactive (PAM) gets the saved password for one hidden
-            // password prompt on the target host, once per attempt; codes, several prompts and
-            // jump hosts are always asked (`connect::prompter`).
+            // password prompt on the target host, once per attempt, and only while the password
+            // method is on for that host; codes, several prompts and jump hosts are always asked
+            // (`connect::prompter`).
             let mut b = Bookmark::new("", Session::Ssh(SshSession::default()));
             b.group_id = group_id;
             b

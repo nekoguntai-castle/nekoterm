@@ -7,8 +7,8 @@
 use super::mapping::ConnectPlan;
 use futures::future::BoxFuture;
 use nekoterm_core::ssh::{
-    ChangedHostKey, KbdIntRequest, PassphraseRequest, PasswordRequest, Progress, Prompter, Proxy,
-    ProxyPasswordRequest, Secret, UnknownHost, UserRequest,
+    AuthMethod, ChangedHostKey, ConnectOptions, KbdIntRequest, PassphraseRequest, PasswordRequest,
+    Progress, Prompter, Proxy, ProxyPasswordRequest, Secret, UnknownHost, UserRequest,
 };
 use nekoterm_store::lease::{Leased, LockToken};
 use nekoterm_store::secrets::slots;
@@ -209,12 +209,26 @@ pub struct TypedCapture {
     pub passphrase: Option<Secret>,
     /// A saved password was offered and the server refused it.
     pub saved_password_refused: bool,
+    /// Hidden password rounds of keyboard-interactive answered since `password` was last set by the
+    /// password method: by the user, or from the vault and not refused. More than one (an expiry
+    /// flow, two PAM modules): which answer is the account password is unknown, so nothing is
+    /// offered for saving.
+    pub kbd_password_rounds: u32,
 }
 
 impl TypedCapture {
     /// Move everything out, leaving this capture empty. Dropping the result zeroises it.
     pub fn take(&mut self) -> TypedCapture {
         std::mem::take(self)
+    }
+
+    /// The method the captured password may be offered for, if any (see `should_offer_save`).
+    pub fn offer_via(&self) -> Option<&'static str> {
+        self.password.as_ref()?;
+        match self.password_via {
+            Some(VIA_KBD) if self.kbd_password_rounds > 1 => None,
+            via => via,
+        }
     }
 }
 
@@ -224,8 +238,11 @@ pub type SharedCapture = Arc<Mutex<TypedCapture>>;
 struct Offered {
     /// Hops whose saved password went out in this attempt, by either method: never twice.
     passwords: HashSet<usize>,
-    /// Hops whose saved password went out as a keyboard-interactive answer.
-    passwords_by_kbd: HashSet<usize>,
+    /// Hops whose saved password went out as the answer to the password method.
+    passwords_by_method: HashSet<usize>,
+    /// Hops whose saved password went out as a keyboard-interactive answer, with the prompt text
+    /// it answered: the same prompt asked again is a refusal, another one is not.
+    passwords_by_kbd: HashMap<usize, String>,
     passphrases: HashSet<(usize, PathBuf)>,
 }
 
@@ -233,20 +250,41 @@ struct Offered {
 pub const VIA_PASSWORD: &str = "password";
 pub const VIA_KBD: &str = "keyboard-interactive";
 
+/// What `Untrusted` puts where it cut server text short.
+const CUT: char = '\u{2026}';
+
 /// A keyboard-interactive round that asks for the account password and nothing else: exactly one
-/// prompt, hidden (not echoed), whose text names a password and does not look like a one-time
-/// code, a new password or anything else (see [`looks_like_password_prompt`]). Only such a round
-/// may get the saved password, and only its typed answer is captured as the password.
+/// prompt, hidden (not echoed), not cut short, whose text names a password and does not look like
+/// a one-time code, a new password or anything else (see [`looks_like_password_prompt`]), and
+/// whose name and instructions hold none of the words of [`NOT_THE_PASSWORD`] either. Only such a
+/// round may get the saved password, and only its typed answer is captured as the password.
 fn single_password_prompt(req: &KbdIntRequest) -> bool {
-    match req.prompts.as_slice() {
-        [p] => !p.echo && looks_like_password_prompt(p.text.as_str()),
-        _ => false,
-    }
+    let [p] = req.prompts.as_slice() else {
+        return false;
+    };
+    !p.echo
+        && !p.text.as_str().contains(CUT)
+        && looks_like_password_prompt(p.text.as_str())
+        && [req.name.as_str(), req.instructions.as_str()]
+            .iter()
+            .all(|t| !t.contains(CUT) && !has_denied_word(&t.to_lowercase()))
+}
+
+fn has_denied_word(lower: &str) -> bool {
+    lower
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|w| NOT_THE_PASSWORD.contains(&w))
 }
 
 /// Words that make a prompt something other than the account password: one-time codes and second
 /// factors, a password change, a confirmation. A prompt with any of them goes to the user.
 const NOT_THE_PASSWORD: &[&str] = &[
+    "tokencode",
+    "radius",
+    "securid",
+    "oath",
+    "rsa",
+    "existing",
     "code",
     "codes",
     "otp",
@@ -280,20 +318,50 @@ const NOT_THE_PASSWORD: &[&str] = &[
     "repeat",
 ];
 
+/// `user@host`: one `@` with something on both sides, no spaces, only name characters.
+fn is_account(s: &str) -> bool {
+    s.matches('@').count() == 1
+        && !s.starts_with('@')
+        && !s.ends_with('@')
+        && s.chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '.' | '-' | '_' | '@'))
+}
+
+/// The prompt (lowercase, trimmed) without the account part, in exactly these forms:
+/// `(user@host) rest`, `user@host's rest`, and the whole of `password for user@host:`. Any other
+/// text, including other words with an `@`, is returned as it is and checked word by word.
+fn without_account(lower: &str) -> &str {
+    let mut t = lower.trim();
+    if let Some(rest) = t.strip_prefix('(')
+        && let Some((acct, rest)) = rest.split_once(')')
+        && is_account(acct)
+    {
+        t = rest.trim_start();
+    } else if let Some((first, rest)) = t.split_once(char::is_whitespace)
+        && let Some(acct) = first.strip_suffix("'s")
+        && is_account(acct)
+    {
+        t = rest.trim_start();
+    }
+    if let Some(x) = t.strip_prefix("password for ")
+        && is_account(x.strip_suffix(':').unwrap_or(x).trim_end())
+    {
+        return "password:";
+    }
+    t
+}
+
 /// The (server-controlled) prompt text asks for the account password: `Password:`,
-/// `(user@host) Password:`, `Password for user@host:`, `user@host's password:`. The account
-/// part (any word with an `@`) is left out before the check, so a host name cannot make a prompt
-/// look like a code prompt or the other way round. A false answer only means the user is asked.
+/// `(user@host) Password:`, `Password for user@host:`, `user@host's password:`. Only the account
+/// part of those exact forms is left out before the check; everything else, any word with an `@`
+/// included, must name a password and hold no word of [`NOT_THE_PASSWORD`]. A false answer only
+/// means the user is asked.
 pub fn looks_like_password_prompt(text: &str) -> bool {
     let lower = text.to_lowercase();
-    let words: Vec<&str> = lower
-        .split_whitespace()
-        .filter(|w| !w.contains('@'))
-        .flat_map(|w| w.split(|c: char| !c.is_alphanumeric()))
-        .filter(|w| !w.is_empty())
-        .collect();
-    words.iter().any(|w| matches!(*w, "password" | "passwd"))
-        && !words.iter().any(|w| NOT_THE_PASSWORD.contains(w))
+    let rest = without_account(&lower);
+    rest.split(|c: char| !c.is_alphanumeric())
+        .any(|w| matches!(w, "password" | "passwd"))
+        && !has_denied_word(rest)
 }
 
 /// Supplies saved secrets during one connection attempt, and **forgets them when the login is
@@ -305,23 +373,42 @@ pub struct SavedSecretsPrompter {
     saved: Mutex<SavedSecrets>,
     offered: Mutex<Offered>,
     capture: SharedCapture,
+    /// Hops whose authentication methods include the password method ([`password_hops`]). Only
+    /// these may have their saved password sent as a keyboard-interactive answer: a hop where the
+    /// user or ssh_config switched the password method off never gets it that way either.
+    password_hops: HashSet<usize>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// The hop indexes (jump hosts first, the target last, as in `Hop::index`) whose method list in
+/// `opts` includes the password method.
+pub fn password_hops(opts: &ConnectOptions) -> HashSet<usize> {
+    opts.jumps
+        .iter()
+        .chain(std::iter::once(&opts.target))
+        .enumerate()
+        .filter(|(_, ep)| ep.auth.contains(&AuthMethod::Password))
+        .map(|(i, _)| i)
+        .collect()
+}
+
 impl SavedSecretsPrompter {
+    /// `password_hops`: from [`password_hops`] on the options this attempt connects with.
     pub fn new(
         inner: Arc<dyn Prompter>,
         saved: SavedSecrets,
         capture: SharedCapture,
+        password_hops: HashSet<usize>,
     ) -> SavedSecretsPrompter {
         SavedSecretsPrompter {
             inner,
             saved: Mutex::new(saved),
             offered: Mutex::new(Offered::default()),
             capture,
+            password_hops,
         }
     }
 }
@@ -334,15 +421,14 @@ impl Prompter for SavedSecretsPrompter {
             && lock(&self.offered).passwords.insert(idx)
             && let Some(s) = lock(&self.saved).password(idx)
         {
+            lock(&self.offered).passwords_by_method.insert(idx);
             return Box::pin(async move { Some(s) });
         }
-        let sent_by_kbd = lock(&self.offered).passwords_by_kbd.contains(&idx);
-        if (req.attempt > 1 || sent_by_kbd)
-            && is_target
-            && lock(&self.saved).password(idx).is_some()
-        {
-            // The saved password was offered first (here, or as a keyboard-interactive answer) and
-            // refused; never offer it again.
+        let sent_here = lock(&self.offered).passwords_by_method.contains(&idx);
+        if req.attempt > 1 && sent_here && is_target {
+            // The password method sent the saved password and asks again: refused; never offer
+            // it again. (Sent as a keyboard-interactive answer and asked for here is a change of
+            // method, possibly a partial success: not taken as a refusal.)
             lock(&self.capture).saved_password_refused = true;
         }
         Box::pin(async move {
@@ -351,6 +437,7 @@ impl Prompter for SavedSecretsPrompter {
                 let mut c = lock(&self.capture);
                 c.password = Some(a.clone());
                 c.password_via = Some(VIA_PASSWORD);
+                c.kbd_password_rounds = 0;
             }
             ans
         })
@@ -387,39 +474,54 @@ impl Prompter for SavedSecretsPrompter {
     /// Many servers (PAM) ask for the account password through keyboard-interactive. The saved
     /// password answers such a round **only** when all of these hold:
     /// * it is the target host (a jump host's prompt is never answered from the vault here);
-    /// * the round is [`single_password_prompt`]: one hidden prompt that names a password and
-    ///   does not look like a one-time code, a second factor or a password change;
+    /// * the hop's methods include the password method (`password_hops`): if the bookmark or
+    ///   ssh_config switched it off, the saved password does not go out this way either;
+    /// * the round is [`single_password_prompt`]: one hidden prompt, not cut short, that names a
+    ///   password, with no word of a one-time code, a second factor or a password change in the
+    ///   prompt, the name or the instructions;
     /// * a saved password for this hop is in `saved`: it came through `load_saved_secrets`, so it
     ///   passed the same destination binding as for the password method, and the lease is still
     ///   current (a lock since then means none);
     /// * it has not gone out yet in this attempt, by either method (`Offered::passwords`).
     ///
-    /// Anything else goes to the user. A later password-like round, or the password method after
-    /// it, means the server refused it: the user is asked and the refused notice is set.
+    /// Anything else goes to the user. Only the same prompt asked again after it was sent here is
+    /// taken as a refusal (the refused notice is set).
     fn keyboard_interactive(&self, req: KbdIntRequest) -> BoxFuture<'_, Option<Vec<Secret>>> {
         let idx = req.hop.index;
         let is_target = req.hop.index + 1 == req.hop.total;
         let password_round = is_target && single_password_prompt(&req);
+        let prompt = req
+            .prompts
+            .first()
+            .map(|p| p.text.as_str().to_string())
+            .unwrap_or_default();
         // One lock at a time (the guard is dropped at the end of this statement).
-        let saved = if password_round {
+        let saved = if password_round && self.password_hops.contains(&idx) {
             lock(&self.saved).password(idx)
         } else {
             None
         };
         if let Some(s) = saved {
-            let first = {
+            let (first, same_prompt_again) = {
                 let mut offered = lock(&self.offered);
                 let first = offered.passwords.insert(idx);
                 if first {
-                    offered.passwords_by_kbd.insert(idx);
+                    offered.passwords_by_kbd.insert(idx, prompt.clone());
                 }
-                first
+                let again = offered.passwords_by_kbd.get(&idx) == Some(&prompt);
+                (first, !first && again)
             };
             if first {
+                // A password round, answered from the vault (counts for the save offer).
+                lock(&self.capture).kbd_password_rounds += 1;
                 return Box::pin(async move { Some(vec![s]) });
             }
-            // It went out already in this attempt and the server asks again: refused.
-            lock(&self.capture).saved_password_refused = true;
+            if same_prompt_again {
+                // Sent here, and the same prompt comes again: refused. That round does not count.
+                let mut c = lock(&self.capture);
+                c.saved_password_refused = true;
+                c.kbd_password_rounds = c.kbd_password_rounds.saturating_sub(1);
+            }
         }
         Box::pin(async move {
             let ans = self.inner.keyboard_interactive(req).await;
@@ -427,9 +529,14 @@ impl Prompter for SavedSecretsPrompter {
                 && let Some([a]) = ans.as_deref()
                 && !a.is_empty()
             {
+                // Keep the first typed answer of keyboard-interactive; count the rounds, so that
+                // more than one (an expiry flow, two PAM modules) offers nothing.
                 let mut c = lock(&self.capture);
-                c.password = Some(a.clone());
-                c.password_via = Some(VIA_KBD);
+                if c.password_via != Some(VIA_KBD) {
+                    c.password = Some(a.clone());
+                    c.password_via = Some(VIA_KBD);
+                }
+                c.kbd_password_rounds += 1;
             }
             ans
         })
@@ -467,12 +574,14 @@ mod tests {
     struct Typed {
         answer: Option<&'static str>,
         asked: AtomicUsize,
+        kbd_asked: AtomicUsize,
     }
     impl Typed {
         fn new(answer: Option<&'static str>) -> Arc<Typed> {
             Arc::new(Typed {
                 answer,
                 asked: AtomicUsize::new(0),
+                kbd_asked: AtomicUsize::new(0),
             })
         }
     }
@@ -490,7 +599,14 @@ mod tests {
         fn keyboard_interactive(&self, r: KbdIntRequest) -> BoxFuture<'_, Option<Vec<Secret>>> {
             self.asked.fetch_add(1, Ordering::SeqCst);
             let n = r.prompts.len();
-            Box::pin(async move { Some((0..n).map(|_| Secret::new("kbd")).collect()) })
+            // "kbd" for the first round, then "kbd2", "kbd3", ...
+            let k = self.kbd_asked.fetch_add(1, Ordering::SeqCst);
+            let a = if k == 0 {
+                "kbd".to_string()
+            } else {
+                format!("kbd{}", k + 1)
+            };
+            Box::pin(async move { Some((0..n).map(|_| Secret::new(a.as_str())).collect()) })
         }
         fn user_name(&self, _: nekoterm_core::ssh::UserRequest) -> BoxFuture<'_, Option<String>> {
             Box::pin(async { Some("typed-user".to_string()) })
@@ -539,8 +655,19 @@ mod tests {
         s
     }
     fn make(inner: Arc<Typed>, s: SavedSecrets) -> (SavedSecretsPrompter, SharedCapture) {
+        // Every hop has the password method.
+        make_hops(inner, s, (0..8).collect())
+    }
+    fn make_hops(
+        inner: Arc<Typed>,
+        s: SavedSecrets,
+        password_hops: HashSet<usize>,
+    ) -> (SavedSecretsPrompter, SharedCapture) {
         let cap: SharedCapture = Arc::default();
-        (SavedSecretsPrompter::new(inner, s, cap.clone()), cap)
+        (
+            SavedSecretsPrompter::new(inner, s, cap.clone(), password_hops),
+            cap,
+        )
     }
 
     #[test]
@@ -779,15 +906,21 @@ mod tests {
             let c = lock(&cap).take();
             assert!(c.saved_password_refused, "{prompt}");
             assert_eq!(text(&c.password).as_deref(), Some("kbd"), "{prompt}");
+            assert_eq!(
+                c.offer_via(),
+                Some(VIA_KBD),
+                "the refused round does not count"
+            );
         }
     }
 
     /// Once the saved password went out through keyboard-interactive, the password method does not
-    /// send it again in the same attempt: the user is asked, with the refused notice. And the
-    /// other way round.
+    /// send it again in the same attempt: the user is asked. And the other way round. The method
+    /// changed, so this is not taken as a refusal (it can be a partial success, for example
+    /// `AuthenticationMethods password,keyboard-interactive`): no refused notice.
     #[test]
     fn the_saved_password_goes_out_once_across_both_methods() {
-        // Keyboard-interactive first (PreferredAuthentications in ssh_config), refused, then password.
+        // Keyboard-interactive first (PreferredAuthentications in ssh_config), then password.
         let inner = Typed::new(Some("typed"));
         let (p, cap) = make(inner.clone(), saved(&[(0, "saved")], &[]));
         let got = answers(block_on(p.keyboard_interactive(kbd(
@@ -802,12 +935,12 @@ mod tests {
         );
         assert_eq!(inner.asked.load(Ordering::SeqCst), 1);
         let c = lock(&cap).take();
-        assert!(c.saved_password_refused);
+        assert!(!c.saved_password_refused, "another method asked");
         assert_eq!(text(&c.password).as_deref(), Some("typed"));
 
-        // Password first (the store's order), refused, then keyboard-interactive.
+        // Password first (the store's order), then keyboard-interactive.
         let inner = Typed::new(Some("typed"));
-        let (p, _) = make(inner.clone(), saved(&[(0, "saved")], &[]));
+        let (p, cap) = make(inner.clone(), saved(&[(0, "saved")], &[]));
         assert_eq!(
             text(&block_on(p.password(pw(0, 1, 1)))).as_deref(),
             Some("saved")
@@ -819,6 +952,134 @@ mod tests {
         ))));
         assert_eq!(got, vec!["kbd"], "not sent a second time");
         assert_eq!(inner.asked.load(Ordering::SeqCst), 1);
+        assert!(
+            !lock(&cap).saved_password_refused,
+            "sent by the password method; keyboard-interactive asking is not a refusal"
+        );
+    }
+
+    /// Review of 0db4cf3: a later keyboard-interactive round with a different password-looking
+    /// prompt (an expiry flow asking for the existing password, a second PAM module) is not a
+    /// refusal of the saved one. Only the same prompt asked again is.
+    #[test]
+    fn a_different_second_password_round_is_not_a_refusal() {
+        let inner = Typed::new(Some("typed"));
+        let (p, cap) = make(inner.clone(), saved(&[(0, "saved")], &[]));
+        let got = answers(block_on(p.keyboard_interactive(kbd(
+            0,
+            1,
+            &[("Password:", false)],
+        ))));
+        assert_eq!(got, vec!["saved"]);
+        let got = answers(block_on(p.keyboard_interactive(kbd(
+            0,
+            1,
+            &[("Enter login password:", false)],
+        ))));
+        assert_eq!(got, vec!["kbd"], "the user is asked");
+        let c = lock(&cap).take();
+        assert!(!c.saved_password_refused);
+        assert_eq!(
+            c.offer_via(),
+            None,
+            "two password rounds: the typed one may not be the account password"
+        );
+    }
+
+    /// Review of 0db4cf3: a hop whose methods do not include the password method (switched off in
+    /// the bookmark or by ssh_config) never gets its saved password through keyboard-interactive.
+    #[test]
+    fn no_password_method_means_no_saved_password_for_keyboard_interactive() {
+        let inner = Typed::new(Some("typed"));
+        let (p, _) = make_hops(inner.clone(), saved(&[(0, "saved")], &[]), HashSet::new());
+        let got = answers(block_on(p.keyboard_interactive(kbd(
+            0,
+            1,
+            &[("Password:", false)],
+        ))));
+        assert_eq!(got, vec!["kbd"]);
+        assert_eq!(inner.asked.load(Ordering::SeqCst), 1);
+        // Hop 1 of 2 is the target; only hop 0 (the jump) has the password method.
+        let inner = Typed::new(Some("typed"));
+        let (p, _) = make_hops(inner.clone(), saved(&[(1, "saved")], &[]), [0].into());
+        let got = answers(block_on(p.keyboard_interactive(kbd(
+            1,
+            2,
+            &[("Password:", false)],
+        ))));
+        assert_eq!(got, vec!["kbd"]);
+    }
+
+    #[test]
+    fn password_hops_follow_each_hops_methods() {
+        let mut o = ConnectOptions {
+            jumps: vec![
+                nekoterm_core::ssh::Endpoint::new("j1", 22, "u"),
+                nekoterm_core::ssh::Endpoint::new("j2", 22, "u"),
+            ],
+            ..ConnectOptions::default()
+        };
+        o.jumps[1].auth = vec![AuthMethod::PublicKey];
+        o.target.auth = vec![AuthMethod::KeyboardInteractive, AuthMethod::Password];
+        assert_eq!(password_hops(&o), [0, 2].into());
+        o.target.auth = vec![AuthMethod::Agent, AuthMethod::KeyboardInteractive];
+        assert_eq!(password_hops(&o), [0].into());
+    }
+
+    /// Review of 0db4cf3: the name and instructions of the round are checked too, and a prompt
+    /// that was cut short is never answered from the vault.
+    #[test]
+    fn name_instructions_and_truncation_stop_the_saved_password() {
+        let mut with_name = kbd(0, 1, &[("Password:", false)]);
+        with_name.name = Untrusted::line("RADIUS challenge", 80);
+        let mut with_instr = kbd(0, 1, &[("Password:", false)]);
+        with_instr.instructions = Untrusted::text("Enter your SecurID tokencode", 12);
+        let mut with_otp = kbd(0, 1, &[("Password:", false)]);
+        with_otp.instructions = Untrusted::text("Use your one-time code", 12);
+        let long = format!("Password:{}", " ".repeat(10) + &"x".repeat(300));
+        let cut = kbd(0, 1, &[(long.as_str(), false)]);
+        for (what, req) in [
+            ("name", with_name),
+            ("instructions", with_instr),
+            ("otp instructions", with_otp),
+            ("truncated", cut),
+        ] {
+            let inner = Typed::new(Some("typed"));
+            let (p, _) = make(inner.clone(), saved(&[(0, "saved")], &[]));
+            let got = answers(block_on(p.keyboard_interactive(req)));
+            assert_eq!(got, vec!["kbd"], "{what}");
+        }
+    }
+
+    /// Review of 0db4cf3: with two hidden password rounds answered by the user, the first answer
+    /// stays captured, and nothing is offered for saving (which one logged in is unknown).
+    #[test]
+    fn two_typed_password_rounds_keep_the_first_and_offer_nothing() {
+        let inner = Typed::new(Some("typed"));
+        let (p, cap) = make(inner.clone(), SavedSecrets::none());
+        for prompt in ["Password:", "Enter login password:"] {
+            block_on(p.keyboard_interactive(kbd(0, 1, &[(prompt, false)])));
+        }
+        let c = lock(&cap).take();
+        assert_eq!(
+            text(&c.password).as_deref(),
+            Some("kbd"),
+            "the first answer"
+        );
+        assert_eq!(c.offer_via(), None);
+        // One round: offered for keyboard-interactive.
+        let (p, cap) = make(Typed::new(Some("typed")), SavedSecrets::none());
+        block_on(p.keyboard_interactive(kbd(0, 1, &[("Password:", false)])));
+        assert_eq!(lock(&cap).take().offer_via(), Some(VIA_KBD));
+        // A password-method answer after keyboard-interactive rounds is its own capture.
+        let (p, cap) = make(Typed::new(Some("typed")), SavedSecrets::none());
+        for _ in 0..2 {
+            block_on(p.keyboard_interactive(kbd(0, 1, &[("Password:", false)])));
+        }
+        block_on(p.password(pw(0, 1, 1)));
+        let c = lock(&cap).take();
+        assert_eq!(text(&c.password).as_deref(), Some("typed"));
+        assert_eq!(c.offer_via(), Some(VIA_PASSWORD));
     }
 
     /// The saved password never answers more than one prompt, an echoed prompt, a prompt that
@@ -909,6 +1170,16 @@ mod tests {
             "One time password:",
             "Duo two-factor login",
             "Response:",
+            // Review of 0db4cf3: words with an @ outside the exact account forms are checked.
+            "Password and code@now:",
+            "Password or token@example:",
+            "(u@h) Password + otp@x:",
+            "Enter tokencode password:",
+            "RADIUS password:",
+            "SecurID password:",
+            "OATH password:",
+            "RSA password:",
+            "Enter existing login password:",
         ] {
             assert!(!looks_like_password_prompt(t), "{t}");
         }
@@ -927,6 +1198,7 @@ mod tests {
             password_via: Some(VIA_PASSWORD),
             passphrase: None,
             saved_password_refused: false,
+            kbd_password_rounds: 0,
         };
         assert!(!format!("{c:?}").contains("hunter2"));
     }

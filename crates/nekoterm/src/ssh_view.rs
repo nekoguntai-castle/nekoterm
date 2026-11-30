@@ -1300,6 +1300,7 @@ impl SshView {
             inner,
             saved,
             self.capture.clone(),
+            crate::connect::prompter::password_hops(&opts),
         ));
         let spawned = runtime::spawn(async move {
             if files_mode {
@@ -1698,11 +1699,7 @@ impl SshView {
                 if should_offer_save(
                     self.start.bookmark_id.is_some(),
                     self.last_method,
-                    typed
-                        .password
-                        .is_some()
-                        .then_some(typed.password_via)
-                        .flatten(),
+                    typed.offer_via(),
                 ) && let Some(pw) = typed.password
                     && let Some(dest) = self.start.destination.clone()
                 {
@@ -1740,11 +1737,7 @@ impl SshView {
                 if should_offer_save(
                     self.start.bookmark_id.is_some(),
                     self.last_method,
-                    typed
-                        .password
-                        .is_some()
-                        .then_some(typed.password_via)
-                        .flatten(),
+                    typed.offer_via(),
                 ) && let Some(pw) = typed.password
                     && let Some(dest) = self.start.destination.clone()
                 {
