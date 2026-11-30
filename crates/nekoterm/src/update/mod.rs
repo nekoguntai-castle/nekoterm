@@ -178,6 +178,10 @@ impl UpdateController {
     pub fn problem(&self) -> Option<&str> {
         self.problem.as_deref()
     }
+    /// The channel a check goes to now (the choice, or the one that follows this build).
+    pub fn channel(&self) -> update::Channel {
+        self.m.channel()
+    }
     /// The version the update mark announces (`mark::mark_version` over this controller's state).
     pub fn mark(&self) -> Option<Version> {
         self.m.mark()
@@ -307,6 +311,12 @@ impl UpdateController {
     /// profile run, and not the temporary profile.
     fn auto_eligible(&self, cx: &gpui::App) -> bool {
         self.m.enabled() && self.m.auto() && self.env_eligible && !app::is_temporary(cx)
+    }
+
+    /// Does the automatic check run now? (Updating on in this build, the setting on, not a test
+    /// profile run, not the temporary profile.)
+    pub fn auto_checks_on(&self, cx: &gpui::App) -> bool {
+        self.auto_eligible(cx)
     }
 
     /// A channel switch that happened while a download or an install was under way left a check
