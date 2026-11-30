@@ -269,7 +269,10 @@ pub struct PromptSpec {
     pub label: String,
     pub initial: String,
     pub confirm_label: String,
-    /// Run with the entered text when the user confirms (never with an empty string).
+    /// An empty answer is allowed (it is passed on as an empty string); otherwise the dialog asks
+    /// for a name and `then` is never run with an empty string.
+    pub allow_empty: bool,
+    /// Run with the entered text when the user confirms.
     pub then: Rc<dyn Fn(String, &mut Window, &mut gpui::App)>,
 }
 
