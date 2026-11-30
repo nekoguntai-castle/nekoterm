@@ -1155,6 +1155,18 @@ impl SshView {
         }
     }
 
+    /// This tab was retargeted by "Edit and retry": it is connected somewhere else than the
+    /// bookmark or address it was opened from.
+    pub fn is_edited(&self) -> bool {
+        self.edited
+    }
+
+    /// What this tab was last pointed at, as a label ("user@host"). Differs from the label it was
+    /// opened with only after an edited retry.
+    pub fn current_label(&self) -> String {
+        self.start.label.clone()
+    }
+
     /// This view is a Files pane (it keeps that kind through reconnects).
     pub fn is_files(&self) -> bool {
         self.files_mode
@@ -2338,6 +2350,7 @@ impl SshView {
         }
         self.start.retarget(&t);
         self.edited = true;
+        cx.emit(SshEvent::TitleChanged);
         // The log of this attempt describes the edited host.
         if let Some(l) = self.settings.log.as_mut() {
             l.host = t.host.clone();

@@ -45,27 +45,6 @@ pub fn window_title(dir: Option<&(WorkingDir, bool)>, home: Option<&str>) -> Str
     }
 }
 
-/// The tab strip label: the title the shell set, or the directory's last name while the title is
-/// still the tab's default (`is_default`: nothing set it).
-pub fn tab_label(
-    title: &str,
-    is_default: bool,
-    dir: Option<&(WorkingDir, bool)>,
-    home: Option<&str>,
-) -> String {
-    match dir {
-        Some((w, local)) if is_default => {
-            let leaf = crate::ui::display::display_text(&w.leaf(home, *local), 40);
-            if leaf.is_empty() {
-                title.to_string()
-            } else {
-                leaf
-            }
-        }
-        _ => title.to_string(),
-    }
-}
-
 /// The home directory as text, for shortening paths.
 pub fn home_text() -> Option<String> {
     nekoterm_core::platform::home_dir().and_then(|h| h.to_str().map(str::to_string))
@@ -326,17 +305,6 @@ mod tests {
         assert!(t.chars().count() <= WINDOW_TITLE.len() + 3 + TITLE_DIR_MAX);
         let weird = (WorkingDir::local("/a\u{200b}b  c"), true);
         assert_eq!(window_title(Some(&weird), None), "NekoTerm \u{2014} /ab c");
-    }
-
-    #[test]
-    fn a_tab_keeps_the_title_a_program_set_and_renames_only_the_default() {
-        let d = (WorkingDir::local("/home/u/src"), true);
-        let home = Some("/home/u");
-        assert_eq!(tab_label("bash", true, Some(&d), home), "src");
-        assert_eq!(tab_label("vim notes", false, Some(&d), home), "vim notes");
-        assert_eq!(tab_label("bash", true, None, home), "bash");
-        let h = (WorkingDir::local("/home/u"), true);
-        assert_eq!(tab_label("bash", true, Some(&h), home), "~");
     }
 
     #[test]

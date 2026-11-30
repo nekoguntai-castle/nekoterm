@@ -605,12 +605,6 @@ impl TerminalView {
         let pid = self.terminal.as_ref()?.session.local_pid()?;
         nekoterm_core::platform::foreground(pid).map(|f| f.cwd)
     }
-
-    /// No program has set a title: the tab still has the one it was opened with.
-    pub fn title_is_default(&self) -> bool {
-        self.title == self.default_title
-    }
-
     /// Scroll to the previous or next prompt. `false`: nowhere to go.
     pub fn jump_prompt(&mut self, back: bool, cx: &mut Context<Self>) -> bool {
         let Some(t) = &self.terminal else {

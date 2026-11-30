@@ -1060,6 +1060,7 @@ impl FilesView {
                 title: "New folder".into(),
                 label: "Name of the new folder:".into(),
                 initial: String::new(),
+                allow_empty: false,
                 confirm_label: "Create".into(),
                 then: Rc::new(move |name, _w, cx| {
                     let folder = folder.clone();
@@ -1117,6 +1118,7 @@ impl FilesView {
                 title: "Rename".into(),
                 label,
                 initial,
+                allow_empty: false,
                 confirm_label: "Rename".into(),
                 then: Rc::new(move |name, _w, cx| {
                     let (from, folder) = (from.clone(), folder.clone());
@@ -1737,6 +1739,7 @@ impl FilesView {
                 title: "Choose a path".into(),
                 label: label.into(),
                 initial,
+                allow_empty: false,
                 confirm_label: "OK".into(),
                 then: Rc::new(move |text, _w, cx| {
                     let path = expand_home(text.trim());
