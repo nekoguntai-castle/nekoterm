@@ -161,6 +161,20 @@ impl ShellState {
         self.marks.event(kind, exit, Pos::new(line, col));
     }
 
+    /// What the prompt marks say about the shell right now, for the close question (`close_ask`):
+    /// at its prompt when the last mark is a prompt (A or B) with no command started after it;
+    /// busy once a command started (C) or ended (D) and no new prompt followed; unknown without
+    /// marks. `Prompt::Unknown` is also what a shell without integration looks like, so it is
+    /// never taken for idle.
+    pub fn prompt_state(&self) -> crate::close_ask::Prompt {
+        use crate::close_ask::Prompt;
+        match self.marks.records().back() {
+            None => Prompt::Unknown,
+            Some(r) if r.output.is_none() => Prompt::Waiting,
+            Some(_) => Prompt::Busy,
+        }
+    }
+
     /// The prompt lines in the viewport, as (row, the command failed).
     pub fn gutter<T>(&mut self, term: &Term<T>) -> Vec<(usize, bool)> {
         if self.marks.is_empty() || !self.sync(term) {
@@ -654,6 +668,41 @@ mod tests {
         let first = r.st.marks.records()[1].prompt.line;
         let want = line_of_id(&r.term, first) + 6;
         assert_eq!(failed_row, Some(want as usize));
+    }
+
+    #[test]
+    fn the_prompt_marks_tell_whether_the_shell_waits_at_its_prompt() {
+        use crate::close_ask::Prompt;
+        let mut r = Rig::new(30, 6, 100);
+        assert_eq!(
+            r.st.prompt_state(),
+            Prompt::Unknown,
+            "no marks, no evidence"
+        );
+        r.feed(b"\x1b]133;A\x07$ ");
+        assert_eq!(r.st.prompt_state(), Prompt::Waiting);
+        r.feed(b"\x1b]133;B\x07ls");
+        assert_eq!(
+            r.st.prompt_state(),
+            Prompt::Waiting,
+            "typing a command is still the prompt"
+        );
+        r.feed(b"\r\n\x1b]133;C\x07out\r\n");
+        assert_eq!(r.st.prompt_state(), Prompt::Busy, "a command runs");
+        r.feed(b"\x1b]133;D;0\x07");
+        assert_eq!(
+            r.st.prompt_state(),
+            Prompt::Busy,
+            "ended, the next prompt is not shown yet"
+        );
+        r.feed(b"\x1b]133;A\x07$ ");
+        assert_eq!(r.st.prompt_state(), Prompt::Waiting);
+        r.st.marks.clear();
+        assert_eq!(
+            r.st.prompt_state(),
+            Prompt::Unknown,
+            "forgotten marks are no evidence"
+        );
     }
 
     #[test]

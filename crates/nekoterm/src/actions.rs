@@ -196,6 +196,8 @@ pub enum Action {
     /// Copy the output of the last command that ended in the active pane (between its C and D
     /// marks).
     CopyLastOutput,
+    /// Open the find bar in the active pane: search its text, scrollback included.
+    FindInTerminal,
     /// Show the lines to add to a shell's start-up file for shell integration, with a Copy button.
     ShowShellIntegration,
     /// Send a saved quick command to the active pane (through the paste path; see `quick_run`).
@@ -659,6 +661,9 @@ pub const KINDS: &[KindInfo] = &[
         "Copy the output of the last command",
         &[],
     ),
+    // Ctrl+Shift+H: Ctrl+Shift+F is the bookmark search, and plain Ctrl+F belongs to the shell and
+    // its programs (readline, editors), so the terminal never takes it. Ctrl+Shift+H was free.
+    plain("find_in_terminal", "Find in terminal", &["ctrl-shift-h"]),
     plain(
         "show_shell_integration",
         "Show shell integration setup",
@@ -991,6 +996,7 @@ impl Action {
             Action::PreviousPrompt => ("previous_prompt", vec![]),
             Action::NextPrompt => ("next_prompt", vec![]),
             Action::CopyLastOutput => ("copy_last_output", vec![]),
+            Action::FindInTerminal => ("find_in_terminal", vec![]),
             Action::ShowShellIntegration => ("show_shell_integration", vec![]),
             Action::RunQuickCommand { id } => ("run_quick_command", vec![("id", id.clone())]),
             Action::CheckForUpdates => ("check_for_updates", vec![]),
@@ -1323,6 +1329,7 @@ fn build(kind: &'static KindInfo, given: Vec<(String, String)>) -> Result<Action
         "previous_prompt" => Action::PreviousPrompt,
         "next_prompt" => Action::NextPrompt,
         "copy_last_output" => Action::CopyLastOutput,
+        "find_in_terminal" => Action::FindInTerminal,
         "show_shell_integration" => Action::ShowShellIntegration,
         "run_quick_command" => Action::RunQuickCommand {
             id: get("id")?.to_string(),
@@ -3119,6 +3126,7 @@ mod tests {
                 Action::NextPrompt => 40,
                 Action::CopyLastOutput => 41,
                 Action::ShowShellIntegration => 42,
+                Action::FindInTerminal => 51,
                 Action::OpenFiles => 43,
                 Action::RunQuickCommand { .. } => 44,
                 Action::CheckForUpdates => 45,
@@ -3128,7 +3136,7 @@ mod tests {
                 Action::ShowAbout => 50,
             }
         }
-        const VARIANTS: usize = 51;
+        const VARIANTS: usize = 52;
         assert_eq!(KINDS.len(), VARIANTS, "one KINDS row per Action variant");
         // Each row builds an action (so `build` has an arm), whose `parts` names the same row
         // and which is a different variant from every other row's.
@@ -3449,6 +3457,7 @@ mod tests {
                 | Action::NextPrompt
                 | Action::CopyLastOutput
                 | Action::ShowShellIntegration
+                | Action::FindInTerminal
                 | Action::CheckForUpdates
                 | Action::OpenProfiles
                 | Action::ReportProblem

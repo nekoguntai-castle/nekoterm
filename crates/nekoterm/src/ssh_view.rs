@@ -494,6 +494,9 @@ pub struct SshView {
     log: std::collections::VecDeque<LogLine>,
     prompt: Option<Prompt>,
     term: Option<Entity<TerminalView>>,
+    /// The emulator of the last session that showed output: the next session starts from its text
+    /// (see `history`).
+    kept: Option<crate::terminal::Carried>,
     _term_sub: Option<Subscription>,
     /// Shown over the top of the terminal until dismissed.
     notices: Vec<String>,
@@ -786,6 +789,7 @@ impl SshView {
             x11,
             x11_conn: None,
             x11_popover: false,
+            kept: None,
             x11_waiting: false,
             pane_size,
             restart_guard: Default::default(),
@@ -932,7 +936,7 @@ impl SshView {
     pub fn handles(&self, cx: &App) -> Vec<FocusHandle> {
         let mut v = vec![self.focus.clone()];
         if let Some(t) = &self.term {
-            v.push(t.read(cx).focus_handle(cx));
+            v.extend(t.read(cx).handles(cx));
         }
         if let Some(f) = &self.files {
             v.extend(f.read(cx).handles(cx));
@@ -1205,6 +1209,10 @@ impl SshView {
         self.asked = None;
         // Dropping the previous terminal/connection releases everything it held. A file browser
         // stays (its listing, selection and transfer queue outlive a reconnect) and is told.
+        // Its text is kept for the new session (nothing is kept from a session that never printed).
+        if let Some(old) = self.term.as_ref().and_then(|t| t.read(cx).carry()) {
+            self.kept = Some(old);
+        }
         self.term = None;
         self._term_sub = None;
         self._watch = None;
@@ -1617,9 +1625,10 @@ impl SshView {
                     self.theme.clone(),
                     self.start.label.clone(),
                 );
+                let carry = self.kept.take();
                 let view = cx.new(|cx| {
                     TerminalView::from_connected_with(
-                        settings, theme, title, connected, cols, rows, cx,
+                        settings, theme, title, connected, carry, cols, rows, cx,
                     )
                 });
                 self._term_sub =
