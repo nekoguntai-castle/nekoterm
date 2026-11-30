@@ -832,9 +832,38 @@ pub enum Layout {
     Medium,
     /// Size, date only, `0644`.
     Narrow,
+    /// The docked Files view: name and size only (the date is in the row's tooltip).
+    Compact,
 }
 
 impl Layout {
+    /// Does a row have the date and mode columns?
+    pub fn has_details(self) -> bool {
+        self != Layout::Compact
+    }
+
+    /// The header of the date column (the same words in both browsers).
+    pub fn time_header(self) -> &'static str {
+        if self == Layout::Narrow {
+            "Date (UTC)"
+        } else {
+            "Modified (UTC)"
+        }
+    }
+
+    /// The width a row of `width` px leaves for the name: padding, the kind mark, the gaps and
+    /// the columns of this layout taken off. Never below 40 px.
+    pub fn name_w(self, width: f32) -> f32 {
+        let gaps = if self.has_details() { 4.0 } else { 2.0 } * 6.0;
+        let cols = if self.has_details() {
+            self.size_w() + self.time_w() + self.mode_w()
+        } else {
+            self.size_w()
+        };
+        let w = width - 12.0 - 12.0 - gaps - cols;
+        if w.is_finite() { w.max(40.0) } else { 40.0 }
+    }
+
     pub fn for_width(w: f32) -> Layout {
         if w >= 560.0 {
             Layout::Wide
