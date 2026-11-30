@@ -15,6 +15,7 @@ Back to the [README](../README.md). Links and command-line forms are in
 | Ctrl+Alt+PageUp / Ctrl+Alt+PageDown | move the tab left / right (also in the tab's right-click menu and the palette); drag a tab along the strip to move it, or onto the terminal area to dock it as a split beside the pane under the pointer (left, right, top or bottom half; you drag a tab from the strip onto the content of the tab that is shown, not onto another tab in the strip); Esc cancels the drag |
 | Ctrl+Shift+C / Ctrl+Shift+V (also Shift+Insert) | copy selection / paste (bracketed when the app asked for it; a paste of two or more lines asks first, see "Pasting several lines") |
 | Shift+PageUp / Shift+PageDown, mouse wheel | scroll back 10,000 lines |
+| Ctrl+Shift+H | find in the terminal (also the palette entry "Find in terminal" and the right-click menu): see "Find in the terminal" below. Plain Ctrl+F still goes to the shell |
 | mouse drag, double click, triple click | select text, word, line |
 | Ctrl+Shift+Y | open the Files pane (SFTP) for the active SSH pane's host (the same as the **Files** button on the pane's top right corner) |
 | right click | in the terminal: the menu (see below); with a full-screen program that uses the mouse the click goes to the program, hold Shift to get the menu |
@@ -25,7 +26,7 @@ Back to the [README](../README.md). Links and command-line forms are in
 | Ctrl+Shift+P | command palette: every action with its shortcut (also the command button in the tab bar) |
 | Ctrl+Shift+/ (Ctrl+?) | keyboard shortcuts sheet (also the keyboard button in the tab bar and the palette entry "Keyboard shortcuts"). F1 is left to full-screen programs (htop, mc, vim help); you can bind F1 to "Keyboard shortcuts" in Settings, Keybindings |
 | Ctrl+= / Ctrl+- / Ctrl+0 | font size larger / smaller / default |
-| Ctrl+Shift+Q (Cmd+Q on macOS) | quit; asks first while sessions are running ("confirm on close"). Plain Ctrl+Q is left to the shell (XON, quoted insert); the shortcut can be rebound or unbound in Settings |
+| Ctrl+Shift+Q (Cmd+Q on macOS) | quit; asks first while sessions are running ("confirm on close"; a local shell waiting at a prompt is not running, see "Closing a pane or tab"). Plain Ctrl+Q is left to the shell (XON, quoted insert); the shortcut can be rebound or unbound in Settings |
 
 All shortcuts can be rebound in Settings, Keybindings (conflicts are detected; overrides are stored in the
 `keybindings` setting).
@@ -96,13 +97,39 @@ A paste of two or more lines into one pane asks first, so a block copied from a 
 * A multi-line paste into a pane that is asking for a password (input hidden) always asks, whatever the setting says, because the first line answers the prompt and the rest would run as commands. The dialog shows the counts only, never the text, and says "This pane is asking for a password. Only the first line would answer it." It has no "Don't ask again". A paste of a single line (a password and its line break) goes straight through.
 * While the question is open things can change. A pane that started asking for a password meanwhile is skipped, with a notice. If the pane closed or ended, nothing is pasted and a notice says "The pane closed: nothing was pasted."
 * Paste goes through the same path as before, so bracketed paste is unchanged. Quick commands and other sends that NekoTerm makes itself have their own questions and do not use this one.
+## Find in the terminal
+
+Ctrl+Shift+H (palette: "Find in terminal"; right-click menu: "Find in terminal") opens a find bar at the top right of the
+pane. (Ctrl+Shift+F is the bookmark search, and plain Ctrl+F belongs to the shell and its programs, so neither is used.) A
+selection of one line becomes the query (at most 1,000 characters; the search starts when typing pauses). The bar has a text field, the match count ("3 of 17"), Prev and Next, **Aa** (match
+case; off by default) and **.\*** (the query is a regular expression; off by default, the text is then searched literally), and Close.
+
+* Enter or F3: next match; Shift+Enter or Shift+F3: previous. After the last match the search wraps to the first. Alt+C and Alt+R
+  switch the two options. Esc closes the bar and the keyboard returns to the terminal. The bar belongs to one terminal view, so a reconnect (which starts a new view) closes it.
+* All matches in the visible area are marked, and the current one stands out with an outline; the view scrolls to the current
+  match. The whole scrollback is searched, and a line that wrapped over several rows is one line (a match may continue on the next
+  row). The list is kept up to 10,000 matches ("10000+ (search stopped at 10000)" is shown beyond that) and is searched again, at most four times a second,
+  while output arrives; the current match stays the current one. The search works in slices of 20 ms and shows "Searching..." meanwhile,
+  so a huge scrollback does not stop the window. A pattern that matches empty text (`^`, `$`, `x*`) is refused as "Not a valid pattern", and a
+  search that makes more than 100,000 regex hits stops and says "search stopped at N".
+* A regular expression that does not compile shows "Not a valid pattern". The bar is shown per pane; with a full-screen program
+  (alternate screen) only that screen is searched.
+
+## Closing a pane or tab
+
+With "confirm on close" on, closing a pane, a tab or the window asks "still has a running session" for an SSH, telnet or serial
+session that is up. A local shell closes without a question only when three things agree: shell integration says it waits at its
+prompt (the last prompt mark has no command started after it), the OS says the shell itself is in the terminal's foreground, and
+(Linux) no other process is alive in the shell's session, which is what a background job (`make &`) is. A shell without shell
+integration, a PowerShell cmdlet or loop, a batch file, a program started by the profile or by `exec`, a background job, or a
+system where the OS cannot say is asked about. A session that already ended closes without a question.
 
 ## Right-click menu and the Files button
 
 Right click in a terminal opens a menu (arrow keys, Enter and Esc work; it closes when the window loses focus):
 
-* **With a selection**: Copy, Paste, Select all, Copy as one line (line breaks become single spaces), Open link (only when the selection is a web link) and Search the web for the selection.
-* **Without a selection**: Paste, Select all, Split right, Split down, Zoom pane (Unzoom pane while zoomed; only when the tab has several panes), on an SSH pane Open files for this host, and last Close pane (Close tab when the tab has one pane). A web link under the cursor adds Open link on top. Zoom and Close show your own shortcut and do what the key does, including the question before closing a pane with a running session or a transfer.
+* **With a selection**: Copy, Paste, Select all, Find in terminal, Copy as one line (line breaks become single spaces), Open link (only when the selection is a web link) and Search the web for the selection.
+* **Without a selection**: Paste, Select all, Find in terminal, Split right, Split down, Zoom pane (Unzoom pane while zoomed; only when the tab has several panes), on an SSH pane Open files for this host, and last Close pane (Close tab when the tab has one pane). A web link under the cursor adds Open link on top. Zoom and Close show your own shortcut and do what the key does, including the question before closing a pane with a running session or a transfer.
 * Open link and Search the web always ask first (the question answers only after a second without key presses, so the Enter that chose the entry cannot accept it) and show the whole address; Open link also shows the host on its own line (an internationalised name in its `xn--` form). Only `http` and `https` links open, exactly as parsed; a link with a user name or password (`https://a@b/`) is not offered. A search goes to duckduckgo.com in your browser and the dialog shows the text sent. Do not search for passwords.
 * Paste follows the same rules as Ctrl+Shift+V (bracketed paste when the program asked for it, and the question before a multi-line paste, see "Pasting several lines").
 * When a full-screen program has turned the mouse on (vim, htop, tmux with mouse), a plain right click goes to the program; Shift+right-click opens the menu, as Shift+drag selects.
@@ -137,7 +164,11 @@ The order is always: host key, then user name (only if none is known), then auth
 While connecting the tab shows progress, and a failure shows the reason in plain words (see [the disconnect banner](features/disconnect-banner.md)) with R to retry, E to edit and retry, C to close (Enter still retries). When the
 session ends the tab behaves as follows: exit status 0 closes the tab; a non-zero exit, a signal death or a lost connection keeps the
 tab with its scrollback and the same banner ("The connection was lost", R, E, C). Reconnecting starts a fresh
-terminal in the same tab (the previous scrollback is dropped at that point). The PTY request carries the window size the tab will
+terminal in the same tab that keeps the old text: the scrollback and the last screen stay, a dim line
+"── reconnected at HH:MM ──" (local time) is written below them when the new session first prints something (a connection that fails
+at once leaves no marker), and the new session continues under it. Only the text is
+kept (not the prompt marks of shell integration): everything the old server switched on (bracketed paste, mouse reporting, application cursor keys, the alternate
+screen) is off in the new session. Telnet and serial tabs do the same. The PTY request carries the window size the tab will
 have (estimated from the window and font before the first paint; a window-change is sent if the real grid differs).
 
 ## Local shell and font

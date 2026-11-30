@@ -50,6 +50,7 @@ impl Root {
                 zoom: self.keymap.label(&Action::ToggleZoom),
                 close_pane: self.keymap.label(&Action::ClosePane),
                 close_tab: self.keymap.label(&Action::CloseTab),
+                find: self.keymap.label(&Action::FindInTerminal),
                 last_output: self.keymap.label(&Action::CopyLastOutput),
                 previous_prompt: self.keymap.label(&Action::PreviousPrompt),
                 next_prompt: self.keymap.label(&Action::NextPrompt),
@@ -155,6 +156,11 @@ impl Root {
             Cmd::SelectAll => {
                 if let Some(t) = terminal {
                     t.update(cx, |v, cx| v.select_all(cx));
+                }
+            }
+            Cmd::Find => {
+                if let Some(t) = terminal {
+                    t.update(cx, |v, cx| v.open_find(window, cx));
                 }
             }
             Cmd::OpenLink => {
