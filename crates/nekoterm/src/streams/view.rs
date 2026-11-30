@@ -159,6 +159,7 @@ pub struct StreamView {
     edited: bool,
     /// The window's dialog handle while the banner is shown there (`pane_question`, rc.5 #2).
     dialog_focus: FocusHandle,
+    _dialog_focus_in: Option<Subscription>,
     /// The banner's question id for the current down period (dropped by a new attempt).
     down_q: std::cell::Cell<Option<QuestionId>>,
     /// The user set the banner aside with Esc in the window's dialog (dropped by a new attempt).
@@ -226,10 +227,16 @@ impl StreamView {
             established: false,
             popover: None,
             dialog_focus: cx.focus_handle(),
+            _dialog_focus_in: None,
             down_q: std::cell::Cell::new(None),
             banner_aside: false,
             answered: None,
         };
+        // The banner's letters wait out the quiet rule again when it moves into the window's dialog.
+        let dialog = v.dialog_focus.clone();
+        v._dialog_focus_in = Some(cx.on_focus_in(&dialog, window, |this, _w, _cx| {
+            this.banner_shown_again();
+        }));
         let first = std::mem::take(&mut v.notices);
         for n in first {
             v.note(n, false, cx);
@@ -633,6 +640,15 @@ impl StreamView {
         if !self.down() || !crate::ui::focus::terminal_accepts_input(cx) {
             return;
         }
+        // A banner set aside ("not now") is not on screen: a key acts on nothing and brings it back
+        // (review F2).
+        if crate::pane_question::pane_key(self.banner_aside, &ks.key)
+            == crate::pane_question::PaneKey::BringBack
+        {
+            cx.stop_propagation();
+            self.bring_banner_back(cx);
+            return;
+        }
         let mods = Mods {
             control: m.control,
             alt: m.alt,
@@ -993,6 +1009,26 @@ impl StreamView {
         })
     }
 
+    /// The banner is shown to the user again (moved into the window's dialog, or back from "not
+    /// now"): its quiet rule counts from now (review F3).
+    fn banner_shown_again(&mut self) {
+        if !self.down() {
+            return;
+        }
+        match self.gate.as_mut() {
+            Some(g) => g.restart(Instant::now()),
+            None => self.gate = Some(disconnect::LetterGate::new(Instant::now())),
+        }
+    }
+
+    /// Bring a banner set aside with "not now" back.
+    fn bring_banner_back(&mut self, cx: &mut Context<Self>) {
+        self.banner_aside = false;
+        self.banner_shown_again();
+        cx.emit(StreamEvent::ClaimKeyboard);
+        cx.notify();
+    }
+
     /// The banner comes up now (in the pane or the window): the quiet rule counts from here.
     fn banner_shown(&mut self) {
         if self.down() && self.gate.is_none() {
@@ -1213,9 +1249,11 @@ impl StreamView {
                         Kind::Disconnected.short()
                     ))
                     .on_click(cx.listener(|this, _e, _w, cx| {
-                        this.banner_aside = false;
-                        cx.emit(StreamEvent::ClaimKeyboard);
-                        cx.notify();
+                        if this.banner_aside {
+                            this.bring_banner_back(cx);
+                        } else {
+                            cx.emit(StreamEvent::ClaimKeyboard);
+                        }
                     })),
             )
             .into_any_element()
