@@ -65,3 +65,19 @@ a login automation; serial: the device). Enter retries in the same tab, Esc goes
   alike, and the session log of that attempt names the edited host. The palette's "Reconnect this tab" still reconnects the bookmark
   as saved.
 * The key that opens the form is not typed into its first field.
+
+## A pane too small for the banner
+
+The banner needs its reason on readable lines and its buttons (which wrap onto a second line in a narrow pane). A pane too small
+for that (worked out from the banner's own lines at the terminal font size) shows it differently:
+
+* The focused pane shows it as a dialog in the middle of the window, named for the pane and host ("Disconnected · pane 2,
+  user@host"), and the pane's border is highlighted. The letters, Enter and the buttons work there as in the pane, under the same
+  quiet rule, and act only on that pane's banner. Esc means "not now": the dialog goes and the pane keeps a "Needs you" mark (the letters do nothing then); any key in the pane or a click
+  on it brings the banner back. With the edit form open, Esc goes back to the banner first.
+* Any other pane shows a compact "Needs you" mark (and its tab the attention mark when the tab is in the background); focusing the
+  pane opens the dialog.
+* When the session comes back or the pane closes while the dialog is open, the dialog closes (with a message when you did not cause
+  it). A pane made big enough takes the banner back inside.
+
+See "When the pane is too small for its question" in [usage](../usage.md) for the same rule for host keys and passwords.

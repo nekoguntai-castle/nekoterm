@@ -752,6 +752,15 @@ static REGISTRY: &[SettingInfo] = &[
     )
     .keywords(&["tab", "number", "switch", "shortcut"]),
     row(
+        "ui.tab_activity",
+        Kind::Bool,
+        DefaultValue::Absent(&DefaultValue::Bool(true)),
+        Some(Page::General),
+        "Show activity on background tabs",
+        "a small dot on a tab that is not on screen when it prints output, a small bell when a program rang the bell; it clears when the tab is shown. Absent means on",
+    )
+    .keywords(&["tab", "activity", "output", "bell", "background", "notify", "mark"]),
+    row(
         "check_updates",
         Kind::Bool,
         DefaultValue::Bool(true),

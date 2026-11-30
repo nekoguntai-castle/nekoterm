@@ -94,13 +94,48 @@ pub fn menu_open() -> bool {
 pub fn is_shown(chrome: bool, dialog_open: bool, menu_open: bool, stale: bool) -> bool {
     !stale && !menu_open && !(chrome && dialog_open)
 }
+thread_local! {
+    /// The current text of live tooltips (`chrome_tooltip_live`), by group and id, as their owner
+    /// last drew them.
+    static LIVE: std::cell::RefCell<std::collections::HashMap<(&'static str, u64), SharedString>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+/// Replace every live tooltip text of `group` with `texts` (id, text). The owner calls it each time
+/// it draws, so an open tooltip says what the element says now: gpui keeps an open tooltip's view
+/// while the pointer rests, and never asks the builder again (rc.5 on-screen check: a tab's
+/// tooltip kept saying "New output" after the mark had cleared or turned into the bell).
+pub fn set_live_group(group: &'static str, texts: impl IntoIterator<Item = (u64, SharedString)>) {
+    LIVE.with(|m| {
+        let mut m = m.borrow_mut();
+        m.retain(|(g, _), _| *g != group);
+        m.extend(texts.into_iter().map(|(id, t)| ((group, id), t)));
+    });
+}
+
+fn live_text(key: (&'static str, u64)) -> Option<SharedString> {
+    LIVE.with(|m| m.borrow().get(&key).cloned())
+}
+
 pub struct TooltipView {
     text: SharedString,
+    /// Read the text from the live table (`set_live_group`) under this key; `text` is what it said
+    /// when the tooltip opened, used once the key is gone (the element went away).
+    live: Option<(&'static str, u64)>,
     palette: Palette,
     max_width: f32,
     made_at: u64,
     /// Window chrome: hidden while a dialog is open (see [`DialogOpen`]).
     chrome: bool,
+}
+
+impl TooltipView {
+    /// What the tooltip says now.
+    fn shown_text(&self) -> SharedString {
+        self.live
+            .and_then(live_text)
+            .unwrap_or_else(|| self.text.clone())
+    }
 }
 
 impl Render for TooltipView {
@@ -127,7 +162,7 @@ impl Render for TooltipView {
                 .shadow_md()
                 .text_size(px(12.0))
                 .text_color(hsla(p.text))
-                .child(self.text.clone()),
+                .child(self.shown_text()),
         )
     }
 }
@@ -146,7 +181,7 @@ pub fn tooltip_max(
     palette: Palette,
     max_width: f32,
 ) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
-    make(text.into(), palette, max_width, false)
+    make(text.into(), palette, max_width, false, None)
 }
 
 /// [`tooltip`] for the window chrome (the tab bar and its buttons): not drawn while a dialog is
@@ -155,7 +190,17 @@ pub fn chrome_tooltip(
     text: impl Into<SharedString>,
     palette: Palette,
 ) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
-    make(text.into(), palette, MAX_WIDTH, true)
+    make(text.into(), palette, MAX_WIDTH, true, None)
+}
+
+/// [`chrome_tooltip`] whose text follows the live table (`set_live_group`) under `key` while it is
+/// open; `text` is what it says when the key is not in the table.
+pub fn chrome_tooltip_live(
+    key: (&'static str, u64),
+    text: impl Into<SharedString>,
+    palette: Palette,
+) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+    make(text.into(), palette, MAX_WIDTH, true, Some(key))
 }
 
 fn make(
@@ -163,12 +208,14 @@ fn make(
     palette: Palette,
     max_width: f32,
     chrome: bool,
+    live: Option<(&'static str, u64)>,
 ) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
     move |_window, cx| {
         let text = text.clone();
         let made_at = epoch(cx);
         cx.new(|_| TooltipView {
             text,
+            live,
             palette,
             max_width,
             made_at,
@@ -199,6 +246,41 @@ pub fn with_tooltip_max(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn view(text: &str, live: Option<(&'static str, u64)>) -> TooltipView {
+        TooltipView {
+            text: SharedString::from(text.to_string()),
+            live,
+            palette: Palette::from_theme(&nekoterm_store::theme::builtin_themes()[0]),
+            max_width: MAX_WIDTH,
+            made_at: 0,
+            chrome: true,
+        }
+    }
+
+    /// rc.5 on-screen check: an open tab tooltip kept saying "New output" after the mark cleared
+    /// or turned into the bell. A live tooltip says what its owner drew last.
+    #[test]
+    fn an_open_live_tooltip_follows_its_owner() {
+        set_live_group("test-tab", [(7, SharedString::from("web1\nNew output"))]);
+        let v = view("web1\nNew output", Some(("test-tab", 7)));
+        assert_eq!(v.shown_text().as_ref(), "web1\nNew output");
+        set_live_group("test-tab", [(7, SharedString::from("web1\nBell"))]);
+        assert_eq!(
+            v.shown_text().as_ref(),
+            "web1\nBell",
+            "the mark became the bell"
+        );
+        set_live_group("test-tab", [(7, SharedString::from("web1"))]);
+        assert_eq!(v.shown_text().as_ref(), "web1", "the mark cleared");
+        // Another group is left alone; a key that is gone falls back to the opening text.
+        set_live_group("test-other", [(7, SharedString::from("x"))]);
+        assert_eq!(v.shown_text().as_ref(), "web1");
+        set_live_group("test-tab", []);
+        assert_eq!(v.shown_text().as_ref(), "web1\nNew output");
+        // A tooltip that is not live keeps its text.
+        assert_eq!(view("plain", None).shown_text().as_ref(), "plain");
+    }
 
     #[test]
     fn a_layer_opening_is_noticed_and_closing_or_no_change_is_not() {

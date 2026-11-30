@@ -73,6 +73,7 @@ const MIN_SIDEBAR_WIDTH: f32 = 180.0;
 /// Frames `reveal_active_tab` may wait for the tab strip to be laid out for the current tabs.
 const TAB_REVEAL_FRAMES: u8 = 4;
 
+#[derive(Clone)]
 enum Pane {
     Local(Entity<TerminalView>),
     Ssh(Entity<SshView>),
@@ -200,6 +201,78 @@ impl Pane {
     fn files_attention(&self, cx: &gpui::App) -> bool {
         self.files(cx).is_some_and(|f| f.read(cx).has_attention())
     }
+    /// The question this pane asks (host key, password, banner, ...) and whether it fits the pane
+    /// (`pane_question`, rc.5 #2).
+    fn question(&self, cx: &gpui::App) -> Option<crate::pane_question::Question> {
+        match self {
+            Pane::Ssh(v) => v.read(cx).question(cx),
+            Pane::Stream(v) => v.read(cx).question(cx),
+            Pane::Local(_) | Pane::Notice(_) => None,
+        }
+    }
+    /// A question too small for this pane that is not shown in the window: the pane's "needs you"
+    /// mark (and its tab's attention mark).
+    fn needs_you(&self, cx: &gpui::App) -> bool {
+        self.question(cx).is_some_and(|q| !q.fits)
+    }
+    /// The handle the window's dialog for this pane's question tracks.
+    fn dialog_focus(&self, cx: &gpui::App) -> Option<FocusHandle> {
+        match self {
+            Pane::Ssh(v) => Some(v.read(cx).dialog_focus()),
+            Pane::Stream(v) => Some(v.read(cx).dialog_focus()),
+            Pane::Local(_) | Pane::Notice(_) => None,
+        }
+    }
+    /// Where the keyboard goes while this pane's question is in the window.
+    fn question_focus(&self, cx: &gpui::App) -> Option<FocusHandle> {
+        match self {
+            Pane::Ssh(v) => Some(v.read(cx).question_focus(cx)),
+            Pane::Stream(v) => Some(v.read(cx).question_focus(cx)),
+            Pane::Local(_) | Pane::Notice(_) => None,
+        }
+    }
+    /// The handles of this pane's question in the window (its fields, the dialog).
+    fn question_handles(&self, cx: &gpui::App) -> Vec<FocusHandle> {
+        match self {
+            Pane::Ssh(v) => v.read(cx).question_handles(cx),
+            Pane::Stream(v) => v.read(cx).question_handles(cx),
+            Pane::Local(_) | Pane::Notice(_) => Vec::new(),
+        }
+    }
+    /// The last question of this pane the user answered or cancelled.
+    fn answered(&self, cx: &gpui::App) -> Option<crate::pane_question::QuestionId> {
+        match self {
+            Pane::Ssh(v) => v.read(cx).answered(),
+            Pane::Stream(v) => v.read(cx).answered(),
+            Pane::Local(_) | Pane::Notice(_) => None,
+        }
+    }
+    /// The body of the window's dialog for question `id` of this pane (None: not open any more).
+    fn window_body(
+        &self,
+        id: crate::pane_question::QuestionId,
+        cx: &mut gpui::App,
+    ) -> Option<gpui::AnyElement> {
+        match self {
+            Pane::Ssh(v) => v.update(cx, |v, cx| v.window_body(id, cx)),
+            Pane::Stream(v) => v.update(cx, |v, cx| v.window_body(id, cx)),
+            Pane::Local(_) | Pane::Notice(_) => None,
+        }
+    }
+    /// A key pressed in the window's dialog for question `id` of this pane.
+    fn window_key(
+        &self,
+        id: crate::pane_question::QuestionId,
+        ev: &gpui::KeyDownEvent,
+        window: &mut Window,
+        cx: &mut gpui::App,
+    ) {
+        match self {
+            Pane::Ssh(v) => v.update(cx, |v, cx| v.window_key(id, ev, window, cx)),
+            Pane::Stream(v) => v.update(cx, |v, cx| v.window_key(id, ev, window, cx)),
+            Pane::Local(_) | Pane::Notice(_) => {}
+        }
+    }
     /// The terminal inside, once there is one.
     fn terminal(&self, cx: &gpui::App) -> Option<Entity<TerminalView>> {
         match self {
@@ -237,6 +310,9 @@ struct PaneState {
     /// What the tab was called when it opened: the bookmark's title or the quick connect's host.
     /// Fixed; a program's later terminal title never replaces it. What an update restart writes down.
     open_label: String,
+    /// Output or a bell since the pane's tab was last on screen (`tab_activity`); the tab's mark is
+    /// the strongest of its panes'. Cleared while the tab is shown (`Root::settle_activity`).
+    activity: crate::tab_activity::Activity,
     /// The subscription to the view's events. Its closure captures the pane id, never a tab.
     _sub: Subscription,
 }
@@ -251,7 +327,10 @@ impl PaneState {
             Pane::Local(_) => pane_label(&self.open_label),
             Pane::Ssh(v) if v.read(cx).is_files_pane() => self.view.view_label(cx),
             // A tab retargeted by "Edit and retry" is called what it is connected to now.
-            Pane::Ssh(v) if v.read(cx).is_edited() => pane_label(&v.read(cx).current_label()),
+            // So is one whose user name was typed in it: "user@host" once the user is known.
+            Pane::Ssh(v) if v.read(cx).is_edited() || v.read(cx).has_typed_user() => {
+                pane_label(&v.read(cx).current_label())
+            }
             Pane::Stream(v) if v.read(cx).is_edited() => pane_label(&v.read(cx).current_label()),
             Pane::Ssh(_) | Pane::Stream(_) => pane_label(&self.open_label),
             Pane::Notice(_) => self.view.view_label(cx),
@@ -647,6 +726,10 @@ pub struct Root {
     /// sidebar changed size (the estimate from `content_size` stands in then). Written by the
     /// area's own prepaint, which also asks for the panes to be resized when it changed.
     measured: Rc<Cell<Option<Rect>>>,
+    /// The pane question the window's dialog showed at the last draw (`pane_question`, rc.5 #2):
+    /// the pane, the question and how the dialog named the pane. Compared with what the window
+    /// shows now to say why a dialog closed by itself.
+    asked_in_window: Option<(PaneId, crate::pane_question::QuestionId, String)>,
     modals: Vec<ModalEntry>,
     /// How many covering layers (dialogs, palette, menus) the last frame had.
     layers_seen: usize,
@@ -1026,6 +1109,7 @@ impl Root {
             sidebar_h_seen: 0.0,
             split_focus: cx.focus_handle(),
             measured: Rc::new(Cell::new(None)),
+            asked_in_window: None,
             modals: Vec::new(),
             layers_seen: 0,
             next_modal: 1,
@@ -2123,6 +2207,7 @@ impl Root {
             private: false,
             quick_text: None,
             open_label: title.clone(),
+            activity: Default::default(),
             _sub: sub,
         };
         let idx = match at {
@@ -2284,6 +2369,7 @@ impl Root {
             // keeps it with a status line.
             ViewEvent::Ended(end) if end.is_clean() => this.close_pane(id, window, cx),
             ViewEvent::Ended(_) => this.broadcast_reconcile(true, cx),
+            ViewEvent::Activity { bell } => this.pane_activity(id, *bell, cx),
         });
         self.push_tab(
             id,
@@ -2372,7 +2458,10 @@ impl Root {
             SshEvent::PasteRequested { text, hidden } => {
                 this.paste_in(id, text.clone(), *hidden, window, cx)
             }
-            SshEvent::Close => this.close_pane(id, window, cx),
+            SshEvent::Close => {
+                this.pane_closes_itself(id);
+                this.close_pane(id, window, cx)
+            }
             SshEvent::HistoryEntry(w) => {
                 let w = w.clone();
                 app::with_store(
@@ -2424,6 +2513,7 @@ impl Root {
             SshEvent::X11Ask(req) => this.x11_ask(req.clone(), v.downgrade(), window, cx),
             // The file browser inside asks for a dialog or a toast.
             SshEvent::App(r) => this.handle_request(r.clone(), None, window, cx),
+            SshEvent::Activity { bell } => this.pane_activity(id, *bell, cx),
         });
         let placed = self
             .push_tab(
@@ -2500,7 +2590,10 @@ impl Root {
             StreamEvent::PasteRequested { text, hidden } => {
                 this.paste_in(id, text.clone(), *hidden, window, cx)
             }
-            StreamEvent::Close => this.close_pane(id, window, cx),
+            StreamEvent::Close => {
+                this.pane_closes_itself(id);
+                this.close_pane(id, window, cx)
+            }
             StreamEvent::Established => {
                 this.quick_established(id, cx);
                 if let Some(b) = v.read(cx).bookmark_id().map(str::to_string) {
@@ -2518,6 +2611,13 @@ impl Root {
             StreamEvent::Notice(n) => this.pane_notice(id, n.clone(), cx),
             StreamEvent::WantsFocus => this.pane_wants_focus(id, window, cx),
             StreamEvent::ReconnectRequested => this.connect_pane_again(id, window, cx),
+            StreamEvent::Activity { bell } => this.pane_activity(id, *bell, cx),
+            StreamEvent::ClaimKeyboard => {
+                if this.ws.is_active(id) {
+                    this.intent = Some(Intent::ActivePane);
+                    this.sync_focus(window, cx);
+                }
+            }
         });
         let title = view.read(cx).title(cx);
         let placed = self
@@ -2840,6 +2940,52 @@ impl Root {
         }
     }
 
+    /// A pane printed output that changed its screen, or rang the bell: mark it when its tab is
+    /// not the one on screen (`tab_activity`). A docked pane is in no tab and gets no mark.
+    fn pane_activity(&mut self, pane: PaneId, bell: bool, cx: &mut Context<Self>) {
+        use crate::tab_activity::Signal;
+        let Some(tab) = self.ws.tab_index_of(pane) else {
+            return;
+        };
+        // A pane hidden behind a zoom in the shown tab is not on screen: it gets a mark.
+        let zoomed = self.ws.tabs.get(tab).and_then(|t| t.zoomed);
+        let shown = crate::tab_activity::on_screen(tab == self.ws.active, zoomed, pane);
+        let enabled = crate::tab_activity::enabled(&self.settings);
+        let signal = if bell { Signal::Bell } else { Signal::Output };
+        if let Some(p) = self.ws.pane_mut(pane) {
+            let next = p.activity.note(signal, shown, enabled);
+            if next != p.activity {
+                p.activity = next;
+                cx.notify();
+            }
+        }
+    }
+
+    /// A pane on screen carries no activity mark, and with the setting off none does: clear what
+    /// is left (a mark set before the tab was shown, before a zoom ended, or before the setting
+    /// changed). Run at every frame, so every way of showing a pane clears its mark. A pane hidden
+    /// by a zoom in the shown tab keeps its mark, and the tab shows it.
+    fn settle_activity(&mut self) {
+        let enabled = crate::tab_activity::enabled(&self.settings);
+        let shown: Vec<PaneId> = self
+            .ws
+            .tabs
+            .get(self.ws.active)
+            .map(|t| {
+                t.layout
+                    .leaves()
+                    .into_iter()
+                    .filter(|id| crate::tab_activity::on_screen(true, t.zoomed, *id))
+                    .collect()
+            })
+            .unwrap_or_default();
+        for (id, p) in self.ws.panes_mut() {
+            if !enabled || shown.contains(&id) {
+                p.activity = crate::tab_activity::Activity::None;
+            }
+        }
+    }
+
     /// A pane's own title changed (the program set it): record it as that pane's secondary text.
     /// The tab's label does not change (`PaneState::stable_label`); only a working directory a
     /// local shell reports can move a local pane's label.
@@ -3000,35 +3146,39 @@ impl Root {
         let area = self.tile_box(window);
         // Each pane's size is its own (`Workspace::pane_rects`), whichever pane is active, less the
         // header strip a marked pane in a split has for its chip (`pane_header`).
-        let rects = self.ws.pane_rects(area);
-        let jobs: Vec<(PaneId, gpui::Size<gpui::Pixels>)> = rects
+        // Only the shown tab's terminals are resized now (`Workspace::pane_sizes`); a hidden pane
+        // still learns its size (whether its question fits) and takes it when it is drawn again.
+        let rects = self.ws.pane_sizes(area);
+        let jobs: Vec<(PaneId, gpui::Size<gpui::Pixels>, bool)> = rects
             .into_iter()
-            .map(|(id, r)| {
+            .map(|(id, r, now)| {
                 let h = r.h - self.pane_header(id, cx);
-                (id, gpui::size(px(r.w.max(1.0)), px(h.max(1.0))))
+                (id, gpui::size(px(r.w.max(1.0)), px(h.max(1.0))), now)
             })
             .collect();
         // The global is only the fallback for a view that has no rectangle yet.
         let active = self.ws.active_pane_id();
-        if let Some((_, sz)) = jobs.iter().find(|(id, _)| Some(*id) == active) {
+        if let Some((_, sz, _)) = jobs.iter().find(|(id, _, _)| Some(*id) == active) {
             cx.set_global(ContentArea(*sz));
         }
-        for (id, sz) in jobs {
+        for (id, sz, now) in jobs {
             let Some(ps) = self.ws.pane(id) else { continue };
             match &ps.view {
                 // A session that (re)starts later begins with this pane's size.
                 Pane::Stream(v) => v.update(cx, |v, cx| {
-                    v.set_pane_size(sz);
-                    v.set_viewport(sz, window, cx)
+                    v.set_pane_size(sz, cx);
+                    if now {
+                        v.set_viewport(sz, window, cx)
+                    }
                 }),
                 Pane::Ssh(v) => {
-                    v.update(cx, |v, _| v.set_pane_size(sz));
-                    if let Some(t) = ps.view.terminal(cx) {
+                    v.update(cx, |v, cx| v.set_pane_size(sz, cx));
+                    if now && let Some(t) = ps.view.terminal(cx) {
                         t.update(cx, |t, _| t.set_viewport(sz, window));
                     }
                 }
-                Pane::Local(v) => v.update(cx, |v, _| v.set_viewport(sz, window)),
-                Pane::Notice(_) => {}
+                Pane::Local(v) if now => v.update(cx, |v, _| v.set_viewport(sz, window)),
+                Pane::Local(_) | Pane::Notice(_) => {}
             }
         }
     }
@@ -3585,6 +3735,7 @@ impl Root {
                 || self.files_menu.is_some(),
             palette_open: self.palette_view.is_some(),
             modals: self.modals.iter().map(|m| m.id).collect(),
+            pane_question: self.window_question(window, cx).is_some(),
             ssh_prompt_in_active_tab: self
                 .ws
                 .active_pane()
@@ -3616,6 +3767,10 @@ impl Root {
                 .as_ref()
                 .map(|(q, _)| q.read(cx).focus_handle(cx)),
             Layer::Sidebar => Some(self.sidebar.read(cx).focus_handle(cx)),
+            Layer::PaneQuestion => self
+                .ws
+                .active_pane()
+                .and_then(|(_, p)| p.view.question_focus(cx)),
         }
     }
 
@@ -3654,6 +3809,10 @@ impl Root {
                 .find(|m| m.id == id)
                 .is_some_and(|m| inside(&m.focus)),
             Layer::SshPrompt => active_handles.contains(&cur),
+            Layer::PaneQuestion => self
+                .ws
+                .active_pane()
+                .is_some_and(|(_, p)| p.view.question_handles(cx).contains(&cur)),
             Layer::Terminal => active_handles.contains(&cur) || cur == self.split_focus,
             Layer::QuickConnect => quick_inside,
             Layer::Sidebar => sidebar_has,
@@ -3702,6 +3861,11 @@ impl Root {
         KeyboardGate::set(cx, owner);
         let container = match owner {
             Layer::Palette | Layer::Modal(_) | Layer::QuickConnect => self.focus_target(owner, cx),
+            // Tab stays inside the question's dialog.
+            Layer::PaneQuestion => self
+                .ws
+                .active_pane()
+                .and_then(|(_, p)| p.view.dialog_focus(cx)),
             _ => None,
         };
         cx.set_global(ActiveContainer(container));
@@ -3733,6 +3897,10 @@ impl Root {
             {
                 self.ws.active_pane().map(|(_, p)| p.view.focus_handle(cx))
             }
+            Intent::ActivePane if owner == Layer::PaneQuestion => self
+                .ws
+                .active_pane()
+                .and_then(|(_, p)| p.view.question_focus(cx)),
             Intent::Sidebar if matches!(owner, Layer::Terminal | Layer::Sidebar) => {
                 Some(self.sidebar.read(cx).focus_handle(cx))
             }
@@ -3749,6 +3917,10 @@ impl Root {
                         .focus_target(owner, cx)
                         .is_some_and(|c| c.contains(&h, window)),
                     Layer::QuickConnect => self.focus_target(owner, cx).is_some_and(|c| c == h),
+                    Layer::PaneQuestion => self
+                        .ws
+                        .active_pane()
+                        .is_some_and(|(_, p)| p.view.question_handles(cx).contains(&h)),
                     Layer::Sidebar | Layer::Menu => false,
                 };
                 valid.then_some(h)
@@ -5043,9 +5215,144 @@ impl Root {
         self.ws
             .panes_of(tab)
             .into_iter()
-            .filter(|(_, p)| p.view.has_prompt(cx) || p.view.files_attention(cx))
+            .filter(|(_, p)| {
+                p.view.has_prompt(cx) || p.view.files_attention(cx) || p.view.needs_you(cx)
+            })
             .map(|(id, _)| id)
             .collect()
+    }
+
+    /// A pane closes itself (Close on its banner, a clean exit). When its question was in the
+    /// window's dialog, that Close was the user's answer there: the dialog goes without a toast.
+    fn pane_closes_itself(&mut self, pane: PaneId) {
+        if self
+            .asked_in_window
+            .as_ref()
+            .is_some_and(|(p, _, _)| *p == pane)
+        {
+            self.asked_in_window = None;
+        }
+    }
+
+    /// The question shown in the window's dialog (`pane_question`, rc.5 #2): the focused pane's
+    /// (the active pane of the active tab), when the pane is too small for it and the keyboard is
+    /// in the panes. While the user types in the quick-connect bar or the sidebar the question
+    /// waits as the pane's mark (review F1, the rule of `pane_wants_focus`); going back to the pane
+    /// (Esc in the sidebar, a click on the pane or its mark) brings the dialog up.
+    fn window_question(
+        &self,
+        window: &Window,
+        cx: &gpui::App,
+    ) -> Option<(PaneId, crate::pane_question::Question)> {
+        use crate::pane_question::{Place as QPlace, place_with};
+        if !matches!(self.phase, Phase::Ready) {
+            return None;
+        }
+        let (id, ps) = self.ws.active_pane()?;
+        let q = ps.view.question(cx)?;
+        let in_panes =
+            self.quick.is_none() && !(self.sidebar_visible && self.left_has_focus(window, cx));
+        (place_with(&q, true, in_panes) == QPlace::Window).then_some((id, q))
+    }
+
+    /// How the dialog names a pane: "pane 2, user@host", or "tab 3, user@host" for a tab's only pane.
+    fn question_pane_name(&self, pane: PaneId, cx: &gpui::App) -> String {
+        let Some(tab) = self.ws.tab_index_of(pane) else {
+            return "a closed pane".into();
+        };
+        let leaves = self
+            .ws
+            .tabs
+            .get(tab)
+            .map(|t| t.layout.leaves())
+            .unwrap_or_default();
+        let index = leaves.iter().position(|l| *l == pane).map_or(1, |i| i + 1);
+        let label = self
+            .ws
+            .pane(pane)
+            .map(|p| p.stable_label(cx))
+            .unwrap_or_default();
+        crate::pane_question::pane_name(tab + 1, index, leaves.len(), &label)
+    }
+
+    /// Follow what the window's dialog shows: when it closes or shows another question, say why a
+    /// question went away by itself (a toast), and give the keyboard to whoever has it now.
+    fn track_window_question(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let now = self.window_question(window, cx).map(|(p, q)| (p, q.id));
+        if now == self.asked_in_window.as_ref().map(|(p, id, _)| (*p, *id)) {
+            return;
+        }
+        if let Some((pane, id, name)) = self.asked_in_window.take() {
+            let ps = self.ws.pane(pane);
+            let current = ps.and_then(|p| p.view.question(cx)).map(|q| q.id);
+            let answered = ps.and_then(|p| p.view.answered(cx));
+            if let Some(g) = crate::pane_question::closed(id, ps.is_some(), current, answered) {
+                let text = g.message(&name);
+                let this = cx.entity();
+                window.defer(cx, move |_, cx| {
+                    this.update(cx, |r, cx| r.toast(ToastLevel::Info, text, cx))
+                });
+            }
+        }
+        self.asked_in_window = now.map(|(p, id)| (p, id, self.question_pane_name(p, cx)));
+        // The question moved between the pane and the window: its keyboard goes with it, but never
+        // away from a layer the user is typing in (the quick-connect bar, the sidebar).
+        if !matches!(
+            self.focus_state(window, cx).owner(),
+            Layer::Sidebar | Layer::QuickConnect
+        ) {
+            self.intent = Some(Intent::ActivePane);
+        }
+        let this = cx.entity();
+        window.defer(cx, move |window, cx| {
+            this.update(cx, |r, cx| {
+                r.sync_focus(window, cx);
+                cx.notify();
+            })
+        });
+    }
+
+    /// The window's dialog for the focused pane's question, and the highlight around its pane.
+    fn window_question_layer(
+        &mut self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::AnyElement> {
+        let (pane, q) = self.window_question(window, cx)?;
+        let view = self.ws.pane(pane)?.view.clone();
+        let title = crate::pane_question::dialog_title(q.kind, &self.question_pane_name(pane, cx));
+        let body = view.window_body(q.id, cx)?;
+        let focus = view.dialog_focus(cx)?;
+        let p = self.palette;
+        let id = q.id;
+        let frame = crate::ui::modal::modal_frame(&p, title, 640.0, body, None);
+        let dialog = div()
+            .id("pane-question")
+            .track_focus(&focus)
+            .capture_key_down(move |ev, window, cx| view.window_key(id, ev, window, cx))
+            .child(frame);
+        // The pane the question belongs to keeps a highlighted border, drawn over the scrim and
+        // under the dialog (scrim, ring, dialog: the ring never crosses the dialog).
+        let ring = self.measured.get().and_then(|area| {
+            let tab = self.ws.tabs.get(self.ws.active)?;
+            let boxed = self.tile_box(window);
+            let r = match tab.zoomed {
+                Some(z) if z == pane => boxed,
+                _ => tab.layout.rect_of(boxed, pane)?,
+            };
+            Some(
+                div()
+                    .absolute()
+                    .left(px(area.x + r.x))
+                    .top(px(area.y + r.y))
+                    .w(px(r.w))
+                    .h(px(r.h))
+                    .border_2()
+                    .border_color(hsla(p.accent))
+                    .into_any_element(),
+            )
+        });
+        Some(crate::ui::modal::backdrop_over(ring, dialog, 0).into_any_element())
     }
 
     /// End the zoom of `tab` when it hides a prompt. True when it ended.
@@ -5698,6 +6005,24 @@ impl Root {
         cx: &mut Context<Self>,
     ) -> Result<PaneId, quick_form::Refusal> {
         let mut prepared = quick_form::prepare(text, private)?;
+        // A split of a pane whose user name was typed logs in to the same host as that user, without
+        // asking again (rc.5 on-screen check).
+        if let (Placement::Split { target, .. }, quick_form::Prepared::Ssh(start)) =
+            (at, &mut prepared)
+        {
+            let source = match self.ws.pane(target).map(|p| &p.view) {
+                Some(Pane::Ssh(v)) => v
+                    .read(cx)
+                    .typed_user()
+                    .map(|(u, h, p)| (u.to_string(), h.to_string(), p)),
+                _ => None,
+            };
+            start.reuse_typed_user(
+                source
+                    .as_ref()
+                    .map(|(u, h, p)| (u.as_str(), h.as_str(), *p)),
+            );
+        }
         // The history entry comes from the prepared connection: a private one has none. One that will ask
         // for its user name waits for it (the entry then names the user).
         let write = prepared.history_write(text);
@@ -6164,6 +6489,7 @@ impl Root {
                     files: matches!(dest, Dest::Files(_)),
                     private: false,
                     pending_history: None,
+                    typed_user: false,
                 };
                 // The secrets move into the one connection attempt; nothing here keeps them.
                 let existing = match dest {
@@ -6613,11 +6939,15 @@ impl Root {
             // same border, quieter, while it is in the sidebar or a layer above (exactly one area
             // shows the focus colour); a pane that is waiting for an answer and is not the active
             // one has it in the attention colour.
+            // A pane that is not the focused one and is too small for its question (rc.5 #2): its
+            // border has the attention colour and a "Needs you" chip; focusing it brings the
+            // question up in the window.
+            let needs_you = id != active && ps.view.needs_you(cx);
             let mark = match pane_mark(
                 several,
                 id == active,
                 keyboard_in_panes,
-                waiting.contains(&id),
+                waiting.contains(&id) || needs_you,
             ) {
                 PaneMark::Active => Some(p.pane_active),
                 PaneMark::ActiveQuiet => Some(p.pane_active_quiet),
@@ -6655,6 +6985,21 @@ impl Root {
                         .size_full()
                         .border_2()
                         .border_color(hsla(color)),
+                );
+            }
+            if needs_you {
+                cell = cell.child(
+                    div()
+                        .absolute()
+                        .top(px(2.0))
+                        .left(px(2.0))
+                        .px(px(6.0))
+                        .py(px(1.0))
+                        .rounded(px(3.0))
+                        .bg(hsla(p.warn))
+                        .text_size(px(11.0))
+                        .text_color(hsla(crate::ui::palette::text_on(p.warn)))
+                        .child("Needs you"),
                 );
             }
             // A receiver has the broadcast colour: the whole border, or, when it is also the
@@ -6877,6 +7222,7 @@ impl Render for Root {
         self.check_term_menu(window, cx);
         self.check_tab_menu(window, cx);
         self.check_files_menu(window, cx);
+        self.track_window_question(window, cx);
         // A window resized across the narrow limit shows or hides the left panel (once, after this
         // frame: the layout of the panes follows).
         let width = f32::from(window.viewport_size().width);
@@ -6921,6 +7267,7 @@ impl Render for Root {
             t.set_top(crate::ui::toast::toast_top(self.keychain_waiting));
         });
         self.prune_marks();
+        self.settle_activity();
         let specs: Vec<TabSpec> = self
             .ws
             .tabs
@@ -6962,13 +7309,20 @@ impl Render for Root {
                         .filter_map(|p| p.view.terminal(cx))
                         .find_map(|v| v.read(cx).log_status().badge()),
                     zoomed: t.zoom_indicator().is_some(),
+                    activity: crate::tab_activity::of_tab(
+                        t.layout
+                            .leaves()
+                            .into_iter()
+                            .filter_map(|id| self.ws.pane(id))
+                            .map(|p| p.activity),
+                    ),
                     tint: marking.1,
                     mark: marking.0,
                     // Any pane of the tab, so the look does not depend on which pane is active.
                     private: self.tab_is_private(t),
                     attention: panes::tab_attention(
                         i == self.ws.active,
-                        t.active,
+                        t.zoomed,
                         &self.attention_panes(i, cx),
                     ),
                 }
@@ -7253,6 +7607,11 @@ impl Render for Root {
         }
         if let Some(m) = &self.term_menu {
             root = root.child(m.element());
+        }
+        // The focused pane's question, when the pane is too small for it: below the app's own
+        // dialogs, above everything else.
+        if let Some(layer) = self.window_question_layer(window, cx) {
+            root = root.child(layer);
         }
         for (depth, m) in self.modals.iter().enumerate() {
             root = root.child(crate::ui::modal::backdrop(m.view.clone(), depth));
