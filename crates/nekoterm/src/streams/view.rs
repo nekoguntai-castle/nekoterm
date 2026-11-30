@@ -123,6 +123,9 @@ pub struct StreamView {
     settings: TermSettings,
     theme: Arc<Theme>,
     term: Option<Entity<TerminalView>>,
+    /// The emulator of the last session that showed output: the next session starts from its text
+    /// (see `history`).
+    kept: Option<crate::terminal::Carried>,
     _sub: Option<Subscription>,
     _obs: Option<Subscription>,
     focus: FocusHandle,
@@ -193,6 +196,7 @@ impl StreamView {
             retry_at: None,
             failures: 0,
             resends_password: false,
+            kept: None,
             restart_guard: Default::default(),
             edit: None,
             gate: None,
@@ -263,7 +267,7 @@ impl StreamView {
     pub fn handles(&self, cx: &App) -> Vec<FocusHandle> {
         let mut v = vec![self.focus.clone()];
         if let Some(t) = &self.term {
-            v.push(t.read(cx).focus_handle(cx));
+            v.extend(t.read(cx).handles(cx));
         }
         if let Some(e) = &self.edit {
             v.extend(e.handles(cx));
@@ -416,6 +420,10 @@ impl StreamView {
 
     fn start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // Dropping the previous terminal closes its session and flushes its log.
+        // Its text is kept for the new session (nothing is kept from a session that never printed).
+        if let Some(old) = self.term.as_ref().and_then(|t| t.read(cx).carry()) {
+            self.kept = Some(old);
+        }
         self.term = None;
         self._sub = None;
         self._obs = None;
@@ -481,8 +489,11 @@ impl StreamView {
             self.theme.clone(),
             self.plan.label.clone(),
         );
+        let carry = self.kept.take();
         let view = cx.new(|cx| {
-            TerminalView::from_connected_with(settings, theme, title, connected, cols, rows, cx)
+            TerminalView::from_connected_with(
+                settings, theme, title, connected, carry, cols, rows, cx,
+            )
         });
         self._sub = Some(
             cx.subscribe_in(&view, window, |this, _v, ev, _window, cx| match ev {
