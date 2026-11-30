@@ -45,15 +45,24 @@ impl StreamKind {
 /// The saved login password of a telnet bookmark, in a lease (invariant 1).
 pub type LoginPassword = Arc<Leased<Zeroizing<String>>>;
 
+/// The protocol-specific settings of a [`StreamPlan`]. Replaces split `kind`/`telnet`/`serial`/
+/// `password` fields so contradictory combinations (e.g. `Serial` with a login password) are
+/// unrepresentable.
+#[derive(Clone)]
+pub enum StreamTarget {
+    Telnet {
+        session: TelnetSession,
+        password: Option<LoginPassword>,
+    },
+    Serial(SerialSession),
+}
+
 /// Everything a telnet or serial tab connects from. Cloning shares the (leased) password.
 #[derive(Clone)]
 pub struct StreamPlan {
-    pub kind: StreamKind,
+    pub target: StreamTarget,
     pub label: String,
     pub bookmark_id: Option<String>,
-    pub telnet: Option<TelnetSession>,
-    pub serial: Option<SerialSession>,
-    pub password: Option<LoginPassword>,
     /// What was fingerprinted for this connection (`connect::flow::prepare` sets it for a
     /// bookmark; `None` for quick connect and the command line).
     pub trust: Option<Box<crate::binding_trust::Trust>>,
@@ -69,50 +78,83 @@ pub struct StreamPlan {
 impl std::fmt::Debug for StreamPlan {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("StreamPlan")
-            .field("kind", &self.kind)
+            .field("kind", &self.kind())
             .field("label", &self.label)
-            .field("password", &self.password.is_some())
+            .field("password", &self.password().is_some())
             .finish()
     }
 }
 
 impl StreamPlan {
+    pub fn kind(&self) -> StreamKind {
+        match &self.target {
+            StreamTarget::Telnet { .. } => StreamKind::Telnet,
+            StreamTarget::Serial(_) => StreamKind::Serial,
+        }
+    }
+
+    pub fn telnet(&self) -> Option<&TelnetSession> {
+        match &self.target {
+            StreamTarget::Telnet { session, .. } => Some(session),
+            StreamTarget::Serial(_) => None,
+        }
+    }
+
+    pub fn serial(&self) -> Option<&SerialSession> {
+        match &self.target {
+            StreamTarget::Serial(s) => Some(s),
+            StreamTarget::Telnet { .. } => None,
+        }
+    }
+
+    pub fn password(&self) -> Option<&LoginPassword> {
+        match &self.target {
+            StreamTarget::Telnet { password, .. } => password.as_ref(),
+            StreamTarget::Serial(_) => None,
+        }
+    }
+
+    pub fn set_password(&mut self, pw: Option<LoginPassword>) {
+        if let StreamTarget::Telnet { password, .. } = &mut self.target {
+            *password = pw;
+        }
+    }
+
     /// What to show as the host in lists, titles and log names.
     pub fn host(&self) -> String {
-        match (&self.telnet, &self.serial) {
-            (Some(t), _) => t.host.clone(),
-            (_, Some(s)) => s.port.clone(),
-            _ => String::new(),
+        match &self.target {
+            StreamTarget::Telnet { session, .. } => session.host.clone(),
+            StreamTarget::Serial(s) => s.port.clone(),
         }
     }
 
     /// `host:port` / the device, for history and status.
     pub fn target(&self) -> String {
-        match (&self.telnet, &self.serial) {
-            (Some(t), _) => format!("{}:{}", t.host, t.port),
-            (_, Some(s)) => format!("{} @ {}", s.port, s.baud),
-            _ => String::new(),
+        match &self.target {
+            StreamTarget::Telnet { session, .. } => format!("{}:{}", session.host, session.port),
+            StreamTarget::Serial(s) => format!("{} @ {}", s.port, s.baud),
         }
     }
 
     /// The saved password was decrypted under a lock that has since been taken.
     pub fn is_stale(&self) -> bool {
-        self.password
-            .as_ref()
-            .is_some_and(|p| p.was_wiped_by_lock())
+        self.password().is_some_and(|p| p.was_wiped_by_lock())
     }
 
     /// The session starts with a login automation (a user name or a saved password to answer with).
     pub fn has_login_automation(&self) -> bool {
-        self.telnet
-            .as_ref()
-            .and_then(|t| t.login.as_ref())
-            .is_some_and(|l| !l.username.is_empty() || self.password.is_some())
+        match &self.target {
+            StreamTarget::Telnet { session, password } => session
+                .login
+                .as_ref()
+                .is_some_and(|l| !l.username.is_empty() || password.is_some()),
+            StreamTarget::Serial(_) => false,
+        }
     }
 
     /// Drop the saved password now (login finished, or the tab went away).
     pub fn release_password(&self) {
-        if let Some(p) = &self.password {
+        if let Some(p) = self.password() {
             p.release();
         }
     }
@@ -124,12 +166,12 @@ impl StreamPlan {
         log: Option<LogOverrides>,
     ) -> StreamPlan {
         StreamPlan {
-            kind: StreamKind::Telnet,
+            target: StreamTarget::Telnet {
+                session: t,
+                password: None,
+            },
             label,
             bookmark_id,
-            telnet: Some(t),
-            serial: None,
-            password: None,
             trust: None,
             log,
             terminal: Default::default(),
@@ -145,12 +187,9 @@ impl StreamPlan {
         log: Option<LogOverrides>,
     ) -> StreamPlan {
         StreamPlan {
-            kind: StreamKind::Serial,
+            target: StreamTarget::Serial(s),
             label,
             bookmark_id,
-            telnet: None,
-            serial: Some(s),
-            password: None,
             trust: None,
             log,
             terminal: Default::default(),
@@ -165,7 +204,13 @@ impl StreamPlan {
 // ---------------------------------------------------------------------------
 
 pub fn telnet_options(plan: &StreamPlan, cols: u16, rows: u16) -> Option<TelnetOptions> {
-    let t = plan.telnet.as_ref()?;
+    let StreamTarget::Telnet {
+        session: t,
+        password,
+    } = &plan.target
+    else {
+        return None;
+    };
     let mut o = TelnetOptions::new(cols, rows);
     o.term = t.term.clone();
     o.binary = match t.binary {
@@ -187,7 +232,7 @@ pub fn telnet_options(plan: &StreamPlan, cols: u16, rows: u16) -> Option<TelnetO
         .collect();
     if let Some(l) = &t.login {
         let user = l.username.clone();
-        let lease = plan.password.clone();
+        let lease = password.clone();
         if !user.is_empty() || lease.is_some() {
             let mut script = LoginScript::user_password();
             script.require_remote_echo = l.require_remote_echo;
@@ -335,7 +380,9 @@ pub fn prepare(
             }
             match store.read_secret(secrets.as_ref(), &SecretKey::password(&id), Some(&bookmark)) {
                 Ok(SecretRead::Value(v)) if !v.is_empty() => {
-                    plan.password = Some(store.lease(token, Zeroizing::new(v.expose().to_string())));
+                    plan.set_password(Some(
+                        store.lease(token, Zeroizing::new(v.expose().to_string())),
+                    ));
                     if plan.is_stale() {
                         return Prepared::NeedsUnlock { bookmark_title: title };
                     }
@@ -411,7 +458,9 @@ mod tests {
     fn login_automation_answers_with_the_user_and_the_leased_password() {
         let store = Store::open_in_memory().expect("store");
         let mut plan = StreamPlan::from_telnet("t".into(), None, telnet_with_login("admin"), None);
-        plan.password = Some(store.lease(store.lock_token(), Zeroizing::new("pw".to_string())));
+        plan.set_password(Some(
+            store.lease(store.lock_token(), Zeroizing::new("pw".to_string())),
+        ));
         let (script, mut provider) = telnet_options(&plan, 80, 24)
             .expect("options")
             .login
@@ -425,7 +474,7 @@ mod tests {
         assert!(provider(&LoginField::Password).is_some());
         assert!(provider(&LoginField::Other("x".into())).is_none());
         // The vault locks: the very next question gets no password, so the automation is cancelled.
-        plan.password.as_ref().expect("lease").release();
+        plan.password().expect("lease").release();
         assert!(provider(&LoginField::Password).is_none());
     }
 
@@ -438,7 +487,7 @@ mod tests {
         v.init("correct horse battery").expect("init");
         let mut plan = StreamPlan::from_telnet("t".into(), None, telnet_with_login("admin"), None);
         let token = store.lock_token();
-        plan.password = Some(store.lease(token, Zeroizing::new("pw".to_string())));
+        plan.set_password(Some(store.lease(token, Zeroizing::new("pw".to_string()))));
         assert!(!plan.is_stale());
         v.lock();
         assert!(plan.is_stale(), "the lease was wiped by the lock");

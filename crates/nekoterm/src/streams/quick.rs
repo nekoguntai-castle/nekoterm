@@ -204,16 +204,17 @@ mod tests {
 
     fn tel(t: &str) -> (String, u16) {
         let p = parse(t).expect("recognised").expect("valid");
-        let s = p.telnet.expect("telnet");
-        (s.host, s.port)
+        let s = p.telnet().expect("telnet");
+        (s.host.clone(), s.port)
     }
 
     fn ser(t: &str) -> nekoterm_store::model::SerialSession {
         parse(t)
             .expect("recognised")
             .expect("valid")
-            .serial
+            .serial()
             .expect("serial")
+            .clone()
     }
 
     #[test]

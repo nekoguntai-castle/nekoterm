@@ -4,17 +4,24 @@
 use nekoterm_core::stream::StateChange;
 use nekoterm_core::telnet::{LoginState, Negotiated};
 
+/// Exclusive link lifecycle of a stream session (contradictory states like `connecting && connected`
+/// or `relinked` without ever connecting are unrepresentable).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum LinkState {
+    #[default]
+    Idle,
+    /// `Connecting` seen, `Connected` not yet.
+    Connecting,
+    /// The transport is up (input is accepted). `relinked`: serial device came back at least once.
+    Connected { relinked: bool },
+    /// Serial: the device went away after connecting and is being waited for.
+    LinkDown { relinked: bool },
+}
+
 /// Connection state of a stream session. One value per tab, updated only from the event stream.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct StreamStatus {
-    /// `Connecting` seen, `Connected` not yet.
-    pub connecting: bool,
-    /// The transport is up (input is accepted).
-    pub connected: bool,
-    /// Serial: the device is gone and being waited for.
-    pub link_down: bool,
-    /// Serial: the device came back at least once after it went away.
-    pub relinked: bool,
+    pub link: LinkState,
     /// Telnet: the options negotiated so far.
     pub negotiated: Option<Negotiated>,
     /// Telnet: where login automation is.
@@ -24,25 +31,48 @@ pub struct StreamStatus {
 impl StreamStatus {
     pub fn apply(&mut self, ch: &StateChange) {
         match ch {
-            StateChange::Connecting => {
-                self.connecting = true;
-                self.connected = false;
-                self.link_down = false;
+            StateChange::Connecting => self.link = LinkState::Connecting,
+            StateChange::Connected => self.link = LinkState::Connected { relinked: false },
+            StateChange::LinkDown => {
+                self.link = LinkState::LinkDown {
+                    relinked: self.relinked(),
+                };
             }
-            StateChange::Connected => {
-                self.connecting = false;
-                self.connected = true;
-                self.link_down = false;
-            }
-            StateChange::LinkDown => self.link_down = true,
-            StateChange::LinkUp => {
-                self.link_down = false;
-                self.relinked = true;
-            }
+            StateChange::LinkUp => self.link = LinkState::Connected { relinked: true },
             StateChange::Negotiated(n) => self.negotiated = Some(*n),
             StateChange::Login(l) => self.login = Some(*l),
             _ => {}
         }
+    }
+
+    pub fn is_connecting(&self) -> bool {
+        matches!(self.link, LinkState::Connecting)
+    }
+
+    /// The transport is currently up and accepting input.
+    pub fn is_connected(&self) -> bool {
+        matches!(self.link, LinkState::Connected { .. })
+    }
+
+    /// Serial: the device is currently unplugged and being waited for.
+    pub fn is_link_down(&self) -> bool {
+        matches!(self.link, LinkState::LinkDown { .. })
+    }
+
+    /// The transport reached `Connected` at least once (stays true while serial is `LinkDown`, so
+    /// an unplug that ends the session is classified as "Disconnected", not "Not connected").
+    pub fn was_connected(&self) -> bool {
+        matches!(
+            self.link,
+            LinkState::Connected { .. } | LinkState::LinkDown { .. }
+        )
+    }
+
+    pub fn relinked(&self) -> bool {
+        matches!(
+            self.link,
+            LinkState::Connected { relinked: true } | LinkState::LinkDown { relinked: true }
+        )
     }
 
     /// The login automation reached a state it will not leave.
@@ -65,7 +95,7 @@ impl StreamStatus {
 /// saved password to answer with). Then the pane is at its terminal only once the automation
 /// reached a state it will not leave; before it has said anything (`login == None`) it is not.
 pub fn at_terminal(st: &StreamStatus, login_planned: bool) -> bool {
-    if !st.connected || st.link_down {
+    if !st.is_connected() {
         return false;
     }
     if login_planned {
@@ -94,18 +124,18 @@ pub fn login_text(l: LoginState) -> &'static str {
 
 /// A short line for the tab's status bar.
 pub fn status_text(st: &StreamStatus, serial: bool) -> String {
-    if st.connecting && !st.connected {
+    if st.is_connecting() {
         return "Connecting...".into();
     }
-    if st.link_down {
+    if st.is_link_down() {
         return "Link down, waiting for the device...".into();
     }
-    let mut s = if st.connected {
+    let mut s = if st.is_connected() {
         "Connected".to_string()
     } else {
         "Not connected".to_string()
     };
-    if serial && st.relinked {
+    if serial && st.relinked() {
         s.push_str(" (device reattached)");
     }
     if let Some(l) = st.login.filter(|l| !matches!(l, LoginState::Done)) {
@@ -173,5 +203,21 @@ mod tests {
         }
         s.apply(&StateChange::LinkDown);
         assert!(!at_terminal(&s, true) && !at_terminal(&s, false));
+    }
+
+    #[test]
+    fn link_state_tracks_was_connected_and_relinked_without_contradictions() {
+        let mut s = StreamStatus::default();
+        assert!(!s.was_connected() && !s.is_connected() && !s.is_connecting());
+        s.apply(&StateChange::Connecting);
+        assert!(s.is_connecting() && !s.was_connected() && !s.is_connected());
+        s.apply(&StateChange::Connected);
+        assert!(s.was_connected() && s.is_connected() && !s.relinked());
+        s.apply(&StateChange::LinkDown);
+        assert!(s.was_connected() && !s.is_connected() && s.is_link_down() && !s.relinked());
+        s.apply(&StateChange::LinkUp);
+        assert!(s.was_connected() && s.is_connected() && !s.is_link_down() && s.relinked());
+        s.apply(&StateChange::LinkDown);
+        assert!(s.was_connected() && !s.is_connected() && s.is_link_down() && s.relinked());
     }
 }
