@@ -374,6 +374,7 @@ impl LocalView {
         vec![
             self.focus.clone(),
             self.path_field.read(cx).focus_handle(cx),
+            self.filter_field.read(cx).focus_handle(cx),
         ]
     }
 
