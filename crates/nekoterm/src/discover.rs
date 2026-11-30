@@ -53,7 +53,6 @@ pub fn group_of(a: &Action) -> Group {
         | Action::SwitchToTab { .. }
         | Action::RenameTab => Group::Tabs,
         Action::SplitPane { .. }
-        | Action::SplitPaneSameBookmark { .. }
         | Action::SplitPaneLocal { .. }
         | Action::ClosePane
         | Action::FocusPane { .. }
@@ -352,7 +351,7 @@ mod tests {
             r.keys,
             vec!["Ctrl+Shift+/".to_string(), "Ctrl+?".to_string()]
         );
-        // Plain F1 is free (Ctrl+Shift+F1 is the same-bookmark split, a different chord).
+        // Plain F1 is free (and Ctrl+Shift+F1 is unbound by default).
         let f1 = crate::actions::Chord::parse("f1").expect("chord");
         assert_eq!(default_map().lookup(&f1), None, "F1 is not bound");
     }
