@@ -318,6 +318,11 @@ pub struct Tab {
     /// Shown on the strip: the user's name, else the origin (first) pane's label
     /// (`Workspace::refresh_titles`).
     pub title: String,
+    /// The pane the tab was created with: its label is the tab's automatic label for as long as it
+    /// exists (then the first pane of the layout takes over and becomes the origin). A tab built from
+    /// another one (`feat/drop-tab-to-split`: dock a tab as a split) keeps the target tab's origin
+    /// and name.
+    pub origin: PaneId,
     /// The name the user gave the tab ("Rename tab"), kept for the tab's life. `None`: automatic.
     pub name: Option<String>,
     pub layout: Layout,
@@ -346,6 +351,17 @@ impl ZoomIndicator {
 }
 
 impl Tab {
+    /// The pane whose label the tab shows: its origin while that pane is in the tab, else the first
+    /// pane of the layout.
+    pub fn label_pane(&self) -> PaneId {
+        let leaves = self.layout.leaves();
+        if leaves.contains(&self.origin) {
+            self.origin
+        } else {
+            leaves.first().copied().unwrap_or(self.active)
+        }
+    }
+
     /// None unless the tab is zoomed on a pane that is in its layout among two or more panes.
     pub fn zoom_indicator(&self) -> Option<ZoomIndicator> {
         let z = self.zoomed?;
@@ -404,6 +420,7 @@ impl<S> Workspace<S> {
             id: tab_id,
             title,
             name: None,
+            origin: pane,
             layout: Layout::Leaf(pane),
             active: pane,
             zoomed: None,
@@ -619,6 +636,9 @@ impl<S> Workspace<S> {
             }
             _ => {
                 let t = &mut self.tabs[i];
+                if t.origin == id {
+                    t.origin = t.layout.first_leaf();
+                }
                 if t.active == id {
                     t.active = next.unwrap_or_else(|| t.layout.first_leaf());
                 }
@@ -707,11 +727,19 @@ impl<S: PaneEntry> Workspace<S> {
                 t.title = n.to_string();
                 continue;
             }
-            let origin = t.layout.leaves().first().copied().unwrap_or(t.active);
+            let origin = t.label_pane();
             if let Some(s) = self.panes.get(&origin) {
                 t.title = s.pane_title().to_string();
             }
         }
+    }
+
+    /// The automatic label of a tab (its origin pane's), whatever name it has. None for an unknown tab.
+    pub fn auto_label(&self, tab_id: u64) -> Option<String> {
+        let t = self.tabs.iter().find(|t| t.id == tab_id)?;
+        self.panes
+            .get(&t.label_pane())
+            .map(|s| s.pane_title().to_string())
     }
 
     /// Name a tab (by id); an empty name gives it back its automatic label. False when there is
@@ -983,6 +1011,35 @@ mod tests {
         ws.close_pane(p[0]);
         ws.refresh_titles();
         assert_eq!(ws.tabs[0].title, "Files - prod");
+    }
+
+    #[test]
+    fn the_label_is_the_origin_pane_even_when_it_is_not_the_first_leaf() {
+        let p = ids(2);
+        let mut ws: Workspace<Fake> = Workspace::default();
+        ws.push_tab(1, "a".into(), p[0], fake("a"));
+        add(&mut ws, 0, Axis::Horizontal, p[1], fake("b"));
+        // Another pane came to the front of the layout (a tab docked as a split, say).
+        ws.tabs[0].layout = split(
+            Axis::Horizontal,
+            vec![Layout::Leaf(p[1]), Layout::Leaf(p[0])],
+        );
+        ws.refresh_titles();
+        assert_eq!(ws.tabs[0].title, "a", "the origin, not the first leaf");
+        assert_eq!(ws.tabs[0].label_pane(), p[0]);
+        // The origin closes: the first leaf takes over and stays the origin.
+        ws.close_pane(p[0]);
+        ws.refresh_titles();
+        assert_eq!(ws.tabs[0].title, "b");
+        assert_eq!(ws.tabs[0].origin, p[1]);
+        assert_eq!(ws.auto_label(1).as_deref(), Some("b"));
+        assert!(ws.set_tab_name(1, Some("db".into())));
+        assert_eq!(
+            ws.auto_label(1).as_deref(),
+            Some("b"),
+            "the automatic label ignores the name"
+        );
+        assert_eq!(ws.auto_label(9), None);
     }
 
     #[test]

@@ -63,7 +63,7 @@ behaviour of the window itself.
   nothing about a Private connection was saved to open again), the same three always with a local shell ("with a local shell"), the same three with the pane's bookmark (through the ordinary bookmark
   flow; a bookmark that changed since the pane opened asks first, as a reconnect does), close pane, focus pane (left, right, up,
   down, next, previous), resize pane (a percentage of the split) and zoom. Default chords (none taken by the terminal-use rules in
-  `actions.rs`): Ctrl+Shift+D split right, Ctrl+Shift+S split down, Ctrl+Alt+Shift+D / S split right / down with the same bookmark, Ctrl+Shift+X close pane, Ctrl+Shift+Z zoom, Alt+Shift+arrows
+  `actions.rs`): Ctrl+Shift+D split right, Ctrl+Shift+S split down, Ctrl+Shift+F1 / F2 split right / down with the same bookmark, Ctrl+Shift+X close pane, Ctrl+Shift+Z zoom, Alt+Shift+arrows
   focus, Ctrl+Alt+Shift+arrows resize; the others are in the palette. A pane is never smaller than 200 x 100 px: a split that
   would make one is refused with a message, and a resize, a divider drag or a shrinking window keeps every pane at that minimum
   while the space allows it. When the active pane closes (or ends) the next pane in layout order takes the keyboard, else the
@@ -84,7 +84,7 @@ behaviour of the window itself.
 
 * **Broadcast typing** (`ui/broadcast.rs` the state and the pure functions, `Root::typed_in` / `paste_in` the delivery,
   `Root::broadcast_bar`): what you type in the active pane also goes to other panes, from the command palette ("Broadcast
-  typing to this tab's panes", "Broadcast typing to all tabs", "Stop broadcast typing"), or Ctrl+Alt+Shift+B (this tab), Ctrl+Alt+Shift+A (all tabs) and Ctrl+Alt+Shift+X (stop). The start chords have three modifiers and the first press asks (and remembers), so it is
+  typing to this tab's panes", "Broadcast typing to all tabs", "Stop broadcast typing"), or Ctrl+Shift+F3 (this tab), Ctrl+Shift+F4 (all tabs) and Ctrl+Shift+F5 (stop). The first press of a start chord asks (and remembers), so it is
   never turned on by a slip; a chord bound to a start action in an imported file asks before its first run, like a binding
   that opens a bookmark, and none of these actions can take the copy and paste chords. Scope "tab" takes the eligible panes of the
   tab it was started in and **belongs to that tab: showing another tab ends it** (with a toast). Scope "all tabs" takes
@@ -201,6 +201,25 @@ single keyboard owner from state.
   keeps explicit variants: "Split pane ... with a local shell" (any pane) and "... with the same bookmark" (any pane that
   came from a bookmark, local profiles included).
 * **Default keys added in rc.4** (through `NEW_DEFAULTS`, so a chord the user already bound to something else stays theirs
-  and the action goes without its default): Reconnect this tab Ctrl+Shift+R, New group Ctrl+Shift+G, split with the same
-  bookmark Ctrl+Alt+Shift+D (right) and Ctrl+Alt+Shift+S (down), broadcast to this tab Ctrl+Alt+Shift+B, to all tabs
-  Ctrl+Alt+Shift+A, stop broadcast Ctrl+Alt+Shift+X.
+  and the action goes without its default): Reconnect this tab Ctrl+Shift+R, New group Ctrl+Shift+F6 (not G: scrollback search uses Ctrl+Shift+G), split with the same
+  bookmark Ctrl+Shift+F1 (right) and Ctrl+Shift+F2 (down), broadcast to this tab Ctrl+Shift+F3, to all tabs
+  Ctrl+Shift+F4, stop broadcast Ctrl+Shift+F5. They are function keys on purpose: Ctrl+Alt+Shift+letter is what AltGr+Shift+letter produces on some layouts.
+* **Review follow-ups (rc.4).**
+  * A local tab shows the running program's own title after its stable label, in dimmer text and cut short with an ellipsis
+    ("PowerShell · vim notes"; `tab_label::local_secondary`). A shell's default title (its own path) and a title equal to the
+    label are not shown. It is for reading only: the stable part always comes first and the label never takes it.
+  * A tab keeps an **origin** pane (`Tab::origin`, set when the tab is made): its label is the tab's automatic label for as long
+    as that pane exists, then the first pane of the layout takes over. The update-restore snapshot puts the tab's name on the
+    origin pane's record. `feat/drop-tab-to-split` (dock a tab as a split) must keep the target tab's origin and name when it
+    joins the layouts.
+  * Rename tab: the field starts with the name the person gave (empty when there is none), never the automatic label. An answer
+    equal to the automatic label, or that label cut with "…", means no name (`tab_label::name_to_store`).
+  * A tab that was retargeted with "Edit and retry" is called by what it is connected to now (its label follows the edit), and a
+    plain split of it opens a local shell with a toast, never a session to the bookmark or address it was opened from.
+  * A split of a quick-connect pane writes nothing to the history and starts in the source pane's "Save as bookmark" phase:
+    it never makes an offer of its own.
+  * A held key repeats none of: split (any of the three), reconnect, rename. Reconnecting a live session always asks, whatever
+    "confirm on close" says; a session that is down reconnects at once.
+  * The new default keys avoid Ctrl+Alt+Shift+letter: on some layouts AltGr+Shift+letter types a letter (Polish programmers'
+    Ą, Ś, Ź), and the key handler now lets any Ctrl+Alt key whose text differs from the key (ignoring case) through as text, Shift
+    or not. The split and broadcast defaults are Ctrl+Shift+F1 to F5.

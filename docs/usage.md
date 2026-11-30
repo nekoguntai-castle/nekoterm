@@ -18,10 +18,10 @@ Back to the [README](../README.md). Links and command-line forms are in
 | mouse drag, double click, triple click | select text, word, line |
 | Ctrl+Shift+Y | open the Files pane (SFTP) for the active SSH pane's host (the same as the **Files** button on the pane's top right corner) |
 | Ctrl+Shift+R | reconnect this tab (SSH, telnet, serial) |
-| Ctrl+Shift+G | new bookmark group |
+| Ctrl+Shift+F6 | new bookmark group (Ctrl+Shift+G is left to Find in terminal) |
 | Ctrl+Shift+D / Ctrl+Shift+S | split the pane right / down: on an SSH, telnet or serial pane this opens another session to the same host (a Private pane, a local pane and a Files pane get a local shell); "Split pane ... with a local shell" in the palette always opens a shell |
-| Ctrl+Alt+Shift+D / Ctrl+Alt+Shift+S | split right / down with the same bookmark |
-| Ctrl+Alt+Shift+B / Ctrl+Alt+Shift+A / Ctrl+Alt+Shift+X | broadcast typing to this tab's panes / to all tabs (on and off) / stop broadcast. Starting asks the first time |
+| Ctrl+Shift+F1 / Ctrl+Shift+F2 | split right / down with the same bookmark |
+| Ctrl+Shift+F3 / Ctrl+Shift+F4 / Ctrl+Shift+F5 | broadcast typing to this tab's panes / to all tabs (on and off) / stop broadcast. Starting asks the first time |
 | palette, tab right-click menu, double click on a tab | **Rename tab** (an empty name restores the automatic one) |
 | right click | in the terminal: the menu (see below); with a full-screen program that uses the mouse the click goes to the program, hold Shift to get the menu |
 | Ctrl+Shift+B | toggle the sidebar (width is draggable and remembered) |
@@ -37,7 +37,7 @@ All shortcuts can be rebound in Settings, Keybindings (conflicts are detected; o
 
 ## Tab names
 
-A tab is called by what it was opened as, and the name does not change while you work: a local tab shows its shell ("PowerShell", "Command Prompt", "Git Bash", "bash"), an SSH, telnet or serial tab shows the bookmark's title or the address you connected to. With several panes in a tab the name stays that of the tab's first session, whichever pane has the keyboard. The title a program sets for itself (often a path or the running command) is not used for the name; it shows under the name when you rest the pointer on the tab. Long names end in "…" and the tooltip shows the whole text. Tabs share the free width of the strip up to a maximum.
+A tab is called by what it was opened as, and the name does not change while you work: a local tab shows its shell ("PowerShell", "Command Prompt", "Git Bash", "bash"), an SSH, telnet or serial tab shows the bookmark's title or the address you connected to. With several panes in a tab the name stays that of the tab's first session, whichever pane has the keyboard. The title a program sets for itself (often a path or the running command) is not used for the name. On a local tab it follows the name in dimmer text ("PowerShell · vim notes"), and on any tab it is shown when you rest the pointer on the tab. Long names end in "…" and the tooltip shows the whole text. Tabs share the free width of the strip up to a maximum.
 
 To name a tab yourself, use **Rename tab** (command palette, the tab's right-click menu, or double click the tab). Leave the name empty to go back to the automatic one. The name stays with the tab until you close it, and comes back after an update if you reopen your tabs.
 

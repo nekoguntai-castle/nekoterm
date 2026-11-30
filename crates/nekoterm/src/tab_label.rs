@@ -72,6 +72,48 @@ pub fn clean_name(raw: &str) -> Option<String> {
     (!t.is_empty()).then_some(t)
 }
 
+/// Longest secondary text on a tab.
+pub const SECONDARY_MAX: usize = 24;
+
+/// The program's own title shown after a local tab's label ("PowerShell · vim notes"), so a tab
+/// still says what runs in it. Sanitised and short (an ellipsis when cut). `None` when there is
+/// nothing to add: no title, the label again, or a shell's default title, which is the shell's
+/// own path ("C:\Program Files\PowerShell\7\pwsh.exe") and says nothing a person wants to read.
+/// Text for display only, styled below the stable part; it never becomes the label.
+pub fn local_secondary(label: &str, shell: &str, osc: &str) -> Option<String> {
+    // Judged whole, then cut: a long path must not slip through because its ".exe" was cut off.
+    let t = display_text(osc, 200);
+    let lower = t.to_ascii_lowercase();
+    let drive = t.len() >= 3 && t.as_bytes()[1] == b':' && matches!(t.as_bytes()[2], b'\\' | b'/');
+    let pathlike = drive
+        || t.starts_with('/')
+        || t.starts_with('\\')
+        || t.starts_with('~')
+        || lower.ends_with(".exe")
+        || lower.contains(".exe ");
+    if t.is_empty() || pathlike || t.eq_ignore_ascii_case(label) || t.eq_ignore_ascii_case(shell) {
+        return None;
+    }
+    Some(display_text(&t, SECONDARY_MAX))
+}
+
+/// The name to keep for an answer in the Rename dialog. `auto` is the tab's automatic label. An
+/// empty answer, the automatic label itself, or the automatic label cut short with "…" (a tab
+/// that was copied out of the strip) means "no name": the tab keeps following its pane. A cut
+/// text is never kept as a name.
+pub fn name_to_store(answer: &str, auto: &str) -> Option<String> {
+    let name = clean_name(answer)?;
+    if name == auto {
+        return None;
+    }
+    if let Some(prefix) = name.strip_suffix('\u{2026}')
+        && auto.starts_with(prefix)
+    {
+        return None;
+    }
+    Some(name)
+}
+
 /// The tooltip of a tab: its full label, and the shell's own title under it when that says
 /// something else. `secondary` is the focused pane's terminal title, untrusted: sanitised here.
 pub fn tooltip(label: &str, secondary: &str) -> String {
@@ -95,6 +137,9 @@ pub enum SplitTarget {
     /// A Private pane: nothing about it was saved, so there is nothing to open again. The split
     /// is a local shell, and the person is told why.
     PrivateLocalShell,
+    /// A pane that was retargeted by "Edit and retry": its bookmark or address is no longer where it
+    /// is connected, so the split is a local shell and the person is told why.
+    EditedLocalShell,
 }
 
 /// What the pane being split is.
@@ -104,6 +149,9 @@ pub struct SplitSource<'a> {
     /// A file browser pane: its split is a shell like a local pane's.
     pub files: bool,
     pub private: bool,
+    /// The pane was retargeted by "Edit and retry" (it is connected somewhere else than its
+    /// bookmark or address says).
+    pub edited: bool,
     pub bookmark_id: Option<&'a str>,
     /// The address a (non-private) quick connect was opened from.
     pub quick_text: Option<&'a str>,
@@ -120,6 +168,9 @@ pub fn split_target(src: &SplitSource, local_only: bool) -> SplitTarget {
     }
     if src.private {
         return SplitTarget::PrivateLocalShell;
+    }
+    if src.edited {
+        return SplitTarget::EditedLocalShell;
     }
     if let Some(b) = src.bookmark_id {
         return SplitTarget::Bookmark(b.to_string());
@@ -231,6 +282,7 @@ mod tests {
             kind,
             files: false,
             private: false,
+            edited: false,
             bookmark_id: None,
             quick_text: None,
         }
@@ -321,5 +373,88 @@ mod tests {
             ..src(PaneKind::Remote)
         };
         assert_eq!(split_target(&p, true), SplitTarget::LocalShell);
+    }
+
+    #[test]
+    fn a_local_tab_shows_the_programs_title_as_secondary_text() {
+        assert_eq!(
+            local_secondary("PowerShell", "PowerShell", "vim notes"),
+            Some("vim notes".into())
+        );
+        // Nothing to add: empty, the label itself, or a shell's default title (its path).
+        assert_eq!(local_secondary("PowerShell", "PowerShell", ""), None);
+        assert_eq!(
+            local_secondary("PowerShell", "PowerShell", "powershell"),
+            None
+        );
+        // The shell's own name (the default title of the tab) is not a program: "~ · bash" says nothing.
+        assert_eq!(local_secondary("~", "bash", "bash"), None);
+        for path in [
+            "C:\\Program Files\\PowerShell\\7\\pwsh.exe",
+            "C:/Windows/System32/cmd.exe",
+            "/usr/bin/bash",
+            "~/src",
+            "Administrator: C:\\Windows\\system32\\cmd.exe",
+        ] {
+            // Only a leading path or a ".exe" is dropped; the last form ends in ".exe".
+            assert_eq!(local_secondary("x", "x", path), None, "{path}");
+        }
+    }
+
+    #[test]
+    fn the_secondary_text_is_sanitised_and_cut_with_an_ellipsis() {
+        let s = local_secondary("bash", "bash", &"y".repeat(100)).expect("text");
+        assert_eq!(s.chars().count(), SECONDARY_MAX);
+        assert!(s.ends_with('\u{2026}'));
+        assert_eq!(
+            local_secondary("bash", "bash", "a\u{202e}b\nc\x1b"),
+            Some("ab c".into())
+        );
+    }
+
+    #[test]
+    fn an_answer_that_is_the_automatic_label_is_no_name() {
+        assert_eq!(name_to_store("db", "prod"), Some("db".into()));
+        assert_eq!(name_to_store("", "prod"), None);
+        assert_eq!(name_to_store("  ", "prod"), None);
+        assert_eq!(name_to_store("prod", "prod"), None, "the label itself");
+        assert_eq!(name_to_store(" prod ", "prod"), None);
+        let long = "z".repeat(100);
+        let auto = pane_label(PaneKind::Remote, &long, None);
+        assert!(auto.ends_with('\u{2026}'));
+        assert_eq!(
+            name_to_store(&auto, &auto),
+            None,
+            "a cut label is not a name"
+        );
+        let cut = format!("{}\u{2026}", &auto[..10]);
+        assert_eq!(name_to_store(&cut, &auto), None, "nor a shorter cut of it");
+        assert_eq!(
+            name_to_store("zzz\u{2026}", "other"),
+            Some("zzz\u{2026}".into()),
+            "an ellipsis the person typed in a name that is not a cut label stays"
+        );
+    }
+
+    #[test]
+    fn an_edited_retry_pane_does_not_split_to_its_old_target() {
+        let b = SplitSource {
+            edited: true,
+            bookmark_id: Some("b1"),
+            ..src(PaneKind::Remote)
+        };
+        assert_eq!(split_target(&b, false), SplitTarget::EditedLocalShell);
+        assert!(
+            !splits_to_same_host(&b),
+            "the menu does not promise the old host"
+        );
+        let q = SplitSource {
+            edited: true,
+            quick_text: Some("me@host"),
+            ..src(PaneKind::Remote)
+        };
+        assert_eq!(split_target(&q, false), SplitTarget::EditedLocalShell);
+        // The explicit local split is a local shell all the same.
+        assert_eq!(split_target(&q, true), SplitTarget::LocalShell);
     }
 }

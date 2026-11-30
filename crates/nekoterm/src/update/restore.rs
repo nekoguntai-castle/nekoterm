@@ -374,7 +374,7 @@ mod tests {
                 kind: TabKind::Bookmark {
                     id: format!("b{i}"),
                 },
-                title: "x{202e}".repeat(100),
+                title: "x\u{202e}".repeat(100),
                 name: None,
             })
             .chain([
