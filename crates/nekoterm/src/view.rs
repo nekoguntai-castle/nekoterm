@@ -1015,11 +1015,6 @@ impl TerminalView {
         }
     }
 
-    /// A program in the terminal has asked for mouse events (a click is for it, not for us).
-    pub fn mouse_reporting(&self) -> bool {
-        self.mode().intersects(TermMode::MOUSE_MODE)
-    }
-
     fn mode(&self) -> TermMode {
         self.terminal
             .as_ref()

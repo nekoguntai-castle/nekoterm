@@ -198,9 +198,10 @@ check "Duplicate titled the copy 'Fixture (copy)'" '[ "$(dbc "select count(*) fr
 key Escape 1.0
 shot 34-sidebar-after-import
 # --- context menu on a bookmark
-$XI click $((WX+60)) $((WY+112)) 3; sleep 0.8
+# The left panel has a 32 px Show switch above the list: its rows and their menus sit 32 px lower.
+$XI click $((WX+60)) $((WY+144)) 3; sleep 0.8
 shot 35-context-menu
-$XI click $((WX+89)) $((WY+216)); sleep 2.0   # "Edit..." (one row lower since "Open files" joined the menu)
+$XI click $((WX+89)) $((WY+248)); sleep 2.0   # "Edit..." (one row lower since "Open files" joined the menu)
 shot 36-edit-existing-bookmark
 # "Test connection" runs the login without opening a tab and shows the structured result
 $XI click $((WX+630)) $((WY+582)); sleep 4.5
@@ -208,8 +209,8 @@ shot 36b-test-connection-result
 key Escape 1.0
 # --- delete the imported duplicate (last row) with a confirmation. (A duplicate has not been used, so it is
 # not in Recent: one row fewer than when copies carried the original's history.)
-$XI click $((WX+60)) $((WY+216)) 3; sleep 0.6
-$XI click $((WX+97)) $((WY+459)); sleep 1.0   # "Delete..."
+$XI click $((WX+60)) $((WY+248)) 3; sleep 0.6
+$XI click $((WX+97)) $((WY+491)); sleep 1.0   # "Delete..."
 shot 37-delete-confirmation
 # A dangerous dialog starts on Cancel: Tab to the button, then Enter.
 key Tab 0.3; key Return 1.8

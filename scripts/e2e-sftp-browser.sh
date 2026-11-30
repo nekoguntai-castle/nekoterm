@@ -332,9 +332,10 @@ A0=$(accepted)
 start_app
 sleep 4   # the sidebar fills a moment after the window opens (more slowly on a busy machine)
 shot s30-bookmarks
-click 100 86 3 0.8
+# The left panel has a 32 px Show switch above the bookmark list (rc.4 #1): rows sit 32 px lower.
+click 100 118 3 0.8
 shot s31-bookmark-menu
-click "${MENU_FILES_X:-150}" "${MENU_FILES_Y:-155}" 1 3
+click "${MENU_FILES_X:-150}" "${MENU_FILES_Y:-187}" 1 3
 shot s32-unlock-for-files
 $XI type "$MASTER"; $XI key Return; sleep 4
 shot s33-files-from-bookmark
