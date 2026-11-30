@@ -1626,12 +1626,12 @@ impl BookmarkEditor {
                 .cursor_pointer()
                 .on_click(move |e, w, app| pick(e, w, app))
                 .on_key_down(crate::ui::widgets::radio_keys(i, picks.clone()));
-            // Outside the swatch: its own 2 px border is the "chosen" mark and stays visible.
-            let base = crate::ui::widgets::focus_ring(base, p);
             let el = if v.is_empty() {
+                // A fill of its own, so the ring goes outside (see `ring_refinement`).
                 base.flex()
                     .items_center()
                     .justify_center()
+                    .bg(hsla(p.input_bg))
                     .text_size(px(12.0))
                     .text_color(hsla(p.text_dim))
                     .child("\u{00d7}")
@@ -1639,6 +1639,9 @@ impl BookmarkEditor {
                 let col = nekoterm_store::Color::parse(v).unwrap_or_default();
                 base.bg(hsla(col))
             };
+            // Outside the swatch: its own 2 px border is the "chosen" mark and stays visible.
+            // After the fill is set: the ring's kind depends on it.
+            let el = crate::ui::widgets::focus_ring(el, p);
             row = row.child(el);
         }
         row.into_any_element()
