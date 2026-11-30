@@ -614,7 +614,7 @@ pub struct CleanupReport {
 }
 
 /// What the carried report keeps between attempts.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Carry {
     files_completed: u64,
     files_skipped: u64,
@@ -629,7 +629,7 @@ struct Carry {
     warnings: Vec<Untrusted>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Inner {
     /// Destinations with a temporary file of ours (`FileState::Temp` only).
     files: HashMap<Vec<u8>, FileState>,
@@ -662,6 +662,34 @@ pub struct TempFiles {
     inflight: Arc<Inflight>,
     /// Something was put on the `superseded` list since the last sweep (so the common case needs no lock).
     dirty: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl TempFiles {
+    /// Detached copy of this ledger for a requeued transfer entry so two queue entries never
+    /// alias live `Mutex<Inner>` or `Inflight` state. When `keep_live` is `false` (the previous
+    /// entry's cancel clean-up is actively removing its partial files), only the completed/kept
+    /// file records are carried over.
+    pub(crate) fn fork_ledger(&self, keep_live: bool) -> TempFiles {
+        let g = self.lock();
+        let inner = if keep_live {
+            g.clone()
+        } else {
+            Inner {
+                done: g.done.clone(),
+                done_names: g.done_names.clone(),
+                sticky: g.sticky,
+                carry: g.carry.clone(),
+                not_ours: g.not_ours.clone(),
+                ..Inner::default()
+            }
+        };
+        let has_superseded = !inner.superseded.is_empty();
+        TempFiles {
+            inner: Arc::new(Mutex::new(inner)),
+            inflight: Arc::new(Inflight::default()),
+            dirty: Arc::new(std::sync::atomic::AtomicBool::new(has_superseded)),
+        }
+    }
 }
 
 impl std::fmt::Debug for TempFiles {

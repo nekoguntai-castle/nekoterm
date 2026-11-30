@@ -426,6 +426,36 @@ fn overlapping_breaks_never_end_each_other_early() {
 }
 
 #[test]
+fn send_break_works_after_unplug_and_reconnect_during_break() {
+    let dev1 = Device::new();
+    let world = World::new(Some(dev1.clone()), None);
+    let (s, mut ev) = open(&world, reconnecting());
+    ev.wait("connected", |_| s.state() == SessionState::Running);
+    s.send_break(Duration::from_secs(5)).unwrap();
+    // Unplug while the 5s BREAK deadline is still active.
+    unplug(&world, &dev1);
+    ev.wait("link down", |e| {
+        e.iter()
+            .any(|x| matches!(x, SessionEvent::StateChanged(StateChange::LinkDown)))
+    });
+    // Plug in a fresh device and wait for reconnect.
+    let dev2 = Device::new();
+    *world.plugged.lock().unwrap() = Some(dev2.clone());
+    ev.wait("link up", |e| {
+        e.iter()
+            .any(|x| matches!(x, SessionEvent::StateChanged(StateChange::LinkUp)))
+    });
+    // A new send_break on the reconnected device must actually call set_break on dev2.
+    s.send_break(Duration::from_millis(80)).unwrap();
+    assert!(
+        dev2.events().iter().any(|e| e == "set_break"),
+        "reconnected port must receive set_break after unplug cleared prior BREAK: {:?}",
+        dev2.events()
+    );
+    s.close();
+}
+
+#[test]
 fn a_break_is_cleared_before_the_port_is_released() {
     let dev = Device::new();
     let world = World::new(Some(dev.clone()), None);

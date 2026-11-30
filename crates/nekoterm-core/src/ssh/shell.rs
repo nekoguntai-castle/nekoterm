@@ -222,7 +222,7 @@ pub(crate) async fn start(
     let (read, write) = channel.split();
     let write = Arc::new(write);
     let pipe = Arc::new(Pipe::start(read, write.clone()));
-    // Set by the writer after the CLOSE was actually sent, so a later end is "closed by us".
+    // Set by the writer when local close begins, so a racing peer EOF is still "closed by us".
     let closed_by_us = Arc::new(AtomicBool::new(false));
     let closed_flag = closed_by_us.clone();
     let local_close = Arc::new(Notify::new());
@@ -262,9 +262,10 @@ pub(crate) async fn start(
             }
         }
         if closing {
-            if write.close().await.is_ok() {
-                closed_by_us.store(true, Ordering::SeqCst);
-            }
+            // Mark local close *before* awaiting `write.close()` so a fast peer EOF triggered by
+            // `SSH_MSG_CHANNEL_CLOSE` cannot race ahead of the store and misclassify as remote.
+            closed_by_us.store(true, Ordering::SeqCst);
+            let _ = write.close().await;
             pipe_w.stop();
             local_close_w.notify_one();
         }

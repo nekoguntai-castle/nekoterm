@@ -95,10 +95,24 @@ struct Entry {
     remote: Option<RemoteBind>,
 }
 
+struct PendingRemote {
+    id: u64,
+    address: String,
+    port: u16,
+    dest_host: String,
+    dest_port: u16,
+    stats: Arc<Stats>,
+}
+
 #[derive(Default)]
 struct Inner {
     next: u64,
+    stopped: bool,
     entries: HashMap<ForwardId, Entry>,
+    /// In-flight remote forwards awaiting `tcpip_forward`: kept out of `entries` (so `list()` and
+    /// `remove()` never observe unconfirmed entries) while reserving `bind_port != 0` against
+    /// duplicate `add()` calls and routing early `forwarded-tcpip` channels immediately.
+    pending_remotes: Vec<PendingRemote>,
 }
 
 #[derive(Default)]
@@ -265,7 +279,9 @@ impl ForwardRegistry {
 
     /// Close listeners, abort running connections, mark active forwards stopped.
     fn stop_all(&self, why: Option<&SshError>) {
-        for e in lock(&self.inner).entries.values_mut() {
+        let mut g = lock(&self.inner);
+        g.stopped = true;
+        for e in g.entries.values_mut() {
             for t in e.tasks.drain(..) {
                 t.abort();
             }
@@ -276,6 +292,7 @@ impl ForwardRegistry {
                 }
             }
         }
+        drop(g);
         lock(&self.conns).abort_all();
     }
 
@@ -315,6 +332,23 @@ impl ForwardRegistry {
         id
     }
 
+    /// Insert an active forward only while the registry is still open; aborts any tasks and
+    /// returns `None` if `shutdown()` / connection loss already stopped the registry.
+    fn insert_active(&self, e: Entry) -> Option<ForwardId> {
+        let mut g = lock(&self.inner);
+        if g.stopped {
+            drop(g);
+            for t in e.tasks {
+                t.abort();
+            }
+            return None;
+        }
+        g.next += 1;
+        let id = g.next;
+        g.entries.insert(id, e);
+        Some(id)
+    }
+
     pub(crate) fn record_failure(&self, spec: ForwardSpec, err: &SshError) -> ForwardId {
         let stats = Arc::new(Stats::default());
         stats.fail(err.to_string());
@@ -329,7 +363,11 @@ impl ForwardRegistry {
     }
 
     fn spawn_conn(&self, fut: impl std::future::Future<Output = ()> + Send + 'static) {
+        // Lock order `conns -> inner` (never inverted: `stop_all` releases `inner` before `conns`).
         let mut set = lock(&self.conns);
+        if lock(&self.inner).stopped {
+            return;
+        }
         while set.try_join_next().is_some() {}
         set.spawn(fut);
     }
@@ -343,15 +381,32 @@ impl ForwardRegistry {
         port: u32,
         channel: Channel<Msg>,
     ) -> bool {
+        if port == 0 {
+            return false;
+        }
         let found = {
             let g = lock(&self.inner);
-            g.entries.values().find_map(|e| {
-                let r = e.remote.as_ref()?;
-                (e.state == ForwardState::Active
-                    && u32::from(r.port) == port
-                    && same_listen_address(&r.address, address))
-                .then(|| (r.dest_host.clone(), r.dest_port, e.stats.clone()))
-            })
+            if g.stopped {
+                return false;
+            }
+            g.entries
+                .values()
+                .find_map(|e| {
+                    let r = e.remote.as_ref()?;
+                    (e.state == ForwardState::Active
+                        && r.port != 0
+                        && u32::from(r.port) == port
+                        && same_listen_address(&r.address, address))
+                    .then(|| (r.dest_host.clone(), r.dest_port, e.stats.clone()))
+                })
+                .or_else(|| {
+                    g.pending_remotes.iter().find_map(|p| {
+                        (p.port != 0
+                            && u32::from(p.port) == port
+                            && same_listen_address(&p.address, address))
+                        .then(|| (p.dest_host.clone(), p.dest_port, p.stats.clone()))
+                    })
+                })
         };
         let Some((dest_host, dest_port, stats)) = found else {
             return false;
@@ -419,18 +474,61 @@ impl ForwardRegistry {
                     Some("*") => String::new(),
                     Some(a) => a.to_string(),
                 };
-                if bind_port != 0
-                    && lock(&self.inner).entries.values().any(|e| {
-                        e.state == ForwardState::Active
-                            && e.remote.as_ref().is_some_and(|r| {
-                                r.port == bind_port && same_listen_address(&r.address, &address)
-                            })
-                    })
-                {
-                    return Err(SshError::Forward(format!(
-                        "{address}:{bind_port} is already forwarded on this connection"
-                    )));
+                // Reserve in `pending_remotes` before awaiting `tcpip_forward` so concurrent
+                // `add()` calls for the same port conflict atomically and early `forwarded-tcpip`
+                // channels route immediately, while keeping unconfirmed forwards out of `entries`.
+                let stats = Arc::new(Stats::default());
+                let pending_id = {
+                    let mut g = lock(&self.inner);
+                    if g.stopped {
+                        return Err(SshError::Forward("the SSH connection is closed".into()));
+                    }
+                    if bind_port != 0
+                        && (g.entries.values().any(|e| {
+                            e.state == ForwardState::Active
+                                && e.remote.as_ref().is_some_and(|r| {
+                                    r.port == bind_port && same_listen_address(&r.address, &address)
+                                })
+                        }) || g.pending_remotes.iter().any(|p| {
+                            p.port == bind_port && same_listen_address(&p.address, &address)
+                        }))
+                    {
+                        return Err(SshError::Forward(format!(
+                            "{address}:{bind_port} is already forwarded on this connection"
+                        )));
+                    }
+                    g.next += 1;
+                    let id = g.next;
+                    g.pending_remotes.push(PendingRemote {
+                        id,
+                        address: address.clone(),
+                        port: bind_port,
+                        dest_host: dest_host.clone(),
+                        dest_port,
+                        stats: stats.clone(),
+                    });
+                    id
+                };
+                // Drop guard removes the pending reservation if this future is cancelled mid-await.
+                struct PendingGuard<'a> {
+                    reg: &'a ForwardRegistry,
+                    id: u64,
+                    armed: bool,
                 }
+                impl Drop for PendingGuard<'_> {
+                    fn drop(&mut self) {
+                        if self.armed {
+                            lock(&self.reg.inner)
+                                .pending_remotes
+                                .retain(|p| p.id != self.id);
+                        }
+                    }
+                }
+                let mut guard = PendingGuard {
+                    reg: self,
+                    id: pending_id,
+                    armed: true,
+                };
                 let granted = handle
                     .tcpip_forward(address.clone(), u32::from(bind_port))
                     .await
@@ -446,20 +544,39 @@ impl ForwardRegistry {
                     granted
                 })
                 .unwrap_or(0);
-                let stats = Arc::new(Stats::default());
-                Ok(self.insert(Entry {
-                    spec,
-                    bound_port: port,
-                    state: ForwardState::Active,
-                    stats,
-                    tasks: Vec::new(),
-                    remote: Some(RemoteBind {
-                        address,
-                        port,
-                        dest_host,
-                        dest_port,
-                    }),
-                }))
+                let inserted = {
+                    let mut g = lock(&self.inner);
+                    g.pending_remotes.retain(|p| p.id != pending_id);
+                    guard.armed = false;
+                    if g.stopped {
+                        None
+                    } else {
+                        g.entries.insert(
+                            pending_id,
+                            Entry {
+                                spec,
+                                bound_port: port,
+                                state: ForwardState::Active,
+                                stats,
+                                tasks: Vec::new(),
+                                remote: Some(RemoteBind {
+                                    address: address.clone(),
+                                    port,
+                                    dest_host,
+                                    dest_port,
+                                }),
+                            },
+                        );
+                        Some(pending_id)
+                    }
+                };
+                match inserted {
+                    Some(id) => Ok(id),
+                    None => {
+                        let _ = handle.cancel_tcpip_forward(address, u32::from(port)).await;
+                        Err(SshError::Forward("the SSH connection is closed".into()))
+                    }
+                }
             }
         }
     }
@@ -472,6 +589,9 @@ impl ForwardRegistry {
         bind_port: u16,
         dest: Option<(String, u16)>,
     ) -> Result<ForwardId, SshError> {
+        if lock(&self.inner).stopped {
+            return Err(SshError::Forward("the SSH connection is closed".into()));
+        }
         let listeners = bind_all(bind_host, bind_port).await?;
         let bound = listeners
             .first()
@@ -490,14 +610,15 @@ impl ForwardRegistry {
                 ))
             })
             .collect();
-        Ok(self.insert(Entry {
+        self.insert_active(Entry {
             spec,
             bound_port: bound,
             state: ForwardState::Active,
             stats,
             tasks,
             remote: None,
-        }))
+        })
+        .ok_or_else(|| SshError::Forward("the SSH connection is closed".into()))
     }
 
     /// Stop a forward. Connections already running are left to finish.
