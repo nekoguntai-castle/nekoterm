@@ -169,7 +169,7 @@ have (estimated from the window and font before the first paint; a window-change
 
 New bookmark: Ctrl+Shift+O. The form starts with **Title** and **Type**, then **Host**, **Port** and **User name** (SSH), so a first connection needs no scrolling. **Details** below holds Group, Profile, Colour tag, Environment label, Description and Tags. **Authentication**, **Saved passwords**, **Jump hosts** and **Port forwarding** are folding sections: a click or Enter on the header opens or closes it, a closed one says what is inside ("2 hosts", "Public key, Password"). Authentication is open for a new SSH bookmark; a saved bookmark opens the jump host and forwarding sections that have entries. Save (or Test connection) opens any section that holds the field that stopped it.
 
-Keyboard: Tab walks the controls and the bookmark editor (only; the Settings pages do not do this) scrolls the focused one into view. A segmented control (Type, Environment label, Proxy, ...) and the colour swatches are one Tab stop each; the arrow keys move inside and choose. Every control shows a focus ring (the focused segment and swatch get a thick ring of their own).
+Keyboard: Tab walks the controls and the bookmark editor (only; the Settings pages do not do this) scrolls the focused one into view. A segmented control (Type, Environment label, Proxy, ...) and the colour swatches are one Tab stop each; the arrow keys move inside and choose. Every control shows the standard focus ring (a segment shows it on its own border, inside the group).
 
 ## Local shell and font
 

@@ -1607,7 +1607,6 @@ impl BookmarkEditor {
                 })
                 .collect(),
         );
-        let ring = hsla(p.focus_ring);
         let mut row = div().flex().flex_wrap().gap(px(6.0)).items_center();
         for (i, v) in values.iter().enumerate() {
             let sel = if v.is_empty() { none_sel } else { cur == *v };
@@ -1626,8 +1625,9 @@ impl BookmarkEditor {
                 .tab_index(0)
                 .cursor_pointer()
                 .on_click(move |e, w, app| pick(e, w, app))
-                .on_key_down(crate::ui::widgets::radio_keys(i, picks.clone()))
-                .focus(move |s| s.border_color(ring));
+                .on_key_down(crate::ui::widgets::radio_keys(i, picks.clone()));
+            // Outside the swatch: its own 2 px border is the "chosen" mark and stays visible.
+            let base = crate::ui::widgets::focus_ring(base, p);
             let el = if v.is_empty() {
                 base.flex()
                     .items_center()
