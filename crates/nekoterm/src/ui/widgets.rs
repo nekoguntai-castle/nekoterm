@@ -94,6 +94,22 @@ pub enum ButtonKind {
 /// Width of the keyboard focus ring in pixels.
 pub const RING_WIDTH: f32 = 2.0;
 
+/// Blur of the ring's shadow. gpui's shadow shader (DirectX and Vulkan alike) sums samples taken
+/// over plus or minus three blurs, so a blur of 0 sums nothing and the shadow is not drawn at all:
+/// every focus ring was invisible (rc.4 on-screen item 6). A 1 px blur with one more px of spread
+/// keeps a solid core of the ring's width.
+pub const RING_BLUR: f32 = 1.0;
+
+/// A focus ring of `width` px as a box shadow around the element (see [`RING_BLUR`]).
+pub fn ring_shadow(color: gpui::Hsla, width: f32) -> gpui::BoxShadow {
+    gpui::BoxShadow {
+        color,
+        offset: gpui::point(px(0.0), px(0.0)),
+        blur_radius: px(RING_BLUR),
+        spread_radius: px(width + RING_BLUR),
+    }
+}
+
 /// Give a stateful element the standard focus ring.
 pub fn focus_ring<E: InteractiveElement + Styled + StatefulInteractiveElement>(
     el: E,
@@ -103,12 +119,7 @@ pub fn focus_ring<E: InteractiveElement + Styled + StatefulInteractiveElement>(
     el.focus(move |mut s| {
         // Outside the element, so a selected state drawn on its own border or fill stays visible
         // inside the ring; 2 px, and layout does not move.
-        s.box_shadow = Some(vec![gpui::BoxShadow {
-            color: ring,
-            offset: gpui::point(px(0.0), px(0.0)),
-            blur_radius: px(0.0),
-            spread_radius: px(RING_WIDTH),
-        }]);
+        s.box_shadow = Some(vec![ring_shadow(ring, RING_WIDTH)]);
         s
     })
 }
@@ -124,12 +135,7 @@ pub fn focus_ring_edge<E: InteractiveElement + Styled + StatefulInteractiveEleme
     let ring = hsla(p.focus_ring);
     el.focus(move |mut s| {
         s.border_color = Some(ring);
-        s.box_shadow = Some(vec![gpui::BoxShadow {
-            color: ring,
-            offset: gpui::point(px(0.0), px(0.0)),
-            blur_radius: px(0.0),
-            spread_radius: px(RING_WIDTH),
-        }]);
+        s.box_shadow = Some(vec![ring_shadow(ring, RING_WIDTH)]);
         s
     })
 }
@@ -1104,5 +1110,21 @@ mod tests {
         // The label of the first row: nothing there takes the keyboard, and neither may the row.
         cx.simulate_click(gpui::point(px(40.0), px(20.0)), gpui::Modifiers::none());
         assert!(focused(cx, &a), "the field lost the keyboard to the row");
+    }
+}
+
+#[cfg(test)]
+mod ring_tests {
+    use super::*;
+
+    #[test]
+    fn the_focus_ring_shadow_is_one_the_renderer_draws() {
+        // rc.4 on-screen item 6: no focus ring on the paste dialog's buttons and check box (or
+        // anywhere else). gpui's shadow shader samples over plus or minus 3 x blur: with a blur of
+        // 0 every sample is at one point, the step is 0, and the shadow's alpha is 0.
+        let s = ring_shadow(gpui::black(), RING_WIDTH);
+        assert!(f32::from(s.blur_radius) > 0.0, "a 0 px blur is never drawn");
+        // The solid part (spread less blur) is still the ring's full width.
+        assert!(f32::from(s.spread_radius) - f32::from(s.blur_radius) >= RING_WIDTH);
     }
 }
