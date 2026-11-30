@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
     paths:
+      - 'Cargo.toml'
       - 'Cargo.lock'
       - 'rust-toolchain.toml'
       - 'third_party/*/Cargo.toml'
@@ -125,6 +126,7 @@ jobs:
     env:
       RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
       NEKOTERM_HOOKS_TARGET: target-update-hooks
+      NEKOTERM_TEST_PROFILE: ci-test
     steps:
       - name: Checkout
         uses: https://data.forgejo.org/actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
@@ -142,17 +144,17 @@ jobs:
             /usr/local/cargo/registry/cache
             /usr/local/cargo/git
             target
-          key: ${{ runner.os }}-trixie-release-v4-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'third_party/*/Cargo.toml', 'third_party/*/build.rs', 'third_party/*/src/**') }}
+          key: ${{ runner.os }}-trixie-test-v5-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'third_party/*/Cargo.toml', 'third_party/*/build.rs', 'third_party/*/src/**') }}
           restore-keys: |
-            ${{ runner.os }}-trixie-release-v4-
+            ${{ runner.os }}-trixie-test-v5-
 
       - name: Restore update-hooks target cache
         uses: https://data.forgejo.org/actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: target-update-hooks
-          key: ${{ runner.os }}-trixie-update-hooks-v4-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'third_party/*/Cargo.toml', 'third_party/*/build.rs', 'third_party/*/src/**') }}
+          key: ${{ runner.os }}-trixie-update-hooks-v5-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'third_party/*/Cargo.toml', 'third_party/*/build.rs', 'third_party/*/src/**') }}
           restore-keys: |
-            ${{ runner.os }}-trixie-update-hooks-v4-
+            ${{ runner.os }}-trixie-update-hooks-v5-
 
       - name: Check Rust toolchain
         run: scripts/ci/setup-rust.sh
@@ -163,58 +165,14 @@ jobs:
       - name: Compile workspace and update-hooks targets
         shell: bash
         run: |
-          cargo test --release --workspace --no-run
-          cargo build --release --workspace --all-targets
-          CARGO_TARGET_DIR="$PWD/target-update-hooks" cargo test --release -p nekoterm-core --features update-test-hooks --test update_flow --test update_fixture --no-run
-          CARGO_TARGET_DIR="$PWD/target-update-hooks" cargo test --release -p nekoterm --features update-test-hooks --no-run
-          CARGO_TARGET_DIR="$PWD/target-update-hooks" cargo build --release -p nekoterm --features update-test-hooks
+          cargo test --profile ci-test --workspace --no-run
+          cargo build --profile ci-test --workspace --all-targets
+          CARGO_TARGET_DIR="$PWD/target-update-hooks" cargo test --profile ci-test -p nekoterm-core --features update-test-hooks --test update_flow --test update_fixture --no-run
+          CARGO_TARGET_DIR="$PWD/target-update-hooks" cargo test --profile ci-test -p nekoterm --features update-test-hooks --no-run
+          CARGO_TARGET_DIR="$PWD/target-update-hooks" cargo build --profile ci-test -p nekoterm --features update-test-hooks
 
       - name: Stamp third_party trees
         run: bash scripts/ci/restore-third-party-mtime.sh stamp target target-update-hooks
-
-  warm-e2e-hooks:
-    name: warm-e2e-hooks
-    runs-on: ubuntu-latest
-    container:
-      image: ${{ vars.CI_REGISTRY }}/nekoguntai-castle/nekoterm-ci-linux@sha256:4a08a55df87c1d627642c46606da188a4e16c39ff4ee789fbf5ac93ae01c42a2
-    timeout-minutes: 30
-    env:
-      RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
-    steps:
-      - name: Checkout
-        uses: https://data.forgejo.org/actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
-
-      - name: Trust checkout directory
-        run: |
-          mkdir -p "$HOME"
-          printf '[safe]\n\tdirectory = %s\n' "$PWD" >> "$HOME/.gitconfig"
-
-      - name: Restore update-hooks cache
-        uses: https://data.forgejo.org/actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
-        with:
-          path: |
-            /usr/local/cargo/registry/index
-            /usr/local/cargo/registry/cache
-            /usr/local/cargo/git
-            target-update-hooks
-          key: ${{ runner.os }}-trixie-e2e-hooks-v4-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'third_party/*/Cargo.toml', 'third_party/*/build.rs', 'third_party/*/src/**') }}
-          restore-keys: |
-            ${{ runner.os }}-trixie-e2e-hooks-v4-
-
-      - name: Check Rust toolchain
-        run: scripts/ci/setup-rust.sh
-
-      - name: Restore third_party mtimes
-        run: bash scripts/ci/restore-third-party-mtime.sh restore target-update-hooks
-
-      - name: Build update-hooks binaries
-        shell: bash
-        run: |
-          CARGO_TARGET_DIR="$PWD/target-update-hooks" cargo build --release -p nekoterm --features update-test-hooks
-          CARGO_TARGET_DIR="$PWD/target-update-hooks" cargo test --release -p nekoterm-core --features update-test-hooks --test update_fixture --no-run
-
-      - name: Stamp third_party trees
-        run: bash scripts/ci/restore-third-party-mtime.sh stamp target-update-hooks
 
   warm-docker:
     name: warm-docker
