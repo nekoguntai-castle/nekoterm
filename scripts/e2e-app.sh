@@ -92,9 +92,9 @@ shot 05-group-created
 key ctrl+shift+o 1.2
 $XI type "Fixture"; sleep 0.4
 shot 06-editor-title-only
-reds() { python3 -W ignore -c "from PIL import Image; im=Image.open('$1').convert('RGB').crop((165, 400, 835, 560)); print(sum(1 for p in im.getdata() if p[0]>190 and p[1]<120 and p[2]<120))"; }
+reds() { python3 -W ignore -c "from PIL import Image; im=Image.open('$1').convert('RGB').crop((165, 215, 835, 325)); print(sum(1 for p in im.getdata() if p[0]>190 and p[1]<120 and p[2]<120))"; }
 check "9: typing a title does not judge the untouched host and user fields (no red in the Host and User name rows)" '[ "$(reds "$OUT/06-editor-title-only.png")" -lt 50 ]'
-editor_tab_to_host                                                                         # to Host (the four type segments and the swatches are tab stops)
+editor_tab_to_host                                                                         # to Host (Title, then the Type group, then Host: see lib-editor.sh)
 $XI type "127.0.0.1"; sleep 0.2; key Tab 0.2; $XI key ctrl+a; $XI type "$PORT_MODERN"; sleep 0.2; key Tab 0.2
 $XI type "tester"; sleep 0.4
 shot 07-editor-filled
@@ -140,15 +140,22 @@ key ctrl+0 0.9
 shot 20-font-reset
 
 # --- settings: Themes section through the command palette, live preview on the open terminal
+# Light of a pixel (0 to 255) in a screenshot.
+lum() { python3 -W ignore -c "from PIL import Image; p=Image.open('$1').convert('RGB').getpixel(($2, $3)); print(int(0.2126*p[0]+0.7152*p[1]+0.0722*p[2]))"; }
 key ctrl+shift+p 0.8; $XI type "themes"; sleep 0.4; key Return 1.2
 shot 21-settings-themes
-$XI click $((WX+320)) $((WY+333)); sleep 1.2
+# Clicking "NekoTerm Light" only previews it: the terminal behind the dialog turns light (right of the dialog, dimmed by the
+# backdrop), the dialog and the window chrome around it stay dark until Apply.
+$XI click $((WX+320)) $((WY+180)); sleep 1.2
 shot 22-light-theme-previewed
-$XI click $((WX+503)) $((WY+306)); sleep 1.2
+check "a clicked theme is previewed on the terminal (light, even dimmed by the backdrop)" '[ "$(lum "$OUT/22-light-theme-previewed.png" 940 300)" -gt 90 ]'
+check "...but the dialog and the sidebar keep the saved dark theme until Apply" '[ "$(lum "$OUT/22-light-theme-previewed.png" 200 500)" -lt 80 ] && [ "$(lum "$OUT/22-light-theme-previewed.png" 50 300)" -lt 80 ]'
+$XI click $((WX+536)) $((WY+365)); sleep 1.2
 shot 23-light-theme-applied
+check "Apply made the whole window light" '[ "$(lum "$OUT/23-light-theme-applied.png" 200 500)" -gt 150 ]'
 # import an .itermcolors file from the store's test fixtures
-$XI click $((WX+590)) $((WY+413)); sleep 0.3; $XI type "$ROOT/crates/nekoterm-store/tests/fixtures/Dracula.itermcolors"; sleep 0.3
-$XI click $((WX+831)) $((WY+413)); sleep 1.8
+$XI click $((WX+600)) $((WY+501)); sleep 0.3; $XI type "$ROOT/crates/nekoterm-store/tests/fixtures/Dracula.itermcolors"; sleep 0.3
+$XI click $((WX+830)) $((WY+502)); sleep 1.8
 shot 24-itermcolors-imported
 key Escape 0.8
 shot 25-settings-closed-light-theme
