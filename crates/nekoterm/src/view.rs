@@ -30,6 +30,8 @@ use std::sync::Arc;
 use std::time::Instant;
 use unicode_width::UnicodeWidthChar;
 
+#[cfg(all(test, not(windows)))]
+mod copy_select_tests;
 mod find_ui;
 
 pub(crate) const PADDING: f32 = 4.0;
@@ -407,6 +409,9 @@ pub struct TerminalView {
     scroll_acc: f32,
     /// The mouse button whose press was reported to the application.
     reported: Option<Button>,
+    /// A left press on this grid started a selection that the next release ends. Only that release
+    /// copies (copy on select); a release after a press elsewhere (a tab, the sidebar) never does.
+    selecting: bool,
     /// Last cell a motion report was sent for.
     last_cell: Option<(usize, usize)>,
     /// IME composition (preedit) text, drawn at the cursor.
@@ -467,6 +472,7 @@ impl TerminalView {
             frame: Frame::default(),
             scroll_acc: 0.0,
             reported: None,
+            selecting: false,
             last_cell: None,
             marked: None,
             default_title: title.clone(),
@@ -1419,6 +1425,7 @@ impl TerminalView {
         let mut term = t.term.lock();
         let (p, side) = l.selection_point(ev.position, term.grid().display_offset());
         term.selection = Some(Selection::new(ty, p, side));
+        self.selecting = true;
         cx.notify();
     }
 
@@ -1439,7 +1446,7 @@ impl TerminalView {
             self.send_report(kind, ev.position, &ev.modifiers);
             return;
         }
-        if ev.pressed_button != Some(MouseButton::Left) {
+        if ev.pressed_button != Some(MouseButton::Left) || !self.selecting {
             return;
         }
         let (Some(l), Some(t)) = (self.layout(), &self.terminal) else {
@@ -1465,6 +1472,11 @@ impl TerminalView {
         if ev.button != MouseButton::Left {
             return;
         }
+        // Only the release of a press that started a selection here ends a selection gesture.
+        let started_here = std::mem::take(&mut self.selecting);
+        if !started_here {
+            return;
+        }
         let Some(t) = &self.terminal else { return };
         let mut term = t.term.lock();
         if term.selection.as_ref().is_some_and(|s| s.is_empty()) {
@@ -1472,12 +1484,23 @@ impl TerminalView {
             cx.notify();
             return;
         }
-        let copy = self.settings.copy_on_select && term.selection.is_some();
+        let copy = release_copies(
+            started_here,
+            self.settings.copy_on_select,
+            term.selection.is_some(),
+        );
         drop(term);
         if copy {
             self.copy(cx);
         }
     }
+}
+
+/// Does a left-button release copy the selection (copy on select)? Only when the press that
+/// started this gesture was a selection press on this terminal (`started_here`): a release after a
+/// click on a tab, the sidebar or another pane must never copy a selection that was already there.
+fn release_copies(started_here: bool, copy_on_select: bool, has_selection: bool) -> bool {
+    started_here && copy_on_select && has_selection
 }
 
 /// Bytes to send for pasted text. Bracketed paste strips ESC so the pasted
@@ -2250,6 +2273,18 @@ mod tests {
             .scrolling_history,
             1_000_000
         );
+    }
+
+    #[test]
+    fn only_a_release_that_ends_the_users_own_selection_copies() {
+        // rc.4 on-screen item 3: leaving a tab that still had a selection copied it again.
+        assert!(release_copies(true, true, true));
+        assert!(
+            !release_copies(false, true, true),
+            "a release after a press elsewhere copied"
+        );
+        assert!(!release_copies(true, false, true), "copy on select is off");
+        assert!(!release_copies(true, true, false), "nothing selected");
     }
 
     #[test]
