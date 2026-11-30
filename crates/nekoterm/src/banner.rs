@@ -38,7 +38,9 @@ fn word_wrapped(text: &str, font_size: f32) -> gpui::Div {
         .children(
             banner_words(text)
                 .into_iter()
-                .map(|w| div().flex_none().child(w.to_string())),
+                // A word keeps its width, but one longer than the line may shrink to it and break
+                // inside (a long path in a detail), instead of being cut off.
+                .map(|w| div().min_w_0().child(w.to_string())),
         )
 }
 pub fn end_banner_sized(

@@ -32,6 +32,19 @@ fn find_bar_is_narrow(width: f32) -> bool {
     width < FIND_BAR_ONE_LINE
 }
 
+/// Grid rows of line height `lh` that the bar covers: from its laid-out height when known (a narrow
+/// pane wraps it onto two or three lines), else from an estimate.
+fn covered_rows(laid_out: f32, narrow: bool, lh: f32) -> usize {
+    let h = if laid_out > 0.0 {
+        laid_out
+    } else if narrow {
+        2.0 * FIND_BAR_ROW
+    } else {
+        FIND_BAR_ROW
+    };
+    ((FIND_BAR_TOP + h) / lh.max(1.0)).ceil() as usize
+}
+
 pub struct FindBar {
     field: Entity<TextField>,
     pub(super) finder: Finder,
@@ -51,6 +64,9 @@ pub struct FindBar {
     scroll_after: bool,
     /// The rows were renumbered (a resize, a new session): search again after a pause.
     pub(super) needs_search: bool,
+    /// The height the bar was laid out at, last frame (0 before its first frame): a narrow pane
+    /// wraps it onto two or three lines.
+    bar_h: std::rc::Rc<std::cell::Cell<f32>>,
 }
 
 impl TerminalView {
@@ -114,6 +130,7 @@ impl TerminalView {
             scan_task: None,
             scroll_after: false,
             needs_search: false,
+            bar_h: Default::default(),
         });
         if prefill.is_some() {
             self.find_query_changed(cx);
@@ -343,13 +360,8 @@ impl TerminalView {
     /// Grid rows at the top that the bar covers.
     fn find_covered_rows(&self) -> usize {
         let Some(m) = self.metrics else { return 0 };
-        let bar = if self.find_bar_narrow() {
-            FIND_BAR_TOP + 2.0 * FIND_BAR_ROW
-        } else {
-            FIND_BAR_TOP + FIND_BAR_ROW
-        };
-        let lh = f32::from(m.lh).max(1.0);
-        (bar / lh).ceil() as usize
+        let laid_out = self.find.as_ref().map_or(0.0, |f| f.bar_h.get());
+        covered_rows(laid_out, self.find_bar_narrow(), f32::from(m.lh))
     }
 
     /// The cells to mark in the rows shown: `(screen row, columns, is the current match)`.
@@ -401,6 +413,7 @@ impl TerminalView {
         let o: FindOptions = f.finder.options();
         let no_hit = !f.finder.query().is_empty() && f.finder.current().is_none();
         let field = f.field.clone();
+        let bar_h = f.bar_h.clone();
 
         let button =
             |id: &'static str,
@@ -469,6 +482,16 @@ impl TerminalView {
                 .on_mouse_down(MouseButton::Right, stop)
                 .on_mouse_down(MouseButton::Middle, stop)
                 .on_scroll_wheel(|_e, _w, cx| cx.stop_propagation())
+                // The height the bar is laid out at (it wraps in a narrow pane), for scrolling the
+                // current match clear of it.
+                .child(
+                    gpui::canvas(
+                        move |bounds, _, _| bar_h.set(f32::from(bounds.size.height)),
+                        |_, _, _, _| {},
+                    )
+                    .absolute()
+                    .size_full(),
+                )
                 .child(field_box)
                 .child(
                     div()
@@ -542,5 +565,26 @@ mod tests {
         assert!(find_bar_is_narrow(FIND_BAR_ONE_LINE - 1.0));
         assert!(!find_bar_is_narrow(FIND_BAR_ONE_LINE));
         assert!(!find_bar_is_narrow(1200.0));
+    }
+
+    #[test]
+    fn the_rows_under_the_bar_follow_its_laid_out_height() {
+        // Review of the rc.4 polish: a pane under 300 px wraps the bar onto three lines, and the
+        // estimate of two left the current match under the third.
+        assert_eq!(
+            covered_rows(0.0, false, 16.0),
+            3,
+            "one line, before the first frame"
+        );
+        assert_eq!(
+            covered_rows(0.0, true, 16.0),
+            5,
+            "estimate for a narrow pane"
+        );
+        assert_eq!(
+            covered_rows(3.0 * FIND_BAR_ROW, true, 16.0),
+            7,
+            "three lines laid out"
+        );
     }
 }
