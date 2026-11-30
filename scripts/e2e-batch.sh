@@ -200,7 +200,7 @@ key ctrl+shift+e 0.5; key Down 0.3; key Return 2.5
 $XI type "$MASTER"; key Return 3.0
 key y 4.0
 run "echo SSH-READY-\$((6*7)); hostname" 1.5
-key ctrl+shift+d 1.5
+palette "right with a local shell" 1.5   # a plain split of an SSH pane is another SSH session now
 ident 4
 shot b07-ssh-and-local
 palette "broadcast typing to this"
@@ -217,9 +217,9 @@ palette "stop broadcast typing"
 # answered quickly: the server drops a login that waits 30 s.
 key ctrl+shift+f 0.4; $XI type "Typed"; sleep 0.6; key Down 0.4; key Return 3.5
 $XI type "$PASSWORD"; key Return 4.0
-key ctrl+shift+d 1.5
+palette "right with a local shell" 1.5
 ident 5
-key ctrl+shift+s 1.2
+palette "down with a local shell" 1.2
 ident 6
 key alt+shift+Left 0.6
 docker exec "$BASTION_CONTAINER" sh -c "pkill -9 -f 'sshd-session.*tester'" >/dev/null 2>&1
