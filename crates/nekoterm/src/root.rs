@@ -5093,9 +5093,10 @@ impl Root {
         broadcast::targets(&self.broadcast, &shown, active, &self.eligible_panes(cx))
     }
 
-    /// The other receivers of what `src` typed, and what to do with each: when the source's gate
-    /// said the input is hidden (a password), only receivers whose own gate says hidden now get
-    /// it, the others drop it and leave. Returns the panes to deliver to (still members).
+    /// The other receivers of what `src` typed, and what to do with each: when the source's terminal
+    /// hides the input (echo off: a password), only receivers whose own terminal hides it now get
+    /// it, the others drop it and leave. The prompt-text rule is not asked here: a wrong "yes" would
+    /// drop keys from slower panes. Returns the panes to deliver to (still members).
     fn broadcast_receivers(
         &mut self,
         src: PaneId,
@@ -5111,7 +5112,7 @@ impl Root {
                     .ws
                     .pane(*id)
                     .and_then(|p| p.view.terminal(cx))
-                    .is_some_and(|t| t.read(cx).input_hidden());
+                    .is_some_and(|t| t.read(cx).input_echo_off());
                 (*id, hidden)
             })
             .collect();
@@ -5175,7 +5176,14 @@ impl Root {
         };
         let mut go = vec![src];
         if targets.len() >= 2 && targets.contains(&src) {
-            go.extend(self.broadcast_receivers(src, hidden, &targets, cx));
+            // Who leaves the broadcast goes by echo off only; the prompt text is a hint for the
+            // question below, not a reason to drop panes.
+            let echo_off = self
+                .ws
+                .pane(src)
+                .and_then(|p| p.view.terminal(cx))
+                .is_some_and(|t| t.read(cx).input_echo_off());
+            go.extend(self.broadcast_receivers(src, echo_off, &targets, cx));
         }
         let setting_on = crate::paste_confirm::enabled(&self.settings);
         let crate::paste_confirm::Plan::Ask { preview } =

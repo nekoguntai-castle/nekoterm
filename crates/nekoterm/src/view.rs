@@ -1043,7 +1043,7 @@ impl TerminalView {
         {
             return;
         }
-        let hidden = self.input_hidden();
+        let hidden = self.input_echo_off();
         self.send_text(text, cx);
         cx.emit(ViewEvent::Typed(Typed::Text {
             text: text.to_string(),
@@ -1054,6 +1054,14 @@ impl TerminalView {
     /// Is what is typed here right now hidden (a no-echo password, a password prompt)?
     pub fn input_hidden(&self) -> bool {
         self.terminal.as_ref().is_some_and(|t| t.input_hidden_now())
+    }
+
+    /// Does the terminal hide what is typed (echo off)? What broadcast typing goes by: the prompt
+    /// text of [`Self::input_hidden`] is only a hint, for the paste question.
+    pub fn input_echo_off(&self) -> bool {
+        self.terminal
+            .as_ref()
+            .is_some_and(|t| t.input_echo_off_now())
     }
 
     /// Write typed text to the session (no keyboard-owner check: the caller decided).
@@ -1195,7 +1203,7 @@ impl TerminalView {
             }
         }
         // Asked before the key is sent: the key itself can change the answer (Enter ends a prompt).
-        let hidden = self.input_hidden();
+        let hidden = self.input_echo_off();
         if self.send_key(&ks.key, ks.key_char.as_deref(), m, cx) {
             cx.emit(ViewEvent::Typed(Typed::Key {
                 key: ks.key.clone(),
