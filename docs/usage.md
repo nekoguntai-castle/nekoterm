@@ -12,7 +12,7 @@ Back to the [README](../README.md). Links and command-line forms are in
 | Ctrl+Shift+N (also the `>_` button at the top of the sidebar, and the palette) | quick connect: SSH, Telnet or Serial; see "Quick connect" below |
 | Ctrl+Tab / Ctrl+Shift+Tab | next / previous tab |
 | Ctrl+Alt+1 to Ctrl+Alt+8, Ctrl+Alt+9 | switch to the tab with that number (shown at the start of the tab; setting "Show tab numbers"); 9 is always the last tab. Rebindable in Settings, Keybindings |
-| Ctrl+Alt+PageUp / Ctrl+Alt+PageDown | move the tab left / right (also in the tab's right-click menu and the palette); drag a tab along the strip to move it, Esc cancels the drag |
+| Ctrl+Alt+PageUp / Ctrl+Alt+PageDown | move the tab left / right (also in the tab's right-click menu and the palette); drag a tab along the strip to move it, or onto the terminal area to dock it as a split beside the pane under the pointer (left, right, top or bottom half; you drag a tab from the strip onto the content of the tab that is shown, not onto another tab in the strip); Esc cancels the drag |
 | Ctrl+Shift+C / Ctrl+Shift+V (also Shift+Insert) | copy selection / paste (bracketed when the app asked for it) |
 | Shift+PageUp / Shift+PageDown, mouse wheel | scroll back 10,000 lines |
 | mouse drag, double click, triple click | select text, word, line |
@@ -22,7 +22,8 @@ Back to the [README](../README.md). Links and command-line forms are in
 | Ctrl+Shift+E / Ctrl+Shift+F | focus the bookmark list / the search box |
 | Ctrl+Shift+O | new bookmark |
 | Ctrl+, | settings (fonts, theme, cursor, scrollback, keybindings, secrets) |
-| Ctrl+Shift+P | command palette: every action with its shortcut |
+| Ctrl+Shift+P | command palette: every action with its shortcut (also the command button in the tab bar) |
+| Ctrl+Shift+/ (Ctrl+?) | keyboard shortcuts sheet (also the keyboard button in the tab bar and the palette entry "Keyboard shortcuts"). F1 is left to full-screen programs (htop, mc, vim help); you can bind F1 to "Keyboard shortcuts" in Settings, Keybindings |
 | Ctrl+= / Ctrl+- / Ctrl+0 | font size larger / smaller / default |
 | Ctrl+Shift+Q (Cmd+Q on macOS) | quit; asks first while sessions are running ("confirm on close"). Plain Ctrl+Q is left to the shell (XON, quoted insert); the shortcut can be rebound or unbound in Settings |
 
@@ -185,6 +186,10 @@ A profile is a named set of terminal settings: theme, font family and size, curs
 - **Live**: open tabs follow a profile change as soon as it is made (values edited, profile created, deleted or imported, default changed). A rename or a reorder changes nothing in a tab. A tab opened from a bookmark keeps the profile the bookmark named when it opened; deleting that profile makes the tab fall back to what its bookmark names now (the default profile when it names none), while tabs on other profiles are unaffected. Changing a bookmark's profile applies to the next tab.
 - The search field at the top of Settings has a magnifier, the placeholder "Search settings" and a "Ctrl+F" hint (shown while the field is empty). Ctrl+F in Settings moves the keyboard to the field from anywhere in the dialog and selects what is in it; typing with no text field focused goes there too. Ctrl+F follows the key the system names "f", so on a keyboard layout with no Latin F it may not work; typing still goes to the field. The field's text, placeholder included, is clipped before the hint, so it never runs under it.
 - Search in Settings finds the Profiles page and its rows ("profile", "default profile", "inherited").
+
+## Updates
+
+If a newer version is known, a small arrow icon appears in the tab bar next to the gear (tooltip "NekoTerm X is available"); click it for the details and Install. Settings, General, Updates shows the same icon, when the last check ran, and a **Check now** button. The update channel decides how often NekoTerm checks: about every 4 hours on the release-candidate channel (the default in a release-candidate build), once a day on Stable.
 
 ## After an update
 
