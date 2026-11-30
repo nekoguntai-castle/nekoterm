@@ -124,7 +124,7 @@ impl Pane {
     /// Every focus handle this pane can hold (terminal, prompt fields, the connecting screen).
     fn handles(&self, cx: &gpui::App) -> Vec<FocusHandle> {
         match self {
-            Pane::Local(v) => vec![v.focus_handle(cx)],
+            Pane::Local(v) => v.read(cx).handles(cx),
             Pane::Ssh(v) => v.read(cx).handles(cx),
             Pane::Stream(v) => v.read(cx).handles(cx),
             Pane::Notice(v) => v.read(cx).handles(),
@@ -135,6 +135,18 @@ impl Pane {
             Pane::Ssh(v) => v.read(cx).has_prompt(),
             Pane::Stream(v) => v.read(cx).has_prompt(),
             Pane::Local(_) | Pane::Notice(_) => false,
+        }
+    }
+    /// Closing this pane needs the "still has a running session" question: a remote session that
+    /// is live, or a local shell with a program running in it (`close_ask`).
+    fn needs_close_question(&self, cx: &gpui::App) -> bool {
+        match self {
+            Pane::Local(v) => v.read(cx).needs_close_question(),
+            Pane::Ssh(_) | Pane::Stream(_) => crate::close_ask::needs_question(
+                self.is_live(cx),
+                crate::close_ask::Session::Remote,
+            ),
+            Pane::Notice(_) => false,
         }
     }
     fn is_live(&self, cx: &gpui::App) -> bool {
@@ -2898,7 +2910,7 @@ impl Root {
             .ws
             .panes_of(idx)
             .iter()
-            .filter(|(_, p)| p.view.is_live(cx))
+            .filter(|(_, p)| p.view.needs_close_question(cx))
             .map(|(_, p)| p.title.clone())
             .collect();
         let transfers = self.transfers_note(&panes, cx);
@@ -2987,7 +2999,7 @@ impl Root {
             return;
         }
         let Some(ps) = self.ws.pane(id) else { return };
-        let (title, live) = (ps.title.clone(), ps.view.is_live(cx));
+        let (title, live) = (ps.title.clone(), ps.view.needs_close_question(cx));
         let transfers = self.transfers_note(&[id], cx);
         if (self.settings.confirm_on_close && live) || transfers.is_some() {
             let this = cx.entity();
@@ -3098,7 +3110,11 @@ impl Root {
     }
 
     fn request_quit_with(&mut self, install: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let live = self.ws.panes().filter(|(_, p)| p.view.is_live(cx)).count();
+        let live = self
+            .ws
+            .panes()
+            .filter(|(_, p)| p.view.needs_close_question(cx))
+            .count();
         let all: Vec<PaneId> = self.ws.panes().map(|(id, _)| id).collect();
         let transfers = self.transfers_note(&all, cx);
         // An install-quit is caused by a download that finished, not by the person at that moment:
@@ -4341,6 +4357,14 @@ impl Root {
             Action::StopBroadcast => self.stop_broadcast(window, cx),
             Action::PreviousPrompt => self.jump_prompt(true, cx),
             Action::NextPrompt => self.jump_prompt(false, cx),
+            Action::FindInTerminal => match self.active_view(cx) {
+                Some(v) => v.update(cx, |v, cx| v.open_find(window, cx)),
+                None => self.toast(
+                    ToastLevel::Info,
+                    "There is no terminal text to search in this pane yet.".into(),
+                    cx,
+                ),
+            },
             Action::CopyLastOutput => self.copy_last_output(cx),
             Action::ShowShellIntegration => self.open_dialog(DialogKind::ShellSetup, window, cx),
             // Run from the palette or Settings: the user's own request. A bound key goes through
