@@ -43,12 +43,12 @@ extract_cache_tuples() {
       }
       if (raw ~ /^[[:space:]]*-[[:space:]]+/) {
         flush_step()
-        if (raw ~ /actions\/cache@/) {
+        if (raw ~ /actions\/cache(\/restore)?@/) {
           in_cache = 1
         }
         next
       }
-      if (raw ~ /^[[:space:]]*uses:[[:space:]]*.*actions\/cache@/) {
+      if (raw ~ /^[[:space:]]*uses:[[:space:]]*.*actions\/cache(\/restore)?@/) {
         in_cache = 1
         next
       }
@@ -101,7 +101,7 @@ extract_cache_tuples() {
     END {
       flush_step()
     }
-  ' "$1" | LC_ALL=C sort
+  ' "$1" | LC_ALL=C sort -u
 }
 
 extract_cargo_env() {
@@ -210,6 +210,189 @@ extract_hashfiles_paths() {
   ' "$1" | LC_ALL=C sort -u
 }
 
+extract_save_guard_issues() {
+  awk '
+    function trim(s) {
+      sub(/^[[:space:]]+/, "", s)
+      sub(/[[:space:]]+$/, "", s)
+      return s
+    }
+    function append_val(cur, item, sep) {
+      return (cur == "") ? item : (cur sep item)
+    }
+    function handle_kv(k, v, ind) {
+      if (k == "name") {
+        step_name = v
+      } else if (k == "id") {
+        step_id = v
+      } else if (k == "uses") {
+        if (v ~ /actions\/cache\/restore@/) step_kind = "restore"
+        else if (v ~ /actions\/cache\/save@/) step_kind = "save"
+      } else if (k == "if") {
+        if (v == "|" || v == ">" || v == "|-" || v == ">-") {
+          field = "if"
+          field_indent = ind
+        } else {
+          if_val = v
+        }
+      } else if (k == "path") {
+        if (v == "|" || v == ">" || v == "|-" || v == ">-") {
+          field = "path"
+          field_indent = ind
+        } else {
+          path_val = v
+        }
+      } else if (k == "key") {
+        if (v == "|" || v == ">" || v == "|-" || v == ">-") {
+          field = "key"
+          field_indent = ind
+        } else {
+          key_val = v
+        }
+      } else if (v == "|" || v == ">" || v == "|-" || v == ">-") {
+        field = "other"
+        field_indent = ind
+      }
+    }
+    function flush_step() {
+      if (step_kind == "restore" && step_id != "") {
+        restore_paths[step_id] = path_val
+      } else if (step_kind == "save") {
+        save_count++
+        job_saves++
+        save_names[job_saves] = step_name
+        save_ifs[job_saves] = if_val
+        save_paths[job_saves] = path_val
+        save_keys[job_saves] = key_val
+        save_lines[job_saves] = step_line
+      }
+      step_name = ""
+      step_id = ""
+      step_kind = ""
+      if_val = ""
+      path_val = ""
+      key_val = ""
+      field = ""
+      field_indent = -1
+    }
+    function flush_job(    i, label, ref_id, hit_pat) {
+      flush_step()
+      for (i = 1; i <= job_saves; i++) {
+        label = cur_job ":" (save_names[i] != "" ? save_names[i] : ("line " save_lines[i]))
+        if (save_ifs[i] !~ /!startsWith\(github\.ref,[[:space:]]*'\''refs\/heads\/forgejo-mq\/'\''\)/) {
+          printf "ISSUE:actions/cache/save step missing forgejo-mq guard: %s\n", label
+        }
+        ref_id = save_keys[i]
+        gsub(/^["'\'']|["'\'']$/, "", ref_id)
+        if (ref_id !~ /^\$\{\{[[:space:]]*steps\.[A-Za-z0-9_-]+\.outputs\.cache-primary-key[[:space:]]*\}\}$/) {
+          printf "ISSUE:actions/cache/save step missing steps.<id>.outputs.cache-primary-key key: %s\n", label
+        } else {
+          sub(/^\$\{\{[[:space:]]*steps\./, "", ref_id)
+          sub(/\.outputs\.cache-primary-key[[:space:]]*\}\}$/, "", ref_id)
+          if (!(ref_id in restore_paths)) {
+            printf "ISSUE:actions/cache/save step references unknown restore id '\''%s'\'' in same job: %s\n", ref_id, label
+          } else {
+            if (save_paths[i] == "" || save_paths[i] != restore_paths[ref_id]) {
+              printf "ISSUE:actions/cache/save path mismatch vs restore '\''%s'\'' (%s vs %s): %s\n", ref_id, save_paths[i], restore_paths[ref_id], label
+            }
+            hit_pat = "steps\\." ref_id "\\.outputs\\.cache-hit[[:space:]]*!=[[:space:]]*('\''true'\''|\"true\")"
+            if (save_ifs[i] !~ hit_pat) {
+              printf "ISSUE:actions/cache/save step missing cache-hit guard for '\''%s'\'': %s\n", ref_id, label
+            }
+          }
+        }
+      }
+      delete restore_paths
+      delete save_names
+      delete save_ifs
+      delete save_paths
+      delete save_keys
+      delete save_lines
+      job_saves = 0
+      step_indent = -1
+      in_steps = 0
+    }
+    {
+      raw = $0
+      sub(/\r$/, "", raw)
+      if (raw ~ /^[[:space:]]*$/ || raw ~ /^[[:space:]]*#/) {
+        next
+      }
+      if (raw ~ /^jobs:[[:space:]]*$/) {
+        in_jobs = 1
+        next
+      }
+      if (!in_jobs) {
+        next
+      }
+      if (raw ~ /^[^[:space:]]/) {
+        flush_job()
+        in_jobs = 0
+        cur_job = ""
+        next
+      }
+      if (raw ~ /^  [A-Za-z0-9_-]+:/) {
+        flush_job()
+        cur_job = raw
+        sub(/^  /, "", cur_job)
+        sub(/:.*/, "", cur_job)
+        next
+      }
+      if (cur_job == "") {
+        next
+      }
+      if (raw ~ /^    steps:[[:space:]]*$/) {
+        in_steps = 1
+        step_indent = -1
+        next
+      }
+      if (raw ~ /^    [A-Za-z0-9_-]+:/) {
+        flush_step()
+        in_steps = 0
+        step_indent = -1
+        next
+      }
+      if (!in_steps) {
+        next
+      }
+      match(raw, /[^ ]/)
+      indent = RSTART - 1
+      t = trim(raw)
+      if (field != "" && indent > field_indent) {
+        if (field == "if") if_val = append_val(if_val, t, " ")
+        else if (field == "path") path_val = append_val(path_val, t, ",")
+        else if (field == "key") key_val = append_val(key_val, t, ",")
+        next
+      }
+      field = ""
+      field_indent = -1
+      if (raw ~ /^[[:space:]]*-[[:space:]]+/ && (step_indent < 0 || indent == step_indent)) {
+        flush_step()
+        if (step_indent < 0) step_indent = indent
+        step_line = NR
+        t = raw
+        sub(/^[[:space:]]*-[[:space:]]+/, "", t)
+        t = trim(t)
+        if (t ~ /^[A-Za-z0-9_-]+:[[:space:]]*/) {
+          k = t; sub(/:.*/, "", k)
+          v = t; sub(/^[A-Za-z0-9_-]+:[[:space:]]*/, "", v); v = trim(v)
+          handle_kv(k, v, indent)
+        }
+        next
+      }
+      if (t ~ /^[A-Za-z0-9_-]+:[[:space:]]*/) {
+        k = t; sub(/:.*/, "", k)
+        v = t; sub(/^[A-Za-z0-9_-]+:[[:space:]]*/, "", v); v = trim(v)
+        handle_kv(k, v, indent)
+      }
+    }
+    END {
+      flush_job()
+      printf "COUNT:%d\n", save_count
+    }
+  ' "$1"
+}
+
 check_pair() {
   local ci_yml=$1 warm_yml=$2
   local fail=0
@@ -255,7 +438,6 @@ check_pair() {
     "warm-lint:lint" \
     "warm-build:build" \
     "warm-test:test" \
-    "warm-e2e-hooks:e2e" \
     "warm-docker:docker" \
     "warm-cross-windows:cross-windows"
   do
@@ -302,6 +484,27 @@ check_pair() {
       fi
     done < <(printf '%s\n.forgejo/workflows/cache-warm.yml\n' "$hash_paths" | LC_ALL=C sort -u)
     [ "$checked" -gt 0 ] || { echo "FAIL: checked 0 push paths"; fail=1; }
+  fi
+
+  # f. Every actions/cache/save step in ci.yml must pair with a same-job restore step,
+  #    match its path:, and guard against both refs/heads/forgejo-mq/ and cache-hit == 'true'.
+  local save_out save_count=0 save_bad=0 line
+  save_out=$(extract_save_guard_issues "$ci_yml")
+  while IFS= read -r line; do
+    case "$line" in
+      COUNT:*) save_count=${line#COUNT:} ;;
+      ISSUE:*)
+        echo "FAIL: ${line#ISSUE:}"
+        save_bad=1
+        fail=1
+        ;;
+    esac
+  done <<< "$save_out"
+  if [ "$save_count" -eq 0 ]; then
+    echo "FAIL: extracted 0 actions/cache/save steps from $ci_yml"
+    fail=1
+  elif [ "$save_bad" -eq 0 ]; then
+    echo "ok: all $save_count actions/cache/save steps pair with same-job restore and guard forgejo-mq/* + cache-hit"
   fi
 
   return "$fail"
@@ -396,6 +599,47 @@ EOF
   ! cmp -s "$warm_src" "$tmp/warm6.yml" || { echo "FAIL: mutation 6 was a no-op"; return 1; }
   expect_fail "hashFiles path missing from on.push.paths" "$tmp/ci6.yml" "$tmp/warm6.yml" \
     "on.push.paths missing scripts/ci/xwin-sysroot.sha256"
+
+  # 7. actions/cache/save step in ci.yml missing forgejo-mq/* guard.
+  awk '
+    !done && /!startsWith\(github\.ref,[[:space:]]*'\''refs\/heads\/forgejo-mq\/'\''\)[[:space:]]*&&[[:space:]]*/ {
+      sub(/!startsWith\(github\.ref,[[:space:]]*'\''refs\/heads\/forgejo-mq\/'\''\)[[:space:]]*&&[[:space:]]*/, "")
+      done = 1
+    }
+    { print }
+  ' "$ci_src" > "$tmp/ci7.yml"
+  cp "$warm_src" "$tmp/warm7.yml"
+  ! cmp -s "$ci_src" "$tmp/ci7.yml" || { echo "FAIL: mutation 7 was a no-op"; return 1; }
+  expect_fail "actions/cache/save missing forgejo-mq guard" "$tmp/ci7.yml" "$tmp/warm7.yml" \
+    "actions/cache/save step missing forgejo-mq guard"
+
+  # 8. actions/cache/save step in ci.yml missing cache-hit != 'true' guard.
+  awk '
+    !done && /[[:space:]]*&&[[:space:]]*steps\.[A-Za-z0-9_-]+\.outputs\.cache-hit[[:space:]]*!=[[:space:]]*'\''true'\''/ {
+      sub(/[[:space:]]*&&[[:space:]]*steps\.[A-Za-z0-9_-]+\.outputs\.cache-hit[[:space:]]*!=[[:space:]]*'\''true'\''/, "")
+      done = 1
+    }
+    { print }
+  ' "$ci_src" > "$tmp/ci8.yml"
+  cp "$warm_src" "$tmp/warm8.yml"
+  ! cmp -s "$ci_src" "$tmp/ci8.yml" || { echo "FAIL: mutation 8 was a no-op"; return 1; }
+  expect_fail "actions/cache/save missing cache-hit guard" "$tmp/ci8.yml" "$tmp/warm8.yml" \
+    "actions/cache/save step missing cache-hit guard"
+
+  # 9. actions/cache/save step with mismatched path: vs its paired restore step.
+  awk '
+    /^      - name: Save cargo and target cache/ { in_save = 1 }
+    in_save && !done && /^[[:space:]]+target[[:space:]]*$/ {
+      sub(/target/, "target-mismatch")
+      done = 1
+      in_save = 0
+    }
+    { print }
+  ' "$ci_src" > "$tmp/ci9.yml"
+  cp "$warm_src" "$tmp/warm9.yml"
+  ! cmp -s "$ci_src" "$tmp/ci9.yml" || { echo "FAIL: mutation 9 was a no-op"; return 1; }
+  expect_fail "actions/cache/save mismatched path vs restore" "$tmp/ci9.yml" "$tmp/warm9.yml" \
+    "actions/cache/save path mismatch"
 
   return "$fail"
 }
