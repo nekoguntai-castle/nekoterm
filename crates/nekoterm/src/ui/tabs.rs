@@ -32,7 +32,8 @@ pub struct TabSpec {
     /// The tab shows one pane of several (`Tab::zoom_indicator`): a short marker by the title.
     pub zoomed: bool,
     /// Output or a bell in a pane of the tab while it was not on screen (`tab_activity`): a small
-    /// dot or bell after the badges. Never set on the tab on screen.
+    /// dot or bell after the badges. On the tab on screen only while it is zoomed and a pane hidden
+    /// by the zoom has activity.
     pub activity: crate::tab_activity::Activity,
     /// A colour for the tab (a faint wash behind it): the label's colour, else the user's own
     /// colour for the bookmark. The same colour as the mark's bar.

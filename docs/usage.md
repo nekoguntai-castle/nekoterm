@@ -44,9 +44,14 @@ To name a tab yourself, use **Rename tab** (command palette, the tab's right-cli
 
 ## Activity on background tabs
 
-A tab that is not on screen gets a small mark next to its badges when one of its panes prints something: a dot ("New output") for output, a small bell ("Bell") when a program rang the terminal bell. The bell wins over the dot. The mark goes away when you show the tab, and the tab on screen never gets one (split panes in it are visible already). Resting the pointer on the mark or the tab says which it is.
+A tab that is not on screen gets a small mark next to its badges when one of its panes prints something: a dot ("New output") for output, a small bell ("Bell") when a program rang the terminal bell. The bell wins over the dot. The mark goes away when you show the tab. Split panes you can see never get a mark. A zoomed tab is the exception on screen: a pane hidden behind the zoom that prints something puts the mark on the tab itself, and it goes away when the zoom ends (or that pane is shown). Resting the pointer on the mark or the tab says which it is.
 
-Only output that changes what the screen holds counts: text, new lines, clearing or scrolling. A program that only changes the window title (or reports its directory), moves the cursor or changes colours does not set the mark, and neither does the repaint that follows a resize (output within half a second of the pane changing size is not counted). This works the same for local shells, SSH, telnet and serial tabs.
+Only output that changes what the screen holds counts: text, new lines, clearing, scrolling, or a full-screen program starting or ending. A program that only changes the window title (or reports its directory), moves the cursor, changes colours or switches a mode does not set the mark. Not counted either:
+
+* the start of a session (a new tab, a reconnect): its banner and first prompt, until the shell's first prompt mark (shell integration) arrives or 3 seconds pass without output;
+* the repaint that follows a resize of that pane: half a second for a local shell, 2 seconds for SSH, telnet and serial, whose redraw comes back over the network.
+
+A bell always counts. This works the same for local shells, SSH, telnet and serial tabs.
 
 Turn it off with **Show activity on background tabs** in Settings, General (on by default); marks already shown disappear.
 
