@@ -79,8 +79,10 @@ pub mod notes {
         "one at a time",
         "Too little room for both lists: one is shown at a time. Use the switch to see the other, or make the window taller.",
     );
+    #[cfg(test)]
     pub const ALL: [(&str, &str); 3] = [FOLDED, STACKED, ONE_AT_A_TIME];
     /// The longest note, in characters: about 90 px at 11-12 px text.
+    #[cfg(test)]
     pub const MAX_CHARS: usize = 14;
 }
 
