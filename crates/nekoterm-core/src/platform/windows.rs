@@ -28,6 +28,11 @@ pub(super) fn foreground_group(shell_pid: u32) -> Option<u32> {
     win_foreground::foreground_group(shell_pid)
 }
 
+/// See `platform::shell_in_foreground`.
+pub(super) fn shell_in_foreground(shell_pid: u32) -> Option<bool> {
+    win_foreground::shell_in_foreground(shell_pid)
+}
+
 /// `%USERPROFILE%` unset or empty: ask the OS for the profile directory.
 pub(super) fn home_fallback() -> Option<std::path::PathBuf> {
     std::env::home_dir().filter(|h| !h.as_os_str().is_empty())

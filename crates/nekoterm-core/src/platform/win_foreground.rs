@@ -486,6 +486,12 @@ pub(super) fn foreground_group(shell_pid: u32) -> Option<u32> {
     cached_look(shell_pid).map(|l| l.group)
 }
 
+/// Is the shell itself the foreground? From the same cached look as [`foreground`], but without
+/// its directory: a PowerShell has no trusted one, and is still in the foreground at its prompt.
+pub(super) fn shell_in_foreground(shell_pid: u32) -> Option<bool> {
+    cached_look(shell_pid).map(|l| l.group == shell_pid)
+}
+
 /// Not cached (tests poll for a change).
 #[cfg(test)]
 pub(crate) fn foreground_now(shell_pid: u32) -> Option<Foreground> {
