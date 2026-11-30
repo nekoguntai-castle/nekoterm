@@ -72,10 +72,9 @@ behaviour of the window itself.
   (`Workspace::check` states the rules; a debug build asserts them after every change). Actions: split right / down / along the
   longer edge (on an SSH, telnet or serial pane: another session to the same host, its bookmark or its quick-connect address; on a
   local pane or a Files pane: a local shell with the default profile; on a Private pane: a local shell and a toast saying why, because
-  nothing about a Private connection was saved to open again), the same three always with a local shell ("with a local shell"), the same three with the pane's bookmark (through the ordinary bookmark
-  flow; a bookmark that changed since the pane opened asks first, as a reconnect does), close pane, focus pane (left, right, up,
+  nothing about a Private connection was saved to open again), the same three always with a local shell ("with a local shell"), close pane, focus pane (left, right, up,
   down, next, previous), resize pane (a percentage of the split) and zoom. Default chords (none taken by the terminal-use rules in
-  `actions.rs`): Ctrl+Shift+D split right, Ctrl+Shift+S split down, Ctrl+Shift+F1 / F2 split right / down with the same bookmark, Ctrl+Shift+X close pane, Ctrl+Shift+Z zoom, Alt+Shift+arrows
+  `actions.rs`): Ctrl+Shift+D split right, Ctrl+Shift+S split down, Ctrl+Shift+X close pane, Ctrl+Shift+Z zoom, Alt+Shift+arrows
   focus, Ctrl+Alt+Shift+arrows resize; the others are in the palette. A pane is never smaller than 200 x 100 px: a split that
   would make one is refused with a message, and a resize, a divider drag or a shrinking window keeps every pane at that minimum
   while the space allows it. When the active pane closes (or ends) the next pane in layout order takes the keyboard, else the
@@ -245,11 +244,11 @@ single keyboard owner from state.
   password questions are asked as for any new connection). The pane's right-click menu says "Split right (same host)". A
   **Private** pane saved nothing, so there is no address to open again, and a second private connection is the person's to ask
   for: its split opens a local shell and a toast says so. Local panes and Files panes keep opening a local shell. The palette
-  keeps explicit variants: "Split pane ... with a local shell" (any pane) and "... with the same bookmark" (any pane that
-  came from a bookmark, local profiles included).
+  keeps one explicit variant: "Split pane ... with a local shell" (any pane). The "Split pane ... with the same bookmark"
+  actions were dropped after rc.4 as redundant: a stored or imported binding that names one binds the plain split in the same
+  direction, with no problem reported, and is written back as stored until the plain split's key is changed in Settings.
 * **Default keys added in rc.4** (through `NEW_DEFAULTS`, so a chord the user already bound to something else stays theirs
-  and the action goes without its default): Reconnect this tab Ctrl+Shift+R, New group Ctrl+Shift+F6 (not G, which stays free; Find in terminal is Ctrl+Shift+H), split with the same
-  bookmark Ctrl+Shift+F1 (right) and Ctrl+Shift+F2 (down), broadcast to this tab Ctrl+Shift+F3, to all tabs
+  and the action goes without its default): Reconnect this tab Ctrl+Shift+R, New group Ctrl+Shift+F6 (not G, which stays free; Find in terminal is Ctrl+Shift+H), broadcast to this tab Ctrl+Shift+F3, to all tabs
   Ctrl+Shift+F4, stop broadcast Ctrl+Shift+F5. They are function keys on purpose: Ctrl+Alt+Shift+letter is what AltGr+Shift+letter produces on some layouts.
 * **Review follow-ups (rc.4).**
   * A local tab shows the running program's own title after its stable label, in dimmer text and cut short with an ellipsis
@@ -269,4 +268,4 @@ single keyboard owner from state.
     "confirm on close" says; a session that is down reconnects at once.
   * The new default keys avoid Ctrl+Alt+Shift+letter: on some layouts AltGr+Shift+letter types a letter (Polish programmers'
     Ą, Ś, Ź), and the key handler now lets any Ctrl+Alt key whose text differs from the key (ignoring case) through as text, Shift
-    or not. The split and broadcast defaults are Ctrl+Shift+F1 to F5.
+    or not. The broadcast defaults are Ctrl+Shift+F3 to F5; Ctrl+Shift+F1 and F2 are unbound by default.
