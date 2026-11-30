@@ -17,7 +17,8 @@ use crate::ui::palette::{Palette, hsla};
 use crate::ui::select::{Select, SelectEvent, SelectOption};
 use crate::ui::text_field::{FieldEvent, TextField};
 use crate::ui::widgets::{
-    ButtonKind, button, checkbox, focus_ring, form_row, message, section_title, segment, segmented,
+    ButtonKind, button, checkbox, focus_ring, focus_ring_edge, form_row, message, section_title,
+    segment, segmented,
 };
 use gpui::{
     AnyElement, AppContext, Context, Div, ElementId, Entity, Focusable, InteractiveElement,
@@ -1156,11 +1157,11 @@ impl SettingsDialog {
                 row = row.child(
                     div()
                         .text_size(px(11.0))
-                        .text_color(hsla(if on { p.selected_text } else { p.accent }))
+                        .text_color(hsla(if on { p.selected_text } else { p.accent_fg }))
                         .child("default"),
                 );
             }
-            rows = rows.child(focus_ring(row, p));
+            rows = rows.child(focus_ring_edge(row, p));
         }
 
         let buttons = div()
@@ -1385,7 +1386,7 @@ impl SettingsDialog {
             ("scrollback_lines", _) => self.pf.scrollback.clone().into_any_element(),
             (_, Kind::Choice(choices)) => {
                 let cur = state.effective().as_str().unwrap_or_default().to_string();
-                let segs: Vec<AnyElement> = choices
+                let segs: Vec<crate::ui::widgets::Seg> = choices
                     .iter()
                     .map(|c| {
                         let value = c.value;
@@ -1425,7 +1426,7 @@ impl SettingsDialog {
             div()
                 .text_size(px(11.0))
                 .text_color(hsla(match state {
-                    RowState::Set(_) => p.accent,
+                    RowState::Set(_) => p.accent_fg,
                     RowState::Inherited(_) => p.text_dim,
                     RowState::Ignored(_) => p.warn,
                 }))
@@ -1441,7 +1442,7 @@ impl SettingsDialog {
                     .border_1()
                     .border_color(gpui::transparent_black())
                     .text_size(px(11.0))
-                    .text_color(hsla(p.accent))
+                    .text_color(hsla(p.accent_fg))
                     .cursor_pointer()
                     .tab_index(0)
                     .on_click(cx.listener(move |this, _e, _w, cx| this.pf_use_global(key, cx)))

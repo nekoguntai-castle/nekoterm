@@ -2020,7 +2020,7 @@ impl SshView {
                     pal.text,
                 ));
                 lines.push((format!("{} key fingerprint:", info.key_type), pal.text));
-                lines.push((info.fingerprint.clone(), pal.accent));
+                lines.push((info.fingerprint.clone(), pal.accent_fg));
                 for o in &info.other_known_types {
                     lines.push((
                         format!("Warning: a different key type is already known: {o}"),
@@ -2066,7 +2066,7 @@ impl SshView {
                 ));
                 lines.push((
                     format!("New fingerprint: {}", info.new_fingerprint),
-                    pal.accent,
+                    pal.accent_fg,
                 ));
                 for (line, ty, fp) in &info.known {
                     let how = if info.pattern_lines.contains(line) {

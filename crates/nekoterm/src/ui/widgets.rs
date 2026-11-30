@@ -5,9 +5,11 @@
 
 use crate::ui::palette::{Palette, hsla};
 use gpui::{
-    AnyElement, App, ClickEvent, Div, ElementId, InteractiveElement, IntoElement, ParentElement,
-    SharedString, Stateful, StatefulInteractiveElement, Styled, Window, div, px,
+    AnyElement, App, ClickEvent, Div, ElementId, FocusHandle, InteractiveElement, IntoElement,
+    KeyDownEvent, ParentElement, ScrollHandle, SharedString, Stateful, StatefulInteractiveElement,
+    Styled, Window, canvas, div, px,
 };
+use std::rc::Rc;
 
 // Layout probes for the Settings sweep test (`settings_ui/layout_sweep.rs`). A selector is only
 // built inside the `debug_selector` closure, which gpui runs in test builds alone, so a release
@@ -89,8 +91,52 @@ pub enum ButtonKind {
     Ghost,
 }
 
+/// Width of the keyboard focus ring in pixels.
+pub const RING_WIDTH: f32 = 2.0;
+
 /// Give a stateful element the standard focus ring.
 pub fn focus_ring<E: InteractiveElement + Styled + StatefulInteractiveElement>(
+    el: E,
+    p: &Palette,
+) -> E {
+    let ring = hsla(p.focus_ring);
+    el.focus(move |mut s| {
+        // Outside the element, so a selected state drawn on its own border or fill stays visible
+        // inside the ring; 2 px, and layout does not move.
+        s.box_shadow = Some(vec![gpui::BoxShadow {
+            color: ring,
+            offset: gpui::point(px(0.0), px(0.0)),
+            blur_radius: px(0.0),
+            spread_radius: px(RING_WIDTH),
+        }]);
+        s
+    })
+}
+
+/// Focus ring for an element whose parent clips what is drawn outside it (a scroll area, a
+/// full-width list row): the element's own edge takes the ring colour (inside, never clipped)
+/// and the outside ring is added where there is room. Do not use it for an element whose
+/// selected state is its border colour.
+pub fn focus_ring_edge<E: InteractiveElement + Styled + StatefulInteractiveElement>(
+    el: E,
+    p: &Palette,
+) -> E {
+    let ring = hsla(p.focus_ring);
+    el.focus(move |mut s| {
+        s.border_color = Some(ring);
+        s.box_shadow = Some(vec![gpui::BoxShadow {
+            color: ring,
+            offset: gpui::point(px(0.0), px(0.0)),
+            blur_radius: px(0.0),
+            spread_radius: px(RING_WIDTH),
+        }]);
+        s
+    })
+}
+
+/// Focus ring drawn only inside the element: its (2 px) border takes the ring colour. For
+/// the segments of [`segmented`], whose box clips everything outside the segments.
+pub fn focus_ring_inside<E: InteractiveElement + Styled + StatefulInteractiveElement>(
     el: E,
     p: &Palette,
 ) -> E {
@@ -106,11 +152,17 @@ pub fn button(
     p: &Palette,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Stateful<Div> {
-    let (bg, fg, border) = match kind {
-        ButtonKind::Primary => (p.accent, p.accent_text, p.accent),
-        ButtonKind::Danger => (p.danger, crate::ui::palette::text_on(p.danger), p.danger),
-        ButtonKind::Secondary => (p.raised, p.text, p.border),
-        ButtonKind::Ghost => (p.raised, p.text, p.raised),
+    // A disabled button is the same flat neutral for every kind (never a red or blue fill with a
+    // dimmed label): a flat fill offset from the dialog, a plain 1 px edge, the disabled label.
+    let (bg, fg, border) = if !enabled {
+        (p.disabled_bg, p.disabled_fg, p.border)
+    } else {
+        match kind {
+            ButtonKind::Primary => (p.accent, p.accent_text, p.accent),
+            ButtonKind::Danger => (p.danger, crate::ui::palette::text_on(p.danger), p.danger),
+            ButtonKind::Secondary => (p.raised, p.text, p.border),
+            ButtonKind::Ghost => (p.raised, p.text, p.raised),
+        }
     };
     let hover = if kind == ButtonKind::Ghost || kind == ButtonKind::Secondary {
         p.hover
@@ -142,7 +194,11 @@ pub fn button(
     } else {
         // Still focusable: a button that gets disabled while it has the keyboard (Import after
         // it ran) must not leave the dialog with no focused element (Esc would go nowhere).
-        focus_ring(b.tab_index(0).opacity(0.5), p)
+        focus_ring(
+            b.tab_index(0)
+                .cursor(gpui::CursorStyle::OperationNotAllowed),
+            p,
+        )
     }
 }
 
@@ -163,9 +219,25 @@ pub fn checkbox(
         .justify_center()
         .rounded(px(3.0))
         .border_1()
-        .border_color(hsla(if checked { p.accent } else { p.text_dim }))
-        .bg(hsla(if checked { p.accent } else { p.input_bg }))
-        .text_color(hsla(p.accent_text))
+        .border_color(hsla(if !enabled {
+            p.disabled_fg
+        } else if checked {
+            p.accent
+        } else {
+            p.text_dim
+        }))
+        .bg(hsla(if !enabled {
+            p.disabled_bg
+        } else if checked {
+            p.accent
+        } else {
+            p.input_bg
+        }))
+        .text_color(hsla(if enabled {
+            p.accent_text
+        } else {
+            p.disabled_fg
+        }))
         .text_size(px(12.0))
         .child(if checked { "\u{2713}" } else { "" });
     let mut row = div()
@@ -186,7 +258,12 @@ pub fn checkbox(
         row = row.tab_index(0).cursor_pointer().on_click(on_toggle);
         focus_ring(row, p)
     } else {
-        focus_ring(row.tab_index(0).opacity(0.5), p)
+        focus_ring(
+            row.tab_index(0)
+                .text_color(hsla(p.disabled_fg))
+                .cursor(gpui::CursorStyle::OperationNotAllowed),
+            p,
+        )
     }
 }
 
@@ -232,16 +309,131 @@ pub fn radio(
     focus_ring(row, p)
 }
 
-/// A row of mutually exclusive buttons. `options` are (label, selected, handler) built by the owner.
+/// What choosing an item of a radio-style group does.
+pub type PickFn = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
+
+/// Key handling of a radio-style group (the segments of a segmented control, the colour
+/// swatches): the group is one stop for Tab, which leaves it whichever item has the keyboard,
+/// and the arrow keys move to the neighbouring item and choose it. `index` is the item that
+/// has the keyboard; `picks` are the handlers of all items, in order. Every item stays a real
+/// tab stop (so the arrows can move focus onto it); Tab walks past the others.
+pub fn radio_keys(
+    index: usize,
+    picks: Rc<Vec<PickFn>>,
+) -> impl Fn(&KeyDownEvent, &mut Window, &mut App) + 'static {
+    move |ev, window, cx| {
+        let ks = &ev.keystroke;
+        let m = ks.modifiers;
+        if m.control || m.alt || m.platform {
+            return;
+        }
+        let n = picks.len();
+        match (ks.key.as_str(), m.shift) {
+            ("tab", shift) => {
+                let steps = if shift { index + 1 } else { n - index };
+                for _ in 0..steps {
+                    crate::ui::focus::move_focus(window, cx, !shift);
+                }
+                cx.stop_propagation();
+            }
+            ("left" | "up", false) => {
+                if index > 0 {
+                    crate::ui::focus::move_focus(window, cx, false);
+                    picks[index - 1](&ClickEvent::default(), window, cx);
+                }
+                cx.stop_propagation();
+            }
+            ("right" | "down", false) => {
+                if index + 1 < n {
+                    crate::ui::focus::move_focus(window, cx, true);
+                    picks[index + 1](&ClickEvent::default(), window, cx);
+                }
+                cx.stop_propagation();
+            }
+            _ => {}
+        }
+    }
+}
+
+/// One segment of [`segmented`], not built yet: the group needs all of them to wire the arrow
+/// keys. A segment used on its own (`row.child(segment(..))`) is a plain button-like element.
+pub struct Seg {
+    id: ElementId,
+    label: SharedString,
+    selected: bool,
+    pick: PickFn,
+    palette: Palette,
+    tooltip: Option<SharedString>,
+    disabled: bool,
+}
+
+impl Seg {
+    /// A tooltip for the segment.
+    pub fn tooltip(mut self, text: impl Into<SharedString>) -> Seg {
+        self.tooltip = Some(text.into());
+        self
+    }
+
+    /// Dimmed and not clickable (and not a tab stop); the tooltip says why.
+    pub fn disabled(mut self, d: bool) -> Seg {
+        self.disabled = d;
+        self
+    }
+
+    fn build(self, group: Option<(usize, Rc<Vec<PickFn>>)>) -> Stateful<Div> {
+        let p = self.palette;
+        let selector_label = self.label.clone();
+        let pick = self.pick.clone();
+        // Two pixels of border, always: the box clips outside its segments, so the focus ring is
+        // drawn on that border (`focus_ring_inside`) and nothing moves.
+        let mut el = div()
+            .id(self.id)
+            .debug_selector(move || format!("segment-{selector_label}"))
+            .flex_none()
+            .whitespace_nowrap()
+            .px(px(9.0))
+            .py(px(3.0))
+            .text_size(px(13.0))
+            .bg(hsla(if self.selected { p.accent } else { p.input_bg }))
+            .text_color(hsla(if self.selected { p.accent_text } else { p.text }))
+            .border_2()
+            .border_color(hsla(if self.selected { p.accent } else { p.input_bg }))
+            .child(self.label);
+        if self.disabled {
+            el = el.opacity(0.5);
+        } else {
+            el = el
+                .tab_index(0)
+                .cursor_pointer()
+                .on_click(move |e, w, cx| pick(e, w, cx));
+        }
+        if let Some(t) = self.tooltip {
+            el = crate::ui::tooltip::with_tooltip(el, t, p);
+        }
+        if self.disabled {
+            return el;
+        }
+        let el = match group {
+            Some((i, picks)) => el.on_key_down(radio_keys(i, picks)),
+            None => el,
+        };
+        focus_ring_inside(el, &p)
+    }
+}
+
+impl IntoElement for Seg {
+    type Element = AnyElement;
+    fn into_element(self) -> AnyElement {
+        self.build(None).into_any_element()
+    }
+}
+
+/// A row of mutually exclusive buttons, one tab stop with arrow keys (a radio group).
 ///
 /// The bordered box hugs its segments: it is a flex item of an outer row, so it is never wider
 /// than its segments (no empty space after the last one) and never cuts a label off. When the
 /// column is narrower than all the segments, they wrap onto a second line inside the box.
-pub fn segmented(
-    id: impl Into<ElementId>,
-    p: &Palette,
-    segments: Vec<AnyElement>,
-) -> Stateful<Div> {
+pub fn segmented(id: impl Into<ElementId>, p: &Palette, segments: Vec<Seg>) -> Stateful<Div> {
     let mut boxed = div()
         .flex()
         .flex_row()
@@ -253,8 +445,10 @@ pub fn segmented(
         .border_color(hsla(p.border))
         .overflow_hidden()
         .debug_selector(|| "segmented-box".to_string());
-    for s in segments {
-        boxed = boxed.child(s);
+    let picks: Rc<Vec<PickFn>> = Rc::new(segments.iter().map(|s| s.pick.clone()).collect());
+    let grouped = segments.iter().all(|s| !s.disabled);
+    for (i, s) in segments.into_iter().enumerate() {
+        boxed = boxed.child(s.build(grouped.then(|| (i, picks.clone()))));
     }
     let mine = std::cell::Cell::new(None);
     let id: ElementId = id.into();
@@ -276,11 +470,7 @@ pub fn segmented(
 /// [`segmented`] for a flex row: it keeps the width of its segments and never shrinks or wraps
 /// (the row is the caller's to size). Use [`segmented`] itself in a form row, where the column's
 /// width is the limit and the control wraps inside it.
-pub fn segmented_fit(
-    id: impl Into<ElementId>,
-    p: &Palette,
-    segments: Vec<AnyElement>,
-) -> Stateful<Div> {
+pub fn segmented_fit(id: impl Into<ElementId>, p: &Palette, segments: Vec<Seg>) -> Stateful<Div> {
     segmented(id, p, segments).flex_none()
 }
 
@@ -291,26 +481,44 @@ pub fn segment(
     selected: bool,
     p: &Palette,
     on_pick: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> AnyElement {
-    let label: SharedString = label.into();
-    let selector_label = label.clone();
-    let el = div()
-        .id(id)
-        .debug_selector(move || format!("segment-{selector_label}"))
-        .flex_none()
-        .whitespace_nowrap()
-        .px(px(10.0))
-        .py(px(4.0))
-        .text_size(px(13.0))
-        .bg(hsla(if selected { p.accent } else { p.input_bg }))
-        .text_color(hsla(if selected { p.accent_text } else { p.text }))
-        .border_1()
-        .border_color(hsla(if selected { p.accent } else { p.input_bg }))
-        .tab_index(0)
-        .cursor_pointer()
-        .on_click(on_pick)
-        .child(label);
-    focus_ring(el, p).into_any_element()
+) -> Seg {
+    Seg {
+        id: id.into(),
+        label: label.into(),
+        selected,
+        pick: Rc::new(on_pick),
+        palette: *p,
+        tooltip: None,
+        disabled: false,
+    }
+}
+
+/// Text that acts as a link: in the accent text colour (`accent_fg`, 4.5:1 on every ground),
+/// underlined, with a focus ring.
+pub fn link(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    p: &Palette,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    let colour = p.accent_fg;
+    focus_ring(
+        div()
+            .id(id)
+            .px(px(4.0))
+            .py(px(1.0))
+            .rounded(px(3.0))
+            .border_1()
+            .border_color(gpui::transparent_black())
+            .text_size(px(13.0))
+            .text_color(hsla(colour))
+            .underline()
+            .tab_index(0)
+            .cursor_pointer()
+            .on_click(on_click)
+            .child(label.into()),
+        p,
+    )
 }
 
 /// `label` on the left, the control on the right; `hint` below in the dim colour.
@@ -354,7 +562,7 @@ fn build_form_row(
     left = if stacked {
         left.w_full()
     } else {
-        left.w(px(190.0))
+        left.w(px(LABEL_COLUMN))
     };
     let mut left = left.debug_selector(|| probe("left")).child(
         div()
@@ -387,22 +595,194 @@ fn build_form_row(
         .min_w(px(0.0))
         .debug_selector(|| probe("control"))
         .child(control);
-    if stacked {
+    let row = if stacked {
         row.flex_col()
             .gap(px(2.0))
             .child(control.w_full().pb(px(2.0)))
     } else {
         row.flex_row().child(control.flex_1())
+    };
+    scroll_on_focus(row)
+}
+
+/// A section heading: larger, semibold, in the text colour, with a rule under it. Control labels
+/// (`form_row`) are regular weight and smaller, so the two never look alike.
+pub fn section_title(text: impl Into<SharedString>, p: &Palette) -> Div {
+    div()
+        .mt(px(12.0))
+        .mb(px(4.0))
+        .pb(px(3.0))
+        .border_b_1()
+        .border_color(hsla(p.border))
+        .text_size(px(14.0))
+        .font_weight(gpui::FontWeight::SEMIBOLD)
+        .text_color(hsla(p.text))
+        .child(text.into())
+}
+
+/// A row whose control sits in the control column, under no label: for a check box that carries
+/// its own text. Same two columns as [`form_row`], so the controls line up.
+pub fn control_row(control: impl IntoElement, p: &Palette) -> Div {
+    let _ = p;
+    div()
+        .flex()
+        .flex_row()
+        .gap(px(12.0))
+        .py(px(4.0))
+        .child(div().w(px(LABEL_COLUMN)).flex_none())
+        .child(div().min_w(px(0.0)).flex_1().child(control))
+}
+
+/// Width of the label column of every form row.
+pub const LABEL_COLUMN: f32 = 190.0;
+
+/// A collapsible section's header: a focusable bar with an arrow, the title and, when closed,
+/// a short summary of what is inside. `open` is the owner's state; the click handler flips it.
+pub fn collapsible_header(
+    id: impl Into<ElementId>,
+    title: impl Into<SharedString>,
+    summary: Option<SharedString>,
+    open: bool,
+    p: &Palette,
+    on_toggle: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Div {
+    let mut bar = div()
+        .id(id)
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(8.0))
+        .px(px(4.0))
+        .py(px(3.0))
+        .rounded(px(3.0))
+        .border_1()
+        .border_color(gpui::transparent_black())
+        .text_size(px(14.0))
+        .font_weight(gpui::FontWeight::SEMIBOLD)
+        .text_color(hsla(p.text))
+        .tab_index(0)
+        .cursor_pointer()
+        .on_click(on_toggle)
+        .child(
+            div()
+                .w(px(12.0))
+                .flex_none()
+                .text_size(px(11.0))
+                .text_color(hsla(p.text_dim))
+                .child(if open { "\u{25be}" } else { "\u{25b8}" }),
+        )
+        .child(title.into());
+    if let (false, Some(s)) = (open, summary) {
+        bar = bar.child(
+            div()
+                .text_size(px(12.0))
+                .font_weight(gpui::FontWeight::NORMAL)
+                .text_color(hsla(p.text_dim))
+                .child(s),
+        );
+    }
+    div()
+        .mt(px(12.0))
+        .mb(px(4.0))
+        .pb(px(3.0))
+        .border_b_1()
+        .border_color(hsla(p.border))
+        .child(focus_ring(bar, p))
+}
+
+// ------------------------------------------------------------------ scroll to the focus
+
+/// What a scrolling form needs to keep the focused row in view while the user tabs: one
+/// non-tab-stop focus handle per row (it reports "focus is inside this row"), the scroll area,
+/// and the row that was last scrolled to. Installed by the owner for the time it builds its
+/// rows; `form_row` and [`scroll_on_focus`] take the handles in order.
+struct RowFocus {
+    handles: Vec<FocusHandle>,
+    next: usize,
+    scroll: ScrollHandle,
+    last: Rc<std::cell::Cell<Option<usize>>>,
+}
+
+thread_local! {
+    static ROW_FOCUS: std::cell::RefCell<Option<RowFocus>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The owner's persistent part: handles that survive between frames, and the last row.
+#[derive(Default)]
+pub struct RowFocusPool {
+    handles: Vec<FocusHandle>,
+    last: Rc<std::cell::Cell<Option<usize>>>,
+    /// Rows built in the previous frame (the pool is grown to cover them plus a margin).
+    used: usize,
+}
+
+impl RowFocusPool {
+    /// Start building rows: the rows built until [`RowFocusPool::finish`] scroll `scroll` to
+    /// themselves when focus enters them.
+    pub fn begin(&mut self, scroll: &ScrollHandle, cx: &mut App) {
+        let want = self.used + 24;
+        while self.handles.len() < want {
+            self.handles.push(cx.focus_handle());
+        }
+        ROW_FOCUS.with(|r| {
+            *r.borrow_mut() = Some(RowFocus {
+                handles: self.handles.clone(),
+                next: 0,
+                scroll: scroll.clone(),
+                last: self.last.clone(),
+            })
+        });
+    }
+
+    /// Stop; remembers how many rows were built.
+    pub fn finish(&mut self) {
+        ROW_FOCUS.with(|r| {
+            if let Some(rf) = r.borrow_mut().take() {
+                self.used = rf.next;
+            }
+        });
     }
 }
 
-pub fn section_title(text: impl Into<SharedString>, p: &Palette) -> Div {
-    div()
-        .pt(px(10.0))
-        .pb(px(4.0))
-        .text_size(px(12.0))
-        .text_color(hsla(p.accent))
-        .child(text.into())
+/// Make `row` scroll into view when focus moves into it (a no-op outside an installed pool).
+pub fn scroll_on_focus(row: Div) -> Div {
+    let taken = ROW_FOCUS.with(|r| {
+        let mut r = r.borrow_mut();
+        let rf = r.as_mut()?;
+        let i = rf.next;
+        let h = rf.handles.get(i)?.clone();
+        rf.next += 1;
+        Some((i, h, rf.scroll.clone(), rf.last.clone()))
+    });
+    let Some((i, handle, scroll, last)) = taken else {
+        return row;
+    };
+    let h2 = handle.clone();
+    row.track_focus(&handle)
+        // The handle only reports "the focus is inside this row": a press on the row must not move
+        // the keyboard to it (this runs before gpui's own focus-on-press of the handle).
+        .on_mouse_down(gpui::MouseButton::Left, |_, window, _| {
+            window.prevent_default()
+        })
+        .relative()
+        .child(
+            canvas(
+                move |bounds, window, cx| {
+                    if h2.contains_focused(window, cx) {
+                        if last.get() != Some(i) {
+                            last.set(Some(i));
+                            crate::ui::scroll::ensure_visible(&scroll, bounds);
+                            window.refresh();
+                        }
+                    } else if last.get() == Some(i) {
+                        last.set(None);
+                    }
+                },
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .size_full(),
+        )
 }
 
 /// Inline validation / status message under a field.
@@ -568,5 +948,161 @@ mod tests {
             boxed.size.width >= sum,
             "the box shrank below its segments: box {boxed:?}, segments {segs:?}"
         );
+    }
+
+    /// Three segments (a radio group) followed by a button; what each one did is recorded.
+    struct RadioProbe {
+        picked: Rc<std::cell::Cell<Option<usize>>>,
+        after: Rc<std::cell::Cell<bool>>,
+    }
+
+    impl Render for RadioProbe {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let p = Palette::from_theme(&nekoterm_store::theme::builtin_themes()[0]);
+            let segs = ["One", "Two", "Three"]
+                .iter()
+                .enumerate()
+                .map(|(i, l)| {
+                    let picked = self.picked.clone();
+                    segment(("radio-seg", i), *l, false, &p, move |_, _, _| {
+                        picked.set(Some(i))
+                    })
+                })
+                .collect();
+            let after = self.after.clone();
+            div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .child(segmented("radio-test", &p, segs))
+                .child(button(
+                    "radio-after",
+                    "After",
+                    ButtonKind::Secondary,
+                    true,
+                    &p,
+                    move |_, _, _| after.set(true),
+                ))
+        }
+    }
+
+    #[gpui::test]
+    fn a_segmented_control_is_one_tab_stop_and_the_arrows_move_inside_it(cx: &mut TestAppContext) {
+        let picked = Rc::new(std::cell::Cell::new(None));
+        let after = Rc::new(std::cell::Cell::new(false));
+        let (p2, a2) = (picked.clone(), after.clone());
+        let (_, cx): (_, &mut VisualTestContext) = cx.add_window_view(move |_, _| RadioProbe {
+            picked: p2,
+            after: a2,
+        });
+        cx.simulate_resize(size(px(400.0), px(200.0)));
+        cx.run_until_parked();
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        // The first Tab stop is the first segment.
+        cx.update(|window, _| window.focus_next());
+        cx.simulate_keystrokes("right");
+        assert_eq!(picked.get(), Some(1), "right moved to and chose the second");
+        cx.simulate_keystrokes("right");
+        assert_eq!(picked.get(), Some(2));
+        cx.simulate_keystrokes("right");
+        assert_eq!(
+            picked.get(),
+            Some(2),
+            "the last one stays: no wrap, no leaving"
+        );
+        cx.simulate_keystrokes("left");
+        assert_eq!(picked.get(), Some(1));
+        assert!(!after.get());
+        // One Tab leaves the whole group, from whichever segment has the keyboard: the arrow that
+        // follows finds no segment to move in (the keyboard is on the button after the group).
+        picked.set(None);
+        cx.simulate_keystrokes("tab");
+        cx.simulate_keystrokes("right");
+        assert_eq!(
+            picked.get(),
+            None,
+            "a single Tab went past all three segments"
+        );
+        assert!(!after.get());
+    }
+
+    /// Two form rows with text fields, built the way the bookmark editor builds its rows (with
+    /// the scroll-to-focus pool installed).
+    struct FieldRowsProbe {
+        pool: RowFocusPool,
+        scroll: ScrollHandle,
+        a: gpui::Entity<crate::ui::text_field::TextField>,
+        b: gpui::Entity<crate::ui::text_field::TextField>,
+    }
+
+    impl Render for FieldRowsProbe {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let p = Palette::from_theme(&nekoterm_store::theme::builtin_themes()[0]);
+            self.pool.begin(&self.scroll, cx);
+            let el = div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .child(form_row("First", None, self.a.clone(), &p))
+                .child(form_row("Second", None, self.b.clone(), &p));
+            self.pool.finish();
+            el
+        }
+    }
+
+    fn field_rows(
+        cx: &mut TestAppContext,
+    ) -> (
+        gpui::Entity<crate::ui::text_field::TextField>,
+        gpui::Entity<crate::ui::text_field::TextField>,
+        &mut VisualTestContext,
+    ) {
+        use gpui::AppContext as _;
+        let (a, b) = cx.update(|cx| {
+            (
+                cx.new(|cx| crate::ui::text_field::TextField::new("probe-a", cx)),
+                cx.new(|cx| crate::ui::text_field::TextField::new("probe-b", cx)),
+            )
+        });
+        let (a2, b2) = (a.clone(), b.clone());
+        let (_, cx): (_, &mut VisualTestContext) = cx.add_window_view(move |_, _| FieldRowsProbe {
+            pool: RowFocusPool::default(),
+            scroll: ScrollHandle::new(),
+            a: a2,
+            b: b2,
+        });
+        cx.simulate_resize(size(px(600.0), px(200.0)));
+        cx.run_until_parked();
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        (a, b, cx)
+    }
+
+    fn focused(
+        cx: &mut VisualTestContext,
+        f: &gpui::Entity<crate::ui::text_field::TextField>,
+    ) -> bool {
+        use gpui::Focusable as _;
+        cx.update(|window, app| f.read(app).focus_handle(app).is_focused(window))
+    }
+
+    #[gpui::test]
+    fn a_click_in_a_field_keeps_the_keyboard_in_that_field(cx: &mut TestAppContext) {
+        let (a, b, cx) = field_rows(cx);
+        cx.simulate_click(gpui::point(px(300.0), px(20.0)), gpui::Modifiers::none());
+        assert!(focused(cx, &a), "the first field took the click");
+        assert!(!focused(cx, &b));
+    }
+
+    #[gpui::test]
+    fn a_click_on_a_rows_label_does_not_take_the_keyboard_from_the_field(cx: &mut TestAppContext) {
+        let (a, _b, cx) = field_rows(cx);
+        cx.simulate_click(gpui::point(px(300.0), px(20.0)), gpui::Modifiers::none());
+        assert!(focused(cx, &a));
+        // The label of the first row: nothing there takes the keyboard, and neither may the row.
+        cx.simulate_click(gpui::point(px(40.0), px(20.0)), gpui::Modifiers::none());
+        assert!(focused(cx, &a), "the field lost the keyboard to the row");
     }
 }

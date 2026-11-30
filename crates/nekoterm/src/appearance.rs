@@ -130,6 +130,17 @@ pub fn theme_id_for(
     resolve(s, profile, ov).values.theme_id
 }
 
+/// The theme the window chrome (tab bar, dialogs, sidebar) follows: the saved one. A theme
+/// preview shows on the active terminal only (`theme_id_for`), never on the chrome.
+pub fn chrome_theme_id(s: &AppSettings) -> String {
+    resolve(s, None, &Default::default()).values.theme_id
+}
+
+/// The theme a tab shows when it is not the saved one (its bookmark or profile sets its own).
+pub fn tab_theme_override(saved: &str, resolved: &str) -> Option<String> {
+    (saved != resolved).then(|| resolved.to_string())
+}
+
 /// Look a theme up, falling back to the first built-in (a deleted theme must not break tabs).
 pub fn find_theme<'a>(themes: &'a [Theme], id: &str) -> &'a Theme {
     themes
@@ -358,5 +369,35 @@ mod tests {
         assert_eq!(l.profile_id.as_deref(), Some("p"));
         assert_eq!(l.overrides.get("font_size"), Some(&serde_json::json!(20.0)));
         assert_eq!(Layers::default().profile_id, None);
+    }
+
+    #[test]
+    fn a_theme_preview_does_not_restyle_the_window_chrome() {
+        let s = AppSettings {
+            theme_id: "builtin:neko-dark".into(),
+            ..AppSettings::default()
+        };
+        assert_eq!(
+            chrome_theme_id(&s),
+            "builtin:neko-dark",
+            "the chrome keeps the saved theme while a theme is only previewed"
+        );
+        // The terminal of the active tab does show the preview.
+        assert_eq!(
+            theme_id_for(
+                &s,
+                None,
+                &Default::default(),
+                Some("builtin:neko-light"),
+                true
+            ),
+            "builtin:neko-light"
+        );
+    }
+
+    #[test]
+    fn a_tab_with_its_own_theme_is_told_apart_from_the_saved_one() {
+        assert_eq!(tab_theme_override("a", "a"), None);
+        assert_eq!(tab_theme_override("a", "b").as_deref(), Some("b"));
     }
 }

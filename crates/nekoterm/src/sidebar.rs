@@ -1726,7 +1726,7 @@ impl Sidebar {
                 el = el.child(
                     div()
                         .w(px(12.0))
-                        .text_color(hsla(if available { p.accent } else { p.text_dim }))
+                        .text_color(hsla(if available { p.accent_fg } else { p.text_dim }))
                         .child(glyph),
                 );
                 if let Some(c) = dot {
