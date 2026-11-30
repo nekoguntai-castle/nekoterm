@@ -10,11 +10,12 @@ panic = "abort"
 strip = true
 
 # Fast CI test profile: keep dependencies optimized (-O2, so crypto/Argon2id/SQLite/gpui
-# run at release speed) while compiling workspace crates at opt-level = 0 with no debuginfo
-# so test binaries compile much faster. Shipped releases still use [profile.release].
+# run at release speed) while compiling workspace crates at opt-level = 1 with no debuginfo
+# so test binaries compile faster without slowing byte-loop tests (e.g. 20 MiB telnet flood).
+# Shipped releases still use [profile.release].
 [profile.ci-test]
 inherits = "release"
-opt-level = 0
+opt-level = 1
 lto = "off"
 codegen-units = 16
 panic = "unwind"

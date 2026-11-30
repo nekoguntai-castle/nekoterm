@@ -82,7 +82,7 @@ schedules and manual runs always run the full suite): `lint`
 (format check and clippy), `build` (release GUI binary and, when `e2e` runs, the UI-free
 `crates/nekoterm-seed` `nekoterm-seed-tests` helper for `selftest` and `e2e`), `test` (compiles
 workspace tests once under `[profile.ci-test]` with dependencies at `-O2` and workspace crates at
-`-O0` without debuginfo, then runs compiled test binaries in parallel via
+`-O1` without debuginfo, then runs compiled test binaries in parallel via
 `scripts/ci/run-test-bins-parallel.sh`, doctests, and `scripts/ci/check-no-test-hooks.sh --profile ci-test`
 in `target/` concurrently with update-hook checks in `target-update-hooks/` via
 `NEKOTERM_HOOKS_TARGET`, and uploads the `update-test-hooks` binaries as `nekoterm-update-hooks-bin`
