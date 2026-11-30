@@ -111,7 +111,13 @@ pub(crate) fn resolve_in(
     if !args.identity_files.is_empty() {
         opts.target.identity_files = args.identity_files.clone();
     }
-    let label = format!("{}@{}", opts.target.user, host);
+    // Until the user name is typed the label is the host alone: the local account name is only the
+    // question's hint, never shown as if it were who logs in (rc.5 on-screen check).
+    let label = if opts.target.ask_user {
+        host
+    } else {
+        format!("{}@{}", opts.target.user, host)
+    };
     Ok((opts, label))
 }
 
@@ -144,6 +150,9 @@ pub struct SshStart {
     /// The quick-connect history entry of this connection, held back while the user name is unknown
     /// and written (with the name) once it is typed. Never set for a private connection.
     pub pending_history: Option<crate::quick_form::HistoryWrite>,
+    /// The user name was typed for this target (it did not say who to log in as): the label names
+    /// that user, and a split to the same host logs in as it without asking again.
+    pub typed_user: bool,
 }
 
 impl SshStart {
@@ -185,6 +194,36 @@ impl SshStart {
         self.label = format!("{}@{}", t.user, t.host);
     }
 
+    /// The user name typed for a target that asked for one: log in as `name`, and the label names
+    /// it ("name@host"; before, the label was the host alone).
+    pub fn set_user(&mut self, name: &str) {
+        self.opts.target.user = name.to_string();
+        self.opts.target.ask_user = false;
+        self.typed_user = true;
+        // A host name has no '@', so the last one separates a user from the host.
+        let host = self
+            .label
+            .rsplit_once('@')
+            .map_or(self.label.as_str(), |(_, h)| h)
+            .to_string();
+        self.label = format!("{name}@{host}");
+    }
+
+    /// A split of a pane whose user name was typed (`source`: that user, and the host and port it
+    /// logged in to) opens a start that would ask again: when it is for the same host and port, it
+    /// logs in as the same user instead. True when the user was taken over.
+    pub fn reuse_typed_user(&mut self, source: Option<(&str, &str, u16)>) -> bool {
+        let Some((user, host, port)) = source else {
+            return false;
+        };
+        let t = &self.opts.target;
+        if !t.ask_user || t.host != host || t.port != port {
+            return false;
+        }
+        self.set_user(user);
+        true
+    }
+
     fn from_resolved((opts, label): (ConnectOptions, String)) -> Result<SshStart, String> {
         Ok(SshStart {
             opts,
@@ -197,6 +236,7 @@ impl SshStart {
             files: false,
             private: false,
             pending_history: None,
+            typed_user: false,
         })
     }
 }
@@ -1225,6 +1265,21 @@ impl SshView {
         self.start.label.clone()
     }
 
+    /// The user name was typed in this pane (the target did not say who to log in as): the tab is
+    /// named "user@host" from then on.
+    pub fn has_typed_user(&self) -> bool {
+        self.start.typed_user
+    }
+
+    /// The typed user name and the host and port it logged in to, for a split to the same host
+    /// (`SshStart::reuse_typed_user`). None when no name was typed here.
+    pub fn typed_user(&self) -> Option<(&str, &str, u16)> {
+        let t = &self.start.opts.target;
+        self.start
+            .typed_user
+            .then_some((t.user.as_str(), t.host.as_str(), t.port))
+    }
+
     /// This view is a Files pane (it keeps that kind through reconnects).
     pub fn is_files(&self) -> bool {
         self.files_mode
@@ -1593,13 +1648,7 @@ impl SshView {
     /// The user name was typed in the tab: this connection (and a reconnect of the tab) is for that
     /// user, the tab is named for it, and a quick-connect history entry held back for it is released.
     fn user_chosen(&mut self, name: &str, cx: &mut Context<Self>) {
-        self.start.opts.target.user = name.to_string();
-        self.start.opts.target.ask_user = false;
-        // A host name has no '@', so the last one separates the user from the host.
-        self.start.label = match self.start.label.rsplit_once('@') {
-            Some((_, rest)) => format!("{name}@{rest}"),
-            None => self.start.label.clone(),
-        };
+        self.start.set_user(name);
         if let Some(w) = self.start.pending_history.take() {
             cx.emit(SshEvent::HistoryEntry(w.with_user(name)));
         }
@@ -3405,6 +3454,75 @@ mod tests {
         assert!(!asks("bob@plain.example.org", None), "user@host");
         assert!(!asks("plain.example.org", Some("bob")), "the User field");
         assert!(!asks("web", None), "ssh_config User");
+    }
+
+    /// rc.5 on-screen check: the tab and the dialog titles said "<local account>@host" before the
+    /// user name was asked for, and kept saying it after "nekotest" was typed.
+    #[test]
+    fn the_label_names_no_user_until_one_is_typed() {
+        let cfg = Arc::new(SshConfig::parse(
+            "",
+            std::path::Path::new("config"),
+            std::path::Path::new("."),
+        ));
+        let start = |target: &str| {
+            SshStart::from_args_in(
+                &SshArgs {
+                    target: target.into(),
+                    ..SshArgs::default()
+                },
+                || Ok(cfg.clone()),
+            )
+            .expect("resolve")
+        };
+        let mut s = start("plain.example.org");
+        assert!(s.opts.target.ask_user);
+        assert_eq!(s.label, "plain.example.org", "no guessed user in the label");
+        assert!(!s.typed_user);
+        s.set_user("nekotest");
+        assert_eq!(s.label, "nekotest@plain.example.org");
+        assert_eq!(s.opts.target.user, "nekotest");
+        assert!(!s.opts.target.ask_user && s.typed_user);
+        // A user given in the target is named from the start.
+        assert_eq!(
+            start("bob@plain.example.org").label,
+            "bob@plain.example.org"
+        );
+    }
+
+    /// rc.5 on-screen check: a split of a pane whose user name was typed asked for it again.
+    #[test]
+    fn a_split_to_the_same_host_reuses_the_typed_user() {
+        let cfg = Arc::new(SshConfig::parse(
+            "",
+            std::path::Path::new("config"),
+            std::path::Path::new("."),
+        ));
+        let start = |target: &str| {
+            SshStart::from_args_in(
+                &SshArgs {
+                    target: target.into(),
+                    ..SshArgs::default()
+                },
+                || Ok(cfg.clone()),
+            )
+            .expect("resolve")
+        };
+        let mut s = start("plain.example.org");
+        assert!(s.reuse_typed_user(Some(("nekotest", "plain.example.org", 22))));
+        assert!(!s.opts.target.ask_user);
+        assert_eq!(s.opts.target.user, "nekotest");
+        assert_eq!(s.label, "nekotest@plain.example.org");
+        assert!(s.typed_user, "a split of the split reuses it too");
+        // Another host or port, no typed user, or a target that says its user: unchanged.
+        let mut s = start("plain.example.org");
+        assert!(!s.reuse_typed_user(Some(("nekotest", "other.example.org", 22))));
+        assert!(!s.reuse_typed_user(Some(("nekotest", "plain.example.org", 2222))));
+        assert!(!s.reuse_typed_user(None));
+        assert!(s.opts.target.ask_user);
+        let mut s = start("bob@plain.example.org");
+        assert!(!s.reuse_typed_user(Some(("nekotest", "plain.example.org", 22))));
+        assert_eq!(s.opts.target.user, "bob");
     }
 
     #[test]

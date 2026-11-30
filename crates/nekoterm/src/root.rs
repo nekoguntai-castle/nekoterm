@@ -327,7 +327,10 @@ impl PaneState {
             Pane::Local(_) => pane_label(&self.open_label),
             Pane::Ssh(v) if v.read(cx).is_files_pane() => self.view.view_label(cx),
             // A tab retargeted by "Edit and retry" is called what it is connected to now.
-            Pane::Ssh(v) if v.read(cx).is_edited() => pane_label(&v.read(cx).current_label()),
+            // So is one whose user name was typed in it: "user@host" once the user is known.
+            Pane::Ssh(v) if v.read(cx).is_edited() || v.read(cx).has_typed_user() => {
+                pane_label(&v.read(cx).current_label())
+            }
             Pane::Stream(v) if v.read(cx).is_edited() => pane_label(&v.read(cx).current_label()),
             Pane::Ssh(_) | Pane::Stream(_) => pane_label(&self.open_label),
             Pane::Notice(_) => self.view.view_label(cx),
@@ -5998,6 +6001,24 @@ impl Root {
         cx: &mut Context<Self>,
     ) -> Result<PaneId, quick_form::Refusal> {
         let mut prepared = quick_form::prepare(text, private)?;
+        // A split of a pane whose user name was typed logs in to the same host as that user, without
+        // asking again (rc.5 on-screen check).
+        if let (Placement::Split { target, .. }, quick_form::Prepared::Ssh(start)) =
+            (at, &mut prepared)
+        {
+            let source = match self.ws.pane(target).map(|p| &p.view) {
+                Some(Pane::Ssh(v)) => v
+                    .read(cx)
+                    .typed_user()
+                    .map(|(u, h, p)| (u.to_string(), h.to_string(), p)),
+                _ => None,
+            };
+            start.reuse_typed_user(
+                source
+                    .as_ref()
+                    .map(|(u, h, p)| (u.as_str(), h.as_str(), *p)),
+            );
+        }
         // The history entry comes from the prepared connection: a private one has none. One that will ask
         // for its user name waits for it (the entry then names the user).
         let write = prepared.history_write(text);
@@ -6464,6 +6485,7 @@ impl Root {
                     files: matches!(dest, Dest::Files(_)),
                     private: false,
                     pending_history: None,
+                    typed_user: false,
                 };
                 // The secrets move into the one connection attempt; nothing here keeps them.
                 let existing = match dest {
