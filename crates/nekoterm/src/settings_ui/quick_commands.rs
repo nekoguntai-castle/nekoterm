@@ -40,12 +40,16 @@ pub struct QuickUi {
     pub list: Option<Vec<QuickCommand>>,
     pub selected: Option<String>,
     pub editing: Option<Editing>,
-    pub edit_gen: u64,
-    pub saving: crate::ui::in_flight::InFlight,
     pub name: Entity<TextField>,
     pub text: Entity<TextField>,
     pub description: Entity<TextField>,
     pub msg: Option<(bool, String)>,
+    /// Guards quick-command save against duplicate submissions (e.g. double Enter).
+    pub saving: crate::ui::in_flight::InFlight,
+    /// Numbers editor sessions so a save completing after Cancel/reopen cannot corrupt a newer edit.
+    pub edit_checks: crate::bg_image::Latest,
+    /// Numbers list reloads so an older slow reload cannot overwrite a newer one.
+    pub reload_checks: crate::bg_image::Latest,
     pub _subs: Vec<Subscription>,
 }
 
@@ -123,12 +127,13 @@ impl QuickUi {
             list: None,
             selected: None,
             editing: None,
-            edit_gen: 0,
-            saving: crate::ui::in_flight::InFlight::default(),
             name,
             text,
             description,
             msg: None,
+            saving: Default::default(),
+            edit_checks: Default::default(),
+            reload_checks: Default::default(),
             _subs: subs,
         }
     }
@@ -143,10 +148,14 @@ impl QuickUi {
 impl SettingsDialog {
     /// Read the list again (also the first time the section is shown).
     pub(super) fn quick_reload(&mut self, cx: &mut Context<Self>) {
+        let token = self.quick.reload_checks.next();
         with_store(
             cx,
             |svc| svc.store().list_quick_commands().map_err(|e| describe(&e)),
-            |this, r, cx| {
+            move |this, r, cx| {
+                if !this.quick.reload_checks.is_current(token) {
+                    return;
+                }
                 match r {
                     Some(Ok(list)) => {
                         this.quick.selected =
@@ -192,7 +201,7 @@ impl SettingsDialog {
         self.quick
             .description
             .update(cx, |f, cx| f.set_text(&desc, cx));
-        self.quick.edit_gen = self.quick.edit_gen.wrapping_add(1);
+        self.quick.edit_checks.next();
         self.quick.editing = Some(Editing {
             id,
             enter,
@@ -205,7 +214,7 @@ impl SettingsDialog {
 
     pub(super) fn quick_cancel_edit(&mut self, cx: &mut Context<Self>) {
         if self.quick.editing.take().is_some() {
-            self.quick.edit_gen = self.quick.edit_gen.wrapping_add(1);
+            self.quick.edit_checks.next();
             // The text left the fields too: nothing of it stays behind in a hidden widget.
             self.quick.text.update(cx, |f, cx| f.clear(cx));
             cx.notify();
@@ -236,7 +245,8 @@ impl SettingsDialog {
         if !self.quick.saving.begin() {
             return;
         }
-        let edit_gen = self.quick.edit_gen;
+        cx.notify();
+        let edit_tok = self.quick.edit_checks.current();
         with_store(
             cx,
             move |svc| {
@@ -249,25 +259,30 @@ impl SettingsDialog {
             },
             move |this, r, cx| {
                 this.quick.saving.finish();
+                let same_edit = this.quick.edit_checks.is_current(edit_tok);
                 match r {
                     Some(Ok(q)) => {
-                        this.quick.selected = Some(q.id.clone());
-                        if this.quick.edit_gen == edit_gen {
+                        if same_edit {
+                            this.quick.selected = Some(q.id.clone());
                             this.quick.editing = None;
                             this.quick.text.update(cx, |f, cx| f.clear(cx));
+                            this.quick.msg = Some((true, "Saved.".into()));
                         }
-                        this.quick.msg = Some((true, "Saved.".into()));
                         this.quick_reload(cx);
                     }
                     Some(Err(e)) => {
-                        if this.quick.edit_gen == edit_gen
-                            && let Some(ed) = this.quick.editing.as_mut()
-                        {
+                        if same_edit && let Some(ed) = this.quick.editing.as_mut() {
                             ed.err = Some(e);
+                        } else {
+                            this.toast(
+                                crate::ui::toast::ToastLevel::Error,
+                                format!("Could not save quick command: {e}"),
+                                cx,
+                            );
                         }
                         cx.notify();
                     }
-                    None => {}
+                    None => cx.notify(),
                 }
             },
         );
@@ -663,7 +678,7 @@ impl SettingsDialog {
                     "quick-save",
                     "Save",
                     ButtonKind::Primary,
-                    true,
+                    !self.quick.saving.is_running(),
                     p,
                     cx.listener(|this, _e, _w, cx| this.quick_save(cx)),
                 ))
