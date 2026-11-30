@@ -148,6 +148,9 @@ pub struct ResolvedHost {
     /// The user name came from the caller or from a `User` line of ssh_config. False: it is the
     /// local account name, filled in because nothing said otherwise.
     pub user_known: bool,
+    /// A `PreferredAuthentications` line applied to this host, so `options.target.auth` is an order
+    /// the user chose (minus what other lines switched off), not the default one.
+    pub preferred_auth_explicit: bool,
     pub warnings: Vec<String>,
 }
 
@@ -710,6 +713,7 @@ impl SshConfig {
         ep.identities_only = first("identitiesonly").is_some_and(|v| yes(&v));
 
         // Authentication order.
+        let preferred_auth_explicit = first("preferredauthentications").is_some();
         let mut auth: Vec<AuthMethod> = if let Some(p) = first("preferredauthentications") {
             let mut v = Vec::new();
             for name in p.split(',') {
@@ -925,6 +929,7 @@ impl SshConfig {
             alias: alias.to_string(),
             options: opts,
             user_known,
+            preferred_auth_explicit,
             warnings,
         })
     }
@@ -991,6 +996,30 @@ mod tests {
         assert!(c.resolve("web", None, None).expect("r").user_known);
         let c = cfg("Host *\n  User everyone\n");
         assert!(c.resolve("anything", None, None).expect("r").user_known);
+    }
+
+    #[test]
+    fn an_explicit_preferred_authentications_is_reported() {
+        let c = cfg(
+            "Host kbd\n  PreferredAuthentications keyboard-interactive,password\nHost *\n  PubkeyAuthentication no\n",
+        );
+        let r = c.resolve("kbd", None, None).expect("r");
+        assert!(r.preferred_auth_explicit);
+        assert_eq!(
+            r.options.target.auth,
+            vec![AuthMethod::KeyboardInteractive, AuthMethod::Password]
+        );
+        let r = c.resolve("other", None, None).expect("r");
+        assert!(
+            !r.preferred_auth_explicit,
+            "PubkeyAuthentication alone is not an order"
+        );
+        assert!(
+            !cfg("")
+                .resolve("h", None, None)
+                .expect("r")
+                .preferred_auth_explicit
+        );
     }
 
     fn cfg(text: &str) -> SshConfig {

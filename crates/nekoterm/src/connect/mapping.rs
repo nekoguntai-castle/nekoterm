@@ -470,15 +470,18 @@ fn endpoint_of_session(
     s: &SshSession,
     cfg: Option<&SshConfig>,
 ) -> Result<(Endpoint, Option<ConnectOptions>), PlanError> {
+    let mut preferred_auth_explicit = false;
     let resolved = match cfg {
-        Some(c) => Some(
-            resolve_alias(c, &s.host, s.port, &s.username)
-                .map_err(|e| PlanError::SshConfig {
+        Some(c) => {
+            let r = resolve_alias(c, &s.host, s.port, &s.username).map_err(|e| {
+                PlanError::SshConfig {
                     title: title.into(),
                     why: e.to_string(),
-                })?
-                .options,
-        ),
+                }
+            })?;
+            preferred_auth_explicit = r.preferred_auth_explicit;
+            Some(r.options)
+        }
         None => None,
     };
     let mut ep = match &resolved {
@@ -486,11 +489,24 @@ fn endpoint_of_session(
         None => Endpoint::new(s.host.trim(), s.port, s.username.trim()),
     };
     check_names(title, &ep.host, &ep.user)?;
-    // Authentication: a bookmark left at the defaults (agent on, the default order) takes what
-    // ssh_config says (PreferredAuthentications, PubkeyAuthentication, ...); one that was changed keeps its own.
+    // Authentication: a bookmark that was changed keeps its own order. One left at the defaults
+    // (agent on, the default order) takes what ssh_config switches off (PubkeyAuthentication,
+    // PasswordAuthentication, ...) and an explicit PreferredAuthentications for the host. Without
+    // that line it keeps the store's order, password before keyboard-interactive, so a saved
+    // password is used before a PAM server's "Password:" prompt (owner report, rc.4). The core's
+    // default (OpenSSH's order, keyboard-interactive first) is for typed addresses only.
     let defaults = s.use_agent && s.auth_order == nekoterm_store::model::default_auth_order();
     if resolved.is_none() || !defaults {
         ep.auth = map_auth(s.use_agent, &s.auth_order);
+    } else if !preferred_auth_explicit {
+        let store_order = map_auth(s.use_agent, &s.auth_order);
+        // Stable: the methods ssh_config left on, in the store's order.
+        ep.auth.sort_by_key(|m| {
+            store_order
+                .iter()
+                .position(|x| x == m)
+                .unwrap_or(usize::MAX)
+        });
     }
     if let Some(k) = non_empty(&s.key_path) {
         ep.identity_files = vec![PathBuf::from(k)];
@@ -1055,6 +1071,102 @@ mod tests {
         assert!(p.options.hash_known_hosts);
         assert_eq!(p.options.keepalive_interval_secs, None);
         assert_eq!(p.options.connect_timeout_secs, 5);
+    }
+
+    fn plan_with_config(b: &Bookmark, text: &str) -> ConnectPlan {
+        let d = PlanDefaults {
+            config: Some(Arc::new(cfg(text))),
+            ..PlanDefaults::default()
+        };
+        plan_from_bookmark(b, &none, &d).expect("plan")
+    }
+
+    /// Owner report (rc.4): a bookmark at the default methods with a saved password asked for the
+    /// password on every connect. A loaded ssh_config (an empty or missing file counts) gave the
+    /// core's order, keyboard-interactive before password, so a PAM server's "Password:" prompt
+    /// came first and the saved password was never used. Without PreferredAuthentications for the
+    /// host, the bookmark keeps the store's order: password before keyboard-interactive.
+    #[test]
+    fn default_bookmark_tries_password_before_keyboard_interactive_with_a_loaded_config() {
+        let b = ssh("t", "h", "u");
+        let store_order = vec![
+            CoreAuth::Agent,
+            CoreAuth::PublicKey,
+            CoreAuth::Password,
+            CoreAuth::KeyboardInteractive,
+        ];
+        assert_eq!(plan_with_config(&b, "").options.target.auth, store_order);
+        assert_eq!(
+            plan_with_config(&b, "Host *\n  ServerAliveInterval 30\n")
+                .options
+                .target
+                .auth,
+            store_order
+        );
+        // What ssh_config switches off stays off.
+        assert_eq!(
+            plan_with_config(&b, "Host h\n  PubkeyAuthentication no\n")
+                .options
+                .target
+                .auth,
+            vec![CoreAuth::Password, CoreAuth::KeyboardInteractive]
+        );
+        assert_eq!(
+            plan_with_config(&b, "Host h\n  PasswordAuthentication no\n")
+                .options
+                .target
+                .auth,
+            vec![
+                CoreAuth::Agent,
+                CoreAuth::PublicKey,
+                CoreAuth::KeyboardInteractive
+            ]
+        );
+    }
+
+    /// An explicit PreferredAuthentications for the host wins over the store's order.
+    #[test]
+    fn preferred_authentications_in_ssh_config_wins_for_a_default_bookmark() {
+        let b = ssh("t", "h", "u");
+        assert_eq!(
+            plan_with_config(
+                &b,
+                "Host h\n  PreferredAuthentications keyboard-interactive,password\n"
+            )
+            .options
+            .target
+            .auth,
+            vec![CoreAuth::KeyboardInteractive, CoreAuth::Password]
+        );
+        assert_eq!(
+            plan_with_config(
+                &b,
+                "Host *\n  PreferredAuthentications publickey,keyboard-interactive,password\n"
+            )
+            .options
+            .target
+            .auth,
+            vec![
+                CoreAuth::Agent,
+                CoreAuth::PublicKey,
+                CoreAuth::KeyboardInteractive,
+                CoreAuth::Password
+            ]
+        );
+        // An explicit bookmark order is kept as it is, whatever ssh_config says.
+        let mut b = ssh("t", "h", "u");
+        s_mut(&mut b).auth_order = vec![AuthMethod::KeyboardInteractive, AuthMethod::Password];
+        assert_eq!(
+            plan_with_config(&b, "Host h\n  PreferredAuthentications password\n")
+                .options
+                .target
+                .auth,
+            vec![
+                CoreAuth::Agent,
+                CoreAuth::KeyboardInteractive,
+                CoreAuth::Password
+            ]
+        );
     }
 
     #[test]
