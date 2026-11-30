@@ -628,9 +628,16 @@ pub struct Root {
     panel_saved_mode: crate::left_panel::PanelMode,
     /// The local browser of the docked Files view.
     local: Option<(Entity<crate::files::local::LocalView>, Subscription)>,
-    /// Where the stacked halves last painted: (top, height), for the divider drags.
-    left_stack: Rc<Cell<Option<(f32, f32)>>>,
-    files_stack: Rc<Cell<Option<(f32, f32)>>>,
+    /// Where the panel body (under the Show switch) and the browsers' area last painted:
+    /// (x, y, width, height) in window coordinates, for the plan and the divider drags.
+    left_stack: Rc<Cell<Option<(f32, f32, f32, f32)>>>,
+    files_stack: Rc<Cell<Option<(f32, f32, f32, f32)>>>,
+    /// The browser the Files view's toolbar acts on (the one clicked or typed in last).
+    files_active: crate::left_panel::Which,
+    /// In a panel too short for bookmarks and files both: the user asked for the bookmarks.
+    prefer_bookmarks: bool,
+    /// The panel's state was read from the settings (once, at start-up).
+    panel_loaded: bool,
     split_focus: FocusHandle,
     /// Where the tiled area (the space right of the sidebar and below the tab bar) was last
     /// painted, in window coordinates. None until the first paint and after the window or the
@@ -1004,6 +1011,9 @@ impl Root {
             local: None,
             left_stack: Rc::new(Cell::new(None)),
             files_stack: Rc::new(Cell::new(None)),
+            files_active: Default::default(),
+            prefer_bookmarks: false,
+            panel_loaded: false,
             split_focus: cx.focus_handle(),
             measured: Rc::new(Cell::new(None)),
             modals: Vec::new(),
@@ -1077,9 +1087,14 @@ impl Root {
                 crate::update::UpdateEvent::DownloadReady => this.on_download_ready(window, cx),
             },
         ));
-        // Every tab, shown or hidden, follows the window size.
+        // Every tab, shown or hidden, follows the window size. The left panel follows it too, at
+        // once: a window widened past the narrow limit shows the panel again (in an on-screen pass
+        // on Windows the check in `render` alone left it hidden; the cause was not found there).
         root._subs
-            .push(cx.observe_window_bounds(window, |this, window, cx| this.resize_all(window, cx)));
+            .push(cx.observe_window_bounds(window, |this, window, cx| {
+                this.apply_sidebar_shown(window, cx);
+                this.resize_all(window, cx)
+            }));
         root._subs
             .push(cx.observe_window_activation(window, |this, window, cx| {
                 if window.is_window_active() {
@@ -4547,6 +4562,7 @@ impl Root {
             }
             Action::RenameTab => self.rename_tab_prompt(self.ws.active, window, cx),
             Action::OpenFiles => self.open_files(None, window, cx),
+            Action::FilesArrangement => self.toggle_arrangement(window, cx),
             Action::ClosePane => {
                 if let Some(id) = self.ws.active_pane_id() {
                     self.request_close_pane(id, window, cx);
