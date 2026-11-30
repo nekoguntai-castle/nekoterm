@@ -351,7 +351,9 @@ mod tests {
             r.keys,
             vec!["Ctrl+Shift+/".to_string(), "Ctrl+?".to_string()]
         );
-        assert!(sections(&default_map(), "f1").is_empty(), "F1 is not bound");
+        // Plain F1 is free (Ctrl+Shift+F1 is the same-bookmark split, a different chord).
+        let f1 = crate::actions::Chord::parse("f1").expect("chord");
+        assert_eq!(default_map().lookup(&f1), None, "F1 is not bound");
     }
 
     #[test]
