@@ -247,7 +247,7 @@ fn an_idle_powershell_shell_is_in_its_own_foreground() {
     let Some(ps) = powershell() else { return };
     let _g = lock();
     let spec = crate::spec::SpawnSpec {
-        exec: ps.into(),
+        exec: ps,
         args: vec!["-NoLogo".into(), "-NoProfile".into()],
         cwd: None,
         env: std::env::vars_os().collect(),
