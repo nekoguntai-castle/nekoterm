@@ -1394,6 +1394,7 @@ mod layout_tests {
             bookmarks_content: 214.0,
             prefer_bookmarks: false,
             active: left_panel::Which::Local,
+            remote_extra: 0.0,
         });
         match p.local {
             left_panel::Part::Shown(h) => h,
