@@ -80,22 +80,26 @@ fn secret_words(line: &[u8]) -> bool {
 }
 
 impl InputGate {
-    /// Forget everything (a log was started).
+    /// A log was started: the next hidden stretch gets its own marker in it. The unfinished output
+    /// line is kept: the gate sees all output, and a prompt on screen still asks for what it asks.
     pub fn reset(&self) {
-        lock(&self.tail).clear();
         self.stretch.store(false, Ordering::SeqCst);
     }
 
-    /// Session output goes by: remember the unfinished last line.
+    /// Session output goes by: remember the unfinished last line. Runs for every chunk of every
+    /// session, so it looks at no more than the end of the chunk: one scan back to the last line
+    /// break, and at most [`TAIL_MAX`] bytes copied.
     pub fn output(&self, bytes: &[u8]) {
         let mut t = lock(&self.tail);
-        match bytes.iter().rposition(|b| matches!(b, b'\n' | b'\r')) {
+        let rest = match bytes.iter().rposition(|b| matches!(b, b'\n' | b'\r')) {
             Some(i) => {
                 t.clear();
-                t.extend_from_slice(&bytes[i + 1..]);
+                &bytes[i + 1..]
             }
-            None => t.extend_from_slice(bytes),
-        }
+            None => bytes,
+        };
+        let rest = &rest[rest.len().saturating_sub(TAIL_MAX)..];
+        t.extend_from_slice(rest);
         if t.len() > TAIL_MAX {
             let cut = t.len() - TAIL_MAX;
             t.drain(..cut);
@@ -259,7 +263,10 @@ mod tests {
         g.output(b"\nlogin password: ");
         assert!(g.awaiting_secret());
         g.reset();
-        assert!(!g.awaiting_secret());
+        assert!(
+            g.awaiting_secret(),
+            "a new log does not forget the prompt on screen"
+        );
     }
 
     #[test]
