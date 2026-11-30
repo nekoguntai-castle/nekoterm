@@ -10,8 +10,12 @@
 
 use super::*;
 use crate::files::local::{LocalEvent, LocalView};
-use crate::left_panel::{self, FilesKey, FilesSide, PanelMode, PanelState, Remote};
-use gpui::{ClickEvent, relative};
+use crate::files::{BarAction, BarState};
+use crate::left_panel::{
+    self, Arrange, FilesKey, FilesSide, PanelMode, PanelState, Part, Remote, Which,
+};
+use crate::ui::widgets::SegPick;
+use gpui::ClickEvent;
 
 /// A remote browser docked in the left panel.
 pub(super) struct Dock {
@@ -22,8 +26,6 @@ pub(super) struct Dock {
 
 const DRAG_LEFT: u64 = 7001;
 const DRAG_FILES: u64 = 7002;
-/// Least height a half of a stack keeps while it is dragged or resized.
-const MIN_HALF: f32 = 90.0;
 
 impl Root {
     // ------------------------------------------------------------ facts
@@ -114,19 +116,41 @@ impl Root {
                 .map(str::to_string)
         };
         let f = |k: &str| settings.extra.get(k).and_then(|v| v.as_f64());
-        self.panel = PanelState::from_settings(s, f);
-        self.panel_saved_mode = self.panel.mode;
+        // Every settings write (the panel's own included) reloads the settings. A read that
+        // started before the panel's last write landed is older than the panel's own state and
+        // is dropped (it put an old Show mode back); a newer one (an import) applies.
+        let stored = PanelState::from_settings(s, f);
+        let current = self
+            .panel_loaded
+            .then_some((self.panel, self.panel_saved_mode));
+        let read = self.applying_read.unwrap_or(u64::MAX);
+        if let Some((state, saved)) =
+            left_panel::on_reload(current, stored, read, self.panel_written_gen)
+        {
+            self.panel = state;
+            self.panel_saved_mode = saved;
+            self.panel_loaded = true;
+        }
         self.ensure_local(window, cx);
     }
 
     /// Write the panel state. The view mode is the one the user chose (`panel_saved_mode`): a
-    /// shortcut that shows the bookmark list for now never becomes the saved choice.
+    /// shortcut that shows the bookmark list for now never becomes the saved choice. One write
+    /// for all the keys; once it has landed, reads that started before it are known to be older
+    /// than the panel (see `load_panel`).
     fn save_panel(&self, cx: &mut Context<Self>) {
         let mut kept = self.panel;
         kept.mode = self.panel_saved_mode;
-        for (k, v) in kept.to_settings() {
-            self.save_extra(k, v, cx);
-        }
+        let values = kept.to_settings();
+        app::with_store(
+            cx,
+            move |s| {
+                for (k, v) in values {
+                    let _ = s.store().set_setting_raw(k, v);
+                }
+            },
+            |root: &mut Root, _, _| root.panel_written_gen = root.read_gen,
+        );
     }
 
     pub(super) fn ensure_local(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -192,6 +216,12 @@ impl Root {
 
     /// Bookmark shortcuts need the list on screen: add it to the panel when it is hidden.
     pub(super) fn ensure_bookmarks_visible(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // In a panel too short for both, Both shows the bookmarks only as a bar: ask for the list
+        // itself, or the shortcut would put the keyboard in a field that is not drawn.
+        if !self.prefer_bookmarks {
+            self.prefer_bookmarks = true;
+            cx.notify();
+        }
         if !self.panel.mode.shows_bookmarks() {
             // For now only: the user's saved choice (`panel_saved_mode`) is not touched.
             self.panel.mode = PanelMode::Both;
@@ -413,7 +443,16 @@ impl Root {
             .as_ref()
             .filter(|_| self.panel.side.shows_local())
             .map(|(l, _)| l.focus_handle(cx));
-        if let Some(h) = remote.or(local) {
+        // In a panel too short for everything, the side that takes the keyboard is the one shown
+        // (the files rather than the bookmarks, this browser rather than the other).
+        self.prefer_bookmarks = false;
+        let target = match (remote, local) {
+            (Some(h), _) => Some((h, Which::Remote)),
+            (None, Some(h)) => Some((h, Which::Local)),
+            _ => None,
+        };
+        if let Some((h, side)) = target {
+            self.files_active = side;
             window.focus(&h);
             self.sync_focus(window, cx);
         }
@@ -456,62 +495,410 @@ impl Root {
         }
     }
 
-    // ------------------------------------------------------------ drawing
+    // ------------------------------------------------------------ the Files view's toolbar
 
-    fn segment_bar<T: Copy + PartialEq + 'static>(
+    /// The browser the toolbar acts on: the only one shown, else the one used last.
+    fn acting_side(&self) -> Which {
+        match self.panel.side {
+            FilesSide::Local => Which::Local,
+            FilesSide::Remote => Which::Remote,
+            FilesSide::Both => self.files_active,
+        }
+    }
+
+    /// The docked remote browser shown for the active tab, if there is one.
+    fn shown_remote(&self, cx: &gpui::App) -> Option<(usize, Entity<crate::files::FilesView>)> {
+        let open: Vec<_> = self.docks.iter().map(|d| d.host.clone()).collect();
+        let active = self.active_host(cx).map(|a| a.0);
+        match left_panel::remote_for(active.as_ref(), &open) {
+            Remote::Shown(i) => match &self.docks[i].state.view {
+                Pane::Ssh(v) => v.read(cx).files_view().map(|f| (i, f)),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// The side that holds the keyboard is the one the toolbar acts on.
+    fn follow_focus(&mut self, window: &Window, cx: &gpui::App) {
+        let in_local = self.local.as_ref().is_some_and(|(l, _)| {
+            l.read(cx)
+                .handles(cx)
+                .iter()
+                .any(|h| h.contains_focused(window, cx))
+        });
+        let in_remote = self.shown_remote(cx).is_some_and(|(_, f)| {
+            f.read(cx)
+                .handles(cx)
+                .iter()
+                .any(|h| h.contains_focused(window, cx))
+        });
+        let now = if in_local {
+            Some(Which::Local)
+        } else if in_remote {
+            Some(Which::Remote)
+        } else {
+            None
+        };
+        // A click wins: the keyboard only takes over when it moves, and only into a side that
+        // was drawn (gpui keeps the keyboard in a view that is no longer on screen).
+        let (local_shown, remote_shown) = self.last_plan.get().map_or((true, true), |(_, p)| {
+            (p.local.is_shown(), p.remote.is_shown())
+        });
+        let (active, seen) = left_panel::follow_focus(
+            self.files_active,
+            self.focus_seen,
+            now,
+            local_shown,
+            remote_shown,
+        );
+        self.files_active = active;
+        self.focus_seen = seen;
+    }
+
+    fn bar_state(&self, cx: &gpui::App) -> BarState {
+        match self.acting_side() {
+            Which::Local => self
+                .local
+                .as_ref()
+                .map(|(l, _)| l.read(cx).bar_state())
+                .unwrap_or_default(),
+            Which::Remote => self
+                .shown_remote(cx)
+                .map(|(_, f)| f.read(cx).bar_state())
+                .unwrap_or_default(),
+        }
+    }
+
+    /// A command of the toolbar, on the side it acts on.
+    pub(super) fn bar_act(&mut self, a: BarAction, window: &mut Window, cx: &mut Context<Self>) {
+        match self.acting_side() {
+            Which::Local => {
+                if let Some((l, _)) = &self.local {
+                    let l = l.clone();
+                    l.update(cx, |v, cx| v.bar(a, window, cx));
+                }
+            }
+            Which::Remote => {
+                if let Some((_, f)) = self.shown_remote(cx) {
+                    f.update(cx, |v, cx| v.bar(a, window, cx));
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    /// Make `side` the one the toolbar acts on (a click into it, or the short panel's switch).
+    fn set_files_active(&mut self, side: Which, cx: &mut Context<Self>) {
+        if self.files_active != side {
+            self.files_active = side;
+            cx.notify();
+        }
+    }
+
+    /// Is the panel too narrow for two lists side by side?
+    fn too_narrow_for_two(&self) -> bool {
+        let w = self.left_stack.get().map_or(self.sidebar_width, |m| m.2);
+        w - left_panel::metrics::GRIP < 2.0 * left_panel::metrics::MIN_LIST_W
+    }
+
+    /// Browse = Both: side by side or stacked (the "..." menu and the palette). In a panel too
+    /// narrow for two lists the choice is kept and the user is told why it does not show yet.
+    pub(super) fn toggle_arrangement(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.panel.arrange = self.panel.arrange.toggled();
+        self.save_panel(cx);
+        if !self.panel.mode.shows_files() {
+            self.set_panel_mode(PanelMode::Files, window, cx);
+        }
+        if self.panel.side != FilesSide::Both {
+            self.set_files_side(FilesSide::Both, window, cx);
+        }
+        if self.panel.arrange == Arrange::SideBySide && self.too_narrow_for_two() {
+            self.toast(
+                ToastLevel::Info,
+                "Side by side needs a wider panel: drag the panel's right edge to the right. Until then the two lists are stacked.".into(),
+                cx,
+            );
+        }
+        cx.notify();
+    }
+
+    fn bar_button(
         &self,
         id: &'static str,
-        items: &[(T, &'static str)],
-        current: T,
-        on: impl Fn(&mut Root, T, &mut Window, &mut Context<Root>) + Clone + 'static,
+        icon: &'static [crate::ui::icons::Seg],
+        tip: &str,
+        enabled: bool,
+        a: BarAction,
         cx: &mut Context<Self>,
-    ) -> gpui::Div {
+    ) -> gpui::Stateful<gpui::Div> {
         let p = self.palette;
-        let mut bar = div().flex().flex_row().items_center();
-        let last = items.len().saturating_sub(1);
-        for (ix, (value, label)) in items.iter().copied().enumerate() {
-            let on = on.clone();
-            let active = value == current;
-            // The active segment is marked by a check, weight and fill: never colour alone.
-            let text = if active {
-                format!("\u{2713} {label}")
-            } else {
-                label.to_string()
-            };
-            let mut seg = div()
-                .id((id, ix))
-                .px(px(8.0))
-                .h(px(22.0))
-                .flex()
-                .items_center()
-                .border_1()
-                .border_color(hsla(p.border))
-                .text_size(px(12.0))
+        let hover = p.hover;
+        let colour = if enabled { p.text } else { p.disabled_fg };
+        let mut b = div()
+            .id(id)
+            .w(px(24.0))
+            .h(px(22.0))
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(3.0))
+            .child(crate::ui::icons::icon(icon, hsla(colour)))
+            .tooltip(crate::ui::tooltip::tooltip(tip.to_string(), p));
+        if enabled {
+            b = b
                 .cursor_pointer()
-                .child(text)
+                .hover(move |s| s.bg(hsla(hover)))
                 .on_click(cx.listener(move |this, _e: &ClickEvent, window, cx| {
-                    on(this, value, window, cx)
+                    this.bar_act(a, window, cx)
                 }));
-            seg = if ix == 0 { seg.rounded_l(px(4.0)) } else { seg };
-            seg = if ix == last {
-                seg.rounded_r(px(4.0))
-            } else {
-                seg
-            };
-            seg = if active {
-                seg.bg(hsla(p.accent))
-                    .text_color(hsla(p.accent_text))
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-            } else {
-                let hover = p.hover;
-                seg.bg(hsla(p.raised))
-                    .text_color(hsla(p.text))
-                    .hover(move |s| s.bg(hsla(hover)))
-            };
-            bar = bar.child(seg);
+        } else {
+            b = b.opacity(0.6);
         }
-        bar
+        b
     }
+
+    /// The one toolbar of the Files view. It acts on one side: that side's colour as its left
+    /// edge and its name as a label ("Local" or "Remote: server"), so which one is plain.
+    fn files_toolbar(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        use crate::ui::icons;
+        let p = self.palette;
+        let side = self.acting_side();
+        let s = self.bar_state(cx);
+        let (colour, label) = match side {
+            Which::Local => (p.side_local, "Local".to_string()),
+            Which::Remote => {
+                let (name, private) = self.active_host(cx).map_or_else(
+                    || ("no server".to_string(), false),
+                    |a| (a.1, host_is_private(&a.0)),
+                );
+                let mark = if private { " (private)" } else { "" };
+                (p.side_remote, format!("Remote: {name}{mark}"))
+            }
+        };
+        let remote = side == Which::Remote;
+        let hover = p.hover;
+        let more = div()
+            .id("files-bar-more")
+            .w(px(24.0))
+            .h(px(22.0))
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(3.0))
+            .cursor_pointer()
+            .hover(move |st| st.bg(hsla(hover)))
+            .child(icons::icon(icons::MORE, hsla(p.text)))
+            .tooltip(crate::ui::tooltip::tooltip(
+                "More: upload a folder, rename, delete, copy path, hidden files, layout",
+                p,
+            ))
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(|this, ev: &gpui::MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    this.open_bar_menu(ev.position, window, cx)
+                }),
+            );
+        let (up_tip, dl_tip, ul_tip, mk_tip) = if remote {
+            (
+                "Upload files into this folder (Ctrl+U)",
+                "Download the selected items (Ctrl+D)",
+                "Up one folder (Backspace)",
+                "New folder (F7)",
+            )
+        } else {
+            (
+                "Upload: works on the server side (click into it first)",
+                "Download: works on the server side (click into it first)",
+                "Up one folder (Backspace)",
+                "New folder: works on the server side",
+            )
+        };
+        div()
+            .id("files-toolbar")
+            .debug_selector(|| "files-toolbar".to_string())
+            .h(px(left_panel::metrics::TOOLBAR))
+            .flex_none()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(1.0))
+            .pr(px(4.0))
+            .overflow_hidden()
+            .border_b_1()
+            .border_color(hsla(p.border))
+            .child(div().w(px(3.0)).h_full().flex_none().bg(hsla(colour)))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .pl(px(6.0))
+                    .truncate()
+                    .text_size(px(12.0))
+                    .font_weight(gpui::FontWeight::BOLD)
+                    .text_color(hsla(colour))
+                    .child(label),
+            )
+            .child(self.bar_button("files-bar-up", icons::UP, ul_tip, s.up, BarAction::Up, cx))
+            .child(self.bar_button(
+                "files-bar-refresh",
+                icons::REFRESH,
+                "Refresh (F5)",
+                s.refresh,
+                BarAction::Refresh,
+                cx,
+            ))
+            .child(self.bar_button(
+                "files-bar-home",
+                icons::HOME,
+                "Home folder",
+                s.home,
+                BarAction::Home,
+                cx,
+            ))
+            .child(self.bar_button(
+                "files-bar-upload",
+                icons::UPLOAD,
+                up_tip,
+                s.upload,
+                BarAction::Upload,
+                cx,
+            ))
+            .child(self.bar_button(
+                "files-bar-download",
+                icons::DOWNLOAD,
+                dl_tip,
+                s.download,
+                BarAction::Download,
+                cx,
+            ))
+            .child(self.bar_button(
+                "files-bar-mkdir",
+                icons::NEW_FOLDER,
+                mk_tip,
+                s.new_folder,
+                BarAction::NewFolder,
+                cx,
+            ))
+            .child(more)
+            .into_any_element()
+    }
+
+    /// The toolbar's "..." menu: the commands that do not need a button of their own.
+    fn open_bar_menu(
+        &mut self,
+        at: gpui::Point<gpui::Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::ui::menu::{ContextMenu, MenuEvent, MenuItem};
+        if self.focus_state(window, cx).blocks_content() {
+            return;
+        }
+        let s = self.bar_state(cx);
+        let side = self.acting_side();
+        let mut items = Vec::new();
+        if side == Which::Remote {
+            items.push(MenuItem::new("bar-upload-folder", "Upload folder...").enabled(s.upload));
+            items.push(
+                MenuItem::new("bar-rename", "Rename")
+                    .shortcut("F2")
+                    .enabled(s.rename),
+            );
+            items.push(
+                MenuItem::new("bar-delete", "Delete")
+                    .shortcut("Delete")
+                    .enabled(s.delete)
+                    .danger(),
+            );
+        } else if cfg!(windows) {
+            items.push(MenuItem::new("bar-drives", "Drives").enabled(s.drives));
+        }
+        items.push(
+            MenuItem::new("bar-copy-path", "Copy path")
+                .enabled(s.copy_path)
+                .separator(),
+        );
+        items.push(MenuItem::new(
+            "bar-hidden",
+            if s.hidden_on {
+                "\u{2713} Show hidden files"
+            } else {
+                "Show hidden files"
+            },
+        ));
+        items.push(MenuItem::new("bar-filter", "Filter this folder").shortcut("Ctrl+F"));
+        items.push(MenuItem::new("bar-path", "Type a path").shortcut("Ctrl+L"));
+        if self.panel.side == FilesSide::Both {
+            let item = match self.panel.arrange {
+                Arrange::SideBySide => MenuItem::new("bar-arrange", "Stack local above remote"),
+                Arrange::Stacked if self.too_narrow_for_two() => {
+                    MenuItem::new("bar-arrange", "Side by side (widen the panel first)").disabled()
+                }
+                Arrange::Stacked => MenuItem::new("bar-arrange", "Local and remote side by side"),
+            };
+            items.push(item.separator());
+        }
+        if side == Which::Remote && self.shown_remote(cx).is_some() {
+            items.push(MenuItem::new("bar-close", "Close this server's files").separator());
+        }
+        let menu = cx.new(|cx| ContextMenu::new(items, at, self.palette, cx));
+        // What the menu was opened for: a choice made after the side or the server changed
+        // (a tab switch while it was open) does nothing rather than act on another browser.
+        let opened_for = (side, self.active_host(cx).map(|a| a.0));
+        let sub = cx.subscribe_in(
+            &menu,
+            window,
+            move |this, _m, ev: &MenuEvent, window, cx| {
+                this.files_menu = None;
+                if let MenuEvent::Chosen(id) = ev {
+                    let now = (this.acting_side(), this.active_host(cx).map(|a| a.0));
+                    if left_panel::menu_still_applies(&opened_for, &now) {
+                        this.bar_menu_chosen(id, window, cx);
+                    } else {
+                        this.toast(
+                            ToastLevel::Info,
+                            "The Files view changed while its menu was open: nothing was done."
+                                .into(),
+                            cx,
+                        );
+                    }
+                }
+                this.sync_focus(window, cx);
+                cx.notify();
+            },
+        );
+        self.files_menu = Some((menu, sub));
+        cx.notify();
+    }
+
+    fn bar_menu_chosen(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let a = match id {
+            "bar-upload-folder" => BarAction::UploadFolder,
+            "bar-rename" => BarAction::Rename,
+            "bar-delete" => BarAction::Delete,
+            "bar-drives" => BarAction::Drives,
+            "bar-copy-path" => BarAction::CopyPath,
+            "bar-hidden" => BarAction::ToggleHidden,
+            "bar-filter" => BarAction::Filter,
+            "bar-path" => BarAction::EditPath,
+            "bar-arrange" => return self.toggle_arrangement(window, cx),
+            "bar-close" => {
+                if let Some((i, _)) = self.shown_remote(cx) {
+                    let host = self.docks[i].host.clone();
+                    self.request_close_dock(host, window, cx);
+                }
+                return;
+            }
+            _ => return,
+        };
+        self.bar_act(a, window, cx);
+    }
+
+    // ------------------------------------------------------------ drawing
 
     fn note_button(
         &self,
@@ -525,7 +912,7 @@ impl Root {
         div()
             .id(id)
             .px(px(8.0))
-            .h(px(24.0))
+            .h(px(22.0))
             .flex()
             .items_center()
             .rounded(px(3.0))
@@ -540,7 +927,143 @@ impl Root {
             .on_click(cx.listener(move |this, _e: &ClickEvent, window, cx| on(this, window, cx)))
     }
 
-    /// The whole content of the left panel: the switch, then what it selects.
+    /// The divider between two halves: its own strip (never over a control), a line across and
+    /// a grip in the middle, drawn the same in every state. Between local and remote the line
+    /// is the two sides' colours, so the split reads at a glance.
+    #[allow(clippy::too_many_arguments)]
+    fn divider(
+        &self,
+        id: &'static str,
+        drag_id: u64,
+        axis: Axis,
+        sides: bool,
+        on_drag: impl Fn(f32, &mut Window, &mut gpui::App) + 'static,
+        on_end: impl Fn(&mut Window, &mut gpui::App) + 'static,
+        on_nudge: impl Fn(f32, &mut Window, &mut gpui::App) + 'static,
+    ) -> gpui::AnyElement {
+        let p = self.palette;
+        let g = left_panel::metrics::GRIP;
+        let across = axis == Axis::Vertical;
+        let line = |c: nekoterm_store::Color| {
+            let d = div().flex_none().bg(hsla(c));
+            if across { d.h(px(1.0)) } else { d.w(px(1.0)) }
+        };
+        let lines = || {
+            let d = div().flex_1().flex().justify_center();
+            let d = if across { d.flex_col() } else { d.flex_row() };
+            if sides {
+                d.child(line(p.side_local)).child(line(p.side_remote))
+            } else {
+                d.child(line(p.border))
+            }
+        };
+        let grip = {
+            let d = div().flex_none().rounded(px(1.5)).bg(hsla(p.text_dim));
+            if across {
+                d.w(px(28.0)).h(px(3.0))
+            } else {
+                d.w(px(3.0)).h(px(28.0))
+            }
+        };
+        let h = crate::ui::split::splitter_handle(
+            id, axis, drag_id, &p, None, on_drag, on_end, on_nudge,
+        )
+        .debug_selector(move || format!("{id}-grip"))
+        .bg(hsla(p.panel))
+        .flex()
+        .items_center()
+        .justify_center();
+        let h = if across {
+            h.h(px(g))
+                .w_full()
+                .flex_row()
+                .child(lines())
+                .child(grip)
+                .child(lines())
+        } else {
+            h.w(px(g))
+                .h_full()
+                .flex_col()
+                .child(lines())
+                .child(grip)
+                .child(lines())
+        };
+        h.into_any_element()
+    }
+
+    /// The one-line bar that stands for a half without room.
+    fn collapsed_bar(
+        &self,
+        id: &'static str,
+        text: &'static str,
+        cx: &mut Context<Self>,
+        on: impl Fn(&mut Root) + 'static,
+    ) -> gpui::AnyElement {
+        let p = self.palette;
+        let hover = p.hover;
+        div()
+            .id(id)
+            .debug_selector(move || id.to_string())
+            .h(px(left_panel::metrics::BAR))
+            .flex_none()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(6.0))
+            .px(px(8.0))
+            .border_b_1()
+            .border_color(hsla(p.border))
+            .overflow_hidden()
+            .whitespace_nowrap()
+            .cursor_pointer()
+            .text_size(px(12.0))
+            .text_color(hsla(p.text))
+            .hover(move |s| s.bg(hsla(hover)))
+            .child(div().flex_none().child(format!("\u{25b8} {text}")))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .truncate()
+                    .text_color(hsla(p.text_dim))
+                    .child("too little room for both: click to show"),
+            )
+            .on_click(cx.listener(move |this, _e: &ClickEvent, _w, cx| {
+                on(this);
+                cx.notify();
+            }))
+            .into_any_element()
+    }
+
+    /// Measure an area as it paints: (x, y, width, height) in window coordinates. A change of
+    /// size draws the panel again with a new plan.
+    fn measure(cell: Rc<Cell<Option<(f32, f32, f32, f32)>>>, me: Entity<Root>) -> gpui::AnyElement {
+        gpui::canvas(
+            move |b, window, cx| {
+                let now = (
+                    f32::from(b.origin.x),
+                    f32::from(b.origin.y),
+                    f32::from(b.size.width),
+                    f32::from(b.size.height),
+                );
+                let old = cell.get();
+                cell.set(Some(now));
+                let resized =
+                    old.is_none_or(|o| (o.2 - now.2).abs() > 0.5 || (o.3 - now.3).abs() > 0.5);
+                if resized {
+                    let me = me.clone();
+                    window.defer(cx, move |_w, cx| me.update(cx, |_, cx| cx.notify()));
+                }
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .size_full()
+        .into_any_element()
+    }
+
+    /// The whole content of the left panel: the switch, then what it selects, laid out by
+    /// [`left_panel::plan`].
     pub(super) fn left_column(
         &mut self,
         window: &mut Window,
@@ -556,35 +1079,43 @@ impl Root {
             .docks_wanting_attention(cx)
             .iter()
             .any(|h| Some(h) != displayed.as_ref());
-        let items = [
-            (PanelMode::Bookmarks, PanelMode::Bookmarks.label()),
+        let mode = self.panel.mode;
+        let me = cx.entity();
+        let pick = |m: PanelMode| -> SegPick {
+            let this = me.clone();
+            Rc::new(move |_e, window, cx| this.update(cx, |r, cx| r.set_panel_mode(m, window, cx)))
+        };
+        let files_label = if attention {
+            "Files !"
+        } else {
+            PanelMode::Files.label()
+        };
+        let items = vec![
             (
-                PanelMode::Files,
-                if attention {
-                    "Files !"
-                } else {
-                    PanelMode::Files.label()
-                },
+                PanelMode::Bookmarks.label().into(),
+                mode == PanelMode::Bookmarks,
+                pick(PanelMode::Bookmarks),
             ),
-            (PanelMode::Both, PanelMode::Both.label()),
+            (
+                files_label.into(),
+                mode == PanelMode::Files,
+                pick(PanelMode::Files),
+            ),
+            (
+                PanelMode::Both.label().into(),
+                mode == PanelMode::Both,
+                pick(PanelMode::Both),
+            ),
         ];
-        let switch = self
-            .segment_bar(
-                "left-switch",
-                &items,
-                self.panel.mode,
-                |this, m, window, cx| this.set_panel_mode(m, window, cx),
-                cx,
-            )
-            .gap(px(0.0));
         let bar = div()
             .flex()
             .flex_row()
             .items_center()
             .gap(px(8.0))
             .px(px(6.0))
-            .h(px(32.0))
+            .h(px(left_panel::metrics::SHOW_BAR))
             .flex_none()
+            .overflow_hidden()
             .border_b_1()
             .border_color(hsla(p.border))
             .child(
@@ -593,144 +1124,208 @@ impl Root {
                     .text_color(hsla(p.text_dim))
                     .child("Show"),
             )
-            .child(switch);
+            .child(crate::ui::widgets::segment_bar_tips(
+                "left-switch",
+                &p,
+                items,
+                move |ix| {
+                    (ix == 1 && attention).then(|| {
+                        "A server's file browser that is not on screen wants a look: a question to answer or a transfer that failed.".into()
+                    })
+                },
+            ));
 
-        let bookmarks = div()
-            .size_full()
-            .child(self.sidebar.clone())
-            .into_any_element();
-        let body = match self.panel.mode {
-            PanelMode::Bookmarks => bookmarks,
-            PanelMode::Files => self.files_view(window, cx),
-            PanelMode::Both => {
-                let files = self.files_view(window, cx);
-                self.stack(
-                    "left-stack",
-                    DRAG_LEFT,
-                    self.panel.split,
-                    self.left_stack.clone(),
-                    bookmarks,
-                    files,
-                    |r, f| r.panel.split = f,
-                    cx,
+        // The plan, from the size the panel body had when it last painted.
+        let both = mode == PanelMode::Both;
+        self.sidebar.update(cx, |s, _| s.set_compact(both));
+        let content = self.sidebar.read(cx).content_height();
+        self.follow_focus(window, cx);
+        let (w, h) = match self.left_stack.get() {
+            Some((_, _, w, h)) => (w, h),
+            None => (
+                self.sidebar_width,
+                f32::from(window.viewport_size().height)
+                    - crate::ui::tabs::TAB_BAR_HEIGHT
+                    - left_panel::metrics::SHOW_BAR,
+            ),
+        };
+        // What the remote side draws besides its usual parts (the row of open browsers, the
+        // transfer strip, a banner of its connection): its height less its list's and the usual
+        // parts', from the last draw.
+        if let (Some((_, _, _, side_h)), Some(list_h)) = (
+            self.remote_side.get(),
+            self.shown_remote(cx)
+                .and_then(|(_, f)| f.read(cx).list_height()),
+        ) {
+            use left_panel::metrics::{CRUMB, HEADER, STATUS};
+            self.remote_extra = (side_h - list_h - CRUMB - HEADER - STATUS).max(0.0);
+        }
+        let input = left_panel::DockInput {
+            width: w,
+            height: h,
+            state: self.panel,
+            bookmarks_content: content,
+            prefer_bookmarks: self.prefer_bookmarks,
+            active: self.files_active,
+            remote_extra: self.remote_extra,
+        };
+        let plan = left_panel::plan(&input);
+        self.last_plan.set(Some((input, plan)));
+
+        let mut body = div()
+            .relative()
+            .flex_1()
+            .min_h(px(0.0))
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .child(Self::measure(self.left_stack.clone(), me.clone()));
+        match plan.bookmarks {
+            Part::Hidden => {}
+            Part::Bar => {
+                body = body.child(
+                    self.collapsed_bar("left-bookmarks-bar", "Bookmarks", cx, |r| {
+                        r.prefer_bookmarks = true
+                    }),
                 )
             }
-        };
+            Part::Shown(bh) => {
+                let half = div()
+                    .debug_selector(|| "left-bookmarks".to_string())
+                    .overflow_hidden()
+                    .child(self.sidebar.clone());
+                body = body.child(if plan.files == Part::Hidden {
+                    half.flex_1().min_h(px(0.0))
+                } else {
+                    half.h(px(bh)).flex_none()
+                });
+            }
+        }
+        if plan.bookmarks.is_shown() && plan.files.is_shown() {
+            let (stack, last) = (self.left_stack.clone(), self.last_plan.clone());
+            let (d1, d2, d3) = (me.clone(), me.clone(), me.clone());
+            let last2 = last.clone();
+            body = body.child(self.divider(
+                "left-stack",
+                DRAG_LEFT,
+                Axis::Vertical,
+                false,
+                // The bookmark half follows the pointer between its least height and what it has
+                // to show; the fraction saved is the one drawn (no dead zone past the content).
+                move |y, _w, cx| {
+                    let (Some((_, top, _, _)), Some((input, _))) = (stack.get(), last.get()) else {
+                        return;
+                    };
+                    let f = left_panel::bookmarks_split_at(y, top, &input);
+                    d1.update(cx, |r, cx| {
+                        r.panel.split = f;
+                        cx.notify();
+                    })
+                },
+                move |_w, cx| d2.update(cx, |r, cx| r.save_panel(cx)),
+                // A nudge moves from where the divider is drawn.
+                move |dy, _w, cx| {
+                    let Some((input, plan)) = last2.get() else {
+                        return;
+                    };
+                    let f = left_panel::bookmarks_split_at(plan.bookmarks.size() + dy, 0.0, &input);
+                    d3.update(cx, |r, cx| {
+                        r.panel.split = f;
+                        r.save_panel(cx);
+                        cx.notify();
+                    })
+                },
+            ));
+        }
+        match plan.files {
+            Part::Hidden => {}
+            Part::Bar => {
+                body = body.child(self.collapsed_bar("left-files-bar", "Files", cx, |r| {
+                    r.prefer_bookmarks = false
+                }))
+            }
+            Part::Shown(_) => {
+                let files = self.files_view(&plan, cx);
+                body = body.child(
+                    div()
+                        .debug_selector(|| "left-files".to_string())
+                        .flex_1()
+                        .min_h(px(0.0))
+                        .overflow_hidden()
+                        .child(files),
+                );
+            }
+        }
         div()
             .size_full()
             .flex()
             .flex_col()
             .child(bar)
-            .child(div().flex_1().min_h(px(0.0)).child(body))
+            .child(body)
             .into_any_element()
     }
 
-    /// Two views stacked with a draggable divider: `first` gets `fraction` of the height. The
-    /// stack measures itself while it paints, so a drag turns the pointer into a fraction.
-    #[allow(clippy::too_many_arguments)]
-    fn stack(
-        &self,
-        id: &'static str,
-        drag_id: u64,
-        fraction: f32,
-        measured: Rc<Cell<Option<(f32, f32)>>>,
-        first: gpui::AnyElement,
-        second: gpui::AnyElement,
-        set: fn(&mut Root, f32),
+    /// One browser of the Files view, wrapped so a click into it makes it the side the toolbar
+    /// acts on.
+    fn side_el(&mut self, which: Which, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let (id, inner) = match which {
+            Which::Local => ("files-local-side", self.local_body()),
+            Which::Remote => ("files-remote-side", self.remote_body(cx)),
+        };
+        let mut el = div()
+            .id(id)
+            .debug_selector(move || id.to_string())
+            .relative()
+            .size_full()
+            .capture_any_mouse_down(cx.listener(move |r, _e: &gpui::MouseDownEvent, _w, cx| {
+                r.set_files_active(which, cx)
+            }));
+        if which == Which::Remote {
+            // Its height, for what it draws besides its list (`remote_extra` of the plan).
+            el = el.child(Self::measure(self.remote_side.clone(), cx.entity()));
+        }
+        el.child(inner).into_any_element()
+    }
+
+    /// The Files view: the Browse switch, the one toolbar, and the browsers as the plan says.
+    fn files_view(
+        &mut self,
+        plan: &left_panel::DockPlan,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         let p = self.palette;
-        let (d1, d2, d3) = (cx.entity(), cx.entity(), cx.entity());
-        let (m1, m2) = (measured.clone(), measured.clone());
-        let measure = gpui::canvas(
-            move |b, _w, _cx| {
-                m1.set(Some((f32::from(b.origin.y), f32::from(b.size.height))));
-            },
-            |_, _, _, _| {},
-        )
-        .absolute()
-        .size_full();
-        // The first half's height: from the measured stack when there is one (each half keeps a
-        // minimum), else the fraction of the parent until the first paint has measured it.
-        let first_h: gpui::DefiniteLength = match measured.get() {
-            Some((_, h)) => {
-                px(PanelState::halves(h, crate::ui::split::GRIP_WIDTH, fraction, MIN_HALF).0).into()
-            }
-            None => relative(left_panel::clamp_split(f64::from(fraction))),
+        let side = self.panel.side;
+        let me = cx.entity();
+        let pick = |s: FilesSide| -> SegPick {
+            let this = me.clone();
+            Rc::new(move |_e, window, cx| this.update(cx, |r, cx| r.set_files_side(s, window, cx)))
         };
-        let handle = crate::ui::split::splitter_handle(
-            id,
-            Axis::Vertical,
-            drag_id,
-            &p,
-            None,
-            move |y, _w, cx| {
-                let (top, h) = m2.get().unwrap_or((0.0, 0.0));
-                let f = left_panel::split_from_pointer(y, top, h);
-                d1.update(cx, |r, cx| {
-                    set(r, f);
-                    cx.notify();
-                })
-            },
-            move |_w, cx| d2.update(cx, |r, cx| r.save_panel(cx)),
-            move |dy, _w, cx| {
-                d3.update(cx, |r, cx| {
-                    let h = measured.get().map_or(400.0, |m| m.1).max(1.0);
-                    let f = left_panel::clamp_split(f64::from(fraction + dy / h));
-                    set(r, f);
-                    r.save_panel(cx);
-                    cx.notify();
-                })
-            },
-        );
-        div()
-            .relative()
-            .size_full()
-            .flex()
-            .flex_col()
-            .child(measure)
-            .child(
-                div()
-                    .h(first_h)
-                    .min_h(px(MIN_HALF.min(60.0)))
-                    .flex_none()
-                    .overflow_hidden()
-                    .child(first),
-            )
-            .child(handle)
-            .child(
-                div()
-                    .flex_1()
-                    .min_h(px(MIN_HALF.min(60.0)))
-                    .overflow_hidden()
-                    .child(second),
-            )
-            .into_any_element()
-    }
-
-    /// The Files view: Local | Remote | Both, and the browsers.
-    fn files_view(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> gpui::AnyElement {
-        let p = self.palette;
-        let items = [
-            (FilesSide::Local, FilesSide::Local.label()),
-            (FilesSide::Remote, FilesSide::Remote.label()),
-            (FilesSide::Both, FilesSide::Both.label()),
+        let items = vec![
+            (
+                FilesSide::Local.label().into(),
+                side == FilesSide::Local,
+                pick(FilesSide::Local),
+            ),
+            (
+                FilesSide::Remote.label().into(),
+                side == FilesSide::Remote,
+                pick(FilesSide::Remote),
+            ),
+            (
+                FilesSide::Both.label().into(),
+                side == FilesSide::Both,
+                pick(FilesSide::Both),
+            ),
         ];
-        let switch = self.segment_bar(
-            "files-side",
-            &items,
-            self.panel.side,
-            |this, s, window, cx| this.set_files_side(s, window, cx),
-            cx,
-        );
-        let bar = div()
+        let mut bar = div()
             .flex()
             .flex_row()
             .items_center()
             .gap(px(8.0))
             .px(px(6.0))
-            .h(px(30.0))
+            .h(px(left_panel::metrics::BROWSE_BAR))
             .flex_none()
+            .overflow_hidden()
             .border_b_1()
             .border_color(hsla(p.border))
             .child(
@@ -739,32 +1334,166 @@ impl Root {
                     .text_color(hsla(p.text_dim))
                     .child("Browse"),
             )
-            .child(switch);
-        let local = self.local_body();
-        let side = self.panel.side;
-        let content = match side {
-            FilesSide::Local => local,
-            FilesSide::Remote => self.remote_body(cx),
-            FilesSide::Both => {
-                let remote = self.remote_body(cx);
-                self.stack(
-                    "files-stack",
-                    DRAG_FILES,
-                    self.panel.files_split,
-                    self.files_stack.clone(),
-                    local,
-                    remote,
-                    |r, f| r.panel.files_split = f,
-                    cx,
-                )
+            .child(crate::ui::widgets::segment_bar("files-side", &p, items));
+        if plan.side_by_side_refused {
+            bar = bar.child(
+                div()
+                    .id("files-sbs-refused")
+                    .flex_none()
+                    .text_size(px(11.0))
+                    .text_color(hsla(p.text_dim))
+                    .child("stacked")
+                    .tooltip(crate::ui::tooltip::tooltip(
+                        "Side by side is chosen, but the panel is too narrow for two lists: drag its right edge wider.",
+                        p,
+                    )),
+            );
+        }
+        let toolbar = self.files_toolbar(cx);
+
+        // Mark the side the toolbar acts on, and tell the remote browser it is docked.
+        let acting = self.acting_side();
+        if let Some((l, _)) = &self.local {
+            let on = side == FilesSide::Both && acting == Which::Local;
+            l.update(cx, |v, _| v.set_marked(on));
+        }
+        if let Some((i, f)) = self.shown_remote(cx) {
+            let host = self.docks[i].host.clone();
+            let mut name = crate::ui::display::title_text(&self.docks[i].state.title, "server");
+            if host_is_private(&host) {
+                name.push_str(" (private)");
             }
+            let on = side == FilesSide::Both && acting == Which::Remote;
+            // The × on its path line closes it whichever side the toolbar acts on.
+            let this = me.clone();
+            let close: Rc<dyn Fn(&mut Window, &mut gpui::App)> = Rc::new(move |window, cx| {
+                let host = host.clone();
+                this.update(cx, |r, cx| r.request_close_dock(host, window, cx))
+            });
+            f.update(cx, |v, _| {
+                v.set_docked(Some(name), Some(close));
+                v.set_marked(on);
+            });
+        }
+
+        let mut area = div()
+            .relative()
+            .flex_1()
+            .min_h(px(0.0))
+            .flex()
+            .overflow_hidden()
+            .child(Self::measure(self.files_stack.clone(), me.clone()));
+        area = if plan.side_by_side {
+            area.flex_row()
+        } else {
+            area.flex_col()
         };
+        // Only one fits: the small switch says which is shown and brings up the other.
+        if plan.local == Part::Bar || plan.remote == Part::Bar {
+            let shown_local = plan.local.is_shown();
+            let sw = |w: Which| -> SegPick {
+                let this = me.clone();
+                Rc::new(move |_e, _w, cx| this.update(cx, |r, cx| r.set_files_active(w, cx)))
+            };
+            let items = vec![
+                ("Local".into(), shown_local, sw(Which::Local)),
+                ("Remote".into(), !shown_local, sw(Which::Remote)),
+            ];
+            area = area.child(
+                div()
+                    .debug_selector(|| "files-short-switch".to_string())
+                    .h(px(left_panel::metrics::BAR))
+                    .flex_none()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .px(px(6.0))
+                    .overflow_hidden()
+                    .border_b_1()
+                    .border_color(hsla(p.border))
+                    .child(crate::ui::widgets::segment_bar("files-short", &p, items))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .truncate()
+                            .text_size(px(11.0))
+                            .text_color(hsla(p.text_dim))
+                            .child("one at a time: too little room for both"),
+                    ),
+            );
+        }
+        let both_shown = plan.local.is_shown() && plan.remote.is_shown();
+        if let Part::Shown(a) = plan.local {
+            let el = self.side_el(Which::Local, cx);
+            let half = div().overflow_hidden().child(el);
+            area = area.child(match (both_shown, plan.side_by_side) {
+                (true, true) => half.w(px(a)).h_full().flex_none(),
+                (true, false) => half.h(px(a)).w_full().flex_none(),
+                _ => half.flex_1().min_h(px(0.0)),
+            });
+        }
+        if both_shown {
+            let stack = self.files_stack.clone();
+            let sbs = plan.side_by_side;
+            let (d1, d2, d3) = (me.clone(), me.clone(), me.clone());
+            area = area.child(self.divider(
+                "files-stack",
+                DRAG_FILES,
+                if sbs {
+                    Axis::Horizontal
+                } else {
+                    Axis::Vertical
+                },
+                true,
+                move |pos, _w, cx| {
+                    let (x, y, w, h) = stack.get().unwrap_or((0.0, 0.0, 0.0, 0.0));
+                    let g = left_panel::metrics::GRIP;
+                    let f = if sbs {
+                        left_panel::split_from_pointer(pos, x, w - g)
+                    } else {
+                        left_panel::split_from_pointer(pos, y, h - g)
+                    };
+                    d1.update(cx, |r, cx| {
+                        r.panel.files_split = f;
+                        cx.notify();
+                    })
+                },
+                move |_w, cx| d2.update(cx, |r, cx| r.save_panel(cx)),
+                move |d, _w, cx| {
+                    d3.update(cx, |r, cx| {
+                        let len = r
+                            .files_stack
+                            .get()
+                            .map_or(400.0, |m| if sbs { m.2 } else { m.3 })
+                            .max(1.0);
+                        r.panel.files_split =
+                            left_panel::clamp_split(f64::from(r.panel.files_split + d / len));
+                        r.save_panel(cx);
+                        cx.notify();
+                    })
+                },
+            ));
+        }
+        if plan.remote.is_shown() {
+            let el = self.side_el(Which::Remote, cx);
+            area = area.child(
+                div()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .min_w(px(0.0))
+                    .overflow_hidden()
+                    .child(el),
+            );
+        }
         div()
             .size_full()
             .flex()
             .flex_col()
             .child(bar)
-            .child(div().flex_1().min_h(px(0.0)).child(content))
+            .child(toolbar)
+            .child(area)
             .into_any_element()
     }
 
@@ -779,96 +1508,95 @@ impl Root {
         let p = self.palette;
         let active = self.active_host(cx);
         let open: Vec<_> = self.docks.iter().map(|d| d.host.clone()).collect();
-        let note = |text: &str| {
+        let marked = self.panel.side == FilesSide::Both && self.acting_side() == Which::Remote;
+        // No browser to show: the side's own line (its colour and name) and one short note.
+        let frame = |label: String| {
+            let head = div()
+                .h(px(left_panel::metrics::CRUMB))
+                .flex_none()
+                .flex()
+                .flex_row()
+                .items_center()
+                .pl(px(4.0))
+                .border_l(px(3.0))
+                .text_size(px(12.0))
+                .text_color(hsla(p.side_remote))
+                .border_color(hsla(p.side_remote))
+                .child(label);
+            let head = if marked {
+                head.border_b(px(2.0)).font_weight(gpui::FontWeight::BOLD)
+            } else {
+                head.border_b_1()
+            };
             div()
-                .text_size(px(13.0))
-                .text_color(hsla(p.text_dim))
-                .child(text.to_string())
+                .size_full()
+                .flex()
+                .flex_col()
+                .overflow_hidden()
+                .bg(hsla(p.remote_tint))
+                .child(head)
         };
-        let frame = || div().size_full().flex().flex_col().gap(px(8.0)).p(px(12.0));
+        let note = |text: String| {
+            div()
+                .px(px(10.0))
+                .pt(px(6.0))
+                .text_size(px(12.0))
+                .text_color(hsla(p.text_dim))
+                .child(text)
+        };
+        let buttons = || {
+            div()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .gap(px(6.0))
+                .px(px(10.0))
+                .pt(px(6.0))
+        };
         let row = self.browsers_row(active.as_ref().map(|a| &a.0), cx);
         let inner = match left_panel::remote_for(active.as_ref().map(|a| &a.0), &open) {
-            Remote::NotSsh => frame()
-                .child(note(
-                    "The active tab is not an SSH session, so there is no server to browse here.",
-                ))
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .flex_wrap()
-                        .gap(px(6.0))
-                        .child(self.note_button(
-                            "files-connect",
-                            "Connect...",
-                            cx,
-                            |this, window, cx| this.run_action(Action::QuickConnect, window, cx),
-                        ))
-                        .child(self.note_button(
-                            "files-show-local",
-                            "Show local files",
-                            cx,
-                            |this, window, cx| this.set_files_side(FilesSide::Local, window, cx),
-                        )),
-                )
-                .into_any_element(),
+            Remote::NotSsh => {
+                let mut b = buttons().child(self.note_button(
+                    "files-connect",
+                    "Connect...",
+                    cx,
+                    |this, window, cx| this.run_action(Action::QuickConnect, window, cx),
+                ));
+                // Offered only where the local side is not on screen already.
+                if !self.panel.side.shows_local() {
+                    b = b.child(self.note_button(
+                        "files-show-local",
+                        "Show local files",
+                        cx,
+                        |this, window, cx| this.set_files_side(FilesSide::Local, window, cx),
+                    ));
+                }
+                frame("Remote".into())
+                    .child(note(
+                        "The active tab is not an SSH session: no server to browse.".into(),
+                    ))
+                    .child(b)
+                    .into_any_element()
+            }
             Remote::Closed(_) => {
                 let label = active
                     .as_ref()
                     .map_or_else(|| "this host".to_string(), |a| a.1.clone());
-                frame()
-                    .child(note(&format!("No file browser is open for {label} yet.")))
-                    .child(self.note_button(
+                frame(label.clone())
+                    .child(note(format!("No file browser is open for {label} yet.")))
+                    .child(buttons().child(self.note_button(
                         "files-open-remote",
                         "Open files for this host",
                         cx,
                         |this, window, cx| this.open_dock_for_active(window, cx),
-                    ))
+                    )))
                     .into_any_element()
             }
-            Remote::Shown(i) => {
-                let Pane::Ssh(v) = &self.docks[i].state.view else {
-                    return div().into_any_element();
-                };
-                let host = self.docks[i].host.clone();
-                let title = crate::ui::display::title_text(&self.docks[i].state.title, "this host");
-                let head = div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(6.0))
-                    .px(px(6.0))
-                    .h(px(26.0))
-                    .flex_none()
-                    .border_b_1()
-                    .border_color(hsla(p.border))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .truncate()
-                            .text_size(px(12.0))
-                            .text_color(hsla(p.text_dim))
-                            .child(if host_is_private(&host) {
-                                format!("Server: {title} (private)")
-                            } else {
-                                format!("Server: {title}")
-                            }),
-                    )
-                    .child(self.note_button(
-                        "files-close-remote",
-                        "Close",
-                        cx,
-                        move |this, window, cx| this.request_close_dock(host.clone(), window, cx),
-                    ));
-                div()
-                    .size_full()
-                    .flex()
-                    .flex_col()
-                    .child(head)
-                    .child(div().flex_1().min_h(px(0.0)).child(v.clone()))
-                    .into_any_element()
-            }
+            // The browser draws its own path line with the server's name (`set_docked`).
+            Remote::Shown(i) => match &self.docks[i].state.view {
+                Pane::Ssh(v) => div().size_full().child(v.clone()).into_any_element(),
+                _ => div().into_any_element(),
+            },
         };
         match row {
             Some(row) => div()
