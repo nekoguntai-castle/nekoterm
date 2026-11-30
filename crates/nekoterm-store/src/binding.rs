@@ -695,6 +695,41 @@ mod tests {
     }
 
     #[test]
+    fn bulk_update_retargeting_and_coming_back_does_not_resurrect_a_secret() {
+        let (s, b) = store_with("a.example");
+        let v = s
+            .vault()
+            .with_params(crate::crypto::KdfParams::weak_for_tests());
+        v.init("pw").expect("init");
+        let k = SecretKey::password(&b.id);
+        s.save_secret(&v, &k, &SecretString::new("pw"), None)
+            .expect("save");
+        s.bulk_update(std::slice::from_ref(&b.id), |bm| {
+            if let Session::Ssh(ref mut ssh) = bm.session {
+                ssh.host = "b.example".into();
+            }
+        })
+        .expect("bulk retarget");
+        assert!(
+            v.get(&k).expect("get").is_none(),
+            "vault secret must be deleted when bulk_update retargets a bookmark"
+        );
+        s.bulk_update(std::slice::from_ref(&b.id), |bm| {
+            if let Session::Ssh(ref mut ssh) = bm.session {
+                ssh.host = "a.example".into();
+            }
+        })
+        .expect("bulk retarget back");
+        assert!(
+            !matches!(
+                s.read_secret(&v, &k, None).expect("read"),
+                SecretRead::Value(_)
+            ),
+            "retargeting back via bulk_update must never resurrect a dropped secret"
+        );
+    }
+
+    #[test]
     fn a_secret_with_no_recorded_destination_is_not_used() {
         let (s, b) = store_with("a.example");
         let ext = Fake::default();

@@ -387,7 +387,7 @@ impl SecretStore for Resolved {
 /// until some handle resolved again (the application keeps its first handle for the whole
 /// process), and a keychain that answers at the next start would be chosen and the saved
 /// passwords left behind in the vault.
-pub(crate) fn pin_vault_if_unresolved(conn: &rusqlite::Connection) -> Result<()> {
+pub(crate) fn pin_vault_if_unresolved(conn: &rusqlite::Connection) -> Result<bool> {
     let read = |key: &str| -> Result<Option<serde_json::Value>> {
         let raw: Option<String> = crate::theme::optional(conn.query_row(
             "SELECT value FROM settings WHERE key = ?1",
@@ -413,8 +413,9 @@ pub(crate) fn pin_vault_if_unresolved(conn: &rusqlite::Connection) -> Result<()>
                 crate::util::now_ms()
             ],
         )?;
+        return Ok(true);
     }
-    Ok(())
+    Ok(false)
 }
 
 /// Does this database already hold a vault: its metadata row, or any row in its secrets table?
@@ -489,12 +490,14 @@ impl Store {
         if s.secret_backend == SecretBackendChoice::Auto && s.secret_backend_resolved.is_none() {
             let pinned = self.with_tx(|tx| {
                 if vault_exists_on(tx)? {
-                    pin_vault_if_unresolved(tx)?;
-                    return Ok(true);
+                    return pin_vault_if_unresolved(tx);
                 }
                 Ok(false)
             })?;
             if pinned {
+                self.notify(&crate::settings::SettingsChange {
+                    keys: vec!["secret_backend_resolved".into()],
+                });
                 s = self.settings()?;
             }
         }

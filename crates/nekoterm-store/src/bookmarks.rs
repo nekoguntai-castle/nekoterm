@@ -637,21 +637,42 @@ impl Store {
     }
 
     /// Apply `f` to each listed bookmark in one transaction (e.g. add a tag to many).
-    pub fn bulk_update(&self, ids: &[String], mut f: impl FnMut(&mut Bookmark)) -> Result<()> {
+    pub fn bulk_update(&self, ids: &[String], f: impl FnMut(&mut Bookmark)) -> Result<()> {
+        self.bulk_update_with_report(ids, f).map(|_| ())
+    }
+
+    /// Like [`Store::bulk_update`], also returning any secret keys whose destination changed and
+    /// whose vault/binding rows were dropped (pass them to `SecretStore::delete_keys` for an
+    /// external keychain backend).
+    pub fn bulk_update_with_report(
+        &self,
+        ids: &[String],
+        mut f: impl FnMut(&mut Bookmark),
+    ) -> Result<Vec<crate::secrets::SecretKey>> {
+        crate::secrets::warm_resolver();
         self.with_tx(|tx| {
+            let mut all_dropped = Vec::new();
             for id in ids {
-                let mut b = get_raw(tx, id)?.ok_or_else(|| Error::not_found("bookmark", id))?;
-                let (cid, created, last, count) =
-                    (b.id.clone(), b.created_at, b.last_used_at, b.use_count);
+                let old = get_raw(tx, id)?.ok_or_else(|| Error::not_found("bookmark", id))?;
+                let mut b = old.clone();
                 f(&mut b);
-                b.id = cid;
-                b.created_at = created;
-                b.last_used_at = last;
-                b.use_count = count;
+                b.id = old.id.clone();
+                b.created_at = old.created_at;
+                b.last_used_at = old.last_used_at;
+                b.use_count = old.use_count;
                 b.updated_at = now_ms();
                 update_raw(tx, &b)?;
+                let dropped = crate::secrets::unbound_secret_keys(&old, &b);
+                for k in &dropped {
+                    tx.execute(
+                        "DELETE FROM vault_secrets WHERE owner = ?1 AND slot = ?2",
+                        params![k.owner, k.slot],
+                    )?;
+                    crate::binding::forget_binding(tx, k)?;
+                }
+                all_dropped.extend(dropped);
             }
-            Ok(())
+            Ok(all_dropped)
         })
     }
 
