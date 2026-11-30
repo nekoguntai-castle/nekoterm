@@ -208,6 +208,14 @@ pub fn foreground(shell_pid: u32) -> Option<Foreground> {
     os::foreground(shell_pid)
 }
 
+/// Is the local shell `shell_pid` itself in its terminal's foreground (at its prompt, or `exec`ed
+/// into something)? `None` when the OS cannot say. Unlike [`foreground`] this needs no directory,
+/// so it also answers for a PowerShell, whose process directory is not trusted (Windows). What
+/// the close question (`close_ask` in the app) uses.
+pub fn shell_in_foreground(shell_pid: u32) -> Option<bool> {
+    os::shell_in_foreground(shell_pid)
+}
+
 /// Do other programs run under the local shell `shell_pid`, apart from what [`foreground`] shows?
 /// A background job (`make &`) is in the shell's session but not in the terminal's foreground
 /// group, so only a look at the whole session finds it.
@@ -221,8 +229,8 @@ pub enum SessionProcs {
     Unknown,
 }
 
-/// See [`SessionProcs`]. Linux reads `/proc`; Windows has no sessions and answers `None` (its
-/// descendants of the console are already what [`foreground`] looks at); elsewhere `Unknown`.
+/// See [`SessionProcs`]. Linux reads `/proc`; Windows has no sessions and counts every live
+/// descendant of the shell, on any console (a GUI program, a `Start-Job` worker); elsewhere `Unknown`.
 pub fn session_procs(shell_pid: u32) -> SessionProcs {
     os::session_procs(shell_pid)
 }

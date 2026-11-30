@@ -30,6 +30,8 @@ use std::sync::Arc;
 use std::time::Instant;
 use unicode_width::UnicodeWidthChar;
 
+#[cfg(all(test, not(windows)))]
+mod copy_select_tests;
 mod find_ui;
 
 pub(crate) const PADDING: f32 = 4.0;
@@ -407,6 +409,9 @@ pub struct TerminalView {
     scroll_acc: f32,
     /// The mouse button whose press was reported to the application.
     reported: Option<Button>,
+    /// A left press on this grid started a selection that the next release ends. Only that release
+    /// copies (copy on select); a release after a press elsewhere (a tab, the sidebar) never does.
+    selecting: SelectGesture,
     /// Last cell a motion report was sent for.
     last_cell: Option<(usize, usize)>,
     /// IME composition (preedit) text, drawn at the cursor.
@@ -467,6 +472,7 @@ impl TerminalView {
             frame: Frame::default(),
             scroll_acc: 0.0,
             reported: None,
+            selecting: SelectGesture::default(),
             last_cell: None,
             marked: None,
             default_title: title.clone(),
@@ -552,8 +558,9 @@ impl TerminalView {
     }
 
     /// Closing this local pane needs the "still has a running session" question unless every
-    /// piece of evidence says it is idle (`close_ask`): the prompt marks, the OS foreground (read
-    /// now, not from a cache that may be a moment old) and the shell's session.
+    /// piece of evidence says it is idle (`close_ask`): the prompt marks, the OS foreground (on
+    /// Windows an answer up to 250 ms old, `win_foreground::CACHE_TTL`; elsewhere read now) and
+    /// the other programs the shell started.
     pub fn needs_close_question(&self) -> bool {
         use crate::close_ask::{Foreground, LocalLook, Prompt, Session, needs_question};
         let live = self.session_live();
@@ -562,7 +569,7 @@ impl TerminalView {
         };
         let look = match t.session.local_pid() {
             Some(pid) => LocalLook {
-                foreground: Foreground::from_os(nekoterm_core::platform::foreground(pid).as_ref()),
+                foreground: Foreground::from_os(nekoterm_core::platform::shell_in_foreground(pid)),
                 prompt: t
                     .shared
                     .shell
@@ -1036,7 +1043,7 @@ impl TerminalView {
         {
             return;
         }
-        let hidden = self.input_hidden();
+        let hidden = self.input_echo_off();
         self.send_text(text, cx);
         cx.emit(ViewEvent::Typed(Typed::Text {
             text: text.to_string(),
@@ -1047,6 +1054,14 @@ impl TerminalView {
     /// Is what is typed here right now hidden (a no-echo password, a password prompt)?
     pub fn input_hidden(&self) -> bool {
         self.terminal.as_ref().is_some_and(|t| t.input_hidden_now())
+    }
+
+    /// Does the terminal hide what is typed (echo off)? What broadcast typing goes by: the prompt
+    /// text of [`Self::input_hidden`] is only a hint, for the paste question.
+    pub fn input_echo_off(&self) -> bool {
+        self.terminal
+            .as_ref()
+            .is_some_and(|t| t.input_echo_off_now())
     }
 
     /// Write typed text to the session (no keyboard-owner check: the caller decided).
@@ -1188,7 +1203,7 @@ impl TerminalView {
             }
         }
         // Asked before the key is sent: the key itself can change the answer (Enter ends a prompt).
-        let hidden = self.input_hidden();
+        let hidden = self.input_echo_off();
         if self.send_key(&ks.key, ks.key_char.as_deref(), m, cx) {
             cx.emit(ViewEvent::Typed(Typed::Key {
                 key: ks.key.clone(),
@@ -1419,6 +1434,7 @@ impl TerminalView {
         let mut term = t.term.lock();
         let (p, side) = l.selection_point(ev.position, term.grid().display_offset());
         term.selection = Some(Selection::new(ty, p, side));
+        self.selecting.press();
         cx.notify();
     }
 
@@ -1439,7 +1455,10 @@ impl TerminalView {
             self.send_report(kind, ev.position, &ev.modifiers);
             return;
         }
-        if ev.pressed_button != Some(MouseButton::Left) {
+        if !self
+            .selecting
+            .moved(ev.pressed_button == Some(MouseButton::Left))
+        {
             return;
         }
         let (Some(l), Some(t)) = (self.layout(), &self.terminal) else {
@@ -1465,6 +1484,11 @@ impl TerminalView {
         if ev.button != MouseButton::Left {
             return;
         }
+        // Only the release of a press that started a selection here ends a selection gesture.
+        let started_here = self.selecting.release();
+        if !started_here {
+            return;
+        }
         let Some(t) = &self.terminal else { return };
         let mut term = t.term.lock();
         if term.selection.as_ref().is_some_and(|s| s.is_empty()) {
@@ -1472,12 +1496,55 @@ impl TerminalView {
             cx.notify();
             return;
         }
-        let copy = self.settings.copy_on_select && term.selection.is_some();
+        let copy = release_copies(
+            started_here,
+            self.settings.copy_on_select,
+            term.selection.is_some(),
+        );
         drop(term);
         if copy {
             self.copy(cx);
         }
     }
+}
+
+/// A selection drag of the left button on this terminal, from press to release. Only the release
+/// of an open gesture copies (copy on select). It ends when the button turns out not to be held
+/// (the release went elsewhere: Ctrl+Tab or a dialog mid-drag) and when the view loses focus.
+#[derive(Debug, Default)]
+struct SelectGesture {
+    open: bool,
+}
+
+impl SelectGesture {
+    fn press(&mut self) {
+        self.open = true;
+    }
+
+    /// The pointer moved; `left_held` is whether the left button is down. Does the move extend
+    /// the selection?
+    fn moved(&mut self, left_held: bool) -> bool {
+        if !left_held {
+            self.open = false;
+        }
+        self.open
+    }
+
+    fn focus_lost(&mut self) {
+        self.open = false;
+    }
+
+    /// The left button was released: was it the end of an open gesture?
+    fn release(&mut self) -> bool {
+        std::mem::take(&mut self.open)
+    }
+}
+
+/// Does a left-button release copy the selection (copy on select)? Only when the press that
+/// started this gesture was a selection press on this terminal (`started_here`): a release after a
+/// click on a tab, the sidebar or another pane must never copy a selection that was already there.
+fn release_copies(started_here: bool, copy_on_select: bool, has_selection: bool) -> bool {
+    started_here && copy_on_select && has_selection
 }
 
 /// Bytes to send for pasted text. Bracketed paste strips ESC so the pasted
@@ -1634,9 +1701,13 @@ impl Render for TerminalView {
             let focus = self.focus.clone();
             self._subs
                 .push(cx.on_focus_in(&focus, window, |v, window, cx| v.sync_blink(window, cx)));
-            self._subs.push(
-                cx.on_focus_out(&focus, window, |v, _e, window, cx| v.sync_blink(window, cx)),
-            );
+            self._subs
+                .push(cx.on_focus_out(&focus, window, |v, _e, window, cx| {
+                    // A release that never reaches this view (Ctrl+Tab or a dialog mid-drag) must not
+                    // leave the gesture open for a later release to copy.
+                    v.selecting.focus_lost();
+                    v.sync_blink(window, cx)
+                }));
             self._subs.push(
                 cx.observe_window_activation(window, |v, window, cx| v.sync_blink(window, cx)),
             );
@@ -1675,6 +1746,7 @@ impl Render for TerminalView {
         });
         let mut root = div()
             .id("terminal")
+            .overflow_hidden()
             .relative()
             .size_full()
             .bg(bg)
@@ -2250,6 +2322,34 @@ mod tests {
             .scrolling_history,
             1_000_000
         );
+    }
+
+    #[test]
+    fn a_selection_gesture_ends_when_its_release_went_elsewhere() {
+        // Review of the rc.4 polish: Ctrl+Tab or a dialog mid-drag took the release away, the
+        // gesture stayed open, and a later release anywhere copied the old selection.
+        let mut g = SelectGesture::default();
+        g.press();
+        assert!(g.moved(true), "a drag extends the selection");
+        assert!(g.release(), "its release copies");
+        g.press();
+        g.focus_lost();
+        assert!(!g.release(), "focus went elsewhere mid-drag");
+        g.press();
+        assert!(!g.moved(false), "the button is up: the release was missed");
+        assert!(!g.release());
+        assert!(!g.release(), "a release with no press");
+    }
+    #[test]
+    fn only_a_release_that_ends_the_users_own_selection_copies() {
+        // rc.4 on-screen item 3: leaving a tab that still had a selection copied it again.
+        assert!(release_copies(true, true, true));
+        assert!(
+            !release_copies(false, true, true),
+            "a release after a press elsewhere copied"
+        );
+        assert!(!release_copies(true, false, true), "copy on select is off");
+        assert!(!release_copies(true, true, false), "nothing selected");
     }
 
     #[test]

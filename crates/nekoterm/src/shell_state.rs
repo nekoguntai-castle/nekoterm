@@ -109,6 +109,10 @@ pub struct ShellState {
     pub marks: MarkTracker,
     /// `Grid::epoch()` the marks were taken under.
     epoch: u64,
+    /// A C mark (a command started) arrived at least once in this session: the integration
+    /// reports commands, so a prompt with no C after it means the shell waits. Without PSReadLine
+    /// the PowerShell snippet never sends C, and its prompts alone are no such evidence.
+    command_seen: bool,
 }
 
 fn alt_screen<T>(term: &Term<T>) -> bool {
@@ -150,6 +154,9 @@ impl ShellState {
 
     /// A mark arrived and the emulator has handled everything before it: record it at the cursor.
     pub fn mark<T>(&mut self, term: &Term<T>, kind: MarkKind, exit: Option<i32>) {
+        if kind == MarkKind::OutputStart {
+            self.command_seen = true;
+        }
         if !self.sync(term) {
             return;
         }
@@ -170,7 +177,8 @@ impl ShellState {
         use crate::close_ask::Prompt;
         match self.marks.records().back() {
             None => Prompt::Unknown,
-            Some(r) if r.output.is_none() => Prompt::Waiting,
+            Some(r) if r.output.is_none() && self.command_seen => Prompt::Waiting,
+            Some(r) if r.output.is_none() => Prompt::Unknown,
             Some(_) => Prompt::Busy,
         }
     }
@@ -671,9 +679,31 @@ mod tests {
     }
 
     #[test]
+    fn a_prompt_counts_as_waiting_only_once_the_shell_has_reported_a_command() {
+        // Review of the rc.4 polish: PowerShell without PSReadLine never sends C, so every mark
+        // was a prompt and a busy shell (Start-Sleep, a script) looked like it waited at its
+        // prompt. Without a C in this session there is no evidence that "no C" means "idle".
+        use crate::close_ask::Prompt;
+        let mut r = Rig::new(30, 6, 100);
+        r.feed(b"\x1b]133;A\x07PS> \x1b]133;B\x07");
+        assert_eq!(r.st.prompt_state(), Prompt::Unknown, "no C seen yet");
+        r.feed(b"\x1b]133;D;0\x07\x1b]133;A\x07PS> \x1b]133;B\x07");
+        assert_eq!(r.st.prompt_state(), Prompt::Unknown, "still no C");
+        r.feed(b"ls\r\n\x1b]133;C\x07out\r\n\x1b]133;D;0\x07\x1b]133;A\x07PS> ");
+        assert_eq!(
+            r.st.prompt_state(),
+            Prompt::Waiting,
+            "C seen once: a prompt is a prompt"
+        );
+    }
+
+    #[test]
     fn the_prompt_marks_tell_whether_the_shell_waits_at_its_prompt() {
         use crate::close_ask::Prompt;
         let mut r = Rig::new(30, 6, 100);
+        // The shell has shown that it reports commands (a C mark) before any of this.
+        r.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07x\r\n\x1b]133;C\x07\x1b]133;D;0\x07\r\n");
+        r.st.marks.clear();
         assert_eq!(
             r.st.prompt_state(),
             Prompt::Unknown,

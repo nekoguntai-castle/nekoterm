@@ -246,26 +246,14 @@ impl PaneState {
     /// program in it later calls itself. A file browser and a notice tab have no open label and
     /// use their own view's title.
     fn stable_label(&self, cx: &gpui::App) -> String {
-        use crate::tab_label::{PaneKind, pane_label};
+        use crate::tab_label::pane_label;
         match &self.view {
-            Pane::Local(v) => {
-                let home = crate::shell_ui::home_text();
-                let leaf = v
-                    .read(cx)
-                    .shown_dir()
-                    .map(|(w, local)| w.leaf(home.as_deref(), local));
-                let leaf = leaf.map(|l| crate::ui::display::display_text(&l, 40));
-                pane_label(PaneKind::Local, &self.open_label, leaf.as_deref())
-            }
+            Pane::Local(_) => pane_label(&self.open_label),
             Pane::Ssh(v) if v.read(cx).is_files_pane() => self.view.view_label(cx),
             // A tab retargeted by "Edit and retry" is called what it is connected to now.
-            Pane::Ssh(v) if v.read(cx).is_edited() => {
-                pane_label(PaneKind::Remote, &v.read(cx).current_label(), None)
-            }
-            Pane::Stream(v) if v.read(cx).is_edited() => {
-                pane_label(PaneKind::Remote, &v.read(cx).current_label(), None)
-            }
-            Pane::Ssh(_) | Pane::Stream(_) => pane_label(PaneKind::Remote, &self.open_label, None),
+            Pane::Ssh(v) if v.read(cx).is_edited() => pane_label(&v.read(cx).current_label()),
+            Pane::Stream(v) if v.read(cx).is_edited() => pane_label(&v.read(cx).current_label()),
+            Pane::Ssh(_) | Pane::Stream(_) => pane_label(&self.open_label),
             Pane::Notice(_) => self.view.view_label(cx),
         }
     }
@@ -628,9 +616,31 @@ pub struct Root {
     panel_saved_mode: crate::left_panel::PanelMode,
     /// The local browser of the docked Files view.
     local: Option<(Entity<crate::files::local::LocalView>, Subscription)>,
-    /// Where the stacked halves last painted: (top, height), for the divider drags.
-    left_stack: Rc<Cell<Option<(f32, f32)>>>,
-    files_stack: Rc<Cell<Option<(f32, f32)>>>,
+    /// Where the panel body (under the Show switch) and the browsers' area last painted:
+    /// (x, y, width, height) in window coordinates, for the plan and the divider drags.
+    left_stack: Rc<Cell<Option<(f32, f32, f32, f32)>>>,
+    files_stack: Rc<Cell<Option<(f32, f32, f32, f32)>>>,
+    /// The browser the Files view's toolbar acts on (the one clicked or typed in last).
+    files_active: crate::left_panel::Which,
+    /// In a panel too short for bookmarks and files both: the user asked for the bookmarks.
+    prefer_bookmarks: bool,
+    /// The panel's state has been read from the settings.
+    panel_loaded: bool,
+    /// The newest settings read that had started when the panel's last write landed: reads up to
+    /// it are older than the panel (`left_panel::on_reload`).
+    panel_written_gen: u64,
+    /// The generation of the settings read being applied (None: the start-up read).
+    applying_read: Option<u64>,
+    /// Where the keyboard was in the Files view at the last draw (`left_panel::follow_focus`).
+    focus_seen: Option<crate::left_panel::Which>,
+    /// The panel's last plan and what it was made from (for the divider drags and nudges).
+    last_plan: Rc<Cell<Option<(crate::left_panel::DockInput, crate::left_panel::DockPlan)>>>,
+    /// What the remote side draws besides its path line, header, list and count line, as last
+    /// measured, and the measured height of that side and of its list.
+    remote_extra: f32,
+    remote_side: Rc<Cell<Option<(f32, f32, f32, f32)>>>,
+    /// The bookmark list's content height at the last draw (a change draws the panel again).
+    sidebar_h_seen: f32,
     split_focus: FocusHandle,
     /// Where the tiled area (the space right of the sidebar and below the tab bar) was last
     /// painted, in window coordinates. None until the first paint and after the window or the
@@ -1004,6 +1014,16 @@ impl Root {
             local: None,
             left_stack: Rc::new(Cell::new(None)),
             files_stack: Rc::new(Cell::new(None)),
+            files_active: Default::default(),
+            prefer_bookmarks: false,
+            panel_loaded: false,
+            panel_written_gen: 0,
+            applying_read: None,
+            focus_seen: None,
+            last_plan: Rc::new(Cell::new(None)),
+            remote_extra: 0.0,
+            remote_side: Rc::new(Cell::new(None)),
+            sidebar_h_seen: 0.0,
             split_focus: cx.focus_handle(),
             measured: Rc::new(Cell::new(None)),
             modals: Vec::new(),
@@ -1050,8 +1070,12 @@ impl Root {
         // A tree that loads or changes redraws the marks that depend on it.
         root._subs.push(cx.observe(&sidebar, |this, sb, cx| {
             let g = sb.read(cx).tree_gen();
-            if g != this.seen_tree_gen {
+            // The bookmark half of the left panel is sized from the list's content: a list that
+            // grew or shrank (Recent folded, a search) plans the panel again.
+            let h = sb.read(cx).content_height();
+            if g != this.seen_tree_gen || (h - this.sidebar_h_seen).abs() > 0.5 {
                 this.seen_tree_gen = g;
+                this.sidebar_h_seen = h;
                 cx.notify();
             }
         }));
@@ -1077,9 +1101,14 @@ impl Root {
                 crate::update::UpdateEvent::DownloadReady => this.on_download_ready(window, cx),
             },
         ));
-        // Every tab, shown or hidden, follows the window size.
+        // Every tab, shown or hidden, follows the window size. The left panel follows it too, at
+        // once: a window widened past the narrow limit shows the panel again (in an on-screen pass
+        // on Windows the check in `render` alone left it hidden; the cause was not found there).
         root._subs
-            .push(cx.observe_window_bounds(window, |this, window, cx| this.resize_all(window, cx)));
+            .push(cx.observe_window_bounds(window, |this, window, cx| {
+                this.apply_sidebar_shown(window, cx);
+                this.resize_all(window, cx)
+            }));
         root._subs
             .push(cx.observe_window_activation(window, |this, window, cx| {
                 if window.is_window_active() {
@@ -1784,7 +1813,9 @@ impl Root {
                     .unwrap_or_else(|| root.profiles.clone());
                 let (settings, themes) = (Arc::new(settings), Arc::new(themes));
                 if full || *settings != *root.settings || *themes != *root.themes {
+                    root.applying_read = Some(generation);
                     root.apply_settings(settings, themes, profiles, window, cx);
+                    root.applying_read = None;
                 } else {
                     crate::mark_cache::assign_profiles(
                         &mut root.profiles,
@@ -4547,6 +4578,7 @@ impl Root {
             }
             Action::RenameTab => self.rename_tab_prompt(self.ws.active, window, cx),
             Action::OpenFiles => self.open_files(None, window, cx),
+            Action::FilesArrangement => self.toggle_arrangement(window, cx),
             Action::ClosePane => {
                 if let Some(id) = self.ws.active_pane_id() {
                     self.request_close_pane(id, window, cx);
@@ -5105,9 +5137,10 @@ impl Root {
         broadcast::targets(&self.broadcast, &shown, active, &self.eligible_panes(cx))
     }
 
-    /// The other receivers of what `src` typed, and what to do with each: when the source's gate
-    /// said the input is hidden (a password), only receivers whose own gate says hidden now get
-    /// it, the others drop it and leave. Returns the panes to deliver to (still members).
+    /// The other receivers of what `src` typed, and what to do with each: when the source's terminal
+    /// hides the input (echo off: a password), only receivers whose own terminal hides it now get
+    /// it, the others drop it and leave. The prompt-text rule is not asked here: a wrong "yes" would
+    /// drop keys from slower panes. Returns the panes to deliver to (still members).
     fn broadcast_receivers(
         &mut self,
         src: PaneId,
@@ -5123,7 +5156,7 @@ impl Root {
                     .ws
                     .pane(*id)
                     .and_then(|p| p.view.terminal(cx))
-                    .is_some_and(|t| t.read(cx).input_hidden());
+                    .is_some_and(|t| t.read(cx).input_echo_off());
                 (*id, hidden)
             })
             .collect();
@@ -5187,7 +5220,14 @@ impl Root {
         };
         let mut go = vec![src];
         if targets.len() >= 2 && targets.contains(&src) {
-            go.extend(self.broadcast_receivers(src, hidden, &targets, cx));
+            // Who leaves the broadcast goes by echo off only; the prompt text is a hint for the
+            // question below, not a reason to drop panes.
+            let echo_off = self
+                .ws
+                .pane(src)
+                .and_then(|p| p.view.terminal(cx))
+                .is_some_and(|t| t.read(cx).input_echo_off());
+            go.extend(self.broadcast_receivers(src, echo_off, &targets, cx));
         }
         let setting_on = crate::paste_confirm::enabled(&self.settings);
         let crate::paste_confirm::Plan::Ask { preview } =
@@ -6874,6 +6914,7 @@ impl Render for Root {
             crate::ui::tooltip::modal_opened(cx);
         }
         self.layers_seen = layers;
+        cx.set_global(crate::ui::tooltip::DialogOpen(layers > 0));
         cx.set_global(crate::files::ModalsOpen(modal_open));
         self.toasts.update(cx, |t, _| {
             t.set_palette(p);
@@ -7007,7 +7048,7 @@ impl Render for Root {
                         d.bg(hsla(p.hover)).border_b_2().border_color(hsla(p.text))
                     })
                     .child("\u{2630}")
-                    .tooltip(crate::ui::tooltip::tooltip(side_tip, p))
+                    .tooltip(crate::ui::tooltip::chrome_tooltip(side_tip, p))
                     .on_click(move |_e, window, cx| {
                         t_side.update(cx, |r, cx| r.run_action(Action::ToggleSidebar, window, cx))
                     }),
@@ -7055,7 +7096,7 @@ impl Render for Root {
                         crate::ui::icons::KEYBOARD,
                         hsla(p.text_dim),
                     ))
-                    .tooltip(crate::ui::tooltip::tooltip(keys_tip, p))
+                    .tooltip(crate::ui::tooltip::chrome_tooltip(keys_tip, p))
                     .on_click(move |_e, window, cx| {
                         t_keys.update(cx, |r, cx| r.run_action(Action::ShowShortcuts, window, cx))
                     }),
@@ -7073,7 +7114,7 @@ impl Render for Root {
                         crate::ui::icons::PALETTE,
                         hsla(p.text_dim),
                     ))
-                    .tooltip(crate::ui::tooltip::tooltip(pal_tip, p))
+                    .tooltip(crate::ui::tooltip::chrome_tooltip(pal_tip, p))
                     .on_click(move |_e, window, cx| {
                         t_pal.update(cx, |r, cx| r.run_action(Action::CommandPalette, window, cx))
                     }),
@@ -7087,8 +7128,11 @@ impl Render for Root {
                     .items_center()
                     .cursor_pointer()
                     .text_color(hsla(p.text_dim))
-                    .child("\u{2699}")
-                    .tooltip(crate::ui::tooltip::tooltip(set_tip, p))
+                    .child(crate::ui::icons::icon(
+                        crate::ui::icons::GEAR,
+                        hsla(p.text_dim),
+                    ))
+                    .tooltip(crate::ui::tooltip::chrome_tooltip(set_tip, p))
                     .on_click(move |_e, window, cx| {
                         t_set.update(cx, |r, cx| r.run_action(Action::Settings, window, cx))
                     }),

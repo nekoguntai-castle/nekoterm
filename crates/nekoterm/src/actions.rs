@@ -175,6 +175,8 @@ pub enum Action {
     /// Open the file browser (SFTP) for the active SSH pane's host, next to it. Where the active
     /// pane is not SSH, it says to pick a bookmark ("Open files" in a bookmark's menu).
     OpenFiles,
+    /// Browse = Both in the docked Files view: local and remote side by side, or stacked.
+    FilesArrangement,
     /// Close the active pane (the last pane of a tab closes the tab).
     ClosePane,
     /// Move the keyboard to another pane of the tab.
@@ -417,6 +419,11 @@ pub const KINDS: &[KindInfo] = &[
     plain("themes", "Themes", &[]),
     plain("reconnect", "Reconnect this tab", &["ctrl-shift-r"]),
     plain("rename_tab", "Rename tab", &[]),
+    plain(
+        "files_arrangement",
+        "Files: local and remote side by side or stacked",
+        &[],
+    ),
     plain("toggle_logging", "Start / stop logging this tab", &[]),
     plain("open_log_folder", "Open the log folder", &[]),
     plain("serial_toggle_dtr", "Serial: toggle DTR", &[]),
@@ -988,6 +995,7 @@ impl Action {
             ),
             Action::RenameTab => ("rename_tab", vec![]),
             Action::OpenFiles => ("open_files", vec![]),
+            Action::FilesArrangement => ("files_arrangement", vec![]),
             Action::ClosePane => ("close_pane", vec![]),
             Action::FocusPane { target } => (
                 "focus_pane",
@@ -1360,6 +1368,7 @@ fn build(kind: &'static KindInfo, given: Vec<(String, String)>) -> Result<Action
         },
         "rename_tab" => Action::RenameTab,
         "open_files" => Action::OpenFiles,
+        "files_arrangement" => Action::FilesArrangement,
         "close_pane" => Action::ClosePane,
         "focus_pane" => Action::FocusPane {
             target: value_of(FOCUS_TARGETS, "target", get("target")?)?,
@@ -1514,7 +1523,9 @@ impl Chord {
             parts.push("Shift".into());
         }
         let mut k = self.key.clone();
-        if k.chars().count() == 1 {
+        if let Some(named) = two_word_key(&k) {
+            k = named.to_string();
+        } else if k.chars().count() == 1 {
             k = k.to_uppercase();
         } else if let Some(f) = k.get(..1) {
             k = f.to_uppercase() + &k[1..];
@@ -1522,6 +1533,15 @@ impl Chord {
         parts.push(k);
         parts.join("+")
     }
+}
+
+/// Key names of two words, written the way keyboards label them.
+fn two_word_key(key: &str) -> Option<&'static str> {
+    Some(match key {
+        "pageup" => "PageUp",
+        "pagedown" => "PageDown",
+        _ => return None,
+    })
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2698,6 +2718,15 @@ mod tests {
         assert_eq!(minus.key, "-");
         assert_eq!(Chord::parse("ctrl-,").expect("comma").key, ",");
         assert_eq!(Chord::parse("ctrl-tab").expect("tab").pretty(), "Ctrl+Tab");
+        // rc.4 on-screen follow-up: the sheet said "Pageup" and "Pagedown".
+        assert_eq!(
+            Chord::parse("ctrl-alt-pageup").expect("pgup").pretty(),
+            "Ctrl+Alt+PageUp"
+        );
+        assert_eq!(
+            Chord::parse("ctrl-alt-pagedown").expect("pgdn").pretty(),
+            "Ctrl+Alt+PageDown"
+        );
         assert!(Chord::parse("").is_none());
         assert!(Chord::parse("ctrl-").is_none());
         assert!(Chord::parse("ctrl a").is_none());
@@ -3324,9 +3353,10 @@ mod tests {
                 Action::ShowAbout => 50,
                 Action::SplitPaneLocal { .. } => 51,
                 Action::RenameTab => 52,
+                Action::FilesArrangement => 54,
             }
         }
-        const VARIANTS: usize = 53;
+        const VARIANTS: usize = 54;
         assert_eq!(KINDS.len(), VARIANTS, "one KINDS row per Action variant");
         // Each row builds an action (so `build` has an arm), whose `parts` names the same row
         // and which is a different variant from every other row's.
@@ -3639,6 +3669,7 @@ mod tests {
                 | Action::SplitPaneLocal { .. }
                 | Action::RenameTab
                 | Action::OpenFiles
+                | Action::FilesArrangement
                 | Action::ClosePane
                 | Action::FocusPane { .. }
                 | Action::ResizePane { .. }

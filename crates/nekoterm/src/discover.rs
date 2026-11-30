@@ -73,6 +73,7 @@ pub fn group_of(a: &Action) -> Group {
         | Action::OpenBookmark { .. }
         | Action::Reconnect
         | Action::OpenFiles
+        | Action::FilesArrangement
         | Action::SerialToggleDtr
         | Action::SerialToggleRts
         | Action::SerialSendBreak
