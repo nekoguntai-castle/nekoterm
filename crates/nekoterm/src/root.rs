@@ -5310,7 +5310,7 @@ impl Root {
         &mut self,
         window: &Window,
         cx: &mut Context<Self>,
-    ) -> Option<(gpui::AnyElement, Option<gpui::AnyElement>)> {
+    ) -> Option<gpui::AnyElement> {
         let (pane, q) = self.window_question(window, cx)?;
         let view = self.ws.pane(pane)?.view.clone();
         let title = crate::pane_question::dialog_title(q.kind, &self.question_pane_name(pane, cx));
@@ -5324,7 +5324,8 @@ impl Root {
             .track_focus(&focus)
             .capture_key_down(move |ev, window, cx| view.window_key(id, ev, window, cx))
             .child(frame);
-        // The pane the question belongs to keeps a highlighted border, drawn over the scrim.
+        // The pane the question belongs to keeps a highlighted border, drawn over the scrim and
+        // under the dialog (scrim, ring, dialog: the ring never crosses the dialog).
         let ring = self.measured.get().and_then(|area| {
             let tab = self.ws.tabs.get(self.ws.active)?;
             let boxed = self.tile_box(window);
@@ -5344,10 +5345,7 @@ impl Root {
                     .into_any_element(),
             )
         });
-        Some((
-            crate::ui::modal::backdrop(dialog, 0).into_any_element(),
-            ring,
-        ))
+        Some(crate::ui::modal::backdrop_over(ring, dialog, 0).into_any_element())
     }
 
     /// End the zoom of `tab` when it hides a prompt. True when it ended.
@@ -7586,11 +7584,8 @@ impl Render for Root {
         }
         // The focused pane's question, when the pane is too small for it: below the app's own
         // dialogs, above everything else.
-        if let Some((dialog, ring)) = self.window_question_layer(window, cx) {
-            root = root.child(dialog);
-            if let Some(r) = ring {
-                root = root.child(r);
-            }
+        if let Some(layer) = self.window_question_layer(window, cx) {
+            root = root.child(layer);
         }
         for (depth, m) in self.modals.iter().enumerate() {
             root = root.child(crate::ui::modal::backdrop(m.view.clone(), depth));
