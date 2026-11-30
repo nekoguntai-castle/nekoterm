@@ -318,6 +318,13 @@ impl LetterGate {
         ok
     }
 
+    /// The banner is shown again at `now` (moved into the window's dialog, or back from "not
+    /// now"): the quiet period counts from here, as for a banner that just came up.
+    pub fn restart(&mut self, now: Instant) {
+        self.last = now.max(self.last);
+        self.note_until = None;
+    }
+
     /// Show the "wait a moment" note at `now`?
     pub fn note_visible(&self, now: Instant) -> bool {
         self.note_until.is_some_and(|t| now < t)
@@ -801,5 +808,20 @@ mod tests {
         assert!(form_hint(true, false).contains("bookmark is not changed"));
         assert!(form_hint(true, false).contains("same keys and route"));
         assert!(form_hint(false, true).contains("Nothing is saved"));
+    }
+
+    #[test]
+    fn the_quiet_rule_starts_again_when_the_banner_is_shown_again() {
+        // Review F3: a banner that moves into the window's dialog, or comes back after "not now",
+        // is new to the user: a letter right then must not count, however long it was down.
+        let t0 = Instant::now();
+        let mut g = LetterGate::new(t0);
+        let later = t0 + Duration::from_secs(30);
+        g.restart(later);
+        assert!(
+            !g.press(later + Duration::from_millis(100)),
+            "too soon after it was shown again"
+        );
+        assert!(g.press(later + Duration::from_secs(5)));
     }
 }

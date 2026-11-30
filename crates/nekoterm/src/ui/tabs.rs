@@ -31,6 +31,10 @@ pub struct TabSpec {
     pub attention: bool,
     /// The tab shows one pane of several (`Tab::zoom_indicator`): a short marker by the title.
     pub zoomed: bool,
+    /// Output or a bell in a pane of the tab while it was not on screen (`tab_activity`): a small
+    /// dot or bell after the badges. On the tab on screen only while it is zoomed and a pane hidden
+    /// by the zoom has activity.
+    pub activity: crate::tab_activity::Activity,
     /// A colour for the tab (a faint wash behind it): the label's colour, else the user's own
     /// colour for the bookmark. The same colour as the mark's bar.
     /// Never set for a private tab.
@@ -81,6 +85,68 @@ fn mask_icon(tab_bg: nekoterm_store::Color) -> impl IntoElement {
         .child(hole())
 }
 
+/// What the tab's attention mark (a pane of a background tab waits for an answer) says.
+pub const ATTENTION_TIP: &str = "A pane needs you";
+
+/// The tab's tooltip with its marks said in words on the last lines: the attention mark ("A pane
+/// needs you"), then the activity mark ("New output", "Bell").
+pub fn tab_tooltip(base: &str, attention: bool, activity: crate::tab_activity::Activity) -> String {
+    let mut s = base.to_string();
+    if attention {
+        s.push('\n');
+        s.push_str(ATTENTION_TIP);
+    }
+    if let Some(a) = activity.tooltip() {
+        s.push('\n');
+        s.push_str(a);
+    }
+    s
+}
+
+/// Side of the box the activity mark is drawn in.
+const ACTIVITY_BOX: f32 = crate::ui::icons::SIZE;
+
+/// The activity mark: a filled dot for output, a small bell for the bell, in a colour that reads
+/// on `ground` (the tab's background) and on the hover colour; its own tooltip says which.
+fn activity_mark(
+    tab_id: u64,
+    a: crate::tab_activity::Activity,
+    tip: &'static str,
+    ground: nekoterm_store::Color,
+    p: &Palette,
+) -> impl IntoElement {
+    let color = hsla(crate::tab_activity::mark_color(a, p, ground));
+    let inner: gpui::AnyElement = match a {
+        crate::tab_activity::Activity::Bell => {
+            crate::ui::icons::icon(crate::ui::icons::BELL, color).into_any_element()
+        }
+        _ => div()
+            .size(px(7.0))
+            .rounded_full()
+            .bg(color)
+            .into_any_element(),
+    };
+    div()
+        .id(("tab-activity", tab_id))
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .w(px(ACTIVITY_BOX))
+        .h(px(ACTIVITY_BOX))
+        .child(inner)
+        .tooltip(crate::ui::tooltip::chrome_tooltip_live(
+            (LIVE_ACTIVITY, tab_id),
+            tip,
+            *p,
+        ))
+}
+
+/// Groups of the live tooltip table (`tooltip::set_live_group`) the strip keeps: a tab's own
+/// tooltip and its activity mark's, by tab id.
+const LIVE_TAB: &str = "tab";
+const LIVE_ACTIVITY: &str = "tab-activity";
+
 /// Index after moving `delta` tabs from `active` (wrapping). `active` stays when there is nothing to cycle.
 pub fn next_tab(active: usize, len: usize, delta: isize) -> usize {
     if len < 2 {
@@ -115,6 +181,21 @@ pub fn tab_strip(
     scroll: &gpui::ScrollHandle,
 ) -> impl IntoElement {
     let p = *p;
+    // An open tooltip says what the tab says now (the marks change while the pointer rests).
+    crate::ui::tooltip::set_live_group(
+        LIVE_TAB,
+        tabs.iter().map(|t| {
+            (
+                t.id,
+                tab_tooltip(&t.tooltip, t.attention, t.activity).into(),
+            )
+        }),
+    );
+    crate::ui::tooltip::set_live_group(
+        LIVE_ACTIVITY,
+        tabs.iter()
+            .filter_map(|t| t.activity.tooltip().map(|a| (t.id, a.into()))),
+    );
     let mut row = div()
         .id(id)
         .flex()
@@ -176,7 +257,12 @@ pub fn tab_strip(
                 mid(tid, w, cx);
                 cx.stop_propagation();
             });
-        tab = tab.tooltip(crate::ui::tooltip::chrome_tooltip(t.tooltip.clone(), p));
+        // The activity mark is said in words too: the tab's tooltip ends with it.
+        tab = tab.tooltip(crate::ui::tooltip::chrome_tooltip_live(
+            (LIVE_TAB, tid),
+            tab_tooltip(&t.tooltip, t.attention, t.activity),
+            p,
+        ));
         if t.mark.is_shown() {
             // The mark on the left edge: its style says what kind of session, its colour which.
             tab = tab.relative().child(
@@ -209,7 +295,14 @@ pub fn tab_strip(
             tab = tab.child(tab_number::view(n, &p));
         }
         if t.attention {
-            tab = tab.child(div().flex_none().text_color(hsla(p.warn)).child("\u{25cf}"));
+            tab = tab.child(
+                div()
+                    .id(("tab-attention", tid))
+                    .flex_none()
+                    .text_color(hsla(p.warn))
+                    .child("\u{25cf}")
+                    .tooltip(crate::ui::tooltip::chrome_tooltip(ATTENTION_TIP, p)),
+            );
         }
         if let Some(icon) = t.kind_icon {
             tab = tab.child(div().flex_none().text_color(hsla(p.text_dim)).child(icon));
@@ -220,6 +313,16 @@ pub fn tab_strip(
         if let Some(l) = look {
             let base = if is_active { p.raised } else { p.panel };
             tab = tab.child(mask_icon(base.mix(private_purple(), l.tint)));
+        }
+        // After the badges, never over them; a fixed width, so the label's ellipsis takes the rest.
+        if let Some(tip) = t.activity.tooltip() {
+            let ground = match look {
+                Some(l) => {
+                    (if is_active { p.raised } else { p.panel }).mix(private_purple(), l.tint)
+                }
+                None => tab_bg,
+            };
+            tab = tab.child(activity_mark(tid, t.activity, tip, ground, &p));
         }
         // The label, cut with an ellipsis to the room the tab has; the running program after it,
         // dimmer, in what is left (`ui::ellipsis`: gpui's own `truncate` cuts with no mark here).
@@ -392,10 +495,36 @@ mod tint_precedence_tests {
             kind_icon: None,
             attention: false,
             zoomed: false,
+            activity: Default::default(),
             tint,
             mark: crate::tab_mark::Mark::NONE,
             private,
         }
+    }
+
+    #[test]
+    fn the_tab_tooltip_says_the_activity_mark_in_words() {
+        use crate::tab_activity::Activity;
+        assert_eq!(tab_tooltip("web1", false, Activity::None), "web1");
+        assert_eq!(
+            tab_tooltip("web1", false, Activity::Output),
+            "web1\nNew output"
+        );
+        assert_eq!(tab_tooltip("web1", false, Activity::Bell), "web1\nBell");
+    }
+
+    /// rc.5 on-screen check: the attention dot had no tooltip saying what it is.
+    #[test]
+    fn the_tab_tooltip_says_the_attention_mark_in_words() {
+        use crate::tab_activity::Activity;
+        assert_eq!(
+            tab_tooltip("web1", true, Activity::None),
+            "web1\nA pane needs you"
+        );
+        assert_eq!(
+            tab_tooltip("web1", true, Activity::Bell),
+            "web1\nA pane needs you\nBell"
+        );
     }
 
     #[test]

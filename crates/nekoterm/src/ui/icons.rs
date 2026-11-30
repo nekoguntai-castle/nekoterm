@@ -142,6 +142,20 @@ pub const NEW_FOLDER: &[Seg] = &[
     ((5.75, 9.25), (10.25, 9.25)),
 ];
 
+/// The terminal bell (the activity mark of a tab whose program rang it): a dome, its rim, the
+/// clapper under it and the loop on top.
+pub const BELL: &[Seg] = &[
+    ((4.0, 11.0), (4.0, 7.5)),
+    ((4.0, 7.5), (5.2, 4.6)),
+    ((5.2, 4.6), (8.0, 3.2)),
+    ((8.0, 3.2), (10.8, 4.6)),
+    ((10.8, 4.6), (12.0, 7.5)),
+    ((12.0, 7.5), (12.0, 11.0)),
+    ((2.5, 11.5), (13.5, 11.5)),
+    ((6.8, 13.8), (9.2, 13.8)),
+    ((8.0, 3.2), (8.0, 1.6)),
+];
+
 /// More commands: three dots.
 pub const MORE: &[Seg] = &[
     ((3.0, 8.0), (4.4, 8.0)),
@@ -186,6 +200,7 @@ mod tests {
             ("new folder", NEW_FOLDER),
             ("more", MORE),
             ("gear", GEAR),
+            ("bell", BELL),
         ] {
             assert!(!segs.is_empty());
             for ((x0, y0), (x1, y1)) in segs {

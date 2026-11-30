@@ -104,6 +104,19 @@ pub struct Shared {
     log_told: Mutex<LogTold>,
     cols: AtomicU16,
     rows: AtomicU16,
+    /// Output that changed the screen content arrived since the UI last looked (`tab_activity`;
+    /// output within the quiet time after a resize is not counted).
+    pub activity: AtomicBool,
+    /// The program rang the bell since the UI last looked.
+    pub bell: AtomicBool,
+    /// When the terminal's size last changed (`tab_activity::mono_ns`; 0: never).
+    resized_ns: AtomicU64,
+    /// How long output after a resize is not activity (`tab_activity::resize_quiet_ns`: longer
+    /// for a remote session, whose redraw comes after a round trip).
+    resize_quiet_ns: AtomicU64,
+    /// A prompt mark (OSC 133;A or B) was parsed since the parser thread last looked: the
+    /// session's start-up quiet time ends (`tab_activity::StartQuiet`).
+    prompt_mark: AtomicBool,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -134,6 +147,11 @@ impl Shared {
             log_told: Mutex::new(LogTold::default()),
             cols: AtomicU16::new(cols),
             rows: AtomicU16::new(rows),
+            activity: AtomicBool::new(false),
+            bell: AtomicBool::new(false),
+            resized_ns: AtomicU64::new(0),
+            resize_quiet_ns: AtomicU64::new(crate::tab_activity::RESIZE_QUIET_NS),
+            prompt_mark: AtomicBool::new(false),
         }
     }
 
@@ -237,7 +255,13 @@ impl Shared {
                     self.shell_dirty.store(true, Ordering::SeqCst);
                 }
             }
-            ShellEvent::Mark { kind, exit } => lock(&self.shell).mark(term, kind, exit),
+            ShellEvent::Mark { kind, exit } => {
+                use nekoterm_core::shell_integration::marks::MarkKind;
+                if matches!(kind, MarkKind::PromptStart | MarkKind::CommandStart) {
+                    self.prompt_mark.store(true, Ordering::SeqCst);
+                }
+                lock(&self.shell).mark(term, kind, exit)
+            }
         }
     }
 
@@ -301,7 +325,11 @@ impl EventListener for Listener {
                 };
                 self.session.write(format(size).as_bytes());
             }
-            // Clipboard access from the shell (OSC 52), bell, cursor blink and
+            TermEvent::Bell => {
+                self.shared.bell.store(true, Ordering::SeqCst);
+                self.mark_dirty();
+            }
+            // Clipboard access from the shell (OSC 52), cursor blink and
             // mouse-cursor hints are not acted on yet.
             _ => {}
         }
@@ -421,6 +449,14 @@ impl Terminal {
         let theme = Arc::new(Mutex::new(theme));
         let (wake, wake_rx) = unbounded();
         let shared = Arc::new(Shared::new(cols, rows, wake));
+        let local = matches!(
+            connected.session.kind(),
+            None | Some(nekoterm_core::stream::SessionKind::Pty)
+        );
+        shared.resize_quiet_ns.store(
+            crate::tab_activity::resize_quiet_ns(local),
+            Ordering::Relaxed,
+        );
         if let Some(l) = log {
             shared.attach_log(l);
         }
@@ -543,6 +579,10 @@ impl Terminal {
             return;
         }
         self.size = (cols, rows);
+        // The repaint that follows (ConPTY redraws the screen) is not activity.
+        self.shared
+            .resized_ns
+            .store(crate::tab_activity::mono_ns(), Ordering::SeqCst);
         self.shared.cols.store(cols, Ordering::Relaxed);
         self.shared.rows.store(rows, Ordering::Relaxed);
         {
@@ -591,13 +631,18 @@ fn parse_loop(
     let mut marker_due = carried;
     let mut batch: Vec<Bytes> = Vec::new();
     let mut end: Option<SessionEnd> = None;
+    // Whether the output changes the screen (`tab_activity`), kept across reads.
+    let mut scan = crate::tab_activity::ContentScan::default();
+    let mut content = false;
+    // This session's start (a new tab or a reconnect: each has its own parser thread).
+    let mut start = crate::tab_activity::StartQuiet::new(crate::tab_activity::mono_ns());
     while end.is_none() {
         let first = events.recv();
         match first {
             Some(SessionEvent::End(e)) => end = Some(e),
             None => break,
             Some(ev) => {
-                take_event(ev, &mut batch, &shared);
+                take_event(ev, &mut batch, &shared, &mut scan, &mut content);
             }
         }
         // Whatever else is already waiting goes into the same lock acquisition.
@@ -605,7 +650,7 @@ fn parse_loop(
         while end.is_none() && total < BATCH_BYTES {
             match events.try_recv() {
                 Some(SessionEvent::End(e)) => end = Some(e),
-                Some(ev) => total += take_event(ev, &mut batch, &shared),
+                Some(ev) => total += take_event(ev, &mut batch, &shared, &mut scan, &mut content),
                 None => break,
             }
         }
@@ -623,6 +668,7 @@ fn parse_loop(
                 .last_parse_ns
                 .store(crate::stats::now_ns(), Ordering::Relaxed);
             batch.clear();
+            note_activity(&shared, &mut start, std::mem::take(&mut content));
             listener.mark_dirty();
         }
     }
@@ -631,11 +677,37 @@ fn parse_loop(
     listener.mark_dirty();
 }
 
+/// The batch just parsed changed the screen (`content`): that is activity for the tab, unless it
+/// is part of the session's start (`start`, until the first prompt mark) or came within the quiet
+/// time after a resize (the repaint the program or ConPTY sends then).
+fn note_activity(shared: &Shared, start: &mut crate::tab_activity::StartQuiet, content: bool) {
+    use crate::tab_activity::{in_resize_quiet, mono_ns};
+    let now = mono_ns();
+    let prompt = shared.prompt_mark.swap(false, Ordering::SeqCst);
+    let after_start = start.batch(now, prompt);
+    let quiet = in_resize_quiet(
+        now,
+        shared.resized_ns.load(Ordering::SeqCst),
+        shared.resize_quiet_ns.load(Ordering::Relaxed),
+    );
+    if content && after_start && !quiet {
+        shared.activity.store(true, Ordering::SeqCst);
+    }
+}
+
 /// One event off the session: output is logged (when this tab logs) and parsed; echo and NekoTerm's own
 /// notices are parsed but never logged as output; a state change updates the tab's status.
-fn take_event(ev: SessionEvent, batch: &mut Vec<Bytes>, shared: &Shared) -> usize {
+fn take_event(
+    ev: SessionEvent,
+    batch: &mut Vec<Bytes>,
+    shared: &Shared,
+    scan: &mut crate::tab_activity::ContentScan,
+    content: &mut bool,
+) -> usize {
     match ev {
         SessionEvent::Output(b) => {
+            // Echo of our own typing (below) is never activity; output that changes the screen is.
+            *content |= scan.feed(&b);
             // The prompt text rule (`streams::gate`) is asked by the paste question and broadcast
             // typing as well as by the log, so the gate sees all output, logging or not.
             shared.gate.output(&b);
@@ -1735,6 +1807,130 @@ mod tests {
         assert!(
             parse < 50_000_000,
             "parsing 1 KB took {parse} ns: the lock wait leaked into it"
+        );
+    }
+
+    impl Rig {
+        /// Send `s` and wait until the parser has dealt with it; then take (and clear) the
+        /// activity and bell flags the UI would read.
+        fn activity_after(&mut self, s: &str) -> (bool, bool) {
+            self.term.shared.notify.clear();
+            self.send(s);
+            self.next_wake();
+            (
+                self.term.shared.activity.swap(false, Ordering::SeqCst),
+                self.term.shared.bell.swap(false, Ordering::SeqCst),
+            )
+        }
+
+        /// The shell's first prompt (with its mark): the session's start-up quiet time ends.
+        fn past_start(&mut self) {
+            assert_eq!(
+                self.activity_after("banner\r\n\x1b]133;A\x07$ \x1b]133;B\x07"),
+                (false, false),
+                "the banner and first prompt are not activity"
+            );
+        }
+    }
+
+    /// A terminal on a session of `kind` (the resize quiet time depends on it).
+    fn rig_kind(kind: nekoterm_core::stream::SessionKind) -> Rig {
+        let fake = Arc::new(FakeSession {
+            written: Mutex::new(Vec::new()),
+            writes: Mutex::new(Vec::new()),
+            closed: AtomicBool::new(false),
+        });
+        let session = Arc::new(KindSession {
+            kind,
+            hidden: Mutex::new(None),
+            accepts: AtomicBool::new(true),
+        });
+        let (out, rx) = channel();
+        let connected = Connected {
+            session,
+            events: Box::new(FakeEvents(rx)),
+        };
+        let (term, wake) =
+            Terminal::start(connected, 40, 10, Arc::new(Theme::default())).expect("start");
+        Rig {
+            term,
+            wake,
+            out,
+            session: fake,
+        }
+    }
+
+    #[test]
+    fn output_that_changes_the_screen_is_activity_and_a_title_is_not() {
+        let mut r = rig();
+        r.past_start();
+        assert_eq!(r.activity_after("hello"), (true, false));
+        assert_eq!(r.activity_after("\x1b]0;a title\x07"), (false, false));
+        assert_eq!(r.activity_after("\x1b]2;other\x1b\\"), (false, false));
+        assert_eq!(
+            r.activity_after("\x1b[?25l\x1b[5;5H\x1b[?25h"),
+            (false, false)
+        );
+        assert_eq!(r.activity_after("\r\n"), (true, false));
+    }
+
+    #[test]
+    fn a_bell_is_its_own_signal_and_a_bell_in_a_title_is_not_one() {
+        let mut r = rig();
+        // A bell counts even during the start-up quiet time.
+        assert_eq!(r.activity_after("\x07"), (false, true));
+        r.past_start();
+        // BEL ending an OSC is the terminator, not a bell.
+        assert_eq!(r.activity_after("\x1b]0;t\x07"), (false, false));
+        assert_eq!(r.activity_after("done\x07"), (true, true));
+    }
+
+    #[test]
+    fn a_session_start_is_quiet_until_its_first_prompt_mark() {
+        let mut r = rig();
+        assert_eq!(r.activity_after("Last login: today\r\n"), (false, false));
+        assert_eq!(r.activity_after("motd line\r\n"), (false, false));
+        assert_eq!(
+            r.activity_after("\x1b]133;A\x07user@host:~$ "),
+            (false, false),
+            "the first prompt"
+        );
+        assert_eq!(r.activity_after("command output\r\n"), (true, false));
+    }
+
+    #[test]
+    fn the_repaint_after_a_resize_is_not_activity() {
+        let mut r = rig();
+        r.past_start();
+        r.term.resize(60, 20);
+        assert_eq!(
+            r.activity_after("\x1b[H\x1b[2Jrepainted screen"),
+            (false, false),
+            "within the quiet time after the resize"
+        );
+        // A bell is still a bell.
+        assert_eq!(r.activity_after("\x07"), (false, true));
+        std::thread::sleep(Duration::from_nanos(
+            crate::tab_activity::RESIZE_QUIET_NS + 50_000_000,
+        ));
+        assert_eq!(r.activity_after("later output"), (true, false));
+        // A resize to the same size changes nothing and starts no quiet time.
+        r.term.resize(60, 20);
+        assert_eq!(r.activity_after("more"), (true, false));
+    }
+
+    #[test]
+    fn a_remote_pane_keeps_a_longer_quiet_time_after_a_resize() {
+        let mut r = rig_kind(nekoterm_core::stream::SessionKind::Ssh);
+        r.past_start();
+        r.term.resize(60, 20);
+        std::thread::sleep(Duration::from_nanos(
+            crate::tab_activity::RESIZE_QUIET_NS + 100_000_000,
+        ));
+        assert_eq!(
+            r.activity_after("redraw after a round trip"),
+            (false, false),
+            "past the local quiet time, still inside the remote one"
         );
     }
 }

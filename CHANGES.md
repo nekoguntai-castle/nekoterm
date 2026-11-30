@@ -5,6 +5,21 @@ section of its own version in a "What's new" tab, once, the first time it runs a
 and the notes of a release are taken from the same section. One heading per version, `## ` and
 the version exactly as `nekoterm --version` prints it; plain lines and `- ` bullets only.
 
+## 0.1.0-rc.5
+
+Tabs
+- A tab you are not looking at shows a small dot when something new is printed in it, and a bell when it rings. Showing the tab clears it. A zoomed tab shows the mark for its hidden panes. Turn it off in Settings, General, "Show activity on background tabs".
+
+Questions in small panes
+- When a pane is too small to show its question (a new host key, a password, a user name, or the disconnect banner), the question opens in the middle of the window instead, naming the pane and host it belongs to. Your answer only ever goes to that pane.
+- A small pane you are not using shows "Needs you" until you click it.
+
+Connecting
+- A bookmark's saved password is used straight away on servers that ask for it through their own prompt (for example a Mac), instead of asking you every time. NekoTerm offers to save a password typed at such a prompt. It is never sent to a jump host, when you turned password logins off, or to a prompt asking for a code.
+
+Command palette
+- A line at the bottom of the palette shows its key and that Esc closes it.
+
 ## 0.1.0-rc.4
 
 Files

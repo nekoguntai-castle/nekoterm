@@ -53,6 +53,9 @@ pub enum Layer {
     Palette,
     /// The topmost modal dialog (settings, editor, confirmation, secrets, ...).
     Modal(u64),
+    /// The active pane's question shown in the window because the pane is too small for it
+    /// (`pane_question`): a dialog like the others, below them and above everything else.
+    PaneQuestion,
     /// The quick-connect bar.
     QuickConnect,
     /// The bookmark sidebar (keyboard navigation), while the user has the keyboard there.
@@ -70,6 +73,8 @@ pub struct FocusState {
     pub palette_open: bool,
     /// Open modals, bottom to top.
     pub modals: Vec<u64>,
+    /// The active pane's question is shown in the window (`pane_question::Place::Window`).
+    pub pane_question: bool,
     /// A prompt in the active pane of the *active* tab (a prompt in any other pane never counts).
     pub ssh_prompt_in_active_tab: bool,
     pub quick_connect_open: bool,
@@ -90,6 +95,10 @@ impl FocusState {
             Layer::QuickConnect
         } else if self.sidebar_active && self.sidebar_visible {
             Layer::Sidebar
+        } else if self.pane_question {
+            // Never above the quick-connect bar or the sidebar: a question does not take typing
+            // from them (the root does not even show the dialog then, `pane_question::place_with`).
+            Layer::PaneQuestion
         } else if self.ssh_prompt_in_active_tab {
             Layer::SshPrompt
         } else {
@@ -106,7 +115,10 @@ impl FocusState {
     /// Layers above the content: while one of these is the owner, terminal and sidebar
     /// shortcuts must not fire.
     pub fn blocks_content(&self) -> bool {
-        matches!(self.owner(), Layer::Menu | Layer::Palette | Layer::Modal(_))
+        matches!(
+            self.owner(),
+            Layer::Menu | Layer::Palette | Layer::Modal(_) | Layer::PaneQuestion
+        )
     }
 }
 
@@ -241,7 +253,12 @@ pub fn prompt_may_have_keys(owner: Option<Layer>) -> bool {
 /// layer (the sidebar, the quick-connect bar, a prompt) and refused only under a true overlay.
 /// This does not depend on the gate having been refreshed after keyboard use of the sidebar.
 pub fn terminal_may_take_click(owner: Option<Layer>) -> bool {
-    owner.is_none_or(|o| !matches!(o, Layer::Menu | Layer::Palette | Layer::Modal(_)))
+    owner.is_none_or(|o| {
+        !matches!(
+            o,
+            Layer::Menu | Layer::Palette | Layer::Modal(_) | Layer::PaneQuestion
+        )
+    })
 }
 
 /// May a mouse press on a terminal focus it right now?
@@ -426,6 +443,7 @@ mod tests {
                 menu_open: bits & 1 != 0,
                 palette_open: bits & 2 != 0,
                 modals: if bits & 4 != 0 { vec![1] } else { vec![] },
+                pane_question: false,
                 ssh_prompt_in_active_tab: true,
                 quick_connect_open: bits & 8 != 0,
                 sidebar_active: true,
@@ -570,6 +588,7 @@ mod tests {
                 menu_open: bits & 1 != 0,
                 palette_open: bits & 2 != 0,
                 modals: if bits & 4 != 0 { vec![1] } else { vec![] },
+                pane_question: false,
                 ssh_prompt_in_active_tab: bits & 8 != 0,
                 quick_connect_open: bits & 16 != 0,
                 sidebar_active: bits & 4 != 0,
@@ -624,5 +643,58 @@ mod tests {
         };
         assert_eq!(s.owner(), Layer::QuickConnect);
         assert!(!prompt_may_have_keys(Some(s.owner())));
+    }
+
+    #[test]
+    fn a_question_moved_to_the_window_takes_the_keyboard_like_a_dialog() {
+        // rc.5 #2: the focused pane's question in the window outranks the pane's own layers and
+        // blocks content shortcuts.
+        let mut s = base();
+        s.ssh_prompt_in_active_tab = true;
+        s.pane_question = true;
+        assert_eq!(s.owner(), Layer::PaneQuestion);
+        assert!(s.blocks_content());
+        assert!(
+            !s.keyboard_in_panes(),
+            "the pane's border is not the focus colour"
+        );
+        assert!(!terminal_may_have_keys(Some(s.owner())));
+        assert!(!terminal_may_take_click(Some(s.owner())));
+        // The app's own dialogs, the palette and a menu stay above it.
+        s.modals = vec![4];
+        assert_eq!(s.owner(), Layer::Modal(4));
+        s.modals.clear();
+        s.palette_open = true;
+        assert_eq!(s.owner(), Layer::Palette);
+        s.palette_open = false;
+        s.menu_open = true;
+        assert_eq!(s.owner(), Layer::Menu);
+        // Moved back into the pane (it grew), it is the in-tab prompt again.
+        let mut s = base();
+        s.ssh_prompt_in_active_tab = true;
+        s.pane_question = true;
+        assert_eq!(s.owner(), Layer::PaneQuestion);
+        s.pane_question = false;
+        assert_eq!(s.owner(), Layer::SshPrompt);
+        assert!(!s.blocks_content());
+    }
+
+    #[test]
+    fn a_question_never_takes_the_keyboard_from_the_sidebar_or_the_quick_connect_bar() {
+        // Review F1: a question arriving while the user types in the quick-connect bar or the
+        // sidebar must not take the rest of the typing (Enter would send the bar's text as a
+        // password, an "n" would refuse a host key). Those layers keep the keyboard; the question
+        // waits as a mark until the user goes to the pane.
+        let mut s = base();
+        s.pane_question = true;
+        s.quick_connect_open = true;
+        assert_eq!(s.owner(), Layer::QuickConnect);
+        let mut s = base();
+        s.pane_question = true;
+        s.sidebar_active = true;
+        assert_eq!(s.owner(), Layer::Sidebar);
+        // In the panes, the dialog has it.
+        s.sidebar_active = false;
+        assert_eq!(s.owner(), Layer::PaneQuestion);
     }
 }

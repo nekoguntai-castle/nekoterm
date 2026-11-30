@@ -306,6 +306,7 @@ impl Root {
             private,
             quick_text: None,
             open_label: title,
+            activity: Default::default(),
             _sub: sub,
         };
         self.docks.push(Dock { id, host, state });

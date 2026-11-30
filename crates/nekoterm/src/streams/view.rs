@@ -17,6 +17,7 @@ use super::plan::{self, StreamKind, StreamPlan};
 use super::status::{StreamStatus, login_text, status_text};
 use crate::banner::{Click, DownBanner, EditForm};
 use crate::disconnect::{self, Action, FormKind, KeyOutcome, Mods, Reason, Transport};
+use crate::pane_question::{Kind, Question, QuestionId};
 use crate::session::SessionEnd;
 use crate::theme::Theme;
 use crate::ui::palette::{self, Palette, hsla};
@@ -69,8 +70,15 @@ pub enum StreamEvent {
     Notice(String),
     /// The tab wants its keyboard handle focused; the root grants it only to the owner.
     WantsFocus,
+    /// The user clicked the mark of a question this pane is too small for: an explicit move,
+    /// honoured by the root at once (like `SshEvent::ClaimKeyboard`).
+    ClaimKeyboard,
     /// Enter on a dead tab: the root reloads the saved password and calls `restart`.
     ReconnectRequested,
+    /// The terminal inside printed output that changed its screen, or rang the bell (`bell`).
+    Activity {
+        bell: bool,
+    },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -153,6 +161,15 @@ pub struct StreamView {
     asked: Option<Instant>,
     /// This tab was retargeted by "Edit and retry": R retries the edited target, not the bookmark.
     edited: bool,
+    /// The window's dialog handle while the banner is shown there (`pane_question`, rc.5 #2).
+    dialog_focus: FocusHandle,
+    _dialog_focus_in: Option<Subscription>,
+    /// The banner's question id for the current down period (dropped by a new attempt).
+    down_q: std::cell::Cell<Option<QuestionId>>,
+    /// The user set the banner aside with Esc in the window's dialog (dropped by a new attempt).
+    banner_aside: bool,
+    /// The last banner the user acted on (Reconnect, retry, Close).
+    answered: Option<QuestionId>,
 }
 
 impl EventEmitter<StreamEvent> for StreamView {}
@@ -213,7 +230,17 @@ impl StreamView {
             status: StreamStatus::default(),
             established: false,
             popover: None,
+            dialog_focus: cx.focus_handle(),
+            _dialog_focus_in: None,
+            down_q: std::cell::Cell::new(None),
+            banner_aside: false,
+            answered: None,
         };
+        // The banner's letters wait out the quiet rule again when it moves into the window's dialog.
+        let dialog = v.dialog_focus.clone();
+        v._dialog_focus_in = Some(cx.on_focus_in(&dialog, window, |this, _w, _cx| {
+            this.banner_shown_again();
+        }));
         let first = std::mem::take(&mut v.notices);
         for n in first {
             v.note(n, false, cx);
@@ -275,7 +302,7 @@ impl StreamView {
     }
 
     pub fn handles(&self, cx: &App) -> Vec<FocusHandle> {
-        let mut v = vec![self.focus.clone()];
+        let mut v = vec![self.focus.clone(), self.dialog_focus.clone()];
         if let Some(t) = &self.term {
             v.extend(t.read(cx).handles(cx));
         }
@@ -320,8 +347,12 @@ impl StreamView {
     }
 
     /// The pane's size changed (layout change); a later (re)start begins with it.
-    pub fn set_pane_size(&mut self, size: gpui::Size<gpui::Pixels>) {
-        self.pane_size = Some(size);
+    pub fn set_pane_size(&mut self, size: gpui::Size<gpui::Pixels>, cx: &mut Context<Self>) {
+        if self.pane_size != Some(size) {
+            self.pane_size = Some(size);
+            // Whether the banner fits the pane may have changed.
+            cx.notify();
+        }
     }
 
     fn content_size(&self, window: &Window, cx: &App) -> gpui::Size<gpui::Pixels> {
@@ -441,6 +472,9 @@ impl StreamView {
         self.edit = None;
         self.gate = None;
         self.asked = None;
+        // The banner's question ends with the down period.
+        self.down_q.set(None);
+        self.banner_aside = false;
         self.status = StreamStatus::default();
         self.established = false;
         self.popover = None;
@@ -518,6 +552,7 @@ impl StreamView {
                 }
                 ViewEvent::Notice(n) => this.note(n.clone(), false, cx),
                 ViewEvent::Ended(end) => this.on_end(end.clone(), cx),
+                ViewEvent::Activity { bell } => cx.emit(StreamEvent::Activity { bell: *bell }),
             }),
         );
         self._obs = Some(cx.observe(&view, |this, term, cx| this.on_term_changed(&term, cx)));
@@ -608,6 +643,15 @@ impl StreamView {
         let ks = &ev.keystroke;
         let m = ks.modifiers;
         if !self.down() || !crate::ui::focus::terminal_accepts_input(cx) {
+            return;
+        }
+        // A banner set aside ("not now") is not on screen: a key acts on nothing and brings it back
+        // (review F2).
+        if crate::pane_question::pane_key(self.banner_aside, &ks.key)
+            == crate::pane_question::PaneKey::BringBack
+        {
+            cx.stop_propagation();
+            self.bring_banner_back(cx);
             return;
         }
         let mods = Mods {
@@ -821,6 +865,7 @@ impl StreamView {
         if !self.may_retry() {
             return;
         }
+        self.answered = self.banner_id();
         if self.edited {
             self.start(window, cx);
             return;
@@ -845,7 +890,10 @@ impl StreamView {
         match a {
             Action::Reconnect => self.ask_reconnect(window, cx),
             Action::Edit => self.open_edit(key.unwrap_or('e'), window, cx),
-            Action::Close => cx.emit(StreamEvent::Close),
+            Action::Close => {
+                self.answered = self.banner_id();
+                cx.emit(StreamEvent::Close)
+            }
         }
     }
 
@@ -853,6 +901,7 @@ impl StreamView {
         if !self.down() {
             return;
         }
+        self.banner_aside = false;
         let kind = self.form_kind();
         let initial: Vec<String> = match (&self.plan.telnet, &self.plan.serial) {
             (Some(t), _) => vec![
@@ -919,6 +968,7 @@ impl StreamView {
         if !self.down() {
             return;
         }
+        self.answered = self.banner_id();
         self.plan.release_password();
         self.plan.password = None;
         if let Some(tel) = self.plan.telnet.as_mut() {
@@ -949,10 +999,194 @@ impl StreamView {
     }
 
     fn banner(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        self.banner_shown();
+        let theme = self.theme.clone();
+        let (family, size) = (self.settings.font.family.clone(), self.settings.font_size);
+        self.with_banner(|m| {
+            crate::banner::down_banner(
+                &theme,
+                family,
+                size,
+                m,
+                cx,
+                |this: &mut StreamView, c, window, cx| this.on_banner_click(c, window, cx),
+            )
+        })
+    }
+
+    /// The banner is shown to the user again (moved into the window's dialog, or back from "not
+    /// now"): its quiet rule counts from now (review F3).
+    fn banner_shown_again(&mut self) {
+        if !self.down() {
+            return;
+        }
+        match self.gate.as_mut() {
+            Some(g) => g.restart(Instant::now()),
+            None => self.gate = Some(disconnect::LetterGate::new(Instant::now())),
+        }
+    }
+
+    /// Bring a banner set aside with "not now" back.
+    fn bring_banner_back(&mut self, cx: &mut Context<Self>) {
+        self.banner_aside = false;
+        self.banner_shown_again();
+        cx.emit(StreamEvent::ClaimKeyboard);
+        cx.notify();
+    }
+
+    /// The banner comes up now (in the pane or the window): the quiet rule counts from here.
+    fn banner_shown(&mut self) {
         if self.down() && self.gate.is_none() {
-            // The banner comes up now: the quiet rule counts from here.
             self.gate = Some(disconnect::LetterGate::new(Instant::now()));
         }
+    }
+
+    /// The banner's question id while the session is down (one per down period).
+    fn banner_id(&self) -> Option<QuestionId> {
+        if !self.down() {
+            return None;
+        }
+        let id = self.down_q.get().unwrap_or_else(QuestionId::alloc);
+        self.down_q.set(Some(id));
+        Some(id)
+    }
+
+    /// The banner as a question (`pane_question`): it fits when the pane below the bar is big
+    /// enough for it.
+    pub fn question(&self, _cx: &App) -> Option<Question> {
+        let id = self.banner_id()?;
+        let shape = self.with_banner(|m| crate::banner::down_banner_shape(&m))?;
+        let fits = self.pane_size.is_none_or(|s| {
+            crate::pane_question::fits(
+                &shape,
+                self.settings.font_size,
+                f32::from(s.width),
+                f32::from(s.height) - BAR_HEIGHT,
+            )
+        });
+        Some(Question {
+            id,
+            kind: Kind::Disconnected,
+            fits,
+            set_aside: self.banner_aside && !self.edit_open(),
+        })
+    }
+
+    /// The handle the window's dialog tracks.
+    pub fn dialog_focus(&self) -> FocusHandle {
+        self.dialog_focus.clone()
+    }
+
+    /// Where the keyboard goes while the banner is in the window: the edit form, else the dialog.
+    pub fn question_focus(&self, cx: &App) -> FocusHandle {
+        if self.edit_open()
+            && let Some(h) = self
+                .edit
+                .as_ref()
+                .and_then(|e| e.handles(cx).into_iter().next())
+        {
+            return h;
+        }
+        self.dialog_focus.clone()
+    }
+
+    /// Every handle of the banner in the window.
+    pub fn question_handles(&self, cx: &App) -> Vec<FocusHandle> {
+        let mut v = vec![self.dialog_focus.clone()];
+        if self.edit_open()
+            && let Some(e) = &self.edit
+        {
+            v.extend(e.handles(cx));
+        }
+        v
+    }
+
+    /// The last banner the user acted on.
+    pub fn answered(&self) -> Option<QuestionId> {
+        self.answered
+    }
+
+    /// The dialog's body for banner `id`, or None when that banner is not up any more.
+    pub fn window_body(&mut self, id: QuestionId, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.banner_id() != Some(id) {
+            return None;
+        }
+        self.banner_shown();
+        let theme = self.theme.clone();
+        let (family, size) = (self.settings.font.family.clone(), self.settings.font_size);
+        self.with_banner(|m| {
+            crate::banner::down_banner_body(
+                &theme,
+                family,
+                size,
+                m,
+                cx,
+                move |this: &mut StreamView, c, window, cx| {
+                    if this.banner_id() == Some(id) {
+                        this.on_banner_click(c, window, cx)
+                    }
+                },
+            )
+            .into_any_element()
+        })
+    }
+
+    /// A key in the window's dialog for banner `id`: Esc goes back from the form, else sets the
+    /// banner aside; the letters and Enter act as in the pane; nothing reaches the terminal.
+    pub fn window_key(
+        &mut self,
+        id: QuestionId,
+        ev: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let ks = &ev.keystroke;
+        let m = ks.modifiers;
+        let esc = ks.key == "escape" && !m.control && !m.alt && !m.platform && !m.shift;
+        if !crate::pane_question::routes(id, self.banner_id()) {
+            cx.stop_propagation();
+            return;
+        }
+        if self.edit_open() {
+            if esc {
+                cx.stop_propagation();
+                self.close_edit(cx);
+            }
+            return;
+        }
+        cx.stop_propagation();
+        if esc && Kind::Disconnected.esc() == crate::pane_question::Esc::NotNow {
+            self.banner_aside = true;
+            cx.emit(StreamEvent::WantsFocus);
+            cx.notify();
+            return;
+        }
+        let mods = Mods {
+            control: m.control,
+            alt: m.alt,
+            platform: m.platform,
+        };
+        let counts = self.press_gate(cx);
+        if !disconnect::letters_active(self.down(), self.edit_open(), self.reconnecting()) {
+            return;
+        }
+        match disconnect::key_outcome(&ks.key, mods, ev.is_held) {
+            KeyOutcome::Run(a) => {
+                if counts {
+                    self.run_action(a, ks.key.chars().next(), window, cx);
+                }
+            }
+            KeyOutcome::Swallow => {}
+            KeyOutcome::Pass => {
+                if disconnect::enter_reconnects(&ks.key, m.shift, mods, ev.is_held) && counts {
+                    self.ask_reconnect(window, cx);
+                }
+            }
+        }
+    }
+
+    /// What the banner shows, handed to `f` (the drawing or the fit rule).
+    fn with_banner<R>(&self, f: impl FnOnce(DownBanner<'_>) -> R) -> Option<R> {
         let reason = self.reason()?;
         let shown = reason.shown();
         let wait = self
@@ -981,23 +1215,53 @@ impl StreamView {
         };
         let form = self.edit.as_ref().filter(|_| self.edit_open());
         let hint = disconnect::form_hint(self.plan.bookmark_id.is_some(), self.plan.private);
-        let theme = self.theme.clone();
-        Some(crate::banner::down_banner(
-            &theme,
-            self.settings.font.family.clone(),
-            self.settings.font_size,
-            DownBanner {
-                shown: &shown,
-                notes,
-                reconnect_to,
-                pending: self.reconnecting(),
-                wait,
-                form,
-                hint,
-            },
-            cx,
-            |this: &mut StreamView, c, window, cx| this.on_banner_click(c, window, cx),
-        ))
+        Some(f(DownBanner {
+            shown: &shown,
+            notes,
+            reconnect_to,
+            pending: self.reconnecting(),
+            wait,
+            form,
+            hint,
+        }))
+    }
+
+    /// The compact mark in place of a banner the pane is too small for.
+    fn question_mark(&self, pal: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        div()
+            .absolute()
+            .left_0()
+            .right_0()
+            .bottom_0()
+            .flex()
+            .justify_center()
+            .p_1()
+            .child(
+                div()
+                    .id("question-mark")
+                    .max_w_full()
+                    .px_2()
+                    .py_1()
+                    .rounded(px(4.0))
+                    .bg(hsla(pal.raised))
+                    .border_2()
+                    .border_color(hsla(pal.warn))
+                    .text_color(hsla(pal.text))
+                    .text_size(px(12.0))
+                    .cursor_pointer()
+                    .child(format!(
+                        "Needs you: {}. Click to answer.",
+                        Kind::Disconnected.short()
+                    ))
+                    .on_click(cx.listener(|this, _e, _w, cx| {
+                        if this.banner_aside {
+                            this.bring_banner_back(cx);
+                        } else {
+                            cx.emit(StreamEvent::ClaimKeyboard);
+                        }
+                    })),
+            )
+            .into_any_element()
     }
 
     fn bar_button(
@@ -1366,7 +1630,12 @@ impl Render for StreamView {
         if let Some(term) = &self.term {
             root = root.child(div().flex_1().min_h_0().w_full().child(term.clone()));
         }
-        if let Some(b) = self.banner(cx) {
+        // A banner this pane is too small for is shown in the window (the root draws it when the
+        // pane is the focused one) and the pane keeps a compact mark in its place.
+        if self.question(cx).is_some_and(|q| !q.fits) {
+            self.banner_shown();
+            root = root.child(self.question_mark(&pal, cx));
+        } else if let Some(b) = self.banner(cx) {
             root = root.child(b);
         }
         if let Some(n) = self.notice_bar(&pal, cx) {
