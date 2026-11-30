@@ -713,3 +713,8 @@ mod tests {
 pub(super) fn x11_unavailable_reason() -> Option<&'static str> {
     None
 }
+
+/// Windows has no process sessions; the descendants of the console are what `foreground` reports.
+pub(super) fn session_procs(_shell_pid: u32) -> super::SessionProcs {
+    super::SessionProcs::None
+}
