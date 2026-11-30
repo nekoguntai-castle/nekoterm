@@ -195,7 +195,7 @@ impl SettingsDialog {
                             .w(px(92.0))
                             .flex_none()
                             .text_size(px(12.0))
-                            .text_color(hsla(if changed { p.accent } else { p.text }))
+                            .text_color(hsla(if changed { p.accent_fg } else { p.text }))
                             .child(slot.label()),
                     )
                     .child(div().w(px(92.0)).child(f.clone())),

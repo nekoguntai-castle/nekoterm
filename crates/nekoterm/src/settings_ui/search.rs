@@ -773,7 +773,7 @@ impl SettingsDialog {
                 .border_1()
                 .border_color(gpui::transparent_black())
                 .text_size(px(11.0))
-                .text_color(hsla(p.accent))
+                .text_color(hsla(p.accent_fg))
                 .cursor_pointer()
                 .tab_index(0)
                 .hover(move |s| s.bg(hover))

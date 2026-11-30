@@ -81,9 +81,11 @@ btn_y() {
 import sys
 from PIL import Image
 try:
+    near_accent = lambda c: all(abs(a - b) <= 12 for a, b in zip(c, (41, 118, 201)))  # default theme accent fill (#2976c9), a little tolerance
     im = Image.open(sys.argv[1]).convert("RGB")
-    # Match filled rows of the primary "Add" button (ignore 1px focus-ring borders above it).
-    row_ok = lambda y: sum(1 for x in range(275, 320) if im.getpixel((x, y)) == (36, 114, 200)) >= 20
+    # Match filled rows of the primary "Add" button: its fill is the default theme accent (the
+    # keyboard ring is a 2 px white shadow outside the button, never accent-coloured).
+    row_ok = lambda y: sum(1 for x in range(275, 320) if near_accent(im.getpixel((x, y)))) >= 20
     ys = [y for y in range(202, 538) if row_ok(y - 1) and row_ok(y) and row_ok(y + 1)]
     if ys:
         print((min(ys) + max(ys)) // 2)

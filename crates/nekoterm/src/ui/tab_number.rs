@@ -47,7 +47,6 @@ pub fn view(n: u8, p: &Palette) -> impl IntoElement {
         .flex_none()
         .text_size(px(11.0))
         .text_color(hsla(p.text_dim))
-        .opacity(0.8)
         .child(n.to_string())
 }
 
