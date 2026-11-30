@@ -37,7 +37,8 @@ fn menu_items(idx: usize, len: usize) -> Vec<MenuItem> {
         MenuItem::new("move_right", "Move tab right")
             .shortcut("Ctrl+Alt+PageDown")
             .enabled(tab_drag::step(idx, true, len).is_some()),
-        MenuItem::new("close", "Close tab").separator(),
+        MenuItem::new("rename", "Rename tab").separator(),
+        MenuItem::new("close", "Close tab"),
     ]
 }
 
@@ -56,7 +57,7 @@ impl Root {
         });
         let dock = self.dock_drop.map(|(_, pane, dir, ok)| (pane, dir, ok));
         let content = self.measured.get();
-        let (a, b, c) = (cx.entity(), cx.entity(), cx.entity());
+        let (a, b, c, d) = (cx.entity(), cx.entity(), cx.entity(), cx.entity());
         TabHooks {
             indicator,
             dock,
@@ -84,6 +85,13 @@ impl Root {
             }),
             on_drop: Rc::new(move |id, window, cx| {
                 b.update(cx, |r, cx| r.drop_tab(id, window, cx))
+            }),
+            on_rename: Rc::new(move |id, window, cx| {
+                d.update(cx, |r, cx| {
+                    if let Some(i) = r.ws.tab_index_by_id(id) {
+                        r.rename_tab_prompt(i, window, cx);
+                    }
+                })
             }),
             on_menu: Rc::new(move |id, at, window, cx| {
                 c.update(cx, |r, cx| r.open_tab_menu(id, at, window, cx))
@@ -194,6 +202,72 @@ impl Root {
         }
     }
 
+    /// Ask for a new name for the tab at `idx` (a modal prompt with the field filled with what the
+    /// tab shows now). An empty answer gives the tab its automatic label back. The tab is found
+    /// again by id when the answer comes: it may have moved or closed meanwhile.
+    pub(super) fn rename_tab_prompt(
+        &mut self,
+        idx: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.ws.tabs.get(idx) else {
+            return;
+        };
+        // Only a name the person gave is put in the field: the automatic label is not a name.
+        let (tab_id, initial) = (tab.id, tab.name.clone().unwrap_or_default());
+        let this = cx.entity();
+        let spec = app::PromptSpec {
+            title: "Rename tab".into(),
+            label: "Tab name (leave empty for the automatic name)".into(),
+            initial,
+            allow_empty: true,
+            confirm_label: "Rename".into(),
+            then: Rc::new(move |name, window, cx| {
+                this.update(cx, |r, cx| r.set_tab_name(tab_id, &name, window, cx))
+            }),
+        };
+        self.open_dialog(DialogKind::Prompt(spec), window, cx);
+    }
+
+    /// The name the user gave the tab that holds `pane`, if any.
+    pub(super) fn tab_name_of_pane(&self, pane: PaneId) -> Option<String> {
+        let i = self.ws.tab_index_of(pane)?;
+        self.ws.tabs.get(i).and_then(|t| t.name.clone())
+    }
+
+    /// Name the tab that holds `pane` (a Reconnect tab's name moves to the tab that replaces it,
+    /// and an update restart brings names back). No-op when the pane is gone.
+    pub(super) fn name_tab_of_pane(
+        &mut self,
+        pane: PaneId,
+        name: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(i) = self.ws.tab_index_of(pane) {
+            let id = self.ws.tabs[i].id;
+            self.set_tab_name(id, name, window, cx);
+        }
+    }
+
+    /// Give the tab `tab_id` the name `answer`. An empty answer, or one equal to the tab's
+    /// automatic label (or a "…" cut of it), restores the automatic label (`name_to_store`).
+    fn set_tab_name(
+        &mut self,
+        tab_id: u64,
+        answer: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let auto = self.ws.auto_label(tab_id).unwrap_or_default();
+        let name = crate::tab_label::name_to_store(answer, &auto);
+        if self.ws.set_tab_name(tab_id, name) {
+            self.refresh_titles(window, cx);
+            cx.notify();
+        }
+    }
+
     /// The action: move the shown tab one place; the ends stop.
     pub(super) fn move_active_tab(
         &mut self,
@@ -283,6 +357,7 @@ impl Root {
                     self.move_tab_to(idx, to, window, cx);
                 }
             }
+            "rename" => self.rename_tab_prompt(idx, window, cx),
             "close" => self.request_close_tab(idx, window, cx),
             _ => {}
         }
@@ -296,10 +371,16 @@ mod tests {
     #[test]
     fn a_move_with_nowhere_to_go_is_disabled() {
         let on = |v: &[MenuItem]| v.iter().map(|i| i.enabled).collect::<Vec<_>>();
-        assert_eq!(on(&menu_items(0, 3)), [false, true, true]);
-        assert_eq!(on(&menu_items(1, 3)), [true, true, true]);
-        assert_eq!(on(&menu_items(2, 3)), [true, false, true]);
-        assert_eq!(on(&menu_items(0, 1)), [false, false, true]);
+        assert_eq!(on(&menu_items(0, 3)), [false, true, true, true]);
+        assert_eq!(on(&menu_items(1, 3)), [true, true, true, true]);
+        assert_eq!(on(&menu_items(2, 3)), [true, false, true, true]);
+        assert_eq!(on(&menu_items(0, 1)), [false, false, true, true]);
+    }
+
+    #[test]
+    fn the_menu_offers_rename_before_close() {
+        let ids: Vec<String> = menu_items(0, 1).into_iter().map(|i| i.id).collect();
+        assert_eq!(ids, ["move_left", "move_right", "rename", "close"]);
     }
 
     #[test]

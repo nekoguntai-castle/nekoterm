@@ -1190,6 +1190,7 @@ impl SettingsDialog {
             title: "Duplicate theme".into(),
             label: "Name of the copy".into(),
             initial: format!("{} copy", t.name),
+            allow_empty: false,
             confirm_label: "Duplicate".into(),
             then: std::rc::Rc::new(move |name, _w, cx| {
                 let id = id.clone();
@@ -1233,6 +1234,7 @@ impl SettingsDialog {
             title: "Rename theme".into(),
             label: "New name".into(),
             initial: t.name.clone(),
+            allow_empty: false,
             confirm_label: "Rename".into(),
             then: std::rc::Rc::new(move |name, _w, cx| {
                 let mut t = t.clone();

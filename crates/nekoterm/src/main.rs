@@ -72,6 +72,7 @@ mod ssh_session;
 mod ssh_view;
 mod stats;
 mod streams;
+mod tab_label;
 mod tab_mark;
 mod tab_tint;
 mod term_menu;
