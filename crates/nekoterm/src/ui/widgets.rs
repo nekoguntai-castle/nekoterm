@@ -144,18 +144,6 @@ pub fn focus_ring_inside<E: InteractiveElement + Styled + StatefulInteractiveEle
     el.focus(move |s| s.border_color(ring))
 }
 
-/// [`focus_ring`] with a ring colour of the caller's choosing (a filled button needs one that
-/// differs from its own fill) and a background tint, so the focused control is not told apart
-/// by a one-pixel border alone.
-pub fn focus_ring_with<E: InteractiveElement + Styled + StatefulInteractiveElement>(
-    el: E,
-    ring: nekoterm_store::Color,
-    tint: nekoterm_store::Color,
-) -> E {
-    let (ring, tint) = (hsla(ring), hsla(tint));
-    el.focus(move |s| s.border_color(ring).bg(tint))
-}
-
 pub fn button(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,
@@ -175,15 +163,6 @@ pub fn button(
             ButtonKind::Secondary => (p.raised, p.text, p.border),
             ButtonKind::Ghost => (p.raised, p.text, p.raised),
         }
-    };
-    // A filled button's border is its fill: its focus ring is the text colour on that fill.
-    let ring = match kind {
-        ButtonKind::Primary | ButtonKind::Danger => fg,
-        _ => p.focus_ring,
-    };
-    let ring_tint = match kind {
-        ButtonKind::Primary | ButtonKind::Danger => bg,
-        _ => p.hover,
     };
     let hover = if kind == ButtonKind::Ghost || kind == ButtonKind::Secondary {
         p.hover
@@ -211,15 +190,14 @@ pub fn button(
             .cursor_pointer()
             .hover(move |s| s.bg(hsla(hover)))
             .on_click(on_click);
-        focus_ring_with(b, ring, ring_tint)
+        focus_ring(b, p)
     } else {
         // Still focusable: a button that gets disabled while it has the keyboard (Import after
         // it ran) must not leave the dialog with no focused element (Esc would go nowhere).
-        focus_ring_with(
+        focus_ring(
             b.tab_index(0)
                 .cursor(gpui::CursorStyle::OperationNotAllowed),
-            ring,
-            ring_tint,
+            p,
         )
     }
 }
@@ -406,13 +384,8 @@ impl Seg {
         let p = self.palette;
         let selector_label = self.label.clone();
         let pick = self.pick.clone();
-        // Two pixels of border, always: the focus ring takes the place of an invisible border,
-        // so the focused segment is clearly marked and nothing moves.
-        let ring = if self.selected {
-            p.accent_text
-        } else {
-            p.focus_ring
-        };
+        // Two pixels of border, always: the box clips outside its segments, so the focus ring is
+        // drawn on that border (`focus_ring_inside`) and nothing moves.
         let mut el = div()
             .id(self.id)
             .debug_selector(move || format!("segment-{selector_label}"))
@@ -444,7 +417,7 @@ impl Seg {
             Some((i, picks)) => el.on_key_down(radio_keys(i, picks)),
             None => el,
         };
-        focus_ring_with(el, ring, if self.selected { p.accent } else { p.hover })
+        focus_ring_inside(el, &p)
     }
 }
 
@@ -520,7 +493,7 @@ pub fn segment(
     }
 }
 
-/// Text that acts as a link: accent coloured (raised to 4.5:1 on the dialog colour),
+/// Text that acts as a link: in the accent text colour (`accent_fg`, 4.5:1 on every ground),
 /// underlined, with a focus ring.
 pub fn link(
     id: impl Into<ElementId>,
@@ -528,7 +501,7 @@ pub fn link(
     p: &Palette,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Stateful<Div> {
-    let colour = crate::ui::palette::ensure_contrast(p.accent, p.raised, 4.5);
+    let colour = p.accent_fg;
     focus_ring(
         div()
             .id(id)
