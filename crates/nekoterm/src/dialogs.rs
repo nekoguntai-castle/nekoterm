@@ -32,7 +32,12 @@ pub fn open(root: &mut Root, kind: DialogKind, window: &mut Window, cx: &mut Con
             }));
         }
         DialogKind::Settings(s) => {
-            let d = cx.new(|cx| SettingsDialog::new(s, window, cx));
+            let ctl = root.update_controller();
+            let d = cx.new(|cx| {
+                let mut d = SettingsDialog::new(s, window, cx);
+                d.attach_update(ctl, cx);
+                d
+            });
             root.push_modal(d, window, cx);
         }
         DialogKind::SecretsManager => {
@@ -76,6 +81,15 @@ pub fn open(root: &mut Root, kind: DialogKind, window: &mut Window, cx: &mut Con
         DialogKind::ReportProblem => {
             let gpu = window.gpu_specs().map(|g| crate::report_ui::gpu_text(&g));
             let d = cx.new(|cx| crate::report_ui::ReportDialog::new(gpu, cx));
+            root.push_modal(d, window, cx);
+        }
+        DialogKind::Shortcuts => {
+            let d = cx.new(|cx| crate::discover_ui::ShortcutsDialog::new(window, cx));
+            root.push_modal(d, window, cx);
+        }
+        DialogKind::About => {
+            let info = root.about_info(cx);
+            let d = cx.new(|cx| crate::discover_ui::AboutDialog::new(info, window, cx));
             root.push_modal(d, window, cx);
         }
         DialogKind::Custom { view, focus } => root.push_custom_modal(view, focus),

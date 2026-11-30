@@ -56,7 +56,7 @@ impl Render for Host {
         div()
             .size_full()
             .relative()
-            .child(backdrop(self.dialog.clone()))
+            .child(backdrop(self.dialog.clone(), 0))
     }
 }
 

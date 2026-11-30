@@ -11,7 +11,7 @@
 #   4. saved passwords: unlock, reveal (master password re-entered), change master password,
 #      delete a saved password
 #   5. a failed startup port forward is reported inside the tab
-#   6. auto-lock: the vault locks once after the idle time, one toast, no repeat
+#   6. (moved to scripts/e2e-autolock.sh: auto-lock after one idle minute)
 #   6b. the first tab runs the stored default_shell
 #   7. a temporary profile after the data file could not be opened: banner, in-memory vault
 #   8. a bookmark whose host is an ssh_config alias: the editor shows what the config contributes, connecting uses it
@@ -195,26 +195,6 @@ key y 2.5
 shot 34-failed-forward-notice
 stop_app
 
-# --- 6. auto-lock: one lock after one idle minute, one toast, no repeat
-NEKOTERM_SEED_JSON='{"ui.auto_lock_minutes":1}' NEKOTERM_DATA_DIR="$DATA" cargo test -q --release -p nekoterm-seed seed_settings_json -- --ignored >/dev/null 2>&1
-start_app
-key ctrl+shift+p 0.8; $XI type "saved pass"; sleep 0.4; key Return 1.5
-key Tab 0.3; key Return 1.2
-$XI type "$NEWMASTER"; key Return 3.0
-shot 35-unlocked-before-the-idle-minute
-key Escape 0.8
-sleep 57
-shot 36-just-before-the-lock
-sleep 4
-shot 37-locked-after-idle-toast
-sleep 75
-shot 38-no-second-toast
-key ctrl+shift+f 0.5; $XI type "Bravo"; sleep 0.6; key Down 0.4; key Return 2.0
-shot 38b-connect-asks-for-the-master-password-because-it-locked
-key Escape 0.8
-check "auto-lock left the app running" alive
-stop_app
-
 # --- 6b. the first tab uses the stored default_shell (the tab is created after the store opens)
 cat > "$OUT/marker-shell.sh" <<SH
 #!/bin/bash
@@ -223,7 +203,7 @@ exec /bin/bash
 SH
 chmod +x "$OUT/marker-shell.sh"
 rm -f "$OUT/marker-shell-ran"
-NEKOTERM_SEED_JSON="{\"default_shell\":\"$OUT/marker-shell.sh\",\"ui.auto_lock_minutes\":0}" NEKOTERM_DATA_DIR="$DATA" cargo test -q --release -p nekoterm-seed seed_settings_json -- --ignored >/dev/null 2>&1
+NEKOTERM_SEED_JSON="{\"default_shell\":\"$OUT/marker-shell.sh\"}" NEKOTERM_DATA_DIR="$DATA" cargo test -q --release -p nekoterm-seed seed_settings_json -- --ignored >/dev/null 2>&1
 start_app
 shot 38c-first-tab-with-stored-default-shell
 for _ in $(seq 25); do [ -e "$OUT/marker-shell-ran" ] && break; sleep 0.2; done

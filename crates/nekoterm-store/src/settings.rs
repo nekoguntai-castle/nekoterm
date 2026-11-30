@@ -58,8 +58,8 @@ pub struct AppSettings {
     pub cursor_blink: bool,
     pub copy_on_select: bool,
     pub confirm_on_close: bool,
-    /// Look for a newer release at start and once a day (the app only tells; nothing is downloaded
-    /// until the user clicks). Machine-local, not portable.
+    /// Look for a newer release at start and then every 24 hours, or every 4 hours on the
+    /// release-candidate channel (the app only tells; nothing is downloaded until the user clicks). Machine-local, not portable.
     pub check_updates: bool,
     /// Which releases the check may offer (see [`UpdateChannel`]). Machine-local, not portable.
     pub update_channel: UpdateChannel,
