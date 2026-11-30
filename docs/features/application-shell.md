@@ -18,7 +18,7 @@ behaviour of the window itself.
 * **Sidebar**: groups (expand state remembered), one Recent section (opened bookmarks and quick connects, newest first, each with its age and a Bookmark or Quick connect mark; Connect, Save, Remove, Clear; `src/recent.rs`) and a `>_` Quick connect button (after a quick connect logs in, a bar offers "Save as bookmark", never in a Private tab; `src/quick_save.rs`), search as you type, colour tags, context menu (connect, edit,
   duplicate, move to group, move up/down, delete with confirmation, group delete-or-keep-contents), drag and drop (see [status.md](../status.md)),
   keyboard navigation, first-run empty state.
-* **Bookmark editor**: SSH and local bookmarks with every field the store has (auth order, key, agent, jump chain, proxy,
+* **Bookmark editor** (Title and Type first, then Host, Port and User; a Details section; Authentication, Saved passwords, Jump hosts and Port forwarding fold; Tab keeps the focused row in view; see "Bookmark editor" in `usage.md`): SSH and local bookmarks with every field the store has (auth order, key, agent, jump chain, proxy,
   one proxy (SOCKS5, HTTP or a command), keepalive, forwards, start directory, startup input, env, per-bookmark theme/font),
   inline validation, a "test connection" button that connects without opening a tab (it uses no saved password when the form
   points somewhere other than the stored bookmark), and unsaved-changes confirmation. Bookmarks of a type this version does not
