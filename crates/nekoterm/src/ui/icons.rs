@@ -45,6 +45,37 @@ pub const PALETTE: &[Seg] = &[
     ((4.0, 11.0), (9.0, 11.0)),
 ];
 
+/// Settings: a gear (a ring with eight teeth and a hub). Drawn, not the U+2699 character, which
+/// Windows shows as a grey colour emoji whatever the text colour: it had too little contrast on
+/// the light theme (rc.4 on-screen follow-up).
+pub const GEAR: &[Seg] = &[
+    // ring
+    ((12.2, 9.8), (9.8, 12.2)),
+    ((9.8, 12.2), (6.2, 12.2)),
+    ((6.2, 12.2), (3.8, 9.8)),
+    ((3.8, 9.8), (3.8, 6.2)),
+    ((3.8, 6.2), (6.2, 3.8)),
+    ((6.2, 3.8), (9.8, 3.8)),
+    ((9.8, 3.8), (12.2, 6.2)),
+    ((12.2, 6.2), (12.2, 9.8)),
+    // teeth
+    ((12.2, 8.0), (15.0, 8.0)),
+    ((11.0, 11.0), (12.9, 12.9)),
+    ((8.0, 12.2), (8.0, 15.0)),
+    ((5.0, 11.0), (3.1, 12.9)),
+    ((3.8, 8.0), (1.0, 8.0)),
+    ((5.0, 5.0), (3.1, 3.1)),
+    ((8.0, 3.8), (8.0, 1.0)),
+    ((11.0, 5.0), (12.9, 3.1)),
+    // hub
+    ((9.8, 8.0), (8.9, 9.6)),
+    ((8.9, 9.6), (7.1, 9.6)),
+    ((7.1, 9.6), (6.2, 8.0)),
+    ((6.2, 8.0), (7.1, 6.4)),
+    ((7.1, 6.4), (8.9, 6.4)),
+    ((8.9, 6.4), (9.8, 8.0)),
+];
+
 /// An icon of `segs` in `color`, 16 x 16 pixels.
 pub fn icon(segs: &'static [Seg], color: Hsla) -> Canvas<()> {
     canvas(
@@ -71,7 +102,7 @@ mod tests {
 
     #[test]
     fn every_segment_is_inside_the_box_and_not_a_point() {
-        for (name, segs) in [("keyboard", KEYBOARD), ("palette", PALETTE)] {
+        for (name, segs) in [("keyboard", KEYBOARD), ("palette", PALETTE), ("gear", GEAR)] {
             assert!(!segs.is_empty());
             for ((x0, y0), (x1, y1)) in segs {
                 for v in [x0, y0, x1, y1] {

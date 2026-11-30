@@ -2188,7 +2188,15 @@ impl SettingsDialog {
                     .border_color(hsla(p.border)),
             );
             for c in m.ansi {
-                strip = strip.child(div().size(px(18.0)).bg(hsla(c)));
+                // Every swatch has an edge: a colour equal to the dialog's ground (white on NekoTerm
+                // Light) is otherwise not there at all.
+                strip = strip.child(
+                    div()
+                        .size(px(18.0))
+                        .bg(hsla(c))
+                        .border_1()
+                        .border_color(hsla(p.border)),
+                );
             }
             let a = |i: usize| hsla(m.ansi[i]);
             let sample = div()

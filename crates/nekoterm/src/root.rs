@@ -7076,8 +7076,11 @@ impl Render for Root {
                     .items_center()
                     .cursor_pointer()
                     .text_color(hsla(p.text_dim))
-                    .child("\u{2699}")
-                    .tooltip(crate::ui::tooltip::tooltip(set_tip, p))
+                    .child(crate::ui::icons::icon(
+                        crate::ui::icons::GEAR,
+                        hsla(p.text_dim),
+                    ))
+                    .tooltip(crate::ui::tooltip::chrome_tooltip(set_tip, p))
                     .on_click(move |_e, window, cx| {
                         t_set.update(cx, |r, cx| r.run_action(Action::Settings, window, cx))
                     }),
