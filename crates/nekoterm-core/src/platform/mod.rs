@@ -208,6 +208,25 @@ pub fn foreground(shell_pid: u32) -> Option<Foreground> {
     os::foreground(shell_pid)
 }
 
+/// Do other programs run under the local shell `shell_pid`, apart from what [`foreground`] shows?
+/// A background job (`make &`) is in the shell's session but not in the terminal's foreground
+/// group, so only a look at the whole session finds it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SessionProcs {
+    /// Nothing else is alive in the shell's session.
+    None,
+    /// At least one other live process is.
+    Some,
+    /// The OS could not say (no `/proc`, an unreadable entry, a system with no such call).
+    Unknown,
+}
+
+/// See [`SessionProcs`]. Linux reads `/proc`; Windows has no sessions and answers `None` (its
+/// descendants of the console are already what [`foreground`] looks at); elsewhere `Unknown`.
+pub fn session_procs(shell_pid: u32) -> SessionProcs {
+    os::session_procs(shell_pid)
+}
+
 /// Only the foreground process group (one small read), for stamping a report with the program
 /// that was in the foreground when it arrived.
 pub fn foreground_group(shell_pid: u32) -> Option<u32> {

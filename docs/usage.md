@@ -15,7 +15,7 @@ Back to the [README](../README.md). Links and command-line forms are in
 | Ctrl+Alt+PageUp / Ctrl+Alt+PageDown | move the tab left / right (also in the tab's right-click menu and the palette); drag a tab along the strip to move it, Esc cancels the drag |
 | Ctrl+Shift+C / Ctrl+Shift+V (also Shift+Insert) | copy selection / paste (bracketed when the app asked for it) |
 | Shift+PageUp / Shift+PageDown, mouse wheel | scroll back 10,000 lines |
-| Ctrl+Shift+G | find in the terminal (also the palette entry "Find in terminal" and the right-click menu): see "Find in the terminal" below. Plain Ctrl+F still goes to the shell |
+| Ctrl+Shift+H | find in the terminal (also the palette entry "Find in terminal" and the right-click menu): see "Find in the terminal" below. Plain Ctrl+F still goes to the shell |
 | mouse drag, double click, triple click | select text, word, line |
 | Ctrl+Shift+Y | open the Files pane (SFTP) for the active SSH pane's host (the same as the **Files** button on the pane's top right corner) |
 | right click | in the terminal: the menu (see below); with a full-screen program that uses the mouse the click goes to the program, hold Shift to get the menu |
@@ -25,7 +25,7 @@ Back to the [README](../README.md). Links and command-line forms are in
 | Ctrl+, | settings (fonts, theme, cursor, scrollback, keybindings, secrets) |
 | Ctrl+Shift+P | command palette: every action with its shortcut |
 | Ctrl+= / Ctrl+- / Ctrl+0 | font size larger / smaller / default |
-| Ctrl+Shift+Q (Cmd+Q on macOS) | quit; asks first while sessions are running ("confirm on close"; an idle local shell is not running, see "Closing a pane or tab"). A local shell at its prompt does not count as running (see "Closing a pane or tab" below); Plain Ctrl+Q is left to the shell (XON, quoted insert); the shortcut can be rebound or unbound in Settings |
+| Ctrl+Shift+Q (Cmd+Q on macOS) | quit; asks first while sessions are running ("confirm on close"; a local shell waiting at a prompt is not running, see "Closing a pane or tab"). Plain Ctrl+Q is left to the shell (XON, quoted insert); the shortcut can be rebound or unbound in Settings |
 
 All shortcuts can be rebound in Settings, Keybindings (conflicts are detected; overrides are stored in the
 `keybindings` setting).
@@ -85,26 +85,30 @@ two minutes at most and is dropped when the vault locks. It is kept only for a d
 
 ## Find in the terminal
 
-Ctrl+Shift+G (palette: "Find in terminal"; right-click menu: "Find in terminal") opens a find bar at the top right of the
+Ctrl+Shift+H (palette: "Find in terminal"; right-click menu: "Find in terminal") opens a find bar at the top right of the
 pane. (Ctrl+Shift+F is the bookmark search, and plain Ctrl+F belongs to the shell and its programs, so neither is used.) A
-selection of one line becomes the query. The bar has a text field, the match count ("3 of 17"), Prev and Next, **Aa** (match
+selection of one line becomes the query (at most 1,000 characters; the search starts when typing pauses). The bar has a text field, the match count ("3 of 17"), Prev and Next, **Aa** (match
 case; off by default) and **.\*** (the query is a regular expression; off by default, the text is then searched literally), and Close.
 
 * Enter or F3: next match; Shift+Enter or Shift+F3: previous. After the last match the search wraps to the first. Alt+C and Alt+R
-  switch the two options. Esc closes the bar and the keyboard returns to the terminal.
+  switch the two options. Esc closes the bar and the keyboard returns to the terminal. The bar belongs to one terminal view, so a reconnect (which starts a new view) closes it.
 * All matches in the visible area are marked, and the current one stands out with an outline; the view scrolls to the current
   match. The whole scrollback is searched, and a line that wrapped over several rows is one line (a match may continue on the next
-  row). The list is kept up to 10,000 matches ("10000+" is shown beyond that) and is searched again, at most four times a second,
-  while output arrives; the current match stays the current one.
+  row). The list is kept up to 10,000 matches ("10000+ (search stopped at 10000)" is shown beyond that) and is searched again, at most four times a second,
+  while output arrives; the current match stays the current one. The search works in slices of 20 ms and shows "Searching..." meanwhile,
+  so a huge scrollback does not stop the window. A pattern that matches empty text (`^`, `$`, `x*`) is refused as "Not a valid pattern", and a
+  search that makes more than 100,000 regex hits stops and says "search stopped at N".
 * A regular expression that does not compile shows "Not a valid pattern". The bar is shown per pane; with a full-screen program
   (alternate screen) only that screen is searched.
 
 ## Closing a pane or tab
 
 With "confirm on close" on, closing a pane, a tab or the window asks "still has a running session" for an SSH, telnet or serial
-session that is up, and for a local shell only while it runs a program (the OS says which program group is in the foreground;
-Windows and Linux can tell). A local shell waiting at its prompt closes without a question, and so does a session that already
-ended. Where the OS cannot say, the question is asked.
+session that is up. A local shell closes without a question only when three things agree: shell integration says it waits at its
+prompt (the last prompt mark has no command started after it), the OS says the shell itself is in the terminal's foreground, and
+(Linux) no other process is alive in the shell's session, which is what a background job (`make &`) is. A shell without shell
+integration, a PowerShell cmdlet or loop, a batch file, a program started by the profile or by `exec`, a background job, or a
+system where the OS cannot say is asked about. A session that already ended closes without a question.
 
 ## Right-click menu and the Files button
 
@@ -147,8 +151,9 @@ While connecting the tab shows progress, and a failure shows the reason in plain
 session ends the tab behaves as follows: exit status 0 closes the tab; a non-zero exit, a signal death or a lost connection keeps the
 tab with its scrollback and the same banner ("The connection was lost", R, E, C). Reconnecting starts a fresh
 terminal in the same tab that keeps the old text: the scrollback and the last screen stay, a dim line
-"── reconnected at HH:MM ──" (local time) is written below them, and the new session continues under it. Only the text is
-kept: everything the old server switched on (bracketed paste, mouse reporting, application cursor keys, the alternate
+"── reconnected at HH:MM ──" (local time) is written below them when the new session first prints something (a connection that fails
+at once leaves no marker), and the new session continues under it. Only the text is
+kept (not the prompt marks of shell integration): everything the old server switched on (bracketed paste, mouse reporting, application cursor keys, the alternate
 screen) is off in the new session. Telnet and serial tabs do the same. The PTY request carries the window size the tab will
 have (estimated from the window and font before the first paint; a window-change is sent if the real grid differs).
 

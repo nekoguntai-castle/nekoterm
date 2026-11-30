@@ -489,7 +489,7 @@ impl StreamView {
             self.theme.clone(),
             self.plan.label.clone(),
         );
-        let carry = self.kept.clone();
+        let carry = self.kept.take();
         let view = cx.new(|cx| {
             TerminalView::from_connected_with(
                 settings, theme, title, connected, carry, cols, rows, cx,

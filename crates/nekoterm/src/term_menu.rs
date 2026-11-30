@@ -515,7 +515,7 @@ mod tests {
                 zoom: Some("Ctrl+Shift+Z".into()),
                 close_pane: Some("Ctrl+Shift+X".into()),
                 close_tab: Some("Ctrl+Shift+W".into()),
-                find: Some("Ctrl+Shift+G".into()),
+                find: Some("Ctrl+Shift+H".into()),
             },
             ..st(None, None, false)
         }

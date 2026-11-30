@@ -551,21 +551,33 @@ impl TerminalView {
             && self.ended.is_none()
     }
 
-    /// Closing this local pane needs the "still has a running session" question: its shell runs
-    /// a program, or the OS cannot say (`close_ask`). A shell at its prompt does not ask.
+    /// Closing this local pane needs the "still has a running session" question unless every
+    /// piece of evidence says it is idle (`close_ask`): the prompt marks, the OS foreground (read
+    /// now, not from a cache that may be a moment old) and the shell's session.
     pub fn needs_close_question(&self) -> bool {
+        use crate::close_ask::{Foreground, LocalLook, Prompt, Session, needs_question};
         let live = self.session_live();
-        let fg = self
-            .terminal
-            .as_ref()
-            .and_then(|t| t.session.local_pid())
-            .map(|pid| {
-                crate::close_ask::Foreground::from_os(
-                    nekoterm_core::platform::foreground(pid).as_ref(),
-                )
-            })
-            .unwrap_or(crate::close_ask::Foreground::Unknown);
-        crate::close_ask::needs_question(live, crate::close_ask::Session::Local(fg))
+        let Some(t) = self.terminal.as_ref() else {
+            return needs_question(live, Session::Remote);
+        };
+        let look = match t.session.local_pid() {
+            Some(pid) => LocalLook {
+                foreground: Foreground::from_os(nekoterm_core::platform::foreground(pid).as_ref()),
+                prompt: t
+                    .shared
+                    .shell
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .prompt_state(),
+                others: nekoterm_core::platform::session_procs(pid).into(),
+            },
+            None => LocalLook {
+                foreground: Foreground::Unknown,
+                prompt: Prompt::Unknown,
+                others: crate::close_ask::Others::Unknown,
+            },
+        };
+        needs_question(live, Session::Local(look))
     }
 
     /// The directory to show for this terminal (window title, tab label), and whether it is a
@@ -844,10 +856,10 @@ impl TerminalView {
     }
 
     /// The emulator of this session, for the one that replaces it (a reconnect), once this one has
-    /// shown something: a session that never printed (a failed attempt) has nothing worth keeping.
+    /// shown something or started with an earlier one's text (a failed attempt has nothing new).
     pub fn carry(&self) -> Option<crate::terminal::Carried> {
         let t = self.terminal.as_ref()?;
-        (t.shared.bytes.load(std::sync::atomic::Ordering::Relaxed) > 0).then(|| t.term.clone())
+        t.has_text().then(|| t.term.clone())
     }
 
     pub fn terminal(&self) -> Option<&Terminal> {
@@ -899,7 +911,7 @@ impl TerminalView {
         }
         // Lines were reflowed: the matches have new places.
         if resized {
-            self.find_search_now();
+            self.find_mark_stale();
         }
     }
 
@@ -995,6 +1007,8 @@ impl TerminalView {
             Err(e) => Err(e),
         };
         self.install(started, cx);
+        // A new shell: what the bar found belongs to the old one.
+        self.find_mark_stale();
         cx.emit(ViewEvent::TitleChanged);
         cx.notify();
     }
