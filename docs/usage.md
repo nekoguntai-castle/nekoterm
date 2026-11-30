@@ -18,6 +18,12 @@ Back to the [README](../README.md). Links and command-line forms are in
 | Ctrl+Shift+H | find in the terminal (also the palette entry "Find in terminal" and the right-click menu): see "Find in the terminal" below. Plain Ctrl+F still goes to the shell |
 | mouse drag, double click, triple click | select text, word, line |
 | Ctrl+Shift+Y | files for the active SSH pane's host: with the Files view showing in the left panel it opens and focuses that view (again inside it: back to the terminal); otherwise it opens the Files pane (SFTP), the same as the **Files** button in the tab bar (next to the gear). See "The left panel" below |
+| Ctrl+Shift+R | reconnect this tab (SSH, telnet, serial) |
+| Ctrl+Shift+F6 | new bookmark group (Find in terminal is Ctrl+Shift+H) |
+| Ctrl+Shift+D / Ctrl+Shift+S | split the pane right / down: on an SSH, telnet or serial pane this opens another session to the same host (a Private pane, a local pane and a Files pane get a local shell); "Split pane ... with a local shell" in the palette always opens a shell |
+| Ctrl+Shift+F1 / Ctrl+Shift+F2 | split right / down with the same bookmark |
+| Ctrl+Shift+F3 / Ctrl+Shift+F4 / Ctrl+Shift+F5 | broadcast typing to this tab's panes / to all tabs (on and off) / stop broadcast. Starting asks the first time |
+| palette, tab right-click menu, double click on a tab | **Rename tab** (an empty name restores the automatic one) |
 | right click | in the terminal: the menu (see below); with a full-screen program that uses the mouse the click goes to the program, hold Shift to get the menu |
 | Ctrl+Shift+B | toggle the sidebar (width is draggable and remembered) |
 | Ctrl+Shift+E / Ctrl+Shift+F | focus the bookmark list / the search box |
@@ -30,6 +36,12 @@ Back to the [README](../README.md). Links and command-line forms are in
 
 All shortcuts can be rebound in Settings, Keybindings (conflicts are detected; overrides are stored in the
 `keybindings` setting).
+
+## Tab names
+
+A tab is called by what it was opened as, and the name does not change while you work: a local tab shows its shell ("PowerShell", "Command Prompt", "Git Bash", "bash"), an SSH, telnet or serial tab shows the bookmark's title or the address you connected to. With several panes in a tab the name stays that of the tab's first session, whichever pane has the keyboard. The title a program sets for itself (often a path or the running command) is not used for the name. On a local tab it follows the name in dimmer text ("PowerShell · vim notes"), and on any tab it is shown when you rest the pointer on the tab. Long names end in "…" and the tooltip shows the whole text. Tabs share the free width of the strip up to a maximum.
+
+To name a tab yourself, use **Rename tab** (command palette, the tab's right-click menu, or double click the tab). Leave the name empty to go back to the automatic one. The name stays with the tab until you close it, and comes back after an update if you reopen your tabs.
 
 ## Quick connect
 
@@ -125,7 +137,7 @@ system where the OS cannot say is asked about. A session that already ended clos
 Right click in a terminal opens a menu (arrow keys, Enter and Esc work; it closes when the window loses focus):
 
 * **With a selection**: Copy, Paste, Select all, Find in terminal, Copy as one line (line breaks become single spaces), Open link (only when the selection is a web link) and Search the web for the selection.
-* **Without a selection**: Paste, Select all, Find in terminal, Split right, Split down, Zoom pane (Unzoom pane while zoomed; only when the tab has several panes), on an SSH pane Open files for this host, and last Close pane (Close tab when the tab has one pane). A web link under the cursor adds Open link on top. Zoom and Close show your own shortcut and do what the key does, including the question before closing a pane with a running session or a transfer.
+* **Without a selection**: Paste, Select all, Find in terminal, Split right, Split down (on an SSH, telnet or serial pane they read "(same host)" and open another session to it), Zoom pane (Unzoom pane while zoomed; only when the tab has several panes), on an SSH pane Open files for this host, and last Close pane (Close tab when the tab has one pane). A web link under the cursor adds Open link on top. Zoom and Close show your own shortcut and do what the key does, including the question before closing a pane with a running session or a transfer.
 * Open link and Search the web always ask first (the question answers only after a second without key presses, so the Enter that chose the entry cannot accept it) and show the whole address; Open link also shows the host on its own line (an internationalised name in its `xn--` form). Only `http` and `https` links open, exactly as parsed; a link with a user name or password (`https://a@b/`) is not offered. A search goes to duckduckgo.com in your browser and the dialog shows the text sent. Do not search for passwords.
 * Paste follows the same rules as Ctrl+Shift+V (bracketed paste when the program asked for it, and the question before a multi-line paste into several panes).
 * When a full-screen program has turned the mouse on (vim, htop, tmux with mouse), a plain right click goes to the program; Shift+right-click opens the menu, as Shift+drag selects.

@@ -48,7 +48,9 @@ pub fn title_of(kind: &NoticeKind) -> String {
     match kind {
         NoticeKind::WhatsNew(w) => format!("What's new in {}", w.version),
         NoticeKind::Reconnect(r) => {
-            if r.title.is_empty() {
+            if let Some(n) = &r.name {
+                n.clone()
+            } else if r.title.is_empty() {
                 "Reconnect".to_string()
             } else {
                 r.title.clone()

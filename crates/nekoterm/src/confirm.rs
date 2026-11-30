@@ -363,6 +363,13 @@ impl Render for ConfirmDialog {
     }
 }
 
+/// What a prompt dialog passes on: the trimmed text, or `None` for an empty answer where a name
+/// is required (the dialog then shows its error instead).
+fn prompt_answer(raw: &str, allow_empty: bool) -> Option<String> {
+    let t = raw.trim();
+    (allow_empty || !t.is_empty()).then(|| t.to_string())
+}
+
 pub struct PromptDialog {
     spec: PromptSpec,
     field: Entity<TextField>,
@@ -412,12 +419,11 @@ impl PromptDialog {
     }
 
     fn accept(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let text = self.field.read(cx).text().trim().to_string();
-        if text.is_empty() {
+        let Some(text) = prompt_answer(self.field.read(cx).text(), self.spec.allow_empty) else {
             self.error = Some("A name is required.".into());
             cx.notify();
             return;
-        }
+        };
         if !self.answered.begin() {
             return;
         }
@@ -569,5 +575,17 @@ mod tests {
         assert!(!in_grace(t, t + Duration::from_millis(500)));
         // A clock that went backwards does not unlock the dialog early forever.
         assert!(in_grace(t + Duration::from_secs(1), t));
+    }
+
+    #[test]
+    fn an_empty_prompt_answer_passes_only_where_it_is_allowed() {
+        assert_eq!(prompt_answer("  name ", false), Some("name".into()));
+        assert_eq!(prompt_answer("   ", false), None);
+        assert_eq!(prompt_answer("", false), None);
+        assert_eq!(
+            prompt_answer("  ", true),
+            Some(String::new()),
+            "a rename to nothing means the automatic label"
+        );
     }
 }
