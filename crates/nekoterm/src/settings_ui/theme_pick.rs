@@ -60,6 +60,11 @@ impl ThemePick {
         had
     }
 
+    /// A save of the chosen theme failed: the choice goes back to what was saved before.
+    pub fn rollback(&mut self, previous: &str) {
+        self.chosen = previous.to_string();
+    }
+
     /// The saved theme changed under the page (a reset, a revert of all changes, an import):
     /// the choice follows it.
     pub fn follow(&mut self, saved: &str) {
@@ -144,5 +149,16 @@ mod tests {
         assert_eq!(appearance_word(true), "Light");
         assert_eq!(appearance_word(false), "Dark");
         assert_ne!(appearance_icon(true), appearance_icon(false));
+    }
+
+    #[test]
+    fn a_failed_save_puts_the_previous_theme_back_with_no_preview() {
+        let mut p = ThemePick::new(SAVED);
+        p.choose(OTHER, SAVED);
+        assert_eq!(p.apply(SAVED), Some(OTHER.to_string()));
+        // The dialog's copy was set to OTHER, then the write failed: back to SAVED.
+        p.rollback(SAVED);
+        assert_eq!(p.chosen(), SAVED);
+        assert_eq!(p.preview(SAVED), None);
     }
 }

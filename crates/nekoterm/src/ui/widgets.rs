@@ -708,24 +708,31 @@ pub fn scroll_on_focus(row: Div) -> Div {
         return row;
     };
     let h2 = handle.clone();
-    row.track_focus(&handle).relative().child(
-        canvas(
-            move |bounds, window, cx| {
-                if h2.contains_focused(window, cx) {
-                    if last.get() != Some(i) {
-                        last.set(Some(i));
-                        crate::ui::scroll::ensure_visible(&scroll, bounds);
-                        window.refresh();
+    row.track_focus(&handle)
+        // The handle only reports "the focus is inside this row": a press on the row must not move
+        // the keyboard to it (this runs before gpui's own focus-on-press of the handle).
+        .on_mouse_down(gpui::MouseButton::Left, |_, window, _| {
+            window.prevent_default()
+        })
+        .relative()
+        .child(
+            canvas(
+                move |bounds, window, cx| {
+                    if h2.contains_focused(window, cx) {
+                        if last.get() != Some(i) {
+                            last.set(Some(i));
+                            crate::ui::scroll::ensure_visible(&scroll, bounds);
+                            window.refresh();
+                        }
+                    } else if last.get() == Some(i) {
+                        last.set(None);
                     }
-                } else if last.get() == Some(i) {
-                    last.set(None);
-                }
-            },
-            |_, _, _, _| {},
+                },
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .size_full(),
         )
-        .absolute()
-        .size_full(),
-    )
 }
 
 /// Inline validation / status message under a field.
@@ -969,5 +976,83 @@ mod tests {
             "a single Tab went past all three segments"
         );
         assert!(!after.get());
+    }
+
+    /// Two form rows with text fields, built the way the bookmark editor builds its rows (with
+    /// the scroll-to-focus pool installed).
+    struct FieldRowsProbe {
+        pool: RowFocusPool,
+        scroll: ScrollHandle,
+        a: gpui::Entity<crate::ui::text_field::TextField>,
+        b: gpui::Entity<crate::ui::text_field::TextField>,
+    }
+
+    impl Render for FieldRowsProbe {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let p = Palette::from_theme(&nekoterm_store::theme::builtin_themes()[0]);
+            self.pool.begin(&self.scroll, cx);
+            let el = div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .child(form_row("First", None, self.a.clone(), &p))
+                .child(form_row("Second", None, self.b.clone(), &p));
+            self.pool.finish();
+            el
+        }
+    }
+
+    fn field_rows(
+        cx: &mut TestAppContext,
+    ) -> (
+        gpui::Entity<crate::ui::text_field::TextField>,
+        gpui::Entity<crate::ui::text_field::TextField>,
+        &mut VisualTestContext,
+    ) {
+        use gpui::AppContext as _;
+        let (a, b) = cx.update(|cx| {
+            (
+                cx.new(|cx| crate::ui::text_field::TextField::new("probe-a", cx)),
+                cx.new(|cx| crate::ui::text_field::TextField::new("probe-b", cx)),
+            )
+        });
+        let (a2, b2) = (a.clone(), b.clone());
+        let (_, cx): (_, &mut VisualTestContext) = cx.add_window_view(move |_, _| FieldRowsProbe {
+            pool: RowFocusPool::default(),
+            scroll: ScrollHandle::new(),
+            a: a2,
+            b: b2,
+        });
+        cx.simulate_resize(size(px(600.0), px(200.0)));
+        cx.run_until_parked();
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        (a, b, cx)
+    }
+
+    fn focused(
+        cx: &mut VisualTestContext,
+        f: &gpui::Entity<crate::ui::text_field::TextField>,
+    ) -> bool {
+        use gpui::Focusable as _;
+        cx.update(|window, app| f.read(app).focus_handle(app).is_focused(window))
+    }
+
+    #[gpui::test]
+    fn a_click_in_a_field_keeps_the_keyboard_in_that_field(cx: &mut TestAppContext) {
+        let (a, b, cx) = field_rows(cx);
+        cx.simulate_click(gpui::point(px(300.0), px(20.0)), gpui::Modifiers::none());
+        assert!(focused(cx, &a), "the first field took the click");
+        assert!(!focused(cx, &b));
+    }
+
+    #[gpui::test]
+    fn a_click_on_a_rows_label_does_not_take_the_keyboard_from_the_field(cx: &mut TestAppContext) {
+        let (a, _b, cx) = field_rows(cx);
+        cx.simulate_click(gpui::point(px(300.0), px(20.0)), gpui::Modifiers::none());
+        assert!(focused(cx, &a));
+        // The label of the first row: nothing there takes the keyboard, and neither may the row.
+        cx.simulate_click(gpui::point(px(40.0), px(20.0)), gpui::Modifiers::none());
+        assert!(focused(cx, &a), "the field lost the keyboard to the row");
     }
 }

@@ -226,6 +226,18 @@ pub fn join_shell_args(args: &[String]) -> String {
         .join(" ")
 }
 
+/// What the Themes page says above the preview. `tab_theme`: the active tab uses its own theme
+/// (a bookmark or profile sets one), so Apply would not change what it shows.
+pub fn themes_hint(pending: bool, tab_theme: Option<&str>) -> String {
+    match (tab_theme, pending) {
+        (Some(n), _) => format!(
+            "This tab uses its own theme ({n}); a preview still shows on it. Apply saves the default for other tabs and this tab keeps {n}."
+        ),
+        (None, true) => "Previewing on the active terminal only. Apply saves this theme; leaving this page or closing Settings puts the saved one back.".to_string(),
+        (None, false) => "Click a theme to preview it on the active terminal. Apply saves it.".to_string(),
+    }
+}
+
 /// The hint in the empty Shell field: the shell a new tab really starts, not the name of an
 /// environment variable that only exists on some systems.
 pub fn shell_placeholder(default_exec: &str) -> String {
@@ -571,10 +583,12 @@ impl SettingsDialog {
                     cx.notify();
                 }
                 ComboEvent::Typed => {
-                    // Written after the usual pause (a name typed in full, not each letter).
+                    // Only a name that is installed is used while typing; any other name waits for
+                    // Enter, a pick or leaving the field (a half-typed name would restyle the
+                    // terminal with a fallback font).
                     let name = c.read(cx).field().read(cx).text().trim().to_string();
                     this.font_warn = font_warning(&name, &this.fonts);
-                    if !name.is_empty() {
+                    if this.fonts.contains(&name) {
                         this.queue("font_family", move |s| s.font_family = name.clone(), cx);
                     }
                     cx.notify();
@@ -590,6 +604,11 @@ impl SettingsDialog {
                 ComboEvent::Cancel => this.close(cx),
             }),
         );
+        // Leaving the field with a name typed in full applies it (the other ways are Enter and a pick).
+        let font_focus = font.read(cx).focus_handle(cx);
+        subs.push(cx.on_focus_out(&font_focus, window, |this, _ev, _w, cx| {
+            this.commit_font_text(cx)
+        }));
         // Numbers: write when valid.
         macro_rules! num {
             ($field:ident, $apply:expr) => {{
@@ -709,6 +728,14 @@ impl SettingsDialog {
         // An import (or another window) changed the settings: the label rows follow.
         subs.push(cx.observe_global::<crate::app::SettingsGlobal>(
             |this: &mut SettingsDialog, cx| this.env_resync(cx),
+        ));
+        // The root ended the preview by itself (another tab came to the front): the theme shown
+        // as chosen goes with it.
+        subs.push(cx.observe_global::<crate::app::PreviewDropped>(
+            |this: &mut SettingsDialog, cx| {
+                this.pick.follow(&this.s.theme_id);
+                cx.notify();
+            },
         ));
         let snapshot = s.clone();
         let log_ui = logging::LogUi::new(&s, cx);
@@ -938,6 +965,23 @@ impl SettingsDialog {
         cx.emit(AppRequest::Toast(level, text.into()));
     }
 
+    /// Apply the family typed in the font field (left unfinished by Enter or a pick).
+    fn commit_font_text(&mut self, cx: &mut Context<Self>) {
+        let name = self
+            .font
+            .read(cx)
+            .field()
+            .read(cx)
+            .text()
+            .trim()
+            .to_string();
+        if !name.is_empty() && name != self.s.font_family {
+            self.font_warn = font_warning(&name, &self.fonts);
+            self.set_font(name, cx);
+            cx.notify();
+        }
+    }
+
     fn set_font(&mut self, name: String, cx: &mut Context<Self>) {
         self.queue("font_family", move |s| s.font_family = name.clone(), cx);
         self.flush(cx);
@@ -952,15 +996,52 @@ impl SettingsDialog {
     }
 
     /// Save the chosen theme (the preview stays until the saved setting arrives, so nothing
-    /// flickers).
+    /// flickers). A save that fails puts the old theme back, in the dialog and on the terminal,
+    /// and says so.
     fn apply_theme(&mut self, cx: &mut Context<Self>) {
         let Some(id) = self.pick.apply(&self.s.theme_id) else {
             return;
         };
-        let id2 = id.clone();
-        self.queue("theme_id", move |s| s.theme_id = id2.clone(), cx);
+        let previous = self.s.theme_id.clone();
+        // Earlier typed values go first, so the order of the writes is the order of the edits.
         self.flush(cx);
+        self.s.theme_id = id.clone();
+        let id2 = id.clone();
+        with_store(
+            cx,
+            move |svc| {
+                svc.store()
+                    .update_settings(|s| s.theme_id = id2.clone())
+                    .map(|_| ())
+                    .map_err(|e| crate::app::describe_store_error(&e))
+            },
+            move |this, r, cx| {
+                if let Some(Err(e)) = r {
+                    this.s.theme_id = previous.clone();
+                    this.pick.rollback(&previous);
+                    cx.emit(AppRequest::ThemePreview(None));
+                    this.toast(
+                        ToastLevel::Error,
+                        format!("Could not save the theme: {e}"),
+                        cx,
+                    );
+                    cx.notify();
+                }
+            },
+        );
         cx.emit(AppRequest::ThemePreview(Some(id)));
+        if let Some(name) = cx
+            .try_global::<crate::app::TabThemeOverride>()
+            .and_then(|g| g.0.clone())
+        {
+            self.toast(
+                ToastLevel::Info,
+                format!(
+                    "Saved. This tab keeps its own theme ({name}); other tabs use the new one."
+                ),
+                cx,
+            );
+        }
     }
 
     /// Drop a chosen but unapplied theme and its preview (leaving the page, closing Settings).
@@ -974,6 +1055,7 @@ impl SettingsDialog {
     /// Show another page. A theme that was only previewed does not come along.
     fn go_to(&mut self, section: SettingsSection, cx: &mut Context<Self>) {
         if section != self.section {
+            self.bg.wanted = Default::default();
             self.revert_theme_pick(cx);
         }
         self.section = section;
@@ -1081,6 +1163,8 @@ impl SettingsDialog {
     /// Show another page. A different page starts at the top instead of keeping the previous
     /// page's scroll offset.
     fn switch_section(&mut self, sec: SettingsSection, cx: &mut Context<Self>) {
+        self.bg.wanted = Default::default();
+        self.font.update(cx, |c, cx| c.close(cx));
         if sec != self.section {
             // A theme that was only previewed does not come along.
             self.revert_theme_pick(cx);
@@ -1211,10 +1295,12 @@ impl SettingsDialog {
                                 .map_err(|e| crate::app::describe_store_error(&e))
                         },
                         |this, r, cx| {
-                            this.preview_theme(
-                                nekoterm_store::theme::DEFAULT_DARK_ID.to_string(),
-                                cx,
-                            );
+                            if matches!(r, Some(Ok(_))) {
+                                this.preview_theme(
+                                    nekoterm_store::theme::DEFAULT_DARK_ID.to_string(),
+                                    cx,
+                                );
+                            }
                             this.theme_op_done(r, "Theme deleted.", false, cx)
                         },
                     );
@@ -2051,15 +2137,16 @@ impl SettingsDialog {
         let cur = shown.map(|t| self.te_shown(t));
         let mut right = div().flex().flex_col().flex_1().min_w(px(0.0)).gap(px(8.0));
         // A slot of three lines whatever it says, so choosing a theme does not move what is below.
-        right = right.child(crate::ui::widgets::message_slot(Some((
-            (if self.pick.pending(&self.s.theme_id) {
-                "Previewing on the active terminal only. Apply saves this theme; leaving this page or closing Settings puts the saved one back."
-            } else {
-                "Click a theme to preview it on the active terminal. Apply saves it."
-            })
-            .into(),
-            p.text_dim,
-        )), 3));
+        let tab_theme = cx
+            .try_global::<crate::app::TabThemeOverride>()
+            .and_then(|g| g.0.clone());
+        right = right.child(crate::ui::widgets::message_slot(
+            Some((
+                themes_hint(self.pick.pending(&self.s.theme_id), tab_theme.as_deref()).into(),
+                p.text_dim,
+            )),
+            3,
+        ));
         if let Some(t) = cur {
             let m = theme_preview_model(&t);
             let builtin = t.is_builtin();
@@ -2720,6 +2807,9 @@ impl Render for SettingsDialog {
 #[cfg(all(test, not(windows)))]
 mod layout_sweep;
 
+#[cfg(all(test, not(windows)))]
+mod dialog_tests;
+
 // ======================================================================== tests
 
 #[cfg(test)]
@@ -2840,6 +2930,13 @@ mod tests {
         assert_eq!(join_shell_args(&[]), "");
     }
 
+    #[test]
+    fn the_themes_page_says_when_the_tab_has_its_own_theme() {
+        assert!(themes_hint(false, Some("Nord")).contains("its own theme (Nord)"));
+        assert!(themes_hint(true, Some("Nord")).contains("keeps Nord"));
+        assert!(themes_hint(true, None).contains("Previewing"));
+        assert!(themes_hint(false, None).contains("Click a theme"));
+    }
     #[test]
     fn the_empty_shell_field_names_the_real_default_shell() {
         assert_eq!(

@@ -10,21 +10,26 @@ use gpui::{
     StatefulInteractiveElement, Styled, Subscription, Window, anchored, deferred, div, point, px,
 };
 
-/// The entries to list for what is typed. `options[..preferred]` are the ones offered when
+/// The entries to list for what is typed, from the lower-cased list (made once, not per key).
+/// The first `preferred` entries are the ones offered when
 /// nothing is typed (the installed monospace fonts); typing searches all of them, names that
 /// start with the text before names that merely contain it.
-pub fn combo_matches(options: &[String], preferred: usize, query: &str) -> Vec<usize> {
+pub fn combo_matches(lower: &[String], preferred: usize, query: &str) -> Vec<usize> {
     let q = query.trim().to_lowercase();
     if q.is_empty() {
-        return (0..preferred.min(options.len())).collect();
+        return (0..preferred.min(lower.len()).min(MAX_ROWS)).collect();
     }
-    let lower: Vec<String> = options.iter().map(|o| o.to_lowercase()).collect();
+    let options = lower;
     let mut out: Vec<usize> = (0..options.len())
         .filter(|&i| lower[i].starts_with(&q))
         .collect();
     out.extend((0..options.len()).filter(|&i| !lower[i].starts_with(&q) && lower[i].contains(&q)));
+    out.truncate(MAX_ROWS);
     out
 }
+
+/// Most entries ever listed (the list scrolls; a font list can hold hundreds).
+pub const MAX_ROWS: usize = 100;
 
 pub enum ComboEvent {
     /// The user typed (or pasted): the text is in the field.
@@ -40,6 +45,8 @@ pub enum ComboEvent {
 pub struct Combo {
     field: Entity<TextField>,
     options: Vec<String>,
+    /// `options`, lower-cased once.
+    lower: Vec<String>,
     preferred: usize,
     open: bool,
     hi: Option<usize>,
@@ -71,7 +78,7 @@ impl Combo {
         let sub = cx.subscribe(&field, |this, f, ev: &FieldEvent, cx| match ev {
             FieldEvent::Changed => {
                 let q = f.read(cx).text().to_string();
-                this.matches = combo_matches(&this.options, this.preferred, &q);
+                this.matches = combo_matches(&this.lower, this.preferred, &q);
                 this.hi = None;
                 this.open = !this.matches.is_empty();
                 cx.emit(ComboEvent::Typed);
@@ -99,6 +106,7 @@ impl Combo {
         });
         Combo {
             field,
+            lower: options.iter().map(|o| o.to_lowercase()).collect(),
             options,
             preferred,
             open: false,
@@ -117,6 +125,14 @@ impl Combo {
 
     pub fn set_palette(&mut self, p: Palette) {
         self.palette = p;
+    }
+
+    /// Close the list (a page switch, Esc).
+    pub fn close(&mut self, cx: &mut Context<Self>) {
+        if self.open {
+            self.open = false;
+            cx.notify();
+        }
     }
 
     pub fn is_open(&self) -> bool {
@@ -139,7 +155,7 @@ impl Combo {
         if self.open {
             self.open = false;
         } else {
-            self.matches = combo_matches(&self.options, self.preferred, "");
+            self.matches = combo_matches(&self.lower, self.preferred, "");
             self.hi = None;
             self.open = !self.matches.is_empty();
         }
@@ -157,7 +173,7 @@ impl Combo {
             "down" | "up" => {
                 if !self.open {
                     let q = self.field.read(cx).text().to_string();
-                    self.matches = combo_matches(&self.options, self.preferred, &q);
+                    self.matches = combo_matches(&self.lower, self.preferred, &q);
                     self.open = !self.matches.is_empty();
                     self.hi = None;
                 }
@@ -218,6 +234,23 @@ impl Render for Combo {
                             .text_color(hsla(p.text_dim))
                             .cursor_pointer()
                             .tab_index(0)
+                            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _w, cx| {
+                                // Esc on the button closes the list and nothing else; Enter takes
+                                // the highlighted entry.
+                                match ev.keystroke.key.as_str() {
+                                    "escape" if this.open => {
+                                        this.close(cx);
+                                        cx.stop_propagation();
+                                    }
+                                    "enter" if this.open && this.hi.is_some() => {
+                                        if let Some(i) = this.hi {
+                                            this.pick(i, cx);
+                                        }
+                                        cx.stop_propagation();
+                                    }
+                                    _ => {}
+                                }
+                            }))
                             .on_click(cx.listener(|this, _, _, cx| this.toggle(cx)))
                             .child(if self.open { "\u{25b2}" } else { "\u{25bc}" }),
                         &p,
@@ -303,7 +336,7 @@ mod tests {
     use super::*;
 
     fn o(v: &[&str]) -> Vec<String> {
-        v.iter().map(|s| s.to_string()).collect()
+        v.iter().map(|s| s.to_lowercase()).collect()
     }
 
     #[test]
@@ -331,6 +364,12 @@ mod tests {
         assert!(combo_matches(&opts, 2, "zzz").is_empty());
     }
 
+    #[test]
+    fn the_list_is_capped() {
+        let many: Vec<String> = (0..500).map(|i| format!("font {i}")).collect();
+        assert_eq!(combo_matches(&many, 400, "").len(), MAX_ROWS);
+        assert_eq!(combo_matches(&many, 400, "font").len(), MAX_ROWS);
+    }
     #[test]
     fn a_preferred_count_larger_than_the_list_is_clamped() {
         assert_eq!(combo_matches(&o(&["a"]), 5, ""), vec![0]);
