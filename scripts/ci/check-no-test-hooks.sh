@@ -5,7 +5,7 @@
 # (`cargo build --workspace --all-targets` is what a person or an IDE runs, and used to switch the feature
 # on through a dev-dependency), and fails if the resulting `nekoterm` says it has the hooks.
 #
-#   scripts/ci/check-no-test-hooks.sh [--release]      (default: the release profile, like the other gates)
+#   scripts/ci/check-no-test-hooks.sh [--release|--debug|--profile <name>]
 #
 # Checks, in this order:
 #   1. `nekoterm --version` of the all-targets build does not contain "test hooks";
@@ -15,10 +15,59 @@ set -eu
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 export PATH="$HOME/.cargo/bin:$PATH"
 cd "$ROOT"
-PROFILE_FLAG="--release"; DIR=release
-[ "${1:-}" = "--debug" ] && { PROFILE_FLAG=""; DIR=debug; }
 
-cargo build $PROFILE_FLAG --workspace --all-targets
+usage() {
+  echo "usage: $0 [--release|--debug|--profile <name>]" >&2
+}
+
+map_profile() {
+  local p=$1
+  case "$p" in
+    dev|test)
+      PROFILE_ARGS=(--profile "$p")
+      DIR=debug
+      ;;
+    release)
+      PROFILE_ARGS=(--release)
+      DIR=release
+      ;;
+    *)
+      PROFILE_ARGS=(--profile "$p")
+      DIR=$p
+      ;;
+  esac
+}
+
+PROFILE_ARGS=(--release)
+DIR=release
+case "${1:-}" in
+  "")
+    [ "$#" -eq 0 ] || { usage; exit 2; }
+    if [ -n "${NEKOTERM_TEST_PROFILE:-}" ]; then
+      map_profile "$NEKOTERM_TEST_PROFILE"
+    fi
+    ;;
+  --release)
+    [ "$#" -eq 1 ] || { usage; exit 2; }
+    PROFILE_ARGS=(--release)
+    DIR=release
+    ;;
+  --debug)
+    [ "$#" -eq 1 ] || { usage; exit 2; }
+    PROFILE_ARGS=()
+    DIR=debug
+    ;;
+  --profile)
+    [ "$#" -eq 2 ] && [ -n "${2:-}" ] || { usage; exit 2; }
+    map_profile "$2"
+    ;;
+  *)
+    usage
+    exit 2
+    ;;
+esac
+
+cargo build "${PROFILE_ARGS[@]+"${PROFILE_ARGS[@]}"}" --workspace --all-targets
 EXE=""; case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) EXE=".exe" ;; esac
 BIN="${CARGO_TARGET_DIR:-$ROOT/target}/$DIR/nekoterm$EXE"
 [ -x "$BIN" ] || { echo "FAIL: $BIN was not built"; exit 1; }
@@ -30,7 +79,7 @@ esac
 
 if [ "${NEKOTERM_SKIP_HOOKS_CONTROL:-0}" != 1 ]; then
   HT="${NEKOTERM_HOOKS_TARGET:-$ROOT/target/update-hooks}"
-  CARGO_TARGET_DIR="$HT" cargo build $PROFILE_FLAG -p nekoterm --features update-test-hooks
+  CARGO_TARGET_DIR="$HT" cargo build "${PROFILE_ARGS[@]+"${PROFILE_ARGS[@]}"}" -p nekoterm --features update-test-hooks
   C=$("$HT/$DIR/nekoterm$EXE" --version 2>&1)
   echo "feature build:    $C"
   case "$C" in
