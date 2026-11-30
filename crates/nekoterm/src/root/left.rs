@@ -268,6 +268,7 @@ impl Root {
         let state = PaneState {
             view,
             title: title.clone(),
+            osc: String::new(),
             bookmark_id,
             fingerprint: None,
             layers,

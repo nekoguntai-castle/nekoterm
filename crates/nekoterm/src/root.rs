@@ -5691,7 +5691,7 @@ impl Root {
         // the history (the source pane's entry stands).
         let split_source = match at {
             Placement::Split { target, .. } => Some(target),
-            Placement::NewTab => None,
+            Placement::NewTab | Placement::Dock => None,
         };
         if split_source.is_some() {
             write = None;
