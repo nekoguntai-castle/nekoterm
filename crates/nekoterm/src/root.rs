@@ -46,6 +46,7 @@ use crate::ui::tiles::{self, Rect, SplitDirection};
 use crate::ui::toast::{ToastHost, ToastLevel};
 use crate::view::{LocalLaunch, TermSettings, TerminalView, ViewEvent, estimate_grid_for};
 use futures::StreamExt;
+use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyView, AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable, InteractiveElement,
     IntoElement, ParentElement, Render, StatefulInteractiveElement, Styled, Subscription, Task,
@@ -629,6 +630,9 @@ pub struct Root {
     /// is open (see `pump_x11_asks`).
     x11_asks: std::collections::VecDeque<(crate::x11::AskRequest, gpui::WeakEntity<SshView>)>,
     x11_modal: Option<u64>,
+    /// The Settings dialog's modal id: a theme preview belongs to it and ends with it, even
+    /// when another dialog is still open.
+    settings_modal: Option<u64>,
     /// The shortcut key that is held down, to tell a repeat from a new press (`actions::KeyRepeat`).
     key_repeat: crate::actions::KeyRepeat,
     /// A one-shot focus request, consumed by `sync_focus` (the only mover of focus).
@@ -977,6 +981,7 @@ impl Root {
             shortcut_pending: None,
             x11_asks: std::collections::VecDeque::new(),
             x11_modal: None,
+            settings_modal: None,
             key_repeat: crate::actions::KeyRepeat::default(),
             intent: None,
             focus_check_pending: false,
@@ -1846,14 +1851,8 @@ impl Root {
     }
 
     fn refresh_palette(&mut self, cx: &mut Context<Self>) {
-        let id = appearance::theme_id_for(
-            &self.settings,
-            None,
-            &Default::default(),
-            self.preview.as_deref(),
-            true,
-        )
-        .to_string();
+        // The chrome follows the saved theme; a preview shows on the active terminal only.
+        let id = appearance::chrome_theme_id(&self.settings);
         let t = appearance::find_theme(&self.themes, &id);
         self.palette = Palette::from_theme(t);
         self.look_gen += 1;
@@ -1917,6 +1916,7 @@ impl Root {
     fn apply_to_pane_ids(&mut self, ids: &[PaneId], window: &mut Window, cx: &mut Context<Self>) {
         // The window effect and the pictures follow the settings of the tab now shown. When the
         // window's look changed, every pane of the tab is refilled, not only the ones asked for.
+        self.publish_tab_theme(cx);
         let changed = self.sync_window_effect(window, cx);
         self.ensure_images(window, cx);
         let all: Vec<PaneId> = self.ws.panes().map(|(id, _)| id).collect();
@@ -3005,6 +3005,7 @@ impl Root {
         if was != idx && self.preview.is_some() {
             // A theme preview belongs to the tab it was shown on.
             self.preview = None;
+            self.note_preview_dropped(cx);
             self.refresh_palette(cx);
         }
         self.apply_to_panes(window, cx);
@@ -3435,6 +3436,7 @@ impl Root {
         // closed, another tab moving into its index must not inherit it (`select` compares
         // indexes, and they are equal here).
         if !preview_survives_close(tab, self.ws.active) && self.preview.take().is_some() {
+            self.note_preview_dropped(cx);
             self.refresh_palette(cx);
         }
         self.ws.active = after_close(self.ws.active, tab, self.ws.tabs.len());
@@ -3875,13 +3877,39 @@ impl Root {
         cx.notify();
     }
 
+    /// The modal just pushed is the Settings dialog (see `settings_modal`).
+    pub(crate) fn mark_settings_modal(&mut self) {
+        self.settings_modal = self.modals.last().map(|m| m.id);
+    }
+
+    /// Tell Settings which theme the active tab really uses when that is not the saved one.
+    fn publish_tab_theme(&mut self, cx: &mut Context<Self>) {
+        let name = self.ws.active_pane().and_then(|(_, ps)| {
+            let id = self.theme_id_of(&ps.layers.clone(), None, true);
+            appearance::tab_theme_override(&self.settings.theme_id, &id)
+                .map(|id| appearance::find_theme(&self.themes, &id).name.clone())
+        });
+        if cx
+            .try_global::<crate::app::TabThemeOverride>()
+            .map(|g| &g.0)
+            != Some(&name)
+        {
+            cx.set_global(crate::app::TabThemeOverride(name));
+        }
+    }
+
+    /// The root ended a theme preview by itself (the active tab changed or closed): the Settings
+    /// dialog, which keeps the theme the user clicked as "chosen", is told so it drops that too.
+    fn note_preview_dropped(&mut self, cx: &mut Context<Self>) {
+        cx.set_global(crate::app::PreviewDropped);
+    }
+
     /// Show a theme without saving it (`None`: back to the saved one).
     fn set_preview(&mut self, id: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
         if self.preview == id {
             return;
         }
         self.preview = id;
-        self.refresh_palette(cx);
         self.apply_to_panes(window, cx);
     }
 
@@ -3908,7 +3936,11 @@ impl Root {
             self.intent = Some(Intent::Restore(h));
         }
         drop(entry);
-        if self.modals.is_empty() && self.preview.is_some() {
+        let was_settings = self.settings_modal == Some(id);
+        if was_settings {
+            self.settings_modal = None;
+        }
+        if (self.modals.is_empty() || was_settings) && self.preview.is_some() {
             self.set_preview(None, window, cx);
         }
         self.sync_focus(window, cx);
@@ -6461,8 +6493,8 @@ impl Root {
                 keyboard_in_panes,
                 waiting.contains(&id),
             ) {
-                PaneMark::Active => Some(p.accent),
-                PaneMark::ActiveQuiet => Some(p.accent.mix(p.bg, 0.65)),
+                PaneMark::Active => Some(p.pane_active),
+                PaneMark::ActiveQuiet => Some(p.pane_active_quiet),
                 PaneMark::Waiting => Some(p.warn),
                 PaneMark::None => None,
             };
@@ -6842,11 +6874,17 @@ impl Render for Root {
                     .flex()
                     .items_center()
                     .cursor_pointer()
+                    // The state is a shape, not only a colour: while the sidebar is shown the
+                    // button looks pressed in (filled, with a bar under it) and its label is the
+                    // full text colour; hidden, it is flat and dim.
                     .text_color(hsla(if self.sidebar_visible {
-                        p.accent
+                        p.text
                     } else {
                         p.text_dim
                     }))
+                    .when(self.sidebar_visible, |d| {
+                        d.bg(hsla(p.hover)).border_b_2().border_color(hsla(p.text))
+                    })
                     .child("\u{2630}")
                     .tooltip(crate::ui::tooltip::tooltip(side_tip, p))
                     .on_click(move |_e, window, cx| {

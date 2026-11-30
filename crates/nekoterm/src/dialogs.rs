@@ -39,6 +39,7 @@ pub fn open(root: &mut Root, kind: DialogKind, window: &mut Window, cx: &mut Con
                 d
             });
             root.push_modal(d, window, cx);
+            root.mark_settings_modal();
         }
         DialogKind::SecretsManager => {
             let d = cx.new(|cx| SecretsManagerDialog::new(window, cx));

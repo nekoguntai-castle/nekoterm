@@ -218,7 +218,6 @@ impl SettingsDialog {
         let l = &self.log_ui;
         let handles = [
             self.search.read(cx).focus_handle(cx),
-            self.font_text.read(cx).focus_handle(cx),
             self.shell.read(cx).focus_handle(cx),
             self.shell_args.read(cx).focus_handle(cx),
             self.import_path.read(cx).focus_handle(cx),
@@ -233,7 +232,6 @@ impl SettingsDialog {
             l.rotate.read(cx).focus_handle(cx),
             l.keep.read(cx).focus_handle(cx),
             self.font.read(cx).focus_handle(cx),
-            self.theme.read(cx).focus_handle(cx),
             self.quick.name.read(cx).focus_handle(cx),
             self.quick.text.read(cx).focus_handle(cx),
             self.quick.description.read(cx).focus_handle(cx),
@@ -347,8 +345,28 @@ impl SettingsDialog {
         self.show_row(section, hit.key(), cx);
     }
 
-    fn show_row(&mut self, section: SettingsSection, key: &'static str, cx: &mut Context<Self>) {
-        self.section = section;
+    pub(super) fn show_row(
+        &mut self,
+        section: SettingsSection,
+        key: &'static str,
+        cx: &mut Context<Self>,
+    ) {
+        self.go_to(section, cx);
+        // A hit on a row that the current look does not draw (a picture row, the window effect)
+        // shows it, for as long as the page stays.
+        if [
+            crate::bg_image::KEY,
+            crate::bg_image::FIT_KEY,
+            crate::bg_image::POSITION_KEY,
+            crate::bg_image::DIM_KEY,
+        ]
+        .contains(&key)
+        {
+            self.bg.wanted.picture = true;
+        }
+        if key == crate::bg_effect::EFFECT_KEY {
+            self.bg.wanted.effect = true;
+        }
         self.clear_search(cx);
         self.scroll.set_offset(gpui::point(px(0.0), px(0.0)));
         self.highlight = Some(key);
@@ -446,12 +464,26 @@ impl SettingsDialog {
     /// with the settings. (Setting a widget's value does not emit its change event, so nothing
     /// is written twice.)
     pub(super) fn sync_widgets(&mut self, keys: &[&str], cx: &mut Context<Self>) {
+        // A reset or revert of a Look value ends what was asked to be shown for it.
+        if keys.iter().any(|k| {
+            [
+                crate::bg_effect::OPACITY_KEY,
+                crate::bg_effect::EFFECT_KEY,
+                crate::bg_image::KEY,
+                crate::bg_image::FIT_KEY,
+                crate::bg_image::POSITION_KEY,
+                crate::bg_image::DIM_KEY,
+            ]
+            .contains(k)
+        }) {
+            self.bg.wanted = Default::default();
+        }
         for key in keys {
             match *key {
                 "font_family" => {
                     let f = self.s.font_family.clone();
-                    self.font.update(cx, |s, cx| s.set_selected(Some(&f), cx));
-                    self.font_text.update(cx, |t, cx| t.set_text(&f, cx));
+                    let field = self.font.read(cx).field().clone();
+                    field.update(cx, |t, cx| t.set_text(&f, cx));
                     self.font_warn = None;
                 }
                 "font_size" => {
@@ -460,9 +492,9 @@ impl SettingsDialog {
                 }
                 "theme_id" => {
                     let id = self.s.theme_id.clone();
-                    self.selected_theme = id.clone();
-                    self.theme.update(cx, |s, cx| s.set_selected(Some(&id), cx));
-                    cx.emit(AppRequest::ThemePreview(Some(id)));
+                    self.pick.follow(&id);
+                    // The choice is the saved theme now: nothing is previewed.
+                    cx.emit(AppRequest::ThemePreview(self.pick.preview(&id)));
                 }
                 "scrollback_lines" => {
                     let v = f64::from(self.s.scrollback_lines);
@@ -606,17 +638,23 @@ impl SettingsDialog {
             .flex_none()
             .child(self.search_box(p, cx));
         h = h.child(self.json_button(p, cx));
-        if !self.changed_since_opened().is_empty() {
-            h = h.child(button(
-                "settings-revert",
-                "Revert changes made since Settings opened",
-                ButtonKind::Secondary,
-                true,
-                p,
-                cx.listener(|this, _e, _w, cx| this.revert_since_opened(cx)),
-            ));
-        }
         h
+    }
+
+    /// "Revert changes made since Settings opened": in the dialog's footer, left of Close, so
+    /// that it appearing does not take width from the search field above.
+    pub(super) fn revert_button(&mut self, p: &Palette, cx: &mut Context<Self>) -> Option<Div> {
+        if self.changed_since_opened().is_empty() {
+            return None;
+        }
+        Some(div().child(button(
+            "settings-revert",
+            "Revert changes made since Settings opened",
+            ButtonKind::Secondary,
+            true,
+            p,
+            cx.listener(|this, _e, _w, cx| this.revert_since_opened(cx)),
+        )))
     }
 
     /// The result rows (direct children of the scroll area, so the selection can be scrolled to).
@@ -694,6 +732,17 @@ impl SettingsDialog {
         self.setting_row_in(key, content, false, p, cx)
     }
 
+    /// A row that is only a check box: it sits in the control column, under the labels.
+    pub(super) fn check_row(
+        &self,
+        key: &'static str,
+        checkbox: impl IntoElement,
+        p: &Palette,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        self.setting_row(key, crate::ui::widgets::control_row(checkbox, p), p, cx)
+    }
+
     /// [`Self::setting_row`] for content laid out as wide as the row (`form_row_stacked`, a
     /// control row with buttons): the "Reset to default" link goes on its own line under the
     /// content instead of in a column beside it, so it takes no width from the control and is not
@@ -724,7 +773,7 @@ impl SettingsDialog {
                 .border_1()
                 .border_color(gpui::transparent_black())
                 .text_size(px(11.0))
-                .text_color(hsla(p.accent))
+                .text_color(hsla(p.accent_fg))
                 .cursor_pointer()
                 .tab_index(0)
                 .hover(move |s| s.bg(hover))

@@ -12,7 +12,7 @@ use crate::ui::display::display_text;
 use crate::ui::palette::{Palette, hsla};
 use crate::ui::text_field::{FieldEvent, TextField};
 use crate::ui::widgets::{
-    ButtonKind, button, checkbox, focus_ring, form_row, message, section_title,
+    ButtonKind, button, checkbox, focus_ring_edge, form_row, message, section_title,
 };
 use gpui::{
     AppContext, Context, Div, Entity, InteractiveElement, KeyDownEvent, ParentElement,
@@ -472,7 +472,7 @@ impl SettingsDialog {
                         }))
                         .child(sub),
                 );
-            rows = rows.child(focus_ring(row, p));
+            rows = rows.child(focus_ring_edge(row, p));
         }
         let has_sel = self.quick_selected().is_some();
         let n = list.len();

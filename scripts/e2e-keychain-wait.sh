@@ -78,10 +78,9 @@ $XI move $((WX+600)) $((WY+300))
 new_bookmark() {
   key ctrl+shift+o 1.2
   $XI type "$1"; sleep 0.4
-  editor_tab_to_host   # to Host (the kind selector has telnet and serial too)
+  editor_tab_to_host   # to Host (Title, the Type group, Host)
   $XI type "127.0.0.1"; sleep 0.2; key Tab 0.2; $XI key ctrl+a; $XI type "22"; sleep 0.2; key Tab 0.2
   $XI type "tester"; sleep 0.4
-  $XI move $((WX+500)) $((WY+300)); $XI wheel down 7; sleep 0.6
   editor_type_password "$PASSWORD"
 }
 
@@ -95,6 +94,7 @@ sleep 9
 shot a03-saved-after-the-unlock
 check "A: the keychain was chosen (not the vault)" '[ "$(dbc "SELECT value FROM settings WHERE key = '"'"'secret_backend_resolved'"'"'")" = "\"keychain\"" ]'
 check "A: the password has a binding row, so it will be used" '[ "$(dbc "SELECT count(*) FROM secret_bindings")" -ge 1 ]'
+check "A: the Tab walk put the typed host and user into the right fields" "[ \"\$(dbc \"SELECT host || '|' || username FROM bookmarks WHERE title = 'First'\")\" = '127.0.0.1|tester' ]"
 check "A: no password in the log or the database" '! grep -aq "$PASSWORD" "$OUT/app.log" && ! grep -aq "$PASSWORD" "$DATA/nekoterm.db"'
 
 # --- B: locked again; cancel the wait
