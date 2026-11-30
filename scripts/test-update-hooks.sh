@@ -11,5 +11,11 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd)
 export PATH="$HOME/.cargo/bin:$PATH"
 export CARGO_TARGET_DIR="${NEKOTERM_HOOKS_TARGET:-$ROOT/target/update-hooks}"
 cd "$ROOT"
-cargo test --release -p nekoterm-core --features update-test-hooks --test update_flow --test update_fixture
-cargo test --release -p nekoterm --features update-test-hooks update
+TEST_PROFILE=${NEKOTERM_TEST_PROFILE:-release}
+if [ "$TEST_PROFILE" = "release" ]; then
+  PROFILE_ARGS=(--release)
+else
+  PROFILE_ARGS=(--profile "$TEST_PROFILE")
+fi
+cargo test "${PROFILE_ARGS[@]}" -p nekoterm-core --features update-test-hooks --test update_flow --test update_fixture
+cargo test "${PROFILE_ARGS[@]}" -p nekoterm --features update-test-hooks update
