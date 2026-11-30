@@ -94,6 +94,14 @@ pub fn thumb_geometry(
     Some((t * (viewport - h), h))
 }
 
+/// Width of the drawn scrollbar thumb, and its distance from the right edge of the viewport.
+pub const THUMB_W: f32 = 6.0;
+pub const THUMB_MARGIN: f32 = 2.0;
+/// Right padding for content under a drawn thumb, so the thumb never covers it (rc.4 on-screen
+/// item 12: it sat on the end of the shortcuts sheet's key column).
+pub const SCROLLBAR_GUTTER: f32 = THUMB_W + THUMB_MARGIN + 4.0;
+const _: () = assert!(SCROLLBAR_GUTTER >= THUMB_W + THUMB_MARGIN + 2.0);
+
 /// An overlay that paints a scrollbar thumb at paint time. `read` returns the viewport
 /// bounds, the content height and the scroll offset (y), read fresh every frame.
 pub(crate) fn thumb_overlay(
@@ -115,9 +123,9 @@ pub(crate) fn thumb_overlay(
                     if let Some((top, h)) =
                         thumb_geometry(f32::from(vb.size.height), content, off, 24.0)
                     {
-                        let w = px(6.0);
+                        let w = px(THUMB_W);
                         let b = Bounds::new(
-                            point(vb.right() - w - px(2.0), vb.top() + px(top)),
+                            point(vb.right() - w - px(THUMB_MARGIN), vb.top() + px(top)),
                             size(w, px(h)),
                         );
                         let mut c = hsla(palette.text_dim);
