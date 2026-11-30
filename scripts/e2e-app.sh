@@ -187,9 +187,56 @@ check "export has no password" "! grep -aq '$PASSWORD' '$EXPORTED'"
 check "export lists the bookmark" "grep -q 'Fixture' '$EXPORTED'"
 $XI click $((WX+239)) $((WY+197)); sleep 0.8
 shot 31-import-tab
+# The "When it already exists" row (Skip | Overwrite | Duplicate) moves down one line once the file has been
+# looked into ("Detected: ..." appears above it), and that happens 350 ms after typing pauses plus a read on a
+# worker: on a busy runner, later than a fixed sleep. So find the row in a screenshot (the selected
+# segment is the accent-filled one) and wait for it to move before clicking a segment in it.
+seg_y() { # NAME: shot, then the middle row of the selected segment ('' when not found)
+  shot "$1"
+  python3 -W ignore - "$OUT/$1.png" <<'PY' 2>/dev/null
+import sys
+from PIL import Image
+im = Image.open(sys.argv[1]).convert("RGB")
+blue = lambda p: p[2] > 150 and p[2] - p[0] > 90 and p[2] - p[1] > 40
+ys = [y for y in range(190, 360) if sum(1 for x in range(300, 525) if blue(im.getpixel((x, y)))) >= 30]
+if ys:
+    run = [ys[0]]
+    for y in ys[1:]:
+        if y != run[-1] + 1: break
+        run.append(y)
+    print((run[0] + run[-1]) // 2)
+PY
+}
+# import_file PATH SEGMENT_X TAG: clear the path field, type PATH, wait until the file was looked into,
+# then click the segment at SEGMENT_X in the strategy row. Sets SEG_Y.
+import_file() {
+  local y0 y i
+  $XI click $((WX+380)) $((WY+179)); sleep 0.2; $XI key ctrl+a; $XI key BackSpace; sleep 0.8
+  y0=$(seg_y "$3-empty")
+  $XI type "$1"; sleep 0.5
+  y=""
+  for i in $(seq 1 16); do
+    y=$(seg_y "$3-typed")
+    [ -n "$y" ] && [ -n "$y0" ] && [ "$y" -gt "$y0" ] && break
+    sleep 0.5
+  done
+  SEG_Y=${y:-248}
+  echo "info: strategy row at $SEG_Y (empty path: ${y0:-?})"
+  $XI click $((WX+$2)) $((WY+SEG_Y)); sleep 0.6
+}
 # The Import tab has a fixed height; Preview and Import are in the footer (bottom right).
-$XI click $((WX+380)) $((WY+179)); sleep 0.3; $XI type "$EXPORTED"; sleep 0.3
-$XI click $((WX+448)) $((WY+248)); sleep 0.4
+import_file "$EXPORTED" 479 31b-import
+# The clicked segment is now the selected (accent-filled) one.
+seg_selected() { # NAME X: is the segment around X accent-filled (a row below the label, X-30..X+30) in a fresh shot
+  shot "$1"
+  python3 -W ignore -c "
+import sys
+from PIL import Image
+im = Image.open(sys.argv[1]).convert('RGB'); x0, y = int(sys.argv[2]), int(sys.argv[3]) + 10
+n = sum(1 for x in range(x0 - 30, x0 + 31) if (lambda p: p[2] > 150 and p[2] - p[0] > 90 and p[2] - p[1] > 40)(im.getpixel((x, y))))
+sys.exit(0 if n >= 40 else 1)" "$OUT/$1.png" "$2" "$SEG_Y"
+}
+check "Duplicate is the selected strategy" 'seg_selected 31c-duplicate-picked 479'
 $XI click $((WX+676)) $((WY+580)); sleep 2.0
 shot 32-import-dry-run-preview
 $XI click $((WX+752)) $((WY+580)); sleep 2.5
@@ -232,9 +279,8 @@ DBQ() { python3 -c 'import sqlite3,sys; print(sqlite3.connect(sys.argv[1]).execu
 SECRETS_BEFORE=$(DBQ "SELECT count(*) FROM vault_secrets")
 key ctrl+shift+p 0.8; $XI type "import"; sleep 0.4; key Return 1.5
 $XI click $((WX+239)) $((WY+221)); sleep 0.8
-$XI click $((WX+380)) $((WY+179)); sleep 0.3; $XI key ctrl+a; $XI type "$OUT/hostile.json"; sleep 0.3
-$XI click $((WX+369)) $((WY+248)); sleep 0.4
-shot 40-import-hostile-options
+import_file "$OUT/hostile.json" 394 39-import-hostile
+check "Overwrite is the selected strategy" 'seg_selected 40-import-hostile-options 394'
 $XI click $((WX+676)) $((WY+580)); sleep 2.0
 shot 41-import-hostile-preview-needs-confirmation
 # Import is refused until the extra confirmation is ticked: clicking it changes nothing.
