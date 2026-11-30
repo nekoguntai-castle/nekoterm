@@ -411,7 +411,7 @@ pub struct TerminalView {
     reported: Option<Button>,
     /// A left press on this grid started a selection that the next release ends. Only that release
     /// copies (copy on select); a release after a press elsewhere (a tab, the sidebar) never does.
-    selecting: bool,
+    selecting: SelectGesture,
     /// Last cell a motion report was sent for.
     last_cell: Option<(usize, usize)>,
     /// IME composition (preedit) text, drawn at the cursor.
@@ -472,7 +472,7 @@ impl TerminalView {
             frame: Frame::default(),
             scroll_acc: 0.0,
             reported: None,
-            selecting: false,
+            selecting: SelectGesture::default(),
             last_cell: None,
             marked: None,
             default_title: title.clone(),
@@ -1434,7 +1434,7 @@ impl TerminalView {
         let mut term = t.term.lock();
         let (p, side) = l.selection_point(ev.position, term.grid().display_offset());
         term.selection = Some(Selection::new(ty, p, side));
-        self.selecting = true;
+        self.selecting.press();
         cx.notify();
     }
 
@@ -1455,7 +1455,10 @@ impl TerminalView {
             self.send_report(kind, ev.position, &ev.modifiers);
             return;
         }
-        if ev.pressed_button != Some(MouseButton::Left) || !self.selecting {
+        if !self
+            .selecting
+            .moved(ev.pressed_button == Some(MouseButton::Left))
+        {
             return;
         }
         let (Some(l), Some(t)) = (self.layout(), &self.terminal) else {
@@ -1482,7 +1485,7 @@ impl TerminalView {
             return;
         }
         // Only the release of a press that started a selection here ends a selection gesture.
-        let started_here = std::mem::take(&mut self.selecting);
+        let started_here = self.selecting.release();
         if !started_here {
             return;
         }
@@ -1502,6 +1505,38 @@ impl TerminalView {
         if copy {
             self.copy(cx);
         }
+    }
+}
+
+/// A selection drag of the left button on this terminal, from press to release. Only the release
+/// of an open gesture copies (copy on select). It ends when the button turns out not to be held
+/// (the release went elsewhere: Ctrl+Tab or a dialog mid-drag) and when the view loses focus.
+#[derive(Debug, Default)]
+struct SelectGesture {
+    open: bool,
+}
+
+impl SelectGesture {
+    fn press(&mut self) {
+        self.open = true;
+    }
+
+    /// The pointer moved; `left_held` is whether the left button is down. Does the move extend
+    /// the selection?
+    fn moved(&mut self, left_held: bool) -> bool {
+        if !left_held {
+            self.open = false;
+        }
+        self.open
+    }
+
+    fn focus_lost(&mut self) {
+        self.open = false;
+    }
+
+    /// The left button was released: was it the end of an open gesture?
+    fn release(&mut self) -> bool {
+        std::mem::take(&mut self.open)
     }
 }
 
@@ -1666,9 +1701,13 @@ impl Render for TerminalView {
             let focus = self.focus.clone();
             self._subs
                 .push(cx.on_focus_in(&focus, window, |v, window, cx| v.sync_blink(window, cx)));
-            self._subs.push(
-                cx.on_focus_out(&focus, window, |v, _e, window, cx| v.sync_blink(window, cx)),
-            );
+            self._subs
+                .push(cx.on_focus_out(&focus, window, |v, _e, window, cx| {
+                    // A release that never reaches this view (Ctrl+Tab or a dialog mid-drag) must not
+                    // leave the gesture open for a later release to copy.
+                    v.selecting.focus_lost();
+                    v.sync_blink(window, cx)
+                }));
             self._subs.push(
                 cx.observe_window_activation(window, |v, window, cx| v.sync_blink(window, cx)),
             );
@@ -2285,6 +2324,22 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_selection_gesture_ends_when_its_release_went_elsewhere() {
+        // Review of the rc.4 polish: Ctrl+Tab or a dialog mid-drag took the release away, the
+        // gesture stayed open, and a later release anywhere copied the old selection.
+        let mut g = SelectGesture::default();
+        g.press();
+        assert!(g.moved(true), "a drag extends the selection");
+        assert!(g.release(), "its release copies");
+        g.press();
+        g.focus_lost();
+        assert!(!g.release(), "focus went elsewhere mid-drag");
+        g.press();
+        assert!(!g.moved(false), "the button is up: the release was missed");
+        assert!(!g.release());
+        assert!(!g.release(), "a release with no press");
+    }
     #[test]
     fn only_a_release_that_ends_the_users_own_selection_copies() {
         // rc.4 on-screen item 3: leaving a tab that still had a selection copied it again.
