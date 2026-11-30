@@ -654,6 +654,12 @@ impl Sidebar {
         self.menu.is_some()
     }
 
+    /// Close an open context menu without taking an action (called by `Root` when the sidebar
+    /// hides or an overlay opens above it).
+    pub fn dismiss_menu(&mut self) -> bool {
+        self.menu.take().is_some()
+    }
+
     pub fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.search.update(cx, |f, cx| {
             f.select_all(cx);
@@ -1044,6 +1050,10 @@ impl Sidebar {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !crate::ui::focus::terminal_accepts_click(cx) {
+            return;
+        }
+        window.focus(&self.focus);
         let Some(r) = self.rows.get(row) else { return };
         let key = r.key.clone();
         self.selected_key = Some(key.clone());
@@ -1082,19 +1092,23 @@ impl Sidebar {
         };
         let p = palette::current(cx);
         let menu = cx.new(|cx| ContextMenu::new(items, at, p, cx));
-        let sub = cx.subscribe_in(
-            &menu,
-            window,
-            move |this, _m, ev: &MenuEvent, window, cx| {
-                let target = this.menu.as_ref().map(|m| m.1.clone());
-                this.menu = None;
-                window.focus(&this.focus);
-                if let (MenuEvent::Chosen(id), Some(t)) = (ev, target) {
-                    this.menu_chosen(id, t, window, cx);
+        let sub = cx.subscribe_in(&menu, window, move |this, m, ev: &MenuEvent, window, cx| {
+            let target = this.menu.as_ref().map(|m| m.1.clone());
+            this.menu = None;
+            let restore = match ev {
+                MenuEvent::Chosen(_) => true,
+                MenuEvent::Dismissed => {
+                    crate::ui::focus::restore_after_dismiss(window.focused(cx), m.focus_handle(cx))
                 }
-                cx.notify();
-            },
-        );
+            };
+            if restore {
+                window.focus(&this.focus);
+            }
+            if let (MenuEvent::Chosen(id), Some(t)) = (ev, target) {
+                this.menu_chosen(id, t, window, cx);
+            }
+            cx.notify();
+        });
         self.menu = Some((menu, target, sub));
         cx.notify();
     }
@@ -1768,7 +1782,6 @@ impl Sidebar {
         el = el.on_mouse_down(MouseButton::Right, move |ev, window, cx| {
             let pos = ev.position;
             m2.update(cx, |s, cx| {
-                window.focus(&s.focus);
                 s.open_menu_for(ix, pos, window, cx);
             });
             cx.stop_propagation();

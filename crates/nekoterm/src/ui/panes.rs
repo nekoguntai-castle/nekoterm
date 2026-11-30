@@ -493,6 +493,20 @@ impl<S> Workspace<S> {
 
     /// The rules between the tree, the map, the active pane and the zoom, as a result.
     pub fn check(&self) -> Result<(), String> {
+        if self.tabs.is_empty() {
+            if self.active != 0 {
+                return Err(format!(
+                    "active tab index {} is non-zero with no tabs",
+                    self.active
+                ));
+            }
+        } else if self.active >= self.tabs.len() {
+            return Err(format!(
+                "active tab index {} is out of bounds for {} tabs",
+                self.active,
+                self.tabs.len()
+            ));
+        }
         let mut all = std::collections::HashSet::new();
         for t in &self.tabs {
             t.layout.check()?;
@@ -626,6 +640,8 @@ impl<S> Workspace<S> {
         match self.tabs[i].layout.remove(id) {
             Removed::Empty => {
                 let t = self.tabs.remove(i);
+                self.active = crate::ui::tabs::after_close(self.active, i, self.tabs.len());
+                self.debug_check();
                 Some((
                     state,
                     TabFate::Removed {
@@ -656,12 +672,13 @@ impl<S> Workspace<S> {
 
     /// Close a tab as one batch: the tab and every one of its panes go together, so no pane is
     /// re-laid-out (and resized) on its way out. Returns the removed states in layout order
-    /// (dropping them ends the sessions). `active` (the strip index) is the caller's to fix.
+    /// (dropping them ends the sessions), and updates `active` atomically.
     pub fn close_tab(&mut self, tab: usize) -> Vec<(PaneId, S)> {
         if tab >= self.tabs.len() {
             return Vec::new();
         }
         let t = self.tabs.remove(tab);
+        self.active = crate::ui::tabs::after_close(self.active, tab, self.tabs.len());
         let out = t
             .layout
             .leaves()
@@ -1544,6 +1561,7 @@ mod tests {
                             .get(i + 1)
                             .or_else(|| i.checked_sub(1).map(|p| &leaves[p]))
                             .copied();
+                        let prev_active = ws.active;
                         let (_, fate) = ws.close_pane(pick).expect("exists");
                         match fate {
                             TabFate::Removed { tab: t, .. } => {
@@ -1552,9 +1570,11 @@ mod tests {
                                     1,
                                     "{what}: only a last pane removes its tab"
                                 );
-                                if !ws.is_empty() {
-                                    ws.active = after_close(ws.active, t, ws.tabs.len());
-                                }
+                                assert_eq!(
+                                    ws.active,
+                                    after_close(prev_active, t, ws.tabs.len()),
+                                    "{what}: active tab updated atomically"
+                                );
                             }
                             TabFate::Kept { tab: t, active } => {
                                 assert_eq!(t, tab, "{what}");
@@ -1871,5 +1891,38 @@ mod tests {
                 ws.check().expect("consistent");
             }
         }
+    }
+
+    #[test]
+    fn closing_the_active_last_tab_updates_active_atomically() {
+        let mut ws = strip(3, 2);
+        let last_pane = ws.tabs[2].active;
+        let (_, fate) = ws.close_pane(last_pane).expect("exists");
+        assert!(matches!(fate, TabFate::Removed { tab: 2, .. }));
+        assert_eq!(ws.active, 1, "active clamped immediately on close_pane");
+        ws.check().expect("workspace invariant holds immediately");
+
+        let removed = ws.close_tab(1);
+        assert_eq!(removed.len(), 1);
+        assert_eq!(ws.active, 0, "active clamped immediately on close_tab");
+        ws.check().expect("workspace invariant holds immediately");
+
+        let removed = ws.close_tab(0);
+        assert_eq!(removed.len(), 1);
+        assert_eq!(ws.active, 0, "empty workspace keeps active == 0");
+        ws.check().expect("empty workspace invariant holds");
+    }
+
+    #[test]
+    fn check_rejects_out_of_bounds_active_index() {
+        let mut ws = strip(2, 1);
+        ws.active = 2;
+        assert!(ws.check().is_err());
+
+        let empty: Workspace<Fake> = Workspace {
+            active: 1,
+            ..Default::default()
+        };
+        assert!(empty.check().is_err());
     }
 }
