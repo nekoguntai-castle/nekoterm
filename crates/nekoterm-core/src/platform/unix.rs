@@ -74,9 +74,100 @@ fn foreground_group_of(stat: &str) -> Option<u32> {
     u32::try_from(tpgid).ok()
 }
 
+/// Linux: every live process whose session id is the shell's, other than the shell. A zombie does
+/// not count (it only waits to be reaped).
+#[cfg(target_os = "linux")]
+pub(super) fn session_procs(shell_pid: u32) -> super::SessionProcs {
+    use super::SessionProcs;
+    let Ok(shell_stat) = std::fs::read_to_string(format!("/proc/{shell_pid}/stat")) else {
+        return SessionProcs::Unknown;
+    };
+    let Some((_, session)) = stat_state_session(&shell_stat) else {
+        return SessionProcs::Unknown;
+    };
+    let Ok(dir) = std::fs::read_dir("/proc") else {
+        return SessionProcs::Unknown;
+    };
+    let mut procs = Vec::new();
+    for e in dir.flatten() {
+        let Some(pid) = e.file_name().to_str().and_then(|n| n.parse::<u32>().ok()) else {
+            continue;
+        };
+        // A process that ended between the listing and the read is simply gone.
+        if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+            && let Some((state, s)) = stat_state_session(&stat)
+        {
+            procs.push((pid, state, s));
+        }
+    }
+    if others_in_session(shell_pid, session, &procs) {
+        SessionProcs::Some
+    } else {
+        SessionProcs::None
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(super) fn session_procs(_shell_pid: u32) -> super::SessionProcs {
+    super::SessionProcs::Unknown
+}
+
+/// State letter and session id out of the text of `/proc/<pid>/stat` (the fields after the
+/// command name are state, ppid, pgrp, session).
+#[cfg(target_os = "linux")]
+fn stat_state_session(stat: &str) -> Option<(char, u32)> {
+    let after = stat.get(stat.rfind(')')? + 1..)?;
+    let mut f = after.split_whitespace();
+    let state = f.next()?.chars().next()?;
+    let session: u32 = f.nth(2)?.parse().ok()?;
+    Some((state, session))
+}
+
+/// Is there a live process other than `shell_pid` in `session`? `procs`: (pid, state, session).
+#[cfg(target_os = "linux")]
+fn others_in_session(shell_pid: u32, session: u32, procs: &[(u32, char, u32)]) -> bool {
+    procs
+        .iter()
+        .any(|(pid, state, s)| *pid != shell_pid && *s == session && !matches!(state, 'Z' | 'X'))
+}
 #[cfg(all(test, target_os = "linux"))]
 mod proc_tests {
     use super::*;
+
+    #[test]
+    fn the_state_and_session_are_read_past_a_command_name_with_parentheses() {
+        let stat = "123 (a) b (c) S 1 123 777 34816 4242 4194560 1 0";
+        assert_eq!(stat_state_session(stat), Some(('S', 777)));
+        assert_eq!(stat_state_session("garbage"), None);
+    }
+
+    #[test]
+    fn a_live_process_in_the_session_is_found_and_the_rest_is_not() {
+        let shell = (10, 'S', 10);
+        let alone = [shell, (99, 'S', 55), (98, 'R', 1)];
+        assert!(
+            !others_in_session(10, 10, &alone),
+            "other sessions do not count"
+        );
+        let job = [shell, (11, 'S', 10)];
+        assert!(others_in_session(10, 10, &job), "a background job counts");
+        let zombie = [shell, (11, 'Z', 10)];
+        assert!(
+            !others_in_session(10, 10, &zombie),
+            "a zombie waits to be reaped"
+        );
+    }
+
+    #[test]
+    fn the_session_of_a_real_process_is_looked_at() {
+        use super::super::SessionProcs;
+        assert_ne!(
+            session_procs(u32::MAX - 1),
+            SessionProcs::None,
+            "no such process"
+        );
+        assert_ne!(session_procs(std::process::id()), SessionProcs::Unknown);
+    }
 
     #[test]
     fn the_foreground_group_is_read_past_a_command_name_with_spaces_and_parentheses() {
