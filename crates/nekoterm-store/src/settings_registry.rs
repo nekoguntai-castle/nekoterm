@@ -1256,7 +1256,15 @@ static REGISTRY: &[SettingInfo] = &[
         DefaultValue::Absent(&DefaultValue::Float(0.5)),
         None,
         "Files view split",
-        "The local browser's share of the Files view when both browsers are shown",
+        "The local browser's share of the Files view's height when both browsers are stacked",
+    ),
+    row(
+        "ui.files_split_side_by_side",
+        Kind::Float { min: 0.0, max: 1.0 },
+        DefaultValue::Absent(&DefaultValue::Float(0.5)),
+        None,
+        "Files view split side by side",
+        "The local browser's share of the width when both browsers are side by side",
     ),
     row(
         "ui.files_arrange",

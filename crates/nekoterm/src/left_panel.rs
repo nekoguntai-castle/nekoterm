@@ -15,6 +15,7 @@ pub mod keys {
     pub const SPLIT: &str = "ui.left_split";
     pub const SIDE: &str = "ui.files_side";
     pub const FILES_SPLIT: &str = "ui.files_split";
+    pub const SBS_SPLIT: &str = "ui.files_split_side_by_side";
     pub const ARRANGE: &str = "ui.files_arrange";
 }
 
@@ -274,7 +275,7 @@ pub fn plan(i: &DockInput) -> DockPlan {
         FilesSide::Both if side_by_side => {
             let (a, b) = share(
                 w - metrics::GRIP,
-                s.files_split,
+                s.sbs_split,
                 metrics::MIN_LIST_W,
                 metrics::MIN_LIST_W,
             );
@@ -442,8 +443,12 @@ pub struct PanelState {
     /// The bookmarks' share of the height when both are shown.
     pub split: f32,
     pub side: FilesSide,
-    /// The local browser's share of the Files view when both browsers are shown.
+    /// The local browser's share of the Files view's height when both browsers are stacked.
     pub files_split: f32,
+    /// The local browser's share of the width when both are side by side. Its own value:
+    /// the stacked divider's fraction (often dragged well off the middle to give one list more
+    /// rows) gave the local side a third of the width (rc.4 second on-screen check, item 6).
+    pub sbs_split: f32,
     /// Browse = Both: stacked or side by side.
     pub arrange: Arrange,
 }
@@ -456,6 +461,7 @@ impl Default for PanelState {
             split: 0.4,
             side: FilesSide::Remote,
             files_split: 0.5,
+            sbs_split: 0.5,
             arrange: Arrange::Stacked,
         }
     }
@@ -473,17 +479,19 @@ impl PanelState {
             split: get_f64(keys::SPLIT).map_or(d.split, |f| unit(f as f32)),
             side: get_str(keys::SIDE).map_or(d.side, |s| FilesSide::parse(&s)),
             files_split: get_f64(keys::FILES_SPLIT).map_or(d.files_split, clamp_split),
+            sbs_split: get_f64(keys::SBS_SPLIT).map_or(d.sbs_split, clamp_split),
             arrange: get_str(keys::ARRANGE).map_or(d.arrange, |s| Arrange::parse(&s)),
         }
     }
 
     /// The values as the settings store them.
-    pub fn to_settings(self) -> [(&'static str, serde_json::Value); 5] {
+    pub fn to_settings(self) -> [(&'static str, serde_json::Value); 6] {
         [
             (keys::MODE, self.mode.as_str().into()),
             (keys::SPLIT, f64::from(self.split).into()),
             (keys::SIDE, self.side.as_str().into()),
             (keys::FILES_SPLIT, f64::from(self.files_split).into()),
+            (keys::SBS_SPLIT, f64::from(self.sbs_split).into()),
             (keys::ARRANGE, self.arrange.as_str().into()),
         ]
     }
@@ -795,6 +803,7 @@ mod tests {
             split: 0.3,
             side: FilesSide::Both,
             files_split: 0.6,
+            sbs_split: 0.35,
             arrange: Arrange::SideBySide,
         };
         let stored: std::collections::HashMap<&str, serde_json::Value> =
@@ -807,6 +816,7 @@ mod tests {
         assert_eq!(back.side, s.side);
         assert!((back.split - 0.3).abs() < 1e-6);
         assert!((back.files_split - 0.6).abs() < 1e-6);
+        assert!((back.sbs_split - 0.35).abs() < 1e-6);
         assert_eq!(back.arrange, Arrange::SideBySide);
         assert_eq!(Arrange::parse("x"), Arrange::Stacked);
     }
@@ -964,6 +974,31 @@ mod tests {
         i.state.side = FilesSide::Local;
         i.width = 200.0;
         assert!(!plan(&i).side_by_side_refused);
+    }
+
+    #[test]
+    fn side_by_side_splits_the_width_evenly_whatever_the_stacked_divider_says() {
+        // rc.4 second on-screen check, item 6: the stacked divider had been dragged to give the
+        // remote list more rows, and side by side then gave the local side a third of the width.
+        let mut i = input((1333.0, 853.0), PanelMode::Files, FilesSide::Both);
+        i.state.arrange = Arrange::SideBySide;
+        i.state.files_split = 0.3;
+        i.width = 600.0;
+        let p = plan(&i);
+        assert!(p.side_by_side);
+        let (a, b) = (p.local.size(), p.remote.size());
+        assert!((a - b).abs() < 0.01, "local {a}, remote {b}");
+        // The side-by-side divider still moves it, and only it.
+        i.state.sbs_split = 0.6;
+        let p = plan(&i);
+        assert!(p.local.size() > p.remote.size());
+        i.state.arrange = Arrange::Stacked;
+        i.width = 260.0;
+        let p = plan(&i);
+        assert!(
+            p.local.size() < p.remote.size(),
+            "stacked keeps its own 0.3"
+        );
     }
 
     #[test]
