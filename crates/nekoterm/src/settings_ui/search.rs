@@ -843,7 +843,7 @@ impl SettingsDialog {
                         if pending.get() == Some(key) {
                             pending.set(None);
                             ensure_visible(&handle, bounds);
-                            window.refresh();
+                            crate::ui::scroll::redraw_after_this_frame(window);
                         }
                     },
                     |_, _, _, _| {},

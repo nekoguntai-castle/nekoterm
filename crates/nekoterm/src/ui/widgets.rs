@@ -781,7 +781,7 @@ pub fn scroll_on_focus(row: Div) -> Div {
                         if last.get() != Some(i) {
                             last.set(Some(i));
                             crate::ui::scroll::ensure_visible(&scroll, bounds);
-                            window.refresh();
+                            crate::ui::scroll::redraw_after_this_frame(window);
                         }
                     } else if last.get() == Some(i) {
                         last.set(None);
