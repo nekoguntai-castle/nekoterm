@@ -405,7 +405,7 @@ impl Inner {
     /// checks made after the stop is dropped here: it would otherwise be held open for nothing.
     fn arm(self: &Arc<Self>) -> Option<X11Grant> {
         let mut c = lock(&self.core);
-        if c.halted {
+        if c.halted || c.stopped {
             drop(c);
             *lock(&self.restricted) = None;
             return None;
@@ -696,6 +696,16 @@ impl Inner {
         let generation = self.next_generation.fetch_add(1, Ordering::Relaxed);
         let (mut rd, wr) = tokio::io::split(s);
         let me = self.me.clone();
+        // Check `stopped`/`halted`, clear `degraded`, and install `Restricted` + spawn `monitor`
+        // atomically (lock order `core -> restricted`, matching `watch`/`shutdown`/`halt`).
+        // Holding `restricted` across `tokio::spawn(monitor)` guarantees `generator_lost` sees
+        // `Some(generation)` even if the X server closes the connection immediately.
+        let mut c = lock(&self.core);
+        if c.halted || c.stopped {
+            return Err(X11Refusal::Halted);
+        }
+        c.degraded = false;
+        let mut slot = lock(&self.restricted);
         // The generating connection sends nothing after the reply; its end means the X server
         // closed it (restart, or it dropped us), and the authorization is gone with it.
         let monitor = tokio::spawn(async move {
@@ -710,13 +720,12 @@ impl Inner {
                 i.generator_lost(generation);
             }
         });
-        *lock(&self.restricted) = Some(Restricted {
+        *slot = Some(Restricted {
             generation,
             cookie,
             _generator: wr,
             monitor,
         });
-        lock(&self.core).degraded = false;
         Ok(())
     }
 
@@ -823,10 +832,19 @@ impl X11Forwarder {
             loop {
                 if loss.borrow().is_some() {
                     if let Some(i) = me.upgrade() {
-                        lock(&i.conns).abort_all();
+                        // Lock order `conns -> core -> restricted` matches `incoming()` and
+                        // `ensure_restricted()` so no task can spawn after `abort_all()` and no
+                        // `Restricted` socket can be installed after `stopped = true`.
+                        let mut conns = lock(&i.conns);
                         let mut c = lock(&i.core);
+                        let was_stopped = c.stopped;
                         c.stopped = true;
-                        i.emit(X11Event::Ended);
+                        c.ended_pending = false;
+                        conns.abort_all();
+                        if !was_stopped && !c.halted {
+                            i.emit(X11Event::Ended);
+                        }
+                        *lock(&i.restricted) = None;
                     }
                     return;
                 }
@@ -839,10 +857,19 @@ impl X11Forwarder {
     }
 
     pub(crate) fn shutdown(&self) {
-        lock(&self.inner.conns).abort_all();
         if let Some(w) = lock(&self.inner.watcher).take() {
             w.abort();
         }
+        let mut conns = lock(&self.inner.conns);
+        let mut c = lock(&self.inner.core);
+        let emit_ended = !c.stopped && !c.halted && c.ended_pending;
+        c.stopped = true;
+        c.ended_pending = false;
+        conns.abort_all();
+        if emit_ended {
+            self.inner.emit(X11Event::Ended);
+        }
+        *lock(&self.inner.restricted) = None;
     }
 
     /// Stop forwarding on this connection: open X connections are closed, later ones refused, and
@@ -992,7 +1019,7 @@ impl X11Forwarder {
         let mut set = lock(&i.conns);
         {
             let mut c = lock(&i.core);
-            let refusal = if c.halted {
+            let refusal = if c.halted || c.stopped {
                 Some(X11Refusal::Halted)
             } else if c.armed == 0 {
                 Some(X11Refusal::NotRequested)
@@ -1392,5 +1419,38 @@ mod tests {
         assert_eq!(a.inner.fake.len(), 16);
         assert_eq!(a.inner.fake_hex.len(), 32);
         assert_ne!(*a.inner.fake, *b.inner.fake);
+    }
+
+    #[test]
+    fn shutdown_emits_ended_once_when_confirmed_session_is_active() {
+        let f = forwarder();
+        let mut rx = f.subscribe();
+        let g = confirmed_session(&f);
+        // Polite disconnect calls shutdown() while the session grant is still alive.
+        f.shutdown();
+        f.shutdown();
+        drop(g);
+        let mut ended = 0;
+        while let Ok(e) = rx.try_recv() {
+            if e == X11Event::Ended {
+                ended += 1;
+            }
+        }
+        assert_eq!(ended, 1, "shutdown must emit X11Event::Ended exactly once");
+        assert_eq!(f.status().state, X11State::Stopped);
+
+        // When the session already ended forwarding cleanly, shutdown must not emit a duplicate.
+        let f2 = forwarder();
+        let mut rx2 = f2.subscribe();
+        let g2 = confirmed_session(&f2);
+        drop(g2);
+        f2.shutdown();
+        let mut ended2 = 0;
+        while let Ok(e) = rx2.try_recv() {
+            if e == X11Event::Ended {
+                ended2 += 1;
+            }
+        }
+        assert_eq!(ended2, 1, "shutdown after clean end must not double-emit");
     }
 }

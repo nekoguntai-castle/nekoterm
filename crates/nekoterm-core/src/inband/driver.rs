@@ -52,7 +52,7 @@ use super::*;
 use crate::stream::{ByteSession, SessionEvent, StateChange};
 use bytes::Bytes;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use tokio::sync::{Notify, mpsc};
 use tokio::task::JoinHandle;
 use tokio::time::Instant as TInstant;
@@ -311,11 +311,16 @@ struct Task {
     suppress_until: Option<Instant>,
     /// When the last unanswered offer was made.
     last_offer: Option<Instant>,
-    wtx: mpsc::UnboundedSender<(u64, Bytes)>,
+    wtx: mpsc::UnboundedSender<(u64, u64, Bytes)>,
     /// Output queued before the epoch changed is dropped by the writer (a transfer ended).
     epoch: Arc<AtomicU64>,
+    /// Incremented on every new transfer start (`Cmd::Start` / `Cmd::Accept`) without dropping
+    /// trailing bytes of a completed transfer, so a stale failed write from a previous transfer
+    /// can never halt pumping of the new transfer.
+    wgen: Arc<AtomicU64>,
     queued: Arc<AtomicUsize>,
-    wfail: Arc<AtomicBool>,
+    /// Write generation (`wgen`) whose write failed (`u64::MAX` = none).
+    wfail_gen: Arc<AtomicU64>,
     wnote: Arc<Notify>,
     /// Replies were cut off because the queue was full.
     overflow: bool,
@@ -422,27 +427,29 @@ impl Task {
         opts: InbandOptions,
         ids: Arc<AtomicU64>,
     ) -> Task {
-        let (wtx, mut wrx) = mpsc::unbounded_channel::<(u64, Bytes)>();
+        let (wtx, mut wrx) = mpsc::unbounded_channel::<(u64, u64, Bytes)>();
         let epoch = Arc::new(AtomicU64::new(0));
+        let wgen = Arc::new(AtomicU64::new(0));
         let queued = Arc::new(AtomicUsize::new(0));
-        let wfail = Arc::new(AtomicBool::new(false));
+        let wfail_gen = Arc::new(AtomicU64::new(u64::MAX));
         let wnote = Arc::new(Notify::new());
         {
-            let (session, queued, wfail, wnote, epoch) = (
+            let (session, queued, wfail_gen, wnote, epoch, wgen) = (
                 session.clone(),
                 queued.clone(),
-                wfail.clone(),
+                wfail_gen.clone(),
                 wnote.clone(),
                 epoch.clone(),
+                wgen.clone(),
             );
             tokio::spawn(async move {
-                while let Some((e, b)) = wrx.recv().await {
+                while let Some((e, g, b)) = wrx.recv().await {
                     let n = b.len();
                     // Stale protocol data must not reach the shell after the transfer is over.
                     let ok = e < epoch.load(Ordering::Acquire) || session.write(b).await;
                     queued.fetch_sub(n, Ordering::AcqRel);
-                    if !ok {
-                        wfail.store(true, Ordering::Release);
+                    if !ok && g == wgen.load(Ordering::Acquire) {
+                        wfail_gen.store(g, Ordering::Release);
                     }
                     wnote.notify_one();
                 }
@@ -462,8 +469,9 @@ impl Task {
             last_offer: None,
             wtx,
             epoch,
+            wgen,
             queued,
-            wfail,
+            wfail_gen,
             wnote,
             overflow: false,
             gone: false,
@@ -512,9 +520,11 @@ impl Task {
             return;
         }
         self.queued.fetch_add(out.len(), Ordering::AcqRel);
-        let _ = self
-            .wtx
-            .send((self.epoch.load(Ordering::Acquire), Bytes::from(out)));
+        let _ = self.wtx.send((
+            self.epoch.load(Ordering::Acquire),
+            self.wgen.load(Ordering::Acquire),
+            Bytes::from(out),
+        ));
     }
 
     fn props(&self) -> PipeProps {
@@ -590,7 +600,7 @@ impl Task {
             let want = matches!(&self.st, St::Running(m) if m.wants_pump());
             if !want
                 || self.queued.load(Ordering::Acquire) >= HIGH_WATER
-                || self.wfail.load(Ordering::Acquire)
+                || self.wfail_gen.load(Ordering::Acquire) == self.wgen.load(Ordering::Acquire)
                 || self.overflow
             {
                 break;
@@ -1045,7 +1055,8 @@ impl Task {
                 // A sender waits for the receiver's first `C`/NAK: nothing is typed before the
                 // remote tool asked for it (the receiver repeats its request, so one that was
                 // shown as output before this call is simply asked for again).
-                self.wfail.store(false, Ordering::Release);
+                self.wgen.fetch_add(1, Ordering::AcqRel);
+                self.wfail_gen.store(u64::MAX, Ordering::Release);
                 // Bytes the detector still withholds are the terminal's: show them first.
                 let held = self.det.flush();
                 self.emit_data(Bytes::from(held)).await;
@@ -1101,7 +1112,8 @@ impl Task {
                 }
                 // An accepted offer was a real one: it does not count against the rate limit.
                 self.last_offer = None;
-                self.wfail.store(false, Ordering::Release);
+                self.wgen.fetch_add(1, Ordering::AcqRel);
+                self.wfail_gen.store(u64::MAX, Ordering::Release);
                 let m = build_machine(
                     trig.protocol,
                     role,

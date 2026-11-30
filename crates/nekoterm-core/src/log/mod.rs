@@ -217,20 +217,23 @@ struct Queue {
     marker_queued: bool,
 }
 
+struct LogStatus {
+    state: LogState,
+    on_change: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
 struct Inner {
     q: Mutex<Queue>,
     cv: Condvar,
     c: Counters,
-    error: Mutex<Option<String>>,
+    /// State (`Opening` / `Running` / `Failed`) and change listener kept under one mutex so
+    /// `on_change` can never race with `adopt`/`fail` and fire twice.
+    status: Mutex<LogStatus>,
     /// The last failed rotation (logging goes on); see [`LogStats::rotation_error`].
     rotation_error: Mutex<Option<String>>,
     cap: usize,
     /// The file being written (the planned path until the writer has opened it).
     path: Mutex<PathBuf>,
-    /// The writer has the file open.
-    opened: AtomicBool,
-    /// Called (on the writer thread) when the file has opened or logging has stopped on an error.
-    on_change: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     /// Set by the writer thread when it has flushed and closed the file.
     done: Mutex<bool>,
     done_cv: Condvar,
@@ -272,12 +275,13 @@ impl SessionLog {
             }),
             cv: Condvar::new(),
             c: Counters::default(),
-            error: Mutex::new(None),
+            status: Mutex::new(LogStatus {
+                state: LogState::Opening,
+                on_change: None,
+            }),
             rotation_error: Mutex::new(None),
             cap: cfg.queue_bytes.max(1),
             path: Mutex::new(cfg.path.clone()),
-            opened: AtomicBool::new(false),
-            on_change: Mutex::new(None),
             done: Mutex::new(false),
             done_cv: Condvar::new(),
         });
@@ -314,8 +318,9 @@ impl SessionLog {
                 i2.done_cv.notify_all();
             });
         if let Err(e) = spawned {
-            *lock(&inner.error) = Some(format!("could not start the log writer: {e}"));
-            inner.c.stopped.store(true, Ordering::Relaxed);
+            lock(&inner.status).state =
+                LogState::Failed(format!("could not start the log writer: {e}"));
+            inner.c.stopped.store(true, Ordering::Release);
             *lock(&inner.done) = true;
         }
         SessionLog { inner, log_input }
@@ -328,10 +333,14 @@ impl SessionLog {
     }
 
     /// Call `f` (from the writer thread, so keep it short) whenever [`state`](Self::state) changes
-    /// from `Opening`. If it already has, `f` is called at once.
+    /// from `Opening`. If it already has, `f` is invoked immediately (once).
     pub fn on_change(&self, f: Arc<dyn Fn() + Send + Sync>) {
-        *lock(&self.inner.on_change) = Some(f.clone());
-        if self.state() != LogState::Opening {
+        let already_changed = {
+            let mut st = lock(&self.inner.status);
+            st.on_change = Some(f.clone());
+            st.state != LogState::Opening
+        };
+        if already_changed {
             f();
         }
     }
@@ -342,13 +351,7 @@ impl SessionLog {
     }
 
     pub fn state(&self) -> LogState {
-        if let Some(e) = lock(&self.inner.error).clone() {
-            LogState::Failed(e)
-        } else if self.inner.opened.load(Ordering::Acquire) {
-            LogState::Running
-        } else {
-            LogState::Opening
-        }
+        lock(&self.inner.status).state.clone()
     }
 
     /// Write `text` on a line of its own (control characters removed), in order with the data
@@ -356,7 +359,7 @@ impl SessionLog {
     pub fn note(&self, text: &str) {
         let clean: String = text.chars().filter(|c| !c.is_control()).take(200).collect();
         let mut q = lock(&self.inner.q);
-        if q.closed || self.inner.c.stopped.load(Ordering::Relaxed) {
+        if q.closed || self.inner.c.stopped.load(Ordering::Acquire) {
             return;
         }
         q.items.push_back(Item::Note(clean));
@@ -374,13 +377,13 @@ impl SessionLog {
         if q.closed {
             return;
         }
-        if c.stopped.load(Ordering::Relaxed) || q.bytes + bytes.len() > self.inner.cap {
+        if c.stopped.load(Ordering::Acquire) || q.bytes + bytes.len() > self.inner.cap {
             c.dropped_chunks.fetch_add(1, Ordering::Relaxed);
             c.dropped_bytes
                 .fetch_add(bytes.len() as u64, Ordering::Relaxed);
             c.unreported
                 .fetch_add(bytes.len() as u64, Ordering::Relaxed);
-            if !q.marker_queued && !c.stopped.load(Ordering::Relaxed) {
+            if !q.marker_queued && !c.stopped.load(Ordering::Acquire) {
                 q.marker_queued = true;
                 q.items.push_back(Item::Marker);
                 drop(q);
@@ -425,7 +428,10 @@ impl SessionLog {
             dropped_bytes: c.dropped_bytes.load(Ordering::Relaxed),
             rotations: c.rotations.load(Ordering::Relaxed),
             overlong_sequences: c.overlong.load(Ordering::Relaxed),
-            error: lock(&self.inner.error).clone(),
+            error: match &lock(&self.inner.status).state {
+                LogState::Failed(e) => Some(e.clone()),
+                _ => None,
+            },
             rotation_error: lock(&self.inner.rotation_error).clone(),
         }
     }
@@ -488,8 +494,12 @@ impl Drop for SessionLog {
 // Files
 // ---------------------------------------------------------------------------
 
-fn changed(inner: &Inner) {
-    let f = lock(&inner.on_change).clone();
+fn transition(inner: &Inner, state: LogState) {
+    let f = {
+        let mut st = lock(&inner.status);
+        st.state = state;
+        st.on_change.clone()
+    };
     if let Some(f) = f {
         f();
     }
@@ -798,8 +808,8 @@ impl Writer {
     }
 
     fn fail(&mut self, e: io::Error, inner: &Inner) {
-        *lock(&inner.error) = Some(e.to_string());
-        inner.c.stopped.store(true, Ordering::Relaxed);
+        let msg = e.to_string();
+        inner.c.stopped.store(true, Ordering::Release);
         self.file = None;
         // Nothing more will be written: what waits in the queue goes (and is counted), so a log
         // that never opened does not hold megabytes.
@@ -815,7 +825,7 @@ impl Writer {
         q.marker_queued = false;
         inner.c.dropped_bytes.fetch_add(lost, Ordering::Relaxed);
         drop(q);
-        changed(inner);
+        transition(inner, LogState::Failed(msg));
     }
 
     /// Take over a file that is open.
@@ -824,8 +834,7 @@ impl Writer {
         self.file = Some(f);
         *lock(&inner.path) = path.clone();
         self.cfg.path = path;
-        inner.opened.store(true, Ordering::Release);
-        changed(inner);
+        transition(inner, LogState::Running);
     }
 
     /// Create the folder and open the file (on the writer thread).
@@ -1169,5 +1178,29 @@ mod tests {
             rotation_target_ok(&parked).is_err(),
             "symlink at <log>.rotating must be refused before rotation"
         );
+    }
+
+    #[test]
+    fn on_change_fires_exactly_once_for_open() {
+        let dir = tempfile::tempdir().unwrap();
+        for i in 0..20 {
+            let path = dir.path().join(format!("l{i}.log"));
+            let log = SessionLog::open_background(LogConfig::new(path));
+            let calls = Arc::new(AtomicU64::new(0));
+            let c2 = calls.clone();
+            log.on_change(Arc::new(move || {
+                c2.fetch_add(1, Ordering::SeqCst);
+            }));
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while log.state() == LogState::Opening && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let _ = log.finish();
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                1,
+                "on_change must fire exactly once on open"
+            );
+        }
     }
 }

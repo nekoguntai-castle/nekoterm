@@ -131,8 +131,16 @@ pub fn take_late_notices() -> Vec<LateNotice> {
 /// was given up on keeps running on its helper thread and can land long after newer calls: it may
 /// act only while its number is still the latest of the key, and the check and the act are one
 /// step under the key's own lock, so a newer call can never be undone by an older one.
+#[derive(Default)]
+struct KeySeq {
+    next: u64,
+    latest: u64,
+}
+
 struct KeySlot {
-    latest: AtomicU64,
+    /// Monotonic sequence state for this key; assigned and updated under one lock so `latest`
+    /// can never move backwards when two threads call `KeyOp::begin` concurrently.
+    seq: Mutex<KeySeq>,
     /// Held while a helper thread checks the number and acts.
     act: Mutex<()>,
 }
@@ -154,33 +162,40 @@ impl KeyOp {
             g.entry((service.to_string(), key.clone()))
                 .or_insert_with(|| {
                     Arc::new(KeySlot {
-                        latest: AtomicU64::new(0),
+                        seq: Mutex::new(KeySeq::default()),
                         act: Mutex::new(()),
                     })
                 })
                 .clone()
         };
-        // One counter, so two callers never get the same number and the later one wins.
-        let n = WAIT_ID.fetch_add(1, Ordering::SeqCst);
-        let prev = slot.latest.swap(n, Ordering::SeqCst);
+        let mut s = slot.seq.lock().unwrap_or_else(|e| e.into_inner());
+        s.next += 1;
+        let n = s.next;
+        let prev = s.latest;
+        s.latest = n;
+        drop(s);
         KeyOp { slot, n, prev }
     }
 
     /// The call never reached the keychain (it was refused at once): give the number back, unless
     /// a newer call has taken one meanwhile.
     fn release(&self) {
-        let _ = self.slot.latest.compare_exchange(
-            self.n,
-            self.prev,
-            Ordering::SeqCst,
-            Ordering::SeqCst,
-        );
+        let mut s = self.slot.seq.lock().unwrap_or_else(|e| e.into_inner());
+        if s.latest == self.n {
+            s.latest = self.prev;
+        }
     }
 
     /// Run `act` only if no newer call has begun for the key; `None` when one has.
     fn act_if_latest<T>(&self, act: impl FnOnce() -> T) -> Option<T> {
         let _g = self.slot.act.lock().unwrap_or_else(|e| e.into_inner());
-        if self.slot.latest.load(Ordering::SeqCst) != self.n {
+        let latest = self
+            .slot
+            .seq
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .latest;
+        if latest != self.n {
             return None;
         }
         Some(act())
@@ -1321,7 +1336,7 @@ mod tests {
             d2.act_if_latest(|| {
                 let _ = tx.send(());
                 std::thread::sleep(Duration::from_millis(150));
-                slot.latest.load(Ordering::SeqCst) == d2.n
+                slot.seq.lock().unwrap().latest == d2.n
             })
         });
         rx.recv().unwrap();
@@ -1360,5 +1375,33 @@ mod tests {
     fn error_mapping_hides_secret_bytes() {
         let e = map_err(keyring::Error::BadEncoding(b"leaky-secret".to_vec()));
         assert!(!format!("{e} {e:?}").contains("leaky"));
+    }
+
+    #[test]
+    fn key_op_begin_is_strictly_monotonic_under_concurrency() {
+        let key = SecretKey::password("mono-test");
+        let ops: Vec<KeyOp> = std::thread::scope(|s| {
+            let handles: Vec<_> = (0..8)
+                .map(|_| {
+                    let k = key.clone();
+                    s.spawn(move || {
+                        (0..100)
+                            .map(|_| KeyOp::begin("mono-svc", &k))
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .flat_map(|h| h.join().unwrap())
+                .collect()
+        });
+        let max_n = ops.iter().map(|o| o.n).max().unwrap();
+        let winners: Vec<u64> = ops.iter().filter_map(|o| o.act_if_latest(|| o.n)).collect();
+        assert_eq!(
+            winners,
+            vec![max_n],
+            "only the highest-numbered KeyOp must remain latest"
+        );
     }
 }

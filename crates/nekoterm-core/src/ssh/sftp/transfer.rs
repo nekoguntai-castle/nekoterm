@@ -366,6 +366,16 @@ impl FileControl {
     pub fn new() -> FileControl {
         FileControl::default()
     }
+    /// Detached copy preserving skipped paths without aliasing live `running` cancellation handles.
+    pub(crate) fn fork_skipped(&self) -> FileControl {
+        let skipped = self.lock().skipped.clone();
+        FileControl {
+            inner: Arc::new(Mutex::new(FcInner {
+                skipped,
+                running: HashMap::new(),
+            })),
+        }
+    }
     fn lock(&self) -> std::sync::MutexGuard<'_, FcInner> {
         self.inner
             .lock()

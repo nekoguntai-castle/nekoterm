@@ -381,8 +381,12 @@ impl Ctl {
     /// Give everything up: called when the session is over.
     fn release(&self) {
         self.released.store(true, Ordering::SeqCst);
+        let mut b = lock(&self.brk);
         let mut g = lock(&self.slot);
         self.drop_handle(&mut g);
+        *b = None;
+        drop(g);
+        drop(b);
         *lock(&self.link) = Link::Down;
     }
 }
@@ -500,8 +504,12 @@ impl SerialSource {
     fn lost(&mut self, side: &mut Vec<Side>) {
         self.port = None;
         {
+            // Lock order: `brk` before `slot`. Clear any running break timer so a reconnect does
+            // not treat a dead port's BREAK deadline as active on the new port.
+            let mut b = lock(&self.ctl.brk);
             let mut g = lock(&self.ctl.slot);
             self.ctl.drop_handle(&mut g);
+            *b = None;
         }
         *lock(&self.ctl.link) = Link::Down;
         let now = Instant::now();
@@ -761,15 +769,20 @@ impl SerialSession {
     }
 
     pub fn set_dtr(&self, level: bool) -> io::Result<()> {
-        self.ctl.with_port(|p| p.write_data_terminal_ready(level))?;
-        *lock(&self.ctl.dtr) = Some(level);
-        Ok(())
+        // Update cached signal under `slot` so concurrent calls serialize identically on port and cache.
+        self.ctl.with_port(|p| {
+            p.write_data_terminal_ready(level)?;
+            *lock(&self.ctl.dtr) = Some(level);
+            Ok(())
+        })
     }
 
     pub fn set_rts(&self, level: bool) -> io::Result<()> {
-        self.ctl.with_port(|p| p.write_request_to_send(level))?;
-        *lock(&self.ctl.rts) = Some(level);
-        Ok(())
+        self.ctl.with_port(|p| {
+            p.write_request_to_send(level)?;
+            *lock(&self.ctl.rts) = Some(level);
+            Ok(())
+        })
     }
 
     /// Change the baud rate of the open port (standard or custom).
@@ -780,29 +793,47 @@ impl SerialSession {
                 "baud rate must be positive",
             ));
         }
-        self.ctl.with_port(|p| p.set_baud_rate(baud))?;
-        lock(&self.ctl.settings).baud = baud;
-        Ok(())
+        self.ctl.with_port(|p| {
+            p.set_baud_rate(baud)?;
+            lock(&self.ctl.settings).baud = baud;
+            Ok(())
+        })
     }
 
     /// Hold the line in the BREAK state for `duration` (at most [`MAX_BREAK`]). Returns once the
     /// break has started; a helper thread ends it. A call while a BREAK is running only
     /// lengthens it (the later end wins); it never ends it early.
     pub fn send_break(&self, duration: Duration) -> io::Result<()> {
+        if self.ctl.released.load(Ordering::SeqCst) {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "the serial port is closed",
+            ));
+        }
         let until = Instant::now() + duration.min(MAX_BREAK);
         let mut b = lock(&self.ctl.brk);
+        if self.ctl.released.load(Ordering::SeqCst) {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "the serial port is closed",
+            ));
+        }
         if let Some(cur) = *b {
             if until > cur {
                 *b = Some(until);
             }
             return Ok(());
         }
-        self.ctl.with_port(|p| p.set_break())?;
-        self.ctl.break_active.store(true, Ordering::SeqCst);
+        // Set `break_active` inside `with_port` (under `slot`) so a concurrent `wake`/`release`/
+        // `lost` cannot drop the handle without seeing `break_active == true` and clearing BREAK.
+        self.ctl.with_port(|p| {
+            p.set_break()?;
+            self.ctl.break_active.store(true, Ordering::SeqCst);
+            Ok(())
+        })?;
         *b = Some(until);
-        drop(b);
         let ctl = self.ctl.clone();
-        std::thread::Builder::new()
+        let spawned = std::thread::Builder::new()
             .name("serial-break".into())
             .spawn(move || {
                 loop {
@@ -813,8 +844,11 @@ impl SerialSession {
                         // Decided and cleared under the `brk` lock: a call that arrives now sees
                         // either the running break (and extends it) or none (and starts its own).
                         if ctl.break_active.load(Ordering::SeqCst) {
-                            let _ = ctl.with_port(|p| p.clear_break());
-                            ctl.break_active.store(false, Ordering::SeqCst);
+                            let _ = ctl.with_port(|p| {
+                                let r = p.clear_break();
+                                ctl.break_active.store(false, Ordering::SeqCst);
+                                r
+                            });
                         }
                         *b = None;
                         return;
@@ -822,7 +856,18 @@ impl SerialSession {
                     drop(b);
                     std::thread::sleep((end - now).min(Duration::from_millis(50)));
                 }
-            })?;
+            });
+        if let Err(e) = spawned {
+            if self.ctl.break_active.load(Ordering::SeqCst) {
+                let _ = self.ctl.with_port(|p| {
+                    let r = p.clear_break();
+                    self.ctl.break_active.store(false, Ordering::SeqCst);
+                    r
+                });
+            }
+            *b = None;
+            return Err(e);
+        }
         Ok(())
     }
 }
