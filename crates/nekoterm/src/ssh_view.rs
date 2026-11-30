@@ -2744,7 +2744,9 @@ impl SshView {
                 // Refuse (a changed host key) or cancel: the same answer the pane's Esc or Refuse
                 // button gives.
                 cx.stop_propagation();
-                self.cancel_prompt(cx);
+                if p.kind().map(Kind::esc) != Some(crate::pane_question::Esc::NotNow) {
+                    self.cancel_prompt(cx);
+                }
             }
             return;
         }
@@ -2760,7 +2762,7 @@ impl SshView {
             return;
         }
         cx.stop_propagation();
-        if esc {
+        if esc && Kind::Disconnected.esc() == crate::pane_question::Esc::NotNow {
             // Not now: the pane keeps its mark; a click on it brings the banner back.
             self.banner_aside = true;
             cx.emit(SshEvent::WantsFocus);
