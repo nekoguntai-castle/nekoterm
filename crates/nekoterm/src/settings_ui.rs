@@ -57,6 +57,12 @@ pub const SECTIONS: &[(SettingsSection, &str)] = &[
     (SettingsSection::Profiles, "Profiles"),
 ];
 
+/// Does going from page `cur` to page `new` start at the top? A page change does; picking the
+/// page that is already shown keeps the place the user has scrolled to.
+pub fn scroll_resets(cur: SettingsSection, new: SettingsSection) -> bool {
+    cur != new
+}
+
 /// Move the section selection (clamped, no wrap).
 pub fn step_section(cur: SettingsSection, delta: isize) -> SettingsSection {
     let i = SECTIONS.iter().position(|(s, _)| *s == cur).unwrap_or(0) as isize;
@@ -68,6 +74,40 @@ const MONO_HINTS: &[&str] = &[
     "mono", "code", "courier", "console", "terminal", "fixed", "hack", "menlo", "consolas",
     "iosevka", "fira",
 ];
+
+/// A theme row the keyboard should move to once the list shows it. Duplicating a theme closes
+/// a dialog that hands the keyboard back to the Duplicate button; the new theme only appears in
+/// the list a moment later, so the wish waits until its row exists.
+#[derive(Default)]
+struct PendingThemeFocus(Option<String>);
+
+impl PendingThemeFocus {
+    fn set(&mut self, id: String) {
+        self.0 = Some(id);
+    }
+
+    /// Forget the wish (the user went elsewhere).
+    fn clear(&mut self) {
+        self.0 = None;
+    }
+
+    /// The id to focus when its row is among `shown`; the wish is then spent. A wish whose row
+    /// is not there yet is kept.
+    fn take_if_shown<'a>(&mut self, shown: impl IntoIterator<Item = &'a str>) -> Option<String> {
+        let id = self.0.as_deref()?;
+        if shown.into_iter().any(|s| s == id) {
+            self.0.take()
+        } else {
+            None
+        }
+    }
+}
+
+/// Drop the focus handles of themes that are no longer listed (deleted ones).
+fn prune_rows<'a, T>(rows: &mut HashMap<String, T>, shown: impl IntoIterator<Item = &'a str>) {
+    let keep: Vec<&str> = shown.into_iter().collect();
+    rows.retain(|id, _| keep.contains(&id.as_str()));
+}
 
 pub fn looks_monospace(name: &str) -> bool {
     let n = name.to_lowercase();
@@ -356,6 +396,12 @@ pub struct SettingsDialog {
     export_path: Entity<TextField>,
     themes_msg: Option<(bool, String)>,
     selected_theme: String,
+    /// A theme whose row should get the keyboard once listed (after a duplicate).
+    focus_theme: PendingThemeFocus,
+    /// One focus handle per theme row, so a row can be focused from code.
+    theme_rows: HashMap<String, FocusHandle>,
+    /// Set while drawing: the row to focus once the frame is built.
+    focus_now: Option<FocusHandle>,
     /// A theme copy, rename or delete is running in the store: a repeated Enter must not start it again.
     theme_op: crate::ui::in_flight::InFlight,
     log_ui: logging::LogUi,
@@ -391,6 +437,8 @@ pub struct SettingsDialog {
     highlight_task: Option<Task<()>>,
     /// The row key still waiting to be scrolled into view (read when the row is painted).
     scroll_to: Rc<Cell<Option<&'static str>>>,
+    /// The update controller (for the update mark and "Check now" on the Updates rows).
+    update: Option<Entity<crate::update::UpdateController>>,
     _subs: Vec<Subscription>,
 }
 
@@ -410,6 +458,17 @@ fn theme_options(cx: &App) -> Vec<SelectOption> {
 }
 
 impl SettingsDialog {
+    /// Show the update mark and "Check now" on the Updates rows, and follow the controller.
+    pub fn attach_update(
+        &mut self,
+        ctl: Entity<crate::update::UpdateController>,
+        cx: &mut Context<Self>,
+    ) {
+        self._subs
+            .push(cx.observe(&ctl, |_this, _c, cx| cx.notify()));
+        self.update = Some(ctl);
+    }
+
     pub fn new(
         section: SettingsSection,
         window: &mut Window,
@@ -687,6 +746,9 @@ impl SettingsDialog {
             export_path,
             themes_msg: None,
             selected_theme,
+            focus_theme: Default::default(),
+            theme_rows: HashMap::new(),
+            focus_now: None,
             theme_op: Default::default(),
             log_ui,
             quick,
@@ -709,6 +771,7 @@ impl SettingsDialog {
             highlight: None,
             highlight_task: None,
             scroll_to: Rc::new(Cell::new(None)),
+            update: None,
             _subs: subs,
         };
         dialog.load_bookmark_info(cx);
@@ -995,6 +1058,17 @@ impl SettingsDialog {
         );
     }
 
+    /// Show another page. A different page starts at the top instead of keeping the previous
+    /// page's scroll offset.
+    fn switch_section(&mut self, sec: SettingsSection, cx: &mut Context<Self>) {
+        if scroll_resets(self.section, sec) {
+            self.scroll.set_offset(gpui::point(px(0.0), px(0.0)));
+        }
+        self.section = sec;
+        self.focus_theme.clear();
+        self.clear_search(cx);
+    }
+
     fn duplicate_selected(&mut self, cx: &mut Context<Self>) {
         if self.theme_op.is_running() {
             return;
@@ -1023,7 +1097,12 @@ impl SettingsDialog {
                                 .map_err(|e| crate::app::describe_store_error(&e))
                         },
                         |this, r, cx| {
-                            this.theme_op_done(r.map(|r| r.map(|t| t.id)), "Theme duplicated.", cx)
+                            this.theme_op_done(
+                                r.map(|r| r.map(|t| t.id)),
+                                "Theme duplicated.",
+                                true,
+                                cx,
+                            )
                         },
                     );
                 });
@@ -1062,7 +1141,7 @@ impl SettingsDialog {
                                 .map(|_| t.id.clone())
                                 .map_err(|e| crate::app::describe_store_error(&e))
                         },
-                        |this, r, cx| this.theme_op_done(r, "Theme renamed.", cx),
+                        |this, r, cx| this.theme_op_done(r, "Theme renamed.", false, cx),
                     );
                 });
             }),
@@ -1110,7 +1189,7 @@ impl SettingsDialog {
                         |this, r, cx| {
                             this.selected_theme =
                                 nekoterm_store::theme::DEFAULT_DARK_ID.to_string();
-                            this.theme_op_done(r, "Theme deleted.", cx)
+                            this.theme_op_done(r, "Theme deleted.", false, cx)
                         },
                     );
                 });
@@ -1122,12 +1201,20 @@ impl SettingsDialog {
         &mut self,
         r: Option<Result<String, String>>,
         ok: &str,
+        focus_new: bool,
         cx: &mut Context<Self>,
     ) {
         self.theme_op.finish();
+        // A wish from an earlier duplicate must not move the keyboard after a rename or delete.
+        self.focus_theme.clear();
         match r {
             Some(Ok(id)) => {
                 if !id.is_empty() {
+                    if focus_new {
+                        // The dialog that asked for the name gave the keyboard back to the
+                        // Duplicate button; a second Enter there would copy the copy.
+                        self.focus_theme.set(id.clone());
+                    }
                     self.selected_theme = id;
                 }
                 self.themes_msg = Some((true, ok.to_string()));
@@ -1322,6 +1409,61 @@ impl SettingsDialog {
         });
     }
 
+    /// The Updates row with the update mark, the time of the last check and "Check now".
+    fn update_status_row(&mut self, p: &Palette, cx: &mut Context<Self>) -> Div {
+        let Some(ctl) = self.update.clone() else {
+            return div();
+        };
+        let (mark, checking, last, enabled) = {
+            let c = ctl.read(cx);
+            (c.mark(), c.checking(), c.last_check(), c.enabled())
+        };
+        if !enabled {
+            // A build whose version does not parse never checks: say so, offer no button.
+            return form_row(
+                "Updates",
+                Some("Updating is off in this build.".into()),
+                div(),
+                p,
+            );
+        }
+        let hint = format!(
+            "Last checked: {}.",
+            crate::update::mark::last_check_text(crate::update::now_secs(), last)
+        );
+        let mut control = div().flex().flex_row().items_center().gap_2();
+        if let Some(v) = mark {
+            let ctl2 = ctl.clone();
+            control = control.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .child(crate::update::mark::mark_button(
+                        "settings-update-mark",
+                        v,
+                        *p,
+                        ctl2,
+                    ))
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(hsla(p.text))
+                            .child(crate::update::mark::mark_tooltip(v)),
+                    ),
+            );
+        }
+        control = control.child(button(
+            "update-check-now",
+            if checking { "Checking..." } else { "Check now" },
+            ButtonKind::Secondary,
+            !checking,
+            p,
+            move |_e, _w, cx| ctl.update(cx, |c, cx| c.manual_check(cx)),
+        ));
+        form_row("Updates", Some(hint.into()), control, p)
+    }
+
     fn render_general(&mut self, p: &Palette, cx: &mut Context<Self>) -> Div {
         let s = &self.s;
         let confirm = s.confirm_on_close;
@@ -1446,6 +1588,7 @@ impl SettingsDialog {
                 p,
                 cx,
             ))
+            .child(self.update_status_row(p, cx))
             .child(form_row(
                 "Report a problem",
                 Some("shows a report you can copy: your version, system and recent log lines, with names, addresses and secrets removed. Nothing is sent".into()),
@@ -1837,8 +1980,25 @@ impl SettingsDialog {
             .w(px(190.0))
             .flex_none()
             .gap(px(1.0));
+        prune_rows(&mut self.theme_rows, themes.iter().map(|t| t.id.as_str()));
+        if let Some(id) = self
+            .focus_theme
+            .take_if_shown(themes.iter().map(|t| t.id.as_str()))
+        {
+            self.focus_now = self.theme_rows.get(&id).cloned();
+            if self.focus_now.is_none() {
+                // Its handle is made below; ask again on the next frame.
+                self.focus_theme.set(id);
+                cx.notify();
+            }
+        }
         for t in themes.iter() {
             let id = t.id.clone();
+            let handle = self
+                .theme_rows
+                .entry(id.clone())
+                .or_insert_with(|| cx.focus_handle())
+                .clone();
             let sel = id == self.selected_theme;
             let label = format!(
                 "{}{}",
@@ -1853,6 +2013,7 @@ impl SettingsDialog {
                 .text_size(px(13.0))
                 .bg(hsla(if sel { p.selected } else { p.raised }))
                 .text_color(hsla(if sel { p.selected_text } else { p.text }))
+                .track_focus(&handle)
                 .tab_index(0)
                 .cursor_pointer()
                 .on_click(cx.listener(move |this, _e, _w, cx| this.preview_theme(id.clone(), cx)))
@@ -2413,7 +2574,7 @@ pub fn merge_keybindings(
 }
 
 impl Render for SettingsDialog {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette::current(cx);
         self.push_palettes(p, cx);
         let mut nav = div()
@@ -2437,8 +2598,7 @@ impl Render for SettingsDialog {
                 .tab_index(0)
                 .cursor_pointer()
                 .on_click(cx.listener(move |this, _e, _w, cx| {
-                    this.section = sec;
-                    this.clear_search(cx);
+                    this.switch_section(sec, cx);
                     cx.notify();
                 }))
                 .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, window, cx| {
@@ -2447,8 +2607,7 @@ impl Render for SettingsDialog {
                         "down" => 1,
                         _ => return,
                     };
-                    this.section = step_section(this.section, d);
-                    this.clear_search(cx);
+                    this.switch_section(step_section(this.section, d), cx);
                     cx.stop_propagation();
                     cx.notify();
                     let _ = window;
@@ -2478,6 +2637,9 @@ impl Render for SettingsDialog {
             };
             right.child(pane)
         };
+        if let Some(h) = self.focus_now.take() {
+            window.focus(&h);
+        }
         let header = self.render_header(&p, cx);
         let body = div()
             .flex()
@@ -2529,6 +2691,50 @@ mod tests {
 
     fn s(v: &[&str]) -> Vec<String> {
         v.iter().map(|x| x.to_string()).collect()
+    }
+
+    #[test]
+    fn a_page_change_resets_the_scroll_but_the_same_page_does_not() {
+        assert!(scroll_resets(
+            SettingsSection::General,
+            SettingsSection::Terminal
+        ));
+        assert!(scroll_resets(
+            SettingsSection::Profiles,
+            SettingsSection::General
+        ));
+        assert!(!scroll_resets(
+            SettingsSection::Terminal,
+            SettingsSection::Terminal
+        ));
+    }
+
+    #[test]
+    fn a_wish_is_forgotten_when_cleared() {
+        let mut f = PendingThemeFocus::default();
+        f.set("new".into());
+        f.clear();
+        assert_eq!(f.take_if_shown(["new"]), None);
+    }
+
+    #[test]
+    fn handles_of_deleted_themes_are_pruned() {
+        let mut rows: HashMap<String, u8> = HashMap::new();
+        rows.insert("a".into(), 1);
+        rows.insert("gone".into(), 2);
+        prune_rows(&mut rows, ["a", "b"]);
+        assert!(rows.contains_key("a"));
+        assert!(!rows.contains_key("gone"));
+    }
+
+    #[test]
+    fn theme_focus_waits_for_the_new_row_then_is_spent() {
+        let mut f = PendingThemeFocus::default();
+        assert_eq!(f.take_if_shown(["a", "b"]), None, "nothing wished");
+        f.set("new".into());
+        assert_eq!(f.take_if_shown(["a", "b"]), None, "row not listed yet");
+        assert_eq!(f.take_if_shown(["a", "new"]).as_deref(), Some("new"));
+        assert_eq!(f.take_if_shown(["a", "new"]), None, "spent");
     }
 
     #[test]

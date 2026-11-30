@@ -32,7 +32,12 @@ pub fn open(root: &mut Root, kind: DialogKind, window: &mut Window, cx: &mut Con
             }));
         }
         DialogKind::Settings(s) => {
-            let d = cx.new(|cx| SettingsDialog::new(s, window, cx));
+            let ctl = root.update_controller();
+            let d = cx.new(|cx| {
+                let mut d = SettingsDialog::new(s, window, cx);
+                d.attach_update(ctl, cx);
+                d
+            });
             root.push_modal(d, window, cx);
         }
         DialogKind::SecretsManager => {
