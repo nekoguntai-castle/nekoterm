@@ -156,16 +156,16 @@ impl InputGate {
 
 /// Where the reader of the output is inside an escape sequence.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum Esc {
+enum Read {
     #[default]
     Ground,
-    Esc,
+    Escape,
     Csi,
     Osc,
-    OscEsc,
+    OscEscape,
     /// DCS, SOS, PM, APC: a string up to ST.
     Str,
-    StrEsc,
+    StrEscape,
 }
 
 /// The unfinished output line and what the reader knows about it.
@@ -173,7 +173,7 @@ enum Esc {
 struct Tail {
     /// The printed text of the unfinished line (at most [`TAIL_MAX`] bytes, the end of it).
     line: Vec<u8>,
-    esc: Esc,
+    esc: Read,
     /// The start of the OSC being read (enough to tell an OSC 133 mark).
     osc: Vec<u8>,
     /// A command-output mark (OSC 133 C) arrived: the marks tell prompt from output. A shell that
@@ -195,13 +195,13 @@ impl Tail {
     fn feed(&mut self, bytes: &[u8]) {
         for &b in bytes {
             self.esc = match self.esc {
-                Esc::Ground => match b {
-                    0x1b => Esc::Esc,
+                Read::Ground => match b {
+                    0x1b => Read::Escape,
                     b'\n' | b'\r' => {
                         self.new_line();
-                        Esc::Ground
+                        Read::Ground
                     }
-                    b if b < 0x20 && b != b'\t' || b == 0x7f => Esc::Ground,
+                    b if b < 0x20 && b != b'\t' || b == 0x7f => Read::Ground,
                     b => {
                         self.line.push(b);
                         if self.line.len() > 2 * TAIL_MAX {
@@ -209,48 +209,52 @@ impl Tail {
                             self.line.drain(..cut);
                             self.typed_at = self.typed_at.map(|t| t.saturating_sub(cut));
                         }
-                        Esc::Ground
+                        Read::Ground
                     }
                 },
-                Esc::Esc => match b {
-                    b'[' => Esc::Csi,
+                Read::Escape => match b {
+                    b'[' => Read::Csi,
                     b']' => {
                         self.osc.clear();
-                        Esc::Osc
+                        Read::Osc
                     }
-                    b'P' | b'X' | b'^' | b'_' => Esc::Str,
-                    0x1b => Esc::Esc,
-                    _ => Esc::Ground,
+                    b'P' | b'X' | b'^' | b'_' => Read::Str,
+                    0x1b => Read::Escape,
+                    _ => Read::Ground,
                 },
-                Esc::Csi => match b {
-                    0x40..=0x7e => Esc::Ground,
-                    0x1b => Esc::Esc,
-                    _ => Esc::Csi,
+                Read::Csi => match b {
+                    0x40..=0x7e => Read::Ground,
+                    0x1b => Read::Escape,
+                    _ => Read::Csi,
                 },
-                Esc::Osc => match b {
+                Read::Osc => match b {
                     0x07 => {
                         self.end_osc();
-                        Esc::Ground
+                        Read::Ground
                     }
-                    0x1b => Esc::OscEsc,
+                    0x1b => Read::OscEscape,
                     b => {
                         if self.osc.len() < 8 {
                             self.osc.push(b);
                         }
-                        Esc::Osc
+                        Read::Osc
                     }
                 },
-                Esc::OscEsc => {
+                Read::OscEscape => {
                     self.end_osc();
-                    if b == b'\\' { Esc::Ground } else { Esc::Esc }
+                    if b == b'\\' {
+                        Read::Ground
+                    } else {
+                        Read::Escape
+                    }
                 }
-                Esc::Str => match b {
-                    0x1b => Esc::StrEsc,
-                    _ => Esc::Str,
+                Read::Str => match b {
+                    0x1b => Read::StrEscape,
+                    _ => Read::Str,
                 },
-                Esc::StrEsc => match b {
-                    b'\\' => Esc::Ground,
-                    _ => Esc::Str,
+                Read::StrEscape => match b {
+                    b'\\' => Read::Ground,
+                    _ => Read::Str,
                 },
             };
         }
