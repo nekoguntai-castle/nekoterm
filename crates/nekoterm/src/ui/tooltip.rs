@@ -52,11 +52,47 @@ fn dialog_open(cx: &App) -> bool {
     cx.try_global::<DialogOpen>().is_some_and(|d| d.0)
 }
 
+thread_local! {
+    /// Context menus alive on this (the UI) thread.
+    static MENUS_OPEN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Held by every open context menu: while one is open no tooltip is drawn. The button that
+/// opened a menu keeps the pointer, so gpui shows its tooltip after the hover delay, on top of
+/// the menu's first items (rc.4 second on-screen check, item 5: the "..." button of the Files
+/// toolbar). Counted per thread, released when the menu is dropped.
+pub struct MenuOpenGuard(());
+
+impl MenuOpenGuard {
+    pub fn new() -> MenuOpenGuard {
+        MENUS_OPEN.with(|n| n.set(n.get() + 1));
+        MenuOpenGuard(())
+    }
+}
+
+impl Default for MenuOpenGuard {
+    fn default() -> Self {
+        MenuOpenGuard::new()
+    }
+}
+
+impl Drop for MenuOpenGuard {
+    fn drop(&mut self) {
+        MENUS_OPEN.with(|n| n.set(n.get().saturating_sub(1)));
+    }
+}
+
+/// Is a context menu open on this thread?
+pub fn menu_open() -> bool {
+    MENUS_OPEN.with(|n| n.get() > 0)
+}
+
 /// Is a tooltip drawn? `chrome`: it belongs to the window chrome (tab bar), which a dialog does not
-/// cover; such a tooltip is not drawn while a dialog is open. Any tooltip made before the last
+/// cover; such a tooltip is not drawn while a dialog is open. No tooltip is drawn while a
+/// context menu is open ([`MenuOpenGuard`]). Any tooltip made before the last
 /// layer opened is stale.
-pub fn is_shown(chrome: bool, dialog_open: bool, stale: bool) -> bool {
-    !stale && !(chrome && dialog_open)
+pub fn is_shown(chrome: bool, dialog_open: bool, menu_open: bool, stale: bool) -> bool {
+    !stale && !menu_open && !(chrome && dialog_open)
 }
 pub struct TooltipView {
     text: SharedString,
@@ -72,6 +108,7 @@ impl Render for TooltipView {
         if !is_shown(
             self.chrome,
             dialog_open(cx),
+            menu_open(),
             is_stale(self.made_at, epoch(cx)),
         ) {
             return div();
@@ -189,10 +226,27 @@ mod tests {
         // rc.4 on-screen item 15: the keyboard button's tooltip stayed over the shortcuts sheet
         // and a tab's over the Rename dialog. The tab bar is not under the dialog's backdrop, so
         // the hover goes on and gpui makes the tooltip again after the dialog opened.
-        assert!(!is_shown(true, true, false));
-        assert!(is_shown(true, false, false));
+        assert!(!is_shown(true, true, false, false));
+        assert!(is_shown(true, false, false, false));
         // A tooltip inside the dialog (not chrome) is drawn.
-        assert!(is_shown(false, true, false));
-        assert!(!is_shown(false, false, true), "stale");
+        assert!(is_shown(false, true, false, false));
+        assert!(!is_shown(false, false, false, true), "stale");
+    }
+
+    #[test]
+    fn no_tooltip_is_drawn_while_a_menu_is_open() {
+        // rc.4 second on-screen check, item 5: the "..." button's tooltip covered the first
+        // items of the menu it had just opened (the pointer stays on the button).
+        assert!(!is_shown(false, false, true, false), "over a menu");
+        assert!(!is_shown(true, false, true, false), "chrome over a menu");
+        assert!(is_shown(false, false, false, false));
+        assert!(!menu_open());
+        let a = MenuOpenGuard::new();
+        let b = MenuOpenGuard::new();
+        assert!(menu_open());
+        drop(a);
+        assert!(menu_open(), "one is still open");
+        drop(b);
+        assert!(!menu_open(), "all closed");
     }
 }
