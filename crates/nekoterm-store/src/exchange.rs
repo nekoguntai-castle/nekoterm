@@ -650,6 +650,7 @@ impl Store {
             plan.chosen_copy_ids = phase0_ids;
             planned = Some((unbound, accepted_keys));
         }
+        let mut pinned_vault = false;
         let result = {
             let run = |tx: &rusqlite::Transaction<'_>| -> Result<()> {
                 apply(tx, doc, opts, &mut report, &mut plan)?;
@@ -684,7 +685,7 @@ impl Store {
                     let v = &secrets[*i].1;
                     if !opts.dry_run {
                         if let Some(vt) = opts.secrets.and_then(|s| s.in_database_vault()) {
-                            vt.set_on(tx, key, v)?;
+                            pinned_vault |= vt.set_on(tx, key, v)?;
                         }
                         if let (Some(b), Some(mk)) = (get_raw(tx, &key.owner)?, mac_key.as_ref()) {
                             crate::binding::bind_on(tx, &b, key, v, mk)?;
@@ -760,10 +761,12 @@ impl Store {
                 bookmarks_cleared: 0,
             });
         }
-        if !opts.dry_run && !plan.settings_changed.is_empty() {
-            self.notify(&crate::settings::SettingsChange {
-                keys: plan.settings_changed.clone(),
-            });
+        if !opts.dry_run && (!plan.settings_changed.is_empty() || pinned_vault) {
+            let mut keys = plan.settings_changed.clone();
+            if pinned_vault && !keys.iter().any(|k| k == "secret_backend_resolved") {
+                keys.push("secret_backend_resolved".into());
+            }
+            self.notify(&crate::settings::SettingsChange { keys });
         }
         Ok(report)
     }

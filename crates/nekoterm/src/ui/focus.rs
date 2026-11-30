@@ -236,6 +236,15 @@ pub fn terminal_accepts_input(cx: &App) -> bool {
     terminal_may_have_keys(cx.try_global::<KeyboardGate>().and_then(|g| g.owner))
 }
 
+/// May a Files-mode `SshView` (which can live either in a tab pane under `Layer::Terminal` or
+/// docked in the left panel under `Layer::Sidebar`) handle reconnect/cancel keys right now?
+/// False whenever a modal, menu, palette, quick-connect bar, or in-tab prompt owns the keyboard.
+pub fn files_view_accepts_input(cx: &App) -> bool {
+    cx.try_global::<KeyboardGate>()
+        .and_then(|g| g.owner)
+        .is_none_or(|o| matches!(o, Layer::Terminal | Layer::Sidebar))
+}
+
 /// Does an in-tab prompt hold the keyboard right now? False while the user has put it elsewhere
 /// (the sidebar, the quick-connect bar): the prompt then says so, because a missing caret is the
 /// only other sign (rule 5).

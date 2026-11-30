@@ -3043,7 +3043,8 @@ impl Root {
         let Pane::Ssh(v) = &ps.view else { return };
         // Only a request made now may restart this pane if it is still alive when the answer comes.
         v.update(cx, |v, _| v.mark_reconnect());
-        match ps.bookmark_id.clone() {
+        let bookmark = v.read(cx).bookmark_id().map(str::to_string);
+        match bookmark {
             Some(b) => self.connect_bookmark(b, Dest::Pane(pane), window, cx),
             None => {
                 let v = v.clone();
@@ -5032,15 +5033,19 @@ impl Root {
             return;
         }
         let active = self.ws.active_pane().map(|(id, ps)| {
+            let ssh_view = match &ps.view {
+                Pane::Ssh(v) => Some(v.clone()),
+                _ => None,
+            };
+            let pane_bookmark = ssh_view
+                .as_ref()
+                .and_then(|v| v.read(cx).bookmark_id().map(str::to_string));
             (
                 id,
-                matches!(ps.view, Pane::Ssh(_)),
-                ps.bookmark_id.clone(),
+                ssh_view.is_some(),
+                pane_bookmark,
                 ps.layers.clone(),
-                match &ps.view {
-                    Pane::Ssh(v) => Some(v.clone()),
-                    _ => None,
-                },
+                ssh_view,
             )
         });
         let Some((target, is_ssh, pane_bookmark, overrides, view)) = active else {

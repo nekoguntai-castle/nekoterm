@@ -79,11 +79,29 @@ fn secret_words(line: &[u8]) -> bool {
         .any(|w| l.windows(w.len()).any(|x| x == w.as_bytes()))
 }
 
+/// Position on the unfinished output line captured *before* sending input to the session, so
+/// post-send [`InputGate::commit_at`] / [`InputGate::typed_at`] cannot wipe a new line (such as a
+/// fast `Password: ` prompt) that arrived between send and commit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LineSnap {
+    line_gen: u64,
+    line_len: usize,
+}
+
 impl InputGate {
     /// A log was started: the next hidden stretch gets its own marker in it. The unfinished output
     /// line is kept: the gate sees all output, and a prompt on screen still asks for what it asks.
     pub fn reset(&self) {
         self.stretch.store(false, Ordering::SeqCst);
+    }
+
+    /// Snapshot the current unfinished output line before sending input to the session.
+    pub fn snapshot(&self) -> LineSnap {
+        let t = lock(&self.tail);
+        LineSnap {
+            line_gen: t.line_gen,
+            line_len: t.line.len(),
+        }
     }
 
     /// Session output goes by: remember the unfinished last line, as printed text (escape
@@ -93,20 +111,29 @@ impl InputGate {
         lock(&self.tail).feed(bytes);
     }
 
-    /// The user typed `data` (keys, a paste). A line break, Ctrl+C or Ctrl+D answers the prompt:
-    /// the line is forgotten. Anything else: what is printed after it on this line is the echo of
-    /// what was typed, not the program's prompt.
-    pub fn typed(&self, data: &[u8]) {
+    /// The user typed `data` (keys, a paste) when the unfinished output line was at `snap`.
+    /// A line break, Ctrl+C or Ctrl+D answers that prompt only if no newer output line has arrived
+    /// since `snap`. Anything else marks where typing began on that same line.
+    pub fn typed_at(&self, data: &[u8], snap: LineSnap) {
         let mut t = lock(&self.tail);
+        if t.line_gen != snap.line_gen {
+            return;
+        }
         if data
             .iter()
             .any(|b| matches!(b, b'\r' | b'\n' | 0x03 | 0x04))
         {
-            t.line.clear();
-            t.typed_at = None;
+            t.new_line();
         } else if t.typed_at.is_none() {
-            t.typed_at = Some(t.line.len());
+            t.typed_at = Some(snap.line_len.min(t.line.len()));
         }
+    }
+
+    /// The user typed `data` (keys, a paste) against the current line.
+    #[cfg(test)]
+    pub fn typed(&self, data: &[u8]) {
+        let snap = self.snapshot();
+        self.typed_at(data, snap);
     }
 
     /// Does the unfinished output line ask for a password? Only text a program printed counts:
@@ -134,14 +161,14 @@ impl InputGate {
         hidden_by(false, f)
     }
 
-    /// Should this typed chunk be recorded? Also forgets the line as [`InputGate::typed`] does.
-    pub fn decide(&self, data: &[u8], f: &Facts) -> Decision {
-        let hidden = hidden_by(self.awaiting_secret(), f);
+    /// Commit a previously peeked `hidden` decision once the session has accepted `data`, using the
+    /// line snapshot taken before sending so a newly arrived output line is never cleared.
+    pub fn commit_at(&self, hidden: bool, data: &[u8], snap: LineSnap) -> Decision {
         // The line ends: the next prompt is a new one.
         let ends = data
             .iter()
             .any(|b| matches!(b, b'\r' | b'\n' | 0x03 | 0x04));
-        self.typed(data);
+        self.typed_at(data, snap);
         if hidden {
             // A hidden line is one stretch: the next hidden line (a second password attempt)
             // gets its own marker even when nothing was logged in between.
@@ -151,6 +178,14 @@ impl InputGate {
             self.stretch.store(false, Ordering::SeqCst);
             Decision::Log
         }
+    }
+
+    /// Should this typed chunk be recorded? Also forgets the line as [`InputGate::typed`] does.
+    #[cfg(test)]
+    pub fn decide(&self, data: &[u8], f: &Facts) -> Decision {
+        let snap = self.snapshot();
+        let hidden = self.is_hidden(f);
+        self.commit_at(hidden, data, snap)
     }
 }
 
@@ -184,12 +219,15 @@ struct Tail {
     at_prompt: bool,
     /// The length of `line` when the user started typing on it: the rest is echo.
     typed_at: Option<usize>,
+    /// Incremented every time a new line starts, so a post-send commit never clears a newer line.
+    line_gen: u64,
 }
 
 impl Tail {
     fn new_line(&mut self) {
         self.line.clear();
         self.typed_at = None;
+        self.line_gen = self.line_gen.wrapping_add(1);
     }
 
     fn feed(&mut self, bytes: &[u8]) {
@@ -508,5 +546,29 @@ mod tests {
         assert!(g.is_hidden(&f), "asking twice does not clear the prompt");
         g.decide(b"\r", &f);
         assert!(!g.is_hidden(&f));
+    }
+
+    #[test]
+    fn fast_password_prompt_arriving_before_commit_is_not_wiped_by_enter() {
+        let g = InputGate::default();
+        let f = facts(K::Ssh);
+        g.output(b"login: alice");
+        let snap = g.snapshot();
+        let hidden = g.is_hidden(&f);
+        assert!(!hidden);
+        // Remote responds immediately with the password prompt before `commit_at` runs.
+        g.output(b"\r\nPassword: ");
+        assert_eq!(g.commit_at(hidden, b"\r", snap), Decision::Log);
+        assert!(
+            g.awaiting_secret(),
+            "commit_at for the previous line's Enter must not wipe the newly arrived password prompt"
+        );
+        let snap2 = g.snapshot();
+        let hidden2 = g.is_hidden(&f);
+        assert!(hidden2);
+        assert_eq!(
+            g.commit_at(hidden2, b"secret\r", snap2),
+            Decision::Hidden { first: true }
+        );
     }
 }
