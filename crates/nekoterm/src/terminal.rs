@@ -472,6 +472,14 @@ impl Terminal {
             .is_hidden(&self.shared.facts(&*self.session))
     }
 
+    /// Does the terminal itself hide what is typed right now (echo off)? Not the prompt text:
+    /// broadcast typing goes by this, where a wrong "yes" drops keys from other panes.
+    pub fn input_echo_off_now(&self) -> bool {
+        self.shared
+            .gate
+            .echo_off(&self.shared.facts(&*self.session))
+    }
+
     /// Paste `text` the way this terminal's program asked for it: wrapped in `ESC [ 200 ~` ...
     /// `ESC [ 201 ~` when it turned bracketed paste on, bare otherwise. The whole paste is ONE
     /// write, so the start marker, the text and the end marker can never be split from each other
@@ -495,6 +503,10 @@ impl Terminal {
             && self.shared.log_input.load(Ordering::Relaxed))
         .then(|| self.shared.decide_typed(&*self.session, data))
         .flatten();
+        if decision.is_none() {
+            // No log decided (and so told the gate): Enter must still answer a password prompt.
+            self.shared.gate.typed(data);
+        }
         if self.session.typed(data)
             && let Some(d) = decision
         {
