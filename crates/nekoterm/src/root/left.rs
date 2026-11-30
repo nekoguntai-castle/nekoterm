@@ -1020,14 +1020,10 @@ impl Root {
             .text_color(hsla(p.text))
             .hover(move |s| s.bg(hsla(hover)))
             .child(div().flex_none().child(format!("\u{25b8} {text}")))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .truncate()
-                    .text_color(hsla(p.text_dim))
-                    .child("too little room for both: click to show"),
-            )
+            .child({
+                let (note, tip) = left_panel::notes::FOLDED;
+                crate::ui::ellipsis::fitted((id, 1usize), note, tip, p).text_color(hsla(p.text_dim))
+            })
             .on_click(cx.listener(move |this, _e: &ClickEvent, _w, cx| {
                 on(this);
                 cx.notify();
@@ -1336,17 +1332,11 @@ impl Root {
             )
             .child(crate::ui::widgets::segment_bar("files-side", &p, items));
         if plan.side_by_side_refused {
+            let (note, tip) = left_panel::notes::STACKED;
             bar = bar.child(
-                div()
-                    .id("files-sbs-refused")
-                    .flex_none()
+                crate::ui::ellipsis::fitted("files-sbs-refused", note, tip, p)
                     .text_size(px(11.0))
-                    .text_color(hsla(p.text_dim))
-                    .child("stacked")
-                    .tooltip(crate::ui::tooltip::tooltip(
-                        "Side by side is chosen, but the panel is too narrow for two lists: drag its right edge wider.",
-                        p,
-                    )),
+                    .text_color(hsla(p.text_dim)),
             );
         }
         let toolbar = self.files_toolbar(cx);
@@ -1413,15 +1403,12 @@ impl Root {
                     .border_b_1()
                     .border_color(hsla(p.border))
                     .child(crate::ui::widgets::segment_bar("files-short", &p, items))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .truncate()
+                    .child({
+                        let (note, tip) = left_panel::notes::ONE_AT_A_TIME;
+                        crate::ui::ellipsis::fitted("files-short-note", note, tip, p)
                             .text_size(px(11.0))
                             .text_color(hsla(p.text_dim))
-                            .child("one at a time: too little room for both"),
-                    ),
+                    }),
             );
         }
         let both_shown = plan.local.is_shown() && plan.remote.is_shown();

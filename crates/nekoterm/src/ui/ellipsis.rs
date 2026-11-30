@@ -8,8 +8,52 @@
 //! `min_w_0`) and a height.
 
 use gpui::{
-    App, Bounds, Hsla, IntoElement, Pixels, SharedString, Styled, Window, canvas, point, px,
+    App, Bounds, Div, ElementId, Hsla, InteractiveElement, IntoElement, ParentElement, Pixels,
+    SharedString, Stateful, StatefulInteractiveElement, Styled, Window, canvas, div, point, px,
 };
+
+/// One line of `text` that takes the room left in a row (`flex_1`) and ends in "…" when cut;
+/// `tip` (the full text, or the explanation a short note stands for) is its tooltip. Font,
+/// size and colour are inherited: set them on the returned element.
+pub fn fitted(
+    id: impl Into<ElementId>,
+    text: impl Into<SharedString>,
+    tip: impl Into<SharedString>,
+    p: crate::ui::palette::Palette,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex_1()
+        .min_w(px(0.0))
+        .h(px(18.0))
+        .overflow_hidden()
+        .child(ellipsis_line(text.into(), None))
+        .tooltip(crate::ui::tooltip::tooltip(tip, p))
+}
+
+/// The width `text` takes in the window's font at `size` (bold or not), measured now (at
+/// render time, for a box that should be as wide as its label but no wider than a limit; the
+/// label itself is then cut at paint time by [`ellipsis_line`]).
+pub fn text_width(text: &str, size: Pixels, bold: bool, window: &mut Window) -> f32 {
+    let mut font = window.text_style().font();
+    if bold {
+        font.weight = gpui::FontWeight::BOLD;
+    }
+    let run = gpui::TextRun {
+        len: text.len(),
+        font,
+        color: gpui::black(),
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    f32::from(
+        window
+            .text_system()
+            .shape_line(SharedString::from(text.to_string()), size, &[run], None)
+            .width,
+    )
+}
 
 /// The mark put at the end of a cut text.
 pub const ELLIPSIS: &str = "\u{2026}";
