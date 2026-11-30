@@ -244,8 +244,24 @@ impl PaneState {
                 pane_label(PaneKind::Local, &self.open_label, leaf.as_deref())
             }
             Pane::Ssh(v) if v.read(cx).is_files_pane() => self.view.view_label(cx),
+            // A tab retargeted by "Edit and retry" is called what it is connected to now.
+            Pane::Ssh(v) if v.read(cx).is_edited() => {
+                pane_label(PaneKind::Remote, &v.read(cx).current_label(), None)
+            }
+            Pane::Stream(v) if v.read(cx).is_edited() => {
+                pane_label(PaneKind::Remote, &v.read(cx).current_label(), None)
+            }
             Pane::Ssh(_) | Pane::Stream(_) => pane_label(PaneKind::Remote, &self.open_label, None),
             Pane::Notice(_) => self.view.view_label(cx),
+        }
+    }
+
+    /// The pane was retargeted by "Edit and retry".
+    fn is_edited(&self, cx: &gpui::App) -> bool {
+        match &self.view {
+            Pane::Ssh(v) => v.read(cx).is_edited(),
+            Pane::Stream(v) => v.read(cx).is_edited(),
+            Pane::Local(_) | Pane::Notice(_) => false,
         }
     }
 
@@ -262,6 +278,7 @@ impl PaneState {
             kind,
             files,
             private: self.private,
+            edited: self.is_edited(cx),
             bookmark_id: self.bookmark_id.as_deref(),
             quick_text: self.quick_text.as_deref(),
         }
@@ -383,6 +400,13 @@ fn placeholder_to_close(dest: &Dest, placed: Option<PaneId>) -> Option<PaneId> {
         (Dest::Replace(old), Some(new)) if *old != new => Some(*old),
         _ => None,
     }
+}
+
+/// Does Reconnect ask first? Always for a session that is still live (reconnecting ends it, and a
+/// shortcut can do it by a slip); a session that is down reconnects at once. Not tied to the
+/// "confirm on close" setting.
+fn reconnect_asks(live: bool) -> bool {
+    live
 }
 
 /// A connect for a Reconnect tab whose placeholder is gone (closed while the prepare ran, or
@@ -1447,7 +1471,7 @@ impl Root {
         use crate::update::restore::{LivePane, record_for};
         let mut out = Vec::new();
         for tab in &self.ws.tabs {
-            let origin = tab.layout.leaves().first().copied();
+            let origin = Some(tab.label_pane());
             for id in tab.layout.leaves() {
                 // The tab's own name goes with its origin pane (each pane comes back as a tab).
                 let name = tab.name.as_deref().filter(|_| Some(id) == origin);
@@ -4429,7 +4453,7 @@ impl Root {
                     .map(|(id, p)| (id, p.title.clone(), p.view.is_live(cx)));
                 if let Some((id, title, live)) = target {
                     // Reconnecting a live session ends it: ask first, like closing the tab does.
-                    if self.settings.confirm_on_close && live {
+                    if reconnect_asks(live) {
                         let this = cx.entity();
                         let spec = app::ConfirmSpec {
                             title: "Reconnect?".into(),
@@ -4529,13 +4553,20 @@ impl Root {
                     self.toast(ToastLevel::Warning, r.message, cx);
                 }
             }
-            SplitTarget::LocalShell | SplitTarget::PrivateLocalShell => {
-                if choice == SplitTarget::PrivateLocalShell {
-                    self.toast(
-                        ToastLevel::Info,
-                        "This is a private connection, so the split opened a local shell. Use Quick connect with Private to open another private session.".into(),
-                        cx,
-                    );
+            SplitTarget::LocalShell
+            | SplitTarget::PrivateLocalShell
+            | SplitTarget::EditedLocalShell => {
+                let why = match choice {
+                    SplitTarget::PrivateLocalShell => Some(
+                        "This is a private connection, so the split opened a local shell. Use Quick connect with Private to open another private session.",
+                    ),
+                    SplitTarget::EditedLocalShell => Some(
+                        "This tab was reconnected to an edited address, so the split opened a local shell. Use Split with a local shell to skip this message.",
+                    ),
+                    _ => None,
+                };
+                if let Some(text) = why {
+                    self.toast(ToastLevel::Info, text.into(), cx);
                 }
                 let start_dir = self.start_dir_for_new_shell(cx);
                 self.new_local_at(
@@ -5323,13 +5354,25 @@ impl Root {
         // The history entry comes from the prepared connection: a private one has none. One that will ask
         // for its user name waits for it (the entry then names the user).
         let write = prepared.history_write(text);
-        let write = match (&mut prepared, write) {
+        let mut write = match (&mut prepared, write) {
             (quick_form::Prepared::Ssh(start), Some(w)) if start.opts.target.ask_user => {
                 start.pending_history = Some(w);
                 None
             }
             (_, w) => w,
         };
+        // A split of a pane opened from this same address is not a new place visited: nothing goes to
+        // the history (the source pane's entry stands).
+        let split_source = match at {
+            Placement::Split { target, .. } => Some(target),
+            Placement::NewTab => None,
+        };
+        if split_source.is_some() {
+            write = None;
+            if let quick_form::Prepared::Ssh(start) = &mut prepared {
+                start.pending_history = None;
+            }
+        }
         if let Some(w) = write {
             app::with_store(
                 cx,
@@ -5370,7 +5413,15 @@ impl Root {
             p.quick_text = Some(text.trim().to_string());
         }
         // The tab may offer "Save as bookmark" once it has logged in: never when private.
-        self.quick_saves.track(new, text, private);
+        match split_source {
+            // A split of a quick pane starts where its source stands and never offers on its own.
+            Some(source) => {
+                self.quick_saves.inherit(new, source);
+            }
+            None => {
+                self.quick_saves.track(new, text, private);
+            }
+        }
         Ok(new)
     }
 
@@ -6060,10 +6111,18 @@ impl Root {
 
 /// AltGr on a layout gpui does not recognise arrives as Ctrl+Alt, so AltGr+digit (a character on
 /// many layouts: `{`, `[`, `@`) would run `switch_to_tab` and the character would be lost. A
-/// Ctrl+Alt key (no Shift) whose text is a printable character other than the key itself is that
-/// character, not a shortcut: let it through to the terminal as text.
-fn ctrl_alt_is_text(key: &str, key_char: Option<&str>, ctrl: bool, alt: bool, shift: bool) -> bool {
-    if !(ctrl && alt) || shift {
+/// Ctrl+Alt key whose text is a printable character other than the key itself (compared without
+/// regard to case, so Shift+A is still `a`) is that character, not a shortcut: let it through to the
+/// terminal as text. Shift does not change this: AltGr+Shift+letter types a letter on some layouts
+/// (Polish programmers' layout: Ą, Ś, Ź).
+fn ctrl_alt_is_text(
+    key: &str,
+    key_char: Option<&str>,
+    ctrl: bool,
+    alt: bool,
+    _shift: bool,
+) -> bool {
+    if !(ctrl && alt) {
         return false;
     }
     let Some(text) = key_char else { return false };
@@ -6071,7 +6130,7 @@ fn ctrl_alt_is_text(key: &str, key_char: Option<&str>, ctrl: bool, alt: bool, sh
     let (Some(c), None) = (chars.next(), chars.next()) else {
         return false;
     };
-    !c.is_control() && !c.is_whitespace() && text != key
+    !c.is_control() && !c.is_whitespace() && text.to_lowercase() != key.to_lowercase()
 }
 
 fn is_function_key(k: &str) -> bool {
@@ -6487,6 +6546,24 @@ impl Render for Root {
                         &t.title,
                         self.ws.pane(t.active).map_or("", |p| p.osc.as_str()),
                     ),
+                    // Only a tab that is a local shell (its origin pane is one): the program running in the
+                    // active local pane, else in the origin.
+                    secondary: self
+                        .ws
+                        .pane(t.label_pane())
+                        .filter(|p| matches!(p.view, Pane::Local(_)))
+                        .and_then(|origin| {
+                            let shown = self
+                                .ws
+                                .pane(t.active)
+                                .filter(|p| matches!(p.view, Pane::Local(_)))
+                                .unwrap_or(origin);
+                            crate::tab_label::local_secondary(
+                                &t.title,
+                                &shown.open_label,
+                                &shown.osc,
+                            )
+                        }),
                     modified: false,
                     // The active pane's badge, else any pane's: a tab with a pane being logged shows it.
                     kind_icon: std::iter::once(t.active)
@@ -6826,7 +6903,25 @@ mod tests {
         // Only Ctrl+Alt without Shift; a control or empty text is not a character.
         assert!(!super::ctrl_alt_is_text("7", Some("{"), true, false, false));
         assert!(!super::ctrl_alt_is_text("7", Some("{"), false, true, false));
-        assert!(!super::ctrl_alt_is_text("7", Some("{"), true, true, true));
+        // Shift does not make a character a shortcut (AltGr+Shift+7), a real chord still is one.
+        assert!(super::ctrl_alt_is_text("7", Some("{"), true, true, true));
+        for (key, text) in [
+            ("a", "\u{104}"),
+            ("s", "\u{15a}"),
+            ("x", "\u{179}"),
+            ("d", "\u{110}"),
+        ] {
+            assert!(
+                super::ctrl_alt_is_text(key, Some(text), true, true, true),
+                "AltGr+Shift+{key}"
+            );
+        }
+        for (key, text) in [("a", "A"), ("s", "S"), ("x", "X")] {
+            assert!(
+                !super::ctrl_alt_is_text(key, Some(text), true, true, true),
+                "Ctrl+Alt+Shift+{key}"
+            );
+        }
         assert!(!super::ctrl_alt_is_text(
             "7",
             Some("\u{1b}"),
@@ -6912,6 +7007,14 @@ mod tests {
             "a mismatch is dropped at once"
         );
         assert!(hand_over::<Flag>(None, true).is_none());
+    }
+
+    #[test]
+    fn reconnecting_a_live_session_always_asks_whatever_confirm_on_close_says() {
+        // A key can reconnect a session that works fine (it ends it): ask. A session that is down
+        // reconnects at once. The "confirm on close" setting is about closing, not about this.
+        assert!(reconnect_asks(true));
+        assert!(!reconnect_asks(false));
     }
 
     #[test]

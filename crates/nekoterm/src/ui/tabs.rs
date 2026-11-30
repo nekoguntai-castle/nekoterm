@@ -22,6 +22,9 @@ pub struct TabSpec {
     /// The full label, and the shell's own title under it when that says something else
     /// (`tab_label::tooltip`). Shown when the pointer rests on the tab.
     pub tooltip: String,
+    /// A local tab's running program (its own title), shown after the label in a dimmer style
+    /// (`tab_label::local_secondary`). Never part of the label.
+    pub secondary: Option<String>,
     pub modified: bool,
     pub kind_icon: Option<&'static str>,
     /// A background tab is waiting for the user (a password prompt): drawn as a marker.
@@ -218,7 +221,28 @@ pub fn tab_strip(
             let base = if is_active { p.raised } else { p.panel };
             tab = tab.child(mask_icon(base.mix(private_purple(), l.tint)));
         }
-        tab = tab.child(div().flex_1().min_w_0().truncate().child(title));
+        let mut label_row = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_1()
+            .flex_1()
+            .min_w_0()
+            .overflow_hidden()
+            .child(div().flex_shrink().min_w_0().truncate().child(title));
+        if let Some(s) = &t.secondary {
+            // The running program, after the stable label and dimmer than it.
+            label_row = label_row.child(
+                div()
+                    .flex_shrink()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(11.0))
+                    .text_color(hsla(p.text_dim))
+                    .child(format!("\u{00b7} {s}")),
+            );
+        }
+        tab = tab.child(label_row);
         if t.private {
             tab = tab.child(
                 div()
@@ -363,6 +387,7 @@ mod tint_precedence_tests {
             id: 1,
             title: "t".into(),
             tooltip: "t".into(),
+            secondary: None,
             modified: false,
             kind_icon: None,
             attention: false,

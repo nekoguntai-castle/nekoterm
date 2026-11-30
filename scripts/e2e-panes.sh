@@ -21,6 +21,8 @@
 #   8. Close a tab that has three panes: one dialog, all three shells end, the other tab stays.
 #   9. Split with the same bookmark (SSH fixture): the new pane logs in again with the saved
 #      password through the ordinary bookmark flow; `exit` there ends only that pane.
+#   9b. A plain split of an SSH pane opens the same host again (bookmark, quick-connect address); "with a
+#      local shell" opens a shell; a Private pane's plain split is a local shell.
 #  10. A prompt in a pane hidden by a zoom: the zoom ends (or is refused when the prompt is
 #      already there) and the prompt is on screen, answerable, with its pane marked.
 # Needs the SSH fixture (scenario 9). The shots must be looked at by eye.
@@ -57,6 +59,7 @@ for _ in $(seq 50); do [ -e "/tmp/.X11-unix/X$N" ] && break; sleep 0.1; done
 . "$ROOT/scripts/lib-xvfb.sh"; ensure_xvfb || exit 1
 XI="python3 $ROOT/scripts/xinput.py"
 FAIL=0
+PRIVATE_X=${PRIVATE_X:-738}; PRIVATE_Y=${PRIVATE_Y:-88}
 check() { if eval "$2"; then echo "ok:   $1"; else echo "FAIL: $1"; FAIL=1; fi; }
 shot() { xwd -id "$W" -out "$OUT/$1.xwd" 2>/dev/null && python3 "$ROOT/scripts/xwd2png.py" "$OUT/$1.xwd" "$OUT/$1.png" && rm -f "$OUT/$1.xwd"; }
 key() { $XI key "$1"; sleep "${2:-0.25}"; }
@@ -72,6 +75,7 @@ rows() { awk '{print $1}' "$1" 2>/dev/null; }
 pid_alive() { [ -s "$1" ] && kill -0 "$(cat "$1")" 2>/dev/null; }
 # A pane's own identity: pty name and shell pid, written by the shell itself.
 ident() { run "tty > \"\$O/t$1\"; echo \$\$ > \"\$O/pid$1\"; stty size > \"\$O/size$1\"" 0.6; wait_for "$OUT/size$1" " "; }
+palette() { key ctrl+shift+p 0.8; $XI type "$1"; sleep 0.6; key Return "${2:-0.8}"; }
 hit() { run "echo $1 >> \"\$O/hit.\$(tty | tr / _)\"" 0.5; }
 start_app() {
   ensure_xvfb || exit 1   # the server can die between two launches (the app then panics at start)
@@ -92,7 +96,7 @@ from PIL import Image
 im = Image.open(sys.argv[1]).convert('RGB').crop(tuple(int(v) for v in sys.argv[2:6]))
 print(sum(1 for p in im.getdata() if p == (36, 114, 200)))" "$OUT/$1.png" "$2" "$3" "$4" "$5"; }
 chippx() { accentpx "$1" 900 605 990 636; }
-tabpx() { accentpx "$1" 45 4 240 26; }
+tabpx() { accentpx "$1" 45 4 330 26; }   # the marker sits at the right of the first tab (tabs grow to 280 px)
 hits() { cat "$OUT"/hit.* 2>/dev/null | wc -l; }
 hitsof() { [ -s "$OUT/hit.$(tr / _ < "$OUT/t$1")" ] && wc -l < "$OUT/hit.$(tr / _ < "$OUT/t$1")" || echo 0; }
 
@@ -260,21 +264,48 @@ check "the second pane logged in again with the saved password ($A1 -> $(accepte
 check "two connections now ($C1 -> $(connections))" '[ "$(connections)" = $((C1 + 1)) ]'
 run "echo SECOND-\$((6*7)); hostname" 1.5
 shot p21-both-ssh-panes
-key ctrl+shift+s 1.5
-shot p22-plain-split-is-a-local-shell
-run "echo LOCAL-\$((6*7)); tty" 1.0
+A2=$(accepted)
+key ctrl+shift+s 5.0
+shot p22-plain-split-is-the-same-host
+check "a plain split of an SSH pane logged in again ($A2 -> $(accepted))" '[ "$(accepted)" -gt "$A2" ]'
+check "three connections now ($(connections))" '[ "$(connections)" = $((C1 + 2)) ]'
+run "echo THIRD-\$((6*7)); hostname" 1.5
+palette "down with a local shell" 1.5
+shot p22b-explicit-local-split
+run "echo LOCALPANE > \"\$O/localpane\"; tty" 1.0
+check "the explicit local split opened a shell, not a connection ($(connections))" '[ -s "$OUT/localpane" ] && [ "$(connections)" = $((C1 + 2)) ]'
 key alt+shift+Up 0.6
 run "exit" 2.0
 shot p23-remote-pane-ended
-check "exit in one SSH pane: the other connection stays ($(connections))" '[ "$(connections)" = "$C1" ] && alive'
+check "exit in one SSH pane: the other two connections stay ($(connections))" '[ "$(connections)" = $((C1 + 1)) ] && alive'
 check "no password in the app log" '! grep -aq "$PASSWORD" "$OUT/app.log"'
 check "the app did not crash" '! grep -aiq "panicked" "$OUT/app.log"'
+
+# --- 9b. a quick-connect pane: a plain split opens the same address again; a Private pane's plain
+# split is a local shell (and a toast says why: look at the shot)
+key ctrl+shift+n 0.8; $XI type "tester@127.0.0.1:$PORT_MODERN"; sleep 0.5
+key Return 2.5; $XI type "$PASSWORD"; key Return 4.0
+shot p22c-quick-pane
+QC=$(connections)
+key ctrl+shift+s 2.5; $XI type "$PASSWORD"; key Return 4.0
+shot p22d-quick-split-is-the-same-address
+check "a plain split of a quick-connect pane connected to the same address ($QC -> $(connections))" '[ "$(connections)" = $((QC + 1)) ]'
+key ctrl+shift+n 0.8; $XI type "tester@127.0.0.1:$PORT_MODERN"; sleep 0.5
+$XI click $((WX+PRIVATE_X)) $((WY+PRIVATE_Y)); sleep 0.4      # the "Private (save nothing)" box
+shot p22e-private-checked
+$XI click $((WX+949)) $((WY+87)); sleep 2.5      # Connect (the click on the box moved the keyboard off the field: Enter would not do)
+$XI type "$PASSWORD"; key Return 4.0
+PC=$(connections)
+key ctrl+shift+s 2.0
+shot p22f-private-split-is-local
+run "echo PRIVLOCAL > \"\$O/privlocal\"" 1.0
+check "a plain split of a Private pane opened a local shell, not a connection ($PC -> $(connections))" '[ -s "$OUT/privlocal" ] && [ "$(connections)" = "$PC" ]'
 
 # --- 10. a prompt that arrives in a pane hidden by a zoom: the zoom must not hide it
 key ctrl+shift+f 0.4; $XI type "Typed"; sleep 0.6; key Down 0.4; key Return 2.5   # a new tab: password prompt
 $XI type "$PASSWORD"; key Return 4.0
 run "echo TYPED-\$((6*7))" 1.0
-key ctrl+shift+s 1.5                       # a local shell below, active
+palette "down with a local shell" 1.5      # a local shell below, active (a plain split of an SSH pane is SSH)
 run "stty size > \"\$O/h_before\"" 0.6
 key alt+shift+Up 0.6                       # back to the SSH pane
 docker exec "$BASTION_CONTAINER" sh -c "pkill -9 -f 'sshd-session.*tester'" >/dev/null 2>&1

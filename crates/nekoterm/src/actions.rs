@@ -368,7 +368,7 @@ pub const KINDS: &[KindInfo] = &[
     ),
     plain("focus_search", "Search bookmarks", &["ctrl-shift-f"]),
     plain("new_bookmark", "New bookmark", &["ctrl-shift-o"]),
-    plain("new_group", "New group", &["ctrl-shift-g"]),
+    plain("new_group", "New group", &["ctrl-shift-f6"]),
     plain("settings", "Settings", &["ctrl-,"]),
     plain("command_palette", "Command palette", &["ctrl-shift-p"]),
     KindInfo {
@@ -530,13 +530,13 @@ pub const KINDS: &[KindInfo] = &[
                 id: "split_right_same_bookmark",
                 title: "Split pane right with the same bookmark",
                 args: &[("direction", "right")],
-                defaults: &["ctrl-alt-shift-d"],
+                defaults: &["ctrl-shift-f1"],
             },
             Preset {
                 id: "split_down_same_bookmark",
                 title: "Split pane down with the same bookmark",
                 args: &[("direction", "down")],
-                defaults: &["ctrl-alt-shift-s"],
+                defaults: &["ctrl-shift-f2"],
             },
             Preset {
                 id: "split_auto_same_bookmark",
@@ -648,10 +648,11 @@ pub const KINDS: &[KindInfo] = &[
         "Zoom pane / show all panes",
         &["ctrl-shift-z"],
     ),
-    // Default chords (rc.4): Ctrl+Alt+Shift+B (this tab) and +A (all tabs), a three-modifier chord
-    // so it is never pressed by a slip. The first run of such a chord asks (see `external` below:
+    // Default chords (rc.4): Ctrl+Shift+F3 (this tab) and F4 (all tabs). Function keys with Ctrl+Shift:
+    // no AltGr layout types a character with them (Ctrl+Alt+Shift+letter can be AltGr+Shift+letter), and
+    // they are not pressed by a slip. The first run of such a chord asks (see `external` below:
     // a chord that was not confirmed in the Settings dialog asks before its first run, showing what
-    // it does), and it cannot take a clipboard chord. Stopping is free (Ctrl+Alt+Shift+X).
+    // it does), and it cannot take a clipboard chord. Stopping is free (Ctrl+Shift+F5).
     KindInfo {
         id: "toggle_broadcast",
         title: "Broadcast typing to {scope}",
@@ -667,20 +668,20 @@ pub const KINDS: &[KindInfo] = &[
                 id: "toggle_broadcast_tab",
                 title: "Broadcast typing to this tab's panes (on / off)",
                 args: &[("scope", "tab")],
-                defaults: &["ctrl-alt-shift-b"],
+                defaults: &["ctrl-shift-f3"],
             },
             Preset {
                 id: "toggle_broadcast_all",
                 title: "Broadcast typing to all tabs (on / off)",
                 args: &[("scope", "all")],
-                defaults: &["ctrl-alt-shift-a"],
+                defaults: &["ctrl-shift-f4"],
             },
         ],
     },
     plain(
         "stop_broadcast",
         "Stop broadcast typing",
-        &["ctrl-alt-shift-x"],
+        &["ctrl-shift-f5"],
     ),
     // Alt+Shift+Page Up / Down: the page keys say "back / forward", and Alt+Shift is the family
     // the pane commands use. Checked free: no other default uses them, `terminal_use` does not
@@ -1048,13 +1049,25 @@ impl Action {
     pub fn is_external(&self) -> bool {
         self.kind().is_some_and(|k| k.external)
     }
+    /// Actions that open a session or a dialog: a held key must not open dozens (a split, a
+    /// reconnect, a rename dialog). They are not `external` (nothing outside the window is named).
+    fn once_per_press(&self) -> bool {
+        matches!(
+            self,
+            Action::SplitPane { .. }
+                | Action::SplitPaneLocal { .. }
+                | Action::SplitPaneSameBookmark { .. }
+                | Action::Reconnect
+                | Action::RenameTab
+        )
+    }
 
     /// What a key press that matched this action leads to. Key repeat (`held`: the key is being
     /// held down and the system repeats it) never runs an `external` action: one press is one
     /// run, whatever the repeat rate. The repeat is still taken (it does not reach the terminal as
     /// a typed character).
     pub fn on_key_press(&self, held: bool) -> KeyPress {
-        key_press(held, self.is_external())
+        key_press(held, self.is_external() || self.once_per_press())
     }
 
     /// For an `external` action that does not open a bookmark: the fixed word that stands for what
@@ -1727,32 +1740,32 @@ const NEW_DEFAULTS: &[(Action, &str)] = &[
     (Action::SwitchToTab { index: 9 }, "ctrl-alt-9"),
     // rc.4: keys for actions that had none.
     (Action::Reconnect, "ctrl-shift-r"),
-    (Action::NewGroup, "ctrl-shift-g"),
+    (Action::NewGroup, "ctrl-shift-f6"),
     (
         Action::SplitPaneSameBookmark {
             direction: SplitDirection::Right,
         },
-        "ctrl-alt-shift-d",
+        "ctrl-shift-f1",
     ),
     (
         Action::SplitPaneSameBookmark {
             direction: SplitDirection::Down,
         },
-        "ctrl-alt-shift-s",
+        "ctrl-shift-f2",
     ),
     (
         Action::ToggleBroadcast {
             scope: BroadcastScope::Tab,
         },
-        "ctrl-alt-shift-b",
+        "ctrl-shift-f3",
     ),
     (
         Action::ToggleBroadcast {
             scope: BroadcastScope::All,
         },
-        "ctrl-alt-shift-a",
+        "ctrl-shift-f4",
     ),
-    (Action::StopBroadcast, "ctrl-alt-shift-x"),
+    (Action::StopBroadcast, "ctrl-shift-f5"),
 ];
 
 fn default_chords(a: &Action) -> Vec<Chord> {
@@ -3846,6 +3859,32 @@ mod tests {
     }
 
     #[test]
+    fn a_held_key_does_not_split_or_reconnect_over_and_over() {
+        let split = |d| Action::SplitPane { direction: d };
+        for a in [
+            split(SplitDirection::Right),
+            Action::SplitPaneLocal {
+                direction: SplitDirection::Down,
+            },
+            Action::SplitPaneSameBookmark {
+                direction: SplitDirection::Right,
+            },
+            Action::Reconnect,
+            Action::RenameTab,
+        ] {
+            assert_eq!(a.on_key_press(true), KeyPress::IgnoreRepeat, "{}", a.text());
+            assert_eq!(a.on_key_press(false), KeyPress::Run, "{}", a.text());
+        }
+        // Not an external action, though: it needs no confirmation of its binding.
+        assert!(!Action::Reconnect.is_external());
+        // Ordinary actions keep their repeat.
+        let next = Action::CycleTab {
+            direction: TabDirection::Next,
+        };
+        assert_eq!(next.on_key_press(true), KeyPress::Run);
+    }
+
+    #[test]
     fn running_a_quick_command_is_external_bindable_and_not_listed() {
         let a = parse("run_quick_command:id=0b7f-c1").expect("parses");
         assert_eq!(
@@ -3892,12 +3931,12 @@ mod tests {
         let cast = |s| Action::ToggleBroadcast { scope: s };
         vec![
             (Action::Reconnect, "ctrl-shift-r"),
-            (Action::NewGroup, "ctrl-shift-g"),
-            (split(SplitDirection::Right), "ctrl-alt-shift-d"),
-            (split(SplitDirection::Down), "ctrl-alt-shift-s"),
-            (cast(BroadcastScope::Tab), "ctrl-alt-shift-b"),
-            (cast(BroadcastScope::All), "ctrl-alt-shift-a"),
-            (Action::StopBroadcast, "ctrl-alt-shift-x"),
+            (Action::NewGroup, "ctrl-shift-f6"),
+            (split(SplitDirection::Right), "ctrl-shift-f1"),
+            (split(SplitDirection::Down), "ctrl-shift-f2"),
+            (cast(BroadcastScope::Tab), "ctrl-shift-f3"),
+            (cast(BroadcastScope::All), "ctrl-shift-f4"),
+            (Action::StopBroadcast, "ctrl-shift-f5"),
         ]
     }
 

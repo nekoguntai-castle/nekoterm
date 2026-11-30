@@ -122,7 +122,8 @@ impl Root {
         let Some(tab) = self.ws.tabs.get(idx) else {
             return;
         };
-        let (tab_id, initial) = (tab.id, tab.title.clone());
+        // Only a name the person gave is put in the field: the automatic label is not a name.
+        let (tab_id, initial) = (tab.id, tab.name.clone().unwrap_or_default());
         let this = cx.entity();
         let spec = app::PromptSpec {
             title: "Rename tab".into(),
@@ -158,15 +159,18 @@ impl Root {
         }
     }
 
-    /// Give the tab `tab_id` the name `name` (cleaned; empty restores the automatic label).
+    /// Give the tab `tab_id` the name `answer`. An empty answer, or one equal to the tab's
+    /// automatic label (or a "…" cut of it), restores the automatic label (`name_to_store`).
     fn set_tab_name(
         &mut self,
         tab_id: u64,
-        name: &str,
+        answer: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.ws.set_tab_name(tab_id, Some(name.to_string())) {
+        let auto = self.ws.auto_label(tab_id).unwrap_or_default();
+        let name = crate::tab_label::name_to_store(answer, &auto);
+        if self.ws.set_tab_name(tab_id, name) {
             self.refresh_titles(window, cx);
             cx.notify();
         }

@@ -230,6 +230,16 @@ impl StreamView {
         self.term.clone()
     }
 
+    /// This tab was retargeted by "Edit and retry" (see `SshView::is_edited`).
+    pub fn is_edited(&self) -> bool {
+        self.edited
+    }
+
+    /// The host or port this tab is pointed at now, as a label.
+    pub fn current_label(&self) -> String {
+        self.plan.host()
+    }
+
     pub fn title(&self, cx: &App) -> String {
         match &self.term {
             Some(t) => t.read(cx).title.clone(),
@@ -910,6 +920,7 @@ impl StreamView {
             s.port = t.host;
         }
         self.edited = true;
+        cx.emit(StreamEvent::TitleChanged);
         // The log of this attempt describes the edited target.
         let host = self.plan.host();
         if let Some(l) = self.settings.log.as_mut() {
