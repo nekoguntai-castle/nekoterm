@@ -83,14 +83,16 @@ start_app() {
   sleep 1.2
   $XI move $((WX+600)) $((WY+300))
 }
-# Pixels of exactly the accent colour (the zoom chip's border, the tab's "zoom" marker) in a box of
+# Pixels of the accent FILL colour of the default theme (#2976c9, within 12 per channel) (the zoom chip's border, the tab's
+# "zoom" marker border; only borders count: the marker's text and the active pane border use the
+# lighter accent_fg, so the count is the marker's 1 px outline, well over the 20 the checks need) in a box of
 # a shot: the chip is at the zoomed pane's bottom right, the marker beside the tab title. The pane
 # border of an unzoomed tab lies outside both boxes.
 accentpx() { python3 -W ignore -c "
 import sys
 from PIL import Image
 im = Image.open(sys.argv[1]).convert('RGB').crop(tuple(int(v) for v in sys.argv[2:6]))
-print(sum(1 for p in im.getdata() if p == (36, 114, 200)))" "$OUT/$1.png" "$2" "$3" "$4" "$5"; }
+print(sum(1 for p in im.getdata() if all(abs(a - b) <= 12 for a, b in zip(p, (41, 118, 201)))))" "$OUT/$1.png" "$2" "$3" "$4" "$5"; }
 chippx() { accentpx "$1" 900 605 990 636; }
 tabpx() { accentpx "$1" 45 4 240 26; }
 hits() { cat "$OUT"/hit.* 2>/dev/null | wc -l; }

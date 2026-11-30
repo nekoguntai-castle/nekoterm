@@ -1837,7 +1837,7 @@ impl SettingsDialog {
                 .cursor_pointer()
                 .on_click(cx.listener(move |this, _e, _w, cx| this.preview_theme(id.clone(), cx)))
                 .child(label);
-            list = list.child(crate::ui::widgets::focus_ring(row, p));
+            list = list.child(crate::ui::widgets::focus_ring_edge(row, p));
         }
         let shown = themes.iter().find(|t| t.id == self.selected_theme).cloned();
         self.te_sync(shown.as_ref(), cx);
@@ -2434,7 +2434,7 @@ impl Render for SettingsDialog {
                     let _ = window;
                 }))
                 .child(*name);
-            nav = nav.child(crate::ui::widgets::focus_ring(item, &p));
+            nav = nav.child(crate::ui::widgets::focus_ring_edge(item, &p));
         }
         let searching = !self.search.read(cx).text().is_empty();
         let right = scroll_container("settings-pane", &self.scroll, &p)

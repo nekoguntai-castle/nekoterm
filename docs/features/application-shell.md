@@ -55,8 +55,8 @@ behaviour of the window itself.
   Derived tokens adapt: when a theme's accent is too weak for text, `accent_fg` is a lighter or darker variant of it
   (the fill keeps the theme's accent); a too-light accent fill is pulled toward the ground until the ring is 3 : 1 from
   it; dim text and the ring move toward white or black as far as needed. This applies to imported themes too, so a theme
-  can look different from its own file in the chrome, never unreadable. The sidebar button shows "sidebar shown" as a
-  pressed-in look (fill and a bar under it), not by colour alone. The unit test
+  can look different from its own file in the chrome, never unreadable. Not covered: contrast over a background picture or a see-through window, and per-profile theme overrides (same derivation, not asserted by the test). The sidebar button shows "sidebar shown" as a
+  pressed-in look (fill and a bar under it), not by colour alone. Segmented controls draw the ring inside (their box clips anything outside). The unit test
   `every_builtin_theme_meets_the_contrast_floors` fails below these floors for any built-in theme.
 * **Import / export**: JSON export (passwords only when encrypted with a passphrase; it proposes a file in your Documents folder
   (`NEKOTERM_EXPORT_DIR` overrides), asks before replacing a file and never writes over the live database), import of NekoTerm
