@@ -1698,6 +1698,7 @@ impl Render for TerminalView {
         });
         let mut root = div()
             .id("terminal")
+            .overflow_hidden()
             .relative()
             .size_full()
             .bg(bg)
