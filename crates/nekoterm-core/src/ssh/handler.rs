@@ -20,38 +20,81 @@ use std::time::{Duration, Instant};
 use tokio::sync::watch;
 
 /// A deadline that does not run while the user is answering a prompt.
+///
+/// While a question is open ([`Deadline::asking`]) the clock is stopped: [`Deadline::run`] does
+/// not fail then, however long the user takes, and the time the question was open is added to
+/// the deadline when it closes. (Before rc.5's fix the time was only added after the answer, so a
+/// question still open when the deadline passed ended the connection with "Timed out".)
 #[derive(Clone)]
-pub(crate) struct Deadline(Arc<Mutex<Instant>>);
+pub(crate) struct Deadline(Arc<watch::Sender<Clock>>);
+
+#[derive(Clone, Copy)]
+struct Clock {
+    at: Instant,
+    /// Questions open now.
+    asking: usize,
+}
+
+/// Restarts the clock when the question it stands for closes (answered, cancelled or dropped).
+struct Asking<'a> {
+    deadline: &'a Deadline,
+    since: Instant,
+}
+
+impl Drop for Asking<'_> {
+    fn drop(&mut self) {
+        let open = self.since.elapsed();
+        self.deadline.0.send_modify(|c| {
+            c.asking = c.asking.saturating_sub(1);
+            c.at += open;
+        });
+    }
+}
 
 impl Deadline {
     pub fn new(after: Duration) -> Deadline {
-        Deadline(Arc::new(Mutex::new(Instant::now() + after)))
+        let (tx, _) = watch::channel(Clock {
+            at: Instant::now() + after,
+            asking: 0,
+        });
+        Deadline(Arc::new(tx))
     }
-    pub fn at(&self) -> Instant {
-        *self
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    fn clock(&self) -> Clock {
+        *self.0.borrow()
     }
-    pub fn extend(&self, by: Duration) {
-        *self
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) += by;
+    /// Run `fut`, a question to the user: the clock stands still until it returns.
+    pub async fn asking<T>(&self, fut: impl std::future::Future<Output = T>) -> T {
+        self.0.send_modify(|c| c.asking += 1);
+        let _restart = Asking {
+            deadline: self,
+            since: Instant::now(),
+        };
+        fut.await
     }
-    /// Run `fut`, failing with a timeout error when the deadline passes.
+    /// Run `fut`, failing with a timeout error when the deadline passes (never while a question
+    /// is open).
     pub async fn run<T>(
         &self,
         stage: &'static str,
         fut: impl std::future::Future<Output = T>,
     ) -> Result<T, SshError> {
         tokio::pin!(fut);
+        let mut changes = self.0.subscribe();
         loop {
-            let at = self.at();
+            let now = *changes.borrow_and_update();
+            if now.asking > 0 {
+                tokio::select! {
+                    r = &mut fut => return Ok(r),
+                    _ = changes.changed() => {}
+                }
+                continue;
+            }
             tokio::select! {
                 r = &mut fut => return Ok(r),
-                () = tokio::time::sleep_until(tokio::time::Instant::from_std(at)) => {
-                    if self.at() <= at {
+                _ = changes.changed() => {}
+                () = tokio::time::sleep_until(tokio::time::Instant::from_std(now.at)) => {
+                    let c = self.clock();
+                    if c.asking == 0 && c.at <= now.at {
                         return Err(SshError::Timeout { stage });
                     }
                 }
@@ -59,7 +102,6 @@ impl Deadline {
         }
     }
 }
-
 /// Shared between a connection and its handler: set once when the transport dies.
 pub(crate) struct LossSignal(watch::Sender<Option<SshError>>);
 
@@ -141,10 +183,7 @@ pub(crate) struct ClientHandler {
 
 impl ClientHandler {
     async fn prompt<T>(&self, fut: impl std::future::Future<Output = T>) -> T {
-        let t0 = Instant::now();
-        let r = fut.await;
-        self.deadline.extend(t0.elapsed());
-        r
+        self.deadline.asking(fut).await
     }
 
     /// This key was accepted earlier by this private connection under the same circumstances
@@ -485,5 +524,62 @@ impl client::Handler for ClientHandler {
                 Err(e)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// rc.5 on-screen check: a host-key question answered after the connect timeout had passed
+    /// ended in "Timed out". The deadline must not run out while the user is being asked, even
+    /// when the question is still open at the moment it would have passed.
+    #[test]
+    fn the_deadline_does_not_run_out_while_the_user_is_asked() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("runtime");
+        rt.block_on(async {
+            let d = Deadline::new(Duration::from_millis(100));
+            let asked = d.clone();
+            let r = d
+                .run("SSH handshake", async move {
+                    // The question stays open three times as long as the whole time limit.
+                    asked
+                        .asking(tokio::time::sleep(Duration::from_millis(300)))
+                        .await;
+                    7
+                })
+                .await;
+            assert!(matches!(r, Ok(7)), "timed out while asking: {r:?}");
+        });
+    }
+
+    #[test]
+    fn the_deadline_still_runs_when_nobody_is_asked() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("runtime");
+        rt.block_on(async {
+            let d = Deadline::new(Duration::from_millis(50));
+            let r = d
+                .run("SSH handshake", tokio::time::sleep(Duration::from_secs(5)))
+                .await;
+            assert!(matches!(r, Err(SshError::Timeout { .. })));
+            // Time spent after a question was answered counts again.
+            let d = Deadline::new(Duration::from_millis(100));
+            let asked = d.clone();
+            let r = d
+                .run("SSH handshake", async move {
+                    asked
+                        .asking(tokio::time::sleep(Duration::from_millis(30)))
+                        .await;
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                })
+                .await;
+            assert!(matches!(r, Err(SshError::Timeout { .. })));
+        });
     }
 }
