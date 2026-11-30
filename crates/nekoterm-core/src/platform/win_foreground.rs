@@ -371,6 +371,46 @@ fn foreground_pid(shell_pid: u32) -> Option<u32> {
     Some(picked.pid)
 }
 
+/// Does any process the shell started still run, on any console or none (a GUI program, the
+/// worker of `Start-Job`, a program started with `start`)? A descendant that cannot be asked about
+/// (another user's, an elevated one) makes the answer `Unknown`, never `None`. A program whose
+/// parent already ended is not found (its parent id leads nowhere): a known limit.
+pub(super) fn other_procs(shell_pid: u32) -> super::super::SessionProcs {
+    use super::super::SessionProcs;
+    let Some(sh) = open(shell_pid, PROCESS_QUERY_LIMITED_INFORMATION) else {
+        return SessionProcs::Unknown;
+    };
+    let Some((created, false)) = times(&sh) else {
+        return SessionProcs::Unknown;
+    };
+    let edges = snapshot();
+    if edges.is_empty() {
+        return SessionProcs::Unknown;
+    }
+    let mut unreadable = false;
+    let nodes = descendants(
+        Node {
+            pid: shell_pid,
+            created,
+        },
+        &edges,
+        &mut |pid| match open(pid, PROCESS_QUERY_LIMITED_INFORMATION).and_then(|h| times(&h)) {
+            Some((created, _)) => Some(created),
+            None => {
+                unreadable = true;
+                None
+            }
+        },
+    );
+    if nodes.iter().any(|n| is_alive(n.pid)) {
+        SessionProcs::Some
+    } else if unreadable {
+        SessionProcs::Unknown
+    } else {
+        SessionProcs::None
+    }
+}
+
 /// Is the process still running? (`false` also when it cannot be asked about.)
 fn is_alive(pid: u32) -> bool {
     open(pid, PROCESS_QUERY_LIMITED_INFORMATION)

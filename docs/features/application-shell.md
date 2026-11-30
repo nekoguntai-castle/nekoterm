@@ -197,8 +197,8 @@ behaviour of the window itself.
   session that has text (`kept`), so a failed attempt does not lose it. The terminal view is new, so an open find bar closes.
 * **Close questions** (`close_ask.rs`). `needs_question(live, session)`: a live remote session always asks. A local shell is idle, and
   skips the question, only when shell integration says it waits at its prompt (`ShellState::prompt_state`: the last mark is a prompt with
-  no output mark after it), `platform::shell_in_foreground` says the shell is in the foreground (not `platform::foreground`, which gives nothing for a PowerShell: an idle PowerShell tab always asked until the rc.4 on-screen pass), and `platform::session_procs` finds no other live
-  process in its session (Linux `/proc`; Windows answers none, since its foreground already looks at the console's descendants). Anything
+  no output mark after it, and the shell has sent an output mark (C) at least once in this session: PowerShell without PSReadLine never sends C, and a nested PowerShell prompt sends no marks), `platform::shell_in_foreground` says the shell is in the foreground (not `platform::foreground`, which gives nothing for a PowerShell: an idle PowerShell tab always asked until the rc.4 on-screen pass), and `platform::session_procs` finds no other live
+  process in its session (Linux `/proc`; Windows: no live descendant of the shell on any console, so a GUI program or a `Start-Job` worker asks; work on other threads of a PowerShell, `Start-ThreadJob` and runspaces, is not seen). Anything
   else asks: no marks, an `exec`ed or profile program, in-process work (PowerShell, batch builtins), a background job, "cannot tell". An
   ended session never asks. Used by close tab, close pane and quit.
 

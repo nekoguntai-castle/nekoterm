@@ -558,8 +558,9 @@ impl TerminalView {
     }
 
     /// Closing this local pane needs the "still has a running session" question unless every
-    /// piece of evidence says it is idle (`close_ask`): the prompt marks, the OS foreground (read
-    /// now, not from a cache that may be a moment old) and the shell's session.
+    /// piece of evidence says it is idle (`close_ask`): the prompt marks, the OS foreground (on
+    /// Windows an answer up to 250 ms old, `win_foreground::CACHE_TTL`; elsewhere read now) and
+    /// the other programs the shell started.
     pub fn needs_close_question(&self) -> bool {
         use crate::close_ask::{Foreground, LocalLook, Prompt, Session, needs_question};
         let live = self.session_live();
