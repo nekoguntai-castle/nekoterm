@@ -1456,7 +1456,12 @@ impl Root {
                         left_panel::split_from_pointer(pos, y, h - g)
                     };
                     d1.update(cx, |r, cx| {
-                        r.panel.files_split = f;
+                        // Each arrangement keeps its own fraction (`PanelState::sbs_split`).
+                        if sbs {
+                            r.panel.sbs_split = f;
+                        } else {
+                            r.panel.files_split = f;
+                        }
                         cx.notify();
                     })
                 },
@@ -1468,8 +1473,12 @@ impl Root {
                             .get()
                             .map_or(400.0, |m| if sbs { m.2 } else { m.3 })
                             .max(1.0);
-                        r.panel.files_split =
-                            left_panel::clamp_split(f64::from(r.panel.files_split + d / len));
+                        let split = if sbs {
+                            &mut r.panel.sbs_split
+                        } else {
+                            &mut r.panel.files_split
+                        };
+                        *split = left_panel::clamp_split(f64::from(*split + d / len));
                         r.save_panel(cx);
                         cx.notify();
                     })
