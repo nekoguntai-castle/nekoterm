@@ -430,7 +430,6 @@ pub fn paste_needs_question(text: &str, receivers: usize) -> bool {
 mod tests {
     use super::*;
     use crate::ui::panes::Axis;
-    use crate::ui::tabs::after_close;
 
     fn ids(n: usize) -> Vec<PaneId> {
         (0..n).map(|_| PaneId::alloc()).collect()
@@ -771,12 +770,11 @@ mod tests {
                 self.b.active_closed(id);
             }
             self.rec(false);
-            if let crate::ui::panes::TabFate::Removed { tab, .. } = fate {
+            if let crate::ui::panes::TabFate::Removed { .. } = fate {
                 if self.ws.is_empty() {
                     return;
                 }
-                let a = after_close(self.ws.active, tab, self.ws.tabs.len());
-                self.select(a);
+                self.select(self.ws.active);
             }
         }
     }

@@ -1909,6 +1909,9 @@ impl Keymap {
         }
 
         // One entry per action: the canonical spelling wins, the others are reported by name.
+        // Keep the winning raw `(key, value)` per action so later passes (`PROTECTED`, new
+        // defaults) see overrides written under non-canonical spellings as well.
+        let mut applied: HashMap<Action, (&str, &str)> = HashMap::new();
         for (a, entries) in groups {
             let canon = a.text();
             let win = entries.iter().position(|(k, _)| **k == canon).unwrap_or(0);
@@ -1927,6 +1930,7 @@ impl Keymap {
             let (k, v) = entries[win];
             match stored_chord(v) {
                 Ok(chords) => {
+                    applied.insert(a.clone(), (k.as_str(), v.as_str()));
                     km.bound.insert(a, chords);
                 }
                 Err(why) => km.reject(k, v, format!("not applied: {why}")),
@@ -1939,9 +1943,9 @@ impl Keymap {
                 continue;
             }
             // Stored as "unbound": a protected action cannot be unbound by a file.
-            if let Some(v) = overrides.get(&a.text()) {
+            if let Some((k, v)) = applied.remove(a) {
                 km.reject(
-                    &a.text(),
+                    k,
                     v,
                     format!(
                         "not applied: \"{}\" must keep a working shortcut and cannot be unbound",
@@ -1951,9 +1955,9 @@ impl Keymap {
             }
             km.bound.insert(a.clone(), def);
         }
-        km.protect(overrides);
+        km.protect(&mut applied);
         km.apply_retired(retired);
-        km.drop_new_defaults_taken_by_user_bindings(overrides);
+        km.drop_new_defaults_taken_by_user_bindings(&applied);
         km.reindex();
         km
     }
@@ -2002,16 +2006,19 @@ impl Keymap {
     /// stored binding uses the chord, the action goes without its new default (it is still in the
     /// palette and Settings, and can be bound there). Without this the update would make the
     /// user's own shortcut a conflict, which runs neither action.
-    fn drop_new_defaults_taken_by_user_bindings(&mut self, overrides: &BTreeMap<String, String>) {
+    fn drop_new_defaults_taken_by_user_bindings(
+        &mut self,
+        applied: &HashMap<Action, (&str, &str)>,
+    ) {
         for (a, chord) in NEW_DEFAULTS {
-            if overrides.contains_key(&a.text()) {
+            if applied.contains_key(a) {
                 continue;
             }
             let Some(c) = Chord::parse(chord) else {
                 continue;
             };
             let user_chord = |o: &Action, cs: &Vec<Chord>| {
-                overrides.contains_key(&o.text()) && cs.contains(&c)
+                applied.contains_key(o) && cs.contains(&c)
                     || self.retired_chords.get(o).is_some_and(|r| r.contains(&c))
             };
             let taken = self.bound.iter().any(|(o, cs)| o != a && user_chord(o, cs));
@@ -2025,7 +2032,7 @@ impl Keymap {
     /// with another action goes back to its default (its stored entry is reported); any other
     /// action that shares a protected action's chord loses it (that entry is reported, kept as
     /// stored, and the action falls back to its own default).
-    fn protect(&mut self, overrides: &BTreeMap<String, String>) {
+    fn protect(&mut self, applied: &mut HashMap<Action, (&str, &str)>) {
         let shared = |km: &Keymap, c: &Chord, a: &Action| {
             km.bound.iter().any(|(o, cs)| o != a && cs.contains(c))
         };
@@ -2036,9 +2043,9 @@ impl Keymap {
             }
             let cur = self.chords(a).to_vec();
             if cur != def && cur.iter().any(|c| shared(self, c, a)) {
-                if let Some(v) = overrides.get(&a.text()) {
+                if let Some((k, v)) = applied.remove(a) {
                     self.reject(
-                        &a.text(),
+                        k,
                         v,
                         format!(
                             "not applied: that key is also used by another action, and \"{}\" must keep a working shortcut",
@@ -2058,12 +2065,11 @@ impl Keymap {
                     .map(|(o, _)| o.clone())
                     .collect();
                 for b in others {
-                    let key = b.text();
-                    let Some(v) = overrides.get(&key) else {
+                    let Some((k, v)) = applied.remove(&b) else {
                         continue;
                     };
                     self.reject(
-                        &key,
+                        k,
                         v,
                         format!(
                             "not applied: {} stays with \"{}\", which must keep it",
@@ -2128,8 +2134,12 @@ impl Keymap {
             .cloned()
             .collect();
         for k in stale {
-            self.unparsed.remove(&k);
+            let had = self.unparsed.remove(&k).is_some();
+            let before = self.problems.len();
             self.problems.retain(|p| p.over_limit > 0 || p.key != k);
+            if had && self.problems.len() == before {
+                self.unlisted_problems = self.unlisted_problems.saturating_sub(1);
+            }
         }
         // The action's key was set here: a retired entry for it goes (its chords already went
         // with the action's old chords).
@@ -2157,7 +2167,11 @@ impl Keymap {
             return false;
         }
         let had = self.unparsed.remove(key).is_some();
+        let before = self.problems.len();
         self.problems.retain(|p| p.over_limit > 0 || p.key != key);
+        if had && self.problems.len() == before {
+            self.unlisted_problems = self.unlisted_problems.saturating_sub(1);
+        }
         had
     }
 
@@ -4179,5 +4193,67 @@ mod tests {
                 "no default: the plain split is the key"
             );
         }
+    }
+
+    #[test]
+    fn non_canonical_override_key_cannot_bypass_protected_or_new_defaults() {
+        // A percent-encoded argument parses to the same Action under a non-canonical raw key.
+        let non_canon = "cycle_tab:direction=%6eext";
+        let parsed = parse(non_canon).expect("non-canonical key parses");
+        assert_ne!(non_canon, parsed.text());
+
+        // Attempting to bind it to Settings' protected default chord must be rejected rather
+        // than leaving both actions sharing the chord.
+        let settings_chord = default_chords(&Action::Settings)
+            .first()
+            .expect("Settings has a default")
+            .to_string_canonical();
+        let km = Keymap::from_overrides(&map(&[(non_canon, &settings_chord)]));
+        assert_eq!(
+            km.lookup(&chord(&settings_chord)),
+            Some(Action::Settings),
+            "protected action keeps its shortcut"
+        );
+        assert!(
+            km.problems().iter().any(|p| p.key == non_canon),
+            "non-canonical offending key is reported as a problem"
+        );
+        assert!(km.conflicts().is_empty(), "no conflict left behind");
+
+        // A user binding written under a non-canonical key also beats a NEW_DEFAULTS chord.
+        let (new_action, new_chord) = NEW_DEFAULTS[0].clone();
+        let km = Keymap::from_overrides(&map(&[(non_canon, new_chord)]));
+        assert_eq!(
+            km.lookup(&chord(new_chord)),
+            Some(parsed),
+            "non-canonical user binding wins over new default"
+        );
+        assert!(
+            !km.chords(&new_action).contains(&chord(new_chord)),
+            "new default chord dropped cleanly"
+        );
+        assert!(km.conflicts().is_empty(), "no conflict left behind");
+    }
+
+    #[test]
+    fn remove_problem_and_changed_decrement_unlisted_problem_count() {
+        let mut raw = BTreeMap::new();
+        for i in 0..(MAX_PROBLEMS + 3) {
+            raw.insert(format!("unknown_action_{i:03}"), "alt-x".into());
+        }
+        let mut km = Keymap::from_overrides(&raw);
+        assert_eq!(km.problems().len(), MAX_PROBLEMS);
+        assert_eq!(km.problem_count(), MAX_PROBLEMS + 3);
+
+        // Removing an unlisted problem (beyond MAX_PROBLEMS) decrements problem_count.
+        let unlisted_key = format!("unknown_action_{:03}", MAX_PROBLEMS + 2);
+        assert!(
+            !km.problems().iter().any(|p| p.key == unlisted_key),
+            "key is in the unlisted tail"
+        );
+        assert!(km.remove_problem(&unlisted_key));
+        assert_eq!(km.problem_count(), MAX_PROBLEMS + 2);
+        assert!(!km.remove_problem(&unlisted_key));
+        assert_eq!(km.problem_count(), MAX_PROBLEMS + 2);
     }
 }

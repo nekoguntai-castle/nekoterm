@@ -532,16 +532,19 @@ impl PanelState {
 ///   while the stored choice is the same one.
 ///
 /// `current`: the panel's state and the mode the user chose, None before the first read.
+/// `pending_writes`: number of panel saves currently in flight; while any write is pending,
+/// reloads cannot overwrite the user's in-flight panel choice.
 /// Returns the new state and chosen mode, or None to keep the panel as it is.
 pub fn on_reload(
     current: Option<(PanelState, PanelMode)>,
     stored: PanelState,
     read_gen: u64,
     written_gen: u64,
+    pending_writes: u64,
 ) -> Option<(PanelState, PanelMode)> {
     match current {
         None => Some((stored, stored.mode)),
-        Some(_) if read_gen <= written_gen => None,
+        Some(_) if pending_writes > 0 || read_gen <= written_gen => None,
         Some((cur, saved)) => {
             let mut s = stored;
             if cur.mode != saved && stored.mode == saved {
@@ -1076,7 +1079,7 @@ mod tests {
             mode: PanelMode::Both,
             ..PanelState::default()
         };
-        let (first, saved) = on_reload(None, stored, 1, 0).expect("the first read applies");
+        let (first, saved) = on_reload(None, stored, 1, 0, 0).expect("the first read applies");
         assert_eq!((first.mode, saved), (PanelMode::Both, PanelMode::Both));
         let clicked = PanelState {
             mode: PanelMode::Files,
@@ -1084,11 +1087,17 @@ mod tests {
         };
         // The click was written when read 5 was the latest started: reads up to 5 are stale.
         assert_eq!(
-            on_reload(Some((clicked, PanelMode::Files)), stored, 5, 5),
+            on_reload(Some((clicked, PanelMode::Files)), stored, 5, 5, 0),
             None
         );
         assert_eq!(
-            on_reload(Some((clicked, PanelMode::Files)), stored, 3, 5),
+            on_reload(Some((clicked, PanelMode::Files)), stored, 3, 5, 0),
+            None
+        );
+        // While a write is in flight (`pending_writes > 0`), even a newer read cannot overwrite
+        // the panel's local state before the write commits and latches `written_gen`.
+        assert_eq!(
+            on_reload(Some((clicked, PanelMode::Files)), stored, 6, 0, 1),
             None
         );
         // A read that started after the write is a real change and applies.
@@ -1097,7 +1106,7 @@ mod tests {
             ..stored
         };
         let (s, saved) =
-            on_reload(Some((clicked, PanelMode::Files)), imported, 6, 5).expect("applies");
+            on_reload(Some((clicked, PanelMode::Files)), imported, 6, 5, 0).expect("applies");
         assert_eq!(
             (s.mode, s.side, saved),
             (PanelMode::Both, FilesSide::Local, PanelMode::Both)
@@ -1114,7 +1123,8 @@ mod tests {
             mode: PanelMode::Both,
             ..stored
         };
-        let (s, saved) = on_reload(Some((now, PanelMode::Files)), stored, 9, 1).expect("applies");
+        let (s, saved) =
+            on_reload(Some((now, PanelMode::Files)), stored, 9, 1, 0).expect("applies");
         assert_eq!((s.mode, saved), (PanelMode::Both, PanelMode::Files));
     }
 
