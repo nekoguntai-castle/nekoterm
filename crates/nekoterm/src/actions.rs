@@ -1514,7 +1514,9 @@ impl Chord {
             parts.push("Shift".into());
         }
         let mut k = self.key.clone();
-        if k.chars().count() == 1 {
+        if let Some(named) = two_word_key(&k) {
+            k = named.to_string();
+        } else if k.chars().count() == 1 {
             k = k.to_uppercase();
         } else if let Some(f) = k.get(..1) {
             k = f.to_uppercase() + &k[1..];
@@ -1522,6 +1524,15 @@ impl Chord {
         parts.push(k);
         parts.join("+")
     }
+}
+
+/// Key names of two words, written the way keyboards label them.
+fn two_word_key(key: &str) -> Option<&'static str> {
+    Some(match key {
+        "pageup" => "PageUp",
+        "pagedown" => "PageDown",
+        _ => return None,
+    })
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2698,6 +2709,15 @@ mod tests {
         assert_eq!(minus.key, "-");
         assert_eq!(Chord::parse("ctrl-,").expect("comma").key, ",");
         assert_eq!(Chord::parse("ctrl-tab").expect("tab").pretty(), "Ctrl+Tab");
+        // rc.4 on-screen follow-up: the sheet said "Pageup" and "Pagedown".
+        assert_eq!(
+            Chord::parse("ctrl-alt-pageup").expect("pgup").pretty(),
+            "Ctrl+Alt+PageUp"
+        );
+        assert_eq!(
+            Chord::parse("ctrl-alt-pagedown").expect("pgdn").pretty(),
+            "Ctrl+Alt+PageDown"
+        );
         assert!(Chord::parse("").is_none());
         assert!(Chord::parse("ctrl-").is_none());
         assert!(Chord::parse("ctrl a").is_none());
