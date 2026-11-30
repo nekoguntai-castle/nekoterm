@@ -116,27 +116,41 @@ impl Root {
                 .map(str::to_string)
         };
         let f = |k: &str| settings.extra.get(k).and_then(|v| v.as_f64());
-        // Read once: every settings write (the panel's own included) reloads the settings, and a
-        // read that started before a click landed would put the old mode back (the Show switch
-        // may have seemed to ignore a click). After the first read the panel's state is its own.
+        // Every settings write (the panel's own included) reloads the settings. A read that
+        // started before the panel's last write landed is older than the panel's own state and
+        // is dropped (it put an old Show mode back); a newer one (an import) applies.
         let stored = PanelState::from_settings(s, f);
-        let (state, first) = left_panel::on_reload(self.panel_loaded.then_some(self.panel), stored);
-        self.panel = state;
-        if first {
+        let current = self
+            .panel_loaded
+            .then_some((self.panel, self.panel_saved_mode));
+        let read = self.applying_read.unwrap_or(u64::MAX);
+        if let Some((state, saved)) =
+            left_panel::on_reload(current, stored, read, self.panel_written_gen)
+        {
+            self.panel = state;
+            self.panel_saved_mode = saved;
             self.panel_loaded = true;
-            self.panel_saved_mode = self.panel.mode;
         }
         self.ensure_local(window, cx);
     }
 
     /// Write the panel state. The view mode is the one the user chose (`panel_saved_mode`): a
-    /// shortcut that shows the bookmark list for now never becomes the saved choice.
+    /// shortcut that shows the bookmark list for now never becomes the saved choice. One write
+    /// for all the keys; once it has landed, reads that started before it are known to be older
+    /// than the panel (see `load_panel`).
     fn save_panel(&self, cx: &mut Context<Self>) {
         let mut kept = self.panel;
         kept.mode = self.panel_saved_mode;
-        for (k, v) in kept.to_settings() {
-            self.save_extra(k, v, cx);
-        }
+        let values = kept.to_settings();
+        app::with_store(
+            cx,
+            move |s| {
+                for (k, v) in values {
+                    let _ = s.store().set_setting_raw(k, v);
+                }
+            },
+            |root: &mut Root, _, _| root.panel_written_gen = root.read_gen,
+        );
     }
 
     pub(super) fn ensure_local(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -202,6 +216,12 @@ impl Root {
 
     /// Bookmark shortcuts need the list on screen: add it to the panel when it is hidden.
     pub(super) fn ensure_bookmarks_visible(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // In a panel too short for both, Both shows the bookmarks only as a bar: ask for the list
+        // itself, or the shortcut would put the keyboard in a field that is not drawn.
+        if !self.prefer_bookmarks {
+            self.prefer_bookmarks = true;
+            cx.notify();
+        }
         if !self.panel.mode.shows_bookmarks() {
             // For now only: the user's saved choice (`panel_saved_mode`) is not touched.
             self.panel.mode = PanelMode::Both;
@@ -423,7 +443,16 @@ impl Root {
             .as_ref()
             .filter(|_| self.panel.side.shows_local())
             .map(|(l, _)| l.focus_handle(cx));
-        if let Some(h) = remote.or(local) {
+        // In a panel too short for everything, the side that takes the keyboard is the one shown
+        // (the files rather than the bookmarks, this browser rather than the other).
+        self.prefer_bookmarks = false;
+        let target = match (remote, local) {
+            (Some(h), _) => Some((h, Which::Remote)),
+            (None, Some(h)) => Some((h, Which::Local)),
+            _ => None,
+        };
+        if let Some((h, side)) = target {
+            self.files_active = side;
             window.focus(&h);
             self.sync_focus(window, cx);
         }
@@ -504,11 +533,27 @@ impl Root {
                 .iter()
                 .any(|h| h.contains_focused(window, cx))
         });
-        if in_local {
-            self.files_active = Which::Local;
+        let now = if in_local {
+            Some(Which::Local)
         } else if in_remote {
-            self.files_active = Which::Remote;
-        }
+            Some(Which::Remote)
+        } else {
+            None
+        };
+        // A click wins: the keyboard only takes over when it moves, and only into a side that
+        // was drawn (gpui keeps the keyboard in a view that is no longer on screen).
+        let (local_shown, remote_shown) = self.last_plan.get().map_or((true, true), |(_, p)| {
+            (p.local.is_shown(), p.remote.is_shown())
+        });
+        let (active, seen) = left_panel::follow_focus(
+            self.files_active,
+            self.focus_seen,
+            now,
+            local_shown,
+            remote_shown,
+        );
+        self.files_active = active;
+        self.focus_seen = seen;
     }
 
     fn bar_state(&self, cx: &gpui::App) -> BarState {
@@ -624,10 +669,12 @@ impl Root {
         let (colour, label) = match side {
             Which::Local => (p.side_local, "Local".to_string()),
             Which::Remote => {
-                let name = self
-                    .active_host(cx)
-                    .map_or_else(|| "no server".to_string(), |a| a.1);
-                (p.side_remote, format!("Remote: {name}"))
+                let (name, private) = self.active_host(cx).map_or_else(
+                    || ("no server".to_string(), false),
+                    |a| (a.1, host_is_private(&a.0)),
+                );
+                let mark = if private { " (private)" } else { "" };
+                (p.side_remote, format!("Remote: {name}{mark}"))
             }
         };
         let remote = side == Which::Remote;
@@ -799,13 +846,26 @@ impl Root {
             items.push(MenuItem::new("bar-close", "Close this server's files").separator());
         }
         let menu = cx.new(|cx| ContextMenu::new(items, at, self.palette, cx));
+        // What the menu was opened for: a choice made after the side or the server changed
+        // (a tab switch while it was open) does nothing rather than act on another browser.
+        let opened_for = (side, self.active_host(cx).map(|a| a.0));
         let sub = cx.subscribe_in(
             &menu,
             window,
             move |this, _m, ev: &MenuEvent, window, cx| {
                 this.files_menu = None;
                 if let MenuEvent::Chosen(id) = ev {
-                    this.bar_menu_chosen(id, window, cx);
+                    let now = (this.acting_side(), this.active_host(cx).map(|a| a.0));
+                    if left_panel::menu_still_applies(&opened_for, &now) {
+                        this.bar_menu_chosen(id, window, cx);
+                    } else {
+                        this.toast(
+                            ToastLevel::Info,
+                            "The Files view changed while its menu was open: nothing was done."
+                                .into(),
+                            cx,
+                        );
+                    }
                 }
                 this.sync_focus(window, cx);
                 cx.notify();
@@ -1089,14 +1149,28 @@ impl Root {
                     - left_panel::metrics::SHOW_BAR,
             ),
         };
-        let plan = left_panel::plan(&left_panel::DockInput {
+        // What the remote side draws besides its usual parts (the row of open browsers, the
+        // transfer strip, a banner of its connection): its height less its list's and the usual
+        // parts', from the last draw.
+        if let (Some((_, _, _, side_h)), Some(list_h)) = (
+            self.remote_side.get(),
+            self.shown_remote(cx)
+                .and_then(|(_, f)| f.read(cx).list_height()),
+        ) {
+            use left_panel::metrics::{CRUMB, HEADER, STATUS};
+            self.remote_extra = (side_h - list_h - CRUMB - HEADER - STATUS).max(0.0);
+        }
+        let input = left_panel::DockInput {
             width: w,
             height: h,
             state: self.panel,
             bookmarks_content: content,
             prefer_bookmarks: self.prefer_bookmarks,
             active: self.files_active,
-        });
+            remote_extra: self.remote_extra,
+        };
+        let plan = left_panel::plan(&input);
+        self.last_plan.set(Some((input, plan)));
 
         let mut body = div()
             .relative()
@@ -1128,26 +1202,35 @@ impl Root {
             }
         }
         if plan.bookmarks.is_shown() && plan.files.is_shown() {
-            let stack = self.left_stack.clone();
+            let (stack, last) = (self.left_stack.clone(), self.last_plan.clone());
             let (d1, d2, d3) = (me.clone(), me.clone(), me.clone());
+            let last2 = last.clone();
             body = body.child(self.divider(
                 "left-stack",
                 DRAG_LEFT,
                 Axis::Vertical,
                 false,
+                // The bookmark half follows the pointer between its least height and what it has
+                // to show; the fraction saved is the one drawn (no dead zone past the content).
                 move |y, _w, cx| {
-                    let (_, top, _, h) = stack.get().unwrap_or((0.0, 0.0, 0.0, 0.0));
-                    let f = left_panel::split_from_pointer(y, top, h - left_panel::metrics::GRIP);
+                    let (Some((_, top, _, _)), Some((input, _))) = (stack.get(), last.get()) else {
+                        return;
+                    };
+                    let f = left_panel::bookmarks_split_at(y, top, &input);
                     d1.update(cx, |r, cx| {
                         r.panel.split = f;
                         cx.notify();
                     })
                 },
                 move |_w, cx| d2.update(cx, |r, cx| r.save_panel(cx)),
+                // A nudge moves from where the divider is drawn.
                 move |dy, _w, cx| {
+                    let Some((input, plan)) = last2.get() else {
+                        return;
+                    };
+                    let f = left_panel::bookmarks_split_at(plan.bookmarks.size() + dy, 0.0, &input);
                     d3.update(cx, |r, cx| {
-                        let h = r.left_stack.get().map_or(400.0, |m| m.3).max(1.0);
-                        r.panel.split = left_panel::clamp_split(f64::from(r.panel.split + dy / h));
+                        r.panel.split = f;
                         r.save_panel(cx);
                         cx.notify();
                     })
@@ -1189,15 +1272,19 @@ impl Root {
             Which::Local => ("files-local-side", self.local_body()),
             Which::Remote => ("files-remote-side", self.remote_body(cx)),
         };
-        div()
+        let mut el = div()
             .id(id)
             .debug_selector(move || id.to_string())
+            .relative()
             .size_full()
             .capture_any_mouse_down(cx.listener(move |r, _e: &gpui::MouseDownEvent, _w, cx| {
                 r.set_files_active(which, cx)
-            }))
-            .child(inner)
-            .into_any_element()
+            }));
+        if which == Which::Remote {
+            // Its height, for what it draws besides its list (`remote_extra` of the plan).
+            el = el.child(Self::measure(self.remote_side.clone(), cx.entity()));
+        }
+        el.child(inner).into_any_element()
     }
 
     /// The Files view: the Browse switch, the one toolbar, and the browsers as the plan says.
@@ -1271,10 +1358,20 @@ impl Root {
             l.update(cx, |v, _| v.set_marked(on));
         }
         if let Some((i, f)) = self.shown_remote(cx) {
-            let name = crate::ui::display::title_text(&self.docks[i].state.title, "server");
+            let host = self.docks[i].host.clone();
+            let mut name = crate::ui::display::title_text(&self.docks[i].state.title, "server");
+            if host_is_private(&host) {
+                name.push_str(" (private)");
+            }
             let on = side == FilesSide::Both && acting == Which::Remote;
+            // The × on its path line closes it whichever side the toolbar acts on.
+            let this = me.clone();
+            let close: Rc<dyn Fn(&mut Window, &mut gpui::App)> = Rc::new(move |window, cx| {
+                let host = host.clone();
+                this.update(cx, |r, cx| r.request_close_dock(host, window, cx))
+            });
             f.update(cx, |v, _| {
-                v.set_docked(Some(name));
+                v.set_docked(Some(name), Some(close));
                 v.set_marked(on);
             });
         }
