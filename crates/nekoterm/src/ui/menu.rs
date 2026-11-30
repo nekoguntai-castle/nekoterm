@@ -173,6 +173,9 @@ pub struct ContextMenu {
     prev_focus: Option<FocusHandle>,
     focused_once: bool,
     done: bool,
+    /// Keeps tooltips away while the menu is open (`tooltip::MenuOpenGuard`); dropped when it
+    /// finishes, even if the owner keeps the entity a little longer.
+    tooltips_off: Option<crate::ui::tooltip::MenuOpenGuard>,
 }
 
 impl EventEmitter<MenuEvent> for ContextMenu {}
@@ -200,6 +203,7 @@ impl ContextMenu {
             prev_focus: None,
             focused_once: false,
             done: false,
+            tooltips_off: Some(crate::ui::tooltip::MenuOpenGuard::new()),
         }
     }
 
@@ -212,6 +216,7 @@ impl ContextMenu {
             return;
         }
         self.done = true;
+        self.tooltips_off = None;
         if let Some(prev) = self.prev_focus.take() {
             window.focus(&prev);
         }
