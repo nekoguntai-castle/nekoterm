@@ -22,6 +22,25 @@ pub fn field_width(kind: FormKind, index: usize) -> f32 {
     }
 }
 
+/// Words of a banner line, each with the punctuation around it ("key)" stays one piece).
+pub fn banner_words(text: &str) -> Vec<&str> {
+    text.split_whitespace().collect()
+}
+
+/// A line that wraps only between words. gpui's own wrapping may break before any punctuation,
+/// so a narrow pane showed a lone ")" on the last line of a headline (rc.4 on-screen follow-up).
+fn word_wrapped(text: &str, font_size: f32) -> gpui::Div {
+    div()
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .gap_x(px(font_size * 0.3))
+        .children(
+            banner_words(text)
+                .into_iter()
+                .map(|w| div().flex_none().child(w.to_string())),
+        )
+}
 pub fn end_banner_sized(
     theme: &Theme,
     font_family: SharedString,
@@ -44,7 +63,7 @@ pub fn end_banner_sized(
                 .font_family(font_family)
                 .text_size(px(font_size))
                 .text_color(hsla(color))
-                .child(msg),
+                .child(word_wrapped(&msg, font_size)),
         )
         .into_any_element()
 }
@@ -216,7 +235,7 @@ pub fn down_banner<V: 'static>(
         .font_family(font_family)
         .text_size(px(font_size))
         .text_color(hsla(color))
-        .child(m.shown.headline.clone());
+        .child(word_wrapped(&m.shown.headline, font_size));
     if let Some(d) = &m.shown.detail {
         col = col.child(format!(
             "Details (from the system or server, not NekoTerm): {d}"
@@ -311,6 +330,16 @@ pub fn down_banner<V: 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_closing_bracket_stays_with_its_word() {
+        // rc.4 on-screen follow-up: a narrow pane wrapped a lone ")" onto the last line.
+        let w =
+            banner_words("The private key could not be used (wrong passphrase or unsupported key)");
+        assert_eq!(w.last().copied(), Some("key)"));
+        assert_eq!(w.first().copied(), Some("The"));
+        assert!(w.iter().all(|x| !x.contains(' ')));
+    }
 
     #[test]
     fn no_field_is_given_a_box_narrower_than_its_own_minimum() {
