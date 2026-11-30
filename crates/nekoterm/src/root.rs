@@ -46,6 +46,7 @@ use crate::ui::tiles::{self, Rect, SplitDirection};
 use crate::ui::toast::{ToastHost, ToastLevel};
 use crate::view::{LocalLaunch, TermSettings, TerminalView, ViewEvent, estimate_grid_for};
 use futures::StreamExt;
+use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyView, AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable, InteractiveElement,
     IntoElement, ParentElement, Render, StatefulInteractiveElement, Styled, Subscription, Task,
@@ -61,6 +62,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 mod ctx_menu;
+mod left;
 mod look;
 pub use look::WindowStatus;
 mod quick;
@@ -382,7 +384,12 @@ enum Dest {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Placement {
     NewTab,
-    Split { target: PaneId, axis: Axis },
+    Split {
+        target: PaneId,
+        axis: Axis,
+    },
+    /// Not in a tab: the remote browser docked in the left panel (`root/left.rs`).
+    Dock,
 }
 
 /// What a split opens (`Root::split_active`).
@@ -392,8 +399,6 @@ enum SplitMode {
     Plain,
     /// A local shell, whatever the pane is.
     Local,
-    /// The bookmark the pane was opened from.
-    SameBookmark,
 }
 
 /// Why a split of a pane is refused, and the words for it.
@@ -608,7 +613,24 @@ pub struct Root {
     keymap: Keymap,
     sidebar: Entity<Sidebar>,
     sidebar_visible: bool,
+    /// The user's own choice for the panel (saved); `sidebar_visible` is what is drawn.
+    sidebar_pref: bool,
+    /// The user opened the panel while the window was narrow.
+    sidebar_forced: bool,
     sidebar_width: f32,
+    /// What the left panel shows and how it is split (remembered in the settings).
+    panel: crate::left_panel::PanelState,
+    /// Remote browsers docked in the left panel, one per host (`root/left.rs`).
+    docks: Vec<left::Dock>,
+    /// Hosts whose docked browser is being opened (a connect, a question), and since when.
+    dock_opening: HashMap<files_toggle::HostKey, Instant>,
+    /// The view mode the user chose (what is saved); `panel.mode` may show more for now.
+    panel_saved_mode: crate::left_panel::PanelMode,
+    /// The local browser of the docked Files view.
+    local: Option<(Entity<crate::files::local::LocalView>, Subscription)>,
+    /// Where the stacked halves last painted: (top, height), for the divider drags.
+    left_stack: Rc<Cell<Option<(f32, f32)>>>,
+    files_stack: Rc<Cell<Option<(f32, f32)>>>,
     split_focus: FocusHandle,
     /// Where the tiled area (the space right of the sidebar and below the tab bar) was last
     /// painted, in window coordinates. None until the first paint and after the window or the
@@ -629,6 +651,9 @@ pub struct Root {
     /// is open (see `pump_x11_asks`).
     x11_asks: std::collections::VecDeque<(crate::x11::AskRequest, gpui::WeakEntity<SshView>)>,
     x11_modal: Option<u64>,
+    /// The Settings dialog's modal id: a theme preview belongs to it and ends with it, even
+    /// when another dialog is still open.
+    settings_modal: Option<u64>,
     /// The shortcut key that is held down, to tell a repeat from a new press (`actions::KeyRepeat`).
     key_repeat: crate::actions::KeyRepeat,
     /// A one-shot focus request, consumed by `sync_focus` (the only mover of focus).
@@ -641,6 +666,8 @@ pub struct Root {
     term_menu: Option<ctx_menu::TermMenu>,
     /// A tab's right-click menu, while it is open (`root/tab_menu.rs`).
     tab_menu: Option<tab_menu::TabMenu>,
+    /// The right-click menu of a file row, while it is open (`root/left.rs`).
+    files_menu: Option<(Entity<crate::ui::menu::ContextMenu>, Subscription)>,
     /// The tab strip's scroll, so the active tab can be brought into view (`reveal_active_tab`).
     tab_scroll: gpui::ScrollHandle,
     /// The tab strip last drawn for: (active tab id, tab count). A change means: reveal the active tab.
@@ -967,7 +994,16 @@ impl Root {
             keymap,
             sidebar: sidebar.clone(),
             sidebar_visible: true,
+            sidebar_pref: true,
+            sidebar_forced: false,
             sidebar_width: DEFAULT_SIDEBAR_WIDTH,
+            panel: Default::default(),
+            docks: Vec::new(),
+            dock_opening: HashMap::new(),
+            panel_saved_mode: Default::default(),
+            local: None,
+            left_stack: Rc::new(Cell::new(None)),
+            files_stack: Rc::new(Cell::new(None)),
             split_focus: cx.focus_handle(),
             measured: Rc::new(Cell::new(None)),
             modals: Vec::new(),
@@ -977,6 +1013,7 @@ impl Root {
             shortcut_pending: None,
             x11_asks: std::collections::VecDeque::new(),
             x11_modal: None,
+            settings_modal: None,
             key_repeat: crate::actions::KeyRepeat::default(),
             intent: None,
             focus_check_pending: false,
@@ -984,6 +1021,7 @@ impl Root {
             palette_view: None,
             term_menu: None,
             tab_menu: None,
+            files_menu: None,
             tab_scroll: gpui::ScrollHandle::new(),
             tab_seen: (0, 0),
             tab_reveal: 0,
@@ -1819,8 +1857,10 @@ impl Root {
         if let Some(w) = app::extra_f64(&settings, app::ui_keys::SIDEBAR_WIDTH) {
             self.sidebar_width = w as f32;
         }
+        self.load_panel(&settings, window, cx);
         if let Some(v) = app::extra_bool(&settings, app::ui_keys::SIDEBAR_VISIBLE) {
-            self.sidebar_visible = v;
+            self.sidebar_pref = v;
+            self.apply_sidebar_shown(window, cx);
         }
         self.refresh_palette(cx);
         self.apply_to_panes(window, cx);
@@ -1846,14 +1886,8 @@ impl Root {
     }
 
     fn refresh_palette(&mut self, cx: &mut Context<Self>) {
-        let id = appearance::theme_id_for(
-            &self.settings,
-            None,
-            &Default::default(),
-            self.preview.as_deref(),
-            true,
-        )
-        .to_string();
+        // The chrome follows the saved theme; a preview shows on the active terminal only.
+        let id = appearance::chrome_theme_id(&self.settings);
         let t = appearance::find_theme(&self.themes, &id);
         self.palette = Palette::from_theme(t);
         self.look_gen += 1;
@@ -1917,9 +1951,11 @@ impl Root {
     fn apply_to_pane_ids(&mut self, ids: &[PaneId], window: &mut Window, cx: &mut Context<Self>) {
         // The window effect and the pictures follow the settings of the tab now shown. When the
         // window's look changed, every pane of the tab is refilled, not only the ones asked for.
+        self.publish_tab_theme(cx);
         let changed = self.sync_window_effect(window, cx);
         self.ensure_images(window, cx);
-        let all: Vec<PaneId> = self.ws.panes().map(|(id, _)| id).collect();
+        let mut all: Vec<PaneId> = self.ws.panes().map(|(id, _)| id).collect();
+        all.extend(self.docks.iter().map(|d| d.id));
         for id in look::panes_to_refresh(changed, ids, &all) {
             let Some((s, t)) = self.pane_look(id) else {
                 continue;
@@ -2042,6 +2078,9 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if at == Placement::Dock {
+            return self.install_dock(id, view, title, bookmark_id, layers, log, sub, window, cx);
+        }
         let state = PaneState {
             view,
             title: title.clone(),
@@ -2067,9 +2106,11 @@ impl Root {
                     None => return false,
                 }
             }
+            Placement::Dock => return false,
         };
         match at {
             Placement::NewTab => self.select(idx, window, cx),
+            Placement::Dock => {}
             Placement::Split { .. } => {
                 if panes::split_shows_tab(self.ws.active, idx) {
                     self.select(idx, window, cx);
@@ -2291,15 +2332,12 @@ impl Root {
         let title_for_history = label.clone();
         let view = cx.new(|cx| SshView::new(start, saved, settings, theme, Some(size), window, cx));
         let sub = cx.subscribe_in(&view, window, move |this, v, ev, window, cx| match ev {
+            _ if this.dock_by_id(id).is_some() => this.dock_event(id, ev, window, cx),
+            SshEvent::LeaveFiles => {}
+            SshEvent::FilesMenu(m) => this.open_files_menu(m.clone(), window, cx),
             SshEvent::TitleChanged => this.pane_title_changed(id, window, cx),
             SshEvent::Typed(t) => this.typed_in(id, t, cx),
             SshEvent::ContextMenu(r) => this.open_term_menu(id, r.clone(), window, cx),
-            SshEvent::OpenFiles => {
-                this.pane_clicked(id, window, cx);
-                if this.ws.is_active(id) && !this.focus_state(window, cx).blocks_content() {
-                    this.open_files(None, window, cx);
-                }
-            }
             SshEvent::PasteRequested { text, hidden } => {
                 this.paste_in(id, text.clone(), *hidden, window, cx)
             }
@@ -2790,6 +2828,10 @@ impl Root {
     /// Connect a pane's session again. A bookmark pane loads its secrets afresh (and asks for an
     /// unlock if the vault is locked); a quick-connect pane has none.
     fn connect_pane_again(&mut self, pane: PaneId, window: &mut Window, cx: &mut Context<Self>) {
+        if self.dock_by_id(pane).is_some() {
+            self.reconnect_dock(pane, window, cx);
+            return;
+        }
         self.broadcast_reconcile(true, cx);
         let Some(ps) = self.ws.pane(pane) else {
             return;
@@ -3005,6 +3047,7 @@ impl Root {
         if was != idx && self.preview.is_some() {
             // A theme preview belongs to the tab it was shown on.
             self.preview = None;
+            self.note_preview_dropped(cx);
             self.refresh_palette(cx);
         }
         self.apply_to_panes(window, cx);
@@ -3229,7 +3272,8 @@ impl Root {
             .panes()
             .filter(|(_, p)| p.view.needs_close_question(cx))
             .count();
-        let all: Vec<PaneId> = self.ws.panes().map(|(id, _)| id).collect();
+        let mut all: Vec<PaneId> = self.ws.panes().map(|(id, _)| id).collect();
+        all.extend(self.docks.iter().map(|d| d.id));
         let transfers = self.transfers_note(&all, cx);
         // An install-quit is caused by a download that finished, not by the person at that moment:
         // it asks whenever a session is live, whatever "confirm on close" says.
@@ -3276,9 +3320,7 @@ impl Root {
     /// copied files of failed ones, as sentences (None when there is nothing to say).
     fn transfers_note(&self, panes: &[PaneId], cx: &gpui::App) -> Option<String> {
         let all = panes.iter().filter_map(|id| {
-            self.ws
-                .pane(*id)
-                .and_then(|p| p.view.files(cx))
+            self.files_of_id(*id, cx)
                 .map(|f| f.read(cx).close_decision())
         });
         match board::CloseDecision::merge(all) {
@@ -3341,10 +3383,11 @@ impl Root {
             }
         }
         self.quitting = true;
-        let ids: Vec<PaneId> = self.ws.panes().map(|(id, _)| id).collect();
+        let mut ids: Vec<PaneId> = self.ws.panes().map(|(id, _)| id).collect();
+        ids.extend(self.docks.iter().map(|d| d.id));
         let mut waits = std::mem::take(&mut self.cleanups);
         for id in ids {
-            if let Some(f) = self.ws.pane(id).and_then(|p| p.view.files(cx)) {
+            if let Some(f) = self.files_of_id(id, cx) {
                 waits.push(f.update(cx, |f, _| f.shutdown(crate::files::SHUTDOWN_BOUND)));
             }
         }
@@ -3421,6 +3464,9 @@ impl Root {
         }
         self.prune_quick_saves();
         self.sync_unlock_dialog(window, cx);
+        if !self.ws.is_empty() {
+            self.reap_docks(window, cx);
+        }
         self.after_tab_removed(idx, window, cx);
     }
 
@@ -3435,6 +3481,7 @@ impl Root {
         // closed, another tab moving into its index must not inherit it (`select` compares
         // indexes, and they are equal here).
         if !preview_survives_close(tab, self.ws.active) && self.preview.take().is_some() {
+            self.note_preview_dropped(cx);
             self.refresh_palette(cx);
         }
         self.ws.active = after_close(self.ws.active, tab, self.ws.tabs.len());
@@ -3463,6 +3510,9 @@ impl Root {
         self.pending.drop_pane(id);
         self.prune_quick_saves();
         self.sync_unlock_dialog(window, cx);
+        if !self.ws.is_empty() {
+            self.reap_docks(window, cx);
+        }
         match fate {
             TabFate::Removed { tab, .. } => self.after_tab_removed(tab, window, cx),
             TabFate::Kept { tab, .. } => {
@@ -3500,7 +3550,8 @@ impl Root {
         FocusState {
             menu_open: self.sidebar.read(cx).menu_open()
                 || self.term_menu.is_some()
-                || self.tab_menu.is_some(),
+                || self.tab_menu.is_some()
+                || self.files_menu.is_some(),
             palette_open: self.palette_view.is_some(),
             modals: self.modals.iter().map(|m| m.id).collect(),
             ssh_prompt_in_active_tab: self
@@ -3508,7 +3559,7 @@ impl Root {
                 .active_pane()
                 .is_some_and(|(_, p)| p.view.has_prompt(cx)),
             quick_connect_open: self.quick.is_some(),
-            sidebar_active: self.sidebar.read(cx).has_focus(window, cx),
+            sidebar_active: self.left_has_focus(window, cx),
             sidebar_visible: self.sidebar_visible,
         }
     }
@@ -3548,7 +3599,7 @@ impl Root {
             .active_pane()
             .map(|(_, p)| p.view.handles(cx))
             .unwrap_or_default();
-        let sidebar_has = self.sidebar.read(cx).has_focus(window, cx);
+        let sidebar_has = self.left_has_focus(window, cx);
         // The pane that holds gpui's focus, when it is one (any of its handles).
         let holder = self
             .ws
@@ -3661,6 +3712,7 @@ impl Root {
                             .active_pane()
                             .is_some_and(|(_, p)| p.view.handles(cx).contains(&h))
                             || h == self.sidebar.read(cx).focus_handle(cx)
+                            || self.dock_owns_handle(&h, cx)
                     }
                     Layer::Modal(_) | Layer::Palette => self
                         .focus_target(owner, cx)
@@ -3701,6 +3753,11 @@ impl Root {
     fn on_vault_locked(&mut self, cx: &mut Context<Self>) {
         for (_, p) in self.ws.panes() {
             if let Pane::Ssh(v) = &p.view {
+                v.update(cx, |v, cx| v.clear_secrets(cx));
+            }
+        }
+        for d in &self.docks {
+            if let Pane::Ssh(v) = &d.state.view {
                 v.update(cx, |v, cx| v.clear_secrets(cx));
             }
         }
@@ -3875,13 +3932,39 @@ impl Root {
         cx.notify();
     }
 
+    /// The modal just pushed is the Settings dialog (see `settings_modal`).
+    pub(crate) fn mark_settings_modal(&mut self) {
+        self.settings_modal = self.modals.last().map(|m| m.id);
+    }
+
+    /// Tell Settings which theme the active tab really uses when that is not the saved one.
+    fn publish_tab_theme(&mut self, cx: &mut Context<Self>) {
+        let name = self.ws.active_pane().and_then(|(_, ps)| {
+            let id = self.theme_id_of(&ps.layers.clone(), None, true);
+            appearance::tab_theme_override(&self.settings.theme_id, &id)
+                .map(|id| appearance::find_theme(&self.themes, &id).name.clone())
+        });
+        if cx
+            .try_global::<crate::app::TabThemeOverride>()
+            .map(|g| &g.0)
+            != Some(&name)
+        {
+            cx.set_global(crate::app::TabThemeOverride(name));
+        }
+    }
+
+    /// The root ended a theme preview by itself (the active tab changed or closed): the Settings
+    /// dialog, which keeps the theme the user clicked as "chosen", is told so it drops that too.
+    fn note_preview_dropped(&mut self, cx: &mut Context<Self>) {
+        cx.set_global(crate::app::PreviewDropped);
+    }
+
     /// Show a theme without saving it (`None`: back to the saved one).
     fn set_preview(&mut self, id: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
         if self.preview == id {
             return;
         }
         self.preview = id;
-        self.refresh_palette(cx);
         self.apply_to_panes(window, cx);
     }
 
@@ -3908,7 +3991,11 @@ impl Root {
             self.intent = Some(Intent::Restore(h));
         }
         drop(entry);
-        if self.modals.is_empty() && self.preview.is_some() {
+        let was_settings = self.settings_modal == Some(id);
+        if was_settings {
+            self.settings_modal = None;
+        }
+        if (self.modals.is_empty() || was_settings) && self.preview.is_some() {
             self.set_preview(None, window, cx);
         }
         self.sync_focus(window, cx);
@@ -4459,9 +4546,6 @@ impl Root {
                 self.split_active(direction, SplitMode::Local, window, cx)
             }
             Action::RenameTab => self.rename_tab_prompt(self.ws.active, window, cx),
-            Action::SplitPaneSameBookmark { direction } => {
-                self.split_active(direction, SplitMode::SameBookmark, window, cx)
-            }
             Action::OpenFiles => self.open_files(None, window, cx),
             Action::ClosePane => {
                 if let Some(id) = self.ws.active_pane_id() {
@@ -4497,11 +4581,13 @@ impl Root {
             Action::QuickConnect => self.open_quick_connect(None, window, cx),
             Action::ToggleSidebar => self.set_sidebar_visible(!self.sidebar_visible, window, cx),
             Action::FocusSidebar => {
+                self.ensure_bookmarks_visible(window, cx);
                 self.set_sidebar_visible(true, window, cx);
                 self.intent = Some(Intent::Sidebar);
                 self.sync_focus(window, cx);
             }
             Action::FocusSearch => {
+                self.ensure_bookmarks_visible(window, cx);
                 self.set_sidebar_visible(true, window, cx);
                 self.sidebar.update(cx, |s, cx| s.focus_search(window, cx));
             }
@@ -4589,9 +4675,7 @@ impl Root {
     /// Split the active pane. A plain split of an SSH, telnet or serial pane opens another session
     /// to the same host (its bookmark, or its quick-connect address, through the ordinary flow:
     /// trust prompts, secrets, unlock); a Private pane, a local pane and a Files pane get a local
-    /// shell with the default profile. `Local` is always a local shell; `SameBookmark` opens the
-    /// pane's bookmark (local profiles too), asking first when the bookmark changed since this pane
-    /// opened. Ends the tab's zoom.
+    /// shell with the default profile. `Local` is always a local shell. Ends the tab's zoom.
     ///
     /// A Private pane saved nothing (no bookmark, no address), so there is nothing to connect to
     /// again, and a second private connection is the person's to ask for: the split is a local
@@ -4610,18 +4694,6 @@ impl Root {
         let choice = match mode {
             SplitMode::Local => SplitTarget::LocalShell,
             SplitMode::Plain => split_target(&ps.split_source(cx), false),
-            SplitMode::SameBookmark => match ps.bookmark_id.clone() {
-                Some(b) => SplitTarget::Bookmark(b),
-                None => {
-                    let text = if ps.private {
-                        "A private connection has no bookmark to open again."
-                    } else {
-                        "This pane was not opened from a bookmark. Use a plain split instead."
-                    };
-                    self.toast(ToastLevel::Info, text.into(), cx);
-                    return;
-                }
-            },
         };
         let Some(tab) = self.ws.tab_index_of(target) else {
             return;
@@ -4727,6 +4799,11 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // The key pressed with the keyboard in the docked Files view leaves it, whatever the tab is.
+        if bookmark.is_none() && self.dock_has_focus(window, cx) {
+            self.leave_dock(window, cx);
+            return;
+        }
         let active = self.ws.active_pane().map(|(id, ps)| {
             (
                 id,
@@ -4788,6 +4865,15 @@ impl Root {
                         .collect()
                 })
                 .unwrap_or_default();
+            // With the Files view in the left panel on screen the key may belong to it (see
+            // `left_panel::files_key`); a Files pane of this host in the tab keeps it.
+            let pane_for_host = !matches!(
+                files_toggle::decide(&facts, &host, Some(target), false),
+                files_toggle::FilesToggle::Open
+            );
+            if bookmark.is_none() && self.files_key_in_panel(pane_for_host, window, cx) {
+                return;
+            }
             // Closing needs the keyboard to have come through the panes (not the sidebar, the
             // quick-connect bar, the palette or a dialog) and not the bookmark menu.
             let owner = self.focus_state(window, cx).owner();
@@ -5082,7 +5168,8 @@ impl Root {
 
     /// The pane `src` asked to paste `text`. Without broadcast it goes to `src`; under broadcast
     /// to every receiver (each applies its own bracketed-paste mode), after one question when it
-    /// has a line break and several panes get it. A secret goes only where the receiver's own gate
+    /// has a line break and several panes get it, and before a paste of two or more lines into one
+    /// pane unless the setting is off (`paste_confirm::plan`). A secret goes only where the receiver's own gate
     /// says hidden, as typed input does.
     fn paste_in(
         &mut self,
@@ -5098,73 +5185,174 @@ impl Root {
         } else {
             Vec::new()
         };
-        if targets.len() < 2 || !targets.contains(&src) {
-            self.paste_into(&[src], &text, cx);
-            return;
-        }
         let mut go = vec![src];
-        go.extend(self.broadcast_receivers(src, hidden, &targets, cx));
-        if go.len() < 2 || !broadcast::paste_needs_question(&text, go.len()) {
+        if targets.len() >= 2 && targets.contains(&src) {
+            go.extend(self.broadcast_receivers(src, hidden, &targets, cx));
+        }
+        let setting_on = crate::paste_confirm::enabled(&self.settings);
+        let crate::paste_confirm::Plan::Ask { preview } =
+            crate::paste_confirm::plan(&text, hidden, setting_on, go.len())
+        else {
             self.paste_into(&go, &text, cx);
             return;
-        }
+        };
+        let (lines, bytes, panes) = (crate::paste_confirm::lines(&text), text.len(), go.len());
+        // Which panes were already asking for a password when the question was shown: only a pane
+        // that starts asking afterwards is skipped on the answer.
+        let was_hidden: Vec<PaneId> = go
+            .iter()
+            .copied()
+            .filter(|id| self.pane_input_hidden(*id, cx))
+            .collect();
+        // The text is shared with the dialog, never copied.
+        let text: std::rc::Rc<str> = text.into();
         let this = cx.entity();
-        let spec = app::ConfirmSpec {
-            title: "Paste into several panes?".into(),
-            message: broadcast::paste_question(broadcast::paste_lines(&text), go.len()),
-            confirm_label: "Paste".into(),
-            danger: true,
-            unattended: false,
-            quiet_period: false,
-            alt: None,
-            details: Vec::new(),
-            then: std::rc::Rc::new(move |_window, cx| {
-                let (text, planned) = (text.clone(), go.clone());
-                this.update(cx, |r, cx| r.finish_broadcast_paste(&text, &planned, cx))
+        let answer = text.clone();
+        let spec = crate::paste_dialog::PasteSpec {
+            title: crate::paste_confirm::title(lines, panes),
+            question: crate::paste_confirm::question(lines, bytes, panes),
+            preview_text: preview.then(|| text.clone()),
+            password: !preview,
+            offer_dont_ask: panes == 1 && preview,
+            then: std::rc::Rc::new(move |dont_ask, _window, cx| {
+                this.update(cx, |r, cx| {
+                    if dont_ask {
+                        r.turn_off_paste_question(cx);
+                    }
+                    r.finish_paste(&answer, &go, &was_hidden, cx)
+                })
             }),
         };
-        self.open_dialog(DialogKind::Confirm(spec), window, cx);
+        self.open_dialog(DialogKind::Paste(spec), window, cx);
     }
 
-    /// The question was answered "Paste". Broadcast may have changed while it was open: the paste
-    /// goes only to panes that were promised it AND still receive now (a pane that left, ended or
-    /// came back meanwhile is not a member any more), and nothing is pasted when broadcast ended.
-    fn finish_broadcast_paste(&mut self, text: &str, planned: &[PaneId], cx: &mut Context<Self>) {
+    /// Is the pane's input hidden now (a password prompt)?
+    fn pane_input_hidden(&self, id: PaneId, cx: &Context<Self>) -> bool {
+        self.ws
+            .pane(id)
+            .and_then(|p| p.view.terminal(cx))
+            .is_some_and(|t| t.read(cx).input_hidden())
+    }
+
+    /// "Don't ask again" was ticked: write the setting, and only when that worked apply it here;
+    /// when the write fails say so (the question will come back).
+    fn turn_off_paste_question(&mut self, cx: &mut Context<Self>) {
+        app::with_store(
+            cx,
+            move |s| {
+                s.store()
+                    .update_settings(|st| crate::paste_confirm::set_enabled(st, false))
+                    .map_err(|e| app::describe_store_error(&e))
+            },
+            |r, done, cx| match done {
+                Some(Ok(_)) => {
+                    crate::paste_confirm::set_enabled(
+                        std::sync::Arc::make_mut(&mut r.settings),
+                        false,
+                    );
+                    cx.set_global(SettingsGlobal(r.settings.clone()));
+                }
+                Some(Err(why)) => r.toast(
+                    ToastLevel::Warning,
+                    format!("Could not save \"Don't ask again\": {why} You will be asked again."),
+                    cx,
+                ),
+                None => r.toast(
+                    ToastLevel::Warning,
+                    "Could not save \"Don't ask again\": the settings are not available.".into(),
+                    cx,
+                ),
+            },
+        );
+    }
+
+    /// The question was answered "Paste". Things may have changed while it was open: under
+    /// broadcast the paste goes only to panes that were promised it AND still receive now, a pane
+    /// that started asking for a password meanwhile is skipped, and a pane that closed or ended
+    /// gets nothing. Each case says so.
+    fn finish_paste(
+        &mut self,
+        text: &str,
+        planned: &[PaneId],
+        was_hidden: &[PaneId],
+        cx: &mut Context<Self>,
+    ) {
         self.broadcast_reconcile(true, cx);
-        let now = self.broadcast_targets(cx);
-        let go: Vec<PaneId> = planned
-            .iter()
-            .filter(|p| now.contains(p))
-            .copied()
-            .collect();
-        if go.is_empty() {
-            self.toast(
-                ToastLevel::Info,
-                "Broadcast changed while the question was open: nothing was pasted.".into(),
-                cx,
-            );
-            return;
+        let mut go: Vec<PaneId> = planned.to_vec();
+        if planned.len() > 1 {
+            let now = self.broadcast_targets(cx);
+            go.retain(|p| now.contains(p));
+            if go.is_empty() {
+                self.toast(
+                    ToastLevel::Info,
+                    "Broadcast changed while the question was open: nothing was pasted.".into(),
+                    cx,
+                );
+                return;
+            }
+            if go.len() < planned.len() {
+                self.toast(
+                    ToastLevel::Info,
+                    format!(
+                        "Pasted into {} of {} panes: the others stopped receiving meanwhile.",
+                        go.len(),
+                        planned.len()
+                    ),
+                    cx,
+                );
+            }
         }
-        if go.len() < planned.len() {
+        let now_hidden: Vec<PaneId> = go
+            .iter()
+            .copied()
+            .filter(|id| self.pane_input_hidden(*id, cx))
+            .collect();
+        let (go, skipped) = crate::paste_confirm::recheck(&go, was_hidden, &now_hidden);
+        if !skipped.is_empty() {
+            let many = skipped.len() > 1;
             self.toast(
-                ToastLevel::Info,
+                ToastLevel::Warning,
                 format!(
-                    "Pasted into {} of {} panes: the others stopped receiving meanwhile.",
-                    go.len(),
-                    planned.len()
+                    "{} started asking for a password while the question was open: nothing was pasted into {}.",
+                    if many { "Some panes" } else { "A pane" },
+                    if many { "them" } else { "it" },
                 ),
                 cx,
             );
         }
-        self.paste_into(&go, text, cx);
+        if go.is_empty() {
+            return;
+        }
+        let done = self.paste_into(&go, text, cx);
+        if done == 0 {
+            self.toast(
+                ToastLevel::Info,
+                "The pane closed: nothing was pasted.".into(),
+                cx,
+            );
+        } else if done < go.len() {
+            self.toast(
+                ToastLevel::Info,
+                format!(
+                    "Pasted into {done} of {} panes: the others closed.",
+                    go.len()
+                ),
+                cx,
+            );
+        }
     }
 
-    fn paste_into(&mut self, panes: &[PaneId], text: &str, cx: &mut Context<Self>) {
+    /// Paste into each pane that can take it; how many did.
+    fn paste_into(&mut self, panes: &[PaneId], text: &str, cx: &mut Context<Self>) -> usize {
+        let mut done = 0;
         for id in panes {
-            if let Some(t) = self.ws.pane(*id).and_then(|p| p.view.terminal(cx)) {
-                t.update(cx, |v, cx| v.paste_text(text, cx));
+            if let Some(t) = self.ws.pane(*id).and_then(|p| p.view.terminal(cx))
+                && t.update(cx, |v, cx| v.paste_text(text, cx))
+            {
+                done += 1;
             }
         }
+        done
     }
 
     fn toggle_broadcast(
@@ -5293,17 +5481,39 @@ impl Root {
         );
     }
 
+    /// The user (or a shortcut that needs the panel) shows or hides the left panel. The user's
+    /// choice is remembered; a narrow window hides the panel by itself (`left_panel::sidebar_shown`).
     fn set_sidebar_visible(&mut self, v: bool, window: &mut Window, cx: &mut Context<Self>) {
         crate::stats::trace(if v { "sidebar-show" } else { "sidebar-hide" });
-        if self.sidebar_visible != v {
-            self.sidebar_visible = v;
-            self.save_extra(app::ui_keys::SIDEBAR_VISIBLE, serde_json::json!(v), cx);
+        let width = f32::from(window.viewport_size().width);
+        if crate::left_panel::sidebar_shown(self.sidebar_pref, self.sidebar_forced, width) != v {
+            let (pref, forced) =
+                crate::left_panel::sidebar_toggled(self.sidebar_pref, self.sidebar_forced, width);
+            if pref != self.sidebar_pref {
+                self.save_extra(app::ui_keys::SIDEBAR_VISIBLE, serde_json::json!(pref), cx);
+            }
+            self.sidebar_pref = pref;
+            self.sidebar_forced = forced;
+        }
+        self.apply_sidebar_shown(window, cx);
+        self.sync_focus(window, cx);
+    }
+
+    /// Bring `sidebar_visible` in line with the user's choice and the window's width.
+    fn apply_sidebar_shown(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let width = f32::from(window.viewport_size().width);
+        // A wide window ends an opening made while it was narrow.
+        if width >= crate::left_panel::AUTO_COLLAPSE_WIDTH {
+            self.sidebar_forced = false;
+        }
+        let shown = crate::left_panel::sidebar_shown(self.sidebar_pref, self.sidebar_forced, width);
+        if shown != self.sidebar_visible {
+            self.sidebar_visible = shown;
             self.resize_all(window, cx);
         }
-        if !v && self.sidebar.read(cx).has_focus(window, cx) {
+        if !shown && self.left_has_focus(window, cx) {
             self.intent = Some(Intent::ActivePane);
         }
-        self.sync_focus(window, cx);
         cx.notify();
     }
 
@@ -5462,7 +5672,7 @@ impl Root {
         // the history (the source pane's entry stands).
         let split_source = match at {
             Placement::Split { target, .. } => Some(target),
-            Placement::NewTab => None,
+            Placement::NewTab | Placement::Dock => None,
         };
         if split_source.is_some() {
             write = None;
@@ -5917,10 +6127,14 @@ impl Root {
                 };
                 // The secrets move into the one connection attempt; nothing here keeps them.
                 let existing = match dest {
-                    Dest::Pane(id) => self.ws.pane(id).and_then(|p| match &p.view {
-                        Pane::Ssh(v) => Some((id, v.clone())),
-                        Pane::Local(_) | Pane::Stream(_) | Pane::Notice(_) => None,
-                    }),
+                    Dest::Pane(id) => self
+                        .ws
+                        .pane(id)
+                        .and_then(|p| match &p.view {
+                            Pane::Ssh(v) => Some((id, v.clone())),
+                            Pane::Local(_) | Pane::Stream(_) | Pane::Notice(_) => None,
+                        })
+                        .or_else(|| self.dock_view(id).map(|v| (id, v))),
                     Dest::ActiveIfDead => match self.ws.active_pane() {
                         Some((
                             id,
@@ -6117,7 +6331,13 @@ impl Root {
             return;
         }
         // Esc in the sidebar hands the keyboard back to the terminal.
-        if owner == Layer::Sidebar && ks.key == "escape" && !m.control && !m.alt && !m.shift {
+        if owner == Layer::Sidebar
+            && ks.key == "escape"
+            && !m.control
+            && !m.alt
+            && !m.shift
+            && !self.dock_has_focus(window, cx)
+        {
             self.intent = Some(Intent::ActivePane);
             self.sync_focus(window, cx);
             cx.stop_propagation();
@@ -6359,8 +6579,8 @@ impl Root {
                 keyboard_in_panes,
                 waiting.contains(&id),
             ) {
-                PaneMark::Active => Some(p.accent),
-                PaneMark::ActiveQuiet => Some(p.accent.mix(p.bg, 0.65)),
+                PaneMark::Active => Some(p.pane_active),
+                PaneMark::ActiveQuiet => Some(p.pane_active_quiet),
                 PaneMark::Waiting => Some(p.warn),
                 PaneMark::None => None,
             };
@@ -6616,6 +6836,19 @@ impl Render for Root {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.check_term_menu(window, cx);
         self.check_tab_menu(window, cx);
+        self.check_files_menu(window, cx);
+        // A window resized across the narrow limit shows or hides the left panel (once, after this
+        // frame: the layout of the panes follows).
+        let width = f32::from(window.viewport_size().width);
+        if crate::left_panel::sidebar_shown(self.sidebar_pref, self.sidebar_forced, width)
+            != self.sidebar_visible
+            || (self.sidebar_forced && width >= crate::left_panel::AUTO_COLLAPSE_WIDTH)
+        {
+            let this = cx.entity();
+            window.defer(cx, move |window, cx| {
+                this.update(cx, |r, cx| r.apply_sidebar_shown(window, cx))
+            });
+        }
         let p = self.palette;
         // Safety net of the focus model (ui/focus.rs): if, after the last frame, focus sits
         // somewhere the owner does not accept, fix it once this frame has been drawn.
@@ -6710,6 +6943,28 @@ impl Render for Root {
             this.clone(),
             this.clone(),
         );
+        let files_chrome = self.files_button_in_chrome(cx).then(|| {
+            let t_files = this.clone();
+            let hover = p.hover;
+            div()
+                .id("open-files")
+                .px(px(8.0))
+                .mx(px(2.0))
+                .h(px(22.0))
+                .flex()
+                .items_center()
+                .rounded(px(4.0))
+                .border_1()
+                .border_color(hsla(p.border))
+                .text_size(px(12.0))
+                .text_color(hsla(p.text))
+                .cursor_pointer()
+                .hover(move |s| s.bg(hsla(hover)))
+                .child("Files")
+                .on_click(move |_e, window, cx| {
+                    t_files.update(cx, |r, cx| r.run_action(Action::OpenFiles, window, cx))
+                })
+        });
         let (t_keys, t_pal) = (this.clone(), this.clone());
         // Tooltips of the icon-only buttons, each with its shortcut from the live keymap.
         let tip = |label: &str, a: &Action| crate::discover::action_tip(&self.keymap, label, a);
@@ -6740,11 +6995,17 @@ impl Render for Root {
                     .flex()
                     .items_center()
                     .cursor_pointer()
+                    // The state is a shape, not only a colour: while the sidebar is shown the
+                    // button looks pressed in (filled, with a bar under it) and its label is the
+                    // full text colour; hidden, it is flat and dim.
                     .text_color(hsla(if self.sidebar_visible {
-                        p.accent
+                        p.text
                     } else {
                         p.text_dim
                     }))
+                    .when(self.sidebar_visible, |d| {
+                        d.bg(hsla(p.hover)).border_b_2().border_color(hsla(p.text))
+                    })
                     .child("\u{2630}")
                     .tooltip(crate::ui::tooltip::tooltip(side_tip, p))
                     .on_click(move |_e, window, cx| {
@@ -6780,6 +7041,7 @@ impl Render for Root {
             .children(self.update.read(cx).mark().map(|v| {
                 crate::update::mark::mark_button("update-mark", v, p, self.update.clone())
             }))
+            .children(files_chrome)
             .child(
                 div()
                     .id("open-keyboard")
@@ -6847,7 +7109,7 @@ impl Render for Root {
                                 .h_full()
                                 .bg(hsla(p.panel))
                                 .text_color(hsla(p.text))
-                                .child(self.sidebar.clone()),
+                                .child(self.left_column(window, cx)),
                         )
                         .child(splitter_handle(
                             "sidebar-split",
@@ -6941,6 +7203,9 @@ impl Render for Root {
         root = root.child(body);
         if let Some(m) = &self.tab_menu {
             root = root.child(m.element());
+        }
+        if let Some((m, _)) = &self.files_menu {
+            root = root.child(m.clone());
         }
         if let Some(m) = &self.term_menu {
             root = root.child(m.element());

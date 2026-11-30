@@ -11,8 +11,11 @@
 //! [`Preset`]s (id, title, fixed arguments, default chords).
 //!
 //! `Root::run_action` is the single place an action runs. The pane actions (`split_pane`,
-//! `split_pane_same_bookmark`, `close_pane`, `focus_pane`, `resize_pane`, `toggle_zoom`) act on
-//! the active pane of the active tab; their direction arguments are `Choice` words.
+//! `split_pane_local`, `close_pane`, `focus_pane`, `resize_pane`, `toggle_zoom`) act on the
+//! active pane of the active tab; their direction arguments are `Choice` words.
+//!
+//! A retired id (an action that was dropped, see [`RETIRED`]) still parses, as the action that
+//! replaced it, so a stored or imported binding for it keeps working.
 //!
 //! Adding a kind takes four things, and the compiler or a test refuses to build without each:
 //! an [`Action`] variant, its row in [`KINDS`], its arm in `Action::parts` and its arm in
@@ -169,11 +172,6 @@ pub enum Action {
     },
     /// Name the shown tab (an empty name gives it back its automatic label).
     RenameTab,
-    /// Split the active pane and open the bookmark it came from in the new pane, through the
-    /// same flow as opening the bookmark (trust prompts, secrets, unlock).
-    SplitPaneSameBookmark {
-        direction: SplitDirection,
-    },
     /// Open the file browser (SFTP) for the active SSH pane's host, next to it. Where the active
     /// pane is not SSH, it says to pick a bookmark ("Open files" in a bookmark's menu).
     OpenFiles,
@@ -513,40 +511,6 @@ pub const KINDS: &[KindInfo] = &[
             Preset {
                 id: "split_auto_local",
                 title: "Split pane along its longer edge with a local shell",
-                args: &[("direction", "auto")],
-                defaults: &[],
-            },
-        ],
-    },
-    // Opens only what the pane already runs (its bookmark), and asks first when that bookmark has
-    // changed since the pane opened, exactly as a reconnect does; it names no bookmark of its
-    // own, so there is nothing for a binding to smuggle in: not `external`.
-    KindInfo {
-        id: "split_pane_same_bookmark",
-        title: "Split pane {direction} with the same bookmark",
-        args: &[ArgSpec {
-            name: "direction",
-            ty: ArgType::Choice(&["right", "down", "auto"]),
-            default: None,
-        }],
-        defaults: &[],
-        external: false,
-        presets: &[
-            Preset {
-                id: "split_right_same_bookmark",
-                title: "Split pane right with the same bookmark",
-                args: &[("direction", "right")],
-                defaults: &["ctrl-shift-f1"],
-            },
-            Preset {
-                id: "split_down_same_bookmark",
-                title: "Split pane down with the same bookmark",
-                args: &[("direction", "down")],
-                defaults: &["ctrl-shift-f2"],
-            },
-            Preset {
-                id: "split_auto_same_bookmark",
-                title: "Split pane along its longer edge with the same bookmark",
                 args: &[("direction", "auto")],
                 defaults: &[],
             },
@@ -1023,10 +987,6 @@ impl Action {
                 vec![("direction", word_of(SPLIT_DIRECTIONS, *direction))],
             ),
             Action::RenameTab => ("rename_tab", vec![]),
-            Action::SplitPaneSameBookmark { direction } => (
-                "split_pane_same_bookmark",
-                vec![("direction", word_of(SPLIT_DIRECTIONS, *direction))],
-            ),
             Action::OpenFiles => ("open_files", vec![]),
             Action::ClosePane => ("close_pane", vec![]),
             Action::FocusPane { target } => (
@@ -1075,7 +1035,6 @@ impl Action {
             self,
             Action::SplitPane { .. }
                 | Action::SplitPaneLocal { .. }
-                | Action::SplitPaneSameBookmark { .. }
                 | Action::Reconnect
                 | Action::RenameTab
         )
@@ -1241,8 +1200,33 @@ fn hex_val(b: u8) -> u8 {
     }
 }
 
-/// Parse the text form. Accepts every id stored before arguments existed. Strict: no
-/// surrounding whitespace, no raw separators in values (see the module docs).
+/// Ids of dropped actions (kinds and presets) and the id that now stands for each, with the same
+/// arguments. "Split pane ... with the same bookmark" went after rc.4: a plain split of an SSH,
+/// telnet or serial pane opens the same host.
+const RETIRED: &[(&str, &str)] = &[
+    ("split_pane_same_bookmark", "split_pane"),
+    ("split_right_same_bookmark", "split_right"),
+    ("split_down_same_bookmark", "split_down"),
+    ("split_auto_same_bookmark", "split_auto"),
+];
+
+/// The id that stands for `id` now: itself, or its replacement when it is [`RETIRED`].
+fn current_id(id: &str) -> &str {
+    RETIRED
+        .iter()
+        .find(|(old, _)| *old == id)
+        .map_or(id, |(_, new)| new)
+}
+
+/// Does the stored text name a [`RETIRED`] action (whatever its arguments)?
+fn is_retired(text: &str) -> bool {
+    let id = text.split_once(':').map_or(text, |(id, _)| id);
+    RETIRED.iter().any(|(old, _)| *old == id)
+}
+
+/// Parse the text form. Accepts every id stored before arguments existed, and every
+/// [`RETIRED`] id (as the action that replaced it). Strict: no surrounding whitespace, no raw
+/// separators in values (see the module docs).
 pub fn parse(text: &str) -> Result<Action, ParseError> {
     if text.is_empty() {
         return Err(ParseError::Empty);
@@ -1251,8 +1235,8 @@ pub fn parse(text: &str) -> Result<Action, ParseError> {
         return Err(ParseError::Syntax("the text is too long"));
     }
     let (id, rest) = match text.split_once(':') {
-        Some((id, rest)) => (id, Some(rest)),
-        None => (text, None),
+        Some((id, rest)) => (current_id(id), Some(rest)),
+        None => (current_id(text), None),
     };
     let mut given: Vec<(String, String)> = Vec::new();
     if let Some(rest) = rest {
@@ -1375,9 +1359,6 @@ fn build(kind: &'static KindInfo, given: Vec<(String, String)>) -> Result<Action
             direction: value_of(SPLIT_DIRECTIONS, "direction", get("direction")?)?,
         },
         "rename_tab" => Action::RenameTab,
-        "split_pane_same_bookmark" => Action::SplitPaneSameBookmark {
-            direction: value_of(SPLIT_DIRECTIONS, "direction", get("direction")?)?,
-        },
         "open_files" => Action::OpenFiles,
         "close_pane" => Action::ClosePane,
         "focus_pane" => Action::FocusPane {
@@ -1764,18 +1745,6 @@ const NEW_DEFAULTS: &[(Action, &str)] = &[
     (Action::Reconnect, "ctrl-shift-r"),
     (Action::NewGroup, "ctrl-shift-f6"),
     (
-        Action::SplitPaneSameBookmark {
-            direction: SplitDirection::Right,
-        },
-        "ctrl-shift-f1",
-    ),
-    (
-        Action::SplitPaneSameBookmark {
-            direction: SplitDirection::Down,
-        },
-        "ctrl-shift-f2",
-    ),
-    (
         Action::ToggleBroadcast {
             scope: BroadcastScope::Tab,
         },
@@ -1866,6 +1835,11 @@ pub struct Keymap {
     unlisted_problems: usize,
     /// Stored keys beyond [`MAX_BINDINGS`]: kept as stored, deleted by [`Keymap::remove_over_limit`].
     over_limit_keys: Vec<String>,
+    /// Stored entries for a [`RETIRED`] action that were applied to the action replacing it,
+    /// written back unchanged until that action's key is changed.
+    retired: BTreeMap<String, String>,
+    /// The chords those entries added to an action, after its own (not part of what it stores).
+    retired_chords: BTreeMap<Action, Vec<Chord>>,
 }
 
 impl Keymap {
@@ -1880,6 +1854,8 @@ impl Keymap {
 
         // Read the entries: group them by the action they name.
         let mut groups: BTreeMap<Action, Vec<(&String, &String)>> = BTreeMap::new();
+        // Entries that name a RETIRED action: applied on top, after the rest (`apply_retired`).
+        let mut retired: Vec<(Action, &String, &String)> = Vec::new();
         let (mut extra_seen, mut over_limit) = (0usize, 0usize);
         for (k, v) in overrides {
             if !listed_texts.contains(k) {
@@ -1896,6 +1872,7 @@ impl Keymap {
                 continue;
             }
             match parse(k) {
+                Ok(a) if is_retired(k) => retired.push((a, k, v)),
                 Ok(a) => groups.entry(a).or_default().push((k, v)),
                 Err(e) => km.reject(k, v, e.to_string()),
             }
@@ -1955,9 +1932,49 @@ impl Keymap {
             km.bound.insert(a.clone(), def);
         }
         km.protect(overrides);
+        km.apply_retired(retired);
         km.drop_new_defaults_taken_by_user_bindings(overrides);
         km.reindex();
         km
+    }
+
+    /// Entries for a [`RETIRED`] action bind the action that replaced it, next to that action's
+    /// own chords (a default or the user's), and are written back as stored. Runs after
+    /// [`Keymap::protect`]: a chord a protected action holds is not taken (that entry is reported
+    /// and kept as stored, as any other refused entry).
+    fn apply_retired(&mut self, entries: Vec<(Action, &String, &String)>) {
+        for (a, k, v) in entries {
+            let chords = match stored_chord(v) {
+                Ok(c) => c,
+                Err(why) => {
+                    self.reject(k, v, format!("not applied: {why}"));
+                    continue;
+                }
+            };
+            let held = chords.iter().find_map(|c| {
+                PROTECTED
+                    .iter()
+                    .find(|p| **p != a && self.chords(p).contains(c))
+                    .map(|p| (c, p))
+            });
+            if let Some((c, p)) = held {
+                let why = format!(
+                    "not applied: {} stays with \"{}\", which must keep it",
+                    c.pretty(),
+                    p.title()
+                );
+                self.reject(k, v, why);
+                continue;
+            }
+            self.retired.insert(k.clone(), v.clone());
+            let cur = self.bound.entry(a.clone()).or_default();
+            for c in chords {
+                if !cur.contains(&c) {
+                    cur.push(c.clone());
+                    self.retired_chords.entry(a.clone()).or_default().push(c);
+                }
+            }
+        }
     }
 
     /// A user binding always wins over a default added by a later version. For each chord in
@@ -1973,10 +1990,11 @@ impl Keymap {
             let Some(c) = Chord::parse(chord) else {
                 continue;
             };
-            let taken = self
-                .bound
-                .iter()
-                .any(|(o, cs)| o != a && overrides.contains_key(&o.text()) && cs.contains(&c));
+            let user_chord = |o: &Action, cs: &Vec<Chord>| {
+                overrides.contains_key(&o.text()) && cs.contains(&c)
+                    || self.retired_chords.get(o).is_some_and(|r| r.contains(&c))
+            };
+            let taken = self.bound.iter().any(|(o, cs)| o != a && user_chord(o, cs));
             if taken && let Some(cs) = self.bound.get_mut(a) {
                 cs.retain(|x| *x != c);
             }
@@ -2093,6 +2111,10 @@ impl Keymap {
             self.unparsed.remove(&k);
             self.problems.retain(|p| p.over_limit > 0 || p.key != k);
         }
+        // The action's key was set here: a retired entry for it goes (its chords already went
+        // with the action's old chords).
+        self.retired.retain(|k, _| parse(k).as_ref() != Ok(a));
+        self.retired_chords.remove(a);
         self.reindex();
     }
 
@@ -2287,11 +2309,17 @@ impl Keymap {
     /// entry that was not applied, unchanged.
     pub fn overrides(&self) -> BTreeMap<String, String> {
         let mut out = self.unparsed.clone();
+        out.extend(self.retired.iter().map(|(k, v)| (k.clone(), v.clone())));
         for (a, cur) in &self.bound {
-            if *cur != default_chords(a) {
+            // The chords a retired entry added are stored by that entry, not by the action.
+            let own: Vec<Chord> = match self.retired_chords.get(a) {
+                Some(r) => cur.iter().filter(|c| !r.contains(c)).cloned().collect(),
+                None => cur.clone(),
+            };
+            if own != default_chords(a) {
                 out.insert(
                     a.text(),
-                    cur.first()
+                    own.first()
                         .map(Chord::to_string_canonical)
                         .unwrap_or_default(),
                 );
@@ -2496,6 +2524,70 @@ mod tests {
         );
         assert!(k.chords(&Action::CloseTab).is_empty());
         assert_eq!(k.overrides(), o, "written back exactly as stored");
+    }
+
+    #[test]
+    fn retired_same_bookmark_split_bindings_bind_the_plain_split() {
+        // "Split ... with the same bookmark" was dropped: a plain split of a remote pane opens the
+        // same host. A stored or imported binding for it binds the plain split instead, with no
+        // problem reported and nothing lost (it is written back as stored).
+        let ch = |s: &str| Chord::parse(s).expect("chord");
+        let right = Action::SplitPane {
+            direction: SplitDirection::Right,
+        };
+        let down = Action::SplitPane {
+            direction: SplitDirection::Down,
+        };
+        let auto = Action::SplitPane {
+            direction: SplitDirection::Auto,
+        };
+        let mut o = BTreeMap::new();
+        for (k, v) in [
+            ("split_right_same_bookmark", "alt-f1"),
+            ("split_pane_same_bookmark:direction=down", "alt-f2"),
+            ("split_auto_same_bookmark", ""),
+        ] {
+            o.insert(k.to_string(), v.to_string());
+        }
+        let k = Keymap::from_overrides(&o);
+        assert!(k.problems().is_empty(), "{:?}", k.problems());
+        assert_eq!(k.lookup(&ch("alt-f1")), Some(right.clone()));
+        assert_eq!(k.lookup(&ch("alt-f2")), Some(down.clone()));
+        // The plain splits keep their own keys too.
+        assert_eq!(k.lookup(&ch("ctrl-shift-d")), Some(right.clone()));
+        assert_eq!(k.lookup(&ch("ctrl-shift-s")), Some(down.clone()));
+        assert!(k.chords(&auto).is_empty());
+        assert_eq!(k.overrides(), o, "written back exactly as stored");
+
+        // Next to a stored binding of the plain split itself: both keys work, no problem.
+        o.insert("split_right".to_string(), "alt-f3".to_string());
+        let k = Keymap::from_overrides(&o);
+        assert!(k.problems().is_empty(), "{:?}", k.problems());
+        assert_eq!(k.lookup(&ch("alt-f1")), Some(right.clone()));
+        assert_eq!(k.lookup(&ch("alt-f3")), Some(right.clone()));
+        assert_eq!(k.lookup(&ch("ctrl-shift-d")), None);
+        assert_eq!(k.overrides(), o, "written back exactly as stored");
+
+        // Setting the plain split's key in Settings replaces the old entry with the new one.
+        let mut k = k;
+        k.rebind(&right, "alt-f4").expect("rebind");
+        assert_eq!(k.lookup(&ch("alt-f1")), None);
+        let saved = k.overrides();
+        assert!(
+            !saved.contains_key("split_right_same_bookmark"),
+            "{saved:?}"
+        );
+        assert_eq!(saved.get("split_right").map(String::as_str), Some("alt-f4"));
+
+        // The import preview reads it the same way.
+        let line = describe_stored("split_down_same_bookmark", "alt-f2");
+        assert_eq!(line.refused, None);
+        assert_eq!(line.title, down.title());
+
+        // Ctrl+Shift+F1 / F2 are free by default.
+        let d = Keymap::from_overrides(&BTreeMap::new());
+        assert_eq!(d.lookup(&ch("ctrl-shift-f1")), None);
+        assert_eq!(d.lookup(&ch("ctrl-shift-f2")), None);
     }
 
     #[test]
@@ -3212,7 +3304,6 @@ mod tests {
                 Action::NoticeHistory => 29,
                 Action::CancelKeychainWait => 30,
                 Action::SplitPane { .. } => 31,
-                Action::SplitPaneSameBookmark { .. } => 32,
                 Action::ClosePane => 33,
                 Action::FocusPane { .. } => 34,
                 Action::ResizePane { .. } => 35,
@@ -3235,7 +3326,7 @@ mod tests {
                 Action::RenameTab => 52,
             }
         }
-        const VARIANTS: usize = 54;
+        const VARIANTS: usize = 53;
         assert_eq!(KINDS.len(), VARIANTS, "one KINDS row per Action variant");
         // Each row builds an action (so `build` has an arm), whose `parts` names the same row
         // and which is a different variant from every other row's.
@@ -3276,7 +3367,7 @@ mod tests {
         assert_eq!(names, words("change_font_size", "change"));
         let names: Vec<&str> = SPLIT_DIRECTIONS.iter().map(|(w, _)| *w).collect();
         assert_eq!(names, words("split_pane", "direction"));
-        assert_eq!(names, words("split_pane_same_bookmark", "direction"));
+        assert_eq!(names, words("split_pane_local", "direction"));
         let names: Vec<&str> = TAB_MOVES.iter().map(|(w, _)| *w).collect();
         assert_eq!(names, words("move_tab", "direction"));
         let names: Vec<&str> = FOCUS_TARGETS.iter().map(|(w, _)| *w).collect();
@@ -3545,7 +3636,6 @@ mod tests {
                 | Action::NoticeHistory
                 | Action::Quit
                 | Action::SplitPane { .. }
-                | Action::SplitPaneSameBookmark { .. }
                 | Action::SplitPaneLocal { .. }
                 | Action::RenameTab
                 | Action::OpenFiles
@@ -3894,9 +3984,6 @@ mod tests {
             Action::SplitPaneLocal {
                 direction: SplitDirection::Down,
             },
-            Action::SplitPaneSameBookmark {
-                direction: SplitDirection::Right,
-            },
             Action::Reconnect,
             Action::RenameTab,
         ] {
@@ -3955,13 +4042,10 @@ mod tests {
 
     /// The actions that had no default key in rc.3 and got one in rc.4.
     fn rc4_defaults() -> Vec<(Action, &'static str)> {
-        let split = |d| Action::SplitPaneSameBookmark { direction: d };
         let cast = |s| Action::ToggleBroadcast { scope: s };
         vec![
             (Action::Reconnect, "ctrl-shift-r"),
             (Action::NewGroup, "ctrl-shift-f6"),
-            (split(SplitDirection::Right), "ctrl-shift-f1"),
-            (split(SplitDirection::Down), "ctrl-shift-f2"),
             (cast(BroadcastScope::Tab), "ctrl-shift-f3"),
             (cast(BroadcastScope::All), "ctrl-shift-f4"),
             (Action::StopBroadcast, "ctrl-shift-f5"),

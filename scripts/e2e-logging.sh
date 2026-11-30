@@ -92,10 +92,16 @@ start_app
 NEKOTERM_XINPUT_TYPE_DELAY=0.05 login_by_hand
 NEKOTERM_XINPUT_TYPE_DELAY=0.05 $XI type 'echo INPUT_CMD_$((2*21))'; key Return 1.5
 LC=$(LOGFILE log)
-check "C: with input logging on the typed command line is in the log (keystrokes are interleaved with the echo, so each key shows twice)" 'grep -aq "eecchhoo" "$LC"'
+# Typed and echoed copies may interleave key by key ("eecchhoo") or arrive as two runs on a busy
+# machine, so count a character only the command line has: '*' once from the echo, once more
+# from the logged input.
+stars() { tr -cd '*' < "$1" | wc -c; }
+check "C: with input logging on the typed command line is in the log (typed and echoed: its '*' twice, $(stars "$LC"))" '[ "$(stars "$LC")" -ge 2 ]'
 check "C: the password typed at the no-echo prompt is NOT in the log" '! grep -aq "secret-pw" "$LC"'
 check "C: a marker line says input was not logged" 'grep -aqF "[input not logged: echo off]" "$LC"'
-check "C: the user name typed at the login prompt is in the log (typed and echoed: doubled)" 'grep -aq "tteesstteerr" "$LC"'
+# Between the login prompt and the password prompt: every letter of "tester" twice, in any order.
+login_doubled() { python3 -c 'import re,sys,collections; t=open(sys.argv[1],"rb").read().decode("latin-1"); m=re.search(r"login:(.*?)assword",t,re.S); c=collections.Counter(m.group(1)) if m else {}; print(int(all(c.get(ch,0)>=2*n for ch,n in collections.Counter("tester").items())))' "$1"; }
+check "C: the user name typed at the login prompt is in the log (typed and echoed: each letter twice)" '[ "$(login_doubled "$LC")" = 1 ]'
 stop_app
 
 # --- D: rotation (1 MiB limit, keep 2)

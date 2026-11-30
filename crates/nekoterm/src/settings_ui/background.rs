@@ -1,6 +1,7 @@
-//! The "Background" group of Settings, Terminal page: a look picked by plain name (Solid,
-//! Frosted, Tinted, Clear, Image), the window opacity with the effect behind it, a background
-//! picture with how it is placed and dimmed, and the minimum text contrast.
+//! The "Look" section of Settings, Terminal page: a look picked by plain name (Solid, Frosted,
+//! Tinted, Clear, Image) as the one control; under it the window opacity, then only what the
+//! look needs (the window effect for a see-through look with a picture, the picture with how it is
+//! placed and dimmed for Image), and the minimum text contrast.
 //!
 //! The rules (what turns the effect on, what each name means, what is a preset and what is
 //! Custom) are in `bg_effect`, `bg_image` and `readable`; this file draws them and writes the
@@ -36,6 +37,8 @@ pub struct BgUi {
     /// The last answer about a picture the person picked or typed: (ok, text).
     pub msg: Option<(bool, String)>,
     last_flush: Option<Instant>,
+    /// Rows shown beyond what the look needs (see `bg_effect::Wanted`).
+    pub wanted: bg_effect::Wanted,
     /// Numbers the picture checks, so a stale answer is dropped.
     pub checks: bg_image::Latest,
     pub _subs: Vec<Subscription>,
@@ -69,6 +72,7 @@ impl BgUi {
             path,
             msg: None,
             last_flush: None,
+            wanted: Default::default(),
             checks: Default::default(),
             _subs: vec![sub],
         }
@@ -216,6 +220,10 @@ impl SettingsDialog {
     }
 
     fn bg_pick_preset(&mut self, p: Preset, cx: &mut Context<Self>) {
+        self.bg.wanted = bg_effect::Wanted {
+            picture: p == Preset::Image,
+            effect: false,
+        };
         // Whatever picture check is still running belongs to an older choice.
         self.bg.checks.next();
         let c = bg_effect::preset_change(p, &look_of(&self.s));
@@ -357,36 +365,18 @@ impl SettingsDialog {
         disabled: Option<String>,
         p: &Palette,
         on_pick: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-    ) -> AnyElement {
-        let usable = disabled.is_none();
-        let mut el = div()
-            .id(id)
-            .px(px(10.0))
-            .py(px(4.0))
-            .text_size(px(13.0))
-            .bg(hsla(if selected { p.accent } else { p.input_bg }))
-            .text_color(hsla(if selected { p.accent_text } else { p.text }))
-            .border_1()
-            .border_color(hsla(if selected { p.accent } else { p.input_bg }))
-            .child(label.into());
-        if usable {
-            el = el.tab_index(0).cursor_pointer().on_click(on_pick);
-        } else {
-            el = el.opacity(0.5);
-        }
-        let el = with_tooltip(el, disabled.unwrap_or(tip), *p);
-        if usable {
-            focus_ring(el, p).into_any_element()
-        } else {
-            el.into_any_element()
-        }
+    ) -> crate::ui::widgets::Seg {
+        crate::ui::widgets::segment(id, label, selected, p, on_pick)
+            .disabled(disabled.is_some())
+            .tooltip(disabled.unwrap_or(tip))
     }
 
     fn bg_presets(&mut self, p: &Palette, cx: &mut Context<Self>) -> Div {
         let look = look_of(&self.s);
         let current = bg_effect::preset_of(&look);
         let theme_bg = p.bg;
-        let mut row = div().flex().flex_row().flex_wrap().gap(px(8.0));
+        // One row, the five tiles sharing the width evenly (none left alone on a second line).
+        let mut row = div().flex().flex_row().gap(px(8.0));
         for preset in Preset::PICKABLE {
             let on = preset == current;
             let tile = div()
@@ -394,6 +384,8 @@ impl SettingsDialog {
                     format!("bg-preset-{}", preset.label()).into(),
                 ))
                 .flex()
+                .flex_1()
+                .min_w(px(0.0))
                 .flex_col()
                 .items_center()
                 .gap(px(4.0))
@@ -408,7 +400,7 @@ impl SettingsDialog {
                 .child(
                     div()
                         .text_size(px(12.0))
-                        .text_color(hsla(if on { p.accent } else { p.text }))
+                        .text_color(hsla(if on { p.accent_fg } else { p.text }))
                         .child(preset.label()),
                 )
                 .on_click(cx.listener(move |this, _e, _w, cx| this.bg_pick_preset(preset, cx)));
@@ -489,7 +481,7 @@ impl SettingsDialog {
         let opacity = bg_effect::opacity(&self.s);
         let solid = opacity >= bg_effect::SOLID;
         let chosen = bg_effect::chosen_effect(&self.s);
-        let mut segs: Vec<AnyElement> = Vec::new();
+        let mut segs: Vec<crate::ui::widgets::Seg> = Vec::new();
         let mut unavailable: Vec<String> = Vec::new();
         for (e, why) in bg_effect::availability(&bg_effect::system_support) {
             if let Some(w) = &why
@@ -605,7 +597,7 @@ impl SettingsDialog {
             "Keeps the picture's own size.",
             "Repeats the picture to cover the area.",
         ];
-        let segs: Vec<AnyElement> = Fit::ALL
+        let segs: Vec<crate::ui::widgets::Seg> = Fit::ALL
             .iter()
             .zip(tips)
             .map(|(f, tip)| {
@@ -693,7 +685,7 @@ impl SettingsDialog {
             Some(Kind::Choice(c)) => c,
             _ => &[],
         };
-        let segs: Vec<AnyElement> = choices
+        let segs: Vec<crate::ui::widgets::Seg> = choices
             .iter()
             .map(|c| {
                 let value = c.value;
@@ -725,27 +717,28 @@ impl SettingsDialog {
         div().child(segmented("bg-contrast", p, segs))
     }
 
-    /// The whole group.
+    /// The whole Look section: the preset tiles are the one control; the rest follows the
+    /// preset (`bg_effect::controls_for`). The stored settings are the same as before.
     pub(super) fn render_background(&mut self, p: &Palette, cx: &mut Context<Self>) -> Div {
+        let look = look_of(&self.s);
+        let show = bg_effect::controls_for(bg_effect::preset_of(&look), self.bg.wanted);
         let presets = self.bg_presets(p, cx);
-        let opacity = self.bg_opacity_row(p, cx);
-        let effect = self.bg_effect_row(p, cx);
-        let image = self.bg_image_row(p, cx);
-        let fit = self.bg_fit_row(p, cx);
-        let pos = self.bg_position_row(p, cx);
-        let dim = self.bg_dim_row(p, cx);
-        let contrast = self.bg_contrast_row(p, cx);
-        div()
+        let mut col = div()
             .flex()
             .flex_col()
-            .child(section_title("Background", p))
-            .child(form_row(
-                "Look",
-                Some("Pick one, then adjust below. Changing a value by hand shows Custom".into()),
+            .child(section_title("Look", p))
+            .child(form_row_stacked(
+                "Style",
+                Some(
+                    "Pick one; the controls below follow it. Changing a value by hand shows Custom"
+                        .into(),
+                ),
                 presets,
                 p,
-            ))
-            .child(self.setting_row(
+            ));
+        if show.opacity {
+            let opacity = self.bg_opacity_row(p, cx);
+            col = col.child(self.setting_row(
                 bg_effect::OPACITY_KEY,
                 form_row(
                     "Window opacity",
@@ -755,53 +748,70 @@ impl SettingsDialog {
                 ),
                 p,
                 cx,
-            ))
-            .child(self.setting_row_stacked(
+            ));
+        }
+        if show.effect {
+            let effect = self.bg_effect_row(p, cx);
+            col = col.child(self.setting_row_stacked(
                 bg_effect::EFFECT_KEY,
                 form_row_stacked("Window effect", None, effect, p),
                 p,
                 cx,
-            ))
-            .child(self.setting_row_stacked(
-                bg_image::KEY,
-                form_row_stacked(
-                    "Background image",
-                    Some("PNG, JPEG, WebP, GIF or BMP, up to 20 MB".into()),
-                    image,
+            ));
+        }
+        if show.picture {
+            let image = self.bg_image_row(p, cx);
+            let fit = self.bg_fit_row(p, cx);
+            let pos = self.bg_position_row(p, cx);
+            let dim = self.bg_dim_row(p, cx);
+            col = col
+                .child(self.setting_row_stacked(
+                    bg_image::KEY,
+                    form_row_stacked(
+                        "Picture",
+                        Some("PNG, JPEG, WebP, GIF or BMP, up to 20 MB".into()),
+                        image,
+                        p,
+                    ),
                     p,
-                ),
-                p,
-                cx,
-            ))
-            .child(self.setting_row_stacked(
-                bg_image::FIT_KEY,
-                form_row_stacked("Image fit", None, fit, p),
-                p,
-                cx,
-            ))
-            .child(self.setting_row(
-                bg_image::POSITION_KEY,
-                form_row("Image position", None, pos, p),
-                p,
-                cx,
-            ))
-            .child(self.setting_row(
-                bg_image::DIM_KEY,
-                form_row("Image dimming", Some("keeps text readable".into()), dim, p),
-                p,
-                cx,
-            ))
-            .child(self.setting_row_stacked(
-                crate::readable::KEY,
-                form_row_stacked(
-                    "Minimum contrast",
-                    Some("adjusts hard-to-read text colours".into()),
-                    contrast,
+                    cx,
+                ))
+                .child(self.setting_row_stacked(
+                    bg_image::FIT_KEY,
+                    form_row_stacked("Picture fit", None, fit, p),
                     p,
-                ),
+                    cx,
+                ))
+                .child(self.setting_row(
+                    bg_image::POSITION_KEY,
+                    form_row("Picture position", None, pos, p),
+                    p,
+                    cx,
+                ))
+                .child(self.setting_row(
+                    bg_image::DIM_KEY,
+                    form_row(
+                        "Picture dimming",
+                        Some("keeps text readable".into()),
+                        dim,
+                        p,
+                    ),
+                    p,
+                    cx,
+                ));
+        }
+        let contrast = self.bg_contrast_row(p, cx);
+        col.child(self.setting_row_stacked(
+            crate::readable::KEY,
+            form_row_stacked(
+                "Minimum contrast",
+                Some("adjusts hard-to-read text colours".into()),
+                contrast,
                 p,
-                cx,
-            ))
+            ),
+            p,
+            cx,
+        ))
     }
 }
 
@@ -970,7 +980,7 @@ impl SettingsDialog {
             ),
             bg_effect::EFFECT_KEY => {
                 let cur = bg_effect::parse_effect(v.as_str().unwrap_or_default());
-                let segs: Vec<AnyElement> = Effect::ALL
+                let segs: Vec<crate::ui::widgets::Seg> = Effect::ALL
                     .iter()
                     .map(|e| {
                         let e = *e;

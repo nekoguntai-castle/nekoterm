@@ -5,6 +5,41 @@ section of its own version in a "What's new" tab, once, the first time it runs a
 and the notes of a release are taken from the same section. One heading per version, `## ` and
 the version exactly as `nekoterm --version` prints it; plain lines and `- ` bullets only.
 
+## 0.1.0-rc.4
+
+Files
+- The left panel can show your files: pick Bookmarks, Files or Both at the top of the panel. The Files view follows the host of the pane you are in and has a Local side for this computer.
+- Drag files between the Local and Remote sides to copy them.
+- The Files button moved to the tab bar, so it no longer covers the terminal.
+
+Tabs and panes
+- Drag a tab onto the terminal of another tab to put it there as a split.
+- Each tab shows a steady name: the shell's name, or the bookmark or address it is connected to. Rename a tab from its right-click menu, the command palette, or with a double-click.
+- Splitting an SSH, telnet or serial pane opens the same host again. "Split with a local shell" in the command palette opens a shell instead.
+- Closing a local shell that is waiting at its prompt no longer asks first.
+
+Terminal
+- Find in the terminal (Ctrl+Shift+H, or the right-click menu) searches the whole scrollback.
+- After a reconnect, the old output stays above the new session, with a "reconnected at" line between them.
+- Pasting several lines asks first and shows the whole text, so nothing runs by surprise. Choose "Don't ask again" to turn it off, or change it in Settings, Terminal.
+
+Finding your way
+- A keyboard button in the tab bar shows every shortcut, and Ctrl+? opens the same list. It only shows the keys; "Edit shortcuts" takes you to Settings to change them.
+- A button in the tab bar opens the command palette, and buttons show their shortcut in their tooltip.
+- About (command palette, or Settings, General) shows your version and update channel.
+
+Updates
+- A small arrow in the tab bar shows when a newer version is available. Click it for the details.
+- Release candidates check for updates every 4 hours, and Settings, General has a "Check now" button.
+
+Look and settings
+- Text, borders and focus outlines are easier to see in every theme, and the keyboard focus is easier to follow.
+- Window effect and the background picture are now part of Look in Settings.
+- New default keys: Reconnect is Ctrl+Shift+R. Broadcast to this tab, to all tabs, and stop broadcasting are Ctrl+Shift+F3, F4 and F5. New group is Ctrl+Shift+F6. Keys you set yourself are kept.
+
+Install and uninstall
+- Uninstalling or installing while NekoTerm is running shows a plain question that offers to close it for you, instead of an error with codes.
+
 ## 0.1.0-rc.3
 
 Appearance

@@ -471,6 +471,36 @@ const RESOLVED_BACKENDS: &[Choice] = &[
     },
 ];
 
+const LEFT_PANEL_MODES: &[Choice] = &[
+    Choice {
+        value: "bookmarks",
+        label: "Bookmarks",
+    },
+    Choice {
+        value: "files",
+        label: "Files",
+    },
+    Choice {
+        value: "both",
+        label: "Both",
+    },
+];
+
+const FILES_SIDES: &[Choice] = &[
+    Choice {
+        value: "remote",
+        label: "Remote",
+    },
+    Choice {
+        value: "local",
+        label: "Local",
+    },
+    Choice {
+        value: "both",
+        label: "Both",
+    },
+];
+
 const LOG_MODES: &[Choice] = &[
     Choice {
         value: "off",
@@ -853,7 +883,7 @@ static REGISTRY: &[SettingInfo] = &[
         Kind::Text,
         DefaultValue::Absent(&DefaultValue::Text("")),
         Some(Page::Terminal),
-        "Background image",
+        "Picture",
         "A picture behind the terminal text (PNG, JPEG, WebP, GIF or BMP, up to 20 MB). The path stays on this PC",
     )
     .profile()
@@ -864,7 +894,7 @@ static REGISTRY: &[SettingInfo] = &[
         Kind::Text,
         DefaultValue::Absent(&DefaultValue::Text("")),
         None,
-        "Kept background image",
+        "Kept picture",
         "The picture the person chose before switching to a look without one; brought back by the Image look. The path stays on this PC",
     )
     .local_path(),
@@ -873,7 +903,7 @@ static REGISTRY: &[SettingInfo] = &[
         Kind::Choice(IMAGE_FITS),
         DefaultValue::Absent(&DefaultValue::Text("fill")),
         Some(Page::Terminal),
-        "Image fit",
+        "Picture fit",
         "Fill covers the area (crops), Fit shows all of it, Center keeps its size, Tile repeats it",
     )
     .profile()
@@ -883,7 +913,7 @@ static REGISTRY: &[SettingInfo] = &[
         Kind::Choice(IMAGE_POSITIONS),
         DefaultValue::Absent(&DefaultValue::Text("center")),
         Some(Page::Terminal),
-        "Image position",
+        "Picture position",
         "Where the image sits when it does not fill the area",
     )
     .profile()
@@ -893,7 +923,7 @@ static REGISTRY: &[SettingInfo] = &[
         Kind::Int { min: 0, max: 90 },
         DefaultValue::Absent(&DefaultValue::Int(60)),
         Some(Page::Terminal),
-        "Image dimming",
+        "Picture dimming",
         "How much of the terminal background colour is laid over the image so text stays readable",
     )
     .profile()
@@ -955,6 +985,15 @@ static REGISTRY: &[SettingInfo] = &[
         "putty",
         "mouse",
     ]),
+    row(
+        "ui.paste_confirm",
+        Kind::Bool,
+        DefaultValue::Absent(&DefaultValue::Bool(true)),
+        Some(Page::Terminal),
+        "Ask before pasting several lines",
+        "A paste of two or more lines into one pane first shows the text and asks, so a copied block cannot run commands unseen. A paste to several panes under broadcast always asks. Absent means on",
+    )
+    .keywords(&["paste", "confirm", "multi-line", "lines", "clipboard", "ask", "warning"]),
     row(
         "ui.shell_new_in_cwd",
         Kind::Bool,
@@ -1177,6 +1216,38 @@ static REGISTRY: &[SettingInfo] = &[
         "Whether the bookmark sidebar is shown",
     ),
     row(
+        "ui.left_panel",
+        Kind::Choice(LEFT_PANEL_MODES),
+        DefaultValue::Absent(&DefaultValue::Text("bookmarks")),
+        None,
+        "Left panel view",
+        "What the left panel shows: bookmarks, files, or both stacked",
+    ),
+    row(
+        "ui.left_split",
+        Kind::Float { min: 0.0, max: 1.0 },
+        DefaultValue::Absent(&DefaultValue::Float(0.5)),
+        None,
+        "Left panel split",
+        "The bookmarks' share of the left panel when both are shown",
+    ),
+    row(
+        "ui.files_side",
+        Kind::Choice(FILES_SIDES),
+        DefaultValue::Absent(&DefaultValue::Text("remote")),
+        None,
+        "Files view browsers",
+        "Which file browsers the left panel's Files view shows",
+    ),
+    row(
+        "ui.files_split",
+        Kind::Float { min: 0.0, max: 1.0 },
+        DefaultValue::Absent(&DefaultValue::Float(0.45)),
+        None,
+        "Files view split",
+        "The local browser's share of the Files view when both browsers are shown",
+    ),
+    row(
         "ui.expanded_groups",
         Kind::TextList,
         DefaultValue::Absent(&DefaultValue::EmptyList),
@@ -1237,6 +1308,16 @@ mod tests {
 
     fn is_typed_row(info: &SettingInfo) -> bool {
         !is_extra_key(info.row)
+    }
+
+    #[test]
+    fn the_paste_question_setting_is_registered_on_the_terminal_page() {
+        let s = find("ui.paste_confirm").expect("registered");
+        assert!(matches!(s.kind, Kind::Bool));
+        // Absent means on: the question is asked until the owner turns it off.
+        assert_eq!(s.default.effective_json(), Value::Bool(true));
+        assert_eq!(s.page, Some(Page::Terminal));
+        assert!(!s.title.is_empty() && s.description.contains("line"));
     }
 
     #[test]
