@@ -21,6 +21,17 @@ const DEBOUNCE: Duration = Duration::from_millis(150);
 /// The longest selection that is put into the field when the bar opens.
 const PREFILL_CHARS: usize = 200;
 
+/// The bar's distance from the top of the pane, and the height of one row of it (logical px).
+const FIND_BAR_TOP: f32 = 6.0;
+const FIND_BAR_ROW: f32 = 34.0;
+/// The width the bar takes on one line (field, count, buttons, padding), plus its margins.
+const FIND_BAR_ONE_LINE: f32 = 560.0;
+
+/// Is a pane of `width` logical px too narrow for the bar on one line?
+fn find_bar_is_narrow(width: f32) -> bool {
+    width < FIND_BAR_ONE_LINE
+}
+
 pub struct FindBar {
     field: Entity<TextField>,
     pub(super) finder: Finder,
@@ -256,6 +267,7 @@ impl TerminalView {
         let Some(span) = f.finder.current() else {
             return;
         };
+        let covered = self.find_covered_rows();
         let mut term = t.term.lock();
         let line = find::line_of_row(&term, span.start.row);
         let offset = term.grid().display_offset();
@@ -264,6 +276,7 @@ impl TerminalView {
             offset,
             term.screen_lines(),
             term.grid().history_size(),
+            covered,
         );
         if let Some(new) = wanted {
             term.scroll_display(Scroll::Delta(new as i32 - offset as i32));
@@ -317,6 +330,26 @@ impl TerminalView {
             _ => return,
         }
         cx.stop_propagation();
+    }
+
+    /// The pane is too narrow for the bar on one line at the top right: it then spans the pane
+    /// and wraps (rc.4 on-screen item 5: the bar spilled over the sidebar and the start of the
+    /// query was off the window).
+    fn find_bar_narrow(&self) -> bool {
+        self.bounds
+            .is_some_and(|b| find_bar_is_narrow(f32::from(b.size.width)))
+    }
+
+    /// Grid rows at the top that the bar covers.
+    fn find_covered_rows(&self) -> usize {
+        let Some(m) = self.metrics else { return 0 };
+        let bar = if self.find_bar_narrow() {
+            FIND_BAR_TOP + 2.0 * FIND_BAR_ROW
+        } else {
+            FIND_BAR_TOP + FIND_BAR_ROW
+        };
+        let lh = f32::from(m.lh).max(1.0);
+        (bar / lh).ceil() as usize
     }
 
     /// The cells to mark in the rows shown: `(screen row, columns, is the current match)`.
@@ -400,13 +433,22 @@ impl TerminalView {
             };
 
         let stop = |_e: &MouseDownEvent, _w: &mut Window, cx: &mut App| cx.stop_propagation();
+        let narrow = self.find_bar_narrow();
+        // Wide: a fixed field at the top right. Narrow: the bar spans the pane (never past its
+        // edges), the field takes what is left of the first line and the buttons wrap below.
+        let bar = div().id("find-bar").absolute().top(px(FIND_BAR_TOP));
+        let bar = if narrow {
+            bar.left(px(4.0)).right(px(4.0)).flex_wrap()
+        } else {
+            bar.right(px(16.0))
+        };
+        let field_box = if narrow {
+            div().flex_1().min_w(px(80.0)).h(px(24.0)).child(field)
+        } else {
+            div().w(px(200.0)).h(px(24.0)).child(field)
+        };
         Some(
-            div()
-                .id("find-bar")
-                .absolute()
-                .top(px(6.0))
-                .right(px(16.0))
-                .flex()
+            bar.flex()
                 .items_center()
                 .gap_1()
                 .px_2()
@@ -427,9 +469,10 @@ impl TerminalView {
                 .on_mouse_down(MouseButton::Right, stop)
                 .on_mouse_down(MouseButton::Middle, stop)
                 .on_scroll_wheel(|_e, _w, cx| cx.stop_propagation())
-                .child(div().w(px(200.0)).h(px(24.0)).child(field))
+                .child(field_box)
                 .child(
                     div()
+                        .flex_none()
                         .min_w(px(72.0))
                         .px_1()
                         .text_color(ui_hsla(if no_hit { p.danger } else { p.text_dim }))
@@ -485,5 +528,19 @@ impl TerminalView {
         if let Some(f) = self.find.as_mut() {
             f.focus_pending = true;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_narrow_pane_gets_the_wrapping_bar() {
+        // rc.4 on-screen item 5: a pane of about 240 px had a 520 px bar sticking out of it.
+        assert!(find_bar_is_narrow(240.0));
+        assert!(find_bar_is_narrow(FIND_BAR_ONE_LINE - 1.0));
+        assert!(!find_bar_is_narrow(FIND_BAR_ONE_LINE));
+        assert!(!find_bar_is_narrow(1200.0));
     }
 }
