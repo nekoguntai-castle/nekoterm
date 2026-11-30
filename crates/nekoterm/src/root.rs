@@ -246,26 +246,14 @@ impl PaneState {
     /// program in it later calls itself. A file browser and a notice tab have no open label and
     /// use their own view's title.
     fn stable_label(&self, cx: &gpui::App) -> String {
-        use crate::tab_label::{PaneKind, pane_label};
+        use crate::tab_label::pane_label;
         match &self.view {
-            Pane::Local(v) => {
-                let home = crate::shell_ui::home_text();
-                let leaf = v
-                    .read(cx)
-                    .shown_dir()
-                    .map(|(w, local)| w.leaf(home.as_deref(), local));
-                let leaf = leaf.map(|l| crate::ui::display::display_text(&l, 40));
-                pane_label(PaneKind::Local, &self.open_label, leaf.as_deref())
-            }
+            Pane::Local(_) => pane_label(&self.open_label),
             Pane::Ssh(v) if v.read(cx).is_files_pane() => self.view.view_label(cx),
             // A tab retargeted by "Edit and retry" is called what it is connected to now.
-            Pane::Ssh(v) if v.read(cx).is_edited() => {
-                pane_label(PaneKind::Remote, &v.read(cx).current_label(), None)
-            }
-            Pane::Stream(v) if v.read(cx).is_edited() => {
-                pane_label(PaneKind::Remote, &v.read(cx).current_label(), None)
-            }
-            Pane::Ssh(_) | Pane::Stream(_) => pane_label(PaneKind::Remote, &self.open_label, None),
+            Pane::Ssh(v) if v.read(cx).is_edited() => pane_label(&v.read(cx).current_label()),
+            Pane::Stream(v) if v.read(cx).is_edited() => pane_label(&v.read(cx).current_label()),
+            Pane::Ssh(_) | Pane::Stream(_) => pane_label(&self.open_label),
             Pane::Notice(_) => self.view.view_label(cx),
         }
     }
