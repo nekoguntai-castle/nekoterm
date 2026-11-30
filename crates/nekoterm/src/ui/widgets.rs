@@ -259,7 +259,10 @@ pub fn checkbox(
         .text_color(hsla(p.text))
         .text_size(px(13.0))
         .child(boxed)
-        .child(label.into());
+        // The label wraps in a narrow column instead of running over what is beside it (rc.4
+        // on-screen item 13: it ran under "Reset to default"). A bare text child cannot shrink:
+        // gpui measures its smallest width as its whole width.
+        .child(div().min_w_0().child(label.into()));
     if enabled {
         row = row.tab_index(0).cursor_pointer().on_click(on_toggle);
         focus_ring(row, p)
