@@ -1414,7 +1414,7 @@ impl ImportExportDialog {
                             let mut b = bounds;
                             b.size.height = px(90.0);
                             crate::ui::scroll::ensure_visible(&scroll, b);
-                            window.refresh();
+                            crate::ui::scroll::redraw_after_this_frame(window);
                         }
                     },
                     |_, _, _, _| {},
