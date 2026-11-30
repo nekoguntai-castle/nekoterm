@@ -731,16 +731,14 @@ impl Root {
             .border_b_1()
             .border_color(hsla(p.border))
             .child(div().w(px(3.0)).h_full().flex_none().bg(hsla(colour)))
+            // Cut with "…" at paint time, the full name in the tooltip (rc.4 second on-screen
+            // check, item 4: "Remote: nek" was cut with no mark).
             .child(
-                div()
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .pl(px(6.0))
-                    .truncate()
+                crate::ui::ellipsis::fitted("files-bar-label", label.clone(), label, p)
+                    .ml(px(6.0))
                     .text_size(px(12.0))
                     .font_weight(gpui::FontWeight::BOLD)
-                    .text_color(hsla(colour))
-                    .child(label),
+                    .text_color(hsla(colour)),
             )
             .child(self.bar_button("files-bar-up", icons::UP, ul_tip, s.up, BarAction::Up, cx))
             .child(self.bar_button(
@@ -1020,14 +1018,10 @@ impl Root {
             .text_color(hsla(p.text))
             .hover(move |s| s.bg(hsla(hover)))
             .child(div().flex_none().child(format!("\u{25b8} {text}")))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .truncate()
-                    .text_color(hsla(p.text_dim))
-                    .child("too little room for both: click to show"),
-            )
+            .child({
+                let (note, tip) = left_panel::notes::FOLDED;
+                crate::ui::ellipsis::fitted((id, 1usize), note, tip, p).text_color(hsla(p.text_dim))
+            })
             .on_click(cx.listener(move |this, _e: &ClickEvent, _w, cx| {
                 on(this);
                 cx.notify();
@@ -1336,17 +1330,11 @@ impl Root {
             )
             .child(crate::ui::widgets::segment_bar("files-side", &p, items));
         if plan.side_by_side_refused {
+            let (note, tip) = left_panel::notes::STACKED;
             bar = bar.child(
-                div()
-                    .id("files-sbs-refused")
-                    .flex_none()
+                crate::ui::ellipsis::fitted("files-sbs-refused", note, tip, p)
                     .text_size(px(11.0))
-                    .text_color(hsla(p.text_dim))
-                    .child("stacked")
-                    .tooltip(crate::ui::tooltip::tooltip(
-                        "Side by side is chosen, but the panel is too narrow for two lists: drag its right edge wider.",
-                        p,
-                    )),
+                    .text_color(hsla(p.text_dim)),
             );
         }
         let toolbar = self.files_toolbar(cx);
@@ -1413,15 +1401,12 @@ impl Root {
                     .border_b_1()
                     .border_color(hsla(p.border))
                     .child(crate::ui::widgets::segment_bar("files-short", &p, items))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .truncate()
+                    .child({
+                        let (note, tip) = left_panel::notes::ONE_AT_A_TIME;
+                        crate::ui::ellipsis::fitted("files-short-note", note, tip, p)
                             .text_size(px(11.0))
                             .text_color(hsla(p.text_dim))
-                            .child("one at a time: too little room for both"),
-                    ),
+                    }),
             );
         }
         let both_shown = plan.local.is_shown() && plan.remote.is_shown();
@@ -1456,7 +1441,12 @@ impl Root {
                         left_panel::split_from_pointer(pos, y, h - g)
                     };
                     d1.update(cx, |r, cx| {
-                        r.panel.files_split = f;
+                        // Each arrangement keeps its own fraction (`PanelState::sbs_split`).
+                        if sbs {
+                            r.panel.sbs_split = f;
+                        } else {
+                            r.panel.files_split = f;
+                        }
                         cx.notify();
                     })
                 },
@@ -1468,8 +1458,12 @@ impl Root {
                             .get()
                             .map_or(400.0, |m| if sbs { m.2 } else { m.3 })
                             .max(1.0);
-                        r.panel.files_split =
-                            left_panel::clamp_split(f64::from(r.panel.files_split + d / len));
+                        let split = if sbs {
+                            &mut r.panel.sbs_split
+                        } else {
+                            &mut r.panel.files_split
+                        };
+                        *split = left_panel::clamp_split(f64::from(*split + d / len));
                         r.save_panel(cx);
                         cx.notify();
                     })

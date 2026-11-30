@@ -110,18 +110,50 @@ pub fn ring_shadow(color: gpui::Hsla, width: f32) -> gpui::BoxShadow {
     }
 }
 
-/// Give a stateful element the standard focus ring.
+/// Whether an element's own (base) style paints a fill that hides what is drawn under it.
+fn has_own_fill(base: &gpui::StyleRefinement) -> bool {
+    match &base.background {
+        Some(gpui::Fill::Color(b)) => !b.is_transparent(),
+        None => false,
+    }
+}
+
+/// The focused style of the standard ring for an element whose base style is `base`.
+///
+/// gpui draws a box shadow as a whole blurred rectangle under the element, not as a frame: on an
+/// element with no fill of its own the shadow shows through and floods it with the ring colour
+/// (rc.4 second on-screen check, item 1: a focused check box row went black in Light and white in
+/// Dark, its label unreadable). So the outside ring is only for elements with their own fill; an
+/// element without one takes the ring colour on its own border instead (inside, never over the
+/// content), which is why those elements keep a transparent border of the ring's width.
+/// `edge` also colours the border of a filled element (see [`focus_ring_edge`]).
+pub(crate) fn ring_refinement(
+    base: &gpui::StyleRefinement,
+    ring: gpui::Hsla,
+    edge: bool,
+) -> gpui::StyleRefinement {
+    let mut s = gpui::StyleRefinement::default();
+    if has_own_fill(base) {
+        s.box_shadow = Some(vec![ring_shadow(ring, RING_WIDTH)]);
+        if edge {
+            s.border_color = Some(ring);
+        }
+    } else {
+        s.border_color = Some(ring);
+    }
+    s
+}
+
+/// Give a stateful element the standard focus ring. Call it after the element's fill is set:
+/// whether the ring goes outside or on the element's border depends on it ([`ring_refinement`]).
 pub fn focus_ring<E: InteractiveElement + Styled + StatefulInteractiveElement>(
-    el: E,
+    mut el: E,
     p: &Palette,
 ) -> E {
-    let ring = hsla(p.focus_ring);
-    el.focus(move |mut s| {
-        // Outside the element, so a selected state drawn on its own border or fill stays visible
-        // inside the ring; 2 px, and layout does not move.
-        s.box_shadow = Some(vec![ring_shadow(ring, RING_WIDTH)]);
-        s
-    })
+    // Outside a filled element, so a selected state drawn on its own border or fill stays
+    // visible inside the ring; 2 px, and layout does not move.
+    let f = ring_refinement(el.style(), hsla(p.focus_ring), false);
+    el.focus(move |_| f)
 }
 
 /// Focus ring for an element whose parent clips what is drawn outside it (a scroll area, a
@@ -129,15 +161,11 @@ pub fn focus_ring<E: InteractiveElement + Styled + StatefulInteractiveElement>(
 /// and the outside ring is added where there is room. Do not use it for an element whose
 /// selected state is its border colour.
 pub fn focus_ring_edge<E: InteractiveElement + Styled + StatefulInteractiveElement>(
-    el: E,
+    mut el: E,
     p: &Palette,
 ) -> E {
-    let ring = hsla(p.focus_ring);
-    el.focus(move |mut s| {
-        s.border_color = Some(ring);
-        s.box_shadow = Some(vec![ring_shadow(ring, RING_WIDTH)]);
-        s
-    })
+    let f = ring_refinement(el.style(), hsla(p.focus_ring), true);
+    el.focus(move |_| f)
 }
 
 /// Focus ring drawn only inside the element: its (2 px) border takes the ring colour. For
@@ -251,11 +279,13 @@ pub fn checkbox(
         .flex()
         .items_center()
         .gap(px(8.0))
-        .py(px(2.0))
-        .px(px(2.0))
+        // No fill of its own (it sits on whatever ground the dialog has), so the focus ring is
+        // this transparent 2 px border ([`ring_refinement`]); 1 px padding keeps the old size.
+        .py(px(1.0))
+        .px(px(1.0))
         .rounded(px(4.0))
-        .border_1()
-        .border_color(hsla(p.raised))
+        .border_2()
+        .border_color(gpui::transparent_black())
         .text_color(hsla(p.text))
         .text_size(px(13.0))
         .child(boxed)
@@ -303,11 +333,13 @@ pub fn radio(
         .flex()
         .items_center()
         .gap(px(8.0))
-        .py(px(2.0))
-        .px(px(2.0))
+        // No fill of its own (it sits on whatever ground the dialog has), so the focus ring is
+        // this transparent 2 px border ([`ring_refinement`]); 1 px padding keeps the old size.
+        .py(px(1.0))
+        .px(px(1.0))
         .rounded(px(4.0))
-        .border_1()
-        .border_color(hsla(p.raised))
+        .border_2()
+        .border_color(gpui::transparent_black())
         .text_color(hsla(p.text))
         .text_size(px(13.0))
         .tab_index(0)
@@ -1255,5 +1287,91 @@ mod ring_tests {
         assert!(f32::from(s.blur_radius) > 0.0, "a 0 px blur is never drawn");
         // The solid part (spread less blur) is still the ring's full width.
         assert!(f32::from(s.spread_radius) - f32::from(s.blur_radius) >= RING_WIDTH);
+    }
+
+    fn palettes() -> Vec<Palette> {
+        nekoterm_store::theme::builtin_themes()
+            .iter()
+            .map(Palette::from_theme)
+            .collect()
+    }
+
+    /// The focused look of `el`: its base style and what focus adds over it.
+    fn focused_look(
+        mut el: Stateful<Div>,
+        p: &Palette,
+    ) -> (gpui::StyleRefinement, gpui::StyleRefinement) {
+        let base = el.style().clone();
+        let f = ring_refinement(&base, hsla(p.focus_ring), false);
+        (base, f)
+    }
+
+    fn assert_ring_on_own_border(
+        what: &str,
+        base: &gpui::StyleRefinement,
+        f: &gpui::StyleRefinement,
+        p: &Palette,
+    ) {
+        // rc.4 second on-screen check, item 1: the outside ring is a shadow drawn under the
+        // element; with no fill of its own it filled the whole row with the ring colour.
+        assert!(
+            !has_own_fill(base),
+            "{what}: expected a row without its own fill"
+        );
+        assert!(
+            f.box_shadow.as_ref().is_none_or(|v| v.is_empty()),
+            "{what}: a ring shadow under an unfilled element floods it with the ring colour"
+        );
+        assert!(
+            f.background.is_none(),
+            "{what}: focus must not fill the row"
+        );
+        assert!(
+            f.text.as_ref().is_none_or(|t| t.color.is_none()),
+            "{what}: focus must not change the label colour"
+        );
+        assert_eq!(
+            f.border_color,
+            Some(hsla(p.focus_ring)),
+            "{what}: the ring is its border"
+        );
+        let w = gpui::AbsoluteLength::Pixels(px(RING_WIDTH));
+        let b = &base.border_widths;
+        for side in [b.top, b.right, b.bottom, b.left] {
+            assert_eq!(side, Some(w), "{what}: the border is the ring's width");
+        }
+        assert_eq!(
+            base.border_color,
+            Some(gpui::transparent_black()),
+            "{what}: unfocused, the border is invisible on any ground"
+        );
+    }
+
+    #[test]
+    fn a_focused_check_box_row_shows_a_ring_and_keeps_its_label_readable() {
+        for p in palettes() {
+            for (checked, enabled) in [(false, true), (true, true), (false, false), (true, false)] {
+                let (base, f) = focused_look(
+                    checkbox("cb", "Label", checked, enabled, &p, |_, _, _| {}),
+                    &p,
+                );
+                assert_ring_on_own_border(&format!("check box {checked}/{enabled}"), &base, &f, &p);
+            }
+            let (base, f) = focused_look(radio("r", "Label", true, &p, |_, _, _| {}), &p);
+            assert_ring_on_own_border("radio", &base, &f, &p);
+        }
+    }
+
+    #[test]
+    fn a_filled_element_keeps_the_ring_outside() {
+        for p in palettes() {
+            let (base, f) = focused_look(
+                button("b", "OK", ButtonKind::Secondary, true, &p, |_, _, _| {}),
+                &p,
+            );
+            assert!(has_own_fill(&base));
+            assert_eq!(f.box_shadow.as_ref().map(Vec::len), Some(1));
+            assert!(f.border_color.is_none(), "the button's own edge stays");
+        }
     }
 }
