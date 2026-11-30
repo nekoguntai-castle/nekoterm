@@ -2854,7 +2854,9 @@ impl Root {
         let Some(tab) = self.ws.tab_index_of(pane) else {
             return;
         };
-        let shown = tab == self.ws.active;
+        // A pane hidden behind a zoom in the shown tab is not on screen: it gets a mark.
+        let zoomed = self.ws.tabs.get(tab).and_then(|t| t.zoomed);
+        let shown = crate::tab_activity::on_screen(tab == self.ws.active, zoomed, pane);
         let enabled = crate::tab_activity::enabled(&self.settings);
         let signal = if bell { Signal::Bell } else { Signal::Output };
         if let Some(p) = self.ws.pane_mut(pane) {
@@ -2866,16 +2868,23 @@ impl Root {
         }
     }
 
-    /// The tab on screen carries no activity mark, and with the setting off no tab does: clear
-    /// what is left (a mark set before the tab was shown or before the setting changed). Run at
-    /// every frame, so every way of showing a tab clears its mark.
+    /// A pane on screen carries no activity mark, and with the setting off none does: clear what
+    /// is left (a mark set before the tab was shown, before a zoom ended, or before the setting
+    /// changed). Run at every frame, so every way of showing a pane clears its mark. A pane hidden
+    /// by a zoom in the shown tab keeps its mark, and the tab shows it.
     fn settle_activity(&mut self) {
         let enabled = crate::tab_activity::enabled(&self.settings);
         let shown: Vec<PaneId> = self
             .ws
             .tabs
             .get(self.ws.active)
-            .map(|t| t.layout.leaves())
+            .map(|t| {
+                t.layout
+                    .leaves()
+                    .into_iter()
+                    .filter(|id| crate::tab_activity::on_screen(true, t.zoomed, *id))
+                    .collect()
+            })
             .unwrap_or_default();
         for (id, p) in self.ws.panes_mut() {
             if !enabled || shown.contains(&id) {
