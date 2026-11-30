@@ -73,7 +73,7 @@ for that (worked out from the banner's own lines at the terminal font size) show
 
 * The focused pane shows it as a dialog in the middle of the window, named for the pane and host ("Disconnected · pane 2,
   user@host"), and the pane's border is highlighted. The letters, Enter and the buttons work there as in the pane, under the same
-  quiet rule, and act only on that pane's banner. Esc means "not now": the dialog goes and the pane keeps a "Needs you" mark; a click
+  quiet rule, and act only on that pane's banner. Esc means "not now": the dialog goes and the pane keeps a "Needs you" mark (the letters do nothing then); any key in the pane or a click
   on it brings the banner back. With the edit form open, Esc goes back to the banner first.
 * Any other pane shows a compact "Needs you" mark (and its tab the attention mark when the tab is in the background); focusing the
   pane opens the dialog.

@@ -3675,7 +3675,7 @@ impl Root {
                 || self.files_menu.is_some(),
             palette_open: self.palette_view.is_some(),
             modals: self.modals.iter().map(|m| m.id).collect(),
-            pane_question: self.window_question(cx).is_some(),
+            pane_question: self.window_question(window, cx).is_some(),
             ssh_prompt_in_active_tab: self
                 .ws
                 .active_pane()
@@ -5175,15 +5175,24 @@ impl Root {
     }
 
     /// The question shown in the window's dialog (`pane_question`, rc.5 #2): the focused pane's
-    /// (the active pane of the active tab), when the pane is too small for it.
-    fn window_question(&self, cx: &gpui::App) -> Option<(PaneId, crate::pane_question::Question)> {
-        use crate::pane_question::{Place as QPlace, place};
+    /// (the active pane of the active tab), when the pane is too small for it and the keyboard is
+    /// in the panes. While the user types in the quick-connect bar or the sidebar the question
+    /// waits as the pane's mark (review F1, the rule of `pane_wants_focus`); going back to the pane
+    /// (Esc in the sidebar, a click on the pane or its mark) brings the dialog up.
+    fn window_question(
+        &self,
+        window: &Window,
+        cx: &gpui::App,
+    ) -> Option<(PaneId, crate::pane_question::Question)> {
+        use crate::pane_question::{Place as QPlace, place_with};
         if !matches!(self.phase, Phase::Ready) {
             return None;
         }
         let (id, ps) = self.ws.active_pane()?;
         let q = ps.view.question(cx)?;
-        (place(&q, true) == QPlace::Window).then_some((id, q))
+        let in_panes =
+            self.quick.is_none() && !(self.sidebar_visible && self.left_has_focus(window, cx));
+        (place_with(&q, true, in_panes) == QPlace::Window).then_some((id, q))
     }
 
     /// How the dialog names a pane: "pane 2, user@host", or "tab 3, user@host" for a tab's only pane.
@@ -5209,7 +5218,7 @@ impl Root {
     /// Follow what the window's dialog shows: when it closes or shows another question, say why a
     /// question went away by itself (a toast), and give the keyboard to whoever has it now.
     fn track_window_question(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let now = self.window_question(cx).map(|(p, q)| (p, q.id));
+        let now = self.window_question(window, cx).map(|(p, q)| (p, q.id));
         if now == self.asked_in_window.as_ref().map(|(p, id, _)| (*p, *id)) {
             return;
         }
@@ -5226,8 +5235,14 @@ impl Root {
             }
         }
         self.asked_in_window = now.map(|(p, id)| (p, id, self.question_pane_name(p, cx)));
-        // The question moved between the pane and the window: its keyboard goes with it.
-        self.intent = Some(Intent::ActivePane);
+        // The question moved between the pane and the window: its keyboard goes with it, but never
+        // away from a layer the user is typing in (the quick-connect bar, the sidebar).
+        if !matches!(
+            self.focus_state(window, cx).owner(),
+            Layer::Sidebar | Layer::QuickConnect
+        ) {
+            self.intent = Some(Intent::ActivePane);
+        }
         let this = cx.entity();
         window.defer(cx, move |window, cx| {
             this.update(cx, |r, cx| {
@@ -5243,7 +5258,7 @@ impl Root {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Option<(gpui::AnyElement, Option<gpui::AnyElement>)> {
-        let (pane, q) = self.window_question(cx)?;
+        let (pane, q) = self.window_question(window, cx)?;
         let view = self.ws.pane(pane)?.view.clone();
         let title = crate::pane_question::dialog_title(q.kind, &self.question_pane_name(pane, cx));
         let body = view.window_body(q.id, cx)?;

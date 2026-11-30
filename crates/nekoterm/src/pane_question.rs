@@ -126,14 +126,38 @@ pub enum Place {
     Mark,
 }
 
-/// The rule. `focused`: the pane is the active pane of the active tab.
-pub fn place(q: &Question, focused: bool) -> Place {
+/// The rule. `focused`: the pane is the active pane of the active tab. `keyboard_in_panes`: the
+/// user is not typing in the quick-connect bar or the sidebar (a question never takes the keyboard
+/// from those: it waits as a mark until the user goes back to the pane, like an in-pane prompt
+/// that arrives then, `Root::pane_wants_focus`).
+pub fn place_with(q: &Question, focused: bool, keyboard_in_panes: bool) -> Place {
     if q.fits {
         Place::InPane
-    } else if focused && !q.set_aside {
+    } else if focused && keyboard_in_panes && !q.set_aside {
         Place::Window
     } else {
         Place::Mark
+    }
+}
+
+/// What a key typed in a pane does while its banner is set aside ("not now" in the dialog).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PaneKey {
+    /// No banner is on screen: the key acts on nothing and brings the banner (or its dialog) back.
+    BringBack,
+    /// As usual.
+    Normal,
+}
+
+pub fn pane_key(set_aside: bool, key: &str) -> PaneKey {
+    let modifier = matches!(
+        key,
+        "shift" | "control" | "alt" | "platform" | "function" | "capslock"
+    );
+    if set_aside && !modifier {
+        PaneKey::BringBack
+    } else {
+        PaneKey::Normal
     }
 }
 
@@ -545,6 +569,10 @@ mod tests {
         }
     }
 
+    fn place(q: &Question, focused: bool) -> Place {
+        place_with(q, focused, true)
+    }
+
     #[test]
     fn only_the_focused_pane_takes_over_the_window() {
         // (fits, set aside, focused) -> place
@@ -637,6 +665,28 @@ mod tests {
             assert_eq!(k.esc(), Esc::Cancel, "{k:?}");
         }
         assert_eq!(Kind::Disconnected.esc(), Esc::NotNow);
+    }
+
+    #[test]
+    fn a_key_in_a_pane_whose_banner_was_set_aside_only_brings_it_back() {
+        // Review F2: after Esc ("not now") no banner is on screen, so R, E, C and Enter must not
+        // act on it: any key brings the banner (or its dialog) back instead.
+        for key in ["r", "e", "c", "enter", "x"] {
+            assert_eq!(pane_key(true, key), PaneKey::BringBack, "{key}");
+        }
+        assert_eq!(pane_key(false, "r"), PaneKey::Normal);
+        // A modifier key alone is not a press of its own.
+        assert_eq!(pane_key(true, "shift"), PaneKey::Normal);
+    }
+
+    #[test]
+    fn a_question_waits_as_a_mark_while_the_keyboard_is_elsewhere() {
+        // Review F1: the focused pane's question takes the window only while the keyboard is in
+        // the panes (not in the quick-connect bar or the sidebar).
+        let small = q(false, false);
+        assert_eq!(place_with(&small, true, true), Place::Window);
+        assert_eq!(place_with(&small, true, false), Place::Mark);
+        assert_eq!(place_with(&q(true, false), true, false), Place::InPane);
     }
 
     #[test]

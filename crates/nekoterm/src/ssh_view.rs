@@ -877,8 +877,12 @@ impl SshView {
             };
         let focus = v.focus.clone();
         v._focus_in = Some(cx.on_focus_in(&focus, window, restart_quiet));
+        // The banner's letters too, when it moves into the window's dialog.
         let dialog = v.dialog_focus.clone();
-        v._dialog_focus_in = Some(cx.on_focus_in(&dialog, window, restart_quiet));
+        v._dialog_focus_in = Some(cx.on_focus_in(&dialog, window, move |this, window, cx| {
+            restart_quiet(this, window, cx);
+            this.banner_shown_again();
+        }));
         let first = v.first_saved.take().unwrap_or_default();
         v.start_connect(first, window, cx);
         v
@@ -1953,6 +1957,16 @@ impl SshView {
         if self.edit_open() {
             return;
         }
+        // A banner set aside ("not now") is not on screen: a key acts on nothing and brings it back
+        // (review F2).
+        if self.down()
+            && crate::pane_question::pane_key(self.banner_aside, &ks.key)
+                == crate::pane_question::PaneKey::BringBack
+        {
+            cx.stop_propagation();
+            self.bring_banner_back(cx);
+            return;
+        }
         // The banner's letters, only while the session is down and the keyboard is in the panes.
         let counts = self.press_gate(cx);
         if disconnect::letters_active(self.down(), self.edit_open(), self.reconnecting())
@@ -2022,13 +2036,13 @@ impl SshView {
     /// the *server* talking: it gets a yellow "SERVER" badge, a thick yellow border and a
     /// warning, every server line is prefixed with `| ` and its prompt with `> `, and the server's
     /// name is never used as the title. Nothing the server writes can look like our own dialogs.
-    fn prompt_text(&self, p: &Prompt, pal: &Palette) -> PromptText {
+    fn prompt_text(req: Option<&PromptReq>, cur: usize, pal: &Palette) -> PromptText {
         let mut lines: Vec<(String, nekoterm_store::Color)> = Vec::new();
         let mut title = String::new();
         let mut hint = String::from("Enter to confirm, Esc to cancel");
         let mut server_hop: Option<String> = None;
         let mut danger = false;
-        match &p.req {
+        match req {
             Some(PromptReq::Password { req, .. }) => {
                 title = format!(
                     "Password for {}@{}",
@@ -2142,13 +2156,10 @@ impl SshView {
             }
             None => {}
         }
-        let label = match &p.req {
+        let label = match req {
             Some(PromptReq::Kbd { req, .. }) => format!(
                 "> {}",
-                req.prompts
-                    .get(p.cur)
-                    .map(|q| q.text.as_str())
-                    .unwrap_or("")
+                req.prompts.get(cur).map(|q| q.text.as_str()).unwrap_or("")
             ),
             Some(PromptReq::Password { .. }) => "Password".into(),
             Some(PromptReq::Passphrase { .. }) => "Passphrase".into(),
@@ -2168,43 +2179,21 @@ impl SshView {
     /// The layout of a question, for the fit rule (`pane_question`): the rows `prompt_card` draws,
     /// from the question's own text. Nothing typed into its field is read.
     fn prompt_shape(&self, p: &Prompt, pal: &Palette) -> Shape {
-        let t = self.prompt_text(p, pal);
-        let mut rows = Vec::new();
-        rows.push(match &t.server_hop {
-            Some(h) => Row::text(&format!("SERVER  {h} asks:")),
-            None => Row::text(&format!("NekoTerm  {}", t.title)),
-        });
-        if t.server_hop.is_some() {
-            rows.push(Row::text(
-                "The text below is written by the server, not by NekoTerm.",
-            ));
-        }
-        rows.extend(t.lines.iter().map(|(l, _)| Row::text(l)));
-        if p.fields.get(p.cur).is_some() {
-            rows.push(Row::text(&t.label));
-            rows.push(Row::Field);
-        }
-        if let Some(n) = &p.note {
-            rows.push(Row::text(n));
-        }
-        rows.push(Row::text(&t.hint));
-        // The app's buttons: 12 px each side and a border.
-        if p.keys.is_some() {
-            rows.push(Row::Pieces(vec![(3, 26.0), (2, 26.0)]));
-        } else if p.is_host_key() {
-            rows.push(Row::Pieces(vec![(6, 26.0)]));
-        }
-        Shape {
-            frame: PROMPT_FRAME,
-            rows,
-        }
+        prompt_shape_of(
+            p.req.as_ref(),
+            p.cur,
+            p.fields.get(p.cur).is_some(),
+            p.note.as_deref(),
+            p.keys.is_some(),
+            pal,
+        )
     }
 
     /// The question's box: drawn centred in the pane (`prompt_box`) or in the window's dialog when
     /// the pane is too small for it (`window_body`). Its buttons act only on the question they were
     /// drawn for (`pane_question::routes`).
     fn prompt_card(&self, p: &Prompt, pal: &Palette, cx: &mut Context<Self>) -> gpui::Div {
-        let t = self.prompt_text(p, pal);
+        let t = Self::prompt_text(p.req.as_ref(), p.cur, pal);
         let id = p.id;
         let server = t.server_hop.is_some();
         let border = if t.danger {
@@ -2377,9 +2366,11 @@ impl SshView {
             .cursor_pointer()
             .child(format!("Needs you: {}. Click to answer.", kind.short()))
             .on_click(cx.listener(|this, _e, _w, cx| {
-                this.banner_aside = false;
-                cx.emit(SshEvent::ClaimKeyboard);
-                cx.notify();
+                if this.banner_aside {
+                    this.bring_banner_back(cx);
+                } else {
+                    cx.emit(SshEvent::ClaimKeyboard);
+                }
             }));
         let place = div()
             .absolute()
@@ -2539,6 +2530,28 @@ impl SshView {
             Click::Submit => self.submit_edit(window, cx),
             Click::Back => self.close_edit(cx),
         }
+    }
+
+    /// The banner is shown to the user again (it moved into the window's dialog, or came back from
+    /// "not now"): its quiet rule counts from now (review F3).
+    fn banner_shown_again(&mut self) {
+        if !self.down() {
+            return;
+        }
+        let now = std::time::Instant::now();
+        match self.gate.as_mut() {
+            Some(g) => g.restart(now),
+            None => self.gate = Some(disconnect::LetterGate::new(now)),
+        }
+    }
+
+    /// Bring a banner set aside with "not now" back (to the window's dialog when the pane is too
+    /// small and focused).
+    fn bring_banner_back(&mut self, cx: &mut Context<Self>) {
+        self.banner_aside = false;
+        self.banner_shown_again();
+        cx.emit(SshEvent::ClaimKeyboard);
+        cx.notify();
     }
 
     /// The banner's question id while the session is down (one per down period).
@@ -2938,6 +2951,52 @@ pub fn should_offer_save(
     has_bookmark
         && matches!(typed_via, Some("password" | "keyboard-interactive"))
         && last_method == typed_via
+}
+
+/// The rows of a question's box (`SshView::prompt_card`) for the fit rule: `has_field`, the box
+/// shows an answer field; `note`, the line under it; `yes_no`, the Yes / No buttons.
+fn prompt_shape_of(
+    req: Option<&PromptReq>,
+    cur: usize,
+    has_field: bool,
+    note: Option<&str>,
+    yes_no: bool,
+    pal: &Palette,
+) -> Shape {
+    let t = SshView::prompt_text(req, cur, pal);
+    let mut rows = Vec::new();
+    rows.push(match &t.server_hop {
+        Some(h) => Row::text(&format!("SERVER  {h} asks:")),
+        None => Row::text(&format!("NekoTerm  {}", t.title)),
+    });
+    if t.server_hop.is_some() {
+        rows.push(Row::text(
+            "The text below is written by the server, not by NekoTerm.",
+        ));
+    }
+    rows.extend(t.lines.iter().map(|(l, _)| Row::text(l)));
+    if has_field {
+        rows.push(Row::text(&t.label));
+        rows.push(Row::Field);
+    }
+    if let Some(n) = note {
+        rows.push(Row::text(n));
+    }
+    rows.push(Row::text(&t.hint));
+    // The app's buttons: 12 px each side and a border.
+    let host_key = matches!(
+        req,
+        Some(PromptReq::Unknown { .. } | PromptReq::Changed { .. })
+    );
+    if yes_no {
+        rows.push(Row::Pieces(vec![(3, 26.0), (2, 26.0)]));
+    } else if host_key {
+        rows.push(Row::Pieces(vec![(6, 26.0)]));
+    }
+    Shape {
+        frame: PROMPT_FRAME,
+        rows,
+    }
 }
 
 /// Element ids for prompt fields (static strings per index).
@@ -3473,5 +3532,161 @@ mod files_button_tests {
         assert!(!files_available(true, true, true), "a Files pane");
         assert!(!files_available(true, false, false), "ended or failed");
         assert!(!files_available(false, true, false));
+    }
+}
+
+#[cfg(test)]
+mod question_shape_tests {
+    //! The fit rule with the real rows of the questions (`prompt_shape_of`,
+    //! `banner::down_banner_shape`) at the panes of the end-to-end scripts: a 1280 x 800 window with
+    //! a sidebar of about 265 px and a tab bar, so a content area of about 1015 x 770, and its splits.
+    use super::*;
+    use crate::pane_question::{fits, height, metrics, min_width};
+    use nekoterm_core::ssh::Hop;
+
+    const FS: f32 = 14.0;
+    const FULL: (f32, f32) = (1015.0, 770.0);
+    const HALF_W: (f32, f32) = (505.0, 770.0);
+    const HALF_H: (f32, f32) = (1015.0, 383.0);
+    const QUARTER: (f32, f32) = (505.0, 383.0);
+
+    fn pal() -> Palette {
+        Palette::from_theme(&nekoterm_store::theme::builtin_themes()[0])
+    }
+
+    /// A long hop: a jump host chain with a long name.
+    fn hop() -> Hop {
+        Hop {
+            host: "bastion-gateway.internal.example.com".into(),
+            port: 2222,
+            user: "tester".into(),
+            index: 1,
+            total: 3,
+        }
+    }
+
+    fn password() -> Shape {
+        let (reply, _rx) = oneshot::channel();
+        let req = PromptReq::Password {
+            req: PasswordRequest {
+                hop: hop(),
+                attempt: 2,
+            },
+            reply,
+        };
+        prompt_shape_of(Some(&req), 0, true, None, false, &pal())
+    }
+
+    fn new_host_key() -> Shape {
+        let (reply, _rx) = oneshot::channel();
+        let req = PromptReq::Unknown {
+            info: UnknownHost {
+                hop: hop(),
+                key_type: "ssh-ed25519".into(),
+                fingerprint: "SHA256:Cq1n2Wbq6rXxB7Q0m5h8mQfGx3jYt5w9b2b8aH1kZ0c".into(),
+                other_known_types: Vec::new(),
+                session_only: false,
+            },
+            reply,
+        };
+        prompt_shape_of(Some(&req), 0, false, None, true, &pal())
+    }
+
+    fn user_name() -> Shape {
+        let (reply, _rx) = oneshot::channel();
+        let req = PromptReq::User {
+            req: UserRequest {
+                hop: hop(),
+                suggestion: "tester".into(),
+            },
+            reply,
+        };
+        prompt_shape_of(Some(&req), 0, true, None, false, &pal())
+    }
+
+    fn changed_host_key() -> Shape {
+        let (reply, _rx) = oneshot::channel();
+        let req = PromptReq::Changed {
+            info: ChangedHostKey {
+                hop: hop(),
+                key_type: "ssh-ed25519".into(),
+                new_fingerprint: "SHA256:Cq1n2Wbq6rXxB7Q0m5h8mQfGx3jYt5w9b2b8aH1kZ0c".into(),
+                known: vec![(
+                    12,
+                    "ssh-ed25519".into(),
+                    "SHA256:Zz1n2Wbq6rXxB7Q0m5h8mQfGx3jYt5w9b2b8aH1kZ0c".into(),
+                )],
+                pattern_lines: Vec::new(),
+                known_hosts_path: PathBuf::from("known_hosts"),
+                session_only: false,
+            },
+            reply,
+        };
+        prompt_shape_of(Some(&req), 0, true, None, false, &pal())
+    }
+
+    fn banner() -> Shape {
+        let shown = Reason::ConnectionLost("the server closed it".into()).shown();
+        crate::banner::down_banner_shape(&DownBanner {
+            shown: &shown,
+            notes: Vec::new(),
+            // The scripts reconnect to the fixture by address.
+            reconnect_to: disconnect::target_label("127.0.0.1", 2201),
+            pending: false,
+            wait: None,
+            form: None,
+            hint: disconnect::form_hint(true, false),
+        })
+    }
+
+    /// Fits, and with a margin: the estimate needs at most 90 % of the height and width the pane
+    /// gives, so a slightly different font or theme does not move a script's prompt out of the pane.
+    fn fits_with_margin(s: &Shape, (w, h): (f32, f32)) -> bool {
+        let f = &s.frame;
+        let avail_w = (w - 2.0 * f.margin).min(f.max_w);
+        let avail_h = h - 2.0 * f.margin;
+        fits(s, FS, w, h)
+            && min_width(s, FS) <= 0.95 * avail_w
+            && height(s, FS, avail_w) <= 0.9 * avail_h
+    }
+
+    #[test]
+    fn the_real_questions_stay_in_the_panes_of_the_end_to_end_scripts() {
+        for (name, s) in [
+            ("password, second attempt", password()),
+            ("new host key", new_host_key()),
+            ("user name", user_name()),
+            ("banner", banner()),
+        ] {
+            for size in [FULL, HALF_W, HALF_H, QUARTER] {
+                assert!(fits_with_margin(&s, size), "{name} at {size:?}");
+            }
+        }
+        // The changed-key warning is long: a full pane and a side-by-side half keep it.
+        let c = changed_host_key();
+        for size in [FULL, HALF_W] {
+            assert!(fits(&c, FS, size.0, size.1), "changed host key at {size:?}");
+        }
+        // The real rows include the wrong-password line and the long hop.
+        let p = password();
+        assert!(p.rows.len() >= 5, "{:?}", p.rows);
+        let (cw, _) = metrics(FS);
+        assert!(
+            min_width(&new_host_key(), FS) >= 50.0 * cw,
+            "fingerprint on one line"
+        );
+    }
+
+    #[test]
+    fn the_real_questions_go_to_the_window_from_a_strip_of_a_pane() {
+        for (name, s) in [
+            ("password", password()),
+            ("new host key", new_host_key()),
+            ("changed host key", changed_host_key()),
+            ("banner", banner()),
+        ] {
+            assert!(!fits(&s, FS, 200.0, 770.0), "{name}: a narrow strip");
+            assert!(!fits(&s, FS, 1015.0, 48.0), "{name}: a short strip");
+        }
     }
 }

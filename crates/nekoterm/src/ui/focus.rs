@@ -91,12 +91,14 @@ impl FocusState {
             Layer::Palette
         } else if let Some(m) = self.modals.last() {
             Layer::Modal(*m)
-        } else if self.pane_question {
-            Layer::PaneQuestion
         } else if self.quick_connect_open {
             Layer::QuickConnect
         } else if self.sidebar_active && self.sidebar_visible {
             Layer::Sidebar
+        } else if self.pane_question {
+            // Never above the quick-connect bar or the sidebar: a question does not take typing
+            // from them (the root does not even show the dialog then, `pane_question::place_with`).
+            Layer::PaneQuestion
         } else if self.ssh_prompt_in_active_tab {
             Layer::SshPrompt
         } else {
@@ -645,12 +647,10 @@ mod tests {
 
     #[test]
     fn a_question_moved_to_the_window_takes_the_keyboard_like_a_dialog() {
-        // rc.5 #2: the focused pane's question in the window outranks the content layers the user
-        // could have been typing in (the dialog covers them), and blocks content shortcuts.
+        // rc.5 #2: the focused pane's question in the window outranks the pane's own layers and
+        // blocks content shortcuts.
         let mut s = base();
         s.ssh_prompt_in_active_tab = true;
-        s.sidebar_active = true;
-        s.quick_connect_open = true;
         s.pane_question = true;
         assert_eq!(s.owner(), Layer::PaneQuestion);
         assert!(s.blocks_content());
@@ -677,5 +677,24 @@ mod tests {
         s.pane_question = false;
         assert_eq!(s.owner(), Layer::SshPrompt);
         assert!(!s.blocks_content());
+    }
+
+    #[test]
+    fn a_question_never_takes_the_keyboard_from_the_sidebar_or_the_quick_connect_bar() {
+        // Review F1: a question arriving while the user types in the quick-connect bar or the
+        // sidebar must not take the rest of the typing (Enter would send the bar's text as a
+        // password, an "n" would refuse a host key). Those layers keep the keyboard; the question
+        // waits as a mark until the user goes to the pane.
+        let mut s = base();
+        s.pane_question = true;
+        s.quick_connect_open = true;
+        assert_eq!(s.owner(), Layer::QuickConnect);
+        let mut s = base();
+        s.pane_question = true;
+        s.sidebar_active = true;
+        assert_eq!(s.owner(), Layer::Sidebar);
+        // In the panes, the dialog has it.
+        s.sidebar_active = false;
+        assert_eq!(s.owner(), Layer::PaneQuestion);
     }
 }
